@@ -1,18 +1,18 @@
 # Triage persona
 
-The triage agent written in the [persona format](../../../a2a/lib/persona/README.md): the triage of one alert on one GKE cluster, read-only on that cluster, which each task names through the `project`, `cluster` and `location` parameters. Its alerts are the ones the install's watchers submit to the A2A gateway: an event warning (the event watcher), an out-of-band change to a live object (the drift detector), or controllers that stopped making progress (the stall watch). It returns one report, as its final answer, in the format an `apply` reply acts on, and never opens a pull request.
+The triage agent written in the [persona format](../../../a2a/lib/persona/README.md): the triage of one alert on one GKE cluster, read-only on that cluster, which each task names through the `project`, `cluster` and `location` parameters. Its alerts will be the ones the install's watchers submit to the A2A gateway, once they submit them there: an event warning (the event watcher), an out-of-band change to a live object (the drift detector), or controllers that stopped making progress (the stall watch). It returns one report, as its final answer, in the format an `apply` reply acts on, and never opens a pull request.
 
-It ships as its own image, `persona-triage` (`a2a/Dockerfile.persona-triage`, with this directory under `/files`). No AgentProfile in the chart runs it yet: the triage AgentProfile points at it once both land.
+It ships as its own image, `persona-triage` (`a2a/Dockerfile.persona-triage`, with this directory under `/files`). No AgentProfile in the chart runs it yet: a triage AgentProfile (not yet in the chart) will run it.
 
 What differs from the [cluster persona](../../cluster/persona/README.md):
 
 - [`instructions.md`](instructions.md) holds the report formats, one per report kind (§8), between `<!-- triage-format: <kind> -->` markers that `bench/tests/test_triage_delivery_contract.py` reads. The formats are ported from the session store's triage, drift and stall card templates (`_triage_task_body`, `_drift_task_body` and `_stall_task_body` in `agents/platform/scripts/session_kv_server.py`), with the kanban delivery taken out: the report is the run's final answer. Until the Hermes triage path is removed both exist, and the contract test holds both to the same anchors and phrase lists.
 - [`persona.yaml`](persona.yaml) declares three more parameters, each optional and enumerated in its description:
-  - `report`: `event`, `drift` or `stall`, which format to write. The binary that submits the run sets it. Absent is `event`.
+  - `report`: `event`, `drift` or `stall`, which format to write. No submitter sets it yet; the binary that will submit the run is to set it. Absent is `event`.
   - `open_pull_request`: `true` or `false`, for the event report: whether the install opens the pull request for the recommended fix without a reply. Nothing on the A2A path opens that pull request yet, so the persona treats every value, `true` included, as `false`: the report waits for an `apply` reply. The parameter is declared so the `true` wording can come back once something opens the pull request.
   - `gitops`: `registered` or `none`, read for the drift report: whether the install has a usable GitOps repository. Absent is `registered`.
 
-  An absent or unlisted value is read as the default, the conservative wording. No parameter widens what the run may do.
+  An absent or unlisted value is read as the default. For `report` and `open_pull_request` that is the conservative wording; for `gitops` it is `registered`, as on the session store's drift card, which drops the options only when the GitOps check answers that no repository is registered, and an option still waits for an `apply` reply. No parameter widens what the run may do.
 
 - The instructions forbid publishing outright: a triage task never asks for a change.
 

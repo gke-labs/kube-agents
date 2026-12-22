@@ -141,7 +141,7 @@
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/persona-triage",
       "tagPolicy": "release",
-      "pulledBy": "The worker pods of the triage AgentProfile once it points at this persona (it runs the cluster persona until then): mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
+      "pulledBy": "No AgentProfile pulls it yet: no triage AgentProfile runs this persona. Once one does, that AgentProfile's worker pods will pull it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
       "description": "The triage persona (agents/triage/persona) as a persona image (a2a/Dockerfile.persona-triage): the cluster persona's skills, tools and scripts with the triage report formats in its instructions, under /files, on Debian for the staging copy."
     },
     {

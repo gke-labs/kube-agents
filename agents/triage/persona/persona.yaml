@@ -17,8 +17,9 @@ tools:
 # The cluster target, as the cluster persona's, then the three report
 # parameters. Each report parameter is optional and takes only the values its
 # description lists; the instructions read an absent or unlisted value as the
-# conservative default. The binary that submits the run sets `report`; the
-# other two come from the store's answer to the triage gate.
+# default. No submitter sets these yet: the binary that will submit the run is
+# to set `report`, and the other two are to come from the store's answer to
+# the triage gate.
 parameters:
   - name: project
     description: The GCP project of the target cluster.
