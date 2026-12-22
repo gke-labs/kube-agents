@@ -475,9 +475,11 @@ func (c *Client) ProtocolViolations() int64 {
 type ClientOption func(*clientOptions)
 
 type clientOptions struct {
-	name     string
-	logger   *slog.Logger
-	natsOpts []nats.Option
+	name   string
+	logger *slog.Logger
+	// loggerOfTask is WithTaskLogger's: logger is the logger of a task.
+	loggerOfTask bool
+	natsOpts     []nats.Option
 	// firstDialOpts apply to Connect's dial alone, never to a rebuild
 	// (WithFirstDialNATSOptions).
 	firstDialOpts []nats.Option
@@ -502,7 +504,7 @@ func WithName(name string) ClientOption {
 
 // WithLogger routes the connection-event log lines NR-3 requires.
 func WithLogger(l *slog.Logger) ClientOption {
-	return func(o *clientOptions) { o.logger = l }
+	return func(o *clientOptions) { o.logger, o.loggerOfTask = l, false }
 }
 
 // WithAgreementPolicy sets the envelope-subject agreement policy this client
@@ -934,7 +936,7 @@ func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope, 
 			return 0, false, &ProtocolError{Msg: err.Error()}
 		}
 		c.protocolViolations.Add(1)
-		c.log.Warn("a2a publish disagrees with its subject (advisory)", "subject", subject, "err", err)
+		c.log.Warn("a2a publish disagrees with its subject (advisory)", c.taskAttr(env.TaskID), c.correlationAttr(env.CorrelationID), "subject", subject, "err", err)
 	}
 	// The topic plane has the same shape of rule: dot-free tokens, and the
 	// artifact's name is the topic the subject names (assertion 16).
@@ -1466,7 +1468,7 @@ func (s *durableSub) deliver(msg jetstream.Msg) {
 			_ = msg.Term()
 			return
 		}
-		s.c.log.Warn("a2a envelope disagrees with its subject (advisory)", "subject", msg.Subject(), "err", err)
+		s.c.log.Warn("a2a envelope disagrees with its subject (advisory)", s.c.taskAttr(env.TaskID), "subject", msg.Subject(), "err", err)
 	}
 	// Assertion 4: a wildcard consumer ignores envelopes addressed elsewhere.
 	if env.To != nil && env.To.Session != s.cfg.Session {

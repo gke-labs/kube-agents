@@ -260,7 +260,7 @@ from devops_bench.agents.result import empty_tokens
 from kube_agents_bench import console_transport as console
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, templated_reply, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -720,6 +720,14 @@ _INJECT_DEFAULT_TIMEOUT = "1800"
 # and grades as before. Duplicated in ``scoring.py`` for the same reason as
 # the marker above; ``test_scoring.py`` asserts the two strings agree.
 DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
+
+# The marker the harness leads an errors line with when a templated reply
+# (``[bench:templated-reply]``) sent nothing: no match, an empty capture, or an
+# opening that didn't complete. ``scoring.py`` matches it and fails the
+# repetition whatever the case's checks say, so a run with no reply can't pass
+# on its other objectives. Duplicated in ``scoring.py`` for the same reason as
+# the markers above; ``test_scoring.py`` asserts the two strings agree.
+TEMPLATED_REPLY_FAILED_MARKER = "KUBE_AGENTS_TEMPLATED_REPLY_FAILED"
 
 # The note on a record's errors when the session store could not be read and the
 # delegation wait fell back to the trajectory's cards, so the record may hold the
@@ -3832,6 +3840,7 @@ _KNOWN_DIRECTIVES = (
     a2a_door.DIRECTIVE,
     pushed_report.DIRECTIVE,
     idle_reply.DIRECTIVE,
+    templated_reply.DIRECTIVE,
     multi_conversation.DIRECTIVE,
     profile_hook.PROFILE_DIRECTIVE,
     slack.HOME_POST_DIRECTIVE,
@@ -5593,6 +5602,10 @@ class KubeAgentsHarness(AgentHarness):
         if idle_reply.is_reply_after_idle(prompt):
             return AgentResult.errored(
                 f"{idle_reply.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
+            )
+        if templated_reply.is_templated_reply(prompt):
+            return AgentResult.errored(
+                f"{templated_reply.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
             )
         if multi_conversation.is_multi_conversation(prompt):
             return AgentResult.errored(
@@ -7513,6 +7526,82 @@ class KubeAgentsHarness(AgentHarness):
         )
         return idle_reply.merge(opening, reply, entry, middles=middles, hops=hops)
 
+    def _templated_reply(
+        self,
+        opening: AgentResult,
+        exchange: inject.Exchange,
+        replay: templated_reply.Replay,
+        *,
+        delegation_timeout: float = _NO_DELEGATION_WAIT,
+        poll_interval: float = _NO_DELEGATION_WAIT,
+        retry_seconds: float = _PUSHED_REPLY_RETRY_SECONDS,
+    ) -> AgentResult:
+        """Send the replay's reply, built from the opening turn's transcript, on its conversation.
+
+        Runs after the opening turn has ended and been classified into
+        ``opening``. A completed opening the harness read only off the stream,
+        or at its budget, is infrastructure, as for a pushed-report reply
+        (:meth:`_reply_under_pushed_report`). An opening an executor ended
+        other than ``completed``, or one whose transcript gives nothing to
+        send (:func:`templated_reply.render`), sends no reply and FAILS the
+        run: the opening is returned with :data:`templated_reply.ENTRY` in
+        ``error`` and an error led by :data:`TEMPLATED_REPLY_FAILED_MARKER`,
+        which ``scoring.classify_rep`` fails whatever the case's checks say.
+
+        After the reply, delegated work is waited on off the board as
+        :meth:`_reply_under_pushed_report` waits, when ``delegation_timeout``
+        is set: the wait reads the cards of the conversation's session, the
+        opening turn's with them.
+        """
+        if exchange.fold.terminal != inject.STATE_COMPLETED:
+            reason = f"the opening turn ended {exchange.fold.terminal or exchange.outcome}"
+            return self._templated_reply_failed(opening, exchange, replay, reason)
+        if exchange.outcome != inject.OUTCOME_TERMINAL:
+            return _infra_failure(
+                f"{templated_reply.DIRECTIVE}: the opening turn on {exchange.conversation} completed but its "
+                f"exchange ended {exchange.outcome}, so the reply could not be sent on its record"
+            )
+        answer = str(opening.metadata.get("final_message") or opening.output or "")
+        text, reason = templated_reply.render(replay, templated_reply.transcript(exchange.fold, answer, replay.source))
+        if text is None:
+            return self._templated_reply_failed(opening, exchange, replay, reason)
+        session_id = ""
+        if delegation_timeout > _NO_DELEGATION_WAIT:
+            context_id = exchange.probe.context_id if exchange.probe else ""
+            session_id = board.api_session_id(context_id) if context_id else ""
+            if not session_id:
+                return _infra_failure(
+                    f"{templated_reply.DIRECTIVE}: the door reported no usable contextId for "
+                    f"{exchange.conversation}, so the delegated cards can't be waited on"
+                )
+        reply, failure = self._send_reply_turn(
+            opening, exchange, text, templated_reply.DIRECTIVE, templated_reply.REPLY_SUFFIX, retry_seconds
+        )
+        if failure is not None:
+            return failure
+        covered_session = False
+        if session_id:
+            try:
+                covered_session = self._await_delegated_cards(
+                    reply, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
+                )
+            except _DelegationTransportExhausted as exc:
+                return _infra_failure(str(exc))
+        step = templated_reply.entry(exchange.conversation, replay, text)
+        return templated_reply.merge(opening, reply, step, reply_wait_covered_session=covered_session)
+
+    @staticmethod
+    def _templated_reply_failed(
+        opening: AgentResult, exchange: inject.Exchange, replay: templated_reply.Replay, reason: str
+    ) -> AgentResult:
+        """The opening as the run, failed: :data:`templated_reply.ENTRY` in ``error``, and the reason on
+        ``errors`` led by :data:`TEMPLATED_REPLY_FAILED_MARKER`, which ``scoring.classify_rep`` fails."""
+        opening.trajectory.append(templated_reply.failure_entry(exchange.conversation, replay, reason))
+        opening.errors.append(
+            f"{TEMPLATED_REPLY_FAILED_MARKER}: {templated_reply.DIRECTIVE}: {reason}, so no reply was sent"
+        )
+        return opening
+
     def _reply_in_new_conversation(
         self,
         opening: AgentResult,
@@ -7744,6 +7833,7 @@ class KubeAgentsHarness(AgentHarness):
             stop = None if follow_up else stop_hook.parse(prompt)
             pushed = None if follow_up else pushed_report.parse(prompt)
             idle = None if follow_up else idle_reply.parse(prompt)
+            templated = None if follow_up else templated_reply.parse(prompt)
             multi = None if follow_up else multi_conversation.parse(prompt)
         except ValueError as exc:
             return AgentResult.errored(str(exc))
@@ -7753,6 +7843,8 @@ class KubeAgentsHarness(AgentHarness):
             prompt = pushed.opening
         if idle is not None:
             prompt = idle.opening
+        if templated is not None:
+            prompt = templated.opening
         if multi is not None:
             prompt = multi.opening
 
@@ -8291,6 +8383,10 @@ class KubeAgentsHarness(AgentHarness):
                 )
             if idle is not None:
                 return self._reply_after_idle(result, exchange, idle)
+            if templated is not None:
+                return self._templated_reply(
+                    result, exchange, templated, delegation_timeout=delegation_timeout, poll_interval=poll_interval
+                )
             if multi is not None:
                 return self._reply_in_new_conversation(
                     result, exchange, multi, memory_scope=memory_scope

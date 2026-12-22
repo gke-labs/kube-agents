@@ -1120,7 +1120,8 @@ gate: a card that says it delegates, no `via`, a route set) carries
 `{"scopeClusters": {"count", "clusters": [{"project", "location", "cluster"}, …], "truncated", "cursor", "unknown"?, "unlistedProjects"?, "unlistedCount"?, "oldestListing"?, "parentScoped"?, "unbounded"?}}`:
 one page of the clusters a `cluster` child delegation from that task would be accepted for, as far as
 the install's scope decides it. Both a task started from a turn and a scheduled run carry it. The
-source is the resolved scope document's `clusters` map, which the scope publisher writes for member
+source is the cluster listing the resolved scope document points to (its own ConfigMap, #9662; the
+document carries no map of its own, #10680), which the scope publisher writes for member
 projects (`{project: {at, clusters: [[location, name], …], complete, missingLocations?}}`,
 `scope_publisher.py`; `complete` is false, with the locations that did not answer, for a listing
 some locations did not respond to, #10388, and the page does not read it yet) and the gateway
@@ -1136,19 +1137,19 @@ can't be read, gets an empty page with a known `count` of 0.
   cluster) order, so it is one batch of targets. `count` is every accepted cluster with a published
   listing, and `truncated` is `count` past the page.
 - `cursor` is reserved for a later paging contract and is always empty; a reader ignores it.
-- `unknown` is set when the document has no `clusters` map to count from: no document, one that
-  isn't `ok`, or one the publisher wrote without the map (it drops the map, after the display-only
-  `retiring` list, when the document would pass its 900 KiB budget, and writes none when it has nothing listed). `count` is then only
-  the clusters the gateway knows of, and `truncated` is always set. A dropped map is marked in the
-  document as `clustersOmitted`, the number of projects whose listings went (#9649). The operator
-  reports it as `ScopeClustersListed=False/TooLarge`, and the gateway logs it once per document. The
-  map's entries are read one by one, as the publisher reads a previous document's: an entry that
-  isn't whole (an `at` not in the publisher's time format, a pair that isn't two strings) is left
-  out, and its project reads as one no probe has listed. Since #9662 the map is read from the
-  cluster listings' own ConfigMap (`A2A_SCOPE_CLUSTERS_CONFIGMAP`) when the document's `clustersRef`
-  names it for this run and the gzip bytes' sha256 matches. A listing the gateway can't read, can't
-  trust or isn't allowed to read falls back to the document's own map, and is logged once per
-  document.
+- `unknown` is set when there is no cluster listing to count from: no document, one that isn't
+  `ok`, or one with no listing the gateway can use. The listing is read only from the cluster
+  listings' own ConfigMap (`A2A_SCOPE_CLUSTERS_CONFIGMAP`, #9662), when the document's `clustersRef`
+  names it for this run and the gzip bytes' sha256 matches; the document carries no map of its own
+  (#10680), and a `clusters` map left in one from an older publisher is not read. `count` is then
+  only the clusters the gateway knows of, and `truncated` is always set. A listing the gateway
+  can't read, can't trust or isn't allowed to read is logged once per document. A document with no
+  pointer may say why: `clustersListingOverflow` (the listing would not fit one ConfigMap) or
+  `clustersListingUnwritten` (its write was refused, with a fixed code); the operator reports them
+  as `ScopeClustersListed=False/ListingTooLarge` or `False/ListingNotWritten`, and the gateway logs
+  either once per document. The listing's entries are read one by one, as the publisher reads a
+  previous run's: an entry that isn't whole (an `at` not in the publisher's time format, a pair
+  that isn't two strings) is left out, and its project reads as one no probe has listed.
 - `unlistedProjects` names the projects in scope whose clusters no map entry carries, "listed
   elsewhere": a member no probe has listed yet, and, from a publisher that predates #7107, an
   explicitly declared project and the management project, which it never probes (from #7107 the
@@ -1288,7 +1289,7 @@ word with an ellipsis when no clause fits, the rest as `detail`, or under `fold`
 to five listed options to take carries them as `choices`, its opening paragraph, each
 option's label and first sentence (when every option has one) and the question as `detail`, and the rest under `fold`,
 by the rule `slack_moments.answer_choices` applied on the Hermes Slack platform; an answer that instead
-declares its one next step on a last line of its own, `[next: <label>]`, carries that
+declares its one next step on a last line of its own, `[next: <label>]` (or on the line just above a final `[confirm: …]` marker), carries that
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
 and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
 bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
@@ -1310,8 +1311,8 @@ terminal keeps its default. A session's delegated child waits on its cards in th
 once that wait settles them nothing is left running and its terminal keeps the default too. The worker adapter lays out a completed turn's `result` the
 same way (`a2a/lib/chatanswer`, `publishResult`), from the scrubbed answer, with the step line
 left out of its text; a script run's output carries none, since it is tool output and not a model
-answer. It puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
-no mark-only terminal. The kanban notifier, in the Hermes gateway process where the
+answer. The worker adapter puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
+no mark-only terminal. A `[confirm: <summary>]` line that the gateway takes as an offer from the posted text is plumbing too (#4429). One finder decides it for the layout and the gateway alike (`chatanswer.PostedOffer`, `slack_moments.posted_offer`): the posted text is the text fallback's (`chatanswer.VisibleOr`, trailing step lines off), and the gateway's rule (`chatanswer.OfferMarker`) reads one marker line there, last and outside any fenced block, with a well-formed summary. Both layouts then leave it out of `headline`, `detail` and `fold` and make no choice of it, wherever the step lines around it are, since the gateway draws the offer's Confirm control; the text keeps it last for the gateway to read, with the step lines above it left out. A marker line the gateway won't take is prose, shown as written. `progress` never carries a marker at its end: only the result needs it. The kanban notifier, in the Hermes gateway process where the
 board is, sends a card's work through `a2a notify --chat-file <object> --update <key>`
 with these keys: `plan-<first card>-<serial>` for a plan, `question-<card>-<blocked event>`
 for a card's question and its answered form, and `alert-<event session>` for an incident's

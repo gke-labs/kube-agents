@@ -246,17 +246,18 @@ It runs the inject path's gates in the same order and writes the same ledger row
 alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
 `folded`, `filtered` or `suppressed`), `reason`, `duplicate_of`, `pull_request`, `ledger_row_id`
 and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`, and on a
-gateway-held `posted` alert on Slack or Google Chat its `platform` and `chat_id`. The
+gateway-held `posted` alert on Slack, Google Chat or a Teams channel its `platform` and `chat_id`. The
 answer carries nothing the task is built from: no prompt, profile, parameters or key.
 
 The alert's `status`:
 
 - `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
-  it. On Slack and Google Chat the gateway also records the thread, so the watcher may deliver the
-  result there. The alert then also carries `platform` and `chat_id`, the chat the gateway named
-  for that thread and keeps on its record, so a delivery into the thread names all three. Both are
-  left out together on Teams, where the gateway records no thread and takes no delivery into one,
-  when the gateway named no chat (an older gateway), and whenever `gateway_held` is false.
+  it. On Slack, Google Chat and Teams the gateway also records the thread, so the watcher may
+  deliver the result there. The alert then also carries `platform` and `chat_id`, the chat the
+  gateway named for that thread and keeps on its record, so a delivery into the thread names all
+  three. A Teams thread is the channel id with `;messageid=` and the root post's id. Both are left
+  out together on any other platform, on a Teams group or personal chat home (no threads), when the gateway named no chat (an older gateway), and
+  whenever `gateway_held` is false.
 - `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
   minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
   this store's to log.
@@ -288,7 +289,15 @@ The watcher then reports one of two things:
 
 - `POST /v1/triage-gate/{row}/started` with its `task_id`, once the task is submitted;
 - `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for the row without
-  posting the alert again.
+  posting the alert again. On a row answered `queued` whose post is still running, it marks the
+  row handed back (`"handed_back": true` in its `gate_record`, kept afterwards) and answers at once.
+  The row stays `gate-allowed`, but no claim, replay or expiry takes it. Its start follows when the
+  post ends, with its thread, as `/inject`'s start follows its post; a post that fails still starts
+  it. The expiry sweep starts a waiting row whose post is no longer running: one a restart left, or
+  one whose post has run longer than every send its walk can make (each attempt killed at its
+  timeout, after the route retries, plus one sweep). A release without the flag reads the row as
+  `gate-allowed`, so its expiry starts it. A second `/legacy` or a `/started` on a handed-back row
+  answers `409`.
 
 Each answers `404` for an unknown row and `409` for a row not waiting to start. A row neither
 reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
@@ -761,15 +770,15 @@ CREATE TABLE intercepted_events(
   backlog     INTEGER NOT NULL DEFAULT 0,  -- drift backlog: 1 owed a digest, 2 digested, 3 filed as a board card (no chat platform), 4 carded
   principal   TEXT NOT NULL DEFAULT '',    -- written on drift backlog rows only, for the digest's count
   payload     TEXT NOT NULL DEFAULT '',    -- drift backlog rows only: the record, to decide its digest and to card it from
-  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start or its hand-off; '' when no start was queued (filtered, suppressed, or written before this column)
+  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start or its hand-off, and while a handed-back row waits for its queued alert post; '' when no start was queued (filtered, suppressed, or written before this column)
   duplicate_of INTEGER,                    -- the admitted row this event was folded into; NULL otherwise
   fold_key    TEXT NOT NULL DEFAULT '',    -- what the row folds on: a pod's owning workload (context.controller_ref; a Deployment's as its bare name, others as <Kind>/<name>) or, without one, the workload of a pod named like a Deployment's; a non-Pod object's name; '' when it cannot fold or anchor, was released, or predates the last server start
   workload_key TEXT NOT NULL DEFAULT '',   -- the workload an incident's fix belongs to (_incident_branch_workload); never cleared
   pull_request TEXT NOT NULL DEFAULT '',   -- the open fix pull request a recurrence was held for; '' otherwise
   excluded    INTEGER NOT NULL DEFAULT 0,  -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
-  triage_route TEXT NOT NULL DEFAULT '',   -- who starts the row's triage: '' (the inject path), watcher (the triage gate allowed it) or legacy (handed back to the store's own start)
+  triage_route TEXT NOT NULL DEFAULT '',   -- who starts the row's triage: '' (the inject path), watcher (the triage gate allowed it) or legacy (started by the store's own start; a row handed back while its alert post runs keeps watcher until then)
   triage_task_id TEXT NOT NULL DEFAULT '', -- the watcher's task id, once POST /v1/triage-gate/{row}/started reports it
-  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and /legacy starts from
+  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and the store's start reads; "handed_back": true once /legacy handed the row back while its alert post ran
   gate_fingerprint TEXT NOT NULL DEFAULT '' -- what a retry of the gate's event matches on; never cleared at start-up, unlike fold_key
 );
 CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id
