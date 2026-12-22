@@ -36,7 +36,6 @@
         "persona-helpers",
         "persona-helpers-cluster",
         "persona-project-planner",
-        "persona-triage",
         "persona-tse",
         "platform-agent",
         "pubsub-platform"
@@ -86,7 +85,6 @@
         "persona-helpers",
         "persona-helpers-cluster",
         "persona-project-planner",
-        "persona-triage",
         "persona-tse",
         "platform-agent",
         "pubsub-platform"
