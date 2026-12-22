@@ -110,9 +110,82 @@ class SubFoldedTest(unittest.TestCase):
             with self.subTest(text=ascii(text)):
                 self.assertEqual(self.sub(text), PLACEHOLDER_REPL)
 
+    def test_a_spelling_with_spacing_marks_format_characters_or_controls_is_replaced(self):
+        for text in ("kee\u0903p_out", "ke\ufff9ep_out", "keep\U00013430out", "ke\x1bep_out", "kee\x85p out"):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(self.sub(text), PLACEHOLDER_REPL)
+
+    def test_only_the_matched_span_is_replaced_and_the_rest_keeps_its_form(self):
+        self.assertEqual(self.sub("jos\u00e9 ke\u0301ep_out \uff21PP 10\u00a0m"), "jos\u00e9 [TOKEN] \uff21PP 10\u00a0m")
+        # A mark on the token's last letter goes with it; one on the next word stays.
+        self.assertEqual(self.sub("keep_out\u0307 x\u0301"), "[TOKEN] x\u0301")
+        self.assertEqual(self.sub("keep out, keep\u200bout"), "[TOKEN], [TOKEN]")
+
+    def test_the_dropped_characters_are_every_character_of_the_dropped_categories(self):
+        import sys
+        import unicodedata
+
+        for code in range(sys.maxunicode + 1):
+            ch = chr(code)
+            if unicodedata.category(ch) in untrusted_text.FOLD_DROPPED_CATEGORIES:
+                self.assertEqual(untrusted_text.fold_marks("a" + ch), "a", f"U+{code:04X}")
+
     def test_fold_marks_reads_lookalikes_and_marks_as_the_base_letter(self):
         self.assertEqual(untrusted_text.fold_marks(fullwidth("Ab") + "e\u0301\u200b"), "Abe")
 
+
+
+class SubFoldedPropertyTest(unittest.TestCase):
+    """Generated cells mixing text, marks and a placeholder token come out
+    identical to the input except for the token's own span."""
+
+    TEXT = ["a", "Z", "0", " ", "-", "\u00e9", "\u00df", "\u65e5", "\u0928", "\uff21", "\u00a0", "\U0001f600", "\u0644"]
+    MARKS = ["\u0301", "\u0307", "\u0353", "\u0338", "\u20dd", "\u0903", "\u093e", "\u200b", "\u2060", "\u00ad", "\ufff9", "\U00013430", "\x1b"]
+
+    def token_spelling(self, rng):
+        letters = []
+        for ch in "keep_out":
+            if ch == "_":
+                letters.append(rng.choice(["_", "-", " ", ".", ""]))
+                continue
+            letters.append(fullwidth(ch) if rng.random() < 0.2 else (ch.upper() if rng.random() < 0.2 else ch))
+            if rng.random() < 0.4:
+                letters.append(rng.choice(self.MARKS))
+        return "".join(letters)
+
+    def filler(self, rng):
+        chunk = "".join(rng.choice(self.TEXT + self.MARKS) for _ in range(rng.randrange(0, 12)))
+        return chunk
+
+    def test_generated_cells_change_only_in_the_token_span(self):
+        import random
+
+        rng = random.Random(10252)
+        for case in range(3000):
+            before, token, after = self.filler(rng), self.token_spelling(rng), self.filler(rng)
+            text = before + " " + token + " " + after
+            with self.subTest(case=case, text=ascii(text)):
+                self.assertEqual(untrusted_text.sub_folded(PLACEHOLDER_RE, PLACEHOLDER_REPL, text),
+                                 before + " " + PLACEHOLDER_REPL + " " + after)
+
+    def test_long_inputs_take_linear_time(self):
+        import time
+
+        # Each is about 0.1 s here; the bound is wide so load can't flake it.
+        for text in ("\u0301" * 200_000, "\u1e31" * 200_000, "ke\u0301ep_out " * 15_000):
+            with self.subTest(text=ascii(text[:4])):
+                started = time.process_time()
+                untrusted_text.sub_folded(PLACEHOLDER_RE, PLACEHOLDER_REPL, text)
+                self.assertLess(time.process_time() - started, 5.0)
+
+    def test_generated_cells_without_the_token_come_back_unchanged(self):
+        import random
+
+        rng = random.Random(9795)
+        for case in range(3000):
+            text = self.filler(rng) + self.filler(rng)
+            with self.subTest(case=case, text=ascii(text)):
+                self.assertEqual(untrusted_text.sub_folded(PLACEHOLDER_RE, PLACEHOLDER_REPL, text), text)
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,26 +79,59 @@ def strip_unsafe(text: str) -> str:
     return "".join(ch for ch in text if is_safe_char(ch))
 
 
-def fold_marks(text: str) -> str:
-    """`text` as a marker check should read it: decomposed, with combining
-    marks and format characters dropped, then recomposed under NFKC. Two
-    spellings that differ only by those characters, or that are equal under
-    NFKC, read the same here."""
-    if not text:
-        return ""
-    decomposed = unicodedata.normalize("NFKD", text)
-    kept = "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
+
+# The categories a marker check reads past: combining marks of every kind
+# (Mn nonspacing, Mc spacing, Me enclosing), format characters (Cf) and
+# controls (Cc). The characters in them come from unicodedata at run time,
+# not a hand-kept list; written against Unicode 16.0.0 (Python 3.14's
+# unicodedata), and a newer table only adds characters to each.
+FOLD_DROPPED_CATEGORIES = frozenset({"Mn", "Mc", "Me", "Cf", "Cc"})
+
+
+def _fold_piece(ch: str) -> str:
+    """What one character of `text` contributes to `fold_marks(text)`."""
+    kept = "".join(c for c in unicodedata.normalize("NFKD", ch) if unicodedata.category(c) not in FOLD_DROPPED_CATEGORIES)
     return unicodedata.normalize("NFKC", kept)
 
 
-def sub_folded(pattern: re.Pattern[str], replacement: str, text: str) -> str:
-    """`pattern` replaced in `text`, read the way `fold_marks` reads it.
+def fold_marks(text: str) -> str:
+    """`text` as a marker check should read it: each character decomposed,
+    with the FOLD_DROPPED_CATEGORIES characters dropped, then recomposed
+    under NFKC. Spellings that differ only by marks, format characters or
+    controls, or that are equal under NFKC, read the same here."""
+    return "".join(_fold_piece(ch) for ch in text or "")
 
-    `text` comes back with its own matches replaced and its characters as
-    they were, unless a match is still left in the folded view of that: then
-    the folded view is returned with every match replaced, so a token
-    spelled with marks or lookalike forms is replaced like the plain one."""
-    replaced = pattern.sub(replacement, text)
-    if not pattern.search(fold_marks(replaced)):
-        return replaced
-    return pattern.sub(replacement, fold_marks(text))
+
+def sub_folded(pattern: re.Pattern[str], replacement: str, text: str) -> str:
+    """`text` with every span that `pattern` matches in `fold_marks(text)`
+    replaced, and every other character left as written.
+
+    A match in the folded view maps back to the characters of `text` it was
+    read from, together with the dropped characters that follow its last
+    one (a mark on its last letter, say). Only those spans are replaced, so
+    a token spelled with marks or lookalike forms is replaced like the plain
+    one while the rest of the text keeps its accents and forms."""
+    if not text:
+        return ""
+    view: list[str] = []
+    owner: list[int] = []
+    for index, ch in enumerate(text):
+        piece = _fold_piece(ch)
+        view.append(piece)
+        owner.extend([index] * len(piece))
+    folded = "".join(view)
+    out: list[str] = []
+    cursor = 0
+    for match in pattern.finditer(folded):
+        if match.end() == match.start():
+            continue
+        start, end = owner[match.start()], owner[match.end() - 1] + 1
+        if start < cursor:
+            continue
+        while end < len(text) and not view[end]:
+            end += 1
+        out.append(text[cursor:start])
+        out.append(replacement)
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
