@@ -5008,6 +5008,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ts.Route != nil {
 		extra = append(extra, g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())...)
 	}
+	// A script child delegated below a schedule's run carries the run's root
+	// row's install settings (#10787): taken from the row the record names,
+	// never from the parent, whose delegate request can carry no part.
+	if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {
+		extra = append(extra, g.scheduleSettingsParts(rec, taskID, correlationID)...)
+	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
 		g.log.Error("message payload build failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)

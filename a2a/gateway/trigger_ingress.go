@@ -672,6 +672,11 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// its prompt recalls, as a turn's task does (project_recall.go). The run
 	// is its chain's root; a planner child delegated below it gets none.
 	extra = append(extra, g.projectRecallParts(ctx, taskID, run.CorrelationID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)...)
+	// A script run carries its built-in row's install settings (#10787),
+	// which its script and every script child read from one file.
+	if entry.TriggerScript != "" {
+		extra = append(extra, g.scheduleSettingsParts(rec, taskID, run.CorrelationID)...)
+	}
 	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, extra...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")

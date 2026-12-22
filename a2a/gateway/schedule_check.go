@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -104,6 +106,13 @@ type scheduleView struct {
 	// answer: the annotation's, and the pending slot's while one is in
 	// flight (the annotation may have moved on since it was claimed).
 	RunNowTokens []string
+	// Settings is a built-in's spec.settings, the install's settings for its
+	// helper (#10787), nil when the row has none or a user schedule carries
+	// one. SettingsUnreadable says the row has a settings field that doesn't
+	// read as settings or breaks their bounds: its runs then carry none, and
+	// the script fails visibly, rather than the whole row reading as absent.
+	Settings           *lib.ScheduleSettingsSections
+	SettingsUnreadable bool
 }
 
 // scheduleSource is the watch the check reads, behind an interface so tests
@@ -417,7 +426,38 @@ func scheduleViewOf(u *unstructured.Unstructured) (scheduleView, bool) {
 	if p := o.Status.PendingSlot; p != nil && p.RunNow != "" {
 		v.RunNowTokens = append(v.RunNowTokens, p.RunNow)
 	}
+	if v.Builtin {
+		v.Settings, v.SettingsUnreadable = scheduleSettingsOfRow(u)
+	}
 	return v, true
+}
+
+// scheduleSettingsOfRow reads u's spec.settings apart from the rest of the
+// row, strictly and within the part's bounds, so a settings field that doesn't
+// read costs only the settings: nil and false with none, nil and true with one
+// that doesn't read.
+func scheduleSettingsOfRow(u *unstructured.Unstructured) (*lib.ScheduleSettingsSections, bool) {
+	raw, found, err := unstructured.NestedFieldNoCopy(u.Object, "spec", "settings")
+	if err != nil {
+		return nil, true
+	}
+	if !found || raw == nil {
+		return nil, false
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, true
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var sections lib.ScheduleSettingsSections
+	if err := dec.Decode(&sections); err != nil {
+		return nil, true
+	}
+	if lib.ValidateScheduleSettings(lib.ScheduleSettings{V: lib.ScheduleSettingsVersion, Settings: sections}) != nil {
+		return nil, true
+	}
+	return &sections, false
 }
 
 // controlledByAPlatformAgent says refs name a PlatformAgent as controller.

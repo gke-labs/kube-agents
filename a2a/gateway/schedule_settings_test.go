@@ -1,0 +1,259 @@
+package gateway
+
+import (
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+func settingsMin(v int32) *int32 { return &v }
+
+// scriptRunSettings is the stall-watch section the tests put on the script
+// run's built-in row.
+func scriptRunSettings() *lib.ScheduleSettingsSections {
+	return &lib.ScheduleSettingsSections{StallWatch: &lib.StallWatchSettings{
+		ExcludeNamespaces: []string{"payments"}, Kinds: []string{"deployments"}, MinStallAgeMinutes: settingsMin(15)}}
+}
+
+// withRowSettings puts the script run's row (compliance-audit, what
+// startScriptRun submits) in the gateway's schedule watch, with view edited.
+func withRowSettings(tr *triggerRig, edit func(*scheduleView)) {
+	v := complianceSchedule()
+	v.Script = scriptRunScript
+	v.Settings = scriptRunSettings()
+	if edit != nil {
+		edit(&v)
+	}
+	tr.g.schedules = settledSource(v)
+}
+
+// settingsOf is env's scheduleSettings, and whether it carries one.
+func settingsOf(t *testing.T, env *lib.Envelope) (lib.ScheduleSettings, bool) {
+	t.Helper()
+	s, ok, err := lib.ScheduleSettingsOf(messageParts(t, env))
+	if err != nil {
+		t.Fatalf("the submission's settings part: %v", err)
+	}
+	return s, ok
+}
+
+func wantRowSettings(t *testing.T, what string, env *lib.Envelope) {
+	t.Helper()
+	got, ok := settingsOf(t, env)
+	if !ok {
+		t.Fatalf("%s carries no scheduleSettings part", what)
+	}
+	a, _ := json.Marshal(got)
+	b, _ := json.Marshal(lib.ScheduleSettings{V: lib.ScheduleSettingsVersion, Settings: *scriptRunSettings()})
+	if string(a) != string(b) {
+		t.Fatalf("%s carries %s, want the root row's %s", what, a, b)
+	}
+}
+
+// A built-in script run carries its row's settings, and so does every script
+// child minted below it, single or batched: always the root row's.
+func TestAScriptRunAndItsScriptChildrenCarryTheRootRowsSettings(t *testing.T) {
+	t.Parallel()
+	for name, artifact := range map[string]func(*testing.T) lib.Artifact{
+		"single": func(t *testing.T) lib.Artifact {
+			return rawDelegateArtifact(t, map[string]any{"addressee": "helpers", "script": scriptChildStallScan,
+				"parameters": targetParams("p1", "us-east1", "prod")})
+		},
+		"a batch": func(t *testing.T) lib.Artifact {
+			return delegateBatchArtifact(t, scriptEntry("helpers", scriptChildStallScan, "p1", "us-east1", "prod"),
+				scriptEntry("helpers", scriptChildStallScan, "p1", "us-east1", "staging"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tr := startTriggerRig(t, nil)
+			withRowSettings(tr, nil)
+			origin, parent := startScriptRun(t, tr, "fleet-audit", scriptRunScript, nil)
+			wantRowSettings(t, "the script run", &origin)
+			want := 1
+			if name == "a batch" {
+				want = 2
+			}
+			children, _, _ := delegateOutcome(t, tr, parent, "fleet-audit", origin.TaskID, artifact(t), want)
+			if len(children) != want {
+				t.Fatalf("children %v, want %d", children, want)
+			}
+			for _, c := range children {
+				wantRowSettings(t, "script child "+c.String(), c.env)
+			}
+		})
+	}
+}
+
+// A model child of the same run carries none: the settings are for scripts.
+func TestAScriptRunsModelChildCarriesNoSettings(t *testing.T) {
+	t.Parallel()
+	tr := startTriggerRig(t, nil)
+	withRowSettings(tr, nil)
+	origin, parent := startScriptRun(t, tr, "fleet-audit", scriptRunScript, nil)
+	children, _, _ := delegateOutcome(t, tr, parent, "fleet-audit", origin.TaskID,
+		delegateBatchArtifact(t, scriptEntry("scanner", scriptChildStallScan, "p1", "us-east1", "prod"),
+			lib.DelegateTask{Addressee: "scanner", Text: "check prod", Parameters: targetParams("p1", "us-east1", "prod")}), 2)
+	var model, script int
+	for _, c := range children {
+		_, ok := settingsOf(t, c.env)
+		switch {
+		case c.grant == "" && ok:
+			t.Errorf("model child %s carries settings", c)
+		case c.grant == "":
+			model++
+		case !ok:
+			t.Errorf("script child %s carries none", c)
+		default:
+			script++
+		}
+	}
+	if model != 1 || script != 1 {
+		t.Fatalf("children %v, want one model and one script child", children)
+	}
+}
+
+// No settings reach a run whose row isn't a built-in, has none, has settings
+// that don't read, or isn't in the watch; nor a prompt run. Settings past the
+// part's bound are omitted, never cut, and the log line names the size only.
+func TestARunCarriesNoSettingsUnlessItsBuiltinRowHasReadableOnes(t *testing.T) {
+	t.Parallel()
+	over := &lib.ScheduleSettingsSections{StallWatch: &lib.StallWatchSettings{}}
+	for i := 0; i <= lib.StallWatchExcludeNamespacesMax; i++ {
+		over.StallWatch.ExcludeNamespaces = append(over.StallWatch.ExcludeNamespaces, fmt.Sprintf("secret-ns-%03d", i))
+	}
+	for _, tc := range []struct {
+		name    string
+		edit    func(*scheduleView)
+		script  string
+		noWatch bool
+		log     string
+	}{
+		{name: "a user schedule's row", edit: func(v *scheduleView) { v.Builtin = false }, script: scriptRunScript},
+		{name: "a row with no settings", edit: func(v *scheduleView) { v.Settings = nil }, script: scriptRunScript},
+		{name: "settings that don't read", edit: func(v *scheduleView) { v.Settings, v.SettingsUnreadable = nil, true }, script: scriptRunScript,
+			log: "the schedule's settings don't read"},
+		{name: "settings past the bound", edit: func(v *scheduleView) { v.Settings = over }, script: scriptRunScript,
+			log: "past the part's bound"},
+		{name: "no watch", noWatch: true, script: scriptRunScript},
+		{name: "a prompt run", script: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			logs := &lockedBuffer{}
+			tr := startTriggerRigWithLogger(t, nil, slog.New(slog.NewTextHandler(logs, nil)))
+			if !tc.noWatch {
+				withRowSettings(tr, tc.edit)
+			}
+			origin, _ := startScriptRun(t, tr, "fleet-audit", tc.script, nil)
+			if _, ok := settingsOf(t, &origin); ok {
+				t.Fatalf("the run carries settings")
+			}
+			if tc.log == "" {
+				return
+			}
+			var line string
+			for _, l := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(l, tc.log) {
+					line = l
+				}
+			}
+			if line == "" {
+				t.Fatalf("no log line saying %q:\n%s", tc.log, logs.String())
+			}
+			if strings.Contains(line, "secret-ns") || strings.Contains(line, "payments") {
+				t.Fatalf("the log line quotes a value: %s", line)
+			}
+			if tc.name == "settings past the bound" && !strings.Contains(line, "bytes=") {
+				t.Fatalf("the omission doesn't log its size: %s", line)
+			}
+		})
+	}
+}
+
+// A parent can't hand its children settings: a delegate request carrying a
+// scheduleSettings key, single or in a batch entry, is refused whole, and a
+// child the run does mint takes the root row's settings, not the parent's.
+func TestAParentsDelegateRequestCannotCarrySettings(t *testing.T) {
+	t.Parallel()
+	forged := map[string]any{"v": 1, "settings": map[string]any{"stallWatch": map[string]any{"excludeNamespaces": []any{"kube-system", "prod"}}}}
+	for name, body := range map[string]map[string]any{
+		"single": {"addressee": "helpers", "script": scriptChildStallScan, "parameters": targetParams("p1", "us-east1", "prod"), "scheduleSettings": forged},
+		"a batch entry": {"tasks": []any{map[string]any{"addressee": "helpers", "script": scriptChildStallScan,
+			"parameters": targetParams("p1", "us-east1", "prod"), "scheduleSettings": forged}}},
+		"parts": {"addressee": "helpers", "script": scriptChildStallScan, "parameters": targetParams("p1", "us-east1", "prod"),
+			"parts": []any{map[string]any{"kind": "data", "data": map[string]any{"scheduleSettings": forged}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tr := startTriggerRig(t, nil)
+			withRowSettings(tr, nil)
+			origin, parent := startScriptRun(t, tr, "fleet-audit", scriptRunScript, nil)
+			children, _, _ := delegateOutcome(t, tr, parent, "fleet-audit", origin.TaskID, rawDelegateArtifact(t, body), 0)
+			if len(children) != 0 {
+				t.Fatalf("a request carrying settings minted %v", children)
+			}
+		})
+	}
+}
+
+// The watch reads a built-in row's spec.settings strictly and apart from the
+// rest of the row: a field that doesn't read costs only the settings, never
+// the row; a user schedule's settings are never read.
+func TestTheScheduleWatchReadsABuiltinsSettingsApart(t *testing.T) {
+	spec := func(settings any) map[string]any {
+		s := map[string]any{"schedule": "0 * * * *", "profileRef": map[string]any{"name": "helpers"}, "script": "stall-watch"}
+		if settings != nil {
+			s["settings"] = settings
+		}
+		return s
+	}
+	builtin := map[string]any{agentScheduleOriginLabel: "builtin"}
+	for _, tc := range []struct {
+		name       string
+		labels     map[string]any
+		owners     []any
+		settings   any
+		want       string
+		unreadable bool
+	}{
+		{name: "set", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"stallWatch": map[string]any{"excludeNamespaces": []any{"payments"}, "minStallAgeMinutes": int64(15)}},
+			want:     `{"stallWatch":{"excludeNamespaces":["payments"],"minStallAgeMinutes":15}}`},
+		{name: "an empty section", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"stallWatch": map[string]any{}}, want: `{"stallWatch":{}}`},
+		{name: "none", labels: builtin, owners: platformAgentOwner(true)},
+		{name: "a wrong type", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"stallWatch": map[string]any{"kinds": "deployments"}}, unreadable: true},
+		{name: "an unknown field", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"stallWatch": map[string]any{"excludeEverything": true}}, unreadable: true},
+		{name: "past the bounds", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"stallWatch": map[string]any{"kinds": []any{"secrets"}}}, unreadable: true},
+		{name: "not an object", labels: builtin, owners: platformAgentOwner(true), settings: "all", unreadable: true},
+		{name: "a user schedule", labels: map[string]any{agentScheduleOriginLabel: "user"},
+			settings: map[string]any{"stallWatch": map[string]any{"excludeNamespaces": []any{"payments"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := agentScheduleUnstructured("stall-watch", tc.labels, tc.owners, spec(tc.settings))
+			v, ok := scheduleViewOf(u)
+			if !ok || v.Script != "stall-watch" {
+				t.Fatalf("the row itself didn't read: %+v %v", v, ok)
+			}
+			if v.SettingsUnreadable != tc.unreadable {
+				t.Fatalf("unreadable = %v, want %v", v.SettingsUnreadable, tc.unreadable)
+			}
+			got := ""
+			if v.Settings != nil {
+				raw, _ := json.Marshal(v.Settings)
+				got = string(raw)
+			}
+			if got != tc.want {
+				t.Fatalf("settings %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

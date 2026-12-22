@@ -63,6 +63,16 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   on the worker of a profile that does not delegate. For a profile with `spec.delegates` it
   sets `A2A_PROFILE_DELEGATES=true`, and a turn of that worker gets the delegate server when
   its task lets it delegate.
+- A script's settings file (#10787). A built-in AgentSchedule row can carry the install's settings for
+  its helper (`spec.settings`, built-in only; for stall-watch, `spec.harness.stallWatch`, always
+  rendered, empty when unset). The gateway attaches them as a `scheduleSettings` data part
+  (`a2a/lib/schedulesettings.go`, at most 16 KiB, omitted and never cut when larger) to the run and to
+  every script child minted below it, always copied from the root row its record names, never from the
+  parent, whose delegate request can carry no part. For any script run whose task carries the part, a
+  child included, the worker writes the object (`{"v":1,"settings":{...}}`) to a 0600 file in a fresh
+  0700 directory, names it in `KA_SCHEDULE_SETTINGS_FILE`, and removes it with the task
+  (`a2a/worker-adapter/schedulesettings.go`). With no part the variable is unset; a script that needs
+  its settings then fails visibly, since only version skew leaves a row's run without them.
 - A script's delegate socket. The operator renders `A2A_PROFILE_SCRIPTS_ONLY` on every worker,
   `true` for a profile with `spec.scriptsOnly` and empty for any other. A script-run task gets a
   unix socket of its own (`A2A_DELEGATE_SOCKET`) and a targets file (`KA_DELEGATE_TARGETS_FILE`)

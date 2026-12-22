@@ -536,7 +536,10 @@ leave open:
   connection may do is the callout's grant to the helpers profile's unattended-tier pods. A script run on
   a scriptsOnly profile with delegates on also gets `A2A_DELEGATE_SOCKET` and `KA_DELEGATE_TARGETS_FILE`
   when it isn't a delegated child: the socket it asks for script children through, and the targets
-  file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). (A model
+  file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). Any script run,
+  a delegated child included, whose task carries a `scheduleSettings` part also gets
+  `KA_SCHEDULE_SETTINGS_FILE`: its built-in row's install settings, which the gateway copies from the
+  run's root row (#10787) ([the script's settings file](profile-worker-hooks.md)). (A model
   turn's harness, unlike a script, also gets a triggered task's stream and origin as
   `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, read from the submission's authority block,
   which the dispatcher held to the grant; the broker still decides any report write from the signed
