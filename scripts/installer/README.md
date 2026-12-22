@@ -359,6 +359,13 @@ stops `install.sh` and `upgrade.sh` rather than write the keys empty. `API_SERVE
 once, when the configuration carries none and none can be recovered — not on every run,
 which used to replace the Secret and restart every pod holding it.
 
+After each fetch of the cluster's credentials, `install.sh`, `upgrade.sh` and `uninstall.sh`
+run `isolate_kubeconfig`, which copies this install's context into a private kubeconfig (mode
+0600, removed on exit) and points `KUBECONFIG` at it for the rest of the run, so switching the
+shared kubeconfig's context mid-run cannot send the run's `kubectl` or `helm` calls to another
+cluster. `upgrade.sh` stops when the context is missing after the fetch. An `upgrade.sh` run
+whose target revision predates the helper warns and follows the current context instead.
+
 ### The GitOps forge
 
 `GITOPS_FORGE` is `github` (the default), `gitlab`, `bitbucket` (Bitbucket Cloud) or
@@ -641,7 +648,8 @@ regenerates.
 `PLATFORM_AGENT_SIZING_PROFILE` is the `PlatformAgent`'s `spec.deployment.sizingProfile` preset
 (`auto`, `small`, `medium`, or `fleet`). Empty takes `DEFAULT_PLATFORM_AGENT_SIZING_PROFILE`
 (`auto`), which lets the operator step the credential proxy, `agent-api-auth` sidecar and
-shell sandbox up at 10 and 25 clusters under `ResourceQuota` and `LimitRange` admission checks.
+shell sandbox up as the fleet grows, under `ResourceQuota` and `LimitRange` admission checks
+(the thresholds are the tier table in `docs/site/src/content/docs/deploy/fleet-sizing.md`).
 Both `install.sh` (`--sizing-profile`; `--menu` refuses `--sizing-profile` and reads
 `PLATFORM_AGENT_SIZING_PROFILE` from `install.env`) and `upgrade.sh` (`--sizing-profile` across
 `--plan`, `full` and `harness`; `--upgrade-mode=operator` refuses `--sizing-profile`) validate it,
@@ -771,7 +779,7 @@ recorded. But each `upgrade.sh` run calls the generator before it selects the mo
 stops the run in every mode. The closing summary of an `install.sh` run that applies prints the
 ceilings as `install.env` sets them. For an empty key it
 prints a copy of the image default that `install.sh` holds for this text only;
-`tests/test_install_script.py` holds the three copies equal to `session_kv_server.py`. The [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
+`tests/test_install_script.py` holds the three copies equal to `session_kv_server.py`. The [chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling)
 gives the buckets, the defaults, when the summary leaves the `GitOpsDrift` ceiling out, and what
 happens to entries added to the CR by hand.
 
@@ -789,7 +797,7 @@ keys in a new `install.env`, empty included. No flag sets them. `uninstall.sh` b
 value cannot stop a teardown. Only `install.sh`, the Day-2 menu and `upgrade.sh --upgrade-mode=full`
 apply these keys; the operator and harness modes of `upgrade.sh` use the values that the release
 recorded, but each run calls the generator before it selects the mode, so a bad value stops the run
-in every mode. The [inference-gateway page](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#setting-a-spend-ceiling)
+in every mode. The [inference-gateway page](https://kubeagents.dev/concepts/inference-gateway/#setting-a-spend-ceiling)
 says how the chart splits the amount and what the gateway does when it is spent.
 
 ### Cluster adoption and component toggles

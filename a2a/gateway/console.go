@@ -113,9 +113,19 @@ const (
 
 	// consoleFrameKindResult marks a frame carrying a task's terminal: its
 	// answer, or the failed, canceled or rejected notice. A notice about a
-	// turn (the placeholder, a refusal, a status answer) carries no kind, so
-	// a client waiting on a turn can tell the two apart.
+	// turn (the placeholder, a status answer) carries no kind, so a client
+	// waiting on a turn can tell the two apart.
 	consoleFrameKindResult = "result"
+	// consoleFrameKindRefused marks the notice for a frame the gateway
+	// refused, naming that frame (InReplyTo, #9982), on the frame's own
+	// reply subject: the frame's turn ends there, with no task and no result
+	// frame to wait for. Its copy on .out has no kind (PostRefusal).
+	consoleFrameKindRefused = "refused"
+	// consoleFrameKindNotice marks the end of a frame's turn that started no
+	// task (a stop, a status ask, a command, a steer), naming that frame
+	// (InReplyTo, #9982). It carries no text: the turn's answer is the
+	// notice the gateway posted before it.
+	consoleFrameKindNotice = "notice"
 	// consoleFrameKindNotify marks a frame carrying a chat.notify post aimed
 	// at the conversation (a kanban card's report), as distinct from a
 	// notice about a turn and from a task's terminal.
@@ -238,7 +248,15 @@ const consoleIdentityTimeout = 15 * time.Second
 // frame whose turn started it (InReplyTo); a delegated child's line doesn't,
 // so a line with TaskID and no InReplyTo is a child's (#9238), and is never
 // the turn's own task. A child's line names the task that delegated it
-// instead (ParentTaskID, #9395). Every other field is absent on a notice.
+// instead (ParentTaskID, #9395).
+//
+// Two kinds end a turn that gets no terminal frame, each naming the frame
+// it answers (InReplyTo, #9982), on that frame's own reply subject: a
+// refusal's notice (Kind "refused", with its text), and the end of a turn
+// the gateway handled without starting a task (Kind "notice", no text), which
+// also goes to .out. A refusal's copy on .out is a plain notice (no kind, no
+// InReplyTo), the shape a client that predates these kinds reads as the
+// turn's answer. Every other field is absent on a notice.
 type ConsoleOutFrame struct {
 	MessageID string        `json:"messageId"`
 	Text      string        `json:"text"`
@@ -263,11 +281,14 @@ type ConsoleOutFrame struct {
 	// work to kanban cards, whose reports follow as notify frames naming it
 	// (ReplyTo). Absent, no handoff was seen, so a client need not wait.
 	CardsPending bool `json:"cardsPending,omitempty"`
-	// InReplyTo is the messageId of the inbound frame whose turn started the
-	// task: on a top-level profile task's status line, and on a chain's
-	// terminal result frame (#9346, ConsoleTerminal.InReplyTo), so a client
-	// takes only its own turn's line and answer. Absent on every other frame,
-	// a delegated child's line included.
+	// InReplyTo is the messageId of the inbound frame a frame answers: on a
+	// top-level profile task's status line and on a chain's terminal result
+	// frame, the frame whose turn started the task (#9346,
+	// ConsoleTerminal.InReplyTo); on a turn end (Kind "notice"), the frame
+	// whose turn it ends; on a refusal's copy on the refused frame's own
+	// reply subject (Kind "refused"), the frame refused (#9982). So a client
+	// takes only its own turn's line and answer. Absent on every other
+	// frame, a delegated child's line and a refusal's copy on .out included.
 	InReplyTo string `json:"inReplyTo,omitempty"`
 	// ParentTaskID, on a delegated profile child's status line, is the task
 	// that delegated it, so a client can tie the child to the turn whose tree
@@ -545,7 +566,7 @@ func (a *ConsoleAdapter) Run(ctx context.Context, handler func(InboundMessage)) 
 			// Best effort; the frame was already refused. Its notice goes to
 			// .out and to the refused frame's own reply subject, not the
 			// conversation's current one, which is another turn's.
-			_, _ = a.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject)
+			_, _ = a.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject, msg.MessageID)
 		}
 		if ok {
 			handler(msg)
@@ -861,12 +882,22 @@ func (a *ConsoleAdapter) mintID() string {
 // reply subject, which belongs to another turn (its owner's, on an owned
 // conversation). So the sender sees why, and the owner's stream doesn't
 // carry someone else's refusals.
-func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject, inReplyTo string) (string, error) {
 	token, ok := consoleConversationToken(conversation)
 	if !ok {
 		return "", fmt.Errorf("console adapter: malformed conversation id %q", conversation)
 	}
 	id := a.mintID()
+	// .out's copy is a plain notice, as before #9982: no kind, and no frame
+	// named. A console client that predates the refused kind (the MCP
+	// server, which deploys apart from the gateway) reads only a frame
+	// with no kind as a notice, and would lose the refusal and wait out
+	// its turn. And anyone with the conversation's token can send a frame
+	// with any id, the owner's included, and have it refused, so a frame
+	// there naming an id would let them end the owner's turn for a client
+	// reading .out. The frame's own reply subject, which only its sender
+	// reads and which a client that predates #9982 doesn't read at all,
+	// gets the kind and the id.
 	data, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text})
 	if err != nil {
 		return "", err
@@ -875,11 +906,41 @@ func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject string) (s
 		return "", err
 	}
 	if lib.ValidConsoleTurnReplySubject(replySubject) {
-		if err := a.nc.Publish(replySubject, data); err != nil {
+		named, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text, Kind: consoleFrameKindRefused, InReplyTo: inReplyTo})
+		if err != nil {
+			return "", err
+		}
+		if err := a.nc.Publish(replySubject, named); err != nil {
 			a.log.Warn("console refusal notice to the frame's reply subject failed", "err", err)
 		}
 	}
 	return id, nil
+}
+
+// PostTurnEnd publishes the end of inReplyTo's turn (ConsoleTurnEnder): a
+// notice frame with no text, after whatever the turn posted, on that
+// frame's own reply subject, never the conversation's current one, as a
+// refusal's notice is, and on .out when onOut is set.
+func (a *ConsoleAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string, onOut bool) error {
+	token, ok := consoleConversationToken(conversation)
+	if !ok {
+		return fmt.Errorf("console adapter: malformed conversation id %q", conversation)
+	}
+	data, err := json.Marshal(ConsoleOutFrame{MessageID: a.mintID(), Kind: consoleFrameKindNotice, InReplyTo: inReplyTo})
+	if err != nil {
+		return err
+	}
+	if onOut {
+		if err := a.nc.Publish(consoleOutSubject(token), data); err != nil {
+			return err
+		}
+	}
+	if lib.ValidConsoleTurnReplySubject(replySubject) {
+		if err := a.nc.Publish(replySubject, data); err != nil {
+			a.log.Warn("console turn end to the frame's reply subject failed", "err", err)
+		}
+	}
+	return nil
 }
 
 // Post publishes a new notice frame and returns its id.

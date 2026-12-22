@@ -49,6 +49,30 @@ func TestDelegateTargetsNamePlatformThenEachProfile(t *testing.T) {
 	}
 }
 
+// platformTargetDescription stays inside the wire cap on one line and names the
+// operational stores and platform-only workflows a session routes to platform.
+func TestPlatformTargetDescriptionFitsAndAdvertisesOperationalStores(t *testing.T) {
+	if len(platformTargetDescription) > lib.DelegateTargetDescriptionMax {
+		t.Fatalf("platformTargetDescription is %d bytes, want at most %d: %q",
+			len(platformTargetDescription), lib.DelegateTargetDescriptionMax, platformTargetDescription)
+	}
+	if got := lib.DelegateTargetDescription(platformTargetDescription); got != platformTargetDescription {
+		t.Fatalf("platformTargetDescription is not normalized one-line text:\n got %q\nwant %q", got, platformTargetDescription)
+	}
+	for _, want := range []string{
+		"fleet-wide reads and changes",
+		"alert history",
+		"first-run onboarding report",
+		"fleet-audit reports",
+		"curated runbooks",
+		"upgrade readiness",
+	} {
+		if !strings.Contains(platformTargetDescription, want) {
+			t.Errorf("platformTargetDescription lacks %q: %q", want, platformTargetDescription)
+		}
+	}
+}
+
 // The list applies the checks the delegation meets when it arrives, so it
 // names nothing the gateway would refuse.
 func TestDelegateTargetsLeaveOutWhatTheDelegationWouldRefuse(t *testing.T) {

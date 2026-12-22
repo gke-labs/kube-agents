@@ -283,6 +283,17 @@ class CardBucketTest(unittest.TestCase):
         self.assertTrue(card.idempotency_key.endswith(expected))
 
 
+class IssueCardBodyTest(unittest.TestCase):
+    """The card names one issue and its worker claims that one (#10030)."""
+
+    def test_the_body_claims_the_named_issue_and_never_polls(self):
+        body = gate._issue_card({"status": "FOUND", "repository": "o/r", "issue_number": 7, "title": "t"}).body
+        self.assertIn("resolver.py claim --repo o/r --issue 7", body)
+        self.assertIn("Don't run `poll`", body)
+        self.assertIn("NOT_FREE", body)
+        self.assertNotIn("Re-run the poll", body)
+
+
 class IssueCardTitleTest(unittest.TestCase):
     """The card title is human-facing, so it takes the resolver's plain title.
 
@@ -2362,8 +2373,8 @@ class PrCommentsSweepTest(unittest.TestCase):
             with self.subTest(url=url):
                 Path(self.home, gate.UNREADABLE_RECORD).unlink(missing_ok=True)
                 pr = dataclasses.replace(make_pr(12), url=url)
-                warnings, _ = self._unreadable_tick(prs=[pr], reason="FORGE_RATE_LIMITED")
-                self.assertIn(f"{name}'s rate limit was reached", warnings[0])
+                warnings, _ = self._unreadable_tick(prs=[pr], reason="FORGE_UNAUTHENTICATED")
+                self.assertIn(f"{name} refused Kage's credentials", warnings[0])
         self.assertEqual(gate._forge_name("gitlab.com/group/sub/project"), "GitLab")
         self.assertEqual(gate._forge_name("acme/toolkit"), "GitHub")
         self.assertEqual(gate._forge_name("git.corp.example/acme/infra"), "git.corp.example")
@@ -2565,6 +2576,670 @@ class PrCommentsSweepTest(unittest.TestCase):
         self.assertEqual(len(result.warnings), 1)
         self.assertIn(OTHER_REPO, result.warnings[0])
         self.assertIn("The other managed repositories were swept", result.warnings[0])
+
+
+class _RepoProvider(FakeProvider):
+    """A `FakeProvider` that answers each repository apart and records what it was asked."""
+
+    def __init__(self, listings=None, comment_errors=None, **kwargs):
+        super().__init__(**kwargs)
+        # Repository -> its open pull requests, or the refusal its listing raises.
+        self.listings = listings or {}
+        # (repository, number) -> the refusal reading its comments raises.
+        self.comment_errors = comment_errors or {}
+        self.listed = []
+        self.read = []
+        # Every listing and every read of comments, in the order they came.
+        self.calls = []
+
+    def list_open_prs(self, repo):
+        self.listed.append(repo)
+        self.calls.append(("list", repo))
+        answer = self.listings.get(repo, [])
+        if isinstance(answer, Exception):
+            raise answer
+        return list(answer)
+
+    def list_comments(self, repo, pr):
+        self.read.append((repo, pr.number))
+        self.calls.append(("read", repo, pr.number))
+        error = self.comment_errors.get((repo, pr.number))
+        if error is not None:
+            raise error
+        return list(self.comments.get(pr.number, []))
+
+
+def _rate_limited():
+    return forge.ForgeError("FORGE_RATE_LIMITED", "the forge refused")
+
+
+def _listing_entry(repo, proposals=(), state="listed", host="github.com", **fields):
+    """One repository's answer in the broker's `proposal-listing` shape."""
+    entry = {"repository": f"github:{host}/{repo}".lower(), "path": repo.lower(), "state": state}
+    if state == "listed":
+        entry.update({"readAt": "2026-12-17T10:00:00Z", "age": 30, "login": f"{SELF}[bot]", "proposals": list(proposals)})
+    entry.update(fields)
+    return entry
+
+
+def _listing_row(number, source="platform-agent/x", source_repo="acme/r01", labels=()):
+    return {
+        "number": number,
+        "source": source,
+        "sourceRepo": source_repo,
+        "labels": list(labels),
+        "updated": "2026-12-17T09:00:00Z",
+    }
+
+
+def _names(count):
+    return [f"acme/r{index:02d}" for index in range(1, count + 1)]
+
+
+class _PrSweepCase(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = home.name
+        env = mock.patch.dict(os.environ, {"HERMES_HOME": home.name, "PLATFORM_AGENT_HOME": home.name})
+        env.start()
+        self.addCleanup(env.stop)
+        for key in (gate.PR_MAX_PER_TICK_ENV, gate.PR_MAX_REFUSALS_ENV, gate.PR_LISTING_ENV):
+            os.environ.pop(key, None)
+
+    def _sweep(self, provider, repos, listing=None, setting=None, dry_run=False, now=None):
+        """The sweep's result, the calls made for the shared listing, and its stderr.
+
+        `listing` is the broker's answer, an exception it raises, or None for
+        a broker that must not be asked.
+        """
+        if listing is None:
+            hop = mock.Mock(side_effect=AssertionError("the shared listing was read"))
+        elif isinstance(listing, Exception):
+            hop = mock.Mock(side_effect=listing)
+        else:
+            hop = mock.Mock(return_value=listing)
+        stderr = io.StringIO()
+        env = {gate.PR_LISTING_ENV: setting} if setting is not None else {}
+        with mock.patch("gitops_workspace.get_managed_repos", return_value=list(repos)), \
+             mock.patch.object(forge, "provider_for", return_value=provider), \
+             mock.patch.object(forge, "call_install", hop), \
+             mock.patch.dict(os.environ, env), \
+             (contextlib.nullcontext() if now is None else mock.patch.object(gate.time, "time", return_value=now)), \
+             mock.patch("sys.stderr", stderr):
+            result = gate.sweep_pr_comments(dry_run)
+        return result, hop.call_args_list, stderr.getvalue()
+
+
+class PrSweepSharedListingTest(_PrSweepCase):
+    """The sweep asks the broker's kept listing which repositories hold an open proposal of the install's."""
+
+    def _quiet_listing(self, repos, **overrides):
+        entries = {repo: _listing_entry(repo) for repo in repos}
+        entries.update(overrides)
+        return {"repositories": list(entries.values())}
+
+    def test_the_listing_is_read_by_itself_above_50_repositories_and_not_at_50(self):
+        many = _names(51)
+        provider = _RepoProvider()
+        _, calls, _ = self._sweep(provider, many, listing=self._quiet_listing(many))
+        self.assertEqual([mock.call(gate.LISTING_VERB, {"maxAge": 3600})], calls)
+        self.assertEqual([], provider.listed, "a repository the listing shows quiet was asked")
+        self.assertEqual([], provider.viewer_lookups, "the identity of a quiet repository was asked")
+
+        fewer = _names(50)
+        provider = _RepoProvider()
+        _, calls, _ = self._sweep(provider, fewer, listing=None)
+        self.assertEqual([], calls)
+        self.assertEqual(fewer, provider.listed)
+
+    def test_an_explicit_setting_wins_over_the_count_either_way(self):
+        few = _names(2)
+        for value in ("on", "TRUE", "1", "yes"):
+            with self.subTest(value=value):
+                provider = _RepoProvider()
+                _, calls, _ = self._sweep(provider, few, listing=self._quiet_listing(few), setting=value)
+                self.assertEqual(1, len(calls))
+                self.assertEqual([], provider.listed)
+        many = _names(51)
+        for value in ("off", "False", "0", "no"):
+            with self.subTest(value=value):
+                provider = _RepoProvider()
+                _, calls, _ = self._sweep(provider, many, listing=None, setting=value)
+                self.assertEqual([], calls)
+                self.assertEqual(many, provider.listed)
+
+    def test_a_value_that_is_neither_on_nor_off_is_read_as_unset_and_said_on_stderr(self):
+        many = _names(51)
+        provider = _RepoProvider()
+        result, calls, stderr = self._sweep(provider, many, listing=self._quiet_listing(many), setting="maybe")
+        self.assertEqual(1, len(calls))
+        self.assertIn("PR_AGENT_SHARED_LISTING is neither on nor off", stderr)
+        self.assertEqual([], result.warnings)
+        few = _names(2)
+        provider = _RepoProvider()
+        _, calls, _ = self._sweep(provider, few, listing=None, setting="maybe")
+        self.assertEqual(few, provider.listed)
+
+    def test_a_repository_with_an_open_proposal_of_the_install_is_asked_itself_and_gets_its_card(self):
+        repos = _names(3)
+        pr = make_pr(7, head_repo="acme/r02")
+        provider = _RepoProvider(
+            listings={"acme/r02": [pr]}, comments={7: [make_comment("IC_1", "/agent please rebase")]}
+        )
+        listing = self._quiet_listing(
+            repos, **{"acme/r02": _listing_entry("acme/r02", [_listing_row(7, source_repo="acme/r02")])}
+        )
+        result, _, _ = self._sweep(provider, repos, listing=listing, setting="on")
+        self.assertEqual(["acme/r02"], provider.listed)
+        self.assertEqual(["acme/r02"], provider.viewer_lookups[:1])
+        self.assertEqual([("acme/r02", 7)], provider.read)
+        self.assertEqual(1, len(result.cards))
+        self.assertIn("acme/r02#7", result.cards[0].title)
+        self.assertEqual([], result.warnings)
+
+    def test_only_a_current_listing_with_nothing_of_the_sweep_s_keeps_a_repository_from_being_asked(self):
+        here = "acme/r01"
+        asked = {
+            "an agent branch in this repository": _listing_entry(here, [_listing_row(1)]),
+            "unknown": _listing_entry(here, state="unknown", reason="never_listed"),
+            "too old": _listing_entry(here, state="unknown", reason="too_old"),
+            "not listed, whatever else it carries": dict(_listing_entry(here), state="unknown"),
+            "counted none": _listing_entry(here, state="none", reason="not_found", proposals=[]),
+            "kept from before too many open": _listing_entry(here, reason="too_many_open", limit=1000),
+            "no login": _listing_entry(here, login=""),
+            "no path": {key: value for key, value in _listing_entry(here).items() if key != "path"},
+            "proposals not a list": dict(_listing_entry(here), proposals=None),
+            "a row that is not an object": _listing_entry(here, ["x"]),
+            "a branch that is not text": _listing_entry(here, [_listing_row(1, source=7)]),
+            "labels that are not a list": _listing_entry(here, [dict(_listing_row(1), labels="agent:ignore")]),
+        }
+        skipped = {
+            "no proposals": _listing_entry(here),
+            "a person's branch": _listing_entry(here, [_listing_row(1, source="feat/human-work")]),
+            "an agent-named branch on a fork": _listing_entry(here, [_listing_row(1, source_repo="stranger/r01")]),
+            "a fork that was deleted": _listing_entry(here, [dict(_listing_row(1), sourceRepo=None)]),
+            "no branch named": _listing_entry(here, [dict(_listing_row(1), source=None)]),
+            "parked by the label": _listing_entry(here, [_listing_row(1, labels=["agent:ignore"])]),
+            "kept through failed refreshes": _listing_entry(here, failures=2),
+        }
+        for name, entry in asked.items():
+            with self.subTest(asked=name):
+                provider = _RepoProvider()
+                self._sweep(provider, [here], listing={"repositories": [entry]}, setting="on")
+                self.assertEqual([here], provider.listed)
+        for name, entry in skipped.items():
+            with self.subTest(skipped=name):
+                provider = _RepoProvider()
+                self._sweep(provider, [here], listing={"repositories": [entry]}, setting="on")
+                self.assertEqual([], provider.listed)
+
+    def test_a_listing_key_is_matched_to_the_managed_name_by_host_and_path(self):
+        repos = ["Acme/Toolkit", "gitlab.example/group/sub/project", "ghe.example.com/acme/infra", "acme/other"]
+        listing = {
+            "repositories": [
+                _listing_entry("acme/toolkit"),
+                _listing_entry("group/sub/project", host="gitlab.example"),
+                _listing_entry("acme/infra", host="ghe.example.com"),
+                # Another host's repository of the same path answers for nothing here.
+                _listing_entry("acme/other", host="gitlab.example"),
+            ]
+        }
+        provider = _RepoProvider()
+        self._sweep(provider, repos, listing=listing, setting="on")
+        self.assertEqual(["acme/other"], provider.listed)
+
+    def test_a_repository_two_listing_keys_could_be_is_asked(self):
+        first = _listing_entry("acme/r01")
+        second = dict(_listing_entry("acme/r01"), repository="gitea:github.com/acme/r01")
+        provider = _RepoProvider()
+        self._sweep(provider, ["acme/r01"], listing={"repositories": [first, second]}, setting="on")
+        self.assertEqual(["acme/r01"], provider.listed)
+
+    def test_a_broker_without_the_listing_leaves_the_sweep_asking_every_repository_and_posts_nothing(self):
+        repos = _names(3)
+        off = forge.ForgeError(gate.LISTING_OFF_CODE, "the listing is off (CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING)")
+        cases = {
+            "the broker keeps none": off,
+            "ForgeError": forge.ForgeError(forge.REASON_SANDBOX_UNREACHABLE, "no answer"),
+            "not understood": {"repositories": "none"},
+        }
+        for said, answer in cases.items():
+            with self.subTest(said=said):
+                provider = _RepoProvider()
+                result, calls, stderr = self._sweep(provider, repos, listing=answer, setting="on")
+                self.assertEqual(1, len(calls))
+                self.assertEqual(repos, provider.listed)
+                self.assertEqual(([], []), (result.cards, result.warnings))
+                self.assertIn(said, stderr)
+                self.assertIn("asking each repository", stderr)
+
+    def test_a_forge_that_refuses_every_repository_asked_is_one_line_and_one_refusal_among_many_is_named(self):
+        repos = _names(4)
+        held = {
+            name: _listing_entry(name, [_listing_row(1, source_repo=name)]) for name in ("acme/r02", "acme/r03")
+        }
+        dead = forge.ForgeError("FORGE_UNAUTHENTICATED", "bad credentials")
+        provider = _RepoProvider(listings={"acme/r02": dead, "acme/r03": dead})
+        result, _, _ = self._sweep(provider, repos, listing=self._quiet_listing(repos, **held), setting="on")
+        self.assertEqual(
+            ["⚠️ **GitHub PR watcher is not running:** FORGE_UNAUTHENTICATED (bad credentials)"], result.warnings
+        )
+        only = {"acme/r02": held["acme/r02"]}
+        provider = _RepoProvider(listings={"acme/r02": dead})
+        result, _, _ = self._sweep(provider, repos, listing=self._quiet_listing(repos, **only), setting="on")
+        self.assertEqual(
+            [
+                "⚠️ **The PR watcher is not running on** `acme/r02` — FORGE_UNAUTHENTICATED (bad credentials). "
+                "The other managed repositories were swept."
+            ],
+            result.warnings,
+        )
+
+    def test_refusals_that_differ_in_reason_or_forge_are_each_named_though_every_repository_asked_refused(self):
+        repos = ["acme/r01", "acme/r02", "acme/r03", "gitlab.example/acme/infra", "gitlab.example/acme/ops"]
+        entries = {
+            "acme/r01": _listing_entry("acme/r01"),
+            "acme/r02": _listing_entry("acme/r02", [_listing_row(1, source_repo="acme/r02")]),
+            "acme/r03": _listing_entry("acme/r03", [_listing_row(1, source_repo="acme/r03")]),
+        }
+        cases = {
+            "two reasons": {
+                "acme/r02": forge.ForgeError("FORGE_NOT_FOUND", "gone"),
+                "acme/r03": forge.ForgeError("FORGE_FORBIDDEN", "no"),
+            },
+            "two forges": {
+                "acme/r02": forge.ForgeError("FORGE_UNAUTHENTICATED", "bad"),
+                "gitlab.example/acme/infra": forge.ForgeError("FORGE_UNAUTHENTICATED", "bad"),
+            },
+        }
+        for name, failing in cases.items():
+            with self.subTest(name):
+                listing = {"repositories": [entries[repo] for repo in entries if repo in failing or repo == "acme/r01"]}
+                managed = [repo for repo in repos if repo in failing or repo == "acme/r01"]
+                provider = _RepoProvider(listings=failing)
+                result, _, _ = self._sweep(provider, managed, listing=listing, setting="on")
+                self.assertEqual(sorted(failing), provider.listed)
+                self.assertEqual(
+                    [
+                        f"⚠️ **The PR watcher is not running on** `{repo}` — {error.reason} ({error.value}). "
+                        "The other managed repositories were swept."
+                        for repo, error in sorted(failing.items())
+                    ],
+                    result.warnings,
+                )
+
+    def test_a_recorded_pull_request_of_a_repository_the_listing_now_shows_quiet_drops_out_without_a_line(self):
+        Path(self.home, gate.UNREADABLE_RECORD).parent.mkdir(parents=True)
+        Path(self.home, gate.UNREADABLE_RECORD).write_text(json.dumps({"acme/r01#12": "why"}), encoding="utf-8")
+        provider = _RepoProvider()
+        result, _, _ = self._sweep(provider, ["acme/r01"], listing=self._quiet_listing(["acme/r01"]), setting="on")
+        self.assertEqual([], result.warnings)
+        self.assertEqual({}, json.loads(Path(self.home, gate.UNREADABLE_RECORD).read_text(encoding="utf-8")))
+
+
+class PrSweepRateLimitTest(_PrSweepCase):
+    """The first rate-limit refusal of a quota ends the sweep's reads there for the run."""
+
+    GITLAB = "gitlab.com/acme/infra"
+    ACME = "github.com/acme"
+    NOW = 1_800_000_000.0
+    TEN_MINUTES = 600
+
+    def _state(self):
+        return json.loads(Path(self.home, gate.PR_SWEEP_STATE).read_text(encoding="utf-8"))
+
+    def _write_state(self, state):
+        Path(self.home, gate.PR_SWEEP_STATE).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.home, gate.PR_SWEEP_STATE).write_text(json.dumps(state), encoding="utf-8")
+
+    @staticmethod
+    def _unread(left, total):
+        return "the only repository there" if total == 1 else f"{left} of the {total} repositories there"
+
+    def _stopped_line(self, where, done, total):
+        forge_name = where.split(" ")[0]
+        return (
+            f"⚠️ **Kage stopped reading pull request comments early on {where}:** {forge_name}'s rate "
+            f"limit was reached before Kage had read {self._unread(total - done, total)}. The next run, in "
+            "10 minutes, starts with what it did not read."
+        )
+
+    def _still_line(self, where, hours, left, total):
+        forge_name = where.split(" ")[0]
+        return (
+            f"⚠️ **Kage is still stopping early when it reads pull request comments on {where}:** {forge_name}'s "
+            f"rate limit has been reached in every run for at least {hours}, and this run did not read "
+            f"{self._unread(left, total)}. Each run starts with what the last one did not read."
+        )
+
+    def test_a_listing_refused_for_rate_limit_stops_that_quota_and_the_other_forge_goes_on(self):
+        repos = ["acme/c", self.GITLAB, "acme/a", "acme/b"]
+        provider = _RepoProvider(listings={"acme/b": _rate_limited()})
+        result, _, _ = self._sweep(provider, repos, now=self.NOW)
+        self.assertEqual(["acme/a", "acme/b", self.GITLAB], provider.listed)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 1, 3)], result.warnings)
+        self.assertEqual(
+            {
+                "after": {self.ACME: "acme/a"},
+                "told": [self.ACME],
+                "toldAt": {self.ACME: self.NOW},
+                "since": {self.ACME: self.NOW},
+            },
+            self._state(),
+        )
+
+    def test_comments_refused_for_rate_limit_stop_the_quota_s_other_repositories_with_one_line(self):
+        prs = {name: [make_pr(number, head_repo=name)] for number, name in ((1, "acme/a"), (2, "acme/b"), (3, "acme/c"))}
+        prs[self.GITLAB] = [make_pr(4, head_repo="acme/infra")]
+        provider = _RepoProvider(listings=prs, comment_errors={("acme/b", 2): _rate_limited()})
+        result, _, _ = self._sweep(provider, list(prs))
+        self.assertEqual(["acme/a", "acme/b", self.GITLAB], provider.listed)
+        self.assertEqual([("acme/a", 1), ("acme/b", 2), (self.GITLAB, 4)], provider.read)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 1, 3)], result.warnings)
+        self.assertFalse(Path(self.home, gate.UNREADABLE_RECORD).exists(), "a pull request was recorded as unreadable")
+        self.assertEqual({self.ACME: "acme/a"}, self._state()["after"])
+
+    def test_one_refused_owner_on_github_stops_only_that_owner(self):
+        # Sorted, the refused owner sits between two that answer: the one before
+        # it keeps what was read, and the one after it is still read.
+        prs = {"aab/x": [make_pr(1, head_repo="aab/x")], "bbb/y": [make_pr(2, head_repo="bbb/y")]}
+        provider = _RepoProvider(
+            listings={**prs, "aac/x": _rate_limited()},
+            comments={1: [make_comment("IC_1", "/agent do it")], 2: [make_comment("IC_2", "/agent do it")]},
+        )
+        result, _, _ = self._sweep(provider, ["bbb/y", "aac/y", "aac/x", "aab/x"], now=self.NOW)
+        self.assertEqual(["aab/x", "aac/x", "bbb/y"], provider.listed)
+        self.assertEqual([("aab/x", 1), ("bbb/y", 2)], provider.read)
+        self.assertEqual(2, len(result.cards))
+        self.assertEqual([self._stopped_line("GitHub for `aac`", 0, 2)], result.warnings)
+        self.assertEqual({"after": {}, "told": ["github.com/aac"]}, {key: self._state()[key] for key in ("after", "told")})
+
+    def test_each_owner_on_github_keeps_a_place_of_its_own(self):
+        repos = ["acme/a", "acme/b", "acme/c", "zeta/a", "zeta/b"]
+        self._sweep(_RepoProvider(listings={"acme/c": _rate_limited(), "zeta/b": _rate_limited()}), repos)
+        self.assertEqual({self.ACME: "acme/b", "github.com/zeta": "zeta/a"}, self._state()["after"])
+        provider = _RepoProvider(listings={"zeta/b": _rate_limited()})
+        self._sweep(provider, repos)
+        self.assertEqual(["acme/c", "acme/a", "acme/b", "zeta/b"], provider.listed)
+        self.assertEqual({"github.com/zeta": "zeta/a"}, self._state()["after"])
+
+    def test_a_forge_that_is_not_github_is_one_quota_whatever_the_owner(self):
+        repos = ["gitlab.com/one/a", "gitlab.com/two/b", "acme/a"]
+        provider = _RepoProvider(listings={"gitlab.com/one/a": _rate_limited()})
+        result, _, _ = self._sweep(provider, repos)
+        self.assertEqual(["acme/a", "gitlab.com/one/a"], provider.listed)
+        self.assertEqual([self._stopped_line("GitLab", 0, 2)], result.warnings)
+        self.assertEqual(["gitlab.com"], self._state()["told"])
+
+    def test_an_owner_on_the_install_s_github_enterprise_host_is_a_quota_of_its_own(self):
+        # The broker mints a token for each owner there as on github.com: one
+        # refused owner must not keep the sweep from the host's other owners.
+        host = "ghe.example.com"
+        repos = [f"{host}/alpha/a1", f"{host}/alpha/a2", f"{host}/beta/b1"]
+        prs = {f"{host}/beta/b1": [make_pr(7, head_repo="beta/b1")]}
+        with mock.patch.object(gate.gitops_workspace, "github_host", return_value=host):
+            provider = _RepoProvider(listings={**prs, f"{host}/alpha/a1": _rate_limited()})
+            result, _, _ = self._sweep(provider, repos)
+            self.assertEqual([f"{host}/alpha/a1", f"{host}/beta/b1"], provider.listed)
+            self.assertEqual([(f"{host}/beta/b1", 7)], provider.read)
+            self.assertEqual([self._stopped_line(f"{host} for `alpha`", 0, 2)], result.warnings)
+            self.assertEqual([f"{host}/alpha"], self._state()["told"])
+        # A host that is not the install's GitHub host stays one quota.
+        Path(self.home, gate.PR_SWEEP_STATE).unlink()
+        provider = _RepoProvider(listings={**prs, f"{host}/alpha/a1": _rate_limited()})
+        self._sweep(provider, repos)
+        self.assertEqual([f"{host}/alpha/a1"], provider.listed)
+
+    def test_a_github_owner_is_one_quota_however_its_name_is_written(self):
+        repos = ["Acme/a", "github.com/acme/b", "acme/c"]
+        provider = _RepoProvider(listings={"Acme/a": _rate_limited()})
+        result, _, _ = self._sweep(provider, repos)
+        self.assertEqual(["Acme/a"], provider.listed)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 0, 3)], result.warnings)
+
+    def test_comments_are_read_right_after_each_listing(self):
+        prs = {name: [make_pr(number, head_repo=name)] for number, name in ((1, "acme/a"), (2, "acme/b"))}
+        provider = _RepoProvider(listings=prs)
+        self._sweep(provider, list(prs))
+        self.assertEqual(
+            [("list", "acme/a"), ("read", "acme/a", 1), ("list", "acme/b"), ("read", "acme/b", 2)], provider.calls
+        )
+
+    def test_a_stop_while_listing_keeps_what_was_read_before_it_and_moves_the_place(self):
+        prs = {"acme/a": [make_pr(1, head_repo="acme/a")], "acme/b": [make_pr(2, head_repo="acme/b")]}
+        provider = _RepoProvider(
+            listings={**prs, "acme/c": _rate_limited()},
+            comments={1: [make_comment("IC_1", "/agent do it")], 2: [make_comment("IC_2", "/agent do it")]},
+        )
+        result, _, _ = self._sweep(provider, ["acme/a", "acme/b", "acme/c", "acme/d"])
+        self.assertEqual([("acme/a", 1), ("acme/b", 2)], provider.read)
+        self.assertEqual(2, len(result.cards))
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 2, 4)], result.warnings)
+        self.assertEqual({self.ACME: "acme/b"}, self._state()["after"])
+
+    def test_a_listing_that_always_stops_one_repository_later_still_reads_every_repository_in_turn(self):
+        # The forge admits two repositories a run. Every repository is read
+        # within two runs, where a sweep that listed first read none.
+        repos = ["acme/a", "acme/b", "acme/c", "acme/d"]
+        prs = {name: [make_pr(number, head_repo=name)] for number, name in enumerate(repos, start=1)}
+        first = _RepoProvider(listings={**prs, "acme/c": _rate_limited()})
+        self._sweep(first, repos)
+        second = _RepoProvider(listings={**prs, "acme/a": _rate_limited()})
+        self._sweep(second, repos)
+        self.assertEqual([("acme/a", 1), ("acme/b", 2)], first.read)
+        self.assertEqual([("acme/c", 3), ("acme/d", 4)], second.read)
+        self.assertEqual({self.ACME: "acme/d"}, self._state()["after"])
+
+    def test_a_stop_between_two_pull_requests_of_one_repository_starts_the_next_run_at_that_repository(self):
+        prs = {"acme/a": [make_pr(1, head_repo="acme/a")], "acme/b": [make_pr(2, head_repo="acme/b"), make_pr(3, head_repo="acme/b")]}
+        provider = _RepoProvider(listings=prs, comment_errors={("acme/b", 2): _rate_limited()})
+        result, _, _ = self._sweep(provider, ["acme/a", "acme/b", "acme/c"])
+        self.assertEqual([("acme/a", 1), ("acme/b", 2)], provider.read)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 1, 3)], result.warnings)
+        self.assertEqual({self.ACME: "acme/a"}, self._state()["after"])
+
+    def test_two_quotas_that_stop_post_one_line_each(self):
+        repos = ["acme/a", "acme/b", self.GITLAB]
+        provider = _RepoProvider(listings={"acme/a": _rate_limited(), self.GITLAB: _rate_limited()})
+        result, _, _ = self._sweep(provider, repos)
+        self.assertEqual(["acme/a", self.GITLAB], provider.listed)
+        self.assertEqual(
+            [self._stopped_line("GitHub for `acme`", 0, 2), self._stopped_line("GitLab", 0, 1)],
+            result.warnings,
+        )
+
+    def test_a_refusal_beside_a_stopped_quota_does_not_say_the_others_were_swept(self):
+        repos = ["acme/a", "acme/b", self.GITLAB]
+        provider = _RepoProvider(
+            listings={"acme/a": _rate_limited(), self.GITLAB: forge.ForgeError("FORGE_NOT_FOUND", "gone")}
+        )
+        result, _, _ = self._sweep(provider, repos)
+        self.assertEqual(
+            [
+                f"⚠️ **The PR watcher is not running on** `{self.GITLAB}` — FORGE_NOT_FOUND (gone).",
+                self._stopped_line("GitHub for `acme`", 0, 2),
+            ],
+            result.warnings,
+        )
+
+    def test_a_stop_while_reading_comments_also_drops_the_sentence_and_counts_only_what_was_not_read(self):
+        prs = {"acme/d": [make_pr(1, head_repo="acme/d")]}
+        provider = _RepoProvider(
+            listings={**prs, self.GITLAB: forge.ForgeError("FORGE_NOT_FOUND", "gone")},
+            comment_errors={("acme/d", 1): _rate_limited()},
+        )
+        result, _, _ = self._sweep(provider, ["acme/a", "acme/b", "acme/c", "acme/d", self.GITLAB])
+        self.assertEqual(
+            [
+                f"⚠️ **The PR watcher is not running on** `{self.GITLAB}` — FORGE_NOT_FOUND (gone).",
+                # Three of the four were listed and hold nothing: one is left.
+                self._stopped_line("GitHub for `acme`", 3, 4),
+            ],
+            result.warnings,
+        )
+
+    def test_a_repository_the_listing_shows_quiet_is_not_counted_as_still_to_read(self):
+        repos = ["acme/a", "acme/b", "acme/c", "acme/d"]
+        listing = {
+            "repositories": [
+                _listing_entry("acme/a", [_listing_row(1, source_repo="acme/a")]),
+                _listing_entry("acme/b"),
+                _listing_entry("acme/c", [_listing_row(3, source_repo="acme/c")]),
+                _listing_entry("acme/d"),
+            ]
+        }
+        provider = _RepoProvider(listings={"acme/a": _rate_limited()})
+        result, _, _ = self._sweep(provider, repos, listing=listing, setting="on")
+        self.assertEqual(["acme/a"], provider.listed)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 2, 4)], result.warnings)
+
+    def test_the_next_run_starts_after_the_last_repository_swept_and_a_whole_run_forgets_the_place(self):
+        repos = ["acme/a", "acme/b", "acme/c", "acme/d"]
+        self._sweep(_RepoProvider(listings={"acme/c": _rate_limited()}), repos)
+        self.assertEqual({self.ACME: "acme/b"}, self._state()["after"])
+        provider = _RepoProvider()
+        result, _, _ = self._sweep(provider, repos)
+        self.assertEqual(["acme/c", "acme/d", "acme/a", "acme/b"], provider.listed)
+        self.assertEqual([], result.warnings)
+        self.assertEqual({"after": {}, "told": [], "toldAt": {}, "since": {}}, self._state())
+        provider = _RepoProvider()
+        self._sweep(provider, repos)
+        self.assertEqual(repos, provider.listed)
+
+    def test_a_run_that_finishes_no_repository_keeps_the_place_it_started_from(self):
+        repos = ["acme/a", "acme/b", "acme/c"]
+        self._sweep(_RepoProvider(listings={"acme/b": _rate_limited()}), repos)
+        provider = _RepoProvider(listings={"acme/b": _rate_limited()})
+        self._sweep(provider, repos)
+        self.assertEqual(["acme/b"], provider.listed)
+        self.assertEqual({self.ACME: "acme/a"}, self._state()["after"])
+
+    def test_a_saved_name_that_left_the_list_starts_at_the_next_in_order(self):
+        self._write_state({"after": {self.ACME: "acme/bb"}, "told": []})
+        provider = _RepoProvider()
+        self._sweep(provider, ["acme/a", "acme/b", "acme/c"])
+        self.assertEqual(["acme/c", "acme/a", "acme/b"], provider.listed)
+
+    def test_runs_that_stop_in_a_row_post_once_and_a_stop_after_a_whole_run_posts_again(self):
+        repos = ["acme/a", "acme/b"]
+        stopping = lambda: _RepoProvider(listings={"acme/a": _rate_limited()})  # noqa: E731
+        first, _, _ = self._sweep(stopping(), repos, now=self.NOW)
+        second, _, _ = self._sweep(stopping(), repos, now=self.NOW + self.TEN_MINUTES)
+        self.assertEqual(([self._stopped_line("GitHub for `acme`", 0, 2)], []), (first.warnings, second.warnings))
+        self._sweep(_RepoProvider(), repos, now=self.NOW + 2 * self.TEN_MINUTES)
+        third, _, _ = self._sweep(stopping(), repos, now=self.NOW + 3 * self.TEN_MINUTES)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 0, 2)], third.warnings)
+        self.assertEqual({self.ACME: self.NOW + 3 * self.TEN_MINUTES}, self._state()["since"])
+
+    def test_a_stop_that_still_holds_an_hour_after_the_line_is_said_again_and_then_each_hour(self):
+        repos = ["acme/a", "acme/b"]
+        said = {}
+        for run in range(13):
+            provider = _RepoProvider(listings={"acme/a": _rate_limited()})
+            result, _, _ = self._sweep(provider, repos, now=self.NOW + run * self.TEN_MINUTES)
+            if result.warnings:
+                said[run] = result.warnings
+        self.assertEqual(
+            {
+                0: [self._stopped_line("GitHub for `acme`", 0, 2)],
+                6: [self._still_line("GitHub for `acme`", "1 hour", 2, 2)],
+                12: [self._still_line("GitHub for `acme`", "2 hours", 2, 2)],
+            },
+            said,
+        )
+        self.assertEqual(
+            ({self.ACME: self.NOW + 12 * self.TEN_MINUTES}, {self.ACME: self.NOW}),
+            (self._state()["toldAt"], self._state()["since"]),
+        )
+
+    def test_a_run_one_second_short_of_the_hour_says_nothing(self):
+        repos = ["acme/a"]
+        self._sweep(_RepoProvider(listings={"acme/a": _rate_limited()}), repos, now=self.NOW)
+        short, _, _ = self._sweep(_RepoProvider(listings={"acme/a": _rate_limited()}), repos, now=self.NOW + 3599)
+        self.assertEqual([], short.warnings)
+        due, _, _ = self._sweep(_RepoProvider(listings={"acme/a": _rate_limited()}), repos, now=self.NOW + 3600)
+        self.assertEqual([self._still_line("GitHub for `acme`", "1 hour", 1, 1)], due.warnings)
+
+    def test_a_state_file_of_the_older_shape_loads_and_its_told_forge_is_said_again_an_hour_later(self):
+        # The older file keys by host and has no times. A host that is still a
+        # quota keeps its place and its told mark; `github.com` is no quota now.
+        repos = ["gitlab.com/one/a", "gitlab.com/one/b", "gitlab.com/one/c", "acme/a"]
+        self._write_state({"after": {"gitlab.com": "gitlab.com/one/a", "github.com": "acme/a"}, "told": ["gitlab.com", "github.com"]})
+        stopping = lambda: _RepoProvider(listings={"gitlab.com/one/b": _rate_limited()})  # noqa: E731
+        provider = stopping()
+        first, _, _ = self._sweep(provider, repos, now=self.NOW)
+        self.assertEqual(["acme/a", "gitlab.com/one/b"], provider.listed)
+        self.assertEqual([], first.warnings)
+        self.assertEqual(
+            {
+                "after": {"gitlab.com": "gitlab.com/one/a"},
+                "told": ["gitlab.com"],
+                "toldAt": {"gitlab.com": self.NOW},
+                "since": {"gitlab.com": self.NOW},
+            },
+            self._state(),
+        )
+        later, _, _ = self._sweep(stopping(), repos, now=self.NOW + 3600)
+        self.assertEqual([self._still_line("GitLab", "1 hour", 3, 3)], later.warnings)
+
+    def test_a_told_time_later_than_the_clock_starts_the_hour_again_and_says_nothing(self):
+        self._write_state(
+            {"after": {}, "told": [self.ACME], "toldAt": {self.ACME: self.NOW + 86400}, "since": {self.ACME: self.NOW + 86400}}
+        )
+        result, _, _ = self._sweep(_RepoProvider(listings={"acme/a": _rate_limited()}), ["acme/a"], now=self.NOW)
+        self.assertEqual([], result.warnings)
+        self.assertEqual(({self.ACME: self.NOW}, {self.ACME: self.NOW}), (self._state()["toldAt"], self._state()["since"]))
+
+    def test_state_fields_of_the_wrong_kind_are_read_as_missing(self):
+        for state in ([], {"after": [], "told": {}, "toldAt": [], "since": 3}, {"told": [self.ACME], "toldAt": {self.ACME: "soon"}, "since": {self.ACME: True}}):
+            with self.subTest(state=state):
+                self._write_state(state)
+                provider = _RepoProvider()
+                result, _, _ = self._sweep(provider, ["acme/a", "acme/b"], now=self.NOW)
+                self.assertEqual((["acme/a", "acme/b"], []), (provider.listed, result.warnings))
+
+    def test_a_dry_run_posts_the_line_every_time_and_saves_nothing(self):
+        repos = ["acme/a", "acme/b"]
+        for _ in range(2):
+            result, _, _ = self._sweep(_RepoProvider(listings={"acme/b": _rate_limited()}), repos, dry_run=True)
+            self.assertEqual([self._stopped_line("GitHub for `acme`", 1, 2)], result.warnings)
+        self.assertFalse(Path(self.home, gate.PR_SWEEP_STATE).exists())
+
+    def test_a_dry_run_inside_the_hour_posts_the_first_line_and_leaves_the_state_as_it_was(self):
+        repos = ["acme/a", "acme/b"]
+        self._sweep(_RepoProvider(listings={"acme/b": _rate_limited()}), repos, now=self.NOW)
+        before = self._state()
+        result, _, _ = self._sweep(_RepoProvider(listings={"acme/b": _rate_limited()}), repos, dry_run=True, now=self.NOW + 60)
+        # This run starts after `acme/a`, at the repository that refuses.
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 0, 2)], result.warnings)
+        self.assertEqual(before, self._state())
+
+    def test_a_recorded_pull_request_the_stop_kept_the_sweep_from_reading_is_not_answered_again(self):
+        Path(self.home, gate.UNREADABLE_RECORD).parent.mkdir(parents=True)
+        record = {"acme/a#2": "why", "acme/b#3": "why"}
+        Path(self.home, gate.UNREADABLE_RECORD).write_text(json.dumps(record), encoding="utf-8")
+        prs = {"acme/a": [make_pr(1, head_repo="acme/a"), make_pr(2, head_repo="acme/a")], "acme/b": [make_pr(3, head_repo="acme/b")]}
+        provider = _RepoProvider(listings=prs, comment_errors={("acme/a", 1): _rate_limited()})
+        result, _, _ = self._sweep(provider, list(prs))
+        self.assertEqual((["acme/a"], [("acme/a", 1)]), (provider.listed, provider.read))
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 0, 2)], result.warnings)
+        self.assertEqual(record, json.loads(Path(self.home, gate.UNREADABLE_RECORD).read_text(encoding="utf-8")))
+
+    def test_the_stop_applies_with_the_shared_listing_and_counts_a_quiet_repository_as_swept(self):
+        repos = ["acme/a", "acme/b", "acme/c"]
+        listing = {
+            "repositories": [
+                _listing_entry("acme/a"),
+                _listing_entry("acme/b", [_listing_row(2, source_repo="acme/b")]),
+                _listing_entry("acme/c", [_listing_row(3, source_repo="acme/c")]),
+            ]
+        }
+        provider = _RepoProvider(listings={"acme/b": _rate_limited()})
+        result, _, _ = self._sweep(provider, repos, listing=listing, setting="on")
+        self.assertEqual(["acme/b"], provider.listed)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 1, 3)], result.warnings)
+        self.assertEqual({self.ACME: "acme/a"}, self._state()["after"])
 
 
 class ResolverPathTest(unittest.TestCase):
@@ -6915,10 +7590,10 @@ class ListingNoneSweepTest(unittest.TestCase):
         self.assertEqual([("proposal-listing", {})], self.calls)
 
     def test_an_install_that_counts_nothing_from_the_listing_asks_the_broker_nothing(self):
-        # The broker keeps the listing by default only for an install whose
-        # incident count reads it: the opt-in on and a limit above 0. On any
-        # other install the verb is refused, so the sweep does not send it:
-        # no hop, no refusal for the broker to count, no stderr line.
+        # The incident count reads the listing only with the opt-in on and a
+        # limit above 0. On any other install nothing counts from it, and a
+        # broker that keeps none refuses the verb, so the sweep does not send
+        # it: no hop, no refusal for the broker to count, no stderr line.
         self.counted(self.A, self.DAY_AGO)
         for opt_in, limit in (
             (None, None), (None, "5"), ("true", None), ("true", "0"), ("true", "-2"), ("true", "banana"),

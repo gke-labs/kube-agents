@@ -77,18 +77,25 @@ jobs:
   # The sweep runs as five shards on five runners (`test-shard`), and `test`
   # joins their coverage and carries the required check's name. On three
   # runners the slowest shard's sweep took 10 to 14 minutes on 2026-12-04.
-  # On 2026-12-09 the recorded durations predict a little over six minutes
-  # for each of five shards, and the longest single file takes about five, so
-  # a sixth shard would still save about a minute for one more runner. The
+  # On 2026-12-09 the recorded durations predicted a little over six minutes
+  # for each of five shards on a hosted runner's four cores, and the longest
+  # single file took about five, so a sixth shard would have saved about a
+  # minute for one more runner. On the pool a shard has eight cores. The
   # Makefile's PYTHON_TEST_SHARD says how a shard picks its files.
   test-shard:
     name: Run Python Unit Tests (shard ${{ matrix.shard }}/5)
-    # Pinned, not ubuntu-latest: on 2026-10-26 ubuntu-latest moved to 26.04,
-    # where hack/ci-env.sh's `tail -c` byte caps let more than the cap
-    # through and bash names a piped script's frame "bash" rather than
-    # install.sh, so the four tests that hold those behaviours fail. Move off the pin once they pass
-    # there (#3952).
-    runs-on: ubuntu-24.04
+    # On the self-hosted runner pool (.agents/rules/github_actions.md, "What
+    # may run on the self-hosted runner pool"). This is a required check, so
+    # a pool that is down holds every merge until the pool is back or this
+    # line names a GitHub-hosted runner again; the rule says how. A fork has
+    # no pool, so there the shards run on `ubuntu-24.04`.
+    #
+    # ubuntu-24.04 and not ubuntu-latest for the hosted value: on 2026-10-26
+    # ubuntu-latest moved to 26.04, where hack/ci-env.sh's `tail -c` byte caps
+    # let more than the cap through and bash names a piped script's frame
+    # "bash" rather than install.sh, so the four tests that hold those
+    # behaviours fail (#3952).
+    runs-on: ${{ github.repository == 'gke-labs/kube-agents' && 'kube-agents-ubuntu-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     strategy:
       # Every shard runs to the end: a red file in one shard must not cancel
@@ -124,7 +131,40 @@ jobs:
           # leave a token on disk for them to read.
           persist-credentials: false
 
+      # The self-hosted pool's image has no Python in its toolcache, so
+      # setup-python downloaded it from GitHub's releases on every job, and
+      # GitHub's rate limit (429) and stalled downloads failed the shards and
+      # ejected merge-queue entries (#10568). On the pool the toolcache's Python
+      # is restored from the Actions cache first, so setup-python finds it and
+      # downloads nothing, and a download that still fails is tried once more
+      # after a pause. A hosted runner has the version in its own toolcache and
+      # skips these steps (runner.environment). The cache is saved from main
+      # only, as this repository's other caches are, and a pull request reads
+      # main's.
+      # The key carries the image's OS release, since Python's builds are made
+      # per Ubuntu release and the image can move to a new one, and the month,
+      # so a newer patch release replaces the cached one within a month, as a
+      # hosted runner's toolcache moves.
+      - name: Key the pool's Python toolcache
+        id: python-toolcache-key
+        if: runner.environment == 'self-hosted'
+        run: |
+          . /etc/os-release
+          echo "key=python-toolcache-${RUNNER_OS}-${RUNNER_ARCH}-${ID}${VERSION_ID}-$(date -u +%Y%m)-${{ hashFiles('.python-version') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the pool's Python toolcache
+        id: python-toolcache
+        if: runner.environment == 'self-hosted'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/Python
+          key: ${{ steps.python-toolcache-key.outputs.key }}
+
       - name: Set up Python
+        id: setup-python
+        # On the pool, a failed download is retried below rather than failing
+        # the job here; on a hosted runner a failure fails the job as before.
+        continue-on-error: ${{ runner.environment == 'self-hosted' }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
@@ -139,6 +179,33 @@ jobs:
           cache-dependency-path: |
             requirements-test.txt
             admin_console/requirements.txt
+
+      - name: Wait before retrying the Python download
+        if: steps.setup-python.outcome == 'failure'
+        run: |
+          echo "::warning::setup-python failed on the pool; retrying in 60s (#10568)."
+          sleep 60
+
+      - name: Set up Python, second try
+        if: steps.setup-python.outcome == 'failure'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements-test.txt
+            admin_console/requirements.txt
+
+      - name: Save the pool's Python toolcache
+        if: >-
+          runner.environment == 'self-hosted'
+          && steps.python-toolcache.outputs.cache-hit != 'true'
+          && github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/Python
+          key: ${{ steps.python-toolcache-key.outputs.key }}
 
       # Not for a Go suite -- k8s-operator-test.yml owns those. This job's
       # sweep includes tests/integration, and its injector seam
@@ -270,7 +337,7 @@ jobs:
     name: Run Python Unit Tests
     needs: [test-shard, bench-tests]
     if: ${{ always() }}
-    runs-on: ubuntu-24.04 # pinned, as the test-shard job above says
+    runs-on: ubuntu-24.04 # pinned, as the test-shard job's hosted value above says
     timeout-minutes: 15
 
     # As for the shards: no pull-requests: write; the comment is posted by
@@ -451,7 +518,7 @@ jobs:
   # with pytest-xdist; the 25 stays until main's runs show what that takes.
   bench-tests:
     name: Run Bench Harness Tests
-    runs-on: ubuntu-24.04 # pinned, as the test-shard job above says
+    runs-on: ubuntu-24.04 # pinned, as the test-shard job's hosted value above says
     timeout-minutes: 25
 
     steps:

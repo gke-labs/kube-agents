@@ -1276,8 +1276,8 @@ class ShippedGitHubReleaseRetryTest(unittest.TestCase):
         ]
         self.assertGreaterEqual(
             len(found),
-            2,
-            "expected at least the gh and uv downloads; a walk "
+            1,
+            "expected at least the uv download; a walk "
             "finding fewer is matching the wrong shape",
         )
 

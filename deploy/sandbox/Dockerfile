@@ -241,8 +241,9 @@ RUN YQ_MODULE=github.com/mikefarah/yq/v4 && \
 # patched dependency pins (`go get`) so their binaries carry the builder's
 # Go standard library and zero fixable Go module CVEs. Upstream's prebuilt
 # release archives ship older Go stdlib and unpatched indirect dependencies
-# (CVE-2026-78663 in tofu, golang.org/x/net and oras-go/v2 advisories in
-# helm and leeway). Each stage checks the upstream module's `go.mod` and zip
+# (CVE-2026-78663 and the go.opentelemetry.io/otel advisories in tofu,
+# golang.org/x/net and oras-go/v2 advisories in helm and leeway). Each stage
+# checks the upstream module's `go.mod` and zip
 # against its pinned `h1:` sum with `GOSUMDB=off`, then builds `<module>/cmd/<tool>`
 # from a temporary wrapper module (preserving any `replace` directives from the
 # checked `go.mod`) with floor-guarded `go get` bumps verified via
@@ -250,6 +251,12 @@ RUN YQ_MODULE=github.com/mikefarah/yq/v4 && \
 # and its `h1:` sum in `go version -m` (`BuildInfo`) instead of `(devel)`, and
 # each stage verifies `BUILT_MODULE` and `BUILT_GO`.
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS helm-builder
+# go-fetch-retry runs a module fetch again on a transient Go module service
+# error (hack/go_fetch_retry.sh, #9932); verification is unchanged. yq-builder
+# goes without it, because that stage takes no file but its pins
+# (tests/test_sandbox_yq_from_source.py). It reads no checksum database, but its
+# two module proxy fetches stay exposed to the same transient error.
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 ENV GOTOOLCHAIN=local
 ARG HELM_VERSION=3.22.2
 ARG HELM_MODULE_SUM=h1:xLBTac1nqYXxAhQMZvKjwXnHkNUI1VTYgPrntDPsbic=
@@ -258,7 +265,7 @@ ARG TARGETOS
 ARG TARGETARCH
 RUN HELM_MODULE=helm.sh/helm/v3 && \
     export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" && \
-    MODULE_SUM="$(GOSUMDB=off go mod download -json "${HELM_MODULE}@v${HELM_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
+    MODULE_SUM="$(GOSUMDB=off go-fetch-retry go mod download -json "${HELM_MODULE}@v${HELM_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
     if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${HELM_MODULE_SUM}" ]; then \
         echo "the module ${HELM_MODULE}@v${HELM_VERSION} has the sum '${MODULE_SUM}', not HELM_MODULE_SUM (${HELM_MODULE_SUM})" >&2; \
         exit 1; \
@@ -272,12 +279,12 @@ RUN HELM_MODULE=helm.sh/helm/v3 && \
     (cd /tmp/helm-build && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${HELM_MODULE}@v${HELM_VERSION}/go.mod" >> go.mod && \
-        go get "${HELM_MODULE}/cmd/helm@v${HELM_VERSION}" && \
-        for req in golang.org/x/net@v0.65.0 oras.land/oras-go/v2@v2.6.4; do \
+        go-fetch-retry go get "${HELM_MODULE}/cmd/helm@v${HELM_VERSION}" && \
+        for req in golang.org/x/net@v0.65.0 oras.land/oras-go/v2@v2.7.1 github.com/go-openapi/swag/yamlutils@v0.30.1; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
-                go get "${req}" || exit 1; \
+                go-fetch-retry go get "${req}" || exit 1; \
             fi; \
         done && \
         go build -trimpath -ldflags="-s -w -X helm.sh/helm/v3/internal/version.version=v${HELM_VERSION} -X helm.sh/helm/v3/internal/version.metadata=" -o /out/helm "${HELM_MODULE}/cmd/helm") && \
@@ -296,6 +303,7 @@ RUN HELM_MODULE=helm.sh/helm/v3 && \
     fi
 
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS leeway-builder
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 ENV GOTOOLCHAIN=local
 ARG LEEWAY_VERSION=0.1.9
 ARG LEEWAY_MODULE_SUM=h1:HDIqqACkRWwiJ5R6yV7bshu5L30Sdjl8zheEnSaaYvM=
@@ -304,7 +312,7 @@ ARG TARGETOS
 ARG TARGETARCH
 RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
     export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" && \
-    MODULE_SUM="$(GOSUMDB=off go mod download -json "${LEEWAY_MODULE}@v${LEEWAY_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
+    MODULE_SUM="$(GOSUMDB=off go-fetch-retry go mod download -json "${LEEWAY_MODULE}@v${LEEWAY_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
     if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${LEEWAY_MODULE_SUM}" ]; then \
         echo "the module ${LEEWAY_MODULE}@v${LEEWAY_VERSION} has the sum '${MODULE_SUM}', not LEEWAY_MODULE_SUM (${LEEWAY_MODULE_SUM})" >&2; \
         exit 1; \
@@ -318,12 +326,12 @@ RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
     (cd /tmp/leeway-build && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${LEEWAY_MODULE}@v${LEEWAY_VERSION}/go.mod" >> go.mod && \
-        go get "${LEEWAY_MODULE}/cmd/leeway@v${LEEWAY_VERSION}" && \
-        for req in golang.org/x/net@v0.65.0; do \
+        go-fetch-retry go get "${LEEWAY_MODULE}/cmd/leeway@v${LEEWAY_VERSION}" && \
+        for req in golang.org/x/net@v0.65.0 github.com/go-openapi/swag/yamlutils@v0.30.1; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
-                go get "${req}" || exit 1; \
+                go-fetch-retry go get "${req}" || exit 1; \
             fi; \
         done && \
         go build -trimpath -ldflags="-s -w -X github.com/go-steer/leeway/internal/version.Version=v${LEEWAY_VERSION}" -o /out/leeway "${LEEWAY_MODULE}/cmd/leeway") && \
@@ -341,7 +349,14 @@ RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
         exit 1; \
     fi
 
+# The go.opentelemetry.io/otel floors stay at v1.47.0, which has the security
+# corrections. OpenTofu 1.13 makes its telemetry resource with semconv v1.43.0.
+# From v1.48.0, otel/sdk makes its own resource with semconv v1.45.0, and tofu
+# then fails at start with "conflicting Schema URL" when OTEL_TRACES_EXPORTER
+# is set. Raise the floors above v1.47.0 only with an OpenTofu that uses the
+# semconv version of that otel/sdk.
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tofu-builder
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 ENV GOTOOLCHAIN=local
 ARG OPENTOFU_VERSION=1.13.11
 ARG OPENTOFU_MODULE_SUM=h1:cdmWmKtuiw/C2ym09ujSKwicxLlPvcjbaILpBjui2+0=
@@ -350,7 +365,7 @@ ARG TARGETOS
 ARG TARGETARCH
 RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
     export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" && \
-    MODULE_SUM="$(GOSUMDB=off go mod download -json "${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
+    MODULE_SUM="$(GOSUMDB=off go-fetch-retry go mod download -json "${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
     if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${OPENTOFU_MODULE_SUM}" ]; then \
         echo "the module ${OPENTOFU_MODULE}@v${OPENTOFU_VERSION} has the sum '${MODULE_SUM}', not OPENTOFU_MODULE_SUM (${OPENTOFU_MODULE_SUM})" >&2; \
         exit 1; \
@@ -364,12 +379,12 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
     (cd /tmp/tofu-build && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/go.mod" >> go.mod && \
-        go get "${OPENTOFU_MODULE}/cmd/tofu@v${OPENTOFU_VERSION}" && \
-        for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.5 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.6.4; do \
+        go-fetch-retry go get "${OPENTOFU_MODULE}/cmd/tofu@v${OPENTOFU_VERSION}" && \
+        for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.5 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.7.1 go.opentelemetry.io/otel@v1.47.0 go.opentelemetry.io/otel/sdk@v1.47.0 go.opentelemetry.io/otel/sdk/log@v1.47.0 go.opentelemetry.io/otel/trace@v1.47.0; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
-                go get "${req}" || exit 1; \
+                go-fetch-retry go get "${req}" || exit 1; \
             fi; \
         done && \
         go build -trimpath -ldflags="-s -w -X github.com/opentofu/opentofu/version.dev=no" -o /out/tofu "${OPENTOFU_MODULE}/cmd/tofu" && \
@@ -444,8 +459,9 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
 # these. The counts are of that version and move with OPENTOFU_VERSION.
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tool-notices
 ENV GOTOOLCHAIN=local
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
+RUN go-fetch-retry go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 COPY hack/licenses/notices.sh hack/licenses/binary_notices.sh hack/licenses/allowed-licenses-tools.txt hack/licenses/go-notice-exceptions.txt /licenses/
 ENV GO_LICENSES_BIN=/usr/local/bin/go-licenses GOPROXY=file:///mnt/modules GOSUMDB=off
 ENV HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=
@@ -481,13 +497,16 @@ FROM base
 # replaced that path with the raw path (client-go's `Request.RequestURI` set
 # `pathPrefix = locator.Path`; since v0.34.0 it goes through `AbsPath`). On 1.32
 # every --raw read reached the proxy with no cluster in it (#4739), which the
-# proxy now refuses. The pin is 1.36 rather than the floor because the fleet runs
-# GKE 1.35 and 1.36 (REGULAR's default), RAPID's default is 1.37, and kubectl
-# is supported within one minor of the server: 1.36 is the one minor inside
-# that for all three. Keep it within one minor of the fleet. A version change
+# proxy now refuses. The pin is 1.38 for its security corrections: 1.38.0 is
+# compiled with Go 1.27.5, and no release of the 1.36 or 1.37 line is compiled
+# with a Go that has those corrections. kubectl is supported within one minor
+# of the server, so 1.38 is outside the supported version skew of a cluster on
+# 1.35 or 1.36 (the defaults of GKE's STABLE and REGULAR channels) and inside
+# it for 1.37 (RAPID's default). Move the pin to a minor within one of the
+# fleet when a release of that minor has the corrections. A version change
 # re-profiles kubectl-costs.json (.agents/skills/update-kubectl-cost-table),
 # and test_kubectl_admit.py holds the table's recorded kubectl equal to this
-# pin. 1.36.8 is ahead of the table: its figures are still the 1.35.10
+# pin. 1.38.0 is ahead of the table: its figures are still the 1.35.10
 # measurements, because neither tier's reference cluster existed to measure on
 # when the pin moved. That test admits this one pair (PIN_AHEAD_OF_TABLE) until
 # the table is measured again (#8113), so the admission charges 1.35.10's
@@ -495,9 +514,9 @@ FROM base
 # kubectl that drops the path, smoke-test.sh section 5 proves it against the
 # running image, and tests/test_sandbox_kubectl_pin.py holds the pin at or above
 # the floor.
-ARG KUBECTL_VERSION=1.36.8
-ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
-ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
+ARG KUBECTL_VERSION=1.38.0
+ARG KUBECTL_SHA256_AMD64=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+ARG KUBECTL_SHA256_ARM64=221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0
 # helm and yq have no download here: they are the binaries the helm-builder and
 # yq-builder stages compiled, copied in below at the paths, owner (root), and
 # mode (0755) the release binaries had. Their pins are in those builder stages.
@@ -520,7 +539,7 @@ COPY --from=helm-builder --chmod=0644 /out/LICENSE /usr/share/licenses/helm/LICE
 # KUBERNETES_TAR_SHA256 moves with every kubectl version. helm, yq, leeway and
 # tofu publish no license files for the Go modules they link: the tool-notices
 # stage collects them, and a COPY below, after tofu, brings them.
-ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
+ARG KUBERNETES_TAR_SHA256=b6ce0b9ed3e26ef809c057b5397e43370cf163d0d2f042d5e0790042d3a98b76
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
@@ -529,13 +548,13 @@ COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # installed with the cost table below): kubectl 1.36 prints no Events for a describe that
 # matches more than one object, and that file's one entry defaults `describe` to
 # --show-events=true. The wrapper sets the variable on every call (and unsets KUBECTL_KUBERC,
-# which switches preferences off when false and is read first), so a value the session
+# which switches preferences off in a kubectl before 1.38 when false), so a value the session
 # exported, or a ~/.kube/kuberc the session wrote, is not what kubectl reads; the file is
 # root-owned, so a session cannot change it. It does not refuse --kuberc on the command
 # line, which kubectl takes ahead of the variable, as before this file existed: a session
 # here can already put any flag on its own command line, and the cluster credential is held
 # at kube-proxy, not in this image. The brokered path is separate and unchanged: the
-# credential proxy refuses --kuberc and runs kubectl with KUBECTL_KUBERC=false.
+# credential proxy refuses --kuberc and runs kubectl with preferences off.
 COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
@@ -1324,6 +1343,15 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/cloud_billing_pricing.py \
      agents/platform/scripts/billing_export_queries.py \
      /opt/defaults/scripts/
+# The command policy above knows each global flag of the kubectl this image
+# installs: check_kubectl_global_flags.py runs `kubectl options` and fails the
+# build, with the names of the flags, for one that no table of command_policy.py
+# has. The same check runs in the credential-proxy image, where the broker reads
+# every kubectl command line with those tables, and in the worker image; the
+# three pin one kubectl. -B, so the check writes no bytecode into
+# /opt/defaults/scripts. The script is mounted for the RUN and is in no layer.
+RUN --mount=type=bind,source=deploy/sandbox/check_kubectl_global_flags.py,target=/tmp/check_kubectl_global_flags.py \
+    python3 -I -B /tmp/check_kubectl_global_flags.py /usr/local/libexec/kubectl /opt/defaults/scripts/command_policy.py
 # automation_rules.py reads the kinds of fix from the fix-recipe registry, a
 # package with one directory per kind, so it is its own COPY: a directory in the
 # list above would land flattened into /opt/defaults/scripts.

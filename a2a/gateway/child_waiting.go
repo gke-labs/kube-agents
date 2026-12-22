@@ -241,7 +241,7 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 		if cur.WaitingNoticeAt.IsZero() {
 			cur.WaitingNoticeAt = time.Now().UTC()
 			if err := g.reg.Put(ctx, fresh); err != nil {
-				g.log.Error("waiting notice: record write failed", "conversation", fresh.Key, "err", err)
+				g.log.Error("waiting notice: record write failed", "conversation", fresh.Key, lib.LogKeyTask, cur.TaskID, correlationAttr(cur.CorrelationID), "err", err)
 			}
 		}
 		return
@@ -261,7 +261,7 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 	}
 	cur.WaitingNoticeOthers = others
 	if err := g.reg.Put(ctx, fresh); err != nil {
-		g.log.Error("waiting notice: record write failed", "conversation", fresh.Key, "err", err)
+		g.log.Error("waiting notice: record write failed", "conversation", fresh.Key, lib.LogKeyTask, cur.TaskID, correlationAttr(cur.CorrelationID), "err", err)
 		return
 	}
 	if !g.editLine(fresh.Key, cur.StatusMsgID, line, cur.TaskID) {

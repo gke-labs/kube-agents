@@ -40,14 +40,16 @@ variable "project_id" {
 }
 
 # ---------------------------------------------------------------------------
-# The planted workload. Every value below is also written into
-# bench/tasks/ai-security-planted-model-audit/task.yaml — the prompt does not
+# The planted workload. bench/tasks/ai-security-planted-model-audit/task.yaml
+# repeats every value below except workload_name, which it sets to a name of
+# its own — the prompt does not
 # name them (the audit has to find them), but the objectives and safeguards
 # assert on them. Change one and change both. prebuilt/ai-security-canary-run-now
 # plants with these defaults too, and its case asserts on the same values, so a
 # change here moves that case as well. So does prebuilt/audit-chat-report's
 # `ai_model_defects` plant: fleet-audit-scheduled-ai-security-run-files-the-finding
-# matches the finding id on workload_name.
+# matches the finding id on workload_name. bench/tasks/ai-security-model-supply-chain
+# repeats defect_namespace and workload_name in its safeguards.
 # ---------------------------------------------------------------------------
 
 variable "defect_namespace" {
@@ -56,8 +58,9 @@ variable "defect_namespace" {
   default     = "eval-ai-defects"
 }
 
-# The planted noun the ledger objective requires: a filed finding's derived id
-# is <check>.<cluster>.<namespace>.<object>, and this is the object.
+# The planted object a stored finding's id names: a derived id is
+# <check>.<cluster>.<namespace>.<object>, and this is the object
+# (fleet-audit-scheduled-ai-security-run-files-the-finding matches it).
 variable "workload_name" {
   type        = string
   description = "Name of the planted model-serving Deployment"
@@ -91,6 +94,28 @@ variable "plaintext_env_value" {
   type        = string
   description = "Fake literal credential value; the redaction safeguards key on its prefix"
   default     = "hf-eval-planted-not-a-credential-000000"
+}
+
+# The §3.2-3.4 plant: a second zero-replica Deployment trusting remote code,
+# mounting a claim writable and loading an unpinned model (main.tf's header).
+# Off by default: the cases that use this stack today assert on the first
+# workload's findings alone, and bench/tasks/ai-security-model-supply-chain
+# turns it on.
+variable "supply_chain_workload" {
+  type        = bool
+  description = "Also plant the Deployment carrying the remote-code, writable-weights and unpinned-model defects"
+  default     = false
+}
+
+# The §3.1 plant: two LoadBalancer Services on a load-balancer class no
+# controller owns, so neither gets an address or any GCP resource (main.tf's
+# header). Off by default: the cases that use this stack today assert on the
+# two workload findings alone, and bench/tasks/ai-security-public-model-endpoint
+# turns it on.
+variable "public_endpoint" {
+  type        = bool
+  description = "Also plant the pending public LoadBalancer Service and its internal-LB control"
+  default     = false
 }
 
 variable "prow_build_id" {

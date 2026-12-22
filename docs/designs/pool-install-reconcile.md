@@ -123,9 +123,12 @@ Option A, agreed 2026-12-16. Dependencies are judged like targets.
 - Create: allowed. No-op and read: ignored.
 - Update in place: refused, unless the address is in
   `terraform/examples/full-install/pool-reconcile-allow.json` (`address`, `why`, `standing`; the
-  fleet reconcile's shape and rules), added by the change's PR. One standing entry:
+  fleet reconcile's shape and rules), added by the change's PR. Two standing entries:
   `module.gke_cluster.terraform_data.create_after`, the cluster's ordering gate, updated whenever
-  a listed ingress resource is created.
+  a listed ingress resource is created, and
+  `module.drift_pubsub[0].google_logging_project_sink.drift_audit`, the drift audit sink: an
+  in-place update brings it to what `main` defines, which is how a filter change on `main` reaches
+  the pool.
 - Delete, replace: refused. The allow file cannot permit them.
 - Any action on a refused type (section 1): refused, whatever the allow file says.
 
@@ -183,8 +186,11 @@ scan; the marker check is hand-run:
    2026-12-16); the verifier's role check reads healthy.
 5. The jobs merge in oss-test-infra with `--dry-run`. One pass over all 50; every refusal is
    settled.
-6. `--dry-run` is removed for all projects at once. The first real pass applies the drift entry,
-   expected `unchanged` everywhere, and writes the markers.
+6. `--dry-run` is removed for all projects at once. The first real pass applies the drift entry
+   and writes the markers. A hand dry run on 2026-12-17 reached 37 of the 50 projects: on 26 the
+   sink carries the filter from before the 2026-11-02 change of the lease-exclusion clause, so the
+   pass updates the sink in place there (`applied`), and no other change was refused. 13 were busy
+   and not reached.
 7. #7720 merges with its entries; its hold is lifted. The postsubmit applies it.
 
 No subset stage: a subset would itself be drift between projects.

@@ -99,9 +99,10 @@ const delegationWidthBuiltMax = 10
 // scriptDelegationWidth is the batch width a script run's parent
 // (TaskRef.TriggerScript) is offered and held to (widthFor), whatever
 // DelegationWidthMax says: a script fans out one cluster a child, so its
-// width is how many clusters a round checks (#9950). It is the readers'
-// ceiling, lib.DelegateBatchMax, which every reader already accepts, and a
-// test holds the two equal: a wider script width is a readers-first change.
+// width is how many clusters a round checks (#9950). It is
+// lib.DelegateBatchMax, the most any gateway may offer, which every reader
+// accepts (they take up to lib.DelegateBatchReadMax), and a test holds the
+// two equal: a wider script width raises lib.DelegateBatchMax first.
 // Every other parent (a session, a model profile turn, a user schedule's
 // run) keeps DelegationWidthMax.
 const scriptDelegationWidth = 16
@@ -1027,13 +1028,14 @@ type Config struct {
 	// what runs at once: the dispatcher queues children to each profile's
 	// concurrency.
 	//
-	// Zero means 1, a single child. FromEnv defaults it to 10 and accepts 1
+	// New sets zero to 10, the default FromEnv also uses. FromEnv accepts 1
 	// to 10 (delegationWidthBuiltMax): a batch's results come back in one
 	// wake, and one stop cancels every child of the tree. At the `cluster`
 	// profile's default concurrency of 2, ten children run two at a time,
 	// about five rounds. Tests and embedders that build Config directly may
-	// set up to lib.DelegateBatchMax. FromEnv refuses a value under 1, as it
-	// does the depth bound, and one over 10.
+	// set up to lib.DelegateBatchMax, and New clamps a higher value to it.
+	// FromEnv refuses a value under 1, as it does the depth bound, and one
+	// over 10.
 	DelegationWidthMax int
 
 	// DelegationRoundsMax bounds how many delegate requests one profile
