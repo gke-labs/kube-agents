@@ -166,3 +166,25 @@ func TestProxyCABundleNeedsAnHTTPSProxy(t *testing.T) {
 		t.Errorf("caBundleRef.key defaults to %v, want ca.crt", key["default"])
 	}
 }
+
+// TestProxyCloudAPIRelayOptInNeedsCABundle holds the rule that refuses
+// trustCABundleForCloudAPIRelay: true when no caBundleRef is configured.
+func TestProxyCloudAPIRelayOptInNeedsCABundle(t *testing.T) {
+	schema := proxySchema(t)
+	rules, _ := schema["x-kubernetes-validations"].([]any)
+	found := false
+	for _, r := range rules {
+		rule, _ := r.(map[string]any)["rule"].(string)
+		if strings.Contains(rule, "trustCABundleForCloudAPIRelay") && strings.Contains(rule, "has(self.caBundleRef)") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("spec.proxy has no rule requiring caBundleRef for trustCABundleForCloudAPIRelay: %v", rules)
+	}
+	props, _ := schema["properties"].(map[string]any)
+	field, _ := props["trustCABundleForCloudAPIRelay"].(map[string]any)
+	if field["type"] != "boolean" {
+		t.Errorf("trustCABundleForCloudAPIRelay type = %v, want boolean", field["type"])
+	}
+}

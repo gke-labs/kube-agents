@@ -141,7 +141,28 @@ const (
 	// a2aEventReportsBucket is lib.EventReportsBucket: an event trigger's
 	// finished runs, written by the gateway alone.
 	a2aEventReportsBucket = "EVENT_REPORTS"
-	a2aKVStreamPrefix     = "KV_"
+	// a2aScheduledRunStepsBucket is lib.ScheduledRunStepsBucket: a schedule
+	// trigger's finished runs' steps, kept as long as their reports, written
+	// by the gateway alone.
+	a2aScheduledRunStepsBucket = "SCHEDULED_RUN_STEPS"
+	// a2aEventRunStepsBucket is lib.EventRunStepsBucket: an event trigger's
+	// finished runs' steps, kept as long as their reports, written by the
+	// gateway alone.
+	a2aEventRunStepsBucket = "EVENT_RUN_STEPS"
+	// a2aUserMemoryBucket is lib.UserMemoryBucket: per-user and shared
+	// conversational memory notes for the gateway's file-mode memory store,
+	// read and written by the gateway alone.
+	a2aUserMemoryBucket         = "user-memory"
+	a2aUserMemoryMaxBucketBytes = 64 * 1024 * 1024
+	a2aUserMemoryMaxValueBytes  = 64 * 1024
+	a2aKVStreamPrefix           = "KV_"
+
+	// a2aMemoryModeEnvVar names the gateway's conversational memory mode,
+	// derived from spec.harness.memory.provider (resolveA2AMemoryMode).
+	a2aMemoryModeEnvVar    = "A2A_MEMORY_MODE"
+	a2aMemoryModeOff       = "off"
+	a2aMemoryModeHindsight = "hindsight"
+	a2aMemoryModeFile      = "file"
 
 	// a2aProfileSubmitStream holds the profiles' submissions, every subject
 	// under a2aProfileSubmitPrefix (lib.ProfileSubmitStream and
@@ -1456,7 +1477,9 @@ const (
 	// is created, so the caps together are the room the store has left;
 	// TestProvisionedJetStreamCapsFitTheStore holds their sum under it. TASKS
 	// was 20 GiB and TOPICS-JOURNAL 5 GiB, which with the rest reserved
-	// 28.875 of the 32 GiB store; at 8 and 1 the reservation is 12.875. 8 GiB
+	// 28.875 of the 32 GiB store; at 8 and 1 the reservation was 12.875. The
+	// buckets added since, the run-steps pair's 1.25 GiB and user-memory's
+	// 64 MiB among them, bring it to 14.618 GiB. 8 GiB
 	// on TASKS is not yet from a busy install's measured use; it can be raised
 	// once #4477 measures one. An existing stream above its cap keeps it;
 	// the provision Job reports it with the edit (a2aProvisionCapLowerBlock).
@@ -1817,6 +1840,69 @@ func a2aMemoryProjectImportLines() string {
 	return fmt.Sprintf("      { service: { account: APP, subject: %q } }\n", a2aMemoryProjectSubject)
 }
 
+// The triage-watchers principal's cross-account plumbing
+// (platformagent_triage_watchers.go), with
+// spec.harness.tuning.triage.watcherSubmit on, and "" with it off, so an
+// install without it renders nats.conf byte for byte as before. The cap verifier's pair is the precedent, and these follow it
+// exactly: a request APP publishes is APP's stream export to TRUSTED,
+// imported by TRUSTED, where the gateway subscribes (a2a.cap.verify.*); the
+// answer the gateway publishes in TRUSTED is TRUSTED's stream export to
+// APP, imported by APP (a2a.cap.reply.>). Streams, not services: the
+// submission names its reply subject in the trigger reply namespace and the
+// watcher subscribes there before it publishes, so the reply is a plain
+// publish in TRUSTED, which a stream export carries back; a service import
+// would mint an _R_ reply the gateway would drop (ValidTriggerReplySubject).
+// Each subject by name, no wildcard: no other source's submit or answers
+// crosses.
+//
+// triageWatchersAppExportLines is APP's export of the submit subjects to
+// TRUSTED, and triageWatchersTrustedImportLines TRUSTED's import of them.
+func triageWatchersAppExportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersSubmitSubjects() {
+		fmt.Fprintf(&b, "      { stream: %q, accounts: [ TRUSTED ] }\n", subject)
+	}
+	return b.String()
+}
+
+func triageWatchersTrustedImportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersSubmitSubjects() {
+		fmt.Fprintf(&b, "      { stream: { account: APP, subject: %q } }\n", subject)
+	}
+	return b.String()
+}
+
+// triageWatchersTrustedExportLines is TRUSTED's export of the reply
+// namespaces to APP, and triageWatchersAppImportLines APP's import of them.
+func triageWatchersTrustedExportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersReplySubjects() {
+		fmt.Fprintf(&b, "      { stream: %q, accounts: [ APP ] }\n", subject)
+	}
+	return b.String()
+}
+
+func triageWatchersAppImportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersReplySubjects() {
+		fmt.Fprintf(&b, "      { stream: { account: TRUSTED, subject: %q } }\n", subject)
+	}
+	return b.String()
+}
+
 // a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
 // serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
@@ -1872,11 +1958,28 @@ func a2aTierMembershipEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	}
 	entries := make([]string, 0, len(agent.Spec.Tiers.Membership))
 	seen := map[string]bool{}
+	// The gateway has a console login check only when the operator renders
+	// one: a setting a2aConsoleIdentityEnv refuses (bad jwks, a port other
+	// than 443, a cluster-local host) is no check, so console entries are
+	// left out then too.
+	consoleEnv, _ := a2aConsoleIdentityEnv(agent)
+	consoleLoginChecked := consoleEnv != nil
 	for _, m := range agent.Spec.Tiers.Membership {
-		if key := tierMemberKey(m); !seen[key] {
-			seen[key] = true
-			entries = append(entries, m.Backend+":"+m.User+"="+m.Tier)
+		key := tierMemberKey(m)
+		if seen[key] {
+			continue
 		}
+		seen[key] = true
+		// A console person is the login token's subject, which the gateway
+		// keys under its login check's issuer (#9346). With no check, no
+		// console turn is verified as anyone, so the entry is left out.
+		if m.Backend == consoleMemberBackend && (!consoleLoginChecked || !consoleMemberUsable(m.User)) {
+			continue
+		}
+		entries = append(entries, m.Backend+":"+m.User+"="+m.Tier)
+	}
+	if len(entries) == 0 {
+		return nil
 	}
 	return []corev1.EnvVar{{Name: a2aTierMembershipEnvVar, Value: strings.Join(entries, ",")}}
 }
@@ -2418,7 +2521,8 @@ var a2aProvisionedStreams = []string{
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
 	"KV_SCHEDULE_THREADS", "KV_NOTIFY_THREADS", "KV_SCHEDULE_PROPOSALS",
-	"KV_EVENT_REPORTS",
+	"KV_EVENT_REPORTS", "KV_SCHEDULED_RUN_STEPS", "KV_EVENT_RUN_STEPS",
+	"KV_user-memory",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2721,6 +2825,19 @@ func a2aAgentJetStreamGrants() []string {
 //     CONSUMER.CREATE and CONSUMER.DELETE for the console's #alerts read.
 //     Its creates are publishes on $KV.EVENT_REPORTS.>.
 //
+//   - KV_SCHEDULED_RUN_STEPS and KV_EVENT_RUN_STEPS, the steps of a
+//     schedule's and an event trigger's finished runs, under the same key
+//     as the run's report and kept as long: the same two verbs, STREAM.INFO
+//     to bind each and DIRECT.GET for one run's record. Their puts are
+//     publishes on $KV.SCHEDULED_RUN_STEPS.> and $KV.EVENT_RUN_STEPS.>. No
+//     consumer verb: a record is read by its key, never listed.
+//
+//   - KV_user-memory, per-user and shared conversational memory notes
+//     (a2a/usermemory): STREAM.INFO to bind it and DIRECT.GET to read one
+//     user's or the shared key. Its creates, updates and purges are
+//     publishes on $KV.user-memory.>. No consumer verb: every read addresses
+//     a known key directly.
+//
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
 // --allow-direct on each `stream add`, and a KV bucket always has it. nats.go
@@ -2808,6 +2925,9 @@ func a2aGatewayJetStreamGrants() []string {
 	kvNotifyThreads := a2aKVStreamPrefix + a2aNotifyThreadsBucket
 	kvScheduleProposals := a2aKVStreamPrefix + a2aScheduleProposalsBucket
 	kvEventReports := a2aKVStreamPrefix + a2aEventReportsBucket
+	kvScheduledRunSteps := a2aKVStreamPrefix + a2aScheduledRunStepsBucket
+	kvEventRunSteps := a2aKVStreamPrefix + a2aEventRunStepsBucket
+	kvUserMemory := a2aKVStreamPrefix + a2aUserMemoryBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>",
@@ -2842,6 +2962,12 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvEventReports + ".>",
 		"$JS.API.CONSUMER.CREATE." + kvEventReports + ".>",
 		"$JS.API.CONSUMER.DELETE." + kvEventReports + ".*",
+		"$JS.API.STREAM.INFO." + kvScheduledRunSteps,
+		"$JS.API.DIRECT.GET." + kvScheduledRunSteps + ".>",
+		"$JS.API.STREAM.INFO." + kvEventRunSteps,
+		"$JS.API.DIRECT.GET." + kvEventRunSteps + ".>",
+		"$JS.API.STREAM.INFO." + kvUserMemory,
+		"$JS.API.DIRECT.GET." + kvUserMemory + ".>",
 	}
 }
 
@@ -3138,6 +3264,7 @@ accounts {
       { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
       { stream: "a2a.cap.reply.>", accounts: [ APP ] }
       { stream: "credential.session.turnreply.>", accounts: [ APP ] }
+      { stream: "tools.session.reply.>", accounts: [ APP ] }
       { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
       { stream: "chat.board", accounts: [ APP ] }
       { stream: "chat.incident", accounts: [ APP ] }
@@ -3147,7 +3274,7 @@ accounts {
       { stream: "_INBOX.console.>", accounts: [ CONSOLE ] }
       { stream: "_INBOX.console-mcp.>", accounts: [ CONSOLE ] }
       { stream: "a2a.console.reply.>", accounts: [ CONSOLE ] }
-    ]
+` + triageWatchersTrustedExportLines(agent) + `    ]
     imports [
       { stream: { account: CONSOLE, subject: "chat.console.*.in" } }
       { stream: { account: CONSOLE, subject: "chat.console.*.confirm" } }
@@ -3156,13 +3283,14 @@ accounts {
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
       { stream: { account: APP, subject: "a2a.cap.verify.*" } }
       { stream: { account: APP, subject: "credential.session.turn.*" } }
+      { stream: { account: APP, subject: "tools.session.ask.*" } }
       { stream: { account: APP, subject: "chat.notify.gchat" } }
       { stream: { account: APP, subject: "chat.notify.slack" } }
       { stream: { account: APP, subject: "chat.notify.teams" } }
       { stream: { account: APP, subject: "chat.notify.console" } }
 ` + a2aInjectNotifyImportLines() + a2aMemoryProjectImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
       { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
-    ]
+` + triageWatchersTrustedImportLines(agent) + `    ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountControl, profiles) + `    ]
   }
@@ -3198,13 +3326,14 @@ accounts {
       { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
       { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
       { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
+      { stream: "tools.session.ask.*", accounts: [ TRUSTED ] }
       { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
       { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
       { stream: "chat.notify.console", accounts: [ TRUSTED ] }
 ` + a2aInjectNotifyExportLines() + a2aMemoryProjectExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
       { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
-    ]
+` + triageWatchersAppExportLines(agent) + `    ]
     imports [
       { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
       { service: { account: TRUSTED, subject: "$JS.API.STREAM.INFO.*" } }
@@ -3224,12 +3353,13 @@ accounts {
       { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
       { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
       { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
+      { stream: { account: TRUSTED, subject: "tools.session.reply.>" } }
       { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
       { stream: { account: TRUSTED, subject: "chat.board" } }
       { stream: { account: TRUSTED, subject: "chat.incident" } }
       { stream: { account: TRUSTED, subject: "_INBOX.bridge.>" } }
       { stream: { account: TRUSTED, subject: "_INBOX.web.>" } }
-    ]
+` + triageWatchersAppImportLines(agent) + `    ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountApp, profiles) + `    ]
   }
@@ -4162,7 +4292,35 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 		})
 	}
 	policy.Spec.Ingress = append(policy.Spec.Ingress, a2aNATSRouteIngress(agent)...)
+	if peer, ok := webConsoleBusPeer(agent); ok {
+		policy.Spec.Ingress = append(policy.Spec.Ingress, networkingv1.NetworkPolicyIngressRule{
+			Ports: []networkingv1.NetworkPolicyPort{
+				{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(a2aNATSClientPort))},
+			},
+			From: []networkingv1.NetworkPolicyPeer{peer},
+		})
+	}
 	return policy
+}
+
+// webConsoleBusPeer is the chart's web console pod as a bus NetworkPolicy
+// peer (#9346): its name label and its release's instance label, in the
+// agent's namespace (a peer with no namespace selector stays in the
+// policy's). Only while spec.integration.console.webConsoleBus is set, which
+// the chart sets while a web console feature that uses the bus is on; it is
+// the first network path from the web console to the bus, and its own rule
+// on the client port alone, so an install without it renders the policy as
+// before. What the pod may do there is its bus identity's grants
+// (webConsoleBusIdentity).
+func webConsoleBusPeer(agent *agentv1alpha1.PlatformAgent) (networkingv1.NetworkPolicyPeer, bool) {
+	in := agent.Spec.Integration
+	if in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == "" {
+		return networkingv1.NetworkPolicyPeer{}, false
+	}
+	return networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+		labelName:     webConsolePodName,
+		labelInstance: in.Console.WebConsoleBus.Instance,
+	}}}, true
 }
 
 // a2aNATSRouteIngress admits the cluster routes: 6222 from the bus's own
@@ -4707,6 +4865,34 @@ $NATS kv info SCHEDULE_PROPOSALS >/dev/null 2>&1 || $NATS kv add SCHEDULE_PROPOS
 # SCHEDULED_REPORTS' for a cut report's JSON escaping, and 64MiB, about
 # 2,500 full-size records.
 $NATS kv info EVENT_REPORTS >/dev/null 2>&1 || $NATS kv add EVENT_REPORTS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=67108864 --max-value-size=262144 --ttl=336h
+
+# SCHEDULED_RUN_STEPS: one record per finished run of a schedule trigger, the
+# run's steps (progress and tool titles, never thinking) and its result, under
+# the same <jobKey>.<taskId> key as its SCHEDULED_REPORTS record, so the
+# console can show a run after TASKS has aged its events out. Written only by
+# the gateway. Its own bucket so the steps never eat the reports' byte budget
+# and an older gateway, which re-puts a report it reads back, never drops
+# them. History 1; the 90-day max age matches SCHEDULED_REPORTS', and a
+# change to one needs the same change to the other. A value is capped at
+# 256KiB, the record's own bound; 1GiB holds about ten thousand records at
+# an assumed 100KB each, not yet measured on a live install.
+$NATS kv info SCHEDULED_RUN_STEPS >/dev/null 2>&1 || $NATS kv add SCHEDULED_RUN_STEPS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=1073741824 --max-value-size=262144 --ttl=2160h
+
+# EVENT_RUN_STEPS: the same record for an event trigger's finished runs,
+# under the same key as its EVENT_REPORTS record. Written only by the
+# gateway. Its own bucket for the reason EVENT_REPORTS has one: both are
+# discard=new, so a burst of event runs fills this one and never refuses a
+# schedule's steps. History 1; the 14-day max age matches EVENT_REPORTS',
+# a value capped at 256KiB, and 256MiB, about 2,500 records at 100KB.
+$NATS kv info EVENT_RUN_STEPS >/dev/null 2>&1 || $NATS kv add EVENT_RUN_STEPS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --max-value-size=262144 --ttl=336h
+
+# user-memory: per-user and shared conversational memory notes for the
+# gateway's file-mode memory store (a2a/usermemory). Read and written only
+# by the gateway; session pods and profile workers hold no grant on it.
+# History 1; no TTL (memory persists until a user forgets it). A value is
+# capped at 64KiB (one user's note record, or the shared record), and 64MiB
+# holds over a thousand full-size records.
+$NATS kv info ` + a2aUserMemoryBucket + ` >/dev/null 2>&1 || $NATS kv add ` + a2aUserMemoryBucket + ` --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=` + strconv.Itoa(a2aUserMemoryMaxBucketBytes) + ` --max-value-size=` + strconv.Itoa(a2aUserMemoryMaxValueBytes) + `
 
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and
@@ -7850,6 +8036,23 @@ func a2aGatewayProxyEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	return out
 }
 
+// resolveA2AMemoryMode maps the PlatformAgent's resolved memory provider to
+// the gateway's A2A_MEMORY_MODE value: "off" when memory is disabled
+// (spec.harness.memory.provider: "none", which resolveMemoryProvider
+// translates to ""), "hindsight" when Hindsight-backed, and "file" otherwise
+// (including the default "multiuser_memory").
+func resolveA2AMemoryMode(agent *agentv1alpha1.PlatformAgent) string {
+	provider := resolveMemoryProvider(agent)
+	switch {
+	case provider == "":
+		return a2aMemoryModeOff
+	case memoryProviderIsHindsightBacked(provider):
+		return a2aMemoryModeHindsight
+	default:
+		return a2aMemoryModeFile
+	}
+}
+
 // buildA2AGatewayDeployment renders the A2A gateway (the chatops gateway of
 // docs/designs/spec-chatops-gateway.md). Which chat backends it starts are
 // the install's: the Google Chat env and relay token when a2aChatArmed, the
@@ -8164,6 +8367,12 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if consoleEnv, _ := a2aConsoleIdentityEnv(agent); consoleEnv != nil {
 		env = append(env, consoleEnv...)
 	}
+	// The gateway's conversational memory mode, derived from
+	// spec.harness.memory.provider (resolveA2AMemoryMode): "off" when memory
+	// is disabled ("none"), "hindsight" when Hindsight-backed, and "file"
+	// otherwise (the default "multiuser_memory"). Rendered explicitly at
+	// every value so the gateway Deployment states which store is armed.
+	env = append(env, corev1.EnvVar{Name: a2aMemoryModeEnvVar, Value: resolveA2AMemoryMode(agent)})
 	// The Hindsight endpoint, only on an install whose memory provider is
 	// Hindsight-backed (memoryProviderIsHindsightBacked, the chart's own test
 	// for deploying Hindsight): the gateway recalls and retains per-user
@@ -8343,6 +8552,11 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if runClaimsDecide(agent).on {
 		env = append(env, corev1.EnvVar{Name: a2aMintRunClaimsEnvVar, Value: "true"})
 	}
+	// The watchers' event kinds and thread sources
+	// (spec.harness.tuning.triage.watcherSubmit), only while the field is
+	// on: absent otherwise, so an install that leaves it off renders the
+	// gateway it had.
+	env = append(env, triageWatchersGatewayEnv(agent)...)
 	// The session pod's RuntimeClass (spec.harness.experimental.shellSandbox.runtimeClassName),
 	// only when set: an install that leaves it out renders the gateway it had,
 	// so an operator upgrade doesn't roll the gateway when no runtime class is
@@ -8540,6 +8754,10 @@ type a2aProvisionState struct {
 	// for, and busWalkRequeue how soon it reads its gate again (#8031).
 	busVersion     a2aBusVersionState
 	busWalkRequeue time.Duration
+	// keyRotation is the capability-signing key's rotation, for
+	// A2AKeyRotating and the requeue: its message is empty when none is in
+	// flight.
+	keyRotation a2aKeyRotationState
 	// provisionRetrying is the A2AProvisionRetrying message while the
 	// current provision Job has failed pods and has neither completed nor
 	// given up, "" otherwise. The Job retries up to its backoffLimit before
@@ -8886,12 +9104,13 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
 	// Before the gateway, which mounts its seed, and the verifier, which is
-	// rendered with its public half (and a rotation's second key, when the
-	// Secret holds one).
-	capSigningKeys, err := r.a2aCapSigningVerifierKeys(ctx, agent)
+	// rendered with its public half, or both halves while a rotation
+	// overlaps two keys (platformagent_a2a_keyrotation.go).
+	capSigning, err := r.reconcileA2AKeyRotation(ctx, agent, a2aCapSigningRotation)
 	if err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A capability-signing key: %w", err)
 	}
+	state.keyRotation = capSigning
 
 	// Before the config and every client: the server mounts the serving pair
 	// and each client mounts the bundle, and a pod started against a Secret
@@ -9144,7 +9363,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// carries the reasoning. Applied before the Job rather than after it because
 	// ordering inside one reconcile buys nothing here: the Job takes seconds
 	// to schedule and complete either way.
-	if err := r.reconcileA2AVerifier(ctx, agent, capSigningKeys); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, capSigning.list); err != nil {
 		return state, err
 	}
 

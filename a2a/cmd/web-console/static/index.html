@@ -4951,7 +4951,8 @@
       // properties, so it doesn't depend on the reader's browser's Unicode
       // tables and parses in every browser (#9316). A test pins it to the Go set
       // over every code point.
-      const LABEL_IGNORABLE = /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
+      const LABEL_IGNORABLE =
+        /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
 
       // linkLabelMisnamesHost: whether a link's label (escaped text) names an
       // http(s) URL whose host isn't the target's (escaped href), the check the
@@ -4967,7 +4968,11 @@
         // "//"): text the check can't read safely either way
         // (chattext.unsafeClaim).
         if (/[\u202A-\u202E\u2066-\u2069]/u.test(label)) return true;
-        if (/[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) && /http|ptth|\/\//i.test(shown)) return true;
+        if (
+          /[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) &&
+          /http|ptth|\/\//i.test(shown)
+        )
+          return true;
         const claims = shown.match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
         if (!claims) return false;
         let dest;
@@ -5017,9 +5022,15 @@
           (m0, label, href) => {
             // The check reads the label as written: a code span in it is put
             // back first, so a URL in backticks is a claim like any other.
-            const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
+            const written = label.replace(
+              /\u0000(\d+)\u0000/g,
+              (m1, i) => codeSpans[Number(i)],
+            );
             if (linkLabelMisnamesHost(written, href)) return m0;
-            const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+            const shown = label.replace(
+              /\*\*([^*\n]+)\*\*/g,
+              "<strong>$1</strong>",
+            );
             anchors.push(
               `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
             );
@@ -5041,7 +5052,10 @@
               ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
               : m0,
         );
-        html = html.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
+        html = html.replace(
+          /\u0001(\d+)\u0001/g,
+          (m0, i) => anchors[Number(i)],
+        );
         html = html.replace(
           /\u0000(\d+)\u0000/g,
           (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
@@ -6686,9 +6700,9 @@
                   if (shortenClusterProfileHandle(h) === handle) return true;
                   return Boolean(
                     !hostProj &&
-                      a.cluster &&
-                      targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
-                      h.endsWith(`-${targetCluster}`),
+                    a.cluster &&
+                    targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
+                    h.endsWith(`-${targetCluster}`),
                   );
                 });
                 if (byShortened.length === 1) {
@@ -7317,6 +7331,24 @@
         }
       }
 
+      // Where this console's turns go, from /api/status's door: "gateway"
+      // with webConsole.gatewayTurns on, else "agent-api". Parts of the page
+      // that change with it push a hook onto consoleDoorHooks; the first
+      // status can arrive after the first draw, so each hook redraws.
+      let consoleDoor = "agent-api";
+      const consoleDoorHooks = [];
+
+      function gatewayDoor() {
+        return consoleDoor === "gateway";
+      }
+
+      function setConsoleDoor(name) {
+        const next = name === "gateway" ? "gateway" : "agent-api";
+        if (next === consoleDoor) return;
+        consoleDoor = next;
+        for (const hook of consoleDoorHooks) hook();
+      }
+
       // "Sign out" ends the ingress gateway's session at the address the
       // install set (webConsole.gateway.signOutUrl): a path that starts with
       // one slash, or an https URL, with no dollar sign. The https URL's host
@@ -7357,6 +7389,7 @@
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          setConsoleDoor(data.door);
           showSignOut(data.sign_out_url);
           badge.title = data.agent ? data.agent.detail : "";
           if (data.agent && data.agent.healthy) {
@@ -7763,6 +7796,11 @@
           name: "upgrade-readiness-brief",
           cat: "lifecycle",
           desc: "Produces a pre-upgrade readiness brief covering deprecated APIs, PDBs and addon compatibility.",
+        },
+        {
+          name: "upgrade-preflight-check",
+          cat: "lifecycle",
+          desc: "Runs server-side GKE upgrade preflight checks via GKE OneMCP, verifies findings against live workloads, and hands off declarative fixes to submit-suggestion.",
         },
         {
           name: "decision-memory",
@@ -10177,7 +10215,7 @@
         <p class="about-caption" style="margin:0 0 10px;">This install is owned by ${owner}.</p>
         ${patchesCard}
         ${upgradeCardsHtml}
-        <p class="about-caption" style="margin-top:6px;">Before upgrading: read the release notes for breaking changes, and see <a href="https://gke-labs.github.io/kube-agents/deploy/rollback/" target="_blank" rel="noopener">Rolling back a release &nearr;</a>.</p>`;
+        <p class="about-caption" style="margin-top:6px;">Before upgrading: read the release notes for breaking changes, and see <a href="https://kubeagents.dev/deploy/rollback/" target="_blank" rel="noopener">Rolling back a release &nearr;</a>.</p>`;
         const ask = $("upgrade-ask-btn");
         if (ask)
           ask.addEventListener("click", () => {

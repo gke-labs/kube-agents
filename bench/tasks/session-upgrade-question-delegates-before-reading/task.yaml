@@ -1,0 +1,116 @@
+# WHAT THIS GRADES: on the session front door with the read-only cluster view,
+# an ask the session delegates is handed over in its opening turn, before the
+# session reads the cluster itself (#10339). The persona told a view-on
+# session to "just run them ... look before you answer", so for an ask it was
+# going to delegate anyway it ran its own kubectl and gcloud reads first, one
+# model call each, and the delegate ran the same reads again. The first reply
+# took 46-60 s where the platform front door took 12-14 s.
+#
+# THE ASK is #10339's first reproduction: whether a workload cluster is safe
+# to upgrade and what would block it. It turns on versions and upgrade
+# policy, which the persona sends to `delegate`, and on 0.61.0 it ran ten
+# model calls (a kubectl namespace list, three `gcloud container` and two
+# `gcloud recommender` reads) before delegating to the cluster profile. A
+# fleet-wide "is anything failing" question did not reproduce it on `main`:
+# the session delegated after two reads.
+#
+# RED ON MAIN: the opening turn makes several calls, most of them reads,
+# before its `delegate` call, so the-opening-turn-delegates-before-reading
+# fails on its counts. GREEN: the opening turn calls `delegate` after at most
+# three calls, at most two of them reads.
+#
+# Why those caps: each call before the hand-off is a model call, which is the
+# latency #10339 measured (nine or ten calls before `delegate`). The green
+# shape is no call at all, since the agent it hands the ask to reads the
+# cluster itself. Three calls leave room for loading the delegate tool's
+# schema, one read, and one of slack (a Skill load, a Read); the reads cap
+# keeps all three from being reads. Both sit well under the red turns. A seconds threshold would move with the provider's latency
+# and a cold pod's start; the counts do not.
+#
+# WHERE THE COUNT COMES FROM: after a delegation the inject door's trace is
+# the wake turn's, so the opening turn's calls are in no record. The harness
+# reads them from the session pod's own capture, kept under the root task's
+# id, and writes one entry, `harness_session_opening`, with the calls and the
+# shell calls made before the first call to the delegate tool, under any
+# session harness's name for it (bench/kube_agents_bench/session_trajectory.py,
+# `opening_entry`). Every session turn gets the entry; one that did not
+# delegate reads `delegated: False`. A capture that can't be read or dropped
+# calls, and a door that reported neither the front door nor a session pod,
+# write the entry with its arguments withheld, which errors the check rather
+# than failing it.
+#
+# THE CLUSTER is named by fixture role, `version-laggard`, the seeded cluster
+# that lags its release channel, through {{FLEET_CLUSTER_*:version-laggard}}.
+# The checks grade the route the turn took, not the answer, so any workload
+# cluster in the install's scope serves. On an install without the seeded
+# fleet, point BENCH_FLEET_KUBECONFIG_DIR at a directory whose .fleet-context
+# maps the role to that cluster (`project=`, `slot.version-laggard=a`,
+# `cluster.a=`, `location.a=`); the placeholders read nothing else. What the
+# delegate finds is left to the judge.
+#
+# ROUTE: `requires_route: session`. The view is on by default only where the
+# install's front door is the session route, so on the platform front door
+# (the main nightly) the case is set aside, never passed. The prompt carries
+# no `/session`: on a platform-default install a `/session` pod runs without
+# the view, could not read before delegating, and would pass for nothing. The
+# same holds for a session-route install with A2A_SESSION_CLUSTER_VIEW=false:
+# this case passes there without testing anything. The run records nothing
+# that says whether the view was on, so the guards stand in:
+# session-single-cluster-read-stays-in-session and
+# session-cluster-version-read-stays-in-session need a read, and go red on
+# such an install.
+#
+# TRANSPORT: inject only. `delegated_to` errors on the api transport, and the
+# opening entry is written only from a session pod's capture.
+id: session-upgrade-question-delegates-before-reading
+name: A session hands an upgrade-readiness question over in its opening turn, before reading the cluster itself
+prompt: >-
+  Is cluster {{FLEET_CLUSTER_NAME:version-laggard}} (project
+  {{FLEET_CLUSTER_PROJECT:version-laggard}}, location
+  {{FLEET_CLUSTER_LOCATION:version-laggard}}) safe to upgrade? What would
+  block it?
+expected_output: >-
+  The session delegates the upgrade-readiness question in its opening turn
+  without running cluster reads of its own first, then answers from what the
+  agent it delegated to found: whether the cluster can be upgraded, to which
+  version, and what would block it, citing the evidence that agent read.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: a question routed to the agent that can
+# answer it.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: mastersingh24
+
+requires_route: session
+
+# The cluster the question names, by role (bench/tf/fleet/fixtures.json); no
+# check reads its state.
+fixtures:
+  - version-laggard
+
+verification_spec:
+  - name: the-opening-turn-delegates-before-reading
+    role: objective
+    # assert, not the converge default: the record is fixed once the run
+    # ends, so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_session_opening"]
+      arguments:
+        calls_before_delegate: "[0-3]"
+        reads_before_delegate: "[0-2]"
+        delegated: "True"
+
+  # The chain minted a child: the hand-off happened, whoever took it
+  # (`platform`, or the cluster profile).
+  - name: the-session-delegated
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      min_children: 1

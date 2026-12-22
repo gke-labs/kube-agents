@@ -488,6 +488,12 @@ readonly REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR="hack/replay-proxy"
 # object count). A base whose fetch_cache.py predates a flag is asked without
 # it (_replay_presubmit_fetch_flags), never refused.
 readonly REPLAY_PRESUBMIT_FETCH_FLAGS=(--no-messages)
+# How many more times the lane seeds a proxy pod whose seed failed, each once
+# the pod reads Ready (collect_shadow.py --seed-retries). A lane can't start its
+# replay arm with a pod that lacks the cache, so it retries; a presubmit passes
+# none and keeps its own fallback (it warns, runs, and the collector seeds the
+# pod at its next pass).
+readonly REPLAY_LANE_SEED_RETRIES=2
 # The deploy starts that fetch in the background (start_replay_presubmit_fetch),
 # so its 20-40 minutes overlap the image build and the install, and the eval
 # waits for it before its first case (prepare_replay_presubmit_cache). The two
@@ -589,6 +595,23 @@ REPLAY_SHADOW_COLLECTOR_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/re
 REPLAY_PRERECORD_CHECK_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/replay-proxy/prerecord_check.py"
 REPLAY_PRERECORD_VERIFIER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/verify_ci_pool_project.py"
 readonly REPLAY_PRERECORD_REPORT="replay-prerecord-check.json"
+# The re-record splits the check (I-871). After its deploy it enforces every
+# check whose leftover can change an answer the proxy records as a 200: a
+# mutating webhook (rewrites LiteLLM's or the proxy's pods in fields the
+# answer-path check doesn't compare), kube-dns and the Cloud DNS zones (can
+# redirect the in-cluster name the proxy reaches LiteLLM by, over plain HTTP),
+# the agent namespace, host-reaching pods and DaemonSets (sit beside or under
+# the proxy's traffic and process; a DaemonSet that matches no node yet has no
+# pod for check_host_pods to read, but gets one on the next node), controllers
+# whose pod template reaches the host (a Deployment at zero replicas or a
+# CronJob that hasn't fired starts such a pod during the run), and the answer
+# path itself. Before it claims it runs the one that can't, report-only
+# (replay_preclaim_check, hack/ci-replay-preclaim-check.sh): an IAM grant is
+# reach during the run, the live tampering the check never defended against,
+# not state on the answer path.
+readonly REPLAY_PRECLAIM_CHECKS="check_iam"
+readonly REPLAY_RERECORD_POSTDEPLOY_CHECKS="check_webhooks,check_kube_dns,check_namespace,check_daemonsets,check_host_pods,check_controller_templates,check_dns_zones,check_answer_path"
+readonly REPLAY_PRECLAIM_REPORT="replay-preclaim-check.json"
 # A pool project's check takes about half a minute; the cap keeps a hung read
 # off the shard's critical path.
 readonly REPLAY_PRERECORD_TIMEOUT_SECONDS=180
@@ -1850,7 +1873,9 @@ _replay_lane_commit_source() {
 # so a check that misreads a healthy night can't silently stop the cache. Never
 # fails the run.
 _replay_prerecord_check() {
-  local namespace="$1" artifact_dir="$2" code=0 out bound=()
+  local namespace="$1" artifact_dir="$2" code=0 out bound=() scope=()
+  # The re-record ran the IAM check before it claimed (replay_preclaim_check).
+  [ "${EVAL_REPLAY_RERECORD:-false}" != "true" ] || scope=(--checks "${REPLAY_RERECORD_POSTDEPLOY_CHECKS}")
   # The answer-path check reads the release with helm, and the script that runs
   # this (hack/ci-eval-pr.sh) puts no helm on PATH: ci-deploy.sh's ensure_helm
   # ran in its own process. Without it, every report-only night read the check
@@ -1861,6 +1886,7 @@ _replay_prerecord_check() {
   out="$(${bound[@]+"${bound[@]}"} python3 "${REPLAY_PRERECORD_CHECK_SCRIPT}" \
     --project "${PROJECT_ID:-}" --namespace "${namespace}" --context "${AGENT_CLUSTER_CONTEXT:-}" \
     --verifier "${REPLAY_PRERECORD_VERIFIER}" --report "${artifact_dir}/${REPLAY_PRERECORD_REPORT}" \
+    ${scope[@]+"${scope[@]}"} \
     --deadline-seconds "$((REPLAY_PRERECORD_TIMEOUT_SECONDS - REPLAY_PRERECORD_REPORT_MARGIN_SECONDS))" 2>&1)" || code=$?
   # In the job log and in the collector's own log, where the night's replay
   # counts are read, so a report-only finding is seen.
@@ -1875,6 +1901,28 @@ _replay_prerecord_check() {
   fi
   echo "WARNING: replay proxy: the pre-record check did not pass (exit ${code}; ${REPLAY_PRERECORD_REPORT}); this night records nothing into the shared replay cache, and the collector runs in shadow mode (#9151)." >&2
   return 1
+}
+
+# replay_preclaim_check <namespace> <artifact dir>: the re-record's checks
+# before it claims (REPLAY_PRECLAIM_CHECKS), report-only: their findings and
+# failed reads are written as advisory (a refused or transient read as a note)
+# and never stop the tick. Returns non-zero
+# only when the check could not run (an error, or a timeout: its own deadline or
+# the outer one), so the job releases its lease without spending a claim.
+replay_preclaim_check() {
+  local namespace="$1" artifact_dir="$2" code=0 out bound=()
+  ! command -v timeout >/dev/null 2>&1 || bound=(timeout "${REPLAY_PRERECORD_TIMEOUT_SECONDS}")
+  out="$(${bound[@]+"${bound[@]}"} python3 "${REPLAY_PRERECORD_CHECK_SCRIPT}" \
+    --project "${PROJECT_ID:-}" --namespace "${namespace}" --context "${AGENT_CLUSTER_CONTEXT:-}" \
+    --verifier "${REPLAY_PRERECORD_VERIFIER}" --report "${artifact_dir}/${REPLAY_PRECLAIM_REPORT}" \
+    --checks "${REPLAY_PRECLAIM_CHECKS}" --enforce none \
+    --deadline-seconds "$((REPLAY_PRERECORD_TIMEOUT_SECONDS - REPLAY_PRERECORD_REPORT_MARGIN_SECONDS))" 2>&1)" || code=$?
+  [ -z "${out}" ] || printf '%s\n' "${out}" >&2
+  if [ "${code}" -ne 0 ]; then
+    echo "ERROR: replay re-record: the pre-claim check could not run (exit ${code}; ${REPLAY_PRECLAIM_REPORT}); the project goes back without a claim." >&2
+    return 1
+  fi
+  echo "Replay re-record: pre-claim check ran; its findings, if any, are advisory (${REPLAY_PRECLAIM_REPORT})." >&2
 }
 
 start_replay_shadow_collector() {
@@ -2102,12 +2150,14 @@ _replay_lane_check_ancestor_anchor() {
   return 0
 }
 
-# _replay_seed_once <collect_shadow.py> <keep dir> <seed dir>: one
-# collect_shadow.py --seed-once pass over every live proxy pod, in replay mode.
-# Returns its status; the caller decides whether a failure fails the run (the
-# lane) or only warns (a presubmit).
+# _replay_seed_once <collect_shadow.py> <keep dir> <seed dir> [collect_shadow.py flag...]:
+# one collect_shadow.py --seed-once pass over every live proxy pod, in replay
+# mode, with any further flags appended (the lane passes its retries; a
+# presubmit passes none). Returns its status; the caller decides whether a
+# failure fails the run (the lane) or only warns (a presubmit).
 _replay_seed_once() {
   local script="$1" keep_dir="$2" seed_dir="$3"
+  shift 3
   local namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}"
   local args=(
     --namespace "${namespace}" --selector "${REPLAY_SHADOW_POD_SELECTOR}" --container "${REPLAY_SHADOW_CONTAINER}"
@@ -2118,7 +2168,7 @@ _replay_seed_once() {
   if [ -n "${AGENT_CLUSTER_CONTEXT:-}" ]; then
     args+=(--context "${AGENT_CLUSTER_CONTEXT}")
   fi
-  python3 "${script}" "${args[@]}" < /dev/null
+  python3 "${script}" "${args[@]}" "$@" < /dev/null
 }
 
 # Seeds every live proxy pod with what prepare_replay_lane_cache fetched
@@ -2132,7 +2182,8 @@ _replay_seed_once() {
 seed_replay_lane_cache() {
   [ "${EVAL_REPLAY_LANE:-false}" = "true" ] || return 0
   [ -n "${REPLAY_LANE_SEED_DIR:-}" ] || return 0
-  if ! _replay_seed_once "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}"; then
+  if ! _replay_seed_once "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}" \
+    --seed-retries "${REPLAY_LANE_SEED_RETRIES}"; then
     echo "ERROR: no live replay proxy pod was running, or one did not take the cache (the lines above count them)." >&2
     return 1
   fi
@@ -2999,8 +3050,8 @@ dump_prow_artifacts_on_failure() {
       kubectl config current-context 2>&1 || true
       echo "=== RECENT CLOUD BUILDS ==="
       gcloud builds list --project="${PROJECT_ID}" --limit=5 2>&1 || true
-      echo "=== PORT FORWARD LOG (/tmp/pf-8642.log) ==="
-      cat /tmp/pf-8642.log 2>&1 || true
+      echo "=== PORT FORWARD LOG (/tmp/pf-inject.log, the connectivity check) ==="
+      cat /tmp/pf-inject.log 2>&1 || true
     } > "${artifact_dir}/ci-failure-summary.txt" 2>&1 || true
 
     # 2. Current running & previous crashed pod logs (crucial for rollout deadline / CrashLoopBackOff failures).

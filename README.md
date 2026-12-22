@@ -1,26 +1,26 @@
 # 🧭 kube-agents — The Kubernetes Agentic Harness
 
-**Stop driving your clusters. Start delegating them.**
+**Read-only in your clusters, delivering reviewed GitOps changes with opt-in post-merge verification.**
 
-`kube-agents` replaces the traditional imperative DevOps presentation layer — `kubectl`, `gcloud`, the Google Cloud Console — with autonomous, proactive AI agents that manage your Kubernetes/GKE infrastructure, enforce multi-tenant governance, and continuously audit security posture. Instead of you reacting to pages and typing commands, a **Platform Agent** watches your fleet around the clock, opens pull requests with fixes, and reports to you in chat.
+`kube-agents` runs inside your GKE environment alongside coding agents. It turns routine changes into reviewed GitOps pull requests (with opt-in post-merge health checks for supported change classes), runs scheduled fleet audits across security, reliability, capacity, and upgrade readiness, and answers developer questions in chat.
 
-| Traditional Ops                              | With `kube-agents`                                                                                           |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| Reactive, manual toil (`kubectl` + runbooks) | Proactive, intent-driven operations                                                                          |
-| Drift discovered during incidents            | Scheduled compliance & blueprint audits ([autonomous watchdogs](agents/platform/cron/jobs.json))             |
-| Hand-rolled RBAC and tenancy reviews         | Automated RBAC & boundary enforcement, [credential isolation by design](docs/credential-isolation-design.md) |
-| Patch Tuesdays and CVE spreadsheets          | Daily vulnerability & patch scans with staggered rollout orchestration                                       |
-| One human, one terminal                      | ChatOps with the agent over Google Chat, Slack & Microsoft Teams                                             |
+| Traditional Ops                             | With `kube-agents`                                                                                           |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Manual change checks and slow review queues | Reviewed GitOps PRs with opt-in post-merge health checks on supported changes                                |
+| Drift discovered during incidents           | Scheduled compliance & fleet audits ([autonomous watchdogs](agents/platform/cron/jobs.json))                 |
+| Hand-rolled RBAC and tenancy reviews        | Automated RBAC & boundary enforcement, [credential isolation by design](docs/credential-isolation-design.md) |
+| Patch Tuesdays and CVE spreadsheets         | Weekly upgrade & patch-readiness audits (daily patching on the roadmap)                                      |
+| One human, one terminal                     | ChatOps with the agent over Google Chat, Slack & Microsoft Teams                                             |
 
-📗 **Full documentation: [gke-labs.github.io/kube-agents](https://gke-labs.github.io/kube-agents/)**
+📗 **Full documentation: [kubeagents.dev](https://kubeagents.dev/)**
 
-[![An SRE types "@kube-agents run a full self-health check across the fleet" into a Google Chat room. The agent replies in a thread and streams its report back section by section: fleet and cluster state, agent and sidecar health, the active cron audit schedule, and a closing summary of warnings and failures.](.github/assets/chat-demo.webp)](https://gke-labs.github.io/kube-agents/)
+[![An SRE types "@kube-agents run a full self-health check across the fleet" into a Google Chat room. The agent replies in a thread and streams its report back section by section: fleet and cluster state, agent and sidecar health, the active cron audit schedule, and a closing summary of warnings and failures.](.github/assets/chat-demo.webp)](https://kubeagents.dev/)
 
-_An SRE asks for a fleet self-health check; the agent answers in the thread. An illustrative replay — the names and figures are examples. It runs live at the top of the [documentation site](https://gke-labs.github.io/kube-agents/)._
+_An SRE asks for a fleet self-health check; the agent answers in the thread. An illustrative replay — the names and figures are examples. It runs live at the top of the [documentation site](https://kubeagents.dev/)._
 
 ## 💬 Five things to ask it
 
-The list lives on the documentation site: [First prompts](https://gke-labs.github.io/kube-agents/install/first-prompts/) gives the first message to send a new install, what a healthy answer looks like, and five things to ask it next.
+The list lives on the documentation site: [First prompts](https://kubeagents.dev/install/first-prompts/) gives the first message to send a new install, what a healthy answer looks like, and five things to ask it next.
 
 ---
 
@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSI
 
 _Substitute `<RELEASE_VERSION>` with the desired version tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (for example, `0.4.0`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later)._
 
-This interactive installer (recommended for initial setup) guides you through GCP authentication, project selection, GKE cluster setup (Autopilot or Standard), chat integrations (Google Chat & Slack), and LLM model provider credentials. Sensible defaults are detected from your `gcloud` context, requiring minimal input. Microsoft Teams is turned on after the install: see [Microsoft Teams app setup](https://gke-labs.github.io/kube-agents/install/teams-app/).
+This interactive installer (recommended for initial setup) guides you through GCP authentication, project selection, GKE cluster setup (Autopilot or Standard), chat integrations (Google Chat & Slack), and LLM model provider credentials. Sensible defaults are detected from your `gcloud` context, requiring minimal input. Microsoft Teams is turned on after the install: see [Microsoft Teams app setup](https://kubeagents.dev/install/teams-app/).
 
 ### 🤖 AI Agent & Automation Usage
 
@@ -75,7 +75,7 @@ cd kube-agents-<RELEASE_VERSION>
 cd terraform/examples/full-install && ./lifecycle.sh apply
 ```
 
-Both paths run the same engine: `terraform/examples/full-install` provisions every GCP resource and installs the Helm chart that owns every Kubernetes one, end to end and idempotently. `./uninstall.sh` (or `lifecycle.sh destroy`) reverses it. See the [quick start](https://gke-labs.github.io/kube-agents/install/quickstart-gke/) for the walkthrough, or [INSTALL.md](INSTALL.md) for manual and local-development paths.
+Both paths run the same engine: `terraform/examples/full-install` provisions every GCP resource and installs the Helm chart that owns every Kubernetes one, end to end and idempotently. `./uninstall.sh` (or `lifecycle.sh destroy`) reverses it. See the [quick start](https://kubeagents.dev/install/quickstart-gke/) for the walkthrough, or [INSTALL.md](INSTALL.md) for manual and local-development paths.
 
 ---
 
@@ -85,18 +85,18 @@ The harness runs co-located agents in a single operator-deployed pod: the **Plan
 
 - 🧬 **A persona** — [`agents/platform/SOUL.md`](agents/platform/SOUL.md) defines its identity, its _Automation First_ rule (no manual cluster mutations; changes flow through declarative, PR-based workflows), and its _Least Privilege_ constraint.
 - 📚 **Governance playbooks** — SOPs in [`agents/platform/governance/`](agents/platform/governance/) covering compliance and security audits, fleet consistency drift, cost analysis, stockout prevention, and security patch orchestration.
-- 🛠️ **Skills** — task-focused `SKILL.md` bundles under [`agents/platform/skills/`](agents/platform/skills/): cluster creation, app onboarding, cost analysis, backup & DR, and manifest generation. Single-cluster runtime skills — workload troubleshooting, observability, autoscaling, storage — belong to the Cluster Agent in [`agents/cluster/skills/`](agents/cluster/skills/). See the [skill catalog](https://gke-labs.github.io/kube-agents/skills/).
-- ⏰ **Autonomous watchdogs** — cron-driven governance jobs in [`agents/platform/cron/jobs.json`](agents/platform/cron/jobs.json) that keep the fleet honest without human prompting. Ticking belongs to the Planning Agent's gateway, the only running one, so a job on its roster advances the Platform Agent's schedule once a minute. See [proactive autonomy](https://gke-labs.github.io/kube-agents/overview/proactive-autonomy/).
+- 🛠️ **Skills** — task-focused `SKILL.md` bundles under [`agents/platform/skills/`](agents/platform/skills/): cluster creation, app onboarding, cost analysis, backup & DR, and manifest generation. Single-cluster runtime skills — workload troubleshooting, observability, autoscaling, storage — belong to the Cluster Agent in [`agents/cluster/skills/`](agents/cluster/skills/). See the [skill catalog](https://kubeagents.dev/skills/).
+- ⏰ **Autonomous watchdogs** — cron-driven governance jobs in [`agents/platform/cron/jobs.json`](agents/platform/cron/jobs.json) that keep the fleet honest without human prompting. Ticking belongs to the Planning Agent's gateway, the only running one, so a job on its roster advances the Platform Agent's schedule once a minute. See [proactive autonomy](https://kubeagents.dev/overview/proactive-autonomy/).
 
 The runtime is built on the Hermes agent framework and wires in MCP servers for platform control and GKE's hosted MCP endpoint, so the agent speaks to your clusters through structured tools rather than raw shell access.
 
-For three scenarios from trigger to pull request (a scheduled audit, a crash loop alert, and a chat question), see [A day with kube-agents](https://gke-labs.github.io/kube-agents/overview/day-in-the-life/).
+For end-to-end scenarios from trigger to pull request (a post-merge verified disruption-budget fix, a scheduled audit, a crash loop alert, and a chat question), see [A day with kube-agents](https://kubeagents.dev/overview/day-in-the-life/).
 
 ---
 
 ## 🧰 Capabilities
 
-The Platform Agent runs these audits on a schedule and posts each report to chat. Each skill is a procedure that the Platform Agent or a Cluster Agent loads when a request or an audit needs it. The [skill catalog](https://gke-labs.github.io/kube-agents/skills/) describes each skill, and the [cron job reference](https://gke-labs.github.io/kube-agents/reference/cron-jobs/) lists every scheduled job.
+The Platform Agent runs these audits on a schedule and posts each report to chat. Each skill is a procedure that the Platform Agent or a Cluster Agent loads when a request or an audit needs it. The [skill catalog](https://kubeagents.dev/skills/) describes each skill, and the [cron job reference](https://kubeagents.dev/reference/cron-jobs/) lists every scheduled job.
 
 <!-- BEGIN GENERATED: capabilities -->
 <!-- Regenerate with: make docs-generate -- do not edit by hand. -->
@@ -128,7 +128,7 @@ The Platform Agent runs these audits on a schedule and posts each report to chat
 | Networking and storage | `gcp-networking-fabric-audit`, `gke-networking`, `gke-service-networking`, `gke-storage` |
 | AI and inference | `gke-ai-troubleshooting-handle-disruption-gpu-tpu`, `gke-ai-troubleshooting-jobset-interruption`, `gke-ai-troubleshooting-node-unresponsive-timeout`, `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring`, `gke-ai-troubleshooting-tpu-metrics-monitoring`, `gke-ai-troubleshooting-tpu-mxla-hang`, `gke-ai-troubleshooting-tpu-partition-overlap`, `gke-ai-troubleshooting-tpu-performance-degradation`, `gke-ai-troubleshooting-tpu-reservation-stockout`, `gke-ai-troubleshooting-tpu-slice-mig-stuck-updating`, `gke-ai-troubleshooting-tpu-vbar-oom`, `gke-ai-troubleshooting-tpu-vm-repair-stuck`, `gke-golden-path`, `gke-inference` |
 | Observability | `gke-alert-configuration`, `gke-basics`, `gke-observability`, `kube-agents-observability` |
-| Reliability | `fleet-upgrade-verification`, `gke-reliability`, `gke-upgrades`, `topology-drift`, `upgrade-readiness-brief` |
+| Reliability | `fleet-upgrade-verification`, `gke-reliability`, `gke-upgrades`, `topology-drift`, `upgrade-preflight-check`, `upgrade-readiness-brief` |
 | Manifests and remediation | `gcp-config-connector`, `gcp-terraform`, `gitops-helm-chart`, `gke-manifest-generation`, `submit-suggestion` |
 | Meta | `alert-history`, `chat-delivery`, `cron-runs`, `decision-memory`, `first-run-report`, `fleet-audit`, `fleet-audit-reports`, `github-issue-resolver`, `inspect-repository`, `kube-agents-feedback`, `pr-conversation`, `version-control` |
 | Cluster Agent (per-cluster runtime) | `gke-load-bearing-change`, `gke-observability`, `gke-reliability`, `gke-rightsizing-checks`, `gke-stall-detection`, `gke-storage`, `gke-workload-scaling`, `gke-workload-security`, `gke-workload-troubleshooting`, `pod-container-creating`, `pod-crashloop-oom`, `pod-pending-scheduling`, `service-connectivity`, `topology-drift`, `workload-triage-scan` |
@@ -149,7 +149,7 @@ The Platform Agent runs these audits on a schedule and posts each report to chat
 - **Kernel-level sandboxing** — model-executing workloads (`<agent>-shell`, `AgentProfile` workers, and A2A session pods) run under a gVisor RuntimeClass (GKE Sandbox) by default; `--enable-gvisor=false` opts out.
 - **GitOps-only mutations** — infrastructure changes are proposed as pull requests for human review.
 
-Exactly what is _enforced_ on which plane — Kubernetes RBAC, GCP IAM, and the GitOps path each answer differently — is set out in [Security & IAM](https://gke-labs.github.io/kube-agents/reference/security-and-iam/#what-the-agent-can-and-cannot-do). Read that before granting the agent access to a production project.
+Exactly what is _enforced_ on which plane — Kubernetes RBAC, GCP IAM, and the GitOps path each answer differently — is set out in [Security & IAM](https://kubeagents.dev/reference/security-and-iam/#what-the-agent-can-and-cannot-do). Read that before granting the agent access to a production project.
 
 ---
 
@@ -189,7 +189,7 @@ flowchart TB
     POD -->|PR-based changes| GH
 ```
 
-Walkthrough: [Architecture](https://gke-labs.github.io/kube-agents/overview/architecture/). The [`k8s-operator/`](k8s-operator/) reconciles `PlatformAgent` custom resources into the sandboxed agent pod, its sidecars, per-agent ServiceAccounts with Workload Identity, read-only RBAC, and Services.
+Walkthrough: [Architecture](https://kubeagents.dev/overview/architecture/). The [`k8s-operator/`](k8s-operator/) reconciles `PlatformAgent` custom resources into the sandboxed agent pod, its sidecars, per-agent ServiceAccounts with Workload Identity, read-only RBAC, and Services.
 
 > **Looking for the end-state design?** [`docs/architecture/`](docs/architecture/) specifies a three-tier, fully read-only agent model that this repository is converging toward. It describes the target, not what ships today.
 
@@ -199,7 +199,7 @@ Walkthrough: [Architecture](https://gke-labs.github.io/kube-agents/overview/arch
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the CLA and where the contributor workflow is documented. Repository conventions for AI coding agents are in [AGENTS.md](AGENTS.md).
 
-Bug reports and feature requests go in [issues](https://github.com/gke-labs/kube-agents/issues). If your GitHub account cannot open one here, use the [feedback form](https://gke-labs.github.io/kube-agents/feedback), which files it for you. Report a vulnerability in private, as [SECURITY.md](SECURITY.md) describes.
+Bug reports and feature requests go in [issues](https://github.com/gke-labs/kube-agents/issues). If your GitHub account cannot open one here, use the [feedback form](https://kubeagents.dev/feedback), which files it for you. Report a vulnerability in private, as [SECURITY.md](SECURITY.md) describes.
 
 ## Disclaimer
 

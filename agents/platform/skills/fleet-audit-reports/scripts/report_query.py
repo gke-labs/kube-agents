@@ -1206,6 +1206,10 @@ def _run_summary(audit_id: str, repo: str, name: str, side: _Side, other: _Side,
         # shorter run, whether or not a finding shows it.
         "clusters_short": _bounded(side.clusters_short(other), limit),
         "checks_short": _bounded(side.checks_short(other), limit),
+        # Every check this run covered (ran, or declared not applicable) over
+        # every cluster it audited. Zero with clusters audited is a run that
+        # looked at nothing, which a comparison must not read as agreement.
+        "checks_covered": sum(len(checks) for checks in side.covered.values()),
         "coverage_gaps": _bounded(side.gaps, limit),
     }
 

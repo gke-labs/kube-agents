@@ -1290,7 +1290,7 @@ Scheduled runs and kanban wake turns do not read this block. Hermes builds their
 `tools/terminal_scope.build_profile_terminal_scope`, from the profile's own `.env` and
 `config.yaml` only, so `deploy/shared/terminal_env_pin.py` copies the block's
 Hermes keys into each profile's `.env` and asks Hermes to confirm they resolve: at
-start-up (entrypoint step 4b; [Container entrypoint](/kube-agents/deploy/docker-images/#container-entrypoint)
+start-up (entrypoint step 4b; [Container entrypoint](https://kubeagents.dev/deploy/docker-images/#container-entrypoint)
 says which failures stop the container) and when `cluster_agent_profile.py` scaffolds a profile. The image build's
 `--build-check` fails when a Hermes bump breaks the copy, and warns once Hermes
 resolves the managed backend without it. The same check reads the terminal tool's
@@ -3097,7 +3097,7 @@ agent's own content out and still shipped the whole Hermes image: Node, a browse
 compilers and about 150 Python distributions, none of which the proxy runs, all of
 them in reach of a process holding the install's tokens.
 
-It builds on the `python` base image instead, the one the inventory already pins for
+It builds on the `ubuntu` base image instead, the one the inventory pins for
 the shell sandbox. A `proxy-tools` stage adds what the proxy runs and nothing else:
 the Python packages `deploy/docker/credential-proxy-requirements.txt` pins by hash;
 `gcloud`, `kubectl`, `gh` and `git`, the first three at stated versions; the Envoy

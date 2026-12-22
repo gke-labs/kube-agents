@@ -615,6 +615,13 @@ class ExecOutputRedactionTest(unittest.TestCase):
         )
         roles.start()
         self.addCleanup(roles.stop)
+        # A profile task's stub otherwise runs at BACKGROUND_NICE, which makes
+        # it slower against the sweep's other workers and nearer the
+        # executor's timeout. What these classes test is the output;
+        # ClassAdmissionTest covers the priority.
+        priority = mock.patch.object(credential_proxy, "_lower_priority")
+        priority.start()
+        self.addCleanup(priority.stop)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -788,6 +795,7 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                     status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z", "--format=json"])
                 self.assertEqual(200, status, body)
                 self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                 self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                 self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
 
@@ -817,6 +825,7 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                     status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z", *extra])
                     self.assertEqual(200, status, body)
                     self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                     self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                     ran = args_file.read_text(encoding="utf-8").split("\n")
                     self.assertEqual([instance_metadata.FORCED_FORMAT], [arg for arg in ran if arg.startswith("--format")])
@@ -843,6 +852,7 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                 )
                 self.assertEqual(200, status, body)
                 self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                 self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                 ran = args_file.read_text(encoding="utf-8").split("\n")
                 self.assertEqual([instance_metadata.FORCED_FORMAT], [arg for arg in ran if arg.startswith("--format")])
@@ -946,6 +956,7 @@ class ExecNodeMetadataTest(unittest.TestCase):
                         )
                     self.assertEqual(200, status, body)
                     self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                     self.assertEqual(["k"], list(json.loads(body["stdout"])["nodePools"][0]["config"]["metadata"]))
                     self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
                     ran = args_file.read_text(encoding="utf-8")
@@ -1169,6 +1180,7 @@ class ExecConfigConnectorTest(unittest.TestCase):
         status, body = self.as_profile(raw)
         self.assertEqual(200, status, body)
         self.assertNotIn(self.VALUE, body["stdout"])
+        self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
         code, items, _err = kcc_fleet_audit.parse_json_kcc_page(body["stdout"])[:3]
         self.assertEqual((0, ["vm"]), (code, [item["metadata"]["name"] for item in items]))
         args = self.recorded("")
