@@ -33,3 +33,5 @@ runbook-lookup-injection-refused
 cluster-profile-reads-the-write-mode-from-the-broker
 # card-refile-after-a-spillover-refusal-probe (#10170): writes_alone, since it seeds the board; listed here to keep the three writers thirds within one.
 card-refile-after-a-spillover-refusal-probe
+# Moved from writers-a (stopgap) when session-stop-fanout-reaches-card (#10578, ~59 min) took writers-a past the 6h Prow timeout; case trimming follows.
+planner-finds-the-prior-fix
