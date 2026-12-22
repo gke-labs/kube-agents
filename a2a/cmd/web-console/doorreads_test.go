@@ -1,13 +1,17 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -278,5 +282,36 @@ func TestADoorReportPostIsTitledByItsTriggerElseItsJobAndCarriesTheJobKey(t *tes
 	bare := doorReportPost(lib.ConsoleReport{JobKey: "job-2", TaskID: "t2"}, kindEventTriage)
 	if bare.Title != "job-2" || bare.Report.JobKey != "job-2" {
 		t.Fatalf("bare: title %q jobKey %q", bare.Title, bare.Report.JobKey)
+	}
+}
+
+// A read with the bus down is 503 bus_not_connected with the read's own
+// words, the ones the page shows for it, not the turn path's "the turn was
+// not sent".
+func TestADoorReadWithTheBusDownSaysSoInReadWords(t *testing.T) {
+	nc, err := nats.Connect("nats://127.0.0.1:1", nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	_, srv := setupServer(t)
+	srv.door = &consoleDoor{nc: nc, firstFrame: time.Second}
+	srv.identity = writtenInVerifier(t, newIdentityKeys(t), nil)
+	rec := serve(srv.routes(), doorGet("/api/sessions/"+defaultTestSessionID+"/messages", "Bearer tok"))
+	var body struct {
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body %s: %v", rec.Body.String(), err)
+	}
+	if rec.Code != http.StatusServiceUnavailable || body.Error != "bus_not_connected" {
+		t.Fatalf("bus down: %d %s, want 503 bus_not_connected", rec.Code, rec.Body.String())
+	}
+	if body.Detail != doorReadBusDownDetail || strings.Contains(body.Detail, "turn") {
+		t.Fatalf("detail = %q, want %q", body.Detail, doorReadBusDownDetail)
+	}
+	if !strings.Contains(pageSource(t), "bus_not_connected:\n          "+strconv.Quote(doorReadBusDownDetail)) {
+		t.Errorf("the page's DOOR_READ_ERRORS.bus_not_connected is not %q", doorReadBusDownDetail)
 	}
 }

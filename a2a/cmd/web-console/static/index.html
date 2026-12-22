@@ -4464,28 +4464,49 @@
 
       // Conversations removed from the list, kept in localStorage so the
       // recent list's merge does not bring them back, in this tab or after a
-      // reload. Bounded: the oldest removals are forgotten first.
+      // reload. Bounded: the oldest removals are forgotten first. Another
+      // tab's removals reach this one through the storage listener, and a
+      // removal here adds to what is stored rather than replacing it, so one
+      // tab never brings back or forgets another's.
       const DISMISSED_KEY = "kube-agents-web-console-dismissed";
       const DISMISSED_MAX = 200;
-      const dismissedRecent = new Set(
-        (() => {
-          try {
-            const v = JSON.parse(localStorage.getItem(DISMISSED_KEY) || "[]");
-            return Array.isArray(v)
-              ? v.filter((x) => typeof x === "string")
-              : [];
-          } catch (e) {
-            return [];
-          }
-        })(),
-      );
+      const dismissedRecent = new Set();
+      // The stored removals in raw, oldest first; [] for none or garbage.
+      function parseDismissed(raw) {
+        try {
+          const v = JSON.parse(raw || "[]");
+          return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+        } catch (e) {
+          return [];
+        }
+      }
+      function loadDismissed(raw) {
+        dismissedRecent.clear();
+        parseDismissed(raw).forEach((id) => dismissedRecent.add(id));
+      }
+      function storedDismissed() {
+        try {
+          return localStorage.getItem(DISMISSED_KEY);
+        } catch (e) {
+          return null;
+        }
+      }
+      loadDismissed(storedDismissed());
       function dismissRecent(id) {
         if (!gatewayDoor()) return;
-        dismissedRecent.delete(id);
-        dismissedRecent.add(id);
-        const ids = [...dismissedRecent].slice(-DISMISSED_MAX);
+        const ids = [
+          ...new Set([
+            ...parseDismissed(storedDismissed()),
+            ...dismissedRecent,
+          ]),
+        ].filter((x) => x !== id);
+        ids.push(id);
+        loadDismissed(JSON.stringify(ids.slice(-DISMISSED_MAX)));
         try {
-          localStorage.setItem(DISMISSED_KEY, JSON.stringify(ids));
+          localStorage.setItem(
+            DISMISSED_KEY,
+            JSON.stringify([...dismissedRecent]),
+          );
         } catch (e) {
           // Storage full or off: this tab still remembers.
         }
@@ -12648,6 +12669,7 @@
           loadPinned();
           renderRail();
         }
+        if (e.key === DISMISSED_KEY) loadDismissed(e.newValue);
       });
 
       loadPinned();

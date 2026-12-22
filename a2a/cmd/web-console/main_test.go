@@ -1477,6 +1477,82 @@ func pageSnippet(t *testing.T, start, end string) string {
 	return page[i : i+j+len(end)]
 }
 
+// TestPageDismissedConversationsSyncAcrossTabs: with the console door on, a
+// conversation one tab removes stays removed in another tab open at the same
+// time (its recent-list merge skips what dismissedRecent holds), a removal in
+// the other tab keeps the first tab's rather than overwriting it, and a tab
+// that missed the event still adds to what is stored. Each tab runs the
+// shipped dismissal code and storage listener in its own context over one
+// shared localStorage that fires storage events at the other tabs, as a
+// browser does.
+func TestPageDismissedConversationsSyncAcrossTabs(t *testing.T) {
+	code := pageSnippet(t, "const DISMISSED_KEY", "// With the console door on, folds") + "\n" +
+		pageSnippet(t, `window.addEventListener("storage", (e) => {`, "\n      });\n")
+	script := `const vm = require("vm");
+const code = ` + strconv.Quote(code) + `;
+const store = new Map();
+const tabs = [];
+function tab(hears) {
+  const t = { handlers: [] };
+  t.ctx = vm.createContext({
+    JSON, Array, Set,
+    gatewayDoor: () => true,
+    THREADS_KEY: "threads", SEEN_KEY: "seen", PINNED_KEY: "pinned",
+    mergeStoredThreads() {}, loadSeen() {}, recountChannels() {}, renderRail() {}, loadPinned() {},
+    window: { addEventListener: (type, fn) => { if (type === "storage" && hears) t.handlers.push(fn); } },
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => {
+        store.set(k, String(v));
+        tabs.filter((o) => o !== t).forEach((o) => o.handlers.forEach((fn) => fn({ key: k, newValue: String(v) })));
+      },
+    },
+  });
+  vm.runInContext(code, t.ctx);
+  t.run = (src) => vm.runInContext(src, t.ctx);
+  tabs.push(t);
+  return t;
+}
+const a = tab(true), b = tab(true), deaf = tab(false);
+const out = {};
+a.run('dismissRecent("x")');
+out.bHasX = b.run('dismissedRecent.has("x")');
+b.run('dismissRecent("y")');
+out.afterB = JSON.parse(store.get("kube-agents-web-console-dismissed"));
+out.aHasY = a.run('dismissedRecent.has("y")');
+deaf.run('dismissRecent("z")');
+out.afterDeaf = JSON.parse(store.get("kube-agents-web-console-dismissed"));
+b.handlers.forEach((fn) => fn({ key: "kube-agents-web-console-dismissed", newValue: "not json" }));
+out.garbage = b.run("[...dismissedRecent]");
+b.handlers.forEach((fn) => fn({ key: "kube-agents-web-console-dismissed", newValue: null }));
+out.cleared = b.run("[...dismissedRecent]");
+console.log(JSON.stringify(out));`
+	var got struct {
+		BHasX     bool     `json:"bHasX"`
+		AfterB    []string `json:"afterB"`
+		AHasY     bool     `json:"aHasY"`
+		AfterDeaf []string `json:"afterDeaf"`
+		Garbage   []string `json:"garbage"`
+		Cleared   []string `json:"cleared"`
+	}
+	raw := runPageJS(t, script)
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("node output %q: %v", raw, err)
+	}
+	if !got.BHasX {
+		t.Errorf("tab B doesn't know tab A removed x, so its recent merge would bring it back: %s", raw)
+	}
+	if !slices.Equal(got.AfterB, []string{"x", "y"}) || !got.AHasY {
+		t.Errorf("after tab B removed y, stored = %v (tab A has y: %v); want [x y] with tab A knowing y", got.AfterB, got.AHasY)
+	}
+	if !slices.Equal(got.AfterDeaf, []string{"x", "y", "z"}) {
+		t.Errorf("a tab that missed the events stored %v on removing z; want [x y z]", got.AfterDeaf)
+	}
+	if len(got.Garbage) != 0 || len(got.Cleared) != 0 {
+		t.Errorf("garbage or cleared storage left %v / %v; want none", got.Garbage, got.Cleared)
+	}
+}
+
 func TestPageSkillPillsNeedAKnownSkill(t *testing.T) {
 	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
 const skillUsage = new Map([["custom-skill", {}]]);
