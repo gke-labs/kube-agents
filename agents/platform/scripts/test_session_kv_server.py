@@ -1,6 +1,8 @@
 import copy
 import importlib
 import json
+import hashlib
+import random
 import re
 import os
 import shutil
@@ -4656,17 +4658,56 @@ class TestFrontDoorDelegation(unittest.TestCase):
         self.assertLess(query.index("Leave `goal_mode` off"), query.index("--- BEGIN TASK BODY"))
 
 
+def _token_view_sample(categories, count):
+    """`count` code points of each of `categories`, spread over the whole
+    range this Python knows, taken from unicodedata rather than listed."""
+    found = {cat: [] for cat in categories}
+    for cp in range(0x110000):
+        cat = unicodedata.category(chr(cp))
+        if cat in found:
+            found[cat].append(chr(cp))
+    out = []
+    for cat in categories:
+        members = found[cat]
+        step = max(1, len(members) // count)
+        out.extend(members[::step][:count])
+    return out
+
+
+class TestTheTokenViewTable(unittest.TestCase):
+    """The token view's dropped set is a literal Unicode 17.0 table, the same
+    ranges the gateway's Go copy holds. These tests ran under Python's Unicode
+    15.1.0 and 16.0.0 tables."""
+
+    COUNT = 2778
+    SHA256 = "0f8a52ad4f64c419402a92af4770814a492358ad34a0bd77b0ac70cec653d18c"
+
+    def test_the_table_is_the_shared_one(self):
+        lines = "".join(f"{lo:04X}-{hi:04X}\n" for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS)
+        self.assertEqual(hashlib.sha256(lines.encode()).hexdigest(), self.SHA256)
+        self.assertEqual(sum(hi - lo + 1 for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS), self.COUNT)
+
+    def test_this_runtime_knows_no_member_the_table_lacks(self):
+        missing = [
+            f"U+{cp:04X}"
+            for cp in range(0x110000)
+            if unicodedata.category(chr(cp)) in ("Mn", "Me", "Mc", "Cf", "Cc")
+            and not session_kv_server._token_view_dropped(chr(cp))
+        ]
+        self.assertEqual(missing, [], "Unicode added a member: regenerate the table")
+
+
 class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase):
     """For a placeholder token list and placeholder marker words (stand-ins,
     not the real ones), no equivalent spelling of a token or of the words
     survives the event, drift and copy-line defangs where a reader's
     normalised view would still see it: each character in its full-width
-    form, a combining mark or a default-ignorable after a character, and
-    those together."""
+    form, and a mark, format or control character after a character, drawn
+    from every category the view drops."""
 
     TOKENS = ("<|zq|>", "<<QZ>>")
     WORDS = ("zqa", "zqb")
-    MARKS = ("", "\u0301", "\u0338", "\u20d2", "\u0353", "\u200b", "\u2060", "\ufe0f")
+    MARKS = ("", *_token_view_sample(("Mn", "Me", "Mc", "Cf", "Cc"), 6))
 
     def setUp(self):
         token_res = tuple(
@@ -4688,11 +4729,17 @@ class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase)
 
     @staticmethod
     def view(text):
-        # Written again here, so a bug in the module's own view can't hide.
-        decomposed = unicodedata.normalize("NFKD", text)
-        return unicodedata.normalize(
-            "NFKC", "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Me"))
-        )
+        # Written again here, from unicodedata's own categories, so a bug in
+        # the module's view or table can't hide itself.
+        out = []
+        for ch in text:
+            kept = "".join(
+                c
+                for c in unicodedata.normalize("NFKD", ch)
+                if unicodedata.category(c) not in ("Mn", "Me", "Mc", "Cf", "Cc")
+            )
+            out.append(unicodedata.normalize("NFKC", kept))
+        return "".join(out)
 
     def spellings(self, text):
         def wide(ch):
@@ -4713,6 +4760,10 @@ class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase)
             "event field": (session_kv_server._defang_event_field, self.token_res),
             "copy line": (session_kv_server._guard_copy_line, self.token_res),
             "drift field": (session_kv_server._defang_drift_field, [self.control_re]),
+            "drift field, then its query line": (
+                lambda v: session_kv_server._guard_copy_query(session_kv_server._defang_drift_field(v)),
+                self.token_res,
+            ),
         }
         for token in self.TOKENS:
             for spelling in self.spellings(token):
@@ -4734,11 +4785,72 @@ class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase)
                 with self.subTest(defang=name, spelling=spelling):
                     self.assertIsNone(self.words_re.search(seen), seen)
 
-    def test_an_ordinary_accented_value_keeps_its_form(self):
-        for value in ("caf\u00e9", "Stra\u00dfe-\u00e9t\u00e9", "\uff41pp"):
+    def test_only_the_matched_span_is_replaced(self):
+        # Generated values mixing ordinary text (accents, scripts, marks of
+        # their own), dropped characters and placeholder tokens: the output
+        # is the input with each token's own characters, and the dropped
+        # characters right after it, replaced, and nothing else changed.
+        rng = random.Random(10645)
+        ordinary = ["caf\u00e9", "Stra\u00dfe", "\u30ac\u30fc\u30c9", "\u0915\u093f\u0924\u093e\u092c",
+                    "jos\u00e9@example.com", "plain", " ", "\uff41pp", "-"]
+        marks = [m for m in self.MARKS if m]
+        for _ in range(600):
+            parts, expect = [], []
+            for _ in range(rng.randint(1, 6)):
+                if rng.random() < 0.35:
+                    token = rng.choice(self.TOKENS)
+                    chars = list(token)
+                    k = rng.randrange(len(chars))
+                    chars[k] = chars[k] + rng.choice(marks)
+                    tail = rng.choice(marks) if rng.random() < 0.5 else ""
+                    parts.append("".join(chars) + tail)
+                    expect.append("[placeholder]")
+                else:
+                    piece = rng.choice(ordinary)
+                    parts.append(piece)
+                    expect.append(piece)
+                parts.append(" ")
+                expect.append(" ")
+            value = "".join(parts)
+            with self.subTest(value=value):
+                self.assertEqual(
+                    session_kv_server._blunt_through_view(value, [(r, "[placeholder]") for r in self.token_res]),
+                    "".join(expect),
+                )
+
+    def test_an_ordinary_value_keeps_its_form(self):
+        for value in (
+            "caf\u00e9",
+            "Stra\u00dfe-\u00e9t\u00e9",
+            "\uff41pp",
+            "jos\u00e9@example.com",
+            "\u30ac\u30fc\u30c9 note",
+            "\u0915\u093f\u0924\u093e\u092c",
+            "zqa-zqb-api",
+        ):
             with self.subTest(value=value):
                 self.assertEqual(session_kv_server._defang_drift_field(value), value)
-                self.assertEqual(session_kv_server._guard_copy_line(value), value)
+                # The placeholder words' replacement is the real one,
+                # "task-body", which the real words map to themselves.
+                self.assertEqual(session_kv_server._guard_copy_line(value), value.replace("zqa-zqb", "task-body"))
+                self.assertEqual(
+                    session_kv_server._defang_event_field(value),
+                    unicodedata.normalize("NFKC", value).replace("zqa-zqb", "task-body"),
+                )
+
+    def test_the_defangs_stay_linear(self):
+        # Including a value made only of dropped characters.
+        dropped = "".join(m for m in self.MARKS if m and unicodedata.category(m) != "Cc")
+        for name, unit in (("ordinary", "a---b caf\u00e9 "), ("dropped only", dropped)):
+            times = []
+            for size in (40_000, 160_000):
+                value = (unit * (size // len(unit) + 1))[:size]
+                start = time.process_time()
+                session_kv_server._guard_copy_line(value)
+                session_kv_server._defang_drift_field(value)
+                times.append(time.process_time() - start)
+            with self.subTest(input=name):
+                self.assertLess(times[1], max(times[0], 0.01) * 12, times)
 
 
 class TestEventTriagePromptsDefangTheEventsFields(unittest.TestCase):

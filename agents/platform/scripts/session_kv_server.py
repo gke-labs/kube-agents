@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import hmac
 import importlib.util
+import bisect
+import functools
 import json
 import math
 import os
@@ -4129,7 +4131,9 @@ def _create_gateway_session(api_url: str, session_id: str, headers: Dict[str, st
 # a run of three or more line characters shortened to two and the words
 # "task body" blunted, which blunts the common spellings of the copy-verbatim
 # markers (--- BEGIN/END ... TASK BODY ---) that bound the card body;
-# then cut. The field cap is room for a Kubernetes name (253 characters).
+# then the prompt tokens, the control tokens and those words replaced once
+# more wherever the token view (_blunt_through_view) shows them; then cut.
+# The field cap is room for a Kubernetes name (253 characters).
 EVENT_FIELD_MAX_CHARS = 256
 EVENT_MESSAGE_MAX_CHARS = 2048
 _EVENT_PROMPT_TOKENS = tuple(
@@ -4225,22 +4229,151 @@ def _blunt_markers(text: str) -> str:
     return _EVENT_MARKER_WORDS_RE.sub("task-body", text)
 
 
-def _token_view(text: str) -> str:
-    """The form of `text` the token and marker-word checks read: its
-    compatibility decomposition with every combining mark (Mn, Me) dropped,
-    composed again (NFKC), so neither a compatibility form nor a mark can
-    hide a token or a marker word from the check."""
-    decomposed = unicodedata.normalize("NFKD", text)
-    unmarked = "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Me"))
-    return unicodedata.normalize("NFKC", unmarked)
+# The token view: what the token and marker-word checks read. Each character
+# is decomposed (NFKD), its combining marks (Mn, Me, Mc), format characters
+# (Cf) and control characters (Cc), from the literal table below, are dropped, and the rest is composed
+# again (NFKC), one character at a time. So a compatibility form, a mark, a
+# format character or a control placed in or after a token's characters does
+# not hide the token from the check. Only those five categories are dropped;
+# a lookalike letter from another script is not mapped (the marker words'
+# own list covers some). A match in the view is replaced in the original
+# text, over exactly the characters it came from, so the rest of a value
+# keeps its own form.
+# The dropped set: every code point in Mn, Me, Mc, Cf or Cc as of Unicode
+# 17.0.0, as inclusive hex ranges. It is a literal so every runtime drops the
+# same set whatever Unicode version its own tables are at, and the gateway's
+# Go copy holds the same ranges. Tests pin its count (2778 code points)
+# and the SHA-256 of its "XXXX-YYYY\n" lines (0f8a52ad4f64c419402a92af4770814a492358ad34a0bd77b0ac70cec653d18c),
+# and fail ("Unicode added a member: regenerate the table") when this
+# runtime's tables hold a member it lacks. To regenerate,
+# run this Go program with a newer toolchain and replace the ranges:
+#     cats := []*unicode.RangeTable{unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc}
+#     for r := rune(0); r <= unicode.MaxRune; r++ { if unicode.In(r, cats...) { /* merge into ranges */ } }
+#     // print each range as "%04X-%04X\n"; the SHA-256 is over those lines.
+_TOKEN_VIEW_DROPPED_RANGES = (
+    "0000-001F 007F-009F 00AD-00AD 0300-036F 0483-0489 0591-05BD 05BF-05BF 05C1-05C2 05C4-05C5 "
+    "05C7-05C7 0600-0605 0610-061A 061C-061C 064B-065F 0670-0670 06D6-06DD 06DF-06E4 06E7-06E8 "
+    "06EA-06ED 070F-070F 0711-0711 0730-074A 07A6-07B0 07EB-07F3 07FD-07FD 0816-0819 081B-0823 "
+    "0825-0827 0829-082D 0859-085B 0890-0891 0897-089F 08CA-0903 093A-093C 093E-094F 0951-0957 "
+    "0962-0963 0981-0983 09BC-09BC 09BE-09C4 09C7-09C8 09CB-09CD 09D7-09D7 09E2-09E3 09FE-09FE "
+    "0A01-0A03 0A3C-0A3C 0A3E-0A42 0A47-0A48 0A4B-0A4D 0A51-0A51 0A70-0A71 0A75-0A75 0A81-0A83 "
+    "0ABC-0ABC 0ABE-0AC5 0AC7-0AC9 0ACB-0ACD 0AE2-0AE3 0AFA-0AFF 0B01-0B03 0B3C-0B3C 0B3E-0B44 "
+    "0B47-0B48 0B4B-0B4D 0B55-0B57 0B62-0B63 0B82-0B82 0BBE-0BC2 0BC6-0BC8 0BCA-0BCD 0BD7-0BD7 "
+    "0C00-0C04 0C3C-0C3C 0C3E-0C44 0C46-0C48 0C4A-0C4D 0C55-0C56 0C62-0C63 0C81-0C83 0CBC-0CBC "
+    "0CBE-0CC4 0CC6-0CC8 0CCA-0CCD 0CD5-0CD6 0CE2-0CE3 0CF3-0CF3 0D00-0D03 0D3B-0D3C 0D3E-0D44 "
+    "0D46-0D48 0D4A-0D4D 0D57-0D57 0D62-0D63 0D81-0D83 0DCA-0DCA 0DCF-0DD4 0DD6-0DD6 0DD8-0DDF "
+    "0DF2-0DF3 0E31-0E31 0E34-0E3A 0E47-0E4E 0EB1-0EB1 0EB4-0EBC 0EC8-0ECE 0F18-0F19 0F35-0F35 "
+    "0F37-0F37 0F39-0F39 0F3E-0F3F 0F71-0F84 0F86-0F87 0F8D-0F97 0F99-0FBC 0FC6-0FC6 102B-103E "
+    "1056-1059 105E-1060 1062-1064 1067-106D 1071-1074 1082-108D 108F-108F 109A-109D 135D-135F "
+    "1712-1715 1732-1734 1752-1753 1772-1773 17B4-17D3 17DD-17DD 180B-180F 1885-1886 18A9-18A9 "
+    "1920-192B 1930-193B 1A17-1A1B 1A55-1A5E 1A60-1A7C 1A7F-1A7F 1AB0-1ADD 1AE0-1AEB 1B00-1B04 "
+    "1B34-1B44 1B6B-1B73 1B80-1B82 1BA1-1BAD 1BE6-1BF3 1C24-1C37 1CD0-1CD2 1CD4-1CE8 1CED-1CED "
+    "1CF4-1CF4 1CF7-1CF9 1DC0-1DFF 200B-200F 202A-202E 2060-2064 2066-206F 20D0-20F0 2CEF-2CF1 "
+    "2D7F-2D7F 2DE0-2DFF 302A-302F 3099-309A A66F-A672 A674-A67D A69E-A69F A6F0-A6F1 A802-A802 "
+    "A806-A806 A80B-A80B A823-A827 A82C-A82C A880-A881 A8B4-A8C5 A8E0-A8F1 A8FF-A8FF A926-A92D "
+    "A947-A953 A980-A983 A9B3-A9C0 A9E5-A9E5 AA29-AA36 AA43-AA43 AA4C-AA4D AA7B-AA7D AAB0-AAB0 "
+    "AAB2-AAB4 AAB7-AAB8 AABE-AABF AAC1-AAC1 AAEB-AAEF AAF5-AAF6 ABE3-ABEA ABEC-ABED FB1E-FB1E "
+    "FE00-FE0F FE20-FE2F FEFF-FEFF FFF9-FFFB 101FD-101FD 102E0-102E0 10376-1037A 10A01-10A03 "
+    "10A05-10A06 10A0C-10A0F 10A38-10A3A 10A3F-10A3F 10AE5-10AE6 10D24-10D27 10D69-10D6D 10EAB-10EAC "
+    "10EFA-10EFF 10F46-10F50 10F82-10F85 11000-11002 11038-11046 11070-11070 11073-11074 1107F-11082 "
+    "110B0-110BA 110BD-110BD 110C2-110C2 110CD-110CD 11100-11102 11127-11134 11145-11146 11173-11173 "
+    "11180-11182 111B3-111C0 111C9-111CC 111CE-111CF 1122C-11237 1123E-1123E 11241-11241 112DF-112EA "
+    "11300-11303 1133B-1133C 1133E-11344 11347-11348 1134B-1134D 11357-11357 11362-11363 11366-1136C "
+    "11370-11374 113B8-113C0 113C2-113C2 113C5-113C5 113C7-113CA 113CC-113D0 113D2-113D2 113E1-113E2 "
+    "11435-11446 1145E-1145E 114B0-114C3 115AF-115B5 115B8-115C0 115DC-115DD 11630-11640 116AB-116B7 "
+    "1171D-1172B 1182C-1183A 11930-11935 11937-11938 1193B-1193E 11940-11940 11942-11943 119D1-119D7 "
+    "119DA-119E0 119E4-119E4 11A01-11A0A 11A33-11A39 11A3B-11A3E 11A47-11A47 11A51-11A5B 11A8A-11A99 "
+    "11B60-11B67 11C2F-11C36 11C38-11C3F 11C92-11CA7 11CA9-11CB6 11D31-11D36 11D3A-11D3A 11D3C-11D3D "
+    "11D3F-11D45 11D47-11D47 11D8A-11D8E 11D90-11D91 11D93-11D97 11EF3-11EF6 11F00-11F01 11F03-11F03 "
+    "11F34-11F3A 11F3E-11F42 11F5A-11F5A 13430-13440 13447-13455 1611E-1612F 16AF0-16AF4 16B30-16B36 "
+    "16F4F-16F4F 16F51-16F87 16F8F-16F92 16FE4-16FE4 16FF0-16FF1 1BC9D-1BC9E 1BCA0-1BCA3 1CF00-1CF2D "
+    "1CF30-1CF46 1D165-1D169 1D16D-1D182 1D185-1D18B 1D1AA-1D1AD 1D242-1D244 1DA00-1DA36 1DA3B-1DA6C "
+    "1DA75-1DA75 1DA84-1DA84 1DA9B-1DA9F 1DAA1-1DAAF 1E000-1E006 1E008-1E018 1E01B-1E021 1E023-1E024 "
+    "1E026-1E02A 1E08F-1E08F 1E130-1E136 1E2AE-1E2AE 1E2EC-1E2EF 1E4EC-1E4EF 1E5EE-1E5EF 1E6E3-1E6E3 "
+    "1E6E6-1E6E6 1E6EE-1E6EF 1E6F5-1E6F5 1E8D0-1E8D6 1E944-1E94A E0001-E0001 E0020-E007F E0100-E01EF"
+)
+_TOKEN_VIEW_DROPPED_BOUNDS = tuple(
+    (int(lo, 16), int(hi, 16)) for lo, hi in (r.split("-") for r in _TOKEN_VIEW_DROPPED_RANGES.split())
+)
+_TOKEN_VIEW_DROPPED_STARTS = tuple(lo for lo, _ in _TOKEN_VIEW_DROPPED_BOUNDS)
 
 
-def _view_shows_token_or_marker_word(view: str) -> bool:
-    """Whether `view` (a _token_view) holds a prompt token, a control token or
-    the marker's words."""
-    if _CONTROL_TOKEN_RE.search(view) or _EVENT_MARKER_WORDS_RE.search(view):
-        return True
-    return any(pattern.search(view) for pattern, _ in _EVENT_PROMPT_TOKENS)
+def _token_view_dropped(ch: str) -> bool:
+    """Whether the token view drops `ch` (one code point)."""
+    cp = ord(ch)
+    i = bisect.bisect_right(_TOKEN_VIEW_DROPPED_STARTS, cp) - 1
+    return i >= 0 and cp <= _TOKEN_VIEW_DROPPED_BOUNDS[i][1]
+
+
+@functools.lru_cache(maxsize=4096)
+def _token_view_piece(ch: str) -> str:
+    """One character's part of the token view."""
+    kept = "".join(c for c in unicodedata.normalize("NFKD", ch) if not _token_view_dropped(c))
+    return unicodedata.normalize("NFKC", kept)
+
+
+def _token_view_char(ch: str) -> str:
+    """One character's part of the token view; printable ASCII is itself."""
+    return ch if " " <= ch <= "~" else _token_view_piece(ch)
+
+
+def _token_view_map(text: str) -> "tuple[str, list[int]]":
+    """`text`'s token view, and for each character of the view the index of
+    the character of `text` it came from."""
+    pieces: list[str] = []
+    owners: list[int] = []
+    for i, ch in enumerate(text):
+        piece = _token_view_char(ch)
+        pieces.append(piece)
+        owners.extend([i] * len(piece))
+    return "".join(pieces), owners
+
+
+def _blunt_through_view(text: str, patterns: Any) -> str:
+    """`text` with every match of `patterns` ((regex, replacement) pairs) found
+    in its token view replaced, over the original characters the match came
+    from and the dropped characters right after them. Text outside a match is
+    returned as it was, byte for byte. Where two matches overlap, the one
+    starting first (then the earlier pattern) wins."""
+    if text.isascii() and text.isprintable():
+        view, owners = text, None
+    else:
+        view, owners = _token_view_map(text)
+    found = []
+    for order, (pattern, replacement) in enumerate(patterns):
+        for m in pattern.finditer(view):
+            if m.end() > m.start():
+                found.append((m.start(), order, m.end(), replacement))
+    if not found:
+        return text
+    found.sort()
+    out: list[str] = []
+    last = 0
+    view_last = 0
+    for vstart, _, vend, replacement in found:
+        if vstart < view_last:
+            continue
+        view_last = vend
+        if owners is None:
+            start, end = vstart, vend
+        else:
+            start, end = owners[vstart], owners[vend - 1] + 1
+            # The dropped characters right after a match go with it, so no
+            # mark or format character is left on the replacement.
+            while end < len(text) and not _token_view_char(text[end]):
+                end += 1
+        start = max(start, last)
+        out.append(text[last:start])
+        out.append(replacement)
+        last = max(end, start)
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _event_view_patterns() -> "list[tuple[re.Pattern[str], str]]":
+    """The prompt tokens, the control tokens and the marker's words, as the
+    token view is checked for them."""
+    return [*_EVENT_PROMPT_TOKENS, (_CONTROL_TOKEN_RE, "[token]"), (_EVENT_MARKER_WORDS_RE, "task-body")]
 
 
 # The lines of a copy-verbatim query the guard leaves alone: the markers, and
@@ -4266,20 +4399,18 @@ def _guard_copy_line(line: str) -> str:
     default-ignorable characters removed, NFKC-normalised); a line holding no
     marker material that way is returned as it was, byte for byte. Otherwise
     the guarded form is returned, with the token filters run again, since the
-    removals can rejoin a token the field's own filter saw split."""
+    removals can rejoin a token the field's own filter saw split. A token or
+    the marker's words that the line's token view shows, a control or mark
+    between its characters included, is replaced over its own characters
+    first, and the rest of the line keeps its form."""
+    line = _blunt_through_view(line, _event_view_patterns())
     # Control characters become the placeholder first, so strip_unsafe cannot
     # remove a whole escape sequence, and the text inside it, from the view.
     raw = _COPY_LINE_CONTROLS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, _NFKC_BACKTICK_RE.sub(DRIFT_DEFANG_PLACEHOLDER, line))
     view = _EVENT_IGNORABLE_RE.sub("", unicodedata.normalize("NFKC", untrusted_text.strip_unsafe(raw)))
-    # A token or the marker's words that only the token view shows (a mark
-    # composed into, or placed inside, the text) is guarded through that view.
-    token_view = _token_view(view)
-    if _view_shows_token_or_marker_word(token_view):
-        guarded = _blunt_markers(_token_view(_shorten_line_runs(view)))
-    else:
-        guarded = _blunt_markers(view)
-        if guarded == view:
-            return line
+    guarded = _blunt_through_view(_blunt_markers(view), _event_view_patterns())
+    if guarded == view:
+        return line
     guarded = _CONTROL_TOKEN_RE.sub("[token]", guarded)
     for pattern, replacement in _EVENT_PROMPT_TOKENS:
         guarded = pattern.sub(replacement, guarded)
@@ -4304,17 +4435,14 @@ def _defang_event_field(value: Any, max_chars: int = EVENT_FIELD_MAX_CHARS) -> s
     # Before the token list, so a character that renders as nothing cannot
     # split a token past it and rejoin it when removed later.
     text = _EVENT_IGNORABLE_RE.sub("", text)
-    # A token or the marker's words that only the token view shows is
-    # filtered through that view; an ordinary value keeps its own form.
-    # Line runs are shortened first, since the view drops the combining
-    # horizontal marks a spaced overline or macron leaves behind.
-    view = _token_view(text)
-    if view != text and _view_shows_token_or_marker_word(view):
-        text = _token_view(_shorten_line_runs(text))
     for pattern, replacement in _EVENT_PROMPT_TOKENS:
         text = pattern.sub(replacement, text)
     text = _EVENT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
     text = _blunt_markers(text)
+    # Then through the token view, so a token or the marker's words hidden by
+    # a mark, a format or control character or a compatibility form is
+    # replaced too, and the rest of the value keeps its form.
+    text = _blunt_through_view(text, _event_view_patterns())
     if len(text) > max_chars:
         text = text[:max_chars] + "…"
     return text
@@ -5213,13 +5341,12 @@ def _defang_drift_field(value: Any) -> str:
     if value is None:
         return ""
     text = value if isinstance(value, str) else str(value)
-    # A control token that only the token view shows (a compatibility form
-    # or a combining mark) is removed through that view; an ordinary value
-    # keeps its own form, since this output is also stored and matched on.
-    view = _token_view(text)
-    if view != text and _CONTROL_TOKEN_RE.search(view):
-        text = view
     text = _CONTROL_TOKEN_RE.sub("[token]", text)
+    # Through the token view too (see _blunt_through_view): a control token
+    # hidden by a mark, a format or control character or a compatibility
+    # form is replaced over its own characters, and the rest of the value,
+    # which is also stored and matched on, keeps its form.
+    text = _blunt_through_view(text, ((_CONTROL_TOKEN_RE, "[token]"),))
     text = _DRIFT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
     if len(text) > DRIFT_MAX_FIELD_CHARS:
         text = text[:DRIFT_MAX_FIELD_CHARS] + "…"
