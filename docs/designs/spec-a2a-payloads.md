@@ -239,8 +239,10 @@ delegation the wake asks for meets the gateway's checks as any turn's does.
 
 `authority.trigger` (added 11/11, #4685) is the unattended trigger that submitted the task:
 `{"name": "schedule/compliance-audit", "origin": "builtin", "stream": "compliance-audit"}`.
-`name` is `schedule/<name>` or a bare trigger source, `origin` is `builtin` (the only origin
-today, since a user's schedule runs at its creator's tier and carries no trigger), and `stream` is
+`name` is `schedule/<name>` or a bare trigger source, `origin` is `builtin`, or `migrated`
+(#9880: a migrated schedule's run, `schedule/<name>` with no `stream` or `script` and no run
+claims; readers accept it, and the gateway doesn't submit it yet). A user's schedule runs at its
+creator's tier and carries no trigger. `stream` is
 the report stream the grant binds, absent when it binds none. A stream is only ever the
 schedule's own name: `schedule/<stream>`, nothing else. `script`, absent on a prompt run, names
 the profile script a built-in schedule's run executes (#5622): a DNS-1123 label, never a path,
@@ -1003,7 +1005,8 @@ unchanged, and a worker that predates the part ignores it.
   tool server in one environment variable. The gateway stops before either bound and sets
   `truncated`; a card whose parameters break the rules is left out.
 - `widthMax` is how many children one `delegate` request from the turn may ask for, the gateway's
-  `A2A_DELEGATION_WIDTH_MAX`, for a session turn and a profile task alike. The gateway sets it only when it is over one; absent means one, the
+  `A2A_DELEGATION_WIDTH_MAX`, for a session turn and a profile task alike, except a script run's parent (`TaskRef.TriggerScript`), which is
+  offered and held to 16, `lib.DelegateBatchMax`, whatever the setting (#9950). The gateway sets it only when it is over one; absent means one, the
   single shape, so the tool offers `tasks` only when it is present. The gateway's default is 10, and
   it accepts no wider setting. A gateway offers at most 16 (`lib.DelegateBatchMax`). A batch reader
   takes up to 32 (`lib.DelegateBatchReadMax`), the ceiling it holds a batch to, so a release can offer
@@ -1075,7 +1078,7 @@ when the task ends, however it ends. A warm or restarted worker removes a file l
 it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
 isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
 audit-report routes, or on the version-control read verbs when it claims `repo_read` or is a
-report credential (the `unattended` tier with a trigger), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
+report credential (the `unattended` tier with a `builtin` trigger), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
@@ -1148,8 +1151,8 @@ and are run when the delegation arrives, so a cluster on the page can still be r
 profile it is sent to. A parent the delegation refuses outright, or an install whose scope file
 can't be read, gets an empty page with a known `count` of 0.
 
-- The page is the first `min(A2A_DELEGATION_WIDTH_MAX, 16)` accepted clusters in (project, location,
-  cluster) order, so it is one batch of targets. `count` is every accepted cluster with a published
+- The page is the first `min(width, 16)` accepted clusters in (project, location,
+  cluster) order, where width is the parent's `widthMax` (16 for a script run's parent), so it is one batch of targets. `count` is every accepted cluster with a published
   listing, and `truncated` is `count` past the page.
 - `cursor` is reserved for a later paging contract and is always empty; a reader ignores it.
 - `unknown` is set when there is no cluster listing to count from: no document, one that isn't
@@ -1342,7 +1345,7 @@ a reader that finds a part breaking that, or two parts, ignores them (`lib.Reply
 report up by the conversation alone.
 
 **Pushed report.** A turn under a report the gateway's notify route posted into the conversation
-carries `{"pushedReport": {"taskId"?, "text", "incidentSource"?}}`: the report's text, kept by the gateway from the
+carries `{"pushedReport": {"taskId"?, "text", "incidentSource"?, "cardSource"?}}`: the report's text, kept by the gateway from the
 report it posted (a post the kanban notifier marks as a card's report, `report`, naming its task
 with `reply_to` on a console post, or a scheduled run's report the gateway posted into the home
 channel; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
@@ -1363,8 +1366,19 @@ gateway keeps it with the report, in memory and on the stored row, so each turn 
 report carries it. It is the word that the stored incident row of a new alert thread has, and the two
 can differ: a reply of an alert run in a thread recorded with no source, and a thread delivery of an
 alert run, are stored under another source and relayed with `a2a-alert`. So an absent field does
-not say that the report is no alert run's. A reader frames the text the same
-way with or without it; the hermes-bridge writes it on the log line of the attach. A click on a choice button that
+not say that the report is no alert run's. `cardSource` is the source the kanban notifier's card relay
+named for a card's report (`a2a notify --report --source`, `lib.PushedReport.CardSource`): `kanban-triage`
+(`lib.IncidentSourceKanbanTriage`), the one value on `lib.CardReportSources`, on a completed card's report whose
+posted text passes `kanban_notifier.actionable_report` (the notifier stores a `kanban-triage` row from the same
+result when it has a threaded address and the write succeeds; `spec-chatops-gateway.md`, "Proactive posts"). The gateway keeps it
+with the report, in memory and on the stored row (`card_source`), on a console report and a thread's alike, and
+keeps any other value the request names as no source. It is absent on each other report, beside an
+`incidentSource`, from a gateway or a notifier from before the field, and on a row stored before it; a
+reader reads a value off the list as absent (`lib.PushedReportOf`), and `lib.PushedReport.Source` is
+`incidentSource`, else `cardSource`. It is a field of its own, not `incidentSource`: a reader from before it
+refuses an `incidentSource` without the `a2a-` prefix and drops the whole part, while it ignores a key it does not
+know, so an older reader takes the report with no source. A reader frames the text the same
+way with or without either; the hermes-bridge writes `lib.PushedReport.Source` as `source` on the log line of the attach. A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
 part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
 the report of such a click. A stored report names the message of its post, and the gateway reads

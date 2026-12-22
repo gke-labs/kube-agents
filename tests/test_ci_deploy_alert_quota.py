@@ -225,6 +225,7 @@ class HelmRendersTheOverrideTest(unittest.TestCase):
                 "ALERT_DAILY_LIMIT_WARNING": "0", "ALERT_DAILY_LIMIT_DRIFT": "0", "INCIDENT_WORKLOAD_DEDUP_SECONDS": "150",
                 "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES": "1",
                 "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES": "1",
+                "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES": "1",
             },
         )
 
