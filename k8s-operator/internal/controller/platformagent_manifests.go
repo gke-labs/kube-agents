@@ -1042,8 +1042,7 @@ func renderManagedEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins
 	add(pubsubRelayProjectEnvVar, pubsubRelayProject(agent))
 
 	// The A2A gateway is the one consumer of Microsoft Teams, so the operator
-	// pins the Teams relay URL of the agent empty, as it does for the Pub/Sub
-	// relay URL.
+	// pins the Teams relay URL of the agent empty, on every render.
 	add(teamsRelayURLEnvVar, "")
 
 	// Google Chat, Slack and Teams have no other pin: the A2A gateway is their
