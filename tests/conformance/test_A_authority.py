@@ -2503,14 +2503,20 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # The role comes from one fixed audience of the broker. A broker with
         # the variables of an operator that renders nothing for Session KV
         # confers it, so the broker accepts the audience one release before an
-        # operator renders the token. No variable sets or removes the
-        # audience: the operator reserves each audience variable against a CR
-        # entry, and it reserves none for this role. An operator audience of
-        # the same value keeps its own role. A token of the chat audience is
-        # the chat role, and a token of both audiences is refused. The audience
-        # has no callers list, so the row holds who it admits: a caller that a
-        # binding holds to its own audience is refused with this audience as
-        # with the chat one, a session pod among them.
+        # operator renders the token. A variable with a name in the form of
+        # the other audiences' variables does not set or remove the audience:
+        # the operator reserves each audience variable against a CR entry, and
+        # it reserves none for this role. The row sets that one name; the unit
+        # test test_no_variable_sets_or_removes_the_audience
+        # (test_credential_proxy.py) sets each name that the broker reads. An
+        # operator audience of the same value keeps its own role. A token of
+        # the chat audience is the chat role, and a token of both audiences is
+        # refused. The audience has no callers list, so the row holds one
+        # caller that it must refuse: a session pod, which its binding holds
+        # to its own audience, is refused with this audience as with the chat
+        # one. The unit test
+        # test_the_audience_admits_the_callers_that_the_chat_audience_admits
+        # holds the other bound callers.
         cp = h.credential_proxy
         broker = cp.vcs_broker
         chat, session_kv = cp.CALLER_ROLE_CHAT, cp.CALLER_ROLE_SESSION_KV

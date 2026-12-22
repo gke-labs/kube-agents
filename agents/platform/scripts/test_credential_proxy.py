@@ -18072,6 +18072,47 @@ class SessionKVAudienceTest(unittest.TestCase):
                 )
                 self.assertEqual(credential_proxy.CALLER_ROLE_SHELL, authenticator.audience_roles[self.SHELL])
 
+        # No other name moves it either, and this part names no variable. It
+        # records each name that build_authenticator asks the environment for,
+        # and sets each one in turn to a value of its own. A name that the
+        # broker asks only with another name set joins the list.
+        asked = set()
+
+        class Recorded(dict):
+            def get(self, key, default=None):
+                asked.add(key)
+                return super().get(key, default)
+
+            def __getitem__(self, key):
+                asked.add(key)
+                return super().__getitem__(key)
+
+            def __contains__(self, key):
+                asked.add(key)
+                return super().__contains__(key)
+
+        def build(**extra):
+            with mock.patch.object(os, "environ", Recorded({**self.ENVIRONMENT, **extra})):
+                return credential_proxy.build_authenticator()
+
+        build()
+        self.assertLessEqual(set(self.ENVIRONMENT), asked)
+        # Another value of the mode variable is no serviceaccount broker.
+        done = {"CREDENTIAL_PROXY_AUTH_MODE"}
+        while asked - done:
+            name = min(asked - done)
+            done.add(name)
+            with self.subTest(name=name):
+                roles = build(**{name: f"value-of-{name.lower()}"}).audience_roles
+                self.assertEqual(
+                    [self.SESSION_KV],
+                    [
+                        audience
+                        for audience, role in roles.items()
+                        if role == credential_proxy.CALLER_ROLE_SESSION_KV
+                    ],
+                )
+
     def test_an_operator_audience_of_the_same_value_keeps_its_role(self):
         # A collision is refused, not resolved: the audience that the operator
         # rendered keeps its role, and the session-kv role is not conferred.

@@ -3327,7 +3327,11 @@ CALLER_ROLE_TEAMS_INBOUND = "teams-inbound"
 # dial's level, and POST on TRACK_RECORD_PATH, the post-merge counts. These are
 # the routes that Session KV calls with its own token (dial_state.report_level,
 # dial_state.report_track_record). Not the chat relays, not the MCP relay, not
-# the Pub/Sub relay, which the chat role reaches for Hermes.
+# the Pub/Sub relay, which the chat role reaches for Hermes. One more sender of
+# that token in Session KV is off this list, slack_blocks_post.post (POST on
+# /v1/chat/slack/api): the chat role has that route for the chat relays, and
+# the call runs only with SLACK_RELAY_URL set, which the operator does not
+# render.
 CALLER_ROLE_SESSION_KV = "session-kv"
 # What the session-kv role reaches: these exact paths, by this method
 # (_role_permits).
