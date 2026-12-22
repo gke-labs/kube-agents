@@ -80,10 +80,27 @@ _STUB_WORLD_LOADER = (
     f"    with open(os.environ[{_STUB_WORLD_ENV!r}]) as fh:\n"
     "        world = json.load(fh)"
 )
-_MUTATING_METHODS = frozenset({"append", "clear", "extend", "insert", "pop", "popitem", "remove", "reverse", "setdefault", "sort", "update"})
+_MUTATING_METHODS = frozenset({"add", "append", "clear", "discard", "extend", "insert", "pop", "popitem", "remove", "reverse", "setdefault", "sort", "update"})
+_ENV_MODULE = "os"
+_ENV_ATTRS = frozenset({"environ", "environb"})
 _ENV_MUTATING_FUNCS = frozenset({"putenv", "unsetenv"})
-_CACHE_DECORATORS = frozenset({"cache", "lru_cache"})
+_WORLD_ROOTS = frozenset({"world", _STUB_WORLD_GLOBAL})
+_FUNCTOOLS_MODULE = "functools"
+_STAR_IMPORT = "*"
+_CACHE_HELPERS = frozenset({"cache", "lru_cache", "cached_property"})
+# `hack/fleet-fixture-state.py` uses a function-local dict named `cache` in
+# `check_role`, so bare `ast.Name("cache")` stays allowed unless imported,
+# accessed as an attribute, decorated, or called.
+_CACHE_UNQUALIFIED_NAMES = frozenset({"lru_cache", "cached_property"})
+_MUTABLE_LITERAL_NODES = (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)
+_MUTABLE_CONSTRUCTORS = frozenset({"dict", "list", "set", "defaultdict", "OrderedDict", "deque", "Counter"})
 _SCRIPT_ALLOWED_GLOBALS = frozenset({"_VERIFIER"})
+# Read-only lookup dicts at module scope in `hack/fleet-fixture-state.py`; the
+# script guard still forbids mutating them (directly or via aliases) in functions.
+_SCRIPT_READONLY_CONTAINERS = frozenset({"PROJECT_COLLECTIONS", "CPU_SUFFIX_MILLICORES"})
+_DUNDER_NAME = "__name__"
+_DUNDER_MAIN = "__main__"
+_MODULE_COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar)
 
 
 def _load_module(path=_SCRIPT, name="fleet_fixture_state"):
@@ -1174,6 +1191,227 @@ class _Harness(unittest.TestCase):
         return {p.stem: p.read_text() for p in sorted(self.fleet.glob("*.drift"))}
 
 
+def _is_env_attr(expr: ast.AST) -> bool:
+    return (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == _ENV_MODULE
+        and expr.attr in _ENV_ATTRS
+    )
+
+
+def _iter_targets(target: ast.AST):
+    if isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _iter_targets(elt)
+    elif isinstance(target, ast.Starred):
+        yield from _iter_targets(target.value)
+    else:
+        yield target
+
+
+def _unwrap_receiver(expr: ast.AST, *, stop_at_env: bool = False) -> ast.AST:
+    # Strip outer subscripts and attributes so a guarded lookup used only as a
+    # key (such as `local[world["k"]] = 1`) does not look like a write to it,
+    # while keeping `os.environ` / `os.environb` intact when `stop_at_env` is set.
+    while isinstance(expr, (ast.Subscript, ast.Attribute)) and not (stop_at_env and _is_env_attr(expr)):
+        expr = expr.value
+    return expr
+
+
+def _collect_aliases(root_node: ast.AST, seeds: frozenset[str], *, include_env: bool = False) -> set[str]:
+    aliases = set(seeds)
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(root_node):
+            if isinstance(node, ast.Assign):
+                pairs = [(t, node.value) for t in node.targets]
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                pairs = [(node.target, node.value)]
+            elif isinstance(node, ast.NamedExpr):
+                pairs = [(node.target, node.value)]
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                pairs = [(node.target, node.iter)]
+            else:
+                continue
+            for target, value in pairs:
+                if any(
+                    (isinstance(sub, ast.Name) and sub.id in aliases) or (include_env and _is_env_attr(sub))
+                    for sub in ast.walk(value)
+                ):
+                    for leaf in _iter_targets(target):
+                        if isinstance(leaf, ast.Name) and leaf.id not in aliases:
+                            aliases.add(leaf.id)
+                            changed = True
+    return aliases
+
+
+def _assert_no_mutations(
+    root_node: ast.AST,
+    guarded_names: set[str],
+    name: str,
+    label: str,
+    *,
+    check_env: bool = False,
+) -> None:
+    def hit(expr: ast.AST) -> str | None:
+        base = _unwrap_receiver(expr, stop_at_env=check_env)
+        for sub in ast.walk(base):
+            if check_env and _is_env_attr(sub):
+                return f"{_ENV_MODULE}.{sub.attr}"
+            if isinstance(sub, ast.Name) and sub.id in guarded_names:
+                return sub.id
+        return None
+
+    for node in ast.walk(root_node):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for leaf in _iter_targets(target):
+                    if check_env:
+                        assert not _is_env_attr(leaf), f"{name}:{node.lineno}: assigning {label}"
+                    if isinstance(leaf, (ast.Subscript, ast.Attribute)):
+                        found = hit(leaf)
+                        assert found is None, f"{name}:{node.lineno}: mutating {label} via {found}"
+        elif isinstance(node, ast.AugAssign):
+            found = hit(node.target)
+            assert found is None, f"{name}:{node.lineno}: mutating {label} via {found}"
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                for leaf in _iter_targets(target):
+                    if check_env:
+                        assert not _is_env_attr(leaf), f"{name}:{node.lineno}: deleting {label}"
+                    if isinstance(leaf, (ast.Subscript, ast.Attribute)):
+                        found = hit(leaf)
+                        assert found is None, f"{name}:{node.lineno}: deleting from {label} via {found}"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS:
+            found = hit(node.func.value)
+            assert found is None, f"{name}:{node.lineno}: calling {node.func.attr} on {label} via {found}"
+
+
+def _assert_stub_is_read_only(source: str, name: str) -> None:
+    tree = ast.parse(source, name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not (alias.name == _ENV_MODULE and alias.asname is not None), f"{name}:{node.lineno}: alias of {_ENV_MODULE}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != _ENV_MODULE, f"{name}:{node.lineno}: from {_ENV_MODULE} import is disallowed in stubs"
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in _ENV_MUTATING_FUNCS, f"{name}:{node.lineno}: {node.attr}"
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            assert not _is_env_attr(node.value), f"{name}:{node.lineno}: aliasing {_ENV_MODULE}.{node.value.attr}"
+    world_aliases = _collect_aliases(tree, _WORLD_ROOTS)
+    env_aliases = _collect_aliases(tree, frozenset(), include_env=True)
+    _assert_no_mutations(tree, world_aliases, name, "world")
+    _assert_no_mutations(tree, env_aliases, name, "os.environ/os.environb", check_env=True)
+
+
+def _is_main_guard(test: ast.AST) -> bool:
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == _DUNDER_NAME
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value == _DUNDER_MAIN
+    )
+
+
+def _iter_module_stmts(stmts):
+    for stmt in stmts:
+        if isinstance(stmt, ast.If) and _is_main_guard(stmt.test):
+            yield from _iter_module_stmts(stmt.orelse)
+            continue
+        yield stmt
+        if isinstance(stmt, _MODULE_COMPOUND_NODES):
+            yield from _iter_module_stmts(stmt.body)
+            yield from _iter_module_stmts(getattr(stmt, "orelse", ()))
+            yield from _iter_module_stmts(getattr(stmt, "finalbody", ()))
+            for handler in getattr(stmt, "handlers", ()):
+                yield from _iter_module_stmts(handler.body)
+
+
+def _is_mutable_container(expr: ast.AST) -> bool:
+    if isinstance(expr, _MUTABLE_LITERAL_NODES):
+        return True
+    if isinstance(expr, ast.Tuple):
+        return any(_is_mutable_container(elt) for elt in expr.elts)
+    if isinstance(expr, ast.Call):
+        callee = expr.func.id if isinstance(expr.func, ast.Name) else expr.func.attr if isinstance(expr.func, ast.Attribute) else None
+        return callee in _MUTABLE_CONSTRUCTORS
+    return False
+
+
+def _assert_script_has_only_allowed_globals_and_no_caches(
+    source: str,
+    name: str,
+    *,
+    require_exact_globals: bool = False,
+) -> None:
+    tree = ast.parse(source, name)
+    globals_found = {ident for node in ast.walk(tree) if isinstance(node, ast.Global) for ident in node.names}
+    if require_exact_globals:
+        assert globals_found == _SCRIPT_ALLOWED_GLOBALS, globals_found
+    else:
+        assert globals_found <= _SCRIPT_ALLOWED_GLOBALS, globals_found
+
+    module_stmts = list(_iter_module_stmts(tree.body))
+    module_names: set[str] = set()
+    assign_stmts: list[ast.AST] = []
+    for stmt in module_stmts:
+        if isinstance(stmt, ast.Assign):
+            targets = stmt.targets
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            targets = [stmt.target]
+            value = stmt.value
+        else:
+            continue
+        if value is not None:
+            assign_stmts.append(stmt)
+        for target in targets:
+            for leaf in _iter_targets(target):
+                if isinstance(leaf, ast.Name):
+                    module_names.add(leaf.id)
+                    if value is not None and _is_mutable_container(value):
+                        assert leaf.id in _SCRIPT_READONLY_CONTAINERS, f"{name}:{stmt.lineno}: module-level mutable container {leaf.id}"
+
+    if require_exact_globals:
+        assert _SCRIPT_READONLY_CONTAINERS <= module_names, _SCRIPT_READONLY_CONTAINERS - module_names
+
+    guarded_module_names = module_names - _SCRIPT_ALLOWED_GLOBALS
+    readonly_seeds = frozenset(
+        _collect_aliases(
+            ast.Module(body=assign_stmts, type_ignores=[]),
+            _SCRIPT_READONLY_CONTAINERS & guarded_module_names,
+        )
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func_guarded = guarded_module_names | _collect_aliases(node, readonly_seeds)
+            _assert_no_mutations(node, func_guarded, name, "module global")
+        elif isinstance(node, ast.ImportFrom):
+            imported = {alias.name for alias in node.names}
+            assert not (imported & _CACHE_HELPERS), f"{name}:{node.lineno}: cache import {imported & _CACHE_HELPERS}"
+            assert not (node.module == _FUNCTOOLS_MODULE and _STAR_IMPORT in imported), f"{name}:{node.lineno}: wildcard import from {_FUNCTOOLS_MODULE}"
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in _CACHE_HELPERS, f"{name}:{node.lineno}: {node.attr}"
+        elif isinstance(node, ast.Name):
+            assert node.id not in _CACHE_UNQUALIFIED_NAMES, f"{name}:{node.lineno}: {node.id}"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id not in _CACHE_HELPERS, f"{name}:{node.lineno}: call to {node.func.id}"
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                while isinstance(dec, ast.Call):
+                    dec = dec.func
+                dec_name = dec.id if isinstance(dec, ast.Name) else dec.attr if isinstance(dec, ast.Attribute) else None
+                assert dec_name not in _CACHE_HELPERS, f"{name}:{node.lineno}: @{dec_name} on {node.name}"
+
+
 class RunInTheTestProcessTest(_Harness):
     """run_script calls the script in the test process. These hold that such a run
     is kept apart from the next one, that it ends with what a process would, and
@@ -1320,95 +1558,80 @@ class RunInTheTestProcessTest(_Harness):
             self._world_data = None
 
     def test_stubs_do_not_mutate_environ_or_world(self):
-        def is_env(expr: ast.AST) -> bool:
-            return isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id == "os" and expr.attr == "environ"
-
-        def root(expr: ast.AST) -> ast.AST:
-            while isinstance(expr, ast.Subscript):
-                expr = expr.value
-            return expr
-
-        def iter_targets(target: ast.AST):
-            if isinstance(target, (ast.Tuple, ast.List)):
-                for elt in target.elts:
-                    yield from iter_targets(elt)
-            elif isinstance(target, ast.Starred):
-                yield from iter_targets(target.value)
-            else:
-                yield target
-
         for name in sorted(self.stub_code):
-            source = (self.bin / name).read_text(encoding="utf-8")
-            tree = ast.parse(source, name)
-            world_aliases = {"world", _STUB_WORLD_GLOBAL}
-            changed = True
-            while changed:
-                changed = False
-                for node in ast.walk(tree):
-                    pairs = []
-                    if isinstance(node, ast.Assign):
-                        pairs = [(t, node.value) for t in node.targets]
-                    elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                        pairs = [(node.target, node.value)]
-                    elif isinstance(node, ast.NamedExpr):
-                        pairs = [(node.target, node.value)]
-                    elif isinstance(node, ast.For):
-                        pairs = [(node.target, node.iter)]
-                    for target, value in pairs:
-                        if any(isinstance(x, ast.Name) and x.id in world_aliases for x in ast.walk(value)):
-                            for leaf in iter_targets(target):
-                                if isinstance(leaf, ast.Name) and leaf.id not in world_aliases:
-                                    world_aliases.add(leaf.id)
-                                    changed = True
-
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        assert not (alias.name == "os" and alias.asname is not None), f"{name}:{node.lineno}: alias of os"
-                elif isinstance(node, ast.ImportFrom):
-                    assert node.module != "os", f"{name}:{node.lineno}: from os import is disallowed in stubs"
-                elif isinstance(node, ast.Attribute):
-                    assert node.attr not in _ENV_MUTATING_FUNCS, f"{name}:{node.lineno}: {node.attr}"
-                elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-                    if node.value is not None:
-                        assert not is_env(node.value), f"{name}:{node.lineno}: aliasing os.environ"
-                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                    for target in targets:
-                        for leaf in iter_targets(target):
-                            assert not is_env(leaf), f"{name}:{node.lineno}: assigning os.environ"
-                            if isinstance(leaf, ast.Subscript):
-                                base = root(leaf)
-                                assert not is_env(base), f"{name}:{node.lineno}: mutating os.environ"
-                                assert not (isinstance(base, ast.Name) and base.id in world_aliases), f"{name}:{node.lineno}: mutating {base.id}"
-                elif isinstance(node, ast.AugAssign):
-                    base = root(node.target)
-                    assert not is_env(base), f"{name}:{node.lineno}: mutating os.environ"
-                    assert not (isinstance(base, ast.Name) and base.id in world_aliases), f"{name}:{node.lineno}: mutating {base.id}"
-                elif isinstance(node, ast.Delete):
-                    for target in node.targets:
-                        for leaf in iter_targets(target):
-                            base = root(leaf)
-                            assert not is_env(base), f"{name}:{node.lineno}: deleting from os.environ"
-                            assert not (isinstance(base, ast.Name) and base.id in world_aliases), f"{name}:{node.lineno}: deleting from {base.id}"
-                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS:
-                    base = root(node.func.value)
-                    assert not is_env(base), f"{name}:{node.lineno}: calling {node.func.attr} on os.environ"
-                    assert not (isinstance(base, ast.Name) and base.id in world_aliases), f"{name}:{node.lineno}: calling {node.func.attr} on {base.id}"
+            _assert_stub_is_read_only((self.bin / name).read_text(encoding="utf-8"), name)
 
     def test_script_has_only_verifier_global_and_no_caches(self):
-        tree = ast.parse(_SCRIPT.read_text(encoding="utf-8"), str(_SCRIPT))
-        globals_found = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
-        assert globals_found == _SCRIPT_ALLOWED_GLOBALS, globals_found
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                imported = {alias.name for alias in node.names}
-                assert not (imported & _CACHE_DECORATORS), f"{_SCRIPT}:{node.lineno}: cache import {imported & _CACHE_DECORATORS}"
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                for dec in node.decorator_list:
-                    while isinstance(dec, ast.Call):
-                        dec = dec.func
-                    dec_name = dec.id if isinstance(dec, ast.Name) else dec.attr if isinstance(dec, ast.Attribute) else None
-                    assert dec_name not in _CACHE_DECORATORS, f"{_SCRIPT}:{node.lineno}: @{dec_name} on {node.name}"
+        _assert_script_has_only_allowed_globals_and_no_caches(
+            _SCRIPT.read_text(encoding="utf-8"),
+            str(_SCRIPT),
+            require_exact_globals=True,
+        )
+
+    def test_ast_guards_reject_chained_mutations_and_caches(self):
+        bad_stubs = (
+            'world.get("kubectl", {})["k"] = "v"',
+            'del world.get("kubectl", {})["k"]',
+            'world.get("kubectl", {}).pop("k", None)',
+            'world["a"]["b"] = 1',
+            '(world.get("a") or {})["b"] = 1',
+            'world.get("a", [])[0] += 1',
+            'world.attr = 1',
+            'import os\nos.environb[b"K"] = b"v"',
+            'import os\nos.environb.pop(b"K", None)',
+            'import os\nos.environb = {}',
+            'import os\ne = os.environ or {}\ne["K"] = "v"',
+            'import os\ne = os.environb if True else {}\ne.setdefault(b"K", b"v")',
+            'from os import environ\nenviron["K"] = "v"',
+            'from os import environb\nenvironb[b"K"] = b"v"',
+        )
+        for snippet in bad_stubs:
+            with self.subTest(stub_reject=snippet):
+                with self.assertRaises(AssertionError):
+                    _assert_stub_is_read_only(snippet, "<stub>")
+        _assert_stub_is_read_only(
+            'import os\n'
+            'local = {"a": []}\n'
+            'local[world["k"]] = 1\n'
+            'local[world["k"]].append(2)\n'
+            'local[os.environ["K"]] = 3\n'
+            'flag = world.get("a") == "b"\n'
+            'e = os.environ or {}\n'
+            '_ = e.get("K")\n',
+            "<stub>",
+        )
+
+        bad_scripts = (
+            '_CATALOG_CACHE: dict = {}\ndef f(p, d):\n    _CATALOG_CACHE[p] = d\n',
+            '_ITEMS = []\n',
+            '_SEEN = set()\n',
+            '_BY_KEY = dict()\n',
+            '_COUNTS = collections.defaultdict(list)\n',
+            '_NESTED = ({},)\n',
+            'if True:\n    _COND_CACHE = {}\n',
+            'PROJECT_COLLECTIONS = {"a": "b"}\ndef f():\n    PROJECT_COLLECTIONS["c"] = "d"\n',
+            'PROJECT_COLLECTIONS = {"a": "b"}\ndef f():\n    p = PROJECT_COLLECTIONS\n    p.update({"c": "d"})\n',
+            '_HOLDER = object()\ndef f():\n    _HOLDER.x = 1\n',
+            'import functools\ndef fn(x):\n    return x\nfn = functools.lru_cache(fn)\n',
+            'import functools as ft\nfn = ft.cache(lambda x: x)\n',
+            'import functools\nclass C:\n    prop = functools.cached_property(lambda self: 1)\n',
+            'from functools import cached_property\n',
+            'from functools import *\n',
+            'fn = cache(lambda x: x)\n',
+            'ref = lru_cache\n',
+        )
+        for snippet in bad_scripts:
+            with self.subTest(script_reject=snippet):
+                with self.assertRaises(AssertionError):
+                    _assert_script_has_only_allowed_globals_and_no_caches(snippet, "<script>")
+        _assert_script_has_only_allowed_globals_and_no_caches(
+            'PROJECT_COLLECTIONS = {"a": "b"}\n'
+            'def f():\n'
+            '    cache: dict[str, int] = {}\n'
+            '    cache[PROJECT_COLLECTIONS["a"]] = 1\n'
+            '    return cache\n',
+            "<script>",
+        )
 
 
 class CatalogTest(unittest.TestCase):
