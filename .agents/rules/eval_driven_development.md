@@ -40,6 +40,13 @@ records, under **Live validation**: its unit tests; a live or replay check again
 where it is registered, the runs (or the replay), and the nightly or prow record checked. That's
 more than the one line the exemptions above take.
 
+One more case may land later rather than in the pull request, until Hermes is removed (the
+**Hermes-removal deferral**). A pull request that closes or advances an issue labelled `hermes` (Hermes runtime
+and removal work) may land the prompt's eval case as a linked follow-up issue, named in the pull
+request body under **Live validation**. The change it serves may not go live, meaning its built-in
+row may not flip to replace the Hermes job, until that case has passed red then green as this rule
+requires. This deferral ends when Hermes is removed.
+
 The loop needs a dev project with kube-agents installed ([`INSTALL.md`](../../INSTALL.md)),
 refreshed to the commit under test: build the images with `deploy/docker/cloudbuild-ci.yaml`
 (`gcloud builds submit` in your project, as `hack/ci-deploy.sh` does), then point the install at
@@ -62,7 +69,7 @@ against GitHub also need the runner's read token
 them the run cannot clone, mint or read, which is broken, not red. A stock install sandboxes the
 agent, which the harness's `kubectl port-forward` cannot reach;
 [`bench/README.md`](../../bench/README.md#sandboxed-installs) has the ways round that. Outside the
-two agent-behaviour exemptions above there is no path around the loop: a pull request that changes
+two agent-behaviour exemptions and the Hermes-removal deferral above there is no path around the loop: a pull request that changes
 agent behaviour without eval evidence or an exemption record is not ready for review; being one
 change in a stack is not an exception, and "What does not count" says why.
 
@@ -204,7 +211,8 @@ you are about to close.
 ## What the pull request records
 
 Under **Testing → Live validation** in the template, which for a change to agent behaviour
-is this loop and nothing less, unless one of the two agent-behaviour exemptions applies:
+is this loop and nothing less, unless one of the two agent-behaviour exemptions or the
+Hermes-removal deferral applies:
 
 - the case id, and whether it is new or existing;
 - red: the install and the `main` commit it ran against, the failing check's name, and the run's
@@ -212,11 +220,12 @@ is this loop and nothing less, unless one of the two agent-behaviour exemptions 
   a dev run's directory is shared with the reviewer who asks, off GitHub);
 - green: the three runs' build ids or directory paths against the branch's build;
 - where the case is registered, or the exemption (one line, or the fuller record the two
-  agent-behaviour exemptions take).
+  agent-behaviour exemptions take), or, for the Hermes-removal deferral, the follow-up issue
+  that will carry the case.
 
 ## What does not count
 
-Outside the two agent-behaviour exemptions in "When it applies":
+Outside the two agent-behaviour exemptions and the Hermes-removal deferral in "When it applies":
 
 - A unit test with a mocked model. That is a test; it goes where
   [`AGENTS.md`](../../AGENTS.md) "Where Tests Go" says, and it does not replace the case.
