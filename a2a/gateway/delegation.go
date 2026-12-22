@@ -1639,6 +1639,12 @@ func (g *Gateway) wakeSession(ctx context.Context, rec *SessionRecord, child Tas
 	// The delegating turn's request, carried down a longer chain: the
 	// human's question, not an intermediate wake's gateway-authored text.
 	mayDelegate := g.wakeMayDelegate(parent, child, cardsPending)
+	// The child's words reach the session's model here as they reach a
+	// profile parent's .in (publishChildResult): scrubbed first (#9807).
+	result, reason, turns, scrubbed := wakeChildTexts(state, result, reason, turns)
+	if scrubbed {
+		g.noteChildScrubbed(scrubPathWake, child, parent.ID, state)
+	}
 	text := wakeText(state, child.ID, parent.Request, turns, result, reason, wakeAudienceFor(&parent, resultPosted), cardsPending, mayDelegate)
 	// The wake reads the child's result, which steers into the child
 	// shaped, and continues the parent's turn: it carries both entries'

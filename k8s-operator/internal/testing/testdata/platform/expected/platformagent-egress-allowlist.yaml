@@ -3497,7 +3497,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "a090696fcae79e1d",
+      "version": "d54e0d69bcdc08e1",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3702,6 +3702,7 @@ data:
               "credential.session.turnend",
               "credential.session.turnreply.>",
               "credential.schedule.reply.>",
+              "tools.session.reply.>",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3769,6 +3770,7 @@ data:
               "chat.incident.reply.gateway.>",
               "credential.session.turn.*",
               "credential.schedule.ask.*",
+              "tools.session.ask.*",
               "_INBOX.gateway.>"
             ],
             "denyPublish": [
@@ -3822,7 +3824,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: a090696fcae79e1d
+    kubeagents.x-k8s.io/a2a-authmap-version: d54e0d69bcdc08e1
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4366,6 +4368,7 @@ stringData:
           { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
           { stream: "a2a.cap.reply.>", accounts: [ APP ] }
           { stream: "credential.session.turnreply.>", accounts: [ APP ] }
+          { stream: "tools.session.reply.>", accounts: [ APP ] }
           { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
           { stream: "chat.board", accounts: [ APP ] }
           { stream: "chat.incident", accounts: [ APP ] }
@@ -4384,6 +4387,7 @@ stringData:
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
           { stream: { account: APP, subject: "a2a.cap.verify.*" } }
           { stream: { account: APP, subject: "credential.session.turn.*" } }
+          { stream: { account: APP, subject: "tools.session.ask.*" } }
           { stream: { account: APP, subject: "chat.notify.gchat" } }
           { stream: { account: APP, subject: "chat.notify.slack" } }
           { stream: { account: APP, subject: "chat.notify.teams" } }
@@ -4448,6 +4452,7 @@ stringData:
                   "credential.session.turnend",
                   "credential.session.turnreply.>",
                   "credential.schedule.reply.>",
+                  "tools.session.reply.>",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -4531,6 +4536,7 @@ stringData:
                   "chat.incident.reply.gateway.>",
                   "credential.session.turn.*",
                   "credential.schedule.ask.*",
+                  "tools.session.ask.*",
                   "_INBOX.gateway.>"
                 ]
                 deny = [
@@ -4711,6 +4717,7 @@ stringData:
           { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
           { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
           { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
+          { stream: "tools.session.ask.*", accounts: [ TRUSTED ] }
           { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
           { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
           { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
@@ -4742,6 +4749,7 @@ stringData:
           { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
           { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
           { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
+          { stream: { account: TRUSTED, subject: "tools.session.reply.>" } }
           { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
           { stream: { account: TRUSTED, subject: "chat.board" } }
           { stream: { account: TRUSTED, subject: "chat.incident" } }

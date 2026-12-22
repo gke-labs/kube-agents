@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
@@ -45,7 +46,23 @@ var listingUnwrittenCodes = []string{"forbidden", "not-found", "api-error"}
 // empty page with a known count of zero. taskID is the task of the
 // submission, for the log line: a parent ref of a turn holds no id.
 func (g *Gateway) profileScopeClusters(parent TaskRef, taskID string) lib.ScopeClusters {
-	out := lib.ScopeClusters{Clusters: []lib.ScopeCluster{}}
+	return g.profileScopeView(parent, taskID).page
+}
+
+// scopeClustersView is one build's page and, from the same pass, the
+// per-project cluster set (#10284) for the same parent: set is in project
+// order, before the caps (lib.NewScopeClusterSet packs it), and setUnknown
+// is the set's unknown bit.
+type scopeClustersView struct {
+	page       lib.ScopeClusters
+	set        []lib.ScopeClusterSetProject
+	setUnknown bool
+}
+
+// profileScopeView is profileScopeClusters' page and the cluster set beside
+// it. A parent that gets an empty, known page gets an empty, known set.
+func (g *Gateway) profileScopeView(parent TaskRef, taskID string) scopeClustersView {
+	out := scopeClustersView{page: lib.ScopeClusters{Clusters: []lib.ScopeCluster{}}}
 	if parent.Requester == nil || parent.Depth >= g.cfg.DelegationDepthMax {
 		return out
 	}
@@ -62,7 +79,7 @@ func (g *Gateway) profileScopeClusters(parent TaskRef, taskID string) lib.ScopeC
 	if lerr != nil {
 		g.log.Warn("resolved scope unreadable; the scope clusters page lists none", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", lerr)
 	}
-	return g.buildScopeClustersFor(decl, doc, capability.Scope(parent.Scope), g.widthFor(parent), time.Now())
+	return g.buildScopeViewFor(decl, doc, capability.Scope(parent.Scope), g.widthFor(parent), time.Now())
 }
 
 // warnNoListing logs, once per published document (its resolvedAt) and
@@ -125,9 +142,15 @@ func (g *Gateway) warnNoListing(doc *resolvedScope, listed bool) {
 // parentScope: the document indexed once, its listing from the source's
 // cache, and the gateway's own verdict.
 func (g *Gateway) buildScopeClustersFor(decl *scopeDeclaration, doc *resolvedScope, parentScope capability.Scope, width int, now time.Time) lib.ScopeClusters {
+	return g.buildScopeViewFor(decl, doc, parentScope, width, now).page
+}
+
+// buildScopeViewFor is buildScopeClustersFor's page and the cluster set
+// beside it, from one read and one pass.
+func (g *Gateway) buildScopeViewFor(decl *scopeDeclaration, doc *resolvedScope, parentScope capability.Scope, width int, now time.Time) scopeClustersView {
 	listing, known, listed := g.resolvedClusters(doc)
 	g.warnNoListing(doc, listed)
-	return buildScopeClusters(scopeClustersInput{
+	return buildScopeView(scopeClustersInput{
 		decl: decl, doc: doc, listing: listing, known: known, now: now,
 		parentScope: parentScope, pageMax: scopeClustersPageMax(width),
 		verdict: g.scopeVerdict(decl, newResolvedIndex(doc, decl), g.resolvedScope != nil, now),
@@ -141,7 +164,7 @@ func scopeClustersPageMax(width int) int {
 	return max(1, min(width, lib.ScopeClustersPageMax))
 }
 
-// scopeClustersInput is what buildScopeClusters reads: the declaration, the
+// scopeClustersInput is what buildScopeView reads: the declaration, the
 // resolved document and its parsed listing, and the checks it applies.
 type scopeClustersInput struct {
 	decl        *scopeDeclaration
@@ -156,15 +179,32 @@ type scopeClustersInput struct {
 	holds       func(parent, child capability.Scope) bool
 }
 
-func buildScopeClusters(in scopeClustersInput) lib.ScopeClusters {
+// buildScopeView is the page, and in the same pass the cluster set: for
+// each project the page's verdict admits, the clusters the page would offer
+// (every one, not just a page's worth), the listing's `at`, and whether the
+// project is complete for this run. A project is complete only when the
+// publisher's entry says so (resolvedClustersEntry), its `at` is within the
+// resolved scope's bound and not ahead of this clock past the skew allowed
+// (freshWithin), and the parent's scope holds the whole project with no
+// cluster dropped but by exclude.clusters. A project in scope that no
+// listing carries is in the set with no clusters, not complete. The set is
+// unknown when the page is (no listing, or no boundary), and for a parent
+// scoped to one cluster, whose page reads no listing.
+func buildScopeView(in scopeClustersInput) scopeClustersView {
 	out := lib.ScopeClusters{Clusters: []lib.ScopeCluster{}}
+	view := scopeClustersView{}
 	if pc, ok := scopeCluster(in.parentScope); ok {
 		out.ParentScoped = true
 		if validClusterTarget(pc) && in.verdict(pc) == nil && in.holds(in.parentScope, pc.scope()) {
 			out.Count = 1
 			out.Clusters = append(out.Clusters, lib.ScopeCluster{Project: pc.Project, Location: pc.Location, Cluster: pc.Cluster})
 		}
-		return out
+		view.page, view.setUnknown = out, true
+		return view
+	}
+	bound := resolvedScopeBound(scopeMaxProjects(in.decl))
+	holdsProject := func(p string) bool {
+		return in.holds(in.parentScope, clusterTarget{Project: p, Location: probeTargetToken, Cluster: probeTargetToken}.scope())
 	}
 	// A cluster exclude.clusters doesn't name is in scope exactly when its
 	// project is: checkTargetScope decides the rest by project, and
@@ -194,13 +234,21 @@ func buildScopeClusters(in scopeClustersInput) lib.ScopeClusters {
 		}
 		entry := listing[p]
 		targets := make([]clusterTarget, 0, len(entry.Clusters))
+		// whole: every cluster of the listing is offered or excluded.
+		whole := holdsProject(p)
 		for _, pair := range entry.Clusters {
 			if len(pair) != 2 {
+				whole = false
 				continue
 			}
 			t := clusterTarget{Project: p, Location: pair[0], Cluster: pair[1]}
-			if validClusterTarget(t) && !clusterExcluded(in.decl, t) && in.holds(in.parentScope, t.scope()) {
+			if clusterExcluded(in.decl, t) {
+				continue
+			}
+			if validClusterTarget(t) && in.holds(in.parentScope, t.scope()) {
 				targets = append(targets, t)
+			} else {
+				whole = false
 			}
 		}
 		sort.Slice(targets, func(i, j int) bool {
@@ -210,6 +258,20 @@ func buildScopeClusters(in scopeClustersInput) lib.ScopeClusters {
 			return targets[i].Cluster < targets[j].Cluster
 		})
 		targets = slices.Compact(targets)
+		if holdsProject(p) || len(targets) > 0 {
+			e := lib.ScopeClusterSetProject{Project: p, Clusters: make([][]string, 0, len(targets))}
+			// An `at` the part's format doesn't hold exactly (this reader takes
+			// fractional seconds) reads in the set as no listing, so one entry
+			// never costs the whole set.
+			if at, err := time.Parse(lib.ScopeClusterSetTimeFormat, entry.At); err == nil && at.Format(lib.ScopeClusterSetTimeFormat) == entry.At {
+				e.At = entry.At
+				e.Complete = whole && entry.Complete && freshWithin(entry.At, in.now, bound)
+				for _, t := range targets {
+					e.Clusters = append(e.Clusters, []string{t.Location, t.Cluster})
+				}
+			}
+			view.set = append(view.set, e)
+		}
 		if len(targets) == 0 {
 			continue
 		}
@@ -236,10 +298,12 @@ func buildScopeClusters(in scopeClustersInput) lib.ScopeClusters {
 	out.Unbounded = !in.decl.Present
 	out.Unknown = !in.known || out.Unbounded
 	out.Truncated = out.Unknown || out.Count > len(out.Clusters)
+	view.setUnknown = out.Unknown
 	if out.Unbounded {
 		// Every project not excluded is in scope, so there is no set the
 		// unlisted ones could be the rest of.
-		return out
+		view.page = out
+		return view
 	}
 
 	// The projects in scope whose clusters the map doesn't carry: a member
@@ -270,8 +334,11 @@ func buildScopeClusters(in scopeClustersInput) lib.ScopeClusters {
 		if len(out.UnlistedProjects) < lib.ScopeClustersUnlistedMax {
 			out.UnlistedProjects = append(out.UnlistedProjects, p)
 		}
+		view.set = append(view.set, lib.ScopeClusterSetProject{Project: p, Clusters: [][]string{}})
 	}
-	return out
+	slices.SortFunc(view.set, func(a, b lib.ScopeClusterSetProject) int { return strings.Compare(a.Project, b.Project) })
+	view.page = out
+	return view
 }
 
 // clusterExcluded reports whether decl's exclude.clusters names t, the one
@@ -294,14 +361,33 @@ func validClusterTarget(t clusterTarget) bool {
 	return lib.ValidSubjectToken(t.Project) && lib.ValidSubjectToken(t.Location) && lib.ValidSubjectToken(t.Cluster)
 }
 
-// scopeClustersParts is the scopeClusters part carrying page, a delegating
-// profile parent's (profileTargetsPartsWithPage), or none when it can't be
-// built, logged.
-func (g *Gateway) scopeClustersParts(page lib.ScopeClusters, taskID, correlationID string) []lib.Part {
-	part, err := lib.ScopeClustersPart(page)
+// scopeClustersParts is the scopeClusters part for a delegating profile
+// parent (profileTargetsParts), or none when it can't be built, logged.
+func (g *Gateway) scopeClustersParts(parent TaskRef, taskID string) []lib.Part {
+	return g.scopeViewParts(g.profileScopeView(parent, taskID), parent, taskID)
+}
+
+// scopeViewParts is view's page part and, beside it, its set part: a page
+// that can't be built takes the set with it, and a set that can't be built
+// costs only the set.
+func (g *Gateway) scopeViewParts(view scopeClustersView, parent TaskRef, taskID string) []lib.Part {
+	part, err := lib.ScopeClustersPart(view.page)
 	if err != nil {
-		g.log.Warn("scope clusters not attached to a profile task", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
+		g.log.Warn("scope clusters not attached to a profile task", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
 		return nil
 	}
-	return []lib.Part{part}
+	return append([]lib.Part{part}, g.scopeClusterSetParts(view, parent, taskID)...)
+}
+
+// scopeClusterSetParts is the scopeClusterSet part beside the page (#10284),
+// packed under its caps, or none when it can't be built, logged: a reader
+// with no set treats every project as not complete. It goes only where the
+// page goes, and from the same build.
+func (g *Gateway) scopeClusterSetParts(view scopeClustersView, parent TaskRef, taskID string) []lib.Part {
+	part, err := lib.PackScopeClusterSetPart(view.setUnknown, view.set)
+	if err == nil {
+		return []lib.Part{part}
+	}
+	g.log.Warn("scope cluster set not attached to a profile task", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
+	return nil
 }
