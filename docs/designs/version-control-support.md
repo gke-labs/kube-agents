@@ -1316,15 +1316,18 @@ unaffected.
 
 The same take-back applies whenever a judgement grants no `on` signal: the dial below Auto-merge,
 a switch value other than `on`, `KUBEAGENTS_AUTOMERGE_MAX_RISK` unset or `off`, rules that no longer
-allow the change, or a proposal retargeted off the base branch. `proposal-risk-label` takes it back
-for each of these on every forge; `proposal-practice-label` does so for the last two only where
-labels are the broker's alone. For these, where the proposal carries no `kube-agents:auto-merge`
+allow the change, a proposal retargeted off the base branch, or a head branch outside
+`platform-agent/`. `proposal-risk-label` takes it back for each of these on every forge;
+`proposal-practice-label` does so for the last three only where labels are the broker's alone. For these, where the proposal carries no `kube-agents:auto-merge`
 label, the broker reads the head's status first through the provider's `commit_status_get`. A head
 that was never green then gets no `pending`, and a read that fails or is incomplete takes nothing
 back. Where labels are the broker's alone and the proposal carries the label, the refusal takes
 the label off, so the status is set to pending without the read: a failed read would leave the head
 green with no label. That holds for the refusals above, for a schedule's proposal, and for a base
-branch that could not be read. Both verbs read first where a comment can set the label.
+branch that could not be read. A head branch outside `platform-agent/` is set to pending without
+the read too, label or no label, where the `max_risk` rules would grant the `on` signal. Such a
+head gets `pending` also where it was never green. Both verbs read first where a comment can set
+the label.
 `proposal-practice-label` also reads first where a read answered that the broker never made the
 proposal green: it is not this credential's own, its head is in another repository, or it is a
 recipe's fix, which gets the label and no status. `proposal-risk-label` reads a recipe's fix first

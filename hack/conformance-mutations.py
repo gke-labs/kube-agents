@@ -821,6 +821,88 @@ MUTATIONS: list[Mutation] = [
         "name or a pull ref being under no schedule's prefix",
     ),
     Mutation(
+        "A3-auto-merge-label-outside-the-agent-namespace",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if not isinstance(head, str) or not head.startswith(AGENT_BRANCH_PREFIX):\n        return PROPOSAL_NOT_OWN_REASON\n",
+         "    if False:\n        return PROPOSAL_NOT_OWN_REASON\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_proposal_from_a_head_branch_outside_the_namespace",
+        "judge a proposal for the auto-merge label with no look at the "
+        "namespace of its head branch",
+    ),
+    Mutation(
+        "A3-agent-namespace-compared-in-a-normal-form",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if not isinstance(head, str) or not head.startswith(AGENT_BRANCH_PREFIX):\n",
+         "    if not isinstance(head, str) or not short_branch(head.strip()).casefold().startswith(AGENT_BRANCH_PREFIX):\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_proposal_from_a_head_branch_outside_the_namespace",
+        "compare the head branch in the normal form of the schedule rule, "
+        "where the namespace rule compares the name as the forge gives it",
+    ),
+    Mutation(
+        "A3-practice-label-outside-the-agent-namespace",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        outside = agent_branch_label_refusal(proposal) if want is not None else None\n"
+         "        if outside is not None:\n            # Either way",
+         "        outside = None\n"
+         "        if outside is not None:\n            # Either way"),
+        "test_A3_no_auto_merge_label_goes_on_a_proposal_from_a_head_branch_outside_the_namespace",
+        "ask the namespace rule in the risk verb alone, though the practice "
+        "verb writes the same labels",
+    ),
+    Mutation(
+        "A3-practice-status-outside-the-agent-namespace",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            outside = agent_branch_label_refusal(proposal) if want is not None else None\n",
+         "            outside = None\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_proposal_from_a_head_branch_outside_the_namespace",
+        "leave the namespace rule to the practice verb's label write, which "
+        "runs after the rules way posted its status",
+    ),
+    Mutation(
+        "A3-risk-label-outside-the-agent-namespace",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        if want_auto_eval is not None and outside is not None:\n",
+         "        if False:\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_proposal_from_a_head_branch_outside_the_namespace",
+        "ask the namespace rule in the practice verb alone, though a publish "
+        "reaches the risk verb's label write with no label verb",
+    ),
+    Mutation(
+        "A3-kept-label-outside-the-agent-namespace",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            and held is None\n            and outside is None\n",
+         "            and held is None\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_proposal_from_a_head_branch_outside_the_namespace",
+        "keep a carried label that the recipe check passes, the namespace "
+        "rule being asked where a label is added",
+    ),
+    Mutation(
+        "A3-read-verb-offer-outside-the-agent-namespace",
+        "agents/platform/scripts/vcs_broker.py",
+        ("                outside = agent_branch_label_refusal(proposal) if want_eval is not None else None\n",
+         "                outside = None\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_proposal_from_a_head_branch_outside_the_namespace",
+        "answer what the rules grant in the read verb, which writes no label "
+        "and no status",
+    ),
+    Mutation(
+        "A3-risk-status-read-first-outside-the-agent-namespace",
+        "agents/platform/scripts/vcs_broker.py",
+        ("                    or withheld_on\n", ""),
+        "test_A3_no_auto_merge_label_goes_on_a_proposal_from_a_head_branch_outside_the_namespace",
+        "read the head's status first where the head branch withholds the "
+        "grant, as for a refusal of the rules",
+    ),
+    Mutation(
+        "A3-practice-status-read-first-outside-the-agent-namespace",
+        "agents/platform/scripts/vcs_broker.py",
+        ("                    withheld_on\n                    or reason\n",
+         "                    False\n                    or reason\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_proposal_from_a_head_branch_outside_the_namespace",
+        "leave the status of the rules way to the read at the end of the "
+        "practice verb",
+    ),
+    Mutation(
         "A3-a-schedules-ref-not-normalized",
         "agents/platform/scripts/vcs_broker.py",
         ("    name = short_branch(ref.strip()).casefold()\n",
