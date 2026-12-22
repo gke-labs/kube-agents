@@ -143,14 +143,22 @@ var placeholderTokens = []promptToken{
 	{regexp.MustCompile(`(?i)<<QZ>>`), "[QZ]"},
 }
 
+// viewDropTables are the runtime's tables the dropped set is generated from:
+// the five categories, and Other_Default_Ignorable_Code_Point, which with
+// them covers Default_Ignorable_Code_Point.
+var viewDropTables = []*unicode.RangeTable{
+	unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc, unicode.Other_Default_Ignorable_Code_Point,
+}
+
 // independentView is the token view written again for the tests, from the
-// runtime's own categories (Mn, Me, Mc, Cf, Cc), so a bug in viewPiece or
-// its table can't hide itself.
+// runtime's own tables (Mn, Me, Mc, Cf, Cc and
+// Other_Default_Ignorable_Code_Point), so a bug in viewPiece or its table
+// can't hide itself.
 func independentView(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		d := strings.Map(func(c rune) rune {
-			if unicode.In(c, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc) {
+			if unicode.In(c, viewDropTables...) {
 				return -1
 			}
 			return c
@@ -160,11 +168,11 @@ func independentView(s string) string {
 	return b.String()
 }
 
-// droppedSample is a few code points of each dropped category, taken from
+// droppedSample is a few code points of each dropped table, taken from
 // the runtime's tables rather than listed.
 func droppedSample(per int) []string {
 	var out []string
-	for _, cat := range []*unicode.RangeTable{unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc} {
+	for _, cat := range viewDropTables {
 		var members []rune
 		for r := rune(0); r <= unicode.MaxRune; r++ {
 			if unicode.Is(cat, r) {
@@ -232,7 +240,7 @@ func TestDefangVerdictHoldsAcrossSpellingsAndCuts(t *testing.T) {
 }
 
 // The dropped set is the shared table: its lines hash and count as the
-// constants say, and this toolchain's categories are a subset of it.
+// constants say, and this toolchain's tables are a subset of it.
 func TestViewTableIsTheSharedTable(t *testing.T) {
 	var lines strings.Builder
 	n := 0
@@ -250,7 +258,7 @@ func TestViewTableIsTheSharedTable(t *testing.T) {
 		t.Fatalf("%d ranges and %d code points, want %d and %d", len(viewDropped), n, viewTableRanges, viewTableRunes)
 	}
 	for r := rune(0); r <= unicode.MaxRune; r++ {
-		if unicode.In(r, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc) && !viewDroppedRune(r) {
+		if unicode.In(r, viewDropTables...) && !viewDroppedRune(r) {
 			t.Fatalf("U+%04X: Unicode added a member: regenerate the table", r)
 		}
 	}
