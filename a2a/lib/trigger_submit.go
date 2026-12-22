@@ -199,7 +199,8 @@ type TriggerSubmit struct {
 	// schedule/<stream>, origin builtin, stream the schedule's report
 	// stream, and script the profile script a script run executes, absent on
 	// a prompt run. An event source's (#6572): name <source>/<kind>, origin
-	// builtin, no stream or script.
+	// builtin, no stream or script. A migrated schedule's (#9880): name
+	// schedule/<name>, origin migrated, no stream or script.
 	Trigger TriggerClaim `json:"trigger"`
 	// IdempotencyKey names the run: schedule/<ns>/<name>/<slot-unix> or
 	// run-now/<ns>/<name>/<token> for a schedule, <source>/<kind>/<token>
@@ -232,8 +233,8 @@ type TriggerSubmit struct {
 	// requester the schedule tool stamped on it (its
 	// kubeagents.x-k8s.io/created-by-backend and created-by-subject
 	// annotations), the person whose tier the run goes at. Required on an
-	// origin user submission, and never on a built-in one, which runs at the
-	// unattended tier for no person.
+	// origin user submission, and never on a built-in or migrated one, which
+	// runs at the unattended tier for no person.
 	Creator *TriggerCreator `json:"creator,omitempty"`
 }
 
@@ -272,7 +273,8 @@ const (
 
 // ValidateTriggerSubmit reports the first way s is malformed for source, or
 // nil. It checks the shape and the trigger's binding to the source: for the
-// schedule source, to its schedule (validateScheduleSubmit); for any other
+// schedule source, to its schedule (validateScheduleSubmit, or
+// validateMigratedScheduleSubmit for a migrated one); for any other
 // source, an event source, to an event kind (validateEventSubmit). Whether
 // the gateway admits the source at all, and whether the profile exists and
 // admits the unattended tier, is the gateway's to answer.

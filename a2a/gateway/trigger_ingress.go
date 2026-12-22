@@ -322,7 +322,8 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// names (schedule_check.go): it exists, its origin is the submission's,
 	// it says everything the operator builds the submission from (profile,
 	// script, prompt, skills, parameters, delivery, deadline, turn cap and
-	// a user schedule's creator), and a slot isn't the suspended schedule's. A run already published is
+	// a user schedule's creator, or a migrated schedule's marks, its lack of
+	// a creator and Accepted), and a slot isn't the suspended schedule's. A run already published is
 	// answered above, so a schedule deleted since still gets its task back.
 	if !event && g.cfg.ScheduleCheck {
 		if reason, detail := scheduleCheck(g.schedules, s, time.Now()); reason != "" {

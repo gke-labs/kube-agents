@@ -27,7 +27,8 @@ func (g *Gateway) migratedRunRefusal(ctx context.Context) (reason, detail string
 	}
 	if g.usage == nil {
 		// No reader at all is a misconfiguration (no PLATFORM_AGENT_NAME or
-		// owner Deployment), not a passing outage: refused, not retried.
+		// owner Deployment, or no in-cluster config), not a passing outage:
+		// refused, not retried.
 		return lib.TriggerRefusedTierNotAllowed, "the gateway has no PlatformAgent reader (set PLATFORM_AGENT_NAME or A2A_OWNER_DEPLOYMENT), so it can't tell whether the provenance policy is in place"
 	}
 	cr, err := g.usage.PlatformAgent(ctx)

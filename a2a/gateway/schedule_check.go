@@ -55,7 +55,8 @@ const (
 	// (#5624): the job it came from. The admission policy
 	// kube-agents-agentschedule-provenance (#9910) lets only the operator
 	// set them, on create, and nobody change them after. A creatorless user
-	// schedule runs at its profile's unattended tier only with both (#9880).
+	// schedule runs as origin migrated, at the built-in unattended tier, only
+	// with both (#9880).
 	agentScheduleMigratedFromLabel       = "kubeagents.x-k8s.io/migrated-from"
 	agentScheduleMigratedJobIDAnnotation = "kubeagents.x-k8s.io/migrated-job-id"
 	// agentScheduleAcceptedCondition is the operator's verdict on a schedule;
