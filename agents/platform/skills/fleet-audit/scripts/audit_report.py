@@ -25246,7 +25246,9 @@ def _link_target(vcs_client, root: Path, link: Path, links: set[str]) -> str | N
         return None
     start = list(link.parent.relative_to(root).parts)
     resolved, _reason = vcs_client._resolve_link(start, target, links)
-    if not resolved or any(vcs_client._is_dotgit(part) for part in resolved):
+    # An empty path is the checkout's root (`self -> .`, `docs/top -> ..`),
+    # which the snapshot keeps: only None is a refusal.
+    if resolved is None or any(vcs_client._is_dotgit(part) for part in resolved):
         return None
     return "/".join(resolved)
 
