@@ -81,16 +81,20 @@ func onlyOutcome(t *testing.T, files []File, in Inputs) Outcome {
 	return out[0]
 }
 
-// A hand-made job becomes a suspended origin: user schedule with no creator:
-// the reconciler reads it NeedsAdoption and it never runs until adopted.
-func TestAJobBecomesASuspendedCreatorlessUserSchedule(t *testing.T) {
+// A hand-made job becomes an unsuspended origin: user schedule with no
+// creator and the migration's marks: the reconciler admits it while the
+// provenance policy holds, to run at its profile's unattended tier.
+func TestAJobBecomesAnUnsuspendedMigratedUserSchedule(t *testing.T) {
 	o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(userJob)}}, inputs(0))
 	s := o.Schedule
 	if s == nil {
 		t.Fatalf("skipped: %s", o.Skipped)
 	}
-	if !s.Spec.Suspend {
-		t.Error("a migrated schedule is not suspended")
+	if s.Spec.Suspend {
+		t.Errorf("a running job's migrated schedule is suspended (notes %v)", o.Notes)
+	}
+	if s.Labels[controller.MigratedFromLabel] != controller.MigratedFromHermesCron || s.Annotations[controller.MigratedJobIDAnnotation] != "nightly-drift" {
+		t.Errorf("the marks the reconciler keys on are missing: labels %v, annotations %v", s.Labels, s.Annotations)
 	}
 	if s.Labels[agentv1alpha1.AgentScheduleOriginLabel] != agentv1alpha1.AgentScheduleOriginUser || s.Labels[MigratedFromLabel] != MigratedFromHermesCron {
 		t.Errorf("labels = %v", s.Labels)
@@ -198,14 +202,23 @@ func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
 		mode     string
 		lossless bool
 	}{
-		`"local"`:             {agentv1alpha1.AgentScheduleDeliveryLocal, true},
-		`"local, local"`:      {agentv1alpha1.AgentScheduleDeliveryLocal, true},
-		`"chat"`:              {agentv1alpha1.AgentScheduleDeliveryChat, true},
-		``:                    {agentv1alpha1.AgentScheduleDeliveryChat, true},
-		`"all"`:               {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`"origin"`:            {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`"slack:C123:T9"`:     {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`["local","chat"]`:    {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"local"`:        {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"local, local"`: {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"chat"`:         {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		// Missing, empty or naming no target is local, as Hermes reads it.
+		``:                {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`""`:              {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`" , "`:           {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`[""]`:            {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"all"`:           {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"origin"`:        {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"slack:C123:T9"`: {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		// chat keeps the run's report as local does and also posts it, so
+		// local alongside chat adds nothing.
+		`["local","chat"]`: {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		`"chat, local"`:    {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		// With the install's platforms unknown, a platform named bare could
+		// be any of several, so it is noted.
 		`"google_chat,local"`: {agentv1alpha1.AgentScheduleDeliveryChat, false},
 	} {
 		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(withField(userJob, "deliver", deliver))}}, inputs(0))
@@ -219,7 +232,83 @@ func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
 	}
 }
 
-// What the CRD cannot hold is kept for the person adopting it.
+// On an install with one chat platform, a job that delivered to that platform
+// by name delivered to its home channel, which `chat` posts to: nothing is
+// lost, nothing is noted and the schedule is not suspended. Any target the
+// CRD still can't name is noted and suspends it, and so does a bare platform
+// name on an install with two, where it could be either.
+func TestTheInstallsOnlyPlatformNamedBareIsTheHomeChannel(t *testing.T) {
+	for _, tc := range []struct {
+		platforms []string
+		deliver   string
+		lossless  bool
+	}{
+		{[]string{"google_chat"}, `"google_chat"`, true},
+		{[]string{"google_chat"}, `"google_chat,local"`, true},
+		{[]string{"google_chat"}, `["chat","google_chat"]`, true},
+		{[]string{"google_chat"}, `"slack"`, false},
+		{[]string{"google_chat"}, `"google_chat:spaces/AAA"`, false},
+		// `all` is every connected platform's home channel: with one platform,
+		// that is `chat`; with several or none, it can't be said.
+		{[]string{"google_chat"}, `"all"`, true},
+		{[]string{"google_chat"}, `"all,local"`, true},
+		{[]string{"slack", "google_chat"}, `"all"`, false},
+		{nil, `"all"`, false},
+		{[]string{"google_chat"}, `"origin"`, false},
+		{[]string{"google_chat"}, `"google_chat,origin"`, false},
+		{[]string{"slack", "google_chat"}, `"slack"`, false},
+		{nil, `"slack"`, false},
+		// A repeated platform is two, so neither reads as the only one.
+		{[]string{"google_chat", "google_chat"}, `"google_chat"`, false},
+	} {
+		in := inputs(0)
+		in.ChatPlatforms = tc.platforms
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(withField(userJob, "deliver", tc.deliver))}}, in)
+		if o.Schedule == nil {
+			t.Fatalf("%v %s: skipped: %s", tc.platforms, tc.deliver, o.Skipped)
+		}
+		_, noted := o.Schedule.Annotations[DeliverAnnotation]
+		if mode := o.Schedule.Spec.Delivery.Mode; mode != agentv1alpha1.AgentScheduleDeliveryChat || noted == tc.lossless || o.Schedule.Spec.Suspend == tc.lossless {
+			t.Errorf("platforms %v, deliver %s: mode %s, annotated %v, suspended %v; want chat, annotated and suspended %v",
+				tc.platforms, tc.deliver, mode, noted, o.Schedule.Spec.Suspend, !tc.lossless)
+		}
+	}
+}
+
+// Hermes posts a bare platform to the job's origin when the platform has no
+// home channel and the origin is on it, so for such a job, or one whose
+// origin can't be read, the bare platform may not be the home channel and is
+// noted. `all` has no such fallback: it is every platform with a home channel.
+func TestABarePlatformTheJobsOriginIsOnIsNoted(t *testing.T) {
+	for _, tc := range []struct {
+		deliver, origin string
+		lossless        bool
+	}{
+		{`"google_chat"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, false},
+		{`"google_chat,local"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, false},
+		{`"google_chat"`, `{"platform":"slack","chat_id":"D1"}`, true},
+		{`"google_chat"`, `"google_chat"`, false},
+		{`"google_chat"`, `{"chat_id":"spaces/DM1"}`, false},
+		{`"google_chat"`, `null`, true},
+		{`"all"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, true},
+		{`"chat"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, true},
+	} {
+		in := inputs(0)
+		in.ChatPlatforms = []string{"google_chat"}
+		job := withField(withField(userJob, "deliver", tc.deliver), "origin", tc.origin)
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(job)}}, in)
+		if o.Schedule == nil {
+			t.Fatalf("%s from %s: skipped: %s", tc.deliver, tc.origin, o.Skipped)
+		}
+		_, noted := o.Schedule.Annotations[DeliverAnnotation]
+		if o.Schedule.Spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryChat || noted == tc.lossless || o.Schedule.Spec.Suspend == tc.lossless {
+			t.Errorf("deliver %s, origin %s: mode %s, annotated %v, suspended %v; want annotated and suspended %v",
+				tc.deliver, tc.origin, o.Schedule.Spec.Delivery.Mode, noted, o.Schedule.Spec.Suspend, !tc.lossless)
+		}
+	}
+}
+
+// What the CRD cannot hold is kept for the person reading or adopting it.
 func TestWhatTheCRDCannotHoldIsAnnotated(t *testing.T) {
 	job := withField(withField(withField(userJob, "enabled", `false`), "model", `"big-model"`), "risk", `"low"`)
 	in := inputs(0)
@@ -233,6 +322,41 @@ func TestWhatTheCRDCannotHoldIsAnnotated(t *testing.T) {
 		if o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(pausedJob)}}, inputs(0)); o.Schedule.Annotations[PausedAnnotation] != "true" {
 			t.Errorf("%s is not read as paused", pausedJob)
 		}
+	}
+}
+
+// A paused job stays paused, and a job whose schedule was read in another
+// time zone is suspended rather than fire at another hour (a schedule is read
+// in UTC, and only adopting it changes its schedule). A job in UTC runs.
+func TestAPausedOrOtherTimeZoneJobIsSuspended(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		job     string
+		tz      string
+		suspend bool
+	}{
+		{"running, UTC", userJob, "", false},
+		{"running, UTC named", userJob, "UTC", false},
+		{"disabled", withField(userJob, "enabled", `false`), "", true},
+		{"state paused", withField(userJob, "state", `"paused"`), "", true},
+		{"paused_at set", withField(userJob, "paused_at", `"2026-12-01T00:00:00Z"`), "", true},
+		{"another time zone", userJob, "America/Toronto", true},
+		{"a delivery the CRD can't carry", withField(userJob, "deliver", `"telegram:12345"`), "", true},
+		{"delivery to the home channel", withField(userJob, "deliver", `"chat"`), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := inputs(0)
+			if tc.tz != "" {
+				in.Timezones = map[string]string{"ops": tc.tz}
+			}
+			o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(tc.job)}}, in)
+			if o.Schedule.Spec.Suspend != tc.suspend {
+				t.Fatalf("suspend = %v, want %v (notes %v)", o.Schedule.Spec.Suspend, tc.suspend, o.Notes)
+			}
+			if tc.suspend && !strings.Contains(strings.Join(o.Notes, "; "), "suspended") {
+				t.Errorf("no note says why it is suspended: %v", o.Notes)
+			}
+		})
 	}
 }
 
@@ -454,7 +578,7 @@ func TestAnObjectTheAPIServerRefusesIsSkippedNotRetried(t *testing.T) {
 // the Job's log, which is how an operator audits what was imported.
 func TestAgentWrittenNamesCannotForgeLogLines(t *testing.T) {
 	dir := t.TempDir()
-	forged := "x\ncreated user-forged from \"ops\"/\"y\" (suspended, needs adoption)"
+	forged := "x\ncreated user-forged from \"ops\"/\"y\" (runs at its profile's unattended tier)"
 	id, _ := json.Marshal(forged)
 	writeProfile(t, dir, "ops", string(jobsFileOf(withField(userJob, "id", string(id)), withField(withField(userJob, "id", `"z\nfake"`), "script", `"s.py"`))))
 	// A profile directory name can hold a newline too.
@@ -526,5 +650,63 @@ func TestTheResultFitsATerminationMessage(t *testing.T) {
 	}
 	if back.Created != 1 || back.DifferingBuiltinsOmitted == 0 || len(back.DifferingBuiltins)+back.DifferingBuiltinsOmitted != 400 {
 		t.Errorf("result %d names, %d omitted", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted)
+	}
+}
+
+// A job created suspended for its time zone is named in the result, so the
+// operator can show it as waiting for adoption; one paused in UTC, or one
+// that was already there, is not.
+func TestTheResultNamesJobsSuspendedForTheirTimeZone(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob, withField(withField(userJob, "id", `"paused-one"`), "enabled", `false`))))
+	cr := &fakeCreator{made: map[string]bool{}}
+	var out bytes.Buffer
+	code, res := Run(context.Background(), dir, inputs(0), "America/Toronto", cr, &out)
+	if code != 0 || res.Created != 2 {
+		t.Fatalf("code %d, result %+v:\n%s", code, res, out.String())
+	}
+	if len(res.SuspendedNonUTC) != 2 || res.SuspendedNonUTC[0] != "ops/nightly-drift" {
+		t.Fatalf("suspendedNonUTC = %v, want both jobs read in America/Toronto", res.SuspendedNonUTC)
+	}
+	if _, res = Run(context.Background(), dir, inputs(0), "America/Toronto", cr, &out); res.Existed != 2 || len(res.SuspendedNonUTC) != 0 {
+		t.Fatalf("a second run: %+v; nothing was created, so nothing is named", res)
+	}
+	utc := t.TempDir()
+	writeProfile(t, utc, "ops", string(jobsFileOf(withField(userJob, "enabled", `false`))))
+	if _, res = Run(context.Background(), utc, inputs(0), "", &fakeCreator{made: map[string]bool{}}, &out); res.Created != 1 || len(res.SuspendedNonUTC) != 0 {
+		t.Fatalf("a job paused in UTC: %+v", res)
+	}
+}
+
+// Both name lists shrink to fit, the longer first, and count what they drop.
+func TestTheResultFitsWithBothLists(t *testing.T) {
+	r := Result{Created: 1}
+	for i := 0; i < 300; i++ {
+		r.DifferingBuiltins = append(r.DifferingBuiltins, fmt.Sprintf("profile-%03d/some-long-built-in-job-id", i))
+		r.SuspendedNonUTC = append(r.SuspendedNonUTC, fmt.Sprintf("profile-%03d/some-long-local-job-id", i))
+	}
+	b := r.JSON()
+	var back Result
+	if err := json.Unmarshal(b, &back); err != nil || len(b) > resultMaxBytes {
+		t.Fatalf("%d bytes: %v", len(b), err)
+	}
+	if len(back.DifferingBuiltins)+back.DifferingBuiltinsOmitted != 300 || len(back.SuspendedNonUTC)+back.SuspendedNonUTCOmitted != 300 ||
+		len(back.SuspendedNonUTC) == 0 || len(back.DifferingBuiltins) == 0 {
+		t.Errorf("result: %d+%d differing, %d+%d suspended", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted, len(back.SuspendedNonUTC), back.SuspendedNonUTCOmitted)
+	}
+}
+
+// A Hermes delivery keyword or a channel id given as a chat platform would
+// read real targets as the home channel and carry them without a note, so the
+// flag refuses it before the run touches the cluster.
+func TestChatPlatformsRefusesWhatIsNotAPlatform(t *testing.T) {
+	for _, p := range []string{"local", "chat", "all", "origin", "slack:C123", "ALL", "Local", "bot-chat", "bot-chat:ops"} {
+		var out bytes.Buffer
+		code := Main(context.Background(), []string{
+			"-profiles-dir", t.TempDir(), "-namespace", "ns", "-live-user-schedules", "0", "-chat-platforms", "slack," + p,
+		}, &out)
+		if code != 2 || !strings.Contains(out.String(), "not a platform") {
+			t.Errorf("-chat-platforms slack,%s: exit %d, output %q; want 2 and a refusal", p, code, out.String())
+		}
 	}
 }

@@ -41,11 +41,12 @@ COMMAND_END = re.compile(r"&&|\|\||[;|&]")
 THEN = "&&"
 #: An `rm`, with or without options, of one path and nothing longer.
 REMOVES = r"\brm(?:\s+-\S+)*\s+{path}(?=\s|;|&|\||$)"
-#: A file put into a site-packages directory by hand: a COPY or ADD that names
-#: one, or a command of a RUN that writes to one.
+#: A file put into a site-packages or dist-packages directory by hand: a COPY
+#: or ADD that names one, or a command of a RUN that writes to one.
 SITE_PACKAGES_WRITE = re.compile(
-    r"^(?:COPY|ADD)\b.*site-packages|\b(?:cp|mv|install|ln|tee|tar|unzip)\b[^;&|]*site-packages|>>?\s*\S*site-packages"
+    r"^(?:COPY|ADD)\b.*(?:site|dist)-packages|\b(?:cp|mv|install|ln|tee|tar|unzip)\b[^;&|]*(?:site|dist)-packages|>>?\s*\S*(?:site|dist)-packages"
 )
+APT_PIP_PURGE = "apt-get purge -y --auto-remove python3-pip"
 REPLAY_PROXY = "examples/inference-replay/replay-proxy/Dockerfile"
 SANDBOX = "deploy/sandbox/Dockerfile"
 AGENT = "deploy/docker/Dockerfile"
@@ -167,8 +168,10 @@ class ImagePythonNoticesTest(unittest.TestCase):
             "RUN uv sync --frozen",
             "RUN cd /app && uv add x",
             "COPY vendored/ /usr/local/lib/python3.14/site-packages/vendored/",
+            "COPY vendored/ /usr/local/lib/python3.14/dist-packages/vendored/",
             "ADD x.tar /opt/hermes/.venv/lib/python3.13/site-packages/",
             "RUN cp -r /tmp/x /usr/local/lib/python3.14/site-packages/x",
+            "RUN cp -r /tmp/x /usr/local/lib/python3.14/dist-packages/x",
             "RUN echo x > /usr/local/lib/python3.14/site-packages/x.pth",
             "RUN tar -xf x.tar -C /usr/local/lib/python3.14/site-packages",
         ):
@@ -178,6 +181,7 @@ class ImagePythonNoticesTest(unittest.TestCase):
             "RUN uv pip install --show-settings x",
             "RUN python3 -c 'import pip'",
             "RUN find /usr/local/lib/python3.14/site-packages -name '*.pyc' | wc -l",
+            "RUN find /usr/local/lib/python3.14/dist-packages -name '*.pyc' | wc -l",
             "RUN hermes plugins install x",
             "COPY scripts/ /opt/defaults/scripts/",
         ):
@@ -196,11 +200,11 @@ class ImagePythonNoticesTest(unittest.TestCase):
 
     def test_replay_proxy(self):
         text = (REPO_ROOT / REPLAY_PROXY).read_text()
-        check = lambda changed: faults(instructions(changed), "pip uninstall -y pip", "/tmp/python_notices.py")  # noqa: E731
+        check = lambda changed: faults(instructions(changed), APT_PIP_PURGE, "/tmp/python_notices.py")  # noqa: E731
         self.assertEqual(check(text), [])
         self.assertIn("COPY python_notices.py /tmp/python_notices.py", instructions(text))
         save_line = "    && python3 -B /tmp/python_notices.py save /usr/share/licenses/python-packages \\\n"
-        uninstall_line = "    && pip uninstall -y pip \\\n"
+        uninstall_line = f"    && DEBIAN_FRONTEND=noninteractive {APT_PIP_PURGE} \\\n"
         self.assertIn(save_line, text)
         self.assertIn(uninstall_line, text)
         broken = {
@@ -218,18 +222,16 @@ class ImagePythonNoticesTest(unittest.TestCase):
 
     def test_sandbox(self):
         text = (REPO_ROOT / SANDBOX).read_text()
-        check = lambda changed: faults(instructions(changed), "pip uninstall -y pip", None)  # noqa: E731
+        check = lambda changed: faults(instructions(changed), APT_PIP_PURGE, None)  # noqa: E731
         self.assertEqual(check(text), [])
         run = next(line for line in instructions(text) if SAVE.search(line))
         self.assertTrue(
-            run.startswith(
-                "RUN --mount=type=bind,source=hack/licenses,target=/mnt --mount=type=bind,source=deploy/sandbox/python,target=/srv pip install "
-            ),
-            "the script is not mounted on /mnt",
+            run.startswith("RUN " + MOUNT + "--mount=type=bind,source=deploy/sandbox/python,target=/srv "),
+            "the script or sandbox requirements directory is not mounted",
         )
         self.assertFalse([line for line in instructions(text) if line.startswith(("COPY", "ADD")) and "python_notices.py" in line], "a COPY puts the script in a layer")
         save_line = "    python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages\n"
-        uninstall_line = "    pip uninstall -y pip && \\\n"
+        uninstall_line = f"    DEBIAN_FRONTEND=noninteractive {APT_PIP_PURGE} && \\\n"
         self.assertIn(save_line, text)
         self.assertIn(uninstall_line, text)
         broken = {
@@ -238,6 +240,7 @@ class ImagePythonNoticesTest(unittest.TestCase):
             "the installer stays": text.replace(uninstall_line, ""),
             "an install after the save": text + "RUN pip install more\n",
             "a file put into site-packages after the save": text + "COPY extra/ /usr/local/lib/python3.14/site-packages/extra/\n",
+            "a file put into dist-packages after the save": text + "COPY extra/ /usr/local/lib/python3.14/dist-packages/extra/\n",
         }
         for name, changed in broken.items():
             with self.subTest(name):
@@ -246,7 +249,7 @@ class ImagePythonNoticesTest(unittest.TestCase):
 
     def test_credential_proxy(self):
         text = (REPO_ROOT / AGENT).read_text()
-        uninstall = "python3 -m pip uninstall --yes --disable-pip-version-check --root-user-action ignore pip"
+        uninstall = APT_PIP_PURGE
         check = lambda changed: faults(instructions(changed, "proxy-tools"), uninstall, None)  # noqa: E731
         self.assertEqual(check(text), [])
         save_line = "    python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages && \\\n"
@@ -256,7 +259,7 @@ class ImagePythonNoticesTest(unittest.TestCase):
         broken = {
             "no save": text.replace(save_line, ""),
             "another directory": text.replace(save_line, save_line.replace(NOTICES_DIR, "/tmp/notices")),
-            "the installer stays": text.replace(f"    {uninstall} && \\\n", ""),
+            "the installer stays": text.replace(f"    DEBIAN_FRONTEND=noninteractive {uninstall} && \\\n", ""),
             "an install after the save": text.replace("FROM proxy-tools AS credential-proxy\n", "RUN python3 -m pip install more\nFROM proxy-tools AS credential-proxy\n"),
             "a save whose failure passes": text.replace(save_line, save_line.replace(" && \\\n", " || true && \\\n")),
             "a save the RUN does not wait for": text.replace(save_line, save_line.replace(" && \\\n", "; \\\n")),

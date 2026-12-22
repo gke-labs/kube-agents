@@ -591,12 +591,19 @@ HTTP 403 `SECURITY_POLICY_BLOCKED`. The content workspace door
 The branch a proposal must target is configuration the agent cannot reach.
 A `gitops` or `managed` repository entry names it in `baseBranch`
 ([the declarative surface](#6-the-declarative-surface)). The operator renders
-the base of every accepted repository that sets one into the broker container's
-environment as one variable, `CREDENTIAL_PROXY_PINNED_BASES`: a JSON array of
+the base of every accepted repository that sets one into one list: a JSON array of
 `{"repository": "https://<host>/<path>", "branch": "<base>"}`, the host being
 the forge's canonical one and the path as that forge reads it, nested groups
-included on GitLab. `spec.deployment.env` can never set it, and the
-broker refuses to start on a value it cannot read. Nothing reaches the agent
+included on GitLab. The list is a ConfigMap of its own, mounted read-only into
+the broker's pod as a file that `CREDENTIAL_PROXY_PINNED_BASES_FILE` names; it
+was one variable, `CREDENTIAL_PROXY_PINNED_BASES`, which a short list still
+rides in for a broker image older than the operator
+([`repository-scale.md`](repository-scale.md#the-pinned-bases-reach-the-broker-as-a-file)
+has the sizes and the upgrade). `CREDENTIAL_PROXY_PINNED_BASES_SHA256` holds
+the SHA-256 of the file, and the broker refuses to start on a file that hashes
+to anything else. `spec.deployment.env` can never set any of the three
+variables, and the broker refuses to start on a file or a value it cannot read.
+Nothing reaches the agent
 container or the sandbox, and the sandbox's environment is never consulted: the
 skills ask the broker for the base, so a branch name an agent exports changes
 nothing. A `CREDENTIAL_PROXY_BASE_BRANCH` in `spec.deployment.env`, or failing
@@ -3896,12 +3903,15 @@ is one only the planner may read. A ConfigMap with no `project_repos` key is an
 empty list, not an unreadable one. Nothing writes the key yet. `clone` reads
 the role again to choose its credential and fails closed the same way: an
 unreadable list is a 503, and a repository on no list is refused. For the
-curator's `snapshot` the route asks the lists first, as for `clone`, and hands
-the verb the roles that it admits the caller for: managed, and project where the
-project gate admits the caller. The verb then holds the role that it reads to
-that set, as `clone` does: an unreadable list is a 503
-(`REPOSITORY_LISTS_UNAVAILABLE`), and a role outside the set is refused as a
-repository on no list (`REPOSITORY_NOT_MANAGED`). A project
+curator's `snapshot` the route asks the lists first, as for `clone`. The route
+hands each of the two verbs the roles that it admits the caller for. For `clone`
+and for the curator's `snapshot` they are managed, and project where the project
+gate admits the caller. For each other `snapshot` they are managed, context and
+unregistered. The verb then holds the role that it
+reads to that set: a role outside the set is refused as a repository on no list
+(`REPOSITORY_NOT_MANAGED`). At the read of the verb, an unreadable list is a
+503 (`REPOSITORY_LISTS_UNAVAILABLE`) for a set with no unregistered role, and
+is read as unregistered for a set that has it. A project
 repository's `PATH_NOT_FOUND` and `SNAPSHOT_TOO_LARGE` refusals carry
 `"role": "project"`, so the curator indexes none of them.
 

@@ -9,9 +9,9 @@ A `Tier` names what a task may do. An `AgentProfile` lists the tiers it allows i
 
 **Profiles run at a `Tier`, and people are mapped to one in the PlatformAgent** (see [Mapping people to a tier](#mapping-people-to-a-tier)). The operator renders every `Tier` in the install's namespace into the ConfigMap `<agent>-a2a-tiers`. The capability verifier, the gateway and the auth callout read it and add each tier to their tier table, at the verb set its `mode` gives: `interactive` gets what `read` permits, and `unattended` what `unattended` permits.
 
-The built-in `read` and `unattended` tiers, and the legacy ones, are compiled in: a `Tier` with one of their names changes nothing, and a missing or unreadable file leaves the built-in set. A profile can list a tier in `allowedTiers` (see [AgentProfile](/kube-agents/operator/agentprofile-crd/)), and it renders worker pools for an `interactive` tier and Jobs for an `unattended` one. A person not mapped to a tier runs at `read`. (The full name is `tiers.kubeagents.x-k8s.io`, since Calico has a `tiers` resource of its own.) A later change enforces `writeMode`.
+The built-in `read` and `unattended` tiers, and the legacy ones, are compiled in: a `Tier` with one of their names changes nothing, and a missing or unreadable file leaves the built-in set. A profile can list a tier in `allowedTiers` (see [AgentProfile](/operator/agentprofile-crd/)), and it renders worker pools for an `interactive` tier and Jobs for an `unattended` one. A person not mapped to a tier runs at `read`. (The full name is `tiers.kubeagents.x-k8s.io`, since Calico has a `tiers` resource of its own.) A later change enforces `writeMode`.
 
-**Deleting a `Tier` is not a revoke.** A profile that served it drains it: nothing new starts there, but tasks already running at it finish, and the tier stays in the tiers file at its mode until the drain ends, so they're still judged at it. To end a profile's drain of it now, use the `kubeagents.x-k8s.io/end-tier-drain` annotation described on the [AgentProfile](/kube-agents/operator/agentprofile-crd/) page.
+**Deleting a `Tier` is not a revoke.** A profile that served it drains it: nothing new starts there, but tasks already running at it finish, and the tier stays in the tiers file at its mode until the drain ends, so they're still judged at it. To end a profile's drain of it now, use the `kubeagents.x-k8s.io/end-tier-drain` annotation described on the [AgentProfile](/operator/agentprofile-crd/) page.
 
 **A tier's `mode` can't change.** A grant already minted at the tier would gain or lose verbs with it, so the API server refuses the edit: a tier that needs the other mode is a new tier. Deleting a tier and recreating it under the same name with the other mode still re-scopes live grants, until they expire (`GrantTTL`, an hour). A `Tier` the components would skip, such as one named after a legacy tier or a built-in tier under another mode, reports `Accepted=False` with the reason.
 
@@ -29,6 +29,7 @@ spec:
 ```
 
 - `mode` is whether people or triggers run at the tier. A profile renders worker pools for an `interactive` tier and Jobs for an `unattended` one, a trigger's (the event watcher, a named cron), and a profile serves at most one `unattended`-mode tier. What a tier may do will follow from its mode, so a tier can't name an action of its own.
+- A built-in schedule or an event runs a profile at whichever `unattended`-mode tier it lists. A run at an `unattended`-mode `Tier` you add must name a cluster, by the profile's `clusterRef` or the schedule's `cluster` parameter. A run that names none runs only at the built-in `unattended` tier, and an `AgentSchedule` that would start one reads `Accepted=False` (`ProfileTierDisallowed`). A profile pinned to a cluster admits a run there only at a tier it lists by name.
 - `writeMode` is whether a task at the tier may propose a change it finds (`propose`, the default) or only explain it (`none`). It has no effect yet.
 
 A tier's name is a token in the task submission subject, so it must be a DNS-1123 label.
@@ -61,7 +62,7 @@ If `tier-permissions.json` would still pass 960 KiB, nothing is rendered and the
 
 ### The built-in tiers
 
-The chart's built-in `read` and `unattended` tiers carry no `permissions` by default. The [preview](/kube-agents/reference/preview-features/) switch `platformAgent.security.tierIdentity: Enabled` gives them the rules in `charts/kube-agents/files/builtin-tier-read-rules.yaml`. It isn't for production yet, and it's only partly wired.
+The chart's built-in `read` and `unattended` tiers carry no `permissions` by default. The [preview](/reference/preview-features/) switch `platformAgent.security.tierIdentity: Enabled` gives them the rules in `charts/kube-agents/files/builtin-tier-read-rules.yaml`. It isn't for production yet, and it's only partly wired.
 
 Those rules allow get, list and watch on every built-in Kubernetes resource but Secrets. They also cover metrics, kube-agents' own resources, and the Argo CD, Flux and Config Sync resources it reads. Other CustomResourceDefinitions aren't listed. Once tier identity is wired, a task at a built-in tier can't read them until you add their groups in `platformAgent.security.builtinTierExtraReadRules`.
 
@@ -95,13 +96,18 @@ The PlatformAgent's `spec.tiers.membership` lists the people whose profile tasks
 spec:
   tiers:
     membership:
-      - backend: slack # gchat, slack, discord, a2a-google or a2a-entra
-        user: U0ABC123 # an email on gchat and a2a-google, an object id on a2a-entra, a user id on slack and discord
+      - backend: slack # gchat, slack, teams, discord, a2a-google, a2a-entra or console
+        user: U0ABC123 # an email on gchat and a2a-google, an Entra object id on teams and a2a-entra, a user id on slack and discord, the login token's sub on console
         tier: oncall
 ```
 
-- **Anyone not listed runs at `read`.** The console runs at `read` whatever the list says, since everyone on it shares one principal. So does the A2A door's shared-token caller, which names itself.
-- **The tier must be `interactive`.** Admission refuses a member mapped to an `unattended`-mode tier or a legacy tier, and a person listed twice. Google Chat ids are compared without case, as the gateway compares them.
+- **Anyone not listed runs at `read`.** So does the A2A door's shared-token caller, which names itself.
+- **On the console, only a verified login counts.** A `console` entry names a person by the `sub` of the login token the gateway checks (`spec.integration.console.identityToken`), under that setting's `issuer`, so the same `sub` from another issuer is someone else. A console turn without a verified token shares one principal and runs at `read` whatever the list says.
+- **Console entries need the login check rendered.** With no `identityToken`, or one the operator can't render (its `ConsoleIdentityNotRendered` event says why), the operator leaves console entries out of the gateway's list, so they do nothing. Admission refuses a console `user` with a control character, which no login token's subject holds. Changing the `issuer` re-points every console entry at the new issuer's subjects, so review them when you change it. It also leaves each existing console conversation owned by someone the new issuer can't sign in as, so people start new ones.
+- **Listing a console person trusts the web console with their tier.** The login token the web console forwards is what the gateway checks, so a web console pod that is compromised, or anyone who can publish console turns with a captured token, acts at that person's tier until the token expires. Without a console entry, a console turn is capped at `read`. Prefer an issuer that can mint a token for the gateway's own audience, with a short lifetime (`maxLifetimeSeconds`).
+- **A console person's tier also opens that tier's report channel.** In the web console's `#scheduled`, a person listed at a tier reads the reports of every user schedule recorded at that tier, whoever made it and on whichever backend. The default tier never matches.
+- **The tier must be `interactive`.** Admission refuses a member mapped to an `unattended`-mode tier or a legacy tier, and a person listed twice. Google Chat ids and Entra object ids are compared without case, as the gateway compares them.
+- **A Microsoft Teams member is named by Entra object id.** A `teams` entry covers Teams chat only: a person who also calls the A2A door needs an `a2a-entra` entry too. The entry matches the id the Teams turn is attributed to: the Entra object id, unless the Teams allowlist names the person by Bot Framework user id. List the object id.
 - **A tier no `Tier` defines yet is allowed.** That member's profile tasks are refused with a notice until the `Tier` exists. They don't fall back to `read`.
 - **A thread runs at one tier.** A profile task runs at its authors' tier: the requester's, and the other authors the gateway has on record for the conversation (its current session's writers, or the requesters and steer authors of its recent tasks). If they're at different tiers, the turn is refused with a notice naming the tiers. A steer from an author at another tier than the running task's is refused the same way, and isn't sent.
 - **The tier must stay inside the gateway's authority.** Apart from running a profile, everything a tier permits must be in the gateway's own authority tier, or its tasks are refused. Today every interactive tier permits the same and passes; this binds once tiers differ in what they permit.
@@ -111,4 +117,4 @@ Groups aren't supported yet: list each person. A change to the list rolls the ga
 
 Changing someone's tier, or removing them, applies to their next task: a task already running keeps the tier it started at.
 
-**Rolling back** to a release without membership runs everyone at `read` again, and a task already running at a custom tier can then be steered by anyone in its thread until it ends.
+**Rolling back** to a release without membership runs everyone at `read` again, and a task already running at a custom tier can then be steered by anyone in its thread until it ends. Remove every `teams` entry before rolling back to a release whose gateway doesn't take that backend: it doesn't start on one.

@@ -131,3 +131,62 @@ e3a7ad2e7467b23ee31cd4127e365186093d34b3 with tier identities on, a session thre
 5c9b45611cf5a091d8560222a06f9a6fb9419781 The PlatformAgent takes spec.security.tierIdentity (Disabled or Enabled) and reports a TierIdentityReady condition and status.tierIdentity while it is set (preview)
 c5889746ca0dc87fb6df347e3ad68f575df3c970 the volume refusals of `spec.deployment` read the form of an operator Secret's name
 8ec1cc0b9b3a16700f95b3dc2e94e79bc5c87376 the worker sends a scheduled run's report credential on the three proposal write verbs
+dc001b17d1a8f6dd50ec75e1d39dd329ffb665fd the credential broker's bus identity is named broker, not session-revocations
+986c60a8386511d3e994525265cced31db4331ff the A2A bus gains the `user-memory` bucket and `<name>-a2a-gateway` carries `A2A_MEMORY_MODE`
+e660c6e8f3727b65d393be7a7268e21fc60362d2 an ignored A2A bus hop list no longer rolls a running step onto the operator's own hop image
+9f9dcddabd72c5cb5aacf623cf863849e4d901fa A2ACapBucketHealthy's SettingDrift message names a new bucket when the cap bucket is sealed
+99463747899fb74ea207142743c3706207a2a3ac the A2A gateway and the profile dispatcher export task spans over OTLP/HTTP
+8a0225ffd7851236621a085891197daeb952b84a the A2A gateway's log lines name the task id `task`, not `taskId`
+8d889859b9f36114b927613ab27cbbe9c5102a3e AgentProfile `spec.scripts[]` gains an optional `bus` field
+bf611169239e29a04c120f4cfbd9e40d9ce6bff2 a built-in schedule's run that stores no report leaves a Warning event
+4b11994075ea4a3942ba27fe7011de60eacd54b1 the gateway keeps the report of an alert route's run under the incident source `a2a-alert`
+aa080cbd7f935c953b78e57d3f59387ea3bcdc51 a built-in fleet-audit run that stored no report when its cluster listing was unavailable reads Failed, reason scope-listing-unavailable
+01d607ced8e6498f0bd7d9cc7c1dba70b2b5f16b the A2A gateway can send a console turn's output to a reply subject the turn names
+e744582d3760b6eed679959abfdcaf693f2f07af the AgentSchedule creator policy takes each namespace's ScheduleRunners as its param, so the listed A2A gateway may run a person's schedule now and stamp the creator of a schedule that person confirmed
+d99c20ac771f5b65f015bd1592c73a8ad1515c9b the credential broker's audit records name the task, and four more routes write them
+b54b50cea0e245d3d5364d614f31c4fe4231fe78 the credential broker writes an audit record for a request that a task credential's route list refuses
+1701e5da1a03fcb05c7e2c4f939f0105bb8e8bf8 an upgrade's own drift changes post no chat message
+afc6e060652764ef631f561fafbceb655c5e72e7 `exclude.clusters` covers Compute node reads and the asset search
+6831e68d862b0f1e7131961197c8e118a232286f an external MCP server's `credentialsRef` may not name a key that the chart or the operator uses in the shared credentials Secret
+bdd08ce12486d9f1b5ba9c66542a0b259237bc16 the feedback prompt's canary runs daily where the helpers profile is enabled
+a286dcd9390440f3b73967d4f6ea44f823ce2b26 on github.com, the broker reads the repository before it lists the proposals of a branch, and refuses when the forge answers for another name
+a62c7f3f63e94a834fb89f9fb0d5c5f7c46eca2d the GitHub token minter image is built by this project from upstream's source, with newer Go modules, and published as github-token-minter
+7aef3ec161ec3ece69c89f3d617bf1a474faf22a the kube-agents-helpers-script-paths admission policy also pins the helpers profile's upgrade-readiness-watch entry, and the broker gains that script's version-read routes
+60bda5325e0703aa2c8eada752405888c6893e11 an enabled helpers AgentProfile lists the sa-role-watch script, and the kube-agents-helpers-script-paths admission policy holds the helpers profile
+2978b2b37296c3469ccd3c7e8383da4ccbd3001e The PlatformAgent takes spec.schedules.hermesCron (Enabled or Disabled) and reports a HermesCron condition and status.hermesCron
+8185ab7665533de6cca9c786bb64d31cbca43afd the decision-memory dream pass's canary runs hourly where the helpers profile is enabled
+a8d76d3ab7dd0f1600da6b6ce6d7631559df98aa an admission policy lets only the operator change `status.unattendedWrites` of a PlatformAgent
+63bda49aed7304febfc3a978b5fb8dcade1f7b2f the credential broker reads the pinned base branches from a mounted ConfigMap, `<agent>-credential-proxy-pinned-bases`
+0a99c19f1fc4cc00ae3bda6d8fd2b24c3a4a72e2 the PlatformAgent reports whether scheduled reports reach chat, in a `ChatDeliveryHealthy` condition
+4ffde89a6125c938f6a5d0448ddfdec94619979c the PlatformAgent takes `spec.schedules.unattendedWrites`, a list that gives no permit yet
+c3dd206e50c92a33adb2639eec6ddc4dfb31257f every PlatformAgent reports the cluster's other PlatformAgents on a `SinglePlatformAgent` condition
+5b044710d29d976dd95bcf2bfa11128c8530c108 the `bin` directories of a profile's tools are at the end of the profile pod's `PATH`, in list order
+7f95e3484c85a23a1bb84b3f30b7d62c361348df each profile worker gets the names of the external MCP servers that are off for its profile
+4ebbebd3b64bd9a005ec628b3031b64454bbeccb a Pub/Sub platform plugin route named `gke_stockout_alerts` whose settings are not the shipped ones, and that has no valid `sender`, gets a warning at startup
+03987adc18a4df8c2b9212567b92b5ee2505c6b5 Pub/Sub platform plugin routes that name the same `sender` get a warning at startup
+499c333a5efc9673a989df04f06935d6c2e7b42f the pull request comment sweep reads the broker's listing above 50 repositories and stops at a rate limit
+3628071e8b71337d5087d448a9f60e55c5df1c31 the scope publisher writes the resolved scope's cluster listings to their own ConfigMap, `<agent>-scope-clusters`
+9ec94464c76bb5c6003aaf2a567d2bea4168c823 a session's delegated Platform Agent answer that is only its cards' reports posts once
+b55907c135b345258d647f683bef59dab79581f1 the session store serves a triage gate for watchers that submit the triage themselves
+d2e6ad8fb41e31ff81073136f208838ccefe5726 a message on the session route gets a status line on Slack
+d5b2c8148a219c323f83ff51605c328098e8bb9c staging init containers run a copier from the operator's image
+dd5706cdf5b57836aba69f29b4dfdb61f12316ba the GitHub token minter uses only the repository policies the operator renders
+af7dd3007ac088f4ff016be23fe2c4ca6eb9945e an entry of `spec.schedules.unattendedWrites` takes `repositories`, and each entry is set again
+2f3cd23dd41fdd6e81b25a2913b5d9c1890f9f6a the watcher relay and the Pub/Sub platform adapter's relay of the credential broker, and the agent API door (port 8643), answer HTTP 400 for a request body that is shorter than its `Content-Length`
+2f3cd23dd41fdd6e81b25a2913b5d9c1890f9f6a the watcher relay and the Pub/Sub platform adapter's relay of the credential broker, and the agent API door (port 8643), answer HTTP 400 for a request whose `Content-Length` values are not one number; the two relays also for a `Transfer-Encoding`
+64aa56045b6278137e764d204d9c8ac53fd755a6 the A2A bus gains the `SCHEDULED_RUN_STEPS` and `EVENT_RUN_STEPS` buckets, for an unattended run's steps kept as long as its report
+ab633fdc5b3a7af0c9cf0042ae973be260c2ff58 the capability verifier can read a signed-since gate, and the gateway reports whether it signs
+f1728b4be9f62f5f281c369c91c7ea1d5d841ac5 the chart generates the agent API door's key (API_SERVER_KEY) when it creates the credentials Secret and none is supplied
+cd9905cfa941039146abc3690f34f9869735eafb on GKE Autopilot, the `medium` and `fleet` sizing tiers raise the requests of the gateway's `agent-api-auth` sidecar and the shell sandbox
+ab8b99d7a71f73e7c73d29c0017f7c5ffebc0cfd credential broker Google API and fleet-Kubernetes relays follow proxy settings
+44c58c8eb3cb3f8f413d670c2c3c7c259d0e72a0 the PlatformAgent reports a `ClusterProfileAvailable` condition on the session route
+4489d23cab501183a907e75efbc035e3e11b9c26 the A2A gateway ends a console frame's turn that starts no task with a frame naming it
+4d0f03007f725f1fa86b6c663071ebae3817c2f3 the kube-agents-fleet-audit-shape admission policy holds the fleet-audit AgentProfile to the chart's shape
+2ee78672e916bfd81a0db9d2b8d613746476299a the `kubectl` of the agent and of the credential broker moves from 1.36 to 1.38
+cb90d882e0b62e5fa94588a3072c53c94347d6cd the credential broker's MCP relay answers HTTP 400 for a request body that is shorter than its `Content-Length`
+54f77384ac243dfb8385d7dc439f434cba8c0bb4 the GitHub token minter's policies spread across nine ConfigMaps
+d9490a8f325968e791a6ebac0c54ad8b57235c55 the resolved scope no longer carries its own copy of the cluster listings; they are only in `<agent>-scope-clusters`, and `ScopeClustersListed` gains `ListingNotWritten`
+cd9905cfa941039146abc3690f34f9869735eafb `sizingProfile: auto` reads the fleet's nodes, node pools, workloads and open remediation pull requests for its tier floor
+03f7d36e75c8b196fde782a2e6616d5d7d086514 a trigger's thread delivery can name a Teams channel thread
+cd753e22462c501f3671de6b4c5e8937da046efb `upgrade.sh` refuses a move from a release older than 0.63.0 that was published more than 30 days ago
+4ac6f8d53389963a34336577ef6544fcf1e6307f `webConsole.gatewayTurns` sends the web console's turns to the A2A gateway on the bus

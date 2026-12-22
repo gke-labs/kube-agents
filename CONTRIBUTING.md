@@ -51,8 +51,8 @@ human contributors and AI coding agents:
 
 Bug reports, feature requests, and questions:
 <https://github.com/gke-labs/kube-agents/issues>. If your GitHub account cannot open an issue
-here, the [feedback form](https://gke-labs.github.io/kube-agents/feedback/) files one on your
-behalf; the site's [contributing page](https://gke-labs.github.io/kube-agents/contributing/)
+here, the [feedback form](https://kubeagents.dev/feedback/) files one on your
+behalf; the site's [contributing page](https://kubeagents.dev/contributing/)
 explains when that happens.
 
 A vulnerability is the exception: report it in private, as [`SECURITY.md`](SECURITY.md) describes.

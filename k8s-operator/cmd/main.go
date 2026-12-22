@@ -446,6 +446,16 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	// The ChatDeliveryHealthy condition, from each agent's AgentSchedules'
+	// report deliveries, on the leader; see
+	// internal/controller/chat_delivery.go.
+	// main.go tells it below whether the AgentSchedule reconciler, the
+	// writer of the deliveries it reads, was registered.
+	chatDeliveryPoller := controller.NewChatDeliveryPoller(reconciler)
+	if err := mgr.Add(chatDeliveryPoller); err != nil {
+		setupLog.Error(err, "Failed to add the chat delivery poller to the manager")
+		os.Exit(1)
+	}
 	// The A2A bus-stream check, read from the bus's metrics exporter on the
 	// leader; see internal/controller/platformagent_a2a_bus_streams.go.
 	if err := mgr.Add(controller.NewBusStreamPoller(reconciler)); err != nil {
@@ -528,10 +538,14 @@ func main() {
 			setupLog.Error(nil, "The operator's role cannot read AgentProfiles; skipping the AgentSchedule controller, which reads profiles. Restart the operator after applying the current ClusterRole.", "denied", profileDenied)
 		case schedMapErr == nil:
 			if err := (&controller.AgentScheduleReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), APIReader: mgr.GetAPIReader(),
-				Recorder: mgr.GetEventRecorderFor("agentschedule-controller")}).SetupWithManager(mgr); err != nil {
+				Recorder: mgr.GetEventRecorderFor("agentschedule-controller"),
+				// As the AgentProfile controller's: a cached list of Tiers
+				// the role can't read would never sync.
+				TiersUnreadable: len(controller.TierAccessDenied(rbacChecker)) > 0}).SetupWithManager(mgr); err != nil {
 				setupLog.Error(err, "Failed to create controller", "controller", "agentschedule")
 				os.Exit(1)
 			}
+			chatDeliveryPoller.ScheduleReconcilerRegistered()
 		case meta.IsNoMatchError(schedMapErr):
 			setupLog.Info("AgentSchedule CRD is not installed on cluster; skipping the AgentSchedule controller. Restart the operator after installing the CRD to enable it.")
 		default:

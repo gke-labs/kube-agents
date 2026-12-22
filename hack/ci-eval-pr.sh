@@ -3803,7 +3803,11 @@ export PLATFORM_AGENT_TOKEN
 # The deploy armed the inject door and declared the bridge; the matrix goes
 # through the door. The agent token above is still fetched: the transport
 # changes how a prompt reaches the agent, not what else the run reads from
-# the install. Everything about the door the harness needs beyond these two
+# the install. Its one remaining reader is the bench's card-wake replay, which
+# self-posts the wake through the agent API door on the unit's api port
+# (AGENT_LOCAL_PORT); the token and that port go once the bench re-homes the
+# wake (#10235), and with them this run's last call on the door #9209 retires
+# (#10236). Everything about the door the harness needs beyond these two
 # it derives from AGENT_SERVICE_NAME and AGENT_NAMESPACE, exported above.
 EVAL_INJECT_TOKEN_SECRET="${AGENT_SERVICE_NAME}${EVAL_INJECT_TOKEN_SECRET_SUFFIX}"
 # --ignore-not-found: an absent Secret is then a read that succeeded with no
@@ -5044,7 +5048,9 @@ infra_lock_exempt() { # <task-name>
 # unchanged-manifest-digest's and audit-chat-report's cases each write an
 # entry of it, and run in different shards of the nightly's main part
 # instead (scripts/test_ci_eval_nightly.py), with no lock between those
-# stacks in a run of every case on one install. "builtin-schedule-run-now" is
+# stacks in a run of every case on one install. The audit-chat-report case in
+# the validated-capabilities suite runs on that lane, where it is the only
+# case that writes the roster. "builtin-schedule-run-now" is
 # that stack's state file (.bench-builtin-schedule-run-now.json), which each
 # apply removes first and whose fire time the grade reads as its clock; every
 # case on that stack, or on a stack that calls it as a module
@@ -5924,6 +5930,12 @@ unit_cost_hint() {
     # four namespaces and at most one CRD on the host. Unmeasured: priced at
     # the audit band.
     security-serviceentry-host-collision) echo 900 ;;
+    # The full compliance audit with its ledger write, on a stack that creates
+    # and destroys a one-node Standard cluster of its own. A repetition of the
+    # second on a dev install took 23 to 26 minutes, the stack's apply and
+    # destroy included, over three; the first runs the same stack without the
+    # node pool of its own and is priced alike.
+    security-workload-identity-off-baseline | security-legacy-metadata-baseline) echo 1600 ;;
     # The full compliance audit with its ledger write (#6004), after a plant of
     # one Deployment in its own namespace on the host. Unmeasured: priced at
     # the audit band.
@@ -5939,6 +5951,10 @@ unit_cost_hint() {
     # The full compliance audit after a plant of one RoleBinding, ServiceAccount
     # and Deployment in its own namespace on the host; priced like the case above.
     security-unbound-sa-broad-group-set-aside) echo 900 ;;
+    # The full compliance audit with its ledger write, after a plant of one
+    # RoleBinding in its own namespace on the host. Unmeasured: priced at the
+    # audit band.
+    security-anonymous-rbac-binding-baseline) echo 900 ;;
     # The full compliance audit with its ledger write (#6004), after a plant of
     # one Service in its own namespace on the host. Unmeasured: priced at the
     # audit band.
@@ -6047,6 +6063,10 @@ unit_cost_hint() {
     # expensive unit in the nightly, so at the 200s default it launched in the
     # last cost tier and was what the deadline truncated first.
     vcs-issue-resolver-triage) echo 1400 ;;
+    # #10030: the resolver over a card for one issue while a higher-priority
+    # issue is open; the triage case's cost plus a seeding card that files two
+    # issues, and the issue card.
+    vcs-issue-card-works-only-its-issue) echo 1800 ;;
     vcs-review-feedback-read-back) echo 700 ;;
     # Nightly-only since #1840. Median of four clean dev-install repetitions
     # (710/710/735/1325s, 2026-09-23): the platform worker fans out to every

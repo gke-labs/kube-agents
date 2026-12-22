@@ -13,7 +13,7 @@ reproduce the problem, and the impact you expect. A vulnerability in kube-agents
 handled through Google's vulnerability process (g.co/vulnz) and published as a GitHub Security
 Advisory; one in a third-party component of an image follows
 [Remediation targets](#remediation-targets).
-[Security & IAM](https://gke-labs.github.io/kube-agents/reference/security-and-iam/) sets out what
+[Security & IAM](https://kubeagents.dev/reference/security-and-iam/) sets out what
 the agent is and is not permitted to do; a way around one of those limits is a vulnerability.
 
 The project is not eligible for the Google Open Source Software Vulnerability Rewards Program
@@ -23,15 +23,15 @@ The project is not eligible for the Google Open Source Software Vulnerability Re
 
 A security fix merges to `main`. It is in the first release that is cut from a commit that holds
 it, and in each later release from `main`. To get a fix,
-[upgrade](https://gke-labs.github.io/kube-agents/install/upgrade/) to
+[upgrade](https://kubeagents.dev/install/upgrade/) to
 [the latest release](https://github.com/gke-labs/kube-agents/releases/latest). If the install is
 several releases behind, read
-[Moving across more than one release](https://gke-labs.github.io/kube-agents/install/upgrade/#moving-across-more-than-one-release)
+[Moving across more than one release](https://kubeagents.dev/install/upgrade/#moving-across-more-than-one-release)
 first.
 
 An older release gets no fix by default. An urgent fix can ship as an emergency release ahead of
 the next scheduled one.
-[Release versioning](https://gke-labs.github.io/kube-agents/deploy/release-versioning/) explains
+[Release versioning](https://kubeagents.dev/deploy/release-versioning/) explains
 the version numbers, the release lines and the emergency release.
 
 The project is at `0.y.z`. It commits to no response time. The times in
@@ -97,7 +97,7 @@ To use the document:
 3. Give the document to the scanner. The scanner then omits the findings that a `not_affected`
    statement covers.
 
-[Release versioning](https://gke-labs.github.io/kube-agents/deploy/release-versioning/#using-the-openvex-document)
+[Release versioning](https://kubeagents.dev/deploy/release-versioning/#using-the-openvex-document)
 has the commands for each step.
 
 ## How the project is scanned
@@ -124,5 +124,5 @@ has the commands for each step.
   bill of materials for each image. A release with an assessed vulnerability publishes an OpenVEX
   document
   ([Known issues and OpenVEX in a release](#known-issues-and-openvex-in-a-release)).
-  [Release versioning](https://gke-labs.github.io/kube-agents/deploy/release-versioning/#offline-distribution-bundles-and-sboms)
+  [Release versioning](https://kubeagents.dev/deploy/release-versioning/#offline-distribution-bundles-and-sboms)
   has the steps to verify the release assets and to read the bills of materials.

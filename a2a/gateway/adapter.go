@@ -30,7 +30,8 @@ type InboundMessage struct {
 	Kind string
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
-	// ConsolePerson is the subject of the ingress login token a console
+	// ConsolePerson is the issuer and subject (consolePersonID) of the
+	// ingress login token a console
 	// frame carried, as the gateway verified it (#9208); empty when the frame
 	// carried none or the gateway checks none. AuthorID is then
 	// consolePersonPrefix plus it, so the turn's requester is that person.
@@ -350,7 +351,8 @@ type ShortcutVerifiedObserver interface {
 // gateway posts no placeholder for a task, so the relay has no line to edit
 // and every line edit is skipped, except for a session turn's child
 // delegated to an AgentProfile, whose progress nothing else shows
-// (childKeepsLine, #6532); the notices that stand on their own (the
+// (childKeepsLine, #6532), and a turn on the conversation's own session
+// pod, which posts nothing else until it ends (sessionTurnKeepsLine); the notices that stand on their own (the
 // queue notice, a publish failure, a failed or canceled task) still post.
 // Asked per conversation, so a wrapper (the mux, the side door) answers for
 // the backend that owns it.
