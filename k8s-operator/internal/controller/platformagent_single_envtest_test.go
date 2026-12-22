@@ -55,9 +55,10 @@ func singleCondition(t *testing.T, c client.Client, key client.ObjectKey) *metav
 }
 
 // Two PlatformAgents in two namespaces each name the other and the same
-// oldest, and both go on reconciling: each renders its own workloads. An
-// agent that starts deleting no longer counts.
-func TestTwoPlatformAgentsNameEachOtherAndBothReconcileEnvtest(t *testing.T) {
+// oldest. The oldest renders its workloads; the newer one is parked in the
+// cluster (AnotherPlatformAgentInCluster) and renders none, yet still sets
+// the condition. An agent that starts deleting no longer counts.
+func TestTwoPlatformAgentsNameEachOtherAndTheNewerIsParkedEnvtest(t *testing.T) {
 	cl, scheme := startEnvtest(t)
 	ctx := context.Background()
 	a, b := singleEnvtestAgent("single-a", "first"), singleEnvtestAgent("single-b", "second")
@@ -101,8 +102,22 @@ func TestTwoPlatformAgentsNameEachOtherAndBothReconcileEnvtest(t *testing.T) {
 		if err := cl.List(ctx, &deps, client.InNamespace(c.agent.Namespace)); err != nil {
 			t.Fatal(err)
 		}
-		if len(deps.Items) == 0 {
-			t.Fatalf("%s rendered no Deployment: it stopped reconciling", c.agent.Name)
+		// The oldest renders in full; the newer one, in another namespace, is
+		// parked in the cluster and renders nothing.
+		if c.agent == a && len(deps.Items) == 0 {
+			t.Fatalf("%s rendered no Deployment: the active agent stopped reconciling", c.agent.Name)
+		}
+		if c.agent == b {
+			if len(deps.Items) != 0 {
+				t.Fatalf("%s rendered %d Deployments, want none: it is parked in the cluster", c.agent.Name, len(deps.Items))
+			}
+			var got agentv1alpha1.PlatformAgent
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(b), &got); err != nil {
+				t.Fatal(err)
+			}
+			if ready := meta.FindStatusCondition(got.Status.Conditions, "Ready"); ready == nil || ready.Reason != reasonAnotherPlatformAgentInCluster {
+				t.Fatalf("%s Ready: %+v, want reason %s", c.agent.Name, ready, reasonAnotherPlatformAgentInCluster)
+			}
 		}
 	}
 	if err := cl.Delete(ctx, b); err != nil {

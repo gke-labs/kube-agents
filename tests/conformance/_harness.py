@@ -264,6 +264,12 @@ SOURCES: dict[str, Source] = {
         "kube-proxy/taskgate/logrule.go",
         ("func checkLogRead(", "PlatformNamespaceEnv", "ReasonProfileLogRead"),
     ),
+    # A3 reads the tier permission rule's wiring the same way; its behaviour is
+    # in kube-proxy/taskgate/tierrule_test.go.
+    "kube_proxy_tierrule_go": Source(
+        "kube-proxy/taskgate/tierrule.go",
+        ("func checkTierPermissions(", "TierPermissionsFileEnv", "ReasonTierPermissions"),
+    ),
     # A3 holds each rule the broker applies to a profile caller's kubectl to an
     # entry of this file: its kube-proxy counterpart, an exemption or a gap.
     # The row derives the broker's side from the three policy modules; the
@@ -659,6 +665,24 @@ SOURCES: dict[str, Source] = {
     # The cluster persona, which the cluster and triage profiles both run:
     # its parameters are the ones each profile declares.
     "cluster_persona": Source("agents/cluster/persona/persona.yaml", ("parameters:",)),
+    # A project target (#6667, P5): minted only for a built-in schedule's own
+    # run (Mint), resolved only for one (resolveProfile, builtinScheduleRun).
+    "a2a_taskcred_mint": Source(
+        "a2a/taskcred/taskcred.go",
+        ("func Mint(kp nkeys.KeyPair, c Claims) (string, error) {",),
+    ),
+    "a2a_project_target_gate": Source(
+        "a2a/gateway/profiles.go",
+        ("func resolveProfile(", "func takesProjectTarget("),
+    ),
+    "a2a_project_parent_gate": Source(
+        "a2a/gateway/delegation_chain.go",
+        ("func profileParentRefusal(parent TaskRef) (rule, notice string) {",),
+    ),
+    "a2a_project_target_source": Source(
+        "a2a/gateway/trigger_ingress.go",
+        ("func builtinScheduleRun(",),
+    ),
     "a2a_plain_root": Source(
         "a2a/gateway/authority.go",
         ("func (g *Gateway) mintCapability(", "func (a Authority) Attribution("),

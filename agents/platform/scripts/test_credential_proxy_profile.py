@@ -20,8 +20,10 @@ import logging
 import os
 import re
 import select
+import shutil
 import socket
 import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -37,6 +39,7 @@ import instance_metadata
 import no_live_kubectl
 import task_confinement
 import task_credential
+import tier_permissions
 import vcs_broker
 from credential_proxy import CredentialProxyHandler, Policy
 from credential_proxy_client import ClusterTarget
@@ -757,8 +760,10 @@ class _RecordingExecutor:
         )
 
 
-class ProfileRouteTest(unittest.TestCase):
-    """The broker end to end: header in, binding, confinement, executor out."""
+class ProfileRouteHarness(unittest.TestCase):
+    """The broker end to end: header in, binding, confinement, executor out. The
+    server and its helpers alone, with no tests, for a class that needs them
+    without ProfileRouteTest's."""
 
     def setUp(self):
         for attribute in (
@@ -838,6 +843,10 @@ class ProfileRouteTest(unittest.TestCase):
         self.assertEqual("SECURITY_POLICY_BLOCKED", body.get("code"), body)
         self.assertEqual(rule, body["rule"])
         self.assertEqual([], self.executor.calls, "a refused call reached the executor")
+
+
+class ProfileRouteTest(ProfileRouteHarness):
+    """The broker end to end: header in, binding, confinement, executor out."""
 
     # -- a valid credential ------------------------------------------------
 
@@ -2007,7 +2016,8 @@ class ProfileRouteTableTest(unittest.TestCase):
         # on the project of the task, the sa-role-watch reads to that
         # script's report credential (report_sa_role_watch_permits), and the
         # upgrade-readiness watch's reads to its own
-        # (report_upgrade_readiness_watch_permits), and the findings read routes
+        # (report_upgrade_readiness_watch_permits), the listing-none watch's
+        # read to its own (report_listing_none_watch_permits), and the findings read routes
         # to the findings read rule (findings_read_permitted); every other route
         # stays closed to the role.
         reached = {
@@ -2020,6 +2030,7 @@ class ProfileRouteTableTest(unittest.TestCase):
             credential_proxy.API_RELAY_PREFIX,
             credential_proxy.SA_ROLE_WATCH_PREFIX,
             credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
+            credential_proxy.LISTING_NONE_WATCH_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:
             with self.subTest(prefix=prefix):
@@ -2320,7 +2331,7 @@ class ProfileVcsRouteTest(unittest.TestCase):
     }
 
     setUp_base = ProfileRouteTest.setUp
-    _restore = ProfileRouteTest.__dict__["_restore"]
+    _restore = ProfileRouteHarness.__dict__["_restore"]
     set_gate = ProfileRouteTest.set_gate
     post = ProfileRouteTest.post
 
@@ -5862,5 +5873,76 @@ class ReportCredentialRoutesTest(unittest.TestCase):
                 self.assertFalse(credential_proxy.report_credential_permits(method, path))
 
 
+class ProfileTierPermissionsRouteTest(ProfileRouteHarness):
+    """A profile task whose tier has its own permissions runs no kubectl through the broker
+    (tier_permissions, #9367): only kube-proxy can hold its requests to them."""
+
+    def setUp(self):
+        self.addCleanup(
+            self._restore, "tier_permissions", "tier_permissions" in CredentialProxyHandler.__dict__,
+            CredentialProxyHandler.__dict__.get("tier_permissions"),
+        )
+        super().setUp()
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.path = os.path.join(directory, "tier-permissions.json")
+        CredentialProxyHandler.tier_permissions = tier_permissions.TierPermissions(self.path)
+
+    def write(self, text):
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_a_narrowed_tiers_kubectl_is_refused(self):
+        # The fixture's credential is at the read tier.
+        self.write('{"tiers":[{"name":"read","hash":"sha256:11","kubernetes":{"rules":[]}}]}')
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assert_refused(status, body, credential_proxy.RULE_TIER_PERMISSIONS)
+        self.assertIn("kube-proxy", body["message"])
+
+    def test_a_tier_rendered_deny_all_is_refused_too(self):
+        self.write('{"tiers":[{"name":"read","hash":"sha256:00","error":"over budget","kubernetes":{"rules":[]}}]}')
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assert_refused(status, body, credential_proxy.RULE_TIER_PERMISSIONS)
+
+    def test_a_narrowed_tiers_gcloud_still_runs(self):
+        # The tier's rules are Kubernetes rules: gcloud reaches Google Cloud's APIs, not a cluster's.
+        self.write('{"tiers":[{"name":"read","hash":"sha256:11","kubernetes":{"rules":[]}}]}')
+        status, body = self.post({"argv": ["gcloud", "container", "clusters", "list"]})
+        self.assertEqual(200, status, body)
+
+    def test_a_tier_the_file_does_not_list_is_unchanged(self):
+        self.write('{"tiers":[{"name":"oncall","hash":"sha256:11","kubernetes":{"rules":[]}}]}')
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assertEqual(200, status, body)
+
+    def test_no_file_narrows_no_tier(self):
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assertEqual(200, status, body)
+
+    def test_a_narrowed_tiers_kubectl_is_refused_while_the_worker_is_unrouted(self):
+        # When the profile namespace comes back after a blip, the operator's first pass can
+        # render the worker pool without KUBE_PROXY_URL for a few minutes, until kube-proxy
+        # confirms the route again. In that window the worker's kubectl comes here. The
+        # refusal reads only the task's tier and the file, never a route setting, so it holds
+        # with or without any kube-proxy variable in either environment.
+        self.write('{"tiers":[{"name":"read","hash":"sha256:11","kubernetes":{"rules":[]}}]}')
+        for env in (
+            {},
+            {"KUBE_PROXY_URL": "https://platformagent-kube-proxy.kubeagents-system.svc.cluster.local:8443"},
+        ):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                if not env:
+                    os.environ.pop("KUBE_PROXY_URL", None)
+                self.executor.calls.clear()
+                status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+                self.assert_refused(status, body, credential_proxy.RULE_TIER_PERMISSIONS)
+
+    def test_an_unreadable_file_refuses_every_profile_kubectl(self):
+        self.write("{not json")
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assert_refused(status, body, credential_proxy.RULE_TIER_PERMISSIONS)
+
+
 if __name__ == "__main__":
     unittest.main()
+

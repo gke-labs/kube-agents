@@ -1664,8 +1664,9 @@ only the operator's ServiceAccount create an `AgentSchedule` carrying the
 included, may add, remove or change either. On a schedule carrying them, anyone
 but the operator may change nothing in its spec but `spec.suspend`, and only the
 operator or an admin may add or change `run-now`. A schedule without them is
-held only to not gaining them or the `migrated-paused`, `migrated-timezone` and
-`migrated-deliver` annotations, which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
+held only to not gaining them or the import's annotations (`migrated-paused`,
+`migrated-timezone`, `migrated-deliver`, `migrated-store-only`, `migrated-original`
+and `migrated-original-sha256`), which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
 import that writes them hasn't shipped yet.
 
 Another, `kube-agents-operator-rbac`, is generated from
@@ -1764,7 +1765,7 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch` or `upgrade-readiness-watch` whose
+`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch` or `listing-none-watch` whose
 path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
@@ -1864,7 +1865,7 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch or upgrade-readiness watch routes, and its operator gets no
+sa-role-watch, upgrade-readiness watch or listing-none watch routes, and its operator gets no
 `HELPERS_PROFILE_IMAGE_REPOSITORIES` and renders no `sa-role-watch-canary`.
 
 ### Quota preflight

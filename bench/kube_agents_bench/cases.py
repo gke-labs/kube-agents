@@ -182,6 +182,7 @@ HARNESS_WRITTEN_ENTRIES = frozenset(
         worker_trajectory.GAP_ENTRY,
         worker_trajectory.NO_WORKER_CALLS_ENTRY,
         inject_transport.ROUTE_ENTRY,
+        inject_transport.ANSWERED_WITHOUT_TASK_ENTRY,
         session_trajectory.OPENING_ENTRY,
     }
 )
