@@ -239,6 +239,10 @@ func TestAScheduleRunsSubmissionCarriesItsTriggerAndDefaults(t *testing.T) {
 	}
 }
 
+// submitterNoAnswer, returned by a submitterRig's answer, has the stub
+// gateway take the request and send nothing back.
+type submitterNoAnswer struct{}
+
 // submitterRig is the operator's submitter on an embedded server, its
 // connection seeded so no bus TLS is needed, and a stub gateway answering
 // on the trigger subjects with answer.
@@ -267,7 +271,11 @@ func submitterRig(t *testing.T, answer func(subject string, data []byte) any) (*
 	for _, subject := range []string{triggerSubmitSubject, triggerStatusSubject} {
 		if _, err := gateway.Subscribe(subject, func(m *nats.Msg) {
 			replies = append(replies, m.Reply)
-			data, _ := json.Marshal(answer(m.Subject, m.Data))
+			a := answer(m.Subject, m.Data)
+			if _, ok := a.(submitterNoAnswer); ok {
+				return
+			}
+			data, _ := json.Marshal(a)
 			_ = m.Respond(data)
 		}); err != nil {
 			t.Fatal(err)
@@ -313,6 +321,34 @@ func TestTheSubmitterMapsTheGatewaysAnswers(t *testing.T) {
 				t.Errorf("reply subjects = %v, want one in the source's reply namespace", *replies)
 			}
 		})
+	}
+}
+
+// A submission the gateway takes and doesn't answer, or answers with what
+// doesn't decode, is one whose outcome is unknown, retried as unavailable;
+// one that never reached the bus is unavailable alone.
+func TestTheSubmitterSaysWhenASubmissionsOutcomeIsUnknown(t *testing.T) {
+	for name, answer := range map[string]func(string, []byte) any{
+		"no answer":          func(string, []byte) any { return submitterNoAnswer{} },
+		"an undecodable one": func(string, []byte) any { return "not an object" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			sub, replies := submitterRig(t, answer)
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			_, err := sub.Submit(ctx, submitterSubmission())
+			if !errors.Is(err, ErrScheduleSubmitOutcomeUnknown) || !errors.Is(err, ErrScheduleGatewayUnavailable) {
+				t.Fatalf("err = %v, want both %v and %v", err, ErrScheduleSubmitOutcomeUnknown, ErrScheduleGatewayUnavailable)
+			}
+			if len(*replies) != 1 {
+				t.Errorf("the gateway took %d submissions, want 1", len(*replies))
+			}
+		})
+	}
+	reader := fake.NewClientBuilder().WithScheme(setupScheme()).Build()
+	_, err := newNATSScheduleSubmitter(newNATSCardPublisher(reader), reader).Submit(context.Background(), submitterSubmission())
+	if !errors.Is(err, ErrScheduleGatewayUnavailable) || errors.Is(err, ErrScheduleSubmitOutcomeUnknown) {
+		t.Fatalf("never sent: err = %v, want %v alone", err, ErrScheduleGatewayUnavailable)
 	}
 }
 

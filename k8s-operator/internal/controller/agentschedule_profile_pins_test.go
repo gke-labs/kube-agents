@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -434,5 +435,81 @@ func TestAClaimedSlotIsDroppedWhenItsPinStopsBeingInForce(t *testing.T) {
 				t.Fatalf("the next slot: sends = %v, want [%s]", f.gw.sends, want)
 			}
 		})
+	}
+}
+
+// A claim dropped at the refusal after a submission the gateway took and
+// didn't answer gets one Warning naming the slot (its time, or the run-now
+// token) and the submission's idempotency key: the gateway may have started
+// the run. A claim whose submission never reached the gateway, or that the
+// gateway refused, gets none.
+func TestADroppedClaimWhoseSubmissionGotNoAnswerIsReported(t *testing.T) {
+	noAnswer := fmt.Errorf("%w: %w: no answer", ErrScheduleGatewayUnavailable, ErrScheduleSubmitOutcomeUnknown)
+	neverSent := fmt.Errorf("dial: %w", ErrScheduleGatewayUnavailable)
+	for name, c := range map[string]struct {
+		err    error
+		runNow bool
+		warned bool
+	}{
+		"a cadence slot, no answer":  {err: noAnswer, warned: true},
+		"a run-now, no answer":       {err: noAnswer, runNow: true, warned: true},
+		"a cadence slot, never sent": {err: neverSent},
+		"a run-now, never sent":      {err: neverSent, runNow: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, rec := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile)
+			f.at(t, hourAt(0, 45))
+			f.gw.err = c.err
+			if c.runNow {
+				pinAnnotateRunNow(t, f)
+				f.at(t, hourAt(0, 50))
+			} else {
+				f.at(t, hourAt(1, 0))
+			}
+			claim := f.get(t).Status.PendingSlot
+			if claim == nil || claim.SubmitOutcomeUnknown != c.warned {
+				t.Fatalf("in force, the submission failing: PendingSlot = %+v, want one with submitOutcomeUnknown %v", claim, c.warned)
+			}
+			drainEvents(rec)
+			pinRemovePolicy(t, f, fleetAuditPinPolicyFile)
+			f.gw.err = nil
+			f.gw.sends = nil
+			f.at(t, hourAt(1, 1))
+			pinRefused(t, f, "the claim, not in force", fleetAuditProfilePinPolicyName)
+			if s := f.get(t); s.Status.PendingSlot != nil {
+				t.Fatalf("PendingSlot = %+v, want it dropped", s.Status.PendingSlot)
+			}
+			slot := "slot " + claim.SlotTime.UTC().Format(time.RFC3339)
+			if c.runNow {
+				slot = fmt.Sprintf("run-now %q", pinRunNowToken)
+			}
+			events := drainEvents(rec)
+			got := eventsNaming(events, agentScheduleEventClaimDroppedOutcomeUnknown)
+			if want := map[bool]int{true: 1, false: 0}[c.warned]; len(got) != want {
+				t.Fatalf("events = %q, want %d %s", events, want, agentScheduleEventClaimDroppedOutcomeUnknown)
+			}
+			if c.warned && (!strings.Contains(got[0], slot) || !strings.Contains(got[0], claim.IdempotencyKey) || !strings.HasPrefix(got[0], corev1.EventTypeWarning)) {
+				t.Errorf("event = %q, want a Warning naming %s and %s", got[0], slot, claim.IdempotencyKey)
+			}
+			f.at(t, hourAt(1, 2))
+			if again := eventsNaming(drainEvents(rec), agentScheduleEventClaimDroppedOutcomeUnknown); len(again) != 0 {
+				t.Errorf("the next pass: events = %q, want none", again)
+			}
+		})
+	}
+
+	// A claim the gateway refuses outright is dropped at the submission:
+	// nothing is left for the refusal to drop or report.
+	f, rec := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile)
+	f.at(t, hourAt(0, 45))
+	f.gw.err = fmt.Errorf("%w (invalid): bad", errTriggerRefused)
+	f.at(t, hourAt(1, 0))
+	if claim := f.get(t).Status.PendingSlot; claim != nil {
+		t.Fatalf("refused: PendingSlot = %+v, want none", claim)
+	}
+	pinRemovePolicy(t, f, fleetAuditPinPolicyFile)
+	f.at(t, hourAt(1, 1))
+	if got := eventsNaming(drainEvents(rec), agentScheduleEventClaimDroppedOutcomeUnknown); len(got) != 0 {
+		t.Errorf("refused: events = %q, want none", got)
 	}
 }

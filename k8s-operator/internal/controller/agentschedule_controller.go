@@ -89,6 +89,10 @@ const (
 	// agentScheduleEventRunNowIgnored: the Warning a not-admitted user
 	// schedule's run-now token gets (ignoreUserRunNow).
 	agentScheduleEventRunNowIgnored = "RunNowIgnored"
+	// agentScheduleEventClaimDroppedOutcomeUnknown: the Warning a claimed
+	// slot gets when it is dropped while its profile's pin is not in force
+	// after a submission whose answer did not arrive (refuseForProfilePin).
+	agentScheduleEventClaimDroppedOutcomeUnknown = "ClaimDroppedOutcomeUnknown"
 	// agentScheduleEventRunStoredNoReport,
 	// agentScheduleEventRunHadNoClusterInScope and
 	// agentScheduleEventRunScopeListingUnavailable: the Warnings a built-in
@@ -208,6 +212,12 @@ const (
 // ErrScheduleGatewayUnavailable is a submission the gateway did not answer:
 // the slot stays claimed and is retried with the same idempotency key.
 var ErrScheduleGatewayUnavailable = errors.New("the gateway did not accept the submission")
+
+// ErrScheduleSubmitOutcomeUnknown is a submission that reached the bus and
+// whose answer did not arrive, or did not decode: the gateway may have
+// started the run. It comes wrapped with ErrScheduleGatewayUnavailable, so
+// the slot is retried as for any submission the gateway did not answer.
+var ErrScheduleSubmitOutcomeUnknown = errors.New("the submission was sent and its answer did not arrive")
 
 // ErrScheduleRateLimited is the gateway refusing a run under the trigger's
 // cap: the slot is counted and dropped, never retried.
@@ -838,6 +848,7 @@ func (r *AgentScheduleReconciler) refuseForProfilePin(ctx context.Context, sched
 	if st.PendingSlot != nil {
 		logf.FromContext(ctx).Info("dropped a claimed slot: the schedule's profile pin is not in force",
 			"schedule", sched.Name, "slot", st.PendingSlot.SlotTime.UTC(), "runNow", st.PendingSlot.RunNow)
+		r.warnDroppedClaimOutcomeUnknown(sched)
 		r.dropPending(sched, cronSched, now)
 	}
 	r.ignoreRunNowWhilePinNotInForce(sched)
@@ -846,6 +857,25 @@ func (r *AgentScheduleReconciler) refuseForProfilePin(ctx context.Context, sched
 		requeue = agentScheduleRetry
 	}
 	return ctrl.Result{RequeueAfter: requeue}, r.writeStatus(ctx, sched, pass)
+}
+
+// warnDroppedClaimOutcomeUnknown says in a Warning that the schedule's
+// claimed slot, being dropped, was submitted and its answer did not arrive,
+// naming the slot (its time, or the run-now token) and the submission's
+// idempotency key. A claim never submitted, or one the gateway refused, gets
+// none.
+func (r *AgentScheduleReconciler) warnDroppedClaimOutcomeUnknown(sched *agentv1alpha1.AgentSchedule) {
+	p := sched.Status.PendingSlot
+	if p == nil || !p.SubmitOutcomeUnknown || r.Recorder == nil {
+		return
+	}
+	slot := "slot " + p.SlotTime.UTC().Format(time.RFC3339)
+	if p.RunNow != "" {
+		slot = fmt.Sprintf("run-now %q", p.RunNow)
+	}
+	r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventClaimDroppedOutcomeUnknown,
+		"dropped the claimed %s (idempotency key %s) while the schedule isn't admitted (%s): its submission got no answer, so the gateway may have started the run",
+		slot, p.IdempotencyKey, agentScheduleReasonProfilePinNotInForce)
 }
 
 // ignoreRunNowWhilePinNotInForce marks the schedule's unhandled run-now
@@ -1380,6 +1410,9 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 		// then counted and dropped, so no error can wedge the schedule.
 		if !errors.Is(err, ErrScheduleGatewayUnavailable) {
 			logf.FromContext(ctx).Error(err, "submitting a scheduled run", "schedule", sched.Name, "key", p.IdempotencyKey)
+		}
+		if errors.Is(err, ErrScheduleSubmitOutcomeUnknown) {
+			p.SubmitOutcomeUnknown = true
 		}
 		claimed := p.SlotTime.UTC()
 		if p.RunNow != "" {

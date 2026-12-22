@@ -48,6 +48,7 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 | `pendingSlot.idempotencyKey` | `string` | yes |  |  | IdempotencyKey identifies this run to the gateway. |
 | `pendingSlot.runNow` | `string` | no |  |  | RunNow is the run-now token this slot answers, when it is one. |
 | `pendingSlot.claimedAt` | `metav1.Time` | yes |  |  | ClaimedAt is when the slot was claimed; the starting deadline is counted from it for a run-now. |
+| `pendingSlot.submitOutcomeUnknown` | `boolean` | no |  |  | SubmitOutcomeUnknown is set once a submission of this slot reached the bus and its answer did not arrive: the gateway may have started the run. It stays set until the slot is taken or dropped. |
 | `activeTaskID` | `string` | no |  |  | ActiveTaskID is the run in flight, if any. |
 | `activeTaskStartedAt` | `metav1.Time` | no |  |  | ActiveTaskStartedAt is when the run in flight was accepted. |
 | `activeTaskDeadlineSeconds` | `integer` | no |  | min `1` | ActiveTaskDeadlineSeconds is the deadline of the run in flight, in seconds after ActiveTaskStartedAt, as given when it was accepted. |
