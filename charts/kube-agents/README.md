@@ -522,7 +522,31 @@ including `/v1`) are required, and the render fails without them. Set
   bundle that signs the server's certificate. It is mounted read-only at
   `/etc/litellm/openai-compatible-ca/` and set as `ssl_verify` on this
   provider's model entries only, so it replaces the public roots for this
-  endpoint and no other.
+  endpoint and no other, apart from the OAuth2 token URL. LiteLLM's Gemini-native routes (`generateContent`,
+  which core-agent calls) forward no `ssl_verify`, so with this alone
+  core-agent can't reach the server.
+- **Trusting the CA process-wide.** `litellm.openaiCompatible.trustCAProcessWide`
+  (default `false`; needs `caBundleSecretRef.name`) also appends the bundle to
+  the gateway's combined trust file (the `outbound-ca-trust` init container,
+  named by `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE`), after the image's public
+  roots and the proxy's bundle when one is set. The Gemini-native routes
+  verify against that file alone, so core-agent's route to a server behind a
+  private CA needs it on. Turned on, the bundle is trusted for every upstream
+  the gateway calls, not only this endpoint. The gateway's egress rule for
+  HTTPS to public addresses is not narrowed for this provider, and with
+  `litellm.networkPolicy: false` there is no egress limit, so the CA can vouch
+  for any host the gateway reaches. Use a dedicated issuing CA whose
+  certificate carries X.509 `nameConstraints` limited to the server's names,
+  which OpenSSL enforces, rather than a broad corporate root. The file is
+  written when the pod starts: restart the gateway after changing the Secret.
+  The installer has no flag for it; Terraform sets it through
+  `extra_helm_values`.
+- **core-agent on this provider.** core-agent's Gemini-native requests reach
+  the server through LiteLLM's translation to chat completions. That
+  translation silently drops a streamed tool call whose arguments are not
+  valid JSON when the stream ends, so a turn can end without the call and
+  with no error. vLLM must run with `--enable-auto-tool-choice` and a
+  `--tool-call-parser` for tool calls to work at all.
 - **Egress.** The gateway's `litellm-policy` gets one rule derived from
   `apiBase`:
   - An in-cluster Service (`<svc>`, `<svc>.<ns>.svc`, or
@@ -709,7 +733,8 @@ full.
 ### GitHub token minter
 
 `githubMinter.*` renders the minty Deployment, Service, NetworkPolicy,
-Workload Identity KSA, and rule ConfigMap, plus the `github-app-credentials`
+Workload Identity KSA, and rule ConfigMaps (`github-token-minter-config`, and
+`github-token-minter-config-1` to `-8`, rendered empty for the operator to fill), plus the `github-app-credentials`
 Secret when `githubMinter.appId` is set (leave it empty to manage that Secret
 yourself). `enabled` defaults to `false`; `org` and `repo` are required when
 it is on, and `org` must be a GitHub **organization**: Minty resolves App
@@ -1264,8 +1289,9 @@ predates the field.
 `platformAgent.deployment.sizingProfile` picks the preset the credential proxy,
 the `agent-api-auth` sidecar and the shell container start from, forwarded to the
 CR's `spec.deployment.sizingProfile` when set: `small` (the operator's defaults,
-and what an unset value means), `medium`, `fleet`, or `auto`, which sets a cluster-count
-floor (`medium` at 10, `fleet` at 25), promotes proactively when sustained utilization
+and what an unset value means), `medium`, `fleet`, or `auto`, which sets a floor from the
+fleet's shape (clusters, nodes, node pools, controllers, pods and open remediation pull
+requests; the sizing guide's tier table has the thresholds), promotes proactively when sustained utilization
 hits 75%, steps back on quota refusal or unschedulable surge pods, and steps down one
 tier at a time when shrinking dimensions remain at or below 55% of the lower row. The
 [`spec.deployment` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#specdeployment)
@@ -1739,7 +1765,7 @@ comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
 `spec.scripts` entry named `sa-role-watch` or `upgrade-readiness-watch` whose
 path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
-`spec.tools` entry (a tools image's `bin/` goes ahead on the script's `PATH`), and a
+`spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
 renders for the profile (`profiles.helpers.harness.image.repository` and
 `profiles.helpers.persona.image.repository`, through `global.imageRegistry`).

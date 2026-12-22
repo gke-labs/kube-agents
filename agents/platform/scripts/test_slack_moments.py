@@ -30,7 +30,7 @@ class StandaloneTest(unittest.TestCase):
                 roots.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 roots.add(node.module.split(".")[0])
-        self.assertEqual(roots - {"__future__", "re", "collections", "slack_presenter"}, set())
+        self.assertEqual(roots - {"__future__", "re", "unicodedata", "collections", "slack_presenter"}, set())
 
 
 class OpenedPrTest(unittest.TestCase):
