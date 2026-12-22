@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
@@ -86,4 +87,42 @@ func migratedYielded(ctx context.Context, c client.Reader, sched *agentv1alpha1.
 		return false, nil
 	}
 	return slices.Contains(doc.Profiles[sched.Spec.ProfileRef.Name].Yield, sched.Annotations[MigratedJobIDAnnotation]), nil
+}
+
+// migratedClusterProblem is why a migrated schedule's run on profile with
+// params would reach the gateway naming no cluster, or "". The gateway
+// routes a run to a cluster in two ways only (a2a/gateway resolveProfile):
+// the profile's clusterRef, with the run naming no target or that same
+// cluster; or a profile that takes a target (it declares project, location
+// and cluster) with the run naming all three. A profile that hands its tasks
+// to a pinned profile (yieldToPinned) routes the run away from the schedule's
+// profile, which the gateway refuses too, and a project-shaped profile gives
+// a project, not a cluster.
+func migratedClusterProblem(profile *agentv1alpha1.AgentProfile, params map[string]string) string {
+	project, location, cluster := params["project"], params["location"], params["cluster"]
+	named := 0
+	for _, v := range []string{project, location, cluster} {
+		if v != "" {
+			named++
+		}
+	}
+	if ref := profile.Spec.ClusterRef; ref != nil {
+		if named == 0 || (project == ref.ProjectID && location == ref.Location && cluster == ref.Cluster) {
+			return ""
+		}
+		return fmt.Sprintf("AgentProfile %q is pinned to cluster %s, and the schedule names another target", profile.Name, ref.Cluster)
+	}
+	declared := map[string]bool{}
+	for _, p := range profile.Spec.Parameters {
+		declared[p.Name] = true
+	}
+	switch {
+	case !declared["project"] || !declared["location"] || !declared["cluster"]:
+		return fmt.Sprintf("AgentProfile %q is pinned to no cluster and doesn't take a cluster target", profile.Name)
+	case named != 3:
+		return fmt.Sprintf("AgentProfile %q is pinned to no cluster and the schedule doesn't name all of project, location and cluster", profile.Name)
+	case profile.Spec.YieldToPinned:
+		return fmt.Sprintf("AgentProfile %q hands its tasks to a pinned profile (yieldToPinned), which the gateway refuses for a migrated run", profile.Name)
+	}
+	return ""
 }

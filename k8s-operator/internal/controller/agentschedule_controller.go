@@ -1734,6 +1734,12 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		// A migrated schedule runs at its profile's unattended tier, as a
 		// built-in does, so its profile must allow it.
 		return agentScheduleReasonProfileDisallowed, fmt.Sprintf("a migrated schedule runs at its profile's %s tier, and AgentProfile %q doesn't allow it", agentv1alpha1.AgentProfileTierUnattended, profile.Name), nil
+	case migrated && migratedClusterProblem(&profile, sched.Spec.Parameters) != "":
+		// A migrated run gets no report credential, so the gateway refuses
+		// one whose route names no cluster. Admitted, it would stand its
+		// Hermes copy down and then run nowhere; not admitted, Hermes keeps
+		// running it.
+		return agentScheduleReasonProfileDisallowed, fmt.Sprintf("a migrated schedule's run must name a cluster, since it gets no report credential: %s, so its job keeps running on Hermes cron", migratedClusterProblem(&profile, sched.Spec.Parameters)), nil
 	}
 	// For a schedule with a creator, the creator admission policy next,
 	// since only it keeps anyone but the schedule tool from naming a creator:

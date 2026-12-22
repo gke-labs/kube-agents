@@ -64,6 +64,21 @@ func yieldMigrated(t *testing.T, f *scheduleFixture, controlled bool, profile st
 	}
 }
 
+// pinFixtureProfile pins the fixture's profile to a cluster, as an
+// install's cluster agent is, so a migrated run on it names one.
+func pinFixtureProfile(t *testing.T, f *scheduleFixture) {
+	t.Helper()
+	c := f.c
+	var p agentv1alpha1.AgentProfile
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	if err := c.Update(context.Background(), &p); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // provenanceReader is the fixture's API reader, for editing the provenance
 // policy or its binding in place.
 func provenanceReader(t *testing.T, f *scheduleFixture) client.Client {
@@ -319,6 +334,7 @@ func TestAScheduleMarkedBeforeTheProvenancePolicyNeedsAdoption(t *testing.T) {
 // over. A migrated schedule is capped too.
 func TestTheCapCountsAdmittedMigratedSchedules(t *testing.T) {
 	f, mk := capFixture(t)
+	pinFixtureProfile(t, f)
 	for i := range 31 {
 		mk(fmt.Sprintf("m%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), migratedMut)
 	}
@@ -395,6 +411,7 @@ func TestAScheduleCappedByMigratedNeighboursIsRetried(t *testing.T) {
 // is retried, so it is admitted within the retry once that policy goes.
 func TestAMigratedScheduleCappedByStampedNeighboursIsRetried(t *testing.T) {
 	f, mk := capFixture(t)
+	pinFixtureProfile(t, f)
 	for i := range 32 {
 		mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
 	}
@@ -662,5 +679,63 @@ func TestAMigratedScheduleIsHeldWhileItsHermesCopyRuns(t *testing.T) {
 		t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
 		hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.69.3" }
 		held(t, newScheduleFixture(t, migratedMut))
+	})
+}
+
+// A migrated run gets no report credential, so the gateway refuses one whose
+// route names no cluster. Such a schedule isn't admitted: admitted, it would
+// stand its Hermes copy down and run nowhere; not admitted, it never yields
+// and Hermes keeps running it. The gateway's two routes to a cluster are the
+// profile's pin, or a profile that takes a target with the run naming all of
+// project, location and cluster.
+func TestAMigratedScheduleIsAdmittedOnlyWithAClusterTarget(t *testing.T) {
+	pinned := &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	takesTarget := []agentv1alpha1.AgentProfileParameter{{Name: "project"}, {Name: "location"}, {Name: "cluster"}}
+	full := map[string]string{"project": "p1", "location": "us-east1", "cluster": "prod"}
+	for _, tc := range []struct {
+		name    string
+		ref     *agentv1alpha1.AgentProfileClusterRef
+		params  []agentv1alpha1.AgentProfileParameter
+		yield   bool
+		sched   map[string]string
+		problem string
+	}{
+		{"pinned, no target named", pinned, nil, false, nil, ""},
+		{"pinned, its own cluster named", pinned, nil, false, full, ""},
+		{"pinned, another cluster named", pinned, nil, false, map[string]string{"project": "p1", "location": "us-east1", "cluster": "dev"}, "names another target"},
+		{"takes a target, all three named", nil, takesTarget, false, full, ""},
+		{"takes a target, cluster alone", nil, takesTarget, false, map[string]string{"cluster": "prod"}, "doesn't name all of"},
+		{"takes a target, none named", nil, takesTarget, false, nil, "doesn't name all of"},
+		{"no pin and no target", nil, nil, false, full, "doesn't take a cluster target"},
+		{"project-shaped", nil, []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}}, false, map[string]string{"project": "p1"}, "doesn't take a cluster target"},
+		{"takes a target but yields to a pinned profile", nil, takesTarget, true, full, "yieldToPinned"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit"}}
+			p.Spec.ClusterRef, p.Spec.Parameters, p.Spec.YieldToPinned = tc.ref, tc.params, tc.yield
+			got := migratedClusterProblem(p, tc.sched)
+			if (tc.problem == "") != (got == "") || !strings.Contains(got, tc.problem) {
+				t.Fatalf("problem = %q, want one containing %q", got, tc.problem)
+			}
+		})
+	}
+	t.Run("through the reconciler: no cluster target, not accepted and never yields", func(t *testing.T) {
+		f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+			migratedMut(s)
+			s.Spec.Parameters = map[string]string{"project": "p1"}
+		})
+		yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+		f.at(t, hourAt(0, 45))
+		f.at(t, hourAt(1, 0))
+		c := acceptedOf(t, f)
+		if c == nil || c.Status != metav1.ConditionFalse || c.Reason != agentScheduleReasonProfileDisallowed || !strings.Contains(c.Message, "must name a cluster") {
+			t.Fatalf("Accepted = %+v, want False/%s naming the missing cluster", c, agentScheduleReasonProfileDisallowed)
+		}
+		if hermesCronScheduleFires(f.get(t)) {
+			t.Fatal("a schedule with no cluster target reads as firing, so its Hermes copy would yield")
+		}
+		if len(f.gw.subs) != 0 {
+			t.Fatalf("submitted %d runs with no cluster target", len(f.gw.subs))
+		}
 	})
 }
