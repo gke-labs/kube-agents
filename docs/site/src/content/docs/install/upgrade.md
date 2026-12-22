@@ -227,9 +227,16 @@ cp /path/to/your/install/install.env .
 
 ## Moving across more than one release
 
-`upgrade.sh` does not check which release the install runs now. A full run applies the target
-release's CRDs, chart and Terraform composition to the install as it is. An operator run applies
-the CRDs and the chart, and a harness run applies only the chart.
+An install upgrades straight from any release published in the last 30 days. An install on a
+release older than 0.63.0 that was published more than 30 days ago upgrades to 0.63.0 first, then
+to the release it wants. Use 0.63.0's own `upgrade.sh` or bundle for that step, as in
+[Run the upgrade](#run-the-upgrade). `upgrade.sh` reads the release the install runs and refuses a
+move from outside the window (see [When an upgrade is refused](#when-an-upgrade-is-refused)). The
+window applies to 0.x releases now, ahead of 1.0.0, and resets at a major version.
+
+Inside the window, `upgrade.sh` does not depend on which release the install runs now. A full run
+applies the target release's CRDs, chart and Terraform composition to the install as it is. An
+operator run applies the CRDs and the chart, and a harness run applies only the chart.
 
 - No step depends on the release that the install came from. The Secret backfills add only the
   keys that are missing. The checks that can refuse a run read the target chart and the live
@@ -243,8 +250,7 @@ the CRDs and the chart, and a harness run applies only the chart.
 
 The release pipeline upgrades an install from the previous GA release to each candidate from
 `main` in the operator and harness modes; that leg does not gate the release, and the full mode is
-not run release to release. No automated path moves an install across several releases, and no
-policy says whether such a move is supported.
+not run release to release. No automated path moves an install across several releases.
 
 Before a move across several releases:
 
@@ -277,7 +283,7 @@ labelled with that release and a docs/upgrade-table-traces.txt entry instead (do
 | 0.62.0 | a Pub/Sub platform plugin route named `gke_stockout_alerts` whose settings are not the shipped ones, and that has no valid `sender`, gets a warning at startup | Installs that enable the Pub/Sub platform plugin and have a route named `gke_stockout_alerts` whose settings are not the shipped ones. Such a route with no `sender` runs as before, and the gateway logs a warning for it at each start. A later release starts no run for a route that names no sender. Before that upgrade, add `sender: <name>` to the route (a DNS-1123 label of at most 40 characters), or remove the route. The stockout investigator's route needs no change while its settings are the shipped ones. If a warning names it, bring its chart and the Pub/Sub plugin to one release. |
 | 0.62.0 | a session's delegated Platform Agent answer that is only its cards' reports posts once | Installs that route chat to sessions. A session can hand a task to the Platform Agent whose answer is only its Cluster Agent cards' reports. The thread now shows each card's report once, as its own message, and the task's answer is no longer posted beside them. The session's reply still reads the answer. An answer with other text, such as a summary of several cards, still posts. So does one with a card that failed, blocked or was canceled. Mixed versions keep the duplicate until both the gateway and the agent pod are upgraded. Rolling back brings the duplicate back. No settings change. |
 | 0.62.0 | A2ACapBucketHealthy's SettingDrift message names a new bucket when the cap bucket is sealed | A2A installs whose `cap` bucket was sealed: the `SettingDrift` message on `A2ACapBucketHealthy` now says to delete the `KV_cap` stream and let provisioning recreate the bucket, instead of setting the lost settings back, since a sealed stream can't be unsealed. Other installs see no change. |
-| 0.62.0 | AgentProfile `spec.scripts[]` gains an optional `bus` field | The AgentProfile CRD gains `spec.scripts[].bus`, off by default; apply the chart's CRDs. On the helpers profile only, an entry with `bus: true` hands its script the worker's own bus URL, CA file, bus token path and pod name, and the worker image now ships the curator client at `/usr/local/bin/curator`. No shipped entry sets it, so nothing changes until a later release opts a helpers script in. On another profile the field is ignored. On rollback the CRD prunes the field, and an older operator, dispatcher or worker ignores it, so no script gets bus settings. |
+| 0.62.0 | AgentProfile `spec.scripts[]` gains an optional `bus` field | The AgentProfile CRD gains `spec.scripts[].bus`, off by default; apply the chart's CRDs. On the helpers profile's unattended tier only, an entry with `bus: true` hands its script the worker's own bus URL, CA file, bus token path and pod name, and the worker image now ships the curator client at `/usr/local/bin/curator`. No shipped entry sets it, so nothing changes until a later release opts a helpers script in. On another profile or tier the field is ignored. On rollback the CRD prunes the field, and an older operator, dispatcher or worker ignores it, so no script gets bus settings. |
 | 0.62.0 | an admission policy lets only the operator change `status.unattendedWrites` of a PlatformAgent | The chart installs one more admission policy and its binding, `kube-agents-unattended-writes-record`, with `admissionPolicy.enabled` on Kubernetes 1.30 or later. An update or a patch of the status of a PlatformAgent that adds, changes or removes `status.unattendedWrites` is refused for each account but the operator's ServiceAccount; a status write that leaves that record as it is passes. A manual install applies `config/admission/unattended-writes-record-policy.yaml` by hand. A tool of your own that writes this record with a status patch is refused from this release on, and so is the operator of a second release in the same cluster. |
 | 0.62.0 | an enabled helpers AgentProfile lists the sa-role-watch script, and the kube-agents-helpers-script-paths admission policy holds the helpers profile | Only an install with admission policies on (admissionPolicy.enabled, Kubernetes 1.30 or later). There the policy holds any AgentProfile named helpers in the release's namespace, whether or not profiles.helpers.enabled renders it. A create or change outside helm is refused when it adds spec.tools, turns off spec.scriptsOnly, repoints the sa-role-watch entry, or sets a harness or persona image outside the chart's repositories. A change of image tag or digest alone is admitted. Removing a finalizer from one being deleted passes. The policy checks only creates and changes, so an existing helpers AgentProfile is not checked again: check it against the chart, or let helm re-apply it, before a later release schedules the script. Other profiles are unchanged. |
 | 0.62.0 | an entry of `spec.schedules.unattendedWrites` takes `repositories`, and each entry is set again | The admission policy `kube-agents-unattended-writes` has a new text, so the operator uses no entry that was set before this upgrade: the PlatformAgent's `BuiltinSchedules` condition names each one. Remove each entry, wait until the condition does not name it and `status.unattendedWrites.settled` is true, and set it again. Apply the chart's CRDs with the upgrade: an older CRD does not store `repositories`. A manual install applies `config/admission/unattended-writes-policy.yaml` again by hand. An entry gives no schedule a write family in this release. A rollback to a release without `repositories` drops the key from each entry. If only the operator image goes back, first remove `repositories` from each entry as the `setBy` account: the newer policy refuses that operator's update of the PlatformAgent. |
@@ -1189,6 +1195,13 @@ Terraform apply itself, so a full upgrade it stops has already applied the new r
   names each one. Read them, then re-run with `--allow-breaking-downgrade`, in any mode. `--plan`
   warns instead. A move between two release tags to the newer one is not checked, and neither is a
   run whose tag is read off the install. See [Rolling back a release](/deploy/rollback/).
+- **The install runs a release from outside the upgrade window.** When the run names a target
+  release newer than 0.63.0, it reads the release tag of each component the mode moves, as the
+  breaking-change check does. It stops if that release is older than 0.63.0 and was published more
+  than 30 days ago, and names 0.63.0: upgrade to it first with 0.63.0's own `upgrade.sh` or
+  bundle, then run the target's again. `--plan` warns instead. A move to the next major version is not checked, and neither is a
+  release that `scripts/release/release-dates.txt` in the target's sources does not list, or a run
+  whose tag is read off the install.
 - **The registry does not hold an image the install uses.** Before the Secret backfills, the run
   asks the registry for each image this project builds, at the target tag, in every mode. A full
   upgrade and `--plan` ask `REGISTRY_PREFIX` (or `ghcr.io/gke-labs/kube-agents`); the operator and

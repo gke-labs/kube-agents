@@ -320,6 +320,7 @@ class SpecToolRegistryTest(unittest.TestCase):
         "harness_pushed_report_stored": "bench/kube_agents_bench/pushed_report.py",
         "harness_offer_recorded": "bench/kube_agents_bench/profile_hook.py",
         "harness_idle_wait": "bench/kube_agents_bench/idle_reply.py",
+        "harness_templated_reply": "bench/kube_agents_bench/templated_reply.py",
         "harness_burst_reads": "bench/kube_agents_bench/burst_reads.py",
         "harness_session_cap_queued": "bench/kube_agents_bench/session_cap.py",
         "harness_report_planted": "bench/kube_agents_bench/planted_report.py",

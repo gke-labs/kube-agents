@@ -1427,7 +1427,7 @@ word with an ellipsis when no clause fits, the rest as `detail`, or under `fold`
 to five listed options to take carries them as `choices`, its opening paragraph, each
 option's label and first sentence (when every option has one) and the question as `detail`, and the rest under `fold`,
 by the rule `slack_moments.answer_choices` applied on the Hermes Slack platform; an answer that instead
-declares its one next step on a last line of its own, `[next: <label>]`, carries that
+declares its one next step on a last line of its own, `[next: <label>]` (or on the line just above a final `[confirm: …]` marker), carries that
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
 and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
 bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
@@ -1449,8 +1449,8 @@ terminal keeps its default. A session's delegated child waits on its cards in th
 once that wait settles them nothing is left running and its terminal keeps the default too. The worker adapter lays out a completed turn's `result` the
 same way (`a2a/lib/chatanswer`, `publishResult`), from the scrubbed answer, with the step line
 left out of its text; a script run's output carries none, since it is tool output and not a model
-answer. It puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
-no mark-only terminal. The kanban notifier, in the Hermes gateway process where the
+answer. The worker adapter puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
+no mark-only terminal. A `[confirm: <summary>]` line that the gateway takes as an offer from the posted text is plumbing too (#4429). One finder decides it for the layout and the gateway alike (`chatanswer.PostedOffer`, `slack_moments.posted_offer`): the posted text is the text fallback's (`chatanswer.VisibleOr`, trailing step lines off), and the gateway's rule (`chatanswer.OfferMarker`) reads one marker line there, last and outside any fenced block, with a well-formed summary. Both layouts then leave it out of `headline`, `detail` and `fold` and make no choice of it, wherever the step lines around it are, since the gateway draws the offer's Confirm control; the text keeps it last for the gateway to read, with the step lines above it left out. A marker line the gateway won't take is prose, shown as written. `progress` never carries a marker at its end: only the result needs it. The kanban notifier, in the Hermes gateway process where the
 board is, sends a card's work through `a2a notify --chat-file <object> --update <key>`
 with these keys: `plan-<first card>-<serial>` for a plan, `question-<card>-<blocked event>`
 for a card's question and its answered form, and `alert-<event session>` for an incident's

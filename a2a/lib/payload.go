@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -419,6 +420,24 @@ func (r DelegateRequest) Entries() []DelegateTask {
 		return r.Tasks
 	}
 	return []DelegateTask{{Addressee: r.Addressee, Text: r.Text, Script: r.Script, Parameters: r.Parameters}}
+}
+
+// HandOffLine is how a published request reads in the delegating turn's reply
+// and result: the addressee for one child, the count and the distinct
+// addressees for a batch, each trimmed. The worker adapter writes it and the
+// gateway compares a turn's result to it, so both read this one spelling.
+func (r DelegateRequest) HandOffLine() string {
+	entries := r.Entries()
+	if len(entries) == 1 {
+		return "delegated to " + strings.TrimSpace(entries[0].Addressee)
+	}
+	var names []string
+	for _, e := range entries {
+		if name := strings.TrimSpace(e.Addressee); !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return fmt.Sprintf("delegated %d tasks to %s", len(entries), strings.Join(names, ", "))
 }
 
 // ValidateDelegateRequest holds a request to its shape: the single fields or a
