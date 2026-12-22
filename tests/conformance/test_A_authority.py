@@ -29,6 +29,7 @@ import types
 import os
 import re
 import sys
+import shutil
 import tempfile
 import textwrap
 import threading
@@ -67,6 +68,43 @@ def setUpModule() -> None:
 
 def tearDownModule() -> None:
     _NO_PROJECT_REPOS.pop().stop()
+
+def _report_store_listener():
+    """agents/platform/scripts/audit_report_store.py, its HTTP server stubbed out.
+
+    The suite installs no FastAPI (requirements.txt), and the listener needs
+    it only to serve: `handle`, the request logic, is the standard library's.
+    The stubs are in sys.modules for the import alone.
+    """
+    import importlib.util
+
+    class _App:
+        def __init__(self, *args, **kwargs) -> None:
+            self.state = types.SimpleNamespace()
+
+        def middleware(self, _kind):
+            return lambda handler: handler
+
+    stubs = {name: types.ModuleType(name) for name in ("fastapi", "fastapi.responses", "starlette", "starlette.concurrency")}
+    stubs["fastapi"].FastAPI, stubs["fastapi"].Request = _App, object
+    stubs["fastapi.responses"].JSONResponse = stubs["fastapi.responses"].Response = object
+    stubs["starlette.concurrency"].run_in_threadpool = None
+    name = "_conformance_audit_report_store"
+    saved = {stub: sys.modules.get(stub) for stub in stubs}
+    sys.modules.update(stubs)
+    try:
+        spec = importlib.util.spec_from_file_location(name, h.REPO_ROOT / "agents/platform/scripts/audit_report_store.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    finally:
+        for stub, previous in saved.items():
+            if previous is None:
+                sys.modules.pop(stub, None)
+            else:
+                sys.modules[stub] = previous
+    return module
+
 
 class A1AuthorityIsNotObtainableThroughUs(unittest.TestCase):
     """A1: a refusal must not become an oracle over what the caller can't see."""
@@ -6159,6 +6197,82 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertIsNotNone(rule)
+
+    def test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed(self) -> None:
+        # The one-time seed a stream starts from (#5619) stops being readable
+        # once one of the stream's scheduled runs completed: published a ring
+        # entry stamped by the broker for its task and saved a record named for
+        # the same task (#10820). The shell can rewrite the ring and `latest`,
+        # which is what current_run_record walks, so without this a stream
+        # with runs behind it could be sent back to its seed at any time.
+        # Driven end to end: report_status's own client, through a relay that
+        # passes the listener's answer on whole (as the broker's does), to the
+        # listener's own handler, on a store in a temp dir.
+        listener = _report_store_listener()
+        scripts = h.REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        if str(scripts) not in sys.path:
+            sys.path.insert(0, str(scripts))
+        import report_status as rs
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        audit, repo = "upgrade-retrospective", "acme/fleet"
+        key = rs.broker_store_key(repo)
+
+        class Relay:
+            """An opener whose every request is the listener's, its refusals relayed whole."""
+
+            def open(self, request, timeout=None):
+                path = urllib.parse.urlsplit(request.full_url).path
+                try:
+                    status, payload, writer = listener.handle(
+                        root, request.get_method(), listener._raw_segments(path.encode("ascii")), request.data or b""
+                    )
+                except listener.Refused as exc:
+                    raise urllib.error.HTTPError(
+                        request.full_url, exc.status, exc.reason, {}, io.BytesIO(json.dumps({"error": exc.reason}).encode())
+                    ) from None
+                body = payload if isinstance(payload, bytes) else json.dumps(payload).encode() if payload is not None else b""
+                headers = {rs.REPORT_WRITER_HEADER: writer} if writer else {}
+                return contextlib.nullcontext(types.SimpleNamespace(read=lambda: body, headers=headers))
+
+        def put(segments: list[str], body: dict, writer: str | None = None) -> None:
+            status, _, _ = listener.handle(root, "PUT", [audit, key, *segments], json.dumps(body).encode(), writer)
+            self.assertEqual(204, status)
+
+        def publish(stamp: str, task: str | None) -> None:
+            put(["runs", stamp], {"finished_at": stamp}, f"{rs.REPORT_WRITER_BUILTIN}:{audit}:{task}" if task else "shell")
+            put(["latest"], {"finished_at": stamp})
+
+        def current():
+            return rs.current_run_record(rs.BrokerReportStore("http://broker.invalid"), rs.STATE_RECORD_PREFIX, audit, repo)
+
+        seed = json.dumps({"run_id": rs.SEED_RUN}, sort_keys=True).encode()
+        with mock.patch.object(rs, "_broker_opener", Relay):
+            put(["runs", f"state-{rs.SEED_RUN}"], {"run_id": rs.SEED_RUN})
+            self.assertEqual((rs.SEED_RUN, seed), current())
+            # A shell run, a run that saved and never published, a run that
+            # published and saved nothing: none completed, the seed stands.
+            publish("20261101T010000.000001Z", None)
+            put(["runs", "state-task-1"], {"run_id": "task-1"})
+            self.assertEqual((rs.SEED_RUN, seed), current())
+            publish("20261101T010100.000001Z", "task-2")
+            self.assertEqual((rs.SEED_RUN, seed), current())
+            # A run that completed: its record is current.
+            put(["runs", "state-task-3"], {"run_id": "task-3"})
+            publish("20261101T010200.000001Z", "task-3")
+            self.assertEqual("task-3", current()[0])
+            # The shell rewrites every entry and drops latest: a raise naming
+            # the stream, never the seed, never a first run.
+            for stamp in ("20261101T010000.000001Z", "20261101T010100.000001Z", "20261101T010200.000001Z"):
+                put(["runs", stamp], {"finished_at": "rewritten"}, "shell")
+            listener.handle(root, "DELETE", [audit, key, "latest"], b"")
+            with self.assertRaises(rs.SeedSuperseded) as raised:
+                current()
+            self.assertIn(audit, str(raised.exception))
+            # A carry that can't be reached is no empty carry either.
+            with self.assertRaises(rs.SeedSuperseded):
+                rs.read_carry_record(rs.BrokerReportStore("http://broker.invalid"), audit, repo)
 
     def test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue(self) -> None:
         # The full read (docs/designs/platform-as-profile-state-homes.md, "How
