@@ -1828,6 +1828,69 @@ func a2aMemoryProjectImportLines() string {
 	return fmt.Sprintf("      { service: { account: APP, subject: %q } }\n", a2aMemoryProjectSubject)
 }
 
+// The triage-watchers principal's cross-account plumbing
+// (platformagent_triage_watchers.go), with
+// spec.harness.tuning.triage.watcherSubmit on, and "" with it off, so an
+// install without it renders nats.conf byte for byte as before. The cap verifier's pair is the precedent, and these follow it
+// exactly: a request APP publishes is APP's stream export to TRUSTED,
+// imported by TRUSTED, where the gateway subscribes (a2a.cap.verify.*); the
+// answer the gateway publishes in TRUSTED is TRUSTED's stream export to
+// APP, imported by APP (a2a.cap.reply.>). Streams, not services: the
+// submission names its reply subject in the trigger reply namespace and the
+// watcher subscribes there before it publishes, so the reply is a plain
+// publish in TRUSTED, which a stream export carries back; a service import
+// would mint an _R_ reply the gateway would drop (ValidTriggerReplySubject).
+// Each subject by name, no wildcard: no other source's submit or answers
+// crosses.
+//
+// triageWatchersAppExportLines is APP's export of the submit subjects to
+// TRUSTED, and triageWatchersTrustedImportLines TRUSTED's import of them.
+func triageWatchersAppExportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersSubmitSubjects() {
+		fmt.Fprintf(&b, "      { stream: %q, accounts: [ TRUSTED ] }\n", subject)
+	}
+	return b.String()
+}
+
+func triageWatchersTrustedImportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersSubmitSubjects() {
+		fmt.Fprintf(&b, "      { stream: { account: APP, subject: %q } }\n", subject)
+	}
+	return b.String()
+}
+
+// triageWatchersTrustedExportLines is TRUSTED's export of the reply
+// namespaces to APP, and triageWatchersAppImportLines APP's import of them.
+func triageWatchersTrustedExportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersReplySubjects() {
+		fmt.Fprintf(&b, "      { stream: %q, accounts: [ APP ] }\n", subject)
+	}
+	return b.String()
+}
+
+func triageWatchersAppImportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersReplySubjects() {
+		fmt.Fprintf(&b, "      { stream: { account: TRUSTED, subject: %q } }\n", subject)
+	}
+	return b.String()
+}
+
 // a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
 // serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
@@ -1883,11 +1946,28 @@ func a2aTierMembershipEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	}
 	entries := make([]string, 0, len(agent.Spec.Tiers.Membership))
 	seen := map[string]bool{}
+	// The gateway has a console login check only when the operator renders
+	// one: a setting a2aConsoleIdentityEnv refuses (bad jwks, a port other
+	// than 443, a cluster-local host) is no check, so console entries are
+	// left out then too.
+	consoleEnv, _ := a2aConsoleIdentityEnv(agent)
+	consoleLoginChecked := consoleEnv != nil
 	for _, m := range agent.Spec.Tiers.Membership {
-		if key := tierMemberKey(m); !seen[key] {
-			seen[key] = true
-			entries = append(entries, m.Backend+":"+m.User+"="+m.Tier)
+		key := tierMemberKey(m)
+		if seen[key] {
+			continue
 		}
+		seen[key] = true
+		// A console person is the login token's subject, which the gateway
+		// keys under its login check's issuer (#9346). With no check, no
+		// console turn is verified as anyone, so the entry is left out.
+		if m.Backend == consoleMemberBackend && (!consoleLoginChecked || !consoleMemberUsable(m.User)) {
+			continue
+		}
+		entries = append(entries, m.Backend+":"+m.User+"="+m.Tier)
+	}
+	if len(entries) == 0 {
+		return nil
 	}
 	return []corev1.EnvVar{{Name: a2aTierMembershipEnvVar, Value: strings.Join(entries, ",")}}
 }
@@ -3155,7 +3235,7 @@ accounts {
       { stream: "_INBOX.console.>", accounts: [ CONSOLE ] }
       { stream: "_INBOX.console-mcp.>", accounts: [ CONSOLE ] }
       { stream: "a2a.console.reply.>", accounts: [ CONSOLE ] }
-    ]
+` + triageWatchersTrustedExportLines(agent) + `    ]
     imports [
       { stream: { account: CONSOLE, subject: "chat.console.*.in" } }
       { stream: { account: CONSOLE, subject: "chat.console.*.confirm" } }
@@ -3171,7 +3251,7 @@ accounts {
       { stream: { account: APP, subject: "chat.notify.console" } }
 ` + a2aInjectNotifyImportLines() + a2aMemoryProjectImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
       { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
-    ]
+` + triageWatchersTrustedImportLines(agent) + `    ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountControl, profiles) + `    ]
   }
@@ -3214,7 +3294,7 @@ accounts {
       { stream: "chat.notify.console", accounts: [ TRUSTED ] }
 ` + a2aInjectNotifyExportLines() + a2aMemoryProjectExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
       { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
-    ]
+` + triageWatchersAppExportLines(agent) + `    ]
     imports [
       { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
       { service: { account: TRUSTED, subject: "$JS.API.STREAM.INFO.*" } }
@@ -3240,7 +3320,7 @@ accounts {
       { stream: { account: TRUSTED, subject: "chat.incident" } }
       { stream: { account: TRUSTED, subject: "_INBOX.bridge.>" } }
       { stream: { account: TRUSTED, subject: "_INBOX.web.>" } }
-    ]
+` + triageWatchersAppImportLines(agent) + `    ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountApp, profiles) + `    ]
   }
@@ -8433,6 +8513,11 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if runClaimsDecide(agent).on {
 		env = append(env, corev1.EnvVar{Name: a2aMintRunClaimsEnvVar, Value: "true"})
 	}
+	// The watchers' event kinds and thread sources
+	// (spec.harness.tuning.triage.watcherSubmit), only while the field is
+	// on: absent otherwise, so an install that leaves it off renders the
+	// gateway it had.
+	env = append(env, triageWatchersGatewayEnv(agent)...)
 	// The session pod's RuntimeClass (spec.harness.experimental.shellSandbox.runtimeClassName),
 	// only when set: an install that leaves it out renders the gateway it had,
 	// so an operator upgrade doesn't roll the gateway when no runtime class is
