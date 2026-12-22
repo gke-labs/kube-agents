@@ -309,22 +309,40 @@ func TestCCCBucketPointsAndFutureSkew(t *testing.T) {
 		t.Errorf("newestEnd = %v; want %v", newestEnd[key], now)
 	}
 
-	// Future skew boundaries: (now, now + cccMaxFutureSkew] clamps to now;
+	// Future skew boundaries: (now, now + cccMaxFutureSkew] is kept unclamped so
+	// skew across a minute boundary does not collapse two 1-minute buckets;
 	// strictly past now + cccMaxFutureSkew is dropped.
 	for _, skew := range []time.Duration{time.Second, cccMaxFutureSkew - time.Second, cccMaxFutureSkew} {
-		bs, ns := bucketCCCPoints(allowed, []cccPoint{{Key: key, EndTime: now.Add(skew), Value: 4}}, now)
-		if !ns[key].Equal(now) {
-			t.Errorf("skew +%s: newestEnd = %v; want clamped %v", skew, ns[key], now)
+		wantEnd := now.Add(skew)
+		bs, ns := bucketCCCPoints(allowed, []cccPoint{{Key: key, EndTime: wantEnd, Value: 4}}, now)
+		if !ns[key].Equal(wantEnd) {
+			t.Errorf("skew +%s: newestEnd = %v; want %v", skew, ns[key], wantEnd)
 		}
-		if got := bs[key][now.Truncate(time.Minute)]; got != 4 {
-			t.Errorf("skew +%s: bucket at now = %d; want 4", skew, got)
+		if got := bs[key][wantEnd.Truncate(time.Minute)]; got != 4 {
+			t.Errorf("skew +%s: bucket = %d; want 4", skew, got)
 		}
 		if len(bs[key]) != 1 {
-			t.Errorf("skew +%s: got %d buckets (%v); want 1 clamped to now", skew, len(bs[key]), bs[key])
+			t.Errorf("skew +%s: got %d buckets (%v); want 1", skew, len(bs[key]), bs[key])
 		}
 	}
 	if bs, _ := bucketCCCPoints(allowed, []cccPoint{{Key: key, EndTime: now.Add(cccMaxFutureSkew + time.Second), Value: 4}}, now); len(bs) != 0 {
 		t.Errorf("skew +%s: expected dropped, got %v", cccMaxFutureSkew+time.Second, bs)
+	}
+
+	// Cross-minute 1-second skew (now=12:05:59, newest=12:06:00) with 1 older dip
+	// must keep 12:05 and 12:06 as distinct buckets (5/6 Sustained, LatestCount=1).
+	crossNow := time.Date(2026, 12, 22, 12, 5, 59, 0, time.UTC)
+	crossPts := []cccPoint{
+		{Key: key, EndTime: time.Date(2026, 12, 22, 12, 1, 0, 0, time.UTC), Value: 1},
+		{Key: key, EndTime: time.Date(2026, 12, 22, 12, 2, 0, 0, time.UTC), Value: 1},
+		{Key: key, EndTime: time.Date(2026, 12, 22, 12, 3, 0, 0, time.UTC), Value: 0},
+		{Key: key, EndTime: time.Date(2026, 12, 22, 12, 4, 0, 0, time.UTC), Value: 1},
+		{Key: key, EndTime: time.Date(2026, 12, 22, 12, 5, 0, 0, time.UTC), Value: 1},
+		{Key: key, EndTime: time.Date(2026, 12, 22, 12, 6, 0, 0, time.UTC), Value: 1},
+	}
+	cb, cn := bucketCCCPoints(allowed, crossPts, crossNow)
+	if obs := evaluateCCCBuckets(cb[key], cn[key], crossNow); obs.State != cccSeriesSustained || obs.StuckBuckets != 5 || obs.LatestCount != 1 {
+		t.Errorf("cross-minute 1s skew = %+v; want Sustained stuck=5 latest=1", obs)
 	}
 
 	// 1 second of positive skew after a single tolerated zero dip must remain
@@ -1585,4 +1603,196 @@ func TestCCCDetectorConcurrentAccess(t *testing.T) {
 	if d.Len() != 4 {
 		t.Errorf("len=%d after concurrent updates; want 4", d.Len())
 	}
+}
+
+func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	c1 := cccTestCluster("c1")
+	kA := cccTestKey("c1", "a")
+	kB := cccTestKey("c1", "b")
+	kC := cccTestKey("c1", "c")
+
+	// N20: strictly older key sorting alphabetically AFTER newer keys wins.
+	t.Run("oldest-first-beats-key-order", func(t *testing.T) {
+		kZ := cccTestKey("c1", "z-oldest")
+		d := newTestCCCDetector(t, cccDetectorConfig{}, &now)
+		d.episodes[kZ] = &cccEpisode{FirstUnhealthyAt: now.Add(-10 * time.Minute)}
+		pts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
+		pts = append(pts, cccSustainedPoints(kZ, now)...)
+		dec := mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}})
+		if len(dec.Candidates) != 2 || dec.Candidates[0].Key != kZ || dec.Candidates[1].Key != kA {
+			t.Fatalf("got %+v; want [z-oldest, a]", dec.Candidates)
+		}
+	})
+
+	// N31 & N32: cursor-only stateChanged persists immediately (with and without IsBackedOff).
+	for _, withBackoff := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cursor-only-persists-backoff-%t", withBackoff), func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+			cfg := cccDetectorConfig{PersistPath: p}
+			if withBackoff {
+				cfg.IsBackedOff = func(cccEpisodeKey, time.Time) bool { return false }
+			}
+			d := newTestCCCDetector(t, cfg, &now)
+			for _, k := range []cccEpisodeKey{kA, kB, kC} {
+				d.episodes[k] = &cccEpisode{FirstUnhealthyAt: now}
+			}
+			if err := d.Persist(); err != nil {
+				t.Fatal(err)
+			}
+			pts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
+			pts = append(pts, cccSustainedPoints(kC, now)...)
+			mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}})
+			reloaded := newTestCCCDetector(t, cfg, &now)
+			if reloaded.cursorKey == nil || *reloaded.cursorKey != kB {
+				t.Fatalf("cursorKey after reload = %+v; want %v", reloaded.cursorKey, kB)
+			}
+		})
+	}
+
+	// N29: updating only cursorAt (same cursorKey) marks state changed and persists.
+	t.Run("cursorAt-only-update-persists", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		t0 := now.Add(-10 * time.Minute)
+		t1 := now.Add(-5 * time.Minute)
+		kCopy := kA
+		d.cursorKey = &kCopy
+		d.cursorAt = t0
+		d.episodes[kA] = &cccEpisode{FirstUnhealthyAt: t1}
+		if err := d.Persist(); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}})
+		after, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(before, after) {
+			t.Fatalf("cursorAt-only update did not rewrite %s", p)
+		}
+		reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		if !reloaded.cursorAt.Equal(t1) {
+			t.Fatalf("reloaded cursorAt = %v; want %v", reloaded.cursorAt, t1)
+		}
+	})
+
+	// N58: explicit-zero healthy tick and clear persist immediately without extra writes.
+	t.Run("explicit-zero-healthy-persists-immediately", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		d.episodes[kA] = &cccEpisode{FirstUnhealthyAt: now.Add(-time.Hour), LastAlertAt: now.Add(-59 * time.Minute)}
+		if err := d.Persist(); err != nil {
+			t.Fatal(err)
+		}
+		mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kA, now)}})
+		r1 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		if ep, ok := r1.Episode(kA); !ok || ep.HealthyTicks != 1 {
+			t.Fatalf("after healthy tick 1 reload: ep=%+v ok=%t; want ticks=1", ep, ok)
+		}
+		now2 := now.Add(5 * time.Minute)
+		mustEvaluate(t, r1, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kA, now2)}})
+		r2 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now2)
+		if ep, ok := r2.Episode(kA); !ok || ep.active() || ep.CooldownUntil.IsZero() {
+			t.Fatalf("after healthy clear reload: ep=%+v ok=%t; want cooldown-only", ep, ok)
+		}
+	})
+
+	// N55 & N57: HealthyTicks reset on Sustained and PendingShort persists immediately.
+	for _, tc := range []struct {
+		name string
+		pts  []cccPoint
+	}{
+		{name: "sustained-reset-persists", pts: cccSustainedPoints(kA, now)},
+		{name: "pending-short-reset-persists", pts: []cccPoint{{Key: kA, EndTime: now, Value: 1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+			d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+			d.episodes[kA] = &cccEpisode{FirstUnhealthyAt: now.Add(-time.Hour), LastAlertAt: now.Add(-59 * time.Minute), HealthyTicks: 1}
+			if err := d.Persist(); err != nil {
+				t.Fatal(err)
+			}
+			mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: tc.pts}})
+			reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+			if ep, ok := reloaded.Episode(kA); !ok || ep.HealthyTicks != 0 {
+				t.Fatalf("after %s reload: ep=%+v ok=%t; want ticks=0", tc.name, ep, ok)
+			}
+		})
+	}
+
+	// N59: Phase 3 insert persists even when IsBackedOff suppresses selection (no cursor change).
+	t.Run("phase3-insert-persists-when-backed-off", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+		d := newTestCCCDetector(t, cccDetectorConfig{
+			PersistPath: p,
+			IsBackedOff: func(cccEpisodeKey, time.Time) bool { return true },
+		}, &now)
+		mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}})
+		reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		if ep, ok := reloaded.Episode(kA); !ok || !ep.active() {
+			t.Fatalf("backed-off Phase 3 insert not persisted: ep=%+v ok=%t", ep, ok)
+		}
+	})
+
+	// N22, N23, N25, N26: remaining IsBackedOff post-unlock re-check clauses.
+	for _, tc := range []struct {
+		name   string
+		mutate func(d *cccDetector, k cccEpisodeKey)
+	}{
+		{name: "deleted", mutate: func(d *cccDetector, k cccEpisodeKey) { delete(d.episodes, k) }},
+		{name: "deactivated", mutate: func(d *cccDetector, k cccEpisodeKey) { d.episodes[k].FirstUnhealthyAt = time.Time{} }},
+		{name: "cooldown-set", mutate: func(d *cccDetector, k cccEpisodeKey) { d.episodes[k].CooldownUntil = now.Add(time.Hour) }},
+		{name: "replaced-episode", mutate: func(d *cccDetector, k cccEpisodeKey) { d.episodes[k].FirstUnhealthyAt = now.Add(-time.Minute) }},
+	} {
+		t.Run("backoff-recheck-"+tc.name, func(t *testing.T) {
+			var d *cccDetector
+			d = newTestCCCDetector(t, cccDetectorConfig{
+				IsBackedOff: func(k cccEpisodeKey, _ time.Time) bool {
+					d.mu.Lock()
+					tc.mutate(d, k)
+					d.mu.Unlock()
+					return false
+				},
+			}, &now)
+			dec := mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}})
+			if len(dec.Candidates) != 0 {
+				t.Fatalf("candidate emitted after concurrent %s: %+v", tc.name, dec.Candidates)
+			}
+		})
+	}
+
+	// N60: restore preserves last entry among interleaved duplicate keys (SortStableFunc).
+	t.Run("restore-stable-on-many-duplicates", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+		items := make([]cccStateSnapshotItem, 0, 24)
+		for i := range 24 {
+			k := kA
+			if i%2 == 1 {
+				k = kB
+			}
+			items = append(items, cccStateSnapshotItem{
+				Key:     k,
+				Episode: cccEpisode{FirstUnhealthyAt: now.Add(-time.Hour), LastAlertAt: now.Add(time.Duration(i) * time.Second)},
+			})
+		}
+		raw, err := json.Marshal(cccStateSnapshot{SchemaVersion: cccSchemaVersion, Episodes: items})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		if epA, _ := d.Episode(kA); !epA.LastAlertAt.Equal(now.Add(22 * time.Second)) {
+			t.Errorf("kA LastAlertAt = %v; want +22s", epA.LastAlertAt)
+		}
+		if epB, _ := d.Episode(kB); !epB.LastAlertAt.Equal(now.Add(23 * time.Second)) {
+			t.Errorf("kB LastAlertAt = %v; want +23s", epB.LastAlertAt)
+		}
+	})
 }

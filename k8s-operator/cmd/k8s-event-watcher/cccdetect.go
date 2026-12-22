@@ -41,9 +41,11 @@ const (
 	cccWatchWindow = 15 * time.Minute
 	// cccMaxFutureSkew is the maximum positive clock skew tolerated on a sample
 	// end timestamp relative to now (inclusive). Samples in (now, now + 1m] are
-	// clamped to now (matching scaleup.go's skew tolerance) so brief watcher
-	// clock lag does not drop the newest sample into a false healthy reading;
-	// samples strictly after now + 1m are dropped.
+	// kept at their original timestamp (unlike scaleup.go, which clamps
+	// unbounded future timestamps to now) so brief watcher clock lag neither
+	// drops the newest sample into a false healthy reading nor collapses two
+	// distinct 1-minute buckets across a minute boundary; samples strictly
+	// after now + 1m are dropped. cccIsRecent uses the same +1m upper bound.
 	cccMaxFutureSkew = time.Minute
 	// cccBucketWidth is the 1-minute alignment width for sample end timestamps.
 	cccBucketWidth = time.Minute
@@ -462,11 +464,12 @@ func evaluateCCCBuckets(buckets map[time.Time]int64, newestEnd, now time.Time) c
 
 // bucketCCCPoints groups points for allowedClusters inside
 // [now - 15m, now + cccMaxFutureSkew] into 1-minute truncated UTC buckets per
-// valid ComputeClass key, clamping timestamps in (now, now + cccMaxFutureSkew]
-// to now and dropping empty entity names, incomplete keys, zero timestamps, and
-// samples outside that range. Positive values within the same bucket are
-// summed; zero/non-positive values establish an explicit 0 bucket without
-// erasing a positive value.
+// valid ComputeClass key, keeping timestamps in (now, now + cccMaxFutureSkew]
+// unclamped so skew across a minute boundary does not collapse two distinct
+// 1-minute buckets, and dropping empty entity names, incomplete keys, zero
+// timestamps, and samples outside that range. Positive values within the same
+// bucket are summed; zero/non-positive values establish an explicit 0 bucket
+// without erasing a positive value.
 func bucketCCCPoints(
 	allowedClusters map[cccClusterKey]bool,
 	points []cccPoint,
@@ -483,9 +486,6 @@ func bucketCCCPoints(
 		endUTC := pt.EndTime.UTC()
 		if endUTC.Before(windowStart) || endUTC.After(maxEnd) {
 			continue
-		}
-		if endUTC.After(nowUTC) {
-			endUTC = nowUTC
 		}
 		if prev, seen := newestEndByKey[pt.Key]; !seen || endUTC.After(prev) {
 			newestEndByKey[pt.Key] = endUTC
