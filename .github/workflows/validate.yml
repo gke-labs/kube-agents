@@ -87,11 +87,16 @@ jobs:
 
       - name: Enable Terraform plugin cache
         # Terraform does not tilde-expand TF_PLUGIN_CACHE_DIR, so the path
-        # must be absolute — set it from $HOME at runtime. Sharing the cache
-        # across the sequential directories avoids re-downloading the same
-        # providers on every init.
+        # must be absolute — set it from $HOME at runtime. From Terraform 1.4,
+        # init ignores the plugin cache when no .terraform.lock.hcl is present
+        # unless TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true is set;
+        # none of the roots commit a lock file and this job discards generated
+        # lock files, so the caveat does not apply and sharing the cache across
+        # the sequential directories avoids re-downloading providers on every
+        # init.
         run: |
           echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache" >> "$GITHUB_ENV"
+          echo "TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true" >> "$GITHUB_ENV"
           mkdir -p "$HOME/.terraform.d/plugin-cache"
 
       # Reuses the `validate` job's key so the floor legs add no separate cache
@@ -105,8 +110,10 @@ jobs:
           key: terraform-plugins-${{ runner.os }}-${{ hashFiles('terraform/modules/*/versions.tf', 'terraform/examples/*/providers.tf') }}
 
       # init retries on the validate job's schedule, for the reason given
-      # there: without a lock file, init queries registry.terraform.io for
-      # version resolution on every run and downloads providers on a cache miss.
+      # there: without a committed lock file, init still queries
+      # registry.terraform.io for version resolution on every run and downloads
+      # providers on a cache miss (TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE
+      # above lets Terraform >= 1.4 read cached providers without a lock file).
       # tests/test_third_party_download_retry.py runs this loop against stubs
       # as it runs that one.
       - name: Initialise and validate on the floor
@@ -652,9 +659,14 @@ jobs:
 
       - name: Enable Terraform plugin cache
         # Terraform does not tilde-expand TF_PLUGIN_CACHE_DIR, so the path
-        # must be absolute — set it from $HOME at runtime.
+        # must be absolute — set it from $HOME at runtime. From Terraform 1.4,
+        # init ignores the plugin cache when no .terraform.lock.hcl is present
+        # unless TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true is set;
+        # none of the roots commit a lock file and this job discards generated
+        # lock files, so the caveat does not apply.
         run: |
           echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache" >> "$GITHUB_ENV"
+          echo "TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true" >> "$GITHUB_ENV"
           mkdir -p "$HOME/.terraform.d/plugin-cache"
 
       - name: Cache Terraform providers
@@ -662,10 +674,12 @@ jobs:
         with: *terraform-plugin-cache
 
       # terraform init alone retries. No directory commits a
-      # .terraform.lock.hcl, so init queries registry.terraform.io for version
-      # resolution on every run and downloads providers on a cache miss; one
-      # connection reset there failed this step (#5142). Each directory gets four
-      # attempts with a doubling delay from five seconds, the schedule of
+      # .terraform.lock.hcl, so init still queries registry.terraform.io for
+      # version resolution on every run and downloads providers on a cache miss
+      # (TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE above lets Terraform
+      # >= 1.4 read cached providers without a lock file); one connection reset
+      # there failed this step (#5142). Each directory gets four attempts with
+      # a doubling delay from five seconds, the schedule of
       # k8s-operator/Makefile's go-install-tool. fmt and validate make no
       # network call and run once. tests/test_third_party_download_retry.py
       # runs the loop against stubs.
