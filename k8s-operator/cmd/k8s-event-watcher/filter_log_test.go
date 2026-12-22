@@ -655,7 +655,7 @@ func TestDispatcherStateTransitionsOnSamePodAlwaysLog(t *testing.T) {
 	for _, want := range []string{
 		"held FailedScheduling pod=default/pod-fs (count=1 < 3",
 		"held FailedScheduling pod=default/pod-fs (count=3, lasted 1s <",
-		"held FailedScheduling pod=default/pod-fs (count=3): cluster-autoscaler triggered a scale-up",
+		"held FailedScheduling pod=default/pod-fs (count=3): cluster-autoscaler first triggered a scale-up",
 		"pass FailedScheduling pod=default/pod-fs (count=3): cluster-autoscaler declined to scale up",
 		"held FailedScheduling pod=default/pod-fs (count=3): last sighting 20m0s ago, the pod is no longer pending",
 	} {
@@ -860,16 +860,16 @@ func TestDispatcherFailedSchedulingTwoLineFallbackAndPlainAccepted(t *testing.T)
 		t.Fatalf("events_filtered_total{gate=failedscheduling_min_count} = %v; want 5", got)
 	}
 
-	// Reopen past the repeat window using the SAME pod with an expired scale-up
-	// hold that notes two lines (past-hold fallback + count backstop). Line 0
-	// must carry [cluster=c1 suppressed=2] and line 1 must not duplicate it.
-	markAt := now.Add(time.Minute)
-	disp.scaleUps.Record("default", "pod-same", scaleUpTriggered, markAt)
+	// Reopen past the repeat window using the SAME pod with a decline stamped
+	// in the sighting's own second, which notes two lines (the pre-decline
+	// fallback, then the count backstop). Line 0 must carry
+	// [cluster=c1 suppressed=2] and line 1 must not duplicate it.
 	now = now.Add(dispatchLogThrottleEvery + time.Second)
+	disp.scaleUps.Record("default", "pod-same", scaleUpDeclined, now)
 	disp.Dispatch(ctx, fsSighting(now, "c1", "pod-same", 2))
 
 	out := logs.String()
-	wantLine0 := "past the 5m0s hold; falling back to the count backstop [cluster=c1 suppressed=2]"
+	wantLine0 := "the scheduler has not retried since, falling back to the count backstop [cluster=c1 suppressed=2]"
 	wantLine1 := "held FailedScheduling pod=default/pod-same (count=2 < 5, no autoscaler verdict on record)"
 	if !strings.Contains(out, wantLine0) {
 		t.Errorf("missing line 0 with cluster-attributed suppressed suffix %q in:\n%s", wantLine0, out)
@@ -879,6 +879,36 @@ func TestDispatcherFailedSchedulingTwoLineFallbackAndPlainAccepted(t *testing.T)
 	}
 	if strings.Contains(out, wantLine1+" [") {
 		t.Errorf("line 1 duplicated suppressed suffix in:\n%s", out)
+	}
+}
+
+// TestDispatcherRetryLoopPassLogsFromTheFirstAttempt: the line a pod gets when
+// it passes the scale-up hold names the first attempt, not the latest retry,
+// says the count and span backstops were bypassed, and is logged as a pass
+// (unthrottled) with no count-backstop line after it.
+func TestDispatcherRetryLoopPassLogsFromTheFirstAttempt(t *testing.T) {
+	logs := captureLog(t)
+	t0 := time.Unix(1_700_000_000, 0)
+	now := t0
+	disp, _, injectCount := newScaleUpDispatcher(t, filterThresholds{}, &now)
+	ctx := context.Background()
+
+	disp.Dispatch(ctx, autoscalerEvent("pod-loop", reasonTriggeredScaleUp, t0))
+	now = t0.Add(defaultScaleUpHold)
+	disp.Dispatch(ctx, autoscalerEvent("pod-loop", reasonTriggeredScaleUp, now))
+	now = now.Add(time.Second)
+	disp.Dispatch(ctx, fsSighting(now, "test-cluster", "pod-loop", 1))
+
+	if *injectCount != 1 {
+		t.Fatalf("a retry loop 15m01s from its first attempt fired %d injects; want 1", *injectCount)
+	}
+	out := logs.String()
+	want := "pass FailedScheduling pod=default/pod-loop (count=1): cluster-autoscaler first triggered a scale-up 15m1s ago, 15m1s before this sighting, past the 15m0s hold; bypassing the count and span backstops"
+	if !strings.Contains(out, want) {
+		t.Errorf("missing pass line %q in:\n%s", want, out)
+	}
+	if strings.Contains(out, "held FailedScheduling pod=default/pod-loop (count=1 <") {
+		t.Errorf("a pass past the hold also logged a count-backstop hold:\n%s", out)
 	}
 }
 

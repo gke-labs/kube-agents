@@ -61,9 +61,12 @@ const (
 	// once the memo is full and no other namespace holds more: against one
 	// namespace flooding the memo its share is about half the cap, against k
 	// of them about cap/(k+1). A TriggeredScaleUp older than the hold plus
-	// the staleness check decides nothing any more (filter.go), so
-	// oldest-first within a namespace spends those before a mark that is
-	// still holding a pod; what costs a live mark is a namespace holding its
+	// the staleness check holds nothing any more (filter.go): all it still
+	// decides is that its pod skips the count backstop, which a pod pending
+	// that long has almost always crossed. Oldest-first within a namespace,
+	// by the latest mark rather than the first (a pod still being retried
+	// stays fresh), therefore spends those before a mark that is still
+	// holding a pod; what costs a live mark is a namespace holding its
 	// share with every mark still inside the hold, and such a pod falls to
 	// the count backstop.
 	defaultScaleUpEntries = 4096
@@ -76,7 +79,8 @@ const (
 // window, past which the pod's next FailedScheduling
 // is a new incident anyway, but never less than the hold plus the staleness
 // check. The floor is what the hold needs. A TriggeredScaleUp holds any
-// FailedScheduling sighted within scaleUpHold of it, and such an event is
+// FailedScheduling sighted within scaleUpHold of the pod's first one (FirstAt,
+// never later than the latest), and such an event is
 // still judged rather than held as stale for failedSchedulingStaleAfter after
 // that sighting, so a mark can be consulted up to the sum of the two after it
 // was recorded. Bounded by the dedup window alone, the binary's own defaults
@@ -133,14 +137,34 @@ func scaleUpVerdictFor(reason string) scaleUpVerdict {
 	}
 }
 
-// scaleUpMark is one remembered verdict. At is the event's own timestamp, not
-// the time the watcher saw it: an informer relist after a restart replays every
-// event still inside the API server's TTL, and a TriggeredScaleUp from forty
-// minutes ago must not read as a scale-up in progress for a pod that is
-// pending now.
+// scaleUpMark is one remembered verdict. At is the latest mark's own event
+// timestamp, not the time the watcher saw it: an informer relist after a
+// restart replays every event still inside the API server's TTL, and a
+// TriggeredScaleUp from forty minutes ago must not read as a scale-up in
+// progress for a pod that is pending now.
+//
+// FirstAt is the earliest TriggeredScaleUp stamp the memo has recorded for the
+// pod while its entry has been live, zero until one is recorded. The
+// scale-up hold is measured from it (filter.go), so a pod cluster-autoscaler
+// keeps retrying, each retry a fresh TriggeredScaleUp, is held for the hold
+// from its first attempt and not from its latest. A NotTriggerScaleUp in
+// between leaves it alone: a decline is not a scale-up attempt, and the pod
+// has been waiting since the first one. It goes with the entry, which ages
+// from At, so it is dropped when the marks stop (the pod scheduled or was
+// deleted, and a bound pod never returns to Pending under the same UID) and
+// shares the entry's cap.
 type scaleUpMark struct {
 	Verdict scaleUpVerdict
 	At      time.Time
+	FirstAt time.Time
+}
+
+// scaleUpEntry is what the memo stores per pod: the latest verdict and the
+// pod's first TriggeredScaleUp stamp. The latest stamp is the entry's own
+// date in boundedEntries, so the expiry and the eviction age from it.
+type scaleUpEntry struct {
+	verdict scaleUpVerdict
+	firstAt time.Time
 }
 
 // scaleUpMemo remembers, per involved-object namespace and UID, the latest
@@ -171,12 +195,14 @@ type scaleUpMark struct {
 // Latest is by event time, not arrival order, so a replayed older mark cannot
 // overwrite a newer one. A later TriggeredScaleUp supersedes a NotTriggerScaleUp
 // (the autoscaler changed its mind, a node group was resized) and the reverse
-// supersedes too (the scale-up it started did not help). The map, the expiry
-// and the eviction are boundedEntries (memo.go), shared with pullClassMemo;
-// an entry here is dated by the event, so both age from the mark's At.
+// supersedes too (the scale-up it started did not help). FirstAt is earliest
+// by event time in the same way, so it does not depend on the order a relist
+// delivers a pod's marks in. The map, the expiry and the eviction are
+// boundedEntries (memo.go), shared with pullClassMemo; an entry here is dated
+// by the event, so both age from the mark's At.
 type scaleUpMemo struct {
 	mu      sync.Mutex
-	entries boundedEntries[scaleUpVerdict]
+	entries boundedEntries[scaleUpEntry]
 	now     func() time.Time
 }
 
@@ -187,7 +213,7 @@ func newScaleUpMemo(ttl time.Duration, max int) *scaleUpMemo {
 	if max <= 0 {
 		max = defaultScaleUpEntries
 	}
-	entries := newBoundedEntries[scaleUpVerdict](ttl, max)
+	entries := newBoundedEntries[scaleUpEntry](ttl, max)
 	entries.groupOf = scaleUpMemoNamespace
 	return &scaleUpMemo{entries: entries}
 }
@@ -225,6 +251,14 @@ func scaleUpMemoNamespace(key string) string {
 // hold plus the lead, and the memo's own expiry, which ages from the same
 // stamp, would keep it for as long again. Safe on a nil receiver and a no-op
 // for an empty namespace or uid, or scaleUpNone.
+//
+// A TriggeredScaleUp older than the pod's first one on record moves FirstAt
+// back to it even though it does not replace the latest verdict. Live, the
+// first attempt is recorded first and nothing older arrives; on a relist the
+// API server holds one object per message with only its latest stamp, so the
+// earliest of those is the closest the watcher can come to the first attempt.
+// It is never earlier than the true one, so a restart can delay a pod's card
+// but not bring it forward.
 func (m *scaleUpMemo) Record(namespace, uid string, verdict scaleUpVerdict, at time.Time) {
 	key := scaleUpMemoKey(namespace, uid)
 	if m == nil || key == "" || verdict == scaleUpNone {
@@ -236,10 +270,18 @@ func (m *scaleUpMemo) Record(namespace, uid string, verdict scaleUpVerdict, at t
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, prevAt, ok := m.entries.lookup(key, now); ok && prevAt.After(at) {
+	prev, prevAt, ok := m.entries.lookup(key, now)
+	firstAt := prev.firstAt
+	if verdict == scaleUpTriggered && (firstAt.IsZero() || at.Before(firstAt)) {
+		firstAt = at
+	}
+	if ok && prevAt.After(at) {
+		if !firstAt.Equal(prev.firstAt) {
+			m.entries.store(key, scaleUpEntry{verdict: prev.verdict, firstAt: firstAt}, prevAt, now)
+		}
 		return
 	}
-	m.entries.store(key, verdict, at, now)
+	m.entries.store(key, scaleUpEntry{verdict: verdict, firstAt: firstAt}, at, now)
 }
 
 // Lookup returns the live mark for the pod uid in namespace, or the zero mark
@@ -253,11 +295,11 @@ func (m *scaleUpMemo) Lookup(namespace, uid string) scaleUpMark {
 	now := m.clock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	verdict, at, ok := m.entries.lookup(key, now)
+	entry, at, ok := m.entries.lookup(key, now)
 	if !ok {
 		return scaleUpMark{}
 	}
-	return scaleUpMark{Verdict: verdict, At: at}
+	return scaleUpMark{Verdict: entry.verdict, At: at, FirstAt: entry.firstAt}
 }
 
 // Len reports the current entry count. Test helper.

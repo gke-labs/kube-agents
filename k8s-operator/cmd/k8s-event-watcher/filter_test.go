@@ -292,6 +292,11 @@ func TestFilterDecideFailedScheduling(t *testing.T) {
 	triggered := func(age time.Duration) scaleUpMark {
 		return scaleUpMark{Verdict: scaleUpTriggered, At: now.Add(-age)}
 	}
+	// A pod cluster-autoscaler has kept retrying: its first TriggeredScaleUp
+	// firstAge ago and its latest lastAge ago, as the memo returns it.
+	retried := func(firstAge, lastAge time.Duration) scaleUpMark {
+		return scaleUpMark{Verdict: scaleUpTriggered, At: now.Add(-lastAge), FirstAt: now.Add(-firstAge)}
+	}
 	declined := func(age time.Duration) scaleUpMark {
 		return scaleUpMark{Verdict: scaleUpDeclined, At: now.Add(-age)}
 	}
@@ -382,16 +387,43 @@ func TestFilterDecideFailedScheduling(t *testing.T) {
 		{name: "missing stamps fail open", event: unstamped, wantGate: gateAccepted},
 		{name: "a decline passes a short span", event: lasting(fs(1, declined(time.Second)), 3*time.Second), wantGate: gateAccepted},
 		{name: "a live scale-up holds a short span on its own terms", event: lasting(fs(5, triggered(time.Minute)), 3*time.Second), wantGate: gateScaleUpHold},
-		{name: "an expired scale-up sends a short span to the span check", event: lasting(fs(5, triggered(defaultScaleUpHold+time.Second)), 3*time.Second), wantGate: gateFailedSchedulingMinSpan},
+		{name: "a scale-up past the hold passes a short span", event: lasting(fs(5, triggered(defaultScaleUpHold+time.Second)), 3*time.Second), wantGate: gateAccepted},
 		{name: "a stale short span is held as stale", event: lasting(sightedAt(fs(5, scaleUpMark{}), now.Add(-failedSchedulingStaleAfter-time.Second)), 3*time.Second), wantGate: gateFailedSchedulingStale},
 
-		// A live TriggeredScaleUp holds regardless of count; an expired one does not.
+		// A live TriggeredScaleUp holds regardless of count; past the hold
+		// the event passes at any count and any span.
 		{name: "triggered mark holds count 5", event: fs(5, triggered(time.Minute)), wantGate: gateScaleUpHold},
 		{name: "triggered mark holds count 50", event: fs(50, triggered(14*time.Minute)), wantGate: gateScaleUpHold},
 		{name: "triggered mark at the hold boundary still holds", event: fs(5, triggered(defaultScaleUpHold)), wantGate: gateScaleUpHold},
-		{name: "expired triggered mark falls back to the count and fires", event: fs(5, triggered(defaultScaleUpHold+time.Second)), wantGate: gateAccepted},
-		{name: "expired triggered mark falls back to the count and holds", event: fs(2, triggered(defaultScaleUpHold+time.Second)), wantGate: gateFailedSchedulingMinCount},
+		{name: "a scale-up past the hold fires at the count", event: fs(5, triggered(defaultScaleUpHold+time.Second)), wantGate: gateAccepted},
+		{name: "a scale-up past the hold fires below the count", event: fs(2, triggered(defaultScaleUpHold+time.Second)), wantGate: gateAccepted},
+		{name: "a scale-up past the hold fires an uncounted event", event: fs(0, triggered(defaultScaleUpHold+time.Second)), wantGate: gateAccepted},
 		{name: "a shorter hold expires sooner", hold: time.Minute, event: fs(5, triggered(2*time.Minute)), wantGate: gateAccepted},
+
+		// The hold runs from the pod's first TriggeredScaleUp, not its latest:
+		// a pod the autoscaler keeps retrying is held for the hold and then
+		// fires, with the latest retry seconds old, at count 1 (the
+		// scheduler's message changed and started a new object) and on a
+		// span of seconds.
+		{name: "a retry loop 14m59s from its first attempt is held", event: lasting(fs(1, retried(defaultScaleUpHold-time.Second, 10*time.Second)), 3*time.Second), wantGate: gateScaleUpHold},
+		{name: "a retry loop 15m00s from its first attempt is held", event: lasting(fs(1, retried(defaultScaleUpHold, 10*time.Second)), 3*time.Second), wantGate: gateScaleUpHold},
+		{name: "a retry loop 15m01s from its first attempt fires at count 1 on a short span", event: lasting(fs(1, retried(defaultScaleUpHold+time.Second, 10*time.Second)), 3*time.Second), wantGate: gateAccepted},
+		{name: "a retry loop past the hold fires past the count on a short span", event: lasting(fs(5, retried(defaultScaleUpHold+time.Second, 10*time.Second)), 3*time.Second), wantGate: gateAccepted},
+		{name: "a retry loop past the hold fires below the count on a full span", event: fs(2, retried(defaultScaleUpHold+time.Second, 10*time.Second)), wantGate: gateAccepted},
+		{name: "a retry loop an hour long fires", event: fs(50, retried(time.Hour, time.Second)), wantGate: gateAccepted},
+		{name: "a shorter hold counts from the first attempt too: at it", hold: time.Minute, event: fs(1, retried(time.Minute, time.Second)), wantGate: gateScaleUpHold},
+		{name: "a shorter hold counts from the first attempt too: past it", hold: time.Minute, event: fs(1, retried(time.Minute+time.Second, time.Second)), wantGate: gateAccepted},
+		// The 30-minute series refresh of an events.k8s.io/v1 recorder (GKE
+		// Standard): the scheduler's first attempt at minute 0 and the next
+		// sighting at minute 30, at series count 2, with the autoscaler
+		// retrying every minute in between. It fires at the refresh.
+		{name: "a retry loop at the standard series refresh fires", event: lasting(fs(2, retried(30*time.Minute, time.Minute)), 30*time.Minute), wantGate: gateAccepted},
+		// The staleness check still runs first: a retry loop does not make an
+		// event the scheduler stopped re-emitting current.
+		{name: "a stale event in a retry loop is held as stale", event: sightedAt(fs(9, retried(time.Hour, time.Minute)), now.Add(-failedSchedulingStaleAfter-time.Second)), wantGate: gateFailedSchedulingStale},
+		// A replay is aged against its sighting: an event sighted within the
+		// hold of the first attempt is held however long the loop ran after.
+		{name: "a replayed event sighted within the hold of the first attempt is held", event: sightedAt(fs(9, retried(25*time.Minute, time.Minute)), now.Add(-11*time.Minute)), wantGate: gateScaleUpHold},
 
 		// The mark is aged against the event's own sighting, not the clock.
 		// After a restart the informer replays a scheduled pod's last
@@ -400,7 +432,8 @@ func TestFilterDecideFailedScheduling(t *testing.T) {
 		// sighting is not yet stale, and the count would fire.
 		{name: "replayed event sighted inside the hold is held after the mark has aged past it", event: sightedAt(fs(5, triggered(defaultScaleUpHold+time.Second)), now.Add(-14*time.Minute)), wantGate: gateScaleUpHold},
 		{name: "replayed event sighted just inside the hold is held however old the mark", event: sightedAt(fs(50, triggered(defaultScaleUpHold+14*time.Minute)), now.Add(-14*time.Minute)), wantGate: gateScaleUpHold},
-		{name: "replayed event sighted past the hold falls through to the count", event: sightedAt(fs(5, triggered(defaultScaleUpHold+time.Minute)), now.Add(-30*time.Second)), wantGate: gateAccepted},
+		{name: "replayed event sighted past the hold passes", event: sightedAt(fs(5, triggered(defaultScaleUpHold+time.Minute)), now.Add(-30*time.Second)), wantGate: gateAccepted},
+		{name: "replayed event sighted past the hold passes below the count", event: sightedAt(fs(1, triggered(defaultScaleUpHold+time.Minute)), now.Add(-30*time.Second)), wantGate: gateAccepted},
 		{name: "event sighted before its mark is held", event: sightedAt(fs(5, triggered(time.Minute)), now.Add(-2*time.Minute)), wantGate: gateScaleUpHold},
 
 		// NotTriggerScaleUp short-circuits the count.
@@ -465,7 +498,10 @@ func TestFilterDecideFailedScheduling(t *testing.T) {
 		// NAP is managing the pod: the hold reaches only pods it has ignored.
 		{name: "a decline passes an autopilot no-nodes event", event: autopilot(1, declined(time.Minute)), wantGate: gateAccepted},
 		{name: "a live scale-up holds an autopilot no-nodes event on its own terms", event: autopilot(50, triggered(time.Minute)), wantGate: gateScaleUpHold},
-		{name: "an expired scale-up sends an autopilot no-nodes event to the count backstop", event: autopilot(50, triggered(defaultScaleUpHold+time.Second)), wantGate: gateAccepted},
+		{name: "a scale-up past the hold passes an autopilot no-nodes event", event: autopilot(50, triggered(defaultScaleUpHold+time.Second)), wantGate: gateAccepted},
+		{name: "a scale-up past the hold passes an autopilot no-nodes event below the count", event: autopilot(1, triggered(defaultScaleUpHold+time.Second)), wantGate: gateAccepted},
+		{name: "a retry loop holds an autopilot no-nodes event from its first attempt", event: autopilot(50, retried(defaultScaleUpHold, time.Second)), wantGate: gateScaleUpHold},
+		{name: "a retry loop past the hold passes an autopilot no-nodes event", event: autopilot(50, retried(defaultScaleUpHold+time.Second, time.Second)), wantGate: gateAccepted},
 
 		// The staleness check runs first, so a replayed event from a cluster
 		// that has since scaled up is held as stale rather than as autopilot.

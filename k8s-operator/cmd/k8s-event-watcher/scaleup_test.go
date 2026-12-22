@@ -320,3 +320,126 @@ func TestScaleUpMemoFutureTimestampIsReadAsNow(t *testing.T) {
 		t.Errorf("the clamped mark outlived the TTL: %+v", got)
 	}
 }
+
+// TestScaleUpMemoKeepsTheFirstTrigger: a retry moves the latest mark and
+// leaves the first, so the hold can be measured from the pod's first attempt.
+// A decline in between is not an attempt and leaves the first in place, and a
+// decline before any trigger sets none.
+func TestScaleUpMemoKeepsTheFirstTrigger(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0)
+	now := t0
+	m := newScaleUpMemo(time.Hour, 0)
+	m.now = func() time.Time { return now }
+
+	m.Record("default", "pod-1", scaleUpTriggered, t0)
+	for i := 1; i <= 5; i++ {
+		now = t0.Add(time.Duration(i) * time.Minute)
+		m.Record("default", "pod-1", scaleUpTriggered, now)
+	}
+	if got := m.Lookup("default", "pod-1"); !got.FirstAt.Equal(t0) || !got.At.Equal(now) {
+		t.Fatalf("after five retries mark = %+v; want first %v, latest %v", got, t0, now)
+	}
+
+	now = now.Add(time.Minute)
+	m.Record("default", "pod-1", scaleUpDeclined, now)
+	if got := m.Lookup("default", "pod-1"); got.Verdict != scaleUpDeclined || !got.FirstAt.Equal(t0) {
+		t.Errorf("after a decline mark = %+v; want declined, first still %v", got, t0)
+	}
+	now = now.Add(time.Minute)
+	m.Record("default", "pod-1", scaleUpTriggered, now)
+	if got := m.Lookup("default", "pod-1"); got.Verdict != scaleUpTriggered || !got.FirstAt.Equal(t0) {
+		t.Errorf("a trigger after the decline = %+v; want triggered, first still %v", got, t0)
+	}
+
+	m.Record("default", "pod-2", scaleUpDeclined, now)
+	if got := m.Lookup("default", "pod-2"); !got.FirstAt.IsZero() {
+		t.Errorf("a decline alone set FirstAt to %v; want zero", got.FirstAt)
+	}
+	declinedAt := now
+	now = now.Add(20 * time.Minute)
+	m.Record("default", "pod-2", scaleUpTriggered, now)
+	if got := m.Lookup("default", "pod-2"); !got.FirstAt.Equal(now) {
+		t.Errorf("first trigger after a decline at %v: FirstAt = %v; want %v", declinedAt, got.FirstAt, now)
+	}
+}
+
+// TestScaleUpMemoFirstTriggerIsEarliestByEventTime: a relist hands a pod's
+// marks over in name order or in map order, and the API server holds one
+// object per message with only its latest stamp. FirstAt is the earliest of
+// the stamps whatever the order, and an older trigger behind a newer verdict
+// moves FirstAt without replacing the verdict.
+func TestScaleUpMemoFirstTriggerIsEarliestByEventTime(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	early, late := now.Add(-12*time.Minute), now.Add(-time.Minute)
+	for _, order := range [][]time.Time{{early, late}, {late, early}} {
+		m := newScaleUpMemo(time.Hour, 0)
+		m.now = func() time.Time { return now }
+		for _, at := range order {
+			m.Record("default", "pod-1", scaleUpTriggered, at)
+		}
+		if got := m.Lookup("default", "pod-1"); !got.FirstAt.Equal(early) || !got.At.Equal(late) {
+			t.Errorf("order %v: mark = %+v; want first %v, latest %v", order, got, early, late)
+		}
+	}
+
+	m := newScaleUpMemo(time.Hour, 0)
+	m.now = func() time.Time { return now }
+	m.Record("default", "pod-1", scaleUpDeclined, late)
+	m.Record("default", "pod-1", scaleUpTriggered, early)
+	if got := m.Lookup("default", "pod-1"); got.Verdict != scaleUpDeclined || !got.At.Equal(late) || !got.FirstAt.Equal(early) {
+		t.Errorf("older trigger behind a newer decline: mark = %+v; want declined at %v, first %v", got, late, early)
+	}
+}
+
+// TestScaleUpMemoFirstTriggerGoesWithTheEntry: the entry ages from the latest
+// mark, so a pod still being retried keeps its first attempt for as long as
+// the retries come, however far past the TTL that is, and once they stop the
+// entry and its FirstAt go together. A mark after that starts a fresh clock.
+func TestScaleUpMemoFirstTriggerGoesWithTheEntry(t *testing.T) {
+	const ttl = 10 * time.Minute
+	t0 := time.Unix(1_700_000_000, 0)
+	now := t0
+	m := newScaleUpMemo(ttl, 0)
+	m.now = func() time.Time { return now }
+
+	m.Record("default", "pod-1", scaleUpTriggered, now)
+	for now.Sub(t0) < 3*ttl {
+		now = now.Add(ttl - time.Minute)
+		m.Record("default", "pod-1", scaleUpTriggered, now)
+	}
+	if got := m.Lookup("default", "pod-1"); !got.FirstAt.Equal(t0) {
+		t.Fatalf("retries past three TTLs: FirstAt = %v; want %v", got.FirstAt, t0)
+	}
+
+	lastMark := now
+	now = lastMark.Add(ttl)
+	if got := m.Lookup("default", "pod-1"); got.Verdict != scaleUpTriggered {
+		t.Fatalf("mark at exactly the TTL = %+v; want still held", got)
+	}
+	now = lastMark.Add(ttl + time.Second)
+	if got := m.Lookup("default", "pod-1"); got.Verdict != scaleUpNone || !got.FirstAt.IsZero() {
+		t.Fatalf("mark past the TTL = %+v; want none", got)
+	}
+	if got := m.Len(); got != 0 {
+		t.Errorf("expired entry left %d entries; want 0", got)
+	}
+
+	m.Record("default", "pod-1", scaleUpTriggered, now)
+	if got := m.Lookup("default", "pod-1"); !got.FirstAt.Equal(now) {
+		t.Errorf("a trigger after the entry expired: FirstAt = %v; want a fresh %v", got.FirstAt, now)
+	}
+}
+
+// TestScaleUpMemoFirstTriggerFutureStampIsReadAsNow: the first attempt is
+// clamped to the watcher's clock as the latest is, so a stamp with a lead
+// cannot start the hold in the future.
+func TestScaleUpMemoFirstTriggerFutureStampIsReadAsNow(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	m := newScaleUpMemo(time.Hour, 0)
+	m.now = func() time.Time { return now }
+
+	m.Record("default", "pod-1", scaleUpTriggered, now.Add(48*time.Hour))
+	if got := m.Lookup("default", "pod-1"); !got.FirstAt.Equal(now) {
+		t.Errorf("a future first trigger was recorded at %v; want %v", got.FirstAt, now)
+	}
+}

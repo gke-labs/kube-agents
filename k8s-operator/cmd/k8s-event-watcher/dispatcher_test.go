@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1435,7 +1436,7 @@ func TestDispatcherFailedSchedulingHeldWhileScaleUpTriggered(t *testing.T) {
 }
 
 // TestDispatcherFailedSchedulingHoldExpires: a scale-up the autoscaler never
-// delivers does not silence the pod. Past the hold the count backstop fires.
+// delivers does not silence the pod. Past the hold the event fires.
 func TestDispatcherFailedSchedulingHoldExpires(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	disp, _, injectCount := newScaleUpDispatcher(t, filterThresholds{}, &now)
@@ -1452,6 +1453,323 @@ func TestDispatcherFailedSchedulingHoldExpires(t *testing.T) {
 	disp.Dispatch(ctx, failedSchedulingEvent("pod-1", 13, now))
 	if *injectCount != 1 {
 		t.Errorf("fired %d injects after the hold expired; want 1", *injectCount)
+	}
+}
+
+// newChurnedFailedScheduling is a FailedScheduling on an object the scheduler
+// started span ago, at count: what a pod's event looks like after the
+// scheduler's message changed ("0/3 nodes" becoming "0/4 nodes"), which starts
+// a new object at count 1. The count backstop and the minimum span would hold
+// it; past the scale-up hold neither applies.
+func newChurnedFailedScheduling(uid string, count int, at time.Time, span time.Duration) TriageEvent {
+	ev := failedSchedulingEvent(uid, count, at)
+	ev.FirstSeen = at.Add(-span)
+	return ev
+}
+
+// TestDispatcherRetryLoopFiresFifteenMinutesFromTheFirstAttempt is the retry
+// loop the hold used to hide: cluster-autoscaler records a fresh
+// TriggeredScaleUp every minute for a pod it cannot provision, the scheduler
+// keeps failing the pod in between, and the hold runs from the first attempt.
+// Held at 14m59s and at 15m00s, forwarded at 15m01s with a retry a second old,
+// at count 1 on a three-second object, and only once however long the loop
+// goes on.
+func TestDispatcherRetryLoopFiresFifteenMinutesFromTheFirstAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		sinceFirst  time.Duration
+		wantInjects int
+	}{
+		{name: "14m59s", sinceFirst: defaultScaleUpHold - time.Second, wantInjects: 0},
+		{name: "15m00s", sinceFirst: defaultScaleUpHold, wantInjects: 0},
+		{name: "15m01s", sinceFirst: defaultScaleUpHold + time.Second, wantInjects: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t0 := time.Unix(1_700_000_000, 0)
+			now := t0
+			disp, m, injectCount := newScaleUpDispatcher(t, filterThresholds{}, &now)
+			ctx := context.Background()
+
+			disp.Dispatch(ctx, autoscalerEvent("pod-1", reasonTriggeredScaleUp, t0))
+			for k := 1; time.Duration(k)*time.Minute < tc.sinceFirst; k++ {
+				now = t0.Add(time.Duration(k) * time.Minute)
+				disp.Dispatch(ctx, autoscalerEvent("pod-1", reasonTriggeredScaleUp, now))
+				if sighting := now.Add(30 * time.Second); sighting.Sub(t0) < tc.sinceFirst {
+					now = sighting
+					disp.Dispatch(ctx, failedSchedulingEvent("pod-1", k+1, now))
+				}
+			}
+			if *injectCount != 0 {
+				t.Fatalf("the retry loop fired %d injects inside the hold; want 0", *injectCount)
+			}
+
+			now = t0.Add(tc.sinceFirst - time.Second)
+			disp.Dispatch(ctx, autoscalerEvent("pod-1", reasonTriggeredScaleUp, now))
+			now = t0.Add(tc.sinceFirst)
+			disp.Dispatch(ctx, newChurnedFailedScheduling("pod-1", 1, now, 3*time.Second))
+			if *injectCount != tc.wantInjects {
+				t.Fatalf("a sighting %s after the first attempt, the latest retry 1s old, fired %d injects; want %d", tc.sinceFirst, *injectCount, tc.wantInjects)
+			}
+			if got := disp.scaleUps.Lookup("default", "pod-1"); !got.FirstAt.Equal(t0) {
+				t.Errorf("FirstAt after the retries = %v; want %v", got.FirstAt, t0)
+			}
+			if tc.wantInjects == 0 {
+				if got := testutil.ToFloat64(m.eventsFiltered.WithLabelValues("test-cluster", "", "", string(gateScaleUpHold))); got == 0 {
+					t.Errorf("events_filtered_total{gate=scaleup_hold} = 0; want the held sightings counted there")
+				}
+				return
+			}
+
+			for k := 1; k <= 30; k++ {
+				now = now.Add(time.Minute)
+				disp.Dispatch(ctx, autoscalerEvent("pod-1", reasonTriggeredScaleUp, now))
+				disp.Dispatch(ctx, newChurnedFailedScheduling("pod-1", k+1, now.Add(time.Second), 3*time.Second))
+			}
+			if *injectCount != 1 {
+				t.Errorf("retries after the pass fired %d injects in total; want 1", *injectCount)
+			}
+		})
+	}
+}
+
+// TestDispatcherRetriesThatStopFireFromTheFirstAttempt: a pod the autoscaler
+// tried once and then went quiet on is held for the hold and then fires on its
+// next sighting, at count 1 on a short object, which the count backstop used
+// to hold. A pod whose retries stopped because it scheduled is sighted no
+// more and opens nothing, and its mark ages out with the memo.
+func TestDispatcherRetriesThatStopFireFromTheFirstAttempt(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0)
+	now := t0
+	disp, _, injectCount := newScaleUpDispatcher(t, filterThresholds{}, &now)
+	ttl := scaleUpMemoTTL(5*time.Minute, defaultScaleUpHold)
+	disp.scaleUps = newScaleUpMemo(ttl, 0)
+	disp.scaleUps.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	disp.Dispatch(ctx, autoscalerEvent("pod-quiet", reasonTriggeredScaleUp, t0))
+	disp.Dispatch(ctx, autoscalerEvent("pod-placed", reasonTriggeredScaleUp, t0))
+	for k := 1; k <= 5; k++ {
+		now = t0.Add(time.Duration(k) * time.Minute)
+		disp.Dispatch(ctx, autoscalerEvent("pod-placed", reasonTriggeredScaleUp, now))
+		disp.Dispatch(ctx, failedSchedulingEvent("pod-placed", k+1, now.Add(time.Second)))
+	}
+	// pod-placed is Running from here: no event names it again.
+
+	now = t0.Add(defaultScaleUpHold - time.Second)
+	disp.Dispatch(ctx, newChurnedFailedScheduling("pod-quiet", 1, now, 3*time.Second))
+	if *injectCount != 0 {
+		t.Fatalf("pod-quiet at 14m59s fired %d injects; want 0", *injectCount)
+	}
+	now = t0.Add(defaultScaleUpHold + time.Second)
+	disp.Dispatch(ctx, newChurnedFailedScheduling("pod-quiet", 1, now, 3*time.Second))
+	if *injectCount != 1 {
+		t.Fatalf("pod-quiet at 15m01s fired %d injects; want 1", *injectCount)
+	}
+
+	now = t0.Add(5*time.Minute + ttl + time.Second)
+	if got := disp.scaleUps.Lookup("default", "pod-placed"); got.Verdict != scaleUpNone || !got.FirstAt.IsZero() {
+		t.Errorf("pod-placed's mark a TTL after its last retry = %+v; want gone", got)
+	}
+	if *injectCount != 1 {
+		t.Errorf("the pod that scheduled fired; %d injects in total, want 1", *injectCount)
+	}
+}
+
+// TestDispatcherPodPendingAgainStartsAFreshClock: a pod that scheduled does
+// not carry its first attempt to the next time its workload is unschedulable.
+// A bound pod never returns to Pending under its UID, so "again" is either the
+// workload's next pod (a new UID, the same name) or, for the same UID, marks
+// that resume after the memo forgot the old ones. Either way the hold runs
+// from the new first attempt, not from the old one an hour and more before.
+func TestDispatcherPodPendingAgainStartsAFreshClock(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0)
+	now := t0
+	disp, _, injectCount := newScaleUpDispatcher(t, filterThresholds{}, &now)
+	ttl := scaleUpMemoTTL(5*time.Minute, defaultScaleUpHold)
+	disp.scaleUps = newScaleUpMemo(ttl, 0)
+	disp.scaleUps.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	for k := 0; k <= 10; k++ {
+		now = t0.Add(time.Duration(k) * time.Minute)
+		disp.Dispatch(ctx, autoscalerEvent("uid-old", reasonTriggeredScaleUp, now))
+		disp.Dispatch(ctx, failedSchedulingEvent("uid-old", k+1, now.Add(time.Second)))
+	}
+	// uid-old scheduled at t0+11m.
+
+	again := t0.Add(2 * time.Hour)
+	for _, uid := range []string{"uid-new", "uid-old"} {
+		now = again
+		disp.Dispatch(ctx, autoscalerEvent(uid, reasonTriggeredScaleUp, now))
+		now = again.Add(defaultScaleUpHold - time.Minute)
+		disp.Dispatch(ctx, autoscalerEvent(uid, reasonTriggeredScaleUp, now))
+		disp.Dispatch(ctx, newChurnedFailedScheduling(uid, 1, now.Add(time.Second), 3*time.Second))
+		if got := disp.scaleUps.Lookup("default", uid); !got.FirstAt.Equal(again) {
+			t.Errorf("%s pending again: FirstAt = %v; want the new first attempt %v", uid, got.FirstAt, again)
+		}
+	}
+	if *injectCount != 0 {
+		t.Fatalf("pending again, 14m01s from the new first attempt, fired %d injects; want 0", *injectCount)
+	}
+
+	now = again.Add(defaultScaleUpHold + time.Second)
+	for _, uid := range []string{"uid-new", "uid-old"} {
+		disp.Dispatch(ctx, newChurnedFailedScheduling(uid, 1, now, 3*time.Second))
+	}
+	if *injectCount != 2 {
+		t.Errorf("pending again, 15m01s from the new first attempt, fired %d injects; want 2", *injectCount)
+	}
+}
+
+// TestDispatcherRetryLoopOnStandardFiresAtTheSeriesRefresh is the GKE Standard
+// path: upstream kube-scheduler records through events.k8s.io/v1, which writes
+// a continuing series back to the API server every 30 minutes, so the watcher
+// sees the pod's first attempt and then nothing new until the refresh. The
+// autoscaler retries every minute throughout. An unchanged re-delivery of the
+// first object past the staleness check is held as stale, and the refresh at
+// 30 minutes, at the series' count and its own span, fires once.
+func TestDispatcherRetryLoopOnStandardFiresAtTheSeriesRefresh(t *testing.T) {
+	const seriesRefresh = 30 * time.Minute
+	t0 := time.Unix(1_700_000_000, 0)
+	now := t0
+	disp, m, injectCount := newScaleUpDispatcher(t, filterThresholds{}, &now)
+	ctx := context.Background()
+
+	first := newChurnedFailedScheduling("pod-1", 1, t0, 0)
+	disp.Dispatch(ctx, first)
+	now = t0.Add(2 * time.Second)
+	disp.Dispatch(ctx, autoscalerEvent("pod-1", reasonTriggeredScaleUp, now))
+	for k := 1; time.Duration(k)*time.Minute < seriesRefresh; k++ {
+		now = t0.Add(time.Duration(k) * time.Minute)
+		disp.Dispatch(ctx, autoscalerEvent("pod-1", reasonTriggeredScaleUp, now))
+		if k == 16 {
+			disp.Dispatch(ctx, first)
+		}
+	}
+	if *injectCount != 0 {
+		t.Fatalf("fired %d injects before the series refresh; want 0", *injectCount)
+	}
+	if got := testutil.ToFloat64(m.eventsFiltered.WithLabelValues("test-cluster", "", "", string(gateFailedSchedulingStale))); got != 1 {
+		t.Errorf("events_filtered_total{gate=failedscheduling_stale} = %v; want 1 (the re-delivery at 16m)", got)
+	}
+
+	now = t0.Add(seriesRefresh)
+	disp.Dispatch(ctx, newChurnedFailedScheduling("pod-1", 7, now, seriesRefresh))
+	if *injectCount != 1 {
+		t.Fatalf("the series refresh at 30m fired %d injects; want 1", *injectCount)
+	}
+	now = t0.Add(2 * seriesRefresh)
+	disp.Dispatch(ctx, autoscalerEvent("pod-1", reasonTriggeredScaleUp, now.Add(-time.Minute)))
+	disp.Dispatch(ctx, newChurnedFailedScheduling("pod-1", 13, now, 2*seriesRefresh))
+	if *injectCount != 1 {
+		t.Errorf("the next refresh fired %d injects in total; want 1", *injectCount)
+	}
+}
+
+// TestDispatcherAutopilotScaleToZeroHoldIsUnchanged: the first-attempt clock
+// is a TriggeredScaleUp's, and the Autopilot scale-to-zero hold reads the
+// absence of any verdict, so the two never meet. GKE's own system pods on a
+// zero-node Autopilot cluster are held for an hour at any count, while a user
+// pod in a retry loop on the same cluster fires 15m01s from its first attempt.
+func TestDispatcherAutopilotScaleToZeroHoldIsUnchanged(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0)
+	now := t0
+	disp, m, injectCount := newScaleUpDispatcher(t, filterThresholds{}, &now)
+	ctx := context.Background()
+	noNodes := func(uid string, count int, at time.Time) TriageEvent {
+		ev := failedSchedulingEvent(uid, count, at)
+		ev.Namespace = "kube-system"
+		ev.Message = noNodesAvailableMessage
+		ev.Autopilot = true
+		return ev
+	}
+	userPod := func(count int, at time.Time) TriageEvent {
+		ev := newChurnedFailedScheduling("user-pod", count, at, 3*time.Second)
+		ev.Message = noNodesAvailableMessage
+		ev.Autopilot = true
+		return ev
+	}
+
+	disp.Dispatch(ctx, autoscalerEvent("user-pod", reasonTriggeredScaleUp, t0))
+	for k := 1; k <= 60; k++ {
+		now = t0.Add(time.Duration(k) * time.Minute)
+		disp.Dispatch(ctx, noNodes("kube-dns", 5+k, now))
+		if time.Duration(k)*time.Minute <= defaultScaleUpHold {
+			disp.Dispatch(ctx, autoscalerEvent("user-pod", reasonTriggeredScaleUp, now))
+			disp.Dispatch(ctx, userPod(1, now.Add(time.Second)))
+		}
+	}
+	if *injectCount != 1 {
+		t.Errorf("an hour of system-pod sightings and a 15m retry loop fired %d injects; want 1 (the user pod)", *injectCount)
+	}
+	if got := testutil.ToFloat64(m.eventsFiltered.WithLabelValues("test-cluster", "", "", string(gateAutopilotScaleToZero))); got != 60 {
+		t.Errorf("events_filtered_total{gate=autopilot_scale_to_zero} = %v; want 60", got)
+	}
+}
+
+// TestDispatcherRestartReplaysRetryLoopsWithoutABurst is the restart. The
+// memo is in-process, so a restarted watcher learns a pod's marks from what
+// the API server still holds: one object per message, each with only its
+// latest stamp. The first attempt it reads is therefore never earlier than
+// the real one, and the replay forwards nothing the live watcher would not
+// have: ten pods 14 minutes into a retry loop are held on the replay and
+// fire once each, later than they would have live; a pod whose older
+// message is still on record fires when it would have live; and pods that
+// scheduled while the watcher was down open nothing. Nothing is persisted
+// across the restart here, the worst case.
+func TestDispatcherRestartReplaysRetryLoopsWithoutABurst(t *testing.T) {
+	restart := time.Unix(1_700_000_000, 0)
+	now := restart
+	disp, _, injectCount := newScaleUpDispatcher(t, filterThresholds{}, &now)
+	ctx := context.Background()
+
+	var loops []string
+	for i := range 10 {
+		loops = append(loops, fmt.Sprintf("loop-%d", i))
+	}
+	const split = "loop-split"
+	done := []string{"done-0", "done-1", "done-2", "done-3", "done-4"}
+
+	// The list: marks first (recordMark), then the FailedScheduling objects.
+	// loop-split's newer object comes first, as map order may hand it over.
+	for _, uid := range loops {
+		disp.RecordScaleUpMark(autoscalerEvent(uid, reasonTriggeredScaleUp, restart.Add(-30*time.Second)))
+	}
+	disp.RecordScaleUpMark(autoscalerEvent(split, reasonTriggeredScaleUp, restart.Add(-30*time.Second)))
+	disp.RecordScaleUpMark(autoscalerEvent(split, reasonTriggeredScaleUp, restart.Add(-14*time.Minute-30*time.Second)))
+	for _, uid := range done {
+		disp.RecordScaleUpMark(autoscalerEvent(uid, reasonTriggeredScaleUp, restart.Add(-20*time.Minute)))
+	}
+	for _, uid := range append(append([]string{}, loops...), split) {
+		disp.Dispatch(ctx, failedSchedulingEvent(uid, 20, restart.Add(-10*time.Second)))
+	}
+	for _, uid := range done {
+		disp.Dispatch(ctx, failedSchedulingEvent(uid, 15, restart.Add(-6*time.Minute)))
+	}
+	if *injectCount != 0 {
+		t.Fatalf("the replay fired %d injects; want 0", *injectCount)
+	}
+
+	for k := 1; k <= 16; k++ {
+		now = restart.Add(time.Duration(k) * time.Minute)
+		for _, uid := range append(append([]string{}, loops...), split) {
+			disp.Dispatch(ctx, autoscalerEvent(uid, reasonTriggeredScaleUp, now.Add(-30*time.Second)))
+			disp.Dispatch(ctx, failedSchedulingEvent(uid, 20+k, now))
+		}
+		switch k {
+		case 1:
+			if *injectCount != 1 {
+				t.Fatalf("1m after the restart: %d injects; want 1 (%s, 15m from its oldest message)", *injectCount, split)
+			}
+		case 14:
+			if *injectCount != 1 {
+				t.Fatalf("14m after the restart: %d injects; want 1 (the ten loops 14m30s from the first attempt read)", *injectCount)
+			}
+		case 15, 16:
+			if *injectCount != 1+len(loops) {
+				t.Fatalf("%dm after the restart: %d injects; want %d, once per looping pod", k, *injectCount, 1+len(loops))
+			}
+		}
 	}
 }
 
