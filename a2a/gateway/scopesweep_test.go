@@ -89,14 +89,16 @@ func TestAnUnknownCountSweepIsFlagged(t *testing.T) {
 }
 
 // Only a script run gets more than one round: ceil(listed / width), held to
-// the script ceiling. Every other parent keeps DelegationRoundsMax.
+// the script ceiling, where the width is the script width (widthFor), not
+// the setting. Every other parent keeps DelegationRoundsMax.
 func TestRoundsForSplitsScriptRunsFromEveryOtherParent(t *testing.T) {
 	g := &Gateway{cfg: &Config{DelegationWidthMax: 10, DelegationRoundsMax: 1, ScriptDelegationRoundsMax: 16}}
+	sweeper := TaskRef{TriggerScript: "leeway-watch"}
 	for _, tc := range []struct {
 		listed int
 		want   int
-	}{{0, 1}, {1, 1}, {10, 1}, {11, 2}, {100, 10}, {1024, 16}} {
-		if got := g.scriptRoundsFor(tc.listed); got != tc.want {
+	}{{0, 1}, {1, 1}, {scriptDelegationWidth, 1}, {scriptDelegationWidth + 1, 2}, {25, 2}, {100, 7}, {1024, 16}} {
+		if got := g.scriptRoundsFor(sweeper, tc.listed); got != tc.want {
 			t.Errorf("listed %d: rounds %d, want %d", tc.listed, got, tc.want)
 		}
 	}
@@ -114,7 +116,7 @@ func TestRoundsForSplitsScriptRunsFromEveryOtherParent(t *testing.T) {
 		}
 	}
 	g.cfg.ScriptDelegationRoundsMax = 4
-	if got := g.scriptRoundsFor(1024); got != 4 {
+	if got := g.scriptRoundsFor(sweeper, 1024); got != 4 {
 		t.Errorf("held to the setting: %d, want 4", got)
 	}
 }

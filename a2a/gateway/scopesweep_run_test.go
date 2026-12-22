@@ -9,15 +9,12 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/fake"
-
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 // startSweepRig is a trigger rig whose resolved scope lists n clusters in
-// member-a (and nothing else), at width 3, with fleet-audit delegating.
+// member-a (and nothing else), with the setting's width at 3 (a script run
+// is held to the script width instead) and fleet-audit delegating.
 func startSweepRig(t *testing.T, n int, cfg func(*Config)) *triggerRig {
 	t.Helper()
 	scope := filepath.Join(t.TempDir(), "scope.json")
@@ -47,11 +44,7 @@ func startSweepRig(t *testing.T, n int, cfg func(*Config)) *triggerRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "kubeagents-system", Name: scTestConfigMap},
-		Data:       map[string]string{resolvedScopeDataKey: string(doc)},
-	})
-	tr.g.SetResolvedScope(client, "kubeagents-system", scTestConfigMap)
+	armResolvedScope(t, tr.g, "kubeagents-system", scTestConfigMap, string(doc))
 	return tr
 }
 
@@ -85,7 +78,11 @@ func TestAScriptRunCarriesItsSweepAndTheRoundsItCovers(t *testing.T) {
 			t.Fatalf("page entry %d is %v, sweep's %v: the page must be the sweep's first entries", i, c, sweep.Clusters[i])
 		}
 	}
-	want := (len(sweep.Clusters) + 2) / 3
+	if len(sweep.Clusters) == 0 {
+		t.Fatal("the sweep lists no cluster")
+	}
+	// The script width, not the setting's 3 (widthFor).
+	want := (len(sweep.Clusters) + scriptDelegationWidth - 1) / scriptDelegationWidth
 	if got := targetsOn(t, &origin); got.RoundsMax != want {
 		t.Fatalf("targets advertise %d rounds, want %d", got.RoundsMax, want)
 	}
@@ -103,15 +100,15 @@ func TestAScriptRunCarriesItsSweepAndTheRoundsItCovers(t *testing.T) {
 // counted on its targets part, never dropped silently.
 func TestAScriptRunPastItsRoundsCountsWhatItLeavesOut(t *testing.T) {
 	t.Parallel()
-	tr := startSweepRig(t, 25, func(c *Config) { c.ScriptDelegationRoundsMax = 2 })
+	tr := startSweepRig(t, 3*scriptDelegationWidth, func(c *Config) { c.ScriptDelegationRoundsMax = 2 })
 	origin, _ := startScriptRun(t, tr, "fleet-audit", scriptRunScript, nil)
 	sweep, _ := sweepOn(t, &origin)
 	got := targetsOn(t, &origin)
 	if got.RoundsMax != 2 {
 		t.Fatalf("rounds %d, want the setting's 2", got.RoundsMax)
 	}
-	if got.LeftOut == nil || got.LeftOut.Count != len(sweep.Clusters)-2*3+sweep.NotListed {
-		t.Fatalf("left out = %+v, want %d", got.LeftOut, len(sweep.Clusters)-2*3+sweep.NotListed)
+	if want := len(sweep.Clusters) - 2*scriptDelegationWidth + sweep.NotListed; got.LeftOut == nil || got.LeftOut.Count != want {
+		t.Fatalf("left out = %+v, want %d", got.LeftOut, want)
 	}
 }
 

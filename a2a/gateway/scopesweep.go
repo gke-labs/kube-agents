@@ -48,10 +48,10 @@ func scopeSweepWindow(all []lib.ScopeCluster, count int, unknown bool, at time.T
 }
 
 // scriptRoundsFor is the delegation rounds a script run whose sweep lists
-// listed clusters may take: enough rounds of the width to cover them, at
-// least one, held to ScriptDelegationRoundsMax.
-func (g *Gateway) scriptRoundsFor(listed int) int {
-	width := max(1, g.cfg.DelegationWidthMax)
+// listed clusters may take: enough rounds of its width (widthFor, the script
+// width) to cover them, at least one, held to ScriptDelegationRoundsMax.
+func (g *Gateway) scriptRoundsFor(parent TaskRef, listed int) int {
+	width := max(1, g.widthFor(parent))
 	rounds := (listed + width - 1) / width
 	return max(1, min(rounds, g.cfg.ScriptDelegationRoundsMax))
 }
@@ -83,8 +83,8 @@ func (g *Gateway) scriptScopeSweep(parent TaskRef, taskID string, at time.Time) 
 	}
 	all := g.profileScopeClustersUpTo(parent, taskID, scopeSweepAllMax)
 	sweep = scopeSweepWindow(all.Clusters, all.Count, all.Unknown, at)
-	rounds = g.scriptRoundsFor(len(sweep.Clusters))
-	reach := min(len(sweep.Clusters), rounds*max(1, g.cfg.DelegationWidthMax))
+	rounds = g.scriptRoundsFor(parent, len(sweep.Clusters))
+	reach := min(len(sweep.Clusters), rounds*max(1, g.widthFor(parent)))
 	if beyond := len(sweep.Clusters) - reach; sweep.NotListed > 0 || beyond > 0 {
 		leftOut = &lib.DelegateLeftOut{Count: sweep.NotListed + beyond}
 	}
