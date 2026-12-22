@@ -63,7 +63,9 @@ class FakeQueue:
 class TheQueueView(unittest.TestCase):
     def run_main(self, queue):
         out = io.StringIO()
-        with mock.patch.object(review, "kv_request", queue), redirect_stdout(out):
+        # The Hermes job's path: no broker in the environment.
+        env = {k: v for k, v in os.environ.items() if k != brief_queue.broker.BROKER_URL_ENV}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(review, "kv_request", queue), redirect_stdout(out):
             code = brief_queue.main()
         return code, json.loads(out.getvalue())
 
@@ -152,6 +154,99 @@ class TheQueueView(unittest.TestCase):
             self.assertEqual(review.kv_request(brief_queue.RANKED_PATH), {"findings": []})
         self.assertEqual((seen["method"], seen["data"], seen["auth"]), ("GET", None, "Bearer t0ken"))
         self.assertTrue(seen["url"].endswith("/v1/findings/ranked"))
+
+
+BROKER = "http://127.0.0.1:8650"
+
+
+class BrokerQueue:
+    """credential_proxy_client.findings_read as the broker answers it: the
+    same routes and answers as FakeQueue, with the query as parameters."""
+
+    def __init__(self, fake: FakeQueue, refuse: dict | None = None):
+        self.fake = fake
+        self.refuse = refuse or {}
+        self.calls = []
+
+    def __call__(self, endpoint, route, query=None):
+        self.calls.append((endpoint, route, query))
+        key = query.get("state") if query else "ranked"
+        if key in self.refuse:
+            raise self.refuse[key]
+        return self.fake(route + ("?" + urllib.parse.urlencode(query) if query else ""))
+
+
+class TheBrokerRead(unittest.TestCase):
+    """Run where the credential broker is (a profile pod's built-in run,
+    #10246), the script reads through the broker's findings read routes, never
+    Session KV; a refused read is said, never an empty backlog."""
+
+    def run_main(self, broker_queue):
+        out = io.StringIO()
+
+        def no_kv(*_a, **_k):
+            raise AssertionError("read Session KV with a broker in the environment")
+
+        with mock.patch.dict(os.environ, {brief_queue.broker.BROKER_URL_ENV: BROKER}), \
+                mock.patch.object(brief_queue.broker, "findings_read", broker_queue), \
+                mock.patch.object(review, "kv_request", no_kv), redirect_stdout(out):
+            code = brief_queue.main()
+        return code, json.loads(out.getvalue())
+
+    def test_it_reads_the_three_pages_through_the_broker(self):
+        fake = FakeQueue([row("f1")], {("snoozed", 0): [row("s1", state="snoozed")], ("dismissed", 0): [row("d1", state="dismissed")]})
+        q = BrokerQueue(fake)
+        code, view = self.run_main(q)
+        self.assertEqual(code, 0)
+        limit = str(brief_queue.PAGE_LIMIT)
+        self.assertEqual(q.calls, [
+            (BROKER, brief_queue.RANKED_PATH, None),
+            (BROKER, brief_queue.FINDINGS_PATH, {"state": "snoozed", "check_prefix": "upgrade-", "limit": limit}),
+            (BROKER, brief_queue.FINDINGS_PATH, {"state": "dismissed", "check_prefix": "upgrade-", "limit": limit}),
+        ])
+        self.assertEqual([r["id"] for r in view["open"]], ["f1"])
+        self.assertEqual([r["id"] for r in view["snoozed"]], ["s1"])
+        self.assertEqual([r["id"] for r in view["dismissed"]], ["d1"])
+
+    def test_a_refused_or_broken_backlog_read_is_said_never_an_empty_backlog(self):
+        b = brief_queue.broker
+        for name, exc in {
+            "refused": b.FindingsReadRefused(403, {"rule": "findings-read", "message": "no read pair for this run"}),
+            "disconnected": b.BrokerDisconnected("the broker connection broke"),
+            "no token": b.TokenUnavailable("no caller token"),
+            "unreachable": OSError("connection refused"),
+        }.items():
+            with self.subTest(name):
+                code, view = self.run_main(BrokerQueue(FakeQueue([row("f1")]), refuse={"ranked": exc}))
+                self.assertEqual(code, 0, "the turn still runs")
+                self.assertEqual(list(view), ["error"], view)
+                self.assertTrue(view["error"].startswith(brief_queue.ERROR_PREFIX))
+
+    def test_a_refused_decided_page_costs_only_its_count(self):
+        refused = brief_queue.broker.FindingsReadRefused(403, {"message": "refused"})
+        code, view = self.run_main(BrokerQueue(FakeQueue([row("f1")]), refuse={"dismissed": refused}))
+        self.assertEqual(code, 0)
+        self.assertEqual([r["id"] for r in view["open"]], ["f1"])
+        self.assertEqual([u["state"] for u in view["unread"]], ["dismissed"])
+
+    def test_with_neither_a_broker_nor_the_review_module_the_read_is_said(self):
+        out = io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k != brief_queue.broker.BROKER_URL_ENV}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.dict(sys.modules, {"upgrade_readiness_review": None}), redirect_stdout(out):
+            code = brief_queue.main()
+        view = json.loads(out.getvalue())
+        self.assertEqual((code, list(view)), (0, ["error"]))
+
+    def test_its_family_and_routes_are_the_reviews_and_the_brokers(self):
+        self.assertEqual(brief_queue.CHECK_PREFIX, review.CHECK_PREFIX)
+        self.assertEqual(brief_queue.FINDINGS_PATH, review.KV_FINDINGS_PATH)
+        self.assertEqual(brief_queue.FINDINGS_PATH, brief_queue.broker.FINDINGS_LIST_ROUTE)
+        self.assertEqual(brief_queue.RANKED_PATH, brief_queue.broker.FINDINGS_RANKED_ROUTE)
+
+    def test_it_imports_the_review_only_on_the_session_kv_path(self):
+        src = Path(brief_queue.__file__).read_text()
+        top = [line for line in src.splitlines() if line.startswith(("import ", "from "))]
+        self.assertFalse(any("upgrade_readiness_review" in line for line in top), top)
 
 
 class TheBriefEntry(unittest.TestCase):
