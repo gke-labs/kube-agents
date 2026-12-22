@@ -580,6 +580,9 @@
                   "type": "string"
                 }
               }
+            },
+            "trustCAProcessWide": {
+              "type": "boolean"
             }
           }
         },
