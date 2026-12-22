@@ -361,7 +361,12 @@ of these questions names its sentences that have no answer, and questions 7 to 1
 2026-12-16 the approver decided three more: the read of a task with a cluster target (question 4),
 and the row of the nudge and its publisher (question 5)
 ([the question](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464),
-[the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+[the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)). On
+2026-12-18 the approver decided question 13, which the operator-side design
+([`platform-as-profile-operator-side.md`](platform-as-profile-operator-side.md), question 5) had
+put to the approver
+([the question](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7821332675),
+[the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7848149689)).
 
 For the security approver:
 
@@ -641,7 +646,13 @@ For the owner of the dial and post-merge code:
     That agrees with the recommendation for question 11. A proposal of the platform then has two
     writers of its record, the plugin and the broker. The change names one of them.
 
-13. What carries `automerge_switch.py` and the switches when the shell sandbox goes away?
+13. What carries `automerge_switch.py` and the switches when the shell sandbox goes away? Decided on
+    2026-12-18: "the broker. This is a new route, approved as one fixed operation: it takes only repo,
+    kind, environment and state; the broker builds the branch name itself, and may only close or delete
+    switch branches; the dial and write-mode gates stay as they are; no profile gets proposal-close or
+    branch-delete." The operator-side design has the list of the install switches that the answer asks
+    for, and what stays open for the two check runs of the script
+    ([`platform-as-profile-operator-side.md`](platform-as-profile-operator-side.md), question 5).
 
     Recommendation: No recommendation. What is missing is the bar that question 6 of the
     broker-surface design asks for ([`profile-broker-surface.md`](profile-broker-surface.md)). Until then

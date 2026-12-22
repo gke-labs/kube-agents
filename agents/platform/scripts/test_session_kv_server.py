@@ -17989,12 +17989,19 @@ class TestTriageGate(unittest.TestCase):
             session_kv_server._gate_alert_answer(outcome("posted", "google_chat", "T1", True, None, "C1")),
             {**full, "platform": "google_chat"},
         )
+        teams_home = "19:home@thread.tacv2"
+        teams_thread = teams_home + ";messageid=1763100000000"
+        self.assertEqual(
+            session_kv_server._gate_alert_answer(outcome("posted", "teams", teams_thread, True, None, teams_home)),
+            {**full, "platform": "teams", "thread_id": teams_thread, "chat_id": teams_home},
+        )
         for status, platform, thread, held, chat in (
             ("posted", "slack", "T1", False, "C1"),  # posted outside the gateway: nothing records the thread
             ("posted", "", "T1", True, "C1"),
             ("posted", "slack", "", True, "C1"),
             ("posted", "slack", "T1", True, ""),
-            ("posted", "teams", "T1", True, "C1"),  # the gateway records no Teams thread and refuses a delivery there
+            ("posted", "console", "T1", True, "C1"),  # the gateway records no thread there and refuses a delivery
+            ("posted", "teams", "19:group@thread.v2", True, "19:group@thread.v2"),  # a Teams chat home: no thread
             ("sent_without_thread", "slack", "", False, "C1"),
             ("kept_for_digest", "slack", "", False, "C1"),
             ("failed", "slack", "", False, "C1"),
