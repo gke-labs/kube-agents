@@ -8791,6 +8791,15 @@ Mutation(
         "offers delegation the design never gives it",
     ),
     Mutation(
+        "A3-profile-instance-template-read-unconfined",
+        "agents/platform/scripts/task_confinement.py",
+        ('        ("instance-templates", "list"),\n', ''),
+        "test_A3_a_profile_instance_template_read_names_only_its_tasks_project",
+        "drop the template read from the confined table, so a profile "
+        "worker's networking audit is refused the read its SOP names -- "
+        "the audit then reports a clean check it never ran",
+    ),
+    Mutation(
         "A3-console-read-route-visible-to-a2a-readers",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ('a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', 'a2aDispatchStopPrefix + ">"}'),
