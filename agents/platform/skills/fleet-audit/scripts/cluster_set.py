@@ -203,6 +203,14 @@ class ClusterSet:
         is given."""
         return frozenset(self._projects) | self._not_carried
 
+    @property
+    def excluded_named(self) -> bool:
+        """The set's `excludedNamed` marker: True when it names every
+        project's excluded clusters, so a project without any has none.
+        Read-only. Without it, an older gateway or worker may have dropped
+        them, and a caller weighing them itself must refuse the set."""
+        return self._excluded_named
+
     def _marshalled_size(self) -> int:
         """The set's size as Go's json.Marshal writes it: compact, `complete`
         on every entry, `at` only when set, `unknown`, `excludedNamed`,

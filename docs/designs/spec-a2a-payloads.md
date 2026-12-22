@@ -1288,8 +1288,8 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   the run with a good record (collected, or out of scope) from each listed cluster, and otherwise
   leaves `fleet-spread` unevaluated with the reason. A project's `excluded` clusters don't count
   against it (`excluded_ok`) when each is one the run's own `--scope-exclude-clusters` names, since
-  its sweep drops exactly those; a set excluding any other cluster leaves `fleet-spread`
-  unevaluated. The other
+  its sweep drops exactly those, and the set carries `excludedNamed`. A set excluding any other
+  cluster, or one without the marker, leaves `fleet-spread` unevaluated. The other
   merges take it in a later step. See "Declared-part files" below.
 
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The

@@ -5794,8 +5794,10 @@ class MergeClusterSetTest(SplitCase):
 
     def document(self):
         """The set the gateway would write for SplitFleet: every cluster the
-        project lists, the PROVISIONING one (out of scope) included."""
+        project lists, the PROVISIONING one (out of scope) included, marked
+        as naming its exclusions (excludedNamed)."""
         return {
+            "excludedNamed": True,
             "projects": [
                 {"project": "alpha", "at": self.AT, "complete": True, "clusters": [["us-central1", "lag"], ["us-east1", "quiet"]]},
                 {"project": "beta", "at": self.AT, "complete": True, "clusters": [["us-central1", "edge"], ["us-central1", "fresh"]]},
@@ -5869,6 +5871,20 @@ class MergeClusterSetTest(SplitCase):
         self.assertEqual(by_target(merged), by_target(sweep))
         self.assertEqual(undated(merged), undated(sweep))
         self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
+
+    def test_an_unmarked_set_leaves_3_3_unjudged_even_with_matching_exclusions(self):
+        """An older worker drops `excluded` and the excludedNamed marker
+        together, so a set without the marker can't show that its exclusions
+        are the run's: the merge refuses it with REASON_EXCLUSIONS_UNKNOWN,
+        though the run declares the very cluster the gateway excluded."""
+        lag = "alpha/us-central1/lag"
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None, pr.fleet_scope_args.format_cluster_ref(*lag.split("/")))
+        doc = self.document()
+        del doc["excludedNamed"]
+        doc["projects"][0]["clusters"] = [["us-east1", "quiet"]]
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(doc))
+        self.assert_unjudged(merged, "alpha: " + cluster_set.REASON_EXCLUSIONS_UNKNOWN)
 
     def test_a_set_excluding_a_cluster_the_run_doesnt_leaves_3_3_unjudged(self):
         """The set names alpha's old in excluded, but the run's declared scope

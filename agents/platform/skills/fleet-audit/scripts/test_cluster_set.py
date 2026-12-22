@@ -700,6 +700,12 @@ class ExclusionsUnknownTest(ClusterSetTestCase):
         self.assertEqual(cs.covers("team-a", TEAM_A), (True, ""))
         self.assertIs(cs.judgeable("team-a", "2026-12-18T09:00:00Z"), True)
 
+    def test_excluded_named_reads_the_marker(self):
+        self.assertIs(self.loaded(a_set()).excluded_named, True)
+        self.assertIs(self.loaded(unmarked(a_set())).excluded_named, False)
+        with self.assertRaises(AttributeError):
+            self.loaded(a_set()).excluded_named = False
+
     def test_a_marker_false_is_no_marker(self):
         doc = a_carried_set()
         doc["excludedNamed"] = False

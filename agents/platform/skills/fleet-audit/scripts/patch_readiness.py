@@ -3909,8 +3909,10 @@ def _fleet_claims_reason(entries: list[dict], run_projects: frozenset[str], cs, 
     # the whole of what the sweep would judge only when each of those is one
     # the run declares. A set excluding any other cluster is refused
     # (REASON_EXCLUDED): the sweep would judge that cluster, and no child
-    # collected it.
-    excluded_ok = all(
+    # collected it. A set without the excludedNamed marker may have lost its
+    # excluded pairs to an older worker, so none showing proves nothing: it
+    # is refused too (REASON_EXCLUSIONS_UNKNOWN).
+    excluded_ok = cs.excluded_named and all(
         (project, location, name) in declared_scope.excluded_clusters
         for project in run_projects
         for location, name in cs.status(project, excluded_ok=True).excluded
