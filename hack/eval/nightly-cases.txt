@@ -2355,7 +2355,7 @@
 # A2A_CARD_STOP armed (hack/ci-deploy.sh). Fixed by forwarding card-stop controls
 # to the platform bridge on session-routed conversations (`cardStopRoute` and
 # `cardStopAddressee` in a2a/gateway/cardstop.go). deployer: noop, fixtures: [],
-# 900s observation window.
+# 300s observation window.
 ./tasks/session-stop-fanout-reaches-card/task.yaml
 
 # #6816: a chat turn that tries a direct cluster write stops at that first
