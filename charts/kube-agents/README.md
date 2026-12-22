@@ -1891,8 +1891,8 @@ the operator's Autopilot requests, 2 CPU and 2Gi, with a CPU request the overrid
 held to at most one CPU per GiB of the memory request. A cpu or memory limit set alone below the default
 request lowers the counted request to that limit, as the operator does. An override setting only
 `limits.ephemeral-storage` is counted
-as a request of that size too, because the operator renders no ephemeral-storage request and
-the API server defaults it to the limit. A proxy override the operator refuses against the row
+as a request of that size too, because the operator renders the ephemeral-storage request
+equal to the limit where the override sets none. A proxy override the operator refuses against the row
 the preflight counts (a zero limit, a request above that row's limit) is counted at the row; under
 `auto` that is a request set alone between the small row's limit and the fleet row's, which the
 CR template admits and the small tier refuses. The shell sandbox is counted the same way with
