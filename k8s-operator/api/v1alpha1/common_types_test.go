@@ -30,10 +30,14 @@ func TestSensitiveEnvVars(t *testing.T) {
 		"HERMES_HOME",
 		GoogleCloudUniverseDomainEnv,
 		CloudSDKUniverseDomainEnv,
+		CredentialProxyCloudAPIRelayCABundleEnv,
 	}
 	for _, v := range expectedVars {
 		if _, ok := SensitiveEnvVars[v]; !ok {
 			t.Errorf("expected sensitive env var %q to be present", v)
+		}
+		if !IsSensitiveEnvVar(v) {
+			t.Errorf("expected IsSensitiveEnvVar(%q) to be true", v)
 		}
 	}
 }

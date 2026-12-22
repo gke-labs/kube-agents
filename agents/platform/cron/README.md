@@ -193,8 +193,10 @@ clusters sit below it. A version a cluster is below is pending; a pending
 version the job's ledger has never seen earns the full readiness report at
 once, and a version already reported is refreshed every seven days while any
 cluster is still pending it. A version no cluster is pending any more is
-retired from the ledger with one line. A tick with nothing due prints nothing,
-so a quiet day costs no message.
+retired from the ledger with one line. A tick with nothing due prints only
+`[SILENT]`, so a quiet day costs no message: Hermes drops it, and so does an
+AgentSchedule that sets `delivery.silentWhenClean: true` (without it the gateway
+posts the marker).
 
 Which clusters it reads is decided on the agent pod: `UPGRADE_READINESS_PROJECTS`
 when set, otherwise the management project and every project a Cluster Agent
@@ -286,7 +288,15 @@ pending clusters, the reasons and remedies per project and the report's path
 on the gateway pod, goes to `logs/upgrade_readiness_watch.log` under the agent
 home.
 `--dry-run` prints what a tick would do and changes nothing, the failure
-marker included.
+marker included. A run given the script parameter `dry_run` (`KA_PARAM_DRY_RUN`
+set to anything but `0`, `false`, `no`, `off` or empty) is the same dry run for a
+canary beside the Hermes job: it prints only `[SILENT]`, and its preview goes to
+stderr, which the gateway's script mode does not keep. A failed tick still prints
+its line on stdout, so a failed tick is not read as a quiet one; the line is led
+by `dry run:` so it is not taken for the real job's, and with no failure marker it
+is printed on every failed run. A dry run does not name a project it could not
+read (that only holds back retirement), so a partly read canary run looks quiet;
+a run that read no project fails, and says so.
 
 Daily at 10:10 UTC, after the morning audits and before the US day; the
 version table is a handful of `gcloud` list calls and the readiness report
@@ -380,7 +390,7 @@ and on a Saturday `gcloud projects describe` fails, the number's run is booked a
 read; name the project by its id alone to avoid both. The script writes the technical report under `upgrade-readiness/weekly/` beside the
 watch's ledger, keeps the newest eight runs, and places a copy of `latest.md` and `latest.json` in
 the sandbox at `/opt/data/upgrade-readiness/weekly/` so the agent can read it when asked. It prints
-nothing on success: the brief speaks for the week and the queue for each finding. A project it could
+only `[SILENT]` on success (silence on Hermes, and under an AgentSchedule with `delivery.silentWhenClean: true`): the brief speaks for the week and the queue for each finding. `--dry-run` runs the reports and prints the summary without registering or writing anything; the script parameter `dry_run`, read as the watch reads it, does the same with the summary on stderr, only `[SILENT]` on stdout, and a failure line led by `dry run:`. A project it could
 not read is one line naming it; a batch the findings queue refused, or a sandbox copy that failed,
 is one line each, since both leave the week's findings where the brief cannot act on them; a
 failure of the run is one line, once per distinct failure (numbers aside), with the recovery line

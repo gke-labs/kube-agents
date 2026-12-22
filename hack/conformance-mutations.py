@@ -1791,6 +1791,45 @@ MUTATIONS: list[Mutation] = [
         "task that only needed the install's own accounts",
     ),
     Mutation(
+        "A3-fleet-audit-profile-any-tier",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("object.spec.allowedTiers.all(t, t in ['read', 'unattended'])\"\n",
+         "object.spec.allowedTiers.all(t, t in ['read', 'unattended', 'write'])\"\n"),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "let the fleet-audit profile list the write tier too, since a person "
+        "might want to act on an audit's findings -- its built-in runs then "
+        "carry a write tier no audit was designed for",
+    ),
+    Mutation(
+        "A3-fleet-audit-profile-image-prefix-only",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("        variables.harnessImage.startsWith(variables.harnessRepository) &&\n"
+         "        variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)\n",
+         "        variables.harnessImage.startsWith(variables.harnessRepository)\n"),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "check only that the harness image starts with the chart's repository, "
+        "since any tag passes anyway -- until a2a-worker-evil:tag passes too",
+    ),
+    Mutation(
+        "A3-fleet-audit-profile-may-read-repositories",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("        (!has(object.spec.repositoryReads) || object.spec.repositoryReads == false) &&\n", ""),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "let a hand edit turn on repository reads for the fleet-audit profile, "
+        "since an audit might want the GitOps tree -- its unattended runs then "
+        "read repositories the chart never granted",
+    ),
+    Mutation(
+        "A3-fleet-audit-profile-any-parameter",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("variables.parameters.all(p, p.name in ['dry_run', 'report_only'] && (!has(p.required) || p.required == false))",
+         "variables.parameters.all(p, (!has(p.required) || p.required == false))"),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "allow any optional parameter on the fleet-audit profile, since none "
+        "is required -- until project, location and cluster parameters make "
+        "the gateway route cluster work to the fleet-wide runner",
+    ),
+    Mutation(
         "A3-upgrade-readiness-watch-switch-always-rendered",
         "charts/kube-agents/templates/platform-agent-cr.yaml",
         ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- end }}\n',
@@ -1809,6 +1848,26 @@ MUTATIONS: list[Mutation] = [
         "leave the watch's entry unpinned until the image ships the script -- "
         "until a helpers entry by that name points at any file and still "
         "reaches the broker's version reads",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-refusal-is-api-disabled",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return bool(number) and named == {number}\n",
+         "    return True\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "read any disabled-API refusal that names a number as the project's own, "
+        "since the marker says the API is off -- until a quota project's refusal "
+        "files a project's clusters as none and its versions go ungraded",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-another-projects-id-is-api-disabled",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return re.search(UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN.format(project=re.escape(project)), refusal) is not None\n",
+         "        return True\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "read a disabled-API refusal naming no number as this project's, since "
+        "gcloud names the project it was asked about -- until it names the quota "
+        "project instead",
     ),
     Mutation(
         "A3-upgrade-readiness-watch-switch-ignored",
@@ -2616,11 +2675,28 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-source-managed-list-ignored",
         "a2a/gateway/project_recall.go",
-        ("(a.managedOK && slices.Contains(a.managed, key) || a.projectOK", "(a.projectOK"),
+        ("\t\ta.managed = keys\n", ""),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "check a cited repository against the project list alone, since the "
         "records come from there -- a record citing a managed repository's "
         "pull request is then dropped",
+    ),
+    Mutation(
+        "A3-project-source-ambiguous-ref-passes",
+        "a2a/gateway/project_recall.go",
+        ("\t\tdefault:\n\t\t\treturn projectSourceRepoAmbiguous\n", '\t\tdefault:\n\t\t\treturn ""\n'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count a ref that two listed repositories share, a GitHub and a GitLab "
+        "acme/app say, since either could be the one cited -- the record may "
+        "come from the one the planner can't read",
+    ),
+    Mutation(
+        "A3-project-source-one-key-per-path-ignored",
+        "a2a/gateway/project_recall.go",
+        ("if memory.RepoKeyPath(key) == path && !slices.Contains(seen, key) {", "if memory.RepoKeyPath(key) == path && len(seen) == 0 {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "stop at the first listed repository with the path -- a second one on "
+        "another forge then goes unseen, and an ambiguous ref counts",
     ),
     Mutation(
         "A3-project-source-unreadable-list-passes",
@@ -2636,11 +2712,130 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-list-read-leniently",
         "a2a/memory/project_query_client.go",
-        ("\treturn parseProjectReposStrict(raw, configuredGitHubHost())\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
+        ("\tslugs, err := parseProjectReposStrict(raw, host)\n", "\tslugs, _ := parseRepoStateEntries(raw)\n\tvar err error\n"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "read project_repos with the curator's parser, as the managed list is "
         "read -- bare names and untyped entries then count as visible, though "
         "the broker lets the planner read none of them",
+    ),
+    Mutation(
+        "A3-managed-list-read-leniently",
+        "a2a/memory/project_query_client.go",
+        ("\tkeys, err := parseManagedReposStrict(raw, host)\n", "\tkeys, _ := parseRepoStateEntries(raw)\n\tvar err error\n"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "keep the managed list on the curator's parser, since the operator "
+        "writes it -- a hand-edited value of bare names then counts as "
+        "managed, though the broker reads it as naming nothing",
+    ),
+    Mutation(
+        "A3-managed-key-another-forge-on-github",
+        "a2a/memory/broker_github_slug.go",
+        ('if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {',
+         'if !ok || host == "" || len(strings.Split(path, "/")) < githubRepoPathSegment {'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "key a github.com url typed gitlab under gitlab, as the broker does -- "
+        "no forge asks for that key, so the planner can't read the repository "
+        "the gateway counts",
+    ),
+    Mutation(
+        "A3-managed-key-github-on-enterprise",
+        "a2a/memory/broker_github_slug.go",
+        ("\t\t\tif installHost != githubCanonicalHost {\n\t\t\t\treturn \"\"\n\t\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "key a github.com managed entry on a GitHub Enterprise install, where "
+        "the broker skips every one",
+    ),
+    Mutation(
+        "A3-managed-key-unserved-forge-counted",
+        "a2a/memory/project_query_client.go",
+        ("\treturn slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil", "\treturn keys, nil"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count every managed key, whatever forge it names -- an entry typed "
+        "for a forge the install doesn't serve, or at a host its forge isn't "
+        "served at, counts, though the broker's gate matches it for nothing",
+    ),
+    Mutation(
+        "A3-ref-left-out-twin-ignored",
+        "a2a/gateway/project_recall.go",
+        ("\t\t\tif s.Matches(path) && !s.SameHost(host) {\n\t\t\t\treturn 2\n\t\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "admit a hostless ref on the one repository the gateway counts while "
+        "a second with its path sits on a list in a spelling it doesn't key, "
+        "or on a forge it doesn't count as served",
+    ),
+    Mutation(
+        "A3-ref-shadows-unread-as-read",
+        "a2a/gateway/project_recall.go",
+        ("\t\ta.managedOK, a.projectOK = false, false\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "read the lists as readable when their entries' shadows can't be "
+        "read, so a left-out twin goes unseen",
+    ),
+    Mutation(
+        "A3-ref-shadows-skip-entries",
+        "a2a/memory/repo_shadows.go",
+        ("\t\t\tout = append(out, repoShadow(e.repoType, e.url, host))\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "give no list entry a shadow, so no left-out twin makes a ref ambiguous",
+    ),
+    Mutation(
+        "A3-managed-key-decoded-host-not-ascii",
+        "a2a/memory/broker_github_slug.go",
+        ("\t\tif !isASCII(u.Hostname()) {\n\t\t\treturn \"\", \"\", false\n\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "key a url whose host is a percent-escape of non-ASCII letters, which "
+        "url.Parse decodes and lower-cases to github.com while the broker "
+        "keys the escaped text",
+    ),
+    Mutation(
+        "A3-project-list-without-github-counted",
+        "a2a/memory/project_query_client.go",
+        ("\tif !served[githubRepoType+\":\"+githubCanonicalHost] {\n\t\treturn nil, nil\n\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count the project list while the broker serves no GitHub at "
+        "github.com, where it lets the planner read none of it",
+    ),
+    Mutation(
+        "A3-served-forges-unreadable-read-as-absent",
+        "a2a/memory/served_forges.go",
+        ("\t\tif errors.Is(err, fs.ErrNotExist) {\n", "\t\tif err != nil {\n"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "read a served_forges value that can't be read as no key -- the "
+        "gateway then counts GitHub at the install's host on a guess, rather "
+        "than refusing every repository source",
+    ),
+    Mutation(
+        "A3-served-forges-shape-ignored",
+        "a2a/memory/served_forges.go",
+        ("\t\tif !servedForgeRE.MatchString(entry) {\n\t\t\treturn nil, errServedForgesShape\n\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "take any string in served_forges as a forge -- a hand-edited value "
+        "outside the operator's shape is then read, not refused",
+    ),
+    Mutation(
+        "A3-served-forges-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateServedForgesKey, Path: gitopsStateServedForgesKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "leave served_forges out of the gateway's mount -- the gateway then "
+        "counts GitHub alone, and no other forge's repository attaches",
+    ),
+    Mutation(
+        "A3-served-forges-admin-edit-kept",
+        "k8s-operator/internal/controller/platformagent_controller.go",
+        ("present != wantForgesPresent || haveForges != wantForges {", "present != wantForgesPresent {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "keep an administrator's edit of served_forges -- a widened list then "
+        "counts repositories of forges the broker isn't handed",
+    ),
+    Mutation(
+        "A3-served-forges-from-another-source",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("return servedForgesJSON(brokerForges(agent)), true", "return servedForgesJSON(nil), true"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "write served_forges from something other than the broker's forge "
+        "configuration -- the gateway then counts by a list the broker "
+        "doesn't build from",
     ),
     Mutation(
         "A3-project-list-ignores-type",
@@ -2842,10 +3037,10 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         (" and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          " and not report_upgrade_readiness_watch_permits(task, self.command, self.path):\n"),
-        "test_A3_a_builtin_scheduled_run_on_a_listed_profile_reads_the_whole_findings_queue",
+        "test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue",
         "hold a report credential to the audit-report routes and the listed "
-        "version-control reads again -- a built-in scheduled run on a listed "
-        "profile then gets no findings read",
+        "version-control reads again -- a built-in scheduled run of a listed "
+        "pair then gets no findings read",
     ),
     Mutation(
         "A3-findings-read-any-trigger-origin",
@@ -2879,8 +3074,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-rule-skipped-with-no-task",
         "agents/platform/scripts/credential_proxy.py",
-        ("        rule = findings_read_permitted(role, task, self.findings_read_profiles)\n",
-         "        rule = findings_read_permitted(role, task, self.findings_read_profiles) if task is not None else None\n"),
+        ("        rule = findings_read_permitted(role, task, self.findings_read_pairs)\n",
+         "        rule = findings_read_permitted(role, task, self.findings_read_pairs) if task is not None else None\n"),
         "test_A3_a_profile_caller_with_no_task_credential_reads_no_findings",
         "ask the rule only for a caller with a task, since the rule reads the "
         "task's claims -- a request with no credential header then goes to the "
@@ -2928,17 +3123,17 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-by-the-report-list",
         "agents/platform/scripts/credential_proxy.py",
-        ("        rule = findings_read_permitted(role, task, self.findings_read_profiles)\n",
+        ("        rule = findings_read_permitted(role, task, self.findings_read_pairs)\n",
          "        rule = findings_read_permitted(role, task, self.report_profiles)\n"),
-        "test_A3_a_profile_off_the_findings_read_list_reads_no_findings",
+        "test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue",
         "read the report list for the findings read too, since both name "
-        "profiles -- each profile of the report list then reads the queue on "
-        "an install that names no profile for it",
+        "profiles -- the pairs of the read allowlist are then not read, and "
+        "a list of plain profile names gives the listed pair no read",
     ),
     Mutation(
         "A3-findings-read-any-profile",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if not _report_profile_permitted(getattr(task, \"profile\", None), allowlist):\n        return RULE_FINDINGS_PROFILE\n",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_PROFILE\n",
          ""),
         "test_A3_an_unset_or_empty_findings_read_list_admits_no_read",
         "let each built-in scheduled run read the queue, since its trigger is "
@@ -2946,14 +3141,54 @@ MUTATIONS: list[Mutation] = [
         "each profile",
     ),
     Mutation(
+        "A3-findings-read-by-the-profile-of-the-pair",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist}:\n"),
+        "test_A3_a_listed_profile_on_another_stream_reads_no_findings",
+        "ask only for the profile of an entry, as the list of plain profile "
+        "names did -- each other built-in schedule of a listed profile, the "
+        "canary of a listed stream among them, then reads the whole queue",
+    ),
+    Mutation(
+        "A3-findings-read-by-the-stream-of-the-pair",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
+         "    if not isinstance(profile, str) or not profile or stream not in {listed for _, listed in allowlist}:\n"),
+        "test_A3_a_profile_off_the_findings_read_list_reads_no_findings",
+        "ask only for the stream of an entry, since a stream is the name of "
+        "one built-in schedule -- a run with that stream on a profile that "
+        "the list does not name then reads the whole queue",
+    ),
+    Mutation(
+        "A3-findings-read-by-the-two-parts-apart",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist} or stream not in {listed for _, listed in allowlist}:\n"),
+        "test_A3_a_listed_profile_on_another_stream_reads_no_findings",
+        "ask for the profile in one entry and for the stream in one entry, "
+        "each alone -- a listed profile then reads on the stream that the "
+        "list names for another profile",
+    ),
+    Mutation(
         "A3-findings-read-list-keeps-a-bad-name",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > FINDINGS_PROFILE_NAME_MAX:\n",
+        ("        if (\n            not re.fullmatch(_REPORT_AUDIT_ID, profile)\n            or len(profile) > FINDINGS_PROFILE_NAME_MAX\n"
+         "            or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n            or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n        ):\n",
          "        if False:\n"),
         "test_A3_an_unset_or_empty_findings_read_list_admits_no_read",
-        "keep each name of the setting as it is -- the broker's parse is then "
-        "not the parse of the report list, and a name that is no DNS-1123 "
-        "label stays in the allowlist",
+        "keep each entry of the setting as it is -- a profile or a stream "
+        "that is no DNS-1123 label then stays in the allowlist",
+    ),
+    Mutation(
+        "A3-findings-read-list-takes-a-plain-profile-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n",
+         "            or (stream and not re.fullmatch(_REPORT_AUDIT_ID, stream))\n"),
+        "test_A3_a_findings_read_list_entry_that_is_no_pair_gives_no_read",
+        "take an entry with no stream, so that a list of plain profile names "
+        "still parses -- a plain profile name then stays in the allowlist as "
+        "an entry of its own, with no warning",
     ),
     Mutation(
         "A3-findings-read-for-a-namespace-credential",
@@ -4633,8 +4868,8 @@ MUTATIONS: list[Mutation] = [
         # Indented to pin the sandbox environment the test reads. The
         # unindented spelling occurs first, in `_GIT_PROBE_ENVIRONMENT`,
         # and a one-shot replace aimed there proves nothing.
-        ('            "KUBECTL_KUBERC": "false",',
-         '            "KUBECTL_KUBERC_UNUSED": "false",'),
+        ('            "KUBERC": "off",',
+         '            "KUBERC_UNUSED": "off",'),
         "test_A3_default_path_kuberc_is_disabled",
         "rename the env var while 'tidying', leaving the default-path kuberc "
         "feature on and the protection resting on mount geometry alone",
@@ -8539,6 +8774,35 @@ Mutation(
         "post the refusal and let the turn carry on, since the person was told "
         "-- the non-owner's text then reaches the agent and the owner's "
         "transcript",
+    ),
+    Mutation(
+        "A3-web-console-bus-peer-always",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\tif in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == \"\" {\n\t\treturn networkingv1.NetworkPolicyPeer{}, false",
+         "\tif in == nil || in.Console == nil || in.Console.WebConsoleBus == nil {\n\t\treturn networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{\"app.kubernetes.io/name\": webConsolePodName}}}, true"),
+        "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
+        "admit the web console always, since its identity's grants bound it "
+        "anyway -- every install then opens a network path into the bus for "
+        "any pod labelled web-console",
+    ),
+    Mutation(
+        "A3-web-console-door-takes-any-result",
+        "a2a/cmd/web-console/consoledoor.go",
+        ("\t\tcase f.Kind == consoleFrameKindResult && f.InReplyTo == messageID:\n",
+         "\t\tcase f.Kind == consoleFrameKindResult:\n"),
+        "test_A3_a_door_turn_ends_only_on_a_frame_that_names_its_own",
+        "take the first result frame on the reply subject, since the subject "
+        "is this turn's -- the gateway mirrors the conversation's output to "
+        "it, so an earlier turn's answer is shown as this one's",
+    ),
+    Mutation(
+        "A3-web-console-bus-peer-any-instance",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\t\tlabelInstance: in.Console.WebConsoleBus.Instance,\n", ""),
+        "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
+        "select the web console by name alone, since the release is the only "
+        "one -- another workload labelled web-console in the namespace then "
+        "reaches the bus",
     ),
     Mutation(
         "A3-console-reply-subject-any-segment",

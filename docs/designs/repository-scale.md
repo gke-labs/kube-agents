@@ -203,7 +203,9 @@ one token-minter policy per managed or context repository into one ConfigMap, ab
 for a managed one and less for a context one, and a ConfigMap cannot pass 1 MiB. That is reached
 near 950 managed repositories, and at 800 the ConfigMap is about 860 KiB. The figures depend on
 name lengths, so they are estimates. Forges with a stored token have no minter and no such
-object. Going past 800 means splitting the minter's policies, and is later work.
+object. The operator now spreads the minter's policies across nine ConfigMaps (#9647), which holds
+about 10,000 repositories, so this limit no longer sits near 950; 800 stays the cap for the other
+reasons here.
 
 A second size limit sits in the web console and is removed by this design for the default setup. The
 console is given the declared list as one environment variable, `GITOPS_REPOS`, and Linux refuses to
@@ -1863,6 +1865,33 @@ the summary, and `line` explains it. An older sandbox with a newer agent prints 
 refuses `--all-repositories` as an unknown argument. The Cluster Agent runs the same script and
 its instructions do not mention `searched_repos`; `line` explains the count there too.
 
+**API deprecation scan.** `api_deprecation_scan.py` prints a Markdown report with one section for
+each source: a managed repository when none is named, or each `--repo` and `--manifests-dir`. A
+clean section is a heading with the commit read and one `Clean:` line, about 170 bytes. The model
+reads the report and is told to carry each section's `repo manifests as of <sha>` line into its
+answer, so at 2,000 repositories both the report (about 339 KB) and the answer would carry 2,000
+lines that say nothing was found. Over 50 sources the report opens with a `## Sources` paragraph
+(sources scanned, how many need attention, how many scanned and clean) and prints a section only
+for a source that needs attention: a failed read, a hit, a source in which no Kubernetes
+document was read, because it holds no manifest file or only files with none (its
+"0 document(s) read" line stays in the text), or any line beyond the clean verdict
+(read in parts, the branch moved during the read, a part not read, a cap reached, a file skipped).
+The test for "quiet" is that the section is exactly the four lines of a plain clean section, so a
+line added to a section later makes that section an attention one without a change here. A clean
+report at 2,000 goes from about 339 KB to about 1.3 KB; a report in which every repository has a
+hit is as long as before (about 771 KB). The `--output` JSON is never shortened and names every
+source with the commit it was read at, which is what keeps a "clean" verdict checkable. The
+paragraph names that file and the flag for the agent; the skill text has the agent restate the
+counts in its reply in plain words, without the flag or the file path, since a reply carries
+neither. The exit code is unchanged.
+
+Upgrade order for the scan: the model runs the sandbox image's copy of the script and reads the
+agent image's skill text. A newer sandbox with an older agent prints the `## Sources` paragraph to
+a model whose skill text does not describe it; the paragraph says what it stands for and names the
+flag and the file. An older sandbox with a newer agent prints every section as before, and refuses
+`--all-repositories` as an unknown argument with exit 2, which the model reads as a usage error
+and can drop.
+
 **Left as they are.** `gitops_preflight.py` has its own step (the preflight printout above), and
 a program parses its `--list` lines. The fleet audit's `start` prints `context_repos`,
 `declared_intent_repos`, `declared_intent_searched`, `declared_intent_sources` and
@@ -2208,6 +2237,7 @@ all.
 broker's managed-repository check means, the minter's one-policy-per-repository model, and every
 job in section 3, each of which assumes a finite list it can walk. It is a design of its own, and
 nothing here blocks it: the budget and the batch verb are what such a list would need first.
+[`repository-group-selection.md`](repository-group-selection.md) is the draft of that design.
 
 ## 15. Open items for the build
 

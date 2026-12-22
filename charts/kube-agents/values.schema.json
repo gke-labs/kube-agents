@@ -2467,6 +2467,9 @@
                   "type": "string"
                 }
               }
+            },
+            "trustCABundleForCloudAPIRelay": {
+              "type": "boolean"
             }
           }
         },
@@ -3015,6 +3018,9 @@
       "additionalProperties": false,
       "properties": {
         "enabled": {
+          "type": "boolean"
+        },
+        "gatewayTurns": {
           "type": "boolean"
         },
         "environment": {
