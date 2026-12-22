@@ -167,7 +167,7 @@ class ApiServerClientsRefuseProxyTest(unittest.TestCase):
                     scope_publisher.KUBE_PORT_ENV: str(api.port),
                 }):
             answer = scope_publisher.read_previous("kube-agents", "pa-resolved-scope")
-        self.assertEqual((None, "7"), answer)
+        self.assertEqual((None, "7", None), answer)
         self.assertEqual([("GET", path, f"Bearer {OWN_TOKEN}")], api.seen)
         self.assertEqual(0, self.proxy.connections)
 

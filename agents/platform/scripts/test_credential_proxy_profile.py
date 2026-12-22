@@ -143,6 +143,7 @@ class KubectlConfinementTest(unittest.TestCase):
 
     def test_the_server_flag_is_refused(self):
         self.redirect_refused(["kubectl", "get", "pods", "--server", "https://10.0.0.1"], "--server")
+        self.redirect_refused(["kubectl", "get", "pods", "--proxy-url", "http://10.0.0.1:8080"], "--proxy-url")
         self.redirect_refused(["kubectl", "get", "pods", "-s", "https://10.0.0.1"], "-s")
         self.redirect_refused(["kubectl", "get", "pods", "-As", "https://10.0.0.1"], "-s")
 
@@ -2005,8 +2006,10 @@ class ProfileRouteTableTest(unittest.TestCase):
         # (schedule_tool), the Cloud API relay to PROFILE_API_RELAY_RULES
         # on the project of the task, the sa-role-watch reads to that
         # script's report credential (report_sa_role_watch_permits), and the
-        # findings read routes to the findings read rule
-        # (findings_read_permitted); every other route stays closed to the role.
+        # upgrade-readiness watch's reads to its own
+        # (report_upgrade_readiness_watch_permits), and the findings read routes
+        # to the findings read rule (findings_read_permitted); every other route
+        # stays closed to the role.
         reached = {
             "/v1/exec",
             credential_proxy.schedule_tool.SCHEDULE_ROUTE,
@@ -2016,6 +2019,7 @@ class ProfileRouteTableTest(unittest.TestCase):
             credential_proxy.FINDINGS_PREFIX,
             credential_proxy.API_RELAY_PREFIX,
             credential_proxy.SA_ROLE_WATCH_PREFIX,
+            credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:
             with self.subTest(prefix=prefix):
@@ -2395,7 +2399,58 @@ class ProfileVcsRouteTest(unittest.TestCase):
     def assert_ran(self, verb, status, body):
         self.assertEqual(200, status, body)
         self.assertEqual({"ok": verb}, body)
-        self.routes[verb].assert_called_once_with(self.payload_for(verb))
+        route = self.routes[verb]
+        route.assert_called_once()
+        self.assertEqual((self.payload_for(verb),), route.call_args.args)
+        # `clone` and a role-selected `snapshot` get one keyword more: the set
+        # of repository roles that the dispatch admits the caller for.
+        self.assertEqual({"held_to"} if verb in self.VERBS_WITH_A_SET_OF_ROLES else set(), set(route.call_args.kwargs))
+
+    VERBS_WITH_A_SET_OF_ROLES = frozenset({"clone", "snapshot"})
+
+    def test_the_dispatch_hands_clone_the_roles_that_it_admits_the_caller_for(self):
+        # Managed for each caller, and project for the planner's profile alone
+        # (project_read_refusal).
+        managed, with_project = frozenset({"managed"}), frozenset({"managed", "project"})
+        shell = _StubAuthenticator(
+            credential_proxy.Principal(workload="system:serviceaccount:ns:agent", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
+        )
+        for case, planner, authenticator, token, want in (
+            ("the planner's profile", "auditor", None, VALID["token"], with_project),
+            ("another profile", "planner", None, VALID["token"], managed),
+            ("a profile, no planner named", "", None, VALID["token"], managed),
+            ("the shell", "auditor", shell, None, managed),
+        ):
+            with self.subTest(case=case):
+                self.reset()
+                with mock.patch.object(CredentialProxyHandler, "planner_profile", planner):
+                    if authenticator is not None:
+                        with mock.patch.object(CredentialProxyHandler, "authenticator", authenticator):
+                            status, body = self.vcs_post("clone", token)
+                    else:
+                        status, body = self.vcs_post("clone", token)
+                self.assertEqual(200, status, body)
+                self.routes["clone"].assert_called_once_with(self.payload_for("clone"), held_to=want)
+
+    def test_the_dispatch_hands_a_role_selected_snapshot_each_role_but_project(self):
+        shell = _StubAuthenticator(
+            credential_proxy.Principal(workload="system:serviceaccount:ns:agent", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
+        )
+        no_role = credential_proxy.NullAuthenticator()
+        want = frozenset({"managed", "context", "unregistered"})
+        self.assertEqual(want, credential_proxy.ROLE_SELECTED_SNAPSHOT_ROLES)
+        for case, authenticator in (("the shell", shell), ("a caller with no role", no_role)):
+            with self.subTest(case=case):
+                self.reset()
+                with mock.patch.object(CredentialProxyHandler, "authenticator", authenticator):
+                    status, body = self.vcs_post("snapshot", None)
+                self.assertEqual(200, status, body)
+                self.routes["snapshot"].assert_called_once_with(self.payload_for("snapshot"), held_to=want)
+                # The set holds no role that the project gate answers for: the
+                # gate admits no caller of a role-selected `snapshot`.
+                role = authenticator.authenticate({}).role
+                for planner in ("", "auditor"):
+                    self.assertIsNotNone(credential_proxy.project_read_refusal(role, None, planner, "snapshot"))
 
     def assert_permit_refused(self, verb, status, body):
         self.assertEqual(403, status, body)

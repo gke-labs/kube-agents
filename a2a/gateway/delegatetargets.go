@@ -10,7 +10,7 @@ import (
 
 // platformTargetDescription is how a session's delegate tool describes the
 // platform agent. It has no card on DIRECTORY, so the gateway words it.
-const platformTargetDescription = "the platform agent, which can read and act across the fleet"
+const platformTargetDescription = "the platform agent: fleet-wide reads and changes, alert history, first-run onboarding report, fleet-audit reports, curated runbooks, and upgrade readiness"
 
 // profileLister is what delegateTargets reads the profiles from: every card
 // the gateway holds, in name order. The profile directory serves it from the
@@ -320,7 +320,9 @@ func (g *Gateway) offeredScripts(rec *SessionRecord, parent TaskRef, c lib.Agent
 // task started from a turn (startTaskWith) and a scheduled run
 // (publishTriggerRun) read it, so they carry the same list. Beside it goes
 // the scopeClusters part, one page of the clusters a `cluster` child would
-// be accepted for (profileScopeClusters), under the same gate.
+// be accepted for (profileScopeClusters), under the same gate, and with the
+// page the scopeClusterSet part, the same scope's per-project cluster set
+// (scopeClusterSetParts).
 func (g *Gateway) profileTargetsParts(rec *SessionRecord, parent TaskRef, taskID string) []lib.Part {
 	parts, _ := g.profileTargetsPartsWithPage(rec, parent, taskID)
 	return parts
@@ -348,12 +350,12 @@ func (g *Gateway) profileTargetsPartsWithPage(rec *SessionRecord, parent TaskRef
 		g.log.Warn("delegate targets not attached to a profile task; its delegate tool falls back to platform", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
 		return nil, nil
 	}
-	page := g.profileScopeClusters(parent, taskID)
-	clusters := g.scopeClustersParts(page, taskID, parent.CorrelationID)
+	view := g.profileScopeView(parent, taskID)
+	clusters := g.scopeViewParts(view, parent, taskID)
 	if len(clusters) == 0 {
 		return []lib.Part{part}, nil
 	}
-	return append([]lib.Part{part}, clusters...), &page
+	return append([]lib.Part{part}, clusters...), &view.page
 }
 
 // offersAnotherProfile reports whether t lists a profile other than self.

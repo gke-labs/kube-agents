@@ -114,9 +114,10 @@ const delegatePlatform = "platform"
 func validateDelegate(req lib.DelegateRequest) string {
 	switch {
 	case req.Script != "":
-		// A script child (#8282) is a script run's to ask for, and a script
-		// run has no turn here: every request this adapter takes is a
-		// model's, which names an agent and text, never a script.
+		// A script child (#8282) is a script run's to ask for, on the
+		// script's own socket (scriptdelegate.go). Every request on this
+		// one is a model turn's, which names an agent and text, never a
+		// script.
 		return refuseDelegateScript
 	case strings.TrimSpace(req.Addressee) == "":
 		return "addressee is required"
@@ -174,22 +175,10 @@ func validateDelegateFor(req lib.DelegateRequest, width int) string {
 }
 
 // delegatedTo is how a published request reads in the turn's reply and
-// result: the addressee for one child, the count and the distinct addressees
-// for a batch.
+// result (lib.DelegateRequest.HandOffLine): the gateway matches that exact
+// text to hold back the bare hand-off line (#8908).
 func delegatedTo(req lib.DelegateRequest) string {
-	entries := req.Entries()
-	// The addressee as the gateway dispatches it, trimmed: the gateway
-	// matches this exact text to hold back the bare hand-off line (#8908).
-	if len(entries) == 1 {
-		return "delegated to " + strings.TrimSpace(entries[0].Addressee)
-	}
-	var names []string
-	for _, e := range entries {
-		if name := strings.TrimSpace(e.Addressee); !slices.Contains(names, name) {
-			names = append(names, name)
-		}
-	}
-	return fmt.Sprintf("delegated %d tasks to %s", len(entries), strings.Join(names, ", "))
+	return req.HandOffLine()
 }
 
 // taskSocketSuffixBytes is the random part of a reused pod's per-turn
