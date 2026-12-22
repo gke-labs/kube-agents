@@ -1195,7 +1195,7 @@ can't be read, gets an empty page with a known `count` of 0.
 
 **Scope cluster set.** Beside the `scopeClusters` page, and only where the page goes (the same
 parents, from the same build), the gateway attaches
-`{"scopeClusterSet": {"unknown"?, "projects": [{"project", "at"?, "complete", "clusters": [[location, name], …]}, …], "notCarried"?: [project, …]}}`:
+`{"scopeClusterSet": {"unknown"?, "projects": [{"project", "at"?, "complete", "clusters": [[location, name], …], "excluded"?: [[location, name], …]}, …], "notCarried"?: [project, …]}}`:
 the whole cluster set of each project the scope admits for that parent, for a split audit's merge
 to judge the checks that need every cluster of a project (#10284). It reads nothing the page doesn't.
 
@@ -1210,7 +1210,8 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
         "clusters": [
           ["us-central1-a", "prod"],
           ["us-east1", "web"]
-        ]
+        ],
+        "excluded": [["us-west1", "legacy"]]
       },
       {
         "project": "team-b",
@@ -1230,6 +1231,13 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   as on the page. `at` is the listing's own stamp in the publisher's time format
   (`2006-01-02T15:04:05Z`). An entry whose `at` isn't exactly that (fractional seconds, say) is
   listed as though no listing carried it, so one bad entry never costs the whole set.
+- `excluded` names, as `[location, name]` pairs in order, the clusters of the listing that
+  `exclude.clusters` dropped from that project and the parent's scope holds. It is omitted when
+  there are none. A dropped cluster leaves the project `complete`, so a reader that judges objects
+  any cluster of the project may own (an orphaned load balancer, say) reads `excluded` to know
+  that the listed clusters aren't all of them. `cluster_set.py` refuses such a project by default
+  (`excluded_ok`). A listed cluster that `exclude.clusters` names but that isn't a subject token
+  can't be named here, so its project is not `complete`.
 - `complete` is true only when all of these hold: the publisher's entry says `complete: true` with
   no `missingLocations` (#10388), its `at` is within the resolved scope's freshness bound and not
   ahead of the gateway's clock past the skew allowed, and the parent's scope holds the whole project
@@ -1252,15 +1260,22 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   projects with a listing are listed, so `unknown` there means the set of projects is open, not that
   no project's clusters are known.
 - Names are DNS-1123 labels, projects are unique, a project lists a cluster at most once, and
-  `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
-  decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).
-  Older readers select their parts by key, so they skip it.
+  `complete` or a non-empty `clusters` needs an `at`. The same holds for `excluded`: DNS-1123
+  pairs, each at most once, none also in the project's `clusters`, a non-empty list needs an
+  `at`, and at most 1,024 pairs in all (`ScopeClusterSetMaxExcluded`); a project that would pass
+  that cap goes to `notCarried`. A reader refuses a value past 256 KiB before decoding it, and
+  refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`). Older readers
+  select their parts by key, so they skip it. A Go reader built before `excluded` decodes a set
+  carrying it and ignores the field, as `encoding/json` ignores any key a struct doesn't name. A
+  `cluster_set.py` from before `excluded` refuses any key it doesn't know, so it reads a set
+  carrying `excluded` as no set, and its merge makes no claim the set would back.
 - **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** A split merge reads it through
   `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` (`cluster_set.py`). The security-patch merge
   (`patch_readiness.py --merge-records`) does: it judges `fleet-spread` and names the fleet's
   notification topic only when the set names no project the run doesn't and covers every project of
   the run with a good record (collected, or out of scope) from each listed cluster, and otherwise
-  leaves `fleet-spread` unevaluated with the reason. The other
+  leaves `fleet-spread` unevaluated with the reason. A project's `excluded` clusters don't count
+  against it (`excluded_ok`): its sweep drops them too. The other
   merges take it in a later step. See "Declared-part files" below.
 
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
