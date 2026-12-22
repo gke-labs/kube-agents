@@ -2068,9 +2068,9 @@ merged over it, per key, as resolveCredentialProxyResources does in the operator
 carries replaces that number, a key it omits keeps footprint.yaml's -- with the exceptions below. The first
 follows the API server rather than the operator. The operator renders a CPU and a
 memory request explicitly, so an override that raises only the limit leaves the request where
-the operator put it. It renders no ephemeral-storage request at all: the 8Gi request in
-footprint.yaml is the API server defaulting an absent request to the limit
-(scripts/generate_chart_footprint.py models the same rule), and that defaulting follows the
+the operator put it. It renders the ephemeral-storage request equal to the limit: the 8Gi
+request in footprint.yaml is that limit (scripts/generate_chart_footprint.py counts an absent
+request at the limit, the same figure), and the request follows the
 override's limit, so `limits: {ephemeral-storage: 10Gi}` alone is a 10Gi request too. Summing
 it at 8Gi would pass a quota the pod is then refused on. kube-agents.workloadResources
 applies the request-follows-limit rule to every key, which is right for a chart workload
@@ -2225,7 +2225,7 @@ default output cap, 544Mi (k8s-operator/internal/controller/credential_proxy_man
 tests/test_credential_proxy_sizing_parity.py holds them equal, the floor to the operator's and
 the broker's declared copies; each side's own test holds its copy to its formula. Change all
 sides together.
-The defaults carry no ephemeral-storage request because the operator renders none.
+The defaults carry no ephemeral-storage request because the operator renders it from the limit.
 autopilotRequests are the requests on GKE Autopilot (credentialProxyAutopilotCPURequest and
 credentialProxyAutopilotMemoryRequest), where the limits are clamped to the requests and only
 the request buys CPU; the quota preflight counts them where kube-agents.gkeAutopilot holds.
@@ -2778,8 +2778,8 @@ The credential proxy and the shell sandbox are the operator-rendered workloads o
         the defaults the operator then renders: under auto, a proxy request set alone
         between the small and the fleet limits renders and is refused at the small tier. An
         ephemeral-storage limit set alone is counted as a request of that size too: the
-        operator renders no ephemeral-storage request and the API server defaults it to
-        the limit. On GKE Autopilot the proxy's helper runs without an override too,
+        operator renders the ephemeral-storage request equal to the limit where the
+        override sets none. On GKE Autopilot the proxy's helper runs without an override too,
         because the operator requests more there than footprint.yaml records. The
         agent-api-auth sidecar has a sizing override too, but it is a
         container of the agent pod, so its delta is added to agentPod above rather than
