@@ -98,7 +98,8 @@ func crdDirWithTheHermesTeamsBackend(t *testing.T) (dir string, full map[string]
 // Against a real API server: two PlatformAgents are stored with backend
 // "hermes" under a CRD that still takes the value, then this release's CRD,
 // which takes "gateway" alone, is applied under them. The reconciler's pass
-// patches each stored object to "gateway" with a TeamsBackendMigrated Event:
+// patches each stored object to "gateway" with a TeamsBackendMigrated Event,
+// and changes no other field of the stored spec:
 // a live object, whose next pass goes on and adds the finalizer, and an
 // object on its way out, which the API server lets the pass patch while its
 // finalizer holds it. After the rewrite, an update that sets "hermes" again
@@ -129,6 +130,10 @@ func TestAStoredHermesTeamsBackendIsMigratedAcrossTheCRDUpgradeEnvtest(t *testin
 		}
 	}
 	newAgent := func(namespace, name string, finalizers ...string) *agentv1alpha1.PlatformAgent {
+		// Teams enabled, as an install on the retired backend has it, so a
+		// rewrite that touched another field of the block would show.
+		teams := teamsTestAgent(true).Spec.Integration.Teams
+		teams.Backend = teamsBackendRetired
 		return &agentv1alpha1.PlatformAgent{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Finalizers: finalizers},
 			Spec: agentv1alpha1.PlatformAgentSpec{
@@ -137,9 +142,7 @@ func TestAStoredHermesTeamsBackendIsMigratedAcrossTheCRDUpgradeEnvtest(t *testin
 					Location:    envtestHarnessLocation,
 					ClusterName: envtestHarnessCluster,
 				},
-				Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
-					Teams: &agentv1alpha1.TeamsSpec{Backend: teamsBackendRetired},
-				},
+				Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{Teams: teams},
 			},
 		}
 	}
@@ -216,12 +219,14 @@ func TestAStoredHermesTeamsBackendIsMigratedAcrossTheCRDUpgradeEnvtest(t *testin
 	}
 
 	// The object on its way out: the pass patches it and returns, with the
-	// finalizer still held.
+	// finalizer still held. No other field of the stored spec changes.
+	before := fetch(deleting)
 	pass(deleting, "first")
 	got := fetch(deleting)
 	if backend := storedTeamsBackend(got); backend != teamsBackendGateway {
 		t.Errorf("%s/%s: backend = %q after the first pass, want %q", deleting.Namespace, deleting.Name, backend, teamsBackendGateway)
 	}
+	assertOnlyTheTeamsBackendChanged(t, before, got)
 	if got.DeletionTimestamp == nil || !reflect.DeepEqual(got.Finalizers, []string{platformAgentFinalizer}) {
 		t.Errorf("%s/%s: deletion timestamp %v, finalizers %v after the first pass; want both still there", deleting.Namespace, deleting.Name, got.DeletionTimestamp, got.Finalizers)
 	}
@@ -231,10 +236,13 @@ func TestAStoredHermesTeamsBackendIsMigratedAcrossTheCRDUpgradeEnvtest(t *testin
 
 	// The live object: the first pass patches it, the second finds nothing
 	// to rewrite and goes on to add the finalizer.
+	before = fetch(live)
 	pass(live, "first")
-	if backend := storedTeamsBackend(fetch(live)); backend != teamsBackendGateway {
+	got = fetch(live)
+	if backend := storedTeamsBackend(got); backend != teamsBackendGateway {
 		t.Errorf("%s/%s: backend = %q after the first pass, want %q", live.Namespace, live.Name, backend, teamsBackendGateway)
 	}
+	assertOnlyTheTeamsBackendChanged(t, before, got)
 	if recorded := eventsWithReason(events, teamsBackendMigratedReason); len(recorded) != 1 {
 		t.Errorf("%s/%s: the first pass recorded %v, want one %s Event", live.Namespace, live.Name, recorded, teamsBackendMigratedReason)
 	}

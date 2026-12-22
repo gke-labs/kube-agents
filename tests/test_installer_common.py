@@ -6686,8 +6686,8 @@ class TeamsBackendHermesRefusalTest(unittest.TestCase):
                 self.assertEqual(self.console_args_seen, [console_text])
 
     def test_a_tf_cli_args_console_that_is_set_already_stays_in_front(self):
-        # Console reads the variable from left to right, so a later -var wins,
-        # as the apply's own words win over TF_CLI_ARGS.
+        # Console reads the variable from left to right, so a later -var in it
+        # wins over an earlier one.
         proc, calls = self._terraform(stdout="gateway\n", apply_args="-var b=2", console_args="-var a=1")
         self.assertEqual(proc.stdout.splitlines()[-1], "rc=0", proc.stdout + proc.stderr)
         self.assertEqual(calls, [["/composition", "teams-backend"]])
@@ -6706,7 +6706,7 @@ class TeamsBackendHermesRefusalTest(unittest.TestCase):
             [
                 "ERROR: Could not read the Terraform variable extra_helm_values, so no CRD was applied: "
                 "TF_CLI_ARGS_apply does not split into shell words (No closing quotation).",
-                "INFO: Fix the quotes in TF_CLI_ARGS_apply and run again.",
+                "INFO: Fix the quotes or the last backslash in TF_CLI_ARGS_apply and run again.",
                 "rc=1",
             ],
             out,

@@ -1418,18 +1418,18 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.recordIntegrationWarnings(instance)
 	}
 	r.recordRetiredBridgeExecutor(instance)
-	// 0a. Move a stored spec.integration.teams.backend "hermes" to "gateway"
-	// (teams_backend_migration.go), in front of every write of the object's
-	// spec or metadata in the pass, also for an object on its way out: on
-	// Kubernetes 1.29 the API server refuses each such write, the finalizer
-	// removal below included, while the object holds the retired value.
-	if migrated, err := r.migrateRetiredTeamsBackend(ctx, instance); err != nil || migrated {
-		return ctrl.Result{}, err
-	}
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
 		r.forgetA2ABusWalk(instance)
 		r.forgetParked(instance.UID)
+		// Move a stored spec.integration.teams.backend "hermes" to "gateway"
+		// (teams_backend_migration.go) in front of handleDeletion: on
+		// Kubernetes 1.29 the API server refuses each write of the object's
+		// spec or metadata, the finalizer removal included, while the object
+		// holds the retired value.
+		if migrated, err := r.migrateRetiredTeamsBackend(ctx, instance); err != nil || migrated {
+			return ctrl.Result{}, err
+		}
 		return r.handleDeletion(ctx, instance)
 	}
 
@@ -1445,7 +1445,17 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	// 1b. Move a stored spec.mode "today" to "next" (mode_migration.go). The
+	// 1b. Move a stored spec.integration.teams.backend "hermes" to "gateway"
+	// (teams_backend_migration.go), for a live object. Behind the hold step,
+	// which stays first: this step can fail. In front of every write of the
+	// object's spec or metadata in the pass (1a writes a ConfigMap): on
+	// Kubernetes 1.29 the API server refuses each such write while the
+	// object holds the retired value.
+	if migrated, err := r.migrateRetiredTeamsBackend(ctx, instance); err != nil || migrated {
+		return ctrl.Result{}, err
+	}
+
+	// 1c. Move a stored spec.mode "today" to "next" (mode_migration.go). The
 	// render below does not read the field; this keeps the object truthful.
 	if migrated, err := r.migrateRetiredMode(ctx, instance); err != nil || migrated {
 		return ctrl.Result{}, err

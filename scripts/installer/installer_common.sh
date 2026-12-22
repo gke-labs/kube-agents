@@ -3960,7 +3960,7 @@ import sys
 
 PATH_SEPARATOR = "."
 
-node = json.load(sys.stdin)
+node = json.loads(sys.stdin.buffer.read())
 for key in sys.argv[1].split(PATH_SEPARATOR):
     node = node.get(key) if isinstance(node, dict) else None
 print(node if isinstance(node, str) else "")
@@ -3986,7 +3986,8 @@ print(node if isinstance(node, str) else "")
 # So the -var and -var-file words of that variable (-var=..., -var <value>,
 # -var-file=..., -var-file <path>, with one dash or two) go to the read in
 # TF_CLI_ARGS_console, in their order, behind any text that variable already
-# holds: console reads it behind TF_CLI_ARGS, as the apply reads its own. In
+# holds. Terraform puts the words of TF_CLI_ARGS behind a command's own, for
+# console as for the apply, so a -var in TF_CLI_ARGS wins in both. In
 # the environment and not on a command line, because a -var value can hold a
 # credential. Each word is written in single quotes, which Terraform's word
 # splitter reads back as it stands. No other word of TF_CLI_ARGS_apply goes
@@ -3996,7 +3997,7 @@ print(node if isinstance(node, str) else "")
 # splits it with Python's shlex, which gives the same words for plain words,
 # single quotes, double quotes and \" inside double quotes. It differs for a
 # backslash in front of another character inside double quotes (Terraform
-# drops the backslash, shlex keeps it) and for an unquoted backtick, $(, ;,
+# drops the backslash, shlex keeps it) and for an unquoted backtick, (, ), ;,
 # &, |, < or >: such a text can make this read fail, or answer for another
 # value than the apply gets.
 #
@@ -4052,7 +4053,7 @@ for word in words:
 sys.stdout.write(WORD_SEPARATOR.join(quoted(word) for word in kept))
 ' 2>"$err_file")"; then
     print_error "Could not read the Terraform variable extra_helm_values, so no CRD was applied: TF_CLI_ARGS_apply does not split into shell words ($(tr '\n' ' ' <"$err_file" | sed 's/[[:space:]]*$//'))."
-    print_info "Fix the quotes in TF_CLI_ARGS_apply and run again."
+    print_info "Fix the quotes or the last backslash in TF_CLI_ARGS_apply and run again."
     rm -f "$err_file"
     return 1
   fi

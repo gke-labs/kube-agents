@@ -4205,7 +4205,7 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		"GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS",
 	} {
 		if strings.Contains(env, key+"=") {
-			t.Errorf("%s is pinned for a platform Hermes does not run:\n%s", key, env)
+			t.Errorf("%s is pinned in the managed .env:\n%s", key, env)
 		}
 	}
 	if got, ok := managedEnvValue(env, teamsRelayURLEnvVar); !ok || got != "" {
@@ -4218,9 +4218,7 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		}
 	}
 
-	// A deployment with no chat integration pins no other PLATFORM key — an agent with no chat
-	// integration has no platform credential worth freezing, and a pin invented for one
-	// would only be a key the agent is refused permission to set. What survives is the
+	// A deployment with no chat integration pins no other PLATFORM key. What survives is the
 	// fifteen unconditional pins, none of which is about chat: the loopback bearer (see
 	// the next test), the PVC's directory mode, the mode pin (always next), the three
 	// earned-autonomy switches, the scope path, the resolved scope's path, the empty

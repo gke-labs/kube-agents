@@ -94,7 +94,7 @@
 #
 # `teams-backend` prints one line: the value the resolved extra_helm_values
 # gives the chart's platformAgent.integration.teams.backend, empty when it
-# gives none. It reads the configuration and the variables, needs no state
+# gives none. It reads the configuration and the variables, makes no state
 # bucket and changes no resource. upgrade.sh asks it before a full upgrade
 # applies the new CRDs, with the -var and -var-file words of
 # TF_CLI_ARGS_apply in TF_CLI_ARGS_console.

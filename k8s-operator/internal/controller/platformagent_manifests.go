@@ -1047,9 +1047,7 @@ func renderManagedEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins
 	add(teamsRelayURLEnvVar, "")
 
 	// Google Chat, Slack and Teams have no other pin: the A2A gateway is their
-	// one consumer, so the Hermes google_chat, slack and teams platforms
-	// never run (a2aChatArmed, a2aSlackArmed, a2aTeamsArmed), and another pin
-	// would pin a platform that does not run.
+	// one consumer (a2aChatArmed, a2aSlackArmed, a2aTeamsArmed).
 	return strings.Join(lines, "\n") + "\n"
 }
 

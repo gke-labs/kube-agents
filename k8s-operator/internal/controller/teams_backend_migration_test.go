@@ -23,6 +23,8 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -40,6 +42,9 @@ const (
 	// The names platformAgentWrites records a write of the PlatformAgent under.
 	teamsMigrationWriteUpdate      = "update"
 	teamsMigrationWritePatchPrefix = "patch "
+	// The whole patch of the rewrite, as a literal: a patch that sets one
+	// more field is another text.
+	teamsMigrationPatchJSON = `{"spec":{"integration":{"teams":{"backend":"gateway"}}}}`
 	// The buffer of the fake recorder: more than the Events of any pass
 	// here, since a full buffer blocks the pass.
 	teamsMigrationEventBuffer = 64
@@ -185,12 +190,28 @@ func teamsMigrationPass(t *testing.T, r *PlatformAgentReconciler, agent *agentv1
 	}
 }
 
-// A stored "hermes" is patched to "gateway" with one Normal Event. A second
-// call on the patched object makes no patch and no second Event.
+// assertOnlyTheTeamsBackendChanged fails unless the spec of after is the spec
+// of before with spec.integration.teams.backend at "gateway" and no other
+// difference.
+func assertOnlyTheTeamsBackendChanged(t *testing.T, before, after *agentv1alpha1.PlatformAgent) {
+	t.Helper()
+	want := before.Spec.DeepCopy()
+	want.Integration.Teams.Backend = "gateway"
+	if !equality.Semantic.DeepEqual(*want, after.Spec) {
+		wantJSON, _ := json.Marshal(want)
+		gotJSON, _ := json.Marshal(after.Spec)
+		t.Errorf("the rewrite changed more than spec.integration.teams.backend:\nwant %s\ngot  %s", wantJSON, gotJSON)
+	}
+}
+
+// A stored "hermes" is patched to "gateway" with one Normal Event, and no
+// other field of the stored spec changes. A second call on the patched
+// object makes no patch and no second Event.
 func TestMigrateRetiredTeamsBackendPatchesAStoredHermesOnce(t *testing.T) {
 	agent := teamsBackendAgent(teamsBackendRetired)
 	writes := &platformAgentWrites{}
 	r, cl, events := teamsMigrationReconciler(agent, writes)
+	before := storedPlatformAgent(t, cl, agent)
 
 	migrated, err := r.migrateRetiredTeamsBackend(context.Background(), agent)
 	if err != nil || !migrated {
@@ -199,6 +220,7 @@ func TestMigrateRetiredTeamsBackendPatchesAStoredHermesOnce(t *testing.T) {
 	if got := storedTeamsBackend(storedPlatformAgent(t, cl, agent)); got != teamsBackendGateway {
 		t.Errorf("stored backend = %q after the rewrite, want %q", got, teamsBackendGateway)
 	}
+	assertOnlyTheTeamsBackendChanged(t, before, storedPlatformAgent(t, cl, agent))
 	got := eventsOf(events)
 	if len(got) != 1 || !strings.Contains(got[0], "Normal "+teamsBackendMigratedReason) || !strings.Contains(got[0], teamsBackendRetired) || !strings.Contains(got[0], teamsBackendGateway) {
 		t.Errorf("events = %v, want one Normal %s naming both values", got, teamsBackendMigratedReason)
@@ -212,7 +234,7 @@ func TestMigrateRetiredTeamsBackendPatchesAStoredHermesOnce(t *testing.T) {
 	if got := eventsOf(events); len(got) != 0 {
 		t.Errorf("the second call recorded %v, want no Event", got)
 	}
-	if want := []string{teamsMigrationWritePatchPrefix + teamsBackendMigrationPatch}; !reflect.DeepEqual(writes.writes, want) {
+	if want := []string{teamsMigrationWritePatchPrefix + teamsMigrationPatchJSON}; !reflect.DeepEqual(writes.writes, want) {
 		t.Errorf("writes of the PlatformAgent = %q, want %q", writes.writes, want)
 	}
 }
@@ -298,8 +320,7 @@ func TestMigrateRetiredTeamsBackendContinuesWhenAdmissionRefusesThePatch(t *test
 	}
 }
 
-// An error that is not an admission refusal is returned, with no Event, and
-// it stops the pass.
+// An error that is not an admission refusal is returned, with no Event.
 func TestMigrateRetiredTeamsBackendReturnsAnotherError(t *testing.T) {
 	agent := teamsBackendAgent(teamsBackendRetired)
 	scheme := setupScheme()
@@ -319,10 +340,41 @@ func TestMigrateRetiredTeamsBackendReturnsAnotherError(t *testing.T) {
 	if got := eventsOf(events); len(got) != 0 {
 		t.Errorf("events = %v, want none", got)
 	}
+}
+
+// For a live object the rewrite comes behind the hold step. When its patch
+// fails with an error that is not an admission refusal, the pass has written
+// the hold ConfigMap, and it returns the error in front of the finalizer add.
+func TestAFailedTeamsBackendRewriteDoesNotHoldBackTheHoldStep(t *testing.T) {
+	agent := teamsBackendAgent(teamsBackendRetired)
+	scheme := setupScheme()
+	unavailable := apierrors.NewServiceUnavailable("the API server is away")
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*agentv1alpha1.PlatformAgent); ok {
+				return unavailable
+			}
+			return fakeServerSideApplyInterceptors().Patch(ctx, cl, obj, patch, opts...)
+		},
+	}).Build()
+	events := record.NewFakeRecorder(teamsMigrationEventBuffer)
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: events}
+
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}); !apierrors.IsServiceUnavailable(err) {
-		t.Errorf("Reconcile = %v, want the patch's error", err)
+		t.Fatalf("Reconcile = %v, want the patch's error", err)
 	}
-	if stored := storedPlatformAgent(t, cl, agent); len(stored.Finalizers) != 0 {
+	hold := &corev1.ConfigMap{}
+	if err := cl.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: holdConfigMapName(agent)}, hold); err != nil {
+		t.Fatalf("the hold ConfigMap is not written when the rewrite fails: %v", err)
+	}
+	if _, ok := hold.Data[holdKey]; !ok {
+		t.Errorf("the hold ConfigMap has no %s: %v", holdKey, hold.Data)
+	}
+	stored := storedPlatformAgent(t, cl, agent)
+	if got := storedTeamsBackend(stored); got != teamsBackendRetired {
+		t.Errorf("stored backend = %q after the failed patch, want %q unchanged", got, teamsBackendRetired)
+	}
+	if len(stored.Finalizers) != 0 {
 		t.Errorf("finalizers = %v, want the pass to stop before it adds one", stored.Finalizers)
 	}
 }
@@ -332,7 +384,7 @@ func TestMigrateRetiredTeamsBackendReturnsAnotherError(t *testing.T) {
 // held back: the finalizer add on a live object, the finalizer removal on an
 // object on its way out.
 func TestTheTeamsBackendRewriteIsTheFirstWriteOfThePlatformAgentInAPass(t *testing.T) {
-	rewrite := teamsMigrationWritePatchPrefix + teamsBackendMigrationPatch
+	rewrite := teamsMigrationWritePatchPrefix + teamsMigrationPatchJSON
 	for name, agent := range map[string]*agentv1alpha1.PlatformAgent{
 		"a live object":            teamsBackendAgent(teamsBackendRetired),
 		"an object on its way out": deletingTeamsBackendAgent(),
@@ -411,7 +463,7 @@ func TestAnObjectOnItsWayOutIsRewrittenBeforeItsFinalizerGoes(t *testing.T) {
 		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(agent), &agentv1alpha1.PlatformAgent{}); !apierrors.IsNotFound(err) {
 			t.Errorf("the object is still there after the second pass: %v", err)
 		}
-		if want := []string{teamsMigrationWritePatchPrefix + teamsBackendMigrationPatch, teamsMigrationWriteUpdate}; !reflect.DeepEqual(writes.writes, want) {
+		if want := []string{teamsMigrationWritePatchPrefix + teamsMigrationPatchJSON, teamsMigrationWriteUpdate}; !reflect.DeepEqual(writes.writes, want) {
 			t.Errorf("writes of the PlatformAgent = %q, want %q", writes.writes, want)
 		}
 	})
@@ -485,7 +537,7 @@ func TestARetiredModeAndARetiredTeamsBackendAreBothRewritten(t *testing.T) {
 				}
 			}
 			want := []string{
-				teamsMigrationWritePatchPrefix + teamsBackendMigrationPatch,
+				teamsMigrationWritePatchPrefix + teamsMigrationPatchJSON,
 				teamsMigrationWritePatchPrefix + modeMigrationPatch,
 				teamsMigrationWriteUpdate,
 			}
