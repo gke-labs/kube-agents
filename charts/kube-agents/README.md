@@ -1011,17 +1011,18 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   a second `github` forge at another host, or one host for two providers,
   fails the render. A self-managed
   instance whose certificate a private CA signed (`gitlab` at a self-managed
-  host, `github` at a GitHub Enterprise Server host, or `gitea` over `https`)
-  also sets `caBundleRef`
+  host, `github` at a GitHub Enterprise Server host, `https` `gitea`,
+  `bitbucket-datacenter`, or `azure-devops` at a self-hosted Azure DevOps Server
+  host) also sets `caBundleRef`
   (`name`, and an optional `key` that defaults to `ca.crt`): a Secret that
   holds the CA, which the broker trusts for that host only. On a GitHub
   Enterprise Server forge, the token minter also gets the CA, and it trusts
   the CA for all of its outbound calls (see the token minter guide). A Secret, so
   changing the CA needs the same rights as changing the token. It is for a
-  forge at a self-managed host, GitLab, GitHub Enterprise Server, or `https`
-  Gitea, never gitlab.com or github.com. With a `gitlab`, `gitea` or Bitbucket forge
+  forge at a self-managed host, never gitlab.com, github.com, bitbucket.org, or
+  dev.azure.com. With a `gitlab`, `gitea`, Bitbucket or `azure-devops` forge
   declared beside GitHub, a bare `owner/name` still works for a GitHub
-  repository that the install registered by URL. Name a GitLab, Gitea or Bitbucket repository, or
+  repository that the install registered by URL. Name a GitLab, Gitea, Bitbucket or Azure DevOps repository, or
   a GitHub repository that the install did not register, by its URL. Apply `crds/` before upgrading
   to a release that adds a provider, since `helm upgrade` does not update CRDs. A GitHub forge's
   `host` is a spelling of github.com (`github.com`, `www.github.com`,
