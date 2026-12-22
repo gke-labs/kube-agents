@@ -73,8 +73,6 @@ on:
       - "scripts/python_test_shards.py"
       - "scripts/python_test_durations.tsv"
       - "tags.env"
-      - "requirements-test.txt"
-      - "admin_console/requirements.txt"
       - ".python-version"
       - ".github/workflows/installer-tests-bash-floor.yml"
   push:
@@ -129,10 +127,12 @@ jobs:
         with:
           version: v4.2.3
 
-      - name: Install the third-party imports the modules under test need
-        run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements-test.txt
+      # The installer test files and their helpers import only `yaml` (pyyaml)
+      # outside the standard library; skip the rest of requirements-test.txt
+      # and the pip upgrade on this uncached macOS runner. pyyaml is unpinned
+      # in requirements-test.txt, matching the other workflows that install it.
+      - name: Install pyyaml
+        run: python3 -m pip install --disable-pip-version-check pyyaml
 
       - name: Put the system bash first on PATH and show its version
         shell: bash
@@ -146,4 +146,4 @@ jobs:
         run: |
           command -v bash
           bash --version | head -n 1
-          make test-python PYTHON_TEST_FILES="$INSTALLER_TEST_FILES"
+          make test-python PYTHON_TEST_FILES="$INSTALLER_TEST_FILES" PYTHON_TEST_IMPORTS=yaml
