@@ -400,6 +400,14 @@ func TestTriageQuoteBluntsAWhitespaceShapedTokenWhateverItsSeparator(t *testing.
 			t.Errorf("%+q: TriageQuote left %+q", in, b.String())
 		}
 	}
+	// A token whose own pattern holds a character the view drops is still
+	// caught as spelled.
+	spelled := []triageToken{{regexp.MustCompile(`(?i)<\|z\x{07}q\|>`), "[ZQ]"}}
+	var sb strings.Builder
+	triageQuoteWith(spelled, &sb, "x <|z\x07q|> y", 1000)
+	if !strings.Contains(sb.String(), "x [ZQ] y") {
+		t.Errorf("a token spelled with a dropped character was left: %+q", sb.String())
+	}
 	for _, in := range []string{"line1 <|zq|>\n\n\tline2", "line1 <|z\u0301q|>\n\n\tline2", "line1 <|zq|>\u0301\n\n\tline2"} {
 		var b strings.Builder
 		triageQuoteWith(placeholder, &b, in, 1000)
