@@ -3,11 +3,13 @@
     python3 -m unittest tests/test_replay_proxy_nonroot.py
 
 `examples/inference-replay/replay-proxy/Dockerfile` is published as a first-party
-release image (`replay-proxy`), while `.trivyignore.yaml` blankets `examples/**`
-and `k8s-operator/config/integrations/**` for unrelated sample manifests. This
-suite guards the Dockerfile and both `standalone-replay` Deployment manifests
-(the kustomize base and the standalone example) directly against drifting back
-to root execution or an unhardened `securityContext`.
+release image (`replay-proxy`), while `.trivyignore.yaml` still blankets
+`examples/**` and `k8s-operator/config/integrations/**` for the `KSV-*`
+manifest rules (`KSV-0014`, `KSV-0050`, `KSV-0118`) needed by unrelated sample
+manifests. This suite guards the Dockerfile (alongside Trivy `DS-0002`, which
+no longer exempts `examples/**`) and both `standalone-replay` Deployment
+manifests (the kustomize base and the standalone example) directly against
+drifting back to root execution or an unhardened `securityContext`.
 
 Each Dockerfile check also runs against mutated copies that break it, so a
 matcher that reads nothing cannot pass.
@@ -36,7 +38,13 @@ KUSTOMIZE_DEPLOYMENT = (
     / "deployment.yaml"
 )
 EXAMPLE_DEPLOYMENT = REPO_ROOT / "examples" / "inference-replay" / "deployment.yaml"
+TRIVYIGNORE_PATH = REPO_ROOT / ".trivyignore.yaml"
 DEPLOYMENT_MANIFESTS = (KUSTOMIZE_DEPLOYMENT, EXAMPLE_DEPLOYMENT)
+
+TRIVY_DS_0002_ID = "DS-0002"
+EXAMPLES_GLOB = "examples/**"
+PVC_VOLUME_KEY = "persistentVolumeClaim"
+EMPTY_DIR_VOLUME_KEY = "emptyDir"
 
 NONROOT_UID = 65532
 NONROOT_USER_SPEC = f"{NONROOT_UID}:{NONROOT_UID}"
@@ -190,6 +198,22 @@ class ReplayProxyDockerfileNonRootTest(unittest.TestCase):
     def test_dockerfile_runs_as_nonroot_and_hardened(self) -> None:
         self.assertEqual([], _dockerfile_problems(self.text))
 
+    def test_trivyignore_does_not_exempt_examples_from_ds0002(self) -> None:
+        config = yaml.safe_load(TRIVYIGNORE_PATH.read_text(encoding="utf-8"))
+        for rule in config.get("misconfigurations") or []:
+            if rule.get("id") != TRIVY_DS_0002_ID:
+                continue
+            paths = rule.get("paths") or []
+            self.assertNotIn(
+                EXAMPLES_GLOB,
+                paths,
+                f"{TRIVYIGNORE_PATH.name} {TRIVY_DS_0002_ID} must not blanket {EXAMPLES_GLOB}",
+            )
+            self.assertNotIn(
+                str(REPLAY_PROXY_DOCKERFILE.relative_to(REPO_ROOT)),
+                paths,
+            )
+
     def test_mutated_dockerfiles_are_caught(self) -> None:
         mutations = {
             "missing USER": self.text.replace(f"USER {NONROOT_USER_SPEC}\n", ""),
@@ -222,14 +246,18 @@ class ReplayProxyDeploymentSecurityContextTest(unittest.TestCase):
                 pod_spec = doc["spec"]["template"]["spec"]
                 self.assertEqual(EXPECTED_POD_SECURITY_CONTEXT, pod_spec.get("securityContext"))
 
-                containers = [
-                    c for c in pod_spec.get("containers") or [] if c.get("name") == CONTAINER_NAME
-                ]
+                all_containers = list(pod_spec.get("containers") or [])
+                init_containers = list(pod_spec.get("initContainers") or [])
+                for c in all_containers + init_containers:
+                    self.assertEqual(
+                        EXPECTED_CONTAINER_SECURITY_CONTEXT,
+                        c.get("securityContext"),
+                        f"container {c.get('name')!r} must declare hardened securityContext",
+                    )
+
+                containers = [c for c in all_containers if c.get("name") == CONTAINER_NAME]
                 self.assertEqual(1, len(containers), f"expected one container {CONTAINER_NAME!r}")
                 container = containers[0]
-                self.assertEqual(
-                    EXPECTED_CONTAINER_SECURITY_CONTEXT, container.get("securityContext")
-                )
 
                 ports = [p.get("containerPort") for p in container.get("ports") or []]
                 self.assertTrue(ports, "container declares no ports")
@@ -239,6 +267,25 @@ class ReplayProxyDeploymentSecurityContextTest(unittest.TestCase):
                 mounts = {m["mountPath"]: m for m in container.get("volumeMounts") or []}
                 self.assertIn(DATA_DIR, mounts)
                 self.assertFalse(mounts[DATA_DIR].get("readOnly", False))
+                volumes = {v["name"]: v for v in pod_spec.get("volumes") or []}
+                data_volume_name = mounts[DATA_DIR]["name"]
+                self.assertIn(
+                    data_volume_name,
+                    volumes,
+                    f"{DATA_DIR} mount references unknown volume {data_volume_name!r}",
+                )
+                data_volume = volumes[data_volume_name]
+                if PVC_VOLUME_KEY in data_volume:
+                    self.assertFalse(
+                        (data_volume[PVC_VOLUME_KEY] or {}).get("readOnly", False),
+                        f"{DATA_DIR} PVC volume {data_volume_name!r} must be writable",
+                    )
+                else:
+                    self.assertIn(
+                        EMPTY_DIR_VOLUME_KEY,
+                        data_volume,
+                        f"{DATA_DIR} volume {data_volume_name!r} must be a writable PVC or emptyDir",
+                    )
                 self.assertIn(MODE_MOUNT_PATH, mounts)
                 self.assertTrue(mounts[MODE_MOUNT_PATH].get("readOnly", False))
 
