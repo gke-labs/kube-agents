@@ -4588,7 +4588,7 @@ class RunRecord(ResolvedScope):
                                partial_scopes={stall_watch.scope_key(self.c, "storefront"): {"Gateway"}}, exempt_objects={(self.c, "storefront", "Gateway/x")})
         part = stall_watch.part_from_child(self.c, text)
         self.assertEqual(stall_watch.part_to_child_text(part), text)
-        for bad in ("[]", "{}", json.dumps({"v": 2}), json.dumps({"v": 1, "rows": []})):
+        for bad in ("[]", "{}", json.dumps({"v": 2}), json.dumps({"v": 1, "rows": {}}), json.dumps({"v": 1, "listing": "partial"})):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 stall_watch.part_from_child(self.c, bad)
 
@@ -4772,3 +4772,124 @@ class StallScanChild(unittest.TestCase):
     def test_a_script_parent_never_reads_a_cluster_for_an_exemption(self):
         with patch.object(stall_watch, "_record_mode", True), patch.object(stall_watch, "run_sandbox", side_effect=AssertionError("parent read a cluster")):
             self.assertFalse(stall_watch.object_exempt("/kc", "shop", "Deployment/web"))
+
+
+class ChildPartSize(unittest.TestCase):
+    """A child prints at most CHILD_PART_MAX_BYTES, under the worker's 64 KiB
+    output cap: each namespace once, then the listing dropped, then the
+    namespaces read cut from the end; every step holds rows."""
+
+    CID = stall_watch.cluster_id("proj", "c1", "us-central1")
+
+    @staticmethod
+    def name(i, width=63):
+        return f"ns{i:05d}-" + "a" * (width - 8)
+
+    def part(self, read, unread=(), excluded=(), rows=0):
+        part = stall_watch.ClusterPart(self.CID)
+        part.started = True
+        part.namespaces = sorted({*read, *unread, *excluded})
+        part.excluded = set(excluded)
+        part.read_scopes = {stall_watch.scope_key(self.CID, n) for n in read}
+        for n in list(read)[:rows]:
+            row = {"cluster": self.CID, "namespace": n, "object": "deployment/web", "heuristic": "rollout-stuck",
+                   "detail": "é" * 40, "stalled_for": "2h", "stalled_seconds": 7200}
+            part.rows[stall_watch.ledger_key(self.CID, row)] = row
+        return part
+
+    def back(self, text):
+        self.assertLessEqual(len(text.encode("utf-8")), stall_watch.CHILD_PART_MAX_BYTES)
+        return stall_watch.part_from_child(self.CID, text)
+
+    def sweep_of(self, part):
+        sweep = stall_watch.Sweep({"proj"})
+        sweep.listed_clusters.add(self.CID)
+        sweep.absorb(part)
+        return sweep
+
+    def test_the_cap_leaves_room_under_the_workers_64_kib(self):
+        self.assertLess(stall_watch.CHILD_PART_MAX_BYTES, 64 * 1024)
+
+    def test_a_part_that_fits_comes_back_whole_with_each_namespace_once(self):
+        part = self.part(["a", "b"], unread=["c"], excluded=["payments"], rows=1)
+        text = stall_watch.fit_child_part(part)
+        self.assertEqual(text, stall_watch.part_to_child_text(part))
+        wire = json.loads(text)
+        self.assertEqual((wire["read"], wire["unread"], wire["excluded"]), (["a", "b"], ["c"], ["payments"]), "each namespace once")
+        self.assertNotIn("namespaces", wire)
+        self.assertNotIn("read_scopes", wire)
+        self.assertNotIn(self.CID + stall_watch.SCOPE_SEPARATOR, text.split('"rows"')[0], "scopes go bare; the parent prefixes its cluster")
+        got = self.back(text)
+        self.assertEqual(got.namespaces, ["a", "b", "c", "payments"])
+        self.assertEqual(got.excluded, {"payments"})
+        self.assertEqual(got.read_scopes, part.read_scopes)
+        self.assertFalse(got.listing_omitted or got.cut)
+        sweep = self.sweep_of(got)
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": "gone-ns"}), stall_watch.GONE)
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": "c"}), stall_watch.UNKNOWN)
+        self.assertTrue(sweep.excluded(stall_watch.scope_key(self.CID, "payments")))
+
+    def test_a_cluster_not_read_comes_back_not_read(self):
+        part = stall_watch.failed_part(self.CID, "boom")
+        got = self.back(stall_watch.fit_child_part(part))
+        self.assertIsNone(got.namespaces)
+        self.assertTrue(got.failed)
+        self.assertNotIn(self.CID, self.sweep_of(got).read_clusters)
+
+    def test_too_big_with_its_listing_drops_the_listing_so_nothing_reads_as_gone(self):
+        part = self.part([self.name(i) for i in range(10)], unread=[self.name(i) for i in range(10, 1100)])
+        self.assertGreater(len(stall_watch.part_to_child_text(part).encode()), stall_watch.CHILD_PART_MAX_BYTES)
+        got = self.back(stall_watch.fit_child_part(part))
+        self.assertTrue(got.listing_omitted)
+        self.assertFalse(got.cut, "every namespace read still came back")
+        self.assertEqual(got.read_scopes, part.read_scopes)
+        sweep = self.sweep_of(got)
+        self.assertIn(self.CID, sweep.read_clusters)
+        for namespace in ("deleted-ns", self.name(500)):
+            self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": namespace}), stall_watch.UNKNOWN, "held, never GONE")
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": self.name(3)}), stall_watch.ABSENT)
+
+    def test_a_thousand_namespaces_at_the_longest_name_stay_under_the_cap(self):
+        read = [self.name(i) for i in range(1000)]
+        part = self.part(read, rows=50)
+        part.partial_scopes = {stall_watch.scope_key(self.CID, n): {"Gateway"} for n in (read[0], read[-1])}
+        got = self.back(stall_watch.fit_child_part(part))
+        self.assertEqual(set(got.partial_scopes), {stall_watch.scope_key(self.CID, read[0])}, "a cut namespace's partial read goes with it")
+        self.assertTrue(got.cut)
+        self.assertTrue(got.listing_omitted)
+        kept = sorted(stall_watch.split_scope(s)[1] for s in got.read_scopes)
+        self.assertEqual(kept, read[: len(kept)], "the namespaces read are cut from the end")
+        self.assertGreater(len(kept), 500)
+        self.assertEqual(got.cut_namespace, read[len(kept)])
+        self.assertTrue(all(r["namespace"] in kept for r in got.rows.values()), "a cut namespace's rows go with it")
+        self.assertEqual(len(got.rows), 50)
+        sweep = self.sweep_of(got)
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": read[-1]}), stall_watch.UNKNOWN, "a cut namespace's rows are held")
+
+    def test_rows_count_toward_the_cap(self):
+        part = self.part([self.name(i, 20) for i in range(400)], rows=400)
+        text = stall_watch.fit_child_part(part)
+        self.back(text)
+        self.assertTrue(stall_watch.part_from_child(self.CID, text).cut)
+
+    def test_a_part_no_cut_can_shrink_fails_the_cluster(self):
+        part = self.part(["a"])
+        part.unreadable = {stall_watch.scope_key(self.CID, self.name(i)): "x" * 200 for i in range(400)}
+        got = self.back(stall_watch.fit_child_part(part))
+        self.assertTrue(got.failed)
+        self.assertIn("over the child output cap", next(iter(got.unreadable.values())))
+        self.assertIsNone(got.namespaces)
+
+    def test_the_child_prints_its_part_fitted(self):
+        big = self.part([self.name(i) for i in range(1000)])
+        out = io.StringIO()
+        with patch.object(stall_watch, "read_cluster", return_value=big), patch.object(stall_watch, "handed_settings", return_value={}), \
+                redirect_stdout(out):
+            self.assertEqual(stall_watch.run_as_child(self.CID), 0)
+        self.assertTrue(self.back(out.getvalue().strip()).cut)
+
+    def test_an_unknown_listing_is_not_a_part(self):
+        text = json.loads(stall_watch.part_to_child_text(self.part(["a"])))
+        text["listing"] = "partial"
+        with self.assertRaises(ValueError):
+            stall_watch.part_from_child(self.CID, json.dumps(text))

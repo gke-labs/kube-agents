@@ -181,6 +181,7 @@ ledger rather than timed by hand.
 from __future__ import annotations
 
 import argparse
+import copy
 import http.client
 import json
 import os
@@ -1845,8 +1846,9 @@ class Sweep:
             self.failed_clusters.add(part.cid)
         if part.namespaces is not None:
             self.read_clusters.add(part.cid)
-            self.listed_namespaces[part.cid] = set(part.namespaces)
-            self.excluded_namespaces[part.cid] = set(part.excluded)
+            if not part.listing_omitted:
+                self.listed_namespaces[part.cid] = set(part.namespaces)
+                self.excluded_namespaces[part.cid] = set(part.excluded)
 
     def settle_budget(self, parts: list["ClusterPart"]) -> None:
         """Set the cursor and the budget entry from the parts in sweep order:
@@ -1975,6 +1977,9 @@ class ClusterPart:
         #: The namespaces its listing showed, None when the cluster could not
         #: be read, and the ones left unread as excluded or exempt.
         self.namespaces: list[str] | None = None
+        #: A child's part too big to carry its whole listing: only the
+        #: namespaces it read came back, so no row reads as GONE from it.
+        self.listing_omitted = False
         self.excluded: set[str] = set()
         self.failed = False
         self.unreadable: dict[str, str] = {}
@@ -3471,6 +3476,14 @@ CHILD_COMPLETED = "completed"
 #: The child's printed part: its schema version and its keys.
 CHILD_PART_VERSION = 1
 CHILD_PART_VERSION_KEY = "v"
+#: The most a child prints: the worker keeps 64 KiB of a script's output
+#: (scriptStdoutCap, ChildResultTextCap), less room for the line's end and
+#: the result's framing. A part past it is made smaller (fit_child_part).
+CHILD_PART_MAX_BYTES = 60 * 1024
+#: The part's listing: every namespace once, as read, unread or excluded.
+LISTING_FULL = "full"
+#: Only the namespaces read: the whole listing did not fit.
+LISTING_OMITTED = "omitted"
 #: The state record's cap: helper_state writes the state as its own
 #: state-<task> record, refused over 1 MiB (report_status.STATE_MAX_BYTES)
 #: before anything is written. The record wraps the state in its own fields
@@ -3739,15 +3752,25 @@ def part_from_child(cid: str, text: object) -> ClusterPart:
     part.cut = data.get("cut") is True
     cut_namespace = data.get("cut_namespace")
     part.cut_namespace = cut_namespace if isinstance(cut_namespace, str) else None
-    namespaces = data.get("namespaces")
-    part.namespaces = None if namespaces is None else sorted(_str_set(namespaces))
-    part.excluded = _str_set(data.get("excluded", []))
+    read = _str_set(data.get("read", []))
+    listing = data.get("listing")
+    if listing == LISTING_FULL:
+        part.excluded = _str_set(data.get("excluded"))
+        part.namespaces = sorted(read | _str_set(data.get("unread")) | part.excluded)
+    elif listing == LISTING_OMITTED:
+        part.listing_omitted = True
+        part.namespaces = sorted(read)
+    elif listing is not None:
+        raise ValueError("an unknown listing")
     part.failed = data.get("failed") is True
-    unreadable, rows, partial = ({} if data.get(k) is None else data[k] for k in ("unreadable", "rows", "partial_scopes"))
-    if not all(isinstance(m, dict) for m in (unreadable, rows, partial)):
+    unreadable, partial = ({} if data.get(k) is None else data[k] for k in ("unreadable", "partial_scopes"))
+    if not all(isinstance(m, dict) for m in (unreadable, partial)):
         raise ValueError("a map field is not a map")
+    rows = [] if data.get("rows") is None else data["rows"]
+    if not isinstance(rows, list):
+        raise ValueError("rows is not a list")
     part.unreadable = {k: v for k, v in unreadable.items() if isinstance(v, str) and _in_cluster(cid, k)}
-    for row in rows.values():
+    for row in rows:
         if not isinstance(row, dict) or row.get("cluster") != cid:
             continue
         kept = {
@@ -3762,7 +3785,7 @@ def part_from_child(cid: str, text: object) -> ClusterPart:
         # The key is rebuilt from the kept fields, never the child's: a key
         # of its own could name another cluster's row and overwrite it.
         part.rows[ledger_key(cid, kept)] = kept
-    part.read_scopes = {k for k in _str_set(data.get("read_scopes", [])) if _in_cluster(cid, k)}
+    part.read_scopes = {scope_key(cid, namespace) for namespace in read}
     part.partial_scopes = {k: _str_set(v) for k, v in partial.items() if _in_cluster(cid, k)}
     exempt = data.get("exempt_objects", [])
     if not isinstance(exempt, list):
@@ -3778,22 +3801,77 @@ def part_from_child(cid: str, text: object) -> ClusterPart:
 def part_to_child_text(part: ClusterPart) -> str:
     """What a stall-scan child prints: its part, compact, for
     `part_from_child`. The credential record has no place on this path."""
+    # Each namespace is named once, by its bare name: the parent prefixes
+    # its own cluster, so a scope is never another cluster's.
+    read = sorted({namespace for scope in part.read_scopes if (namespace := split_scope(scope)[1]) is not None})
+    listing = None
+    unread = excluded = None
+    if part.namespaces is not None:
+        listing = LISTING_OMITTED if part.listing_omitted else LISTING_FULL
+        if not part.listing_omitted:
+            excluded = sorted(part.excluded)
+            unread = sorted(set(part.namespaces) - part.excluded - set(read))
     return json.dumps({
         CHILD_PART_VERSION_KEY: CHILD_PART_VERSION,
         "started": part.started,
         "cut": part.cut,
         "cut_namespace": part.cut_namespace,
-        "namespaces": part.namespaces,
-        "excluded": sorted(part.excluded),
+        "listing": listing,
+        "read": read,
+        "unread": unread,
+        "excluded": excluded,
         "failed": part.failed,
         "unreadable": part.unreadable,
-        "rows": part.rows,
-        "read_scopes": sorted(part.read_scopes),
+        # The parent keys each row from its fields, so the child's key would
+        # only take room.
+        "rows": [part.rows[k] for k in sorted(part.rows)],
         "partial_scopes": {k: sorted(v) for k, v in part.partial_scopes.items()},
         "exempt_objects": sorted([list(e) for e in part.exempt_objects]),
         "discovery": part.discovery,
         "timing": part.timing,
     }, separators=(",", ":"), sort_keys=True)
+
+
+def fit_child_part(part: ClusterPart, limit: int = CHILD_PART_MAX_BYTES) -> str:
+    """The part's text, at most `limit` bytes. Too big whole, it drops the
+    namespaces it did not read from the listing, so no row reads as GONE
+    from it. Still too big, it cuts the namespaces it read from the end,
+    with their rows, so their rows are held. Past that, the cluster fails.
+    Every step holds rows; none clears one."""
+    def fits(candidate: ClusterPart) -> str | None:
+        # json.dumps escapes every non-ASCII character, so characters are bytes.
+        text = part_to_child_text(candidate)
+        return text if len(text) <= limit else None
+
+    if (text := fits(part)) is not None:
+        return text
+    if part.namespaces is not None:
+        part.listing_omitted = True
+        if (text := fits(part)) is not None:
+            return text
+        read = sorted(part.read_scopes)
+
+        def cut_at(keep: int) -> str | None:
+            kept = set(read[:keep])
+            trial = copy.copy(part)
+            trial.read_scopes = kept
+            trial.rows = {k: v for k, v in part.rows.items() if scope_key(v.get("cluster", ""), v.get("namespace")) in kept}
+            trial.partial_scopes = {k: v for k, v in part.partial_scopes.items() if k in kept}
+            trial.cut, trial.cut_namespace = True, split_scope(read[keep])[1]
+            return fits(trial)
+
+        # The most namespaces, from the start, that fit; the part says it was
+        # cut at the first one it dropped.
+        low, high, best = 0, len(read) - 1, None
+        while low <= high:
+            mid = (low + high) // 2
+            if (text := cut_at(mid)) is not None:
+                low, best = mid + 1, text
+            else:
+                high = mid - 1
+        if best is not None:
+            return best
+    return part_to_child_text(failed_part(part.cid, "its part was over the child output cap"))
 
 
 def failed_part(cid: str, reason: str) -> ClusterPart:
@@ -3936,7 +4014,7 @@ def run_as_child(cid: str) -> int:
     finally:
         _child_mode = False
         _settings = None
-    print(part_to_child_text(part))
+    print(fit_child_part(part))
     return 0
 
 
