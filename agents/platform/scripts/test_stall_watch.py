@@ -4130,6 +4130,43 @@ class RunRecord(ResolvedScope):
                 out, _, _ = self.run_script(nxt, self.stalled(), now=self.NOW, settings=MISSING)
                 self.assertEqual(out, stall_watch.RUN_RECORD_SILENT + "\n", "a standing failure is silent")
 
+    def test_a_project_the_page_counts_but_does_not_name_holds_the_window_as_cut(self):
+        client = FakeDelegateClient(self.quiet())
+        client.sweep = self.sweep_of(self.c, self.m)
+        client.page = {"unlistedProjects": ["named-proj"], "unlistedCount": 2}
+        store = FakeHelperState()
+        self.run_script(store, self.quiet(), client=client)
+        self.assertTrue(store.saves[0]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["window_cut"])
+        client = FakeDelegateClient(self.quiet())
+        client.sweep = self.sweep_of(self.c, self.m)
+        client.page = {"unlistedProjects": ["named-proj"], "unlistedCount": 1}
+        store = FakeHelperState()
+        self.run_script(store, self.quiet(), client=client)
+        self.assertFalse(store.saves[0]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["window_cut"], "every unlisted project named: not cut")
+        client = FakeDelegateClient(self.quiet())
+        client.sweep = self.sweep_of(self.c, self.m)
+        client.page = {"unlistedProjects": [], "unlistedCount": True}
+        store = FakeHelperState()
+        self.run_script(store, self.quiet(), client=client)
+        self.assertFalse(store.saves[0]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["window_cut"], "a boolean is not a count")
+
+    def test_a_save_or_classify_the_store_refuses_is_one_line_not_a_traceback(self):
+        for broken in ("save_ok", "classify"):
+            with self.subTest(broken=broken):
+                store = FakeHelperState()
+                def boom(*args, **kwargs):
+                    raise RuntimeError("store down")
+                setattr(store, broken, boom)
+                client = FakeDelegateClient(self.quiet())
+                client.sweep = self.sweep_of(self.c, self.m)
+                (self.home / "schedule-settings.json").write_text(json.dumps({"v": 1, "settings": {"stallWatch": {}}}))
+                out = io.StringIO()
+                with patch.dict(sys.modules, {"helper_state": store, "delegate_client": client}), \
+                        patch.object(stall_watch, "run_sandbox", FakeFleet({"c": {}})), redirect_stdout(out):
+                    code = stall_watch.main([])
+                self.assertEqual(code, 1)
+                self.assertEqual(out.getvalue().splitlines()[-1], stall_watch.RUN_RECORD_UNSAVED_LINE.format(error_class="RuntimeError"))
+
     def test_a_canary_never_seeds(self):
         os.environ[stall_watch.CUTOVER_PARAM_ENV] = "2026-10-02T12:20:00+00:00"
         store = FakeHelperState()
@@ -4310,12 +4347,8 @@ class RunRecord(ResolvedScope):
                         self.run_script(store, {})
                 else:
                     self.run_script(store, self.quiet())
-        # Any other save error still raises.
-        store = FakeHelperState()
-        store.RunAlreadySaved = RunAlreadySaved
-        store.save_ok = lambda *a: (_ for _ in ()).throw(OSError("store down"))
-        with self.assertRaises(OSError):
-            self.run_script(store, self.quiet())
+        # Any other save error fails the run in one line: see
+        # test_a_save_or_classify_the_store_refuses_is_one_line_not_a_traceback.
 
     def test_the_state_leaves_the_records_fields_room_under_its_cap(self):
         self.assertEqual(stall_watch.RUN_RECORD_BODY_MAX_BYTES, 1024 * 1024)
@@ -4476,9 +4509,12 @@ class RunRecord(ResolvedScope):
                     part["widthMax"] = advertised_width
                 client = FakeDelegateClient(self.quiet(), advertised={"delegateTargets": part})
                 store = FakeHelperState()
-                self.run_script(store, self.quiet(), client=client)
+                out, _, _ = self.run_script(store, self.quiet(), client=client)
                 [round_] = client.rounds
                 self.assertEqual(len(round_), want)
+                if want == 1:
+                    self.assertIn("one delegate round exhausted: read 1 of 2 clusters", out)
+                    self.assertNotIn("sweep budget", out)
                 [save] = store.saves
                 self.assertEqual(save["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY], {"read": want, "sweepable": 2, "not_listed": 0, "window_cut": False, "discovery_reads": 0, "failed": 0})
                 unreadable = save["state"]["unreadable"]

@@ -1877,8 +1877,11 @@ class Sweep:
         if self.cursor.get("namespace"):
             resume += f" at namespace `{self.cursor['namespace']}`"
         failed = f"; {len(self.failed_clusters)} could not be read" if self.failed_clusters else ""
+        # On a helpers run the tick's reach is the delegate round's width,
+        # not a time budget, so the line says that.
+        reach = "one delegate round" if _record_mode else f"sweep budget of {TICK_BUDGET_SECONDS}s"
         return (
-            f"sweep budget of {TICK_BUDGET_SECONDS}s exhausted: read {self.clusters} of "
+            f"{reach} exhausted: read {self.clusters} of "
             f"{len(self.sweepable_clusters)} clusters ({self.namespaces} namespaces){failed}; "
             f"the rest were not read this tick; the next tick resumes at {resume}"
         )
@@ -3485,6 +3488,7 @@ RUN_RECORD_STAGE_NO_CLUSTER_READ = "no-cluster-read"
 RUN_RECORD_LINES_KEY = "lines"
 RUN_RECORD_TRIMMED_KEY = "trimmed_discoveries"
 RUN_RECORD_FAILED_LINE = "Stall watch: the tick failed ({error_class}); it runs again on the next tick."
+RUN_RECORD_UNSAVED_LINE = "⚠️ Stall watch: the run record was not saved ({error_class}); the next tick starts from the last saved record."
 RUN_RECORD_RECOVERED_LINE = "Stall watch: the tick runs again after a failure."
 EXPORT_STATE_FLAG = "--export-state"
 #: The state seed's record shape (helper_state's run record).
@@ -3677,7 +3681,12 @@ def record_listing(management_project: str) -> tuple[Sweep, list]:
         sweep.unlisted_projects.add(project)
         sweep.unreadable[f"{LISTING_SCOPE} {project}"] = NOT_LISTED_REASON
     not_listed = part.get("notListed") if isinstance(part.get("notListed"), int) else 0
-    cut = part.get("truncated") is True or part.get("unknown") is True or not_listed > 0
+    # The page names at most a few unlisted projects; one it counts but does
+    # not name is still unlisted, so the window is held as cut, never read as
+    # those projects' clusters being gone.
+    unnamed = page.get("unlistedCount")
+    unnamed = isinstance(unnamed, int) and not isinstance(unnamed, bool) and unnamed > len(unlisted)
+    cut = part.get("truncated") is True or part.get("unknown") is True or not_listed > 0 or unnamed
     if cut:
         sweep.unlisted_projects.update(sweep.projects)
         sweep.unlisted_projects.add(fleet_scope_targets.UNRESOLVED_SCOPE_ROW)
@@ -4096,7 +4105,12 @@ def run_as_script(dry_run: bool) -> int:
     if dry_run:
         emit(lines if failure is None else [failure_line(failure)])
         return 0
-    transition = helper_state.classify(loaded, failure)
+    try:
+        transition = helper_state.classify(loaded, failure)
+    except Exception as exc:  # noqa: BLE001 - a record classify refuses: one line, nothing saved
+        sys.stderr.write(f"stall_watch: the run could not be classified: {redacted_detail(f'{type(exc).__name__}: {exc}')}\n")
+        print(RUN_RECORD_UNSAVED_LINE.format(error_class=type(exc).__name__))
+        return 1
     if failure is not None:
         emit([failure_line(failure)] if transition.new_failure else [])
         return save_once(lambda: helper_state.save_failed(stream, loaded, transition.failure), helper_state)
@@ -4121,10 +4135,12 @@ def save_once(save, helper_state) -> int:
     already = getattr(helper_state, "RunAlreadySaved", None)
     try:
         save()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - said in one line, never a traceback
         if already is not None and isinstance(exc, already):
             return 0
-        raise
+        sys.stderr.write(f"stall_watch: the run record was not saved: {redacted_detail(f'{type(exc).__name__}: {exc}')}\n")
+        print(RUN_RECORD_UNSAVED_LINE.format(error_class=type(exc).__name__))
+        return 1
     return 0
 
 
