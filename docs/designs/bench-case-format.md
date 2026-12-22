@@ -856,7 +856,7 @@ minted no child and whose door trace is whole and empty counts zero calls instea
 And `report_contains` defaults to `scope: final`, the answer the user receives. `full`
 also matches a phrase the agent merely quoted in progress chatter, which passes a
 required phrase that was never reported and false-fails a forbidden one that only appears
-in quoted material. `worker_commands` reads the route a worker took through its terminal
+in quoted material. On the console transport, `scope: turn` reads only the turn's own reply, before any card report folded after it (`turn_reply`, #10581), so a case can tell an answer the turn gave from one a card delivered later; a run with no recorded turn reply, or an empty one, is `status: "error"`. `worker_commands` reads the route a worker took through its terminal
 commands, not its MCP tool calls, and only for cards the run delegated (a card a worker
 filed is read from the trajectory, as far as the capture reached it) — a router that
 answered without delegating leaves it nothing to read, which is `status: "error"`, not a
