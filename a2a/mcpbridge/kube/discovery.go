@@ -28,10 +28,13 @@ const (
 	contextProbeTimeout = 10 * time.Second
 	credsFetchTimeout   = 10 * time.Second
 	k8sConditionReady   = "Ready"
-	// k8sReasonParked is Ready's reason on a PlatformAgent the operator
-	// parked because an older one shares its namespace (one PlatformAgent per
-	// namespace): it runs nothing, so it is not a deployment to route to.
+	// k8sReasonParked and k8sReasonParkedInCluster are Ready's reasons on a
+	// PlatformAgent the operator parked: an older one shares its namespace, or
+	// is the cluster's active agent in another namespace (one PlatformAgent
+	// per cluster). A parked agent runs nothing, so it is not a deployment to
+	// route to.
 	k8sReasonParked          = "AnotherPlatformAgentInNamespace"
+	k8sReasonParkedInCluster = "AnotherPlatformAgentInCluster"
 	k8sStatusTrue            = "True"
 	maxDiscoveryWorkers      = 8
 	crdAbsPathPlatformAgents = "/apis/kubeagents.x-k8s.io/v1alpha1/platformagents"
@@ -400,11 +403,11 @@ func PopulateDeploymentCredentials(ctx context.Context, prof *mcpbridge.Deployme
 }
 
 // platformAgentParked reports whether item's Ready condition says the
-// operator parked it (k8sReasonParked).
+// operator parked it (k8sReasonParked or k8sReasonParkedInCluster).
 func platformAgentParked(item k8sPlatformAgentItem) bool {
 	for _, cond := range item.Status.Conditions {
 		if cond.Type == k8sConditionReady {
-			return cond.Reason == k8sReasonParked
+			return cond.Reason == k8sReasonParked || cond.Reason == k8sReasonParkedInCluster
 		}
 	}
 	return false
