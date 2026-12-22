@@ -192,12 +192,12 @@ func incidentThread(key string) (incidentAddress, bool) {
 // (lib.IncidentOffersFix):
 //   - A relayed report is acted on only when its own incident source and
 //     text offer a fix; under any other the apply is refused, with no read
-//     of the store. Under a relayed lib.IncidentSourceTriage report the
-//     apply acts on the stored row that offers a fix instead, refused when
-//     there is none: the store keeps a thread's first triage report and the
-//     gateway relays each one. The gateway relays a kanban card's report with no
-//     source, so an apply under it is refused until the gateway names the
-//     card relay's source.
+//     of the store. The relay's source is the one the gateway kept with
+//     the post (lib.PushedReport.Source): a kanban card's report carries the
+//     card relay's source, so an apply under it is acted on. Under a relayed
+//     lib.IncidentSourceTriage report the apply acts on the stored row that
+//     offers a fix instead, refused when there is none: the store keeps a
+//     thread's first triage report and the gateway relays each one.
 //   - Under a stored report, when the first row found offers no fix, the
 //     apply acts on the first row at the remaining addresses that does.
 //
@@ -259,7 +259,9 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		// colon form names an option only the card's report has. So look
 		// for a row that offers a fix and takes this reply as its apply
 		// before deciding from the first row alone.
-		if incident, at, found := b.findIncident(ctx, env, sessionID, addrs, offersFix); found {
+		// The scan resumes after the first row's address: every address
+		// before it held no row, and its own row offers no fix.
+		if incident, at, found := b.findIncident(ctx, env, sessionID, addrsAfter(addrs, addr), offersFix); found {
 			first, addr = incident, at
 		} else if lib.IsIncidentApply(prompt, first.report) {
 			return b.refuseIncidentApply(env, sessionID, key, first.source, prompt)
@@ -281,6 +283,17 @@ func (b *Bridge) refuseIncidentApply(env *lib.Envelope, sessionID, key, source, 
 	b.cfg.Logger.Info("apply not acted on: the report in its thread offers nothing to apply",
 		"task", env.TaskID, "session", sessionID, "conversation", key, incidentSourceLogKey, source)
 	return lib.IncidentApplyRefusedReply(prompt)
+}
+
+// addrsAfter is the addresses in addrs after addr, in order: empty when addr
+// is the last or isn't in addrs.
+func addrsAfter(addrs []incidentAddress, addr incidentAddress) []incidentAddress {
+	for i, a := range addrs {
+		if a == addr {
+			return addrs[i+1:]
+		}
+	}
+	return nil
 }
 
 // findIncident is the first report stored at addrs, in order, that accept
