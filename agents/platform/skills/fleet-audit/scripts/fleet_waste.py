@@ -1236,7 +1236,9 @@ SPLIT_DISK_LIMITATION = (
 # cluster of it excluded -- is judged as the sweep judges it, against the set's
 # clusters. A disk, address or forwarding rule created after the listing's
 # `at` is not judged (cluster_set.REASON_TOO_NEW): a cluster created since is
-# not in the set, so nothing can show the object is not its. A project the set
+# not in the set, so nothing can show the object is not its. One with no
+# creation time is held back too, since nothing shows it predates the
+# listing (`ClusterSet.judgeable` is False on it). A project the set
 # doesn't cover keeps split mode's limits and reasons above.
 # The project-half reads the creation-time rule holds back: the ones whose
 # objects a check clears against the clusters' Services, annotations and
@@ -1250,6 +1252,16 @@ TOO_NEW_NOTE = (
 CLUSTER_SET_UNREAD_WARNING = (
     "--cluster-set {path!r} was not read: the merge reads only the absolute path ${env} names, a regular "
     "file holding a valid cluster set; every project keeps split mode's limits"
+)
+# The gateway drops an excluded cluster from the set and still calls its
+# project complete, so the merge can trust the set only beside the exclusions,
+# stated even when there are none (`--scope-exclude-clusters=`): a parent that
+# leaves the flag out may have dropped them, and an excluded cluster's objects
+# would then read as idle or orphaned. Not fatal: split mode still answers.
+CLUSTER_SET_EXCLUSIONS_UNSTATED_WARNING = (
+    "--cluster-set was given without --scope-exclude-clusters, so which clusters the install excludes is unknown "
+    "and the set is not used: every project keeps split mode's limits. Pass the fleet_scope tool's excluded "
+    "clusters, or --scope-exclude-clusters= when it lists none"
 )
 # A read the merge's replay of the project half asks for and the
 # --project-reads child did not make: failed, never sent live.
@@ -8306,7 +8318,9 @@ def _covering_set(
     delegated one is too (a delegated cluster the listing predates still owns
     Services), and no --scope-exclude-clusters entry names the project: the
     gateway drops an excluded cluster from the set and still calls the
-    project complete, and its Services are unread."""
+    project complete, and its Services are unread. That last guard holds
+    only when the exclusions were stated: main hands no set at all to a merge
+    given --cluster-set without --scope-exclude-clusters."""
     if cs is None:
         return False, cluster_set.REASON_NO_SET
     ok, why = cs.covers(project, {(location, name) for name, location in collected}, now=now)
@@ -8357,19 +8371,16 @@ def _merged_project_entry(
         return recorded.get(tuple(argv)) or Run(list(argv), PROJECT_READ_MISSING_RC, "", PROJECT_READ_MISSING, 0.0)
 
     if covered:
-        # The sweep's call, with the set's clusters as the project's: every one
-        # is collected, so none is unread, and a name the set gives several
-        # locations counts as read only when all of them are.
+        # The sweep's call, with the set's clusters as the project's. Covered
+        # means every listed and every delegated cluster is collected, so
+        # `known` is a subset of `collected`: no cluster is unread, and a name
+        # the set gives several locations has all of them read.
         listed = {(name, location) for location, name in cs.status(project, now=now).clusters}
         known = listed | delegated
-        unread = frozenset(
-            name for name, _ in known
-            if not {(name, location) for location in cs.locations_named(project, name)} <= collected
-        )
         entry = collect_project_compute(
             project, True, facts, run=replay, now=now,
-            known_clusters={name for name, _ in known}, clusters_read=len(known & collected),
-            unread_clusters=unread, unread_labels=_unread_labels(known, collected),
+            known_clusters={name for name, _ in known}, clusters_read=len(known),
+            unread_clusters=frozenset(), unread_labels=[],
         )
     else:
         entry = collect_project_compute(
@@ -8714,9 +8725,15 @@ def main(argv: list[str] | None = None) -> int:
             "clusters": [],
         }
     elif args.merge_records:
-        cs = cluster_set.load(args.cluster_set) if args.cluster_set is not None else None
-        if args.cluster_set is not None and cs is None:
-            log(f"WARNING: {CLUSTER_SET_UNREAD_WARNING.format(path=args.cluster_set, env=cluster_set.ENV_VAR)}")
+        cs = None
+        if args.cluster_set is not None and args.scope_exclude_clusters is None:
+            # argparse leaves the flag None only when it was not passed; an
+            # explicit empty value ("") states that the install excludes none.
+            log(f"WARNING: {CLUSTER_SET_EXCLUSIONS_UNSTATED_WARNING}")
+        elif args.cluster_set is not None:
+            cs = cluster_set.load(args.cluster_set)
+            if cs is None:
+                log(f"WARNING: {CLUSTER_SET_UNREAD_WARNING.format(path=args.cluster_set, env=cluster_set.ENV_VAR)}")
         manifest = merge_records(
             results,
             scope_projects=list(declared_scope.projects) if declared_scope.declared and declared_scope.projects is not None else None,

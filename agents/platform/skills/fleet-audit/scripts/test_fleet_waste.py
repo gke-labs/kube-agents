@@ -11337,6 +11337,29 @@ class ClusterSetMergeTest(unittest.TestCase):
         ]
         self.assertEqual(drop(direct), drop(merged))
 
+    def test_a_forwarding_rule_created_after_the_listing_is_too_new_to_judge(self):
+        """The creation-time rule holds back forwarding rules as it does disks
+        and addresses, and an object with no creationTimestamp too: nothing
+        shows it predates the listing, so it is held back, not judged."""
+        fleet = WasteFleet()
+        fleet.compute["acme"]["forwarding-rules"] += [
+            {**WasteFleet.ORPHAN_RULE, "name": "rule-new", "IPAddress": "34.1.1.2", "creationTimestamp": "2026-07-21T00:00:00Z"},
+            {key: value for key, value in {**WasteFleet.ORPHAN_RULE, "name": "rule-undated", "IPAddress": "34.1.1.3"}.items()
+             if key != "creationTimestamp"},
+        ]
+        direct, bodies = self.both(fleet)
+        merged = self.merge(self.results(bodies), cs=self.load(covering_set(at="2026-07-20T00:00:00Z")))
+        rules = lambda m: {c["object"] for e in m["clusters"] for c in e.get("candidates") or [] if c["check"] == "orphan-lb"}
+        self.assertIn("ForwardingRule/us-central1:rule-new", rules(direct))
+        self.assertNotIn("ForwardingRule/us-central1:rule-new", rules(merged))
+        self.assertIn("ForwardingRule/us-central1:rule-gone", rules(merged))
+        acme = next(e for e in merged["clusters"] if e["name"] == "project/acme")
+        self.assertIn(fw.TOO_NEW_NOTE.format(count=2, at="2026-07-20T00:00:00Z"), acme[fw.RECOMMENDER_NOTES_KEY])
+        self.assertNotIn("checks_unevaluated", acme)
+        set_ = self.load(covering_set(at="2026-07-20T00:00:00Z"))
+        self.assertFalse(set_.judgeable("acme", None, now=NOW))
+        self.assertFalse(set_.judgeable("acme", "", now=NOW))
+
     def test_a_malformed_child_record_is_its_own_gap_with_a_set(self):
         _, bodies = self.both()
         unset = self.merge(self.results(bodies))
@@ -11400,7 +11423,7 @@ class ClusterSetMergeTest(unittest.TestCase):
         link = self.tmp / "link.json"
         link.symlink_to(real)
         unset, _ = self.cli(bodies)
-        covered, err = self.cli(bodies, "--cluster-set", str(real), env={cluster_set.ENV_VAR: str(real)})
+        covered, err = self.cli(bodies, "--cluster-set", str(real), "--scope-exclude-clusters=", env={cluster_set.ENV_VAR: str(real)})
         self.assertNotEqual(covered, unset)
         self.assertNotIn("was not read", err)
         self.assertIn("orphan-lb", {c["check"] for e in covered["clusters"] for c in e.get("candidates") or []})
@@ -11410,9 +11433,69 @@ class ClusterSetMergeTest(unittest.TestCase):
         for name, path in (("symlink", str(link)), ("relative", real.name), ("empty", ""), ("another file", str(real) + ".x")):
             with self.subTest(name):
                 env_path = str(real) if name == "another file" else path
-                got, err = self.cli(bodies, "--cluster-set", path, env={cluster_set.ENV_VAR: env_path})
+                got, err = self.cli(bodies, "--cluster-set", path, "--scope-exclude-clusters=", env={cluster_set.ENV_VAR: env_path})
                 self.assertEqual(got, unset)
                 self.assertIn("was not read", err)
+
+    def excluded_c2(self):
+        """The WasteFleet with c2 excluded: c2 alone clears the reserved
+        address `used-ip` (its Service's annotation names it) and owns the
+        forwarding rule `rule-gone`, so with c2 unread both look abandoned.
+        The parent delegates c1 and b1 only, and the set, as the gateway
+        sends it, leaves c2 out and still calls acme complete."""
+        fleet = WasteFleet()
+        fleet.dumps[("acme", "c2")].append(obj("Service", "deleted", ns="shop", **{"spec.type": "LoadBalancer"}))
+        _, bodies = self.both(fleet, skip=(("acme", "us-central1-a", "c2"),))
+        real = self.tmp / "scope-cluster-set.json"
+        doc = covering_set()
+        doc["projects"][0]["clusters"] = [["us-central1", "c1"]]
+        real.write_text(json.dumps(doc))
+        return bodies, ["--cluster-set", str(real)], {cluster_set.ENV_VAR: str(real)}
+
+    @staticmethod
+    def abandoned(manifest):
+        return {(c["check"], c["object"]) for e in manifest["clusters"] for c in e.get("candidates") or []
+                if c["check"] in ("idle-address", "orphan-lb")}
+
+    def test_a_set_without_the_exclusions_stated_is_not_used(self):
+        """--cluster-set without --scope-exclude-clusters: the merge can't tell
+        an excluded cluster the set left out from none, so it uses no set and
+        the output is split mode's, every project, with a warning."""
+        bodies, flags, env = self.excluded_c2()
+        unset, _ = self.cli(bodies)
+        got, err = self.cli(bodies, *flags, env=env)
+        self.assertEqual(self.abandoned(got), set())
+        self.assertEqual(got, unset)
+        self.assertIn(fw.CLUSTER_SET_EXCLUSIONS_UNSTATED_WARNING, err)
+        for project in ("acme", "beta"):
+            reasons = {u["check"] for u in entry_of(got, f"project/{project}")["checks_unevaluated"]}
+            self.assertEqual(reasons, set(SPLIT_WITHHELD))
+
+    def test_an_explicitly_empty_exclusion_list_lets_the_set_cover(self):
+        """`--scope-exclude-clusters=` (or an empty quoted value) states that
+        the install excludes none, so a covering set covers."""
+        _, bodies = self.both()
+        real = self.tmp / "scope-cluster-set.json"
+        real.write_text(json.dumps(covering_set()))
+        env = {cluster_set.ENV_VAR: str(real)}
+        unset, _ = self.cli(bodies)
+        for name, flags in (("equals", ["--scope-exclude-clusters="]), ("separate", ["--scope-exclude-clusters", ""])):
+            with self.subTest(name):
+                got, err = self.cli(bodies, "--cluster-set", str(real), *flags, env=env)
+                self.assertNotIn("WARNING", err)
+                self.assertNotEqual(got, unset)
+                for project in ("acme", "beta"):
+                    self.assertNotIn("checks_unevaluated", entry_of(got, f"project/{project}"))
+                self.assertIn(("orphan-lb", "ForwardingRule/us-central1:rule-gone"), self.abandoned(got))
+
+    def test_a_named_exclusion_keeps_its_project_in_split_mode_from_the_cli(self):
+        bodies, flags, env = self.excluded_c2()
+        unset, _ = self.cli(bodies)
+        got, err = self.cli(bodies, *flags, "--scope-exclude-clusters", "acme/us-central1-a/c2", env=env)
+        self.assertNotIn("WARNING", err)
+        self.assertEqual(entry_of(got, "project/acme"), entry_of(unset, "project/acme"))
+        self.assertNotIn("checks_unevaluated", entry_of(got, "project/beta"))
+        self.assertEqual(self.abandoned(got), set())
 
     def test_the_cluster_set_goes_with_the_merge_only(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
