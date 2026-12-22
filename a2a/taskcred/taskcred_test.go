@@ -850,14 +850,12 @@ func TestIsProject(t *testing.T) {
 	}
 }
 
-// Mint refuses a project target in the release whose verifiers first read
-// one (#6667, row 19), while validate, which Verify shares, admits it and
-// holds its rules: no partial target, no permit beside it. A project target
-// encodes as {"project": ...} alone, the spelling Verify requires.
 // Mint writes a project target (#6667, rows 3, 4 and 10) only for a built-in
-// schedule's own run: with no trigger, an event trigger, or a repository
-// read it refuses, whatever validate admits, and the token it mints for the
-// built-in run verifies.
+// schedule's own run: with no trigger or an event trigger it refuses though
+// validate admits the claims, with a repository read (which validate
+// refuses) it refuses too, and the token it mints for the built-in run
+// verifies. A project target encodes as {"project": ...} alone, the spelling
+// Verify requires.
 func TestMintTakesAProjectTargetOnlyForABuiltinScheduleRun(t *testing.T) {
 	kp, err := NewSigningKey()
 	if err != nil {

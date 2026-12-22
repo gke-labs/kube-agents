@@ -207,7 +207,8 @@ func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delive
 		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's trigger is not well-formed"}, nil
 	}
 	// A project target is a built-in schedule's own run's alone (#6667, row
-	// 4): the gateway resolves it for no other source, and taskcred.Mint
+	// 4; this release mints the top task's alone, and a child below it
+	// follows): the gateway resolves it for no other source, and taskcred.Mint
 	// refuses it under any other trigger. Refused here too, so a submission
 	// that reached the dispatcher anyway ends refused rather than failing at
 	// the mint.

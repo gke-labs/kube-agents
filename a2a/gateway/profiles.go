@@ -372,8 +372,8 @@ func (t clusterTarget) scope() capability.Scope {
 
 // takesProjectTarget reports a project-shaped profile (#6667, row 4): its card
 // declares project as required and neither location nor cluster, and it isn't
-// pinned. The dispatcher's admission reads the same shape (takesProjectTarget
-// in a2a/dispatch).
+// pinned. The dispatcher mints the same shape (takesProjectTarget plus
+// projectRequired in a2a/dispatch).
 func takesProjectTarget(c lib.AgentCard) bool {
 	if c.ClusterRef != nil {
 		return false
@@ -557,6 +557,8 @@ func refused(format string, args ...any) error {
 //     gets it instead, and otherwise the addressed profile does;
 //   - addressed to any other profile that takes a target (a specialist), the
 //     addressed profile keeps it, pinned cluster or not;
+//   - addressed to an unpinned project-shaped profile, the target is the
+//     project alone, for a built-in schedule's own run only (#6667);
 //   - addressed to a profile that takes none, the task carries no target.
 //
 // Two profiles pinned to one cluster is refused rather than guessed between.
@@ -594,9 +596,11 @@ func resolveProfile(dir *profileDirectory, addressee string, params map[string]s
 		}
 		return addressee, &target, nil
 	case takesProjectTarget(card):
-		// A project target (#6667, row 4): the project alone, and only for a
-		// built-in schedule's own run. A child, a person's turn, a session's
-		// delegation, a user schedule's run and an event trigger are refused.
+		// A project target (#6667, row 4; this release mints the top task's
+		// alone, and a child below it follows): the project alone, and only
+		// for a built-in schedule's own run. A child, a person's turn, a
+		// session's delegation, a user schedule's run and an event trigger
+		// are refused.
 		if params[paramLocation] != "" || params[paramCluster] != "" {
 			return "", nil, refused(noticeProfileProjectShape, addressee)
 		}

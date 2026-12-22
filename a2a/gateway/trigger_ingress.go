@@ -1345,7 +1345,8 @@ func (l *triggerRateLimiter) dropFullLocked(now time.Time) {
 
 // builtinScheduleRun reports a built-in schedule's own run: a builtin trigger
 // whose source is a schedule, the one route a project target resolves for
-// (#6667, row 4). A user schedule's run and an event trigger are not.
+// (#6667, row 4; this release mints the top task's alone, and a child below
+// it follows). A user schedule's run and an event trigger are not.
 func builtinScheduleRun(t lib.TriggerClaim) bool {
 	return t.Origin == lib.TriggerOriginBuiltin && strings.HasPrefix(t.Name, lib.TriggerSourceSchedule+"/")
 }

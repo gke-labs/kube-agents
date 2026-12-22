@@ -312,8 +312,8 @@ func ValidPublicKey(pub string) bool {
 // the dispatcher checked the grant against: a cluster with its project and
 // location, or a project alone (#6667). Those are the only two shapes. A
 // project target is written {"project": ...} with no location or cluster key,
-// and Verify refuses a credential that writes either key empty. Mint refuses
-// a project target for now (row 19: the readers ship a release first).
+// and Verify refuses a credential that writes either key empty. Mint writes a
+// project target only under a built-in schedule's trigger (row 4).
 type Target struct {
 	Project  string `json:"project"`
 	Location string `json:"location,omitempty"`
@@ -509,8 +509,10 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 	}
 	// A project target (#6667, docs/designs/profile-reads-with-no-cluster.md
 	// rows 3, 4 and 10) is minted only for a built-in schedule's own run: the
-	// task carries that schedule's builtin trigger. validate already refuses
-	// it with a permit; Mint also refuses it under any other trigger, or none,
+	// task carries that schedule's builtin trigger (row 4 also gives a child
+	// below such a run one; this release mints the top task's alone, and a
+	// child's follows). validate already refuses it with a permit; Mint also
+	// refuses it under any other trigger, or none,
 	// whatever its caller checked, so a child, a person's turn, a user
 	// schedule's run or an event trigger never gets one from here. The
 	// verifiers have read the shape since the release before this one (row
