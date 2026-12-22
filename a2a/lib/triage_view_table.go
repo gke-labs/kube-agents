@@ -3,7 +3,7 @@ package lib
 // triageViewDropped is the token check's dropped set (triage_quote.go): every
 // code point in Unicode categories Mn, Me, Mc, Cf, Cc and Co, every unassigned
 // code point, every one with the Default_Ignorable_Code_Point property, and
-// U+2800, as merged ranges, generated from Go's Unicode tables at version
+// one listed code point, as merged ranges, generated from Go's Unicode tables at version
 // triageViewTableUnicode. The operator's triage quoting holds the same
 // ranges; both test the table's SHA-256 (over its "%04X-%04X\n" lines) and
 // count against the constants below, and that this toolchain's categories
@@ -14,7 +14,7 @@ package lib
 //	// Prints the token view's dropped set as merged ranges, from this Go
 //	// toolchain's Unicode tables: every code point in Mn, Me, Mc, Cf, Cc or Co,
 //	// every unassigned code point (Cn: in no category), every
-//	// Default_Ignorable_Code_Point, and U+2800. Go has no DICP table; DICP is
+//	// Default_Ignorable_Code_Point, and one listed code point. Go has no DICP table; DICP is
 //	// Other_Default_Ignorable_Code_Point + Cf + Variation_Selector minus
 //	// White_Space, U+FFF9-FFFB, U+13430-13440 and Prepended_Concatenation_Mark
 //	// (DerivedCoreProperties.txt), all of whose additions the sets below already

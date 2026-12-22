@@ -227,7 +227,7 @@ func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 }
 
 // testDropped is the dropped set's assigned members read from the runtime's
-// own Unicode tables, not the table under test: the six categories, U+2800,
+// own Unicode tables, not the table under test: the six categories, the listed code point,
 // and Default_Ignorable_Code_Point as UCD derives it, whose additions beyond
 // those categories are exactly Other_Default_Ignorable_Code_Point
 // (Variation_Selector is all Mn).
