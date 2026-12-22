@@ -174,3 +174,19 @@ dd5706cdf5b57836aba69f29b4dfdb61f12316ba the GitHub token minter uses only the r
 af7dd3007ac088f4ff016be23fe2c4ca6eb9945e an entry of `spec.schedules.unattendedWrites` takes `repositories`, and each entry is set again
 2f3cd23dd41fdd6e81b25a2913b5d9c1890f9f6a the watcher relay and the Pub/Sub platform adapter's relay of the credential broker, and the agent API door (port 8643), answer HTTP 400 for a request body that is shorter than its `Content-Length`
 2f3cd23dd41fdd6e81b25a2913b5d9c1890f9f6a the watcher relay and the Pub/Sub platform adapter's relay of the credential broker, and the agent API door (port 8643), answer HTTP 400 for a request whose `Content-Length` values are not one number; the two relays also for a `Transfer-Encoding`
+64aa56045b6278137e764d204d9c8ac53fd755a6 the A2A bus gains the `SCHEDULED_RUN_STEPS` and `EVENT_RUN_STEPS` buckets, for an unattended run's steps kept as long as its report
+ab633fdc5b3a7af0c9cf0042ae973be260c2ff58 the capability verifier can read a signed-since gate, and the gateway reports whether it signs
+f1728b4be9f62f5f281c369c91c7ea1d5d841ac5 the chart generates the agent API door's key (API_SERVER_KEY) when it creates the credentials Secret and none is supplied
+cd9905cfa941039146abc3690f34f9869735eafb on GKE Autopilot, the `medium` and `fleet` sizing tiers raise the requests of the gateway's `agent-api-auth` sidecar and the shell sandbox
+ab8b99d7a71f73e7c73d29c0017f7c5ffebc0cfd credential broker Google API and fleet-Kubernetes relays follow proxy settings
+44c58c8eb3cb3f8f413d670c2c3c7c259d0e72a0 the PlatformAgent reports a `ClusterProfileAvailable` condition on the session route
+4489d23cab501183a907e75efbc035e3e11b9c26 the A2A gateway ends a console frame's turn that starts no task with a frame naming it
+4d0f03007f725f1fa86b6c663071ebae3817c2f3 the kube-agents-fleet-audit-shape admission policy holds the fleet-audit AgentProfile to the chart's shape
+2ee78672e916bfd81a0db9d2b8d613746476299a the `kubectl` of the agent and of the credential broker moves from 1.36 to 1.38
+cb90d882e0b62e5fa94588a3072c53c94347d6cd the credential broker's MCP relay answers HTTP 400 for a request body that is shorter than its `Content-Length`
+54f77384ac243dfb8385d7dc439f434cba8c0bb4 the GitHub token minter's policies spread across nine ConfigMaps
+d9490a8f325968e791a6ebac0c54ad8b57235c55 the resolved scope no longer carries its own copy of the cluster listings; they are only in `<agent>-scope-clusters`, and `ScopeClustersListed` gains `ListingNotWritten`
+cd9905cfa941039146abc3690f34f9869735eafb `sizingProfile: auto` reads the fleet's nodes, node pools, workloads and open remediation pull requests for its tier floor
+03f7d36e75c8b196fde782a2e6616d5d7d086514 a trigger's thread delivery can name a Teams channel thread
+cd753e22462c501f3671de6b4c5e8937da046efb `upgrade.sh` refuses a move from a release older than 0.63.0 that was published more than 30 days ago
+4ac6f8d53389963a34336577ef6544fcf1e6307f `webConsole.gatewayTurns` sends the web console's turns to the A2A gateway on the bus

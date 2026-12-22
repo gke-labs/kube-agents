@@ -24388,9 +24388,9 @@ RECORD_PREFIX = "FLEET_AUDIT_RECORD "
 # One item per call: past this the call is the shape the commands exist to
 # end, so it is refused with how to split it, never cut.
 RECORD_ITEM_MAX_BYTES = 8 * 1024
-# A sealed record travels in the child's result, which the worker returns
-# from the seal command's stdout (verbatim-results.json) and the parent's
-# worker cuts at lib.ChildResultTextCap (64 KiB). Held
+# A sealed record travels in the child's result, where the worker puts it
+# from the seal command's stdout, and the worker cuts that result at
+# lib.ChildResultTextCap (64 KiB). Held
 # under it with room for the reply's other lines. A real CI cluster (30-39
 # candidates, about 550 bytes a finding after compaction, an 8 KiB scope
 # entry) needs about 27 KiB; a busier one fills by severity and counts the
@@ -24400,6 +24400,16 @@ RECORD_MAX_BYTES = 48 * 1024
 # The document parts a record carries, in the order the document lists them.
 RECORD_PARTS = ("clusters", "skipped", "findings", "declared", "resolved_because", "declared_intent_searched")
 RECORD_KEYS = frozenset({"kind", "version", "audit", *RECORD_PARTS})
+# A record `record --collect --seal` drafted from its own collection carries
+# these two, sealed with the rest: who collected it and when the collection
+# began (#10252). Only that command writes them; `assemble --manifest-out`
+# counts a cluster as collected only from a record carrying them, and refuses
+# one collected before the run started. A record without them still
+# assembles, as every record did before.
+RECORD_COLLECTED_BY_KEY = "collected_by"
+RECORD_COLLECTED_AT_KEY = "collected_at"
+RECORD_COLLECTED_BY = "record --collect"
+RECORD_PROVENANCE_KEYS = frozenset({RECORD_COLLECTED_BY_KEY, RECORD_COLLECTED_AT_KEY})
 # `record`'s item flags, each naming the part its item goes to.
 RECORD_ITEM_PARTS = {
     "scope": "clusters",
@@ -24435,7 +24445,9 @@ RECORD_CONTESTED_TEXT = "--record-file names {cluster!r} more than once, so neit
 # of its clusters was delegated. `assemble --listing-unavailable` gives it a
 # `project/<id>` scope entry with this as its limitation, which `finish`
 # publishes as a coverage gap, so the report names why rather than carrying a
-# generic limitation.
+# generic limitation. A project the document already names (the manifest
+# gate-failed it, or the parent's own record skipped it) keeps that entry and
+# its own reason instead.
 CLUSTER_LISTING_UNAVAILABLE = (
     "cluster listing unavailable: the delegate tool listed none of this project's clusters, "
     "so none was delegated or audited"
@@ -24530,8 +24542,12 @@ def empty_record(audit_id: str) -> dict:
 
 
 def _record_shape_problem(body: object, audit_id: str) -> str:
-    if not isinstance(body, dict) or set(body) != RECORD_KEYS:
+    if not isinstance(body, dict) or set(body) not in (RECORD_KEYS, RECORD_KEYS | RECORD_PROVENANCE_KEYS):
         return "its keys are not a findings record's"
+    if RECORD_COLLECTED_BY_KEY in body and (
+        body[RECORD_COLLECTED_BY_KEY] != RECORD_COLLECTED_BY or parse_gh_timestamp(body[RECORD_COLLECTED_AT_KEY]) is None
+    ):
+        return "its collection stamp is not one `record --collect` writes"
     if body["kind"] != RECORD_KIND or body["version"] != RECORD_VERSION:
         return f"it is not a version-{RECORD_VERSION} findings record"
     if body["audit"] != audit_id:
@@ -24553,6 +24569,8 @@ def load_record_file(path: str, audit_id: str) -> dict:
     except ValueError as exc:
         raise ValidationError(f"--file: {path} is not a findings record ({exc}); remove it and record again") from exc
     problem = _record_shape_problem(body, audit_id)
+    if not problem and RECORD_PROVENANCE_KEYS & set(body):
+        problem = f"it carries a collection stamp, which only `{RECORD_COLLECTED_BY} --seal` writes, and only into a record it creates"
     if problem:
         raise ValidationError(f"--file: {path}: {problem}; remove it and record again")
     return body
@@ -24782,7 +24800,7 @@ def parse_record_file_pairs(pairs: list[str]) -> list[tuple[str, str]]:
 
 
 def assemble_document(
-    results: list[tuple[str, str, str]], own: dict | None, audit_id: str
+    results: list[tuple[str, str, str]], own: dict | None, audit_id: str, collected: set[str] | None = None
 ) -> tuple[dict, list[str]]:
     """The findings document merged from the children's saved results
     (`(cluster, path, text)`, one per delegated cluster) and the parent's own
@@ -24792,7 +24810,10 @@ def assemble_document(
     must cover exactly that cluster, so a child can't stand in for a sibling.
     A cluster named twice is taken from neither result. A refused record adds
     nothing, and every delegated cluster no record covers goes to
-    `scope.skipped` with the reason."""
+    `scope.skipped` with the reason. A record stamped as collected before
+    the run started is refused; `collected`, when given, gets the name of
+    each cluster whose accepted record carries the stamp."""
+    run_started = _run_started_stamp(audit_id)
     merged = empty_record(audit_id)
     refused: list[str] = []
     accepted: list[tuple[str, str, dict]] = []
@@ -24825,6 +24846,10 @@ def assemble_document(
                 record, reason = None, "the record skips its cluster but carries findings, declared or resolved entries"
             elif names[0] != target:
                 record, reason = None, f"the record names {names[0][:80]!r}, not {target!r}, the cluster this result was delegated"
+            elif run_started is not None and RECORD_COLLECTED_AT_KEY in record and (
+                parse_gh_timestamp(record[RECORD_COLLECTED_AT_KEY]) < run_started
+            ):
+                record, reason = None, "the record was collected before this run started; it is an earlier run's"
         if record is None:
             refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
             continue
@@ -24833,6 +24858,8 @@ def assemble_document(
         if carried:
             log(f"assemble: {path}: {LOCATION_DROPPED_TEXT.format(count=carried, key=LOCATION_KEY)}")
         accepted.append((path, names[0], record))
+        if collected is not None and RECORD_COLLECTED_BY_KEY in record and record["clusters"]:
+            collected.add(names[0])
     for _, _, record in accepted:
         for part in RECORD_PARTS:
             merged[part].extend(record[part])
@@ -24852,27 +24879,243 @@ def assemble_document(
     return document, refused
 
 
+def _run_started_stamp(audit_id: str) -> datetime | None:
+    """When this run's `start` opened it, or None when that can't be told."""
+    record = read_run_record(audit_id)
+    return parse_gh_timestamp(record.get(RUN_RECORD_STARTED_KEY)) if isinstance(record, dict) else None
+
+
+# `assemble --record-file ... --manifest-out` (#10252): the collector
+# manifest of the records `assemble` accepted, so a record-route run can run
+# `precheck` and `finish --manifest-file` as a collector route does. A check
+# in a record's `checks_run` is one its child's collector ran at rc 0
+# (`record_from_manifest` keeps no other), and every record a parent reads
+# was lifted by the worker from that collector command's stdout, never typed
+# by the model (a2a/worker-adapter verbatimCapture.compose), so the
+# manifest's rc 0 is the collector's own.
+ASSEMBLED_MANIFEST_GATE_FAILED = "gate-failed"
+ASSEMBLED_MANIFEST_UNEVALUATED = "its child's record shows no read for these checks"
+ASSEMBLED_MANIFEST_COLLECTOR = "assemble --record-file"
+# The outcome of a cluster whose record no `record --collect` stamped: the
+# record is the child's word, not its collector's, so the manifest vouches
+# for none of it. Not `collected`, so `finish` holds the document's claims
+# there to the manual-fallback rule, which the limitation below meets and
+# `coverage_gaps` reports as a gap. Its identity fields go under their own
+# key, which the digest counts and `finish` never reads as candidates.
+ASSEMBLED_MANIFEST_UNCOLLECTED = "record-not-collected"
+ASSEMBLED_MANIFEST_ATTESTED_KEY = "attested"
+ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION = (
+    "its record was not drafted by `record --collect` from its own collection, "
+    "so no collector manifest vouches for the checks it lists"
+)
+
+
+def _unevaluated_checks(cluster: dict, roster: Iterable[str]) -> list[str]:
+    """The roster checks a scope entry neither ran nor found inapplicable."""
+    ran = {str(e.get("check")) for e in cluster.get("checks_run") or [] if isinstance(e, dict)}
+    na = {str(e.get("check")) for e in cluster.get("checks_not_applicable") or [] if isinstance(e, dict)}
+    return [c for c in roster if c not in ran and c not in na]
+
+
+def _add_limitation(cluster: dict, text: str) -> None:
+    existing = str(cluster.get("limitations") or "").strip()
+    if text not in existing:
+        cluster["limitations"] = "; ".join(p for p in (existing, text) if p)
+
+
+def mark_uncollected_records(document: dict, collected: set[str], audit_id: str) -> None:
+    """Give the document's record-covered clusters the limitations the
+    manifest will hold them to, in place: one whose record `collected`
+    doesn't name, and one whose record shows no read for a roster check.
+    Each is a gap `coverage_gaps` reports, and without it `finish`'s
+    cross-check would refuse the run."""
+    roster = audit_checks(audit_id)
+    for cluster in (document.get("scope") or {}).get("clusters") or []:
+        name = str(cluster.get("name") or "")
+        if not name or name.startswith("project/"):
+            continue
+        if name not in collected:
+            _add_limitation(cluster, ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION)
+            continue
+        unevaluated = _unevaluated_checks(cluster, roster)
+        if unevaluated and not str(cluster.get("limitations") or "").strip():
+            _add_limitation(cluster, f"{ASSEMBLED_MANIFEST_UNEVALUATED}: {', '.join(unevaluated)}")
+
+
+def _collector_checks_revision() -> str | None:
+    """collect.CHECKS_REVISION, read without importing the collector: the
+    collector the children ran ships beside this file in the same image."""
+    try:
+        return hashlib.sha256((Path(__file__).resolve().parent / "collect.py").read_bytes()).hexdigest()[:12]
+    except OSError:
+        return None
+
+
+def assembled_manifest(document: dict, audit_id: str, started_at: str, collected: set[str] | None = None) -> dict:
+    """The collector manifest of an assembled document: one `collected`
+    entry per cluster a record covered, one `gate-failed` entry per
+    delegated cluster none did, with the reason the document gives it."""
+    roster = audit_checks(audit_id)
+    scope = document.get("scope") or {}
+    by_cluster: dict[str, list[dict]] = {}
+    for finding in document.get("findings") or []:
+        by_cluster.setdefault(str(finding.get("cluster") or ""), []).append(finding)
+    entries: list[dict] = []
+    for cluster in scope.get("clusters") or []:
+        name = str(cluster.get("name") or "")
+        if not name:
+            continue
+        if name.startswith("project/"):
+            # A project whose clusters were never listed, so never delegated:
+            # no child read it, and the digest must count the gap.
+            entries.append({"name": name, "outcome": ASSEMBLED_MANIFEST_GATE_FAILED, "error": str(cluster.get("limitations") or "")})
+            continue
+        ran = {str(e.get("check")): str(e.get("command") or "") for e in cluster.get("checks_run") or []}
+        not_applicable = [dict(e) for e in cluster.get("checks_not_applicable") or []]
+        na = {str(e.get("check")) for e in not_applicable}
+        limitations = str(cluster.get("limitations") or "").strip()
+        entry: dict = {
+            "name": name,
+            "outcome": MANIFEST_OUTCOME_COLLECTED,
+            "commands": [{"check": check, "command": command, "rc": 0} for check, command in sorted(ran.items())],
+        }
+        if not_applicable:
+            entry["checks_not_applicable"] = not_applicable
+        unevaluated = [c for c in roster if c not in ran and c not in na]
+        if unevaluated:
+            entry["checks_unevaluated"] = [
+                {"check": c, "reason": limitations or ASSEMBLED_MANIFEST_UNEVALUATED} for c in unevaluated
+            ]
+        if limitations:
+            entry["limitations"] = limitations
+        if cluster.get(CLUSTERS_LISTED_KEY) is not None:
+            entry[CLUSTERS_LISTED_KEY] = cluster[CLUSTERS_LISTED_KEY]
+        candidates = []
+        for finding in by_cluster.get(name, []):
+            evidence = finding.get("evidence") or {}
+            candidate = {
+                "check": str(finding.get("check") or ""),
+                "cluster": name,
+                "namespace": str(finding.get("namespace") or ""),
+                "object": str(finding.get("object") or ""),
+                "severity": str(finding.get("severity") or ""),
+                "command": str(evidence.get("command") or ""),
+                "excerpt": str(evidence.get("excerpt") or ""),
+                "impact": str(finding.get("impact") or ""),
+                # A record keeps no collector's mark of which impact names the
+                # check's arm, so every impact counts in the digest: a change
+                # of arm drafts the run in full rather than closing it as
+                # unchanged under the previous arm's text.
+                "impact_authoritative": True,
+            }
+            if evidence.get(CORROBORATION_KEY) is not None:
+                candidate[CORROBORATION_KEY] = evidence[CORROBORATION_KEY]
+            candidates.append(candidate)
+        if collected is not None and name not in collected:
+            # The child's word, not its collector's: nothing here vouches.
+            entry = {
+                "name": name,
+                "outcome": ASSEMBLED_MANIFEST_UNCOLLECTED,
+                "error": ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION,
+                ASSEMBLED_MANIFEST_ATTESTED_KEY: {
+                    "checks_run": sorted(ran),
+                    "checks_not_applicable": sorted(na),
+                    "findings": sorted(
+                        ({k: v for k, v in c.items() if k not in ("excerpt", CORROBORATION_KEY)} for c in candidates),
+                        key=lambda c: json.dumps(c, sort_keys=True),
+                    ),
+                },
+            }
+            if limitations:
+                entry["limitations"] = limitations
+        else:
+            entry["candidates"] = candidates
+        entries.append(entry)
+    for skipped in scope.get("skipped") or []:
+        name = str(skipped.get("cluster") or "")
+        if name:
+            entries.append({"name": name, "outcome": ASSEMBLED_MANIFEST_GATE_FAILED, "error": str(skipped.get("reason") or "")})
+    manifest: dict = {
+        "audit": audit_id,
+        "collector": ASSEMBLED_MANIFEST_COLLECTOR,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "clusters": sorted(entries, key=lambda e: e["name"]),
+    }
+    revision = _collector_checks_revision()
+    if revision:
+        manifest["checks_revision"] = revision
+    return manifest
+
+
+def _create_manifest_out(path: str, manifest: dict) -> None:
+    """Create `--manifest-out` exclusively, as `record --file` is created:
+    an existing path, a symlink included, is refused rather than replaced."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--manifest-out: {path} already exists; assemble creates the run's manifest itself, once") from exc
+    except OSError as exc:
+        raise ValidationError(f"--manifest-out: {path} could not be created: {exc.strerror or exc}") from exc
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    except OSError as exc:
+        # A cut manifest left behind would refuse the retry as "already exists".
+        Path(path).unlink(missing_ok=True)
+        raise ValidationError(f"--manifest-out: {path} could not be written: {exc.strerror or exc}") from exc
+
+
 def add_listing_unavailable(document: dict, projects: list[str], more: str | None = None) -> None:
     """Give each project the delegate tool's page didn't list its clusters for
     a `project/<id>` scope entry carrying CLUSTER_LISTING_UNAVAILABLE, in place.
+    A project the document already names, in scope.clusters or scope.skipped,
+    keeps its entry and gets no second one.
     `more` is the count the page folded into ", and N more" (or "unknown"),
-    named once, on the first entry, so those projects' gap isn't silent."""
+    named once, on the first entry added; when none is added, on the first
+    named project's existing entry, so those projects' gap isn't silent."""
     first = True
     scope = document.setdefault("scope", {})
     clusters = scope.setdefault("clusters", [])
     named = {str(e.get("name")) for e in clusters if isinstance(e, dict)}
+    # A project the manifest gate-failed, or the parent's own record skipped,
+    # already names its gap in scope.skipped; a second entry would put it in
+    # both lists, which the document's validation refuses.
+    skipped_by_name = {str(e.get("cluster")): e for e in scope.get("skipped") or [] if isinstance(e, dict)}
+    named |= set(skipped_by_name)
+    folded = ""
+    if more is not None:
+        count = "an unknown number of" if more == "unknown" else more
+        folded = f"plus {count} more projects not listed by name, whose clusters were not delegated either"
     for project in projects:
         name = f"project/{project}"
         if name in named:
             continue
         limitation = CLUSTER_LISTING_UNAVAILABLE
-        if first and more is not None:
-            count = "an unknown number of" if more == "unknown" else more
-            limitation += f"; plus {count} more projects not listed by name, whose clusters were not delegated either"
+        if first and folded:
+            limitation += f"; {folded}"
         first = False
         clusters.append({"name": name, "project": project, "location": "global", "checks_run": [],
                          "limitations": limitation})
         named.add(name)
+    if first and folded:
+        # Every project named already had an entry, so none was added to carry
+        # the folded count: it goes on the first of those entries instead, a
+        # skipped one's reason or a scope entry's limitations, never dropped
+        # (#10826).
+        listed_by_name = {str(e.get("name")): e for e in clusters if isinstance(e, dict)}
+        for project in projects:
+            name = f"project/{project}"
+            entry, key = (skipped_by_name[name], "reason") if name in skipped_by_name else (listed_by_name.get(name), "limitations")
+            if entry is None:
+                continue
+            had = entry.get(key)
+            if had is None and key == "limitations":
+                entry[key] = folded
+                break
+            if isinstance(had, str) and had:
+                entry[key] = f"{had}; {folded}"
+                break
 
 
 def merge_own_record(document: dict, own: dict) -> list[str]:
@@ -25150,6 +25393,11 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
 def handle_record(args: argparse.Namespace) -> None:
     """Add one item to a working findings record, or print it sealed."""
     audit_id = validate_audit_id(args.audit)
+    if args.collect:
+        if not (args.cluster and args.seal):
+            raise ValidationError("--collect goes with --cluster and --seal: it collects the cluster you were delegated and prints its record sealed")
+        _record_and_seal_collected(args, audit_id)
+        return
     if bool(args.from_manifest) != bool(args.cluster):
         raise ValidationError("--from-manifest and --cluster go together: the manifest, and the cluster you were delegated")
     items = [flag for flag in RECORD_ITEM_PARTS if getattr(args, flag)]
@@ -25192,13 +25440,30 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     sealed. The file is created exclusively (O_CREAT|O_EXCL|O_NOFOLLOW): a
     path that already exists, a symlink included, is refused, so no earlier
     call can place the record or point it elsewhere."""
-    manifest = load_manifest(args.from_manifest, audit_id, command="record")
-    record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id)
-    validate_record(record, audit_id)
+    _seal_from_manifest(args, audit_id, load_manifest(args.from_manifest, audit_id, command="record"))
+
+
+def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict, collected_at: str | None = None) -> None:
+    """Draft the record of `args.cluster` from `manifest`, create `--file`
+    exclusively, and print the record sealed; stamped as collected by
+    `record --collect` when `collected_at` is given."""
+    base = empty_record(audit_id)
+    if collected_at is not None:
+        # In the base, so the packer counts the stamp against the cap: added
+        # after, it could push a record packed to the cap over it.
+        base[RECORD_COLLECTED_BY_KEY] = RECORD_COLLECTED_BY
+        base[RECORD_COLLECTED_AT_KEY] = collected_at
+    record = record_from_manifest(base, manifest, args.cluster, audit_id)
+    validate_record({k: v for k, v in record.items() if k not in RECORD_PROVENANCE_KEYS}, audit_id)
     line = seal_record(record)
     body = json.dumps(record, indent=2) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    if collected_at is not None:
+        _replace_collected_record_file(args.file, flags, body)
+        sys.stdout.write(line + "\n")
+        return
     try:
-        fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = os.open(args.file, flags, 0o600)
     except FileExistsError as exc:
         # The same command run again (a model re-running it to see its
         # output) finds the file it wrote, holding the record this call drafts
@@ -25212,6 +25477,84 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(body)
     sys.stdout.write(line + "\n")
+
+
+def _replace_collected_record_file(path: str, flags: int, body: str) -> None:
+    """Create `path` holding `body` for `record --collect --seal`, replacing
+    what an earlier seal left there: last seal wins. A re-run collects again,
+    so its stamp is new and its record never the one on disk; that file is
+    removed unread (unlink removes a symlink itself, never its target) and
+    the path created again exclusively. Something that appears at the path
+    between the two is refused, with nothing printed; there is no retry."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ValidationError(f"--file: {path} could not be replaced ({exc.strerror}); no record is sealed") from exc
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--file: {path} appeared again while this seal replaced it; no record is sealed") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+
+
+COLLECTOR_SCRIPT = "collect.py"
+COLLECTED_MANIFEST_NAME = "manifest.json"
+COLLECTOR_OUTPUT_EXCERPT = 2000
+
+
+def _collector_argv(audit_id: str, cluster: str, out: Path) -> list[str]:
+    """The collector command for one delegated cluster, as the record route's
+    prompt named it: the cluster's project alone in scope."""
+    project, location, name = _split_cluster(cluster)
+    return [
+        sys.executable,
+        str(Path(__file__).resolve().parent / COLLECTOR_SCRIPT),
+        audit_id,
+        "--project", project,
+        "--cluster", f"{location}/{name}",
+        "--scope-projects", project,
+        "--out", str(out),
+    ]
+
+
+def _split_cluster(cluster: str) -> tuple[str, str, str]:
+    parts = cluster.split("/")
+    if len(parts) != 3 or not all(parts) or not _PROJECT_ID.match(parts[0]):
+        raise ValidationError(f"--cluster takes <project>/<location>/<cluster>, not {cluster[:100]!r}")
+    return parts[0], parts[1], parts[2]
+
+
+def _record_and_seal_collected(args: argparse.Namespace, audit_id: str) -> None:
+    """`record --collect --cluster ... --seal`: collect the delegated cluster
+    and seal its record in one process (#10252). The collector writes into a
+    directory this process creates (mkdtemp, 0700) and removes, so the record
+    is drafted only from what this call collected, never from a file the
+    agent placed. The collector's stdout goes to stderr, so this command's
+    stdout is the one record line the worker returns."""
+    cluster = str(args.cluster)
+    _split_cluster(cluster)
+    collected_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    scratch = Path(tempfile.mkdtemp(prefix="fleet-audit-collect-"))
+    try:
+        out = scratch / COLLECTED_MANIFEST_NAME
+        result = subprocess.run(_collector_argv(audit_id, cluster, out), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=None, check=False)
+        shown = (result.stdout or b"").decode("utf-8", "replace").strip()
+        if shown:
+            log(publishable_text(shown)[:COLLECTOR_OUTPUT_EXCERPT])
+        if not out.is_file():
+            raise ValidationError(
+                f"--collect: the collector wrote no manifest for {cluster} (exit {result.returncode}); no record is sealed"
+            )
+        # A failed run still writes its manifest, whose entry for the cluster
+        # says why it was not read; the record then lists the cluster skipped.
+        manifest = load_manifest(str(out), audit_id, command="record")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    _seal_from_manifest(args, audit_id, manifest, collected_at)
 
 
 def _collect_module():
@@ -25542,6 +25885,12 @@ def handle_assemble(args: argparse.Namespace) -> None:
             "and no project listed elsewhere there is no document to build: an audit that enumerated no clusters is a "
             "failure, not a clean run, so end the run saying no cluster was in scope, and write no document by hand."
         )
+    if args.manifest_out is not None and not args.manifest_out.strip():
+        raise ValidationError("--manifest-out: give the path to create")
+    if args.manifest_out and args.manifest_file:
+        raise ValidationError("--manifest-out: only with --record-file; a --manifest-file run already has its collector's manifest")
+    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    collected: set[str] = set()
     out = Path(args.out or findings_path_for(audit_id))
     if not args.overwrite and _assembled_has_fills(out):
         raise SystemExit(
@@ -25561,7 +25910,7 @@ def handle_assemble(args: argparse.Namespace) -> None:
                 results.append((target, path, Path(path).read_text(encoding="utf-8")))
             except (OSError, UnicodeDecodeError) as exc:
                 results.append((target, path, f"(unreadable: {exc})"))
-        document, refused = assemble_document(results, own, audit_id)
+        document, refused = assemble_document(results, own, audit_id, collected)
     add_listing_unavailable(document, unlisted, more)
     # Before the digest is written, so `finish --assembled` vouches for the
     # locations as for the rest of the document.
@@ -25575,7 +25924,18 @@ def handle_assemble(args: argparse.Namespace) -> None:
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
-    _write_assembled(out, document)
+    if args.manifest_out:
+        # Before the document, so a refused manifest leaves no document that
+        # a `finish` could publish without it.
+        mark_uncollected_records(document, collected, audit_id)
+        validate_findings(_with_pending_recommendations(document), audit_id)
+        _create_manifest_out(args.manifest_out, assembled_manifest(document, audit_id, started_at, collected))
+    try:
+        _write_assembled(out, document)
+    except BaseException:
+        if args.manifest_out:
+            Path(args.manifest_out).unlink(missing_ok=True)
+        raise
     # After the write, so an assemble that fails can be run again on the same checkout.
     if args.workspace:
         discard_workspace(args.workspace, audit_id)
@@ -31373,13 +31733,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add what the collector found on --cluster, from the manifest it wrote: the scope entry and one finding "
         "per candidate, drafted as `draft` does, each recommendation left for the parent's `fill`.",
     )
-    record_parser.add_argument("--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest: the cluster you were delegated.")
+    record_item.add_argument(
+        "--collect",
+        action="store_true",
+        help="With --cluster and --seal, a cluster child's one command: run the collector on --cluster into a "
+        "private file this process creates, then draft, create --file and print the record sealed, so the record "
+        "is drafted only from what its own process collected (#10252).",
+    )
+    record_parser.add_argument(
+        "--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest or --collect: the cluster you were delegated."
+    )
 
     assemble_parser = subparsers.add_parser(
         "assemble",
         help="The profile parent's findings document (#9572): merge the children's sealed records from "
         "the files the worker saved their results to, or draft it from a collector manifest, and write "
-        "it with its digest beside it for `fill` and `finish --assembled`.",
+        "it with its digest beside it for `fill` and `finish --assembled`; with --record-file, "
+        "--manifest-out also writes the collector manifest of the records it took.",
     )
     assemble_parser.add_argument("--audit", required=True, help="Audit id.")
     assemble_source = assemble_parser.add_mutually_exclusive_group()
@@ -31390,7 +31760,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="PROJECT",
         help="A project in scope whose clusters the delegate tool's page didn't list: one it names among the projects "
-        "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`. Repeat per project; with "
+        "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`, unless the document "
+        "already names that project (skipped or gate-failed), whose entry stands. Repeat per project; with "
         "--record-file or --manifest-file, or alone when no cluster was listed.",
     )
     assemble_parser.add_argument(
@@ -31409,6 +31780,13 @@ def build_parser() -> argparse.ArgumentParser:
         "removed; run `workspace` again to assemble again.",
     )
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
+    assemble_parser.add_argument(
+        "--manifest-out",
+        default=None,
+        metavar="PATH",
+        help="With --record-file: also create this collector manifest of the accepted records (refused if it exists), "
+        "for `precheck --manifest-file` and `finish --manifest-file`.",
+    )
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")
 
     fill_parser = subparsers.add_parser(

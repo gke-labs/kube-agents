@@ -335,9 +335,10 @@ type Config struct {
 	DelegationResultDir string
 
 	// VerbatimResults is the allowlist of collector commands whose record a
-	// delegated child returns as its command printed it (verbatimresult.go).
-	// A profile worker sets it on a child task's Config only; nil returns
-	// every result as the model wrote it.
+	// delegated child returns as its command printed it (verbatimresult.go);
+	// a record line the child's model wrote is dropped. A profile worker sets
+	// it on a child task's Config only; nil returns every result as the model
+	// wrote it.
 	VerbatimResults *VerbatimResults
 
 	// TaskStem names the consumers of a profile worker's task connection
@@ -592,9 +593,10 @@ type adapter struct {
 	// tools writes the task's per-tool log lines (Config.ToolLines), or is
 	// nil and writes none.
 	tools *toolLog
-	// verbatim follows a child task's allowlisted collector calls and
-	// returns the record its command printed (Config.VerbatimResults,
-	// verbatimresult.go). Nil-safe, and nil outside a child task.
+	// verbatim follows a child task's allowlisted collector calls, returns
+	// the record its command printed and drops any its model wrote
+	// (Config.VerbatimResults, verbatimresult.go). Nil-safe, and nil outside
+	// a child task.
 	verbatim *verbatimCapture
 	// askKind is the mark.ask token for the task's prompt (lib/askkind),
 	// carried on every progress line as the hermes-bridge carries it, so the
@@ -954,7 +956,7 @@ func newTaskAdapter(cfg Config, b *busConns) *adapter {
 		from:     lib.Party{Session: cfg.Addressee(), AgentType: string(cfg.driver().Harness()), Profile: cfg.Profile},
 		appended: map[string]bool{},
 		tools:    newToolLog(cfg.Logger, cfg.ToolLines),
-		verbatim: newVerbatimCapture(cfg.VerbatimResults),
+		verbatim: newVerbatimCapture(cfg.VerbatimResults).withLog(cfg.Logger),
 	}
 	if a.tools != nil {
 		// A failed read's path goes through the task's scrub (#9028).
@@ -1262,6 +1264,26 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		}
 		env = append(slices.Clone(base), EnvActiveSkillFile+"="+cfg.ActiveSkillFile)
 	}
+
+	// The declared-part files whose scope takes in tool children, built
+	// from the origin envelope alone and written before the harness starts,
+	// in a directory of this run's own that goes when the run returns. The
+	// harness hands its environment, filtered, to every tool child alike
+	// (declaredfiles.go), so only a delegating turn whose every MCP server
+	// is shipped gets them (declaredToolChildrenRefusal), each entry only for
+	// its own profiles (the scopeClusterSet entry: fleet-audit). Any such name the pod's environment
+	// carries is dropped, so only a file this run wrote is ever named.
+	var declEnv []string
+	if reason := declaredToolChildrenRefusal(ds, cfg.PersonaMCP); reason != "" {
+		if wouldDeclare(declaredFiles, origin, declaredToolChildren, cfg.Profile) {
+			log.Info("declared-part files left out of this turn", "reason", reason)
+		}
+	} else {
+		var closeDeclared func()
+		declEnv, closeDeclared = openDeclaredFiles(declaredFiles, origin, declaredToolChildren, cfg.Profile, log)
+		defer closeDeclared()
+	}
+	env = withDeclaredEnv(declaredFiles, env, declEnv)
 
 	// The listener is up before the harness starts, so the tool can never
 	// race it, and down when this task returns, so an ask from this task's
