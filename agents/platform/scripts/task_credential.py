@@ -120,7 +120,8 @@ NATS_CLAIMS = frozenset({
 # in both, except beside PERMIT_VCS_UNATTENDED_WRITE.
 NATS_REQUIRED = frozenset({"type", "version", "task", "profile", "tier", "pod", "pod_uid"})
 # A report credential (#5619): a proxy credential with no target, which only an
-# unattended task started by a trigger may carry. A fleet audit names no
+# unattended task started by a builtin trigger may carry; a migrated schedule's
+# run (#9880) always names a target. A fleet audit names no
 # cluster, so it confines nothing; the broker admits it to the audit-report
 # routes alone (credential_proxy.REPORT_CREDENTIAL_ROUTES) and refuses it on
 # every other route, /v1/exec and the relays included. capability.TierUnattended.

@@ -153,8 +153,8 @@ type holding struct {
 	changeRequested bool
 	// trigger is the trigger the verifier found equal to the grant's, nil
 	// when the submission names none: its credential-proxy token carries it
-	// (#4685), and with no cluster at the unattended tier it is what makes
-	// that token a report credential (#5619).
+	// (#4685), and a built-in trigger with no cluster at the unattended tier
+	// is what makes that token a report credential (#5619).
 	trigger *taskcred.Trigger
 	// claims are the run claims the verifier compared with the grant's
 	// (#4685, Track 7), none when it didn't or the submission named none:
@@ -1523,7 +1523,8 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 // task names a cluster, the credential-proxy token for the pod being
 // confirmed (#3889). A task that names no cluster gets a credential-proxy
 // token only as a report credential (#5619): at the unattended tier with a
-// checked trigger, and then with no target, which the broker holds to the
+// checked built-in trigger (admission refuses a migrated one with no
+// cluster), and then with no target, which the broker holds to the
 // audit-report routes; as a repository-read credential (#8290,
 // repoReadTask): at the read tier, for a profile that set
 // spec.repositoryReads, with no target and never a permit, which the broker
@@ -1630,9 +1631,10 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 	} else if h.trigger != nil {
 		// Admission checked the trigger, and the gateway starts a trigger
 		// run naming no cluster only at the built-in unattended tier
-		// (#9769), so this shouldn't happen. Said, not silent, and
+		// (#9769), and admission refuses a migrated trigger that names no
+		// cluster (#9880), so this shouldn't happen. Said, not silent, and
 		// nothing is minted: a credential with no target confines nothing.
-		log.Warn("trigger dropped: the task names no cluster and is not at the unattended tier, so no credential-proxy token carries it", "pod", pod)
+		log.Warn("trigger dropped: the task names no cluster and is not a built-in trigger at the unattended tier, so no credential-proxy token carries it", "pod", pod)
 	}
 	if proxyToken == "" && h.claims.any() {
 		// Only the credential-proxy token carries the run claims, and this

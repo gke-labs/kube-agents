@@ -290,7 +290,7 @@ func ValidateTriggerSubmit(source string, s TriggerSubmit) error {
 		// A user schedule's run (#5624): its tier is its creator's, so it
 		// binds no trigger to its grant and runs no script and writes no
 		// report stream; ValidateTrigger, which every holder of a trigger
-		// shares, stays builtin-only.
+		// shares, takes builtin and migrated but never the user origin.
 		if err := validateUserScheduleSubmit(source, s); err != nil {
 			return err
 		}

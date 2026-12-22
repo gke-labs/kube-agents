@@ -3057,7 +3057,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ("no trigger", write(grant=None)),
             ("a user origin", write(grant=trigger(origin="user"))),
             # A migrated schedule's run (#9880) binds no stream, but its origin
-            # alone keeps it off the store, even named for an audit's stream.
+            # is refused first, even named for an audit's stream.
             ("a migrated origin", write(grant=trigger(stream="", origin="migrated"))),
             # Outside the allowlist, a profile writes only with its own
             # stream's trigger (#5622, the next test): never without one, or
