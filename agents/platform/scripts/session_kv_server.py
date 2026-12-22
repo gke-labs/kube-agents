@@ -9348,7 +9348,7 @@ def _queued_gate_post_bound_s(walk: list[str]) -> float:
 def _queue_gate_post(
     background_tasks: BackgroundTasks, session_id: str, alert: "_AlertArgs", candidates: Optional[list[str]], walk: list[str],
 ) -> None:
-    """Register a gate row's queued post of ``walk``, then schedule it: registered first, so /legacy always finds it."""
+    """Register a gate row's queued post of ``walk``, then schedule it: registered first, so /legacy, /closed and the close-note sweep find it."""
     with _QUEUED_GATE_POSTS_LOCK:
         _QUEUED_GATE_POSTS[int(alert.event_row_id)] = _QueuedGatePost(walk)
     background_tasks.add_task(_post_alert_queued, session_id, alert, candidates)
@@ -9968,17 +9968,19 @@ def _gate_close_reason(raw: Any) -> str:
     # zero-width and bidirectional overrides), surrogate (Cs), private use (Co)
     # and unassigned (Cn): none of them is something a reader should get.
     kept = "".join(" " if unicodedata.category(ch).startswith(_UNICODE_CONTROL_CATEGORY_PREFIX) else ch for ch in raw)
-    # First loop strips `<>`*_~` while keeping `[]` so bracketed
+    # First stage strips `<>`*_~` while keeping `[]` so bracketed
     # `_LABEL_TOKEN_RE` forms (`[INST]`, `[SECURITY NOTICE:`) stay matchable
     # and split forms (`[IN<ST]`, `[IN*ST]`, `###` System:`) collapse and get
-    # replaced to a fixed point. Second loop drops `[]` and re-runs the token
-    # regex so `###[System:` cannot re-form `### System:`.
+    # replaced. Second stage drops `[]` and re-runs the token regex so
+    # `###[System:` cannot re-form `### System:`. Each stage runs a fixed-point
+    # loop with one substitution per iteration; because `len("token") == 5` is
+    # strictly shorter than every `_LABEL_TOKEN_RE` match, `(len, non_ascii_ws)`
+    # strictly decreases on every change.
     for table in (_GATE_CLOSE_TOKEN_BREAKERS, _GATE_CLOSE_BRACKETS):
         while True:
             updated = _LABEL_TOKEN_RE.sub(_GATE_CLOSE_TOKEN_REPLACEMENT, kept)
             updated = updated.translate(table)
             updated = _GATE_CLOSE_REASON_SPACES_RE.sub(" ", updated).strip()
-            updated = _LABEL_TOKEN_RE.sub(_GATE_CLOSE_TOKEN_REPLACEMENT, updated)
             if updated == kept:
                 break
             kept = updated
@@ -10023,9 +10025,9 @@ _GATE_RECORD_POSTED_ALERT_SQL = (
     "UPDATE intercepted_events SET gate_record = json_set(gate_record, '$.posted_alert', json(?)) "
     "WHERE id = ? AND triage_route = ? AND gate_record != ''"
 )
-# Closed rows whose note was not yet taken (e.g. a restart after HTTP 200 or
-# after an overdue queued post finished), with `triage_route != ''` for the
-# gate's partial index.
+# Closed rows whose note was not yet taken (e.g. a restart after HTTP 200, or
+# after `_start_gate_post_wait_rows` evicted an overdue queued post), with
+# `triage_route != ''` for the gate's partial index.
 _GATE_UNNOTED_CLOSED_SQL = (
     "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? "
     "AND json_extract(gate_record, '$.closed') IS NOT NULL AND json_extract(gate_record, '$.close_noted') IS NULL "
@@ -10106,14 +10108,12 @@ def _resolve_closed_note_target(record: Dict[str, Any], outcome: Optional["_Aler
                 chat_id = str(posted.get("chat_id") or "")
                 thread_id = str(posted.get("thread_id") or "")
         elif alert.get("status") == ALERT_STATUS_POSTED:
+            # `_post_alert_for_row` always stores `notice` alongside a posted thread.
             raw_notice = record.get("notice")
             if raw_notice:
                 notice = _TriageNotice(*raw_notice)
                 platform = notice.platform
                 thread_id = notice.thread_id
-            else:
-                platform = str(alert.get("platform") or "")
-                thread_id = str(alert.get("thread_id") or "")
             chat_id = str(alert.get("chat_id") or "")
     if not platform or not chat_notify.names_thread(platform, thread_id):
         return "", "", ""
@@ -10158,7 +10158,13 @@ def _note_closed_gate_row(row_id: Optional[int], outcome: Optional["_AlertOutcom
 
 
 def _note_pending_closed_gate_rows() -> None:
-    """The sweep's part: deliver any closed row's untaken note once no queued post is still registered."""
+    """The sweep's part: deliver any closed row's untaken note once its queued post is no longer registered.
+
+    Runs on `_gate_expiry_loop` after `_start_gate_post_wait_rows`, so an
+    overdue queued post is given up on once evicted on the 30 s sweep (matching
+    `/legacy`'s `bound_s` cutoff); `_send_to_chat` runs inline on this sweep
+    thread, matching `_expire_gate_row`'s unanswered-alert post.
+    """
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
             rows = [int(r) for (r,) in conn.execute(
@@ -10192,10 +10198,11 @@ def triage_gate_closed(row_id: int, request_data: Dict[str, Any], background_tas
     # Checked after the close, so a post that ends meanwhile either finds the
     # row closed and leaves the note itself, or is seen ended here. Uses
     # `_queued_gate_post_present` (not `_queued_gate_post_running`) so an
-    # overdue post still running in its thread is not pre-empted into dropping
-    # its note. A repeat close offers the note again, which the take answers
-    # once: a note a restart dropped before it was taken is sent on retry or by
-    # the next sweep (`_note_pending_closed_gate_rows`).
+    # overdue post still registered is not pre-empted before
+    # `_start_gate_post_wait_rows` evicts it on the next 30 s sweep (matching
+    # `/legacy`'s `bound_s` cutoff). A repeat close offers the note again,
+    # which the take answers once: a note a restart dropped before it was taken
+    # is sent on retry or by the next sweep (`_note_pending_closed_gate_rows`).
     if not _queued_gate_post_present(row_id):
         background_tasks.add_task(_note_closed_gate_row, row_id)
     return {"status": "ok"}

@@ -19410,9 +19410,64 @@ class TestTriageGate(unittest.TestCase):
         row, post = self._queued_row()
         self._overdue(row)
         self.assertEqual(self._close(row).status_code, 200)
+        # Before _start_gate_post_wait_rows evicts the overdue entry, the close-note sweep also waits.
+        session_kv_server._note_pending_closed_gate_rows()
         self.assertNotIn("close_noted", self._record(row))
         post()
         self.assertEqual(notes, [self._thread_note()])
+
+    def test_queued_slack_post_preserves_recorded_chat_id_for_close_note(self):
+        S = session_kv_server
+        for close_first in (True, False):
+            with self.subTest(close_first=close_first), \
+                    patch.object(S, "enabled_chat_platforms", return_value=["slack"]), \
+                    patch.object(S, "_slack_home_channel", return_value=""):
+                notes = self._notes()
+                self.thread = S._AlertThread("1700000000.000500", "C0LEARNED")
+                row, post = self._queued_row()
+                if close_first:
+                    self.assertEqual(self._close(row).status_code, 200)
+                post()
+                if not close_first:
+                    self.assertEqual(self._close(row).status_code, 200)
+                self.assertEqual(
+                    notes, [("slack", S._gate_closed_note(self.REASON), "C0LEARNED", "1700000000.000500")],
+                )
+
+    def test_queued_post_records_destination_before_ending_and_survives_record_error(self):
+        S = session_kv_server
+        # Ordering: posted_alert must already be written when _end_queued_gate_post runs.
+        seen_posted = []
+        real_end = S._end_queued_gate_post
+
+        def spy_end(row_id):
+            seen_posted.append(self._record(row_id).get("posted_alert"))
+            return real_end(row_id)
+
+        row, post = self._queued_row()
+        with patch.object(S, "_end_queued_gate_post", side_effect=spy_end):
+            post()
+        self.assertEqual(seen_posted, [{"platform": "google_chat", "chat_id": "", "thread_id": self.thread}])
+
+        # Error resilience: a DB failure inside _record_queued_gate_post_outcome must not abort
+        # _post_alert_queued's finally before ending the post and running /legacy or the close note.
+        notes = self._notes()
+        row2, post2 = self._queued_row()
+        self.assertEqual(self._close(row2).status_code, 200)
+        real_connect = S.sqlite3.connect
+
+        def failing_connect(*args, **kwargs):
+            import inspect
+            if any(frame.function == "_record_queued_gate_post_outcome" for frame in inspect.stack()):
+                raise S.sqlite3.OperationalError("disk full")
+            return real_connect(*args, **kwargs)
+
+        with patch.object(S.sqlite3, "connect", side_effect=failing_connect), \
+                self.assertLogs(S.logger, level="ERROR") as logs:
+            post2()
+        self.assertNotIn(row2, S._QUEUED_GATE_POSTS)
+        self.assertEqual(notes, [self._thread_note()])
+        self.assertTrue(any("Could not record queued alert destination" in m for m in logs.output))
 
     def test_a_queued_post_that_fails_never_posts_to_an_earlier_shared_session_thread(self):
         # Leave setUp's _lookup_session_routing populated; neither close-before-fail
@@ -19476,7 +19531,22 @@ class TestTriageGate(unittest.TestCase):
         with patch.object(session_kv_server, "_note_closed_gate_row"):
             self.assertEqual(self._close(row).status_code, 200)
         self.assertEqual(notes, [])
-        session_kv_server._note_pending_closed_gate_rows()
+
+        class _Stop(BaseException):
+            pass
+
+        sleeps = iter([None, _Stop()])
+
+        def fake_sleep(_seconds):
+            nxt = next(sleeps)
+            if nxt is not None:
+                raise nxt
+
+        # Drive through _gate_expiry_loop itself so removing the step from the loop fails.
+        with patch.object(session_kv_server.time, "sleep", side_effect=fake_sleep):
+            with self.assertRaises(_Stop):
+                session_kv_server._gate_expiry_loop()
+        self.assertEqual(notes, [self._thread_note()])
         session_kv_server._note_pending_closed_gate_rows()
         self.assertEqual(notes, [self._thread_note()])
 
@@ -19568,6 +19638,7 @@ class TestTriageGate(unittest.TestCase):
                     self.assertEqual(closed, ["conflict"])
                     self.assertEqual(len(self.pool.starts), 1)
                     self.assertEqual(self._row(row)[0], "legacy")
+                    self.assertNotIn("closed", self._record(row))
 
     def test_a_closed_row_releases_its_fold_anchor_and_is_not_replayed(self):
         self._notes()
