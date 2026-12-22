@@ -12853,10 +12853,19 @@ Mutation(
     Mutation(
         "A3-triage-triggers-take-an-alert-route",
         "a2a/gateway/trigger_ingress.go",
-        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}',
-         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "triage/stall-watch"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "triage/stall-watch", "alert-webhook/pager"}'),
         "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
         "let an alert route's triage run on the triage profile as well",
+    ),
+    Mutation(
+        "A3-triage-stall-watch-from-a-watcher-source",
+        "a2a/gateway/trigger_ingress.go",
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "triage/stall-watch"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "event-watcher/stall-watch"}'),
+        "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
+        "take the stall watch's triage run from the event watcher's source "
+        "instead of the gateway's own",
     ),
 ]
 

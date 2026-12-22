@@ -90,12 +90,15 @@ const (
 )
 
 // triageProfileTriggers are the only triggers a run on triageProfileName is
-// taken from: each watcher's source with its own kinds, as the operator
-// admits them (A2A_TRIGGER_EVENT_KINDS, platformagent_triage_watchers.go).
+// taken from: each watcher's source with its own kinds, and the gateway's own
+// triage source with the stall watch's kind (#10779), as the operator admits
+// them (A2A_TRIGGER_EVENT_KINDS, platformagent_triage_watchers.go). A
+// trigger's name is bound to the source it arrived on (validateEventSubmit),
+// so each entry is taken only from its own source.
 // An AgentProfile has no field that says which triggers it takes, so this is
 // the one profile the ingress holds to a list: a schedule, an alert route or
 // any other event source naming it is refused, whatever its card's tiers say.
-var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}
+var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "triage/stall-watch"}
 
 // startTriggerIngress subscribes the elected gateway to every source's
 // submission subject, retrying a failed subscribe as the directory does, for

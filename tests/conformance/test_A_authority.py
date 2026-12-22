@@ -15044,6 +15044,7 @@ class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase)
             const["triageEventWatcherSource"] + "/" + const["triageEventWatcherKind"],
             const["triageEventWatcherSource"] + "/" + const["triageEventWatcherCCCStockoutKind"],
             const["triageDriftDetectorSource"] + "/" + const["triageDriftDetectorKind"],
+            const["triageGatewaySource"] + "/" + const["triageStallWatchKind"],
         }
         self.assertEqual(set(re.findall(r'"([^"]+)"', listed.group(1))), admitted,
                          "the triage profile's triggers are not the event kinds the operator admits for the watchers")

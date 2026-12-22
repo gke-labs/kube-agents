@@ -36,6 +36,12 @@ const (
 	triageEventWatcherKind            = "k8s-event"
 	triageEventWatcherCCCStockoutKind = "ccc-stockout"
 	triageDriftDetectorKind           = "gitops-drift"
+	// triageGatewaySource and triageStallWatchKind are the gateway's own
+	// triage submission for a scheduled stall-watch run's requests (#10779):
+	// the gateway submits it on its own source, which the callout grants it
+	// alone, and the triage profile takes it beside the watchers' kinds.
+	triageGatewaySource  = "triage"
+	triageStallWatchKind = "stall-watch"
 
 	// triageWatchersBusTokenAudience is the audience the principal's token
 	// is minted for: reserved in the API package, so a CR volume projecting
@@ -156,6 +162,7 @@ func triageWatchersGatewayEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVa
 		triageEventWatcherSource + "/" + triageEventWatcherKind,
 		triageEventWatcherSource + "/" + triageEventWatcherCCCStockoutKind,
 		triageDriftDetectorSource + "/" + triageDriftDetectorKind,
+		triageGatewaySource + "/" + triageStallWatchKind,
 	}
 	return []corev1.EnvVar{
 		{Name: a2aTriggerEventKindsEnvVar, Value: strings.Join(kinds, a2aTriggerListSeparator)},
