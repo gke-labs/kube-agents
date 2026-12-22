@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -104,6 +105,14 @@ const (
 	// it is a GitHub Enterprise Server host. The agent reads it, with
 	// github.com as the default, so a github.com install carries no key.
 	gitopsStateGitHubHostKey = "github_host"
+	// gitopsStateServedForgesKey is the forges the credential broker serves,
+	// as a sorted JSON array of "<provider>:<host>", the prefix of every
+	// managed-repository key the broker's gate can match. The gateway's
+	// project recall reads it to count only repositories some forge serves.
+	// The operator writes it from the forge configuration the broker is
+	// handed (servedForgesJSON), only while the gateway runs that recall, and
+	// removes it otherwise.
+	gitopsStateServedForgesKey = "served_forges"
 	// gitopsStateGitOpsRepoKey is the repository with role gitops, as one
 	// managed_repos entry ({"type", "url"}). The operator writes it only when
 	// exactly one repository has that role, and removes it when none has or
@@ -896,6 +905,11 @@ type PlatformAgentReconciler struct {
 	// informer would never sync.
 	agentProfilesUnreadable bool
 
+	// saRoleWatchNoPolicyLogged is set once this process has logged that the
+	// sa-role-watch row is withheld for want of the admission policy
+	// (saRoleWatchVerdict): one line per operator process, no condition.
+	saRoleWatchNoPolicyLogged atomic.Bool
+
 	// tiersUnreadable is the same for Tiers (TierAccessDenied): the Tier
 	// watch is skipped and the tiers file renders an empty list, which serves
 	// the compiled-in tiers, rather than listing a kind whose informer would
@@ -1351,6 +1365,20 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			result.RequeueAfter = d
 		}
 	}()
+	// 0. The sa-role-watch row, before every other stage: a withheld one is deleted
+	// here, so a stage below that fails or parks the pass cannot leave it in place to
+	// fire (withdrawSARoleWatchRow). It never stops the pass; a failure asks for another
+	// look, which an error or a sooner requeue below takes precedence over.
+	if d := r.withdrawSARoleWatchRow(ctx, instance); d > 0 {
+		defer func() {
+			if retErr != nil || result.Requeue {
+				return
+			}
+			if result.RequeueAfter == 0 || result.RequeueAfter > d {
+				result.RequeueAfter = d
+			}
+		}()
+	}
 	// The gauges carry the CR as read, on every reconcile: an operator restart
 	// serves the fleet on its first pass, and a status write by any writer is
 	// published on the reconcile it re-enqueues, so no writer publishes itself.
@@ -2035,6 +2063,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return
 		}
 		result.RequeueAfter = requeueNoLaterThan(result.RequeueAfter, a2aState.busWalkRequeue)
+		result.RequeueAfter = requeueNoLaterThan(result.RequeueAfter, a2aState.keyRotation.requeue)
 	}()
 	// The record travelled into the render (the projection) and travels on
 	// the state to every status writer below, the failed and parked paths
@@ -2857,6 +2886,24 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 			}
 			updated = true
 		}
+	}
+	// The served-forges key is the operator's alone too, and has no
+	// unresolved case: brokerForges is nil when the declaration does not
+	// resolve, and the broker is then handed no forge configuration, which it
+	// reads as github.com alone. An administrator's edit of it is put back
+	// here, on the ConfigMap event the edit itself raises.
+	wantForges, wantForgesPresent := declaredServedForges(agent)
+	if haveForges, present := found.Data[gitopsStateServedForgesKey]; present != wantForgesPresent || haveForges != wantForges {
+		if found.Data == nil {
+			found.Data = map[string]string{}
+		}
+		if wantForgesPresent {
+			found.Data[gitopsStateServedForgesKey] = wantForges
+		} else {
+			delete(found.Data, gitopsStateServedForgesKey)
+		}
+		logger.Info("updating the served forges key in the gitops state ConfigMap", "present", wantForgesPresent)
+		updated = true
 	}
 	// The GitOps repository key is the operator's alone too: written from
 	// the declaration, and removed when no repository has role gitops. A
@@ -6000,6 +6047,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 		a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld) &&
 		a2aBusVersionConditionCurrent(agent, a2a.busVersion) &&
 		a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying) &&
+		a2aKeyRotatingConditionCurrent(agent, a2a.keyRotation) &&
 		a2aBusMetaConditionCurrent(agent, a2a.busMeta) &&
 		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
 		scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
@@ -6024,6 +6072,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			a2aBusImageHeldConditionCurrent(live, a2a.busImageHeld) &&
 			a2aBusVersionConditionCurrent(live, a2a.busVersion) &&
 			a2aProvisionRetryingConditionCurrent(live, a2a.provisionRetrying) &&
+			a2aKeyRotatingConditionCurrent(live, a2a.keyRotation) &&
 			a2aBusMetaConditionCurrent(live, a2a.busMeta) &&
 			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
 			scopeResolvedConditionCurrent(live, a2a.scopeCondition) &&
@@ -6050,6 +6099,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setA2ABusImageHeldCondition(agent, a2a.busImageHeld, now)
 	setA2ABusVersionCondition(agent, a2a.busVersion, now)
 	retryingRose := setA2AProvisionRetryingCondition(agent, a2a.provisionRetrying, now)
+	setA2AKeyRotatingCondition(agent, a2a.keyRotation, now)
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
@@ -6620,6 +6670,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	a2aBusImageHeldUnchanged := a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld)
 	a2aBusVersionUnchanged := a2aBusVersionConditionCurrent(agent, a2a.busVersion)
 	a2aProvisionRetryingUnchanged := a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying)
+	a2aKeyRotatingUnchanged := a2aKeyRotatingConditionCurrent(agent, a2a.keyRotation)
 	a2aBusMetaUnchanged := a2aBusMetaConditionCurrent(agent, a2a.busMeta)
 	identityMapAppliedUnchanged := a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap)
 	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
@@ -6720,7 +6771,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		a2aGatewayUnchanged &&
 		busProvisionedUnchanged && profileSupervisorFormUnchanged &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
-		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && tierPermissionsUnchanged && builtinSchedulesUnchanged &&
+		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aKeyRotatingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && tierPermissionsUnchanged && builtinSchedulesUnchanged &&
 		gatewayElectedUnchanged &&
 		dataVolumeExpansionUnchanged &&
 		existingCond != nil && existingCond.Status == condStatus && existingCond.Reason == condReason && existingCond.Message == condMsg &&
@@ -6823,6 +6874,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setA2ABusImageHeldCondition(agent, a2a.busImageHeld, now)
 	setA2ABusVersionCondition(agent, a2a.busVersion, now)
 	retryingRose := setA2AProvisionRetryingCondition(agent, a2a.provisionRetrying, now)
+	setA2AKeyRotatingCondition(agent, a2a.keyRotation, now)
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)

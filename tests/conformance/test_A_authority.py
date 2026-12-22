@@ -34,6 +34,7 @@ import textwrap
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -7288,22 +7289,119 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             with self.subTest(case="another cluster is held", read=read[0]):
                 self.assertIsNone(self._relay_refusal(read, exclusions=self._relay_exclusions(held=(other,))))
 
-    def test_A3_a_profile_gets_no_monitoring_or_trace_read_while_the_install_excludes_a_cluster(self) -> None:
+    # A timeSeries read anchored to the task's cluster (cluster-a of proj-a),
+    # its reducer grouped by the three cluster labels.
+    ANCHORED_TIMESERIES_QUERY = (
+        "filter=" + urllib.parse.quote(
+            'metric.type="kubernetes.io/container/cpu/core_usage_time" AND resource.type="k8s_container"'
+            ' AND resource.labels.project_id="proj-a" AND resource.labels.location="us-central1"'
+            ' AND resource.labels.cluster_name="cluster-a"'
+        )
+        + "&aggregation.crossSeriesReducer=REDUCE_SUM"
+        + "".join(
+            "&aggregation.groupByFields=resource.labels." + label
+            for label in ("project_id", "location", "cluster_name")
+        )
+    )
+
+    def test_A3_a_profile_gets_no_unfiltered_monitoring_or_trace_read_while_the_install_excludes_a_cluster(self) -> None:
         # The broker has no filter for these reads that leaves an excluded cluster
         # out, so the task of another cluster of the project must not read them.
+        # A timeSeries read is admitted only anchored to the task's own cluster
+        # (#10271), and the metric descriptors carry no series.
         cp = h.credential_proxy
         other = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-b")
         exclusions = self._relay_exclusions(excluded=(other,))
         for read in self.RELAY_READS:
             with self.subTest(read=read[0]):
-                if read[2] is None:
+                if read[0] == "gcp.api.monitoring.timeseries-list":
+                    self.assertEqual(
+                        cp.RULE_PROFILE_MONITORING_UNANCHORED,
+                        self._relay_refusal(read, exclusions=exclusions)[0],
+                    )
+                    self.assertIsNone(
+                        self._relay_refusal(read, exclusions=exclusions, query=self.ANCHORED_TIMESERIES_QUERY)
+                    )
+                elif read[0] == "gcp.api.monitoring.metricdescriptors-list" or read[2] is not None:
+                    # The Logging read stays: the broker adds the clause to its filter.
+                    self.assertIsNone(self._relay_refusal(read, exclusions=exclusions))
+                else:
                     self.assertEqual(
                         (cp.scope_exclude.RULE_EXCLUDED_CLUSTER, cp.PROFILE_API_RELAY_UNFILTERED),
                         self._relay_refusal(read, exclusions=exclusions),
                     )
-                else:
-                    # The Logging read stays: the broker adds the clause to its filter.
-                    self.assertIsNone(self._relay_refusal(read, exclusions=exclusions))
+
+    def test_A3_a_profile_timeseries_read_is_anchored_to_its_cluster_while_the_install_excludes_one(self) -> None:
+        # A filter that doesn't pin the task's project, location and cluster, or
+        # a reducer that doesn't group by all three, would let a reducer merge an
+        # excluded cluster's samples into a series that names no cluster.
+        cp = h.credential_proxy
+        read = self.RELAY_READS[0]
+        other = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-b")
+        exclusions = self._relay_exclusions(excluded=(other,))
+        for name, query in (
+            ("no cluster anchor", self.ANCHORED_TIMESERIES_QUERY.replace("cluster_name%3D%22cluster-a%22", "pod_name%3D%22p%22")),
+            ("another cluster", self.ANCHORED_TIMESERIES_QUERY.replace("cluster-a", "cluster-b")),
+            ("an OR", self.ANCHORED_TIMESERIES_QUERY.replace("%20AND%20resource.type", "%20OR%20resource.type")),
+            ("a custom metric", self.ANCHORED_TIMESERIES_QUERY.replace("kubernetes.io", "custom.googleapis.com")),
+            ("no cluster group-by", self.ANCHORED_TIMESERIES_QUERY.replace("&aggregation.groupByFields=resource.labels.cluster_name", "")),
+        ):
+            with self.subTest(query=name):
+                self.assertEqual(
+                    cp.RULE_PROFILE_MONITORING_UNANCHORED,
+                    self._relay_refusal(read, exclusions=exclusions, query=query)[0],
+                )
+
+    def test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series(self) -> None:
+        # The answer is held too: a series passes only when its labels name the
+        # task's project, location and cluster, and the scope and hold files are
+        # read again when it comes.
+        cp = h.credential_proxy
+        other = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-b")
+        principal = cp.Principal(
+            workload="system:serviceaccount:ns:profile", role=cp.CALLER_ROLE_PROFILE,
+            task=types.SimpleNamespace(report_only=False), task_target=self.TARGET,
+        )
+        rule = "gcp.api.monitoring.timeseries-list"
+        target, refusal = cp.profile_answer_refusal(principal, rule, self._relay_exclusions(excluded=(other,)))
+        self.assertEqual((self.TARGET, None), (target, refusal))
+
+        def series(cluster: str | None) -> dict:
+            labels = {"project_id": "proj-a", "location": "us-central1"}
+            if cluster is not None:
+                labels["cluster_name"] = cluster
+            return {"resource": {"labels": labels}, "points": []}
+
+        answer = json.dumps({"timeSeries": [series("cluster-a"), series("cluster-b"), series(None), {"points": []}]})
+        kept = json.loads(cp.monitoring_exclusion.filtered_answer(answer.encode(), "proj-a", "us-central1", "cluster-a"))
+        self.assertEqual([series("cluster-a")], kept["timeSeries"])
+        for case, exclusions, expected in (
+            ("the target excluded mid-read", self._relay_exclusions(excluded=(other, self.TARGET)),
+             cp.scope_exclude.RULE_EXCLUDED_CLUSTER),
+            ("the target held mid-read", self._relay_exclusions(excluded=(other,), held=(self.TARGET,)),
+             cp.scope_exclude.RULE_HELD_CLUSTER),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(expected, cp.profile_answer_refusal(principal, rule, exclusions)[1][0])
+        # The metric descriptors are cut to Google's own metrics: a descriptor a
+        # workload's first write created names that workload's metric.
+        descriptors = "gcp.api.monitoring.metricdescriptors-list"
+        self.assertEqual(
+            (self.TARGET, None),
+            cp.profile_answer_refusal(principal, descriptors, self._relay_exclusions(excluded=(other,))),
+        )
+        listed = json.dumps({"metricDescriptors": [
+            {"type": "kubernetes.io/container/cpu/core_usage_time"}, {"type": "prometheus.googleapis.com/app/gauge"},
+        ]}).encode()
+        self.assertEqual(
+            [{"type": "kubernetes.io/container/cpu/core_usage_time"}],
+            json.loads(cp.monitoring_exclusion.filtered_descriptors(listed))["metricDescriptors"],
+        )
+        # A Trace read that an exclusion met mid-read has no filter: refused.
+        self.assertEqual(
+            (cp.scope_exclude.RULE_EXCLUDED_CLUSTER, cp.PROFILE_API_RELAY_UNFILTERED),
+            cp.profile_answer_refusal(principal, "gcp.api.cloudtrace.traces-list", self._relay_exclusions(excluded=(other,)))[1],
+        )
 
     def test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces(self) -> None:
         # The log rule on the relay: the body's filter gets the clause that
@@ -10604,20 +10702,46 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('if why := projectSourceRefusal(src, a); why != "" {\n\t\t\treturn why', record)
         source = self._go_body(recall, "func projectSourceRefusal(")
         self.assertIn('if why := memory.SourceRefusal(src); why != "" {', source)
-        self.assertIn('if key != "" && (a.managedOK && slices.Contains(a.managed, key) || a.projectOK && slices.Contains(a.project, key)) {\n\t\t\treturn ""\n\t\t}\n'
-                      "\t\tif !a.managedOK || !a.projectOK {\n\t\t\treturn projectSourceRepoListUnreadable\n\t\t}\n"
-                      "\t\treturn projectSourceRepoNotListed\n", source)
+        # With either list unread nothing counts, and a ref, which names no
+        # host, counts only when exactly one listed repository on any forge
+        # has its path.
+        self.assertIn("if !a.managedOK || !a.projectOK {\n\t\t\treturn projectSourceRepoListUnreadable\n\t\t}\n", source)
+        self.assertIn("switch a.repoMatches(memory.CanonicalRepoID(repo)) {\n\t\tcase 0:\n\t\t\treturn projectSourceRepoNotListed\n"
+                      '\t\tcase 1:\n\t\t\treturn ""\n\t\tdefault:\n\t\t\treturn projectSourceRepoAmbiguous\n', source)
+        matches = self._go_body(recall, "func (a projectAsker) repoMatches(")
+        self.assertIn("if memory.RepoKeyPath(key) == path && !slices.Contains(seen, key) {", matches)
+        # One counted repository is still ambiguous beside a list entry the
+        # gateway leaves out that may be a second one with the ref's path (a
+        # spelling it doesn't key, a forge it doesn't count as served).
+        self.assertIn("if len(seen) == 1 {\n\t\thost := memory.RepoKeyHost(seen[0])\n\t\tfor _, s := range a.shadows {\n"
+                      "\t\t\tif s.Matches(path) && !s.SameHost(host) {\n\t\t\t\treturn 2", matches)
         self.assertIn("if !a.scopeOK || a.inScope == nil {\n\t\t\treturn projectSourceScopeUnavailable", source)
         self.assertIn("if !a.inScope(clusterTarget{Project: parts[0], Location: parts[1], Cluster: parts[2]}) {\n\t\t\treturn projectSourceClusterNotInScope", source)
         self.assertIn("default:\n\t\treturn memory.SourceRefusalUnknownType", source)
         asker = self._go_body(recall, "func (g *Gateway) projectRecallAsker(")
-        self.assertIn("if entries, err := g.managedRepos(); err == nil {\n\t\ta.managedOK = true", asker)
-        self.assertIn("if entries, err := g.projectRepos(); err == nil {\n\t\ta.projectOK = true", asker)
+        self.assertIn("if keys, err := g.managedRepos(); err == nil {\n\t\ta.managedOK = true\n\t\ta.managed = keys", asker)
+        self.assertIn("if slugs, err := g.projectRepos(); err == nil {\n\t\ta.projectOK = true", asker)
+        self.assertIn("if key := memory.GitHubRepoKey(slug); !slices.Contains(a.project, key) {", asker)
+        self.assertIn("if shadows, err := g.repoShadows(); err == nil {\n\t\ta.shadows = shadows\n\t} else {\n"
+                      "\t\ta.managedOK, a.projectOK = false, false", asker)
+        # Every entry of both lists has a shadow, counted or not.
+        shadow_src = (h.REPO_ROOT / "a2a/memory/repo_shadows.go").read_text()
+        self.assertIn("out = append(out, repoShadow(e.repoType, e.url, host))", self._go_body(shadow_src, "func ConfiguredRepoShadows("))
         # The project list is read in the broker's shape alone: anything else
         # is an error, so the gateway never counts visible a repository the
         # broker would not let the planner read.
         client = (h.REPO_ROOT / "a2a/memory/project_query_client.go").read_text()
-        self.assertTrue(self._go_body(client, "func ConfiguredProjectRepos(").endswith("\treturn parseProjectReposStrict(raw, configuredGitHubHost())"))
+        project = self._go_body(client, "func ConfiguredProjectRepos(")
+        self.assertIn("slugs, err := parseProjectReposStrict(raw, host)", project)
+        # Only while the broker serves GitHub at github.com: the forges it
+        # serves come from the operator's served_forges, and an unreadable
+        # value is an unreadable list.
+        # served_forges is read before the list, so an unreadable value fails
+        # the list even when the list is missing or yields no key.
+        served_read = "served, err := configuredServedForges(host)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n"
+        self.assertIn(served_read, project)
+        self.assertLess(project.index(served_read), project.index("readFileViaRoot(projectPath)"))
+        self.assertIn("\tif !served[githubRepoType+\":\"+githubCanonicalHost] {\n\t\treturn nil, nil\n\t}\n", project)
         strict = self._go_body(client, "func parseProjectReposStrict(")
         # In that shape, only what the broker keys for the planner's github.com
         # reads counts: typed exactly github, a github.com owner/name, on an
@@ -10626,14 +10750,57 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("if repoType != githubRepoType || installHost != githubCanonicalHost {\n\t\t\tcontinue", strict)
         self.assertIn('if slug := brokerGitHubSlug(url); slug != "" {\n\t\t\turls = append(urls, slug)', strict)
         self.assertIn("func TestBrokerGitHubSlugMatchesTheSharedRows(", (h.REPO_ROOT / "a2a/memory/broker_github_slug_test.go").read_text())
-        self.assertIn("if trimmed[0] != '[' || json.Unmarshal(trimmed, &items) != nil {\n\t\treturn nil, errProjectReposShape", strict)
-        self.assertIn('if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {\n\t\t\treturn nil, errProjectReposShape', strict)
+        self.assertIn("entries, err := parseRepoListShape(raw, errProjectReposShape)\n\tif err != nil {\n\t\treturn nil, err", strict)
+        shape = self._go_body(client, "func parseRepoListShape(")
+        self.assertIn("if trimmed[0] != '[' || json.Unmarshal(trimmed, &items) != nil {\n\t\treturn nil, errShape", shape)
+        self.assertIn('if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {\n\t\t\treturn nil, errShape', shape)
+        # The managed list is read in the same shape, and each entry keyed as
+        # the broker's managed-repository gate keys it, per forge.
+        managed_reader = self._go_body(client, "func ConfiguredManagedRepos(")
+        self.assertIn("keys, err := parseManagedReposStrict(raw, host)", managed_reader)
+        # A key counts only when its <type>:<host> is a forge the broker
+        # serves, the only keys its gate matches.
+        self.assertIn("served, err := configuredServedForges(host)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n", managed_reader)
+        self.assertLess(managed_reader.index("served, err := configuredServedForges(host)"), managed_reader.index("readFileViaRoot(managedPath)"))
+        self.assertTrue(managed_reader.endswith("\treturn slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil"))
+        served_src = (h.REPO_ROOT / "a2a/memory/served_forges.go").read_text()
+        served_fn = self._go_body(served_src, "func configuredServedForges(")
+        # With no key, GitHub at the install's host alone; any other read
+        # failure, or a value outside the operator's shape, is an error.
+        self.assertIn("if errors.Is(err, fs.ErrNotExist) {\n\t\t\treturn map[string]bool{githubRepoType + \":\" + installHost: true}, nil\n\t\t}\n\t\treturn nil, err", served_fn)
+        parse_served = self._go_body(served_src, "func parseServedForges(")
+        self.assertIn("if !servedForgeRE.MatchString(entry) {\n\t\t\treturn nil, errServedForgesShape", parse_served)
+        self.assertIn("func TestServedForgesMatchTheSharedRows(", (h.REPO_ROOT / "a2a/memory/served_forges_test.go").read_text())
+        self.assertIn("func TestServedForgesMatchTheSharedRows(", (h.REPO_ROOT / "k8s-operator/internal/controller/served_forges_test.go").read_text())
+        self.assertIn("def test_the_gate_admits_the_broker_column_of_the_served_forges_table(",
+                      (h.REPO_ROOT / "agents/platform/scripts/test_credential_proxy.py").read_text())
+        # The operator writes served_forges from the forge configuration the
+        # broker is handed, and puts back an administrator's edit to it.
+        planner_src = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
+        self.assertIn("return servedForgesJSON(brokerForges(agent)), true", self._go_body(planner_src, "func declaredServedForges("))
+        controller = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_controller.go").read_text()
+        self.assertIn("if haveForges, present := found.Data[gitopsStateServedForgesKey]; present != wantForgesPresent || haveForges != wantForges {",
+                      self._go_body(controller, "func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap("))
+        managed = self._go_body(client, "func parseManagedReposStrict(")
+        self.assertIn("entries, err := parseRepoListShape(raw, errManagedReposShape)\n\tif err != nil {\n\t\treturn nil, err", managed)
+        self.assertIn('if key := brokerRepoKey(e.repoType, e.url, installHost); key != "" && !slices.Contains(keys, key) {', managed)
+        self.assertIn("func TestBrokerRepoKeyMatchesTheSharedRows(", (h.REPO_ROOT / "a2a/memory/broker_github_slug_test.go").read_text())
+        key = self._go_body((h.REPO_ROOT / "a2a/memory/broker_github_slug.go").read_text(), "func brokerRepoKey(")
+        # url.Parse decodes a percent-escape in the host, which urlsplit keeps,
+        # so the decoded host is held to ASCII as the raw text is.
+        self.assertIn('if !isASCII(u.Hostname()) {\n\t\t\treturn "", "", false', self._go_body((h.REPO_ROOT / "a2a/memory/broker_github_slug.go").read_text(), "func brokerRepoRef("))
+        # A github.com entry counts only on a github.com install, and another
+        # forge's type on a spelling of github.com never counts.
+        self.assertIn('\t\t\tif installHost != githubCanonicalHost {\n\t\t\t\treturn ""\n\t\t\t}\n', key)
+        self.assertIn('if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {', key)
         tests = (h.REPO_ROOT / "a2a/memory/project_query_client_test.go").read_text()
         self.assertIn("func TestConfiguredProjectRepos(", tests)
+        self.assertIn("func TestConfiguredManagedRepos(", tests)
         planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
         self.assertIn("\t\t\t\t{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},\n"
                       "\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n"
-                      "\t\t\t\t{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},\n",
+                      "\t\t\t\t{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},\n"
+                      "\t\t\t\t{Key: gitopsStateServedForgesKey, Path: gitopsStateServedForgesKey},\n",
                       self._go_body(planner, "func withGatewayProjectRecall("))
         self.assertIn("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil", asker)
         self.assertNotIn("Results", asker)
@@ -10652,7 +10819,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('sb.WriteString("</untrusted_memory_data>")', text)
         tests = (h.REPO_ROOT / "a2a/gateway/project_recall_test.go").read_text()
         for name in ("func TestProjectRecordRefusal(", "func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(",
-                     "func TestAPlannerTurnCarriesTheVisibleProjectRecords("):
+                     "func TestAPlannerTurnCarriesTheVisibleProjectRecords(", "func TestAManagedListIsKeyedPerForge(",
+                     "func TestAManagedListOutsideTheBrokersShapeIsUnreadable("):
             self.assertIn(name, tests)
 
 
