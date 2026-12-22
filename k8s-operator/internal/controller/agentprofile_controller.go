@@ -270,6 +270,8 @@ func (r *AgentProfileReconciler) reconcile(ctx context.Context, req ctrl.Request
 		// and gets the refusal of resolveOneAgentProfile here.
 		if tier := boundProfileUnattendedTier(narrowedCopy(&profile, verdict)); tier != "" {
 			resolution = boundProfileTierRefusal(tier)
+		} else if tier := helperProfileModeTier(narrowedCopy(&profile, verdict)); tier != "" {
+			resolution = helperProfileTierRefusal(tier)
 		}
 	}
 	profilesNS := profileNamespaceOf(&profile)
