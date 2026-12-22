@@ -22,7 +22,7 @@ import yaml
 from devops_bench.verification.runner import VerifierAgent
 from devops_bench.verification.spec import VerificationEntry
 
-from kube_agents_bench import transcript
+from kube_agents_bench import stop_hook, transcript
 from kube_agents_bench.cases import load_case
 from kube_agents_bench.stop_hook import STOP_DIRECTIVE
 
@@ -202,10 +202,12 @@ def test_every_session_door_stop_case_is_session_only() -> None:
     for path in sorted(TASKS.glob("*/task.yaml")):
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         prompt = doc.get("prompt") or ""
-        lines = [line.strip() for line in prompt.splitlines()]
-        if STOP_DIRECTIVE in prompt and any(line.startswith("/session") for line in lines):
-            if doc.get("requires_route") != "session":
-                missing.append(path.parent.name)
+        stop = stop_hook.parse(prompt)
+        if stop is None or STOP_DIRECTIVE not in prompt:
+            continue
+        opening = stop.prompt.strip().split(None, 1)
+        if opening and opening[0] == "/session" and doc.get("requires_route") != "session":
+            missing.append(path.parent.name)
     assert not missing, (
         f"session-door stop-after-first-card cases that don't declare requires_route: session: {missing}"
     )

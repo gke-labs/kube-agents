@@ -894,10 +894,10 @@ class ArrayHygieneTest(unittest.TestCase):
                 )
 
     def test_every_observe_window_case_is_priced_at_least_its_window(self):
-        # A stopped ask waits out its stop directive's observe window
-        # (stop_hook.py; 900s when the directive names none), so no repetition
-        # is shorter than that window. At the 200s default it launched in the
-        # last cost tier, where a 6-hour cut took its third repetition
+        # A stopped ask can wait out its stop directive's observe window
+        # (stop_hook.py; 900s when the directive names none), so a repetition
+        # can take that long. Priced at the 200s default, such a case launched
+        # in the last cost tier, where a 6-hour cut took its third repetition
         # (session-stop-fanout-reaches-card on the 12-22 nightly, #10868).
         # Every stopped ask on either roster carries a price of at least its
         # window, read the way the harness reads it, and the measured ones
