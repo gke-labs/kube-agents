@@ -1646,6 +1646,7 @@ FORGE_MERGE_OR_ASSENT_SEGMENTS = frozenset(
 # of each adapter's answer to that read, and the kind word `review` of a
 # comment that was read.
 FORGE_MERGE_OR_ASSENT_TEXTS = {
+    ("azure_devops/forge.py", "reviews"): 1,
     ("bitbucket/forge.py", "reviews"): 1,
     ("bitbucket_datacenter/forge.py", "reviews"): 1,
     ("gitea/forge.py", "/reviews"): 2,
