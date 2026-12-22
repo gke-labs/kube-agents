@@ -1,8 +1,9 @@
 """Guard root `.gcloudignore` semantics, credential exclusion, and parity.
 
 `.gcloudignore` is parsed by Google Cloud SDK's `gcloudignore` matcher rather
-than `git` or Docker. Two quirks of that matcher (`googlecloudsdk/command_lib/
-util/gcloudignore.py` and `glob.py`) matter for this repository:
+than `git` or Docker. Two quirks of that matcher (Cloud SDK 596.0.1,
+`googlecloudsdk/command_lib/util/gcloudignore.py` and `glob.py`) matter for
+this repository:
 
 1. Matching walks path segments right-to-left and does not anchor a pattern
    containing a non-trailing `/` (such as `bench/*`) unless it starts with `/`
@@ -22,15 +23,17 @@ holds:
   and `.dockerignore`, alongside key synthetic untracked paths;
 - every tracked file under `agents/*/persona/` stays included so Cloud Build
   cannot drop a file hashed in `skills_manifest.sha256`;
-- the `bench/` and `scripts/` carve-outs and `.evals/list` prebuild inputs stay
-  included, and every rule in the root-exclusion section is root-anchored and
-  avoids ignoring an ancestor directory above a `!` re-include.
+- the `bench/` and `scripts/` carve-outs and every non-wildcard `.evals/list`
+  prebuild input stay included (with no wildcard entry targeting an excluded
+  root tree or ignored prefix), every rule in the root-exclusion section is
+  root-anchored, and every concrete `!` rule stays un-ignored.
 """
 
 from __future__ import annotations
 
 import ast
 import fnmatch
+import os
 import posixpath
 import re
 import subprocess
@@ -53,12 +56,14 @@ _DOCKER_PUBLISH_GCP = _REPO_ROOT / ".github" / "workflows" / "docker-publish-gcp
 
 _UTF8 = "utf-8"
 _COMMENT_PREFIX = "#"
+_INCLUDE_DIRECTIVE = "!include:"
 _NEGATION_PREFIX = "!"
 _SLASH = "/"
 _BACKSLASH = "\\"
 _SPACE = " "
 _WILDCARD = "*"
 _GLOBSTAR = "**"
+_GLOB_MAGIC_CHARS = frozenset("*?[")
 _ODD_TRAILING_BACKSLASHES_RE = re.compile(r"(?<!\\)\\(\\\\)*\Z")
 _ESCAPED_CHAR_RE = re.compile(r"\\([^\\])")
 
@@ -75,7 +80,6 @@ _CARVE_OUT_FILES = (
     "bench/kube_agents_bench/shell_words.py",
     "scripts/generate_sop_geography.py",
 )
-_CARVE_OUT_PREFIXES = ("bench/", "scripts/")
 
 # Non-root persona sub-contexts uploaded for deploy/docker/cloudbuild-ci.yaml.
 _PERSONA_PATH_RE = re.compile(r"^agents/[^/]+/persona/")
@@ -120,7 +124,10 @@ _SYNTHETIC_PARITY_CASES: tuple[tuple[str, bool], ...] = (
     (".dockerignore", False),
 )
 
-_IGNORED_WALK_DIRS = frozenset({".git", "__pycache__"})
+_IGNORED_WALK_DIRS = frozenset({
+    ".claude", ".coverage-data", ".git", ".pytest_cache",
+    ".terraform", ".venv", "__pycache__", "node_modules", "venv",
+})
 
 
 class GcloudRule(typing.NamedTuple):
@@ -156,13 +163,15 @@ def parse_gcloudignore(text: str) -> tuple[GcloudRule, ...]:
     rules: list[GcloudRule] = []
     for raw in text.splitlines():
         if raw.startswith(_COMMENT_PREFIX):
+            if raw[1:].lstrip().startswith(_INCLUDE_DIRECTIVE):
+                raise ValueError(f"unsupported {_INCLUDE_DIRECTIVE!r} directive: {raw!r}")
             continue
         negated = raw.startswith(_NEGATION_PREFIX)
         line = raw[1:] if negated else raw
         must_be_dir = line.endswith(_SLASH)
         if must_be_dir:
             line = line[:-1]
-        line = _strip_unescaped_trailing_spaces(line)
+        line = _strip_unescaped_trailing_spaces(line).replace(_BACKSLASH + _SPACE, _SPACE)
         if _ODD_TRAILING_BACKSLASHES_RE.search(line):
             continue
         line = _unescape(line)
@@ -252,11 +261,15 @@ def _tracked_files() -> list[str]:
         listed = []
     if listed:
         return listed
-    return sorted(
-        path.relative_to(_REPO_ROOT).as_posix()
-        for path in _REPO_ROOT.rglob("*")
-        if path.is_file() and not (_IGNORED_WALK_DIRS & set(path.parts))
-    )
+    files: list[str] = []
+    for root, dirs, names in os.walk(_REPO_ROOT):
+        dirs[:] = [name for name in dirs if name not in _IGNORED_WALK_DIRS]
+        root_path = Path(root)
+        for name in names:
+            path = root_path / name
+            if path.is_file():
+                files.append(path.relative_to(_REPO_ROOT).as_posix())
+    return sorted(files)
 
 
 def _dict_lookup(node: ast.AST, key: str) -> ast.AST:
@@ -296,12 +309,31 @@ def _root_exclusion_lines(text: str) -> list[str]:
     if start is None:
         raise AssertionError(f"{_GCLOUDIGNORE} missing section header {_ROOT_EXCLUSION_HEADER!r}")
     section: list[str] = []
+    after_blank = False
     for line in lines[start + 1 :]:
         if not line.strip():
-            break
-        if not line.startswith(_COMMENT_PREFIX):
-            section.append(line)
+            after_blank = True
+            continue
+        if line.startswith(_COMMENT_PREFIX):
+            if after_blank:
+                break
+            continue
+        after_blank = False
+        section.append(line)
     return section
+
+
+def _has_glob_magic(pattern: str) -> bool:
+    return any(char in _GLOB_MAGIC_CHARS for char in pattern)
+
+
+def _literal_glob_prefix(pattern: str) -> str:
+    prefix_parts: list[str] = []
+    for part in pattern.split(_SLASH):
+        if _has_glob_magic(part):
+            break
+        prefix_parts.append(part)
+    return _SLASH.join(prefix_parts).lstrip(_SLASH)
 
 
 class GcloudignoreMatcherTest(unittest.TestCase):
@@ -340,6 +372,21 @@ class GcloudignoreMatcherTest(unittest.TestCase):
         self.assertTrue(gcloud_ignored("agents/test_a.py", rules))
         self.assertTrue(gcloud_ignored("agents/a/b/test_a.py", rules))
         self.assertFalse(gcloud_ignored(".replay-proxy-base/agents/test_a.py", rules))
+
+    def test_include_directive_is_rejected(self) -> None:
+        for line in ("#!include:.gitignore", "#   !include: other"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse_gcloudignore(line)
+        self.assertEqual((), parse_gcloudignore("# plain comment\n#!not-an-include\n"))
+
+    def test_escaped_spaces_match_cloud_sdk(self) -> None:
+        rules = parse_gcloudignore("foo\\ a\nbar\\\\ a\nbaz\\   \n")
+        self.assertTrue(gcloud_ignored("foo a", rules))
+        self.assertFalse(gcloud_ignored("foo\\ a", rules))
+        self.assertTrue(gcloud_ignored("bar a", rules))
+        self.assertFalse(gcloud_ignored("bar\\ a", rules))
+        self.assertTrue(gcloud_ignored("baz ", rules))
+        self.assertFalse(gcloud_ignored("baz", rules))
 
 
 class GcloudignoreContractTest(unittest.TestCase):
@@ -424,16 +471,51 @@ class GcloudignoreContractTest(unittest.TestCase):
                         )
             seen.append(line)
 
-    def test_evals_list_bench_and_scripts_paths_stay_kept(self) -> None:
+        for rule in self.gcloud_rules:
+            if not rule.negated:
+                continue
+            body = _SLASH.join(rule.parts)
+            target = body.lstrip(_SLASH)
+            if not target or _has_glob_magic(target):
+                continue
+            rendered = _NEGATION_PREFIX + body + (_SLASH if rule.must_be_dir else "")
+            self.assertFalse(
+                gcloud_ignored(target, self.gcloud_rules, is_dir=rule.must_be_dir, cache=self.gcloud_cache),
+                f"{rendered!r} stays ignored by an ancestor or later rule",
+            )
+
+    def test_evals_list_prebuild_paths_stay_kept(self) -> None:
         paths = _evals_prebuild_paths()
-        scoped = [path for path in paths if path.startswith(_CARVE_OUT_PREFIXES)]
-        self.assertTrue(scoped, ".evals/list lists no bench/ or scripts/ prebuild paths")
-        for entry in scoped:
+        self.assertTrue(paths, ".evals/list lists no prebuild paths")
+        excluded_roots = {
+            line.lstrip(_SLASH).split(_SLASH, 1)[0]
+            for line in _root_exclusion_lines(self.gcloud_text)
+            if not line.startswith(_NEGATION_PREFIX)
+        }
+        literal_count = 0
+        for entry in paths:
             with self.subTest(entry=entry):
-                self.assertNotIn(_WILDCARD, entry, f"wildcard {entry!r} needs explicit carve-out review")
-                self.assertTrue((_REPO_ROOT / entry).is_file(), entry)
-                self.assertFalse(gcloud_ignored(entry, self.gcloud_rules, cache=self.gcloud_cache))
-                self.assertFalse(dockerignore_guard.ignored(entry, self.docker_rules))
+                if _has_glob_magic(entry):
+                    prefix = _literal_glob_prefix(entry)
+                    self.assertTrue(prefix, f"wildcard {entry!r} has no literal prefix")
+                    root = prefix.split(_SLASH, 1)[0]
+                    self.assertNotIn(
+                        root, excluded_roots, f"wildcard {entry!r} targets excluded root tree {root!r}",
+                    )
+                    self.assertFalse(
+                        gcloud_ignored(prefix, self.gcloud_rules, is_dir=True, cache=self.gcloud_cache),
+                        f".gcloudignore excludes wildcard prefix {prefix!r}",
+                    )
+                    self.assertFalse(
+                        dockerignore_guard.ignored(prefix, self.docker_rules),
+                        f".dockerignore excludes wildcard prefix {prefix!r}",
+                    )
+                else:
+                    literal_count += 1
+                    self.assertTrue((_REPO_ROOT / entry).is_file(), entry)
+                    self.assertFalse(gcloud_ignored(entry, self.gcloud_rules, cache=self.gcloud_cache))
+                    self.assertFalse(dockerignore_guard.ignored(entry, self.docker_rules))
+        self.assertGreater(literal_count, 0, ".evals/list lists no literal prebuild paths")
 
 
 if __name__ == "__main__":
