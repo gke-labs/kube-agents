@@ -65,15 +65,17 @@ Past the fold window, a workload can break again while the fix for its last inci
 
 A [`controller-stall` inject](#the-third-producer-controller-stall) claims no allowance at all: the stall watch caps itself at three alerts a tick, and that cap is its only bound. Neither does a drift backlog record that is digested (`POST /v1/drift-backlog`): it starts no turn and is counted in one digest (a chat message, which leaves out rows inside a Helm upgrade and `crd` rows written before or during their principal's upgrade, or one unassigned board card on an install with no chat platform enabled). A record that is carded instead — a late `kubectl` write, a late or `crd` row of a principal with fewer than three in the digest, or a live `release` write to kube-agents' own objects with no Helm upgrade under way — bills `GitOpsDrift` as a live record does. Such a `release` write that the ceiling refuses stays in the digest, which names it on a `Review:` line. A refused minority row stays in the digest; a refused late `kubectl` write is suppressed as a live record is.
 
-| Bucket        | Env var                      | Default |
-| ------------- | ---------------------------- | ------- |
-| `Critical`    | `ALERT_DAILY_LIMIT_CRITICAL` | `10`    |
-| `Warning`     | `ALERT_DAILY_LIMIT_WARNING`  | `5`     |
-| `Info`        | `ALERT_DAILY_LIMIT_INFO`     | `5`     |
-| `GitOpsDrift` | `ALERT_DAILY_LIMIT_DRIFT`    | `20`    |
+| Bucket        | Env var                          | Default |
+| ------------- | -------------------------------- | ------- |
+| `Critical`    | `ALERT_DAILY_LIMIT_CRITICAL`     | `10`    |
+| `Warning`     | `ALERT_DAILY_LIMIT_WARNING`      | `5`     |
+| `Info`        | `ALERT_DAILY_LIMIT_INFO`         | `5`     |
+| `GitOpsDrift` | `ALERT_DAILY_LIMIT_DRIFT`        | `20`    |
+| `CCCStockout` | `ALERT_DAILY_LIMIT_CCC_STOCKOUT` | `5`     |
 
-Three of the four are severities and the fourth is not; `GitOpsDrift` is what drift records bill,
-whatever they display as.
+Three of the five are severities and two are not; `GitOpsDrift` is what drift records bill and
+`CCCStockout` is what `ccc-stockout` ComputeClass stockout gate alerts bill, whatever they display
+as.
 
 The `GitOpsDrift` default of 20 is a judgment, not a measurement. One apply spends one inject for
 each object, because the detector does not combine live records (late ones, and an upgrade's writes to
@@ -232,8 +234,15 @@ inject, whose answer and triage start are unchanged.
 
 The request is the inject body with `session_id` beside it, and `X-Watcher-Features` has to list
 `submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
-the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind,
-and for a payload field its replay fingerprint reads (`TRIAGE_GATE_TEXT_FIELDS`) that is not a string.
+the inject did not. It serves `k8s-event`, `gitops-drift` and `ccc-stockout` and answers `400` for
+every other kind, and for a payload field its fingerprint or ledger row reads
+(`TRIAGE_GATE_TEXT_FIELDS`) that is not a string (or for `ccc-stockout`, missing or over-length
+required identity fields `project`, `location`, `cluster`, `entity_name` — each capped at 253
+characters, `CCC_STOCKOUT_LABEL_MAX_CHARS`, matching Kubernetes DNS-1123 subdomains — or invalid
+non-negative integers `pending_count`, `streak_minutes`, `failed_attempts`). `/healthz` advertises
+support for `ccc-stockout` under `features` as `triage-gate-ccc-stockout`
+(`TRIAGE_GATE_CCC_STOCKOUT_FEATURE`) while keeping `triage-gate` and `triage-gate-close` unchanged;
+`ccc-stockout` is served only on `/v1/triage-gate` and is not listed in `inject_kinds`.
 A `session_id` here, and in the inject route's path, must be letters, digits, `.`, `_` or `-`,
 start with a letter or digit (`INJECT_SESSION_ID_RE`), and be at most 200 characters
 (`TRIAGE_GATE_SESSION_ID_MAX_CHARS`); any other id
@@ -283,13 +292,20 @@ then gets one of two answers:
   alert.
 
 The match is on the event's workload as the fold names it, or the object's own name, with its
-cluster, namespace, kind and severity. For drift it is the `insert_id`.
+cluster, namespace, kind and severity. For drift it is the `insert_id`. For `ccc-stockout` it is
+`(project, location, cluster, entity_name)`, which is also its fold key (`object_kind = ComputeClass`,
+empty `namespace`, `reason = CCCStockout`, billed against its own `CCCStockout` daily bucket of 5
+rather than Pod `Warning` or `GitOpsDrift`, and never routed through the Pod/namespace severity or
+open-fix-PR paths). All caller-supplied `ccc-stockout` text fields are scrubbed with the same
+control-character, prompt-token, Markdown-delimiter and bare-broadcast rules as `/closed`
+(`context` bounded to 200 characters).
 
 The watcher then reports one of three things:
 
 - `POST /v1/triage-gate/{row}/started` with its `task_id`, once the task is submitted;
-- `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for the row without
-  posting the alert again. On a row answered `queued` whose post is still running, it marks the
+- `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for `k8s-event` and
+  `gitops-drift` rows without posting the alert again (it answers `409` and leaves the row untouched
+  for `ccc-stockout`, which has no legacy triage fallback — use `/closed` instead). On a row answered `queued` whose post is still running, it marks the
   row handed back (`"handed_back": true` in its `gate_record`, kept afterwards) and answers at once.
   The row stays `gate-allowed`, but no claim, replay or expiry takes it. Its start follows when the
   post ends, with its thread, as `/inject`'s start follows its post; a post that fails still starts
@@ -335,11 +351,15 @@ a diagnosis now."` (for `gitops-drift`, `"Ask about it here to have it reviewed 
   the expiry (whichever reaches the row first wins), handed back while its post runs, abandoned, or
   whose gate call never answered; a `/started` or `/legacy` on a closed row answers `409`.
 
-Each answers `404` for an unknown row and `409` for a row not waiting to start. A row none of them
-reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
-every 30 seconds and reads the ledger, so rows a restart left are handed on too. The sweep posts the
-alert first when the call that allowed the row died before answering. The ledger keeps the route in
-`triage_route`, the task in `triage_task_id`, and what a retry matches on in `gate_fingerprint`.
+Each answers `404` for an unknown row and `409` for a row not waiting to start (or for `/legacy` on
+a `ccc-stockout` row). A row none of them reaches within 15 minutes is handled by the store's one
+expiry sweep, which looks every 30 seconds and reads the ledger, so rows a restart left are handled
+too: `k8s-event` and `gitops-drift` rows are handed to this store's own start (posting the alert
+first when the call that allowed the row died before answering), while `ccc-stockout` rows are
+aborted without starting legacy triage (`triage_state = aborted`, `fold_key = ''`, quota kept spent,
+and at most one thread note using the same safe target resolution as `/closed` if the alert has a
+thread of its own). The ledger keeps the route in `triage_route`, the task in `triage_task_id`, and
+what a retry matches on in `gate_fingerprint`.
 
 ### The third producer: `controller-stall`
 
@@ -932,16 +952,17 @@ Tracks how much of each bucket's daily allowance has been spent, and how many al
 ```sql
 CREATE TABLE alert_quota(
   day TEXT NOT NULL,              -- UTC YYYY-MM-DD
-  severity TEXT NOT NULL,         -- Critical | Warning | Info | GitOpsDrift
+  severity TEXT NOT NULL,         -- Critical | Warning | Info | GitOpsDrift | CCCStockout
   sent INTEGER NOT NULL DEFAULT 0,
   suppressed INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (day, severity)
 );
 ```
 
-The column is named `severity` and three of its four values are one, but the key is whatever
-`_claim_alert_quota` was handed: `GitOpsDrift` is a billing bucket for records that display as
-`Warning`. `GET /v1/alert-quota` reports the row as it finds it, so a reader sees four buckets.
+The column is named `severity` and three of its five values are one, but the key is whatever
+`_claim_alert_quota` was handed: `GitOpsDrift` and `CCCStockout` are billing buckets for records
+that display as `Warning`. `GET /v1/alert-quota` reports each capped row as it finds it, so a reader
+sees five buckets by default.
 
 Rows age out after `SESSION_KV_CLEANUP_TTL_DAYS`, along with `session_metadata`, `incidents` and `incident_applies`, so roughly two weeks of history is available to answer "what did we drop last week".
 
