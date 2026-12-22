@@ -2234,9 +2234,9 @@ MUTATIONS: list[Mutation] = [
         ("    if getattr(trigger, \"origin\", None) != REPORT_TRIGGER_ORIGIN:\n",
          "    if False:\n"),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
-        "leave the origin to the verifier, which admits builtin and migrated "
-        "triggers -- so a migrated schedule named like a builtin audit, or a "
-        "user's once user schedules land, writes its baseline",
+        "leave the origin to the verifier and the stream check -- so a later "
+        "origin that binds a stream, named like a builtin audit, then writes "
+        "its baseline",
     ),
     Mutation(
         "A3-report-any-profile",

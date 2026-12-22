@@ -120,7 +120,8 @@ NATS_CLAIMS = frozenset({
 # in both, except beside PERMIT_VCS_UNATTENDED_WRITE.
 NATS_REQUIRED = frozenset({"type", "version", "task", "profile", "tier", "pod", "pod_uid"})
 # A report credential (#5619): a proxy credential with no target, which only an
-# unattended task started by a trigger may carry. A fleet audit names no
+# unattended task started by a builtin trigger may carry; a migrated schedule's
+# run (#9880) always names a target. A fleet audit names no
 # cluster, so it confines nothing; the broker admits it to the audit-report
 # routes alone (credential_proxy.REPORT_CREDENTIAL_ROUTES) and refuses it on
 # every other route, /v1/exec and the relays included. capability.TierUnattended.
@@ -788,8 +789,8 @@ def verify(
     if claims.target is not None and claims.target.is_project and claims.permits:
         raise TaskCredentialError("task credential with a project target may not carry permits")
     # Only three shapes omit the target, taskcred's ReportOnly, ClaimsOnly and
-    # RepoReadOnly: a report credential (an unattended task that a trigger
-    # started), a claims-only one (a requester, interactive, and nothing else,
+    # RepoReadOnly: a report credential (an unattended task that a builtin
+    # trigger started), a claims-only one (a requester, interactive, and nothing else,
     # at any tier but REPORT_TIER) and a repository-read one (repo_read, no
     # permit, trigger, interactive or run claim, at any tier but REPORT_TIER).
     # The properties state each shape whole, so this check stands without
@@ -797,7 +798,7 @@ def verify(
     # target is refused as before.
     if claims.target is None and not claims.report_only and not claims.claims_only and not claims.repo_read_only:
         raise TaskCredentialError(
-            "task credential names no target; only an unattended task started by a trigger, "
+            "task credential names no target; only an unattended task started by a builtin trigger, "
             "an interactive one naming its requester and nothing else, or a repository-read one may omit it"
         )
     return claims

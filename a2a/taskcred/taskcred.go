@@ -89,8 +89,10 @@ func (p Permit) known() bool {
 // unattendedWriteTrigger reports whether t is a trigger a credential may
 // carry PermitVCSUnattendedWrite beside: origin builtin, a stream that is not
 // empty, and the name schedule/<stream>. Trigger.validate already holds a
-// stream to that name and the origin to builtin; this states the permit's own
-// rule whole, so a trigger shape admitted later does not widen it.
+// stream to that name and the origin to builtin or migrated; this checks
+// builtin itself, so a migrated trigger never carries the permit, and states
+// the permit's own rule whole, so a trigger shape admitted later does not
+// widen it.
 func unattendedWriteTrigger(t *Trigger) bool {
 	return t != nil && t.Origin == TriggerOriginBuiltin && t.Stream != "" && t.Name == lib.TriggerSourceSchedule+"/"+t.Stream
 }
@@ -377,8 +379,10 @@ const (
 )
 
 // ReportTier is the tier of a report credential (#5619, ReportOnly): an
-// AudienceCredentialProxy credential with no Target and a Trigger, what an
-// unattended task a trigger started gets when it names no cluster. It
+// AudienceCredentialProxy credential with no Target and a builtin Trigger,
+// what an unattended task a built-in trigger started gets when it names no
+// cluster. It is also the only tier a migrated trigger is carried at (#9880),
+// always beside a Target. It
 // confines nothing, so the broker holds it to the audit-report routes, the
 // version-control read verbs for a schedule it lists, and the sa-role-watch
 // reads for a built-in run of that script on the helpers profile.
@@ -586,11 +590,14 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //     AudienceCredentialProxy; permits, when present, is a non-empty list of
 //     known permits, none twice; and an AudienceCredentialProxy credential
 //     with no target must be a report credential (ReportOnly: tier
-//     ReportTier and a trigger), a claims-only one (ClaimsOnly: a
+//     ReportTier and a builtin trigger), a claims-only one (ClaimsOnly: a
 //     requester and interactive, no permit, trigger or scheduled run, at
 //     any other tier) or a repository-read one (RepoReadOnly).
 //   - PermitVCSUnattendedWrite needs a builtin schedule/<name> trigger that
 //     binds its stream, and never appears beside PermitVCSProposalCreate.
+//   - a migrated trigger (#9880) is schedule/<name> with no stream or
+//     script, only at ReportTier, never beside a requester, and with no
+//     target it is refused, since it is no report credential.
 //   - requester, interactive and scheduled_run, like trigger, may appear
 //     only under AudienceCredentialProxy; interactive, when present, is true
 //     and needs a requester; neither interactive nor scheduled_run appears
@@ -820,7 +827,7 @@ func (c Claims) validate() error {
 	// repository-read credential. The Python verifier's rule, held here too
 	// so Mint never makes a shape the broker refuses (#5619, #5624, #8290).
 	if c.Audience == AudienceCredentialProxy && c.Target == nil && !c.ReportOnly() && !c.ClaimsOnly() && !c.RepoReadOnly() {
-		return fmt.Errorf("a %q task credential names no target; only a %q task started by a trigger, an interactive one naming its requester and nothing else, or a repository-read one may omit it", AudienceCredentialProxy, ReportTier)
+		return fmt.Errorf("a %q task credential names no target; only a %q task started by a builtin trigger, an interactive one naming its requester and nothing else, or a repository-read one may omit it", AudienceCredentialProxy, ReportTier)
 	}
 	return nil
 }

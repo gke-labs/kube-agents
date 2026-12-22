@@ -956,7 +956,9 @@ def _upgrade_readiness_watch_path(path: str) -> bool:
 
 def _is_report_credential(nats: dict) -> bool:
     # taskcred's ReportOnly, read unverified: a trigger, the report tier and no
-    # repository read (a claims-only credential carries no trigger).
+    # repository read (a claims-only credential carries no trigger). The origin
+    # is unchecked here: only a credential with no target reaches this, and a
+    # migrated credential always names a target.
     return isinstance(nats.get("trigger"), dict) and nats.get("tier") == REPORT_TIER and nats.get("repo_read") is not True
 
 
