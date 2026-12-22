@@ -116,7 +116,7 @@ func TestPermitHeld(t *testing.T) {
 		t.Fatal("not held before the first heartbeat")
 	}
 	d.firstBeat.Store(now.UnixNano())
-	d.lastBeat.Store(now.Add(permitHoldAfterFirstBeat).UnixNano())
+	d.lastBeat = now.Add(permitHoldAfterFirstBeat)
 	if !d.permitHeld(true, now.Add(permitHoldAfterFirstBeat-time.Millisecond)) {
 		t.Fatal("not held inside the hold")
 	}

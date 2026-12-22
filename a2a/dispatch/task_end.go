@@ -209,13 +209,21 @@ const waitPermitHold = "permit-hold"
 
 // permitHoldMargin is the hold beyond taskcred.Skew. The revocation process
 // sets its mark on its own clock when a new term's (or a resumed) heartbeat
-// arrives, and refuses an iat before the mark plus the skew. The margin
-// covers iat's whole seconds (rounded down), the heartbeat's delivery after
-// the server confirms it, and a few seconds of the broker's clock running
-// ahead of this one. A larger offset is refused by the broker, not passed,
-// and shows as task credentials refused after the hold.
+// arrives, and refuses an iat before the mark plus the skew; the hold is
+// anchored at the heartbeat's confirm, on this clock (noteBeat). Less a
+// second for iat's whole seconds (rounded down), the margin leaves 4s for
+// the heartbeat's arrival after its confirm and the broker's clock running
+// ahead of this one, together: the hold clears the mark while each
+// heartbeat arrives within margin - 1s - that offset of its confirm. An
+// arrival before the confirm, or a broker clock behind, costs nothing.
+// Past that, a credential minted after the hold is refused by the broker
+// for its life (fail closed), never passed.
 // It also takes the silence the dispatcher reads as a gap below the
 // revocation process's (permitSilenceBound), for the delivery delays.
+// The hold sees silences in this dispatcher's heartbeat only: a gap on the
+// broker's side (a reconnect, a restart, a slow-consumer drop) moves the
+// mark unseen here, and permit credentials minted for about the skew after
+// it are refused (#10870).
 const permitHoldMargin = 5 * time.Second
 
 // permitHoldAfterFirstBeat is how long after the hold's anchor (this term's
@@ -233,11 +241,14 @@ const (
 
 // permitSilenceBound is the heartbeat silence, between send times, past
 // which the dispatcher takes the revocation process to have gapped: its
-// lib.SessionTurnEndHeartbeatStale less permitHoldMargin. The revocation
-// process measures the silence between arrivals, and each arrival lags its
-// send by a delivery delay that varies; measured between sends, against the
-// bound less the margin, the silence here is a gap whenever it is one there
-// while the delays of two heartbeats differ by less than the margin.
+// lib.SessionTurnEndHeartbeatStale less permitHoldMargin (10s). The
+// revocation process measures the silence between arrivals, and each
+// arrival lags its send by a delay that varies; measured between sends,
+// against the bound less the margin, the silence here is a gap whenever it
+// is one there while the send-to-arrival delays of two consecutive
+// heartbeats differ by less than the margin. A larger difference can let
+// the revocation process gap unseen here, and a credential minted then is
+// refused for its life (fail closed).
 const permitSilenceBound = lib.SessionTurnEndHeartbeatStale - permitHoldMargin
 
 // noteBeat records a heartbeat sent at sent (before its publish) and
@@ -246,14 +257,25 @@ const permitSilenceBound = lib.SessionTurnEndHeartbeatStale - permitHoldMargin
 // process takes either as a gap and moves its mark), anchors the hold again,
 // at the confirmed time: the mark is at the heartbeat's arrival, which is no
 // earlier than its send, and permitHoldMargin covers its delivery after the
-// confirm.
+// confirm. Silences are measured on the monotonic clock (lastBeat keeps its
+// reading); the anchor is compared with iat, on the broker's wall clock, so
+// it stays a wall time.
 func (d *Dispatcher) noteBeat(sent, confirmed time.Time) {
 	d.beatMu.Lock()
 	defer d.beatMu.Unlock()
-	last := d.lastBeat.Swap(sent.UnixNano())
-	if last == 0 || sent.Sub(time.Unix(0, last)) > permitSilenceBound {
+	last := d.lastBeat
+	d.lastBeat = sent
+	if last.IsZero() || sent.Sub(last) > permitSilenceBound {
 		d.firstBeat.Store(confirmed.UnixNano())
 	}
+}
+
+// lastBeatSent is when the latest confirmed heartbeat was sent (noteBeat),
+// with its monotonic reading; zero before the first.
+func (d *Dispatcher) lastBeatSent() time.Time {
+	d.beatMu.Lock()
+	defer d.beatMu.Unlock()
+	return d.lastBeat
 }
 
 // permitHeld reports whether a task whose credential would carry a permit
@@ -271,12 +293,12 @@ func (d *Dispatcher) permitHeld(permit bool, now time.Time) bool {
 		return false
 	}
 	d.beatMu.Lock()
-	first, last := d.firstBeat.Load(), d.lastBeat.Load()
+	first, last := d.firstBeat.Load(), d.lastBeat
 	d.beatMu.Unlock()
 	if first == 0 {
 		return true
 	}
-	if now.Sub(time.Unix(0, last)) > permitSilenceBound {
+	if now.Sub(last) > permitSilenceBound {
 		return true
 	}
 	hold := d.permitHold

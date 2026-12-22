@@ -14,14 +14,26 @@ import (
 )
 
 // The jitter the gap property holds across: how late a tick fires, how long
-// a publish takes to be confirmed (or to fail), and how long after its send
-// a heartbeat reaches the revocation process. maxDeliver stays under
-// permitHoldMargin less a second for iat's rounding: the anchor is the
-// confirmed time, and the margin covers an arrival after it.
+// a publish takes to be confirmed (or to fail), how far the broker's clock
+// is from the dispatcher's, and how long after its confirm a heartbeat
+// reaches the revocation process.
+//
+// These are the hold's bound, and the bound is what this tests: each
+// heartbeat arrives within permitHoldMargin, less a second for iat's whole
+// seconds, less the broker's clock offset ahead, of its confirm (the anchor
+// is the confirm, and the mark is the arrival on the broker's clock); and
+// the delays from send to arrival of two consecutive heartbeats differ by
+// less than permitHoldMargin (the silence is measured between sends here,
+// between arrivals there). Here the send-to-arrival delay is under
+// maxFlush + maxAfterConfirm = permitHoldMargin, so any two differ by less.
+// Past the bound the revocation process can gap where the dispatcher
+// doesn't hold, and a permit credential minted then is refused for its
+// life: it fails closed, never passing a credential that should be refused.
 const (
-	maxTickLate = 300 * time.Millisecond
-	maxFlush    = 3 * time.Second
-	maxDeliver  = 4*time.Second - time.Millisecond
+	maxTickLate     = 300 * time.Millisecond
+	maxFlush        = 2 * time.Second
+	maxBrokerAhead  = time.Second
+	maxAfterConfirm = permitHoldMargin - time.Second - maxBrokerAhead
 )
 
 // gapRun is one simulated run of the dispatcher's heartbeat loop: each
@@ -34,7 +46,10 @@ type gapBeat struct {
 // simulateBeats runs the heartbeat loop's timing for n ticks from t0: a
 // ticker every interval that keeps one tick while a publish blocks, outages
 // of one to four failed ticks, and a failed publish that may still have been
-// stored and delivered (its ack lost).
+// stored and delivered (its ack lost). Each arrival is the publish's return
+// (its confirm, or its failure) plus a delay, which may be negative down to
+// the send: the revocation process can hear a heartbeat before the server's
+// confirm reaches the dispatcher, and at most maxAfterConfirm after it.
 func simulateBeats(rng *rand.Rand, t0 time.Time, n int) []gapBeat {
 	dur := func(max time.Duration) time.Duration { return time.Duration(rng.Int64N(int64(max))) }
 	var beats []gapBeat
@@ -59,7 +74,8 @@ func simulateBeats(rng *rand.Rand, t0 time.Time, n int) []gapBeat {
 			b.confirmed = done
 		}
 		if !failed || rng.IntN(100) < 30 {
-			b.arrived = sent.Add(dur(maxDeliver))
+			flush := done.Sub(sent)
+			b.arrived = done.Add(dur(flush+maxAfterConfirm) - flush)
 		}
 		beats = append(beats, b)
 		free = done
@@ -77,7 +93,9 @@ func simulateBeats(rng *rand.Rand, t0 time.Time, n int) []gapBeat {
 // mark the revocation process sets: no credential the dispatcher would mint
 // has an iat (whole seconds, rounded down) under a mark plus the skew. The
 // revocation process's side is its own code (sessionrevoke.Set, the task
-// set, on a clock the run drives), fed each heartbeat at its arrival.
+// set, on a clock the run drives, offset from the dispatcher's by up to
+// maxBrokerAhead either way), fed each heartbeat at its arrival. The jitter
+// stays inside the hold's bound (see maxAfterConfirm).
 func TestTheDispatcherGapsWheneverTheRevocationProcessWould(t *testing.T) {
 	t.Parallel()
 	const runs, ticks = 3000, 40
@@ -87,18 +105,23 @@ func TestTheDispatcherGapsWheneverTheRevocationProcessWould(t *testing.T) {
 		t0 := time.Unix(1_800_000_000, 0)
 		beats := simulateBeats(rng, t0, ticks)
 
-		// The revocation process, confirmed just before the first beat.
-		rnow := t0.Add(-time.Second)
+		// The revocation process, confirmed just before the first beat, its
+		// clock offset from the dispatcher's.
+		offset := time.Duration(rng.Int64N(int64(2*maxBrokerAhead))) - maxBrokerAhead
+		rnow := t0.Add(offset - time.Second)
 		set := sessionrevoke.NewTaskSet(time.Hour, func() time.Time { return rnow })
 		set.Confirm(set.Epoch())
 		arrivals := slices.DeleteFunc(slices.Clone(beats), func(b gapBeat) bool { return b.arrived.IsZero() })
 		slices.SortStableFunc(arrivals, func(a, b gapBeat) int { return a.arrived.Compare(b.arrived) })
-		var marks []time.Time
+		// Each mark: the arrival, on the dispatcher's clock, and the mark,
+		// on the broker's.
+		type gapMark struct{ arrived, mark time.Time }
+		var marks []gapMark
 		gapOn := map[time.Time]bool{}
 		for _, b := range arrivals {
-			rnow = b.arrived
+			rnow = b.arrived.Add(offset)
 			if set.HeartbeatTask(lib.TaskCredentialEndHeartbeat{At: rnow.Unix(), Source: "dispatcher-0", Term: 1}) {
-				marks = append(marks, rnow)
+				marks = append(marks, gapMark{arrived: b.arrived, mark: rnow})
 				gapOn[b.sent] = true
 			}
 		}
@@ -119,9 +142,12 @@ func TestTheDispatcherGapsWheneverTheRevocationProcessWould(t *testing.T) {
 					t.Fatalf("seed %d: the revocation process gapped on the beat sent at %s, the dispatcher didn't", seed, b.sent.Sub(t0))
 				}
 			}
+			// A credential minted at at has iat at, in whole seconds, on
+			// the dispatcher's clock, refused under the mark plus the skew.
 			for _, m := range marks {
-				if !at.Before(m) && at.Before(m.Add(taskcred.Skew+time.Second)) && !d.permitHeld(true, at) {
-					t.Fatalf("seed %d: a permit credential mintable at %s, under the mark at %s plus the skew", seed, at.Sub(t0), m.Sub(t0))
+				if !at.Before(m.arrived) && at.Before(m.mark.Add(taskcred.Skew+time.Second)) && !d.permitHeld(true, at) {
+					t.Fatalf("seed %d: a permit credential mintable at %s, under the mark at %s (broker clock %+v) plus the skew",
+						seed, at.Sub(t0), m.arrived.Sub(t0), offset)
 				}
 			}
 		}
@@ -158,7 +184,7 @@ func TestTheHeartbeatLoopNotesTheSendTime(t *testing.T) {
 	waitFor(t, 5*time.Second, "the first heartbeat", func() bool { return d.firstBeat.Load() != 0 })
 	cancel()
 	<-done
-	if got := time.Unix(0, d.lastBeat.Load()); !got.Equal(start) {
+	if got := d.lastBeatSent(); !got.Equal(start) {
 		t.Errorf("the silence runs from %s, want the send at %s", got, start)
 	}
 	if got := time.Unix(0, d.firstBeat.Load()); !got.Equal(start.Add(4 * time.Second)) {

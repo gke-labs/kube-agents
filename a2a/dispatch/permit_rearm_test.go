@@ -80,7 +80,7 @@ func TestAPermitTaskIsHeldWhileTheHeartbeatIsSilent(t *testing.T) {
 	if d.firstBeat.Load() != t0.UnixNano() || d.permitHeld(true, past) {
 		t.Fatal("held past the hold with heartbeats on time")
 	}
-	past = time.Unix(0, d.lastBeat.Load())
+	past = d.lastBeatSent()
 	if d.permitHeld(true, past.Add(permitSilenceBound)) {
 		t.Fatal("held at the stale bound")
 	}
@@ -243,7 +243,7 @@ func TestAPermitTaskIsHeldAsAHeartbeatEndsASilence(t *testing.T) {
 	for i := 0; i < 2000; i++ {
 		d := &Dispatcher{mint: func(taskcred.Claims) (string, error) { return "", nil }}
 		d.firstBeat.Store(t0.UnixNano())
-		d.lastBeat.Store(quiet.UnixNano())
+		d.lastBeat = quiet
 		start := make(chan struct{})
 		done := make(chan struct{})
 		go func() {
