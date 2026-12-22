@@ -16,6 +16,7 @@ import (
 // render's, never lowered; no limit stays no limit, and a render of zero
 // decides nothing.
 func TestWidenedMaxConsumers(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ snapshot, rendered, want int }{
 		{110, 150, 150}, // narrower: widened
 		{150, 110, 150}, // wider: kept
@@ -57,6 +58,7 @@ func restoredMaxConsumers(t *testing.T, snapshotWidth, rendered int) int {
 // A TASKS snapshotted narrower than the render comes back at the render's
 // width: the one moment JetStream lets max_consumers change.
 func TestARestoreWidensANarrowerStream(t *testing.T) {
+	t.Parallel()
 	if got := restoredMaxConsumers(t, 110, 150); got != 150 {
 		t.Errorf("restored max_consumers %d, want the render's 150", got)
 	}
@@ -65,6 +67,7 @@ func TestARestoreWidensANarrowerStream(t *testing.T) {
 // A TASKS wider than the render, or with no limit, keeps its width: its
 // consumers must still fit.
 func TestARestoreNeverNarrowsAStream(t *testing.T) {
+	t.Parallel()
 	if got := restoredMaxConsumers(t, 200, 150); got != 200 {
 		t.Errorf("restored max_consumers %d, want the snapshot's 200", got)
 	}
@@ -76,6 +79,7 @@ func TestARestoreNeverNarrowsAStream(t *testing.T) {
 // A run file from an operator that renders no max_consumers keeps the
 // snapshot's own, as before.
 func TestARenderWithoutMaxConsumersKeepsTheSnapshots(t *testing.T) {
+	t.Parallel()
 	if got := restoredMaxConsumers(t, 110, 0); got != 110 {
 		t.Errorf("restored max_consumers %d, want the snapshot's 110", got)
 	}
@@ -85,6 +89,7 @@ func TestARenderWithoutMaxConsumersKeepsTheSnapshots(t *testing.T) {
 // stream at any other width fails the read-back, and a policy rendering a
 // width is compared on it while one rendering none is not.
 func TestCheckComparesMaxConsumersOnlyWhenRendered(t *testing.T) {
+	t.Parallel()
 	meta, _ := snapshotTasks(t)
 	cfg := meta.Config
 	cfg.MaxConsumers = 110
@@ -101,6 +106,7 @@ func TestCheckComparesMaxConsumersOnlyWhenRendered(t *testing.T) {
 // The way back puts the stream back as the snapshot recorded it, its width
 // included, whatever the render says.
 func TestTheWayBackKeepsTheSnapshotsWidth(t *testing.T) {
+	t.Parallel()
 	meta, data := snapshotTasks(t)
 	meta.Config.MaxConsumers = 110
 	policy := policyOf(meta.Config)
@@ -130,9 +136,11 @@ func TestTheWayBackKeepsTheSnapshotsWidth(t *testing.T) {
 // rather than restoring it again, at either width; the way back, into one,
 // restores the snapshot's width.
 func TestTheRestorePodWidensForwardAndNotOnTheWayBack(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, c := range []struct{ snapshot, want int }{{110, 150}, {200, 200}} {
 		t.Run(fmt.Sprintf("forward from %d", c.snapshot), func(t *testing.T) {
+			t.Parallel()
 			meta, data := snapshotTasks(t)
 			meta.Config.MaxConsumers = c.snapshot
 			policy := policyOf(meta.Config)
@@ -219,6 +227,7 @@ func TestTheRestorePodWidensForwardAndNotOnTheWayBack(t *testing.T) {
 // Either way, a field outside the policy that differs from the reference is
 // still reported: only the width is left out going forward.
 func TestTheDriftWarningIsOfTheRestoredWidth(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	widthWarnings := func(warnings []string) []string {
 		var got []string
@@ -240,6 +249,7 @@ func TestTheDriftWarningIsOfTheRestoredWidth(t *testing.T) {
 		{64, 0, 3, "stream TASKS: max_consumers is 64; a fresh install has 110"}, // a run file with no width: as before
 	} {
 		t.Run(fmt.Sprintf("snapshot %d render %d into %d", c.snapshot, c.rendered, c.replicas), func(t *testing.T) {
+			t.Parallel()
 			meta, data := snapshotTasks(t)
 			meta.Config.MaxConsumers = c.snapshot
 			policy := policyOf(meta.Config)

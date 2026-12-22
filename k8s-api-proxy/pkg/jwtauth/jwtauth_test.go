@@ -49,6 +49,54 @@ const (
 
 var testNow = time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
 
+// Shared read-only test keys generated once per process so parallel tests do
+// not each pay RSA key generation; tests that need two distinct RSA keys use
+// the primary and secondary keys.
+var (
+	testPrimaryRSAOnce   sync.Once
+	testPrimaryRSAKey    *rsa.PrivateKey
+	testPrimaryRSAErr    error
+	testSecondaryRSAOnce sync.Once
+	testSecondaryRSAKey  *rsa.PrivateKey
+	testSecondaryRSAErr  error
+	testECKeyOnce        sync.Once
+	testECKey            *ecdsa.PrivateKey
+	testECKeyErr         error
+)
+
+func sharedTestPrimaryRSAKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	testPrimaryRSAOnce.Do(func() {
+		testPrimaryRSAKey, testPrimaryRSAErr = rsa.GenerateKey(rand.Reader, testRSABits)
+	})
+	if testPrimaryRSAErr != nil {
+		t.Fatal(testPrimaryRSAErr)
+	}
+	return testPrimaryRSAKey
+}
+
+func sharedTestSecondaryRSAKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	testSecondaryRSAOnce.Do(func() {
+		testSecondaryRSAKey, testSecondaryRSAErr = rsa.GenerateKey(rand.Reader, testRSABits)
+	})
+	if testSecondaryRSAErr != nil {
+		t.Fatal(testSecondaryRSAErr)
+	}
+	return testSecondaryRSAKey
+}
+
+func sharedTestECKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	testECKeyOnce.Do(func() {
+		testECKey, testECKeyErr = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	})
+	if testECKeyErr != nil {
+		t.Fatal(testECKeyErr)
+	}
+	return testECKey
+}
+
 // issuer signs tokens and serves its key set; served counts key set fetches.
 type issuer struct {
 	t      *testing.T
@@ -63,6 +111,11 @@ type issuer struct {
 }
 
 func newIssuer(t *testing.T) *issuer {
+	t.Helper()
+	return newIssuerWithRSAKey(t, sharedTestPrimaryRSAKey(t))
+}
+
+func newIssuerWithRSAKey(t *testing.T, key *rsa.PrivateKey) *issuer {
 	t.Helper()
 	is := &issuer{t: t, keys: map[string]any{}}
 	is.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -90,25 +143,19 @@ func newIssuer(t *testing.T) *issuer {
 		_ = json.NewEncoder(w).Encode(map[string][]json.RawMessage{"keys": keys})
 	}))
 	t.Cleanup(is.srv.Close)
-	is.addRSA(testKeyID)
+	is.add(testKeyID, key, &key.PublicKey, jose.RS256)
 	return is
 }
 
 func (is *issuer) addRSA(kid string) {
 	is.t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, testRSABits)
-	if err != nil {
-		is.t.Fatal(err)
-	}
+	key := sharedTestSecondaryRSAKey(is.t)
 	is.add(kid, key, &key.PublicKey, jose.RS256)
 }
 
 func (is *issuer) addEC(kid string) {
 	is.t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		is.t.Fatal(err)
-	}
+	key := sharedTestECKey(is.t)
 	is.add(kid, key, &key.PublicKey, jose.ES256)
 }
 
@@ -214,6 +261,7 @@ func bearer(token string) *http.Request {
 }
 
 func TestNewAuthenticatorValidatesConfig(t *testing.T) {
+	t.Parallel()
 	ok := Config{Issuer: testIssuer, KeySetURL: "https://issuer.test/keys", Audiences: []string{testAudience}}
 	if _, err := NewAuthenticator(ok); err != nil {
 		t.Fatalf("valid config: %v", err)
@@ -247,6 +295,7 @@ func TestNewAuthenticatorValidatesConfig(t *testing.T) {
 }
 
 func TestAuthenticatorAcceptsAValidToken(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	is.addEC("ec-1")
 	cfg := is.config()
@@ -280,8 +329,9 @@ func TestAuthenticatorAcceptsAValidToken(t *testing.T) {
 }
 
 func TestAuthenticatorRefusesAnInvalidToken(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
-	other := newIssuer(t) // a key the issuer never published, under the same kid
+	other := newIssuerWithRSAKey(t, sharedTestSecondaryRSAKey(t)) // a key the issuer never published, under the same kid
 	a := newAuth(t, is.config())
 
 	for _, tc := range []struct {
@@ -319,6 +369,7 @@ func TestAuthenticatorRefusesAnInvalidToken(t *testing.T) {
 // signed with it: HS256 is never an accepted algorithm, and symmetric keys are dropped from
 // the key set.
 func TestAuthenticatorRefusesAnHMACToken(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	secret := []byte("shared-secret-of-sufficient-length!")
 	is.publishRaw(`{"kty":"oct","kid":"hmac","k":"` + base64.RawURLEncoding.EncodeToString(secret) + `"}`)
@@ -344,6 +395,7 @@ func TestAuthenticatorRefusesAnHMACToken(t *testing.T) {
 // set, exactly the listed algorithms are. A token signed with another is refused as an
 // unknown token is, before any key set fetch: its issuer is not contacted.
 func TestAuthenticatorAcceptsOnlyTheConfiguredAlgorithms(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	is.addEC("ec-1")
 	kids := map[jose.SignatureAlgorithm]string{jose.RS256: testKeyID, jose.ES256: "ec-1"}
@@ -393,6 +445,7 @@ func TestAuthenticatorAcceptsOnlyTheConfiguredAlgorithms(t *testing.T) {
 }
 
 func TestParseSignatureAlgorithm(t *testing.T) {
+	t.Parallel()
 	for _, alg := range []jose.SignatureAlgorithm{
 		jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512, jose.ES256, jose.ES384, jose.ES512,
 	} {
@@ -424,6 +477,7 @@ func TestParseSignatureAlgorithm(t *testing.T) {
 // A key set entry the library cannot parse, or one meant for encryption, is skipped; the
 // rest of the set still verifies tokens.
 func TestAuthenticatorSkipsUnusableKeys(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	is.publishRaw(`{"kty":"AKP","kid":"pq-1","alg":"ML-DSA-44","pub":"AAAA"}`)
 	is.publishRaw(`{"kty":"OKP","crv":"X25519","kid":"enc-1","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}`)
@@ -437,11 +491,9 @@ func TestAuthenticatorSkipsUnusableKeys(t *testing.T) {
 // an ECDSA key listed first under the same kid is passed over for an RS256 token, and the
 // RSA key under it is passed over for an ES256 one.
 func TestAuthenticatorPicksTheSigningKeyUnderASharedKid(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
-	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ec := sharedTestECKey(t)
 	is.mu.Lock()
 	is.keys["ec-shared"] = ec
 	is.public.Keys = append([]jose.JSONWebKey{{Key: &ec.PublicKey, KeyID: testKeyID, Algorithm: string(jose.ES256), Use: "sig"}}, is.public.Keys...)
@@ -460,6 +512,7 @@ func TestAuthenticatorPicksTheSigningKeyUnderASharedKid(t *testing.T) {
 // A key of a new type published under a kid the cache already holds is fetched: the cache
 // counts only keys that can verify the token's algorithm.
 func TestAuthenticatorFetchesANewKeyTypeUnderAKnownKid(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	clock := testNow
 	cfg := is.config()
@@ -469,10 +522,7 @@ func TestAuthenticatorFetchesANewKeyTypeUnderAKnownKid(t *testing.T) {
 		t.Fatalf("RSA key: %v", err)
 	}
 
-	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ec := sharedTestECKey(t)
 	is.mu.Lock()
 	is.public.Keys = append(is.public.Keys, jose.JSONWebKey{Key: &ec.PublicKey, KeyID: testKeyID, Algorithm: string(jose.ES256), Use: "sig"})
 	is.mu.Unlock()
@@ -485,6 +535,7 @@ func TestAuthenticatorFetchesANewKeyTypeUnderAKnownKid(t *testing.T) {
 // Requests that arrive while the first key set fetch runs wait for it rather than being
 // answered unavailable, and they share it.
 func TestAuthenticatorRequestsDuringAFetchShareIt(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	release := make(chan struct{})
 	is.gate.Store(&release)
@@ -517,6 +568,7 @@ func TestAuthenticatorRequestsDuringAFetchShareIt(t *testing.T) {
 }
 
 func TestAuthenticatorUsesConfiguredClaims(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	cfg := is.config()
 	cfg.UsernameClaim = "actor"
@@ -543,6 +595,7 @@ func TestAuthenticatorUsesConfiguredClaims(t *testing.T) {
 }
 
 func TestAuthenticatorAllowDecides(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	cfg := is.config()
 	cfg.Allow = func(id *k8sapiproxy.CallerIdentity) error {
@@ -566,6 +619,7 @@ func TestAuthenticatorAllowDecides(t *testing.T) {
 // A key the issuer rotates in is picked up on the first token that names it, once the
 // refetch interval has passed since the last fetch.
 func TestAuthenticatorFetchesARotatedKey(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	clock := testNow
 	cfg := is.config()
@@ -590,13 +644,14 @@ func TestAuthenticatorFetchesARotatedKey(t *testing.T) {
 // Tokens naming unknown keys cannot make the authenticator fetch the key set more than once
 // per minKeySetFetchInterval.
 func TestAuthenticatorBoundsKeySetFetches(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	a := newAuth(t, is.config())
 	if _, err := a.AuthenticateRequest(bearer(is.sign(testKeyID, jose.RS256, nil))); err != nil {
 		t.Fatal(err)
 	}
 	before := is.served.Load()
-	other := newIssuer(t)
+	other := newIssuerWithRSAKey(t, sharedTestSecondaryRSAKey(t))
 	for i := range 20 {
 		kid := "unknown-" + string(rune('a'+i))
 		other.addEC(kid)
@@ -610,6 +665,7 @@ func TestAuthenticatorBoundsKeySetFetches(t *testing.T) {
 // When the key set cannot be fetched and no cached key matches, the authenticator cannot
 // decide: ErrAuthenticationUnavailable, so the handler answers 503. A known key keeps working.
 func TestAuthenticatorReportsAnUnreachableIssuer(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	is.down.Store(true)
 	a := newAuth(t, is.config())
@@ -640,6 +696,7 @@ func TestAuthenticatorReportsAnUnreachableIssuer(t *testing.T) {
 // With the issuer down and nothing cached, a burst of tokens makes one fetch, not one each:
 // the rest are answered unavailable until the fetch interval passes.
 func TestAuthenticatorBoundsFetchesWhileTheIssuerIsDown(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	is.down.Store(true)
 	a := newAuth(t, is.config())
@@ -656,6 +713,7 @@ func TestAuthenticatorBoundsFetchesWhileTheIssuerIsDown(t *testing.T) {
 
 // A redirect off https is refused, so the key set cannot be fetched from a plain-text URL.
 func TestAuthenticatorRefusesAnInsecureRedirect(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	redirect := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "http://"+strings.TrimPrefix(is.srv.URL, "https://"), http.StatusFound)
@@ -677,6 +735,7 @@ func TestAuthenticatorRefusesAnInsecureRedirect(t *testing.T) {
 // An https redirect loop stops at the redirect limit instead of running until the fetch
 // timeout.
 func TestAuthenticatorStopsARedirectLoop(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	var hops atomic.Int32
 	var loop *httptest.Server
@@ -701,6 +760,7 @@ func TestAuthenticatorStopsARedirectLoop(t *testing.T) {
 // A known key keeps verifying while the issuer is down, but not beyond maxStaleKeySet past
 // the set's TTL, so a key the issuer has removed stops working within a bounded time.
 func TestAuthenticatorBoundsAStaleKeySet(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	clock := testNow
 	cfg := is.config()
@@ -744,6 +804,7 @@ func (u *recordingUpstream) RoundTripCluster(_ context.Context, _ string, req *h
 // Through the handler: a valid token is forwarded, a bad one is 401, and an unreachable
 // issuer is 503.
 func TestHandlerWithJWTAuthenticator(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	upstream := &recordingUpstream{}
 	h, err := k8sapiproxy.NewHandler(k8sapiproxy.Config{
@@ -800,10 +861,7 @@ func writeCertPEM(t *testing.T, cert *x509.Certificate) string {
 // unrelatedCA is a self-signed CA that signed nothing the tests serve.
 func unrelatedCA(t *testing.T) *x509.Certificate {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := sharedTestECKey(t)
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "unrelated-ca"},
@@ -827,6 +885,7 @@ func unrelatedCA(t *testing.T) *x509.Certificate {
 // With CAFile, the key set's server is verified against that bundle rather than the
 // system roots: the issuer's CA lets the fetch through, and any other CA refuses it.
 func TestAuthenticatorVerifiesTheKeySetServerAgainstCAFile(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	cfg := is.config()
 	cfg.HTTPClient = nil
@@ -843,6 +902,7 @@ func TestAuthenticatorVerifiesTheKeySetServerAgainstCAFile(t *testing.T) {
 }
 
 func TestNewAuthenticatorValidatesCAFile(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	cfg := is.config()
 	cfg.CAFile = writeCertPEM(t, is.srv.Certificate())

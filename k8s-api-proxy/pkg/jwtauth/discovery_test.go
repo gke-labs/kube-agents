@@ -76,6 +76,7 @@ func signFrom(is *issuer, issuerName string) string {
 }
 
 func TestAuthenticatorDiscoversTheKeySet(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	d := newDiscovery(t, is)
 	a := newAuth(t, d.config(is))
@@ -105,6 +106,7 @@ func TestAuthenticatorDiscoversTheKeySet(t *testing.T) {
 // An issuer written with a trailing slash is discovered at the same well-known path, and
 // its metadata must name it with the slash.
 func TestAuthenticatorDiscoversForAnIssuerWithATrailingSlash(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	d := newDiscovery(t, is)
 	name := d.srv.URL + "/"
@@ -119,6 +121,7 @@ func TestAuthenticatorDiscoversForAnIssuerWithATrailingSlash(t *testing.T) {
 // Metadata that names another issuer, or a key set that is not on https, is never used:
 // the proxy cannot decide (503) and fetches no keys.
 func TestAuthenticatorRefusesUnusableIssuerMetadata(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		alter func(d *discovery, is *issuer)
@@ -149,6 +152,7 @@ func TestAuthenticatorRefusesUnusableIssuerMetadata(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			is := newIssuer(t)
 			d := newDiscovery(t, is)
 			tc.alter(d, is)
@@ -167,6 +171,7 @@ func TestAuthenticatorRefusesUnusableIssuerMetadata(t *testing.T) {
 // Metadata naming a very long issuer is refused with an error that quotes only its start,
 // since the error is repeated in every audit record until the next fetch.
 func TestAuthenticatorBoundsTheIssuerQuotedInAnError(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	d := newDiscovery(t, is)
 	long := "https://" + strings.Repeat("a", testLongIssuerBytes) + ".test"
@@ -189,6 +194,7 @@ func TestAuthenticatorBoundsTheIssuerQuotedInAnError(t *testing.T) {
 // While the metadata cannot be fetched every token is answered unavailable (503 through
 // the handler), a burst makes one fetch, and discovery recovers once the interval passed.
 func TestAuthenticatorReportsADiscoveryOutage(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	d := newDiscovery(t, is)
 	d.down.Store(true)
@@ -235,8 +241,9 @@ func TestAuthenticatorReportsADiscoveryOutage(t *testing.T) {
 // The metadata is read again on every key set fetch, so a key set the issuer moved is
 // followed even while the old URL keeps answering with the old keys.
 func TestAuthenticatorFollowsAMovedKeySet(t *testing.T) {
+	t.Parallel()
 	old := newIssuer(t)
-	moved := newIssuer(t)
+	moved := newIssuerWithRSAKey(t, sharedTestSecondaryRSAKey(t))
 	moved.addRSA(testMovedKeyID)
 	d := newDiscovery(t, old)
 	clock := testNow
@@ -271,8 +278,9 @@ func TestAuthenticatorFollowsAMovedKeySet(t *testing.T) {
 // A token that names another issuer is refused from its unverified iss, before any key
 // lookup: it causes no metadata or key set fetch, and does not wait on a fetch in flight.
 func TestAuthenticatorRefusesAnotherIssuersTokenWithoutFetching(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
-	foreign := newIssuer(t)
+	foreign := newIssuerWithRSAKey(t, sharedTestSecondaryRSAKey(t))
 	foreign.addRSA(testMovedKeyID)
 	d := newDiscovery(t, is)
 	a := newAuth(t, d.config(is))
@@ -338,7 +346,9 @@ func TestAuthenticatorRefusesAnotherIssuersTokenWithoutFetching(t *testing.T) {
 // A redirect to another host is refused even on https: the key set and the metadata come
 // only from the host that was configured or discovered.
 func TestAuthenticatorRefusesACrossHostRedirect(t *testing.T) {
+	t.Parallel()
 	t.Run("key set", func(t *testing.T) {
+		t.Parallel()
 		is := newIssuer(t)
 		redirect := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, is.srv.URL+testKeySetPath, http.StatusFound)
@@ -357,6 +367,7 @@ func TestAuthenticatorRefusesACrossHostRedirect(t *testing.T) {
 	})
 
 	t.Run("issuer metadata", func(t *testing.T) {
+		t.Parallel()
 		is := newIssuer(t)
 		d := newDiscovery(t, is)
 		redirect := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -380,6 +391,7 @@ func TestAuthenticatorRefusesACrossHostRedirect(t *testing.T) {
 
 // A redirect that stays on the host and port being fetched is followed.
 func TestAuthenticatorFollowsASameHostRedirect(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	var hops atomic.Int32
 	var srv *httptest.Server

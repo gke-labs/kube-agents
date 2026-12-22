@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -20,12 +21,52 @@ import (
 // each test gets free ports of its own for the three slots: two runs of this
 // package at once (or any other servers on the host) used to meet on the
 // fixed ports and refuse to start, or route to each other.
-const firstSlot, slots = 16251, 3
+const (
+	firstSlot, slots = 16251, 3
+	// clusterPortPickAttempts bounds retries when FreePorts picks a port already
+	// reserved by another parallel test whose servers have not bound it yet.
+	clusterPortPickAttempts = 100
+)
 
 var (
 	busPortsMu sync.Mutex
 	busPorts   = map[testing.TB][]int{}
 )
+
+func clusterPortsOverlapLocked(candidate []int) bool {
+	for _, inUse := range busPorts {
+		for _, p := range candidate {
+			if slices.Contains(inUse, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func reserveClusterPorts(t *testing.T) []int {
+	t.Helper()
+	busPortsMu.Lock()
+	defer busPortsMu.Unlock()
+	if ports, ok := busPorts[t]; ok {
+		return ports
+	}
+	for attempt := 0; ; attempt++ {
+		if attempt >= clusterPortPickAttempts {
+			t.Fatalf("could not reserve %d cluster ports distinct from other running tests after %d attempts", slots, attempt)
+		}
+		candidate := bustest.FreePorts(t, slots)
+		if !clusterPortsOverlapLocked(candidate) {
+			busPorts[t] = candidate
+			t.Cleanup(func() {
+				busPortsMu.Lock()
+				delete(busPorts, t)
+				busPortsMu.Unlock()
+			})
+			return candidate
+		}
+	}
+}
 
 // clusterOf returns this test's cluster name, its route port for slot and
 // the routes to all three slots. The name is the test's own (from its first
@@ -37,18 +78,7 @@ func clusterOf(t *testing.T, slot int) (string, int, []string) {
 	if slot < firstSlot || slot >= firstSlot+slots {
 		t.Fatalf("cluster slot %d, want %d to %d", slot, firstSlot, firstSlot+slots-1)
 	}
-	busPortsMu.Lock()
-	ports, ok := busPorts[t]
-	if !ok {
-		ports = bustest.FreePorts(t, slots)
-		busPorts[t] = ports
-		t.Cleanup(func() {
-			busPortsMu.Lock()
-			delete(busPorts, t)
-			busPortsMu.Unlock()
-		})
-	}
-	busPortsMu.Unlock()
+	ports := reserveClusterPorts(t)
 	routes := make([]string, 0, slots)
 	for _, p := range ports {
 		routes = append(routes, "nats://127.0.0.1:"+strconv.Itoa(p))
@@ -241,6 +271,7 @@ func seedBusCountingRetries(t *testing.T, url string, replicas int) int {
 // step that reports itself unfinished on success costs every caller a retry's
 // sleep, and on the last attempt fails the seed.
 func TestASeedOnOneServerNeedsNoRetry(t *testing.T) {
+	t.Parallel()
 	s := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	defer shutdown(s)
 	if n := seedBusCountingRetries(t, s.ClientURL(), 1); n != 0 {
@@ -271,6 +302,7 @@ func streamConfigs(t *testing.T, url string, names ...string) map[string]nats.St
 // server 0 restarted alone keeps every message at its sequence, the KV key
 // at its revision and the consumer at its ack floor.
 func TestThreeToOneKeepsTheBus(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := t.TempDir()
 	d0 := filepath.Join(base, "0")
@@ -338,6 +370,7 @@ func TestThreeToOneKeepsTheBus(t *testing.T) {
 // A three-to-one run that fails before the bus shrinks is undone: streams the
 // run pinned to R1 go back to R3 with three peers, the data intact.
 func TestAFailedThreeToOneRunIsUndone(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := t.TempDir()
 	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)

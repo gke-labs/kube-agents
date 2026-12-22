@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,8 +45,8 @@ func restoreTasksUnder(t *testing.T, meta *Metadata, data []byte, policy StreamP
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	sent := 0
-	sub, err := nc.Subscribe("$JS.API.STREAM.RESTORE.>", func(*nats.Msg) { sent++ })
+	var sent atomic.Int32
+	sub, err := nc.Subscribe("$JS.API.STREAM.RESTORE.>", func(*nats.Msg) { sent.Add(1) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,12 +55,13 @@ func restoreTasksUnder(t *testing.T, meta *Metadata, data []byte, policy StreamP
 	if ferr := nc.Flush(); ferr != nil {
 		t.Fatal(ferr)
 	}
-	return err, sent, nc
+	return err, int(sent.Load()), nc
 }
 
 // The restore sends the rendered max_bytes and max_age, not the snapshot's,
 // and the read-back holds the stream to them.
 func TestARestoreSendsTheRenderedLimits(t *testing.T) {
+	t.Parallel()
 	meta, data := snapshotTasks(t)
 	policy := policyOf(meta.Config)
 	policy.MaxBytes = meta.Config.MaxBytes * 2
@@ -87,6 +89,7 @@ func TestARestoreSendsTheRenderedLimits(t *testing.T) {
 // A snapshot holding more bytes than the rendered max_bytes is refused before
 // anything is sent, naming the cause, and leaves no stream behind.
 func TestASnapshotOverTheRenderedBytesIsRefused(t *testing.T) {
+	t.Parallel()
 	meta, data := snapshotTasks(t)
 	if meta.State.Bytes < 2 {
 		t.Fatalf("the seed holds %d bytes", meta.State.Bytes)
@@ -110,6 +113,7 @@ func TestASnapshotOverTheRenderedBytesIsRefused(t *testing.T) {
 // max_age when it was taken (a stream an earlier install kept longer) is
 // refused the same way.
 func TestASnapshotOlderThanTheRenderedAgeIsRefused(t *testing.T) {
+	t.Parallel()
 	meta, data := snapshotTasks(t)
 	if meta.State.Msgs == 0 || meta.State.FirstTime.IsZero() {
 		t.Fatal("the seed has no oldest message")
@@ -133,6 +137,7 @@ func TestASnapshotOlderThanTheRenderedAgeIsRefused(t *testing.T) {
 // live bus trims to the same age, so the restored stream's own max_age
 // trims only what the bus would have dropped anyway.
 func TestAStreamThatAgedDuringTheFreezeIsRestored(t *testing.T) {
+	t.Parallel()
 	meta, data := snapshotTasks(t)
 	if meta.TakenAt.IsZero() || meta.State.FirstTime.IsZero() {
 		t.Fatal("the snapshot records no time, or the seed no oldest message")
@@ -159,6 +164,7 @@ func TestAStreamThatAgedDuringTheFreezeIsRestored(t *testing.T) {
 // oldest message up to MaxAgeSlack past the age (the server trims late), an
 // empty stream has no oldest message, and a limit of zero is none.
 func TestFitsRenderedLimitsEdges(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
 	p := StreamPolicy{MaxBytes: 100, MaxAge: time.Hour}
 	for _, tc := range []struct {
@@ -191,6 +197,7 @@ func TestFitsRenderedLimitsEdges(t *testing.T) {
 // snapshot the forward restore refuses for not fitting the render still goes
 // back into one server, read back against its own limits.
 func TestTheWayBackRestoresAStreamThatDoesNotFitTheRender(t *testing.T) {
+	t.Parallel()
 	meta, data := snapshotTasks(t)
 	policy := policyOf(meta.Config)
 	policy.MaxBytes = int64(meta.State.Bytes) - 1
@@ -254,6 +261,7 @@ func stageTasks(t *testing.T, meta *Metadata, data []byte, policy StreamPolicy) 
 // into one (the way back) it goes back as it was, and a pod run again finds
 // it already built rather than restoring onto an existing name.
 func TestTheRestorePodPicksItsRestoreByLeg(t *testing.T) {
+	// Serial: asserts a 5s upper bound on elapsed wall clock time.
 	meta, data := snapshotTasks(t)
 	policy := policyOf(meta.Config)
 	policy.MaxBytes = int64(meta.State.Bytes) - 1
@@ -294,6 +302,7 @@ func TestTheRestorePodPicksItsRestoreByLeg(t *testing.T) {
 // client stopped waiting) is freed and the stream restored, not retried into
 // the same refusal until the attempts run out; each failed attempt is logged.
 func TestARestoreFreesANameHeldByAnUnfinishedRestore(t *testing.T) {
+	// Serial: swaps package-level restoreLog, abandonedRestoreWait, and verifyRestored, and asserts a 15s wall-clock bound.
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
@@ -341,6 +350,7 @@ func TestARestoreFreesANameHeldByAnUnfinishedRestore(t *testing.T) {
 // takes a stream it already restored and raised to three replicas as done,
 // rather than deleting and restoring it again.
 func TestARestoreRunAgainKeepsAStreamItAlreadyRaised(t *testing.T) {
+	// Serial: swaps package-level restoreLog.
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
@@ -400,6 +410,7 @@ func TestARestoreRunAgainKeepsAStreamItAlreadyRaised(t *testing.T) {
 // A forward restore whose raised streams don't settle within its budget fails,
 // naming the wait: that error is what turns the run back.
 func TestARestoreThatDoesNotSettleFails(t *testing.T) {
+	// Serial: swaps package-level restoreSettleTimeout.
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
@@ -433,6 +444,7 @@ func TestARestoreThatDoesNotSettleFails(t *testing.T) {
 // server assigns restored consumers only after the restore answers), the
 // raise waits, and the worker is raised and waited for at three replicas.
 func TestARestoreWaitsForItsConsumersAssignmentsBeforeTheRaise(t *testing.T) {
+	// Serial: swaps package-level listAssigned and restoreLog.
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
@@ -503,6 +515,7 @@ func TestARestoreWaitsForItsConsumersAssignmentsBeforeTheRaise(t *testing.T) {
 // Consumers the server never assigns fail the restore at the assignment
 // bound, before the raise, and the run turns back like any failed restore.
 func TestARestoreWhoseConsumersAreNeverAssignedFails(t *testing.T) {
+	// Serial: swaps package-level restoreAssignTimeout and listAssigned.
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
