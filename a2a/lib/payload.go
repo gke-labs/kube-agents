@@ -1446,6 +1446,34 @@ type PushedReport struct {
 	// thread recorded with no source, and a thread delivery, are stored
 	// under another source and still relayed with this one.
 	IncidentSource string `json:"incidentSource,omitempty"`
+	// CardSource is the source the card relay named for a kanban card's
+	// report (NotifyRequest.Source), one of CardReportSources; empty for
+	// each other report, from a gateway from before the field, and with
+	// IncidentSource set. It is a field of its own because a reader from
+	// before it refuses a part whose IncidentSource has no a2a- prefix
+	// (validatePushedReport) and goes on as though the turn carried no
+	// report, while it ignores a field it does not know. A value off the
+	// list is read and written as empty (normalizePushedReport).
+	CardSource string `json:"cardSource,omitempty"`
+}
+
+// Source is r's incident source: IncidentSource, else CardSource.
+func (r PushedReport) Source() string {
+	if r.IncidentSource != "" {
+		return r.IncidentSource
+	}
+	return r.CardSource
+}
+
+// normalizePushedReport is r with a CardSource off CardReportSources, or
+// beside an IncidentSource, read as none: the report stands, with no card
+// source.
+func normalizePushedReport(r PushedReport) PushedReport {
+	r.CardSource = CardReportSource(r.CardSource)
+	if r.IncidentSource != "" {
+		r.CardSource = ""
+	}
+	return r
 }
 
 // PushedReportTextCap bounds PushedReport.Text in bytes; the gateway cuts a
@@ -1457,8 +1485,10 @@ const pushedReportKey = "pushedReport"
 // PushedReportPart is r as a data part, refused with no text, text past
 // PushedReportTextCap, a task id that is not a subject token, or an
 // incident source that is not one a keep of the gateway may name
-// (ValidKeptIncidentSource).
+// (ValidKeptIncidentSource). A card source off CardReportSources, or beside
+// an incident source, is written as none (normalizePushedReport).
 func PushedReportPart(r PushedReport) (Part, error) {
+	r = normalizePushedReport(r)
 	if err := validatePushedReport(r); err != nil {
 		return Part{}, err
 	}
@@ -1487,7 +1517,8 @@ func validatePushedReport(r PushedReport) error {
 
 // PushedReportOf finds the pushedReport part among parts. A part breaking
 // the bounds, or a second one, is an error, and the reader goes on as
-// though the turn carried none.
+// though the turn carried none. A card source off CardReportSources, or
+// beside an incident source, is read as none (normalizePushedReport).
 func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 	var found *PushedReport
 	for _, p := range parts {
@@ -1505,6 +1536,7 @@ func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 		if err := validatePushedReport(r); err != nil {
 			return PushedReport{}, true, err
 		}
+		r = normalizePushedReport(r)
 		found = &r
 	}
 	if found == nil {
