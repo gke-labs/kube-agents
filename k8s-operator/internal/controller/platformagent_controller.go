@@ -2773,70 +2773,14 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 	}
 
 	// For each list the CR seeds, ensure its repositories are recorded without
-	// overwriting other dynamically added repositories. A list that cannot be
-	// parsed, on either side, is left as it is: the ConfigMap is
-	// administrator-writable, and rewriting a value the operator does not
-	// understand would lose it.
+	// overwriting other dynamically added repositories (mergeSeededRepoLists).
 	updated := false
-	gitops := seededGitOpsEntry(agent)
-	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
-		seeded := cm.Data[key]
-		if seeded == "" {
-			continue
-		}
+	for key, merged := range mergeSeededRepoLists(logger, agent, cm.Data, found.Data, found.Name) {
 		if found.Data == nil {
 			found.Data = map[string]string{}
 		}
-		existing := strings.TrimSpace(found.Data[key])
-		if existing == "" {
-			found.Data[key] = seeded
-			updated = true
-			continue
-		}
-		specEntries, err := parseManagedRepoEntries(seeded)
-		if err != nil {
-			logger.Error(err, "skipping gitops state reconcile due to unparseable spec repository JSON", "list", key)
-			continue
-		}
-		existingEntries, err := parseManagedRepoEntries(existing)
-		if err != nil {
-			logger.Error(err, "skipping gitops state reconcile due to unparseable existing list in ConfigMap",
-				"configMap", found.Name, "list", key)
-			continue
-		}
-		// A GitOps repository the list lacks goes first rather than last. The
-		// entries carry no role, and the agent's token refresh mints for the
-		// first managed entry when no repository is named, so appending would
-		// leave whichever repository was first before -- the previous GitOps
-		// repository, typically -- the one the token is scoped to. An entry
-		// already in the list is never moved.
-		var front, missing []agentv1alpha1.ManagedRepoEntry
-		for _, se := range specEntries {
-			present := false
-			for _, ee := range existingEntries {
-				if sameManagedRepo(ee, se) {
-					present = true
-					break
-				}
-			}
-			if !present {
-				if key == gitopsStateManagedReposKey && gitops != nil && sameManagedRepo(se, *gitops) {
-					front = append(front, se)
-				} else {
-					missing = append(missing, se)
-				}
-				existingEntries = append(existingEntries, se)
-			}
-		}
-		if len(front)+len(missing) > 0 {
-			merged, err := mergeRepoEntries(existing, front, missing)
-			if err != nil {
-				logger.Error(err, "skipping gitops state reconcile; could not append to the list", "list", key)
-				continue
-			}
-			found.Data[key] = merged
-			updated = true
-		}
+		found.Data[key] = merged
+		updated = true
 	}
 	// The GitHub host key is the operator's alone: written from the
 	// declaration, and removed when the declaration names github.com. A
@@ -2911,6 +2855,97 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 	}
 
 	return r.syncGithubTokenMinterConfigMap(ctx, agent, found.Data[gitopsStateManagedReposKey], found.Data[gitopsStateContextReposKey], found.Data[gitopsStateProjectReposKey])
+}
+
+// mergeSeededRepoLists works out what reconcileGitopsStateConfigMap writes to
+// the repository lists: for each list the CR seeds (seed, the data of
+// buildGitopsStateConfigMap), the stored value with the declared repositories
+// it lacks added. It returns only the lists that change, and modifies nothing.
+// A list that cannot be parsed, on either side, is left as it is: the
+// ConfigMap is administrator-writable, and rewriting a value the operator
+// does not understand would lose it.
+func mergeSeededRepoLists(logger logr.Logger, agent *agentv1alpha1.PlatformAgent, seed, stored map[string]string, configMapName string) map[string]string {
+	changed := map[string]string{}
+	gitops := seededGitOpsEntry(agent)
+	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
+		seeded := seed[key]
+		if seeded == "" {
+			continue
+		}
+		existing := strings.TrimSpace(stored[key])
+		if existing == "" {
+			changed[key] = seeded
+			continue
+		}
+		specEntries, err := parseManagedRepoEntries(seeded)
+		if err != nil {
+			logger.Error(err, "skipping gitops state reconcile due to unparseable spec repository JSON", "list", key)
+			continue
+		}
+		existingEntries, err := parseManagedRepoEntries(existing)
+		if err != nil {
+			logger.Error(err, "skipping gitops state reconcile due to unparseable existing list in ConfigMap",
+				"configMap", configMapName, "list", key)
+			continue
+		}
+		// A GitOps repository the list lacks goes first rather than last. The
+		// entries carry no role, and the agent's token refresh mints for the
+		// first managed entry when no repository is named, so appending would
+		// leave whichever repository was first before -- the previous GitOps
+		// repository, typically -- the one the token is scoped to. An entry
+		// already in the list is never moved.
+		// Both lookups stand for sameManagedRepo(stored, declared) over every
+		// stored entry, which parses both sides: at 2,000 entries that took a
+		// reconcile from milliseconds to tens of seconds. An entry spelt
+		// exactly as seeded, which is every
+		// entry of a list the operator wrote, is found in exact. Any other is
+		// found by what it resolves to, in resolved, which is built at the
+		// first declared repository with no exact match.
+		exact := make(map[agentv1alpha1.ManagedRepoEntry]struct{}, len(existingEntries))
+		for _, ee := range existingEntries {
+			exact[agentv1alpha1.ManagedRepoEntry{Type: ee.Type, URL: ee.URL}] = struct{}{}
+		}
+		var resolved map[managedRepoIdentity]struct{}
+		var front, missing []agentv1alpha1.ManagedRepoEntry
+		for _, se := range specEntries {
+			_, present := exact[agentv1alpha1.ManagedRepoEntry{Type: se.Type, URL: se.URL}]
+			if !present {
+				if resolved == nil {
+					resolved = make(map[managedRepoIdentity]struct{}, len(existingEntries))
+					for _, ee := range existingEntries {
+						if id, ok := storedRepoIdentity(ee); ok {
+							resolved[id] = struct{}{}
+						}
+					}
+				}
+				if id, ok := seededRepoIdentity(se); ok {
+					_, present = resolved[id]
+				}
+			}
+			if !present {
+				if key == gitopsStateManagedReposKey && gitops != nil && sameManagedRepo(se, *gitops) {
+					front = append(front, se)
+				} else {
+					missing = append(missing, se)
+				}
+				// The added entry is a stored one to the declared repositories
+				// after it.
+				exact[agentv1alpha1.ManagedRepoEntry{Type: se.Type, URL: se.URL}] = struct{}{}
+				if id, ok := storedRepoIdentity(se); ok {
+					resolved[id] = struct{}{}
+				}
+			}
+		}
+		if len(front)+len(missing) > 0 {
+			merged, err := mergeRepoEntries(existing, front, missing)
+			if err != nil {
+				logger.Error(err, "skipping gitops state reconcile; could not append to the list", "list", key)
+				continue
+			}
+			changed[key] = merged
+		}
+	}
+	return changed
 }
 
 // twoGitOpsLogged holds the PlatformAgents, as namespace/name, for which
@@ -3060,20 +3095,43 @@ func sameManagedRepo(existing, seeded agentv1alpha1.ManagedRepoEntry) bool {
 	if existing.URL == seeded.URL {
 		return true
 	}
+	stored, ok := storedRepoIdentity(existing)
+	if !ok {
+		return false
+	}
+	declared, ok := seededRepoIdentity(seeded)
+	return ok && stored == declared
+}
+
+// managedRepoIdentity is what sameManagedRepo compares once the spellings
+// differ: the entry's type as written, the host the entry is resolved on, and
+// the host and path it resolves to there. A stored entry and a seeded one
+// name one repository when their identities are equal, so
+// mergeSeededRepoLists looks a declared repository up among the stored
+// entries without comparing it with each.
+type managedRepoIdentity struct {
+	entryType, resolvedOn, host, path string
+}
+
+// storedRepoIdentity is the identity of an entry as it is stored in a
+// repository list, and false for an entry the agent skips or the provider
+// cannot resolve: such an entry is the same repository as a seeded one only
+// when the two are spelt alike.
+func storedRepoIdentity(existing agentv1alpha1.ManagedRepoEntry) (managedRepoIdentity, bool) {
 	// repo_ref.py reads a host after a remote's first `@` where git and this
 	// parser read it after the last, so the agent skips an entry with two.
 	if strings.Count(existing.URL, "@") > 1 {
-		return false
+		return managedRepoIdentity{}, false
 	}
 	// The agent refuses a value over its bound before it reads the syntax;
 	// this parser's bound is MaxGitRepoURLLength, so userinfo can push an
 	// entry past the agent's and still resolve here.
 	if utf8.RuneCountInString(strings.TrimSpace(existing.URL)) > agentRepoRefMaxLength {
-		return false
+		return managedRepoIdentity{}, false
 	}
-	provider, err := agentv1alpha1.LookupGitProvider(seeded.Type)
+	provider, err := agentv1alpha1.LookupGitProvider(existing.Type)
 	if err != nil {
-		return false
+		return managedRepoIdentity{}, false
 	}
 	// The provider lifts every spelling of its host out of a schemeless path,
 	// dropping a `user@` before it; the agent lifts only the canonical one,
@@ -3081,42 +3139,57 @@ func sameManagedRepo(existing, seeded agentv1alpha1.ManagedRepoEntry) bool {
 	// mistyped) is one it skips, like any other host.
 	if url := strings.TrimLeft(strings.TrimSpace(existing.URL), "/"); !strings.Contains(url, "://") {
 		if first, _, _ := strings.Cut(url, "/"); strings.Contains(first, "@") && !strings.Contains(first, ":") {
-			return false
+			return managedRepoIdentity{}, false
 		}
-	}
-	host := provider.DefaultHost
-	if provider.SelfManaged {
-		seededParsed, err := provider.ParseRepoRef(seeded.URL)
-		if err != nil || seededParsed.Host == "" {
-			return false
-		}
-		host = seededParsed.Host
 	}
 	parsed, err := provider.ParseRepoRef(existing.URL)
 	if err != nil {
-		return false
+		return managedRepoIdentity{}, false
 	}
+	// The entry is resolved on the host it names, and is the seeded
+	// repository only where that is the host the seeded one is resolved on.
 	// A bare owner/name names no host. The agent reads it for GitHub only on
 	// github.com; on a GitHub Enterprise Server install it skips it.
-	if parsed.Host == "" && (provider.Name != agentv1alpha1.GitProviderGitHub || host != provider.DefaultHost) {
-		return false
+	host := parsed.Host
+	if host == "" {
+		if provider.Name != agentv1alpha1.GitProviderGitHub {
+			return managedRepoIdentity{}, false
+		}
+		host = provider.DefaultHost
 	}
-	if parsed.Host != "" && parsed.Host != host {
-		return false
-	}
-	existingRef, err := provider.Resolve(host, existing.URL, "")
+	ref, err := provider.Resolve(host, existing.URL, "")
 	if err != nil {
-		return false
-	}
-	seededRef, err := provider.Resolve(host, seeded.URL, "")
-	if err != nil {
-		return false
+		return managedRepoIdentity{}, false
 	}
 	// The path compares exactly. GitHub folds case, but the agent's readers of
 	// managed_repos do not: the `--repo` allowlists and the token scope match
 	// the spelling, so an entry in another case is not the declared one to
 	// them, and counting it present would refuse `--repo` spelt as declared.
-	return existingRef.Host == seededRef.Host && existingRef.Path == seededRef.Path
+	return managedRepoIdentity{entryType: existing.Type, resolvedOn: host, host: ref.Host, path: ref.Path}, true
+}
+
+// seededRepoIdentity is the identity of an entry the operator seeds from the
+// declaration: resolved on its provider's default host, or, for a provider
+// with self-managed instances, on the host the entry names. It is false for
+// an entry that does not resolve there.
+func seededRepoIdentity(seeded agentv1alpha1.ManagedRepoEntry) (managedRepoIdentity, bool) {
+	provider, err := agentv1alpha1.LookupGitProvider(seeded.Type)
+	if err != nil {
+		return managedRepoIdentity{}, false
+	}
+	host := provider.DefaultHost
+	if provider.SelfManaged {
+		parsed, err := provider.ParseRepoRef(seeded.URL)
+		if err != nil || parsed.Host == "" {
+			return managedRepoIdentity{}, false
+		}
+		host = parsed.Host
+	}
+	ref, err := provider.Resolve(host, seeded.URL, "")
+	if err != nil {
+		return managedRepoIdentity{}, false
+	}
+	return managedRepoIdentity{entryType: seeded.Type, resolvedOn: host, host: ref.Host, path: ref.Path}, true
 }
 
 func parseManagedKeysAnnotation(ann string) map[string]struct{} {
