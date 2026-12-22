@@ -131,6 +131,15 @@ func TestTriageQuoteBreaksFencesAndBluntsTokens(t *testing.T) {
 	if strings.Contains(inner, "<|im_start|>") {
 		t.Fatalf("a prompt token survives: %q", out)
 	}
+	// Through NFKC: a fullwidth token, a fullwidth backtick run and a format
+	// character are dealt with too.
+	b.Reset()
+	TriageQuote(&b, "<|im_start|> ＜｜im_end｜＞\n｀｀｀｀x\na\u200bb", 1000)
+	out = b.String()
+	inner = strings.TrimSuffix(strings.TrimPrefix(out, TriageQuoteFence+"\n"), "\n"+TriageQuoteFence+"\n")
+	if f := norm.NFKC.String(inner); triageBlunt(f) != f || strings.Contains(f, "````") || strings.ContainsRune(inner, '\u200b') {
+		t.Fatalf("a folded token, fence or format character survives: %q", out)
+	}
 	b.Reset()
 	TriageQuote(&b, strings.Repeat("q", 50), 10)
 	if !strings.Contains(b.String(), triageQuoteTruncated) {

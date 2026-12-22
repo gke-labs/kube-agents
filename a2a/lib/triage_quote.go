@@ -70,6 +70,18 @@ func triageBlunt(s string) string {
 	return s
 }
 
+// triageBluntFolded blunts every prompt token in s, including one only its
+// NFKC form spells: the raw tokens first, then, if a token still shows in the
+// folded form, the folded text blunted. A text with no token comes back as it
+// was.
+func triageBluntFolded(s string) string {
+	s = triageBlunt(s)
+	if f := norm.NFKC.String(s); triageBlunt(f) != f {
+		s = triageBlunt(f)
+	}
+	return s
+}
+
 // triageFieldUnsafe reports a character a field value may not keep: a
 // backtick, a control or format character, or a line or paragraph separator,
 // read through the character's NFKC form, so a character that folds to one of
@@ -97,12 +109,7 @@ func TriageDefang(s string) string {
 		}
 		return r
 	}, s)
-	if b := triageBlunt(s); b != s {
-		s = b
-	} else if f := norm.NFKC.String(s); triageBlunt(f) != f {
-		// A token that only its folded form spells: the folded text, blunted.
-		s = triageBlunt(f)
-	}
+	s = triageBluntFolded(s)
 	if r := []rune(s); len(r) > triageFieldMaxChars {
 		s = string(r[:triageFieldMaxChars]) + "…"
 	}
@@ -142,13 +149,23 @@ func triageBreakFences(s string) string {
 }
 
 // TriageQuote writes s to b as a fenced block of data, cut to max bytes, its
-// prompt tokens blunted and its backtick runs broken, so a multi-line text
-// stays inside one block.
+// prompt tokens blunted (read through NFKC), every character that folds to a
+// backtick and every format character replaced, and its backtick runs broken,
+// so a multi-line text stays inside one block.
 func TriageQuote(b *strings.Builder, s string, max int) {
 	if len(s) > max {
 		s = strings.ToValidUTF8(s[:max], "") + triageQuoteTruncated
 	}
+	// A character that folds to a backtick, other than the backtick itself
+	// (whose runs are broken below), and a format character are replaced, so
+	// no folding can rebuild a fence or hide a token inside the block.
+	s = strings.Map(func(r rune) rune {
+		if r != '`' && (unicode.Is(unicode.Cf, r) || strings.ContainsRune(norm.NFKC.String(string(r)), '`')) {
+			return triageFieldReplacedBy
+		}
+		return r
+	}, s)
 	b.WriteString(TriageQuoteFence + "\n")
-	b.WriteString(triageBreakFences(triageBlunt(s)))
+	b.WriteString(triageBreakFences(triageBluntFolded(s)))
 	b.WriteString("\n" + TriageQuoteFence + "\n")
 }
