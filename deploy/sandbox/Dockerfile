@@ -100,8 +100,9 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # built. A build that reuses this
 # layer from a cache (deploy/sandbox/cloudbuild.yaml passes --cache-from) gets
 # the versions of the day the layer was first built, until the base pin or
-# these lines change; the release build and the pull request build use no
-# cache.
+# these lines change. The release build uses no cache. The pull request build
+# reads one that .github/workflows/sandbox-layer-cache.yml builds again, with
+# no cache, on each push to main.
 RUN sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources && \
     ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources && \
     DEBIAN_FRONTEND=noninteractive apt-get update && \
