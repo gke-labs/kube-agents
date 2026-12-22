@@ -3430,3 +3430,24 @@ console.log(feedbackContextMarkdown());`
 		}
 	}
 }
+
+// TestPageReadErrorTextIgnoresPrototypeNames: a non-2xx body whose error names
+// an Object.prototype property (from a proxy in front of the console) shows
+// the body's own text, never an inherited function.
+func TestPageReadErrorTextIgnoresPrototypeNames(t *testing.T) {
+	table := pageSnippet(t, "const DOOR_READ_ERRORS = {", "};")
+	fn := pageSnippet(t, "function readErrorText(", "\n      }")
+	script := "const gatewayDoor = () => true;\n" + table + "\n" + fn + `
+const out = [
+  readErrorText(502, {error: "constructor"}),
+  readErrorText(502, {error: "toString", detail: "proxy said no"}),
+  readErrorText(503, {error: "bus_not_connected"}),
+];
+console.log(JSON.stringify(out.map((v) => typeof v + ":" + v)));
+`
+	got := runPageJS(t, script)
+	want := `["string:constructor","string:proxy said no","string:The console isn't connected to the A2A gateway right now; try again in a moment."]`
+	if got != want {
+		t.Fatalf("readErrorText = %s, want %s", got, want)
+	}
+}

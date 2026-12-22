@@ -6195,8 +6195,10 @@
         pane.lastMsgId = 0;
         $("side-input").value = "";
         // A report post with the console door on is the run's report, not a
-        // session: it has no thread to reply in.
-        const report = gatewayDoor() && post && post.report;
+        // session: it has no thread to reply in. A post no longer among the
+        // newest reports (an old notification, a pin) is one too: on the
+        // gateway door every post is a report, as refreshPane reads it.
+        const report = gatewayDoor() && (!post || post.report);
         $("side-thread").querySelector(".composer").hidden = !!report;
         $("side-title").innerText = report ? "Report" : "Thread";
         $("side-sub").innerText = post ? postSubject(post) : id;
@@ -7286,7 +7288,7 @@
       // The text a failed read shows: with the console door on, the copy for
       // its code; else the server's detail, as before.
       function readErrorText(status, data) {
-        if (gatewayDoor() && DOOR_READ_ERRORS[data.error])
+        if (gatewayDoor() && Object.hasOwn(DOOR_READ_ERRORS, data.error))
           return DOOR_READ_ERRORS[data.error];
         return data.detail || data.error || `HTTP ${status}`;
       }
@@ -8528,7 +8530,12 @@
       function useSkillInChat(name) {
         closeSkillModal();
         const text = `Apply the $${name} skill: `;
-        if (pane.mode === "post") {
+        // A report post's pane has no composer (openPost hides it), so the
+        // text goes to the main prompt instead.
+        if (
+          pane.mode === "post" &&
+          !$("side-thread").querySelector(".composer").hidden
+        ) {
           $("side-input").value = text;
           updateSideComposer();
           $("side-input").focus();
