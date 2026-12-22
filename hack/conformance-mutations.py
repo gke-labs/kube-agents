@@ -3168,6 +3168,67 @@ MUTATIONS: list[Mutation] = [
         "let any profile task read the store, since reads change nothing -- every "
         "profile's model output then reads the fleet's audit findings",
     ),
+    # A stream's seed once one of its scheduled runs completed (#10820).
+    Mutation(
+        "A3-seed-read-served-after-a-completed-run",
+        "agents/platform/scripts/audit_report_store.py",
+        ("        if run_id in kind.kept_runs and _stream_had_builtin_run(root, audit_id, store):\n"
+         "            raise Refused(409, SEED_SUPERSEDED)\n", ""),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "drop the seed refusal, since the seed is written once anyway -- a "
+        "rewrite of the ring then sends a stream with runs behind it back to "
+        "its seed",
+    ),
+    Mutation(
+        "A3-mark-on-a-ring-entry-alone",
+        "agents/platform/scripts/audit_report_store.py",
+        ("                if task is not None and _saved_record(root, store, task):\n",
+         "                if task is not None:\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "mark the stream on its first scheduled ring entry, the simpler test -- "
+        "a run that published and failed its save then leaves the next run no "
+        "seed and no record",
+    ),
+    Mutation(
+        "A3-mark-on-a-record-alone",
+        "agents/platform/scripts/audit_report_store.py",
+        ("        if not _has_builtin_run_mark(chain.fd) and run_id in _builtin_tasks(chain.fd, audit_id):\n",
+         "        if not _has_builtin_run_mark(chain.fd):\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "mark the stream when a run saves its record, since only the stream's "
+        "task can -- a run that saved and died before publishing then leaves "
+        "every later run stopped",
+    ),
+    Mutation(
+        "A3-first-read-marks-from-any-entry",
+        "agents/platform/scripts/audit_report_store.py",
+        ("        for task in _builtin_tasks(chain.fd, audit_id):\n            if _saved_record(root, store, task):\n",
+         "        for task in _builtin_tasks(chain.fd, audit_id):\n            if True:\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "let the first seed read mark a stream with any scheduled entry, to "
+        "cover old history quickly -- a run that published and saved nothing "
+        "then retires the seed",
+    ),
+    Mutation(
+        "A3-reader-reads-a-refused-seed-as-a-first-run",
+        "agents/platform/skills/fleet-audit/scripts/report_status.py",
+        ("    except SeedSuperseded:\n        raise SeedSuperseded(\n",
+         "    except SeedSuperseded:\n        return None\n        raise SeedSuperseded(\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "read a refused seed as no seed, as a 404 reads -- a rewritten ring "
+        "then starts the stream from an empty state, every held finding "
+        "resolved",
+    ),
+    Mutation(
+        "A3-reader-misses-the-listeners-refusal",
+        "agents/platform/skills/fleet-audit/scripts/report_status.py",
+        ("        if status == 409 and answer == LISTENER_SEED_SUPERSEDED:\n",
+         "        if False:\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "leave the refusal to the generic store error, which fails the read "
+        "too -- the carry then reads it as no carry and writes over the one "
+        "it can't reach",
+    ),
     # The findings read (docs/designs/platform-as-profile-state-homes.md, "How
     # the broker holds a read").
     Mutation(
