@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/clusterprofiles"
 )
 
 const (
@@ -34,11 +36,16 @@ const (
 	// rewritten in this version.
 	cccSchemaVersion = 1
 
-	// cccWatchWindow is the lookback window [now - 15m, now] for Stage 1
-	// unable_to_provision pending-pod samples. Points outside this window are
-	// ignored when bucketing and classifying.
+	// cccWatchWindow is the lookback window [now - 15m, now] for
+	// unable_to_provision pending-pod samples.
 	cccWatchWindow = 15 * time.Minute
-	// cccBucketWidth is the 1-minute alignment width for Stage 1 end timestamps.
+	// cccMaxFutureSkew is the maximum positive clock skew tolerated on a sample
+	// end timestamp relative to now (inclusive). Samples in (now, now + 1m] are
+	// clamped to now (matching scaleup.go's skew tolerance) so brief watcher
+	// clock lag does not drop the newest sample into a false healthy reading;
+	// samples strictly after now + 1m are dropped.
+	cccMaxFutureSkew = time.Minute
+	// cccBucketWidth is the 1-minute alignment width for sample end timestamps.
 	cccBucketWidth = time.Minute
 	// cccMaxStaleness is the maximum age of the newest sample before a series
 	// is classified as stale (60s period + 120s lag + 60s margin). 4m00s is
@@ -54,8 +61,10 @@ const (
 	// cccRecoveryTicks is the number of consecutive healthy complete polls
 	// required to clear an active episode.
 	cccRecoveryTicks = 2
-	// cccRecoveryCooldown is the post-recovery cooldown started when an active
-	// episode clears. The entry stays persisted until now >= CooldownUntil.
+	// cccRecoveryCooldown is the post-recovery cooldown started when an alerted
+	// active episode clears. The entry stays persisted until now >= CooldownUntil.
+	// An episode that clears without ever alerting starts no cooldown and does
+	// not extend an existing one.
 	cccRecoveryCooldown = 4 * time.Hour
 
 	// maxCCCEpisodes caps the total number of tracked entries (active episodes
@@ -65,23 +74,25 @@ const (
 	// poll. The install-wide daily cap lives in Session KV's triage gate, not here.
 	maxCCCAlertsPerPoll = 2
 
-	// cccEvictTierCooldownOnly through cccEvictTierActiveAlerted order eviction
-	// when the store is at maxEpisodes after pruning expired cooldowns (lowest
-	// tier is evicted first). Active alerted episodes are evicted last so an
-	// ongoing stuck incident does not emit duplicate alerts.
-	cccEvictTierCooldownOnly    = 0
-	cccEvictTierRecovering      = 1
-	cccEvictTierActiveUnalerted = 2
-	cccEvictTierActiveAlerted   = 3
+	// Eviction tiers order candidates when trimming to maxEpisodes (lowest tier
+	// is evicted first). Tiers at or above cccEvictTierRecoveringAlerted hold
+	// active, alerted episodes and are never evicted in favor of newcomers or
+	// lower-tier entries so an ongoing stuck incident cannot emit a duplicate
+	// alert.
+	cccEvictTierCooldownOnly        = 0
+	cccEvictTierRecoveringUnalerted = 1
+	cccEvictTierActiveUnalerted     = 2
+	cccEvictTierRecoveringAlerted   = 3
+	cccEvictTierActiveAlerted       = 4
 
 	// State-file naming and formatting, matching dedupCache's atomic write
-	// convention (temp file + rename, mode 0600, 2-space indented JSON).
-	cccEpisodesFilename  = "ccc-episodes.json"
-	cccEpisodesTmpSuffix = ".tmp"
-	cccEpisodesFileMode  = 0o600
-	cccJSONIndent        = "  "
+	// convention (unique temp file + rename, mode 0600, 2-space indented JSON).
+	cccEpisodesFilename   = "ccc-episodes.json"
+	cccEpisodesTmpPattern = "ccc-episodes.json.tmp.*"
+	cccEpisodesFileMode   = 0o600
+	cccJSONIndent         = "  "
 
-	cccLogReadErrFormat     = "k8s-event-watcher: ccc detect: read %s (starting empty): %v"
+	cccLogReadErrFormat     = "k8s-event-watcher: ccc detect: read %s (starting empty without rewriting): %v"
 	cccLogDecodeErrFormat   = "k8s-event-watcher: ccc detect: decode %s (starting empty and rewriting): %v"
 	cccLogBadVersionFormat  = "k8s-event-watcher: ccc detect: %s has schemaVersion=%d, want %d (starting empty and rewriting)"
 	cccLogRewriteErrFormat  = "k8s-event-watcher: ccc detect: rewrite %s: %v"
@@ -90,14 +101,11 @@ const (
 	cccErrRenameSnapFormat  = "ccc detect: rename %s -> %s: %w"
 )
 
-// cccClusterKey identifies one GKE cluster across projects and locations.
-type cccClusterKey struct {
-	Project  string
-	Location string
-	Cluster  string
-}
+// cccClusterKey aliases clusterprofiles.Identity so ComputeClass tracking
+// shares the package's existing (Project, Location, Cluster) identity type.
+type cccClusterKey = clusterprofiles.Identity
 
-func (k cccClusterKey) valid() bool {
+func cccClusterKeyValid(k cccClusterKey) bool {
 	return k.Project != "" && k.Location != "" && k.Cluster != ""
 }
 
@@ -114,7 +122,7 @@ func (k cccEpisodeKey) clusterKey() cccClusterKey {
 }
 
 func (k cccEpisodeKey) valid() bool {
-	return k.clusterKey().valid() && k.EntityName != ""
+	return cccClusterKeyValid(k.clusterKey()) && k.EntityName != ""
 }
 
 func compareCCCEpisodeKey(a, b cccEpisodeKey) int {
@@ -139,8 +147,9 @@ type cccPoint struct {
 	Value   int64
 }
 
-// cccReadStatus classifies the outcome of reading Stage 1 metrics for a batch
-// of clusters on one poll. Only cccReadComplete updates or clears episodes.
+// cccReadStatus classifies the outcome of reading pending-pod metrics for a
+// batch of clusters on one poll. Only cccReadComplete updates or clears
+// episodes; unknown values are treated as incomplete (fail closed).
 type cccReadStatus uint8
 
 const (
@@ -157,18 +166,19 @@ const (
 	cccReadHeld
 )
 
-// cccPollBatch is one cluster-batch's Stage 1 input for a single poll.
+// cccPollBatch is one cluster-batch's metric input for a single poll.
 type cccPollBatch struct {
 	// Clusters lists every cluster covered by this batch.
 	Clusters []cccClusterKey
 	// Status is the outcome of reading those clusters.
 	Status cccReadStatus
 	// Points holds parsed unable_to_provision samples for Clusters. Ignored
-	// unless Status == cccReadComplete.
+	// unless Status == cccReadComplete, and scoped strictly to this batch's own
+	// Clusters.
 	Points []cccPoint
 }
 
-// cccSeriesState classifies one ComputeClass's bucketed Stage 1 points.
+// cccSeriesState classifies one ComputeClass's bucketed metric points.
 type cccSeriesState uint8
 
 const (
@@ -189,7 +199,7 @@ type cccSeriesObservation struct {
 
 // cccEpisode tracks one ComputeClass's active stuck period and/or post-recovery
 // cooldown. FirstUnhealthyAt is zero when the entry holds only a cooldown that
-// outlived a cleared episode.
+// outlived a cleared alerted episode.
 type cccEpisode struct {
 	FirstUnhealthyAt time.Time `json:"firstUnhealthyAt,omitzero"`
 	LastAlertAt      time.Time `json:"lastAlertAt,omitzero"`
@@ -205,11 +215,14 @@ func (e *cccEpisode) evictionTier() int {
 	if !e.active() {
 		return cccEvictTierCooldownOnly
 	}
-	if e.HealthyTicks > 0 {
-		return cccEvictTierRecovering
-	}
 	if e.LastAlertAt.IsZero() {
+		if e.HealthyTicks > 0 {
+			return cccEvictTierRecoveringUnalerted
+		}
 		return cccEvictTierActiveUnalerted
+	}
+	if e.HealthyTicks > 0 {
+		return cccEvictTierRecoveringAlerted
 	}
 	return cccEvictTierActiveAlerted
 }
@@ -253,22 +266,33 @@ type cccAlertCandidate struct {
 	StuckBuckets     int
 }
 
-// IsRecent reports whether the candidate's newest sample is still within
-// cccMaxStaleness (4m inclusive) of now. Callers dispatching candidates can
-// re-check this immediately before emitting a later candidate in the batch.
+// IsRecent reports whether the candidate's newest sample is within
+// [now - cccMaxStaleness, now + cccMaxFutureSkew] (both inclusive). Callers
+// dispatching candidates can re-check this immediately before emitting a later
+// candidate in the batch.
 func (c cccAlertCandidate) IsRecent(now time.Time) bool {
 	return cccIsRecent(c.NewestEnd, now)
 }
 
 // cccPollDecision is the deterministic output of one Evaluate call. All slices
 // except Candidates are sorted by key; Candidates is in selection order (oldest
-// FirstUnhealthyAt first, rotated past the previous poll's cursor).
+// FirstUnhealthyAt first, with cursor rotation breaking ties only among equal
+// FirstUnhealthyAt values).
 type cccPollDecision struct {
-	Candidates         []cccAlertCandidate
+	Candidates []cccAlertCandidate
+	// Cleared lists every active episode that cleared on this poll after
+	// cccRecoveryTicks consecutive healthy complete polls (whether or not it
+	// had alerted; only alerted episodes start a cooldown).
 	Cleared            []cccEpisodeKey
 	SuppressedCooldown []cccEpisodeKey
 	SuppressedBackoff  []cccEpisodeKey
-	DeferredCap        []cccEpisodeKey
+	// DeferredCap lists tracked eligible candidates not selected because this
+	// poll reached MaxAlertsPerPoll.
+	DeferredCap []cccEpisodeKey
+	// DroppedCap lists new sustained ComputeClasses that could not be inserted
+	// on this poll because the store is full of active alerted episodes, so the
+	// caller can count them without displacing an ongoing alerted incident.
+	DroppedCap []cccEpisodeKey
 }
 
 // cccStateSnapshot is the versioned JSON representation of ccc-episodes.json.
@@ -298,13 +322,21 @@ type cccDetectorConfig struct {
 	// IsBackedOff is an optional seam for the caller's in-memory refusal
 	// back-off ladder (per-class or install-wide). When non-nil and returning
 	// true for an eligible candidate, Evaluate places it in SuppressedBackoff
-	// without spending a per-poll slot or marking it alerted.
+	// without spending a per-poll slot or marking it alerted. Invoked without
+	// holding the detector's mutex, so callbacks may safely inspect Episode/Len
+	// or acquire caller locks.
 	IsBackedOff func(key cccEpisodeKey, now time.Time) bool
+	// Now overrides the wall clock for restore-time cooldown pruning and
+	// subsequent calls. When nil, time.Now is used.
+	Now func() time.Time
 }
 
 // cccDetector holds the ComputeClass episode state machine, selection cursor,
-// and optional atomic persistence. Safe for concurrent use; disk writes are
-// serialized outside mu via writeMu (matching dedupCache).
+// and optional atomic persistence. Individual methods are safe for concurrent
+// use (disk writes are serialized outside mu via writeMu, matching dedupCache),
+// and IsBackedOff runs outside mu; callers should still serialize each poll's
+// Evaluate -> dispatch -> RecordOutcome cycle so two concurrent polls do not
+// dispatch the same unalerted candidate twice before RecordOutcome runs.
 type cccDetector struct {
 	mu               sync.Mutex
 	writeMu          sync.Mutex
@@ -329,8 +361,12 @@ func cccEpisodesPersistPath(dedupPersist string) string {
 }
 
 // newCCCDetector constructs a cccDetector and, when cfg.PersistPath is set,
-// restores state from disk. A missing file, corrupt JSON, or unknown schema
-// version starts empty and rewrites the file in cccSchemaVersion.
+// restores state from disk (pruning expired cooldowns via cfg.Now before
+// enforcing MaxEpisodes). A missing file (os.ErrNotExist), corrupt JSON, or
+// unknown schema version (including JSON "null", which decodes as version 0)
+// starts empty and rewrites the file in cccSchemaVersion. Other read errors
+// (such as permission denied or reading a directory) log and start empty
+// without rewriting the file.
 func newCCCDetector(cfg cccDetectorConfig) *cccDetector {
 	maxEpisodes := cfg.MaxEpisodes
 	if maxEpisodes <= 0 {
@@ -346,6 +382,7 @@ func newCCCDetector(cfg cccDetectorConfig) *cccDetector {
 		maxAlertsPerPoll: maxAlerts,
 		isBackedOff:      cfg.IsBackedOff,
 		episodes:         make(map[cccEpisodeKey]*cccEpisode),
+		now:              cfg.Now,
 	}
 	d.restore()
 	return d
@@ -358,21 +395,24 @@ func (d *cccDetector) clock() time.Time {
 	return time.Now()
 }
 
-// cccIsRecent reports whether newestEnd is non-zero and no older than
-// cccMaxStaleness relative to now (4m00s inclusive).
+// cccIsRecent reports whether newestEnd is non-zero and within
+// [now - cccMaxStaleness, now + cccMaxFutureSkew] (4m00s past and 1m00s future,
+// both inclusive).
 func cccIsRecent(newestEnd, now time.Time) bool {
 	if newestEnd.IsZero() {
 		return false
 	}
-	return !newestEnd.UTC().Before(now.UTC().Add(-cccMaxStaleness))
+	endUTC := newestEnd.UTC()
+	nowUTC := now.UTC()
+	return !endUTC.Before(nowUTC.Add(-cccMaxStaleness)) && !endUTC.After(nowUTC.Add(cccMaxFutureSkew))
 }
 
 // evaluateCCCBuckets classifies one ComputeClass's 1-minute bucketed
 // unable_to_provision pending-pod counts as of now. Freshness checks newestEnd
 // (falling back to the newest bucket timestamp when newestEnd is zero) against
-// now - cccMaxStaleness (inclusive). Firing requires the newest fresh bucket
-// to be > 0 and at least cccFireMinStuckBuckets (5) of the trailing
-// cccFireWindowBuckets (6) 1-minute buckets ending at the newest bucket to be > 0.
+// cccIsRecent. Firing requires the newest fresh bucket to be > 0 and at least
+// cccFireMinStuckBuckets (5) of the trailing cccFireWindowBuckets (6) 1-minute
+// buckets ending at the newest bucket to be > 0.
 func evaluateCCCBuckets(buckets map[time.Time]int64, newestEnd, now time.Time) cccSeriesObservation {
 	if len(buckets) == 0 {
 		return cccSeriesObservation{State: cccSeriesAbsent}
@@ -420,17 +460,20 @@ func evaluateCCCBuckets(buckets map[time.Time]int64, newestEnd, now time.Time) c
 	}
 }
 
-// bucketCCCPoints groups points for allowedClusters inside [now - 15m, now]
-// into 1-minute truncated UTC buckets per valid ComputeClass key, dropping
-// empty entity names, incomplete keys, zero timestamps, and out-of-window
-// samples. Positive values within the same bucket are summed; zero/non-positive
-// values establish an explicit 0 bucket without erasing a positive value.
+// bucketCCCPoints groups points for allowedClusters inside
+// [now - 15m, now + cccMaxFutureSkew] into 1-minute truncated UTC buckets per
+// valid ComputeClass key, clamping timestamps in (now, now + cccMaxFutureSkew]
+// to now and dropping empty entity names, incomplete keys, zero timestamps, and
+// samples outside that range. Positive values within the same bucket are
+// summed; zero/non-positive values establish an explicit 0 bucket without
+// erasing a positive value.
 func bucketCCCPoints(
 	allowedClusters map[cccClusterKey]bool,
 	points []cccPoint,
 	nowUTC time.Time,
 ) (map[cccEpisodeKey]map[time.Time]int64, map[cccEpisodeKey]time.Time) {
 	windowStart := nowUTC.Add(-cccWatchWindow)
+	maxEnd := nowUTC.Add(cccMaxFutureSkew)
 	bucketsByKey := make(map[cccEpisodeKey]map[time.Time]int64)
 	newestEndByKey := make(map[cccEpisodeKey]time.Time)
 	for _, pt := range points {
@@ -438,8 +481,11 @@ func bucketCCCPoints(
 			continue
 		}
 		endUTC := pt.EndTime.UTC()
-		if endUTC.Before(windowStart) || endUTC.After(nowUTC) {
+		if endUTC.Before(windowStart) || endUTC.After(maxEnd) {
 			continue
+		}
+		if endUTC.After(nowUTC) {
+			endUTC = nowUTC
 		}
 		if prev, seen := newestEndByKey[pt.Key]; !seen || endUTC.After(prev) {
 			newestEndByKey[pt.Key] = endUTC
@@ -459,16 +505,59 @@ func bucketCCCPoints(
 	return bucketsByKey, newestEndByKey
 }
 
-// Evaluate processes one poll's Stage 1 batches as of d.clock(), updating
-// episodes, clearing recovered episodes into a 4-hour cooldown, selecting at
-// most MaxAlertsPerPoll new alert candidates, and atomically persisting state
-// whenever it changed. Returns any persistence error (state remains updated in
-// memory so the caller can decide how to proceed).
+// sortAndRotateCCCCandidates orders candidates by (FirstUnhealthyAt ascending,
+// Key ascending) and, when cursorKey is non-nil, rotates only the contiguous
+// tie group whose FirstUnhealthyAt equals cursorAt so it starts at the first
+// key strictly greater than cursorKey. Strictly older episodes always stay
+// ahead of newer ones.
+func sortAndRotateCCCCandidates(eligible []cccAlertCandidate, cursorKey *cccEpisodeKey, cursorAt time.Time) {
+	slices.SortFunc(eligible, func(a, b cccAlertCandidate) int {
+		if c := a.FirstUnhealthyAt.Compare(b.FirstUnhealthyAt); c != 0 {
+			return c
+		}
+		return compareCCCEpisodeKey(a.Key, b.Key)
+	})
+	if cursorKey == nil {
+		return
+	}
+	for i := 0; i < len(eligible); {
+		j := i + 1
+		for j < len(eligible) && eligible[j].FirstUnhealthyAt.Equal(eligible[i].FirstUnhealthyAt) {
+			j++
+		}
+		if j-i > 1 && eligible[i].FirstUnhealthyAt.Equal(cursorAt) {
+			group := eligible[i:j]
+			start := 0
+			for idx, item := range group {
+				if compareCCCEpisodeKey(item.Key, *cursorKey) > 0 {
+					start = idx
+					break
+				}
+			}
+			if start > 0 {
+				rotated := make([]cccAlertCandidate, 0, len(group))
+				rotated = append(rotated, group[start:]...)
+				rotated = append(rotated, group[:start]...)
+				copy(group, rotated)
+			}
+		}
+		i = j
+	}
+}
+
+// Evaluate processes one poll's metric batches as of d.clock(), updating
+// existing episodes and applying healthy/absent clears before inserting new
+// sustained episodes (never evicting an active alerted episode in favor of a
+// newcomer), selecting at most MaxAlertsPerPoll new alert candidates, and
+// atomically persisting state whenever it changed. Callers must not submit
+// decision.Candidates when err != nil unless willing to accept duplicate alerts
+// on a crash, because a failed persist means FirstUnhealthyAt is not durably
+// recorded pre-submit for the idempotency key (state remains updated in memory).
 func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) {
 	now := d.clock().UTC()
 
-	// If any batch marks a cluster held, failed, or truncated, treat that
-	// cluster as incomplete for the entire poll (fail closed).
+	// If any batch marks a cluster held, failed, or truncated (or any unknown
+	// status), treat that cluster as incomplete for the entire poll (fail closed).
 	blockedClusters := make(map[cccClusterKey]bool)
 	completeClusters := make(map[cccClusterKey]bool)
 	for _, batch := range batches {
@@ -476,7 +565,7 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 			continue
 		}
 		for _, ck := range batch.Clusters {
-			if ck.valid() {
+			if cccClusterKeyValid(ck) {
 				blockedClusters[ck] = true
 			}
 		}
@@ -486,12 +575,18 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 		if batch.Status != cccReadComplete {
 			continue
 		}
+		batchAllowed := make(map[cccClusterKey]bool, len(batch.Clusters))
 		for _, ck := range batch.Clusters {
-			if ck.valid() && !blockedClusters[ck] {
+			if cccClusterKeyValid(ck) && !blockedClusters[ck] {
 				completeClusters[ck] = true
+				batchAllowed[ck] = true
 			}
 		}
-		allPoints = append(allPoints, batch.Points...)
+		for _, pt := range batch.Points {
+			if batchAllowed[pt.Key.clusterKey()] {
+				allPoints = append(allPoints, pt)
+			}
+		}
 	}
 
 	bucketsByKey, newestEndByKey := bucketCCCPoints(completeClusters, allPoints, now)
@@ -504,25 +599,20 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 	slices.SortFunc(obsKeys, compareCCCEpisodeKey)
 
 	var decision cccPollDecision
-	type firingItem struct {
-		key cccEpisodeKey
-		obs cccSeriesObservation
-	}
-	var firing []firingItem
+	var newSustainedKeys []cccEpisodeKey
 
 	d.mu.Lock()
 	stateChanged := d.pruneExpiredCooldownsLocked(now)
 
+	// Phase 1: update all existing observed episodes before inserting newcomers
+	// so healthy clears and sustained refreshes happen before any eviction.
 	for _, key := range obsKeys {
 		obs := observations[key]
 		switch obs.State {
 		case cccSeriesSustained:
 			ep, exists := d.episodes[key]
 			if !exists {
-				d.evictIfFullLocked()
-				ep = &cccEpisode{FirstUnhealthyAt: now}
-				d.episodes[key] = ep
-				stateChanged = true
+				newSustainedKeys = append(newSustainedKeys, key)
 			} else if !ep.active() {
 				ep.FirstUnhealthyAt = now
 				ep.LastAlertAt = time.Time{}
@@ -532,7 +622,6 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 				ep.HealthyTicks = 0
 				stateChanged = true
 			}
-			firing = append(firing, firingItem{key: key, obs: obs})
 		case cccSeriesPendingShort:
 			if ep, exists := d.episodes[key]; exists && ep.active() && ep.HealthyTicks != 0 {
 				ep.HealthyTicks = 0
@@ -540,7 +629,7 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 			}
 		case cccSeriesHealthy:
 			if ep, exists := d.episodes[key]; exists && ep.active() {
-				if d.recordHealthyTickLocked(ep, now) {
+				if d.recordHealthyTickLocked(key, ep, now) {
 					decision.Cleared = append(decision.Cleared, key)
 				}
 				stateChanged = true
@@ -550,8 +639,8 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 		}
 	}
 
-	// Active episodes on clusters with a complete read and zero points in the
-	// 15-minute window (after dropping empty entity names) count as healthy.
+	// Phase 2: active episodes on clusters with a complete read and zero points
+	// in the lookback window (after dropping empty entity names) count as healthy.
 	for key, ep := range d.episodes {
 		if !ep.active() || !completeClusters[key.clusterKey()] {
 			continue
@@ -559,16 +648,32 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 		if _, seen := observations[key]; seen {
 			continue
 		}
-		if d.recordHealthyTickLocked(ep, now) {
+		if d.recordHealthyTickLocked(key, ep, now) {
 			decision.Cleared = append(decision.Cleared, key)
 		}
 		stateChanged = true
 	}
 
-	var eligible []cccAlertCandidate
-	for _, item := range firing {
-		ep := d.episodes[item.key]
-		if ep == nil || !ep.active() {
+	// Phase 3: insert new sustained episodes, evicting only unalerted or
+	// cooldown-only entries. If the store is full of active alerted episodes,
+	// drop the newcomer for this poll and report it in DroppedCap.
+	for _, key := range newSustainedKeys {
+		if !d.evictUnalertedIfFullLocked() {
+			decision.DroppedCap = append(decision.DroppedCap, key)
+			continue
+		}
+		d.episodes[key] = &cccEpisode{FirstUnhealthyAt: now}
+		stateChanged = true
+	}
+
+	var preBackoff []cccAlertCandidate
+	for _, key := range obsKeys {
+		obs := observations[key]
+		if obs.State != cccSeriesSustained {
+			continue
+		}
+		ep := d.episodes[key]
+		if ep == nil {
 			continue
 		}
 		if !ep.LastAlertAt.IsZero() {
@@ -577,64 +682,55 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 		}
 		if !ep.CooldownUntil.IsZero() {
 			// pruneExpiredCooldownsLocked already cleared expired cooldowns.
-			decision.SuppressedCooldown = append(decision.SuppressedCooldown, item.key)
+			decision.SuppressedCooldown = append(decision.SuppressedCooldown, key)
 			continue
 		}
-		if d.isBackedOff != nil && d.isBackedOff(item.key, now) {
-			decision.SuppressedBackoff = append(decision.SuppressedBackoff, item.key)
-			continue
-		}
-		eligible = append(eligible, cccAlertCandidate{
-			Key:              item.key,
+		preBackoff = append(preBackoff, cccAlertCandidate{
+			Key:              key,
 			FirstUnhealthyAt: ep.FirstUnhealthyAt,
-			NewestEnd:        item.obs.NewestEnd,
-			LatestCount:      item.obs.LatestCount,
-			StuckBuckets:     item.obs.StuckBuckets,
+			NewestEnd:        obs.NewestEnd,
+			LatestCount:      obs.LatestCount,
+			StuckBuckets:     obs.StuckBuckets,
 		})
 	}
 
-	slices.SortFunc(eligible, func(a, b cccAlertCandidate) int {
-		if c := a.FirstUnhealthyAt.Compare(b.FirstUnhealthyAt); c != 0 {
-			return c
-		}
-		return compareCCCEpisodeKey(a.Key, b.Key)
-	})
-
-	if len(eligible) > 1 && d.cursorKey != nil {
-		start := 0
-		for idx, item := range eligible {
-			if item.FirstUnhealthyAt.After(d.cursorAt) ||
-				(item.FirstUnhealthyAt.Equal(d.cursorAt) && compareCCCEpisodeKey(item.Key, *d.cursorKey) > 0) {
-				start = idx
-				break
+	if d.isBackedOff != nil && len(preBackoff) > 0 {
+		d.mu.Unlock()
+		eligible := make([]cccAlertCandidate, 0, len(preBackoff))
+		for _, cand := range preBackoff {
+			if d.isBackedOff(cand.Key, now) {
+				decision.SuppressedBackoff = append(decision.SuppressedBackoff, cand.Key)
+				continue
 			}
+			eligible = append(eligible, cand)
 		}
-		if start > 0 {
-			rotated := make([]cccAlertCandidate, 0, len(eligible))
-			rotated = append(rotated, eligible[start:]...)
-			rotated = append(rotated, eligible[:start]...)
-			eligible = rotated
+		if len(eligible) > 0 {
+			d.mu.Lock()
+			stillEligible := eligible[:0]
+			for _, cand := range eligible {
+				ep := d.episodes[cand.Key]
+				if ep == nil || !ep.active() || !ep.LastAlertAt.IsZero() || !ep.CooldownUntil.IsZero() || !ep.FirstUnhealthyAt.Equal(cand.FirstUnhealthyAt) {
+					continue
+				}
+				stillEligible = append(stillEligible, cand)
+			}
+			if d.selectCandidatesLocked(stillEligible, &decision) {
+				stateChanged = true
+			}
+			d.mu.Unlock()
 		}
+	} else {
+		if d.selectCandidatesLocked(preBackoff, &decision) {
+			stateChanged = true
+		}
+		d.mu.Unlock()
 	}
-
-	if len(eligible) > 0 {
-		selectedCount := min(len(eligible), d.maxAlertsPerPoll)
-		decision.Candidates = append(decision.Candidates, eligible[:selectedCount]...)
-		for _, deferred := range eligible[selectedCount:] {
-			decision.DeferredCap = append(decision.DeferredCap, deferred.Key)
-		}
-		last := decision.Candidates[selectedCount-1]
-		lastKey := last.Key
-		d.cursorKey = &lastKey
-		d.cursorAt = last.FirstUnhealthyAt
-		stateChanged = true
-	}
-	d.mu.Unlock()
 
 	slices.SortFunc(decision.Cleared, compareCCCEpisodeKey)
 	slices.SortFunc(decision.SuppressedCooldown, compareCCCEpisodeKey)
 	slices.SortFunc(decision.SuppressedBackoff, compareCCCEpisodeKey)
 	slices.SortFunc(decision.DeferredCap, compareCCCEpisodeKey)
+	slices.SortFunc(decision.DroppedCap, compareCCCEpisodeKey)
 
 	if stateChanged {
 		if err := d.Persist(); err != nil {
@@ -644,18 +740,40 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 	return decision, nil
 }
 
-// RecordOutcome records the caller's attempt result for key. Only
-// cccOutcomeAccepted marks an active, unalerted episode alerted (stamping
-// LastAlertAt and persisting state). Idempotent if already alerted, and a
-// no-op when the episode is absent or already cleared.
-func (d *cccDetector) RecordOutcome(key cccEpisodeKey, outcome cccAlertOutcome) error {
+func (d *cccDetector) selectCandidatesLocked(eligible []cccAlertCandidate, decision *cccPollDecision) bool {
+	if len(eligible) == 0 {
+		return false
+	}
+	sortAndRotateCCCCandidates(eligible, d.cursorKey, d.cursorAt)
+	selectedCount := min(len(eligible), d.maxAlertsPerPoll)
+	decision.Candidates = append(decision.Candidates, eligible[:selectedCount]...)
+	for _, deferred := range eligible[selectedCount:] {
+		decision.DeferredCap = append(decision.DeferredCap, deferred.Key)
+	}
+	last := decision.Candidates[selectedCount-1]
+	lastKey := last.Key
+	if d.cursorKey == nil || *d.cursorKey != lastKey || !d.cursorAt.Equal(last.FirstUnhealthyAt) {
+		d.cursorKey = &lastKey
+		d.cursorAt = last.FirstUnhealthyAt
+		return true
+	}
+	return false
+}
+
+// RecordOutcome records the caller's attempt result for the episode identified
+// by (key, firstUnhealthyAt). Only cccOutcomeAccepted marks an active,
+// unalerted episode alerted (stamping LastAlertAt and persisting state).
+// Outcomes whose firstUnhealthyAt does not match the current active episode are
+// ignored as stale, and the call is idempotent if already alerted and a no-op
+// when the episode is absent or already cleared.
+func (d *cccDetector) RecordOutcome(key cccEpisodeKey, firstUnhealthyAt time.Time, outcome cccAlertOutcome) error {
 	if outcome != cccOutcomeAccepted {
 		return nil
 	}
 	now := d.clock().UTC()
 	d.mu.Lock()
 	ep, exists := d.episodes[key]
-	if !exists || !ep.active() || !ep.LastAlertAt.IsZero() {
+	if !exists || !ep.active() || !ep.LastAlertAt.IsZero() || !ep.FirstUnhealthyAt.Equal(firstUnhealthyAt) {
 		d.mu.Unlock()
 		return nil
 	}
@@ -683,15 +801,24 @@ func (d *cccDetector) Episode(key cccEpisodeKey) (cccEpisode, bool) {
 	return *ep, true
 }
 
-func (d *cccDetector) recordHealthyTickLocked(ep *cccEpisode, now time.Time) bool {
+func (d *cccDetector) recordHealthyTickLocked(key cccEpisodeKey, ep *cccEpisode, now time.Time) bool {
 	ep.HealthyTicks++
 	if ep.HealthyTicks < cccRecoveryTicks {
 		return false
 	}
+	wasAlerted := !ep.LastAlertAt.IsZero()
 	ep.FirstUnhealthyAt = time.Time{}
 	ep.LastAlertAt = time.Time{}
 	ep.HealthyTicks = 0
-	ep.CooldownUntil = now.Add(cccRecoveryCooldown)
+	if wasAlerted {
+		ep.CooldownUntil = now.Add(cccRecoveryCooldown)
+		return true
+	}
+	// Never-alerted episodes start no cooldown and do not extend an existing
+	// one; remove the entry entirely when no prior cooldown remains.
+	if ep.CooldownUntil.IsZero() {
+		delete(d.episodes, key)
+	}
 	return true
 }
 
@@ -710,40 +837,49 @@ func (d *cccDetector) pruneExpiredCooldownsLocked(now time.Time) bool {
 	return changed
 }
 
-// evictIfFullLocked removes the single lowest-priority entry when the store is
-// at maxEpisodes. Caller prunes expired cooldowns first when a clock is
-// available (Evaluate).
-func (d *cccDetector) evictIfFullLocked() {
+// evictUnalertedIfFullLocked ensures there is room for one new entry by
+// removing the single lowest-priority unalerted or cooldown-only entry when the
+// store is at maxEpisodes. Active alerted entries (recovering or stuck) are
+// never evicted; returns false when the store is full of such entries.
+func (d *cccDetector) evictUnalertedIfFullLocked() bool {
 	if len(d.episodes) < d.maxEpisodes {
-		return
+		return true
 	}
 	var victimKey cccEpisodeKey
 	var victimEp *cccEpisode
 	for key, ep := range d.episodes {
-		if victimEp == nil || cccEpisodeEvictBefore(key, ep, victimKey, victimEp) {
+		if ep.evictionTier() >= cccEvictTierRecoveringAlerted {
+			continue
+		}
+		if victimEp == nil || compareCCCEpisodeEvict(key, ep, victimKey, victimEp) < 0 {
 			victimKey = key
 			victimEp = ep
 		}
 	}
-	if victimEp != nil {
-		delete(d.episodes, victimKey)
+	if victimEp == nil {
+		return false
 	}
+	delete(d.episodes, victimKey)
+	return true
 }
 
-func cccEpisodeEvictBefore(aKey cccEpisodeKey, aEp *cccEpisode, bKey cccEpisodeKey, bEp *cccEpisode) bool {
+func compareCCCEpisodeEvict(aKey cccEpisodeKey, aEp *cccEpisode, bKey cccEpisodeKey, bEp *cccEpisode) int {
 	aTier, bTier := aEp.evictionTier(), bEp.evictionTier()
 	if aTier != bTier {
-		return aTier < bTier
+		if aTier < bTier {
+			return -1
+		}
+		return 1
 	}
 	aTime, bTime := aEp.evictionTime(), bEp.evictionTime()
-	if !aTime.Equal(bTime) {
-		return aTime.Before(bTime)
+	if c := aTime.Compare(bTime); c != 0 {
+		return c
 	}
-	return compareCCCEpisodeKey(aKey, bKey) < 0
+	return compareCCCEpisodeKey(aKey, bKey)
 }
 
-// Persist atomically writes the current state to PersistPath via temp file and
-// rename. No-op when PersistPath is empty.
+// Persist atomically writes the current state to PersistPath via a unique
+// mode-0600 temp file and rename. No-op when PersistPath is empty.
 func (d *cccDetector) Persist() error {
 	if d.persistPath == "" {
 		return nil
@@ -776,14 +912,32 @@ func (d *cccDetector) Persist() error {
 	if err != nil {
 		return fmt.Errorf(cccErrMarshalSnapFormat, err)
 	}
-	tmp := d.persistPath + cccEpisodesTmpSuffix
-	if err := os.WriteFile(tmp, data, cccEpisodesFileMode); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(d.persistPath), cccEpisodesTmpPattern)
+	if err != nil {
+		return fmt.Errorf(cccErrWriteSnapFormat, d.persistPath, err)
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(cccEpisodesFileMode); err != nil {
+		_ = f.Close()
+		return fmt.Errorf(cccErrWriteSnapFormat, tmp, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf(cccErrWriteSnapFormat, tmp, err)
+	}
+	if err := f.Close(); err != nil {
 		return fmt.Errorf(cccErrWriteSnapFormat, tmp, err)
 	}
 	if err := os.Rename(tmp, d.persistPath); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf(cccErrRenameSnapFormat, tmp, d.persistPath, err)
 	}
+	cleanup = false
 	return nil
 }
 
@@ -814,12 +968,16 @@ func (d *cccDetector) restore() {
 	slices.SortStableFunc(snap.Episodes, func(a, b cccStateSnapshotItem) int {
 		return compareCCCEpisodeKey(a.Key, b.Key)
 	})
+	now := d.clock().UTC()
 	d.mu.Lock()
 	if snap.CursorKey != nil && snap.CursorKey.valid() {
 		k := *snap.CursorKey
 		d.cursorKey = &k
 		d.cursorAt = snap.CursorAt.UTC()
 	}
+	// Insert and deduplicate all valid entries first, then prune expired
+	// cooldowns and trim lowest-tier entries down to maxEpisodes so a
+	// later-sorting lower-tier entry can never displace a higher-tier entry.
 	for _, item := range snap.Episodes {
 		if !item.Key.valid() {
 			continue
@@ -837,11 +995,21 @@ func (d *cccDetector) restore() {
 		} else if ep.HealthyTicks < 0 {
 			ep.HealthyTicks = 0
 		}
-		if _, exists := d.episodes[item.Key]; !exists {
-			d.evictIfFullLocked()
-		}
 		copyEp := ep
 		d.episodes[item.Key] = &copyEp
+	}
+	d.pruneExpiredCooldownsLocked(now)
+	if len(d.episodes) > d.maxEpisodes {
+		keys := make([]cccEpisodeKey, 0, len(d.episodes))
+		for key := range d.episodes {
+			keys = append(keys, key)
+		}
+		slices.SortFunc(keys, func(a, b cccEpisodeKey) int {
+			return compareCCCEpisodeEvict(a, d.episodes[a], b, d.episodes[b])
+		})
+		for _, key := range keys[:len(keys)-d.maxEpisodes] {
+			delete(d.episodes, key)
+		}
 	}
 	d.mu.Unlock()
 }

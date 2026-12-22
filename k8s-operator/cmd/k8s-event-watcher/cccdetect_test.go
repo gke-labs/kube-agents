@@ -55,9 +55,10 @@ func cccHealthyPoints(key cccEpisodeKey, newestEnd time.Time) []cccPoint {
 
 func newTestCCCDetector(t *testing.T, cfg cccDetectorConfig, now *time.Time) *cccDetector {
 	t.Helper()
-	d := newCCCDetector(cfg)
-	d.now = func() time.Time { return *now }
-	return d
+	if cfg.Now == nil {
+		cfg.Now = func() time.Time { return *now }
+	}
+	return newCCCDetector(cfg)
 }
 
 func mustEvaluate(t *testing.T, d *cccDetector, batches []cccPollBatch) cccPollDecision {
@@ -81,6 +82,32 @@ func TestCCCEpisodesPersistPath(t *testing.T) {
 	for _, tc := range tests {
 		if got := cccEpisodesPersistPath(tc.in); got != tc.want {
 			t.Errorf("cccEpisodesPersistPath(%q) = %q; want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCCCClusterKeyValidAndConfigDefaults(t *testing.T) {
+	if !cccClusterKeyValid(cccClusterKey{Project: "p", Location: "l", Cluster: "c"}) {
+		t.Error("complete cluster key reported invalid")
+	}
+	for _, bad := range []cccClusterKey{
+		{Location: "l", Cluster: "c"},
+		{Project: "p", Cluster: "c"},
+		{Project: "p", Location: "l"},
+		{},
+	} {
+		if cccClusterKeyValid(bad) {
+			t.Errorf("incomplete cluster key %+v reported valid", bad)
+		}
+	}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	for _, val := range []int{0, -1, -100} {
+		d := newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: val, MaxAlertsPerPoll: val}, &now)
+		if d.maxEpisodes != maxCCCEpisodes {
+			t.Errorf("MaxEpisodes=%d: got %d; want %d", val, d.maxEpisodes, maxCCCEpisodes)
+		}
+		if d.maxAlertsPerPoll != maxCCCAlertsPerPoll {
+			t.Errorf("MaxAlertsPerPoll=%d: got %d; want %d", val, d.maxAlertsPerPoll, maxCCCAlertsPerPoll)
 		}
 	}
 }
@@ -178,21 +205,24 @@ func TestCCCEvaluateBucketsRecency(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		age       time.Duration
+		offset    time.Duration
 		newestVal int64
 		wantState cccSeriesState
 		wantRec   bool
 	}{
-		{name: "3m59s stuck is fresh", age: 3*time.Minute + 59*time.Second, newestVal: 1, wantState: cccSeriesSustained, wantRec: true},
-		{name: "4m00s stuck is fresh", age: 4 * time.Minute, newestVal: 1, wantState: cccSeriesSustained, wantRec: true},
-		{name: "4m01s stuck is stale", age: 4*time.Minute + time.Second, newestVal: 1, wantState: cccSeriesStale, wantRec: false},
-		{name: "4m00s healthy is fresh", age: 4 * time.Minute, newestVal: 0, wantState: cccSeriesHealthy, wantRec: true},
-		{name: "4m01s healthy is stale", age: 4*time.Minute + time.Second, newestVal: 0, wantState: cccSeriesStale, wantRec: false},
+		{name: "3m59s past stuck is fresh", offset: -(3*time.Minute + 59*time.Second), newestVal: 1, wantState: cccSeriesSustained, wantRec: true},
+		{name: "4m00s past stuck is fresh", offset: -4 * time.Minute, newestVal: 1, wantState: cccSeriesSustained, wantRec: true},
+		{name: "4m01s past stuck is stale", offset: -(4*time.Minute + time.Second), newestVal: 1, wantState: cccSeriesStale, wantRec: false},
+		{name: "4m00s past healthy is fresh", offset: -4 * time.Minute, newestVal: 0, wantState: cccSeriesHealthy, wantRec: true},
+		{name: "4m01s past healthy is stale", offset: -(4*time.Minute + time.Second), newestVal: 0, wantState: cccSeriesStale, wantRec: false},
+		{name: "59s future stuck is fresh", offset: 59 * time.Second, newestVal: 1, wantState: cccSeriesSustained, wantRec: true},
+		{name: "1m00s future stuck is fresh", offset: time.Minute, newestVal: 1, wantState: cccSeriesSustained, wantRec: true},
+		{name: "1m01s future stuck is stale", offset: time.Minute + time.Second, newestVal: 1, wantState: cccSeriesStale, wantRec: false},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			newestEnd := now.Add(-tc.age)
+			newestEnd := now.Add(tc.offset)
 			bucket := newestEnd.Truncate(time.Minute)
 			buckets := make(map[time.Time]int64, 6)
 			buckets[bucket] = tc.newestVal
@@ -201,11 +231,11 @@ func TestCCCEvaluateBucketsRecency(t *testing.T) {
 			}
 			obs := evaluateCCCBuckets(buckets, newestEnd, now)
 			if obs.State != tc.wantState {
-				t.Errorf("age %s: state=%v; want %v", tc.age, obs.State, tc.wantState)
+				t.Errorf("offset %s: state=%v; want %v", tc.offset, obs.State, tc.wantState)
 			}
 			cand := cccAlertCandidate{NewestEnd: newestEnd}
 			if got := cand.IsRecent(now); got != tc.wantRec {
-				t.Errorf("age %s: IsRecent=%t; want %t", tc.age, got, tc.wantRec)
+				t.Errorf("offset %s: IsRecent=%t; want %t", tc.offset, got, tc.wantRec)
 			}
 		})
 	}
@@ -218,7 +248,7 @@ func TestCCCEvaluateBucketsRecency(t *testing.T) {
 	}
 }
 
-func TestCCCBucketPoints(t *testing.T) {
+func TestCCCBucketPointsAndFutureSkew(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 15, 0, 0, time.UTC)
 	c1 := cccTestCluster("c1")
 	allowed := map[cccClusterKey]bool{c1: true}
@@ -234,9 +264,9 @@ func TestCCCBucketPoints(t *testing.T) {
 		{Key: key, EndTime: time.Time{}, Value: 5},
 		// Disallowed cluster.
 		{Key: cccTestKey("c2", "gpu-l4"), EndTime: now, Value: 5},
-		// Outside [now - 15m, now].
+		// Outside [now - 15m, now + cccMaxFutureSkew].
 		{Key: key, EndTime: now.Add(-15*time.Minute - time.Second), Value: 9},
-		{Key: key, EndTime: now.Add(time.Second), Value: 9},
+		{Key: key, EndTime: now.Add(cccMaxFutureSkew + time.Second), Value: 9},
 		// Exact window start boundary (included).
 		{Key: key, EndTime: now.Add(-15 * time.Minute), Value: 1},
 		// Multiple points in one 1-minute bucket: positive summed, zero does not erase positive.
@@ -279,6 +309,40 @@ func TestCCCBucketPoints(t *testing.T) {
 		t.Errorf("newestEnd = %v; want %v", newestEnd[key], now)
 	}
 
+	// Future skew boundaries: (now, now + cccMaxFutureSkew] clamps to now;
+	// strictly past now + cccMaxFutureSkew is dropped.
+	for _, skew := range []time.Duration{time.Second, cccMaxFutureSkew - time.Second, cccMaxFutureSkew} {
+		bs, ns := bucketCCCPoints(allowed, []cccPoint{{Key: key, EndTime: now.Add(skew), Value: 4}}, now)
+		if !ns[key].Equal(now) {
+			t.Errorf("skew +%s: newestEnd = %v; want clamped %v", skew, ns[key], now)
+		}
+		if got := bs[key][now.Truncate(time.Minute)]; got != 4 {
+			t.Errorf("skew +%s: bucket at now = %d; want 4", skew, got)
+		}
+		if len(bs[key]) != 1 {
+			t.Errorf("skew +%s: got %d buckets (%v); want 1 clamped to now", skew, len(bs[key]), bs[key])
+		}
+	}
+	if bs, _ := bucketCCCPoints(allowed, []cccPoint{{Key: key, EndTime: now.Add(cccMaxFutureSkew + time.Second), Value: 4}}, now); len(bs) != 0 {
+		t.Errorf("skew +%s: expected dropped, got %v", cccMaxFutureSkew+time.Second, bs)
+	}
+
+	// 1 second of positive skew after a single tolerated zero dip must remain
+	// Sustained (not drop the newest point into a false Healthy reading).
+	skewedAfterDip := []cccPoint{
+		{Key: key, EndTime: now.Add(time.Second), Value: 1},
+		{Key: key, EndTime: now.Add(-time.Minute), Value: 0},
+		{Key: key, EndTime: now.Add(-2 * time.Minute), Value: 1},
+		{Key: key, EndTime: now.Add(-3 * time.Minute), Value: 1},
+		{Key: key, EndTime: now.Add(-4 * time.Minute), Value: 1},
+		{Key: key, EndTime: now.Add(-5 * time.Minute), Value: 1},
+	}
+	d := newTestCCCDetector(t, cccDetectorConfig{}, &now)
+	dec := mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: skewedAfterDip}})
+	if len(dec.Candidates) != 1 || dec.Candidates[0].Key != key || dec.Candidates[0].StuckBuckets != 5 {
+		t.Fatalf("1s skew after zero dip = %+v; want sustained candidate stuck=5", dec)
+	}
+
 	// Six samples inside a single minute collapse to 1 bucket and do not fire.
 	sameMin := make([]cccPoint, 0, 6)
 	base := now.Truncate(time.Minute)
@@ -291,23 +355,29 @@ func TestCCCBucketPoints(t *testing.T) {
 	}
 }
 
-func TestCCCDetectorCombinesCompleteBatchesForSameCluster(t *testing.T) {
+func TestCCCDetectorBatchScopingAndCombining(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	c1 := cccTestCluster("c1")
-	key := cccTestKey("c1", "gpu-l4")
+	c2 := cccTestCluster("c2")
+	k1 := cccTestKey("c1", "gpu-l4")
+	k2 := cccTestKey("c2", "gpu-l4")
 	d := newTestCCCDetector(t, cccDetectorConfig{}, &now)
-	pts := cccSustainedPoints(key, now)
+	pts1 := cccSustainedPoints(k1, now)
 
+	// Two complete batches for c1 combine; a stray point for c2 inside c1's
+	// batch is ignored even when c2's complete batch appears earlier in the slice
+	// (so completeClusters already contains c2).
 	dec := mustEvaluate(t, d, []cccPollBatch{
-		{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts[:3]},
-		{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts[3:]},
+		{Clusters: []cccClusterKey{c2}, Status: cccReadComplete},
+		{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: append(pts1[:3:3], cccSustainedPoints(k2, now)...)},
+		{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts1[3:]},
 	})
-	if len(dec.Candidates) != 1 || dec.Candidates[0].Key != key {
-		t.Fatalf("split complete batches candidates = %+v; want [%v]", dec.Candidates, key)
+	if len(dec.Candidates) != 1 || dec.Candidates[0].Key != k1 {
+		t.Fatalf("candidates = %+v; want only [%v]", dec.Candidates, k1)
 	}
 }
 
-func TestCCCDetectorOncePerIncidentAndOutcomes(t *testing.T) {
+func TestCCCDetectorOncePerIncidentOutcomesAndBackoffUnlocked(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	t0 := now
 	c1 := cccTestCluster("c1")
@@ -316,8 +386,20 @@ func TestCCCDetectorOncePerIncidentAndOutcomes(t *testing.T) {
 	kC := cccTestKey("c1", "class-c")
 
 	backedOff := map[cccEpisodeKey]bool{}
-	d := newTestCCCDetector(t, cccDetectorConfig{
-		IsBackedOff: func(k cccEpisodeKey, _ time.Time) bool { return backedOff[k] },
+	var acceptInCallback *cccEpisodeKey
+	var d *cccDetector
+	d = newTestCCCDetector(t, cccDetectorConfig{
+		IsBackedOff: func(k cccEpisodeKey, _ time.Time) bool {
+			// Must run outside d.mu so calling Episode/Len never deadlocks.
+			_ = d.Len()
+			ep, _ := d.Episode(k)
+			if acceptInCallback != nil && k == *acceptInCallback {
+				if err := d.RecordOutcome(k, ep.FirstUnhealthyAt, cccOutcomeAccepted); err != nil {
+					t.Errorf("concurrent RecordOutcome inside IsBackedOff: %v", err)
+				}
+			}
+			return backedOff[k]
+		},
 	}, &now)
 
 	// Poll 1: kA fires.
@@ -328,7 +410,7 @@ func TestCCCDetectorOncePerIncidentAndOutcomes(t *testing.T) {
 
 	// Non-accepted outcomes do not mark the episode alerted.
 	for _, outcome := range []cccAlertOutcome{cccOutcomeUnknown, cccOutcomeRetryLater, cccOutcomeRefused} {
-		if err := d.RecordOutcome(kA, outcome); err != nil {
+		if err := d.RecordOutcome(kA, t0, outcome); err != nil {
 			t.Fatalf("RecordOutcome(%v) error: %v", outcome, err)
 		}
 		ep, ok := d.Episode(kA)
@@ -346,11 +428,11 @@ func TestCCCDetectorOncePerIncidentAndOutcomes(t *testing.T) {
 
 	// Accepted marks LastAlertAt; a second Accepted call is idempotent.
 	acceptedAt := now
-	if err := d.RecordOutcome(kA, cccOutcomeAccepted); err != nil {
+	if err := d.RecordOutcome(kA, t0, cccOutcomeAccepted); err != nil {
 		t.Fatalf("RecordOutcome(accepted) error: %v", err)
 	}
 	now = now.Add(time.Minute)
-	if err := d.RecordOutcome(kA, cccOutcomeAccepted); err != nil {
+	if err := d.RecordOutcome(kA, t0, cccOutcomeAccepted); err != nil {
 		t.Fatalf("second RecordOutcome(accepted) error: %v", err)
 	}
 	if ep, _ := d.Episode(kA); !ep.LastAlertAt.Equal(acceptedAt) {
@@ -358,7 +440,7 @@ func TestCCCDetectorOncePerIncidentAndOutcomes(t *testing.T) {
 	}
 
 	// Accepted on a missing key does not create a zombie entry.
-	if err := d.RecordOutcome(cccTestKey("c1", "missing"), cccOutcomeAccepted); err != nil {
+	if err := d.RecordOutcome(cccTestKey("c1", "missing"), t0, cccOutcomeAccepted); err != nil {
 		t.Fatalf("RecordOutcome(missing) error: %v", err)
 	}
 	if d.Len() != 1 {
@@ -391,28 +473,81 @@ func TestCCCDetectorOncePerIncidentAndOutcomes(t *testing.T) {
 	if ep, _ := d.Episode(kB); !ep.LastAlertAt.IsZero() {
 		t.Errorf("backed-off kB was marked alerted: %+v", ep)
 	}
-	_ = d.RecordOutcome(kC, cccOutcomeAccepted)
-	_ = d.RecordOutcome(kD, cccOutcomeAccepted)
+	_ = d.RecordOutcome(kC, dec.Candidates[0].FirstUnhealthyAt, cccOutcomeAccepted)
+	_ = d.RecordOutcome(kD, dec.Candidates[1].FirstUnhealthyAt, cccOutcomeAccepted)
 
-	// Once back-off lifts, kB fires.
+	// Once back-off lifts, a concurrent acceptance while IsBackedOff runs
+	// unlocked causes the candidate to be skipped on re-check.
 	delete(backedOff, kB)
+	acceptInCallback = &kB
 	now = now.Add(5 * time.Minute)
 	dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kB, now)}})
-	if len(dec.Candidates) != 1 || dec.Candidates[0].Key != kB {
-		t.Errorf("after backoff lifted: Candidates = %+v; want [kB]", dec.Candidates)
+	acceptInCallback = nil
+	if len(dec.Candidates) != 0 {
+		t.Errorf("candidate accepted during unlocked IsBackedOff was still emitted: %+v", dec.Candidates)
+	}
+
+	// Stale RecordOutcome for an earlier episode's FirstUnhealthyAt is ignored
+	// when a newer episode is active.
+	kE := cccTestKey("c1", "class-e")
+	now = now.Add(5 * time.Minute)
+	firstEpAt := now
+	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kE, now)}})
+	now = now.Add(5 * time.Minute)
+	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}})
+	now = now.Add(5 * time.Minute)
+	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}})
+	now = now.Add(5 * time.Minute)
+	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kE, now)}})
+	if err := d.RecordOutcome(kE, firstEpAt, cccOutcomeAccepted); err != nil {
+		t.Fatalf("stale RecordOutcome error: %v", err)
+	}
+	if ep, ok := d.Episode(kE); !ok || !ep.LastAlertAt.IsZero() {
+		t.Errorf("stale RecordOutcome stamped newer episode: ep=%+v ok=%t", ep, ok)
 	}
 }
 
-func TestCCCDetectorClearAndReadStatuses(t *testing.T) {
+func TestCCCDetectorClearReadStatusesAndPersistence(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	c1 := cccTestCluster("c1")
 	cOther := cccTestCluster("c-other")
 	key := cccTestKey("c1", "gpu-l4")
-	d := newTestCCCDetector(t, cccDetectorConfig{}, &now)
+	persistPath := cccEpisodesPersistPath(filepath.Join(t.TempDir(), "dedup.json"))
+	d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: persistPath}, &now)
 
 	// Open and accept.
+	openAt := now
 	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(key, now)}})
-	_ = d.RecordOutcome(key, cccOutcomeAccepted)
+	if err := d.RecordOutcome(key, openAt, cccOutcomeAccepted); err != nil {
+		t.Fatal(err)
+	}
+
+	// Steady-state sustained poll on an already-alerted episode with no cooldown
+	// and no cursor change does not rewrite disk (kills M76).
+	infoBefore, err := os.Stat(persistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(5 * time.Minute)
+	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(key, now)}})
+	infoAfter, err := os.Stat(persistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(infoBefore, infoAfter) {
+		t.Errorf("steady-state sustained poll unnecessarily rewrote %s", persistPath)
+	}
+
+	// PendingShort when HealthyTicks is already 0 does not rewrite disk (kills M49).
+	now = now.Add(5 * time.Minute)
+	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: []cccPoint{{Key: key, EndTime: now, Value: 1}}}})
+	infoPending, err := os.Stat(persistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(infoAfter, infoPending) {
+		t.Errorf("PendingShort with HealthyTicks==0 unnecessarily rewrote %s", persistPath)
+	}
 
 	// 1 healthy poll (explicit zero): stays active.
 	now = now.Add(5 * time.Minute)
@@ -446,9 +581,9 @@ func TestCCCDetectorClearAndReadStatuses(t *testing.T) {
 		t.Fatalf("15m00s point changed HealthyTicks to %d; want 1", ep.HealthyTicks)
 	}
 
-	// Truncated, failed, held, omitted, and conflicting (complete+held) reads never tick.
+	// Truncated, failed, held, unknown, omitted, and conflicting (complete+held) reads never tick.
 	kNew := cccTestKey("c1", "should-not-open")
-	for _, status := range []cccReadStatus{cccReadTruncated, cccReadFailed, cccReadHeld} {
+	for _, status := range []cccReadStatus{cccReadTruncated, cccReadFailed, cccReadHeld, cccReadStatus(99)} {
 		now = now.Add(5 * time.Minute)
 		dec = mustEvaluate(t, d, []cccPollBatch{{
 			Clusters: []cccClusterKey{c1},
@@ -493,81 +628,162 @@ func TestCCCDetectorClearAndReadStatuses(t *testing.T) {
 		t.Fatalf("omitted cluster changed HealthyTicks to %d; want 1", ep.HealthyTicks)
 	}
 
-	// Healthy -> PendingShort (unable > 0) resets HealthyTicks to 0.
+	// Healthy -> PendingShort (unable > 0) resets HealthyTicks to 0; a subsequent
+	// healthy poll moves it to 1 without clearing.
 	now = now.Add(5 * time.Minute)
 	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: []cccPoint{{Key: key, EndTime: now, Value: 1}}}})
 	if ep, _ := d.Episode(key); ep.HealthyTicks != 0 {
 		t.Fatalf("PendingShort did not reset HealthyTicks: %+v", ep)
 	}
+	now = now.Add(5 * time.Minute)
+	dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(key, now)}})
+	if len(dec.Cleared) != 0 {
+		t.Fatalf("healthy after PendingShort reset unexpectedly cleared: %v", dec.Cleared)
+	}
 
 	// Healthy -> Sustained resets HealthyTicks to 0.
-	now = now.Add(5 * time.Minute)
-	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(key, now)}})
 	now = now.Add(5 * time.Minute)
 	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(key, now)}})
 	if ep, _ := d.Episode(key); ep.HealthyTicks != 0 {
 		t.Fatalf("Sustained did not reset HealthyTicks: %+v", ep)
 	}
 
-	// Absent series with empty-entity point counts as tick 1; absent with sibling
-	// class present counts as tick 2 -> clears!
+	// Absent series with empty-entity point counts as tick 1 (and persists to disk);
+	// absent with sibling class present counts as tick 2 -> clears (and persists, killing M134).
 	now = now.Add(5 * time.Minute)
 	dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(cccTestKey("c1", ""), now)}})
 	if len(dec.Cleared) != 0 {
 		t.Fatalf("cleared after 1 absent (empty-entity only) tick: %v", dec.Cleared)
 	}
+	reloadedTick1 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: persistPath}, &now)
+	if ep, ok := reloadedTick1.Episode(key); !ok || ep.HealthyTicks != 1 {
+		t.Fatalf("absent tick 1 not persisted: ep=%+v ok=%t", ep, ok)
+	}
+
 	now = now.Add(5 * time.Minute)
 	clearAt := now
 	dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: []cccPoint{{Key: cccTestKey("c1", "sibling"), EndTime: now, Value: 1}}}})
 	if !reflect.DeepEqual(dec.Cleared, []cccEpisodeKey{key}) {
 		t.Fatalf("cleared on tick 2 = %v; want [%v]", dec.Cleared, key)
 	}
+	wantCooldown := clearAt.Add(4 * time.Hour)
 	ep, ok := d.Episode(key)
-	if !ok || ep.active() || !ep.LastAlertAt.IsZero() || ep.HealthyTicks != 0 || !ep.CooldownUntil.Equal(clearAt.Add(4*time.Hour)) {
-		t.Fatalf("after clear: ep=%+v ok=%t; want cooldown-only until %v", ep, ok, clearAt.Add(4*time.Hour))
+	if !ok || ep.active() || !ep.LastAlertAt.IsZero() || ep.HealthyTicks != 0 || !ep.CooldownUntil.Equal(wantCooldown) {
+		t.Fatalf("after clear: ep=%+v ok=%t; want cooldown-only until %v", ep, ok, wantCooldown)
+	}
+	reloadedClear := newTestCCCDetector(t, cccDetectorConfig{PersistPath: persistPath}, &now)
+	if rep, ok := reloadedClear.Episode(key); !ok || rep.active() || !rep.CooldownUntil.Equal(wantCooldown) {
+		t.Fatalf("absent clear not persisted: ep=%+v ok=%t", rep, ok)
 	}
 
-	// 3rd healthy poll (point outside 15m window -> absent) does not re-clear or extend cooldown.
-	now = now.Add(5 * time.Minute)
-	dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: []cccPoint{{Key: key, EndTime: now.Add(-15*time.Minute - time.Second), Value: 1}}}})
-	if len(dec.Cleared) != 0 {
-		t.Errorf("3rd healthy poll re-cleared: %v", dec.Cleared)
-	}
-	if ep, _ := d.Episode(key); !ep.CooldownUntil.Equal(clearAt.Add(4 * time.Hour)) {
-		t.Errorf("3rd healthy poll extended cooldown to %v; want %v", ep.CooldownUntil, clearAt.Add(4*time.Hour))
+	// Two consecutive absent polls after clearing (including point outside 15m)
+	// must not re-clear or extend cooldown (kills M52).
+	for i := range 2 {
+		now = now.Add(5 * time.Minute)
+		dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: []cccPoint{{Key: key, EndTime: now.Add(-15*time.Minute - time.Second), Value: 1}}}})
+		if len(dec.Cleared) != 0 {
+			t.Errorf("post-clear absent poll %d re-cleared: %v", i, dec.Cleared)
+		}
+		if ep, _ := d.Episode(key); !ep.CooldownUntil.Equal(wantCooldown) {
+			t.Errorf("post-clear absent poll %d extended cooldown to %v; want %v", i, ep.CooldownUntil, wantCooldown)
+		}
 	}
 
-	// Accepted on a cleared (cooldown-only) entry is a no-op.
-	if err := d.RecordOutcome(key, cccOutcomeAccepted); err != nil {
-		t.Fatalf("RecordOutcome on cooldown-only entry: %v", err)
+	// Two consecutive explicit-zero healthy polls after clearing must not
+	// re-clear or extend cooldown (kills M51).
+	for i := range 2 {
+		now = now.Add(5 * time.Minute)
+		dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(key, now)}})
+		if len(dec.Cleared) != 0 {
+			t.Errorf("post-clear healthy poll %d re-cleared: %v", i, dec.Cleared)
+		}
+		if ep, _ := d.Episode(key); !ep.CooldownUntil.Equal(wantCooldown) {
+			t.Errorf("post-clear healthy poll %d extended cooldown to %v; want %v", i, ep.CooldownUntil, wantCooldown)
+		}
 	}
-	if ep, _ := d.Episode(key); !ep.LastAlertAt.IsZero() {
-		t.Errorf("RecordOutcome stamped LastAlertAt on cooldown-only entry: %+v", ep)
+
+	// Accepted on a cleared (cooldown-only) entry is a no-op (even with zero
+	// firstUnhealthyAt, matching the cleared entry's zero timestamp; kills M34).
+	for _, ts := range []time.Time{openAt, {}} {
+		if err := d.RecordOutcome(key, ts, cccOutcomeAccepted); err != nil {
+			t.Fatalf("RecordOutcome(%v) on cooldown-only entry: %v", ts, err)
+		}
+		if ep, _ := d.Episode(key); !ep.LastAlertAt.IsZero() {
+			t.Errorf("RecordOutcome(%v) stamped LastAlertAt on cooldown-only entry: %+v", ts, ep)
+		}
 	}
 }
 
-func TestCCCDetectorCooldownBoundariesAndRestart(t *testing.T) {
+func TestCCCDetectorCooldownOnlyOnAlertedAndRestart(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	c1 := cccTestCluster("c1")
 	key := cccTestKey("c1", "gpu-l4")
 	persistPath := cccEpisodesPersistPath(filepath.Join(t.TempDir(), "dedup.json"))
 
 	d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: persistPath}, &now)
+
+	// Unalerted episode clearing starts NO cooldown and deletes the entry.
+	kUnalerted := cccTestKey("c1", "never-alerted")
+	dec := mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kUnalerted, now)}})
+	_ = d.RecordOutcome(kUnalerted, dec.Candidates[0].FirstUnhealthyAt, cccOutcomeRetryLater)
+	now = now.Add(5 * time.Minute)
+	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kUnalerted, now)}})
+	now = now.Add(5 * time.Minute)
+	dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kUnalerted, now)}})
+	if !reflect.DeepEqual(dec.Cleared, []cccEpisodeKey{kUnalerted}) {
+		t.Fatalf("unalerted episode did not clear: %+v", dec)
+	}
+	if ep, ok := d.Episode(kUnalerted); ok {
+		t.Fatalf("unalerted cleared episode left entry behind: %+v", ep)
+	}
+	// Re-sticking immediately fires without a 4h blackout.
+	now = now.Add(5 * time.Minute)
+	dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kUnalerted, now)}})
+	if len(dec.Candidates) != 1 || dec.Candidates[0].Key != kUnalerted {
+		t.Fatalf("re-stick after unalerted clear suppressed: %+v", dec)
+	}
+	// Clear kUnalerted again (also unalerted) so it stays out of the way.
+	now = now.Add(5 * time.Minute)
+	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}})
+	now = now.Add(5 * time.Minute)
+	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}})
+
+	// Alerted episode clears into a 4h cooldown.
+	now = now.Add(5 * time.Minute)
+	openAt := now
 	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(key, now)}})
-	_ = d.RecordOutcome(key, cccOutcomeAccepted)
+	_ = d.RecordOutcome(key, openAt, cccOutcomeAccepted)
 	now = now.Add(5 * time.Minute)
 	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(key, now)}})
 	now = now.Add(5 * time.Minute)
 	clearAt := now
+	origCooldown := clearAt.Add(4 * time.Hour)
 	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(key, now)}})
+
+	// Unalerted flaps inside cooldown do NOT extend origCooldown.
+	for flap := range 3 {
+		now = clearAt.Add(time.Duration(flap+1) * time.Hour)
+		dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(key, now)}})
+		if len(dec.Candidates) != 0 || !reflect.DeepEqual(dec.SuppressedCooldown, []cccEpisodeKey{key}) {
+			t.Fatalf("flap %d: expected cooldown suppression, got %+v", flap, dec)
+		}
+		now = now.Add(5 * time.Minute)
+		mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}})
+		now = now.Add(5 * time.Minute)
+		mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}})
+		ep, ok := d.Episode(key)
+		if !ok || ep.active() || !ep.CooldownUntil.Equal(origCooldown) {
+			t.Fatalf("flap %d changed cooldown: ep=%+v ok=%t; want %v", flap, ep, ok, origCooldown)
+		}
+	}
 
 	// Restart: cooldown survives.
 	d2 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: persistPath}, &now)
 
-	// Re-stuck at 3h59m and 3h59m59s: suppressed (even if IsBackedOff is also false).
+	// Re-stuck at 3h59m and 3h59m59s: suppressed.
 	restuckAt := clearAt.Add(3*time.Hour + 59*time.Minute)
 	now = restuckAt
-	dec := mustEvaluate(t, d2, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(key, now)}})
+	dec = mustEvaluate(t, d2, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(key, now)}})
 	if len(dec.Candidates) != 0 || !reflect.DeepEqual(dec.SuppressedCooldown, []cccEpisodeKey{key}) {
 		t.Fatalf("at 3h59m: dec=%+v; want suppressed cooldown", dec)
 	}
@@ -579,7 +795,7 @@ func TestCCCDetectorCooldownBoundariesAndRestart(t *testing.T) {
 
 	// Restart while re-stuck inside cooldown: both FirstUnhealthyAt and CooldownUntil survive.
 	d3 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: persistPath}, &now)
-	now = clearAt.Add(4 * time.Hour)
+	now = origCooldown
 	dec = mustEvaluate(t, d3, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(key, now)}})
 	if len(dec.Candidates) != 1 || dec.Candidates[0].Key != key || !dec.Candidates[0].FirstUnhealthyAt.Equal(restuckAt) {
 		t.Fatalf("at 4h00m (still stuck): dec=%+v; want candidate with FirstUnhealthyAt=%v", dec, restuckAt)
@@ -588,10 +804,11 @@ func TestCCCDetectorCooldownBoundariesAndRestart(t *testing.T) {
 		t.Errorf("CooldownUntil not cleared at 4h00m: %+v", ep)
 	}
 
-	// Cooldown-only entry pruned cleanly at 4h00m / 4h01m and fresh re-stick fires.
+	// Cooldown-only entry pruned cleanly at 4h00m and persisted to disk (kills M110).
 	k2 := cccTestKey("c1", "gpu-h100")
+	open2 := now
 	mustEvaluate(t, d3, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(k2, now)}})
-	_ = d3.RecordOutcome(k2, cccOutcomeAccepted)
+	_ = d3.RecordOutcome(k2, open2, cccOutcomeAccepted)
 	now = now.Add(5 * time.Minute)
 	mustEvaluate(t, d3, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}})
 	now = now.Add(5 * time.Minute)
@@ -602,6 +819,13 @@ func TestCCCDetectorCooldownBoundariesAndRestart(t *testing.T) {
 	if _, ok := d3.Episode(k2); ok {
 		t.Errorf("cooldown-only entry not pruned at 4h00m")
 	}
+	// Reload with a clock before expiry to verify the expiry-only prune hit disk.
+	beforeExpiry := clear2.Add(4*time.Hour - time.Second)
+	dAfterPrune := newTestCCCDetector(t, cccDetectorConfig{PersistPath: persistPath}, &beforeExpiry)
+	if _, ok := dAfterPrune.Episode(k2); ok {
+		t.Errorf("pruned cooldown-only entry reappeared after reload (prune did not persist)")
+	}
+
 	now = clear2.Add(4*time.Hour + time.Minute)
 	dec = mustEvaluate(t, d3, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(k2, now)}})
 	if len(dec.Candidates) != 1 || dec.Candidates[0].Key != k2 {
@@ -610,8 +834,9 @@ func TestCCCDetectorCooldownBoundariesAndRestart(t *testing.T) {
 
 	// Memory-only detector writes nothing and does not remember cooldown across instances.
 	mem := newTestCCCDetector(t, cccDetectorConfig{}, &now)
+	openMem := now
 	mustEvaluate(t, mem, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(key, now)}})
-	_ = mem.RecordOutcome(key, cccOutcomeAccepted)
+	_ = mem.RecordOutcome(key, openMem, cccOutcomeAccepted)
 	now = now.Add(5 * time.Minute)
 	mustEvaluate(t, mem, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}})
 	now = now.Add(5 * time.Minute)
@@ -623,13 +848,80 @@ func TestCCCDetectorCooldownBoundariesAndRestart(t *testing.T) {
 	}
 }
 
-func TestCCCDetectorSelectionCapCursorAndDeferredStale(t *testing.T) {
+func TestCCCDetectorSelectionCapCursorFairnessAndDeferredStale(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	c1 := cccTestCluster("c1")
 	kA := cccTestKey("c1", "a")
 	kB := cccTestKey("c1", "b")
 	kC := cccTestKey("c1", "c")
 	persistPath := cccEpisodesPersistPath(filepath.Join(t.TempDir(), "dedup.json"))
+
+	// Direct sortAndRotateCCCCandidates checks: unsorted tied slice sorts by key
+	// (kills M106), and cursor rotates only the tie group matching cursorAt.
+	t0 := now
+	t1 := now.Add(5 * time.Minute)
+	t2 := now.Add(10 * time.Minute)
+	unsorted := []cccAlertCandidate{
+		{Key: kC, FirstUnhealthyAt: t0},
+		{Key: kA, FirstUnhealthyAt: t0},
+		{Key: kB, FirstUnhealthyAt: t0},
+	}
+	sortAndRotateCCCCandidates(unsorted, nil, time.Time{})
+	if unsorted[0].Key != kA || unsorted[1].Key != kB || unsorted[2].Key != kC {
+		t.Fatalf("unsorted tie sort = %v; want [a, b, c]", unsorted)
+	}
+	for _, groupTime := range []time.Time{t0, t2} {
+		pair := []cccAlertCandidate{
+			{Key: kA, FirstUnhealthyAt: groupTime},
+			{Key: kC, FirstUnhealthyAt: groupTime},
+		}
+		sortAndRotateCCCCandidates(pair, &kB, t1)
+		if pair[0].Key != kA || pair[1].Key != kC {
+			t.Fatalf("group at %v rotated by cursor at %v: %v; want [a, c]", groupTime, t1, pair)
+		}
+	}
+	mixed := []cccAlertCandidate{
+		{Key: kA, FirstUnhealthyAt: t0},
+		{Key: kB, FirstUnhealthyAt: t1},
+		{Key: kC, FirstUnhealthyAt: t1},
+	}
+	sortAndRotateCCCCandidates(mixed, &kB, t1)
+	if mixed[0].Key != kA || mixed[1].Key != kC || mixed[2].Key != kB {
+		t.Fatalf("mixed group rotation = %v; want [a, c, b]", mixed)
+	}
+
+	// 2 tied candidates rotate with MaxAlertsPerPoll=1 (kills M60).
+	dTwo := newTestCCCDetector(t, cccDetectorConfig{MaxAlertsPerPoll: 1}, &now)
+	twoPts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
+	dec := mustEvaluate(t, dTwo, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: twoPts}})
+	if len(dec.Candidates) != 1 || dec.Candidates[0].Key != kA {
+		t.Fatalf("2-candidate poll 1 = %+v; want [a]", dec.Candidates)
+	}
+	now = now.Add(5 * time.Minute)
+	twoPts = append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
+	dec = mustEvaluate(t, dTwo, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: twoPts}})
+	if len(dec.Candidates) != 1 || dec.Candidates[0].Key != kB {
+		t.Fatalf("2-candidate poll 2 = %+v; want [b]", dec.Candidates)
+	}
+
+	// Single persistently retried candidate does not rewrite disk when cursor is unchanged.
+	singlePath := cccEpisodesPersistPath(filepath.Join(t.TempDir(), "dedup.json"))
+	dSingle := newTestCCCDetector(t, cccDetectorConfig{PersistPath: singlePath}, &now)
+	dec = mustEvaluate(t, dSingle, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}})
+	_ = dSingle.RecordOutcome(kA, dec.Candidates[0].FirstUnhealthyAt, cccOutcomeRetryLater)
+	stat1, err := os.Stat(singlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(5 * time.Minute)
+	mustEvaluate(t, dSingle, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}})
+	stat2, err := os.Stat(singlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(stat1, stat2) {
+		t.Errorf("unchanged single-candidate cursor unnecessarily rewrote %s", singlePath)
+	}
 
 	// 1, 2, 3 candidates per poll (default cap 2).
 	for _, n := range []int{1, 2, 3} {
@@ -646,20 +938,44 @@ func TestCCCDetectorSelectionCapCursorAndDeferredStale(t *testing.T) {
 		}
 	}
 
-	// Oldest FirstUnhealthyAt first (before any cursor is set).
-	kOld := cccTestKey("c1", "z-oldest")
-	now = now.Add(5 * time.Minute)
-	dOrder := newTestCCCDetector(t, cccDetectorConfig{}, &now)
-	dOrder.episodes[kOld] = &cccEpisode{FirstUnhealthyAt: now.Add(-10 * time.Minute)}
+	// Oldest FirstUnhealthyAt first (never starved when 2+ newer classes arrive every poll).
+	oldBacked := true
+	dStarve := newTestCCCDetector(t, cccDetectorConfig{
+		IsBackedOff: func(k cccEpisodeKey, _ time.Time) bool { return oldBacked && k == kA },
+	}, &now)
+	oldAt := now
 	pts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
-	pts = append(pts, cccSustainedPoints(kOld, now)...)
-	dec := mustEvaluate(t, dOrder, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}})
-	if len(dec.Candidates) != 2 || dec.Candidates[0].Key != kOld || dec.Candidates[1].Key != kA {
-		t.Fatalf("oldest-first selection = %+v; want [z-oldest, a]", dec.Candidates)
+	pts = append(pts, cccSustainedPoints(kC, now)...)
+	dec = mustEvaluate(t, dStarve, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}})
+	if len(dec.Candidates) != 2 || dec.Candidates[0].Key != kB || dec.Candidates[1].Key != kC {
+		t.Fatalf("starvation poll 1 = %+v; want [b, c]", dec.Candidates)
+	}
+	_ = dStarve.RecordOutcome(kB, oldAt, cccOutcomeAccepted)
+	_ = dStarve.RecordOutcome(kC, oldAt, cccOutcomeAccepted)
+
+	// Lift backoff on kA; feed 2 brand-new stuck classes every poll for 5 polls.
+	// kA (oldest FirstUnhealthyAt) must be selected on the very next poll (and
+	// stays first while RetryLater) instead of being starved behind cursor=(c, oldAt).
+	oldBacked = false
+	for poll := range 5 {
+		now = now.Add(5 * time.Minute)
+		n1 := cccTestKey("c1", fmt.Sprintf("new-%d-1", poll))
+		n2 := cccTestKey("c1", fmt.Sprintf("new-%d-2", poll))
+		pollPts := append(cccSustainedPoints(kA, now), cccSustainedPoints(n1, now)...)
+		pollPts = append(pollPts, cccSustainedPoints(n2, now)...)
+		dec = mustEvaluate(t, dStarve, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pollPts}})
+		if len(dec.Candidates) != 2 || dec.Candidates[0].Key != kA {
+			t.Fatalf("starvation poll %d: got %+v; want kA selected first", poll+2, dec.Candidates)
+		}
+		if poll == 4 {
+			_ = dStarve.RecordOutcome(kA, oldAt, cccOutcomeAccepted)
+		}
 	}
 
-	// Rotating cursor fairness across 4 polls (including restart persistence and wrap-around).
+	// Rotating cursor fairness across 4 polls (including restart persistence,
+	// wrap-around, and 2 newer classes arriving every poll behind the tied group).
 	d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: persistPath}, &now)
+	tieAt := now
 	wantPairs := [][2]cccEpisodeKey{
 		{kA, kB},
 		{kC, kA},
@@ -668,18 +984,20 @@ func TestCCCDetectorSelectionCapCursorAndDeferredStale(t *testing.T) {
 	}
 	for pollIdx, want := range wantPairs {
 		if pollIdx == 2 {
-			// Reload from disk to confirm cursor persists across restart.
 			d = newTestCCCDetector(t, cccDetectorConfig{PersistPath: persistPath}, &now)
 		}
 		allPts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
 		allPts = append(allPts, cccSustainedPoints(kC, now)...)
+		if pollIdx > 0 {
+			allPts = append(allPts, cccSustainedPoints(cccTestKey("c1", fmt.Sprintf("z-new-%d-1", pollIdx)), now)...)
+			allPts = append(allPts, cccSustainedPoints(cccTestKey("c1", fmt.Sprintf("z-new-%d-2", pollIdx)), now)...)
+		}
 		dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: allPts}})
 		if len(dec.Candidates) != 2 || dec.Candidates[0].Key != want[0] || dec.Candidates[1].Key != want[1] {
 			t.Fatalf("poll %d: got [%v, %v]; want [%v, %v]", pollIdx, dec.Candidates[0].Key, dec.Candidates[1].Key, want[0], want[1])
 		}
-		// Neither accepted -> all remain eligible.
-		_ = d.RecordOutcome(dec.Candidates[0].Key, cccOutcomeRetryLater)
-		_ = d.RecordOutcome(dec.Candidates[1].Key, cccOutcomeRetryLater)
+		_ = d.RecordOutcome(dec.Candidates[0].Key, tieAt, cccOutcomeRetryLater)
+		_ = d.RecordOutcome(dec.Candidates[1].Key, tieAt, cccOutcomeRetryLater)
 		now = now.Add(5 * time.Minute)
 	}
 
@@ -689,13 +1007,12 @@ func TestCCCDetectorSelectionCapCursorAndDeferredStale(t *testing.T) {
 	allPts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
 	allPts = append(allPts, cccSustainedPoints(kC, now)...)
 	dec = mustEvaluate(t, dDef, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: allPts}})
-	_ = dDef.RecordOutcome(dec.Candidates[0].Key, cccOutcomeAccepted)
-	_ = dDef.RecordOutcome(dec.Candidates[1].Key, cccOutcomeAccepted)
+	_ = dDef.RecordOutcome(dec.Candidates[0].Key, dec.Candidates[0].FirstUnhealthyAt, cccOutcomeAccepted)
+	_ = dDef.RecordOutcome(dec.Candidates[1].Key, dec.Candidates[1].FirstUnhealthyAt, cccOutcomeAccepted)
 	if !reflect.DeepEqual(dec.DeferredCap, []cccEpisodeKey{kC}) {
 		t.Fatalf("DeferredCap = %v; want [c]", dec.DeferredCap)
 	}
 
-	// Poll 2: kC's last sample is 4m01s old -> stale, does not fire.
 	now = now.Add(5 * time.Minute)
 	stalePts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
 	stalePts = append(stalePts, cccSustainedPoints(kC, now.Add(-4*time.Minute-time.Second))...)
@@ -704,7 +1021,6 @@ func TestCCCDetectorSelectionCapCursorAndDeferredStale(t *testing.T) {
 		t.Fatalf("deferred candidate stale at 4m01s fired: %+v", dec.Candidates)
 	}
 
-	// Poll 3: if kC's newest sample is 4m00s old and still 5/6 stuck -> fires.
 	now = now.Add(5 * time.Minute)
 	freshPts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
 	freshPts = append(freshPts, cccSustainedPoints(kC, now.Add(-4*time.Minute))...)
@@ -717,74 +1033,180 @@ func TestCCCDetectorSelectionCapCursorAndDeferredStale(t *testing.T) {
 func TestCCCDetectorEpisodeCap4096AndEvictionOrder(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	c1 := cccTestCluster("c1")
+	c2 := cccTestCluster("c2")
 	d := newTestCCCDetector(t, cccDetectorConfig{}, &now)
 
-	makeBatch := func(start, count int) cccPollBatch {
+	makeBatch := func(cluster cccClusterKey, start, count int) cccPollBatch {
 		pts := make([]cccPoint, 0, count*cccFireWindowBuckets)
 		for i := start; i < start+count; i++ {
-			pts = append(pts, cccSustainedPoints(cccTestKey("c1", fmt.Sprintf("cls-%04d", i)), now)...)
+			pts = append(pts, cccSustainedPoints(cccTestKey(cluster.Cluster, fmt.Sprintf("cls-%04d", i)), now)...)
 		}
-		return cccPollBatch{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}
+		return cccPollBatch{Clusters: []cccClusterKey{cluster}, Status: cccReadComplete, Points: pts}
 	}
 
+	cCap0 := cccTestCluster("cap-0")
+	cCap1 := cccTestCluster("cap-1")
+	cCap2 := cccTestCluster("cap-2")
 	// 4095 (cap - 1).
-	mustEvaluate(t, d, []cccPollBatch{makeBatch(0, 4095)})
+	mustEvaluate(t, d, []cccPollBatch{makeBatch(cCap0, 0, 4095)})
 	if got := d.Len(); got != 4095 {
 		t.Fatalf("at 4095: len=%d; want 4095", got)
 	}
 	// 4096 (cap): none evicted.
-	mustEvaluate(t, d, []cccPollBatch{makeBatch(4095, 1)})
+	mustEvaluate(t, d, []cccPollBatch{makeBatch(cCap1, 4095, 1)})
 	if got := d.Len(); got != 4096 {
 		t.Fatalf("at 4096: len=%d; want 4096", got)
 	}
-	if _, ok := d.Episode(cccTestKey("c1", "cls-0000")); !ok {
+	if _, ok := d.Episode(cccTestKey(cCap0.Cluster, "cls-0000")); !ok {
 		t.Fatalf("at 4096: cls-0000 was evicted early")
 	}
-	// 4097 (cap + 1): deterministic eviction of cls-0000.
-	mustEvaluate(t, d, []cccPollBatch{makeBatch(4096, 1)})
+	// 4097 (cap + 1, unalerted): deterministic eviction of cls-0000.
+	mustEvaluate(t, d, []cccPollBatch{makeBatch(cCap2, 4096, 1)})
 	if got := d.Len(); got != 4096 {
 		t.Fatalf("at 4097: len=%d; want 4096", got)
 	}
-	if _, ok := d.Episode(cccTestKey("c1", "cls-0000")); ok {
+	if _, ok := d.Episode(cccTestKey(cCap0.Cluster, "cls-0000")); ok {
 		t.Errorf("at 4097: cls-0000 survived eviction")
 	}
-	if _, ok := d.Episode(cccTestKey("c1", "cls-4096")); !ok {
+	if _, ok := d.Episode(cccTestKey(cCap2.Cluster, "cls-4096")); !ok {
 		t.Errorf("at 4097: cls-4096 missing")
 	}
 
-	// Eviction priority order at MaxEpisodes = 4:
-	// cooldown-only (tier 0) < recovering (tier 1) < active unalerted (tier 2) < active alerted (tier 3).
-	small := newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: 4}, &now)
-	kCoolEarly := cccTestKey("c1", "z-cool-early")
-	kRec := cccTestKey("c1", "z-rec")
-	kUnalert := cccTestKey("c1", "z-unalert")
-	kAlert := cccTestKey("c1", "a-alert")
-	small.episodes[kCoolEarly] = &cccEpisode{CooldownUntil: now.Add(time.Hour)}
-	small.episodes[kRec] = &cccEpisode{FirstUnhealthyAt: now.Add(-10 * time.Minute), LastAlertAt: now.Add(-9 * time.Minute), HealthyTicks: 1}
-	small.episodes[kUnalert] = &cccEpisode{FirstUnhealthyAt: now.Add(-20 * time.Minute)}
-	small.episodes[kAlert] = &cccEpisode{FirstUnhealthyAt: now.Add(-30 * time.Minute), LastAlertAt: now.Add(-29 * time.Minute)}
-
-	// Re-sticking an existing cooldown-only entry at full cap must NOT evict anything.
-	small.episodes[cccTestKey("c1", "z-cool-early")] = &cccEpisode{CooldownUntil: now.Add(time.Hour)}
-	mustEvaluate(t, small, []cccPollBatch{{
-		Clusters: []cccClusterKey{c1},
-		Status:   cccReadComplete,
-		Points:   append(cccSustainedPoints(kCoolEarly, now), cccSustainedPoints(kUnalert, now)...),
-	}})
-	if small.Len() != 4 {
-		t.Fatalf("updating existing entry at cap changed len to %d; want 4", small.Len())
+	// Same-poll eviction of an unalerted newcomer (3 new at MaxEpisodes=2) does
+	// not panic when building candidates (kills M54).
+	samePoll := newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: 2}, &now)
+	k1 := cccTestKey("c1", "a")
+	k2 := cccTestKey("c1", "b")
+	k3 := cccTestKey("c1", "c")
+	pts3 := append(cccSustainedPoints(k1, now), cccSustainedPoints(k2, now)...)
+	pts3 = append(pts3, cccSustainedPoints(k3, now)...)
+	dec := mustEvaluate(t, samePoll, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts3}})
+	if samePoll.Len() != 2 || len(dec.Candidates) != 2 {
+		t.Fatalf("same-poll 3 unalerted at cap=2: len=%d candidates=%+v; want 2/2", samePoll.Len(), dec.Candidates)
 	}
 
-	// Reset exact 4-tier layout and evict one by one (without touching c1's existing entries,
-	// by adding new episodes on c2).
-	c2 := cccTestCluster("c2")
-	small = newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: 4}, &now)
+	// Existing alerted episode is NEVER evicted before healthy/absent clears of
+	// a later-sorting key, and never re-inserted as a duplicate alert (S1-1).
+	t.Run("clears-before-insert-no-dup-alert", func(t *testing.T) {
+		det := newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: 2}, &now)
+		kA := cccTestKey("c1", "a-new")
+		kB := cccTestKey("c1", "b-stuck-alerted")
+		kZ := cccTestKey("c1", "z-recovering-alerted")
+		det.episodes[kB] = &cccEpisode{FirstUnhealthyAt: now.Add(-30 * time.Minute), LastAlertAt: now.Add(-29 * time.Minute)}
+		det.episodes[kZ] = &cccEpisode{FirstUnhealthyAt: now.Add(-20 * time.Minute), LastAlertAt: now.Add(-19 * time.Minute), HealthyTicks: 1}
+
+		pts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
+		pts = append(pts, cccHealthyPoints(kZ, now)...)
+		dec := mustEvaluate(t, det, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}})
+		if epB, ok := det.Episode(kB); !ok || epB.LastAlertAt.IsZero() {
+			t.Fatalf("b-stuck-alerted lost alerted state: ep=%+v ok=%t", epB, ok)
+		}
+		if _, ok := det.Episode(kA); !ok {
+			t.Fatalf("a-new was not inserted after z-recovering-alerted cleared")
+		}
+		if _, ok := det.Episode(kZ); ok {
+			t.Fatalf("z-recovering-alerted (now cooldown-only) survived eviction")
+		}
+		if len(dec.Candidates) != 1 || dec.Candidates[0].Key != kA {
+			t.Fatalf("candidates = %+v; want only [a-new]", dec.Candidates)
+		}
+		if len(dec.DroppedCap) != 0 {
+			t.Fatalf("unexpected DroppedCap = %v", dec.DroppedCap)
+		}
+	})
+
+	// When the store is full of active alerted episodes (stuck or recovering),
+	// newcomers are dropped and surfaced in DroppedCap instead of evicting any
+	// alerted episode (zero duplicate alerts across polls).
+	t.Run("full-of-alerted-drops-newcomer", func(t *testing.T) {
+		det := newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: 2}, &now)
+		k0 := cccTestKey("c1", "cls-0")
+		k1 := cccTestKey("c1", "cls-1")
+		kNew := cccTestKey("c1", "a-newcomer")
+		det.episodes[k0] = &cccEpisode{FirstUnhealthyAt: now.Add(-30 * time.Minute), LastAlertAt: now.Add(-29 * time.Minute)}
+		det.episodes[k1] = &cccEpisode{FirstUnhealthyAt: now.Add(-20 * time.Minute), LastAlertAt: now.Add(-19 * time.Minute), HealthyTicks: 1}
+
+		pts := append(cccSustainedPoints(kNew, now), cccSustainedPoints(k0, now)...)
+		// cls-1 is omitted -> wait, cls-1 stays recovering if we send a stale sample,
+		// so both cls-0 (tier 4) and cls-1 (tier 3) stay active alerted.
+		pts = append(pts, cccPoint{Key: k1, EndTime: now.Add(-5 * time.Minute), Value: 0})
+		for poll := range 2 {
+			dec := mustEvaluate(t, det, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}})
+			if len(dec.Candidates) != 0 {
+				t.Fatalf("poll %d: duplicate candidate emitted: %+v", poll, dec.Candidates)
+			}
+			if !reflect.DeepEqual(dec.DroppedCap, []cccEpisodeKey{kNew}) {
+				t.Fatalf("poll %d: DroppedCap = %v; want [%v]", poll, dec.DroppedCap, kNew)
+			}
+			if ep0, ok := det.Episode(k0); !ok || ep0.LastAlertAt.IsZero() {
+				t.Fatalf("poll %d: cls-0 lost alerted state: %+v", poll, ep0)
+			}
+			if ep1, ok := det.Episode(k1); !ok || ep1.LastAlertAt.IsZero() {
+				t.Fatalf("poll %d: cls-1 (recovering alerted) lost alerted state: %+v", poll, ep1)
+			}
+		}
+	})
+
+	// Absent unalerted episode clearing frees its slot for a newcomer in Phase 3.
+	t.Run("absent-unalerted-clear-frees-slot", func(t *testing.T) {
+		det := newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: 2}, &now)
+		kAlert := cccTestKey("c1", "b-alert")
+		kUnalert := cccTestKey("c1", "z-unalert")
+		kNew := cccTestKey("c1", "a-new")
+		det.episodes[kAlert] = &cccEpisode{FirstUnhealthyAt: now.Add(-30 * time.Minute), LastAlertAt: now.Add(-29 * time.Minute)}
+		det.episodes[kUnalert] = &cccEpisode{FirstUnhealthyAt: now.Add(-10 * time.Minute), HealthyTicks: 1}
+		pts := append(cccSustainedPoints(kNew, now), cccSustainedPoints(kAlert, now)...)
+		dec := mustEvaluate(t, det, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}})
+		if _, ok := det.Episode(kUnalert); ok {
+			t.Errorf("z-unalert should have cleared and been deleted")
+		}
+		if _, ok := det.Episode(kNew); !ok {
+			t.Errorf("a-new should have been admitted")
+		}
+		if len(dec.Candidates) != 1 || dec.Candidates[0].Key != kNew {
+			t.Errorf("candidates = %+v; want [a-new]", dec.Candidates)
+		}
+	})
+
+	// 5-tier eviction order at MaxEpisodes = 5:
+	// cooldown-only (0) < recovering unalerted (1) < active unalerted (2)
+	// < recovering alerted (3, protected) < active alerted (4, protected).
+	small := newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: 5}, &now)
+	kCoolEarly := cccTestKey("c1", "z-cool-early")
+	kRecUnalert := cccTestKey("c1", "z-rec-unalert")
+	kUnalert := cccTestKey("c1", "z-unalert")
+	kRecAlert := cccTestKey("c1", "a-rec-alert")
+	kAlert := cccTestKey("c1", "a-alert")
 	small.episodes[kCoolEarly] = &cccEpisode{CooldownUntil: now.Add(time.Hour)}
-	small.episodes[kRec] = &cccEpisode{FirstUnhealthyAt: now.Add(-10 * time.Minute), LastAlertAt: now.Add(-9 * time.Minute), HealthyTicks: 1}
+	small.episodes[kRecUnalert] = &cccEpisode{FirstUnhealthyAt: now.Add(-10 * time.Minute), HealthyTicks: 1}
 	small.episodes[kUnalert] = &cccEpisode{FirstUnhealthyAt: now.Add(-20 * time.Minute)}
+	small.episodes[kRecAlert] = &cccEpisode{FirstUnhealthyAt: now.Add(-25 * time.Minute), LastAlertAt: now.Add(-24 * time.Minute), HealthyTicks: 1}
 	small.episodes[kAlert] = &cccEpisode{FirstUnhealthyAt: now.Add(-30 * time.Minute), LastAlertAt: now.Add(-29 * time.Minute)}
 
-	wantEvicted := []cccEpisodeKey{kCoolEarly, kRec, kUnalert}
+	// Updating existing entries at full cap preserves every single key (S1-13).
+	keepPts := append(cccSustainedPoints(kCoolEarly, now), cccSustainedPoints(kRecUnalert, now)...)
+	keepPts = append(keepPts, cccSustainedPoints(kUnalert, now)...)
+	keepPts = append(keepPts, cccSustainedPoints(kRecAlert, now)...)
+	keepPts = append(keepPts, cccSustainedPoints(kAlert, now)...)
+	mustEvaluate(t, small, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: keepPts}})
+	if small.Len() != 5 {
+		t.Fatalf("updating existing entries at cap changed len to %d; want 5", small.Len())
+	}
+	for _, k := range []cccEpisodeKey{kCoolEarly, kRecUnalert, kUnalert, kRecAlert, kAlert} {
+		if _, ok := small.Episode(k); !ok {
+			t.Errorf("existing key %v lost during in-place update at cap", k)
+		}
+	}
+
+	// Reset exact 5-tier layout and add newcomers on separate clusters.
+	small = newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: 5}, &now)
+	small.episodes[kCoolEarly] = &cccEpisode{CooldownUntil: now.Add(time.Hour)}
+	small.episodes[kRecUnalert] = &cccEpisode{FirstUnhealthyAt: now.Add(-10 * time.Minute), HealthyTicks: 1}
+	small.episodes[kUnalert] = &cccEpisode{FirstUnhealthyAt: now.Add(-20 * time.Minute)}
+	small.episodes[kRecAlert] = &cccEpisode{FirstUnhealthyAt: now.Add(-25 * time.Minute), LastAlertAt: now.Add(-24 * time.Minute), HealthyTicks: 1}
+	small.episodes[kAlert] = &cccEpisode{FirstUnhealthyAt: now.Add(-30 * time.Minute), LastAlertAt: now.Add(-29 * time.Minute)}
+
+	wantEvicted := []cccEpisodeKey{kCoolEarly, kRecUnalert, kUnalert}
 	for i, victim := range wantEvicted {
 		cNew := cccTestCluster(fmt.Sprintf("c-new-%d", i))
 		added := cccTestKey(cNew.Cluster, "added")
@@ -792,8 +1214,11 @@ func TestCCCDetectorEpisodeCap4096AndEvictionOrder(t *testing.T) {
 		if _, ok := small.Episode(victim); ok {
 			t.Errorf("step %d: expected %v evicted, still present", i, victim)
 		}
+		if _, ok := small.Episode(kRecAlert); !ok {
+			t.Errorf("step %d: recovering alerted entry was evicted", i)
+		}
 		if _, ok := small.Episode(kAlert); !ok {
-			t.Errorf("step %d: active alerted entry was evicted early", i)
+			t.Errorf("step %d: active alerted entry was evicted", i)
 		}
 	}
 
@@ -844,6 +1269,17 @@ func TestCCCDetectorEpisodeCap4096AndEvictionOrder(t *testing.T) {
 func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 
+	assertNoTmpFiles := func(t *testing.T, path string) {
+		t.Helper()
+		matches, err := filepath.Glob(filepath.Join(filepath.Dir(path), cccEpisodesTmpPattern))
+		if err != nil {
+			t.Fatalf("glob tmp files: %v", err)
+		}
+		if len(matches) != 0 {
+			t.Errorf("leftover temp files: %v", matches)
+		}
+	}
+
 	assertRewrittenEmpty := func(t *testing.T, path string) {
 		t.Helper()
 		raw, err := os.ReadFile(path)
@@ -854,12 +1290,11 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat %s: %v", path, err)
 		}
-		if perm := info.Mode().Perm(); perm != cccEpisodesFileMode {
-			t.Errorf("file mode = %o; want %o", perm, cccEpisodesFileMode)
+		// Compare against literal 0o600 (kills M124 constant mutation).
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("file mode = %o; want 600", perm)
 		}
-		if _, err := os.Stat(path + cccEpisodesTmpSuffix); !os.IsNotExist(err) {
-			t.Errorf("leftover temp file at %s", path+cccEpisodesTmpSuffix)
-		}
+		assertNoTmpFiles(t, path)
 		for _, forbidden := range []string{"utcDay", "utcDayCount", "alertSeq"} {
 			if strings.Contains(string(raw), forbidden) {
 				t.Errorf("state file contains dropped field %q:\n%s", forbidden, raw)
@@ -885,6 +1320,55 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 			t.Fatalf("len=%d; want 0", d.Len())
 		}
 		assertRewrittenEmpty(t, p)
+	})
+
+	// Pre-existing loose-mode .tmp file does not loosen ccc-episodes.json's mode (S1-9).
+	t.Run("preexisting-loose-tmp-ignored", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, cccEpisodesFilename)
+		if err := os.WriteFile(p+".tmp", []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("file mode = %o; want 600", perm)
+		}
+		assertNoTmpFiles(t, p)
+	})
+
+	// Non-ErrNotExist read error starts empty WITHOUT rewriting the file (kills M89).
+	t.Run("non-notexist-read-error-does-not-rewrite", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses 0000 permissions")
+		}
+		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+		sentinel := []byte("do-not-overwrite-unreadable")
+		if err := os.WriteFile(p, sentinel, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
+
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		if d.Len() != 0 {
+			t.Fatalf("len=%d; want 0", d.Len())
+		}
+		if err := os.Chmod(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(sentinel) {
+			t.Errorf("unreadable file was overwritten: got %q; want %q", got, sentinel)
+		}
 	})
 
 	// Unknown versions (0, -1, 2, 99) start empty and rewrite.
@@ -918,23 +1402,28 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 		})
 	}
 
-	// Valid version 1 file: sanitizes invalid/empty items, clamps negative ticks,
-	// strips stale active fields from cooldown-only entries, ignores invalid cursor,
-	// and enforces MaxEpisodes on restore.
-	t.Run("current-version-sanitizes-and-caps", func(t *testing.T) {
+	// Valid version 1 file: sanitizes invalid/empty items (kills M01, M03, M92, M93),
+	// clamps negative ticks, strips active fields from cooldown-only entries,
+	// normalizes all timestamps to UTC (kills M128-M130), prunes expired cooldowns
+	// via cfg.Now before capping, ignores invalid cursor, and trims by tier even
+	// when cooldown-only sorts after active alerted entries (S1-2).
+	t.Run("current-version-sanitizes-prunes-and-caps", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
-		content := `{
+		content := fmt.Sprintf(`{
   "schemaVersion": 1,
   "cursorKey": {"project": "p", "location": "", "cluster": "c", "entityName": "e"},
-  "cursorAt": "2026-12-22T12:00:00Z",
+  "cursorAt": "2026-12-22T12:00:00+02:00",
   "episodes": [
     {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": ""}, "episode": {"firstUnhealthyAt": "2026-12-22T12:00:00Z"}},
+    {"key": {"project": "", "location": "l", "cluster": "c", "entityName": "no-proj"}, "episode": {"firstUnhealthyAt": "2026-12-22T12:00:00Z"}},
+    {"key": {"project": "p", "location": "l", "cluster": "", "entityName": "no-cluster"}, "episode": {"firstUnhealthyAt": "2026-12-22T12:00:00Z"}},
     {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "empty"}, "episode": {}},
-    {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "cool"}, "episode": {"lastAlertAt": "2026-12-22T11:00:00Z", "healthyTicks": 2, "cooldownUntil": "2026-12-22T16:00:00+02:00"}},
-    {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "neg"}, "episode": {"firstUnhealthyAt": "2026-12-22T12:00:00Z", "healthyTicks": -3}},
-    {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "alerted"}, "episode": {"firstUnhealthyAt": "2026-12-22T12:00:00Z", "lastAlertAt": "2026-12-22T12:05:00Z"}}
+    {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "expired-cool"}, "episode": {"cooldownUntil": %q}},
+    {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "a-alerted"}, "episode": {"firstUnhealthyAt": "2026-12-22T12:00:00+02:00", "lastAlertAt": "2026-12-22T12:05:00+02:00"}},
+    {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "b-neg"}, "episode": {"firstUnhealthyAt": "2026-12-22T12:00:00Z", "healthyTicks": -3}},
+    {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "z-cool"}, "episode": {"lastAlertAt": "2026-12-22T11:00:00Z", "healthyTicks": 2, "cooldownUntil": "2026-12-22T16:00:00+02:00"}}
   ]
-}`
+}`, now.Format(time.RFC3339))
 		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -945,20 +1434,91 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 		if d.Len() != 2 {
 			t.Fatalf("len=%d; want 2 (capped)", d.Len())
 		}
-		// cool (tier 0) was evicted; neg and alerted survive.
-		if _, ok := d.Episode(cccEpisodeKey{Project: "p", Location: "l", Cluster: "c", EntityName: "cool"}); ok {
-			t.Errorf("cooldown-only entry survived cap=2 over active entries")
+		// z-cool (tier 0, sorts AFTER a-alerted and b-neg) and expired-cool must be dropped;
+		// a-alerted and b-neg survive.
+		if _, ok := d.Episode(cccEpisodeKey{Project: "p", Location: "l", Cluster: "c", EntityName: "z-cool"}); ok {
+			t.Errorf("later-sorting cooldown-only entry survived cap=2 over active entries")
 		}
-		if ep, ok := d.Episode(cccEpisodeKey{Project: "p", Location: "l", Cluster: "c", EntityName: "neg"}); !ok || ep.HealthyTicks != 0 {
-			t.Errorf("neg entry = (%+v, %t); want healthyTicks=0", ep, ok)
+		if ep, ok := d.Episode(cccEpisodeKey{Project: "p", Location: "l", Cluster: "c", EntityName: "b-neg"}); !ok || ep.HealthyTicks != 0 {
+			t.Errorf("b-neg entry = (%+v, %t); want healthyTicks=0", ep, ok)
 		}
-		// Without capping, verify cooldown-only stripping and UTC normalization.
+		alerted, ok := d.Episode(cccEpisodeKey{Project: "p", Location: "l", Cluster: "c", EntityName: "a-alerted"})
+		if !ok || alerted.FirstUnhealthyAt.Location() != time.UTC || alerted.LastAlertAt.Location() != time.UTC {
+			t.Errorf("a-alerted = (%+v, %t); want UTC timestamps", alerted, ok)
+		}
+
+		// Without capping, assert exact count (3 valid live entries) so invalid,
+		// empty, and expired-cooldown items were all dropped.
 		dAll := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p, MaxEpisodes: 10}, &now)
-		cool, ok := dAll.Episode(cccEpisodeKey{Project: "p", Location: "l", Cluster: "c", EntityName: "cool"})
+		if dAll.Len() != 3 {
+			t.Fatalf("dAll len=%d; want 3", dAll.Len())
+		}
+		for _, dropped := range []cccEpisodeKey{
+			{Project: "p", Location: "l", Cluster: "c", EntityName: ""},
+			{Project: "", Location: "l", Cluster: "c", EntityName: "no-proj"},
+			{Project: "p", Location: "l", Cluster: "", EntityName: "no-cluster"},
+			{Project: "p", Location: "l", Cluster: "c", EntityName: "empty"},
+			{Project: "p", Location: "l", Cluster: "c", EntityName: "expired-cool"},
+		} {
+			if _, ok := dAll.Episode(dropped); ok {
+				t.Errorf("sanitized entry %+v was kept", dropped)
+			}
+		}
+		cool, ok := dAll.Episode(cccEpisodeKey{Project: "p", Location: "l", Cluster: "c", EntityName: "z-cool"})
 		if !ok || !cool.LastAlertAt.IsZero() || cool.HealthyTicks != 0 || cool.CooldownUntil.Location() != time.UTC {
-			t.Errorf("cool entry = (%+v, %t); want stripped and UTC", cool, ok)
+			t.Errorf("z-cool entry = (%+v, %t); want stripped and UTC", cool, ok)
 		}
 	})
+
+	// Valid cursor normalizes cursorAt to UTC (kills M128); duplicate keys at
+	// MaxEpisodes=2 collapse without evicting the second distinct key (M96);
+	// recovering alerted is trimmed before active alerted when snapshot exceeds cap.
+	t.Run("restore-cursor-utc-dups-and-alerted-tiers", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+		content := `{
+  "schemaVersion": 1,
+  "cursorKey": {"project": "p", "location": "l", "cluster": "c", "entityName": "a"},
+  "cursorAt": "2026-12-22T12:00:00+02:00",
+  "episodes": [
+    {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "a"}, "episode": {"firstUnhealthyAt": "2026-12-22T10:00:00Z", "lastAlertAt": "2026-12-22T10:01:00Z"}},
+    {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "a"}, "episode": {"firstUnhealthyAt": "2026-12-22T10:00:00Z", "lastAlertAt": "2026-12-22T10:02:00Z"}},
+    {"key": {"project": "p", "location": "l", "cluster": "c", "entityName": "b"}, "episode": {"firstUnhealthyAt": "2026-12-22T11:00:00Z", "lastAlertAt": "2026-12-22T11:01:00Z", "healthyTicks": 1}}
+  ]
+}`
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d2 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p, MaxEpisodes: 2}, &now)
+		if d2.cursorKey == nil || d2.cursorAt.Location() != time.UTC {
+			t.Fatalf("cursor = (%+v, %v); want valid UTC", d2.cursorKey, d2.cursorAt)
+		}
+		if d2.Len() != 2 {
+			t.Fatalf("duplicate keys at cap=2: len=%d; want 2", d2.Len())
+		}
+		// Even though a is older and has a lower key, b is recovering alerted
+		// (tier 3) while a is active alerted (tier 4), so b must be trimmed first.
+		d1 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p, MaxEpisodes: 1}, &now)
+		if _, ok := d1.Episode(cccEpisodeKey{Project: "p", Location: "l", Cluster: "c", EntityName: "a"}); !ok {
+			t.Errorf("active alerted a was evicted ahead of recovering alerted b")
+		}
+	})
+
+	// Invalid cursor keys with empty project or cluster are ignored (kills M01, M03).
+	for _, cursorJSON := range []string{
+		`{"project": "", "location": "l", "cluster": "c", "entityName": "e"}`,
+		`{"project": "p", "location": "l", "cluster": "", "entityName": "e"}`,
+	} {
+		t.Run("invalid-cursor-"+cursorJSON, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+			if err := os.WriteFile(p, []byte(`{"schemaVersion":1,"cursorKey":`+cursorJSON+`,"episodes":[]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+			if d.cursorKey != nil {
+				t.Errorf("invalid cursor %s was kept: %+v", cursorJSON, d.cursorKey)
+			}
+		})
+	}
 
 	// Persist error when parent directory does not exist returns error but keeps state in memory.
 	t.Run("persist-write-error", func(t *testing.T) {
@@ -984,9 +1544,7 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 		if err := d.Persist(); err == nil {
 			t.Fatalf("expected rename error onto directory, got nil")
 		}
-		if _, err := os.Stat(dirPath + cccEpisodesTmpSuffix); !os.IsNotExist(err) {
-			t.Errorf("leftover temp file after rename error")
-		}
+		assertNoTmpFiles(t, dirPath)
 	})
 }
 
@@ -994,12 +1552,14 @@ func TestCCCDetectorConcurrentAccess(t *testing.T) {
 	p := cccEpisodesPersistPath(filepath.Join(t.TempDir(), "dedup.json"))
 	now := time.Unix(1_700_000_000, 0).UTC()
 	var clockMu sync.Mutex
-	d := newCCCDetector(cccDetectorConfig{PersistPath: p})
-	d.now = func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return now
-	}
+	d := newCCCDetector(cccDetectorConfig{
+		PersistPath: p,
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
+	})
 	var wg sync.WaitGroup
 	for g := range 4 {
 		wg.Add(1)
@@ -1011,8 +1571,10 @@ func TestCCCDetectorConcurrentAccess(t *testing.T) {
 				clockMu.Lock()
 				ts := now
 				clockMu.Unlock()
-				_, _ = d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c}, Status: cccReadComplete, Points: cccSustainedPoints(key, ts)}})
-				_ = d.RecordOutcome(key, cccOutcomeAccepted)
+				dec, _ := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c}, Status: cccReadComplete, Points: cccSustainedPoints(key, ts)}})
+				for _, cand := range dec.Candidates {
+					_ = d.RecordOutcome(cand.Key, cand.FirstUnhealthyAt, cccOutcomeAccepted)
+				}
 				_ = d.Len()
 				_, _ = d.Episode(key)
 				_ = d.Persist()
