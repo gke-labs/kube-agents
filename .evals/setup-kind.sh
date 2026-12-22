@@ -3,6 +3,20 @@ set -euo pipefail
 
 LOG_FILE="/tmp/kind-up.log"
 CLUSTER="kube-agents-eval"
+readonly KIND_HOST_PROJECT="kind"
+readonly KIND_HOST_LOCATION="kind"
+readonly HOST_CLUSTER_PROFILE="cluster-${KIND_HOST_PROJECT}-${CLUSTER}-${KIND_HOST_LOCATION}"
+readonly HOST_CLUSTER_GKE_CONTEXT="gke_${KIND_HOST_PROJECT}_${KIND_HOST_LOCATION}_${CLUSTER}"
+readonly PLATFORM_AGENT_CONTAINER="platform-agent"
+readonly SANDBOX_CONTAINER="shell"
+readonly HERMES_PYTHON="/opt/hermes/.venv/bin/python3"
+readonly DEFAULTS_SCRIPTS_DIR="/opt/defaults/scripts"
+readonly HOST_PROFILE_KUBECONFIG="/opt/data/profiles/${HOST_CLUSTER_PROFILE}/kubeconfig.yaml"
+readonly SANDBOX_AGENT_USER="agent"
+readonly HOST_PROFILE_KUBECONFIG_MODE="0600"
+readonly ROLLOUT_TIMEOUT="300s"
+readonly CLUSTER_PROFILE_RESOURCE="agentprofile/cluster"
+readonly CLUSTER_PROFILE_READY_CONDITION="condition=CardPublished=True"
 CTX="kind-${CLUSTER}"
 NS="kubeagents-system"
 # Held on v0.27.0 (default k8s v1.32.2) because eval-runner's EVAL_KIND_CONFIG
@@ -144,8 +158,8 @@ helm --kube-context "${CTX}" upgrade --install kube-agents ./charts/kube-agents 
   --set-string "platformAgent.deployment.image.tag=${TAG}" \
   --set-string "platformAgent.deployment.image.pullPolicy=IfNotPresent" \
   --set-string "agentSandbox.image.tag=${TAG}" \
-  --set-string "platformAgent.harness.projectId=kind" \
-  --set-string "platformAgent.harness.location=kind" \
+  --set-string "platformAgent.harness.projectId=${KIND_HOST_PROJECT}" \
+  --set-string "platformAgent.harness.location=${KIND_HOST_LOCATION}" \
   --set-string "platformAgent.harness.clusterName=${CLUSTER}" \
   --set "platformAgent.harness.experimental.shellSandbox.runtimeClassName=" \
   --set "platformAgent.harness.hermes.dashboardEnabled=false" \
@@ -189,9 +203,10 @@ for _ in $(seq 1 90); do
   sleep 2
 done
 [ "${litellm_key_ready}" = "1" ] || { echo "ERROR: LITELLM_API_KEY was not injected into deploy/platform-agent-gateway" | tee -a "${LOG_FILE}" >&2; exit 1; }
-for w in statefulset/platform-agent-a2a-nats deploy/platform-agent-a2a-callout deploy/platform-agent-credential-proxy deploy/platform-agent-gateway statefulset/platform-agent-shell deploy/platform-agent-a2a-gateway deploy/platform-agent-a2a-verifier; do
-  kubectl --context "${CTX}" -n "${NS}" rollout status "${w}" --timeout=300s >>"${LOG_FILE}" 2>&1
+for w in statefulset/platform-agent-a2a-nats deploy/platform-agent-a2a-callout deploy/platform-agent-credential-proxy deploy/platform-agent-kube-proxy deploy/platform-agent-gateway statefulset/platform-agent-shell deploy/platform-agent-a2a-gateway deploy/platform-agent-a2a-verifier deploy/platform-agent-a2a-dispatcher; do
+  kubectl --context "${CTX}" -n "${NS}" rollout status "${w}" --timeout="${ROLLOUT_TIMEOUT}" >>"${LOG_FILE}" 2>&1
 done
+kubectl --context "${CTX}" -n "${NS}" wait --for="${CLUSTER_PROFILE_READY_CONDITION}" "${CLUSTER_PROFILE_RESOURCE}" --timeout="${ROLLOUT_TIMEOUT}" >>"${LOG_FILE}" 2>&1
 inject_ready=0
 for _ in $(seq 1 60); do
   if kubectl --context "${CTX}" -n "${NS}" get service/platform-agent-a2a-inject secret/platform-agent-a2a-inject >/dev/null 2>&1; then
@@ -209,6 +224,99 @@ for _ in $(seq 1 60); do
   sleep 3
 done
 [ "${bridge_ready}" = "1" ] || { echo "ERROR: hermes-bridge did not start consuming platform tasks" | tee -a "${LOG_FILE}" >&2; exit 1; }
+
+echo "==> [t=${SECONDS}s] scaffolding host Cluster Agent profile ${HOST_CLUSTER_PROFILE}" | tee -a "${LOG_FILE}"
+kubectl --context "${CTX}" -n "${NS}" exec -i deploy/platform-agent-gateway -c "${PLATFORM_AGENT_CONTAINER}" -- \
+  "${HERMES_PYTHON}" - "${KIND_HOST_PROJECT}" "${CLUSTER}" "${KIND_HOST_LOCATION}" "${DEFAULTS_SCRIPTS_DIR}" >>"${LOG_FILE}" 2>&1 <<'PY'
+import sys
+
+project, cluster, location, scripts_dir = sys.argv[1:5]
+sys.path.insert(0, scripts_dir)
+import cluster_agent_profile as cap
+
+name = cap.profile_name(project, cluster, location)
+with cap._profile_lock(name) as locked:
+    if not locked:
+        raise SystemExit(f"ERROR: could not lock profile {name}")
+    if not cap.TEMPLATE_DIR.is_dir():
+        raise SystemExit(f"ERROR: cluster template dir not found: {cap.TEMPLATE_DIR}")
+    description = f"Read-only Cluster Agent for GKE cluster {cluster} ({project}/{location})."
+    home = cap.ensure_profile(name, description, cap.HERMES_HOME)
+    cap.overlay_template(home, cap.TEMPLATE_DIR, cap.SHARED_PLUGINS_DIR, items=cap.OVERLAY_ITEMS)
+    cluster_cron = home / "cron" / "jobs.json"
+    if cluster_cron.is_file():
+        cap.backfill_cron_file(cluster_cron)
+    cap._pin_otel_endpoint(home, name)
+    cap._inject_cluster_identity(home, project, cluster, location)
+    cap._stamp_soul_identity(home, project, cluster, location)
+    try:
+        from profile_plugins import link_plugins
+        link_plugins(home, cap.PLUGIN_MOUNT_ROOT, name)
+    except Exception as exc:
+        cap.log(f"{name}: linking targeted plugin volumes failed ({exc})")
+    try:
+        from profile_overlay import sync_profile
+        sync_profile(home, cap.OVERLAY_DIR)
+    except Exception as exc:
+        cap.log(f"{name}: overlay sync failed ({exc})")
+    cap._push_sandbox_layout(name)
+PY
+
+kubectl --context "${CTX}" -n "${NS}" exec -i statefulset/platform-agent-shell -c "${SANDBOX_CONTAINER}" -- \
+  python3 - "${HOST_PROFILE_KUBECONFIG}" "${HOST_CLUSTER_GKE_CONTEXT}" "${DEFAULTS_SCRIPTS_DIR}" "${SANDBOX_AGENT_USER}" "${HOST_PROFILE_KUBECONFIG_MODE}" >>"${LOG_FILE}" 2>&1 <<'PY'
+import os
+import pathlib
+import pwd
+import sys
+
+kubeconfig_path, ctx, scripts_dir, owner, mode_oct = sys.argv[1:6]
+sys.path.insert(0, scripts_dir)
+import credential_proxy_client as cpc
+
+target = pathlib.Path(kubeconfig_path)
+if not target.parent.is_dir():
+    raise SystemExit(f"ERROR: sandbox profile dir missing before kubeconfig write: {target.parent}")
+target.write_text(cpc.build_kube_proxy_kubeconfig(ctx), encoding="utf-8")
+pw = pwd.getpwnam(owner)
+os.chown(target, pw.pw_uid, pw.pw_gid)
+os.chmod(target, int(mode_oct, 8))
+PY
+
+kubectl --context "${CTX}" -n "${NS}" exec -i deploy/platform-agent-gateway -c "${PLATFORM_AGENT_CONTAINER}" -- \
+  "${HERMES_PYTHON}" - "${KIND_HOST_PROJECT}" "${CLUSTER}" "${KIND_HOST_LOCATION}" "${DEFAULTS_SCRIPTS_DIR}" >>"${LOG_FILE}" 2>&1 <<'PY'
+import sys
+
+project, cluster, location, scripts_dir = sys.argv[1:5]
+sys.path.insert(0, scripts_dir)
+import agent_roster
+import cluster_agent_profile as cap
+
+name = cap.profile_name(project, cluster, location)
+with cap._profile_lock(name) as locked:
+    if not locked:
+        raise SystemExit(f"ERROR: could not lock profile {name}")
+    home = cap.profile_home(name)
+    kubeconfig = home / "kubeconfig.yaml"
+    if not cap.kubeconfig_landed(kubeconfig):
+        raise SystemExit(f"ERROR: kubeconfig not landed at {kubeconfig}")
+    cap._pin_kubeconfig_env(home, kubeconfig)
+    cap._pin_terminal_env(home, name)
+    (home / cap.USER_MD_NAME).write_text(
+        "# Cluster Agent Context\n\n"
+        "This Cluster Agent is permanently scoped to the following GKE cluster:\n\n"
+        f"- project: {project}\n"
+        f"- cluster: {cluster}\n"
+        f"- location: {location}\n"
+        f"- kubeconfig: {kubeconfig}\n",
+        encoding="utf-8",
+    )
+    cap._push_sandbox_layout(name)
+    if not cap._probe_connectivity(name, kubeconfig, None):
+        raise SystemExit(f"ERROR: {name} connectivity probe failed against {kubeconfig}")
+names = {entry["name"] for entry in (agent_roster.discover() or [])}
+if name not in names:
+    raise SystemExit(f"ERROR: {name} missing from agent_roster after scaffold")
+PY
 
 echo "==> [t=${SECONDS}s] syncing bench virtualenv" | tee -a "${LOG_FILE}"
 retry 4 bash -c "(cd bench && uv sync) >>'${LOG_FILE}' 2>&1"

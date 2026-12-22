@@ -99,6 +99,12 @@ const (
 	kubeProxySpreadTopologyKey   = "kubernetes.io/hostname"
 	kubeProxySpreadMaxSkew       = int32(1)
 	kubeProxySpreadMatchLabelKey = "pod-template-hash"
+
+	// kubeProxyHostClusterIDEnv names the gke_-shaped cluster ID that kube-proxy
+	// aliases to its in-cluster API server (k8s-api-proxy/pkg/proxyserver).
+	kubeProxyHostClusterIDEnv = "KUBE_PROXY_HOST_CLUSTER_ID"
+	gkeClusterIDPrefix        = "gke_"
+	gkeClusterIDSeparator     = "_"
 )
 
 // GOMEMLIMIT, the Go runtime's soft heap limit, is set to
@@ -215,7 +221,20 @@ func kubeProxyHostClusterID(agent *agentv1alpha1.PlatformAgent) string {
 	if harness == nil || harnessOnKind(harness) || harness.ProjectID == "" || harness.Location == "" || harness.ClusterName == "" {
 		return ""
 	}
-	return "gke_" + harness.ProjectID + "_" + harness.Location + "_" + harness.ClusterName
+	return gkeClusterIDPrefix + harness.ProjectID + gkeClusterIDSeparator + harness.Location + gkeClusterIDSeparator + harness.ClusterName
+}
+
+// kubeProxyKindHostClusterID is the gke_-shaped cluster ID kube-proxy aliases to
+// its in-cluster API server on kind (harnessOnKind), where profile workers and
+// session pods address the host cluster by (projectId, location, clusterName)
+// and there is no GKE Container API to discover it from. Empty outside kind or
+// when any component is unset.
+func kubeProxyKindHostClusterID(agent *agentv1alpha1.PlatformAgent) string {
+	harness := agent.Spec.Harness
+	if harness == nil || !harnessOnKind(harness) || harness.ProjectID == "" || harness.Location == "" || harness.ClusterName == "" {
+		return ""
+	}
+	return gkeClusterIDPrefix + harness.ProjectID + gkeClusterIDSeparator + harness.Location + gkeClusterIDSeparator + harness.ClusterName
 }
 
 // kubeProxyAllowedCaller is the TokenReview username kube-proxy admits for its
@@ -327,11 +346,20 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 	if host := kubeProxyHostClusterID(agent); host != "" {
 		envVars = append(envVars, corev1.EnvVar{Name: "KUBE_PROXY_EXCLUDE_HOST_CLUSTER_ID", Value: host})
 	}
+	kindHost := kubeProxyKindHostClusterID(agent)
+	if kindHost != "" {
+		envVars = append(envVars, corev1.EnvVar{Name: kubeProxyHostClusterIDEnv, Value: kindHost})
+	}
 	if universe := effectiveUniverseDomain(agent); isCustomUniverseDomain(universe) {
 		envVars = append(envVars,
 			corev1.EnvVar{Name: kubeProxyUniverseDomainEnv, Value: universe},
 			corev1.EnvVar{Name: agentv1alpha1.GoogleCloudUniverseDomainEnv, Value: universe},
 		)
+	} else if kindHost != "" {
+		// KUBE_PROXY_HOST_CLUSTER_ID starts with gke_, which makes kube-proxy
+		// probe the GCE metadata server for its universe domain when unset.
+		// Pinning the commercial default keeps startup offline on kind.
+		envVars = append(envVars, corev1.EnvVar{Name: kubeProxyUniverseDomainEnv, Value: agentv1alpha1.DefaultUniverseDomain})
 	}
 
 	// The outbound proxy and its CA bundle (spec.proxy): kube-proxy calls the GKE

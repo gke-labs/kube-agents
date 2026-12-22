@@ -9,8 +9,9 @@
 # The profile is `cluster`, the generic cluster agent (#3658), which takes the
 # target cluster as its project, cluster and location parameters. The prompt
 # names the agent's own cluster through the harness's {{AGENT_CLUSTER_*}}
-# placeholders, expanded from AGENT_CLUSTER_CONTEXT; a run without a GKE context
-# is a setup failure, not the model's. Where a profile is pinned to that
+# placeholders, expanded from AGENT_CLUSTER_CONTEXT (or
+# AGENT_CLUSTER_{PROJECT,LOCATION,NAME} on non-GKE installs like kind); a run
+# with neither is a setup failure, not the model's. Where a profile is pinned to that
 # cluster, the gateway resolves the delegation to the pinned profile, so the
 # check accepts its `cluster-...` name too.
 #

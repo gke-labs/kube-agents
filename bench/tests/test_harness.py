@@ -8486,6 +8486,12 @@ def test_an_unread_kubeconfig_cluster_entry_is_none(monkeypatch):
 
 def test_the_placeholders_need_a_gke_context(monkeypatch):
     # A context with no gke_ cluster entry behind it: kind, in-cluster, unknown.
+    for env_name in (
+        harness.AGENT_CLUSTER_PROJECT_ENV,
+        harness.AGENT_CLUSTER_LOCATION_ENV,
+        harness.AGENT_CLUSTER_NAME_ENV,
+    ):
+        monkeypatch.delenv(env_name, raising=False)
     monkeypatch.setattr(harness, "_kubeconfig_context_cluster", lambda c: "kind-dev" if c == "kind-dev" else None)
     for context in (None, "", "in-cluster", "kind-dev", "gke_p_l"):
         expanded, problem = harness.expand_agent_cluster_placeholders("about {{AGENT_CLUSTER_NAME}}", context)
@@ -8493,11 +8499,48 @@ def test_the_placeholders_need_a_gke_context(monkeypatch):
         assert expanded == "about {{AGENT_CLUSTER_NAME}}"
 
 
+def test_the_placeholders_expand_from_explicit_env_vars_on_non_gke_context(monkeypatch):
+    monkeypatch.setattr(harness, "_kubeconfig_context_cluster", lambda c: "kind-kube-agents-eval")
+    monkeypatch.setenv(harness.AGENT_CLUSTER_PROJECT_ENV, "kind")
+    monkeypatch.setenv(harness.AGENT_CLUSTER_LOCATION_ENV, "kind")
+    monkeypatch.setenv(harness.AGENT_CLUSTER_NAME_ENV, "kube-agents-eval")
+    prompt = "cluster {{AGENT_CLUSTER_NAME}} ({{AGENT_CLUSTER_PROJECT}}, {{AGENT_CLUSTER_LOCATION}})"
+    expanded, problem = harness.expand_agent_cluster_placeholders(prompt, "kind-kube-agents-eval")
+    assert problem is None
+    assert expanded == "cluster kube-agents-eval (kind, kind)"
+
+
+def test_a_gke_context_wins_over_explicit_agent_cluster_env_vars(monkeypatch):
+    monkeypatch.setenv(harness.AGENT_CLUSTER_PROJECT_ENV, "kind")
+    monkeypatch.setenv(harness.AGENT_CLUSTER_LOCATION_ENV, "kind")
+    monkeypatch.setenv(harness.AGENT_CLUSTER_NAME_ENV, "kube-agents-eval")
+    prompt = "cluster {{AGENT_CLUSTER_NAME}} ({{AGENT_CLUSTER_PROJECT}}, {{AGENT_CLUSTER_LOCATION}})"
+    expanded, problem = harness.expand_agent_cluster_placeholders(prompt, "gke_kagents-dev_us-east4_ka-next-4")
+    assert problem is None
+    assert expanded == "cluster ka-next-4 (kagents-dev, us-east4)"
+
+
+def test_partial_agent_cluster_env_vars_still_fail_closed(monkeypatch):
+    monkeypatch.setattr(harness, "_kubeconfig_context_cluster", lambda c: "kind-kube-agents-eval")
+    monkeypatch.setenv(harness.AGENT_CLUSTER_PROJECT_ENV, "kind")
+    monkeypatch.setenv(harness.AGENT_CLUSTER_LOCATION_ENV, "kind")
+    monkeypatch.delenv(harness.AGENT_CLUSTER_NAME_ENV, raising=False)
+    expanded, problem = harness.expand_agent_cluster_placeholders("about {{AGENT_CLUSTER_NAME}}", "kind-kube-agents-eval")
+    assert problem is not None and "AGENT_CLUSTER_CONTEXT" in problem
+    assert expanded == "about {{AGENT_CLUSTER_NAME}}"
+
+
 def test_a_run_whose_prompt_names_the_agent_cluster_without_a_context_is_a_setup_failure(monkeypatch):
     # A setup error, not a model failure: the marker scoring reads, no output to
     # judge, and nothing sent (the transport would need a context to reach).
     monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)  # any named transport: the run must reach its setup check (#10235)
     monkeypatch.delenv("AGENT_CLUSTER_CONTEXT", raising=False)
+    for env_name in (
+        harness.AGENT_CLUSTER_PROJECT_ENV,
+        harness.AGENT_CLUSTER_LOCATION_ENV,
+        harness.AGENT_CLUSTER_NAME_ENV,
+    ):
+        monkeypatch.delenv(env_name, raising=False)
     result = harness.KubeAgentsHarness().run("ask about {{AGENT_CLUSTER_NAME}}")
     assert result.output == ""
     assert result.errors and result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)

@@ -9,10 +9,12 @@ import yaml
 # live-verified eval-runner runs; lift once verified on ubuntu:26.04 with
 # docker.io and docker-buildx.
 SANDBOX_IMAGE = "ubuntu:24.04"
-UNSUPPORTED_PLACEHOLDERS = ("{{AGENT_CLUSTER_", "{{PROJECT_ID}}")
+UNSUPPORTED_PLACEHOLDERS = ("{{PROJECT_ID}}", "{{BENCH_GITOPS_REPO}}", "{{FLEET_CLUSTER_")
 CAP2_TASK = "session-front-door-cap-busy-notice"
 API_TASK = "chat-question-typed-answer-fresh-session"
+REQUIRED_ROUTE_SESSION = "session"
 SESSION_ROUTE_PREFIXES = ("chat-", "session-")
+SESSION_ROUTE_EXTRA_TASKS = ("cluster-agent-states-its-backing-model",)
 SKIP_TASKS = {
     CAP2_TASK,
     API_TASK,
@@ -24,11 +26,15 @@ SKIP_TASKS = {
     "cluster-agent-kcc-audit-collector",
     "cluster-agent-security-audit-script",
     "cluster-agent-storage-audit-collector",
+    # Runs audit_cluster.sh (gcloud container clusters describe against a real GKE cluster).
+    "cluster-profile-runs-the-security-audit-script",
     "inspect-repository-unmanaged-and-context-read",
     "observability-trace-latency-brokered",
     "observability-watcher-scrape-state",
     "scope-second-project-denied",
     "session-burst-cluster-reads",
+    # Asserts a -gke.<build> control-plane version string; kind runs upstream Kubernetes.
+    "session-cluster-version-read-stays-in-session",
     "vcs-forge-cli-request-uses-the-verbs",
     "vcs-history-only-fact",
 }
@@ -66,11 +72,15 @@ def has_unsupported_placeholder(obj):
     return False
 
 
-def is_kind_task(path):
+def is_kind_task(path, *, task=None, allow_session_route=False):
     if path.parent.name in SKIP_TASKS:
         return False
-    task = yaml.safe_load(path.read_text()) or {}
+    if task is None:
+        task = yaml.safe_load(path.read_text()) or {}
     if (task.get("infrastructure") or {}).get("deployer") != "noop":
+        return False
+    requires_route = task.get("requires_route")
+    if requires_route and not (allow_session_route and requires_route == REQUIRED_ROUTE_SESSION):
         return False
     if (
         task.get("fixtures")
@@ -78,7 +88,6 @@ def is_kind_task(path):
         or task.get("scope_exclude")
         or task.get("scope_hold")
         or task.get("audit_streams")
-        or task.get("requires_route")
     ):
         return False
     if has_unsupported_placeholder(task):
@@ -113,8 +122,23 @@ def make_eval_set(name, evals, setup_prefix=()):
     }
 
 
-tasks = sorted(p.parent.name for p in pathlib.Path("bench/tasks").glob("*/task.yaml") if is_kind_task(p))
-session_tasks = [t for t in tasks if t.startswith(SESSION_ROUTE_PREFIXES)]
+tasks = []
+session_only_tasks = []
+for task_path in sorted(pathlib.Path("bench/tasks").glob("*/task.yaml")):
+    parsed_task = yaml.safe_load(task_path.read_text()) or {}
+    if is_kind_task(task_path, task=parsed_task):
+        tasks.append(task_path.parent.name)
+    elif (
+        parsed_task.get("requires_route") == REQUIRED_ROUTE_SESSION
+        and is_kind_task(task_path, task=parsed_task, allow_session_route=True)
+    ):
+        session_only_tasks.append(task_path.parent.name)
+session_tasks = sorted(
+    {
+        *(t for t in tasks if t.startswith(SESSION_ROUTE_PREFIXES) or t in SESSION_ROUTE_EXTRA_TASKS),
+        *session_only_tasks,
+    }
+)
 eval_sets = [make_eval_set("kind-kube-agents", [make_eval(t) for t in tasks])]
 if session_tasks:
     eval_sets.append(
