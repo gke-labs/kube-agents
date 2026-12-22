@@ -27,8 +27,8 @@ const (
 )
 
 var (
-	triageWatchersPublish   = []string{"a2a.trigger.event-watcher.submit", "a2a.trigger.drift-detector.submit"}
-	triageWatchersSubscribe = []string{"a2a.trigger.reply.event-watcher.>", "a2a.trigger.reply.drift-detector.>"}
+	triageWatchersPublish   = []string{"a2a.trigger.event-watcher.submit", "a2a.trigger.drift-detector.submit", "a2a.trigger.alert-webhook.submit"}
+	triageWatchersSubscribe = []string{"a2a.trigger.reply.event-watcher.>", "a2a.trigger.reply.drift-detector.>", "a2a.trigger.reply.alert-webhook.>"}
 )
 
 func renderedTriageWatchersMap(t *testing.T) []byte {

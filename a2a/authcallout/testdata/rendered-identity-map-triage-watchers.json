@@ -1,5 +1,5 @@
 {
-  "version": "2fdc1622b5c0ba1f",
+  "version": "c82bacd6e069b061",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -151,11 +151,13 @@
       "grants": {
         "publish": [
           "a2a.trigger.event-watcher.submit",
-          "a2a.trigger.drift-detector.submit"
+          "a2a.trigger.drift-detector.submit",
+          "a2a.trigger.alert-webhook.submit"
         ],
         "subscribe": [
           "a2a.trigger.reply.event-watcher.>",
-          "a2a.trigger.reply.drift-detector.>"
+          "a2a.trigger.reply.drift-detector.>",
+          "a2a.trigger.reply.alert-webhook.>"
         ]
       }
     },

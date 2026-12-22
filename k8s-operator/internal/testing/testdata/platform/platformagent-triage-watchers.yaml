@@ -25,8 +25,9 @@ spec:
     # container's TRIAGE_SUBMIT, NATS_URL, NATS_CA_FILE and A2A_BUS_TOKEN_FILE,
     # the triage-watchers identity map entry (and so the map's version), and the
     # callout's A2A_TOKEN_EXTRA_AUDIENCES, nats.conf's stream crossings between
-    # APP and TRUSTED for the watchers' submit and reply subjects, and those
-    # subjects on the web user's deny list. The A2A gateway's
+    # APP and TRUSTED for the principal's submit and reply subjects (the two
+    # watchers' sources and alert-webhook), and those subjects on the web
+    # user's deny list. The A2A gateway's
     # A2A_TRIGGER_EVENT_KINDS and A2A_TRIGGER_THREAD_SOURCES are not in a
     # first-pass render; platformagent_triage_watchers_test.go covers them.
     tuning:
