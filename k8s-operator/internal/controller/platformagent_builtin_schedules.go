@@ -203,8 +203,7 @@ var fleetDriftCanaryPrompt = "Run the fleet-consistency-drift fleet audit (audit
 // profile, on the compliance canary's terms above. Each child runs the stream's collector
 // (`collect.py obtainability-audit`, already in the worker image) for its one cluster. Its
 // declarable postures go through the declared-intent search the broker runs for a scheduled shadow
-// run (#7950), as the compliance canary's do. Its Cloud Monitoring check is a coverage gap, since
-// the relay is closed to profiles.
+// run (#7950), as the compliance canary's do.
 // It runs at the Hermes job's time (agents/platform/cron/jobs.json: obtainability-audit,
 // "50 6 * * *") so the two runs see the same fleet.
 const (

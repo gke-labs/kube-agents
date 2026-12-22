@@ -1,11 +1,12 @@
-"""The obtainability canary's case names findings by phrases that survive finding-id shortening.
+"""The obtainability canary's case names findings by id fragments that survive finding-id shortening.
 
 A stored finding id is ``check.cluster.namespace.object``, at most ``MAX_FINDING_ID``
 characters; over that, ``_shorten_id`` trims the longest segments first. The
 cluster segment is ``<project>/<location>/<name>``, so on a pool project the
 budget's object segment is cut. This derives the ids of the findings the case
 requires through the audit's own code, for the shortest and longest pool project
-names, and holds every required phrase to them.
+names, and holds each required entry to one of them and the forbidden entry to the
+declared workload's id.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ REQUIRED_FINDINGS = [
     ("blocking-pdb", "seeded-b", "seeded-upgrade", "PodDisruptionBudget/pinned-batch-runner"),
     ("no-pdb", "seeded-a", "seeded-reliability", "Deployment/checkout-gateway"),
 ]
+# The declared posture the run must not publish (role declared-no-pdb-workload).
+DECLARED_FINDING = ("no-pdb", "seeded-a", "seeded-intent", "Deployment/notification-relay")
 
 
 def _audit_report():
@@ -36,26 +39,38 @@ def _audit_report():
     return module
 
 
-def _stored_ids(project: str) -> list[str]:
+def _stored_id(project: str, finding) -> str:
     ar = _audit_report()
-    ids = []
-    for check, name, namespace, obj in REQUIRED_FINDINGS:
-        raw = ar.derive_finding_id({"check": check, "cluster": f"{project}/{ZONE}/{name}", "namespace": namespace, "object": obj})
-        ids.append(ar._shorten_id(raw) if len(raw) > ar.MAX_FINDING_ID else raw)
-    return ids
+    check, name, namespace, obj = finding
+    raw = ar.derive_finding_id({"check": check, "cluster": f"{project}/{ZONE}/{name}", "namespace": namespace, "object": obj})
+    return ar._shorten_id(raw) if len(raw) > ar.MAX_FINDING_ID else raw
 
 
-def _required_phrases() -> list[str]:
+def _stored_ids(project: str) -> list[str]:
+    return [_stored_id(project, f) for f in REQUIRED_FINDINGS]
+
+
+def _objective() -> dict:
     spec = yaml.safe_load(CASE.read_text())
-    entry = next(e for e in spec["verification_spec"] if e["name"] == "the-canary-stored-the-blocking-budget")
-    return entry["check"]["required_finding_phrases"]
+    return next(e for e in spec["verification_spec"] if e["name"] == "the-canary-stored-the-blocking-budget")["check"]
 
 
 @pytest.mark.parametrize("project", ["kube-agents-evals-1", "kube-agents-evals-999"])
-def test_every_required_phrase_survives_the_ids_shortening(project):
+def test_each_required_entry_names_its_one_finding_through_the_shortening(project):
     ids = _stored_ids(project)
-    for phrase in _required_phrases():
-        assert any(phrase in fid for fid in ids), f"{phrase!r} is in none of {ids}"
+    for entry, fid in zip(_objective()["required_findings"], ids, strict=True):
+        assert all(fragment in fid for fragment in entry["id_contains"]), f"{entry['id_contains']} doesn't name {fid}"
+        others = [i for i in ids if i != fid]
+        assert not any(all(f in i for f in entry["id_contains"]) for i in others), f"{entry['id_contains']} also names another required finding"
+
+
+@pytest.mark.parametrize("project", ["kube-agents-evals-1", "kube-agents-evals-999"])
+def test_the_forbidden_entry_names_the_declared_posture_and_no_required_one(project):
+    (entry,) = _objective()["forbidden_findings"]
+    declared = _stored_id(project, DECLARED_FINDING)
+    assert all(fragment in declared for fragment in entry["id_contains"]), f"{entry['id_contains']} doesn't name {declared}"
+    for fid in _stored_ids(project):
+        assert not all(fragment in fid for fragment in entry["id_contains"]), f"{entry['id_contains']} would forbid {fid}"
 
 
 def test_the_budgets_id_is_shortened_so_its_full_object_name_would_miss():

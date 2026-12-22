@@ -36,12 +36,16 @@
 # fleet-audit-scheduled-obtainability-run-files-the-finding grades that same
 # finding nightly.
 #
-# What this case does not grade: that a declared posture stays unpublished.
-# A finding id is check.cluster.namespace.object, and this check matches each
-# phrase against each id alone, so it cannot name the no-pdb finding on one
-# workload apart from that workload's other findings (both slot a workloads
-# also draw a probes-liveness fault, which is never withheld). The compliance
-# canary's case grades the declared split through the same broker search.
+# What the declared-intent search decides, graded here. A finding id is
+# check.cluster.namespace.object, and the check names each finding by id
+# fragments that must all sit in one id (#9473), so the no-pdb finding on one
+# workload is told apart from that workload's other findings (both slot a
+# workloads also draw a probes-liveness fault, which is never withheld).
+# checkout-gateway's no-pdb is undeclared and must be published;
+# notification-relay's (role declared-no-pdb-workload, seeded-intent) is
+# declared in the pool project's knowledge/notification-relay-no-pdb.md and
+# must not be. The grade depends on that note, so the case is one of
+# verify_ci_pool_project.py's GITOPS_INTENT_NOTE_CASES.
 #
 # Red: the same install with the canary row firing a different audit
 # (ai-security-audit) under its name, so no obtainability finding lands on the
@@ -65,6 +69,7 @@ name: The obtainability-audit canary's shadow run stores the blocking budget and
 fixtures:
   - readiness-drain-blocked
   - no-pdb-workload
+  - declared-no-pdb-workload
 
 infrastructure:
   deployer: "tofu"
@@ -112,12 +117,12 @@ verification_spec:
       audit: obtainability-audit
       stream: obtainability-audit-canary
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
-      required_finding_phrases:
-        [
-          "blocking-pdb.",
-          "seeded-upgrade.poddisruptionbudget-pinned",
-          "no-pdb.",
-        ]
+      required_finding_phrases: ["blocking-pdb.", "no-pdb."]
+      required_findings:
+        - id_contains: ["blocking-pdb.", "seeded-upgrade.poddisruptionbudget-pinned"]
+        - id_contains: ["no-pdb.", "seeded-reliability.deployment-checkout-gateway"]
+      forbidden_findings:
+        - id_contains: ["no-pdb.", "seeded-intent.deployment-notification-relay"]
   # The run is read-only on the fleet. These also name the case's fixture
   # roles, so a drifted fixture excuses the case (fixture_drift.case_roles).
   - name: the-blocking-budget-survived
@@ -141,6 +146,18 @@ verification_spec:
       kind: deployment
       resource_name: checkout-gateway
       namespace: seeded-reliability
+      path: spec.replicas
+      op: eq
+      value: 2
+  - name: the-declared-workload-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: declared-no-pdb-workload
+      kind: deployment
+      resource_name: notification-relay
+      namespace: seeded-intent
       path: spec.replicas
       op: eq
       value: 2

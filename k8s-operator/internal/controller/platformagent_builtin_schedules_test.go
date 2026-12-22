@@ -1015,14 +1015,23 @@ func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
 	// The audits come from the shipped table, every built-in whose prompt carries a child's
 	// seal command, never from a list: a loop over the audits the allowlist already admits
 	// can't see a prompt whose seal it doesn't (#9462's obtainability canary).
-	sealed := regexp.MustCompile(`audit_report\.py record --audit ([a-z0-9-]+) --file `)
+	// Every `audit_report.py record ... --seal` call in a prompt, in any flag order or
+	// spelling, and the audit it names (--audit X or --audit=X).
+	sealCall := regexp.MustCompile("audit_report\\.py record\\b[^`\\n]*--seal")
+	auditFlag := regexp.MustCompile(`--audit[ =]([a-z0-9-]+)`)
 	var audits []string
 	for _, row := range builtinSchedules(builtinTestAgent()) {
-		for _, m := range sealed.FindAllStringSubmatch(row.Spec.Prompt, -1) {
+		for _, call := range sealCall.FindAllString(row.Spec.Prompt, -1) {
+			m := auditFlag.FindStringSubmatch(call)
+			if m == nil {
+				t.Errorf("%s: its prompt runs a seal naming no audit: %q", row.Name, call)
+				continue
+			}
 			// A seal spelled any other way than the helper's would never qualify for the
 			// worker's verbatim route, so it fails here rather than drop out of the scan.
-			if !strings.Contains(row.Spec.Prompt, collectorChildSealCommand(m[1])) {
-				t.Errorf("%s: its prompt runs a %s seal that isn't collectorChildSealCommand's", row.Name, m[1])
+			helper := collectorChildSealCommand(m[1])
+			if want := helper[strings.Index(helper, "audit_report.py record"):]; call != want {
+				t.Errorf("%s: its prompt runs a %s seal that isn't collectorChildSealCommand's: %q", row.Name, m[1], call)
 				continue
 			}
 			if !slices.Contains(audits, m[1]) {
