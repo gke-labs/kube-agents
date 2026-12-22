@@ -167,11 +167,14 @@ func TestAPermitTaskAfterAHeartbeatSilenceIsHeldAndPasses(t *testing.T) {
 	time.Sleep(lib.SessionTurnEndHeartbeatStale + 2*time.Second)
 	resumed := time.Now()
 	silent.Store(false)
-	waitFor(t, 5*time.Second, "the hold anchored again", func() bool { return d.firstBeat.Load() > first })
+	// The hold re-anchors at a beat confirmed after the resumption. Under
+	// load the loop can also stall past the silence bound before the
+	// silence starts, which re-anchors it earlier too, so wait for an anchor
+	// at or after the resumption rather than for any new one.
+	waitFor(t, 5*time.Second, "the hold anchored again after the resumption", func() bool {
+		return d.firstBeat.Load() > first && !time.Unix(0, d.firstBeat.Load()).Before(resumed)
+	})
 	anchor := time.Unix(0, d.firstBeat.Load())
-	if anchor.Before(resumed) {
-		t.Fatalf("anchor %s, before the resumption at %s", anchor, resumed)
-	}
 
 	b.submitChange("tse", "read", lib.SubmitKindTop, "task-1", clusterParams)
 	waitFor(t, permitHoldAfterFirstBeat+20*time.Second, "the permit task confirmed", func() bool { return len(confirmsOf(job)) > 0 })
