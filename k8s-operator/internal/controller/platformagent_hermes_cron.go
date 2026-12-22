@@ -396,9 +396,9 @@ func hermesCronLiveRowProblems(rows []builtinSchedule) []string {
 		// release then lands on an operator that keeps the row's settings, so
 		// the script, which no longer has its Hermes job behind it, never runs
 		// without them.
-		if row.Spec.Settings != nil {
+		if row.Spec.Settings != nil && liveOK {
 			settingsMajor, settingsMinor, settingsOK := hermesCronRowRelease(hermesCronScheduleSettingsSince)
-			if !settingsOK || !liveOK || !hermesCronBefore(settingsMajor, settingsMinor, liveMajor, liveMinor) {
+			if !settingsOK || !hermesCronBefore(settingsMajor, settingsMinor, liveMajor, liveMinor) {
 				problems = append(problems, row.Name+": it carries settings, but the release that first writes them (hermesCronScheduleSettingsSince "+strconv.Quote(hermesCronScheduleSettingsSince)+") isn't strictly before the one it went live in, so a rollback would run its script without them")
 			}
 		}

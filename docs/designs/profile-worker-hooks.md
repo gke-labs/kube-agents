@@ -72,7 +72,10 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   child included, the worker writes the object (`{"v":1,"settings":{...}}`) to a 0600 file in a fresh
   0700 directory, names it in `KA_SCHEDULE_SETTINGS_FILE`, and removes it with the task
   (`a2a/worker-adapter/schedulesettings.go`). With no part the variable is unset; a script that needs
-  its settings then fails visibly, since only version skew leaves a row's run without them.
+  its settings then fails visibly, since only version skew leaves a row's run without them. An operator
+  from before the field rewrites a built-in row only when something else in it changed, so after such a
+  rollback a row keeps the last settings written until then; an install's change to
+  `spec.harness.stallWatch` in that window takes effect only after the next release that writes the field.
 - A script's delegate socket. The operator renders `A2A_PROFILE_SCRIPTS_ONLY` on every worker,
   `true` for a profile with `spec.scriptsOnly` and empty for any other. A script-run task gets a
   unix socket of its own (`A2A_DELEGATE_SOCKET`) and a targets file (`KA_DELEGATE_TARGETS_FILE`)
