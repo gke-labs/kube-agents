@@ -597,6 +597,21 @@ func TestASplitCredentialsHeadNeverComesInsideTheCap(t *testing.T) {
 	}
 }
 
+// TestASmallMaskBeforeTheCapKeepsTheTextAfterIt: when the scrub changes
+// something before the cap, the window still keeps all but its last margin
+// bytes, so the text after a small mask is kept up to near the cap, not cut
+// at the mask.
+func TestASmallMaskBeforeTheCapKeepsTheTextAfterIt(t *testing.T) {
+	const capBytes = 2000
+	text := strings.Repeat("o", 100) + "MASKMEMASKME" + strings.Repeat("k", capBytes+childResultScrubMargin)
+	scrub := func(s string) string { return strings.Replace(s, "MASKMEMASKME", "[REDACTED]", 1) }
+	out, _, cut := scrubWindowWith(text, capBytes, scrub)
+	got := capWithNote(out, cut, capBytes, childResultCutNote)
+	if kept := strings.Count(got, "k"); kept < capBytes-200 {
+		t.Fatalf("kept %d bytes of the text after the mask, want nearly all of it up to the cap (%d bytes)", kept, len(got))
+	}
+}
+
 // TestAWindowCutFanOutEntryNamesTheBatchsCut: an entry the scrub's window cut
 // ends in the batch's own cut note, for a result and for a question, even when
 // the scrub shortened it below its share.
