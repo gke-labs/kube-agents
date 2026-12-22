@@ -36,7 +36,13 @@ const (
 	sessionToolNamePattern    = `^[a-z][a-z0-9_]{0,63}$`
 )
 
-var sessionToolNameRE = regexp.MustCompile(sessionToolNamePattern)
+var (
+	sessionToolNameRE = regexp.MustCompile(sessionToolNamePattern)
+
+	// ErrSessionToolTooLarge marks a session tool call, request, or response
+	// that exceeds its wire byte bound.
+	ErrSessionToolTooLarge = errors.New("session tool payload exceeds maximum size")
+)
 
 // SessionToolAskSubject is where pod sends tool invocation asks to the gateway.
 func SessionToolAskSubject(pod string) string {
@@ -136,6 +142,41 @@ func SessionToolsOf(parts []Part) (SessionToolsPayload, bool, error) {
 		return SessionToolsPayload{}, false, nil
 	}
 	return *found, true, nil
+}
+
+// SessionToolCall is one local Unix-socket call from core-agent-harness to
+// worker-adapter. The adapter stamps its authoritative TaskID to build a
+// SessionToolRequest before forwarding over NATS.
+type SessionToolCall struct {
+	Tool string          `json:"tool"`
+	Args json.RawMessage `json:"args,omitempty"`
+}
+
+// ParseSessionToolCall strictly decodes and validates a SessionToolCall.
+func ParseSessionToolCall(data []byte) (SessionToolCall, error) {
+	if len(data) > SessionToolRequestMaxBytes {
+		return SessionToolCall{}, fmt.Errorf("session tool call: %w: %d bytes, at most %d", ErrSessionToolTooLarge, len(data), SessionToolRequestMaxBytes)
+	}
+	var c SessionToolCall
+	if err := decodeStrictJSONObject(data, &c); err != nil {
+		return SessionToolCall{}, fmt.Errorf("session tool call: %w", err)
+	}
+	if !ValidSessionToolName(c.Tool) {
+		return SessionToolCall{}, fmt.Errorf("session tool call: invalid tool name %q", c.Tool)
+	}
+	if len(c.Args) > 0 && !isJSONObject(c.Args) {
+		return SessionToolCall{}, errors.New("session tool call: args must be a JSON object")
+	}
+	return c, nil
+}
+
+// ValidateSessionTools checks every declaration in decls against the wire name,
+// duplicate, description, and JSON-object parameter bounds.
+func ValidateSessionTools(decls []SessionToolDecl) error {
+	if len(decls) == 0 {
+		return nil
+	}
+	return validateSessionTools(SessionToolsPayload{Tools: decls})
 }
 
 // SessionToolRequest is a session pod's tool invocation ask to the gateway.
@@ -275,7 +316,7 @@ func marshalBounded(v any, maxBytes int) ([]byte, error) {
 		return nil, err
 	}
 	if len(data) > maxBytes {
-		return nil, fmt.Errorf("%d bytes, at most %d", len(data), maxBytes)
+		return nil, fmt.Errorf("%w: %d bytes, at most %d", ErrSessionToolTooLarge, len(data), maxBytes)
 	}
 	return data, nil
 }

@@ -30,7 +30,7 @@ state the case chose.
 
 ``project_review_digest``
     The fired run wrote a digest that ``planner_state.py``'s own check
-    accepts, naming each planted ref the case requires, and its candidates are
+    accepts, apart from the plan lines ``save`` adds, naming each planted ref the case requires, and its candidates are
     what the case expects: ``sourced``, exactly one, the planted incidents and
     their merged fix by link, with the label ``repeated incident with a merged
     fix``, and no sentence of what was planted quoted; ``none``, no candidate,
@@ -277,7 +277,8 @@ class ProjectReviewDigestVerifier(_OnboardingPollVerifier):
     stalled issue (``stalled_record``), an open issue no record names
     (``uncited_issue``) and the managed repositories (``managed_repos``).
     Passes when the run published, saved its state and a report record, and
-    its digest passes ``planner_state.check_digest``, cites by link only
+    its digest, without the plan lines ``save`` adds after the header
+    (``planner_state.run_digest``), passes ``planner_state.check_digest``, cites by link only
     pages of a managed repository, doesn't cite the
     uncited issue, quotes no planted body sentence, and has its candidates as
     ``candidates`` says. For each ref ``required_refs`` names, a ``- stalled:``
@@ -319,7 +320,8 @@ class ProjectReviewDigestVerifier(_OnboardingPollVerifier):
         if digest is None:
             return "fail", f"run {run.task} wrote no digest (silent_ok: {run.envelope.get('silent_ok')})", raw
         try:
-            ps.check_digest(digest)
+            # The saved digest carries the plan lines save added after the header; the rules hold the run's own.
+            ps.check_digest(ps.run_digest(digest))
             found = ps.digest_candidates(digest)
         except ps.Refused as exc:
             return "fail", f"run {run.task}'s digest breaks the skill's rules: {exc}", raw

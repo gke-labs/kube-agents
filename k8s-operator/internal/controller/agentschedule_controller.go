@@ -285,6 +285,7 @@ type ScheduleTaskStopper interface {
 // The skip reasons and run outcomes the metrics carry.
 const (
 	agentScheduleSkipSuspended           = "suspended"
+	agentScheduleSkipIdleHeld            = "idle_held"
 	agentScheduleSkipAlreadyRunning      = "already_running"
 	agentScheduleSkipMissedWindow        = "missed_window"
 	agentScheduleSkipGatewayUnavailable  = "gateway_unavailable"
@@ -884,6 +885,13 @@ func (r *AgentScheduleReconciler) fire(ctx context.Context, sched *agentv1alpha1
 			st.NextScheduleTime = ptrTime(cronSched.Next(now))
 		case st.ActiveTaskID != "" || st.PendingSlot != nil:
 			r.skip(pass, sched, agentScheduleSkipAlreadyRunning, &st.SkipCounts.AlreadyRunning)
+			st.NextScheduleTime = ptrTime(cronSched.Next(now))
+		case idleHold(sched, agent, now) != "":
+			// Nobody has written to the install for a while: the slot doesn't
+			// run, as profile-cron-tick's idle policy held it on Hermes
+			// (agentschedule_idle_hold.go). Checked at each slot, so a person
+			// writing releases the next.
+			r.skip(pass, sched, agentScheduleSkipIdleHeld, &st.SkipCounts.IdleHeld)
 			st.NextScheduleTime = ptrTime(cronSched.Next(now))
 		default:
 			slot := next
