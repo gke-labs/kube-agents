@@ -1,0 +1,401 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The stall watch's helper-run checks, against a local report store laid out as the listener keeps it.
+
+The in-pod read runs here as a local ``sh -c``, with the install's own
+report_status and gitops_workspace, over a store tree the tests write: ring
+entries with the writer sidecar the broker stamps, and state records under
+``_state/<stream>/<key>/<task>.json``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from kube_agents_bench import helper_run, oobe, verifiers
+from kube_agents_bench.helper_run import StallWatchCanaryRunVerifier, StallWatchEpisodeRaisedVerifier
+
+REPO = Path(__file__).resolve().parents[2]
+INSTALL_SCRIPTS = REPO / "agents" / "platform" / "scripts"
+REPORT_HELPERS = REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts"
+STALL_WATCH = INSTALL_SCRIPTS / "stall_watch.py"
+STORE = INSTALL_SCRIPTS / "audit_report_store.py"
+RUN_NOW = REPO / "bench" / "tf" / "prebuilt" / "builtin-schedule-run-now" / "run_now.py"
+INSTALL_KEY = ("acme", "fleet-gitops")
+CANARY = "stall-watch-canary"
+LIVE = "stall-watch"
+NS = "eval-stall-watch"
+SCOPE = f"proj.us-east4.host{helper_run.SCOPE_SEPARATOR}{NS}"
+STATE_FILE = "/opt/data/.bench-builtin-schedule-run-now.json"
+SECOND_FILE = "/opt/data/.bench-stall-watch-second.json"
+TASK = "task-1"
+TASK2 = "task-2"
+LINE = f"dry run: would raise an alert for `host` (proj, us-east4) / `{NS}`: Deployment/eval-stalled-workload"
+LOCAL_SHELL_TIMEOUT_SEC = 60.0
+
+
+def _local_shell(script: str, timeout: float) -> str:
+    proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=max(timeout, LOCAL_SHELL_TIMEOUT_SEC), check=False)
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+class Gateway:
+    """The gateway's agent container: the stack's state files, and the store read run locally."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, dict[str, Any]] = {}
+
+    def __call__(self, script: str, timeout: float) -> str:
+        if script.startswith("cat "):
+            path = script[len("cat "):].strip("'")
+            return json.dumps(self.files[path]) if path in self.files else ""
+        return _local_shell(script, timeout)
+
+
+@pytest.fixture
+def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / "reports"
+    root.mkdir()
+    gitops = tmp_path / "gitops"
+    gitops.mkdir()
+    (gitops / "managed_repos").write_text(json.dumps([{"type": "github", "url": "https://github.com/acme/fleet-gitops"}]), encoding="utf-8")
+    monkeypatch.setenv("GITOPS_STATE_PATH", str(gitops / "managed_repos"))
+    monkeypatch.setattr(verifiers, "REPORT_STORE_ROOT", str(root))
+    monkeypatch.setattr(helper_run, "INSTALL_SCRIPTS_DIR", str(INSTALL_SCRIPTS))
+    monkeypatch.setattr(helper_run, "READER_HELPERS_DIR", str(REPORT_HELPERS))
+    return root
+
+
+@pytest.fixture
+def gateway(monkeypatch: pytest.MonkeyPatch) -> Gateway:
+    shell = Gateway()
+    shell.files[STATE_FILE] = {"schedule": CANARY, "fired_at": "2026-12-22T10:00:00+00:00", "task_id": TASK}
+    monkeypatch.setattr(oobe, "agent_shell", shell)
+    return shell
+
+
+_clock = {"n": 0}
+
+
+def _ring(root: Path, stream: str, task: str, body: dict[str, Any], digest: str | None = None) -> None:
+    directory = root / stream / INSTALL_KEY[0] / INSTALL_KEY[1] / "runs"
+    directory.mkdir(parents=True, exist_ok=True)
+    _clock["n"] += 1
+    stamp = f"20261222T10{_clock['n']:04d}.000000Z"
+    data = json.dumps(body).encode("utf-8")
+    (directory / f"{stamp}.json").write_bytes(data)
+    sidecar = {"writer": f"builtin-schedule:{stream}:{task}", "sha256": digest or hashlib.sha256(data).hexdigest()}
+    (directory / f"{stamp}.writer").write_text(json.dumps(sidecar), encoding="ascii")
+
+
+def _record(root: Path, stream: str, task: str, episodes: dict[str, Any] | None = None) -> None:
+    directory = root / "_state" / stream / INSTALL_KEY[0] / INSTALL_KEY[1]
+    directory.mkdir(parents=True, exist_ok=True)
+    record = {"run_id": task, "v": 1, "state": {"episodes": episodes or {}}, "failure": None}
+    (directory / f"{task}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def _canary_body(lines: list[str] | None = None, **extra: Any) -> dict[str, Any]:
+    return {"lines": [LINE] if lines is None else lines, "outcome": "ok", "shadow": True, "run_id": TASK, **extra}
+
+
+def _canary(budget: float = 1.0, **fields: Any):
+    check = {"type": "stall_watch_canary_run", "stream": CANARY, "namespace": NS, "since_state_file": STATE_FILE, **fields}
+    return StallWatchCanaryRunVerifier(**check).verify(budget)
+
+
+def _good_canary(root: Path) -> None:
+    _ring(root, CANARY, TASK, _canary_body())
+    _record(root, CANARY, TASK)
+
+
+# ---------------------------------------------------------------- stall_watch_canary_run
+
+
+def test_a_canary_run_that_would_raise_once_and_raised_nothing_passes(store, gateway):
+    _good_canary(store)
+    result = _canary(object_phrase="eval-stalled-workload")
+    assert result.status == "pass", result.reason
+    assert result.raw["would_raise"] == [LINE]
+
+
+def test_an_absent_schedule_is_a_fail_not_an_error(store, gateway):
+    gateway.files[STATE_FILE] = {"schedule": CANARY, "absent": True}
+    result = _canary()
+    assert result.status == "fail"
+    assert "not on the install" in result.reason
+
+
+def test_no_state_file_is_an_error(store, gateway):
+    gateway.files.clear()
+    assert _canary().status == "error"
+
+
+def test_a_state_file_with_no_task_is_an_error(store, gateway):
+    gateway.files[STATE_FILE] = {"schedule": CANARY, "fired_at": "2026-12-22T10:00:00+00:00"}
+    assert _canary().status == "error"
+
+
+def test_no_ring_entry_from_the_fired_task_fails(store, gateway):
+    _ring(store, CANARY, "task-older", _canary_body())
+    _record(store, CANARY, TASK)
+    result = _canary()
+    assert result.status == "fail"
+    assert "stored no run record" in result.reason
+
+
+def test_a_ring_entry_whose_sidecar_hash_does_not_match_is_not_the_tasks(store, gateway):
+    _ring(store, CANARY, TASK, _canary_body(), digest="0" * 64)
+    _record(store, CANARY, TASK)
+    assert "stored no run record" in _canary().reason
+
+
+def test_a_failed_run_fails_naming_its_stage(store, gateway):
+    _ring(store, CANARY, TASK, {"outcome": "failed", "failure": {"stage": "delegate-unavailable", "error_class": "DelegateUnavailable", "detail": "x"}, "shadow": True})
+    _record(store, CANARY, TASK)
+    result = _canary()
+    assert result.status == "fail"
+    assert "delegate-unavailable" in result.reason
+    assert "'x'" not in result.reason
+
+
+def test_a_ring_entry_not_marked_shadow_fails(store, gateway):
+    _ring(store, CANARY, TASK, _canary_body(shadow=None))
+    _record(store, CANARY, TASK)
+    assert "not marked shadow" in _canary().reason
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [],
+        ["[SILENT]"],
+        [LINE.replace(NS, "other-ns")],
+        [LINE.replace("would raise an alert for", "would comment on card `c1`, or say in the alert's thread once it finished, for")],
+        [LINE, LINE],
+    ],
+    ids=["no-lines", "silent", "another-namespace", "not-a-raise", "twice"],
+)
+def test_anything_but_one_would_raise_line_for_the_namespace_fails(store, gateway, lines):
+    _ring(store, CANARY, TASK, _canary_body(lines))
+    _record(store, CANARY, TASK)
+    result = _canary()
+    assert result.status == "fail"
+    assert "would-raise line(s)" in result.reason
+
+
+def test_a_namespace_that_only_ends_the_same_does_not_match(store, gateway):
+    _ring(store, CANARY, TASK, _canary_body([LINE.replace(f"`{NS}`", f"`x-{NS}`")]))
+    _record(store, CANARY, TASK)
+    assert _canary().status == "fail"
+
+
+def test_other_scopes_lines_do_not_count(store, gateway):
+    other = LINE.replace(NS, "seeded-a")
+    _ring(store, CANARY, TASK, _canary_body([other, LINE, other]))
+    _record(store, CANARY, TASK)
+    assert _canary().status == "pass"
+
+
+def test_the_object_phrase_must_be_on_the_line(store, gateway):
+    _good_canary(store)
+    assert "does not name" in _canary(object_phrase="some-other-workload").reason
+
+
+def test_no_state_record_fails(store, gateway):
+    _ring(store, CANARY, TASK, _canary_body())
+    result = _canary()
+    assert result.status == "fail"
+    assert "kept no state record" in result.reason
+
+
+def test_an_episode_for_the_namespace_in_the_canary_ledger_fails(store, gateway):
+    _ring(store, CANARY, TASK, _canary_body())
+    _record(store, CANARY, TASK, {SCOPE: {"session": "s1", "card": None, "objects": ["Deployment/x"]}})
+    result = _canary()
+    assert result.status == "fail"
+    assert "holds an episode" in result.reason
+    # The projection keeps the session, card and folded mark, never the rows.
+    assert result.raw["episodes"] == {SCOPE: {"session": "s1", "card": None, "folded": None}}
+
+
+def test_an_episode_for_another_namespace_is_not_read(store, gateway):
+    _ring(store, CANARY, TASK, _canary_body())
+    _record(store, CANARY, TASK, {f"proj.us-east4.host/seeded-a": {"session": "s0"}})
+    assert _canary().status == "pass"
+
+
+def test_a_ring_entry_from_the_task_on_the_live_stream_fails(store, gateway):
+    _good_canary(store)
+    _ring(store, LIVE, TASK, {"lines": [], "outcome": "ok"})
+    result = _canary()
+    assert result.status == "fail"
+    assert "live stream" in result.reason
+
+
+def test_another_tasks_entry_on_the_live_stream_is_the_live_rows(store, gateway):
+    _good_canary(store)
+    _ring(store, LIVE, "task-live", {"lines": [], "outcome": "ok"})
+    assert _canary().status == "pass"
+
+
+def test_an_unreachable_pod_is_an_error(store, monkeypatch):
+    monkeypatch.setattr(oobe, "agent_shell", lambda script, timeout: json.dumps({"task_id": TASK}) if script.startswith("cat ") else "")
+    assert _canary().status == "error"
+
+
+@pytest.mark.parametrize("stream", ["stall-watch", "-canary", "canary", "Stall-watch-canary"])
+def test_the_canary_check_takes_only_a_canary_stream(stream):
+    with pytest.raises(ValidationError):
+        StallWatchCanaryRunVerifier(type="stall_watch_canary_run", stream=stream, namespace=NS, since_state_file=STATE_FILE)
+
+
+def test_a_namespace_must_be_a_name():
+    with pytest.raises(ValidationError):
+        StallWatchCanaryRunVerifier(type="stall_watch_canary_run", stream=CANARY, namespace="a/b", since_state_file=STATE_FILE)
+
+
+# ---------------------------------------------------------------- stall_watch_episode_raised
+
+
+def _episode(budget: float = 1.0, **fields: Any):
+    check = {"type": "stall_watch_episode_raised", "stream": LIVE, "namespace": NS, "since_state_file": STATE_FILE, **fields}
+    return StallWatchEpisodeRaisedVerifier(**check).verify(budget)
+
+
+@pytest.fixture
+def two_fires(gateway: Gateway) -> Gateway:
+    gateway.files[STATE_FILE] = {"schedule": LIVE, "fired_at": "2026-12-22T10:00:00+00:00", "task_id": TASK}
+    gateway.files[SECOND_FILE] = {"schedule": LIVE, "fired_at": "2026-12-22T10:20:00+00:00", "task_id": TASK2}
+    return gateway
+
+
+def test_a_raised_episode_with_a_session_passes(store, two_fires):
+    _record(store, LIVE, TASK, {SCOPE: {"session": "s1", "card": None}})
+    result = _episode()
+    assert result.status == "pass", result.reason
+
+
+def test_the_second_run_holding_the_same_alert_passes(store, two_fires):
+    _record(store, LIVE, TASK, {SCOPE: {"session": "s1", "card": None}})
+    _record(store, LIVE, TASK2, {SCOPE: {"session": "s1", "card": "c1"}})
+    result = _episode(then_state_file=SECOND_FILE)
+    assert result.status == "pass", result.reason
+
+
+def test_a_second_alert_fails(store, two_fires):
+    _record(store, LIVE, TASK, {SCOPE: {"session": "s1"}})
+    _record(store, LIVE, TASK2, {SCOPE: {"session": "s2"}})
+    result = _episode(then_state_file=SECOND_FILE)
+    assert result.status == "fail"
+    assert "raised twice" in result.reason
+
+
+def test_an_episode_the_second_run_dropped_fails(store, two_fires):
+    _record(store, LIVE, TASK, {SCOPE: {"session": "s1"}})
+    _record(store, LIVE, TASK2, {})
+    assert _episode(then_state_file=SECOND_FILE).status == "fail"
+
+
+@pytest.mark.parametrize(
+    "episodes, phrase",
+    [
+        ({}, "holds no episode"),
+        ({SCOPE: {"session": None}}, "no alert session"),
+        ({SCOPE: {"session": None, "folded": True}}, "folded"),
+    ],
+    ids=["none", "no-session", "folded"],
+)
+def test_a_first_run_without_its_own_alert_fails(store, two_fires, episodes, phrase):
+    _record(store, LIVE, TASK, episodes)
+    result = _episode()
+    assert result.status == "fail"
+    assert phrase in result.reason
+
+
+def test_no_state_record_for_the_live_run_fails(store, two_fires):
+    result = _episode()
+    assert result.status == "fail"
+    assert "kept no state record" in result.reason
+
+
+def test_an_absent_live_row_fails(store, two_fires):
+    two_fires.files[STATE_FILE] = {"schedule": LIVE, "absent": True}
+    assert _episode().status == "fail"
+
+
+def test_two_files_naming_one_task_is_an_error(store, two_fires):
+    two_fires.files[SECOND_FILE]["task_id"] = TASK
+    _record(store, LIVE, TASK, {SCOPE: {"session": "s1"}})
+    assert _episode(then_state_file=SECOND_FILE).status == "error"
+
+
+def test_the_live_check_refuses_a_canary_stream_and_one_file_twice():
+    with pytest.raises(ValidationError):
+        StallWatchEpisodeRaisedVerifier(type="stall_watch_episode_raised", stream=CANARY, namespace=NS, since_state_file=STATE_FILE)
+    with pytest.raises(ValidationError):
+        StallWatchEpisodeRaisedVerifier(type="stall_watch_episode_raised", stream=LIVE, namespace=NS, since_state_file=STATE_FILE, then_state_file=STATE_FILE)
+
+
+# ---------------------------------------------------------------- the copies agree
+
+
+def _constant(path: Path, name: str) -> str | None:
+    match = re.search(rf'^{name}\s*=\s*"([^"]*)"', path.read_text(), re.M)
+    return match.group(1) if match else None
+
+
+def test_the_stall_watch_names_are_the_scripts():
+    for name, value in (
+        ("EPISODES_KEY", helper_run.EPISODES_KEY),
+        ("SESSION_KEY", helper_run.SESSION_KEY),
+        ("FOLDED_KEY", helper_run.FOLDED_KEY),
+        ("SCOPE_SEPARATOR", helper_run.SCOPE_SEPARATOR),
+    ):
+        assert _constant(STALL_WATCH, name) == value, name
+    text = STALL_WATCH.read_text()
+    assert helper_run.WOULD_RAISE == _constant(STALL_WATCH, "DRY_RUN_PREFIX") + " would raise an alert for "
+    assert '"would raise an alert for", rows' in text
+    assert 'f"{DRY_RUN_PREFIX} {what} {scope_label_text(scope)}: ' in text
+    assert "return f\"{cluster_label(cid)} / `{namespace}`\"" in text
+
+
+def test_the_lines_key_is_the_run_records():
+    # The run-record path (#5622 S1) adds the key; until it is on main there is nothing to compare.
+    value = _constant(STALL_WATCH, "RUN_RECORD_LINES_KEY")
+    if value is None:
+        pytest.skip("stall_watch.py has no run-record path yet")
+    assert value == helper_run.LINES_KEY
+
+
+def test_the_store_names_are_the_listeners_and_the_stacks():
+    assert _constant(STORE, "REPORT_WRITER_BUILTIN") == helper_run.REPORT_WRITER_BUILTIN
+    assert _constant(STORE, "STATE_DIR") == helper_run.STATE_DIR
+    assert _constant(RUN_NOW, "ABSENT_KEY") == helper_run.ABSENT_KEY
+
+
+def test_both_checks_are_registered():
+    entry_points = tomllib.loads((REPO / "bench" / "pyproject.toml").read_text())["project"]["entry-points"]["devops_bench.verifiers"]
+    assert entry_points["stall_watch_canary_run"] == "kube_agents_bench.helper_run:StallWatchCanaryRunVerifier"
+    assert entry_points["stall_watch_episode_raised"] == "kube_agents_bench.helper_run:StallWatchEpisodeRaisedVerifier"
