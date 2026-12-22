@@ -40,11 +40,13 @@ none. Both verifiers hold that rule (`agents/platform/scripts/task_credential.py
 - With no target, a task gets a broker credential only at the `unattended` tier with a trigger.
   That credential reaches the audit-report routes of `REPORT_CREDENTIAL_ROUTES` in
   `credential_proxy.py`, plus the seven version-control read verbs for a schedule the broker's
-  `REPORT_VCS_READ_SCHEDULES` table lists on the task's profile (it ships empty), plus, for a
+  `REPORT_VCS_READ_SCHEDULES` table lists on the task's profile (the compliance audit and the security-patch audit (`security-patch-orchestrator`), each on the fleet-audit profile, ahead of its flip), plus, for a
   built-in run of the `sa-role-watch` script on the `helpers` profile, the broker's three
   sa-role-watch reads (`report_sa_role_watch_permits`, #5622), plus, for a built-in run of the
   `upgrade-readiness-watch` script on the same profile, its two reads
   (`report_upgrade_readiness_watch_permits`), plus, for a built-in run of the
+  `listing-none-watch` script on the same profile, its one read
+  (`report_listing_none_watch_permits`), plus, for a built-in run of the
   `eod-event-watcher-daily-report` script on the same profile, the weekday recap's events
   read (`report_eod_report_permits`, #10605), and no other route. Each other task with no cluster gets no broker
   credential and runs local commands only.

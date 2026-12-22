@@ -459,6 +459,58 @@ func TestNotifyCarriesReplyToOnAConsoleConversation(t *testing.T) {
 	}
 }
 
+// --source rides a card's report as the request's source, and is absent from
+// a report sent without it; it is refused without --report, before anything
+// is sent.
+func TestNotifyCarriesSourceOnACardsReportAlone(t *testing.T) {
+	s := startNotifyServer(t)
+	notifyEnv(t, s.ClientURL())
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	got := make(chan []byte, 4)
+	if _, err := nc.Subscribe(lib.NotifySubjectConsole, func(m *nats.Msg) {
+		got <- m.Data
+		body, _ := json.Marshal(lib.NotifyReply{MessageID: "n-1", ThreadID: "console:tab-1"})
+		_ = m.Respond(body)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"notify", "--platform", "console", "--conversation", "console:tab-1", "--context", "ctx-1",
+		"--reply-to", "task-7", "--report", "--source", lib.IncidentSourceKanbanTriage, "the report"}); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	var req lib.NotifyRequest
+	if err := json.Unmarshal(<-got, &req); err != nil || !req.Report || req.Source != lib.IncidentSourceKanbanTriage {
+		t.Fatalf("request = %+v (%v), want a report with source %q", req, err, lib.IncidentSourceKanbanTriage)
+	}
+	if err := run([]string{"notify", "--platform", "console", "--conversation", "console:tab-1", "--context", "ctx-1",
+		"--reply-to", "task-7", "--report", "the report"}); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	if raw := <-got; strings.Contains(string(raw), `"source"`) {
+		t.Fatalf("a report sent without --source carries a source: %s", raw)
+	}
+	for _, args := range [][]string{
+		{"notify", "--platform", "console", "--conversation", "console:tab-1", "--context", "ctx-1", "--source", lib.IncidentSourceKanbanTriage, "x"},
+		{"notify", "--platform", "slack", "--source", lib.IncidentSourceKanbanTriage, "x"},
+	} {
+		if err := run(args); err == nil || !strings.Contains(err.Error(), "--source goes with --report") {
+			t.Errorf("%v: err = %v, want a --source refusal", args, err)
+		}
+	}
+	select {
+	case raw := <-got:
+		t.Fatalf("a refused --source sent a request: %s", raw)
+	default:
+	}
+}
+
 // An inject conversation's card goes out on chat.notify.inject. Where the
 // agent holds no grant on it, which is every install the operator rendered
 // without its eval flag, the bus refuses the publish and the CLI says so as

@@ -1765,9 +1765,9 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch` or
-`eod-event-watcher-daily-report` whose path isn't the one reserved for that
-script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
+`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch`,
+`listing-none-watch` or `eod-event-watcher-daily-report` whose path isn't the
+one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
 renders for the profile (`profiles.helpers.harness.image.repository` and
@@ -1866,10 +1866,10 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch, upgrade-readiness watch or weekday recap routes, and its
-operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers profile's
-`admissionPolicy` false, so it renders neither `sa-role-watch-canary` nor
-`eod-event-watcher-daily-report-canary`.
+sa-role-watch, upgrade-readiness watch, listing-none watch or weekday recap
+routes, and its operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers
+profile's `admissionPolicy` false, so it renders neither `sa-role-watch-canary`
+nor `eod-event-watcher-daily-report-canary`.
 
 ### Quota preflight
 

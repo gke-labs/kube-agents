@@ -272,7 +272,7 @@ func TestTheNoListingWarningFollowsWhetherTheListingServed(t *testing.T) {
 			g := &Gateway{cfg: &Config{}, log: slog.New(slog.NewTextHandler(logs, nil)), resolvedScope: s}
 			doc := marked(c.refName)
 			// The page build is what warns, on the listing it was served.
-			page := g.buildScopeClustersFor(scopeFrom(t, `{"present":true,"projects":["team-a"]}`), doc, capability.Scope(installScope), time.Now())
+			page := g.buildScopeClustersFor(scopeFrom(t, `{"present":true,"projects":["team-a"]}`), doc, capability.Scope(installScope), g.cfg.DelegationWidthMax, time.Now())
 			if got := strings.Contains(logs.String(), line); got != c.wantWarn {
 				t.Fatalf("warned %v, want %v (page %+v): %s", got, c.wantWarn, page, logs.String())
 			}

@@ -36,7 +36,7 @@
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
 # And templates/helpers-script-paths-admission-policy.yaml, written in the chart: the helpers
-# AgentProfile must keep its sa-role-watch, upgrade-readiness-watch and
+# AgentProfile must keep its sa-role-watch, upgrade-readiness-watch, listing-none-watch and
 # eod-event-watcher-daily-report script entries at the
 # paths reserved for them in the worker image, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
 # repositories this chart renders for it from profiles.helpers and global.imageRegistry (any tag
@@ -2541,7 +2541,7 @@ platformAgent:
     #     role: context           # read-only reference material
     #
     # role is what the agent does with the repository. The list holds up to
-    # 64 entries.
+    # 2,000 entries.
     #   gitops   At most one. Read-write. By default, the fleet audit puts its
     #            ledger issue and its fix pull requests here.
     #   managed  Any number. Read-write, with the same access as the gitops

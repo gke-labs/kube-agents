@@ -2007,10 +2007,11 @@ class ProfileRouteTableTest(unittest.TestCase):
         # on the project of the task, the sa-role-watch reads to that
         # script's report credential (report_sa_role_watch_permits), and the
         # upgrade-readiness watch's reads to its own
-        # (report_upgrade_readiness_watch_permits), the weekday recap's events
-        # read likewise (report_eod_report_permits), and the findings read
-        # routes to the findings read rule (findings_read_permitted); every
-        # other route stays closed to the role.
+        # (report_upgrade_readiness_watch_permits), the listing-none watch's
+        # read to its own (report_listing_none_watch_permits), the weekday
+        # recap's events read likewise (report_eod_report_permits), and the
+        # findings read routes to the findings read rule
+        # (findings_read_permitted); every other route stays closed to the role.
         reached = {
             "/v1/exec",
             credential_proxy.schedule_tool.SCHEDULE_ROUTE,
@@ -2021,6 +2022,7 @@ class ProfileRouteTableTest(unittest.TestCase):
             credential_proxy.API_RELAY_PREFIX,
             credential_proxy.SA_ROLE_WATCH_PREFIX,
             credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
+            credential_proxy.LISTING_NONE_WATCH_PREFIX,
             credential_proxy.EOD_REPORT_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:

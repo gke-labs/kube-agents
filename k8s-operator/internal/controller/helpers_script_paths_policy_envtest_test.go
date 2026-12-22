@@ -60,6 +60,7 @@ const (
 	helpersSaRoleWatchPath       = testSARoleWatchPath // the operator's own pin: the policy must admit it
 	helpersUpgradeReadinessPath  = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
 	helpersEodReportPath         = "/opt/kube-agents/scripts/helpers/eod_report_generator.py"
+	helpersListingNonePath       = "/opt/kube-agents/scripts/helpers/listing_none_watch.py"
 	helpersScriptPathsActivation = 30 * time.Second
 	helpersScriptPathsPoll       = 250 * time.Millisecond
 	helpersTestDigest            = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -128,6 +129,12 @@ func saRoleWatchAt(path string) agentv1alpha1.AgentProfileScript {
 // whose broker routes the same policy pins.
 func upgradeReadinessWatchAt(path string) agentv1alpha1.AgentProfileScript {
 	return agentv1alpha1.AgentProfileScript{Name: "upgrade-readiness-watch", Path: path, TimeoutSeconds: 600}
+}
+
+// listingNoneWatchAt is the listing-none watch's entry (#5622, I-1030),
+// whose broker route the same policy pins.
+func listingNoneWatchAt(path string) agentv1alpha1.AgentProfileScript {
+	return agentv1alpha1.AgentProfileScript{Name: "listing-none-watch", Path: path, TimeoutSeconds: 600}
 }
 
 // eodReportAt is the weekday recap's entry (#10605), whose broker read the
@@ -232,6 +239,13 @@ func helpersPolicyCases(t *testing.T, file string) {
 	} {
 		refusedCreate(pinnedHelpersProfile("helpers", worker, persona, pinned, upgradeReadinessWatchAt(path)), helpersScriptPathRefusal, "upgrade-readiness-watch at "+path)
 	}
+	for _, path := range []string{
+		helpersUpgradeReadinessPath,
+		"/opt/kube-agents/scripts/listing_none_watch.py",
+		helpersListingNonePath + ".bak",
+	} {
+		refusedCreate(pinnedHelpersProfile("helpers", worker, persona, pinned, listingNoneWatchAt(path)), helpersScriptPathRefusal, "listing-none-watch at "+path)
+	}
 	eodPinned := eodReportAt(helpersEodReportPath)
 	for _, path := range []string{
 		repointed,
@@ -257,8 +271,9 @@ func helpersPolicyCases(t *testing.T, file string) {
 		"another profile at any path and image")
 	allowed(admin.Create(ctx, pinnedHelpersProfile("helpers", worker, persona,
 		agentv1alpha1.AgentProfileScript{Name: "stall-watch", Path: repointed, TimeoutSeconds: 60}, pinned,
-		upgradeReadinessWatchAt(helpersUpgradeReadinessPath), eodPinned)),
-		"the chart's shape, the upgrade-readiness watch and the weekday recap at their paths, beside another entry name at any path")
+		upgradeReadinessWatchAt(helpersUpgradeReadinessPath), listingNoneWatchAt(helpersListingNonePath), eodPinned)),
+		"the chart's shape, the upgrade-readiness and listing-none watches and the weekday recap at their paths, beside another entry name at any path")
+
 	// Update.
 	key := client.ObjectKey{Namespace: helpersScriptPathsNamespace, Name: "helpers"}
 	update := func(mutate func(*agentv1alpha1.AgentProfile)) error {

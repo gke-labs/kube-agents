@@ -888,6 +888,17 @@ UPGRADE_READINESS_WATCH_ROUTES = frozenset({
     UPGRADE_READINESS_WATCH_PROJECTS_ROUTE,
     UPGRADE_READINESS_WATCH_VERSIONS_ROUTE,
 })
+# The one read the helpers profile's listing-none watch makes in script mode
+# (#5622, the repo watcher's listing_none sweep): the broker's kept proposal
+# listing, cut to the repositories it cannot list (no listed repository and no
+# proposal rows). The
+# broker answers it from memory and calls no forge. Sent and admitted as the
+# sa-role-watch reads are, for a built-in run of that script on that profile
+# alone (credential_proxy.report_listing_none_watch_permits).
+LISTING_NONE_WATCH_ROUTE_PREFIX = "/v1/helpers/listing-none-watch/"
+LISTING_NONE_WATCH_LISTING_ROUTE = LISTING_NONE_WATCH_ROUTE_PREFIX + "listing"
+LISTING_NONE_WATCH_ROUTES = frozenset({LISTING_NONE_WATCH_LISTING_ROUTE})
+
 # The one read the helpers profile's weekday recap script
 # (eod_report_generator.py) makes in script mode (#10605): a GET of the events
 # ledger, which the broker relays to the findings listener and so to Session
@@ -968,6 +979,12 @@ def _upgrade_readiness_watch_path(path: str) -> bool:
     return path.partition("?")[0] in UPGRADE_READINESS_WATCH_ROUTES
 
 
+def _listing_none_watch_path(path: str) -> bool:
+    # Whole, as the broker matches it (report_listing_none_watch_permits):
+    # the route takes no query, so a path with one goes without the credential.
+    return path in LISTING_NONE_WATCH_ROUTES
+
+
 def _eod_report_path(path: str) -> bool:
     # As _sa_role_watch_path: the path before any query, matched whole.
     return path.partition("?")[0] == EOD_REPORT_EVENTS_ROUTE
@@ -975,7 +992,9 @@ def _eod_report_path(path: str) -> bool:
 
 def _is_report_credential(nats: dict) -> bool:
     # taskcred's ReportOnly, read unverified: a trigger, the report tier and no
-    # repository read (a claims-only credential carries no trigger).
+    # repository read (a claims-only credential carries no trigger). The origin
+    # is unchecked here: only a credential with no target reaches this, and a
+    # migrated credential always names a target.
     return isinstance(nats.get("trigger"), dict) and nats.get("tier") == REPORT_TIER and nats.get("repo_read") is not True
 
 
@@ -997,7 +1016,8 @@ def task_credential_headers(path: str) -> dict[str, str]:
     (UNATTENDED_WRITE_VCS_VERBS), the read routes of the findings queue
     (FINDINGS_READ_ROUTES), the sa-role-watch reads
     (SA_ROLE_WATCH_ROUTES), the upgrade-readiness watch's reads
-    (UPGRADE_READINESS_WATCH_ROUTES) and the weekday recap's events read
+    (UPGRADE_READINESS_WATCH_ROUTES), the listing-none watch's read
+    (LISTING_NONE_WATCH_ROUTES) and the weekday recap's events read
     (EOD_REPORT_EVENTS_ROUTE), the only ones the broker may admit it on
     (the read verbs only for a schedule its table lists; the three write
     verbs not at all today; a findings read, by its design, only for a
@@ -1045,6 +1065,7 @@ def task_credential_headers(path: str) -> dict[str, str]:
                     or _findings_read_path(path)
                     or _sa_role_watch_path(path)
                     or _upgrade_readiness_watch_path(path)
+                    or _listing_none_watch_path(path)
                     or _eod_report_path(path)
                 )
             )

@@ -43,7 +43,8 @@ import (
 //
 // The script gets a cleared environment: the worker's own PATH and HOME and
 // the broker hand-off (all rendered by the operator), plus the task's
-// parameters as KA_PARAM_<NAME> and nothing else from the task; a script
+// parameters as KA_PARAM_<NAME>, and the declared-part files its profile is
+// allowed (declaredfiles.go), and nothing else from the task; a script
 // that may ask for script children also gets its delegate socket and targets
 // file (A2A_DELEGATE_SOCKET and KA_DELEGATE_TARGETS_FILE, scriptdelegate.go),
 // only when every gate there holds. Its stdout,
@@ -614,6 +615,16 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 	if err := a.publishStatusAcked(ctx, lib.StateWorking); err != nil {
 		return done(Result{State: lib.StateFailed}, fmt.Errorf("publish working: %w", err))
 	}
+	// The declared-part files whose scope takes in scripts, built from the
+	// origin envelope alone and written before the script starts, in a
+	// directory of this run's own that goes when the run returns. They are
+	// added to the environment scriptEnv built, an allowlist that carries no
+	// declared name of its own. Each entry only for its own profiles.
+	declEnv, closeDeclared := openDeclaredFiles(declaredFiles, origin, declaredScript, a.cfg.Profile, a.log)
+	defer closeDeclared()
+	run := *sr
+	run.env = append(slices.Clone(sr.env), declEnv...)
+	sr = &run
 	start := time.Now()
 	// The delegate socket and its directory are up before the script starts
 	// and gone before its terminal, however it ends; the deferred end covers
