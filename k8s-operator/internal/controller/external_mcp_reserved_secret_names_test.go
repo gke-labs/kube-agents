@@ -69,7 +69,7 @@ var operatorSecretWriters = map[string][]string{
 // that package's tests hold its name to the form
 // (cronmigrate's TestTheOriginalsSecretIsAnOperatorSecretName).
 var operatorSecretWritersElsewhere = map[string]string{
-	"<name>-hermes-cron-originals-<profile-hash>": "cronmigrate.clientCreator.KeepOriginal",
+	"<name>-hermes-cron-originals-<profilehash>": "cronmigrate.clientCreator.KeepOriginal",
 }
 
 // The rule of an external MCP server's credentialsRef and the rule of the
@@ -85,24 +85,24 @@ func TestTheCredentialsRefRuleRefusesTheSecretNamesTheOperatorBuilds(t *testing.
 	for _, agentName := range []string{"test-agent", "a", strings.Repeat("a", 60)} {
 		agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: agentName, Namespace: "default"}}
 		names := map[string]string{
-			"<name>-a2a-nats-creds":                       a2aCredsSecretName(agent),
-			"<name>-a2a-nats-config":                      a2aNATSConfigSecretName(agent),
-			"<name>-a2a-callout-keys":                     a2aCalloutKeysName(agent),
-			"<name>-a2a-nats-tls":                         agentv1alpha1.A2ANATSTLSSecretName(agentName),
-			"<name>-a2a-nats-ca":                          agentv1alpha1.A2ANATSCASecretName(agentName),
-			"<name>-a2a-task-signing-key":                 a2aTaskSigningKeyName(agent),
-			"<name>-a2a-session-signing-key":              a2aSessionSigningKeyName(agent),
-			"<name>-a2a-cap-signing-key":                  a2aCapSigningKeyName(agent),
-			"<name>-inference-key-<class>":                inferenceKeySecretName(agent, "agent"),
-			"litellm-caller-keys":                         callerKeysSecretName,
-			"<name>-a2a-mcp-token":                        a2aMCPAccessName(agent),
-			"<name>-a2a-inject":                           a2aInjectName(agent),
-			"<name>-a2a-door":                             a2aDoorName(agent),
-			"<name>-kube-proxy-tls":                       kubeProxyTLSSecretName(agent),
-			"<name>-credential-proxy-control":             credentialProxyControlSecretName(agent),
-			"<name>-profile-identities":                   profileIdentitiesSecretName(agent),
-			"<name>-bus-run-<run>":                        busMigrationRunSecret(agent, "20261207t0101"),
-			"<name>-hermes-cron-originals-<profile-hash>": agentv1alpha1.HermesCronOriginalsSecretName(agentName, "ops"),
+			"<name>-a2a-nats-creds":                      a2aCredsSecretName(agent),
+			"<name>-a2a-nats-config":                     a2aNATSConfigSecretName(agent),
+			"<name>-a2a-callout-keys":                    a2aCalloutKeysName(agent),
+			"<name>-a2a-nats-tls":                        agentv1alpha1.A2ANATSTLSSecretName(agentName),
+			"<name>-a2a-nats-ca":                         agentv1alpha1.A2ANATSCASecretName(agentName),
+			"<name>-a2a-task-signing-key":                a2aTaskSigningKeyName(agent),
+			"<name>-a2a-session-signing-key":             a2aSessionSigningKeyName(agent),
+			"<name>-a2a-cap-signing-key":                 a2aCapSigningKeyName(agent),
+			"<name>-inference-key-<class>":               inferenceKeySecretName(agent, "agent"),
+			"litellm-caller-keys":                        callerKeysSecretName,
+			"<name>-a2a-mcp-token":                       a2aMCPAccessName(agent),
+			"<name>-a2a-inject":                          a2aInjectName(agent),
+			"<name>-a2a-door":                            a2aDoorName(agent),
+			"<name>-kube-proxy-tls":                      kubeProxyTLSSecretName(agent),
+			"<name>-credential-proxy-control":            credentialProxyControlSecretName(agent),
+			"<name>-profile-identities":                  profileIdentitiesSecretName(agent),
+			"<name>-bus-run-<run>":                       busMigrationRunSecret(agent, "20261207t0101"),
+			"<name>-hermes-cron-originals-<profilehash>": agentv1alpha1.HermesCronOriginalsSecretName(agentName, "ops"),
 		}
 		for _, form := range forms {
 			name, ok := names[form.Form]

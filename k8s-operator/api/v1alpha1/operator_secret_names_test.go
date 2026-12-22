@@ -50,7 +50,7 @@ func TestOperatorSecretNameFormsIsTheListOfTheForms(t *testing.T) {
 		{"<name>-credential-proxy-control", false},
 		{"<name>-profile-identities", false},
 		{"<name>-bus-run-<run>", false},
-		{"<name>-hermes-cron-originals-<profile-hash>", false},
+		{"<name>-hermes-cron-originals-<profilehash>", false},
 	}
 	var got []row
 	for _, form := range OperatorSecretNameForms() {
@@ -77,7 +77,7 @@ func TestEachOperatorSecretNameHasOneFormOfTheList(t *testing.T) {
 			CredentialProxyControlSecretName(agent):               "<name>-credential-proxy-control",
 			ProfileIdentitiesSecretName(agent):                    "<name>-profile-identities",
 			agent + BusRunSecretInfix + "20261207t0101":           "<name>-bus-run-<run>",
-			agent + HermesCronOriginalsSecretInfix + "a92c36e66a": "<name>-hermes-cron-originals-<profile-hash>",
+			agent + HermesCronOriginalsSecretInfix + "a92c36e66a": "<name>-hermes-cron-originals-<profilehash>",
 		}
 		for _, name := range A2ACredentialSecretNames(agent) {
 			names[name] = "<name>" + strings.TrimPrefix(name, agent)

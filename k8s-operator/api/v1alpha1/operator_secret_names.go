@@ -59,7 +59,7 @@ const (
 	operatorSecretNameRun   = "<run>"
 	// operatorSecretNameProfileHash stands for a profile's name hash behind
 	// the cron originals infix.
-	operatorSecretNameProfileHash = "<profile-hash>"
+	operatorSecretNameProfileHash = "<profilehash>"
 )
 
 // operatorSecretNameKind says how a name form is made.
