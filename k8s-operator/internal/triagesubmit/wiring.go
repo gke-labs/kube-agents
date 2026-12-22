@@ -128,17 +128,24 @@ func viewPiece(r rune) string {
 // replaceSpans replaces every match of t in s's token view with t.with: each
 // match covers the characters its view bytes came from, and any characters
 // right after it whose pieces are empty and that are not whitespace (so a
-// line break or tab after a token keeps its place). A whitespace character
-// the view drops reads as one space in it. Everything else in s
+// line break or tab after a token keeps its place). Everything else in s
 // comes back byte for byte.
 func replaceSpans(t promptToken, s string) string {
+	return replaceSpansReading(t, s, false)
+}
+
+// replaceSpansReading is replaceSpans with a dropped whitespace character
+// read as nothing (wsAsSpace false) or as one space (true). bluntFoldedWith
+// runs both: one catches a token a dropped whitespace character splits, the
+// other a token whose own pattern needs whitespace there.
+func replaceSpansReading(t promptToken, s string, wsAsSpace bool) string {
 	var view strings.Builder
 	var owner []int  // view byte -> index into starts
 	var starts []int // byte offset of each character of s
 	var empty []bool // whether that character's piece is empty, and it is not whitespace
 	for i, r := range s {
 		piece := viewPiece(r)
-		if piece == "" && isPySpace(r) {
+		if piece == "" && wsAsSpace && isPySpace(r) {
 			// A dropped whitespace character (a tab, a line break, NEL)
 			// reads as one space, so a token pattern's whitespace part
 			// still matches across it, folded or marked or not.
@@ -201,7 +208,8 @@ func bluntFolded(s string) string { return bluntFoldedWith(promptTokens, s) }
 func bluntFoldedWith(tokens []promptToken, s string) string {
 	for _, t := range tokens {
 		s = replaceRaw(t, s)
-		s = replaceSpans(t, s)
+		s = replaceSpansReading(t, s, false)
+		s = replaceSpansReading(t, s, true)
 	}
 	return s
 }

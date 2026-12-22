@@ -293,6 +293,16 @@ func TestAWhitespaceShapedTokenIsBluntedWhateverItsSeparator(t *testing.T) {
 			}
 		}
 	}
+	// A token split by a whitespace character the view drops is still a
+	// token to a reader that drops it.
+	for _, sep := range []string{"\t", "\x1c", "\x1f", "\u0085"} {
+		in := "x <|z" + sep + "q|> y"
+		var b strings.Builder
+		quoteWith(placeholderTokens, &b, in, 1000)
+		if strings.Contains(strings.ToUpper(independentView(b.String())), "<|ZQ|>") {
+			t.Errorf("%+q: Quote left %+q", in, b.String())
+		}
+	}
 	for _, in := range []string{"line1 <|zq|>\n\n\tline2", "line1 <|z\u0301q|>\n\n\tline2", "line1 <|zq|>\u0301\n\n\tline2"} {
 		var b strings.Builder
 		quoteWith(placeholderTokens, &b, in, 1000)
