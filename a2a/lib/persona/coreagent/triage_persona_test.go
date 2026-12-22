@@ -104,8 +104,10 @@ func TestTheTriagePersonaIsTheClusterPersonasSkillsAndTools(t *testing.T) {
 }
 
 // The instructions state the red lines a triage run holds, the target check
-// the cluster persona pins, and the default of each report parameter, which
-// is the conservative wording.
+// the cluster persona pins, the default of each report parameter, and the
+// rule that nothing opens a pull request before an apply reply: the whole
+// open_pull_request row and the To authorize sentence are pinned, and no
+// other line may promise a pull request opened without one.
 func TestTheTriagePersonaStatesItsRedLinesAndDefaults(t *testing.T) {
 	text := load(t, triagePersonaDir).Instructions
 	norm := normalizeMarkdown(text)
@@ -125,6 +127,8 @@ func TestTheTriagePersonaStatesItsRedLinesAndDefaults(t *testing.T) {
 		"report defaults to event":      "| `report`            | `event`, `drift`, `stall` | `event`      |",
 		"open_pull_request is false":    "| `open_pull_request` | `true`, `false`           | `false`      |",
 		"no automatic pull request":     "The `To authorize:` bullet** is the same whatever `open_pull_request` says",
+		"the open_pull_request row":     triageOpenPullRequestRow,
+		"nothing opens a PR unasked":    "Nothing opens a Pull Request without that reply, so never say one is being opened.",
 		"gitops defaults to registered": "| `gitops`            | `registered`, `none`      | `registered` |",
 		"no kanban delivery":            "return the entire report, not a summary of it",
 	} {
@@ -137,6 +141,15 @@ func TestTheTriagePersonaStatesItsRedLinesAndDefaults(t *testing.T) {
 			t.Errorf("instructions.md says %q", banned)
 		}
 	}
+	// No line but the pinned sentence speaks of a pull request opened
+	// without a reply, in any case or spacing.
+	lower := strings.ToLower(strings.Join(strings.Fields(text), " "))
+	lower = strings.Replace(lower, strings.ToLower("Nothing opens a Pull Request without that reply"), "", 1)
+	for _, banned := range []string{"without a reply", "without an apply", "without any reply", "without the reply", "without that reply", "without waiting", "opened without", "opens without", "open without", "automatic pull request", "automatically open", "opens automatically", "opened automatically"} {
+		if strings.Contains(lower, banned) {
+			t.Errorf("instructions.md says %q outside the pinned sentence", banned)
+		}
+	}
 	for _, kind := range triageReportParams["report"] {
 		open := "<!-- triage-format: " + kind + " -->"
 		if strings.Count(text, open) != 1 || strings.Count(text, "<!-- /triage-format: "+kind+" -->") != 1 {
@@ -144,6 +157,11 @@ func TestTheTriagePersonaStatesItsRedLinesAndDefaults(t *testing.T) {
 		}
 	}
 }
+
+// triageOpenPullRequestRow is the whole open_pull_request row of §2's table:
+// every value gets the one To authorize wording, as nothing opens a pull
+// request before an apply reply.
+const triageOpenPullRequestRow = "| `open_pull_request` | `true`, `false`           | `false`      | Nothing yet: every value, `true` included, gets the single `To authorize:` wording (§8), as nothing opens the Pull Request until an `apply` reply. |"
 
 // confirmTargetBlockTriage is the cluster persona's first step with its
 // cross-reference to the command-policy rule renumbered (§3 here).
