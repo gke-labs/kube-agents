@@ -40,9 +40,9 @@ func withRowSettings(tr *triggerRig, edit func(*scheduleView)) {
 // settingsOf is env's scheduleSettings, and whether it carries one.
 func settingsOf(t *testing.T, env *lib.Envelope) (lib.ScheduleSettings, bool) {
 	t.Helper()
-	s, ok, err := lib.ScheduleSettingsOf(messageParts(t, env))
-	if err != nil {
-		t.Fatalf("the submission's settings part: %v", err)
+	s, dropped, ok, err := lib.ScheduleSettingsOf(messageParts(t, env))
+	if err != nil || dropped != nil {
+		t.Fatalf("the submission's settings part: dropped %v, err %v", dropped, err)
 	}
 	return s, ok
 }
@@ -207,9 +207,11 @@ func TestAParentsDelegateRequestCannotCarrySettings(t *testing.T) {
 	}
 }
 
-// The watch reads a built-in row's spec.settings strictly and apart from the
-// rest of the row: a field that doesn't read costs only the settings, never
-// the row; a user schedule's settings are never read.
+// The watch reads a built-in row's spec.settings apart from the rest of the
+// row and section by section: a field that isn't an object costs only the
+// settings, never the row; a known section that doesn't read or breaks its
+// bounds is dropped alone and named, the others kept; a section the gateway
+// doesn't know is ignored; a user schedule's settings are never read.
 func TestTheScheduleWatchReadsABuiltinsSettingsApart(t *testing.T) {
 	spec := func(settings any) map[string]any {
 		s := map[string]any{"schedule": "0 * * * *", "profileRef": map[string]any{"name": "helpers"}, "script": "stall-watch"}
@@ -225,6 +227,7 @@ func TestTheScheduleWatchReadsABuiltinsSettingsApart(t *testing.T) {
 		owners     []any
 		settings   any
 		want       string
+		dropped    []string
 		unreadable bool
 	}{
 		{name: "set", labels: builtin, owners: platformAgentOwner(true),
@@ -234,12 +237,43 @@ func TestTheScheduleWatchReadsABuiltinsSettingsApart(t *testing.T) {
 			settings: map[string]any{"stallWatch": map[string]any{}}, want: `{"stallWatch":{}}`},
 		{name: "none", labels: builtin, owners: platformAgentOwner(true)},
 		{name: "a wrong type", labels: builtin, owners: platformAgentOwner(true),
-			settings: map[string]any{"stallWatch": map[string]any{"kinds": "deployments"}}, unreadable: true},
+			settings: map[string]any{"stallWatch": map[string]any{"kinds": "deployments"}}, dropped: []string{"stallWatch"}},
 		{name: "an unknown field", labels: builtin, owners: platformAgentOwner(true),
-			settings: map[string]any{"stallWatch": map[string]any{"excludeEverything": true}}, unreadable: true},
+			settings: map[string]any{"stallWatch": map[string]any{"excludeEverything": true}}, dropped: []string{"stallWatch"}},
 		{name: "past the bounds", labels: builtin, owners: platformAgentOwner(true),
-			settings: map[string]any{"stallWatch": map[string]any{"kinds": []any{"secrets"}}}, unreadable: true},
+			settings: map[string]any{"stallWatch": map[string]any{"kinds": []any{"secrets"}}}, dropped: []string{"stallWatch"}},
 		{name: "not an object", labels: builtin, owners: platformAgentOwner(true), settings: "all", unreadable: true},
+		{name: "a recap section with the key absent", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"eodEventWatcherDailyReport": map[string]any{}}, want: `{"eodEventWatcherDailyReport":{}}`},
+		{name: "a recap section that excludes nothing", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": []any{}}},
+			want:     `{"eodEventWatcherDailyReport":{"excludeNamespaces":[]}}`},
+		{name: "a recap section with a list", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": []any{"kube-system", "payments"}}},
+			want:     `{"eodEventWatcherDailyReport":{"excludeNamespaces":["kube-system","payments"]}}`},
+		{name: "a recap section with a null list beside a good stallWatch", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"stallWatch": map[string]any{"kinds": []any{"all"}}, "eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": nil}},
+			want:     `{"stallWatch":{"kinds":["all"]}}`, dropped: []string{"eodEventWatcherDailyReport"}},
+		{name: "a recap section past 64 entries beside a good stallWatch", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"stallWatch": map[string]any{"kinds": []any{"all"}}, "eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": anyLabels(lib.EODEventWatcherExcludeNamespacesMax + 1)}},
+			want:     `{"stallWatch":{"kinds":["all"]}}`, dropped: []string{"eodEventWatcherDailyReport"}},
+		{name: "a recap section with a name that isn't a DNS label", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"stallWatch": map[string]any{}, "eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": []any{"Kube_System"}}},
+			want:     `{"stallWatch":{}}`, dropped: []string{"eodEventWatcherDailyReport"}},
+		{name: "a recap section with a 64-char name", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"stallWatch": map[string]any{}, "eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": []any{strings.Repeat("a", 64)}}},
+			want:     `{"stallWatch":{}}`, dropped: []string{"eodEventWatcherDailyReport"}},
+		{name: "a recap section with 64 entries and a 63-char name", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": append(anyLabels(lib.EODEventWatcherExcludeNamespacesMax-1), strings.Repeat("a", 63))}},
+			want:     `{"eodEventWatcherDailyReport":{"excludeNamespaces":` + quotedLabels(append(anyLabels(lib.EODEventWatcherExcludeNamespacesMax-1), strings.Repeat("a", 63))) + `}}`},
+		{name: "a bad stallWatch beside a good recap section", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"stallWatch": map[string]any{"kinds": []any{"secrets"}}, "eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": []any{"payments"}}},
+			want:     `{"eodEventWatcherDailyReport":{"excludeNamespaces":["payments"]}}`, dropped: []string{"stallWatch"}},
+		{name: "an unknown section", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"leewayWatch": map[string]any{"anything": true}, "stallWatch": map[string]any{}},
+			want:     `{"stallWatch":{}}`},
+		{name: "only an unknown section", labels: builtin, owners: platformAgentOwner(true),
+			settings: map[string]any{"leewayWatch": "x"}},
 		{name: "a user schedule", labels: map[string]any{agentScheduleOriginLabel: "user"},
 			settings: map[string]any{"stallWatch": map[string]any{"excludeNamespaces": []any{"payments"}}}},
 	} {
@@ -251,6 +285,9 @@ func TestTheScheduleWatchReadsABuiltinsSettingsApart(t *testing.T) {
 			}
 			if v.SettingsUnreadable != tc.unreadable {
 				t.Fatalf("unreadable = %v, want %v", v.SettingsUnreadable, tc.unreadable)
+			}
+			if fmt.Sprint(v.SettingsDropped) != fmt.Sprint(tc.dropped) || len(v.SettingsDropped) != len(tc.dropped) {
+				t.Fatalf("dropped %v, want %v", v.SettingsDropped, tc.dropped)
 			}
 			got := ""
 			if v.Settings != nil {
@@ -282,7 +319,7 @@ func TestEachSchedulesRecordNamesItsOwnRow(t *testing.T) {
 		if len(parts) == 0 {
 			return ""
 		}
-		s, _, err := lib.ScheduleSettingsOf(parts)
+		s, _, _, err := lib.ScheduleSettingsOf(parts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -368,5 +405,116 @@ func TestAStatusWriteToARowWithSettingsLeavesItsStampAlone(t *testing.T) {
 	src.mu.Unlock()
 	if !got.Equal(first) {
 		t.Fatalf("a status write restamped the row: %v, was %v", got, first)
+	}
+}
+
+// anyLabels is n distinct DNS labels as a row's list holds them.
+func anyLabels(n int) []any {
+	out := make([]any, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("ns-%03d", i)
+	}
+	return out
+}
+
+func quotedLabels(list []any) string {
+	raw, _ := json.Marshal(list)
+	return string(raw)
+}
+
+// A row's known section that doesn't read is left off its run alone and
+// logged by name, no value: the run carries the sections that read. A row
+// whose only known section doesn't read carries no part.
+func TestARunCarriesTheSectionsOfItsRowThatRead(t *testing.T) {
+	builtin := map[string]any{agentScheduleOriginLabel: "builtin"}
+	for _, tc := range []struct {
+		name     string
+		settings map[string]any
+		want     string
+		dropped  string
+	}{
+		{name: "a bad recap section", settings: map[string]any{"stallWatch": map[string]any{"excludeNamespaces": []any{"payments"}},
+			"eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": []any{"Secret_NS"}}},
+			want: `{"v":1,"settings":{"stallWatch":{"excludeNamespaces":["payments"]}}}`, dropped: "eodEventWatcherDailyReport"},
+		{name: "a bad stallWatch", settings: map[string]any{"stallWatch": map[string]any{"kinds": []any{"secrets"}},
+			"eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": []any{}}},
+			want: `{"v":1,"settings":{"eodEventWatcherDailyReport":{"excludeNamespaces":[]}}}`, dropped: "stallWatch"},
+		{name: "an unknown section", settings: map[string]any{"leewayWatch": map[string]any{"payments": true}, "stallWatch": map[string]any{}},
+			want: `{"v":1,"settings":{"stallWatch":{}}}`},
+		{name: "only a bad section", settings: map[string]any{"eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": nil}},
+			dropped: "eodEventWatcherDailyReport"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := map[string]any{"schedule": "0 * * * *", "profileRef": map[string]any{"name": "helpers"}, "script": "stall-watch", "settings": tc.settings}
+			v, ok := scheduleViewOf(agentScheduleUnstructured("stall-watch", builtin, platformAgentOwner(true), spec))
+			if !ok {
+				t.Fatal("the row didn't read")
+			}
+			logs := &lockedBuffer{}
+			g := &Gateway{cfg: &Config{Namespace: "kubeagents-system"}, schedules: settledSource(v), log: slog.New(slog.NewTextHandler(logs, nil))}
+			rec := &SessionRecord{Key: triggerConversationKey(lib.TriggerSourceSchedule, lib.ScheduleRef{Namespace: "kubeagents-system", Name: "stall-watch"})}
+			parts := g.scheduleSettingsParts(rec, "task-1", "corr-1")
+			got := ""
+			if len(parts) > 0 {
+				s, dropped, _, err := lib.ScheduleSettingsOf(parts)
+				if err != nil || dropped != nil {
+					t.Fatalf("the part didn't read whole: dropped %v err %v", dropped, err)
+				}
+				raw, _ := json.Marshal(s)
+				got = string(raw)
+			}
+			if got != tc.want {
+				t.Fatalf("the run carries %q, want %q", got, tc.want)
+			}
+			out := logs.String()
+			if tc.dropped == "" {
+				if strings.Contains(out, "doesn't read") {
+					t.Fatalf("a drop was logged: %s", out)
+				}
+				return
+			}
+			if !strings.Contains(out, "a section of the schedule's settings doesn't read") || !strings.Contains(out, "section="+tc.dropped) {
+				t.Fatalf("the drop isn't logged by name:\n%s", out)
+			}
+			if strings.Contains(out, "Secret_NS") || strings.Contains(out, "secrets") || strings.Contains(out, "payments") {
+				t.Fatalf("the log quotes a value: %s", out)
+			}
+		})
+	}
+}
+
+// Both sections at their bounds' worst case, read from a row, make a part:
+// the producer never omits one the CRD allows for size.
+func TestARowWithBothSectionsAtTheirMaximumMakesAPart(t *testing.T) {
+	ns := make([]any, lib.StallWatchExcludeNamespacesMax)
+	for i := range ns {
+		ns[i] = fmt.Sprintf("n%0*d", lib.StallWatchNamespaceMaxLen-1, i)
+	}
+	kinds := make([]any, lib.StallWatchKindsMax)
+	for i := range kinds {
+		k := fmt.Sprintf("k%02d.", i)
+		kinds[i] = k + strings.Repeat("a", lib.StallWatchKindMaxLen-len(k))
+	}
+	eod := make([]any, lib.EODEventWatcherExcludeNamespacesMax)
+	for i := range eod {
+		eod[i] = fmt.Sprintf("e%0*d", lib.EODEventWatcherNamespaceMaxLen-1, i)
+	}
+	spec := map[string]any{"schedule": "0 * * * *", "profileRef": map[string]any{"name": "helpers"}, "script": "stall-watch",
+		"settings": map[string]any{
+			"stallWatch":                 map[string]any{"excludeNamespaces": ns, "kinds": kinds, "minStallAgeMinutes": int64(lib.StallWatchMinStallAgeMax)},
+			"eodEventWatcherDailyReport": map[string]any{"excludeNamespaces": eod},
+		}}
+	v, ok := scheduleViewOf(agentScheduleUnstructured("stall-watch", map[string]any{agentScheduleOriginLabel: "builtin"}, platformAgentOwner(true), spec))
+	if !ok || v.Settings == nil || v.SettingsDropped != nil || v.Settings.StallWatch == nil || v.Settings.EODEventWatcherDailyReport == nil {
+		t.Fatalf("the row's settings didn't read whole: dropped %v", v.SettingsDropped)
+	}
+	g := &Gateway{cfg: &Config{Namespace: "kubeagents-system"}, schedules: settledSource(v), log: slog.New(slog.DiscardHandler)}
+	rec := &SessionRecord{Key: triggerConversationKey(lib.TriggerSourceSchedule, lib.ScheduleRef{Namespace: "kubeagents-system", Name: "stall-watch"})}
+	parts := g.scheduleSettingsParts(rec, "task-1", "corr-1")
+	if len(parts) != 1 {
+		t.Fatalf("the worst case made no part (%d bytes)", scheduleSettingsSize(*v.Settings))
+	}
+	if n := scheduleSettingsSize(*v.Settings); n > lib.ScheduleSettingsMaxBytes {
+		t.Fatalf("the worst case is %d bytes", n)
 	}
 }

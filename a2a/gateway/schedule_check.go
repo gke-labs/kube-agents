@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -107,11 +106,15 @@ type scheduleView struct {
 	// flight (the annotation may have moved on since it was claimed).
 	RunNowTokens []string
 	// Settings is a built-in's spec.settings, the install's settings for its
-	// helper (#10787), nil when the row has none or a user schedule carries
-	// one. SettingsUnreadable says the row has a settings field that doesn't
-	// read as settings or breaks their bounds: its runs then carry none, and
-	// the script fails visibly, rather than the whole row reading as absent.
+	// helper (#10787), read section by section: nil when the row has none, a
+	// user schedule carries some, or no section the gateway knows reads.
+	// SettingsDropped names each known section that doesn't read or breaks
+	// its bounds, left out of Settings while the others are kept; a section
+	// the gateway doesn't know is ignored. SettingsUnreadable says the field
+	// itself isn't a settings object: its runs then carry none, and the
+	// script fails visibly, rather than the whole row reading as absent.
 	Settings           *lib.ScheduleSettingsSections
+	SettingsDropped    []string
 	SettingsUnreadable bool
 }
 
@@ -430,7 +433,7 @@ func scheduleViewOf(u *unstructured.Unstructured) (scheduleView, bool) {
 		v.RunNowTokens = append(v.RunNowTokens, p.RunNow)
 	}
 	if v.Builtin {
-		v.Settings, v.SettingsUnreadable = scheduleSettingsOfRow(u)
+		v.Settings, v.SettingsDropped, v.SettingsUnreadable = scheduleSettingsOfRow(u)
 	}
 	return v, true
 }
@@ -450,31 +453,32 @@ func scheduleViewFingerprint(readable bool, v scheduleView) string {
 }
 
 // scheduleSettingsOfRow reads u's spec.settings apart from the rest of the
-// row, strictly and within the part's bounds, so a settings field that doesn't
-// read costs only the settings: nil and false with none, nil and true with one
-// that doesn't read.
-func scheduleSettingsOfRow(u *unstructured.Unstructured) (*lib.ScheduleSettingsSections, bool) {
+// row, section by section as the worker reads the part
+// (lib.ScheduleSettingsSectionsOf): each known section strictly and within
+// its bounds, dropped alone and named when it doesn't read; a section the
+// gateway doesn't know is ignored. So a settings field that doesn't read costs
+// only the settings, and a section only itself: nil sections with none read,
+// and unreadable true only when the field isn't a settings object.
+func scheduleSettingsOfRow(u *unstructured.Unstructured) (*lib.ScheduleSettingsSections, []string, bool) {
 	raw, found, err := unstructured.NestedFieldNoCopy(u.Object, "spec", "settings")
 	if err != nil {
-		return nil, true
+		return nil, nil, true
 	}
 	if !found || raw == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	data, err := json.Marshal(raw)
 	if err != nil {
-		return nil, true
+		return nil, nil, true
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	var sections lib.ScheduleSettingsSections
-	if err := dec.Decode(&sections); err != nil {
-		return nil, true
+	sections, dropped, err := lib.ScheduleSettingsSectionsOf(data)
+	if err != nil {
+		return nil, nil, true
 	}
-	if lib.ValidateScheduleSettings(lib.ScheduleSettings{V: lib.ScheduleSettingsVersion, Settings: sections}) != nil {
-		return nil, true
+	if sections == (lib.ScheduleSettingsSections{}) {
+		return nil, dropped, false
 	}
-	return &sections, false
+	return &sections, dropped, false
 }
 
 // controlledByAPlatformAgent says refs name a PlatformAgent as controller.
