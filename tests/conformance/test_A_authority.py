@@ -14814,6 +14814,92 @@ class A3ATriageSubmissionIsHeldToTheScriptRunItNames(unittest.TestCase):
         self.assertLess(check.index("if task.State != lib.StateCompleted {"), check.index("lib.TriageRequestsOf("))
 
 
+class A3EachTriggerSubmitSourceHasItsOneWriter(unittest.TestCase):
+    """The trigger ingress names a run's source from the subject it arrived
+    on (`a2a.trigger.<source>.submit`), so each source's submit subject must
+    have the one writer the source names (#5617, #10779).
+
+    The operator is the schedule source and the gateway the triage source,
+    each behind its own switch; nobody publishes the submit wildcard, which
+    would let one principal submit as every source. Both switched grants are
+    `if`-guarded appends the task-plane reader cannot see, so this reads them
+    as statements, and reads every rendered identity map besides.
+    """
+
+    _MAPS = "a2a/authcallout/testdata"
+    _WATCHERS = "k8s-operator/internal/controller/platformagent_triage_watchers.go"
+    _W = A3TheTaskPlaneSubjectSaysWhoWroteIt
+
+    def _code(self) -> str:
+        return A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn._without_comments(h.text("a2a_identities"))
+
+    def test_A3_only_the_operator_and_the_gateway_publish_a_trigger_submit_each_for_its_own_source(self) -> None:
+        code = self._code()
+        uses = {
+            name: len(re.findall(rf"\b{name}\b", code))
+            for name in ("a2aTriggerScheduleSubmit", "a2aTriggerTriageSubmit", "a2aTriggerSubmitWildcard")
+        }
+        self.assertEqual(
+            uses, {"a2aTriggerScheduleSubmit": 2, "a2aTriggerTriageSubmit": 2, "a2aTriggerSubmitWildcard": 2},
+            "a trigger submit subject is named somewhere other than its constant and its one grant",
+        )
+        operator = " ".join(h.go_function_body(code, "operatorIdentity").split())
+        self.assertIn(
+            "if a2aAgentSchedulesEnabled() { id.publish = append(id.publish, a2aTriggerScheduleSubmit, "
+            "a2aTriggerScheduleStatus, a2aTriggerScheduleStop)",
+            operator,
+            "the operator's schedule submit is no longer its own grant behind the schedules switch",
+        )
+        gateway = " ".join(h.go_function_body(code, "gatewayIdentity").split())
+        self.assertIn(
+            "if triageWatcherSubmitEnabled(agent) { id.publish = append(id.publish, a2aTriggerTriageSubmit) }",
+            gateway,
+            "the gateway's triage submit is no longer one subject behind the watchers' submit switch",
+        )
+        self.assertNotIn("a2aTriggerScheduleSubmit", gateway, "the gateway publishes the schedule source's submit")
+        subscribe = gateway[gateway.index("subscribe: []string{"):]
+        subscribe = subscribe[: subscribe.index("}")]
+        self.assertIn("a2aTriggerSubmitWildcard", subscribe, "the gateway no longer reads every source's submits")
+        spelled = re.findall(r'\w+\s*=\s*"a2a\.trigger\.(?:[^"]*submit"|"\s*\+\s*\w+\s*\+\s*"\.submit")', code)
+        self.assertEqual(
+            sorted(" ".join(s.split()) for s in spelled),
+            [
+                'a2aTriggerScheduleSubmit = "a2a.trigger." + triggerScheduleSource + ".submit"',
+                'a2aTriggerSubmitWildcard = "a2a.trigger.*.submit"',
+                'a2aTriggerTriageSubmit = "a2a.trigger." + triageGatewaySource + ".submit"',
+            ],
+            "a trigger submit subject is spelled somewhere other than its three constants",
+        )
+        self.assertNotRegex(
+            re.sub(r'\w+\s*=\s*"a2a\.trigger\.[^\n]*', "", code), r'"a2a\.trigger\.',
+            "a trigger subject is spelled as a literal outside its constants",
+        )
+        watchers = (h.REPO_ROOT / self._WATCHERS).read_text(encoding="utf-8")
+        self.assertRegex(watchers, r'\n\ttriageGatewaySource\s+= "triage"\n', "the gateway's trigger source is not `triage`")
+
+    def test_A3_every_rendered_map_and_the_served_config_hold_each_submit_to_its_writer(self) -> None:
+        probes = {
+            "a2a.trigger.schedule.submit": {"operator"},
+            "a2a.trigger.triage.submit": {"gateway"},
+            "a2a.trigger.zz-unlisted.submit": set(),
+        }
+        readings = {"rendered-nats.conf": self._W._conf_publish_grants()}
+        maps = sorted((h.REPO_ROOT / self._MAPS).glob("rendered-identity-map*.json"))
+        self.assertTrue(maps, "no rendered identity map to read")
+        for path in maps:
+            reading = {}
+            for entry in json.loads(path.read_text(encoding="utf-8"))["identities"]:
+                reading.setdefault(entry["user"], []).extend((entry.get("grants") or {}).get("publish") or [])
+            readings[path.name] = reading
+        triage_seen = False
+        for where, reading in readings.items():
+            for probe, allowed in probes.items():
+                writers = {u for u, grants in reading.items() if any(self._W._subject_matches(g, probe) for g in grants)}
+                self.assertLessEqual(writers, allowed, f"{where}: {sorted(writers)} publish {probe}")
+                triage_seen |= probe == "a2a.trigger.triage.submit" and writers == {"gateway"}
+        self.assertTrue(triage_seen, "no rendered map holds the gateway's triage submit, so this row reads nothing of it")
+
+
 class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
     """The web console server's bus principal (#9208) asks and nothing else.
 

@@ -6664,6 +6664,53 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_origin_check_holds_each_of_its_parts",
         "admit the submission with its own prompt in place of the episode's",
     ),
+    # The trigger submit writer set (#10779): the operator holds the
+    # schedule source's submit, the gateway the triage source's, nobody the
+    # wildcard.
+    Mutation(
+        "A3-trigger-gateway-triage-grant-widened-to-every-source",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\tid.publish = append(id.publish, a2aTriggerTriageSubmit)\n",
+         "\t\tid.publish = append(id.publish, a2aTriggerSubmitWildcard)\n"),
+        "test_A3_only_the_operator_and_the_gateway_publish_a_trigger_submit_each_for_its_own_source",
+        "grant the gateway the submit wildcard instead of the triage source's "
+        "subject -- it could then submit as the schedule source, or any other",
+    ),
+    Mutation(
+        "A3-trigger-gateway-takes-the-schedule-submit",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\tid.publish = append(id.publish, a2aTriggerTriageSubmit)\n",
+         "\t\tid.publish = append(id.publish, a2aTriggerTriageSubmit, a2aTriggerScheduleSubmit)\n"),
+        "test_A3_only_the_operator_and_the_gateway_publish_a_trigger_submit_each_for_its_own_source",
+        "give the gateway the schedule source's submit beside the triage one -- "
+        "a second writer on the operator's source",
+    ),
+    Mutation(
+        "A3-trigger-gateway-triage-grant-off-the-switch",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\tif triageWatcherSubmitEnabled(agent) {\n\t\tid.publish = append(id.publish, a2aTriggerTriageSubmit)\n",
+         "\tif true {\n\t\tid.publish = append(id.publish, a2aTriggerTriageSubmit)\n"),
+        "test_A3_only_the_operator_and_the_gateway_publish_a_trigger_submit_each_for_its_own_source",
+        "render the gateway's triage submit on every install, not only where "
+        "the watchers' submit switch admits the triage kind",
+    ),
+    Mutation(
+        "A3-trigger-triage-subject-constant-widened",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('a2aTriggerTriageSubmit = "a2a.trigger." + triageGatewaySource + ".submit"',
+         'a2aTriggerTriageSubmit = "a2a.trigger.*.submit"'),
+        "test_A3_only_the_operator_and_the_gateway_publish_a_trigger_submit_each_for_its_own_source",
+        "spell the gateway's triage subject as the wildcard under the same "
+        "constant name, so the grant statement reads unchanged",
+    ),
+    Mutation(
+        "A3-trigger-rendered-map-gateway-holds-the-wildcard",
+        "a2a/authcallout/testdata/rendered-identity-map-triage-watchers.json",
+        ('"a2a.trigger.triage.submit"', '"a2a.trigger.*.submit"'),
+        "test_A3_every_rendered_map_and_the_served_config_hold_each_submit_to_its_writer",
+        "a rendered identity map whose gateway entry holds every source's "
+        "submit, as a regenerated map would after a widened grant",
+    ),
     # ---- B. The write path ----------------------------------------------
     Mutation(
         "B1-read-only-verbs",
