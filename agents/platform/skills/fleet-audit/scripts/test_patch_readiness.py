@@ -5849,6 +5849,27 @@ class MergeClusterSetTest(SplitCase):
         self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
         self.assertNotIn('"_', json.dumps(merged))
 
+    def test_a_set_naming_an_excluded_cluster_still_equals_the_sweep(self):
+        """The gateway names lag in alpha's excluded when exclude.clusters
+        drops it; the sweep run with that exclusion drops it too
+        (`declared_scope.drop_excluded`), so the merge takes the set as
+        covering alpha (excluded_ok) and equals that sweep whole."""
+        lag = "alpha/us-central1/lag"
+        exclude = pr.fleet_scope_args.format_cluster_ref(*lag.split("/"))
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None, exclude)
+        sweep = self.sweep()
+        self.assertNotIn(lag, by_target(sweep))
+        doc = self.document()
+        doc["projects"][0]["clusters"] = [["us-east1", "quiet"]]
+        doc["projects"][0]["excluded"] = [["us-central1", "lag"]]
+        cs = self.loaded(doc)
+        self.assertFalse(cs.status("alpha").complete, "a project-level reader is refused")
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(self.fleet.results(), cluster_set=cs)
+        self.assertEqual(by_target(merged), by_target(sweep))
+        self.assertEqual(undated(merged), undated(sweep))
+        self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
+
     def test_an_out_of_scope_listed_cluster_counts_as_present(self):
         """fresh is PROVISIONING: its child's record is good and says out of
         scope, as the sweep's row does, and the sweep's 3.3 just leaves it

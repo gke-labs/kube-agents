@@ -3903,7 +3903,11 @@ def _fleet_claims_reason(entries: list[dict], run_projects: frozenset[str], cs, 
         if entry.get("outcome") in RECORD_OUTCOMES:
             _, location, name = entry["name"].split(QUALIFIED_TARGET_SEPARATOR)
             present.setdefault(entry["project"], []).append((location, name))
-    ok, why = cs.covers_all(present, projects=run_projects, now=now)
+    # excluded_ok: the sweep drops exclude.clusters from its listing before
+    # it reads anything (`declared_scope.drop_excluded`), and so does this
+    # merge, so a project the set lists complete but for its excluded
+    # clusters is the whole of what the sweep would judge.
+    ok, why = cs.covers_all(present, projects=run_projects, now=now, excluded_ok=True)
     return "" if ok else why
 
 
