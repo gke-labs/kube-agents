@@ -8676,6 +8676,14 @@ def main(argv: list[str] | None = None) -> int:
     cluster_set.add_argument(parser)
     parser.add_argument("--project-reads", action="store_true", help="with --cluster-record, on exactly one child per project: also read the project's disks, addresses, load balancers, registries and their traffic, and the recommender at the cluster's location")
     args = parser.parse_args(argv)
+    # argparse keeps a repeated flag's last value, so a parent that pastes
+    # collector_args (which name its exclusions) and also appends an empty
+    # --scope-exclude-clusters= would erase them. A repeat states nothing
+    # reliable, so it counts as unstated below.
+    exclusions_repeated = sum(
+        1 for a in (sys.argv[1:] if argv is None else argv)
+        if a == "--scope-exclude-clusters" or a.startswith("--scope-exclude-clusters=")
+    ) > 1
     if args.cluster_record and not (args.project and args.location and args.cluster):
         parser.error("--cluster-record needs --project, --location and --cluster")
     if (args.location or args.cluster or args.project_reads) and not args.cluster_record:
@@ -8726,7 +8734,7 @@ def main(argv: list[str] | None = None) -> int:
         }
     elif args.merge_records:
         cs = None
-        if args.cluster_set is not None and args.scope_exclude_clusters is None:
+        if args.cluster_set is not None and (args.scope_exclude_clusters is None or exclusions_repeated):
             # argparse leaves the flag None only when it was not passed; an
             # explicit empty value ("") states that the install excludes none.
             log(f"WARNING: {CLUSTER_SET_EXCLUSIONS_UNSTATED_WARNING}")

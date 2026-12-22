@@ -11497,6 +11497,17 @@ class ClusterSetMergeTest(unittest.TestCase):
         self.assertNotIn("checks_unevaluated", entry_of(got, "project/beta"))
         self.assertEqual(self.abandoned(got), set())
 
+    def test_a_repeated_exclusions_flag_reads_as_unstated(self):
+        """argparse keeps a repeated flag's last value, so a pasted list of
+        exclusions followed by an empty one would erase them: a repeat is no
+        statement, and the set isn't used."""
+        bodies, flags, env = self.excluded_c2()
+        unset, _ = self.cli(bodies)
+        got, err = self.cli(bodies, *flags, "--scope-exclude-clusters", "acme/us-central1-a/c2", "--scope-exclude-clusters=", env=env)
+        self.assertIn("WARNING", err)
+        self.assertEqual(got, unset)
+        self.assertEqual(self.abandoned(got), set())
+
     def test_the_cluster_set_goes_with_the_merge_only(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
             fw.main(["--project", "acme", "--cluster-set", "/scratch/x.json"])
