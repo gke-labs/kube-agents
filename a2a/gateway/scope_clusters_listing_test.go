@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,7 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,8 +51,10 @@ func listingGzip(t *testing.T, clusters map[string]resolvedClusters) ([]byte, st
 	return buf.Bytes(), hex.EncodeToString(sum[:])
 }
 
-// listingDoc is an ok document whose own map lists "doc-cluster" in team-a,
-// pointing (when sha is set) at the listing ConfigMap for this run.
+// listingDoc is an ok document pointing (when sha is set) at the listing
+// ConfigMap for this run. Its Clusters field already lists "doc-cluster" in
+// team-a, so a path that serves anything but the verified listing ConfigMap's
+// bytes shows up as that cluster (#10680).
 func listingDoc(t *testing.T, refName, refAt, sha string) *resolvedScope {
 	t.Helper()
 	own, err := json.Marshal(map[string]resolvedClusters{"team-a": {At: listingTestResolveAt, Clusters: [][]string{{"us-east1", "doc-cluster"}}}})
@@ -81,7 +86,7 @@ func clusterNames(listing map[string]resolvedClusters, project string) []string 
 
 // TestTheListingConfigMapServesWhenItsBytesMatchThePointer (#9662): a
 // document pointing at the listing ConfigMap for this run, whose bytes match
-// the digest, is read from there, not from the document's own map.
+// the digest, is read from there.
 func TestTheListingConfigMapServesWhenItsBytesMatchThePointer(t *testing.T) {
 	t.Parallel()
 	data, sha := listingGzip(t, map[string]resolvedClusters{"team-a": {At: listingTestResolveAt, Clusters: [][]string{{"us-east1", "listed-a"}, {"us-east1", "listed-b"}}}})
@@ -126,18 +131,19 @@ func TestAVerifiedListingIsNotFetchedAgainForTheSameDigest(t *testing.T) {
 	}
 	// A new digest is read afresh, and a mismatch is not served from the cache.
 	_, other := listingGzip(t, map[string]resolvedClusters{"team-x": {At: listingTestResolveAt}})
-	listing, _ := s.clustersOf(listingDoc(t, listingTestClusters, listingTestResolveAt, other))
-	if gets != 2 || strings.Join(clusterNames(listing, "team-a"), ",") != "doc-cluster" {
-		t.Fatalf("a new digest: %d reads, team-a %v; want a second read and the document's own map", gets, clusterNames(listing, "team-a"))
+	listing, known := s.clustersOf(listingDoc(t, listingTestClusters, listingTestResolveAt, other))
+	if gets != 2 || known || listing != nil {
+		t.Fatalf("a new digest: %d reads, listing %+v (known %v); want a second read and no listing", gets, listing, known)
 	}
 }
 
-// TestAListingThatCantBeTrustedFallsBackToTheDocumentsMap: a digest that
+// TestAListingThatCantBeTrustedServesNoListing (#10680): a digest that
 // doesn't match, a pointer for another object or another run, no listing
-// name (an older operator), a ConfigMap that isn't there or is forbidden,
-// or bytes that aren't gzip: each serves the document's own map, never an
-// error, and a failed read is logged once per document.
-func TestAListingThatCantBeTrustedFallsBackToTheDocumentsMap(t *testing.T) {
+// name (an older operator), no pointer, a ConfigMap that isn't there or is
+// forbidden, or bytes that aren't gzip: each serves no listing (unknown),
+// never the cluster the document already carries and never an error, and a
+// failed read is logged once per document.
+func TestAListingThatCantBeTrustedServesNoListing(t *testing.T) {
 	t.Parallel()
 	data, sha := listingGzip(t, map[string]resolvedClusters{"team-a": {At: listingTestResolveAt, Clusters: [][]string{{"us-east1", "listed-a"}}}})
 	other, otherSHA := listingGzip(t, map[string]resolvedClusters{"team-x": {At: listingTestResolveAt}})
@@ -176,8 +182,12 @@ func TestAListingThatCantBeTrustedFallsBackToTheDocumentsMap(t *testing.T) {
 				s.clustersName = ""
 			}
 			listing, known := s.clustersOf(c.doc)
-			if !known || strings.Join(clusterNames(listing, "team-a"), ",") != "doc-cluster" {
-				t.Fatalf("listing = %+v (known %v), want the document's own map", listing, known)
+			if known || listing != nil {
+				t.Fatalf("listing = %+v (known %v), want no listing", listing, known)
+			}
+			g := &Gateway{log: s.log, resolvedScope: s}
+			if _, _, listed := g.resolvedClusters(c.doc); listed {
+				t.Fatal("a listing that didn't serve reads as served from the ConfigMap")
 			}
 			// A second read of the same run (a fresh pointer, as the cache's
 			// reload gives) logs no second time.
@@ -193,7 +203,7 @@ func TestAListingThatCantBeTrustedFallsBackToTheDocumentsMap(t *testing.T) {
 
 // TestAListingThatInflatesPastItsBoundIsRefused (#9775 review): bytes whose
 // digest matches but that inflate past scopeClustersMaxBytes are refused and
-// logged, and the document's own map serves. 16 MiB of one byte gzips to
+// logged, and no listing serves. 16 MiB of one byte gzips to
 // some 16 KiB, so the case is cheap to build.
 func TestAListingThatInflatesPastItsBoundIsRefused(t *testing.T) {
 	t.Parallel()
@@ -213,20 +223,20 @@ func TestAListingThatInflatesPastItsBoundIsRefused(t *testing.T) {
 	logs := &lockedBuffer{}
 	s := listingSource(client, logs)
 	listing, known := s.clustersOf(listingDoc(t, listingTestClusters, listingTestResolveAt, hex.EncodeToString(sum[:])))
-	if !known || strings.Join(clusterNames(listing, "team-a"), ",") != "doc-cluster" {
-		t.Fatalf("listing = %+v (known %v), want the document's own map", listing, known)
+	if known || listing != nil {
+		t.Fatalf("listing = %+v (known %v), want no listing", listing, known)
 	}
 	if !strings.Contains(logs.String(), "inflates past its bound") {
 		t.Fatalf("the refusal is not logged: %s", logs.String())
 	}
 }
 
-// TestTheOmittedWarningFollowsWhetherTheListingServed (#9775 review): a
-// document that dropped its own map but points to its listing ConfigMap
-// warns that pages list none only when the listing didn't serve: no listing
-// ConfigMap named, a pointer for another object, or bytes that don't match.
-// When the listing served, it stays quiet.
-func TestTheOmittedWarningFollowsWhetherTheListingServed(t *testing.T) {
+// TestTheNoListingWarningFollowsWhetherTheListingServed (#9775 review,
+// #10680): a document marked as having no listing that still points to a
+// listing ConfigMap warns that pages list none only when the listing didn't
+// serve: no listing ConfigMap named, a pointer for another object, or bytes
+// that don't match. When the listing served, it stays quiet.
+func TestTheNoListingWarningFollowsWhetherTheListingServed(t *testing.T) {
 	t.Parallel()
 	data, sha := listingGzip(t, map[string]resolvedClusters{"team-a": {At: listingTestResolveAt, Clusters: [][]string{{"us-east1", "listed-a"}}}})
 	other, _ := listingGzip(t, map[string]resolvedClusters{"team-x": {At: listingTestResolveAt}})
@@ -236,13 +246,13 @@ func TestTheOmittedWarningFollowsWhetherTheListingServed(t *testing.T) {
 			BinaryData: map[string][]byte{scopeClustersDataKey: b},
 		})
 	}
-	dropped := func(refName string) *resolvedScope {
+	marked := func(refName string) *resolvedScope {
 		doc := listingDoc(t, refName, listingTestResolveAt, sha)
 		doc.Clusters = nil
-		doc.ClustersOmitted = json.RawMessage("3630")
+		doc.ClustersListingOverflow = json.RawMessage("3630")
 		return doc
 	}
-	const line = "resolved scope has no clusters map (omitted for size)"
+	const line = "resolved scope has no cluster listing"
 	for name, c := range map[string]struct {
 		client   *k8sfake.Clientset
 		clusters string
@@ -259,14 +269,117 @@ func TestTheOmittedWarningFollowsWhetherTheListingServed(t *testing.T) {
 			logs := &lockedBuffer{}
 			s := listingSource(c.client, &lockedBuffer{})
 			s.clustersName = c.clusters
-			g := &Gateway{log: slog.New(slog.NewTextHandler(logs, nil)), resolvedScope: s}
-			doc := dropped(c.refName)
-			_, _, listed := g.resolvedClusters(doc)
-			g.warnClustersOmitted(doc, listed)
+			g := &Gateway{cfg: &Config{}, log: slog.New(slog.NewTextHandler(logs, nil)), resolvedScope: s}
+			doc := marked(c.refName)
+			// The page build is what warns, on the listing it was served.
+			page := g.buildScopeClustersFor(scopeFrom(t, `{"present":true,"projects":["team-a"]}`), doc, capability.Scope(installScope), g.cfg.DelegationWidthMax, time.Now())
 			if got := strings.Contains(logs.String(), line); got != c.wantWarn {
-				t.Fatalf("warned %v, want %v (listed %v): %s", got, c.wantWarn, listed, logs.String())
+				t.Fatalf("warned %v, want %v (page %+v): %s", got, c.wantWarn, page, logs.String())
+			}
+			if c.wantWarn != page.Unknown {
+				t.Fatalf("page %+v: unknown %v, want %v", page, page.Unknown, c.wantWarn)
 			}
 		})
+	}
+}
+
+// wireListingSource is a configMapResolvedScope reading raw as the resolved
+// scope document and, when listing is set, the listing ConfigMap's bytes.
+func wireListingSource(t *testing.T, raw string, listing []byte, logs *lockedBuffer) *configMapResolvedScope {
+	t.Helper()
+	objs := []runtime.Object{&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: listingTestNS, Name: listingTestResolved},
+		Data:       map[string]string{resolvedScopeDataKey: raw},
+	}}
+	if listing != nil {
+		objs = append(objs, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: listingTestNS, Name: listingTestClusters},
+			BinaryData: map[string][]byte{scopeClustersDataKey: listing},
+		})
+	}
+	return listingSource(k8sfake.NewSimpleClientset(objs...), logs)
+}
+
+// wireDocWithOwnMap is an ok wire document whose own `clusters` map lists
+// "doc-cluster" in team-a, as a publisher before #10680 wrote it, with
+// clustersRef when ref is set.
+func wireDocWithOwnMap(ref string) string {
+	raw := `{"v":1,"resolvedAt":"` + listingTestResolveAt + `","memberHash":"sha256:x","state":"ok","excludedProjects":[],` +
+		`"projects":[{"id":"team-a","via":["folders/1"],"outcome":"ok"}],` +
+		`"clusters":{"team-a":{"at":"` + listingTestResolveAt + `","clusters":[["us-east1","doc-cluster"]]}}`
+	if ref != "" {
+		raw += `,"clustersRef":` + ref
+	}
+	return raw + "}"
+}
+
+// TestAWireDocumentsOwnClustersMapIsNotRead (#10680): a document read from
+// the ConfigMap that carries its own `clusters` map and no pointer serves no
+// listing: the map is not decoded at all, so no path can serve it.
+func TestAWireDocumentsOwnClustersMapIsNotRead(t *testing.T) {
+	t.Parallel()
+	logs := &lockedBuffer{}
+	s := wireListingSource(t, wireDocWithOwnMap(""), nil, logs)
+	doc, err := s.load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Clusters) != 0 {
+		t.Fatalf("the wire document's own map was decoded: %s", doc.Clusters)
+	}
+	if listing, known := s.clustersOf(doc); known || listing != nil {
+		t.Fatalf("listing = %+v (known %v), want no listing", listing, known)
+	}
+	g := &Gateway{log: slog.New(slog.DiscardHandler), resolvedScope: s}
+	if listing, known, listed := g.resolvedClusters(doc); known || listed || listing != nil {
+		t.Fatalf("resolvedClusters = %+v (known %v, listed %v), want no listing", listing, known, listed)
+	}
+	if logs.String() != "" {
+		t.Fatalf("no pointer logged a read failure: %s", logs.String())
+	}
+}
+
+// TestAnUnreadableListingDoesNotServeTheWireDocumentsMap (#10680): a wire
+// document with its own `clusters` map and a pointer whose listing can't be
+// read serves no listing, not the document's map, and warns once.
+func TestAnUnreadableListingDoesNotServeTheWireDocumentsMap(t *testing.T) {
+	t.Parallel()
+	_, sha := listingGzip(t, map[string]resolvedClusters{"team-a": {At: listingTestResolveAt, Clusters: [][]string{{"us-east1", "listed-a"}}}})
+	ref := `{"name":"` + listingTestClusters + `","resolvedAt":"` + listingTestResolveAt + `","sha256":"` + sha + `"}`
+	logs := &lockedBuffer{}
+	s := wireListingSource(t, wireDocWithOwnMap(ref), nil, logs) // no listing ConfigMap
+	for range 2 {
+		s.readAt = time.Time{} // a fresh read: a new document pointer for the same run
+		doc, err := s.load(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if listing, known := s.clustersOf(doc); known || listing != nil {
+			t.Fatalf("listing = %+v (known %v), want no listing", listing, known)
+		}
+	}
+	const line = "scope cluster listings unreadable; the listings read as unknown"
+	if n := strings.Count(logs.String(), line); n != 1 {
+		t.Fatalf("warned %d times, want once: %s", n, logs.String())
+	}
+}
+
+// TestADocumentWithBothItsOwnMapAndAPointerServesFromTheListing (#10680): a
+// document as a 0.62.0 publisher wrote it, carrying both its own `clusters`
+// map and a valid pointer, serves the listing ConfigMap's clusters.
+func TestADocumentWithBothItsOwnMapAndAPointerServesFromTheListing(t *testing.T) {
+	t.Parallel()
+	data, sha := listingGzip(t, map[string]resolvedClusters{"team-a": {At: listingTestResolveAt, Clusters: [][]string{{"us-east1", "listed-a"}}}})
+	ref := `{"name":"` + listingTestClusters + `","resolvedAt":"` + listingTestResolveAt + `","sha256":"` + sha + `"}`
+	s := wireListingSource(t, wireDocWithOwnMap(ref), data, &lockedBuffer{})
+	doc, err := s.load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &Gateway{log: slog.New(slog.DiscardHandler), resolvedScope: s}
+	listing, known, listed := g.resolvedClusters(doc)
+	if !known || !listed || strings.Join(clusterNames(listing, "team-a"), ",") != "listed-a" {
+		t.Fatalf("listing = %+v (known %v, listed %v), want the listing ConfigMap's listed-a", listing, known, listed)
 	}
 }
 
@@ -312,4 +425,68 @@ func TestTheGatewayReadsTheListingThePublisherWrites(t *testing.T) {
 	if !known || strings.Join(clusterNames(listing, "team-a"), ",") != "web,api" || len(listing["team-b"].Clusters) != 0 {
 		t.Fatalf("listing = %+v (known %v), want team-a web,api and an empty team-b", listing, known)
 	}
+}
+
+// splitListing is raw, a resolved scope document written with its `clusters`
+// map inline, as the publisher writes it from #10680: the map moved to the
+// listing ConfigMap (listingTestClusters in ns, gzip JSON) and the document
+// pointing there for its run. A document with no map, or an empty one, is
+// returned as it is with no listing ConfigMap, as attach_listing writes none.
+func splitListing(t *testing.T, ns, raw string) (string, *corev1.ConfigMap) {
+	t.Helper()
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return raw, nil // a document that doesn't read is the test's to give
+	}
+	clusters, ok := doc["clusters"]
+	delete(doc, "clusters")
+	var entries map[string]json.RawMessage
+	if !ok || json.Unmarshal(clusters, &entries) != nil || len(entries) == 0 {
+		out, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out), nil
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(clusters); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	var resolvedAt string
+	_ = json.Unmarshal(doc["resolvedAt"], &resolvedAt)
+	ref, err := json.Marshal(map[string]string{"name": listingTestClusters, "resolvedAt": resolvedAt, "sha256": hex.EncodeToString(sum[:])})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc["clustersRef"] = ref
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: listingTestClusters},
+		BinaryData: map[string][]byte{scopeClustersDataKey: buf.Bytes()},
+	}
+}
+
+// armResolvedScope arms g's resolved scope with raw as the document in
+// ConfigMap name in ns, its `clusters` map moved to the listing ConfigMap
+// (splitListing) and that ConfigMap named, as an install from #9662 runs.
+func armResolvedScope(t *testing.T, g *Gateway, ns, name, raw string) {
+	t.Helper()
+	doc, listing := splitListing(t, ns, raw)
+	objs := []runtime.Object{&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		Data:       map[string]string{resolvedScopeDataKey: doc},
+	}}
+	if listing != nil {
+		objs = append(objs, listing)
+	}
+	g.SetResolvedScope(k8sfake.NewSimpleClientset(objs...), ns, name)
+	g.SetScopeClusters(listingTestClusters)
 }

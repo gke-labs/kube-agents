@@ -238,13 +238,13 @@ func TestPageCacheReplaysTheFakesBytes(t *testing.T) {
 
 // A profile with a Pod payload is served padded, and replayed like any other
 // page: the sweep's page of padded Pods, under two callers' selectors, is
-// generated once, and its gzip stays over the 2 MiB an entry of the proxy's
+// generated once, and its gzip stays over the 4 MiB an entry of the proxy's
 // response cache may hold (DefaultCacheMaxEntryBytes in k8s-api-proxy), which
 // is what a sweep on such a profile is run for.
 func TestPageCacheReplaysPaddedPodsOverTheProxysCacheEntrySize(t *testing.T) {
 	const (
-		payloadBytes         = 48 << 10
-		proxyCacheEntryBytes = 2 << 20
+		payloadBytes         = 64 << 10
+		proxyCacheEntryBytes = 4 << 20
 		acceptJSON           = "application/json"
 	)
 	sizes := cacheSizes

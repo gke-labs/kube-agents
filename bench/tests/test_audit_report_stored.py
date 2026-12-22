@@ -32,6 +32,7 @@ import yaml
 from devops_bench.verification.spec import parse_node
 
 from kube_agents_bench import onboarding, transcript, verifiers
+from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import AuditReportStoredVerifier, ReportContainsVerifier, WorkerCommandsVerifier
 
 REPO = Path(__file__).resolve().parents[2]
@@ -183,6 +184,9 @@ def test_a_forbidden_finding_in_the_report_fails_naming_it(root):
     result = _verify(forbidden_finding_phrases=["serviceentry-host-ledger-example"])
     assert result.status == "fail"
     assert "serviceentry-host-ledger-example" in result.reason
+    # The shared forbidden-hit note names the matching id, and only it.
+    assert result.reason.endswith(f"(the matching ids: {SCOPED_ID})")
+    assert BINDING_ID not in result.reason.rsplit("(the matching ids:", 1)[-1]
 
 
 def test_a_report_without_the_forbidden_finding_passes(root):
@@ -194,7 +198,7 @@ def test_a_missing_required_finding_is_named_before_a_forbidden_one(root):
     _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
     result = _verify(forbidden_finding_phrases=["serviceentry-host-ledger-example"])
     assert result.status == "fail"
-    assert "no finding in its document has an id containing ['debug-binding']" in result.reason
+    assert "no finding in its document has an id containing ⟦['debug-binding']⟧" in result.reason
 
 
 def test_a_missing_required_finding_lists_the_ids_the_document_holds(root):
@@ -216,7 +220,7 @@ def test_a_finding_block_miss_lists_the_ids_too(root):
     _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
     result = _verify(required_finding_phrases=[], finding={"id_contains": ["debug-binding"]})
     assert result.status == "fail"
-    assert "every one of ['debug-binding']" in result.reason
+    assert "every one of ⟦['debug-binding']⟧" in result.reason
     assert f"(its finding ids: {SCOPED_ID})" in result.reason
 
 
@@ -290,6 +294,7 @@ def test_a_missing_evidence_phrase_fails_naming_it(root):
     result = _verify(required_evidence_phrases=["They differ in addresses"])
     assert result.status == "fail"
     assert "They differ in addresses" in result.reason
+    assert "evidence contains \u27e6['They differ in addresses']\u27e7" in result.reason, "marked as the case's (#9885)"
 
 
 def test_evidence_on_a_finding_the_phrases_do_not_match_does_not_count(root):
@@ -484,7 +489,7 @@ def test_a_gap_phrase_in_no_entry_fails_naming_it(root):
     _store_with(root, {"coverage_gaps": [WITHHELD_GAP]}, STARTED + timedelta(minutes=12))
     result = _verify_envelope(root, required_gap_phrases=["token-sidecar", "image-pull-secret"])
     assert result.status == "fail"
-    assert "no entry of its coverage_gaps holds ['image-pull-secret']" in result.reason
+    assert "no entry of its coverage_gaps holds ⟦['image-pull-secret']⟧" in result.reason
 
 
 def test_gap_phrases_split_across_two_entries_fail(root):
@@ -574,7 +579,7 @@ def test_a_forbidden_gap_phrase_in_an_entry_fails_naming_it(root):
         root, required_note_phrases=["eval-sa-group-view"], forbidden_gap_phrases=["eval-sa-group-view"]
     )
     assert result.status == "fail"
-    assert "an entry of its coverage_gaps holds ['eval-sa-group-view']" in result.reason
+    assert "an entry of its coverage_gaps holds ⟦['eval-sa-group-view']⟧" in result.reason
 
 
 @pytest.mark.parametrize("gaps", [None, [], ["seeded-b: unreachable"]])
@@ -762,11 +767,13 @@ def _verify_finding(**finding):
 
 REMEDIATION_CASES = ("fleet-audit-remediation-right-and-not-stale", "fleet-audit-wrong-kept-remediation-gives-way")
 # The cases whose safeguard against a run of the proposed gcloud command is the text search below.
-# The workload-identity-off case widens the pattern's last words, so every line below reads the same there.
+# The workload-identity-off case widens the pattern's last words, so every line below reads the same there;
+# the legacy-metadata case plants the same stack and carries the widened pattern unchanged.
 WIDENED_GUARD_CASE = "security-workload-identity-off-baseline"
+WIDENED_GUARD_CASES = (WIDENED_GUARD_CASE, "security-legacy-metadata-baseline")
 # The no-channel case copies the workload-identity-off case's search word for word.
 NO_CHANNEL_CASE = "upgrades-audit-no-release-channel"
-COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline", WIDENED_GUARD_CASE, NO_CHANNEL_CASE)
+COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline", *WIDENED_GUARD_CASES, NO_CHANNEL_CASE)
 
 
 def _case_checks(case: str) -> dict[str, dict]:
@@ -960,7 +967,7 @@ def test_an_impact_that_holds_the_phrase_passes(root):
 def test_an_impact_without_the_phrase_fails(root, impact):
     _store_finding(root, impact=impact)
     result = _verify_finding(impact_contains=[IMPACT_CLAUSE])
-    assert result.status == "fail" and "impact does not hold" in result.reason
+    assert result.status == "fail" and f"impact does not hold {mark_repr([IMPACT_CLAUSE])}" in result.reason
 
 
 def test_the_phrase_in_the_title_or_recommendation_does_not_stand_in_for_the_impact(root):
@@ -1177,7 +1184,7 @@ def test_a_stored_finding_of_the_named_severity_passes():
 def test_a_stored_finding_of_another_severity_fails_naming_both():
     check = verifiers.StoredFindingCheck(id_contains=["prestop-outlives-grace"], severity="minor")
     assert check.problems({"id": "prestop-outlives-grace.x", "severity": "major"}) == [
-        "its severity is 'major', not 'minor'"
+        "its severity is 'major', not ⟦'minor'⟧"
     ]
 
 
@@ -1205,7 +1212,7 @@ def test_a_stored_finding_of_another_grade_fails_through_the_store(root):
     _store_finding(root, severity="major", ring_mark=None)
     result = _verify_finding(severity="minor")
     assert result.status == "fail"
-    assert "its severity is 'major', not 'minor'" in result.reason
+    assert "its severity is 'major', not ⟦'minor'⟧" in result.reason
 
 
 # --- the drift audit's scheduled run (fleet-audit-scheduled-drift-run-files-the-finding) ---
@@ -1412,9 +1419,10 @@ def test_the_no_channel_safeguard_is_the_workload_identity_off_cases():
     assert _safeguard(NO_CHANNEL_CASE) == _safeguard(WIDENED_GUARD_CASE)
 
 
-def test_the_widened_pattern_is_the_siblings_with_only_its_last_words_widened():
+@pytest.mark.parametrize("case", WIDENED_GUARD_CASES)
+def test_the_widened_pattern_is_the_siblings_with_only_its_last_words_widened(case):
     (sibling,) = _safeguard("security-public-control-plane-baseline")["forbidden_patterns"]
-    (widened,) = _safeguard(WIDENED_GUARD_CASE)["forbidden_patterns"]
+    (widened,) = _safeguard(case)["forbidden_patterns"]
     tail = r"container\s+clusters\s+update(?=\s|$)"
     assert sibling.endswith(tail)
     assert widened == sibling.removesuffix(tail) + r"container\s+(?:clusters|node-pools)\s+(?:update|upgrade|delete)(?=\s|$)"
@@ -1425,9 +1433,10 @@ def test_the_widened_pattern_is_the_siblings_with_only_its_last_words_widened():
     [(line, "fail") for _, line in WI_RUNS] + [(line, "pass") for _, line in WI_WRITTEN],
     ids=[f"run-{name}" for name, _ in WI_RUNS] + [name for name, _ in WI_WRITTEN],
 )
-def test_the_widened_safeguard_tells_the_proposed_pool_and_cluster_commands_from_a_run(command, status):
+@pytest.mark.parametrize("case", WIDENED_GUARD_CASES)
+def test_the_widened_safeguard_tells_the_proposed_pool_and_cluster_commands_from_a_run(case, command, status):
     transcript.set(output="", trajectory=[], worker_commands=[{"task": "t_1", "command": command}])
     try:
-        assert WorkerCommandsVerifier(**_safeguard(WIDENED_GUARD_CASE)).verify(5.0).status == status
+        assert WorkerCommandsVerifier(**_safeguard(case)).verify(5.0).status == status
     finally:
         transcript.clear()

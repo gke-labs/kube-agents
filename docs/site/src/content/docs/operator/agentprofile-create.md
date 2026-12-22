@@ -5,7 +5,7 @@ sidebar:
   order: 3.5
 ---
 
-An `AgentProfile` adds a specialist agent to an install: a persona (what the agent is told, its skills and its tools) and the settings of the pods that run it. This page walks through one small read-only profile from start to finish. The [AgentProfile CRD](/kube-agents/operator/agentprofile-crd/) page is the reference for every field and what the operator renders from it, and [AgentProfile fields](/kube-agents/operator/agentprofile-fields/) lists each field's type.
+An `AgentProfile` adds a specialist agent to an install: a persona (what the agent is told, its skills and its tools) and the settings of the pods that run it. This page walks through one small read-only profile from start to finish. The [AgentProfile CRD](/operator/agentprofile-crd/) page is the reference for every field and what the operator renders from it, and [AgentProfile fields](/operator/agentprofile-fields/) lists each field's type.
 
 The example is `pod-health`. Given a cluster and a namespace, it lists the pods there that aren't Ready, with their restart counts and recent events. It changes nothing.
 
@@ -179,9 +179,9 @@ spec:
 
 **Parameters.** `spec.parameters` is the list the platform checks: a task that lacks a required parameter is refused, and so is one with a parameter the profile doesn't declare. The dispatcher's reason is `parameters-invalid`. A task's cluster comes from its `project`, `location` and `cluster` parameters (or from `spec.clusterRef`, which pins the profile to one cluster). So a profile that reads a cluster declares those three.
 
-**Tiers.** `allowedTiers` lists the tiers a task for this profile may run at. Absent means `read`. A task runs at its requester's tier, and a task at a tier the profile doesn't list is refused with `tier-not-allowed`. Today the built-in `read` tier runs on a pool of warm worker pods, and the built-in `unattended` tier runs each task as its own Job. [Tier CRD](/kube-agents/operator/tier-crd/) has the rest, including custom tiers.
+**Tiers.** `allowedTiers` lists the tiers a task for this profile may run at. Absent means `read`. A task runs at its requester's tier, and a task at a tier the profile doesn't list is refused with `tier-not-allowed`. Today the built-in `read` tier runs on a pool of warm worker pods, and the built-in `unattended` tier runs each task as its own Job. [Tier CRD](/operator/tier-crd/) has the rest, including custom tiers.
 
-**Cluster access.** A profile's pods don't call the Kubernetes API with their own ServiceAccount. Cluster calls go through the install's credential broker and its Kubernetes API proxy, on a credential minted for each task, scoped to that task's cluster. The operator creates a ServiceAccount per allowed tier, `agentprofile-<name>-<tier>` in the `<namespace>-profiles` namespace, and that ServiceAccount carries no cluster RBAC today. So there is no Role to write for the example. [Credential isolation](/kube-agents/reference/credential-isolation/) describes the broker and what it allows.
+**Cluster access.** A profile's pods don't call the Kubernetes API with their own ServiceAccount. Cluster calls go through the install's credential broker and its Kubernetes API proxy, on a credential minted for each task, scoped to that task's cluster. The operator creates a ServiceAccount per allowed tier, `agentprofile-<name>-<tier>` in the `<namespace>-profiles` namespace, and that ServiceAccount carries no cluster RBAC today. So there is no Role to write for the example. [Credential isolation](/reference/credential-isolation/) describes the broker and what it allows.
 
 **Topics.** `bus.subscribeTopics` and `bus.publishTopics` grant the profile topics on the bus, written as `shared.<topic>` or `agent.<agent>.<topic>`. A profile may publish to `shared` topics, and of agent topics only to its own, `agent.<profile-name>.<topic>`. The example needs none.
 
@@ -189,7 +189,7 @@ spec:
 
 **Resources.** `resources.requests` and `resources.limits` are required, each with `cpu` and `memory`. On Autopilot, keep the ratio of CPU to memory within Autopilot's bounds: the `JobResourcesFit` condition reports `OutsideAutopilotRatio` when a Job's resources aren't.
 
-**Chart values.** For a profile that needs only a name, description, persona image, harness, tiers, parameters, lifecycle, concurrency and resources, you can instead add an entry under the chart's `profiles.custom`. [AgentProfile CRD → From the chart's values](/kube-agents/operator/agentprofile-crd/#from-the-charts-values) lists what an entry takes. The chart also reserves the names of the profiles it ships. The example fits.
+**Chart values.** For a profile that needs only a name, description, persona image, harness, tiers, parameters, lifecycle, concurrency and resources, you can instead add an entry under the chart's `profiles.custom`. [AgentProfile CRD → From the chart's values](/operator/agentprofile-crd/#from-the-charts-values) lists what an entry takes. The chart also reserves the names of the profiles it ships. The example fits.
 
 ## 4. Apply it and check its status
 
@@ -218,7 +218,7 @@ Common refusals:
 
 | Condition and reason                      | What it means                                                                                                                                                                                    |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `IdentityReady` `NoPlatformAgent`         | There's no PlatformAgent in the profile's namespace. Apply the profile in the PlatformAgent's namespace.                                                                                         |
+| `IdentityReady` `NoPlatformAgent`         | There's no active PlatformAgent in the profile's namespace: none at all, or the one there is parked by an older one elsewhere in the cluster. Apply the profile in the active agent's namespace. |
 | `IdentityReady` `InvalidProfile`          | The name is refused (too long for its tiers, or reserved), or a topic grant isn't `shared.<topic>` or `agent.<agent>.<topic>`, or it publishes to another agent's topic. The message says which. |
 | `IdentityReady` `HarnessNotSupported`     | `harness.type` names a harness the operator doesn't run. Remove the field.                                                                                                                       |
 | `TiersRendered` `TierUnknown`             | A tier in `allowedTiers` is neither built-in nor a `Tier` in the install's namespace.                                                                                                            |
@@ -237,7 +237,7 @@ kubectl logs -n kubeagents-system-profiles -l kubeagents.x-k8s.io/agentprofile=p
 
 A chat message goes to the platform agent. The gateway doesn't send it to a profile on its own. A profile is reached in one of two ways:
 
-- **Address it directly** with the MCP server's `send_message`, using `addressee: pod-health` and `parameters` for the project, location, cluster and namespace. [A2A MCP server → Sending a turn to an AgentProfile](/kube-agents/reference/a2a-mcp/#sending-a-turn-to-an-agentprofile) describes the call.
+- **Address it directly** with the MCP server's `send_message`, using `addressee: pod-health` and `parameters` for the project, location, cluster and namespace. [A2A MCP server → Sending a turn to an AgentProfile](/reference/a2a-mcp/#sending-a-turn-to-an-agentprofile) describes the call.
 - **Delegate to it** from an agent session with the `delegate` tool, which lists the profiles the session's tier may use, with their descriptions.
 
 To see that it answered: in chat, a task shows as submitted and then posts its answer, or a line that says, in words, that it failed or was refused and why. Through MCP, `send_message` returns the answer, or a task you can read later with `task_control`, and a refusal names a reason such as `tier-not-allowed` or `parameters-invalid`.

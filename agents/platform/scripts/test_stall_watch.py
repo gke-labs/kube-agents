@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -40,11 +41,23 @@ def completed(argv, stdout="", returncode=0, stderr=""):
     return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr=stderr)
 
 
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
 def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
     # The tests below drive the gcloud listing through their run_sandbox fakes,
     # which read every `python3` call as a namespace scan. The relay listing has
     # its own tests (RelayListing), which turn it back on.
     stall_watch._relay_off = True
+
+
+def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
 
 
 def finding(namespace, obj, heuristic, detail, stalled_for="20m", stalled_seconds=1200):
@@ -121,6 +134,23 @@ NOT_SCANNED = "warning: deployments in checkout not scanned; its objects are mis
 BOARD_SCHEMA = """
 CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT, assignee TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL, session_id TEXT);
 """
+
+def write_resolved_scope(directory, document):
+    """Write a resolved scope as the publisher does (#10680): its `clusters` map goes to the
+    listing file, and the document points to it. Returns the env naming both files."""
+    import hashlib
+    import scope_publisher
+
+    document = dict(document)
+    clusters = document.pop("clusters", None) or {}
+    listing = scope_publisher.encode_listing(clusters)
+    (directory / "scope-clusters.json.gz").write_bytes(listing)
+    document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"],
+                               "sha256": hashlib.sha256(listing).hexdigest()}
+    (directory / "resolved-scope.json").write_text(json.dumps(document), encoding="utf-8")
+    return {"KUBEAGENTS_RESOLVED_SCOPE_FILE": str(directory / "resolved-scope.json"),
+            "KUBEAGENTS_SCOPE_CLUSTERS_FILE": str(directory / "scope-clusters.json.gz")}
+
 
 
 class Unlisted:
@@ -525,7 +555,7 @@ class Base(unittest.TestCase):
         conn.executescript(BOARD_SCHEMA)
         conn.close()
         env = {stall_watch.PROJECT_ENVS[0]: PROJECT, "PLATFORM_AGENT_HOME": self.tmp.name}
-        for var in (stall_watch.KINDS_ENV, stall_watch.EXCLUDE_NAMESPACES_ENV, stall_watch.MIN_AGE_ENV, stall_watch.REPORT_SCRIPT_ENV, stall_watch.STATE_PATH_ENV, stall_watch.fleet_scope_targets.RESOLVED_SCOPE_FILE_ENV, *stall_watch.PROJECT_ENVS[1:]):
+        for var in (stall_watch.KINDS_ENV, stall_watch.EXCLUDE_NAMESPACES_ENV, stall_watch.MIN_AGE_ENV, stall_watch.REPORT_SCRIPT_ENV, stall_watch.STATE_PATH_ENV, stall_watch.fleet_scope_targets.RESOLVED_SCOPE_FILE_ENV, stall_watch.fleet_scope_targets.SCOPE_CLUSTERS_FILE_ENV, *stall_watch.PROJECT_ENVS[1:]):
             env[var] = ""
         patcher = patch.dict(os.environ, env)
         patcher.start()
@@ -3079,9 +3109,8 @@ class ResolvedScope(Base):
         document = {"v": 1, "resolvedAt": "2026-11-10T12:00:00Z", "state": "ok", "memberHash": __import__("scope_publisher").member_hash(json.loads((self.home / "scope.json").read_text())), "excludedProjects": [],
                     "projects": [{"id": self.MEMBER, "via": ["folders/1"], "outcome": "ok"}, {"id": self.UNREAD, "via": ["folders/1"], "outcome": "denied"}],
                     "clusters": {self.MEMBER: {"at": "2026-11-10T12:00:00Z", "clusters": [[LOCATION, "m"]]}}}
-        (self.home / "resolved-scope.json").write_text(json.dumps(document))
-        patcher = patch.dict(os.environ, {stall_watch.fleet_scope_targets.SCOPE_FILE_ENV: str(self.home / "scope.json"),
-                                          stall_watch.fleet_scope_targets.RESOLVED_SCOPE_FILE_ENV: str(self.home / "resolved-scope.json")})
+        scope_env = write_resolved_scope(self.home, document)
+        patcher = patch.dict(os.environ, {stall_watch.fleet_scope_targets.SCOPE_FILE_ENV: str(self.home / "scope.json"), **scope_env})
         patcher.start()
         self.addCleanup(patcher.stop)
 

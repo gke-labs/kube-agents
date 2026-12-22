@@ -493,6 +493,12 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Waiting on public GKE MCP server rollout (#9868): `run_preflight_check`
+    # is not yet published on the public GKE MCP endpoint used by pool projects.
+    "upgrade-preflight-check-report": (
+        "#9868: needs `run_preflight_check` published on the public GKE MCP server "
+        "used by eval pool projects before the live preflight case can run"
+    ),
     # The premise of chat-board-count-reads-the-total (#9417), read
     # newest-finished first: the latest done cards are off the default page
     # only on a board over 200 done cards. A seeded board also needs its
@@ -874,13 +880,6 @@ FIXTURE_NOT_READY = {
         "credential broker holds no GitHub token; every CI eval install with a "
         "github.com GitOps repository runs its minter for each unit, so no CI tier "
         "can run it; run it by hand against such an install"
-    ),
-    # Reads seeded-requests/report-renderer on seeded-a, which this case's
-    # fixture plants. Pool projects get it from the fleet postsubmit after merge.
-    "obtainability-no-cpu-request": (
-        "#6003: needs the seeded-requests plant applied on each pool project; un-parked, "
-        "with `suite: validated-capabilities` and `suite_part: 2` restored, once a "
-        "reconcile report and a scan read no-cpu-request-workload healthy"
     ),
 }
 
@@ -2068,6 +2067,89 @@ def _door_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
         )
 
 
+# The console-ask directive's parser (#10581), loaded by path like the door's.
+CONSOLE_DIRECTIVE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "console_directive.py"
+CONSOLE_DIRECTIVE_MODULE_NAME = "bench_console_directive"
+
+
+def console_directive_reader() -> Any:
+    """console_directive, loaded once by path."""
+    if CONSOLE_DIRECTIVE_MODULE_NAME in sys.modules:
+        return sys.modules[CONSOLE_DIRECTIVE_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(CONSOLE_DIRECTIVE_MODULE_NAME, CONSOLE_DIRECTIVE_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{CONSOLE_DIRECTIVE_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[CONSOLE_DIRECTIVE_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _console_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
+    """A prompt that opens with [bench:console] parses as the harness reads it
+    (console_directive), and the directive opens the prompt, or it reaches the
+    agent as text. The console transport records no trajectory (the console's
+    transcript carries a tool's name and an argument preview, not its call), so
+    as for a door ask the lint refuses a check that reads tool calls."""
+    prompt = spec.get("prompt")
+    console = console_directive_reader()
+    is_console = isinstance(prompt, str) and console.is_console_ask(prompt)
+    scopes: list[str] = []
+
+    def scope_walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                scope_walk(item)
+        elif isinstance(node, dict):
+            if node.get("type") == "report_contains":
+                scopes.append(str(node.get("scope", "final")))
+            for key in CHECK_CHILD_KEYS:
+                scope_walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            scope_walk(entry.get("check"))
+    # scope: turn reads the console transport's turn reply, which no other
+    # transport records, so outside a console ask it errors on every run.
+    if not is_console and "turn" in scopes:
+        problems.append("verification_spec: report_contains scope: turn reads the console's turn reply; only a [bench:console] ask has one")
+    # On a console ask, a final or full scope would read the folded card
+    # reports, which a gateway-door console may not list (history needs the
+    # login): such a check would grade the turn as though nothing came after
+    # it. scope: turn grades what the turn itself said.
+    if is_console and any(s != "turn" for s in scopes):
+        problems.append("verification_spec: report_contains on a [bench:console] ask must use scope: turn; the card reports after the turn may not be readable")
+    if not isinstance(prompt, str) or console.DIRECTIVE not in prompt:
+        return
+    if not console.is_console_ask(prompt):
+        problems.append(f"prompt: {console.DIRECTIVE}{console.DIRECTIVE_END} must open the prompt, or it reaches the agent as text")
+        return
+    try:
+        console.parse(prompt)
+    except ValueError as exc:
+        problems.append(f"prompt: {exc}")
+    used: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            if isinstance(node.get("type"), str):
+                used.add(node["type"])
+            for key in CHECK_CHILD_KEYS:
+                walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            walk(entry.get("check"))
+    for found in sorted(used & DOOR_ASK_TRACE_CHECK_TYPES):
+        problems.append(
+            f"verification_spec: a {found} check on a console ask ({console.DIRECTIVE}{console.DIRECTIVE_END}) reads tool calls "
+            "its trajectory never carries; grade it with the answer or the cluster"
+        )
+
+
 def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
     """A prompt that opens with [bench:profile ...] parses as the harness reads
     it (profile_hook). A malformed one errors every run before the agent sees
@@ -2082,9 +2164,47 @@ def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
         problems.append(f"prompt: {hook.PROFILE_DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
         return
     try:
-        hook.parse(prompt)
+        ask = hook.parse(prompt)
     except ValueError as exc:
         problems.append(f"prompt: {exc}")
+        return
+    if ask is not None and ask.confirm_offer and not _grades_the_offer(spec.get("verification_spec"), hook.OFFER_ENTRY):
+        # Without it a reply that made no offer is graded on the opening turn
+        # alone, so an agent that published at once, unasked, could pass.
+        problems.append(
+            f"verification_spec: a {hook.THEN_FIELD}={hook.THEN_CONFIRM_OFFER} case needs a tool_called check "
+            f"on {hook.OFFER_ENTRY} with require_success: true, or a reply that made no offer can pass"
+        )
+
+
+def _grades_the_offer(entries: Any, entry: str) -> bool:
+    """Whether a check fails the run when ``entry`` isn't ``completed``: a
+    ``tool_called`` check whose ``tool_names`` is ``entry`` alone, with
+    ``require_success: true`` and the default scope, as an entry's own check
+    or under ``all``, ``sequence`` or ``parallel`` only. Under ``none`` it
+    passes when the offer is missing, and under ``any`` a sibling can pass
+    for it; another tool name beside it, or a scope that drops the entry, lets
+    a run without an offer pass too."""
+
+    def counts(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("type") in OFFER_GATING_COMPOUNDS:
+            return any(counts(child) for child in node.get("checks") or [])
+        return (
+            node.get("type") == "tool_called"
+            and node.get("tool_names") == [entry]
+            and node.get("require_success") is True
+            and node.get("scope") in (None, OFFER_ENTRY_SCOPE)
+        )
+
+    return isinstance(entries, list) and any(isinstance(e, dict) and counts(e.get("check")) for e in entries)
+
+
+#: The compounds that fail when any child fails, so a gating child still gates.
+OFFER_GATING_COMPOUNDS = frozenset({"all", "sequence", "parallel"})
+#: The scope that reads the harness's own entries (the default).
+OFFER_ENTRY_SCOPE = "router"
 
 
 def _fleet_prompt_placeholders(spec: dict[str, Any], problems: list[str], parked: bool) -> None:
@@ -2597,6 +2717,7 @@ def validate_case(
     _fleet_prompt_placeholders(asked, problems, name in FIXTURE_NOT_READY)
     _profile_directive(asked, problems)
     _door_ask_directive(asked, problems)
+    _console_ask_directive(asked, problems)
     _delegating_profile(name, asked, problems)
     for entry_name, field, text, derived, stored in shortened_phrase_misses(spec):
         if (name, text) not in SHORTENED_PHRASE_OK:

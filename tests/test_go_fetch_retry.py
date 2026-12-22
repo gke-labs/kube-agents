@@ -23,6 +23,7 @@ _OPERATOR_COPY = _ROOT / "k8s-operator" / "hack" / "go_fetch_retry.sh"
 _SANDBOX = _ROOT / "deploy" / "sandbox" / "Dockerfile"
 _KUBE_PROXY = _ROOT / "deploy" / "kube-proxy" / "Dockerfile"
 _OPERATOR = _ROOT / "k8s-operator" / "Dockerfile"
+_AGENT = _ROOT / "deploy" / "docker" / "Dockerfile"
 
 _SUMDB = ("github.com/kr/pretty@v0.2.1: verifying go.mod: reading https://sum.golang.org/tile/8/0/x005/726: "
           "stream error: stream ID 1851; INTERNAL_ERROR; received from peer")
@@ -211,6 +212,59 @@ class ImageBuildsFetchThroughTheHelperTest(unittest.TestCase):
             with self.subTest(stage=stage):
                 body = text.split(f" AS {stage}\n", 1)[1].split("\nFROM ", 1)[0]
                 self.assertIn("/usr/local/bin/go-fetch-retry", body)
+
+
+class AgentImageGoBuildersTest(unittest.TestCase):
+    """deploy/docker/Dockerfile's two Go build stages (#9952).
+
+    Both tries of `Build Platform Agent` died in watcher-builder's `go build`,
+    which downloaded the modules itself: a failed RUN keeps no module, so the
+    step retry started from nothing. Each stage now downloads through the
+    helper ahead of the sources and builds with the proxy off.
+    """
+
+    # Each stage and the module directory it builds.
+    _STAGES = {"watcher-builder": "k8s-operator", "a2a-builder": "a2a"}
+
+    def stage(self, name):
+        return _AGENT.read_text().split(f" AS {name}\n", 1)[1].split("\nFROM ", 1)[0]
+
+    def test_each_stage_fetches_through_the_helper(self):
+        for name in self._STAGES:
+            with self.subTest(stage=name):
+                body = self.stage(name)
+                self.assertIn("COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry", body)
+                fetching = [r for r in _run_lines(body) if _FETCH.search(r)]
+                self.assertIn("RUN go-fetch-retry go mod download", fetching)
+                for run in fetching:
+                    self.assertEqual(_bare_fetches(run), [], f"a module fetch in {name} is not behind go-fetch-retry")
+
+    def test_the_modules_download_before_the_sources_and_the_build_has_no_proxy(self):
+        for name, module in self._STAGES.items():
+            with self.subTest(stage=name):
+                body = self.stage(name)
+                order = [body.index(step) for step in (
+                    f"COPY {module}/go.mod {module}/go.sum ./\n",
+                    "RUN go-fetch-retry go mod download\n",
+                    "ENV GOPROXY=off\n",
+                    f"COPY {module}/ /workspace/{module}/\n",
+                    "go build -ldflags=",
+                    "/licenses/notices.sh save",
+                )]
+                self.assertEqual(order, sorted(order))
+                # Nothing after the download names a proxy again: one that did
+                # would let a later step fetch with no retry.
+                after = body.split("RUN go-fetch-retry go mod download\n", 1)[1]
+                proxy_lines = [line for line in after.splitlines() if "GOPROXY" in line and not line.startswith("#")]
+                self.assertEqual(proxy_lines, ["ENV GOPROXY=off"])
+
+    def test_gh_builder_fetches_through_the_helper(self):
+        body = self.stage("gh-builder")
+        self.assertIn("COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry", body)
+        fetching = [r for r in _run_lines(body) if _FETCH.search(r)]
+        self.assertTrue(fetching, "gh-builder has no module fetch to check")
+        for run in fetching:
+            self.assertEqual(_bare_fetches(run), [], f"a module fetch in gh-builder is not behind go-fetch-retry: {run[:160]}")
 
 
 if __name__ == "__main__":

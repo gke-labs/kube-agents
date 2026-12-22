@@ -57,7 +57,7 @@ readonly NO_MATCH_ERR="Couldn't classify license(s)"
 readonly IDENTIFY_RACE_PANIC='panic: send on closed channel'
 readonly IDENTIFY_MAX_ATTEMPTS=5
 readonly GREP_NO_MATCH=1
-readonly SOURCE_PAGE='https://gke-labs.github.io/kube-agents/reference/third-party-software/'
+readonly SOURCE_PAGE='https://kubeagents.dev/reference/third-party-software/'
 readonly DIR_MODE=0755
 readonly FILE_MODE=0644
 

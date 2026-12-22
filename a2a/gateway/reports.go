@@ -217,8 +217,10 @@ type reportHit struct {
 type pushedReport struct {
 	root, message, text string
 	// incidentSource is the incident source of the run that posted the
-	// report (lib.PushedReport.IncidentSource); "" for each report that is
-	// not the post of an alert route's run.
+	// report (lib.PushedReport.IncidentSource), for the post of an alert
+	// route's run or a plant that the plant route marked as one; or the card
+	// relay's source for a kanban card's report (lib.CardReportSource,
+	// lib.PushedReport.CardSource); "" for each other report.
 	incidentSource string
 	seq            uint64
 	postedAt       time.Time
@@ -236,6 +238,34 @@ type keptReport struct {
 // kept is r as a read hands it to a turn.
 func (r pushedReport) kept() keptReport {
 	return keptReport{text: r.text, incidentSource: r.incidentSource}
+}
+
+// pushed is k as the part a turn carries, on taskID's behalf ("" for a
+// thread's report): a card relay's source goes out as CardSource, any
+// other as IncidentSource (reportSources).
+func (k keptReport) pushed(taskID string) lib.PushedReport {
+	incident, card := reportSources(k.incidentSource)
+	return lib.PushedReport{TaskID: taskID, Text: k.text, IncidentSource: incident, CardSource: card}
+}
+
+// reportSources splits the source a report is kept with into the incident
+// source and the card source that its row and its part carry: a source on
+// lib.CardReportSources is the card source, any other the incident source.
+func reportSources(source string) (incident, card string) {
+	if card := lib.CardReportSource(source); card != "" {
+		return "", card
+	}
+	return source, ""
+}
+
+// keptSource is the source a report read back from rec is kept with: the
+// row's incident source, else its card source when that is on
+// lib.CardReportSources (one off the list reads as none).
+func keptSource(rec *lib.ReportRecord) string {
+	if rec.IncidentSource != "" {
+		return rec.IncidentSource
+	}
+	return lib.CardReportSource(rec.CardSource)
 }
 
 // reportStanding is where the report posted as a clicked message stands
@@ -294,7 +324,8 @@ func (p *pushedReports) put(conversation, root, message, text string) {
 }
 
 // putAs is put with the incident source of the run that posted the report
-// (lib.PushedReport.IncidentSource), kept in memory and on the stored row.
+// (lib.PushedReport.IncidentSource), or the card relay's source of a kanban
+// card's report, kept in memory and on the stored row (reportSources).
 func (p *pushedReports) putAs(conversation, root, message, text, incidentSource string) {
 	if store, _ := p.keepMemoryAs(conversation, root, message, text, incidentSource); store != nil {
 		store()
@@ -314,8 +345,9 @@ func (p *pushedReports) keepMemory(conversation, root, message, text string) (st
 }
 
 // keepMemoryAs is keepMemory with the incident source of the run that posted
-// the report, kept in memory and on the stored row
-// (lib.ReportRecord.IncidentSource).
+// the report, or the card relay's source of a kanban card's report, kept in
+// memory and on the stored row (lib.ReportRecord.IncidentSource or
+// CardSource, reportSources).
 func (p *pushedReports) keepMemoryAs(conversation, root, message, text, incidentSource string) (store, rollback func()) {
 	if len(text) > lib.PushedReportTextCap {
 		// truncateRunes appends its one-rune mark, so the budget leaves room
@@ -367,11 +399,12 @@ func (p *pushedReports) keepMemoryAs(conversation, root, message, text, incident
 		p.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), reportRowTimeout)
 		defer cancel()
+		incident, card := reportSources(incidentSource)
 		err := p.durable.PutReport(ctx, &lib.ReportRecord{
 			Text: text, Source: lib.ReportSourceRelay, PostedAt: postedAt,
 			Conversation: strings.TrimSpace(conversation), Root: root,
 			ChatID: addr.ChatID, ThreadID: addr.ThreadID, MessageID: message,
-			IncidentSource: incidentSource,
+			IncidentSource: incident, CardSource: card,
 		})
 		if err != nil {
 			p.logger().Warn("pushed report not stored; it is kept in memory alone and a restart forgets it",
@@ -573,8 +606,8 @@ func (p *pushedReports) latestOrStored(conversation string) (keptReport, uint64,
 		newest := posts[len(posts)-1]
 		return newest.kept(), newest.seq, true
 	}
-	seq := p.keepLocked(conversation, rec.Root, "", rec.Text, rec.IncidentSource, rec.PostedAt)
-	return keptReport{text: rec.Text, incidentSource: rec.IncidentSource}, seq, true
+	seq := p.keepLocked(conversation, rec.Root, "", rec.Text, keptSource(rec), rec.PostedAt)
+	return keptReport{text: rec.Text, incidentSource: keptSource(rec)}, seq, true
 }
 
 // byMessage is the report kept for conversation that was posted as message
@@ -766,7 +799,7 @@ func (p *pushedReports) current(conversation string) (keptReport, bool) {
 	if !ok {
 		return keptReport{}, false
 	}
-	return keptReport{text: rec.Text, incidentSource: rec.IncidentSource}, true
+	return keptReport{text: rec.Text, incidentSource: keptSource(rec)}, true
 }
 
 // stored is the first row at lib.ReportAddresses(conversation, "", root)
@@ -1034,34 +1067,49 @@ func (p *pushedReports) forgetLocked(conversation string) {
 	p.order = slices.DeleteFunc(p.order, func(c string) bool { return c == conversation })
 }
 
-// byRoot is the newest report kept for conversation on root's behalf.
+// byRoot is the text of the newest report kept for conversation on root's
+// behalf (keptByRoot).
 func (p *pushedReports) byRoot(conversation, root string) (string, bool) {
+	report, ok := p.keptByRoot(conversation, root)
+	return report.text, ok
+}
+
+// keptByRoot is the newest report kept for conversation on root's behalf,
+// with the source it was kept with, read in the same step as its text.
+func (p *pushedReports) keptByRoot(conversation, root string) (keptReport, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	posts := p.byConversation[conversation]
 	for i := len(posts) - 1; i >= 0; i-- {
 		if posts[i].root == root {
-			return posts[i].text, true
+			return posts[i].kept(), true
 		}
 	}
-	return "", false
+	return keptReport{}, false
 }
 
-// byRootOrStored is byRoot, and when memory has nothing on root, the first
+// byRootOrStored is the text of keptByRootOrStored's report.
+func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool) {
+	report, ok := p.keptByRootOrStored(conversation, root)
+	return report.text, ok
+}
+
+// keptByRootOrStored is keptByRoot, and when memory has nothing on root, the first
 // stored row on root at lib.ReportAddresses(conversation, "", root): the
 // console row (conversation, conversation#root), then the thread's own row
 // when conversation is a thread and its newest report was on root. Nothing
 // is kept in memory from the read; a console reply may name the same root
-// again, and reads it again.
-func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool) {
-	if text, ok := p.byRoot(conversation, root); ok || p.durable == nil {
-		return text, ok
+// again, and reads it again. The report is read with the source it was
+// kept with, as latestOrStored reads a thread's.
+func (p *pushedReports) keptByRootOrStored(conversation, root string) (keptReport, bool) {
+	if report, ok := p.keptByRoot(conversation, root); ok || p.durable == nil {
+		return report, ok
 	}
 	rec, ok := p.stored(conversation, root, func(rec *lib.ReportRecord) bool { return rec.Root == root }, true)
 	if !ok {
-		return "", false
+		return keptReport{}, false
 	}
-	return rec.Text, true
+	return keptReport{text: rec.Text, incidentSource: keptSource(rec)}, true
 }
 
 // relayedReport is the kept report a human turn on rec's conversation is
@@ -1100,12 +1148,17 @@ func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool)
 // on a session pod with no report kept as its message
 // (unreportedOptionClick): that turn would carry the option reply alone.
 //
-// A report of a chat thread goes out with the incident source that it was
-// kept with (lib.PushedReport.IncidentSource: the alert runs' own for the
-// post of an alert route's run), read in the same step as its text, from
-// memory or from the stored row. A report on a task (a console report, a
-// plant) has none: the post of a run is kept under a thread's key with no
-// root.
+// A report goes out with the source that it was kept with, read in the
+// same step as its text, from memory or from the stored row: the alert
+// runs' own for the post of an alert route's run
+// (lib.PushedReport.IncidentSource), and the card relay's for a kanban
+// card's report, in a chat thread or on a console task
+// (lib.PushedReport.CardSource, keptReport.pushed). A console report has no
+// incident source: the post of a run is kept under a thread's key with no
+// root. A plant has none,
+// unless the plant route marked it as the post of an alert route's run
+// (plantReportRequest.AlertRun): it then goes out with the alert runs'
+// source.
 //
 // A thread on the session-pod route (rec.SessionRouted) is under its newest
 // report within reportRetention on every typed turn (current), and the
@@ -1121,14 +1174,14 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, 
 			if rec.SessionRouted {
 				seq = 0
 			}
-			return lib.PushedReport{Text: report.text, IncidentSource: report.incidentSource}, seq, ok
+			return report.pushed(""), seq, ok
 		}
 		if rec.SessionRouted {
 			report, ok := g.reports.current(rec.Key)
-			return lib.PushedReport{Text: report.text, IncidentSource: report.incidentSource}, 0, ok
+			return report.pushed(""), 0, ok
 		}
 		report, seq, ok := g.reports.latestOrStored(rec.Key)
-		return lib.PushedReport{Text: report.text, IncidentSource: report.incidentSource}, seq, ok
+		return report.pushed(""), seq, ok
 	}
 	root, _ := rec.observedAs(replyTo)
 	// A planted root is read from the plant route's own cache alone, so a
@@ -1137,9 +1190,9 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, 
 	// eval's test plant and must not outlive the run, so it is never written
 	// to, or read from, the durable store.
 	if strings.HasPrefix(root, plantRootPrefix) {
-		text, ok := g.planted.byRoot(rec.Key, root)
-		return lib.PushedReport{TaskID: root, Text: text}, 0, ok
+		report, ok := g.planted.keptByRoot(rec.Key, root)
+		return lib.PushedReport{TaskID: root, Text: report.text, IncidentSource: report.incidentSource}, 0, ok
 	}
-	text, ok := g.reports.byRootOrStored(rec.Key, root)
-	return lib.PushedReport{TaskID: root, Text: text}, 0, ok
+	report, ok := g.reports.keptByRootOrStored(rec.Key, root)
+	return report.pushed(root), 0, ok
 }

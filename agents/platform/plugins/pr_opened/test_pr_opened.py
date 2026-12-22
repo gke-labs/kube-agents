@@ -285,6 +285,22 @@ class PrOpenedTest(unittest.TestCase):
                 with self.subTest(target=target):
                     plugin.write_post_merge_record({"url": URL, "number": 99}, target, ("audit", ""), TASK)
 
+    def test_post_merge_target_forwards_optional_budget(self):
+        with_budget = dict(TARGET, budget="checkout-pdb")
+        self.assertEqual(plugin.post_merge_target(with_budget), with_budget)
+        self.assertEqual(plugin.post_merge_target(dict(TARGET, budget="  checkout-pdb  "))["budget"], "checkout-pdb")
+        for omitted in (TARGET, dict(TARGET, budget=""), dict(TARGET, budget="   "), dict(TARGET, budget=None),
+                        dict(TARGET, budget=42), dict(TARGET, budget=["checkout-pdb"])):
+            with self.subTest(omitted=omitted):
+                found = plugin.post_merge_target(omitted)
+                self.assertEqual(found, TARGET)
+                self.assertNotIn("budget", found)
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True):
+            broker = _Broker()
+            self.run_hook(broker.line(target=with_budget), _Kanban(), task="", broker=broker)
+        [(path, payload)] = [entry for entry in self.ledger if entry[0] == "/v1/post-merge/records"]
+        self.assertEqual(payload["budget"], "checkout-pdb")
+
     def test_a_scheduled_run_records_with_no_thread(self):
         with mock.patch.object(plugin, "post_merge_check_on", return_value=True):
             broker = _Broker()

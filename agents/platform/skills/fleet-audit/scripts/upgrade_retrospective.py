@@ -1434,12 +1434,17 @@ MONITORING_PAGES_MAX = 10
 HTTP_OK = 200
 LOG_BYTES_METRIC = "logging.googleapis.com/byte_count"
 LOG_BYTES_RESOURCE_TYPE = "k8s_container"
-LOG_VOLUME_FILTER_FORMAT = 'metric.type="{metric}" AND resource.type="{resource}" AND resource.labels.cluster_name="{cluster}" AND resource.labels.location="{location}"'
+LOG_VOLUME_FILTER_FORMAT = 'metric.type="{metric}" AND resource.type="{resource}" AND resource.labels.project_id="{project}" AND resource.labels.cluster_name="{cluster}" AND resource.labels.location="{location}"'
 LOG_VOLUME_WINDOW = timedelta(days=7)
 LOG_VOLUME_ALIGNMENT = f"{int(LOG_VOLUME_WINDOW.total_seconds())}s"
 LOG_VOLUME_ALIGNER = "ALIGN_SUM"
 LOG_VOLUME_REDUCER = "REDUCE_SUM"
-LOG_VOLUME_GROUP_BY = ("resource.labels.namespace_name", "resource.labels.container_name")
+# The three cluster labels too: while the install excludes a cluster, the
+# broker passes a series only when its labels name the task's cluster.
+LOG_VOLUME_GROUP_BY = (
+    "resource.labels.namespace_name", "resource.labels.container_name",
+    "resource.labels.project_id", "resource.labels.location", "resource.labels.cluster_name",
+)
 LOG_VOLUME_NAMESPACE_LABEL = "namespace_name"
 LOG_VOLUME_CONTAINER_LABEL = "container_name"
 # Both must hold for a breach: at least this many times the week before, and
@@ -5253,11 +5258,11 @@ def bytes_text(count: float | int) -> str:
     return f"{int(value)} {unit}" if unit == BYTES_UNITS[0] else f"{value:.1f} {unit}"
 
 
-def log_volume_params(cluster_name: str, location: str, start: datetime, end: datetime) -> dict:
+def log_volume_params(project: str, cluster_name: str, location: str, start: datetime, end: datetime) -> dict:
     """The timeSeries.list query for one week of ingestion bytes per
     namespace and container: one point per series over the whole interval."""
     return {
-        "filter": LOG_VOLUME_FILTER_FORMAT.format(metric=LOG_BYTES_METRIC, resource=LOG_BYTES_RESOURCE_TYPE, cluster=cluster_name, location=location),
+        "filter": LOG_VOLUME_FILTER_FORMAT.format(metric=LOG_BYTES_METRIC, resource=LOG_BYTES_RESOURCE_TYPE, project=project, cluster=cluster_name, location=location),
         "interval.startTime": fmt_ts(start),
         "interval.endTime": fmt_ts(end),
         "aggregation.alignmentPeriod": LOG_VOLUME_ALIGNMENT,
@@ -5320,8 +5325,8 @@ def fetch_log_volume(session: SessionFn | None, project: str, cluster_name: str,
     once now has passed its end. `error` is set when either read failed."""
     after_end = last_end + LOG_VOLUME_WINDOW
     complete = now >= after_end
-    before_params = log_volume_params(cluster_name, location, first_start - LOG_VOLUME_WINDOW, first_start)
-    after_params = log_volume_params(cluster_name, location, last_end, min(after_end, now))
+    before_params = log_volume_params(project, cluster_name, location, first_start - LOG_VOLUME_WINDOW, first_start)
+    after_params = log_volume_params(project, cluster_name, location, last_end, min(after_end, now))
     out = {"before_start": fmt_ts(first_start - LOG_VOLUME_WINDOW), "first_start": fmt_ts(first_start), "last_end": fmt_ts(last_end), "after_end": fmt_ts(after_end), "after_complete": complete, "before_total": 0, "after_total": 0, "rows": [], "error": None, "requests": [before_params, after_params]}
     if session is None:
         out["error"] = NO_MONITORING_SESSION_TEXT
