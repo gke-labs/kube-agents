@@ -9083,7 +9083,9 @@ def _refuse_unshaped_session_id(session_id: str) -> None:
 
 # The largest event payload the gate takes, in UTF-8 bytes of its JSON as the
 # row's gate record keeps it. The record also keeps the alert built from the
-# payload, which repeats its message, so a record stays within about twice this.
+# payload, which repeats its message, and an alert delivered without a thread
+# stores that text once more in its notice, so a record stays within about
+# three times this.
 # The store's chat-report bound, named here so the two can part later.
 GATE_MESSAGE_MAX_BYTES = CHAT_REPORT_MAX_BYTES
 # The deepest nesting of objects and lists the gate takes in an event's payload,
@@ -9693,7 +9695,8 @@ def triage_gate(
     its ``platform`` and ``chat_id`` too when the gateway holds the thread and
     named its chat (`_gate_alert_answer`): what a thread delivery into it names.
     A 200 is a decision. Anything else means the gate could not decide: 400 for
-    a request it does not serve, 503 for a gate that failed or ran out of time.
+    a request it does not serve, 413 for an event over the byte cap
+    (``GATE_MESSAGE_MAX_BYTES``), 503 for a gate that failed or ran out of time.
     """
     deadline = time.monotonic() + TRIAGE_GATE_BUDGET_S
     features = _watcher_features(x_watcher_features)
