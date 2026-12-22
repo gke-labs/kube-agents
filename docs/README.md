@@ -168,7 +168,9 @@ CI enforcement: `make docs-check` runs the same checks as
   (`/...`), and published site URLs
   (`https://kubeagents.dev/...`) must resolve to **git-tracked**
   targets (pages under `docs/site/src/content/docs/`, static assets under
-  `docs/site/public/`, or redirects declared in `docs/site/astro.config.mjs`); a
+  `docs/site/public/`, redirects declared in `docs/site/astro.config.mjs`, or
+  the exact published URLs of deploy-staged root files in
+  `SITE_STAGED_PUBLIC_FILES`, currently `install.sh`); a
   `#fragment` on a relative link, a same-page link, a site route, or a published
   site URL whose target is a tracked Markdown file must name a heading there
   (slugged as GitHub and Starlight slug it) or an explicit `id` or `<a name>`; a

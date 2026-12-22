@@ -1213,7 +1213,7 @@ a2aBus:
   images:
     nats:
       repository: docker.io/library/nats
-      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+      tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
     natsBox:
       repository: docker.io/natsio/nats-box
       tag: "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
@@ -1246,10 +1246,10 @@ a2aBus:
       name: nats-hop-2-12-15
       repository: docker.io/library/nats
       tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
-    - version: "2.14.10"
-      name: nats-hop-2-14-10
+    - version: "2.14.11"
+      name: nats-hop-2-14-11
       repository: docker.io/library/nats
-      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+      tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
 
 # The shell sandbox StatefulSet the operator renders beside every agent pod.
 # Same shape as fluentBit above and for the same reason: the chart never renders
@@ -2806,8 +2806,16 @@ webConsole:
   # older one still runs the turn but answers where the console can't read,
   # so the page says the gateway isn't answering and to check the
   # conversation before sending again. Roll the gateway before turning this
-  # on. Replies into the agent's own
-  # sessions (event triage, scheduled checks) stay on the agent API door.
+  # on. The console's reads move too (#9347): its conversation list, a
+  # thread's history, and #alerts and #scheduled, which show each run's
+  # report, come from the gateway's console read route. They need the
+  # ingress login (webConsole.gateway.identityToken); without it the page
+  # says history needs the login, and turns still work. Conversations older
+  # than 72 hours expire, and threads started before this was turned on
+  # show no history while it is on. Chat sessions aren't listed, report posts show no
+  # step transcript and take no reply, and only the newest reports show
+  # (#10221, #10222, #10223). Replies into the agent's own sessions (event
+  # triage, scheduled checks) stay on the agent API door.
   gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
