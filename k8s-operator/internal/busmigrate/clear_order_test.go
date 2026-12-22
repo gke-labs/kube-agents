@@ -22,6 +22,7 @@ var provisionOrder = []string{
 // with either of its indexes, KV_PROFILE_LEASES or DISPATCH_STOPS, gone:
 // what is left is always a prefix of the migration order.
 func TestAClearFailingAnywhereLeavesNoStreamWithoutItsIndex(t *testing.T) {
+	// Serial: swaps package-level deleteStream.
 	defer func(d func(context.Context, *nats.Conn, string) error) { deleteStream = d }(deleteStream)
 	for _, failing := range provisionOrder {
 		present := map[string]bool{}
@@ -64,6 +65,7 @@ func TestAClearFailingAnywhereLeavesNoStreamWithoutItsIndex(t *testing.T) {
 // A stream already gone counts as cleared, so a retry after a partial clear
 // continues past the streams it deleted.
 func TestAClearCountsAStreamAlreadyGoneAsCleared(t *testing.T) {
+	// Serial: swaps package-level deleteStream.
 	defer func(d func(context.Context, *nats.Conn, string) error) { deleteStream = d }(deleteStream)
 	deleteStream = func(_ context.Context, _ *nats.Conn, name string) error {
 		if name == "PROFILE_SUBMITS" {
