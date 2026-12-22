@@ -38,8 +38,10 @@ multi-field document whose per-command record is mechanically checkable against 
 One manifest is not written by a collector that ran the commands: `assemble --record-file ...
 --manifest-out <path>` (#10252) builds one from the children's sealed records it accepted
 (`"collector": "assemble --record-file"`, no `version` key), with a gate-failed entry for each
-delegated cluster no record covered. No route passes it yet. It counts as collector output only
-when each record's input was collected by the process that sealed it, which is open (I-838).
+delegated cluster no record covered. No route passes it yet. Only a record stamped by the
+collecting seal (`record --collect`, which collects and seals in one process) makes its cluster
+`collected`; any other record's cluster gets the outcome `record-not-collected`, with no commands
+and no candidates, so it vouches for nothing.
 
 ## 2. Shape
 

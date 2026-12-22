@@ -997,6 +997,48 @@ class RecordsTest(unittest.TestCase):
         reserved = audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT)
         self.assertLess(len(record["findings"]), len(reserved["findings"]))
 
+    def test_the_collection_stamp_counts_while_the_record_is_packed(self):
+        # The collecting seal's stamp is part of the sealed record, so a record
+        # packed to the cap without it would be refused once stamped: the
+        # packer counts it and leaves a finding out instead.
+        name = "acme-prod/us-east1/prod-a"
+        manifest = json.loads(self.child_manifest(candidates=self.candidates(3)).read_text())
+        stamp = {"collected_by": "record --collect", "collected_at": "2026-12-22T00:00:00Z"}
+        whole = {**audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT), **stamp}
+        cap = audit_report._sealed_size(whole) - 5
+        out = self.dir / "rec.json"
+        args = argparse.Namespace(file=str(out), cluster=name)
+        with mock.patch.object(audit_report, "RECORD_MAX_BYTES", cap), \
+                mock.patch.object(audit_report, "RECORD_LEFT_OUT_RESERVE", 0), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            audit_report._seal_from_manifest(args, AUDIT, manifest, collected_at=stamp["collected_at"])
+            line = printed.getvalue().strip()
+            self.assertTrue(line, "no record was printed")
+        body = json.loads(out.read_text())
+        self.assertEqual(body["collected_by"], "record --collect")
+        self.assertEqual(len(body["findings"]) + self.left_out_count(body["clusters"][0]), 3)
+        self.assertLess(len(body["findings"]), 3)
+
+    def test_a_stamped_record_at_the_cap_seals_whole_and_one_byte_over_is_packed(self):
+        name = "acme-prod/us-east1/prod-a"
+        manifest = json.loads(self.child_manifest(candidates=self.candidates(3)).read_text())
+        stamp = {"collected_by": "record --collect", "collected_at": "2026-12-22T00:00:00Z"}
+        whole = {**audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT), **stamp}
+        at_cap = audit_report._sealed_size(whole)
+        for cap, kept_all in ((at_cap, True), (at_cap - 1, False)):
+            with self.subTest(cap=cap - at_cap):
+                out = self.dir / f"rec{cap}.json"
+                args = argparse.Namespace(file=str(out), cluster=name)
+                with mock.patch.object(audit_report, "RECORD_MAX_BYTES", cap), \
+                        mock.patch.object(audit_report, "RECORD_LEFT_OUT_RESERVE", 0), \
+                        contextlib.redirect_stdout(io.StringIO()) as printed:
+                    audit_report._seal_from_manifest(args, AUDIT, manifest, collected_at=stamp["collected_at"])
+                self.assertTrue(printed.getvalue().strip(), "no record was printed")
+                body = json.loads(out.read_text())
+                self.assertLessEqual(audit_report._sealed_size(body), cap)
+                self.assertEqual(len(body["findings"]) == 3, kept_all)
+                self.assertEqual(len(body["findings"]) + self.left_out_count(body["clusters"][0]), 3)
+
     def test_a_scope_entry_that_cant_carry_its_left_out_count_is_refused(self):
         # Nothing kept and the count still doesn't fit: refused with a reason,
         # never looped and never sealed without the count.
@@ -1645,6 +1687,9 @@ class RecordsTest(unittest.TestCase):
 
     def test_the_collect_argv_is_one_the_real_collector_takes(self):
         import collect
+        # collect.main sets these module globals; reset them as test_collect does.
+        self.addCleanup(setattr, collect, "only_cluster", collect.only_cluster)
+        self.addCleanup(collect.declared_scope.set, None, None)
         out = self.dir / "m.json"
         argv = audit_report._collector_argv(AUDIT, "acme-prod/us-east1/prod-a", out)
         seen = {}
@@ -1656,7 +1701,7 @@ class RecordsTest(unittest.TestCase):
         with mock.patch.object(collect, "collect_fleet", side_effect=fake_fleet), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             collect.main(argv[2:])
-        self.assertEqual((seen["audit"], seen["project"]), (AUDIT, "acme-prod"))
+        self.assertEqual((seen["audit"], seen["project"], seen["cluster"]), (AUDIT, "acme-prod", ("us-east1", "prod-a")))
         self.assertTrue(out.is_file())
 
     def test_manifest_out_takes_a_path_and_leaves_none_behind_when_the_document_fails(self):

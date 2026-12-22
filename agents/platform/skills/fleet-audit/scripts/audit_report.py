@@ -25311,11 +25311,14 @@ def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict,
     """Draft the record of `args.cluster` from `manifest`, create `--file`
     exclusively, and print the record sealed; stamped as collected by
     `record --collect` when `collected_at` is given."""
-    record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id)
-    validate_record(record, audit_id)
+    base = empty_record(audit_id)
     if collected_at is not None:
-        record[RECORD_COLLECTED_BY_KEY] = RECORD_COLLECTED_BY
-        record[RECORD_COLLECTED_AT_KEY] = collected_at
+        # In the base, so the packer counts the stamp against the cap: added
+        # after, it could push a record packed to the cap over it.
+        base[RECORD_COLLECTED_BY_KEY] = RECORD_COLLECTED_BY
+        base[RECORD_COLLECTED_AT_KEY] = collected_at
+    record = record_from_manifest(base, manifest, args.cluster, audit_id)
+    validate_record({k: v for k, v in record.items() if k not in RECORD_PROVENANCE_KEYS}, audit_id)
     line = seal_record(record)
     body = json.dumps(record, indent=2) + "\n"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
