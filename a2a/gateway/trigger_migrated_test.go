@@ -142,6 +142,24 @@ func TestAMigratedRunIsRefusedWithTheScheduleCheckOff(t *testing.T) {
 	}
 }
 
+// A migrated run that names no cluster gets no report credential, and the
+// dispatcher refuses it at admission, so the gateway refuses it first: nothing
+// is minted or published.
+func TestAMigratedRunThatNamesNoClusterIsRefused(t *testing.T) {
+	view := migratedSchedule()
+	view.Profile, view.Parameters = "fleet-audit", nil
+	tr := startMigratedRig(t, view)
+	s := migratedSubmit()
+	s.Profile, s.Parameters = "fleet-audit", nil
+	reply := tr.submit(t, "schedule", s)
+	if reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedTierNotAllowed || !strings.Contains(reply.Refused.Detail, "must name a cluster") {
+		t.Fatalf("reply = %+v; want refused tier_not_allowed for naming no cluster", reply)
+	}
+	if n := len(tr.submissions()); n != 0 {
+		t.Fatalf("a refused run published %d submission(s)", n)
+	}
+}
+
 // A profile that doesn't allow unattended refuses a migrated run, as it does a
 // built-in's.
 func TestAMigratedRunIsRefusedByAProfileWithoutUnattended(t *testing.T) {
