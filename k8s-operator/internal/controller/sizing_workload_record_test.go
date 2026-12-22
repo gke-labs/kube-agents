@@ -207,3 +207,20 @@ func TestARecordOfAnEarlierRewriteIsNotAClampOfTheTemplateNow(t *testing.T) {
 		t.Fatal("sizingRunningLimitsClamped = true on templates that carry the rows' limits: the record is of an earlier rewrite")
 	}
 }
+
+// The flag is true when any one sized workload shows the clamp, so each
+// workload's record is read on its own. At the fleet tier each of the three
+// rows has a limit above its request for the clamp to lower.
+func TestTheClampFlagReadsEachWorkloadsRecord(t *testing.T) {
+	t.Parallel()
+	agent := sizingAgent(sizingProfileAuto, sizingProfileFleet, nil, nil)
+	for keep := range sizedWorkloadsOn(agent, sizingTierFleet, true) {
+		clampedSet := recordMovedToTheWorkload(autopilotClamped(sizedWorkloadsOn(agent, sizingTierFleet, true)))
+		written := sizedWorkloadsOn(agent, sizingTierFleet, true)
+		written[keep] = clampedSet[keep]
+		r := sizingRecordReconciler(agent, written)
+		if !r.sizingRunningLimitsClamped(context.Background(), agent) {
+			t.Errorf("sizingRunningLimitsClamped = false with the clamp recorded on %s alone", written[keep].GetName())
+		}
+	}
+}

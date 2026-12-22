@@ -324,11 +324,18 @@ type autopilotAdjustedContainer struct {
 // sizingSettledRequests and sizingSettledLimits are the resource names the
 // settled check (sizedContainerCarries) compares on a sized container's
 // template: the figures the tier rows move. The proxy's ephemeral-storage is
-// a limit alone, so it is read on that side only; an ephemeral-storage
-// request is what GKE Autopilot adds to a template and no row sets.
+// a limit alone in its row, so it is read on that side only; no row sets an
+// ephemeral-storage request (the broker's render adds one equal to the limit,
+// withEphemeralStorageRequest).
+//
+// sizingClampSignalLimits are the names whose lowered limit shows that the
+// cluster's admission sets limits to requests (sizingRunningLimitsClamped).
+// Ephemeral-storage is not one: Autopilot holds that limit at its request
+// with Pod bursting too.
 var (
-	sizingSettledRequests = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory}
-	sizingSettledLimits   = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage}
+	sizingSettledRequests   = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory}
+	sizingSettledLimits     = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage}
+	sizingClampSignalLimits = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory}
 )
 
 // sizingShortfall is one ResourceQuota dimension without room for a step up:
@@ -1184,7 +1191,8 @@ func sizingStatefulSetSettled(sts *appsv1.StatefulSet, container string, rendere
 // a CR override pinned to the lower row's limit (a 2Gi memory request on the
 // sidecar), which the template's figures alone could not tell from a clamp;
 // and a name the row sets a limit for alone (the proxy's ephemeral-storage),
-// which Autopilot copies into the request and leaves where it was.
+// which the render requests in full, so a limit under the row there is a
+// template the row has not reached.
 //
 // A template rendered at a lower tier falls short on a figure the step raises;
 // one whose override has since been lowered reads as settled with the quota
@@ -1350,7 +1358,7 @@ func (r *PlatformAgentReconciler) sizingRunningLimitsClamped(ctx context.Context
 				"name", agent.Name, "namespace", agent.Namespace, "workload", workload, "error", err.Error())
 			return
 		}
-		for _, resourceName := range sizingSettledRequests {
+		for _, resourceName := range sizingClampSignalLimits {
 			if names[resourceName] {
 				clamped = true
 			}
