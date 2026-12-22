@@ -1,5 +1,6 @@
 import os
 import unittest
+import unittest.mock
 from unittest.mock import patch, MagicMock
 import json
 import shutil
@@ -107,11 +108,20 @@ BLANK_CHAT_ENV = {
 _HOME_DIR_PATCH = patch.object(chat_notify, "HOME_FILE_DIR", "/nonexistent/kube-agents-chat-home")
 
 
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
 def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
     _HOME_DIR_PATCH.start()
 
 
 def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
     _HOME_DIR_PATCH.stop()
 
 from platform_mcp_server import verify_gke_cluster, list_cc_healthchecks, get_cc_operator_status, list_cc_pods, switch_kube_context, get_cc_pod_diagnostics, audit_log_searcher, send_notification, report_to_chat, _sanitize_log_text, _sanitize_audit_value, _strip_audit_log_noise
@@ -2159,6 +2169,13 @@ class TestSessionKvCallsRefuseAProxy(unittest.TestCase):
             ],
             self.server.seen,
         )
+
+    @patch('platform_mcp_server._run_env', return_value={})
+    @patch('platform_mcp_server.subprocess.run', return_value=MagicMock(stdout="posted"))
+    @patch.dict(os.environ, {**BLANK_CHAT_ENV})
+    def test_the_session_id_is_quoted_as_one_path_segment_of_the_metadata_url(self, _mock_run, _mock_env):
+        send_notification("rca report", session_id="a/b?c=1#d")
+        self.assertEqual(("GET", "/v1/sessions/a%2Fb%3Fc%3D1%23d/metadata", "Bearer kv-token"), self.server.seen[0])
 
 
 class TestClusterAgentRoster(unittest.TestCase):

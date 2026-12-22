@@ -152,7 +152,35 @@ As built, the log lines of the adapter, the dispatcher and the gateway name the 
 the correlation id `correlationId`, and the other keys `profile`, `tier`, `trigger` (the trigger's
 name) and `triggerOrigin`. The names are the constants of `a2a/lib/taskkeys.go`. Two more keys
 keep `task` for the task of the line: `otherTask` is the id of a task that is not the task of the
-line, and `post` is the id of a rated post of the agent, which is no task.
+line, and `post` is the id of a rated post of the agent, which is no task. Eight more keys, on 14
+lines, hold ids that are not the task of the line either, under names of their own. In the
+gateway, `replyTo` is the sender's word for the task whose report a message answers, on 3 lines:
+the line of a message that is steered into a running turn has it cut to a cap and not checked,
+the line of a turn that drops it, because it does not have the form of a task id, has it cut to
+the same cap, and the line of a console post of the notifier has the root of its chain, or the
+word as it came when the record does not hold it. `root` is the root task of the chain of a
+pushed report, on the 3 lines of the store of pushed reports, and it can be the same word of a
+sender; on the line of a report that the inject door plants, it is an id that the door makes for
+the plant, which is no task. A value that can be the word of a sender stays under its own name
+and is not the `task` of a line. `active` is the task
+that holds the conversation of a child that is not woken (2 lines), `wake` is the wake task that
+the end of a child started, and `requesterTaskIds` and `batchTextTaskIds` (one line) are the
+tasks whose kept request and whose kept batch text the ask bound cleared. In the adapter,
+`reportTask` is the task of a pushed report that a turn answers (2 lines), and `earlier` is a
+task that the kube-proxy loopback ends when the next one begins. The key `tasks` is not the id of
+one task either: on the 13 lines of a board row in the gateway it holds the ids of the tasks of
+the row, and on 9 lines it is a count of tasks, which are the 7 lines of the gateway that the
+paragraph on its source test names and 2 lines of the adapter for a delegation that a turn
+published. The counts of this paragraph are of `main` at `95f7c6c07`.
+
+A line of the gateway on the event of a child task (its end, its wake, its result for a parent)
+carries the child's id as `task`, with the `correlationId` that the gateway holds for the child,
+beside the relation key or keys that the line has (`child`, `parent`), which keep their names. A
+line on an event of the parent (a refusal that goes to it, the stop of its children), and a line
+that has no child task to name, carries the parent's id as `task`, with the `correlationId` that
+the gateway holds for the parent; a line with no child task keeps `child` with no value. A line of
+the delegation itself (the mint of a child, a refusal of the request) is on the logger of the task
+that delegates: it carries that task's id as `task`, and the child's id only as `child`.
 
 Not each line carries the `correlationId`. The places in the code that write `task` and no
 `correlationId` are a closed list, by part and by reason. The counts are of `main` at `adbfd8cfc`:
@@ -163,7 +191,8 @@ Not each line carries the `correlationId`. The places in the code that write `ta
   a pod in `main`, which has the pod's logger and the id that the pod started with. The 4
   functions make a logger with the task id and no key of an envelope: `loop`, for an offer that
   the worker declines; `Run`, for a one-task pod and the first task of a session pod, before the
-  fetch of the envelope; `subjectLog`, for a message that the task watcher of a session pod
+  fetch of the envelope, and for the lines of the bus connections of a one-task pod, which keep
+  that logger after the fetch; `subjectLog`, for a message that the task watcher of a session pod
   skips, with the id of the task that the subject names (the line of a submission for another
   session adds the keys of its envelope); and `startLogger`, for a pod that starts with a task:
   the lines that `main` writes before `Run`. The count of this part is of `main` at `581568654`
@@ -178,20 +207,80 @@ Not each line carries the `correlationId`. The places in the code that write `ta
   with none. That read is one for a profile and a task id, and its lines carry the tier of one
   holding of that id. The count of this part is of `main` at `581568654` and the change that
   added the 2 lines of the stop read.
-- The gateway, 28 lines. On 5 lines the read or the lookup of the conversation's record failed, or
+- The gateway, 55 lines. On 6 lines the read or the lookup of the conversation's record failed, or
   the record is retired. 3 lines of the relay hold one inbound event and no record; the
   correlation id of an inbound envelope is the sender's word and is never logged as the task's.
-  The line of a kept note on a rating and the line of a recorded proposal are from sites that read
-  no session record. 4 lines of a trigger run's mint loop come before the run's correlation id is
-  minted. 4 lines are on the doors' own loggers: an adapter reads the gateway's records only
-  through the calls that the gateway hands it, and none returns the id. 10 lines are rating lines
-  of the chat adapters: a rating comes from a button that carries the rated id alone, and the
-  adapter holds no record. At run time, each other line of the gateway that carries `task` has the
-  `correlationId` only when the gateway holds an id for the task: a lookup that misses, an entry
-  from before the id was recorded or a pod with no annotation gives a line with no `correlationId`.
+  18 lines are from sites that read no session record: the line of a kept note on a rating, the
+  line of a recorded proposal and the 7 lines of its answer and its write, 4 lines of the notifier
+  for a post with the rated id that it answers, 4 lines of the edit of a running task's line and
+  of the post of a rated answer, and the line of the reply to a trigger submission. 4 lines of a
+  trigger run's mint loop come before the run's correlation id is minted. 7 lines are on the
+  logger of an adapter, 5 on the doors' own and 2 of a chat adapter for the Stop button of a
+  task: an adapter reads the gateway's records only through the calls that the gateway hands it,
+  and none returns the id. 17 lines of the chat adapters carry a rated id: 15 are rating lines,
+  where a rating comes from a button that carries the rated id alone, and 2 are the edit of a
+  rated message, which the adapter gets with its rated id. The adapter holds no record. At run
+  time, each other line of the gateway that carries `task` has the `correlationId` only when the
+  gateway holds an id for the task: a lookup that misses, an entry from before the id was recorded
+  or a pod with no annotation gives a line with no `correlationId`. The count of this part is of
+  `main` at `daa751768` and the change that gave the task id to the lines that have it in hand.
+- The library client (`a2a/lib`), 8 lines. The client writes on the logger that its process gives
+  it, so its lines are in the log of each process that opens it, the gateway, the dispatcher and
+  the adapter among them. 3 lines of the fold of a task's stored events and 3 lines of the replay
+  behind it get the task id from their caller, and no correlation id. 2 lines hold an envelope
+  whose writer disagrees with its subject, in the read of the newest message of a subject and in
+  the delivery of a subscription. The correlation id of a stored or a delivered envelope is its
+  writer's word and is never logged as the task's. One more line of the client carries both keys
+  on a logger with no task key: the line of a publish whose writer disagrees with its subject
+  holds the envelope that the process itself made. On the logger of a task, each of the 9 lines
+  has the keys of that logger alone. The count of this part is of `main` at `c3545fd14` and the
+  change that gave these lines the task id.
 
 The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/dispatch` and
-`a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines.
+`a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines. The
+test of the library client (`tasklog_test.go` in `a2a/lib`) holds these 9 lines of the client by
+name: a line that loses its key fails it. It keeps no list of the other lines of the client.
+
+The source test of the gateway also names functions that work on one task: they delegate for it,
+start, steer, cancel, stop, heal or wake it, write a notice on its line in the chat, draw a mark on
+its ask, build its scope clusters page, or write a line of its scheduled report. Each line
+of a named function carries the task id, but for 2 lines, which are a closed list: the refusal of
+a session turn before the gateway records or publishes its task, and the record write after the
+heal of the tasks that a stop cancelled, which is for each of them. The test holds 12 lines of
+other functions by name, each with no `task` and its reason. 2 lines refuse a turn before a task
+exists for it. 3 lines are a board press of a chat adapter, which is for each task of its row;
+the ids are under `tasks`. 7 lines of the relay are for a batch of events of one conversation,
+which can hold events of more than one task; they carry `session`. The counts are of `main` at
+`270229406` and the change that added these lists. The named functions and the 12 lines are the
+ones that a read of the gateway's lines about a task found. The test also holds each line that
+passes `otherTask` or `tasks` among its own arguments as a closed list: 4 lines with `otherTask`,
+13 lines of a board row with its ids under `tasks`, and 5 lines where `tasks` is a count of
+tasks. 2 more lines of a delegation (`delegation refused` for a batch that is too wide,
+`delegation ignored` for a malformed request) get that count through a helper, and the list does
+not hold them. This count is of `main` at `daa751768` and the change that added this list.
+
+The source test of the gateway also reads each function of the package that names a task id: its
+source has an identifier `taskID`, or a field or a method `TaskID`. Each log line of such a
+function carries the task id, but for a closed list by reason, and a new line with no task id
+fails the test. The list has 66 lines: the 2 lines and 8 of the 12 lines of the paragraph above
+(the refusal of a profile task and the 7 lines of the relay), and 56 lines in five classes. 20
+lines are for an inbound message for which the function holds no task id at that place: the
+gateway or a door drops, refuses, queues or fails the turn, answers it with no task, or has not
+minted its task yet. The wait of a door gives it no id for a message that started nothing; when
+the gateway minted a task and did not publish it, the note of the door's line names that task in
+its text. 5 lines are a stop, a cancel or a mark that changes no task: the gateway or a door
+refuses or drops it, or it names a task that the record does not hold; the id of that task, or of
+the turn that runs in its place, is under `otherTask`. 5 lines drop a rating before the gateway
+admits its sender or reads its ids. 22 lines are of the conversation's record, of its session or
+of a pod, and are not for one task; one of them is the line of the read route's probe when the
+probe is about no task, or when the read of its conversation failed and no record says its task.
+On 4 lines the thing that holds the task id is not read at that place: the proposals bucket or
+the proposal of an answer, and the trigger ingress's own subscription. A line that takes its keys
+as a list has the task id when its list has it. A line on a logger that a caller hands down has the
+keys of that logger, and the test holds that such a logger is made with the task id. The test
+reads names: it does not read a function that holds a task id under another name only, and its
+comment has the forms of a line that it does not see. The counts are of `main` at `daa751768` and
+the change that gave the task id to the lines that have it in hand.
 
 A line of the adapter for a dispatch message that it cannot decode or refuses as malformed, and a
 line of the dispatcher for a delivery off a non-submission subject, or for an accept, a renewal or
@@ -204,6 +293,23 @@ one task, a session pod with reuse, a warm pod and a profile worker. So these li
 and the `correlationId`, also when the call ends after its task. A model call that starts while
 no task runs is not for a task and has no `task`. The proxy's stop line and the lines of its HTTP
 server, which holds no call of a task, are lines of the pod and have no `task`.
+
+The adapter gives the NATS library five lines at the dial of a bus connection, each for the raw
+connection: a refusal by the bus, another asynchronous error of the library, and the drop, the
+return and the last close of the connection. They are on the logger that the dial has, for as
+long as the connection lives. The library client that the same dial opens writes its lines on
+that logger (`a2a/lib/client.go`), and what follows holds for its connection lines too. A profile
+worker opens a connection for each task with the logger of that task, so there the five lines
+carry `task` and the `correlationId`. A pod of one task dials with the logger that `Run` makes for
+its task before the fetch of the envelope. Its connection lives as long as its task, so there the
+five lines carry `task`, and no `correlationId`. Each other connection is opened with the pod's
+logger, and its five lines are lines of the pod and have no `task`. The pod connection of a
+profile worker reaches no subject of a task
+([`spec-subagent-profiles.md`](spec-subagent-profiles.md)). A warm pod dials with no task. A
+session pod with reuse runs each later task on the same connection, so the id at the dial is the
+id of the first task only. On a dial with the logger of a task, the library client passes no task
+key and no correlation id of its own, so no line has a key two times. On a dial with the pod's
+logger, the 9 lines of the client that the list above names carry the task id of the line itself.
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must
@@ -337,8 +443,9 @@ submit span and the dispatcher's task span for a task whose grant binds a trigge
 run binds none and carries neither, and a delivery span never does, since admission reads the
 trigger after it starts. The task span also carries `jti`, the id of the credential-proxy credential
 its worker was confirmed with, when the worker got one. A task adopted after a dispatcher restart
-has a task span with neither `jti` nor trigger. No span carries the `correlationId`: the task
-credential has none.
+has a task span with neither `jti` nor trigger. No span carries the `correlationId`, though the
+gateway and the dispatcher hold it: the broker's record, built from the task credential, has none,
+so the task id is what joins a span to it.
 
 The egress rule is a rule of the gateway's egress policy, `<name>-a2a-gateway-egress`: TCP 4318 to
 the pods of the collector's namespace, the namespace the operator reads from the endpoint's host
@@ -393,11 +500,13 @@ no profile worker pod ran there in the two days of the read.
 For the security approver:
 
 bnaylor decided questions 1, 2, 3 and 6 on 2026-12-09
-([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123))
-and questions 4 and 7 on 2026-12-11
-([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)).
-Each of the six states its result. Questions 5 and 8 are open, and each has our recommendation
-after it. Two more points were open for the decider in the text. bnaylor decided both on 2026-11-26
+([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)),
+questions 4 and 7 on 2026-12-11
+([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104))
+and questions 5 and 8 on 2026-12-16
+([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+Each of the eight states its result. Two more points were open for the decider in the text.
+bnaylor decided both on 2026-11-26
 ([#7308](https://github.com/gke-labs/kube-agents/issues/7308)): one line for a tool call ("The
 activity of a task"), and the scope of log reads ("Who can read these lines").
 
@@ -420,18 +529,36 @@ activity of a task"), and the scope of log reads ("Who can read these lines").
    is the same question. The other choices are no trail outside the bus, or an exporter on the bus
    (option C).
 5. Does the Admin Console show profile work in this group? Recommendation: no; later, from the
-   broker's record.
+   broker's record. The answer of bnaylor: "Part B: yes to B."
+   ([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+   Part B of [the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464)
+   had this recommendation for this question: no. We build no Admin Console view of profile work in
+   this group.
 6. The scrape is a scrape of the dispatcher, which gets a metrics port; a profile pod gets no
    scrape target. The split of "finished" into completed and failed is by a state field on the
    last renewal. The row "Metrics" of the proposal has the rules of the split.
 7. The keys of "The task keys" are the right set, and the trigger's name can be a key of a log
    line. The task credential gets no `correlationId` claim now: the `jti` joins.
 8. Is the retention of the log bucket sufficient for a line of profile work, with no rule of our
-   own? Recommendation: yes.
+   own? Recommendation: yes. The answer of bnaylor: "Part B: yes to B."
+   ([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+   Part B of [the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464)
+   had this recommendation for this question: yes. The retention of the log bucket stays the one
+   rule for these lines.
 
 ## Done when
 
 The security approver confirms this list in this document.
+
+Confirmed by bnaylor on 2026-12-16
+([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)):
+"Part A: yes to all". Part A of
+[the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464) asked
+if the approver confirms the eight lines other than the second, as they are on `main`. The eight
+lines have the words that they had at the time of the question. The one condition of that answer
+is on a row of the hooks design ([`profile-worker-hooks.md`](profile-worker-hooks.md)). The first
+sentence of the second line has its wording by the answer of 2026-12-15, and its second sentence
+is a decision of the assignee of #6674 of 2026-12-18. Both records are below the list.
 
 For #6674:
 
@@ -439,7 +566,8 @@ For #6674:
   counterpart, or "not needed" with a reason.
 - Each log line of the adapter, the dispatcher and the gateway for a task carries the task id,
   and the `correlationId` on each line but the ones that this design lists with their reason,
-  each under one name, and each broker record carries the task id, with a test for each part.
+  each under one name, and each broker record carries the task id, with a test for each part. A
+  log line for a task is a line at which the task id of that line is in hand.
 - A call of a profile task on each broker route that the profile role reaches has a broker audit
   record with keys for the profile and the task, with a test.
 - The adapter writes the per-tool line of the hooks design with the task keys, and copies no
@@ -453,10 +581,29 @@ For #6674:
 - A log read by the profile role does not return the container logs of the profile namespace or
   of the platform namespace, with a conformance row.
 
-Decided by bnaylor on 2026-12-15, on the wording of the second line
+Decided by bnaylor on 2026-12-15, on the wording of the first sentence of the second line
 ([the answer of 2026-12-15](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7742652468)):
 "R1, P2, R4, R7, R3: yes." Row R3 of the question asked if this wording of the line is right. "The
 task keys" has the list that the line names.
+
+Decided by the assignee of #6674 on 2026-12-18, on the second sentence of the second line: a log
+line for a task is a line at which the task id of that line is in hand.
+
+Decided by bnaylor on 2026-12-16, on the reading of the third line
+([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)):
+"Part A: yes to all". The one condition of that answer is on a row of the hooks design. Part A of
+[the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464)
+said that the broker refuses some requests before a route, and asked if such a request is outside
+the third line when it has no verified credential. The answer is yes: a request that the broker
+refuses before a route, and that has no verified credential, is outside the third line. The
+question gave this reason: the broker takes each key of the record from the verified task
+credential ("The task keys"), so such a request has no key for a record. The question did not ask
+about a request that the broker refuses before a route with a verified credential.
+
+A request with a verified credential that the broker ends before a tool runs is outside the third
+line too, with one exception. A request that the route list of a verified task credential refuses
+has a broker audit record with the keys for the profile and the task, and with the rule that
+refused it. The security approver reviews the change that writes this record.
 
 What these lines need from other work: the broker lines and the log-read line change
 `credential_proxy.py`. The per-tool line

@@ -54,6 +54,16 @@ on:
       # from this file across the module line, so an operator-only edit of the
       # directory or the key has to run it.
       - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+      # worker-adapter's scriptdelegate_test.go, childenv_test.go and
+      # profile_restart_test.go read the worker pod's env from the operator's
+      # pool file, and scriptdelegate_test.go runs the helper scripts' delegate
+      # client against the real worker, so an edit to either alone has to run it.
+      - "k8s-operator/internal/controller/agentprofile_pool.go"
+      - "agents/platform/scripts/delegate_client.py"
+      # cmd/web-console/repositories_scale_test.go holds the console's
+      # repository limit at or above the CRD's, read from the chart's copy of
+      # the CRD, so a CRD-only edit of that limit has to run it.
+      - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"
       # cmd/session-persona's tests read these from outside the module: the
       # cluster skills the worker image ships a session copy of, and the
       # broker policy the session's read tables must stay a subset of. An
@@ -115,6 +125,11 @@ on:
       # lib/answerscrub's TestScrubAnswerCredentialShapes reads this fixture
       # across the module line, so a fixture-only change has to run it.
       - "tests/conformance/fixtures/credential-shapes.json"
+      # memory's served-forge and broker-key tests read these shared tables
+      # across the module line, as the broker's tests do.
+      - "tests/data/served_forge_keys.json"
+      - "tests/data/managed_repo_keys.json"
+      - "tests/data/github_registration_slugs.json"
       # gateway/teams_shortcut_test.go holds the sample Teams app manifest's
       # message action to the id the Teams adapter serves, read from this
       # file across the module line, so a manifest-only edit has to run it.
@@ -191,6 +206,9 @@ jobs:
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
               - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+              - "k8s-operator/internal/controller/agentprofile_pool.go"
+              - "agents/platform/scripts/delegate_client.py"
+              - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"
               - "agents/cluster/skills/**"
               - "agents/tse/persona/**"
               - "agents/tse/skills/**"
@@ -217,6 +235,9 @@ jobs:
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"
+              - "tests/data/served_forge_keys.json"
+              - "tests/data/managed_repo_keys.json"
+              - "tests/data/github_registration_slugs.json"
               - "docs/samples/teams-manifest.json"
               - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
 

@@ -301,6 +301,9 @@
                   {
                     "name": "A2A_PROFILE_RESET_PATHS",
                     "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                  },
+                  {
+                    "name": "A2A_PROFILE_SCRIPTS_ONLY"
                   }
                 ],
                 "resources": {
@@ -704,6 +707,9 @@
               {
                 "name": "A2A_PROFILE_RESET_PATHS",
                 "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+              },
+              {
+                "name": "A2A_PROFILE_SCRIPTS_ONLY"
               }
             ],
             "resources": {
@@ -1125,6 +1131,9 @@
                   {
                     "name": "A2A_PROFILE_RESET_PATHS",
                     "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                  },
+                  {
+                    "name": "A2A_PROFILE_SCRIPTS_ONLY"
                   }
                 ],
                 "resources": {
@@ -1520,6 +1529,9 @@
               {
                 "name": "A2A_PROFILE_RESET_PATHS",
                 "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+              },
+              {
+                "name": "A2A_PROFILE_SCRIPTS_ONLY"
               }
             ],
             "resources": {
@@ -1947,7 +1959,7 @@
                   },
                   {
                     "name": "PATH",
-                    "value": "/opt/tools/kubectl/bin:/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                    "value": "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/kubectl/bin"
                   },
                   {
                     "name": "A2A_CORE_AGENT_PERSONA_REQUIRED",
@@ -1960,6 +1972,9 @@
                   {
                     "name": "A2A_PROFILE_RESET_PATHS",
                     "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                  },
+                  {
+                    "name": "A2A_PROFILE_SCRIPTS_ONLY"
                   }
                 ],
                 "resources": {
@@ -2363,7 +2378,7 @@
               },
               {
                 "name": "PATH",
-                "value": "/opt/tools/kubectl/bin:/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                "value": "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/kubectl/bin"
               },
               {
                 "name": "PROFILE_WORKER_ONE_SHOT",
@@ -2380,6 +2395,9 @@
               {
                 "name": "A2A_PROFILE_RESET_PATHS",
                 "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+              },
+              {
+                "name": "A2A_PROFILE_SCRIPTS_ONLY"
               }
             ],
             "resources": {
@@ -2939,7 +2957,7 @@
                   },
                   {
                     "name": "PATH",
-                    "value": "/opt/tools/kubectl/bin:/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                    "value": "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/kubectl/bin"
                   },
                   {
                     "name": "A2A_CORE_AGENT_PERSONA_REQUIRED",
@@ -2952,6 +2970,9 @@
                   {
                     "name": "A2A_PROFILE_RESET_PATHS",
                     "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                  },
+                  {
+                    "name": "A2A_PROFILE_SCRIPTS_ONLY"
                   }
                 ],
                 "resources": {
@@ -3479,7 +3500,7 @@
               },
               {
                 "name": "PATH",
-                "value": "/opt/tools/kubectl/bin:/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                "value": "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/kubectl/bin"
               },
               {
                 "name": "PROFILE_WORKER_ONE_SHOT",
@@ -3496,6 +3517,9 @@
               {
                 "name": "A2A_PROFILE_RESET_PATHS",
                 "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+              },
+              {
+                "name": "A2A_PROFILE_SCRIPTS_ONLY"
               }
             ],
             "resources": {

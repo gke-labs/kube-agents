@@ -155,7 +155,8 @@ func TestAgentsGolden(t *testing.T) {
 			// One external MCP server on, beside platformagent-exec-1.yaml's
 			// exec tier: the server's list, variable and Secret are on the
 			// stateful broker and on no other object. The conformance suite
-			// reads this render.
+			// reads this render, and so does the relay's test of the credential
+			// path (test_mcp_external_transport.py): the list and the mount.
 			name:         "PlatformAgentExternalMCPServer",
 			inputPath:    filepath.Join("testdata", "platform", "platformagent-external-mcp.yaml"),
 			expectedPath: filepath.Join("testdata", "platform", "expected", "platformagent-external-mcp.yaml"),
@@ -282,8 +283,11 @@ func TestAgentsGolden(t *testing.T) {
 			// spec.harness.tuning.triage.watcherSubmit on. Diff this against
 			// platformagent-tagged.yaml and the whole of what the field renders
 			// is the agent-api-auth container's bus token, CA and env on the
-			// gateway pod, the triage-watchers identity map entry and the
-			// callout's extra audience (the A2A gateway's two trigger lists
+			// gateway pod, the triage-watchers identity map entry, the
+			// callout's extra audience, nats.conf's four stream crossings
+			// between APP and TRUSTED for the watchers' submit and reply
+			// subjects, and those subjects on the web user's deny list (the
+			// A2A gateway's two trigger lists
 			// are not in a first-pass render). Off, every other golden stays
 			// byte-identical but for the callout's identity-map schema.
 			name:         "PlatformAgentTriageWatchers",

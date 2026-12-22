@@ -218,6 +218,10 @@ type gatewayScenario struct {
 	// strayLine, on a profile turn, posts another turn's status line
 	// (another task, answering another frame) before this turn's own.
 	strayLine bool
+	// refuse, when set, is what the gateway publishes on .out for every
+	// frame instead of handling it, given the frame's id: a refusal, as the
+	// console door's queue bound or owner check answers.
+	refuse func(messageID string) []ConsoleOutFrame
 }
 
 // sentFrame is one console frame as the fake gateway read it.
@@ -278,6 +282,12 @@ func runFakeGateway(t *testing.T, url string, js jetstream.JetStream, sc gateway
 		}
 		notice := func(text string) {
 			_ = nc.Publish(fmt.Sprintf(consoleOutSubject, token), mustJSON(t, ConsoleOutFrame{MessageID: "n1", Text: text}))
+		}
+		if sc.refuse != nil {
+			for _, out := range sc.refuse(f.MessageID) {
+				_ = nc.Publish(fmt.Sprintf(consoleOutSubject, token), mustJSON(t, out))
+			}
+			return
 		}
 		// The addressee is read off the wire, not through the frame type
 		// under test.
@@ -1353,7 +1363,7 @@ func TestAnEditIsNotANotice(t *testing.T) {
 // it is the answer.
 func TestANoticeIsShownWhole(t *testing.T) {
 	t.Parallel()
-	notice := "```\nusage summary\n" + strings.Repeat("usage: counter `x` 12345\n", 20) + "```\nhttps://gke-labs.github.io/kube-agents/feedback"
+	notice := "```\nusage summary\n" + strings.Repeat("usage: counter `x` 12345\n", 20) + "```\nhttps://kubeagents.dev/feedback"
 	var sb strings.Builder
 	writeNotices(&sb, []string{notice})
 	for _, line := range strings.Split(notice, "\n") {
@@ -3279,11 +3289,30 @@ func TestAPollOnCachedFinalTasksDoesNotReparseThem(t *testing.T) {
 // for good, as on any other pull: the poll closes the watch and records the
 // failure. The window here is over before the first pull of the child (a
 // 1 ns wait, on a watch opened ahead of the poll), so the too-large pull is
-// past it whatever the runner's speed. The mutant this kills: leaving that
-// error for the next poll, whose pull comes back empty with an event still
-// pending, so the watch is dropped as stalled and the child read again.
+// past it. The child's pulls wait for their messages (patientPull): with the
+// window over, a pull is given minFetchWait, which a loaded runner can spend
+// before the first 800 KiB message lands, and an empty pull is not the
+// too-large answer this test is about (#9665). The mutant this kills: leaving
+// that error for the next poll, whose pull comes back empty with an event
+// still pending, so the watch is dropped as stalled and the child read again.
 func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
-	// Serial: its poll has a window of one nanosecond and it reads what a large read left, so it depends on the speed of that read.
+	t.Parallel()
+	windowEndTooLargeRead(t, func(sub msgFetcher) msgFetcher { return sub })
+}
+
+// The same poll on a runner so loaded that each pull's messages land well
+// after minFetchWait (lateMessagesPull). The scenario's patientPull keeps the
+// child's pulls waiting for them, so the test above holds on that runner too
+// (#9665). Without patientPull each such pull comes back empty and this fails
+// as the issue reports.
+func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKeptOnALoadedRunner(t *testing.T) {
+	t.Parallel()
+	windowEndTooLargeRead(t, func(sub msgFetcher) msgFetcher { return lateMessagesPull{sub} })
+}
+
+// windowEndTooLargeRead is the scenario of the two tests above. The child
+// watch's pull subscription is the real one under inner, under patientPull.
+func windowEndTooLargeRead(t *testing.T, inner func(msgFetcher) msgFetcher) {
 	url, js := bigBus(t)
 	b := dial(t, url)
 	convs := NewConversations().WithEvents(b.Events())
@@ -3316,6 +3345,7 @@ func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
 		tw, err = b.watchTask(t.Context(), child)
 	}
 	if err == nil {
+		tw.r.sub = patientPull{inner(tw.r.sub)}
 		st.taskWatches[child] = tw
 	}
 	st.mu.Unlock()
@@ -3355,6 +3385,43 @@ func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
 	if n := creates.count(t, child.TaskID); n != 1 {
 		t.Errorf("read the over-budget child task %d times across the polls; want once", n)
 	}
+}
+
+// patientPull is a real pull subscription whose every Fetch waits up to
+// patientPullWait for its messages, whatever wait the reader asked for: the
+// pull still happens where the reader makes it, but a loaded runner can't
+// turn a pull with messages waiting into an empty one.
+type patientPull struct{ msgFetcher }
+
+const patientPullWait = 30 * time.Second
+
+func (p patientPull) Fetch(batch int, opts ...nats.PullOpt) ([]*nats.Msg, error) {
+	return p.msgFetcher.Fetch(batch, append(opts, nats.MaxWait(patientPullWait))...)
+}
+
+// lateMessagesPull stands for a runner so loaded that a pull's messages land
+// lateMessagesAfter after it is made: a pull that waits less comes back empty
+// when its wait runs out, as a real one does; one that waits longer gets them
+// that late.
+type lateMessagesPull struct{ msgFetcher }
+
+// lateMessagesAfter is past minFetchWait, the wait a pull past the poll's
+// window is given.
+const lateMessagesAfter = 3 * minFetchWait
+
+func (p lateMessagesPull) Fetch(batch int, opts ...nats.PullOpt) ([]*nats.Msg, error) {
+	wait := time.Duration(0)
+	for _, opt := range opts {
+		if w, ok := opt.(nats.MaxWait); ok {
+			wait = time.Duration(w)
+		}
+	}
+	if wait < lateMessagesAfter {
+		time.Sleep(wait)
+		return nil, nats.ErrTimeout
+	}
+	time.Sleep(lateMessagesAfter)
+	return p.msgFetcher.Fetch(batch, opts...)
 }
 
 // windowEndSource is a read whose pull ends the poll's window (end) and
@@ -3700,4 +3767,76 @@ func (c *consumerCreates) count(t *testing.T, id string) int {
 		}
 	}
 	return n
+}
+
+// The gateway's refusal texts (gateway.consoleQueueFullNotice, formatted with
+// consoleQueueCap 8,
+// and gateway.consoleOwnerNotice).
+const (
+	gatewayQueueFullNotice = "⚠️ 8 messages are already waiting in this conversation, so new ones are dropped until it catches up"
+	gatewayOwnerNotice     = "⚠️ this conversation belongs to someone else, so this message was not sent; start a new conversation"
+)
+
+// A turn the gateway refuses (its queue full, or the conversation another
+// person's) is answered with the refusal's notice, well before the turn's
+// wait runs out, whether the refusal on .out is a plain notice (as the
+// gateway sends it) or marked refused (#9982), and a text-less turn end
+// after it is read as nothing.
+func TestARefusedTurnIsAnsweredWithItsNotice(t *testing.T) {
+	t.Parallel()
+	for name, why := range map[string]string{"queue full": gatewayQueueFullNotice, "owner": gatewayOwnerNotice} {
+		for shape, kind := range map[string]string{"plain": "", "marked refused": frameKindRefused} {
+			t.Run(name+"/"+shape, func(t *testing.T) {
+				t.Parallel()
+				s, _, n, _ := turnServer(t, gatewayScenario{refuse: func(id string) []ConsoleOutFrame {
+					return []ConsoleOutFrame{
+						{MessageID: "c-1", Text: why, Kind: kind},
+						{MessageID: "c-2", Kind: frameKindNotice, InReplyTo: id},
+					}
+				}})
+				res := callTool(t, s, ToolSendMessage, map[string]any{"text": "how are the pods", "conversation": "ops"})
+				if res.IsError {
+					t.Fatalf("result = %+v", res)
+				}
+				mustContain(t, res.Content[0].Text, why)
+				// A turn that waited out submissionWait would answer "did not
+				// answer" instead of the refusal: no wall-clock bound needed,
+				// so the test stays parallel.
+				mustNotContain(t, res.Content[0].Text, "did not answer")
+				if n.Load() != 0 {
+					t.Error("the fake gateway opened a task for a refused turn")
+				}
+
+				// A stop, which waits on no task, is answered with it too.
+				res = callTool(t, s, ToolTaskControl, map[string]any{"action": "stop", "conversation": "ops"})
+				if res.IsError {
+					t.Fatalf("stop result = %+v", res)
+				}
+				mustContain(t, res.Content[0].Text, why)
+			})
+		}
+	}
+}
+
+// noticeText reads a notice with no kind, as a gateway that predates #9982
+// sends every notice, and the text of a refused or notice frame; a turn end
+// with no text, a result and an edit read as nothing.
+func TestNoticeTextReadsTheTurnEndingKinds(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		f    ConsoleOutFrame
+		want string
+	}{
+		{ConsoleOutFrame{Text: "plain"}, "plain"},
+		{ConsoleOutFrame{Text: "no", Kind: frameKindRefused, InReplyTo: "m1"}, "no"},
+		{ConsoleOutFrame{Text: "said", Kind: frameKindNotice}, "said"},
+		{ConsoleOutFrame{Kind: frameKindNotice, InReplyTo: "m1"}, ""},
+		{ConsoleOutFrame{Text: "answer", Kind: frameKindResult}, ""},
+		{ConsoleOutFrame{Text: "report", Kind: frameKindNotify}, ""},
+		{ConsoleOutFrame{Text: "edited", Edit: true}, ""},
+	} {
+		if got := noticeText(&nats.Msg{Data: mustJSON(t, c.f)}); got != c.want {
+			t.Errorf("noticeText(%+v) = %q, want %q", c.f, got, c.want)
+		}
+	}
 }

@@ -310,6 +310,64 @@ func TestAnAgyStepLineSplitAcrossDeltasStaysOffProgress(t *testing.T) {
 	}
 }
 
+// Progress never shows a confirm marker, nor the step line above it, however
+// the deltas split them: the marker is plumbing only the result needs
+// (#4429).
+func TestAnAgyConfirmMarkerStaysOffProgress(t *testing.T) {
+	answer := "Up.\n[next: check]\n[confirm: do it]"
+	for name, deltas := range map[string][]string{
+		"the marker in its own delta":  {"Up.\n", "[next: check]\n", "[confirm: do it]"},
+		"the marker split inside":      {"Up.\n", "[next: check]\n", "[confirm: ", "do it]"},
+		"the marker split at its open": {"Up.\n", "[next: check]\n[con", "firm: do it]"},
+		"no step line above":           {"Up.\n", "[confirm: do", " it]"},
+		"a step line below":            {"Up.\n", "[confirm: do it]\n", "[next: check]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var steps []map[string]any
+			for _, d := range deltas {
+				steps = append(steps, agyDelta(1, d))
+			}
+			slug := strings.ReplaceAll(name, " ", "-")
+			out, _, task := runAgyTask(t, "chat-agy-confirm-"+slug, "task-agy-confirm-"+slug, agyLines(t, answer, steps...))
+			if out.err != nil || out.res.State != lib.StateCompleted {
+				t.Fatalf("state=%q err=%v", out.res.State, out.err)
+			}
+			got := artifactText(task, lib.ArtifactProgress)
+			if !strings.Contains(got, "Up.") {
+				t.Errorf("progress %q, want the prose", got)
+			}
+			if strings.Contains(got, "confirm") || strings.Contains(got, "do it") || strings.Contains(got, "[next:") {
+				t.Errorf("progress %q carries the marker or the step line", got)
+			}
+		})
+	}
+}
+
+// A marker line that prose follows is prose: held with the step line above
+// it until the next piece, both reach progress as written, and the step line
+// isn't lost (#4429).
+func TestAnAgyMarkerThatProseFollowsReachesProgressWithItsStepLine(t *testing.T) {
+	for name, deltas := range map[string][]string{
+		"the newline with the prose":  {"Up.\n", "[next: check]\n", "[confirm: do it]", "\nMore prose."},
+		"the newline with the marker": {"Up.\n", "[next: check]\n", "[confirm: do it]\n", "More prose."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var steps []map[string]any
+			for _, d := range deltas {
+				steps = append(steps, agyDelta(1, d))
+			}
+			slug := strings.ReplaceAll(name, " ", "-")
+			out, _, task := runAgyTask(t, "chat-agy-confirm-prose-"+slug, "task-agy-confirm-prose-"+slug, agyLines(t, "Done.", steps...))
+			if out.err != nil || out.res.State != lib.StateCompleted {
+				t.Fatalf("state=%q err=%v", out.res.State, out.err)
+			}
+			if got := artifactText(task, lib.ArtifactProgress); !strings.Contains(got, "[next: check]\n[confirm: do it]\nMore prose.") {
+				t.Errorf("progress %q, want the step and marker lines kept as text before the prose after them", got)
+			}
+		})
+	}
+}
+
 // A held tail that is no step line isn't lost: it goes out at the turn's
 // next tool call, at its result, or when the stream ends with no result. A
 // whole step line that more prose follows is no step, and stays as text.

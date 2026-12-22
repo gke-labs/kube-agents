@@ -55,7 +55,12 @@ jobs:
     # pip, one site at a time; the next new fetch would be unguarded again. Here
     # the retry covers every fetch in the step, and it costs little: the builder
     # keeps every layer the failed attempt finished, so the retry runs only the
-    # RUN that failed. A real build break fails both attempts and the job.
+    # RUN that failed. A real build break fails both attempts and the job. The
+    # one exception is Go module fetches, which Cloud Build and the GHCR publish
+    # also run with no step retry: hack/go_fetch_retry.sh retries those inside the
+    # sandbox, kube-proxy and operator Dockerfiles (#9932) and the two Go build
+    # stages of deploy/docker/Dockerfile (#9952). A failed RUN keeps no module, so
+    # the step retry downloads them all again and can meet the same outage.
     #
     # The in-image gate check runs once: its RUN is a behavioural test whose
     # intermittent failure flaky-check-notify.yml must still see. A mirror error
@@ -107,6 +112,11 @@ jobs:
       # Requests` or its per-minute project quota, and again on the same answer
       # at the retry 60 seconds later (#7069). Docker Hub's anonymous limit can
       # refuse the retry's pull too; the job then fails as it did before.
+      #
+      # cleanup: false on both attempts: the action's post step otherwise removes
+      # the builder, a `docker buildx rm` that took a median of 110 seconds of this
+      # job (41 to 204 over 20 runs on 2026-12-21) and frees nothing, since the
+      # hosted runner is discarded when the job ends.
       - name: Set up Docker Buildx
         id: buildx
         continue-on-error: true
@@ -114,6 +124,7 @@ jobs:
         with:
           buildkitd-config: .github/buildkitd.toml
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          cleanup: false
 
       - name: Wait before retrying Set up Docker Buildx
         if: steps.buildx.outcome == 'failure'
@@ -130,6 +141,7 @@ jobs:
         with:
           buildkitd-config: .github/buildkitd.toml
           driver-opts: image=moby/buildkit:buildx-stable-1
+          cleanup: false
 
       # platforms: linux/amd64 on every deploy/docker/Dockerfile build: the images
       # deploy to amd64 GKE nodes, and the multi-arch bases otherwise resolve to

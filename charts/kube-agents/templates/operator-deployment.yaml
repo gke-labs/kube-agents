@@ -74,8 +74,11 @@ spec:
             # default because the webhooks need cert-manager and
             # the chart cannot install it; turning them on without it fails at
             # apply time on the missing Certificate CRD. See the chart README.
+            # default false: the operator enables webhooks on anything but
+            # "false", so an unset value must render "false", not "", or the
+            # operator starts webhooks that the gates below withhold certs for.
             - name: ENABLE_WEBHOOKS
-              value: {{ .Values.operator.webhooks.enabled | quote }}
+              value: {{ .Values.operator.webhooks.enabled | default false | quote }}
             # The namespace this pod runs in. The operator admits its own
             # pods, in this namespace, to the gateway and broker metrics ports
             # so that it can read the counters behind status.usage; unset, it
@@ -237,6 +240,24 @@ spec:
             {{- with (include "kube-agents.imagePullSecretNames" .) }}
             - name: IMAGE_PULL_SECRETS
               value: {{ . | quote }}
+            {{- end }}
+            {{- /* The helpers profile's harness and persona image repositories,
+                   from kube-agents.helpersProfileImageRepositories, the helper
+                   the kube-agents-helpers-script-paths admission policy renders
+                   its repositories from, and under the same guard, so the
+                   operator checks the live profile against exactly what the
+                   policy pins before it renders sa-role-watch-canary (#9905).
+                   Unset, that row never renders. operator.extraEnv may not name
+                   it: an entry there comes last and would win, so the render
+                   fails rather than let a value set what the operator checks. */}}
+            {{- range $e := (.Values.operator.extraEnv | default list) }}
+            {{- if eq (toString (index ($e | default dict) "name")) "HELPERS_PROFILE_IMAGE_REPOSITORIES" }}
+            {{- fail "operator.extraEnv sets HELPERS_PROFILE_IMAGE_REPOSITORIES. The chart sets it itself, from the helpers profile's image values, where the kube-agents-helpers-script-paths admission policy ships. Remove the entry." }}
+            {{- end }}
+            {{- end }}
+            {{- if include "kube-agents.helpersScriptPinShips" . }}
+            - name: HELPERS_PROFILE_IMAGE_REPOSITORIES
+              value: {{ include "kube-agents.helpersProfileImageRepositories" . | quote }}
             {{- end }}
             {{- /* Operator flags set by first-class values (operator.mcpServer.enabled,
                    operator.profileDispatcher.enabled, operator.agentSchedules.enabled,

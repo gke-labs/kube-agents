@@ -64,6 +64,11 @@ imagePullSecrets:
 {{- end -}}
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentshelpersscriptpinships */}}
+{{- define "kube-agents.helpersScriptPinShips" -}}
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}true{{- end -}}
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentsthirdpartyimage */}}
 {{- define "kube-agents.thirdPartyImage" -}}
 {{- $registry := include "kube-agents.thirdPartyImageRegistry" .root -}}
@@ -488,14 +493,14 @@ true
 
 {{/* doc: docs/helpers.md#kube-agentsotlpendpoint */}}
 {{- define "kube-agents.otlpEndpoint" -}}
-{{- .Values.telemetry.otlpEndpoint | default "http://opentelemetry-collector.gke-managed-otel.svc.cluster.local:4318" -}}
+{{- (.Values.telemetry | default dict).otlpEndpoint | default "http://opentelemetry-collector.gke-managed-otel.svc.cluster.local:4318" -}}
 {{- end }}
 
 {{/* doc: docs/helpers.md#kube-agentsotlpcollectornamespace */}}
 {{- define "kube-agents.otlpCollectorNamespace" -}}
-{{- if .Values.telemetry.collectorNamespace -}}
-{{- .Values.telemetry.collectorNamespace -}}
-{{- else if not .Values.telemetry.otlpEndpoint -}}
+{{- if (.Values.telemetry | default dict).collectorNamespace -}}
+{{- (.Values.telemetry | default dict).collectorNamespace -}}
+{{- else if not (.Values.telemetry | default dict).otlpEndpoint -}}
 gke-managed-otel
 {{- else if include "kube-agents.otlpEndpointIsClusterLocal" . -}}
 {{- index (splitList "." (include "kube-agents.otlpEndpointHost" .)) 1 -}}
@@ -506,7 +511,7 @@ gke-managed-otel
 
 {{/* doc: docs/helpers.md#kube-agentsotlpendpointhostport */}}
 {{- define "kube-agents.otlpEndpointHostPort" -}}
-{{- $hostport := .Values.telemetry.otlpEndpoint | trimPrefix "https://" | trimPrefix "http://" -}}
+{{- $hostport := (.Values.telemetry | default dict).otlpEndpoint | trimPrefix "https://" | trimPrefix "http://" -}}
 {{- splitList "/" $hostport | first -}}
 {{- end }}
 
@@ -541,13 +546,13 @@ true
 {{- fail (printf "platformAgent.annotations[\"kubeagents.x-k8s.io/otlp-collector-namespace\"]=%q is not a valid namespace name (a lowercase RFC 1123 label), so the operator would either ignore it or open OTLP egress to a namespace that cannot exist, and the LiteLLM OTLP exporter (litellm.otel=true) would be blocked. Give the collector's namespace name." $namespaceAnnotation) -}}
 {{- end -}}
 {{- /* */ -}}
-{{- $collectorNamespaceValue := .Values.telemetry.collectorNamespace | toString | trim -}}
+{{- $collectorNamespaceValue := (.Values.telemetry | default dict).collectorNamespace | default "" | toString | trim -}}
 {{- if and $checkApplies $collectorNamespaceValue (not (regexMatch $namespaceNamePattern $collectorNamespaceValue)) -}}
 {{- fail (printf "telemetry.collectorNamespace=%q is not a valid namespace name (a lowercase RFC 1123 label), so the NetworkPolicy would select nothing and the LiteLLM OTLP exporter (litellm.otel=true) would be blocked. Give the collector's namespace name." $collectorNamespaceValue) -}}
 {{- end -}}
 {{- $collectorNamespace := or $collectorNamespaceValue (and $operatorOwned $namespaceAnnotation) -}}
-{{- if and $checkApplies .Values.telemetry.otlpEndpoint (not $collectorNamespace) (not (include "kube-agents.otlpEndpointIsClusterLocal" .)) -}}
-{{- $endpoint := .Values.telemetry.otlpEndpoint -}}
+{{- if and $checkApplies (.Values.telemetry | default dict).otlpEndpoint (not $collectorNamespace) (not (include "kube-agents.otlpEndpointIsClusterLocal" .)) -}}
+{{- $endpoint := (.Values.telemetry | default dict).otlpEndpoint -}}
 {{- /* */ -}}
 {{- if and (contains "://" $endpoint) (not (or (hasPrefix "http://" $endpoint) (hasPrefix "https://" $endpoint))) -}}
 {{- fail (printf "telemetry.otlpEndpoint %q must start with http:// or https:// (lowercase): the LiteLLM OTLP exporter (litellm.otel=true) speaks OTLP/HTTP, and the NetworkPolicy render cannot read the port off any other scheme." $endpoint) -}}
@@ -1932,9 +1937,9 @@ maxUnavailable: {{ $unavail }}
 {{- define "kube-agents.shellSandboxFootprint" -}}
 {{- include "kube-agents.shellSandboxResourcesCheck" .override -}}
 {{- if include "kube-agents.shellSandboxOverrideRefused" . -}}
-{{- include "kube-agents.overriddenPodFootprint" (dict "workload" .workload "override" dict) -}}
+{{- include "kube-agents.overriddenPodFootprint" (dict "workload" .workload "override" dict "autopilot" .autopilot "tier" .tier "container" "shellSandbox") -}}
 {{- else -}}
-{{- include "kube-agents.overriddenPodFootprint" . -}}
+{{- include "kube-agents.overriddenPodFootprint" (dict "workload" .workload "override" .override "autopilot" .autopilot "tier" .tier "container" "shellSandbox") -}}
 {{- end -}}
 {{- end }}
 
@@ -1979,10 +1984,19 @@ maxUnavailable: {{ $unavail }}
 {{- $memReq := $workload.memoryBytesRequest | default 0 | int64 -}}
 {{- /* */ -}}
 {{- if .autopilot -}}
+{{- $container := .container | default "credentialProxy" -}}
+{{- if eq $container "credentialProxy" -}}
 {{- $autopilotRow := include "kube-agents.sizingTierOverlay" (dict "defaults" (include "kube-agents.credentialProxyDefaults" . | fromJson) "tier" (.tier | default "small") "container" "credentialProxy") | fromJson -}}
 {{- $autopilotRequests := $autopilotRow.autopilotRequests -}}
 {{- $cpuReq = include "kube-agents.parseCpuMillis" $autopilotRequests.cpu | int64 -}}
 {{- $memReq = include "kube-agents.parseBytes" $autopilotRequests.memory | int64 -}}
+{{- else -}}
+{{- $rows := include "kube-agents.sizingTierRows" . | fromJson -}}
+{{- $tierRow := (index $rows (.tier | default "small")) | default dict -}}
+{{- $apReq := (index ((index $tierRow $container) | default dict) "autopilotRequests") | default dict -}}
+{{- with index $apReq "cpu" -}}{{- $cpuReq = include "kube-agents.parseCpuMillis" . | int64 -}}{{- end -}}
+{{- with index $apReq "memory" -}}{{- $memReq = include "kube-agents.parseBytes" . | int64 -}}{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- $memLim := $workload.memoryBytesLimit | default 0 | int64 -}}
 {{- $ephReq := $workload.ephemeralStorageBytesRequest | default 0 | int64 -}}
@@ -2061,15 +2075,22 @@ maxUnavailable: {{ $unavail }}
           "requests" (dict "cpu" "1" "memory" "4Gi")
           "autopilotRequests" (dict "cpu" "2" "memory" "4Gi")
           "limits" (dict "cpu" "2" "memory" "4Gi"))
-        "agentAPIAuth" (dict "limits" (dict "memory" "4Gi"))
-        "shellSandbox" (dict))
+        "agentAPIAuth" (dict
+          "autopilotRequests" (dict "cpu" "500m" "memory" "2Gi")
+          "limits" (dict "memory" "4Gi"))
+        "shellSandbox" (dict
+          "autopilotRequests" (dict "cpu" "500m" "memory" "2Gi")))
       "fleet" (dict
         "credentialProxy" (dict
           "requests" (dict "cpu" "4" "memory" "8Gi")
           "autopilotRequests" (dict "cpu" "4" "memory" "8Gi")
           "limits" (dict "cpu" "8" "memory" "8Gi" "ephemeral-storage" "8Gi"))
-        "agentAPIAuth" (dict "limits" (dict "memory" "8Gi"))
-        "shellSandbox" (dict "limits" (dict "memory" "4Gi")))
+        "agentAPIAuth" (dict
+          "autopilotRequests" (dict "cpu" "1" "memory" "4Gi")
+          "limits" (dict "memory" "8Gi"))
+        "shellSandbox" (dict
+          "autopilotRequests" (dict "cpu" "1" "memory" "4Gi")
+          "limits" (dict "memory" "4Gi")))
    | toJson -}}
 {{- end }}
 
@@ -2114,6 +2135,10 @@ maxUnavailable: {{ $unavail }}
 {{- $row := (index $rows (.tier | default "small")) | default dict -}}
 {{- $figures := (index $row .container) | default dict -}}
 {{- $requests := (index $figures "requests") | default dict -}}
+{{- if .autopilot -}}
+{{- $apReq := (index $figures "autopilotRequests") | default dict -}}
+{{- if $apReq -}}{{- $requests = $apReq -}}{{- end -}}
+{{- end -}}
 {{- $limits := (index $figures "limits") | default dict -}}
 {{- with index $requests "cpu" -}}{{- $_ := set $workload "cpuMillisRequest" (include "kube-agents.parseCpuMillis" . | int64) -}}{{- end -}}
 {{- with index $requests "memory" -}}{{- $_ := set $workload "memoryBytesRequest" (include "kube-agents.parseBytes" . | int64) -}}{{- end -}}
@@ -2416,7 +2441,12 @@ true
   {{- $defEph := include "kube-agents.parseBytes" (index $aaLimDef "ephemeral-storage") | int64 -}}
   {{- /* */ -}}
   {{- $aaRow := include "kube-agents.agentAPIAuthRow" . | fromJson -}}
-  {{- $aaReqRow := index $aaRow "requests" -}}
+  {{- $aaStdReqRow := index $aaRow "requests" -}}
+  {{- $aaAutopilot := include "kube-agents.gkeAutopilot" . -}}
+  {{- $aaReqRow := $aaStdReqRow -}}
+  {{- if and $aaAutopilot (index $aaRow "autopilotRequests") -}}
+  {{- $aaReqRow = index $aaRow "autopilotRequests" -}}
+  {{- end -}}
   {{- $aaLimRow := index $aaRow "limits" -}}
   {{- $rowCpuReq := include "kube-agents.parseCpuMillis" (index $aaReqRow "cpu") | int64 -}}
   {{- $rowCpuLim := include "kube-agents.parseCpuMillis" (index $aaLimRow "cpu") | int64 -}}
@@ -2434,9 +2464,9 @@ true
   {{- /* */ -}}
   {{- /* */ -}}
   {{- $mCpuLimRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaLim "cpu") "fallback" (index $aaLimRow "cpu")) -}}
-  {{- $mCpuReqRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "cpu") "fallback" (index $aaReqRow "cpu")) -}}
+  {{- $mCpuReqRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "cpu") "fallback" (index $aaStdReqRow "cpu")) -}}
   {{- $mMemLimRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaLim "memory") "fallback" (index $aaLimRow "memory")) -}}
-  {{- $mMemReqRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "memory") "fallback" (index $aaReqRow "memory")) -}}
+  {{- $mMemReqRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "memory") "fallback" (index $aaStdReqRow "memory")) -}}
   {{- $mEphLimRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaLim "ephemeral-storage") "fallback" (index $aaLimRow "ephemeral-storage")) -}}
   {{- $mEphReqRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "ephemeral-storage") "fallback" $mEphLimRaw) -}}
   {{- $xCpuLim := include "kube-agents.quantityExact" (dict "raw" $mCpuLimRaw "cpu" true "key" "platformAgent.deployment.agentAPIAuth.resources.limits.cpu") | float64 -}}
@@ -2453,6 +2483,20 @@ true
   {{- $mCpuReq = $rowCpuReq -}}{{- $mCpuLim = $rowCpuLim -}}
   {{- $mMemReq = $rowMemReq -}}{{- $mMemLim = $rowMemLim -}}
   {{- $mEphReq = $rowEph -}}{{- $mEphLim = $rowEph -}}
+  {{- else if $aaAutopilot -}}
+  {{- if and (include "kube-agents.declaredQuantity" (dict "value" (index $aaLim "cpu") "fallback" "")) (not (include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "cpu") "fallback" ""))) (gt $mCpuLim 0) (lt $mCpuLim $mCpuReq) -}}
+  {{- $mCpuReq = $mCpuLim -}}
+  {{- end -}}
+  {{- if and (include "kube-agents.declaredQuantity" (dict "value" (index $aaLim "memory") "fallback" "")) (not (include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "memory") "fallback" ""))) (gt $mMemLim 0) (lt $mMemLim $mMemReq) -}}
+  {{- $mMemReq = $mMemLim -}}
+  {{- end -}}
+  {{- if not (include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "cpu") "fallback" "")) -}}
+  {{- $aaBandMilli := add (mul (div $mMemReq 1073741824) 1000) (div (mul (mod $mMemReq 1073741824) 1000) 1073741824) | int64 -}}
+  {{- $aaBandMilli = max (mul (div $aaBandMilli 250) 250) 250 | int64 -}}
+  {{- if gt $mCpuReq $aaBandMilli -}}
+  {{- $mCpuReq = $aaBandMilli -}}
+  {{- end -}}
+  {{- end -}}
   {{- end -}}
   {{- /* */ -}}
   {{- $podReqCpu = include "kube-agents.satAdd" (dict "a" $podReqCpu "b" (sub $mCpuReq $defCpuReq)) | int64 -}}
@@ -2574,13 +2618,13 @@ true
               "ephemeralStorageBytesLimit" (div ($workload.ephemeralStorageBytesLimit | default 0 | int64) $n) -}}
       {{- end -}}
       {{- if and (or (eq $key "credentialProxy") (eq $key "shellSandbox")) (ne $sizingTier "small") -}}
-        {{- $workload = include "kube-agents.sizingTierFootprintEntry" (dict "workload" $workload "tier" $sizingTier "container" $key) | fromJson -}}
+        {{- $workload = include "kube-agents.sizingTierFootprintEntry" (dict "workload" $workload "tier" $sizingTier "container" $key "autopilot" false) | fromJson -}}
       {{- end -}}
       {{- if and (eq $key "credentialProxy") (or $proxyOverride $proxyAutopilot) -}}
         {{- $workload = include "kube-agents.credentialProxyFootprint" (dict "workload" $workload "override" $proxyOverride "autopilot" $proxyAutopilot "tier" $sizingTier) | fromJson -}}
       {{- end -}}
-      {{- if and (eq $key "shellSandbox") $sandboxOverride -}}
-        {{- $workload = include "kube-agents.shellSandboxFootprint" (dict "workload" $workload "override" $sandboxOverride) | fromJson -}}
+      {{- if and (eq $key "shellSandbox") (or $sandboxOverride $proxyAutopilot) -}}
+        {{- $workload = include "kube-agents.shellSandboxFootprint" (dict "workload" $workload "override" $sandboxOverride "autopilot" $proxyAutopilot "tier" $sizingTier) | fromJson -}}
       {{- end -}}
       {{- /* */ -}}
       {{- $reqPods = include "kube-agents.satAdd" (dict "a" $reqPods "b" (include "kube-agents.replicaCount" $workload.pods | int64)) | int64 -}}

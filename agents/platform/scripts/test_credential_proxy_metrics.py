@@ -761,6 +761,8 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
     REMAINING = "kubeagents_vcs_forge_quota_remaining"
     LAG = "kubeagents_vcs_forge_job_lag_seconds"
     LISTING_AGE = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
+    LISTING_NONE = "kubeagents_vcs_forge_proposal_listing_counted_none"
+    LISTING_UNKNOWN = "kubeagents_vcs_forge_proposal_listing_unknown_answers_total"
 
     def test_no_budget_renders_no_series(self):
         families = _parse(ProxyMetrics().render())
@@ -794,7 +796,10 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
     def test_the_proposal_listing_s_lag_and_oldest_age_are_rendered(self):
         metrics = ProxyMetrics()
         self.assertNotIn(self.LAG, _parse(metrics.render()))
-        listing = metrics.proposal_listings = types.SimpleNamespace(lag=lambda: 0.0, oldest_age=lambda: None)
+        listing = metrics.proposal_listings = types.SimpleNamespace(
+            lag=lambda: 0.0, oldest_age=lambda: None, counted_none=lambda: {"not_found": 2},
+            unknown_answers=lambda: {"too_old": 7, "never_listed": 1},
+        )
         families = _parse(metrics.render())
         self.assertEqual(0, _series(families, self.LAG, job="proposal-listing"))
         # Absent until a repository is listed.
@@ -803,6 +808,15 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
         families = _parse(metrics.render())
         self.assertEqual(75.5, _series(families, self.LAG, job="proposal-listing"))
         self.assertEqual(640.25, _series(families, self.LISTING_AGE))
+        self.assertEqual(2, _series(families, self.LISTING_NONE, reason="not_found"))
+        self.assertEqual(0, _series(families, self.LISTING_NONE, reason="failed_refreshes"))
+        self.assertEqual(2, len(families[self.LISTING_NONE]))
+        # One series for each reason a repository is answered unknown, 0 included.
+        self.assertEqual(7, _series(families, self.LISTING_UNKNOWN, reason="too_old"))
+        self.assertEqual(1, _series(families, self.LISTING_UNKNOWN, reason="never_listed"))
+        self.assertEqual(0, _series(families, self.LISTING_UNKNOWN, reason="too_many_open"))
+        self.assertEqual(len(credential_proxy.proposal_listing.UNKNOWN_REASONS), len(families[self.LISTING_UNKNOWN]))
+        self.assertIn(f"# TYPE {self.LISTING_UNKNOWN} counter", metrics.render())
 
     def test_each_quota_a_provider_counts_apart_is_its_own_series(self):
         metrics = ProxyMetrics()
@@ -836,6 +850,196 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
         families = _parse(metrics.render())
         self.assertEqual(5, _series(families, self.REMAINING, provider="github", resource="other"))
         self.assertEqual(1, len(families[self.REMAINING]))
+
+
+class ForgePaceSeriesTest(unittest.TestCase):
+    """The pace series: a forge that reports no quota, the figure it is paced
+    at, what its repositories need, and the two warnings."""
+
+    WATCHED = "kubeagents_vcs_forge_pace_watched_seconds"
+    CALLS = "kubeagents_vcs_forge_pace_calls_per_hour"
+    REPOSITORIES = "kubeagents_vcs_forge_pace_repositories"
+    NEEDED = "kubeagents_vcs_forge_pace_needed_calls_per_hour"
+    REFUSALS = "kubeagents_vcs_forge_pace_refusals"
+    WARNING = "kubeagents_vcs_forge_pace_warning"
+    PER_PROVIDER = (CALLS, REPOSITORIES, NEEDED, REFUSALS, WARNING)
+
+    def setUp(self):
+        self.now = 1_800_000_000.0
+        self.metrics = ProxyMetrics()
+        self.budget = self.metrics.forge_budget = forge_budget.ForgeBudget(
+            clock=lambda: self.now, monotonic=lambda: self.now, calls_configured=True, calls_per_window=5000
+        )
+        self.budget.repositories = lambda: {
+            ("gitlab.example.com", ""): 2000,
+            ("gitlab.other.example", ""): 3000,
+            ("gitea.example.com", ""): 2000,
+            ("gogs.example.com", ""): 7,
+        }
+
+    def held_runs(self, host: str, provider: str, count: int = 3) -> None:
+        key = forge_budget.QuotaKey(host)
+        for _ in range(count):
+            with self.budget.named("issue-poll"):
+                for _ in range(10_000):
+                    try:
+                        self.budget.admit(key, provider)
+                    except Exception:
+                        break
+                    self.budget.answered(key, provider)
+            self.now += forge_budget.PACE_SLOT_SECONDS
+
+    def families(self):
+        return _parse(self.metrics.render())
+
+    def test_no_budget_renders_no_series(self):
+        families = _parse(ProxyMetrics().render())
+        for family in (self.WATCHED, *self.PER_PROVIDER):
+            self.assertNotIn(family, families)
+
+    def test_a_forge_that_reports_its_quota_has_the_watched_gauge_alone(self):
+        key = forge_budget.QuotaKey("github.com", "acme")
+        self.budget.admit(key, "github")
+        self.budget.observe(key, "github", types.SimpleNamespace(limit=5000, remaining=4000, reset_at=self.now + 600))
+        self.budget.answered(key, "github")
+        self.now += 90
+        families = self.families()
+        self.assertEqual(90, _series(families, self.WATCHED))
+        for family in self.PER_PROVIDER:
+            self.assertNotIn(family, families)
+
+    def test_a_forge_behind_its_figure_is_rendered_with_the_figure_it_needs(self):
+        # Gitea counts its limit over the hour, where a figure is named; GitLab's minute names none.
+        self.held_runs("gitea.example.com", "gitea")
+        families = self.families()
+        self.assertEqual(5000, _series(families, self.CALLS, provider="gitea", source="configured"))
+        self.assertEqual(2000, _series(families, self.REPOSITORIES, provider="gitea"))
+        # Two requests a listing on Gitea: 12 an hour a repository for the issue poll, not 6.
+        self.assertEqual(26666, _series(families, self.NEEDED, provider="gitea"))
+        self.assertEqual(0, _series(families, self.REFUSALS, provider="gitea"))
+        self.assertEqual(1, _series(families, self.WARNING, provider="gitea", warning="behind"))
+        self.assertEqual(0, _series(families, self.WARNING, provider="gitea", warning="refused"))
+        for family in self.PER_PROVIDER[:4]:
+            self.assertEqual(1, len(families[family]), family)
+
+    def test_a_refusing_forge_is_rendered_with_its_refusals(self):
+        key = forge_budget.QuotaKey("gitlab.example.com")
+        for _ in range(4):
+            self.budget.admit(key, "gitlab")
+            self.budget.refused(key, "gitlab")
+            self.now += 60
+        families = self.families()
+        self.assertEqual(4, _series(families, self.REFUSALS, provider="gitlab"))
+        self.assertEqual(1, _series(families, self.WARNING, provider="gitlab", warning="refused"))
+        self.assertEqual(0, _series(families, self.WARNING, provider="gitlab", warning="behind"))
+
+    def test_of_two_hosts_of_a_provider_the_one_with_a_warning_is_rendered_and_another_provider_beside_it(self):
+        quiet = forge_budget.QuotaKey("gitlab.other.example")
+        with self.budget.named("issue-poll"):
+            self.budget.admit(quiet, "gitlab")
+        self.budget.answered(quiet, "gitlab")
+        self.held_runs("gitlab.example.com", "gitlab")
+        # A provider the image does not ship is folded into `other`.
+        gogs = forge_budget.QuotaKey("gogs.example.com")
+        self.budget.admit(gogs, "gogs")
+        self.budget.answered(gogs, "gogs")
+        families = self.families()
+        # The quiet host needs more (3,000 repositories) and has no warning: the one behind is shown.
+        self.assertEqual(2000, _series(families, self.REPOSITORIES, provider="gitlab"))
+        self.assertEqual(1, _series(families, self.WARNING, provider="gitlab", warning="behind"))
+        self.assertEqual(7, _series(families, self.REPOSITORIES, provider="other"))
+        self.assertEqual(0, _series(families, self.WARNING, provider="other", warning="behind"))
+        # No job with a known cost asked on it, so no figure is needed.
+        self.assertIsNone(_series(families, self.NEEDED, provider="other"))
+        self.assertEqual(2, len(families[self.CALLS]))
+
+    def test_of_two_warned_hosts_of_a_provider_the_refusing_one_is_rendered(self):
+        # In host order the one behind comes first; the one that refuses is not hidden by it.
+        self.held_runs("a.gitlab.example", "gitlab")
+        refusing = forge_budget.QuotaKey("b.gitlab.example")
+        for _ in range(3):
+            self.budget.admit(refusing, "gitlab")
+            self.budget.refused(refusing, "gitlab")
+            self.now += 60
+        families = self.families()
+        self.assertEqual(1, _series(families, self.WARNING, provider="gitlab", warning="refused"))
+        self.assertEqual(0, _series(families, self.WARNING, provider="gitlab", warning="behind"))
+        self.assertEqual(3, _series(families, self.REFUSALS, provider="gitlab"))
+
+    def test_the_default_figure_says_so(self):
+        budget = self.metrics.forge_budget = forge_budget.ForgeBudget(clock=lambda: self.now, monotonic=lambda: self.now)
+        key = forge_budget.QuotaKey("gitlab.example.com")
+        budget.admit(key, "gitlab")
+        budget.answered(key, "gitlab")
+        families = self.families()
+        self.assertEqual(1000, _series(families, self.CALLS, provider="gitlab", source="default"))
+        # Nobody counts the repositories for this budget.
+        self.assertNotIn(self.REPOSITORIES, families)
+
+
+class ForgePaceRepositoriesTest(unittest.TestCase):
+    """The managed repositories counted by the host and scope the budget keeps a quota under."""
+
+    def setUp(self):
+        self.addCleanup(setattr, credential_proxy, "_pace_repository_cache", None)
+        credential_proxy._pace_repository_cache = None
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        token = Path(tmp.name) / "token"
+        token.write_text("tok\n", encoding="utf-8")
+        self.registry = credential_proxy.providers.Registry(
+            {
+                "forges": [
+                    {"provider": provider, "host": host, "token_path": str(token), "allowed_paths": ()}
+                    for provider, host in (("gitlab", "gitlab.example.com"), ("gitea", "gitea.example.com"))
+                ]
+            }
+        )
+
+    def count(self, keys):
+        with mock.patch.object(credential_proxy, "sweep_repositories", return_value=frozenset(keys)):
+            return credential_proxy.forge_pace_repositories(self.registry)
+
+    def test_each_repository_counts_under_its_forges_host(self):
+        counts = self.count(
+            {
+                "gitlab:gitlab.example.com/platform/infra",
+                "gitlab:gitlab.example.com/platform/apps/web",
+                "gitea:gitea.example.com/ops/tools",
+                # Registered for one provider on a host another serves, and a host nobody serves: not counted.
+                "gitea:gitlab.example.com/ops/tools",
+                "gitlab:gitlab.elsewhere.example/a/b",
+            }
+        )
+        self.assertEqual({("gitlab.example.com", ""): 2, ("gitea.example.com", ""): 1}, counts)
+        key = forge_budget.quota_key(self.registry.resolve("gitlab.example.com/platform/infra")[0], "platform/infra")
+        self.assertIn((key.host, key.scope), counts)
+
+    def test_where_the_quota_is_per_owner_each_repository_counts_under_its_owner(self):
+        scope = next(cls for cls in credential_proxy.providers.AVAILABLE if cls.name == "github").quota_scope
+        github = types.SimpleNamespace(name="github", hosts=("github.example.com",), quota_scope=scope)
+        registry = types.SimpleNamespace(resolve=lambda locator: (github, locator.split("/", 1)[1]))
+        keys = {"github:github.example.com/Acme/infra", "github:github.example.com/acme/apps", "github:github.example.com/other/tools"}
+        with mock.patch.object(credential_proxy, "sweep_repositories", return_value=frozenset(keys)):
+            counts = credential_proxy.forge_pace_repositories(registry)
+        self.assertEqual({("github.example.com", "acme"): 2, ("github.example.com", "other"): 1}, counts)
+
+    def test_the_count_is_kept_for_the_lists_cache_time(self):
+        host = ("gitlab.example.com", "")
+        self.assertEqual({host: 1}, self.count({"gitlab:gitlab.example.com/a/b"}))
+        self.assertEqual({host: 1}, self.count({"gitlab:gitlab.example.com/a/b", "gitlab:gitlab.example.com/a/c"}))
+        credential_proxy._pace_repository_cache = None
+        self.assertEqual({host: 2}, self.count({"gitlab:gitlab.example.com/a/b", "gitlab:gitlab.example.com/a/c"}))
+
+    def test_an_unreadable_list_raises_and_the_budget_reports_no_count(self):
+        budget = forge_budget.ForgeBudget()
+        key = forge_budget.QuotaKey("gitlab.example.com")
+        budget.admit(key, "gitlab")
+        budget.answered(key, "gitlab")
+        with mock.patch.object(credential_proxy, "sweep_repositories", side_effect=OSError("unreadable")):
+            budget.repositories = lambda: credential_proxy.forge_pace_repositories(self.registry)
+            with self.assertLogs(forge_budget.LOGGER, "WARNING"):
+                self.assertIsNone(budget.pace()[0].repositories)
 
 
 class VcsProviderLabelsTest(unittest.TestCase):
@@ -1627,7 +1831,9 @@ class ReadingsMetricTest(_BrokerFixture):
 
     def test_the_failure_counter_carries_every_reason(self):
         metrics = CredentialProxyHandler.metrics
-        reasons = ("forge", "identity", "truncated", "detail_truncated", "rate_limited", "warming", "quota_floor")
+        reasons = (
+            "forge", "identity", "truncated", "detail_truncated", "rate_limited", "warming", "quota_floor", "held",
+        )
         for reason in reasons:
             metrics.record_reading_failure(reason)
         metrics.record_reading_failure("rate_limited")
@@ -1652,6 +1858,19 @@ class ReadingsMetricTest(_BrokerFixture):
         broker = credential_proxy.build_vcs_broker(CredentialProxyHandler.executor)
         for name in ("merge_observer", "close_observer", "started_at"):
             self.assertFalse(hasattr(broker, name), name)
+
+
+class ForgePaceWiringTest(_BrokerFixture):
+    """The broker's budget is handed the repository counter and where its figure came from."""
+
+    def test_the_broker_is_built_with_the_counter_and_the_figures_source(self):
+        for value, source in (("5000", "configured"), ("", "default")):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {forge_budget.CALLS_PER_HOUR_ENV: value}):
+                broker = credential_proxy.build_vcs_broker(CredentialProxyHandler.executor)
+            self.assertEqual(source, broker.forge_budget._source)
+            with mock.patch.object(credential_proxy, "forge_pace_repositories", return_value={"h": 3}) as counter:
+                self.assertEqual({"h": 3}, broker.forge_budget.repositories())
+            counter.assert_called_once_with(broker.registry)
 
 
 class MetricsListenerTest(unittest.TestCase):
