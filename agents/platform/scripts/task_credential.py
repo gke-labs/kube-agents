@@ -170,6 +170,7 @@ CHILD_SCRIPT_TIER = "read"
 # requester may come with it. The broker admits it to the version-control read
 # verbs alone (credential_proxy.REPO_READ_CREDENTIAL_ROUTES). Read here before
 # anything mints it, since a reader refuses a nats key it doesn't know.
+#
 # The audit-report-read claim (docs/designs/platform-as-profile-persona.md row
 # 12), taskcred's AuditReportRead: true or absent. A proxy credential that
 # claims it names no target, permit, trigger, interactive, scheduled run,

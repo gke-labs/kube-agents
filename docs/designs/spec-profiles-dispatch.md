@@ -477,8 +477,10 @@ leave open:
   (#10882). The broker binds it as any other and then admits it to six reads of the audit-report
   store alone (the stream list, one stream's latest run, its run index, one run, and one run's
   state and report records), refusing it on every other route; the kube-proxy gate refuses it for
-  naming no cluster. Nothing mints it yet: `taskcred.Mint` refuses the claim, so the broker knows
-  the shape a release before anything issues one.
+  naming no cluster. Behind those six routes the store's reader list still decides the read: a
+  credential whose profile is not on that list reads nothing. Nothing mints it yet:
+  `taskcred.Mint` refuses the claim, so the broker knows the shape a release before anything
+  issues one.
   A person's own turn on a session pod will get the same claims-only shape, signed with the
   session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
   task-signing key whose seed the gateway mounts. The broker trusts its public half

@@ -89,9 +89,11 @@ func TestMintRefusesAnAuditReportReadCredential(t *testing.T) {
 	}
 }
 
-// The terms of the shape: never a permit, no target, nothing that a schedule
-// started (a trigger, a scheduled run), no child script, no interactive, no
-// repo_read, and the read tier only. Verify refuses the claim beside each.
+// The terms of the shape: never a permit, no target, no claim of a schedule
+// (a trigger, a scheduled run), no child script, no interactive, no
+// repo_read, and the read tier only. Verify refuses the claim beside each. A
+// task below a scheduled chain that carries none of these claims is not told
+// apart by the shape: the minter must hold that.
 func TestVerifyRefusesAnAuditReportReadCredentialBesideAnotherClaim(t *testing.T) {
 	kp, pub := signingKey(t)
 	now := time.Now()

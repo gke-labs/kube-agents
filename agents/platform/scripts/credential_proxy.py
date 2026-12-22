@@ -22828,8 +22828,9 @@ def mcp_relay_decision(
 
     A profile worker (#3658) reaches the relay only inside a task: a warm pod
     between tasks holds no task credential, so it gets no reads. With one, it
-    is held to mcp_policy.PROFILE_SERVER_TOOLS; a report credential counts as
-    none, and a claims-only one never arrives as a task (ProfileTaskGate.admit).
+    is held to mcp_policy.PROFILE_SERVER_TOOLS; a report credential and an
+    audit-report-read one count as none, and a claims-only one never arrives
+    as a task (ProfileTaskGate.admit).
     Everyone else gets the table.
     """
     if principal is None or principal.role != CALLER_ROLE_PROFILE:

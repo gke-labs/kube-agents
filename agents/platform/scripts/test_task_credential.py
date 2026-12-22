@@ -955,8 +955,9 @@ class RepoReadTest(unittest.TestCase):
 
 # The audit-report-read fixtures (docs/designs/platform-as-profile-persona.md
 # row 12) by name: the two that both verifiers take, and each other shape
-# with what its refusal names. No case is minted by taskcred.Mint: Mint
-# refuses the claim in this release.
+# with a text of its refusal (empty where the refusal is the one of an
+# unknown or doubled key). No case is minted by taskcred.Mint: Mint refuses
+# the claim in this release.
 AUDIT_REPORT_READ_ACCEPTED = (
     "an audit-report-read credential: audit_report_read, no target",
     "an audit-report-read credential with a requester",

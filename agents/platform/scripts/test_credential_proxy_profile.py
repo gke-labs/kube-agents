@@ -4279,9 +4279,11 @@ class AuditReportReadCredentialTest(unittest.TestCase):
             CredentialProxyHandler.profile_gate.admit(other_pod, AUDIT_REPORT_READ["token"])
 
     def test_the_gate_refuses_each_other_form_of_the_claim(self):
-        # Never a permit, no target, nothing that a schedule started, no child
-        # script: the verifier refuses the claim beside each, so the request
-        # is refused whole, on a read route of the store too.
+        # Never a permit, no target, no claim of a schedule (a trigger, a
+        # scheduled run), no child script: the verifier refuses the claim
+        # beside each, so the request is refused whole, on a read route of the
+        # store too. A task below a scheduled chain that carries none of these
+        # claims is not told apart here: the minter must hold that.
         for name in (
             "an audit-report-read credential with a write permit",
             "an audit-report-read credential with the unattended write permit",
@@ -4353,9 +4355,10 @@ class AuditReportReadCredentialTest(unittest.TestCase):
         self.assertEqual([], self.executor.calls)
 
     def test_it_reaches_no_other_route_that_a_report_credential_reaches(self):
-        # The routes that a report credential passes the gate on, beside the
-        # store's: the findings reads, the version-control read verbs and the
-        # three watch reads. And each write of the store.
+        # Routes that a report credential can pass the gate on, beside the six
+        # reads: two findings reads and the version-control read verbs. And
+        # each write of the store, the two records that a run reads back
+        # about itself, and a route that a later change adds.
         routes = [("GET", credential_proxy.FINDINGS_RANKED_ROUTE), ("GET", credential_proxy.FINDINGS_LIST_ROUTE)]
         routes += [("POST", credential_proxy.VCS_ROUTE_PREFIX + verb) for verb in sorted(credential_proxy.REPO_READ_VCS_VERBS)]
         routes += [(method, path) for method, path in REPORT_ROUTES if method != "GET"]

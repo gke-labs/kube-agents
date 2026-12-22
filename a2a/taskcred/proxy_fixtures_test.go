@@ -846,6 +846,16 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	} {
 		add(refused(c.name, c.token))
 	}
+	// Go reads a null object claim as none, as on each other shape; the
+	// proxy refuses a null.
+	for _, c := range []struct{ name, claims string }{
+		{"an audit-report-read credential with a null target", `,"target":null`},
+		{"an audit-report-read credential with a null trigger", `,"trigger":null`},
+		{"an audit-report-read credential with a null scheduled run", `,"scheduled_run":null`},
+		{"an audit-report-read credential with a null requester", `,"requester":null`},
+	} {
+		add(proxyFixture{Name: c.name, Token: auditReportRead(AuditReportReadTier, c.claims), Now: fixtureNow, GoOK: true})
+	}
 
 	return proxyFixtureFile{
 		Comment: "Task credentials for the credential-proxy audience, with the verdict taskcred.Verify gives each (go_ok) " +

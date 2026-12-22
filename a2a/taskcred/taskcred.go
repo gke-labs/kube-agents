@@ -419,8 +419,9 @@ type Claims struct {
 	Expires  time.Time
 
 	// Target is for AudienceCredentialProxy only, and required there except
-	// on a report credential (ReportOnly), a claims-only one (ClaimsOnly) and
-	// a repository-read one (RepoReadOnly).
+	// on a report credential (ReportOnly), a claims-only one (ClaimsOnly), a
+	// repository-read one (RepoReadOnly) and an audit-report-read one
+	// (AuditReportReadOnly).
 	// It names a cluster or a project alone (#6667); see Target.
 	Target *Target
 
@@ -623,7 +624,8 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //     with no target must be a report credential (ReportOnly: tier
 //     ReportTier and a builtin trigger), a claims-only one (ClaimsOnly: a
 //     requester and interactive, no permit, trigger or scheduled run, at
-//     any other tier) or a repository-read one (RepoReadOnly).
+//     any other tier), a repository-read one (RepoReadOnly) or an
+//     audit-report-read one (AuditReportReadOnly).
 //   - PermitVCSUnattendedWrite needs a builtin schedule/<name> trigger that
 //     binds its stream, and never appears beside PermitVCSProposalCreate.
 //   - a migrated trigger (#9880) is schedule/<name> with no stream or

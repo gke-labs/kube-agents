@@ -4167,9 +4167,11 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertFalse(decision.allowed)
 
         # The shape, by the two verifiers on the golden fixtures: the read
-        # tier and no target; never a permit; nothing that a schedule started
-        # (a trigger, a scheduled run); no child script. Each other form is
-        # refused by the Go verifier (go_ok) and by the broker's.
+        # tier and no target; never a permit; no claim of a schedule (a
+        # trigger, a scheduled run); no child script. Each other form is
+        # refused by the Go verifier (go_ok) and by the broker's. A task below
+        # a scheduled chain that carries none of these claims is not told
+        # apart by the shape: the minter must hold that.
         credential = h.task_credential
         doc = json.loads(h.text("task_credential_fixtures"))
         cases = {case["name"]: case for case in doc["cases"]}
