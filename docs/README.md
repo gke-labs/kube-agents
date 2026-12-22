@@ -89,7 +89,7 @@ kube-agents/
 │   │   credential-isolation-design.md, eval-gate-roster.md, ci-health.md,
 │   │   testing-map.md, ownership.md, pull-request-workflow.md  standalone docs
 │   ├── chatops/, samples/                         the Teams integration and its
-│   │                                              sample manifests
+│   │                                              sample manifest
 │   ├── prow-jobs/                                 extracted OSS Prow job notes
 │   │                                              (README + per-file docs)
 │   └── site/                                      Astro + Starlight site: README +
