@@ -571,9 +571,10 @@ type fakeConversations struct {
 	// posts made by then.
 	marks       []string
 	postsAtMark []int
-	// kept records KeepReport calls as "conversation root text", and
-	// keptMessages the message each was kept with.
-	kept, keptMessages []string
+	// kept records KeepReport calls as "conversation root text",
+	// keptMessages the message each was kept with, and keptSources the
+	// incident source.
+	kept, keptMessages, keptSources []string
 }
 
 func (f *fakeConversations) KeepReport(conversation, root, message, text, incidentSource string) {
@@ -581,6 +582,7 @@ func (f *fakeConversations) KeepReport(conversation, root, message, text, incide
 	defer f.mu.Unlock()
 	f.kept = append(f.kept, conversation+" "+root+" "+text)
 	f.keptMessages = append(f.keptMessages, message)
+	f.keptSources = append(f.keptSources, incidentSource)
 }
 
 func (f *fakeConversations) MarkConversation(conversation, update string, mark MarkState) {
