@@ -3110,15 +3110,16 @@ Three things are kept because something outside the image depends on them. Uid 1
 keeps the name, group and home the Hermes image gave it, since the operator runs
 every container of this image as that uid. `/opt/hermes/.venv/bin/python3` stays as
 a symlink to the interpreter, for the tests and tools that `kubectl exec` that path
-in a running container. `procps` stays for `start-services`. `curl` does not stay: the
+in a running container, and for the scope publisher's Job, which the operator starts
+from this image with that path. `procps` stays for `start-services`. `curl` does not stay: the
 build downloads with it and then removes it.
 
 Three consequences. `/opt/defaults/scripts` is filled by two separate lists that have
 to agree rather than by one image being the other, which
 `scripts/test_check_prompt_assets.py` asserts. `platform`, not `credential-proxy`, is
 the deepest chain shipped, so `scripts/check_image_layers.py` measures that one. And
-the proxy's package set is declared rather than inherited: an import the broker gains
-needs a line in `credential-proxy-requirements.in`, and
+the proxy's package set is declared rather than inherited: an import the broker or
+the scope publisher gains needs a line in `credential-proxy-requirements.in`, and
 `tests/test_credential_proxy_requirements.py` fails until it has one. The two images
 share no base layer, so a node pulls the proxy's base and packages separately from the
 agent image's.
