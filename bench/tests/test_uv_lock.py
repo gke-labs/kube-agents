@@ -149,8 +149,8 @@ def test_every_locked_package_comes_from_pypi():
 
 
 def test_python_version_is_the_floor_of_requires_python():
-    floor = next(Version(s.version) for s in SpecifierSet(PROJECT["requires-python"]) if s.operator == ">=")
-    assert PYTHON_PIN == f"{floor.major}.{floor.minor}"
+    floor = max(Version(s.version) for s in SpecifierSet(PROJECT["requires-python"]) if s.operator == ">=")
+    assert Version(PYTHON_PIN) == floor
 
 
 def test_uv_lock_requires_a_wheel_for_the_ci_platform():
