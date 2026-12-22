@@ -1151,6 +1151,8 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		// the caller's task id comes from its verified credential, and the
 		// ask reads no session record that holds a correlation id.
 		"schedule_confirm.go: proposeScheduleWrite: schedule proposal failed",
+		"schedule_confirm.go: proposeScheduleWrite: schedule list failed",
+		"schedule_confirm.go: proposeScheduleWrite: schedule read failed",
 		"schedule_writer.go: handleScheduleAsk: list",
 		// A trigger run's mint loop: the run's correlation id is minted with
 		// the run, after its grant.

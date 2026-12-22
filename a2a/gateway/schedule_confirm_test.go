@@ -635,3 +635,75 @@ func TestScheduleCreate_ParameterNamesThatNormalizeAlikeAreRefused(t *testing.T)
 		t.Fatalf("one parameter with trailing space = %+v, want proposed", ans)
 	}
 }
+
+// An update proposal reads only the schedule it names, never every
+// schedule, so a failing List doesn't refuse it.
+func TestScheduleUpdate_AProposalDoesntListEverySchedule(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-nolist", "chat-otter-0314", liveOwnSchedule("mine", mine))
+	r.store.listErr = errors.New("list-denied-403")
+	if ans := r.callWith(t, "update", map[string]any{"name": "mine", "prompt": "new"}); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("update with a failing List = %+v, want proposed", ans)
+	}
+	r.store.mu.Lock()
+	n := r.store.nlists
+	r.store.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("an update proposal listed every schedule %d time(s)", n)
+	}
+}
+
+// A failed store read on the confirm path is logged with the action, the
+// schedule and the error, and a failed Get says the schedule could not be
+// read rather than that no schedule of the person's has that name.
+func TestScheduleConfirm_StoreReadErrorsAreLoggedAndToldApart(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-readerr", "chat-otter-0315", liveOwnSchedule("mine", mine))
+
+	// Proposing an update over an unreadable schedule.
+	r.store.mu.Lock()
+	r.store.failGet = true
+	r.store.mu.Unlock()
+	if ans := r.callWith(t, "update", map[string]any{"name": "mine", "prompt": "new"}); ans.Code != lib.ScheduleCodeNotAvailable || !strings.Contains(ans.Text, "could not be read") {
+		t.Fatalf("update proposal over an unreadable schedule = %+v, want not available, could not be read", ans)
+	}
+	waitFor(t, "the proposal's read failure", loggedContaining(r.rig, "schedule read failed", "action=update", "unreadable"))
+
+	// Committing an update whose schedule can't be read at commit.
+	r.store.mu.Lock()
+	r.store.failGet = false
+	r.store.mu.Unlock()
+	if ans := r.callWith(t, "update", map[string]any{"name": "mine", "prompt": "newer"}); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("update = %+v", ans)
+	}
+	p := r.openProposal(t)
+	r.store.mu.Lock()
+	r.store.failGet = true
+	r.store.mu.Unlock()
+	if out := r.g.commitScheduleProposal(context.Background(), p); out.Done || !strings.Contains(out.Line, "could not be read") || strings.Contains(out.Line, "no schedule of yours") {
+		t.Fatalf("commit over an unreadable schedule = %+v, want could not be read", out)
+	}
+	waitFor(t, "the commit's read failure", loggedContaining(r.rig, "schedule read failed", "proposal="+p.ID, "unreadable"))
+
+	// Proposing and committing a create while every schedule is unreadable.
+	r.store.mu.Lock()
+	r.store.failGet = false
+	r.store.mu.Unlock()
+	if ans := r.callWith(t, "create", newScheduleArgs("fresh")); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("create = %+v", ans)
+	}
+	cp := r.openProposal(t)
+	r.store.mu.Lock()
+	r.store.listErr = errors.New("list-denied-403")
+	r.store.mu.Unlock()
+	if out := r.g.commitScheduleProposal(context.Background(), cp); out.Done {
+		t.Fatalf("create commit with a failing List = %+v, want refused", out)
+	}
+	waitFor(t, "the create commit's list failure", loggedContaining(r.rig, "schedule list failed", "proposal="+cp.ID, "list-denied-403"))
+	if ans := r.callWith(t, "create", newScheduleArgs("fresher")); ans.Code != lib.ScheduleCodeNotAvailable {
+		t.Fatalf("create proposal with a failing List = %+v, want not available", ans)
+	}
+	waitFor(t, "the create proposal's list failure", loggedContaining(r.rig, "schedule list failed", "action=create", "list-denied-403"))
+}

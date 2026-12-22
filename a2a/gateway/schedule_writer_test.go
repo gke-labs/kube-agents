@@ -38,6 +38,7 @@ type fakeScheduleStore struct {
 	updateErr error
 	listErr   error
 	deleteErr error
+	nlists    int
 	// listDelay slows List, as a real read is slow, so a race between two
 	// commits' count and write shows.
 	listDelay time.Duration
@@ -57,6 +58,7 @@ func (s *fakeScheduleStore) List(context.Context) ([]unstructured.Unstructured, 
 	for _, u := range s.items {
 		out = append(out, *u.DeepCopy())
 	}
+	s.nlists++
 	delay, err := s.listDelay, s.listErr
 	s.mu.Unlock()
 	if err != nil {
@@ -77,7 +79,7 @@ func (s *fakeScheduleStore) Get(_ context.Context, name string) (*unstructured.U
 	}
 	u, ok := s.items[name]
 	if !ok {
-		return nil, errors.New("not found")
+		return nil, apierrors.NewNotFound(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, name)
 	}
 	return u.DeepCopy(), nil
 }

@@ -467,15 +467,19 @@ func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, a
 			return scheduleRefused(lib.ScheduleCodeInvalid, "the arguments are not well formed")
 		}
 	}
-	items, err := g.scheduleStore.List(ctx)
-	if err != nil {
-		return scheduleRefused(lib.ScheduleCodeNotAvailable, "your schedules could not be read")
-	}
+	var items []unstructured.Unstructured
 	var base scheduleContent
 	var generation int64
 	var uid string
 	switch action {
 	case scheduleActionCreate:
+		// Only a create reads every schedule: the cap and a free name.
+		var err error
+		items, err = g.scheduleStore.List(ctx)
+		if err != nil {
+			g.log.Warn("schedule list failed", lib.LogKeyTask, call.taskID, "action", action, "err", err)
+			return scheduleRefused(lib.ScheduleCodeNotAvailable, "your schedules could not be read")
+		}
 		if reason := scheduleCapRefusal(items, call.requester); reason != "" {
 			return scheduleRefused(lib.ScheduleCodeRefused, reason)
 		}
@@ -485,6 +489,12 @@ func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, a
 			return scheduleRefused(lib.ScheduleCodeInvalid, "update needs a name")
 		}
 		u, err := g.scheduleStore.Get(ctx, args.Name)
+		if err != nil && !apierrors.IsNotFound(err) {
+			// A failed read says nothing about whose the schedule is, so it
+			// is told apart from a missing or another person's schedule.
+			g.log.Warn("schedule read failed", lib.LogKeyTask, call.taskID, "action", action, "name", args.Name, "err", err)
+			return scheduleRefused(lib.ScheduleCodeNotAvailable, "your schedule could not be read; nothing was proposed")
+		}
 		if err != nil || u == nil || !scheduleOwnedBy(u, call.requester) {
 			return scheduleRefused(lib.ScheduleCodeNotFound, scheduleNotYoursText)
 		}
@@ -582,6 +592,7 @@ func (g *Gateway) commitScheduleProposal(ctx context.Context, p Proposal) Commit
 		defer unlock()
 		items, err := g.scheduleStore.List(ctx)
 		if err != nil {
+			g.log.Warn("schedule list failed", "action", form.Action, "proposal", p.ID, "name", c.Name, "err", err)
 			return CommitOutcome{Line: notDone + "your schedules could not be read."}
 		}
 		if reason := scheduleCapRefusal(items, p.Requester); reason != "" {
@@ -599,6 +610,10 @@ func (g *Gateway) commitScheduleProposal(ctx context.Context, p Proposal) Commit
 		return CommitOutcome{Done: true, Line: fmt.Sprintf("✅ Created schedule %s.", c.Name)}
 	default:
 		u, err := g.scheduleStore.Get(ctx, c.Name)
+		if err != nil && !apierrors.IsNotFound(err) {
+			g.log.Warn("schedule read failed", "action", form.Action, "proposal", p.ID, "name", c.Name, "err", err)
+			return CommitOutcome{Line: notDone + "your schedule could not be read."}
+		}
 		if err != nil || u == nil || !scheduleOwnedBy(u, p.Requester) {
 			return CommitOutcome{Line: notDone + "no schedule of yours has that name now."}
 		}
