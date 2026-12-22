@@ -37,6 +37,7 @@ jobs:
   trivy-scan:
     name: Container & Manifest Scan (trivy)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,6 +52,7 @@ jobs:
   semgrep-scan:
     name: SAST Scan (semgrep)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     # Pulled through mirror.gcr.io rather than from Docker Hub: the runner's daemon
     # pulls a job container anonymously, and Docker Hub's per-IP anonymous limit
     # failed this job 25 times on 2026-10-09 (#2870; docker-build.yml has the
@@ -66,6 +68,7 @@ jobs:
   checkov-scan:
     name: IaC Security Scan (checkov)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

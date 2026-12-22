@@ -36,7 +36,7 @@ it under coverage on `.python-version`, as five shard jobs whose results the req
 (`PYTHON_TEST_SHARD`, `make coverage-merge`). `.python-version` holds the same version as
 `.agent-python-version`, the Python inside the platform agent image, where `agents/platform/scripts`,
 `deploy/shared` and the agent plugins execute; `tests/test_python_versions_agree.py` fails when the
-two files differ. The credential broker is the exception: it runs the same scripts in the
+two files differ. The credential broker and the scope publisher's Job are the exception: they run the same scripts in the
 `credential-proxy` image, on that image's own Python and pinned packages
 (`deploy/docker/credential-proxy-requirements.txt`), and no sweep runs on that interpreter. The five shards run on the
 self-hosted runner pool; `.agents/rules/github_actions.md` says what to do when the pool is down.

@@ -18,6 +18,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_fleet  # noqa: E402
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 
 def _fleet_config_keys() -> set[str]:
     """The JSON keys of FleetConfig, which the real admin API decodes strictly."""
@@ -218,7 +220,7 @@ class MockFleetRunnerTest(unittest.TestCase):
     def test_apply_profile_and_trigger_runtime_chaos(self) -> None:
         _FakeAdminHandler.state = {"config": {"clusters": 1}, "unmocked_refusals": 0}
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdminHandler)
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}"
@@ -245,7 +247,7 @@ class MockFleetRunnerTest(unittest.TestCase):
     def test_main_does_not_seed_unmocked_egress_from_pre_run_stats(self) -> None:
         _FakeAdminHandler.state = {"config": {"clusters": 1}, "unmocked_refusals": 7}
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdminHandler)
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}"
@@ -367,7 +369,7 @@ class MainExitCodeTest(unittest.TestCase):
     def setUp(self) -> None:
         _FakeAdminHandler.state = {"config": {"clusters": 1}}
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdminHandler)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

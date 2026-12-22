@@ -444,6 +444,8 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	// The profile worker writes its own task token and active-skill file.
 	cfg.TurnCredentialFile = ""
 	cfg.ActiveSkillFile = ""
+	cfg.RemoteToolsEnabled = false
+	cfg.RemoteToolsSocket = ""
 	return cfg
 }
 
@@ -576,6 +578,7 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	if delegateToolEnabled() {
 		delegateSocket = workeradapter.DelegateSocketPath()
 	}
+	profileExecutor := os.Getenv(lib.EnvProfileExecutor) == "true"
 	return workeradapter.Config{
 		NATSURL:      natsURL,
 		NATSUser:     os.Getenv("NATS_USER"),
@@ -587,10 +590,12 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 		Session:      os.Getenv("A2A_SESSION"),
 		Primer:       readPrimer(start),
 		// Literal "true" only, like EnvClusterView.
-		ProfileExecutor: os.Getenv(lib.EnvProfileExecutor) == "true",
+		ProfileExecutor: profileExecutor,
 		Namespace:       namespace,
 		Scope:           scope,
 		DelegateSocket:  delegateSocket,
+		// Gateway-backed session tools run on core-agent session pods only.
+		RemoteToolsEnabled: driver != nil && driver.Harness() == persona.CoreAgent && !profileWorker && !profileExecutor,
 		// A harness that takes its MCP servers in the stdin envelope
 		// (core-agent) gets the delegate server, its grant and its
 		// instruction there, per turn, rather than in argv.
