@@ -233,22 +233,26 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
 
 
 # A digest's plan lines are save's own (with_plan_lines): any line the run wrote that reads as one is
-# refused, however it's spelled. A line is a plan claim when its first word is the plan keyword or a whole
-# plan id, after:
-# - HTML entities unescaped, then NFKD (NFKC's compatibility folding, decomposed);
-# - format characters, combining marks and blank fillers dropped, and emphasis, code, escape and tag
-#   markup anywhere in the line;
-# - everything before the first letter or digit stripped (list, quote, heading or any other markup, or a
-#   blank), and list markers and leading numbers with it;
-# - dash and letter look-alikes folded, then casefold.
-# A plan id elsewhere in a line is a cross-reference, and a repository name like acme/datapln-2 is never
-# an id. The letter fold is a hand-picked set, not Unicode's full confusables table.
+# refused, however it's spelled. The line is read as it renders, word by word:
+# - HTML entities unescaped; HTML comments and tags (quoted attributes included) dropped, and a Markdown
+#   link read as its text;
+# - NFKD (NFKC's compatibility folding, decomposed), with format characters, combining marks and blank
+#   fillers dropped; dash and letter look-alikes folded, then casefold;
+# - emphasis, code and escape characters (* _ ~ ` \\) dropped, since they can split a word and still
+#   render it whole.
+# Then each whitespace-separated word is read from its first letter or digit. Words that are only
+# markup, numbers (1. #1 2026-12-14: ①) and lettered or roman list markers with their punctuation
+# (a) [x] B. iv: ) are passed over. The line is a plan claim when the first other word is the plan
+# keyword or a whole plan id. A plan id elsewhere in a line is a cross-reference, and a repository name
+# like acme/datapln-2 is never an id. The letter fold is a hand-picked set, not Unicode's full
+# confusables table.
 _DASH_LOOKALIKES = "‐‑‒–—―⁃−⸺⸻﹘﹣"
 # Letters that pass for those of the keyword and an id's prefix (p, l, a, n): Cyrillic, Greek, Armenian,
-# small capitals and others NFKD leaves alone. Folded before casefold, so their capitals count too.
+# small capitals and others NFKD leaves alone. Folded before casefold, so their capitals count too. The
+# ASCII | isn't here: it's markup (a table cell), and folding it would join a cell's word to its border.
 _LETTER_LOOKALIKES = {
     "p": "рРρΡ⍴ᴘ",
-    "l": "I|ǀІӀӏΙ׀∣ʟ",
+    "l": "IǀІӀӏΙ׀∣ʟ",
     "a": "аАαΑɑᴀ",
     "n": "ηΝոпɴ",
 }
@@ -256,37 +260,50 @@ _PLAN_FOLD = str.maketrans({**dict.fromkeys(_DASH_LOOKALIKES, "-"),
                             **{c: latin for latin, chars in _LETTER_LOOKALIKES.items() for c in chars}})
 # Letters (Lo) that render as nothing: the Hangul fillers (NFKD folds the halfwidth one to U+3164).
 _BLANK_LETTERS = frozenset("\u115f\u1160\u3164")
-# Markup that can split a word and still render it whole: emphasis, code, escapes and HTML tags.
-_PLAN_INWORD_MARKUP_RE = re.compile(r"<[^<>]*>|[*_~`\\]")
-# What a line's first word follows: anything but a letter or digit (_ is gone already), a lettered list
-# marker (a) B. iv.), or a number before anything but a letter or digit (1. 1) #1 2026-12-14:).
-_PLAN_MARKUP_RE = re.compile(r"(?i)\A(?:(?:[a-z]|[ivx]{1,4})[.)]|[0-9]{1,9}(?=\W)|\W)")
+# HTML that renders as nothing: a comment (to its end, or the line's), then a tag whose quoted attribute
+# values may hold > or <, then anything else between < and >.
+_PLAN_HTML_RE = re.compile(r"<!--.*?(?:-->|\Z)|</?[A-Za-z][^\s/>\"']*(?:\s+[^\s=/>\"']+(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>\"']+))?)*\s*/?>|<[^<>]*>", re.S)
+# A Markdown link or image renders as its text.
+_PLAN_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+# Characters that can split a word and still render it whole: emphasis, code and escapes.
+_PLAN_INWORD_RE = re.compile(r"[*_~`\\]")
+# A word, from its first letter or digit: the run of letters, digits and dashes there, and what follows.
+_PLAN_WORD_RE = re.compile(r"\W*([\w-]*)(.*)", re.S)
+_PLAN_NUMBER_RE = re.compile(r"[0-9][0-9-]*")
+_PLAN_LIST_MARKER_RE = re.compile(r"[a-z]|[ivxl]{1,4}")
+_PLAN_CLAIM_RE = re.compile(r"plan|pln-[0-9]{4}-[0-9]+")
 # Bidirectional overrides, embeddings and isolates: they can show a line in an order other than its text's.
 # The directional marks (U+200E, U+200F, U+061C) only place neutral characters, so they can't reverse a word.
 _BIDI_CONTROLS_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
-_PLAN_CLAIM_RE = re.compile(r"\A(?:plan|pln-[0-9]{4}-[0-9]+)(?![^\W_])")
 
 
 def plan_claim(line: str) -> bool:
     """Whether a digest line reads as a plan line, however it's spelled."""
-    text = "".join(c for c in unicodedata.normalize("NFKD", html.unescape(line))
+    text = _PLAN_LINK_RE.sub(r"\1", _PLAN_HTML_RE.sub("", html.unescape(line)))
+    text = "".join(c for c in unicodedata.normalize("NFKD", text)
                    if unicodedata.category(c) not in ("Cf", "Mn", "Me") and c not in _BLANK_LETTERS)
-    text = _PLAN_INWORD_MARKUP_RE.sub("", text)
-    # Stripped before the fold, which turns | into l.
-    while (strip := _PLAN_MARKUP_RE.match(text)) is not None:
-        text = text[strip.end():]
-    return _PLAN_CLAIM_RE.match(text.translate(_PLAN_FOLD).casefold()) is not None
+    text = _PLAN_INWORD_RE.sub("", text.translate(_PLAN_FOLD).casefold())
+    for word in text.split():
+        run, rest = _PLAN_WORD_RE.match(word).groups()
+        run = run.strip("-")
+        if not run or _PLAN_NUMBER_RE.fullmatch(run) or (rest and _PLAN_LIST_MARKER_RE.fullmatch(run)):
+            continue  # markup, a number, or a list marker
+        return _PLAN_CLAIM_RE.fullmatch(run) is not None
+    return False
 
 
 def with_plan_lines(digest: str, lines: list[str], changed: int = 0) -> str:
     """The digest save keeps and the run answers with: the plan lines it computed, right after the header.
     Past the digest's bound, one line counts the ``changed`` plans instead, since the run can't know how
     long save's lines are."""
-    if not lines:
+    if not lines or not digest:
         return digest
-    header, _, rest = digest.partition("\n")
+    # Lines as check_digest reads them (splitlines: CR, U+2028, NEL and the rest), each keeping its own break.
+    header, *rest = digest.splitlines(keepends=True)
+    if header == header.rstrip("\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"):
+        header += "\n"
     for plan_lines in (lines, [f"- plan: {changed} plans changed since the last review; ask me about them."]):
-        out = "\n".join([header, *plan_lines]) + "\n" + rest
+        out = header + "".join(line + "\n" for line in plan_lines) + "".join(rest)
         if len(out.encode("utf-8")) <= DIGEST_MAX_BYTES:
             return out
     raise Refused(f"the digest with its plan lines is over {DIGEST_MAX_BYTES} bytes; it's a chat message")
@@ -295,11 +312,12 @@ def with_plan_lines(digest: str, lines: list[str], changed: int = 0) -> str:
 def run_digest(saved: str) -> str:
     """The digest the run wrote, from the one save kept: with_plan_lines undone. save refuses a plan line
     the run wrote, so the plan lines right after a saved digest's header are save's own."""
-    header, _, rest = saved.partition("\n")
-    lines = rest.split("\n")
-    while len(lines) > 1 and lines[0].startswith("- plan: "):
-        lines.pop(0)
-    return header + "\n" + "\n".join(lines)
+    if not saved:
+        return saved
+    header, *rest = saved.splitlines(keepends=True)
+    while rest and rest[0].startswith("- plan: "):
+        rest.pop(0)
+    return header + "".join(rest)
 
 
 def check_digest(digest: str) -> None:

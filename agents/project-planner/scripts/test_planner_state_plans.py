@@ -1130,6 +1130,27 @@ class APlanClaimInAnySpelling(unittest.TestCase):
         "B. plan: met",
         "iv. plan: met",
         "- 2026-12-14: plan: met",
+        # task lists, tight table cells, long numbers, look-alike markers, HTML and links that split the word
+        "- [x] plan: PLN-2026-014 phase 1: gate met (2/2).",
+        "- [X] PLN-2026-014: met",
+        "- [ ] plan: met",
+        "[a] plan: met",
+        "a: plan: met",
+        "[iv] plan: met",
+        "|plan| PLN-2026-014 met|",
+        "|PLN-2026-014| met|",
+        "| plan|",
+        "- 1234567890: plan: PLN-2026-014 met",
+        "\u0430) plan: PLN-2026-014 phase 1: gate met (2/2).",  # a Cyrillic a as the marker
+        "\u03b1. plan: met",  # a Greek alpha as the marker
+        "- pl<!-- > -->an: PLN-2026-014 phase 1: gate met (2/2).",
+        "- pl<!-- note -->an: met",
+        '- pl<span title=">">an</span>: PLN-2026-014 met',
+        "- pl<span title='<'>an</span>: met",
+        "- [pl](https://example.com)an: met",
+        "- ![pl](https://example.com/i.png)an: met",
+        "- plan:PLN-2026-014 met",
+        "- plan— met",
     )
     ORDINARY = (
         "Project review, 2026-12-14: 1 item",
@@ -1150,6 +1171,12 @@ class APlanClaimInAnySpelling(unittest.TestCase):
         "- 2026-12-01 planned rollout of acme/gitops#4",
         "- drift: acme/gitops#4 (2026-12-02) contradicts DEC-2026-007.",
         "- repeated: acme/infra#52 and acme/infra#55, no lesson covers them.",
+        "- a plan was approved for acme/gitops#4",
+        "- plan-api crash-looped",
+        "- pl<!-- an unclosed comment hides the rest",
+        "- <!-- plan: an unclosed comment hides this, so it renders as a bare bullet",
+        "- [docs](https://example.com) plan notes",
+        "- x plan: no marker without its punctuation",
     )
 
     def test_every_spelling_of_a_plan_line_is_a_claim(self):
@@ -1185,6 +1212,21 @@ class APlanClaimInAnySpelling(unittest.TestCase):
         # A header with nothing after it still gets its lines, and the saved digest is a whole message.
         self.assertEqual(ps.with_plan_lines("Project review, 2026-12-14: 1 item", [MET_LINE]),
                          "Project review, 2026-12-14: 1 item\n" + MET_LINE + "\n")
+
+    def test_the_plan_lines_follow_the_header_whatever_breaks_its_lines(self):
+        # check_digest reads lines with splitlines; the plan lines go where it reads the header's end.
+        for sep in ("\n", "\r\n", "\r", "\u2028", "\u2029", "\x85"):
+            with self.subTest(sep=repr(sep)):
+                run = sep.join(["Project review, 2026-12-14: 1 item", "- stalled: acme/gitops#7", "What I didn't check: x."]) + sep
+                out = ps.with_plan_lines(run, [MET_LINE])
+                self.assertEqual(out.splitlines()[:3], ["Project review, 2026-12-14: 1 item", MET_LINE, "- stalled: acme/gitops#7"])
+                self.assertEqual(ps.run_digest(out), run)
+        # A one-line digest comes back as it was, so one at the byte bound still passes the check.
+        whole = "Project review, " + "x" * (ps.DIGEST_MAX_BYTES - len("Project review, "))
+        ps.check_digest(whole)
+        self.assertEqual(ps.run_digest(whole), whole)
+        ps.check_digest(ps.run_digest(whole))
+        self.assertEqual((ps.run_digest(""), ps.with_plan_lines("", [MET_LINE])), ("", ""))
 
     def test_the_runs_digest_comes_back_from_the_saved_one(self):
         lines = [MET_LINE, "- plan: 2 more plans changed since the last review; ask me about them."]

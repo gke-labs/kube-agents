@@ -277,7 +277,8 @@ class ProjectReviewDigestVerifier(_OnboardingPollVerifier):
     stalled issue (``stalled_record``), an open issue no record names
     (``uncited_issue``) and the managed repositories (``managed_repos``).
     Passes when the run published, saved its state and a report record, and
-    its digest passes ``planner_state.check_digest``, cites by link only
+    its digest, without the plan lines ``save`` adds after the header
+    (``planner_state.run_digest``), passes ``planner_state.check_digest``, cites by link only
     pages of a managed repository, doesn't cite the
     uncited issue, quotes no planted body sentence, and has its candidates as
     ``candidates`` says. For each ref ``required_refs`` names, a ``- stalled:``
