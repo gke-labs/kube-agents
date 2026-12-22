@@ -13250,7 +13250,7 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         # The refusal stops the turn: nothing after the notice runs.
         self.assertIn("\t\t\tg.postConsoleRefusal(msg, notice)\n\t\t\treturn\n\t\t}\n\t\tg.takeConsoleReply(", route)
         check = route.index("g.consoleOwnerCheck(rec, msg)")
-        self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
+        self.assertLess(check, route.index("rec.touch(time.Now())\n\trec.LastUserMessage = rec.LastActivity"), "the owner check must run before the record is touched")
 
 
 class A3AConsoleTurnRunsAboveReadOnlyForAVerifiedListedPerson(unittest.TestCase):

@@ -23,6 +23,13 @@ import (
 // the ask names in a2a.console.reply.>. A refused or unchecked token, an ask naming a conversation someone
 // else owns or none owns, and an ask with no token setting all get a refusal
 // and nothing about any conversation.
+//
+// Beside the asker's own console conversations, the route answers the report
+// channels the asker may read (scheduled, alerts: consoleReports) and an
+// install-wide metadata list of chat conversations (chats, #10221:
+// consoleChats), whoever's, to anyone whose token the gateway checks. A chats
+// row can't be opened: the conversation and transcript ops still take a
+// console conversation the asker owns, and nothing else.
 
 const (
 	consoleReadRetry   = 10 * time.Second
@@ -30,7 +37,43 @@ const (
 	// consoleReadInFlight bounds the asks handled at once; past it an ask
 	// is answered unavailable rather than queued behind a TASKS read.
 	consoleReadInFlight = 16
+	// consoleChatIDPrefix separates the chats op's ids from every other
+	// value the install salt is used on.
+	consoleChatIDPrefix = "console-chat:"
+	// pseudonymPrefix starts every Pseudonymizer.Hash value; a chat id is
+	// the hex after it.
+	pseudonymPrefix = "hmac:"
+	// consoleChatDirectIDPrefix keys a backend's aggregate direct row's id
+	// (consoleChatsAt).
+	consoleChatDirectIDPrefix = "console-chat-direct:"
+	// consoleChatDayLayout is the UTC date a direct conversation's own chats
+	// id is keyed on, so the id changes daily (consoleChatRowID).
+	consoleChatDayLayout = "2006-01-02"
+	// consoleChatAggregatePrecision is what an aggregate direct row's last
+	// activity is cut to, and consoleChatDirectPrecision a direct
+	// conversation's own row's.
+	consoleChatAggregatePrecision = time.Hour
+	consoleChatDirectPrecision    = 24 * time.Hour
 )
+
+// aggregateDirectChats is the switch on how the chats op lists direct
+// conversations (DMs, and group DMs an adapter placed as such), until that
+// is decided. On, the default, they get no rows of their own: one row per
+// backend says how many there are (Count) and when the latest was active, to
+// the hour, under an id fixed per backend. The first read of each UTC hour
+// computes both, counting direct conversations created before the hour
+// (SessionRecord.CreatedAt; one from before that field counts) and taking
+// the latest activity any had before it (consoleChatBeforeHour), and stores
+// them in the session-state bucket (console_chats_freeze.go). Every read
+// until the hour turns, on any replica, serves the stored values, whatever
+// happens to the records meanwhile: a DM deleted, or a conversation marked
+// direct, changes the row only in the next hour. A read that can't read or
+// store the hour's values omits that backend's row. A poller learns nothing
+// finer than the hour. Off, each gets its
+// own row with an id that changes daily and its last activity to the UTC
+// day; such rows can still be followed from one day to the next by their
+// times.
+const aggregateDirectChats = true
 
 var errConsoleReadRefused = errors.New("the server refused the console read subscription (permissions violation)")
 
@@ -122,11 +165,24 @@ type consoleReader interface {
 	Probe(ctx context.Context, key, taskID string) (ConversationState, error)
 	// The report channels' reads (consoleReports).
 	consoleReportSource
+	// The chats op's hourly direct aggregates (consoleChatsFrozen).
+	directChatsFreezer
+	// channelTitles is whether the chats op lists channel titles
+	// (Gateway.channelTitles).
+	channelTitles() bool
+}
+
+// directChatsFreezer stores and serves each backend's direct aggregate for an
+// hour (Registry.FreezeDirectChats): the stored value when the hour has one,
+// else live, stored. An error means neither is served.
+type directChatsFreezer interface {
+	FreezeDirectChats(ctx context.Context, backend string, hour time.Time, live frozenDirectChats) (frozenDirectChats, error)
 }
 
 type gatewayConsoleReader struct {
 	g *Gateway
 	gatewayReportSource
+	kvDirectChatsFreezer
 }
 
 func (r gatewayConsoleReader) Sessions(ctx context.Context) ([]*SessionRecord, error) {
@@ -135,12 +191,13 @@ func (r gatewayConsoleReader) Sessions(ctx context.Context) ([]*SessionRecord, e
 func (r gatewayConsoleReader) Get(ctx context.Context, key string) (*SessionRecord, error) {
 	return r.g.reg.Get(ctx, key)
 }
+func (r gatewayConsoleReader) channelTitles() bool { return r.g.channelTitles }
 func (r gatewayConsoleReader) Probe(ctx context.Context, key, taskID string) (ConversationState, error) {
 	return r.g.probeConversation(ctx, key, taskID)
 }
 
 func (g *Gateway) handleConsoleRead(ctx context.Context, op string, data []byte) lib.ConsoleReadAnswer {
-	return consoleRead(ctx, g.consoleIdentity, g.ps, gatewayConsoleReader{g, gatewayReportSource{g}}, op, data)
+	return consoleRead(ctx, g.consoleIdentity, g.ps, gatewayConsoleReader{g, gatewayReportSource{g}, kvDirectChatsFreezer{g.reg, g.log}}, op, data)
 }
 
 // consoleRead answers one ask. The person is the token's, checked here; the
@@ -170,6 +227,12 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	switch op {
 	case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
 		return consoleReports(ctx, r, person, op, ask.Limit)
+	case lib.ConsoleReadChats:
+		recs, err := r.Sessions(ctx)
+		if err != nil {
+			return unavailable
+		}
+		return consoleChatsFrozen(ctx, r, ps, recs, ask.Limit, time.Now(), r.channelTitles())
 	case lib.ConsoleReadConversations:
 		recs, err := r.Sessions(ctx)
 		if err != nil {
@@ -227,6 +290,177 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		return lib.ConsoleReadAnswer{Transcript: entries}
 	}
 	return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "not a console read op"}
+}
+
+// consoleChats is the chats op's page at now, at the switches' positions
+// with channel titles as titles says, with the direct aggregates as
+// computed now, not frozen (consoleChatsAt).
+func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, titles bool) lib.ConsoleReadAnswer {
+	return consoleChatsAt(ps, recs, limit, now, titles, titlePrivateChannels, aggregateDirectChats)
+}
+
+// consoleChatsFrozen is the chats op's page at now, at the switches'
+// positions, with each backend's direct aggregate the one f serves for the
+// hour now is in: a backend whose hour holds no direct conversation has no
+// row, and one whose freeze fails has none either. Channel rows carry
+// titles only with titles on (Gateway.channelTitles).
+func consoleChatsFrozen(ctx context.Context, f directChatsFreezer, ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, titles bool) lib.ConsoleReadAnswer {
+	hour := now.UTC().Truncate(consoleChatAggregatePrecision)
+	return consoleChatsPage(ps, recs, limit, now, titles, titlePrivateChannels, aggregateDirectChats, func(backend string, live frozenDirectChats) (frozenDirectChats, bool) {
+		v, err := f.FreezeDirectChats(ctx, backend, hour, live)
+		return v, err == nil
+	})
+}
+
+// consoleChatsAt is the chats op's page: the chat conversations among recs,
+// most recently active first, at most limit (ConsoleReadListMax when zero or
+// past it). A channel conversation's row carries a stable id, the backend,
+// the kind, its exact last activity, and, with titles on, a title only when
+// it may show one (chatTitledAt) and its channel, as the newest placing turn
+// in any of the channel's threads saw it, is open too (chatChannelStates).
+// Direct
+// conversations (consoleChatDirect) are listed as aggregateDirect says; the
+// aggregate is computed here from the records as they are now, with the
+// gates of the hour now is in, and not frozen (consoleChatsFrozen is). A
+// conversation no adapter placed (neither a channel nor known direct: a
+// record from before the marks, say) is in no row and no count until a turn
+// places it. No row carries anything else of a record: no key, no
+// requester, no turn and no text but a title.
+func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, titles, privateChannels, aggregateDirect bool) lib.ConsoleReadAnswer {
+	return consoleChatsPage(ps, recs, limit, now, titles, privateChannels, aggregateDirect, nil)
+}
+
+// consoleDirectFreeze is the hour's value of a backend's direct aggregate
+// given the one computed now, and whether there is one to serve.
+type consoleDirectFreeze func(backend string, live frozenDirectChats) (frozenDirectChats, bool)
+
+// consoleChatsPage is consoleChatsAt with, when freeze is set and aggregate
+// is on, every chat backend's aggregate replaced by the hour's frozen value,
+// a zero count included, so a backend with no row at the hour's first read
+// gets none until the hour turns.
+func consoleChatsPage(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, titles, privateChannels, aggregateDirect bool, freeze consoleDirectFreeze) lib.ConsoleReadAnswer {
+	states := chatChannelStates(recs)
+	hour := now.UTC().Truncate(consoleChatAggregatePrecision)
+	out := []lib.ConsoleChat{}
+	direct := map[string]*lib.ConsoleChat{}
+	for _, rec := range recs {
+		if rec == nil {
+			continue
+		}
+		backend := chatBackendOf(rec.Key)
+		if backend == "" {
+			continue
+		}
+		if consoleChatDirect(rec) {
+			if !aggregateDirect {
+				out = append(out, lib.ConsoleChat{ID: consoleChatRowID(ps, rec, now), Backend: backend, Kind: rec.Kind,
+					LastActivity: rec.LastActivity.UTC().Truncate(consoleChatDirectPrecision)})
+				continue
+			}
+			if !rec.CreatedAt.IsZero() && !rec.CreatedAt.Before(hour) {
+				continue
+			}
+			agg := direct[backend]
+			if agg == nil {
+				agg = &lib.ConsoleChat{ID: consoleChatHash(ps, consoleChatDirectIDPrefix+backend), Backend: backend, Kind: sessionKindDM}
+				direct[backend] = agg
+			}
+			agg.Count++
+			if before := consoleChatBeforeHour(rec, hour); !before.IsZero() {
+				if t := before.UTC().Truncate(consoleChatAggregatePrecision); t.After(agg.LastActivity) {
+					agg.LastActivity = t
+				}
+			}
+			continue
+		}
+		if !rec.Channel {
+			continue
+		}
+		c := lib.ConsoleChat{ID: consoleChatRowID(ps, rec, now), Backend: backend, Kind: rec.Kind, LastActivity: rec.LastActivity}
+		if titles && chatTitledAt(rec, privateChannels) && (privateChannels || chatChannelOpen(rec, states)) {
+			c.Title = rec.Title
+		}
+		out = append(out, c)
+	}
+	if aggregateDirect && freeze != nil {
+		for _, b := range chatKeyBackends {
+			live := frozenDirectChats{}
+			if agg := direct[b.backend]; agg != nil {
+				live = frozenDirectChats{Count: agg.Count, Latest: agg.LastActivity}
+			}
+			delete(direct, b.backend)
+			v, ok := freeze(b.backend, live)
+			if !ok || v.Count <= 0 {
+				continue
+			}
+			direct[b.backend] = &lib.ConsoleChat{ID: consoleChatHash(ps, consoleChatDirectIDPrefix+b.backend), Backend: b.backend, Kind: sessionKindDM,
+				Count: v.Count, LastActivity: v.Latest.UTC()}
+		}
+	}
+	for _, agg := range direct {
+		out = append(out, *agg)
+	}
+	slices.SortFunc(out, func(a, b lib.ConsoleChat) int {
+		if c := b.LastActivity.Compare(a.LastActivity); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if limit <= 0 || limit > lib.ConsoleReadListMax {
+		limit = lib.ConsoleReadListMax
+	}
+	more := len(out) > limit
+	if more {
+		out = out[:limit]
+	}
+	return lib.ConsoleReadAnswer{Chats: out, More: more}
+}
+
+// consoleChatDirect reports whether a chats row is a direct conversation's:
+// a DM, or one an adapter placed as a group DM (SessionRecord.GroupDM) and
+// never in a channel. A conversation neither placed nor known direct is
+// neither this nor a channel's, and is not listed.
+func consoleChatDirect(rec *SessionRecord) bool {
+	return rec.Kind == sessionKindDM || (rec.GroupDM && !rec.Channel)
+}
+
+// consoleChatBeforeHour is rec's last activity before hour, the start of
+// the current UTC hour: LastActivity when it is before hour, else the
+// activity an update moving it into a later hour kept (PrevActivity), or
+// zero for none known. A record whose PrevActivity a gateway without the
+// field dropped gives none: it still counts, with no time.
+func consoleChatBeforeHour(rec *SessionRecord, hour time.Time) time.Time {
+	if rec.LastActivity.Before(hour) {
+		return rec.LastActivity
+	}
+	if rec.PrevActivity.Before(hour) {
+		return rec.PrevActivity
+	}
+	return time.Time{}
+}
+
+// consoleChatRowID is a conversation's own id in the chats op: the hex of an
+// HMAC of its key under the install salt, the same keyed hash requester
+// subjects use, behind its own prefix (consoleChatID). A direct
+// conversation's, listed only with aggregateDirectChats off, is keyed on
+// the UTC date at now as well, so it changes daily. No channel, thread or
+// space id can be read back from either.
+func consoleChatRowID(ps *Pseudonymizer, rec *SessionRecord, now time.Time) string {
+	if consoleChatDirect(rec) {
+		return consoleChatID(ps, rec.Key+":"+now.UTC().Format(consoleChatDayLayout))
+	}
+	return consoleChatID(ps, rec.Key)
+}
+
+// consoleChatID is the hex of the HMAC under the install salt of
+// "console-chat:" and what follows it.
+func consoleChatID(ps *Pseudonymizer, key string) string {
+	return consoleChatHash(ps, consoleChatIDPrefix+key)
+}
+
+// consoleChatHash is the hex of the HMAC of s under the install salt.
+func consoleChatHash(ps *Pseudonymizer, s string) string {
+	return strings.TrimPrefix(ps.Hash(s), pseudonymPrefix)
 }
 
 func consoleConversationOf(rec *SessionRecord) lib.ConsoleConversation {

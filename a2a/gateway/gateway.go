@@ -265,14 +265,22 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 
 // keepOptIn re-creates what startFresh's delete took with the record and the
 // next message's mint would not put back: a "/session" opt-in where the default
-// route is not the session route, and a console conversation's owner (#9208),
-// whatever the route. The fresh record carries those and a new context, and
-// nothing else; without an owner kept, the next verified turn on the key, by
-// anyone, would own it. A record a racing message minted first is left as it
-// is.
+// route is not the session route, a console conversation's owner (#9208),
+// whatever the route, and, with channel titles on (channelTitles), a channel
+// thread's word that its channel is private (privateChannelWitness): only
+// titles read that word. The fresh record carries those, the conversation's
+// kind and where its adapter placed it (Channel, Open, OpenAt, GroupDM), its
+// creation and activity times (CreatedAt, PrevActivity, LastActivity
+// touched now), and a new context,
+// and nothing else: not its title, which the next qualifying ask sets again.
+// Without an owner kept, the next verified turn on the key, by anyone, would
+// own it; without the private word kept, an older thread of the channel that
+// saw it open would be its newest witness again and list its title. A record
+// kept for the private word alone is routed as the next message's mint would
+// route it. A record a racing message minted first is left as it is.
 func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 	keepRoute := old.SessionRouted && !(g.spawner != nil && g.cfg.DefaultAddressee == RouteSession)
-	if !keepRoute && old.Owner == nil {
+	if !keepRoute && old.Owner == nil && !(g.channelTitles && privateChannelWitness(old)) {
 		return
 	}
 	rec := &SessionRecord{
@@ -280,9 +288,16 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		ContextID:    "ctx-" + randHex(contextIDHexWidth),
 		Addressee:    g.cfg.DefaultAddressee,
 		Kind:         old.Kind,
-		LastActivity: time.Now().UTC(),
+		Channel:      old.Channel,
+		Open:         old.Open,
+		OpenAt:       old.OpenAt,
+		GroupDM:      old.GroupDM,
+		LastActivity: old.LastActivity,
+		PrevActivity: old.PrevActivity,
+		CreatedAt:    old.CreatedAt,
 		Owner:        old.Owner,
 	}
+	rec.touch(time.Now())
 	switch {
 	case keepRoute:
 		rec.Addressee, rec.SessionRouted, rec.Profile = old.Addressee, true, old.Profile
@@ -294,8 +309,18 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		rec.SessionRouted, rec.Profile = true, sessionProfile
 	}
 	if err := g.reg.Create(ctx, rec); err != nil {
-		g.log.Warn("fresh conversation: session route opt-in or owner not kept", "conversation", old.Key, "err", err)
+		g.log.Warn("fresh conversation: session route opt-in, owner or private channel mark not kept", "conversation", old.Key, "err", err)
 	}
+}
+
+// privateChannelWitness reports whether rec is a channel thread's record
+// whose last placing turn saw its channel private (chatChannelStates reads
+// it): dropping it could leave an older thread that saw the channel open as
+// the channel's newest witness. A record saying open needs no keeping, as
+// dropping an open word can only close a channel, nor does one whose key
+// names no channel the gateway reads (chatChannelOf).
+func privateChannelWitness(rec *SessionRecord) bool {
+	return rec.Channel && !rec.Open && chatChannelOf(rec.Key) != ""
 }
 
 // noticeFreshConversation answers "/new" (alias "/reset") on the session
@@ -493,6 +518,11 @@ func SupervisorAgreement(cfg *Config) lib.AgreementPolicy {
 
 // Gateway wires the adapter, the session manager, and the bus client.
 type Gateway struct {
+	// channelTitles is whether this gateway titles channel conversations
+	// and lists their titles in the console chats op: channelTitlesDefault
+	// (off) in production. A test turns it on before Run to exercise the
+	// title machinery.
+	channelTitles bool
 	// profiles is the AgentProfiles this gateway can address, kept from
 	// their cards on DIRECTORY (startProfileDirectory).
 	profiles *profileDirectory
@@ -1082,6 +1112,7 @@ func New(o Options) (*Gateway, error) {
 		return nil, err
 	}
 	g := &Gateway{
+		channelTitles:    channelTitlesDefault,
 		turnBudget:       turnTimeout,
 		cfg:              o.Config,
 		client:           o.Client,
@@ -2063,8 +2094,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
 		markConsoleTurnAdmitted(ctx)
 	}
-	rec.LastActivity = time.Now().UTC()
+	rec.touch(time.Now())
 	rec.LastUserMessage = rec.LastActivity
+	noteChannel(rec, msg)
 
 	rosterIDs, rosterComplete, err := g.adapter.Roster(msg.Conversation)
 	if err != nil {
@@ -2901,7 +2933,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// healed thread went quiet the moment its lost answer was posted.
 		if healedSource == TerminalFromExecutor {
 			now := time.Now().UTC()
-			rec.LastActivity = now
+			rec.touch(now)
 			rec.LastTaskActivity = now
 		}
 		// A child's terminal found on the stream wakes the session as the
@@ -4544,6 +4576,7 @@ func (g *Gateway) mintSession(ctx context.Context, msg InboundMessage) (*Session
 		Kind:         msg.Kind,
 		LastActivity: time.Now().UTC(),
 	}
+	rec.CreatedAt = rec.LastActivity
 	// The W4 switch: with spawning armed and the route set to "session",
 	// the conversation gets its own executor. The bus session name is
 	// minted per incarnation (spawn time), not here — reaping and
@@ -4780,6 +4813,14 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
 	})
+	// A channel chat conversation takes its title from the first ask that
+	// started a task, once the submission is on the bus: a turn refused on
+	// the way (by the router, a tier, the cap or a failed mint) titles
+	// nothing. A click's text is a button's, and a message action's is
+	// someone else's message quoted, not an ask.
+	if taskID != "" && !msg.Click && !msg.Shortcut {
+		titleChatConversation(rec, backend, msg.Text, g.channelTitles)
+	}
 	return taskID
 }
 
