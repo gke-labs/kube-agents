@@ -2,17 +2,22 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"strings"
 	"testing"
 	"time"
 
+	ctrl "sigs.k8s.io/controller-runtime"
+
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -31,6 +36,32 @@ func migratedMut(s *agentv1alpha1.AgentSchedule) {
 	userScheduleMut(false)(s)
 	s.Labels[MigratedFromLabel] = MigratedFromHermesCron
 	s.Annotations = map[string]string{MigratedJobIDAnnotation: "a1b2c3d4e5f6"}
+}
+
+// yieldMigrated renders the yield list as the PlatformAgent reconciler does
+// with Off in effect, listing ids under profile, so a migrated schedule's
+// Hermes copy reads as standing down. controlled false leaves out the
+// PlatformAgent's controller reference.
+func yieldMigrated(t *testing.T, f *scheduleFixture, controlled bool, profile string, ids ...string) {
+	t.Helper()
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system", UID: "agent-uid"}}
+	doc := map[string]any{"version": 2, "yield": []string{}, "mark": []string{},
+		"profiles": map[string]any{profile: map[string][]string{"yield": ids, "mark": ids}}}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: hermesCronYieldConfigMapName(agent), Namespace: agent.Namespace},
+		Data:       map[string]string{hermesCronYieldKey: string(raw) + "\n"},
+	}
+	if controlled {
+		cm.OwnerReferences = []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent",
+			Name: agent.Name, UID: agent.UID, Controller: ptr.To(true)}}
+	}
+	if err := provenanceReader(t, f).Create(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // provenanceReader is the fixture's API reader, for editing the provenance
@@ -78,6 +109,7 @@ func TestTheMigrationMarksAreThePolicysVariables(t *testing.T) {
 // sends nothing more, and fires again once the policy is back.
 func TestAMigratedScheduleFiresOnlyWhileTheProvenancePolicyHolds(t *testing.T) {
 	f := newScheduleFixture(t, migratedMut)
+	yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
 	f.at(t, hourAt(0, 45))
 	cond := acceptedOf(t, f)
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != agentScheduleReasonValid || !strings.Contains(cond.Message, "migrated") {
@@ -153,6 +185,7 @@ func TestAMigratedSchedulesRunNowStartsARun(t *testing.T) {
 		migratedMut(s)
 		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
 	})
+	yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
 	f.at(t, hourAt(0, 45))
 	if len(f.gw.origins) != 1 || f.gw.origins[0] != scheduleTriggerOriginMigrated {
 		t.Fatalf("origins = %v, want one migrated run", f.gw.origins)
@@ -547,4 +580,70 @@ func TestMigratedSchedulesAreRetriedForTheProvenancePolicy(t *testing.T) {
 	if res := g.at(t, hourAt(0, 45)); res.RequeueAfter != 0 {
 		t.Fatalf("admitted stamped: RequeueAfter = %s, want none", res.RequeueAfter)
 	}
+}
+
+// I-1020's transition: an admitted migrated schedule whose Hermes cron copy
+// still runs reads Accepted=True ScheduleValid (so the yield list can stand
+// that copy down) but submits nothing, and says so on Submitted. It submits
+// once its job is in the yield list the PlatformAgent controls, and from the
+// release that removes Hermes cron whatever the list says.
+func TestAMigratedScheduleIsHeldWhileItsHermesCopyRuns(t *testing.T) {
+	held := func(t *testing.T, f *scheduleFixture) {
+		t.Helper()
+		f.at(t, hourAt(0, 45))
+		f.at(t, hourAt(1, 0))
+		if len(f.gw.subs) != 0 {
+			t.Fatalf("submitted %d runs while the Hermes copy runs", len(f.gw.subs))
+		}
+		if c := acceptedOf(t, f); c == nil || c.Status != metav1.ConditionTrue || c.Reason != agentScheduleReasonValid {
+			t.Fatalf("Accepted = %+v, want True/%s so the job can yield", c, agentScheduleReasonValid)
+		}
+		c := apimeta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted)
+		if c == nil || c.Status != metav1.ConditionFalse || c.Reason != agentScheduleReasonHermesStillRunning {
+			t.Fatalf("Submitted = %+v, want False/%s", c, agentScheduleReasonHermesStillRunning)
+		}
+	}
+	fires := func(t *testing.T, f *scheduleFixture) {
+		t.Helper()
+		f.at(t, hourAt(0, 45))
+		f.at(t, hourAt(1, 0))
+		if len(f.gw.subs) != 1 || f.gw.subs[0].Trigger.Origin != scheduleTriggerOriginMigrated {
+			t.Fatalf("submissions = %+v, want one migrated run", f.gw.subs)
+		}
+	}
+	t.Run("Off not in effect: no yield list, held", func(t *testing.T) {
+		held(t, newScheduleFixture(t, migratedMut))
+	})
+	t.Run("Off in effect, its job not listed: held", func(t *testing.T) {
+		f := newScheduleFixture(t, migratedMut)
+		yieldMigrated(t, f, true, "fleet-audit", "another-job")
+		held(t, f)
+	})
+	t.Run("listed under another profile: held", func(t *testing.T) {
+		f := newScheduleFixture(t, migratedMut)
+		yieldMigrated(t, f, true, "cluster", "a1b2c3d4e5f6")
+		held(t, f)
+	})
+	t.Run("a list the PlatformAgent doesn't control: held", func(t *testing.T) {
+		f := newScheduleFixture(t, migratedMut)
+		yieldMigrated(t, f, false, "fleet-audit", "a1b2c3d4e5f6")
+		held(t, f)
+	})
+	t.Run("its job listed: submitted", func(t *testing.T) {
+		f := newScheduleFixture(t, migratedMut)
+		yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+		fires(t, f)
+	})
+	t.Run("the removal release: submitted with no list", func(t *testing.T) {
+		savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
+		t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
+		hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.70.0" }
+		fires(t, newScheduleFixture(t, migratedMut))
+	})
+	t.Run("the release before removal: held", func(t *testing.T) {
+		savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
+		t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
+		hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.69.3" }
+		held(t, newScheduleFixture(t, migratedMut))
+	})
 }

@@ -1321,6 +1321,23 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 			r.dropPending(sched, cronSched, now)
 			return false, nil
 		}
+		yielded, err := migratedYielded(ctx, r.APIReader, sched, agent)
+		if err != nil {
+			return false, err
+		}
+		if !yielded {
+			// Hermes cron still runs this job: the slot is its, so it's
+			// dropped here rather than run twice. Accepted stays True, which
+			// is what lets the yield list stand the Hermes copy down.
+			meta.SetStatusCondition(&st.Conditions, metav1.Condition{
+				Type: agentv1alpha1.AgentScheduleConditionSubmitted, Status: metav1.ConditionFalse,
+				Reason: agentScheduleReasonHermesStillRunning, ObservedGeneration: sched.Generation,
+				Message: "held: Hermes cron still runs this job, so this run wasn't submitted; it's submitted once the job yields (spec.schedules.hermesCron Disabled in effect, the job in the yield list) or Hermes cron is removed",
+			})
+			pass.count(agentScheduleSkipsTotal.WithLabelValues(sched.Name, agentScheduleSkipHermesStillRunning))
+			r.dropPending(sched, cronSched, now)
+			return false, nil
+		}
 		origin = scheduleTriggerOriginMigrated
 	}
 	taskID, err := r.Submitter.Submit(ctx, ScheduleSubmission{

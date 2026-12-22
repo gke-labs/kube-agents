@@ -88,6 +88,8 @@ A built-in run whose schedule stores its report (annotated `kubeagents.x-k8s.io/
 
 A slot is claimed in `status.pendingSlot` before its submission, with an idempotency key the gateway answers with the same task, so an operator restart neither runs a slot twice nor drops it. The operator also exports `kubeagents_schedule_runs_total{schedule,outcome}` and `kubeagents_schedule_skips_total{schedule,reason}`. The `Submitted` condition shows how the gateway answered the last submission. It reads `False` (`GatewayRefused`, with the gateway's reason) when the gateway refused a run, which drops that slot without retrying it. A user schedule's run refused because its creator is no longer accepted is counted in `status.skipCounts.creatorUnauthorized`, and one refused because the gateway mints no run claims in `status.skipCounts.runClaimsOff`; the next slot asks again.
 
+On a migrated schedule whose job still runs on Hermes cron, `Submitted` reads `False` (`HermesStillRunning`), and the slot is left to the Hermes copy. Its runs are submitted once the job yields, which means `spec.schedules.hermesCron: Disabled` is in effect and the job is in the yield list, or once Hermes cron is removed.
+
 Only the operator writes a schedule's status, and no agent ServiceAccount can write `AgentSchedule` resources.
 
 See [AgentSchedule fields](/operator/agentschedule-fields/) for every field.
