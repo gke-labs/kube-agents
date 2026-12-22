@@ -27,6 +27,8 @@ import mcp_external_transport as transport
 import mcp_policy
 import worker_transcript
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 HOST = "mcp.example.com"
 KEY = "test-key-value"
 TIMEOUT_S = 10
@@ -203,7 +205,7 @@ class DirectConnectionTest(unittest.TestCase):
                 return
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1], hosts

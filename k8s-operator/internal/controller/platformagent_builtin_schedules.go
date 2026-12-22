@@ -258,7 +258,7 @@ var upgradeRetroCanaryPrompt = "Run the upgrade-retrospective fleet audit (audit
 // (`--delegation-order`) and delegates in that order; each child reads its one cluster and prints
 // a sealed record (`--cluster-record`); and the parent, which reaches no cluster, merges the
 // records, each paired with the cluster its child was delegated, into the manifest
-// (`--merge-records`) and writes the served order back. A record that is missing, changed or
+// (`--merge-records`) and writes the served order back to the scratch, which a canary's finish doesn't carry. A record that is missing, changed or
 // misnamed leaves its cluster a gate-failed row. At the Hermes job's time
 // (agents/platform/cron/jobs.json: security-patch-orchestrator, "20 7 * * 1") so the two runs see
 // the same fleet.
@@ -266,11 +266,7 @@ const (
 	securityPatchAudit          = "security-patch-orchestrator"
 	securityPatchCanaryName     = "security-patch-orchestrator" + builtinCanarySuffix
 	securityPatchCanarySchedule = "20 7 * * 1"
-	// securityPatchCanaryDeadlineSeconds is twice the other canaries' 3600: no observed Hermes
-	// run durations are on record, so it is sized for a weekly fan-out of thirteen checks per
-	// cluster, the reporter run among them.
-	securityPatchCanaryDeadlineSeconds = 7200
-	patchReadinessCollector            = fleetAuditScripts + "patch_readiness.py"
+	patchReadinessCollector     = fleetAuditScripts + "patch_readiness.py"
 	// patchReadinessManifestFile is where the parent saves the merge's manifest, the one
 	// `assemble` and `finish` read.
 	patchReadinessManifestFile = "/tmp/manifest-" + securityPatchAudit + ".json"
@@ -356,7 +352,7 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Schedule:              securityPatchCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                securityPatchCanaryPrompt,
-			ActiveDeadlineSeconds: ptrInt64(securityPatchCanaryDeadlineSeconds),
+			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent)}
 }

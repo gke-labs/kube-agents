@@ -90,6 +90,11 @@ const (
 	// strings is parsed (a terminal result is JSON whose output is
 	// kubectl's JSON).
 	toolResultNestDepth = 4
+	// redactShrinkCloneMinCap and redactShrinkCloneFactor release an
+	// oversized strings.Builder buffer when Redact shrinks text sharply
+	// (such as one large tracked value replaced by Redacted).
+	redactShrinkCloneMinCap = 1024
+	redactShrinkCloneFactor = 2
 )
 
 // seenSecretSkippedKeys are the Secret data keys whose values are a
@@ -140,6 +145,7 @@ type Seen struct {
 	secret  seenPool
 	shape   seenPool
 	charge  map[seenCharge]seenUse // each generation's use of each pool
+	trie    *valueTrie             // immutable cached radix trie over tracked values; nil when stale
 	nextGen uint64
 	refused int  // values refused because a pool was full of earlier results'
 	closed  bool // the task has finalized: a late delivery adds nothing
@@ -252,6 +258,7 @@ func (s *Seen) addSpareLocked(v string, gen uint64) {
 	p.bytes += len(v)
 	s.set[v] = true
 	s.charge[key] = seenUse{u.entries + 1, u.bytes + len(v)}
+	s.trie = nil
 }
 
 func seenSecretSized(v string) bool {
@@ -324,6 +331,7 @@ func (s *Seen) addLocked(v string, fromSecret bool, gen uint64) {
 	s.set[v] = fromSecret
 	u := s.charge[key]
 	s.charge[key] = seenUse{u.entries + 1, u.bytes + len(v)}
+	s.trie = nil
 }
 
 // holdsSpare says whether v is one of p's spares.
@@ -352,6 +360,7 @@ func (s *Seen) removeLocked(p *seenPool, fromSecret bool, match func(seenEntry) 
 		} else {
 			s.charge[key] = seenUse{u.entries - 1, u.bytes - len(e.v)}
 		}
+		s.trie = nil
 		return true
 	}
 	return false
@@ -375,15 +384,37 @@ func (s *Seen) Has(v string) bool {
 	return ok
 }
 
-// Values is every tracked value; for tests and Redact.
+// Values is every tracked value; for tests.
 func (s *Seen) Values() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.valuesLocked()
+}
+
+func (s *Seen) valuesLocked() []string {
 	out := make([]string, 0, len(s.secret.entries)+len(s.shape.entries))
-	for _, e := range append(append([]seenEntry(nil), s.secret.entries...), s.shape.entries...) {
+	for _, e := range s.secret.entries {
+		out = append(out, e.v)
+	}
+	for _, e := range s.shape.entries {
 		out = append(out, e.v)
 	}
 	return out
+}
+
+// cachedTrie returns an immutable radix trie over the tracked values, or nil
+// when none are tracked. Because a built valueTrie is never mutated, callers
+// may match against it after the lock is released.
+func (s *Seen) cachedTrie() *valueTrie {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.secret.entries)+len(s.shape.entries) == 0 {
+		return nil
+	}
+	if s.trie == nil {
+		s.trie = newValueTrie(s.valuesLocked())
+	}
+	return s.trie
 }
 
 // Clear forgets every value and takes no more: the task has finalized, so
@@ -396,7 +427,7 @@ func (s *Seen) Clear() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := s.refused
-	s.set, s.secret, s.shape, s.charge, s.refused, s.closed = nil, seenPool{}, seenPool{}, nil, 0, true
+	s.set, s.secret, s.shape, s.charge, s.trie, s.refused, s.closed = nil, seenPool{}, seenPool{}, nil, nil, 0, true
 	return n
 }
 
@@ -413,14 +444,19 @@ func (s *Seen) Redact(text string) string {
 	if s == nil || text == "" {
 		return text
 	}
-	vals := s.Values()
-	if len(vals) == 0 {
+	trie := s.cachedTrie()
+	if trie == nil {
 		return text
 	}
 	var sb strings.Builder
 	last, taken := 0, 0 // last: text before it is read; taken: text before it is written or replaced
+	matched := false
 	var runs runEnd
-	newValueTrie(vals).eachMatch(text, func(start, end int) {
+	trie.eachMatch(text, func(start, end int) {
+		if !matched {
+			matched = true
+			sb.Grow(len(text))
+		}
 		if start > taken {
 			sb.WriteString(text[max(last, taken):start])
 		}
@@ -439,10 +475,26 @@ func (s *Seen) Redact(text string) string {
 			}
 		}
 	})
+	if !matched {
+		return text
+	}
 	if len(text) > taken {
 		sb.WriteString(text[max(last, taken):])
 	}
-	return sb.String()
+	return finishRedacted(sb.String(), sb.Cap())
+}
+
+// finishRedacted returns the constant Redacted when the whole result collapsed
+// to it, and clones out when it sits inside a much larger builder buffer so
+// callers do not retain an oversized backing array.
+func finishRedacted(out string, bufCap int) string {
+	if out == Redacted {
+		return Redacted
+	}
+	if bufCap > redactShrinkCloneMinCap && len(out)*redactShrinkCloneFactor < bufCap {
+		return strings.Clone(out)
+	}
+	return out
 }
 
 // valueTrie is a radix trie over a set of values: each node holds the bytes
@@ -598,8 +650,12 @@ func Scrub(text string, seen *Seen) string {
 	redacted := seen.Redact(text)
 	out := scrubLastStepOf(scrubInlineJoinedJWTs(redacted), lastStepTexts{parts: jwtJoinedParts(text)})
 	given, glued := gluedAuthorizationCredentials(text)
-	after, gluedAfter := gluedAuthorizationCredentials(redacted)
-	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: append(given, after...), gluedAuth: glued || gluedAfter})
+	if redacted != text {
+		after, gluedAfter := gluedAuthorizationCredentials(redacted)
+		given = append(given, after...)
+		glued = glued || gluedAfter
+	}
+	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: given, gluedAuth: glued})
 }
 
 var (

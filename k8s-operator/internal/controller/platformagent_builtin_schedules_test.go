@@ -833,13 +833,9 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		"upgrade-retrospective-canary":       "0 18 * * 0",
 		"security-patch-orchestrator-canary": "20 7 * * 1",
 	}
-	// Each canary's deadline: an hour, but the security-patch canary's two (its constant says why).
-	deadline := func(name string) int64 {
-		if name == "security-patch-orchestrator-canary" {
-			return 7200
-		}
-		return 3600
-	}
+	// Each canary's deadline: an hour, the fleet-audit profile's own
+	// (lifecycle.activeDeadlineSeconds), since a schedule's isn't applied to its runs.
+	deadline := func(string) int64 { return 3600 }
 	rows := builtinSchedules(builtinTestAgent())
 	// The fleet-audit canaries, and the helpers profile's canaries: feedback-prompt,
 	// memory-dream and sa-role-watch (TestFeedbackPromptCanaryRow, TestMemoryDreamCanaryRow
