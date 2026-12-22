@@ -59,7 +59,6 @@ const (
 	// reads as KA_PARAM_MANAGEMENT_PROJECT and KA_PARAM_NAMESPACE.
 	saRoleWatchManagementProjectParameter = "management_project"
 	saRoleWatchNamespaceParameter         = "namespace"
-
 )
 
 // helpersImageSuffix is what may follow a pinned repository in an image reference: a tag,
@@ -72,9 +71,9 @@ var helpersImageSuffix = regexp.MustCompile(`^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127
 // nothing (silentWhenClean): the script prints [SILENT] then.
 func saRoleWatchRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 	return builtinSchedule{
-		Name:            saRoleWatchCanaryName,
-		Canary:          true,
-		PinGate:         true,
+		Name:    saRoleWatchCanaryName,
+		Canary:  true,
+		PinGate: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:   saRoleWatchSchedule,
 			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName},
