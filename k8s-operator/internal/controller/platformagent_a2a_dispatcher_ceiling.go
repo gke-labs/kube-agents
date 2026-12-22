@@ -508,8 +508,12 @@ func (r *PlatformAgentReconciler) syncDispatcherCeiling(ctx context.Context, age
 	case nil:
 		return nil
 	case dispatcherCeilingRemoved:
+		before := agent.Status.DeepCopy()
 		if meta.RemoveStatusCondition(&agent.Status.Conditions, dispatcherCeilingCondition) {
-			return r.Status().Update(ctx, agent)
+			if err := r.Status().Update(ctx, agent); err != nil {
+				agent.Status = *before
+				return err
+			}
 		}
 		return nil
 	}
@@ -521,13 +525,18 @@ func (r *PlatformAgentReconciler) syncDispatcherCeiling(ctx context.Context, age
 	if prior := meta.FindStatusCondition(agent.Status.Conditions, dispatcherCeilingCondition); prior != nil {
 		priorReason = prior.Reason
 	}
+	before := agent.Status.DeepCopy()
 	if !meta.SetStatusCondition(&agent.Status.Conditions, condition) {
 		return nil
 	}
 	// The event only once the condition is stored, as in syncSessionHarness:
 	// a write that conflicts leaves the condition unstored, so the next pass
-	// would read the old priorReason and warn again.
+	// would read the old priorReason and warn again. Restoring agent.Status
+	// on error (as reconcileProvenancePolicy does) also prevents a trailing
+	// deferred writer from persisting the unwarned mutation after a transient
+	// non-conflict failure.
 	if err := r.Status().Update(ctx, agent); err != nil {
+		agent.Status = *before
 		return err
 	}
 	if condition.Reason != dispatcherCeilingReasonWithin && priorReason != condition.Reason {

@@ -1364,8 +1364,9 @@ func inferenceKeysFingerprint(doc []byte, pods []*corev1.Pod) string {
 // was, inferenceKeysRemoved takes it away, anything else is its new value.
 //
 // Step 12a's record write moves the stored PlatformAgent's version on the
-// render copy, and agent (the pass's instance) takes that version only when
-// the A2A step succeeds. A pass that fails between them, or one raced by a
+// render copy, and agent (the pass's instance) takes that version only once
+// the pass reaches the post-reconcileA2A adoption (adoptRenderedStatus on
+// success, adoptStoredStatus on failure). A pass that fails between them, or one raced by a
 // concurrent status writer, sees a conflict here. On a conflict the change
 // alone is applied to the PlatformAgent as read past the cache, with a
 // bounded retry. Once that succeeds (or the stored object already matches),
