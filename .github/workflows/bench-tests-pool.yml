@@ -77,12 +77,21 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version-file: ".python-version"
+          python-version-file: "bench/.python-version"
 
       - name: Install bench and its test runner
         run: |
           python3 -m pip install --upgrade pip
           make test-bench-deps
+
+      - name: Check that bench/uv.lock is current and installs
+        working-directory: bench
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/bench-lock-venv
+        run: |
+          python3 -m pip install "uv==$(sed -n 's/^ARG UV_VERSION=//p' ../deploy/docker/Dockerfile)"
+          uv lock --check
+          uv sync --locked --no-install-package devops-bench
 
       - name: Check the fix recipes
         env:
