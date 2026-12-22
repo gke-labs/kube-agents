@@ -217,7 +217,7 @@ func TestAProjectTasksDelegateListAndPageAreEmpty(t *testing.T) {
 	if got := g.profileDelegateTargets(nil, parent).Targets; len(got) != 0 {
 		t.Errorf("a project task's delegate list = %v, want empty", got)
 	}
-	if got := g.profileScopeClusters(parent); len(got.Clusters) != 0 {
+	if got := g.profileScopeClusters(parent, "task-1"); len(got.Clusters) != 0 {
 		t.Errorf("a project task's scopeClusters page = %+v, want empty", got.Clusters)
 	}
 	// A cluster task's parent is unaffected.
