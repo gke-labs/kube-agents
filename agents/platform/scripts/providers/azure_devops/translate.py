@@ -61,11 +61,20 @@ def strip_branch_prefix(ref_name: Any) -> str:
     return text
 
 
-def actor(node: dict[str, Any] | None) -> str:
-    """An Azure DevOps identity as its login: `uniqueName`, falling back to `id`."""
+def actor(node: dict[str, Any] | None, *, identity_guid: str = "") -> str:
+    """An Azure DevOps identity as its login: `uniqueName`, falling back to `id`.
+
+    When the install's own `whoami()` resolved to a GUID (either a configured
+    GUID `identity` or `connectionData` without `properties.Account.$value`),
+    emit that GUID whenever `node["id"]` matches it so ownership checks against
+    `whoami()` agree even when the API also populates `uniqueName`.
+    """
     if not isinstance(node, dict):
         return ""
-    return str(node.get("uniqueName") or node.get("id") or "").strip()
+    node_id = str(node.get("id") or "").strip()
+    if identity_guid and node_id and node_id.casefold() == identity_guid.casefold():
+        return identity_guid
+    return str(node.get("uniqueName") or node_id).strip()
 
 
 def is_automation(node: dict[str, Any] | None) -> bool:
@@ -112,7 +121,9 @@ def _source_repo(node: dict[str, Any], repo: str) -> str:
     return repo
 
 
-def proposal(node: dict[str, Any], repo: str = "", web_base: str = "") -> dict[str, Any]:
+def proposal(
+    node: dict[str, Any], repo: str = "", web_base: str = "", *, identity_guid: str = ""
+) -> dict[str, Any]:
     """An Azure DevOps pull request as a neutral proposal."""
     raw_status = str(node.get("status") or "").lower()
     state = STATES.get(raw_status, STATE_CLOSED)
@@ -127,7 +138,7 @@ def proposal(node: dict[str, Any], repo: str = "", web_base: str = "") -> dict[s
         "title": str(node.get("title") or ""),
         "state": state,
         "draft": bool(node.get("isDraft")),
-        "author": actor(node.get("createdBy")),
+        "author": actor(node.get("createdBy"), identity_guid=identity_guid),
         "labels": [],
         "source": strip_branch_prefix(node.get("sourceRefName")),
         "sourceRepo": _source_repo(node, repo),
@@ -157,6 +168,7 @@ def comment(
     thread: dict[str, Any] | None = None,
     web_base: str = "",
     pr_number: int | None = None,
+    identity_guid: str = "",
 ) -> dict[str, Any]:
     """One comment from an Azure DevOps pull request thread."""
     thread_obj = thread if isinstance(thread, dict) else {}
@@ -186,7 +198,7 @@ def comment(
         "id": comment_id,
         "ref": f"{kind}-{ident}",
         "kind": kind,
-        "author": actor(author_obj),
+        "author": actor(author_obj, identity_guid=identity_guid),
         "bot": is_automation(author_obj),
         "created": str(node.get("publishedDate") or ""),
         "body": str(node.get("content") or ""),
@@ -215,9 +227,11 @@ def commit(node: dict[str, Any], web_base: str = "") -> dict[str, Any]:
     }
 
 
-def authored(node: dict[str, Any], repo: str = "", web_base: str = "") -> dict[str, Any]:
+def authored(
+    node: dict[str, Any], repo: str = "", web_base: str = "", *, identity_guid: str = ""
+) -> dict[str, Any]:
     """A pull request as one of an author's proposals."""
-    item = proposal(node, repo, web_base)
+    item = proposal(node, repo, web_base, identity_guid=identity_guid)
     return {
         "number": item["number"],
         "state": item["state"],
@@ -229,7 +243,9 @@ def authored(node: dict[str, Any], repo: str = "", web_base: str = "") -> dict[s
     }
 
 
-def review(node: dict[str, Any], pr_number: int | None = None) -> dict[str, Any] | None:
+def review(
+    node: dict[str, Any], pr_number: int | None = None, *, identity_guid: str = ""
+) -> dict[str, Any] | None:
     """An Azure DevOps reviewer with a non-zero vote as a neutral review."""
     vote = node.get("vote")
     if isinstance(vote, bool) or not isinstance(vote, int):
@@ -237,7 +253,7 @@ def review(node: dict[str, Any], pr_number: int | None = None) -> dict[str, Any]
     state = REVIEW_VOTES.get(vote)
     if state is None:
         return None
-    who = actor(node)
+    who = actor(node, identity_guid=identity_guid)
     ident = str(node.get("id") or who)
     prefix = f"{pr_number}:" if pr_number is not None else ""
     return {
@@ -249,10 +265,10 @@ def review(node: dict[str, Any], pr_number: int | None = None) -> dict[str, Any]
     }
 
 
-def closer(node: dict[str, Any]) -> dict[str, Any]:
+def closer(node: dict[str, Any], *, identity_guid: str = "") -> dict[str, Any]:
     """Who closed or completed a pull request, or empty actor when unknown."""
     who = node.get("closedBy")
     if not isinstance(who, dict):
         who = node.get("autoCompleteSetBy")
     who_dict = who if isinstance(who, dict) else None
-    return {"actor": actor(who_dict), "bot": is_automation(who_dict)}
+    return {"actor": actor(who_dict, identity_guid=identity_guid), "bot": is_automation(who_dict)}

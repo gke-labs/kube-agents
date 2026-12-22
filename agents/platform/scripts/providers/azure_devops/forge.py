@@ -27,9 +27,13 @@ where it is absorbed:
 
 from __future__ import annotations
 
+import difflib
+import hashlib
 import re
 from typing import Any, Callable, Iterable, Mapping
 
+import difflib
+import hashlib
 import repo_ref
 
 from ..base import (
@@ -136,6 +140,17 @@ HTTP_BAD_GATEWAY = 502
 #: Sentinel path used in unified diff headers for added or deleted files.
 DIFF_NULL_PATH = "/dev/null"
 
+#: Unified diff generation limits and markers.
+DIFF_CONTEXT_LINES = 3
+DIFF_MAX_FILES = 100
+DIFF_MAX_CHARS = 256 * 1024
+DIFF_REGULAR_FILE_MODE = "100644"
+DIFF_ZERO_BLOB_ID = "0000000"
+DIFF_NO_NEWLINE_MARKER = r"\ No newline at end of file"
+DIFF_RAW_MEDIA_TYPE = "text/plain"
+DIFF_BINARY_SENTINEL = "\x00"
+DIFF_VERSION_TYPE_COMMIT = "commit"
+
 #: Azure DevOps `diffs/commits` change types handled when formatting diff headers.
 CHANGE_TYPE_ADD = "add"
 CHANGE_TYPE_DELETE = "delete"
@@ -149,6 +164,50 @@ _AUTHOR_RE = re.compile(r"[A-Za-z0-9._@+-]{1,255}")
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
+
+
+def _git_blob_id(text: str) -> str:
+    """The SHA-1 git object id of `text` stored as a blob."""
+    data = text.encode("utf-8")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def _split_lines_lf(text: str) -> list[str]:
+    """Split `text` on `\\n` only, keeping each line's trailing `\\n`."""
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def _unified_hunks(old_text: str, new_text: str, from_path: str, to_path: str) -> list[str]:
+    """Build unified diff header (`---`/`+++`) and `@@` hunk lines."""
+    raw = difflib.unified_diff(
+        _split_lines_lf(old_text),
+        _split_lines_lf(new_text),
+        fromfile=from_path,
+        tofile=to_path,
+        n=DIFF_CONTEXT_LINES,
+    )
+    out: list[str] = []
+    for line in raw:
+        if line.startswith(("--- ", "+++ ", "@@ ")):
+            out.append(line.rstrip("\n"))
+        elif line.endswith("\n"):
+            out.append(line[:-1])
+        else:
+            out.append(line)
+            out.append(DIFF_NO_NEWLINE_MARKER)
+    return out
+
+
+def _change_types(raw: Any) -> frozenset[str]:
+    """Parse an Azure DevOps `changeType` flag string (e.g. `'add, edit'`)."""
+    text = str(raw or CHANGE_TYPE_EDIT)
+    return frozenset(part.strip().lower() for part in text.split(",") if part.strip())
 
 
 def _past_the_ceiling() -> WorkspaceError:
@@ -276,6 +335,7 @@ class AzureDevOpsForge(Forge):
         self.ca_file = ca_file
         self.ca_source = ca_source
         self.identity = identity.strip()
+        self._guid_identity = self.identity if _UUID_RE.fullmatch(self.identity) else ""
         self._resolved_creator_ids: dict[str, str] = {}
 
     def _stored(self, token_path: str) -> StaticFileCredential:
@@ -360,9 +420,12 @@ class AzureDevOpsForge(Forge):
             if isinstance(account, dict) and account.get("$value"):
                 account_value = str(account["$value"]).strip()
                 if account_value:
+                    self._guid_identity = ""
                     if _UUID_RE.fullmatch(user_id):
                         self._resolved_creator_ids[account_value.casefold()] = user_id
                     return account_value
+        if _UUID_RE.fullmatch(user_id):
+            self._guid_identity = user_id
         return user_id
 
     # -- repository addressing ----------------------------------------------
@@ -446,7 +509,11 @@ class AzureDevOpsForge(Forge):
             params={"api-version": API_VERSION},
             body=body,
         )
-        return {"proposal": translate.proposal(node or {}, repo, self._web_base(repo))}
+        return {
+            "proposal": translate.proposal(
+                node or {}, repo, self._web_base(repo), identity_guid=self._guid_identity
+            )
+        }
 
     def proposal_list(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         self.refuse_labels("proposal-list", payload)
@@ -474,7 +541,10 @@ class AzureDevOpsForge(Forge):
             params["$skip"] = (page - 1) * limit
             answer = api("GET", path, params=params) or {}
             rows = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
-            items = [translate.proposal(row, repo, web_base) for row in rows[:limit]]
+            items = [
+                translate.proposal(row, repo, web_base, identity_guid=self._guid_identity)
+                for row in rows[:limit]
+            ]
             return listing(items, limit, "proposals", returned=len(rows))
         # Azure DevOps splits closed PRs into `completed` and `abandoned`; page
         # `all` with `$skip` and filter out `active` rows so both outcomes are
@@ -485,7 +555,7 @@ class AzureDevOpsForge(Forge):
         closed_items: list[dict[str, Any]] = []
         skip = 0
         scanned = 0
-        while len(closed_items) < need and scanned < scan_limit:
+        while len(closed_items) < need:
             page_params = {**params, "$top": PAGE_SIZE, "$skip": skip}
             answer = api("GET", path, params=page_params) or {}
             rows = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
@@ -493,11 +563,15 @@ class AzureDevOpsForge(Forge):
                 break
             scanned += len(rows)
             for row in rows:
-                item = translate.proposal(row, repo, web_base)
+                item = translate.proposal(row, repo, web_base, identity_guid=self._guid_identity)
                 if item["state"] != translate.STATE_OPEN:
                     closed_items.append(item)
+            if len(closed_items) >= need:
+                break
             if len(rows) < PAGE_SIZE:
                 break
+            if scanned >= scan_limit:
+                raise _past_the_ceiling()
             skip += len(rows)
         chunk = closed_items[start : start + limit]
         more = len(closed_items) > start + limit
@@ -508,7 +582,9 @@ class AzureDevOpsForge(Forge):
         base = f"{self._repo_api(repo)}/pullrequests/{number}"
         web_base = self._web_base(repo)
         node = api("GET", base, params={"api-version": API_VERSION}) or {}
-        result: dict[str, Any] = {"proposal": translate.proposal(node, repo, web_base)}
+        result: dict[str, Any] = {
+            "proposal": translate.proposal(node, repo, web_base, identity_guid=self._guid_identity)
+        }
         if payload.get("comments"):
             limit = validate_comment_limit(payload.get("limit"))
             comments, truncated = self._comments(api, f"{base}/threads", limit, web_base, number)
@@ -534,76 +610,147 @@ class AzureDevOpsForge(Forge):
                     continue
                 kept.append(
                     translate.comment(
-                        raw_comment, thread=thread, web_base=web_base, pr_number=pr_number
+                        raw_comment,
+                        thread=thread,
+                        web_base=web_base,
+                        pr_number=pr_number,
+                        identity_guid=self._guid_identity,
                     )
                 )
         kept.sort(key=lambda item: item["created"])
         return kept[:limit], len(kept) > limit
 
+    def _fetch_item_text(self, api: Callable, repo: str, file_path: str, commit: str) -> str | None:
+        """Read a text file at `commit` via the Git Items endpoint, or None if unreadable/binary."""
+        try:
+            content = api(
+                "GET",
+                f"{self._repo_api(repo)}/items",
+                params={
+                    "api-version": API_VERSION,
+                    "path": f"/{file_path}",
+                    "versionDescriptor.version": commit,
+                    "versionDescriptor.versionType": DIFF_VERSION_TYPE_COMMIT,
+                },
+                raw=DIFF_RAW_MEDIA_TYPE,
+            )
+        except WorkspaceError:
+            return None
+        if not isinstance(content, str) or DIFF_BINARY_SENTINEL in content:
+            return None
+        return content
+
     def _diff(self, api: Callable, repo: str, node: dict[str, Any]) -> str:
-        """Fetch a summary of changed files between target and source commits."""
+        """Build a unified diff with hunks between target and source commits."""
         base_commit = translate._commit_id(node, "lastMergeTargetCommit")
         target_commit = translate._commit_id(node, "lastMergeSourceCommit")
         if not (base_commit and target_commit):
             return "# Azure DevOps did not name both commits of this pull request, so no diff is shown\n"
-        answer = api(
-            "GET",
-            f"{self._repo_api(repo)}/diffs/commits",
-            params={
-                "api-version": API_VERSION,
-                "baseVersion": base_commit,
-                "baseVersionType": "commit",
-                "targetVersion": target_commit,
-                "targetVersionType": "commit",
-            },
-        ) or {}
-        changes = [c for c in (answer.get("changes") or []) if isinstance(c, dict)]
-        if not changes:
+        changes: list[dict[str, Any]] = []
+        skip = 0
+        truncated_note = ""
+        while len(changes) < DIFF_MAX_FILES:
+            answer = api(
+                "GET",
+                f"{self._repo_api(repo)}/diffs/commits",
+                params={
+                    "api-version": API_VERSION,
+                    "baseVersion": base_commit,
+                    "baseVersionType": DIFF_VERSION_TYPE_COMMIT,
+                    "targetVersion": target_commit,
+                    "targetVersionType": DIFF_VERSION_TYPE_COMMIT,
+                    "$top": PAGE_SIZE,
+                    "$skip": skip,
+                },
+            ) or {}
+            batch = [c for c in (answer.get("changes") or []) if isinstance(c, dict)]
+            all_included = answer.get("allChangesIncluded")
+            if not batch:
+                if all_included is False:
+                    truncated_note = "# diff cut short: Azure DevOps did not include all changed files"
+                break
+            for entry in batch:
+                item = entry.get("item") if isinstance(entry.get("item"), dict) else {}
+                if item.get("isFolder"):
+                    continue
+                if len(changes) >= DIFF_MAX_FILES:
+                    truncated_note = f"# diff cut short: only the first {DIFF_MAX_FILES} files are shown"
+                    break
+                changes.append(entry)
+            if truncated_note:
+                break
+            if all_included is True:
+                break
+            if all_included is not False and len(batch) < PAGE_SIZE:
+                break
+            skip += len(batch)
+            if len(changes) >= DIFF_MAX_FILES:
+                truncated_note = f"# diff cut short: only the first {DIFF_MAX_FILES} files are shown"
+                break
+        if not changes and not truncated_note:
             return ""
         lines: list[str] = []
+        size = 0
         for entry in changes:
             item = entry.get("item") if isinstance(entry.get("item"), dict) else {}
-            if item.get("isFolder"):
-                continue
             file_path = str(item.get("path") or "").lstrip("/")
             if not file_path:
                 continue
-            change_type = str(entry.get("changeType") or CHANGE_TYPE_EDIT).lower()
+            tokens = _change_types(entry.get("changeType"))
             old_path = str(entry.get("sourceServerItem") or "").lstrip("/")
-            if change_type == CHANGE_TYPE_ADD:
-                lines.extend(
-                    (
-                        f"diff --git a/{file_path} b/{file_path}",
-                        f"--- {DIFF_NULL_PATH}",
-                        f"+++ b/{file_path}",
-                    )
+            is_add = CHANGE_TYPE_ADD in tokens
+            is_delete = CHANGE_TYPE_DELETE in tokens and not is_add
+            is_rename = CHANGE_TYPE_RENAME in tokens and bool(old_path) and not is_add and not is_delete
+
+            old_text: str | None = "" if is_add else self._fetch_item_text(
+                api, repo, old_path if is_rename else file_path, base_commit
+            )
+            new_text: str | None = "" if is_delete else self._fetch_item_text(
+                api, repo, file_path, target_commit
+            )
+            if old_text is None or new_text is None:
+                header_old = old_path if is_rename else file_path
+                lines.append(f"diff --git a/{header_old} b/{file_path}")
+                lines.append(
+                    f"# Azure DevOps did not include the changes to {file_path}: file content unavailable or binary"
                 )
-            elif change_type == CHANGE_TYPE_DELETE:
-                lines.extend(
-                    (
-                        f"diff --git a/{file_path} b/{file_path}",
-                        f"--- a/{file_path}",
-                        f"+++ {DIFF_NULL_PATH}",
-                    )
-                )
-            elif CHANGE_TYPE_RENAME in change_type and old_path:
-                lines.extend(
-                    (
-                        f"diff --git a/{old_path} b/{file_path}",
-                        f"rename from {old_path}",
-                        f"rename to {file_path}",
-                        f"--- a/{old_path}",
-                        f"+++ b/{file_path}",
-                    )
-                )
+                continue
+
+            if is_add:
+                block = [
+                    f"diff --git a/{file_path} b/{file_path}",
+                    f"new file mode {DIFF_REGULAR_FILE_MODE}",
+                    f"index {DIFF_ZERO_BLOB_ID}..{_git_blob_id(new_text)}",
+                    *_unified_hunks("", new_text, DIFF_NULL_PATH, f"b/{file_path}"),
+                ]
+            elif is_delete:
+                block = [
+                    f"diff --git a/{file_path} b/{file_path}",
+                    f"deleted file mode {DIFF_REGULAR_FILE_MODE}",
+                    f"index {_git_blob_id(old_text)}..{DIFF_ZERO_BLOB_ID}",
+                    *_unified_hunks(old_text, "", f"a/{file_path}", DIFF_NULL_PATH),
+                ]
+            elif is_rename:
+                block = [
+                    f"diff --git a/{old_path} b/{file_path}",
+                    f"rename from {old_path}",
+                    f"rename to {file_path}",
+                ]
+                if old_text != new_text:
+                    block.extend(_unified_hunks(old_text, new_text, f"a/{old_path}", f"b/{file_path}"))
             else:
-                lines.extend(
-                    (
-                        f"diff --git a/{file_path} b/{file_path}",
-                        f"--- a/{file_path}",
-                        f"+++ b/{file_path}",
-                    )
-                )
+                block = [
+                    f"diff --git a/{file_path} b/{file_path}",
+                    f"index {_git_blob_id(old_text)}..{_git_blob_id(new_text)} {DIFF_REGULAR_FILE_MODE}",
+                    *_unified_hunks(old_text, new_text, f"a/{file_path}", f"b/{file_path}"),
+                ]
+            lines.extend(block)
+            size += sum(len(line) + 1 for line in block)
+            if size > DIFF_MAX_CHARS:
+                truncated_note = f"# diff cut short: stopped after {size} characters of changes"
+                break
+        if truncated_note:
+            lines.append(truncated_note)
         return "\n".join(lines) + ("\n" if lines else "")
 
     def proposal_comment(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
@@ -628,7 +775,11 @@ class AzureDevOpsForge(Forge):
         first = comments[0] if isinstance(comments, list) and comments and isinstance(comments[0], dict) else {}
         return {
             "comment": translate.comment(
-                first, thread=thread, web_base=self._web_base(repo), pr_number=number
+                first,
+                thread=thread,
+                web_base=self._web_base(repo),
+                pr_number=number,
+                identity_guid=self._guid_identity,
             )
         }
 
@@ -644,9 +795,15 @@ class AzureDevOpsForge(Forge):
         web_base = self._web_base(repo)
         if not body:
             current = api("GET", path, params={"api-version": API_VERSION}) or {}
-            return {"proposal": translate.proposal(current, repo, web_base)}
+            return {
+                "proposal": translate.proposal(
+                    current, repo, web_base, identity_guid=self._guid_identity
+                )
+            }
         node = api("PATCH", path, params={"api-version": API_VERSION}, body=body) or {}
-        return {"proposal": translate.proposal(node, repo, web_base)}
+        return {
+            "proposal": translate.proposal(node, repo, web_base, identity_guid=self._guid_identity)
+        }
 
     def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         number = validate_number(payload.get("number"))
@@ -656,7 +813,11 @@ class AzureDevOpsForge(Forge):
             params={"api-version": API_VERSION},
             body={"status": "abandoned"},
         ) or {}
-        return {"proposal": translate.proposal(node, repo, self._web_base(repo))}
+        return {
+            "proposal": translate.proposal(
+                node, repo, self._web_base(repo), identity_guid=self._guid_identity
+            )
+        }
 
     def proposal_commits(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         number = validate_number(payload.get("number"))
@@ -723,7 +884,9 @@ class AzureDevOpsForge(Forge):
         ours = [
             row
             for row in rows
-            if isinstance(row.get("context"), dict) and row["context"].get("name") == context
+            if isinstance(row.get("context"), dict)
+            and row["context"].get("name") == context
+            and row["context"].get("genre") == STATUS_GENRE
         ]
         if not ours:
             if more:
@@ -799,7 +962,10 @@ class AzureDevOpsForge(Forge):
                 },
             ) or {}
             rows = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
-            proposals = [translate.authored(row, repo, web_base) for row in rows[:limit]]
+            proposals = [
+                translate.authored(row, repo, web_base, identity_guid=self._guid_identity)
+                for row in rows[:limit]
+            ]
             return {
                 "proposals": proposals,
                 "count": len(proposals),
@@ -808,7 +974,10 @@ class AzureDevOpsForge(Forge):
             }
         own = self._page_all_for_author(api, path, "all", author)
         window = own[(page - 1) * limit : page * limit]
-        proposals = [translate.authored(row, repo, web_base) for row in window]
+        proposals = [
+            translate.authored(row, repo, web_base, identity_guid=self._guid_identity)
+            for row in window
+        ]
         return {
             "proposals": proposals,
             "count": len(proposals),
@@ -860,7 +1029,13 @@ class AzureDevOpsForge(Forge):
             params={"api-version": API_VERSION},
         ) or {}
         rows = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
-        found = [item for item in (translate.review(row, number) for row in rows) if item]
+        found = [
+            item
+            for item in (
+                translate.review(row, number, identity_guid=self._guid_identity) for row in rows
+            )
+            if item
+        ]
         return {
             "reviews": found[:limit],
             "count": len(found[:limit]),
@@ -874,7 +1049,7 @@ class AzureDevOpsForge(Forge):
             f"{self._repo_api(repo)}/pullrequests/{number}",
             params={"api-version": API_VERSION},
         ) or {}
-        return translate.closer(node)
+        return translate.closer(node, identity_guid=self._guid_identity)
 
     # -- batch listing, one call per repository -----------------------------
 
@@ -903,5 +1078,8 @@ class AzureDevOpsForge(Forge):
         ) or {}
         nodes = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
         web_base = self._web_base(repo)
-        items = newest_update_first(translate.proposal(node, repo, web_base) for node in nodes)
+        items = newest_update_first(
+            translate.proposal(node, repo, web_base, identity_guid=self._guid_identity)
+            for node in nodes
+        )
         return batch_answer(shape, items, rows, returned=len(nodes))

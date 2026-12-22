@@ -292,10 +292,22 @@ class AzureDevOpsForgeTest(unittest.TestCase):
         self.assertTrue(all("searchCriteria.creatorId" not in p for p in client_params))
 
     def test_diff_emits_unified_headers_for_downstream_parsers(self) -> None:
+        import automerge_edit
+        import automerge_eligibility
         import github_scan_gate
         import post_merge_check
 
         forge = self._build()
+        base_sha = "a" * 40
+        head_sha = "b" * 40
+        files = {
+            (base_sha, "/clusters/prod/deploy.yaml"): "replicas: 1\n",
+            (head_sha, "/clusters/prod/deploy.yaml"): "replicas: 2\n",
+            (head_sha, "/clusters/prod/pdb.yaml"): "apiVersion: policy/v1\nkind: PodDisruptionBudget\n",
+            (base_sha, "/clusters/prod/old.yaml"): "obsolete: true\n",
+            (base_sha, "/clusters/prod/before.yaml"): "name: app\n",
+            (head_sha, "/clusters/prod/after.yaml"): "name: app-v2\n",
+        }
 
         def fake_api(_method, path, *, params=None, **_kw):
             if path.endswith("/pullrequests/42"):
@@ -303,24 +315,30 @@ class AzureDevOpsForgeTest(unittest.TestCase):
                     "pullRequestId": 42,
                     "title": "Update manifests",
                     "status": "active",
-                    "lastMergeTargetCommit": {"commitId": "a" * 40},
-                    "lastMergeSourceCommit": {"commitId": "b" * 40},
+                    "lastMergeTargetCommit": {"commitId": base_sha},
+                    "lastMergeSourceCommit": {"commitId": head_sha},
                 }
+            if path.endswith("/items"):
+                key = (params["versionDescriptor.version"], params["path"])
+                return files[key]
             return {
+                "allChangesIncluded": True,
                 "changes": [
                     {"changeType": "edit", "item": {"path": "/clusters/prod/deploy.yaml"}},
-                    {"changeType": "add", "item": {"path": "/clusters/prod/pdb.yaml"}},
+                    {"changeType": "add, edit", "item": {"path": "/clusters/prod/pdb.yaml"}},
                     {"changeType": "delete", "item": {"path": "/clusters/prod/old.yaml"}},
                     {
-                        "changeType": "rename",
+                        "changeType": "edit, rename",
                         "sourceServerItem": "/clusters/prod/before.yaml",
                         "item": {"path": "/clusters/prod/after.yaml"},
                     },
                     {"changeType": "edit", "item": {"path": "/clusters/prod", "isFolder": True}},
-                ]
+                ],
             }
 
         diff_text = forge.proposal_view(fake_api, "myorg/myproj/infra", {"number": 42, "diff": True})["diff"]
+        self.assertIn("@@ -1 +1 @@\n-replicas: 1\n+replicas: 2", diff_text)
+        self.assertIn("new file mode 100644\n", diff_text)
         self.assertEqual(
             github_scan_gate._files_from_diff_text(diff_text),
             [
@@ -339,6 +357,156 @@ class AzureDevOpsForgeTest(unittest.TestCase):
                 "clusters/prod/after.yaml",
             ],
         )
+
+        # Single added file with combined "add, edit" changeType parses for add-manifest recipes.
+        def add_api(_method, path, *, params=None, **_kw):
+            if path.endswith("/pullrequests/43"):
+                return {
+                    "pullRequestId": 43,
+                    "status": "active",
+                    "lastMergeTargetCommit": {"commitId": base_sha},
+                    "lastMergeSourceCommit": {"commitId": head_sha},
+                }
+            if path.endswith("/items"):
+                return "apiVersion: policy/v1\nkind: PodDisruptionBudget\n"
+            return {
+                "allChangesIncluded": True,
+                "changes": [{"changeType": "add, edit", "item": {"path": "/clusters/prod/pdb.yaml"}}],
+            }
+
+        add_diff = forge.proposal_view(add_api, "myorg/myproj/infra", {"number": 43, "diff": True})["diff"]
+        self.assertEqual(
+            automerge_eligibility.added_file_from_diff(add_diff),
+            ("clusters/prod/pdb.yaml", "apiVersion: policy/v1\nkind: PodDisruptionBudget\n"),
+        )
+
+        # Single modified file parses for edit-manifest recipes (with index blob id + hunks).
+        def edit_api(_method, path, *, params=None, **_kw):
+            if path.endswith("/pullrequests/44"):
+                return {
+                    "pullRequestId": 44,
+                    "status": "active",
+                    "lastMergeTargetCommit": {"commitId": base_sha},
+                    "lastMergeSourceCommit": {"commitId": head_sha},
+                }
+            if path.endswith("/items"):
+                return "replicas: 1\n" if params["versionDescriptor.version"] == base_sha else "replicas: 2\n"
+            return {
+                "allChangesIncluded": True,
+                "changes": [{"changeType": "edit", "item": {"path": "/clusters/prod/deploy.yaml"}}],
+            }
+
+        edit_diff = forge.proposal_view(edit_api, "myorg/myproj/infra", {"number": 44, "diff": True})["diff"]
+        parsed_edit = automerge_edit.modified_file_from_diff(edit_diff)
+        self.assertIsNotNone(parsed_edit)
+        self.assertEqual(parsed_edit[0], "clusters/prod/deploy.yaml")
+        self.assertEqual(parsed_edit[2], automerge_edit.git_blob_id("replicas: 1\n"))
+
+        # Truncated diffs/commits listing (allChangesIncluded=False with empty next page) emits a `#` marker.
+        def truncated_api(_method, path, *, params=None, **_kw):
+            if path.endswith("/pullrequests/45"):
+                return {
+                    "pullRequestId": 45,
+                    "status": "active",
+                    "lastMergeTargetCommit": {"commitId": base_sha},
+                    "lastMergeSourceCommit": {"commitId": head_sha},
+                }
+            if path.endswith("/items"):
+                return "replicas: 1\n" if params["versionDescriptor.version"] == base_sha else "replicas: 2\n"
+            if int((params or {}).get("$skip", 0)) == 0:
+                return {
+                    "allChangesIncluded": False,
+                    "changes": [{"changeType": "edit", "item": {"path": "/clusters/prod/deploy.yaml"}}],
+                }
+            return {"allChangesIncluded": False, "changes": []}
+
+        trunc_diff = forge.proposal_view(truncated_api, "myorg/myproj/infra", {"number": 45, "diff": True})["diff"]
+        self.assertTrue(any(line.startswith("# diff cut short:") for line in trunc_diff.split("\n")))
+
+        # git apply --reverse --index cleanly reverses the generated unified diff (post-merge step-down path).
+        from pathlib import Path
+        import subprocess
+        with tempfile.TemporaryDirectory() as repo_dir:
+            root = Path(repo_dir)
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            (root / "clusters" / "prod").mkdir(parents=True)
+            (root / "clusters" / "prod" / "deploy.yaml").write_text("replicas: 2\n", encoding="utf-8")
+            (root / "clusters" / "prod" / "pdb.yaml").write_text(
+                "apiVersion: policy/v1\nkind: PodDisruptionBudget\n", encoding="utf-8"
+            )
+            (root / "clusters" / "prod" / "after.yaml").write_text("name: app-v2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            diff_file = root / "pr.diff"
+            diff_file.write_text(diff_text, encoding="utf-8")
+            applied = subprocess.run(
+                ["git", "apply", "--reverse", "--index", str(diff_file)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            self.assertEqual((root / "clusters" / "prod" / "deploy.yaml").read_text(encoding="utf-8"), "replicas: 1\n")
+            self.assertFalse((root / "clusters" / "prod" / "pdb.yaml").exists())
+            self.assertEqual((root / "clusters" / "prod" / "old.yaml").read_text(encoding="utf-8"), "obsolete: true\n")
+            self.assertEqual((root / "clusters" / "prod" / "before.yaml").read_text(encoding="utf-8"), "name: app\n")
+            self.assertFalse((root / "clusters" / "prod" / "after.yaml").exists())
+
+    def test_guid_identity_matches_emitted_proposal_author(self) -> None:
+        guid = "11111111-2222-3333-4444-555555555555"
+        other_guid = "22222222-2222-3333-4444-555555555555"
+        own_pr = {
+            "pullRequestId": 10,
+            "status": "active",
+            "createdBy": {"id": guid, "uniqueName": "agent@acme.example"},
+            "closedBy": {"id": guid, "uniqueName": "agent@acme.example"},
+        }
+        foreign_pr = {
+            "pullRequestId": 11,
+            "status": "active",
+            "createdBy": {"id": other_guid, "uniqueName": "other@acme.example"},
+        }
+
+        # 1. Configured GUID identity emits the GUID for the install's own PRs, UPN for foreign PRs.
+        configured = self._build(identity=guid)
+        self.assertEqual(configured.whoami(lambda *_a, **_kw: {}), guid)
+        viewed = configured.proposal_view(lambda *_a, **_kw: own_pr, "myorg/myproj/infra", {"number": 10})
+        self.assertEqual(viewed["proposal"]["author"], guid)
+        listed = configured.proposal_list_by_author(
+            lambda *_a, **_kw: {"value": [own_pr]},
+            "myorg/myproj/infra",
+            {"author": guid, "limit": 10, "page": 1},
+        )
+        self.assertEqual(listed["proposals"][0]["author"], guid)
+        foreign_view = configured.proposal_view(lambda *_a, **_kw: foreign_pr, "myorg/myproj/infra", {"number": 11})
+        self.assertEqual(foreign_view["proposal"]["author"], "other@acme.example")
+
+        # 2. connectionData without Account.$value resolves to GUID and aligns proposal/closer authors.
+        dynamic = self._build(allowed_paths=("myorg/myproj",))
+        self.assertEqual(
+            dynamic.whoami(lambda *_a, **_kw: {"authenticatedUser": {"id": guid}}),
+            guid,
+        )
+        closer = dynamic.proposal_closer(lambda *_a, **_kw: own_pr, "myorg/myproj/infra", {"number": 10})
+        self.assertEqual(closer["actor"], guid)
+
+    def test_proposal_list_closed_refuses_when_scan_limit_reached_with_more_rows(self) -> None:
+        forge = self._build()
+
+        def all_active_api(_method, _path, *, params=None, **_kw):
+            skip = int((params or {}).get("$skip", 0))
+            top = int((params or {}).get("$top", 100))
+            return {
+                "value": [
+                    {"pullRequestId": skip + i + 1, "status": "active", "title": f"PR {skip + i + 1}"}
+                    for i in range(top)
+                ]
+            }
+
+        with self.assertRaises(WorkspaceError) as caught:
+            forge.proposal_list(all_active_api, "myorg/myproj/infra", {"state": "closed", "limit": 30, "page": 1})
+        self.assertEqual(caught.exception.status, 502)
+        self.assertEqual(caught.exception.fields.get("code"), "FORGE_CALL_FAILED")
 
     def test_proposal_list_closed_pages_past_1000_without_empty_truncated_pages(self) -> None:
         forge = self._build()
@@ -392,6 +560,52 @@ class AzureDevOpsForgeTest(unittest.TestCase):
             )
             self.assertEqual(answer["status"]["state"], want)
 
+        # Foreign genres (or genre=None) with the same context name are ignored.
+        ignored = forge.commit_status_get(
+            lambda *_a, **_kw: {
+                "value": [
+                    {
+                        "state": "succeeded",
+                        "description": "broker green",
+                        "creationDate": "2026-10-01T12:00:00Z",
+                        "context": {"name": "kube-agents/automerge", "genre": "kube-agents"},
+                    },
+                    {
+                        "state": "failed",
+                        "description": "foreign pipeline",
+                        "creationDate": "2026-10-01T12:05:00Z",
+                        "context": {"name": "kube-agents/automerge", "genre": "other-tool"},
+                    },
+                    {
+                        "state": "pending",
+                        "description": "no genre",
+                        "creationDate": "2026-10-01T12:10:00Z",
+                        "context": {"name": "kube-agents/automerge", "genre": None},
+                    },
+                ]
+            },
+            "myorg/myproj/infra",
+            {"revision": sha, "context": "kube-agents/automerge"},
+        )
+        self.assertEqual(ignored["status"]["state"], "success")
+        self.assertEqual(ignored["status"]["description"], "broker green")
+
+        foreign_only = forge.commit_status_get(
+            lambda *_a, **_kw: {
+                "value": [
+                    {
+                        "state": "succeeded",
+                        "description": "foreign only",
+                        "creationDate": "2026-10-01T12:05:00Z",
+                        "context": {"name": "kube-agents/automerge", "genre": "other-tool"},
+                    }
+                ]
+            },
+            "myorg/myproj/infra",
+            {"revision": sha, "context": "kube-agents/automerge"},
+        )
+        self.assertIsNone(foreign_only["status"])
+
     def test_capabilities_omit_issues_and_labels(self) -> None:
         forge = self._build()
         caps = forge.capabilities("myorg/myproj/infra")
@@ -403,6 +617,25 @@ class AzureDevOpsForgeTest(unittest.TestCase):
             self.assertNotIn(verb, caps["verbs"])
         self.assertNotIn("label-ensure", caps["verbs"])
         self.assertIn("proposal-create", caps["verbs"])
+
+    def test_proposal_url_matchers_accept_azure_devops_pullrequest(self) -> None:
+        import dial_state
+        import github_scan_gate
+        import vcs_broker
+
+        url = "https://dev.azure.com/myorg/myproj/_git/infra/pullrequest/42"
+        self.assertEqual(github_scan_gate._parse_pr_number(url), 42)
+        self.assertEqual(
+            github_scan_gate._repo_from_pr_ref(url),
+            "https://dev.azure.com/myorg/myproj/_git/infra",
+        )
+        match = dial_state._PULL_NUMBER.search(url)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), "42")
+        self.assertEqual(
+            vcs_broker._proposal_repo_url(url),
+            "https://dev.azure.com/myorg/myproj/_git/infra",
+        )
 
     def test_unconfigured_dev_azure_com_yields_stub(self) -> None:
         registry = providers.Registry({"forges": []})
