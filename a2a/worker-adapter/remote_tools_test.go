@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -21,24 +22,32 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
-func askRemoteTool(t *testing.T, sock, raw string) lib.SessionToolResponse {
-	t.Helper()
+func askRemoteToolErr(sock, raw string) (lib.SessionToolResponse, error) {
 	c, err := net.DialTimeout("unix", sock, 5*time.Second)
 	if err != nil {
-		t.Fatalf("dial %s: %v", sock, err)
+		return lib.SessionToolResponse{}, fmt.Errorf("dial %s: %w", sock, err)
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := c.Write([]byte(raw + "\n")); err != nil {
-		t.Fatal(err)
+		return lib.SessionToolResponse{}, err
 	}
 	line, err := bufio.NewReader(c).ReadBytes('\n')
 	if err != nil {
-		t.Fatalf("read reply: %v", err)
+		return lib.SessionToolResponse{}, fmt.Errorf("read reply: %w", err)
 	}
 	resp, err := lib.ParseSessionToolResponse(line)
 	if err != nil {
-		t.Fatalf("parse reply %q: %v", line, err)
+		return lib.SessionToolResponse{}, fmt.Errorf("parse reply %q: %w", line, err)
+	}
+	return resp, nil
+}
+
+func askRemoteTool(t *testing.T, sock, raw string) lib.SessionToolResponse {
+	t.Helper()
+	resp, err := askRemoteToolErr(sock, raw)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return resp
 }
@@ -125,12 +134,23 @@ func TestSessionToolsSocketAndNATSRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotCh := make(chan lib.SessionToolResponse, 1)
-	go func() { gotCh <- askRemoteTool(t, sock2, `{"tool":"notes_search","args":{}}`) }()
-	<-blk.started
+	type askOutcome struct {
+		resp lib.SessionToolResponse
+		err  error
+	}
+	gotCh := make(chan askOutcome, 1)
+	go func() {
+		resp, err := askRemoteToolErr(sock2, `{"tool":"notes_search","args":{}}`)
+		gotCh <- askOutcome{resp: resp, err: err}
+	}()
+	select {
+	case <-blk.started:
+	case got := <-gotCh:
+		t.Fatalf("call returned before handler started: resp=%+v err=%v", got.resp, got.err)
+	}
 	stop2()
-	if r := <-gotCh; r.Error != remoteToolErrTurnEnded {
-		t.Fatalf("canceled call = %+v", r)
+	if got := <-gotCh; got.err != nil || got.resp.Error != remoteToolErrTurnEnded {
+		t.Fatalf("canceled call = (%+v, %v), want %q", got.resp, got.err, remoteToolErrTurnEnded)
 	}
 	if _, err := os.Stat(sock2); !os.IsNotExist(err) {
 		t.Fatalf("socket still exists after stop: %v", err)
@@ -167,9 +187,11 @@ func TestStartTurnRemoteToolsFilteringEncodingAndGuards(t *testing.T) {
 		t.Fatalf("projected = %+v sock = %q", projected, turnSock)
 	}
 
-	// Near-8 KiB schema containing <, >, & must not expand via HTML escaping in EncodeUser.
+	// Schema containing <, >, & at the encoded cap must not be HTML-escaped by EncodeUser.
 	const schemaWrap = len(`{"type":"object","description":""}`)
-	rawHTML := json.RawMessage(`{"type":"object","description":"` + strings.Repeat("a", lib.SessionToolParamsMaxBytes-schemaWrap-6) + `<>&<>&"}`)
+	const htmlSample = `<>&<>&`
+	const htmlEscapedOverhead = len(htmlSample) * 5
+	rawHTML := json.RawMessage(`{"type":"object","description":"` + strings.Repeat("a", lib.SessionToolParamsMaxBytes-schemaWrap-len(htmlSample)-htmlEscapedOverhead) + htmlSample + `"}`)
 	raw, err := withRemoteTools(baseDrv, []lib.SessionToolDecl{{Name: "notes_search", Description: "d", Parameters: rawHTML}}, turnSock).EncodeUser("hello")
 	if err != nil {
 		t.Fatal(err)
@@ -178,8 +200,11 @@ func TestStartTurnRemoteToolsFilteringEncodingAndGuards(t *testing.T) {
 		t.Fatal("EncodeUser HTML-escaped <, >, & in parameters")
 	}
 	var env coreagentwire.Envelope
-	if err := json.Unmarshal(raw, &env); err != nil || len(env.RemoteTools) != 1 || len(env.RemoteTools[0].Parameters) > lib.SessionToolParamsMaxBytes || env.RemoteToolSocket != turnSock {
+	if err := json.Unmarshal(raw, &env); err != nil || len(env.RemoteTools) != 1 || len(env.RemoteTools[0].Parameters) != len(rawHTML) || env.RemoteToolSocket != turnSock {
 		t.Fatalf("encoded envelope = %+v (err %v)", env, err)
+	}
+	if err := lib.ValidateSessionTools(env.RemoteTools); err != nil {
+		t.Fatalf("ValidateSessionTools on unescaped schema: %v", err)
 	}
 	if baseRaw, _ := baseDrv.EncodeUser("next"); strings.Contains(string(baseRaw), "remote_tool_socket") {
 		t.Fatalf("base driver mutated: %s", baseRaw)
@@ -191,9 +216,9 @@ func TestStartTurnRemoteToolsFilteringEncodingAndGuards(t *testing.T) {
 		orig *lib.Envelope
 		drv  Driver
 	}{
-		"disabled":         {&adapter{cfg: Config{RemoteToolsEnabled: false}, log: a.log}, origin, baseDrv},
-		"profile executor": {&adapter{cfg: Config{RemoteToolsEnabled: true, ProfileExecutor: true}, log: a.log}, origin, baseDrv},
-		"dispatched":       {&adapter{cfg: Config{RemoteToolsEnabled: true}, dispatched: true, log: a.log}, origin, baseDrv},
+		"disabled":         {&adapter{cfg: Config{RemoteToolsEnabled: false, RemoteToolsSocket: sock}, log: a.log}, origin, baseDrv},
+		"profile executor": {&adapter{cfg: Config{RemoteToolsEnabled: true, ProfileExecutor: true, RemoteToolsSocket: sock}, log: a.log}, origin, baseDrv},
+		"dispatched":       {&adapter{cfg: Config{RemoteToolsEnabled: true, RemoteToolsSocket: sock}, dispatched: true, log: a.log}, origin, baseDrv},
 		"agy driver":       {a, origin, agyDriver{}},
 		"malformed part":   {a, &lib.Envelope{TaskID: "t", Payload: badPayload}, baseDrv},
 	} {
@@ -304,6 +329,12 @@ while true; do sleep 1; done
 		waitPath(t, armed, "stub never armed TERM trap")
 		waitPath(t, sockRecord, "stub never recorded remote_tool_socket")
 		turnSock := strings.TrimSpace(mustReadFile(t, sockRecord))
+		if turnSock == "" {
+			t.Fatal("stub recorded empty remote_tool_socket")
+		}
+		if _, err := os.Stat(turnSock); err != nil {
+			t.Fatalf("socket %q missing before cancel: %v", turnSock, err)
+		}
 		cancelEnv, _ := lib.NewCancelEnvelope(gatewayParty, taskID, origin.ContextID, origin.CorrelationID, lib.WithTo(lib.Party{Session: session}))
 		if err := c.Publish(context.Background(), lib.TaskInSubject(session, taskID), cancelEnv); err != nil {
 			t.Fatal(err)
