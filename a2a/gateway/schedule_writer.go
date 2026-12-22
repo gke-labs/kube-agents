@@ -130,9 +130,11 @@ func scheduleActiveRun(u *unstructured.Unstructured, now time.Time) (taskID stri
 }
 
 // The operator's Accepted condition and the reasons the run check reads
-// (k8s-operator/internal/controller/agentschedule_controller.go). An
-// admitted user schedule reads UserSchedulesDeferred, with status False:
-// the gateway, not the operator, submits its runs.
+// (k8s-operator/internal/controller/agentschedule_controller.go). This
+// operator fires no user schedule: user runs come from Track 7's fire path
+// (#5624), which it doesn't send yet. Until then an admitted user schedule
+// reads UserSchedulesDeferred with status False, and the operator records a
+// run-now on it as handled without starting a run (ignoreUserRunNow).
 const (
 	scheduleConditionAccepted       = "Accepted"
 	scheduleReasonUserAdmitted      = "UserSchedulesDeferred"
@@ -145,10 +147,13 @@ const (
 // scheduleRunAdmissionRefusal is why a run-now on u, the person's own
 // schedule, would be ignored by the operator, or "". Its creator must have
 // been stamped under the live creator policy, and the operator's Accepted
-// condition, once it has read u's current spec, must say it's admitted. A
-// schedule the operator hasn't read yet (no condition, or one from an
-// earlier generation) is let through: the operator decides admission and
-// the run-now in the same pass.
+// condition must say True for u's current spec: that is the only state in
+// which the operator fires on a run-now. Anything else is refused, with
+// nothing written: a False condition with its reason, a condition from an
+// earlier generation or none at all (the operator hasn't read the schedule
+// as it is yet), and UserSchedulesDeferred, which an admitted user schedule
+// reads while this release fires no user schedule. When the operator fires
+// user schedules, it reads Accepted True and a run goes through.
 func scheduleRunAdmissionRefusal(u *unstructured.Unstructured, policyUID string) string {
 	if u.GetAnnotations()[agentScheduleCreatedUnderPolicyAnnotation] != policyUID {
 		return "this schedule's creator predates the creator policy now in force, so it doesn't run; delete it and create it again, then ask for a run"
@@ -160,12 +165,15 @@ func scheduleRunAdmissionRefusal(u *unstructured.Unstructured, policyUID string)
 			continue
 		}
 		if g, ok := c["observedGeneration"].(int64); ok && g != 0 && g != u.GetGeneration() {
+			return scheduleRunUnreadText
+		}
+		if c["status"] == "True" {
 			return ""
 		}
 		reason, _ := c["reason"].(string)
 		switch reason {
 		case scheduleReasonUserAdmitted:
-			return ""
+			return "user schedules don't run yet in this release: the operator admits this schedule but doesn't start runs of user schedules, so a run asked for now wouldn't start; nothing was asked for"
 		case scheduleReasonNeedsAdoption:
 			return "this schedule isn't admitted: its creator wasn't stamped under the creator policy in force, so it doesn't run; delete it and create it again, then ask for a run"
 		case scheduleReasonProfileNotFound:
@@ -174,15 +182,19 @@ func scheduleRunAdmissionRefusal(u *unstructured.Unstructured, policyUID string)
 			return "this schedule isn't admitted: it's past a limit on user schedules (it fires more often than every 5 minutes, or the install already has its most), so it doesn't run; look at its history for which, change or delete it, then ask for a run"
 		case scheduleReasonPolicyMissing:
 			return "no user schedule runs on this install right now: the creator admission policy isn't in place; an administrator needs to restore it, and nothing was asked for"
+		case "":
+			return "this schedule isn't admitted, so a run asked for now wouldn't start; look at its history for why, then ask for a run"
 		default:
-			if reason == "" {
-				return ""
-			}
 			return fmt.Sprintf("this schedule isn't admitted (%s), so a run asked for now wouldn't start; look at its history for why, fix it, then ask for a run", reason)
 		}
 	}
-	return ""
+	return scheduleRunUnreadText
 }
+
+// scheduleRunUnreadText is run's answer while the operator hasn't read the
+// schedule as it is now: no Accepted condition yet, or one from an earlier
+// spec.
+const scheduleRunUnreadText = "the operator hasn't read this schedule as it is now, so it can't say whether a run would start; nothing was asked for; ask again in a minute"
 
 // scheduleRunActiveText is run's answer while a run is still in flight,
 // with nothing written.

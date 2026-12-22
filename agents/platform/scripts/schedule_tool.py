@@ -89,8 +89,8 @@ _TOOL_DESCRIPTION = (
     "Manage your own scheduled agent runs (AgentSchedule): list, get, history, pause, resume, "
     "delete, create, update and run. Create and update write nothing yet: they post the exact "
     "schedule for the person to confirm, and it is written only once they confirm it. "
-    "Run asks for one run now; while a run is still going it says so and asks "
-    "for none."
+    "Run asks for one run now, only when the operator would start it; otherwise, and "
+    "while a run is still going, it says why and asks for none."
 )
 _ALIAS_DESCRIPTION = "An alias of the schedule tool. " + _TOOL_DESCRIPTION
 

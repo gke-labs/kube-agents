@@ -478,7 +478,7 @@ func TestScheduleAsk_RunWritesTheRunNowAnnotationAlone(t *testing.T) {
 	t.Parallel()
 	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
 	theirs := TaskRequester{Backend: "discord", Subject: "hmac:" + strings.Repeat("e", 32)}
-	own := liveOwnSchedule("mine", mine)
+	own := firing(liveOwnSchedule("mine", mine))
 	own.SetLabels(map[string]string{"keep": "label"})
 	ann := own.GetAnnotations()
 	ann["keep"] = "annotation"
@@ -556,7 +556,7 @@ func TestScheduleAsk_RunWhileARunIsInFlightWritesNothing(t *testing.T) {
 		"activeTaskStartedAt":       now.Add(-time.Hour - scheduleRunLostGrace - time.Minute).Format(time.RFC3339),
 		"activeTaskDeadlineSeconds": int64(3600),
 	}
-	r := startScheduleRig(t, "discord:g1/t-sched-run-busy", "chat-otter-0209", busy, graced, stale)
+	r := startScheduleRig(t, "discord:g1/t-sched-run-busy", "chat-otter-0209", firing(busy), firing(graced), firing(stale))
 	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
 
 	ans := r.call(t, r.pod, "run", "busy")
@@ -588,10 +588,27 @@ func acceptedCondition(u *unstructured.Unstructured, reason string, observedGene
 	}}}
 }
 
-// Run on a schedule the operator doesn't admit is refused with why and
+// firing marks u as a schedule the operator fires on a run-now: Accepted
+// True at its current generation, as an operator that runs user schedules
+// (#5624's fire path) would write. Other status fields stay.
+func firing(u *unstructured.Unstructured) *unstructured.Unstructured {
+	status, _ := u.Object["status"].(map[string]any)
+	if status == nil {
+		status = map[string]any{}
+	}
+	status["conditions"] = []any{map[string]any{
+		"type": scheduleConditionAccepted, "status": "True", "reason": "Accepted", "observedGeneration": u.GetGeneration(),
+	}}
+	u.Object["status"] = status
+	return u
+}
+
+// Run on a schedule the operator wouldn't fire on is refused with why and
 // what to do, and writes nothing: the operator would record the run-now as
-// handled and start no run. A schedule the operator admits, or hasn't read
-// at its current spec yet, is asked for.
+// handled and start no run. That covers a schedule it doesn't admit, one it
+// admits while this release fires no user schedule (UserSchedulesDeferred),
+// and one it hasn't read as it is yet. Only Accepted True at the current
+// spec is asked for.
 func TestScheduleAsk_RunOnAScheduleTheOperatorDoesNotAdmitWritesNothing(t *testing.T) {
 	t.Parallel()
 	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
@@ -609,17 +626,22 @@ func TestScheduleAsk_RunOnAScheduleTheOperatorDoesNotAdmitWritesNothing(t *testi
 		acceptedCondition(u, reason, 1)
 		items = append(items, u)
 	}
-	admitted := liveOwnSchedule("admitted", mine)
-	acceptedCondition(admitted, scheduleReasonUserAdmitted, 1)
+	// Admitted by this release's operator, which fires no user schedule
+	// until #5624's fire path: the operator would record the run-now as
+	// handled and start nothing.
+	deferred := liveOwnSchedule("deferred", mine)
+	acceptedCondition(deferred, scheduleReasonUserAdmitted, 1)
 	unread := liveOwnSchedule("unread", mine) // no status yet
 	earlier := liveOwnSchedule("earlier", mine)
 	earlier.SetGeneration(2)
-	acceptedCondition(earlier, scheduleReasonProfileNotFound, 1) // read at an earlier spec
-	items = append(items, admitted, unread, earlier)
+	firing(earlier)
+	earlier.Object["status"].(map[string]any)["conditions"].([]any)[0].(map[string]any)["observedGeneration"] = int64(1) // read at an earlier spec
+	fires := firing(liveOwnSchedule("fires", mine))
+	items = append(items, deferred, unread, earlier, fires)
 	r := startScheduleRig(t, "discord:g1/t-sched-run-admit", "chat-otter-0212", items...)
 
 	// Without the creator policy's uid nothing can be judged.
-	if ans := r.call(t, r.pod, "run", "admitted"); ans.Code != lib.ScheduleCodeNotAvailable {
+	if ans := r.call(t, r.pod, "run", "fires"); ans.Code != lib.ScheduleCodeNotAvailable {
 		t.Fatalf("run with no creator policy uid = %+v, want not available", ans)
 	}
 	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
@@ -632,13 +654,19 @@ func TestScheduleAsk_RunOnAScheduleTheOperatorDoesNotAdmitWritesNothing(t *testi
 			t.Errorf("run on a schedule reading %s = %+v, want refused with what to do", reason, ans)
 		}
 	}
-	if w := r.store.written(); len(w) != 0 {
-		t.Fatalf("run on a schedule the operator doesn't admit wrote %v", w)
+	if ans := r.call(t, r.pod, "run", "deferred"); ans.Code != lib.ScheduleCodeRefused || !strings.Contains(ans.Text, "don't run yet in this release") {
+		t.Errorf("run on an admitted user schedule this release doesn't fire = %+v, want refused", ans)
 	}
-	for _, name := range []string{"admitted", "unread", "earlier"} {
-		if ans := r.call(t, r.pod, "run", name); ans.Code != lib.ScheduleCodeOK {
-			t.Errorf("run %s = %+v, want ok", name, ans)
+	for _, name := range []string{"unread", "earlier"} {
+		if ans := r.call(t, r.pod, "run", name); ans.Code != lib.ScheduleCodeRefused || ans.Text != scheduleRunUnreadText {
+			t.Errorf("run %s, which the operator hasn't read as it is = %+v, want refused", name, ans)
 		}
+	}
+	if w := r.store.written(); len(w) != 0 {
+		t.Fatalf("run on a schedule the operator wouldn't fire wrote %v", w)
+	}
+	if ans := r.call(t, r.pod, "run", "fires"); ans.Code != lib.ScheduleCodeOK {
+		t.Errorf("run on a schedule the operator fires = %+v, want ok", ans)
 	}
 }
 
@@ -648,7 +676,7 @@ func TestScheduleAsk_RunOnAScheduleTheOperatorDoesNotAdmitWritesNothing(t *testi
 func TestScheduleAsk_StoreErrorsAreLogged(t *testing.T) {
 	t.Parallel()
 	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
-	r := startScheduleRig(t, "discord:g1/t-sched-errlog", "chat-otter-0213", liveOwnSchedule("mine", mine))
+	r := startScheduleRig(t, "discord:g1/t-sched-errlog", "chat-otter-0213", firing(liveOwnSchedule("mine", mine)))
 	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
 	r.store.listErr = errors.New("list-denied-403")
 	r.store.deleteErr = errors.New("delete-denied-vap")
