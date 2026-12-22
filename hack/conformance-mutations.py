@@ -1996,8 +1996,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-vcs-read-table-lists-the-canary",
         "agents/platform/scripts/credential_proxy.py",
-        ("    \"compliance-audit\": \"fleet-audit\",\n})\n",
-         "    \"compliance-audit\": \"fleet-audit\",\n    \"compliance-audit-canary\": \"fleet-audit\",\n})\n"),
+        ("    \"ai-security-audit\": \"fleet-audit\",\n})\n",
+         "    \"ai-security-audit\": \"fleet-audit\",\n    \"ai-security-audit-canary\": \"fleet-audit\",\n})\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
         "list the canary beside its audit, since it runs the same checks -- "
         "so a shadow run reads every managed repository though no flip "
@@ -2006,8 +2006,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-vcs-read-table-lists-another-fleet-audit",
         "agents/platform/scripts/credential_proxy.py",
-        ("    \"compliance-audit\": \"fleet-audit\",\n})\n",
-         "    \"compliance-audit\": \"fleet-audit\",\n    \"ai-security-audit\": \"fleet-audit\",\n})\n"),
+        ("    \"ai-security-audit\": \"fleet-audit\",\n})\n",
+         "    \"ai-security-audit\": \"fleet-audit\",\n    \"fleet-consistency-drift\": \"fleet-audit\",\n})\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
         "list every fleet audit at once, to save a pull request per flip -- "
         "so an audit whose flip isn't prepared reads every managed repository "
@@ -2018,6 +2018,16 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ("    \"compliance-audit\": \"fleet-audit\",\n",
          "    \"compliance-audit\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the audit to another profile in the table and not the schedule "
+        "-- so the fleet-audit run is refused its reads and another "
+        "profile's run of that schedule gets them",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-ai-security-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"ai-security-audit\": \"fleet-audit\",\n",
+         "    \"ai-security-audit\": \"cluster\",\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
         "pin the audit to another profile in the table and not the schedule "
         "-- so the fleet-audit run is refused its reads and another "
