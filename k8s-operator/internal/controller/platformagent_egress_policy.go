@@ -305,7 +305,7 @@ func buildAgentEgressNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluste
 
 	// The credential broker. This is the agent's route to every credentialed
 	// command it is allowed to run, so denying it denies the product:
-	// CREDENTIAL_PROXY_URL and, with Teams on, TEAMS_RELAY_URL address it
+	// KUBE_AGENTS_MCP_RELAY_URL addresses it
 	// (credentialProxyBaseURL). The Service publishes
 	// credentialProxyPort onto a target port of the same number, and the
 	// selector here is the broker Deployment's own "app" label — Pod selectors,

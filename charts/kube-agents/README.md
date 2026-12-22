@@ -1160,7 +1160,8 @@ Replies render as Adaptive Cards, the gateway's `chat.notify` route posts proact
 alerts and reports into `integration.teams.homeChannel`, and the agent's delivery resolver names
 Teams for the roster's scheduled reports. A Hermes cron job that names `deliver: teams` or
 `deliver: chat` by hand does not reach Teams: the Hermes scheduler has no Teams platform. The
-broker admits the gateway on its Teams routes only while Teams is enabled. `docs/chatops/microsoft-teams.md` in the repository has the details.
+broker admits the gateway on its Teams routes only while Teams is enabled.
+`docs/chatops/microsoft-teams.md` in the repository has the details.
 
 ### Data volume size (`platformAgent.storage.size`)
 

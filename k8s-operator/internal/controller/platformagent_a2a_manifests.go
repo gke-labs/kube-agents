@@ -8189,9 +8189,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 			// mount are one fact here rather than two defaults agreeing.
 			corev1.EnvVar{Name: a2aTeamsTokenPathEnvVar, Value: a2aGchatTokenPath},
 			corev1.EnvVar{Name: a2aTeamsAllowedUsersEnvVar, Value: strings.Join(a2aAllowlist(teams.AllowedUsers), ",")},
-			// The explicit switch, as the Hermes render reads it: an empty
-			// list with the switch off (the default) admits nobody, which is
-			// the CRD's documented meaning, unlike Chat's raw-list rule.
+			// The explicit switch: an empty list with the switch off (the
+			// default) admits nobody, which is the CRD's documented meaning,
+			// unlike Chat's raw-list rule.
 			corev1.EnvVar{Name: a2aTeamsAllowAllUsersEnvVar, Value: strconv.FormatBool(teams.AllowAllUsers != nil && *teams.AllowAllUsers)},
 		)
 		if teams.TenantId != "" {

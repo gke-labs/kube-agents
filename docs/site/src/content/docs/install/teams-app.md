@@ -261,4 +261,4 @@ If nothing comes back:
 
 ## The chat gateway
 
-Teams runs through the A2A chat gateway, which also serves Slack and Google Chat. A running task shows its status on one line that updates in place. No setting keeps Teams on the Planning Agent's adapter: the chart and the API refuse `hermes` as `platformAgent.integration.teams.backend`, and `A2A_TEAMS_BACKEND` in the operator's environment (`operator.extraEnv` in the chart) has no effect. [ChatOps](/concepts/chatops/#microsoft-teams) describes the path.
+Teams runs through the A2A chat gateway, which also serves Slack and Google Chat. A running task shows its status on one line that updates in place. [ChatOps](/concepts/chatops/#microsoft-teams) describes the path.

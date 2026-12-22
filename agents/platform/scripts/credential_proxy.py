@@ -3246,8 +3246,8 @@ DEFAULT_CREDENTIAL_PROXY_PROFILE_AUDIENCE = "kubeagents-credential-proxy-profile
 CALLER_ROLE_SHELL = "shell"
 CALLER_ROLE_CHAT = "chat"
 CALLER_ROLE_A2A_CHAT = "a2a-chat"
-# The operator sets this to "true" on the broker when the A2A gateway's teams
-# backend is the Teams queue's consumer (spec.integration.teams.backend); only
+# The operator sets this to "true" on the broker when Teams is enabled: the
+# A2A gateway's teams backend is then the Teams queue's consumer. Only
 # then does the a2a-chat role reach the Teams routes (see _teams_route_roles).
 TEAMS_A2A_CALLER_ENV = "CREDENTIAL_PROXY_TEAMS_A2A_CALLER"
 # The session pod the A2A gateway spawns, under the session pods' cluster

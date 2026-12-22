@@ -1029,8 +1029,8 @@ func renderManagedEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins
 	add(envIncidentTriageOpenPullRequest, incidentCount[envIncidentTriageOpenPullRequest])
 	add(envIncidentTriageMaxOpenPullRequests, incidentCount[envIncidentTriageMaxOpenPullRequests])
 
-	// The Pub/Sub platform adapter's relay URL, on the same terms as the chat
-	// relays below: pinned so the agent cannot write its own and pull from
+	// The Pub/Sub platform adapter's relay URL: pinned so the agent cannot
+	// write its own and pull from
 	// somewhere else. Pinned on every render, empty when no plugin configures a
 	// Pub/Sub platform, so the agent cannot supply one either (pubsubRelayURL).
 	// A Pub/Sub platform needs no chat integration.

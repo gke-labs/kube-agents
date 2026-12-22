@@ -6,7 +6,7 @@ This guide covers configuring the **Microsoft Teams Bot Framework relay** (`spec
 
 ## Overview & Current Scope
 
-The Microsoft Teams integration connects the A2A chat gateway's `teams` backend to the credential broker's Teams relay (`TeamsRelay` in `agents/platform/scripts/credential_proxy.py`); the "A2A gateway backend" bullet below has the details. `spec.integration.teams.backend` takes `gateway` alone: the API refuses `hermes`, so no install runs the Planning Agent's adapter (`agents/platform/scripts/teams_relay_patch.py` and `agents/chat/plugins/platforms/teams/`).
+The Microsoft Teams integration connects the A2A chat gateway's `teams` backend to the credential broker's Teams relay (`TeamsRelay` in `agents/platform/scripts/credential_proxy.py`); the "A2A gateway backend" bullet below has the details. `spec.integration.teams.backend` takes `gateway` alone: the API refuses `hermes`, and the operator does not render the Planning Agent's adapter (`agents/platform/scripts/teams_relay_patch.py` and `agents/chat/plugins/platforms/teams/`).
 
 ### What ships
 

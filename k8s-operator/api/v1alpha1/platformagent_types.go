@@ -1022,7 +1022,7 @@ type TeamsSpec struct {
 	AllowedUsers []string `json:"allowedUsers,omitempty"`
 
 	// AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
-	// Where tenantId is set, on either backend, each sender's member record is read in a channel
+	// Where tenantId is set, each sender's member record is read in a channel
 	// or a group chat, and a sender whose record names another tenant is refused.
 	// A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a
 	// group chat, with an older credential broker, every sender whose Entra object ID is not in
@@ -1034,9 +1034,7 @@ type TeamsSpec struct {
 	AllowAllUsers *bool `json:"allowAllUsers,omitempty"`
 
 	// HomeChannel is the Teams conversation the agent's proactive posts go
-	// to: on the Hermes path the default conversation for scheduled
-	// messages; with the gateway serving Teams (backend "gateway"), the
-	// home its chat.notify route posts alerts
+	// to: the home the A2A gateway's chat.notify route posts alerts
 	// and reports into. A conversation id: "19:..." (a channel ends in
 	// @thread.tacv2, a group or meeting chat in @thread.v2) or "a:..." (a
 	// personal chat), never a thread (no ";messageid="); the gateway refuses
@@ -1044,7 +1042,8 @@ type TeamsSpec struct {
 	// +optional
 	HomeChannel string `json:"homeChannel,omitempty"`
 
-	// HomeChannelName is the human-readable name for the home channel.
+	// HomeChannelName is the human-readable name for the home channel. It
+	// has no effect: the operator does not read it.
 	// +optional
 	HomeChannelName string `json:"homeChannelName,omitempty"`
 
