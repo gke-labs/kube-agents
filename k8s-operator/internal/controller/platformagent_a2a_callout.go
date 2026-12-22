@@ -120,10 +120,12 @@ const a2aIdentityMapSchemaAnnotation = "a2a.kubeagents.x-k8s.io/identity-map-sch
 //	     console server's principal, #9208): no new key, but a callout from
 //	     before it refuses the whole map, so the callout must roll with it
 //	     even where its image reference doesn't change
-//	11 -> adds audience (an entry keyed on an extra token audience beside its
-//	     ServiceAccount: the broker's task credential end reader); a callout
-//	     must be started with that audience (A2A_TOKEN_EXTRA_AUDIENCES), so
-//	     it rolls with the map
+//	11 -> adds audience (an entry for an extra token audience, keyed on
+//	     (serviceAccount, audience): the agent-api-auth container's
+//	     triage-watchers, rendered only with
+//	     spec.harness.tuning.triage.watcherSubmit on, and the broker's task
+//	     credential end reader); a callout from
+//	     before it refuses an entry that carries it
 const a2aIdentityMapSchema = "11"
 
 const (
@@ -158,11 +160,6 @@ const (
 	// construction and a change in the count rolls the callout once.
 	a2aCalloutAuthMapNameEnvVar   = "A2A_AUTHMAP_NAME"
 	a2aCalloutAuthMapShardsEnvVar = "A2A_AUTHMAP_SHARDS"
-
-	// a2aCalloutExtraAudiencesEnvVar names the token audiences besides the
-	// bus's that key map entries of their own (envExtraAudiences in
-	// a2a/cmd/authcallout).
-	a2aCalloutExtraAudiencesEnvVar = "A2A_TOKEN_EXTRA_AUDIENCES"
 
 	// a2aReservedAddresseesSeparator joins the list. The callout's
 	// authcallout.ParseReservedAddressees splits on a bare comma.
@@ -823,7 +820,11 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 						// callout writes nothing - it needs to enter its cwd,
 						// not write to it.
 						WorkingDir: "/",
-						Env: []corev1.EnvVar{
+						// The extra token audiences are last
+						// (a2aCalloutExtraAudiencesEnv): the broker's task
+						// credential end reader's always, and agent-api-auth's
+						// only with spec.harness.tuning.triage.watcherSubmit on.
+						Env: append([]corev1.EnvVar{
 							{Name: "NATS_URL", Value: a2aNATSClientURL(agent)},
 							a2aNATSCAFileEnvVar(),
 							{Name: "NATS_USER", Value: a2aCalloutConfUser},
@@ -838,12 +839,6 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 							{Name: a2aCalloutAuthMapShardsEnvVar, Value: strconv.Itoa(authMapShards)},
 							{Name: "A2A_AUTHMAP_KEY", Value: a2aAuthMapKey},
 							{Name: "A2A_TOKEN_AUDIENCE", Value: a2aBusTokenAudience},
-							// The audiences besides it that key map entries of
-							// their own (authcallout.NewTokenValidator): the
-							// broker's task credential end reader
-							// (brokerTaskEndsIdentity). A token for one that no
-							// entry names resolves to nothing.
-							{Name: a2aCalloutExtraAudiencesEnvVar, Value: a2aBrokerTaskEndsTokenAudience},
 							// The longest a profile task's credential may live
 							// (#3889): the same resolver the dispatch config
 							// clamps task deadlines with, so the dispatcher never
@@ -886,7 +881,7 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 								LocalObjectReference: corev1.LocalObjectReference{Name: a2aCalloutKeysName(agent)},
 								Key:                  a2aCalloutXKeySeedKey,
 							}}},
-						},
+						}, a2aCalloutExtraAudiencesEnv(agent)...),
 						VolumeMounts: []corev1.VolumeMount{a2aNATSCABundleMount()},
 						// The operator GETs /status on this port by pod IP, from
 						// every Ready replica, for A2AIdentityMapApplied (#4487):

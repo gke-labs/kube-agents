@@ -172,13 +172,18 @@ type a2aAuthMapGrants struct {
 
 type a2aAuthMapIdentity struct {
 	ServiceAccount string `json:"serviceAccount"`
-	// Audience is set only on an entry keyed on an extra token audience
-	// beside its ServiceAccount (brokerTaskEndsIdentity); omitted elsewhere,
-	// so adding it changed no other entry's bytes.
-	Audience string           `json:"audience,omitempty"`
-	User     string           `json:"user"`
-	Account  string           `json:"account"`
-	Grants   a2aAuthMapGrants `json:"grants"`
+
+	// Audience is set only on an entry for an extra token audience (the
+	// agent-api-auth container's, triageWatchersIdentity, or the broker's task
+	// credential end reader, brokerTaskEndsIdentity): the callout keys
+	// its map on (serviceAccount, audience), and an entry without one
+	// matches the bus audience. Omitted elsewhere, so adding it changed no
+	// other entry's bytes.
+	Audience string `json:"audience,omitempty"`
+
+	User    string           `json:"user"`
+	Account string           `json:"account"`
+	Grants  a2aAuthMapGrants `json:"grants"`
 
 	// Narrowing is omitted for the ordinary principals, so adding it changed
 	// no existing entry's bytes and therefore no existing version. Where it
@@ -300,6 +305,7 @@ func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatch
 		}
 		identities = append(identities, a2aAuthMapIdentity{
 			ServiceAccount: id.serviceAccount,
+			Audience:       id.audience,
 			User:           id.user,
 			Account:        id.account,
 			Grants: a2aAuthMapGrants{
@@ -310,7 +316,6 @@ func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatch
 			},
 			Narrowing: id.narrowing,
 			NotAfter:  id.notAfter,
-			Audience:  id.audience,
 		})
 	}
 	identities = append(identities, agentProfileMapEntries(agent, profiles)...)
@@ -557,7 +562,7 @@ func encodeA2AJSONPrefixed(v any, prefix, indent string) ([]byte, error) {
 //     it decides which account a connection lands in. Only APP, TRUSTED and
 //     CONSOLE are mintable, a narrowed entry only into APP (a `dispatcher` entry
 //     only into TRUSTED); SYS above all is not.
-//   - Duplicate ServiceAccounts make the grant set a function of map order,
+//   - Duplicate (ServiceAccount, audience) keys make the grant set a function of map order,
 //     and duplicate users re-create the shared-credential problem and collide
 //     on each other's inbox prefix.
 //
@@ -567,9 +572,11 @@ func validateA2AAuthMapIdentities(identities []a2aAuthMapIdentity, principals ..
 	if len(identities) == 0 {
 		return fmt.Errorf("the rendered identity map serves no identities; the callout would refuse it and every bus connection with it")
 	}
-	// Keyed on (ServiceAccount, audience), as the callout keys the map: one
-	// ServiceAccount may hold an entry per token audience.
-	seenSA := make(map[[2]string]bool, len(identities))
+	// Keyed on (ServiceAccount, audience), as the callout keys its map: one
+	// ServiceAccount may hold an entry for the bus audience and one for each
+	// extra audience.
+	type saAudience struct{ serviceAccount, audience string }
+	seenSA := make(map[saAudience]bool, len(identities))
 	seenUser := make(map[string]bool, len(identities))
 	for i, id := range identities {
 		if !strings.HasPrefix(id.ServiceAccount, a2aServiceAccountPrefix) ||
@@ -686,23 +693,29 @@ func validateA2AAuthMapIdentities(identities []a2aAuthMapIdentity, principals ..
 		default:
 			return fmt.Errorf("identity %d: user %q names narrowing %q, which the callout does not implement", i, id.User, id.Narrowing)
 		}
+		// The callout's rules on an extra audience's entry
+		// (Identity.validate): unpadded, and narrowing on nothing, since
+		// narrowing derives the user from the pod or the task, which the
+		// pod's bus-audience entry already does.
 		if id.Audience != "" {
-			// The callout refuses a padded audience (ParseIdentityMap), and
-			// then keeps serving the previous map while this one reads Ready.
 			if strings.TrimSpace(id.Audience) != id.Audience {
-				return fmt.Errorf("identity %d: user %q names audience %q, which is padded", i, id.User, id.Audience)
+				return fmt.Errorf("identity %d: serviceAccount %q names audience %q, which is padded", i, id.ServiceAccount, id.Audience)
 			}
 			if id.Narrowing != "" {
-				return fmt.Errorf("identity %d: user %q names audience %q and narrowing %q; an extra audience's entry narrows on nothing", i, id.User, id.Audience, id.Narrowing)
+				return fmt.Errorf("identity %d: serviceAccount %q names audience %q and narrowing %q; an extra audience's entry narrows on nothing", i, id.ServiceAccount, id.Audience, id.Narrowing)
 			}
 		}
-		if seenSA[[2]string{id.ServiceAccount, id.Audience}] {
+		key := saAudience{id.ServiceAccount, id.Audience}
+		if seenSA[key] {
+			if id.Audience != "" {
+				return fmt.Errorf("identity %d: duplicate serviceAccount %q for audience %q", i, id.ServiceAccount, id.Audience)
+			}
 			return fmt.Errorf("identity %d: duplicate serviceAccount %q", i, id.ServiceAccount)
 		}
 		if seenUser[id.User] {
 			return fmt.Errorf("identity %d: duplicate user %q", i, id.User)
 		}
-		seenSA[[2]string{id.ServiceAccount, id.Audience}] = true
+		seenSA[key] = true
 		seenUser[id.User] = true
 	}
 	// The callout's set rules for the dispatcher's entry: one per map, and

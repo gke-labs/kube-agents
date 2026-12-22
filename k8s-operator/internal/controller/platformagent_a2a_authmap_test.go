@@ -543,6 +543,8 @@ func a2aJSONKeys(v any, into map[string]bool) {
 // read it.
 func TestTheIdentityMapShapeMatchesTheSchemaTheCalloutPodTemplatePins(t *testing.T) {
 	agent := a2aTestAgent()
+	// With the watchers' submit on, for the audience-keyed entry.
+	withTriageWatcherSubmit(agent, true)
 	// With a three-to-one run in its pin phase, so the per-run principal and
 	// its notAfter are rendered too; the run does not freeze, so the profile
 	// below is still in the map.

@@ -1289,7 +1289,7 @@ keyed on the agent's own ServiceAccount and carries the blackboard grants and no
 else. The bridge sidecar is **not** among them and cannot be, for the ServiceAccount
 reason in the status section above: it would key to the agent's entry (**amended 12/15:**
 on the bus audience; an extra audience mounted into the bridge alone would not, but
-nothing renders one). Nor is the
+nothing renders one for the bridge). Nor is the
 gateway - also a static `nats.conf` user for now - and there is no audit exporter or
 janitor yet. **Amended 11/16 (#5301):** the gateway has an entry too, keyed on its own
 ServiceAccount. Its grants carry deny lists, a shape the map gained for it: the only thing
@@ -1625,9 +1625,17 @@ render, and that the policy carries its pin. RBAC an install adds outside the op
 such as a GitOps overlay, is outside that check. On those terms it is a boundary between
 the containers of one pod, which the paragraph above says a bus-audience token cannot be,
 and it holds only while every one of them does. The operator reserves `a2a-bus-agent-api-auth`, for the gateway's `agent-api-auth`
-container, in the same two layers as `a2a-bus`. Nothing projects it or maps it yet.
+container, in the same two layers as `a2a-bus`. The operator projects it into
+`agent-api-auth`, sets it as the callout's extra audience and maps it to `triage-watchers`
+(the event watcher's and the drift detector's triage submissions, and nothing else) only
+with `spec.harness.tuning.triage.watcherSubmit` on. `triage-watchers` is in APP and the
+gateway serves the trigger ingress in TRUSTED, so the switch also adds a stream export and
+import for each of its two submit subjects from APP to TRUSTED and each of its two reply
+namespaces back, the verifier's `a2a.cap.verify.*` / `a2a.cap.reply.>` pattern, and denies
+all four to `web`, whose `a2a.>` would otherwise read them in APP. No other trigger subject
+crosses accounts.
 
-Every install's callout now sets the extra-audience list to `a2a-bus-broker-taskends`. Where the
+Every install's callout also lists `a2a-bus-broker-taskends` as an extra audience. Where the
 broker verifies task credentials without the session view, the operator projects a token for that
 audience into the broker container alone, and the map's `broker-taskends` entry, keyed on the
 broker's ServiceAccount and that audience, grants only a subscribe on `credential.task.end` and
