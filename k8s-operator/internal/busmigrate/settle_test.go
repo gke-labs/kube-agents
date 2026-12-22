@@ -915,6 +915,75 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
 			t.Errorf("STREAM.INFO=%d CONSUMER.INFO=%d, want 1 and 1", gotStream, gotConsumer)
 		}
 	})
+
+	t.Run("skips CONSUMER.NAMES while stream follower is lagging and durable answers not found", func(t *testing.T) {
+		nc := startFakeBus(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var mu sync.Mutex
+		consumerInfoCalls := 0
+		consumerNamesCalls := 0
+		laggingPeers := []map[string]any{
+			{"name": "a2a-nats-1", "current": true},
+			{"name": "a2a-nats-2", "current": false, "offline": false, "lag": 4},
+		}
+		streamResp, _ := json.Marshal(map[string]any{
+			"config":  map[string]any{"name": "TASKS", "num_replicas": 3},
+			"cluster": map[string]any{"leader": "a2a-nats-0", "replicas": laggingPeers},
+			"state":   map[string]any{"messages": 5, "last_seq": 5, "consumer_count": 1},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			_ = m.Respond(streamResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		notFoundResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 404, "err_code": jsConsumerNotFound, "description": "consumer not found"},
+		})
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
+			_ = m.Respond(notFoundResp)
+			mu.Lock()
+			consumerInfoCalls++
+			calls := consumerInfoCalls
+			mu.Unlock()
+			if calls >= 2 {
+				cancel()
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		namesResp, _ := json.Marshal(map[string]any{"total": 1, "consumers": []string{"worker"}})
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.NAMES.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			consumerNamesCalls++
+			mu.Unlock()
+			_ = m.Respond(namesResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{
+			Name:            "worker",
+			Replicas:        3,
+			AckFloorStream:  2,
+			DeliveredStream: 2,
+		}})
+		if err == nil || errors.Is(err, ErrLostRestoredState) || !strings.Contains(err.Error(), "a follower is not current") {
+			t.Fatalf("WaitRestored = %v, want non-ErrLostRestoredState timeout naming a follower is not current", err)
+		}
+		mu.Lock()
+		gotInfo, gotNames := consumerInfoCalls, consumerNamesCalls
+		mu.Unlock()
+		if gotInfo < 2 {
+			t.Errorf("CONSUMER.INFO calls = %d, want >= 2", gotInfo)
+		}
+		if gotNames != 0 {
+			t.Errorf("CONSUMER.NAMES calls = %d, want 0 while stream followers lag", gotNames)
+		}
+	})
 }
 
 // AssignedDurables records each durable's pre-raise ack floor and delivered

@@ -615,7 +615,10 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 // count reports stream progress below its pre-raise state, it returns an error
 // wrapping ErrLostRestoredState at once.
 func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec) ([]DurableSpec, string, error) {
-	left, short, _, err := probeConsumers(ctx, nc, stream, pending, true)
+	left, short, _, err := probeConsumers(ctx, nc, stream, pending, consumerProbeOptions{
+		requireCurrent: true,
+		listMissing:    true,
+	})
 	return left, short, err
 }
 
@@ -627,7 +630,7 @@ func consumersLostProgress(ctx context.Context, nc *nats.Conn, stream string, pe
 	if len(withProgress) == 0 {
 		return nil
 	}
-	_, _, _, err := probeConsumers(ctx, nc, stream, withProgress, false)
+	_, _, _, err := probeConsumers(ctx, nc, stream, withProgress, consumerProbeOptions{})
 	return err
 }
 
@@ -641,13 +644,20 @@ func durablesWithProgress(durables []DurableSpec) []DurableSpec {
 	return out
 }
 
+type consumerProbeOptions struct {
+	requireCurrent bool
+	listMissing    bool
+}
+
 // probeConsumers reads each durable in pending once and returns those still
 // waiting, the first reason, whether the stream itself is gone, or an error
 // wrapping ErrLostRestoredState as soon as a raised durable leader reports
-// stream progress below its pre-raise state. When requireCurrent is false, a
-// raised durable leader with intact progress is settled without waiting for
-// its followers to catch up.
-func probeConsumers(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec, requireCurrent bool) ([]DurableSpec, string, bool, error) {
+// stream progress below its pre-raise state. When opts.requireCurrent is false,
+// a raised durable leader with intact progress is settled without waiting for
+// its followers to catch up. When opts.listMissing is false, a 10014 response
+// skips CONSUMER.NAMES because callers that only inspect err do not distinguish
+// deleted durables from unplaced ones.
+func probeConsumers(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec, opts consumerProbeOptions) ([]DurableSpec, string, bool, error) {
 	var listed []string
 	read := false
 	var left []DurableSpec
@@ -659,6 +669,10 @@ func probeConsumers(ctx context.Context, nc *nats.Conn, stream string, pending [
 		case isStreamNotFound(err):
 			return pending, fmt.Sprintf("consumer %s: %v", d.Name, err), true, nil
 		case isConsumerNotFound(err):
+			if !opts.listMissing {
+				why = fmt.Sprintf("consumer %s not found on its leader", d.Name)
+				break
+			}
 			if !read {
 				names, lerr := consumerNames(ctx, nc, stream)
 				if lerr != nil {
@@ -681,7 +695,7 @@ func probeConsumers(ctx context.Context, nc *nats.Conn, stream string, pending [
 			why = fmt.Sprintf("consumer %s has %d of %d followers", d.Name, len(info.Cluster.Replicas), d.Replicas-1)
 		case consumerLostProgress(info, d):
 			return nil, "", false, fmt.Errorf(waitRestoredLostConsumerStateFmt, ErrLostRestoredState, d.Name, info.AckFloor.Stream, d.AckFloorStream, info.Delivered.Stream, d.DeliveredStream)
-		case requireCurrent && !allCurrent(info.Cluster.Replicas):
+		case opts.requireCurrent && !allCurrent(info.Cluster.Replicas):
 			why = fmt.Sprintf("consumer %s has a replica not current", d.Name)
 		default:
 			continue

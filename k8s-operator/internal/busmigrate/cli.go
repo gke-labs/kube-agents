@@ -493,7 +493,7 @@ func deleteTerminalWipedStream(ctx context.Context, nc *nats.Conn, name string, 
 			if len(pending) == 0 {
 				return nil
 			}
-			left, _, streamGone, cerr := probeConsumers(dctx, nc, name, pending, false)
+			left, _, streamGone, cerr := probeConsumers(dctx, nc, name, pending, consumerProbeOptions{listMissing: true})
 			if streamGone {
 				return nil
 			}
