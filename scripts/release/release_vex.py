@@ -51,11 +51,15 @@ KEY_ACTION_STATEMENT = "action_statement"
 KEY_STATUS_NOTES = "status_notes"
 KEY_SUBCOMPONENTS = "subcomponents"
 KEY_ASSESSED = "assessed"
-# The first release the statement is true for, inclusive. The source is read
-# from the checkout the release runs from, so without it an assessment made
-# against main would be signed into a patch of an older line that still ships
-# the code the assessment says is gone.
+# The first release the statement is true for, inclusive, and an optional
+# exclusive upper bound (`applies_before`) for statements superseded by a later
+# release (for example a base-image change) while staying valid for older
+# lines and republishes. The source is read from main for every release, so
+# without `applies_from` an assessment made against main would apply to an older
+# patch, and without `applies_before` dropping an assessment on main for a new
+# release would strip it from an active older release line too.
 KEY_APPLIES_FROM = "applies_from"
+KEY_APPLIES_BEFORE = "applies_before"
 
 # The two statuses a release discloses: an image the vulnerability cannot
 # reach, and an image that is affected while no upstream fix exists.
@@ -72,7 +76,7 @@ JUSTIFICATIONS = (
 # Per status: the keys an entry must carry beside the common ones, and the
 # optional ones. Any other key is refused, so a misspelt key is not ignored.
 COMMON_REQUIRED_KEYS = (KEY_VULNERABILITY, KEY_IMAGES, KEY_STATUS, KEY_ASSESSED, KEY_APPLIES_FROM)
-COMMON_OPTIONAL_KEYS = (KEY_STATUS_NOTES, KEY_SUBCOMPONENTS)
+COMMON_OPTIONAL_KEYS = (KEY_STATUS_NOTES, KEY_SUBCOMPONENTS, KEY_APPLIES_BEFORE)
 STATUS_REQUIRED_KEYS = {
     STATUS_NOT_AFFECTED: (KEY_JUSTIFICATION, KEY_IMPACT_STATEMENT),
     STATUS_AFFECTED: (KEY_ACTION_STATEMENT,),
@@ -240,11 +244,18 @@ def _check_entry(where, entry, known_images, problems):
                 valid = False
         if not valid:
             problems.append(f"{where}: '{KEY_ASSESSED}' must be a date as YYYY-MM-DD")
-    if KEY_APPLIES_FROM in entry:
-        applies_from = entry[KEY_APPLIES_FROM]
-        if not isinstance(applies_from, str) or not RELEASE_VERSION_RE.fullmatch(applies_from):
-            problems.append(f"{where}: '{KEY_APPLIES_FROM}' must be a release version as X.Y.Z")
-    return vulnerability_ok and images_ok
+    bounds_ok = True
+    for bound_key in (KEY_APPLIES_FROM, KEY_APPLIES_BEFORE):
+        if bound_key in entry:
+            bound = entry[bound_key]
+            if not isinstance(bound, str) or not RELEASE_VERSION_RE.fullmatch(bound):
+                problems.append(f"{where}: '{bound_key}' must be a release version as X.Y.Z")
+                bounds_ok = False
+    if bounds_ok and KEY_APPLIES_FROM in entry and KEY_APPLIES_BEFORE in entry:
+        if version_key(entry[KEY_APPLIES_BEFORE]) <= version_key(entry[KEY_APPLIES_FROM]):
+            problems.append(f"{where}: '{KEY_APPLIES_BEFORE}' must be later than '{KEY_APPLIES_FROM}'")
+            bounds_ok = False
+    return vulnerability_ok and images_ok and bounds_ok and KEY_APPLIES_FROM in entry
 
 
 def validate_source(source, known_images=None):
@@ -266,12 +277,22 @@ def validate_source(source, known_images=None):
         where = f"{SOURCE_STATEMENTS_KEY}[{index}]"
         if not _check_entry(where, entry, known_images, problems):
             continue
+        start = version_key(entry[KEY_APPLIES_FROM])
+        end = version_key(entry[KEY_APPLIES_BEFORE]) if KEY_APPLIES_BEFORE in entry else None
         for image in entry[KEY_IMAGES]:
             pair = (entry[KEY_VULNERABILITY], image)
-            if pair in seen:
-                problems.append(f"{where}: {pair[0]} is already assessed for '{image}' in {seen[pair]}")
+            prior = next(
+                (
+                    prev_where
+                    for prev_start, prev_end, prev_where in seen.get(pair, ())
+                    if (end is None or prev_start < end) and (prev_end is None or start < prev_end)
+                ),
+                None,
+            )
+            if prior is not None:
+                problems.append(f"{where}: {pair[0]} is already assessed for '{image}' in {prior}")
             else:
-                seen[pair] = where
+                seen.setdefault(pair, []).append((start, end, where))
     if problems:
         raise VexError(problems)
     return entries
@@ -306,27 +327,37 @@ def version_key(version):
     return tuple(int(part) for part in version.split(VERSION_SEPARATOR))
 
 
-def statement_pairs(source):
-    """The (vulnerability, image) pairs a parsed source states, read leniently.
+def _optional_version_key(entry, key):
+    value = entry.get(key)
+    if isinstance(value, str) and RELEASE_VERSION_RE.fullmatch(value):
+        return version_key(value)
+    return None
+
+
+def statement_windows(source):
+    """The (vulnerability, image) -> [(start, end), ...] windows a parsed source states, read leniently.
 
     This reads the copy of the source a release commit carries, which may be
-    of an older shape than this script validates. Only the identity of each
-    entry matters there, so anything that is not an entry with a vulnerability
-    and a list of images is passed over.
+    of an older shape than this script validates. Anything that is not an entry
+    with a vulnerability and a list of images is passed over, and missing or
+    unrecognised bounds become None.
     """
-    pairs = set()
+    windows = {}
     entries = source.get(SOURCE_STATEMENTS_KEY) if isinstance(source, dict) else None
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
         vulnerability, images = entry.get(KEY_VULNERABILITY), entry.get(KEY_IMAGES)
         if isinstance(vulnerability, str) and isinstance(images, list):
-            pairs.update((vulnerability, image) for image in images if isinstance(image, str))
-    return pairs
+            window = (_optional_version_key(entry, KEY_APPLIES_FROM), _optional_version_key(entry, KEY_APPLIES_BEFORE))
+            for image in images:
+                if isinstance(image, str):
+                    windows.setdefault((vulnerability, image), []).append(window)
+    return windows
 
 
-def release_commit_pairs(commit, git_show=None):
-    """The (vulnerability, image) pairs the source states at the release commit.
+def release_commit_windows(commit, git_show=None):
+    """The (vulnerability, image) -> [(start, end), ...] windows stated at the release commit.
 
     The images of a release are built from its own commit, and the checkout
     this script runs from can be ahead of it. A statement the release commit
@@ -337,18 +368,18 @@ def release_commit_pairs(commit, git_show=None):
     """
     if not commit:
         print("NOTE: no release commit named; no statement is confirmed for this release.", file=sys.stderr)
-        return set()
+        return {}
     if git_show is None:
         git_show = _git_show
     text = git_show(commit, SOURCE_REPOSITORY_PATH)
     if text is None:
         print(f"NOTE: {SOURCE_REPOSITORY_PATH} is not readable at {commit}; it states nothing.", file=sys.stderr)
-        return set()
+        return {}
     try:
-        return statement_pairs(parse_json(text))
+        return statement_windows(parse_json(text))
     except ValueError as err:
         print(f"NOTE: {SOURCE_REPOSITORY_PATH} at {commit} is not valid JSON ({err}); it states nothing.", file=sys.stderr)
-        return set()
+        return {}
 
 
 def _git_show(commit, path):
@@ -362,28 +393,51 @@ def _git_show(commit, path):
     return done.stdout if done.returncode == 0 else None
 
 
-def select_for_release(entries, release_images, version, release_pairs):
+def _commit_confirms(entry, image, release, release_windows, multi_window):
+    pair = (entry[KEY_VULNERABILITY], image)
+    entry_start = version_key(entry[KEY_APPLIES_FROM])
+    for start, end in release_windows.get(pair, ()):
+        if start is not None and (release < start or start < entry_start):
+            continue
+        if end is not None and release >= end:
+            continue
+        if multi_window and start is None:
+            continue
+        return True
+    return False
+
+
+def select_for_release(entries, release_images, version, release_windows):
     """The entries that apply to release `version`, cut to the images it ships.
 
-    Three conditions, all required. The entry is in `entries`, the checkout's
+    Four conditions, all required. The entry is in `entries`, the checkout's
     source, so a removal there takes effect at once, and its text is the
-    checkout's. The release is at or above the entry's `applies_from`. And the
-    release commit's own source states the same vulnerability for the image
-    (`release_pairs`), so a statement is not made for a commit that predates
-    it. A release line cut before an image existed ships no such image, so an
-    entry for it says nothing about that release. Sorted, so the document does
-    not depend on the order of the source file.
+    checkout's. The release is within `[applies_from, applies_before)` when
+    `applies_before` is given. And the release commit's own source confirms
+    the statement for the image (`release_windows`), so a statement is not
+    made for a commit that predates it or its active window. A release line
+    cut before an image existed ships no such image, so an entry for it says
+    nothing about that release. Sorted, so the document does not depend on
+    the order of the source file.
     """
     release_images = set(release_images)
     release = version_key(version)
+    pair_counts = {}
+    for entry in entries:
+        for image in entry[KEY_IMAGES]:
+            pair = (entry[KEY_VULNERABILITY], image)
+            pair_counts[pair] = pair_counts.get(pair, 0) + 1
     selected = []
     for entry in entries:
         if release < version_key(entry[KEY_APPLIES_FROM]):
             continue
+        if KEY_APPLIES_BEFORE in entry and release >= version_key(entry[KEY_APPLIES_BEFORE]):
+            continue
         images = sorted(
             image
             for image in entry[KEY_IMAGES]
-            if image in release_images and (entry[KEY_VULNERABILITY], image) in release_pairs
+            if image in release_images
+            and _commit_confirms(entry, image, release, release_windows, pair_counts[(entry[KEY_VULNERABILITY], image)] > 1)
         )
         if images:
             selected.append({**entry, KEY_IMAGES: images})
@@ -608,7 +662,7 @@ def _cmd_asset_name(args):
 
 def _selected(args):
     return select_for_release(
-        load_source(args.statements), args.release_image, args.version, release_commit_pairs(args.release_commit)
+        load_source(args.statements), args.release_image, args.version, release_commit_windows(args.release_commit)
     )
 
 
