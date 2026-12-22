@@ -1664,8 +1664,9 @@ only the operator's ServiceAccount create an `AgentSchedule` carrying the
 included, may add, remove or change either. On a schedule carrying them, anyone
 but the operator may change nothing in its spec but `spec.suspend`, and only the
 operator or an admin may add or change `run-now`. A schedule without them is
-held only to not gaining them or the `migrated-paused`, `migrated-timezone` and
-`migrated-deliver` annotations, which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
+held only to not gaining them or the import's annotations (`migrated-paused`,
+`migrated-timezone`, `migrated-deliver`, `migrated-store-only`, `migrated-original`
+and `migrated-original-sha256`), which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
 import that writes them hasn't shipped yet.
 
 Another, `kube-agents-operator-rbac`, is generated from
