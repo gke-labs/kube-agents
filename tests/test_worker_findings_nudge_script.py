@@ -24,6 +24,22 @@ SCRIPTS = REPO_ROOT / "agents" / "platform" / "scripts"
 DEST = "/opt/kube-agents/scripts/findings-nudge/"
 SCRIPT = "findings_nudge"
 
+# The interpreter line the image's copy gets (a2a/Dockerfile.worker rewrites the
+# source's env line, #9877): an absolute path, so no PATH entry picks the
+# interpreter. The same line the helpers' sa_role_watch.py gets
+# (tests/test_worker_helper_scripts.py).
+IMAGE_SHEBANG = "#!/usr/bin/python3 -sE"
+SOURCE_SHEBANG = "#!/usr/bin/env python3"
+# The PATH run below uses the image's line with this suite's own interpreter in
+# it: still an absolute path, so the check holds on a host with no
+# /usr/bin/python3. Linux reads at most 255 bytes of a "#!" line.
+HOST_SHEBANG = f"#!{sys.executable} -sE"
+HOST_SHEBANG_FITS = (
+    Path(sys.executable).is_absolute()
+    and not any(c in sys.executable for c in " \t\n")
+    and len(os.fsencode(HOST_SHEBANG)) < 255
+)
+
 
 # An import inside a function that the copy leaves out on purpose, by
 # (importer, module), with why the nudge never reaches it. Every other import
@@ -167,6 +183,55 @@ class WorkerFindingsNudgeScriptTest(unittest.TestCase):
         lines = [line.strip() for line in re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text()).splitlines()]
         copy_at = min(i for i, line in enumerate(lines) if line.split()[:1] == ["COPY"] and line.split()[-1] == DEST)
         self.assertIn("RUN mkdir -p " + DEST.rstrip("/"), lines[:copy_at])
+
+    def test_the_image_names_the_interpreter_by_absolute_path(self):
+        """The worker execs the entry with its own PATH; the image's copy names
+        /usr/bin/python3 itself, so no python3 that PATH finds first runs it."""
+        joined = re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text())
+        self.assertIn(f"sed -i '1s|^{SOURCE_SHEBANG}$|{IMAGE_SHEBANG}|' {SCRIPT}.py", joined)
+        self.assertIn(f"test \"$(head -n 1 {SCRIPT}.py)\" = '{IMAGE_SHEBANG}'", joined)
+        self.assertIn(f"test \"$(stat -c '%U %a' {SCRIPT}.py)\" = 'root 755'", joined)
+        self.assertTrue(Path(IMAGE_SHEBANG.split()[0][2:]).is_absolute())
+
+    def test_a_python3_ahead_on_path_runs_the_env_line_and_not_the_images(self):
+        """With the source's env line, a python3 ahead on PATH is what runs;
+        with the image's line, it is not, and the script itself runs.
+
+        The planted directory stands in for any python3 that the PATH a script
+        run inherits would find first. Today that PATH is the image's own
+        directories, with a profile's spec.tools bin/ directories after them
+        (profileWorkerImagePath in agentprofile_pool.go), so the image's line
+        is what keeps the interpreter from depending on it. The queue endpoint
+        is a closed local port, so the real run ends at once on its own
+        unreachable-queue message."""
+        if not HOST_SHEBANG_FITS:
+            self.skipTest("this suite's interpreter path does not fit a #! line")
+        for interpreter, shadowed in ((SOURCE_SHEBANG, True), (HOST_SHEBANG, False)):
+            with self.subTest(interpreter=interpreter), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp) / DEST.strip("/")
+                d.mkdir(parents=True)
+                for src in copy_sources(WORKER_DOCKERFILE.read_text()):
+                    shutil.copy(REPO_ROOT / src, d / Path(src).name)
+                entry = d / f"{SCRIPT}.py"
+                source = entry.read_text()
+                self.assertTrue(source.startswith(SOURCE_SHEBANG + "\n"))
+                entry.write_text(interpreter + source[len(SOURCE_SHEBANG):])
+                entry.chmod(0o755)
+                shadow = Path(tmp) / "tools-bin"
+                shadow.mkdir()
+                (shadow / "python3").write_text("#!/bin/sh\necho shadowed > \"$HOME/shadowed\"\nexit 3\n")
+                (shadow / "python3").chmod(0o755)
+                env = {
+                    "PATH": f"{shadow}:/usr/bin:/bin",
+                    "HOME": tmp,
+                    "HERMES_HOME": tmp,
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "SESSION_KV_ENDPOINT": "http://127.0.0.1:1",
+                }
+                run = subprocess.run([str(entry)], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(shadowed, (Path(tmp) / "shadowed").exists(), run.stderr)
+                if not shadowed:
+                    self.assertIn("findings_nudge:", run.stderr)
 
     def run_copy(self, env_extra: dict, rows: str, hour: int) -> subprocess.CompletedProcess:
         with tempfile.TemporaryDirectory() as tmp:

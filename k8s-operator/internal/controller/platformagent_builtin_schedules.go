@@ -84,6 +84,12 @@ type builtinSchedule struct {
 	// entry to it (platformagent_unattended_writes.go). Empty, as on every row
 	// shipped so far, gives none.
 	WriteCeiling []agentv1alpha1.AgentScheduleWriteFamily
+	// SARoleWatchGate marks the sa-role-watch row, whose script the credential broker grants
+	// reads to: it renders only where saRoleWatchVerdict says so (the release namespace, a
+	// helpers profile that still passes the chart's admission policy pins, checked on every
+	// pass), and is deleted otherwise. Only that row may set it: the verdict withholds any
+	// other row that does, rather than check it against sa-role-watch's pins.
+	SARoleWatchGate bool
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
@@ -142,7 +148,8 @@ const (
 // collectorChildSealCommand is the one command a cluster child runs to draft, create and print
 // its sealed record, alone, so the worker returns its stdout record verbatim. Every token is
 // plain once the placeholders are filled: a quote, a variable or a second command would take it
-// off the allowlist (verbatim-results.json, whose entry matches this form and no other).
+// off the allowlist (verbatim-results.json, whose entry matches this form, the collecting seal
+// and the item route's seal, and no other).
 func collectorChildSealCommand(audit string) string {
 	return "python3 " + fleetAuditScripts + "audit_report.py record --audit " + audit + " --file " + collectorChildRecordFile +
 		" --from-manifest " + collectorChildManifestFile + " --cluster <project>/<location>/<cluster> --seal"
@@ -283,7 +290,7 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                upgradeRetroCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}, feedbackPromptRow(agent), memoryDreamRow(agent)}
+	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent)}
 }
 
 func ptrInt64(v int64) *int64 { return &v }
@@ -307,15 +314,22 @@ const (
 	// one of its platforms, is left out of the destinations table
 	// (platformagent_schedule_destinations.go).
 	builtinSchedulesReasonDestinationNotHonoured = "DestinationNotHonoured"
+	// builtinSchedulesReasonWithheld: the sa-role-watch row's profile is installed but the
+	// row isn't rendered (withheldSARoleWatchRows), or a withheld row couldn't be removed
+	// (withdrawSARoleWatchRow): the profile couldn't be read or fails a pin, or the
+	// PlatformAgent or the operator lacks what the row needs. The message says which.
+	builtinSchedulesReasonWithheld = "BuiltinWithheld"
 )
 
-// builtinSchedulesConditionReasons are the condition's reasons, for its docs row.
+// builtinSchedulesConditionReasons are the condition's reasons, for its docs row, most
+// serious first: the order builtinSchedulesConditionWithheld ranks them in.
 var builtinSchedulesConditionReasons = []string{
-	builtinSchedulesReasonDestinationNotHonoured,
-	builtinSchedulesReasonOverrideUnknown,
-	builtinSchedulesReasonOverrideRefused,
-	builtinSchedulesReasonReplaced,
 	builtinSchedulesReasonForbidden,
+	builtinSchedulesReasonReplaced,
+	builtinSchedulesReasonWithheld,
+	builtinSchedulesReasonOverrideRefused,
+	builtinSchedulesReasonOverrideUnknown,
+	builtinSchedulesReasonDestinationNotHonoured,
 	builtinSchedulesReasonUnattendedWriteNotHonoured,
 }
 
@@ -532,8 +546,8 @@ const builtinSchedulesTerminatingRequeue = time.Minute
 // operator rendered whose row is gone (or every row, with schedules off) is deleted. Nothing
 // else is touched. It reads and writes no schedule when the CRD is missing or the role can't read
 // schedules (schedulesUnreadable): the condition then carries only what the PlatformAgent's own
-// spec shows, an override naming nothing, a destination not honoured and an unattended write
-// entry not honoured. Each row's spec.writes is what spec.schedules.unattendedWrites gives it at
+// spec shows, an override naming nothing, a destination not honoured, an unattended write
+// entry not honoured and a repository of one that does not resolve. Each row's spec.writes is what spec.schedules.unattendedWrites gives it at
 // this pass (unattendedWritesOfThisPass). It returns the BuiltinSchedules condition to write (nil: none),
 // and how soon to look again (zero: no need).
 func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (condition *metav1.Condition, requeue time.Duration, err error) {
@@ -552,26 +566,6 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 		return unattended.onto(agent, builtinSchedulesCondition(agent, nil, nil, nil, shipped, destinations)), requeue, nil
 	}
 	log := logf.FromContext(ctx)
-	rows, err := r.installedProfileRows(ctx, agent, r.builtinScheduleRows(agent))
-	if err != nil {
-		return nil, 0, err
-	}
-	rows = rowsWithUnattendedWrites(rows, writes)
-	want := map[string]builtinSchedule{}
-	for _, row := range rows {
-		want[row.Name] = row
-	}
-	soon := func(d time.Duration) {
-		if requeue == 0 || d < requeue {
-			requeue = d
-		}
-	}
-
-	var list agentv1alpha1.AgentScheduleList
-	if err := r.List(ctx, &list, client.InNamespace(agent.Namespace)); err != nil {
-		return nil, 0, fmt.Errorf("list agent schedules: %w", err)
-	}
-	have := map[string]*agentv1alpha1.AgentSchedule{}
 	var replaced, forbidden []string
 	// refused records a write that was refused with a 403 (the role, an admission policy, a
 	// quota), naming the verb and the API's reason, and skips it so the rest of the
@@ -581,9 +575,41 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			return false
 		}
 		log.Info("a built-in schedule write was refused; skipped", "verb", verb, "schedule", name, "err", err)
-		forbidden = append(forbidden, fmt.Sprintf("%s %s (%v)", verb, name, err))
+		forbidden = append(forbidden, builtinRefusedWriteEntry(verb, name, err))
 		return true
 	}
+	soon := func(d time.Duration) {
+		if requeue == 0 || d < requeue {
+			requeue = d
+		}
+	}
+	gated, withheld := r.withheldSARoleWatchRows(ctx, agent, r.builtinScheduleRows(agent))
+	// A withheld sa-role-watch row is deleted first, before any schedule read or write here
+	// can fail the pass and leave it in place (withdrawSARoleWatchRow, at the top of
+	// Reconcile, has already tried).
+	withdrawn, conflicted, err := r.deleteWithheldSARoleWatchRows(ctx, agent, gated, refused)
+	if err != nil {
+		return nil, 0, err
+	}
+	if conflicted {
+		// The schedule was replaced since the read; the next pass judges the new one.
+		soon(builtinSchedulesPendingRequeue)
+	}
+	rows, err := r.installedProfileRows(ctx, agent, gated)
+	if err != nil {
+		return nil, 0, err
+	}
+	rows = rowsWithUnattendedWrites(rows, writes)
+	want := map[string]builtinSchedule{}
+	for _, row := range rows {
+		want[row.Name] = row
+	}
+
+	var list agentv1alpha1.AgentScheduleList
+	if err := r.List(ctx, &list, client.InNamespace(agent.Namespace)); err != nil {
+		return nil, 0, fmt.Errorf("list agent schedules: %w", err)
+	}
+	have := map[string]*agentv1alpha1.AgentSchedule{}
 	for i := range list.Items {
 		sched := &list.Items[i]
 		row, reserved := want[sched.Name]
@@ -621,8 +647,10 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 					return nil, 0, err
 				}
 			}
-		case owned && sched.DeletionTimestamp == nil:
-			// Rendered by the operator, and no longer in the table.
+		case owned && sched.DeletionTimestamp == nil && !withdrawn[sched.Name]:
+			// Rendered by the operator, and no longer in the table. A withheld row is
+			// deleteWithheldSARoleWatchRows' alone: it already tried, with a UID precondition,
+			// and a second delete here would send one without it and repeat a refusal.
 			if err := r.Delete(ctx, sched); err != nil && !apierrors.IsNotFound(err) {
 				if refused("delete", sched.Name, err) {
 					continue
@@ -646,7 +674,58 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			}
 		}
 	}
-	return unattended.onto(agent, builtinSchedulesCondition(agent, rows, replaced, forbidden, shipped, destinations)), requeue, nil
+	return unattended.onto(agent, builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, withheld)), requeue, nil
+}
+
+// deleteWithheldSARoleWatchRows deletes the operator's own schedule for each SARoleWatchGate
+// row of the table that kept doesn't hold, ahead of every other read and write the renderer
+// makes. A delete refused with a 403 goes to refused and the pass goes on; one that fails its
+// UID precondition (the schedule was replaced since the read) is reported as conflicted, for
+// a requeue soon; any other failure is returned. withdrawn names every such row, whatever
+// became of its delete, so the renderer's own retired-row delete leaves it alone.
+func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) (withdrawn map[string]bool, conflicted bool, err error) {
+	withdrawn = map[string]bool{}
+	for _, row := range r.builtinScheduleRows(agent) {
+		if !row.SARoleWatchGate || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
+			continue
+		}
+		withdrawn[row.Name] = true
+		var sched agentv1alpha1.AgentSchedule
+		if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: row.Name}, &sched); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return withdrawn, conflicted, fmt.Errorf("read the withheld built-in schedule %s: %w", row.Name, err)
+		}
+		if !ownedBuiltinSchedule(&sched, agent) || sched.DeletionTimestamp != nil {
+			continue
+		}
+		if err := r.Delete(ctx, &sched, client.Preconditions{UID: &sched.UID}); err != nil && !apierrors.IsNotFound(err) {
+			if refused("delete", row.Name, err) {
+				continue
+			}
+			if apierrors.IsConflict(err) {
+				logf.FromContext(ctx).Info("a withheld built-in schedule was replaced since it was read; looking again soon", "schedule", row.Name)
+				conflicted = true
+				continue
+			}
+			return withdrawn, conflicted, fmt.Errorf("delete the withheld built-in schedule %s: %w", row.Name, err)
+		}
+		logf.FromContext(ctx).Info("deleted a built-in schedule that is withheld this pass", "schedule", row.Name)
+	}
+	return withdrawn, conflicted, nil
+}
+
+// builtinRefusedWritePrefix opens the condition's entry for a write refused with a 403:
+// "<verb> <name> (". The renderer writes it (builtinRefusedWriteEntry) and
+// saRoleWatchConditionCovers matches it, so the two can't drift apart.
+func builtinRefusedWritePrefix(verb, name string) string {
+	return verb + " " + name + " ("
+}
+
+// builtinRefusedWriteEntry is the condition's entry for a write refused with a 403.
+func builtinRefusedWriteEntry(verb, name string, err error) string {
+	return builtinRefusedWritePrefix(verb, name) + fmt.Sprintf("%v)", err)
 }
 
 func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule) error {
@@ -684,11 +763,18 @@ func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, age
 
 // builtinSchedulesCondition is the BuiltinSchedules condition while something needs saying, and
 // nil otherwise. The reason is the most serious that holds: a refused write, a squatter
-// replaced, an override refused, an override naming nothing, a destination not honoured. The
-// message lists all of them. shipped is builtinOverrideProblems's, and destinations is
-// scheduleDestinations'. The caller adds what spec.schedules.unattendedWrites leaves out
-// (unattendedWriteProblems.onto), the least serious reason.
+// replaced, a pinned row withheld, an override refused, an override naming nothing, a
+// destination not honoured. The message lists all of them. shipped is
+// builtinOverrideProblems's, and destinations is scheduleDestinations'. The caller adds what
+// spec.schedules.unattendedWrites leaves out (unattendedWriteProblems.onto), the least
+// serious reason.
 func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string, destinations scheduleDestinationProblems) *metav1.Condition {
+	return builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, nil)
+}
+
+// builtinSchedulesConditionWithheld is builtinSchedulesCondition with withheldSARoleWatchRows'
+// reasons, ranked after a squatter replaced (builtinSchedulesConditionReasons' order).
+func builtinSchedulesConditionWithheld(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string, destinations scheduleDestinationProblems, withheld []string) *metav1.Condition {
 	unknown, refused := builtinOverrideProblems(agent, rows, shipped)
 	var reason string
 	var parts []string
@@ -703,6 +789,9 @@ func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builti
 	}
 	if len(replaced) > 0 {
 		note(builtinSchedulesReasonReplaced, "replacing the unowned schedule on reserved name(s) "+strings.Join(replaced, ", "))
+	}
+	if len(withheld) > 0 {
+		note(builtinSchedulesReasonWithheld, strings.Join(withheld, "; "))
 	}
 	if len(refused) > 0 {
 		note(builtinSchedulesReasonOverrideRefused, "refused suspend: false for run-now-only schedule(s) "+strings.Join(refused, ", ")+", which would put them on their nominal cron")

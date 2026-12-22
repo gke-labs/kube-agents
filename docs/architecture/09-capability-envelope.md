@@ -269,8 +269,8 @@ optional `trigger` (the one the submission claims) and the run claims the submis
 `authority.runClaims` names (`requester`, `interactive`, `scheduledRun`, #4685 Track 7; the gateway
 mints `requester` and `interactive` into the root grant and the block together, behind its
 default-off `A2A_MINT_RUN_CLAIMS`, and never `interactive` on a profile task's child root), and a
-target scope (`project/P/location/L/cluster/C`, or the install's `namespace/N` for a task with no
-target, never empty). The verifier allows it only when the verb is in the grant's tier set, the
+target scope (`project/P/location/L/cluster/C`, or `project/P` for a project-shaped profile's
+built-in schedule run, or the install's `namespace/N` for a task with no target, never empty). The verifier allows it only when the verb is in the grant's tier set, the
 target is inside the grant's scope (and is that scope exactly when the grant's is a project's,
 `project/<id>`, #6667), `tier` is the grant's own tier and `profile` is the grant's
 profile, and `trigger` and each run claim equal the grant's in both directions (a claimed trigger
@@ -550,17 +550,36 @@ own test, `TestOnlyTheGatewayBuildsAMinter`, holds that the gateway's `capMinter
 in production. One that wrote unsigned would have its hops refused above a gate, so it needs its own
 signing first.
 
-The verifier takes at most two keys, so a rotation can overlap the current key with the one it
-replaces. The operator lists a second key when the Secret holds one in its previous or next slot
-(`cap-signing-previous-public`, `cap-signing-next-public`), in the order previous, current, next.
-Nothing writes those slots yet; the rotation that does comes in a later release, so an operator
-rolled back from it still lists both keys. Repairing a Secret whose seed is corrupt replaces it
-whole and clears both slots, so the new key is then the only one listed, as after deleting it.
+The verifier takes at most two keys, the current one and the one it replaces, so a rotation can
+overlap them. Setting the annotation `kubeagents.x-k8s.io/cap-signing-key-rotate` on the Secret to
+a value other than the last one it acted on (recorded in `kubeagents.x-k8s.io/cap-signing-key-rotate-handled`) starts one. A value set during a rotation starts the next one after it ends:
 
-Rotation today is by deleting the Secret: the operator generates a new
-key on its next pass, the verifier rolls with the new public half, and the gateway's mounted file
-follows the Secret. Until both hold the new key, an entry signed with one key and checked against the
-other is refused, and so is an entry the old key signed once the verifier has rolled.
+1. The operator stages a new key in the Secret, and the verifier rolls out listing both keys. The
+   gateway still signs with the old one.
+2. Once every verifier replica runs the template listing both, the new key becomes the gateway's,
+   in one update to the Secret. The gateway's mounted file follows within the kubelet's sync window.
+3. Once every entry the old key signed has aged out of the bucket (its max age, or the operator's
+   bound if longer, counted from 90 s after the promotion, the kubelet's sync window), the verifier
+   lists the new key alone.
+
+Nothing in flight is refused, barring a verifier pod stuck shutting down on a cluster that doesn't
+report `terminatingReplicas` (see `A2AKeyRotating`). A bucket with no max age holds step 3, since an entry in it may never
+age out. The condition `A2AKeyRotating` and an Event at each step (`A2AKeyRotationStaged`,
+`A2AKeyRotationPromoted`, `A2AKeyRotationFinished`, and the Warning `A2AKeyRotationStopped`) report it, naming keys by a short
+fingerprint. The list holds at most two keys: the previous one and the current one, or the current
+one and the next. Repairing a Secret whose seed is corrupt replaces it whole and ends any rotation,
+so the new key is then the only one listed, as after deleting it.
+
+An operator rolled back mid-rotation to the release before rotation still lists both keys the Secret
+holds, so nothing is refused, but it doesn't advance the rotation: the old key stays listed until
+the rotating operator is back. One rolled back further renders one key, and refuses what the old key
+signed until that ages out. Don't roll the operator back past the release before rotation
+mid-rotation.
+
+Deleting the Secret is the immediate cut, for a key that may be compromised. The operator generates
+a new key on its next pass, the verifier rolls with the new public half, and the gateway's mounted
+file follows the Secret. Until both hold the new key, an entry signed with one key and checked
+against the other is refused, and so is every entry the old key signed once the verifier has rolled.
 
 ### The subject prefix does not prove entitlement
 

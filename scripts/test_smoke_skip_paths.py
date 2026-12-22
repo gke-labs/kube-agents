@@ -56,10 +56,9 @@ JOB_SCRIPTS = (
     "hack/ci-eval-pr.sh",
 )
 CLOUDBUILD = "deploy/docker/cloudbuild-ci.yaml"
-#: Read whole: helm installs the chart, `uv run` builds and runs bench/, and the rosters pick the cases.
+#: Read whole: helm installs the chart, `uv run` installs bench/ from its uv.lock and .python-version
+#: and runs it, and the rosters pick the cases.
 READ_TREES = ("charts/kube-agents/", "bench/", "hack/eval/")
-#: Read without being named: bench/ has no .python-version, so `uv run` there takes the root one.
-READ_FILES = (".python-version",)
 #: Code the harness and the image entrypoints run, scanned for names of skipped files.
 NAMING_TREES = ("bench/kube_agents_bench/", "deploy/")
 #: Paths a job script names that the presubmit does not read, each with the reason.
@@ -278,8 +277,6 @@ class SkipListTest(unittest.TestCase):
         for path in self.files:
             if under(path, READ_TREES):
                 read.setdefault(path, "in a tree the eval reads whole")
-            if path in READ_FILES:
-                read.setdefault(path, "read by a tool the eval runs")
             if IGNORE_FILE_RE.search(path):
                 read.setdefault(path, "shapes a build context")
         return {p: why for p, why in read.items() if not under(p, NOT_READ)}

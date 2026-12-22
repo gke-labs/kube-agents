@@ -54,6 +54,7 @@ func threeServerBusAtR1With(t *testing.T) (*nats.Conn, func(), func()) {
 // durable up on its leader at three replicas. Before the raise, the restored
 // consumers are waited for and the ephemeral among them left out.
 func TestARaisedStreamSettlesWithItsDurable(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	nc, stop := threeServerBusAtR1(t)
 	defer stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -67,8 +68,8 @@ func TestARaisedStreamSettlesWithItsDurable(t *testing.T) {
 		t.Fatal(err)
 	}
 	durables, err := AssignedDurables(ctx, nc, "TASKS", 2, info.Config, 3)
-	if err != nil || len(durables) != 1 || durables[0] != (DurableSpec{"worker", 3}) {
-		t.Fatalf("AssignedDurables = %v, %v; want the worker at three, the ephemeral left out", durables, err)
+	if err != nil || len(durables) != 1 || durables[0] != (DurableSpec{Name: "worker", Replicas: 3, AckFloorStream: 2, DeliveredStream: 2}) {
+		t.Fatalf("AssignedDurables = %v, %v; want the worker at three with progress 2/2, the ephemeral left out", durables, err)
 	}
 	if err := RaiseReplicas(ctx, nc, "TASKS", 3); err != nil {
 		t.Fatal(err)
@@ -85,6 +86,7 @@ func TestARaisedStreamSettlesWithItsDurable(t *testing.T) {
 
 // The restore's final answer counts the consumers it brought back.
 func TestTheRestoreCountsTheConsumersItBroughtBack(t *testing.T) {
+	t.Parallel()
 	meta, data := snapshotTasks(t)
 	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	defer shutdown(dst)
@@ -102,6 +104,7 @@ func TestTheRestoreCountsTheConsumersItBroughtBack(t *testing.T) {
 // After a raise, a consumer follows the stream unless it has its own count
 // on a limits-retained stream: nats-server's remap rule.
 func TestExpectedConsumerReplicas(t *testing.T) {
+	t.Parallel()
 	limits, work := nats.StreamConfig{Retention: nats.LimitsPolicy}, nats.StreamConfig{Retention: nats.WorkQueuePolicy}
 	for _, tc := range []struct {
 		own    int
@@ -186,19 +189,23 @@ func fakeJetStream(t *testing.T, listed []string, worker string) *nats.Conn {
 // One answering with no leader yet, at one replica, or with a replica
 // behind keeps it going too.
 func TestADurableNotYetOnItsLeaderKeepsWaiting(t *testing.T) {
+	t.Parallel()
 	for worker, want := range map[string]string{
 		"not-found": "consumer worker not found on its leader",
 		"no-leader": "consumer worker has no leader",
 		"r1":        "consumer worker has 0 of 2 followers",
 		"lagging":   "consumer worker has a replica not current",
 	} {
-		nc := fakeJetStream(t, []string{"worker"}, worker)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}})
-		cancel()
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: WaitRestored = %v, want a timeout naming %q", worker, err, want)
-		}
+		t.Run(worker, func(t *testing.T) {
+			t.Parallel()
+			nc := fakeJetStream(t, []string{"worker"}, worker)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{Name: "worker", Replicas: 3}})
+			cancel()
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: WaitRestored = %v, want a timeout naming %q", worker, err, want)
+			}
+		})
 	}
 }
 
@@ -206,6 +213,7 @@ func TestADurableNotYetOnItsLeaderKeepsWaiting(t *testing.T) {
 // settles; one the stream no longer lists was deleted (only an ephemeral can
 // be, under the freeze) and is not waited for.
 func TestADurableUpOrDeletedSettles(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		listed []string
@@ -213,7 +221,7 @@ func TestADurableUpOrDeletedSettles(t *testing.T) {
 	}{{"up", []string{"worker"}, "up"}, {"deleted", nil, "not-found"}} {
 		nc := fakeJetStream(t, tc.listed, tc.worker)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if _, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}}); err != nil {
+		if _, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{Name: "worker", Replicas: 3}}); err != nil {
 			t.Errorf("%s: WaitRestored = %v, want settled", tc.name, err)
 		}
 		cancel()
@@ -222,11 +230,12 @@ func TestADurableUpOrDeletedSettles(t *testing.T) {
 
 // A stream left at one replica never settles as three.
 func TestAStreamNotRaisedNeverSettles(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	nc, stop := threeServerBusAtR1(t)
 	defer stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}})
+	_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{Name: "worker", Replicas: 3}})
 	if err == nil || !strings.Contains(err.Error(), "config reads 1 replicas") {
 		t.Fatalf("WaitRestored on an R1 stream = %v, want a timeout naming the replicas", err)
 	}
@@ -235,6 +244,7 @@ func TestAStreamNotRaisedNeverSettles(t *testing.T) {
 // A follower that is no longer current keeps the wait going, even with the
 // config at three replicas and the durable up.
 func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	nc, stopS2, stop := threeServerBusAtR1With(t)
 	defer stop()
 	ctx := context.Background()
@@ -243,7 +253,7 @@ func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
 	}
 	wctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	if _, err := WaitRestored(wctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}}); err != nil {
+	if _, err := WaitRestored(wctx, nc, "TASKS", 3, 5, []DurableSpec{{Name: "worker", Replicas: 3}}); err != nil {
 		t.Fatalf("precondition: settled before the stop: %v", err)
 	}
 	stopS2()
@@ -259,7 +269,7 @@ func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
 	}
 	short, cancel2 := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel2()
-	_, err := WaitRestored(short, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}})
+	_, err := WaitRestored(short, nc, "TASKS", 3, 5, []DurableSpec{{Name: "worker", Replicas: 3}})
 	if err == nil || !strings.Contains(err.Error(), "not current") {
 		t.Fatalf("WaitRestored with a follower down = %v, want a timeout naming a follower not current", err)
 	}
@@ -269,6 +279,7 @@ func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
 // consumers as the restore brought back: the server assigns them after the
 // restore answers.
 func TestTheRaiseWaitsForTheRestoredConsumersAssignments(t *testing.T) {
+	t.Parallel()
 	limits := nats.StreamConfig{Retention: nats.LimitsPolicy}
 	nc := fakeJetStream(t, nil, "not-found")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -278,7 +289,7 @@ func TestTheRaiseWaitsForTheRestoredConsumersAssignments(t *testing.T) {
 	}
 	nc = fakeJetStream(t, []string{"worker"}, "up")
 	d, err := AssignedDurables(context.Background(), nc, "TASKS", 1, limits, 3)
-	if err != nil || len(d) != 1 || d[0] != (DurableSpec{"worker", 3}) {
+	if err != nil || len(d) != 1 || d[0] != (DurableSpec{Name: "worker", Replicas: 3}) {
 		t.Fatalf("AssignedDurables with the worker listed = %v, %v", d, err)
 	}
 }
@@ -301,12 +312,13 @@ func listInTurn(t *testing.T, lists ...[]string) {
 // assignment still lags still counts: every name ever listed does, since
 // under the freeze only the server deletes consumers.
 func TestAConsumerListedThenDeletedStillCountsAsRestored(t *testing.T) {
+	// Serial: listInTurn swaps package-level listAssigned.
 	nc := fakeJetStream(t, []string{"worker"}, "up")
 	listInTurn(t, []string{"eph"}, nil, []string{"worker"})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	d, err := AssignedDurables(ctx, nc, "TASKS", 2, nats.StreamConfig{Retention: nats.LimitsPolicy}, 3)
-	if err != nil || len(d) != 1 || d[0] != (DurableSpec{"worker", 3}) {
+	if err != nil || len(d) != 1 || d[0] != (DurableSpec{Name: "worker", Replicas: 3}) {
 		t.Fatalf("AssignedDurables = %v, %v; want the worker, the deleted ephemeral counted", d, err)
 	}
 }
@@ -314,6 +326,7 @@ func TestAConsumerListedThenDeletedStillCountsAsRestored(t *testing.T) {
 // Every listed consumer must answer before the raise: one listed but not
 // answering yet holds it, so its expected replicas are known.
 func TestAListedConsumerThatDoesNotAnswerHoldsTheRaise(t *testing.T) {
+	t.Parallel()
 	nc := fakeJetStream(t, []string{"worker"}, "not-found")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -327,6 +340,7 @@ func TestAListedConsumerThatDoesNotAnswerHoldsTheRaise(t *testing.T) {
 // update already raised the replica count on the server, and returns the last
 // error captured before restoreRaiseTimeout expires.
 func TestRaiseReplicasRetriesTransientTimeouts(t *testing.T) {
+	// Serial: swaps package-level restoreSettlePoll and restoreRaiseTimeout.
 	oldPoll := restoreSettlePoll
 	restoreSettlePoll = 10 * time.Millisecond
 	t.Cleanup(func() { restoreSettlePoll = oldPoll })
@@ -565,6 +579,7 @@ func TestRaiseReplicasRetriesTransientTimeouts(t *testing.T) {
 // with a lagging follower keeps waiting and reports leader, sequence, and
 // follower diagnostics on timeout.
 func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
+	// Serial: swaps package-level restoreSettlePoll and asserts 1s wall-clock bounds.
 	oldPoll := restoreSettlePoll
 	restoreSettlePoll = 10 * time.Millisecond
 	t.Cleanup(func() { restoreSettlePoll = oldPoll })
@@ -611,7 +626,7 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		took, err := WaitRestored(ctx, nc, "TASKS", 3, 20, []DurableSpec{{"worker", 3}})
+		took, err := WaitRestored(ctx, nc, "TASKS", 3, 20, []DurableSpec{{Name: "worker", Replicas: 3}})
 		if !errors.Is(err, ErrLostRestoredState) {
 			t.Fatalf("WaitRestored = %v, want ErrLostRestoredState", err)
 		}
@@ -696,6 +711,330 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
 			t.Errorf("WaitRestored timeout %q should not list current follower a2a-nats-1", err.Error())
 		}
 	})
+
+	t.Run("returns ErrLostRestoredState immediately when raised durable leader loses ack floor or delivered progress even with lagging follower", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			ackFloor   uint64
+			delivered  uint64
+			wantAck    uint64
+			wantDeliv  uint64
+			wantSubstr string
+		}{
+			{
+				name:       "wiped both ack floor and delivered",
+				ackFloor:   0,
+				delivered:  0,
+				wantAck:    2,
+				wantDeliv:  2,
+				wantSubstr: "consumer worker ack_floor.stream=0 (want>=2) delivered.stream=0 (want>=2)",
+			},
+			{
+				name:       "wiped ack floor only",
+				ackFloor:   1,
+				delivered:  2,
+				wantAck:    2,
+				wantDeliv:  2,
+				wantSubstr: "consumer worker ack_floor.stream=1 (want>=2)",
+			},
+			{
+				name:       "wiped delivered only",
+				ackFloor:   2,
+				delivered:  1,
+				wantAck:    2,
+				wantDeliv:  2,
+				wantSubstr: "delivered.stream=1 (want>=2)",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				nc := startFakeBus(t)
+				var mu sync.Mutex
+				consumerCalls := 0
+				currentPeers := []map[string]any{
+					{"name": "a2a-nats-1", "current": true},
+					{"name": "a2a-nats-2", "current": true},
+				}
+				laggingPeers := []map[string]any{
+					{"name": "a2a-nats-1", "current": true},
+					{"name": "a2a-nats-2", "current": false, "offline": false, "lag": 2},
+				}
+				streamResp, _ := json.Marshal(map[string]any{
+					"config":  map[string]any{"name": "TASKS", "num_replicas": 3},
+					"cluster": map[string]any{"leader": "a2a-nats-0", "replicas": currentPeers},
+					"state":   map[string]any{"messages": 5, "last_seq": 5, "consumer_count": 1},
+				})
+				if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+					_ = m.Respond(streamResp)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				consumerResp, _ := json.Marshal(map[string]any{
+					"name":      "worker",
+					"config":    map[string]any{"durable_name": "worker"},
+					"ack_floor": map[string]any{"stream_seq": tc.ackFloor},
+					"delivered": map[string]any{"stream_seq": tc.delivered},
+					"cluster":   map[string]any{"leader": "a2a-nats-1", "replicas": laggingPeers},
+				})
+				if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
+					mu.Lock()
+					consumerCalls++
+					mu.Unlock()
+					_ = m.Respond(consumerResp)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := nc.Flush(); err != nil {
+					t.Fatal(err)
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				took, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{
+					Name:            "worker",
+					Replicas:        3,
+					AckFloorStream:  tc.wantAck,
+					DeliveredStream: tc.wantDeliv,
+				}})
+				if !errors.Is(err, ErrLostRestoredState) {
+					t.Fatalf("WaitRestored = %v, want ErrLostRestoredState", err)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Errorf("WaitRestored error %q missing %q", err.Error(), tc.wantSubstr)
+				}
+				if took >= time.Second {
+					t.Errorf("WaitRestored took %s, want immediate return on wiped durable leader", took)
+				}
+				mu.Lock()
+				gotCalls := consumerCalls
+				mu.Unlock()
+				if gotCalls != 1 {
+					t.Errorf("CONSUMER.INFO calls = %d, want 1 (immediate ErrLostRestoredState without waiting for lagging follower)", gotCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("does not trigger ErrLostRestoredState before durable is remapped to expected replicas", func(t *testing.T) {
+		nc := startFakeBus(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var mu sync.Mutex
+		consumerCalls := 0
+		currentPeers := []map[string]any{
+			{"name": "a2a-nats-1", "current": true},
+			{"name": "a2a-nats-2", "current": true},
+		}
+		streamResp, _ := json.Marshal(map[string]any{
+			"config":  map[string]any{"name": "TASKS", "num_replicas": 3},
+			"cluster": map[string]any{"leader": "a2a-nats-0", "replicas": currentPeers},
+			"state":   map[string]any{"messages": 5, "last_seq": 5, "consumer_count": 1},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			_ = m.Respond(streamResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		consumerResp, _ := json.Marshal(map[string]any{
+			"name":      "worker",
+			"config":    map[string]any{"durable_name": "worker"},
+			"ack_floor": map[string]any{"stream_seq": 0},
+			"delivered": map[string]any{"stream_seq": 0},
+			"cluster":   map[string]any{"leader": "a2a-nats-0", "replicas": []map[string]any{}},
+		})
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
+			_ = m.Respond(consumerResp)
+			mu.Lock()
+			consumerCalls++
+			calls := consumerCalls
+			mu.Unlock()
+			if calls >= 2 {
+				cancel()
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{
+			Name:            "worker",
+			Replicas:        3,
+			AckFloorStream:  2,
+			DeliveredStream: 2,
+		}})
+		if err == nil || errors.Is(err, ErrLostRestoredState) || !strings.Contains(err.Error(), "consumer worker has 0 of 2 followers") {
+			t.Fatalf("WaitRestored before consumer remap = %v, want non-ErrLostRestoredState timeout naming 0 of 2 followers", err)
+		}
+	})
+
+	t.Run("returns ErrLostRestoredState immediately when raised durable leader loses progress while stream follower is lagging", func(t *testing.T) {
+		nc := startFakeBus(t)
+		var mu sync.Mutex
+		streamCalls := 0
+		consumerCalls := 0
+		laggingPeers := []map[string]any{
+			{"name": "a2a-nats-1", "current": true},
+			{"name": "a2a-nats-2", "current": false, "offline": false, "lag": 4},
+		}
+		streamResp, _ := json.Marshal(map[string]any{
+			"config":  map[string]any{"name": "TASKS", "num_replicas": 3},
+			"cluster": map[string]any{"leader": "a2a-nats-0", "replicas": laggingPeers},
+			"state":   map[string]any{"messages": 5, "last_seq": 5, "consumer_count": 1},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			streamCalls++
+			mu.Unlock()
+			_ = m.Respond(streamResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		consumerResp, _ := json.Marshal(map[string]any{
+			"name":      "worker",
+			"config":    map[string]any{"durable_name": "worker"},
+			"ack_floor": map[string]any{"stream_seq": 0},
+			"delivered": map[string]any{"stream_seq": 0},
+			"cluster":   map[string]any{"leader": "a2a-nats-1", "replicas": laggingPeers},
+		})
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
+			mu.Lock()
+			consumerCalls++
+			mu.Unlock()
+			_ = m.Respond(consumerResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		took, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{
+			Name:            "worker",
+			Replicas:        3,
+			AckFloorStream:  2,
+			DeliveredStream: 2,
+		}})
+		if !errors.Is(err, ErrLostRestoredState) || !strings.Contains(err.Error(), "consumer worker") {
+			t.Fatalf("WaitRestored with lagging stream follower and wiped durable = %v, want ErrLostRestoredState naming consumer worker", err)
+		}
+		if took >= time.Second {
+			t.Errorf("WaitRestored took %s, want immediate return without waiting for stream follower", took)
+		}
+		mu.Lock()
+		gotStream, gotConsumer := streamCalls, consumerCalls
+		mu.Unlock()
+		if gotStream != 1 || gotConsumer != 1 {
+			t.Errorf("STREAM.INFO=%d CONSUMER.INFO=%d, want 1 and 1", gotStream, gotConsumer)
+		}
+	})
+
+	t.Run("skips CONSUMER.NAMES while stream follower is lagging and durable answers not found", func(t *testing.T) {
+		nc := startFakeBus(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var mu sync.Mutex
+		consumerInfoCalls := 0
+		consumerNamesCalls := 0
+		laggingPeers := []map[string]any{
+			{"name": "a2a-nats-1", "current": true},
+			{"name": "a2a-nats-2", "current": false, "offline": false, "lag": 4},
+		}
+		streamResp, _ := json.Marshal(map[string]any{
+			"config":  map[string]any{"name": "TASKS", "num_replicas": 3},
+			"cluster": map[string]any{"leader": "a2a-nats-0", "replicas": laggingPeers},
+			"state":   map[string]any{"messages": 5, "last_seq": 5, "consumer_count": 1},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			_ = m.Respond(streamResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		notFoundResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 404, "err_code": jsConsumerNotFound, "description": "consumer not found"},
+		})
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
+			_ = m.Respond(notFoundResp)
+			mu.Lock()
+			consumerInfoCalls++
+			calls := consumerInfoCalls
+			mu.Unlock()
+			if calls >= 2 {
+				cancel()
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		namesResp, _ := json.Marshal(map[string]any{"total": 1, "consumers": []string{"worker"}})
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.NAMES.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			consumerNamesCalls++
+			mu.Unlock()
+			_ = m.Respond(namesResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{
+			Name:            "worker",
+			Replicas:        3,
+			AckFloorStream:  2,
+			DeliveredStream: 2,
+		}})
+		if err == nil || errors.Is(err, ErrLostRestoredState) || !strings.Contains(err.Error(), "a follower is not current") {
+			t.Fatalf("WaitRestored = %v, want non-ErrLostRestoredState timeout naming a follower is not current", err)
+		}
+		mu.Lock()
+		gotInfo, gotNames := consumerInfoCalls, consumerNamesCalls
+		mu.Unlock()
+		if gotInfo < 2 {
+			t.Errorf("CONSUMER.INFO calls = %d, want >= 2", gotInfo)
+		}
+		if gotNames != 0 {
+			t.Errorf("CONSUMER.NAMES calls = %d, want 0 while stream followers lag", gotNames)
+		}
+	})
+}
+
+// AssignedDurables records each durable's pre-raise ack floor and delivered
+// stream sequence from ConsumerInfo so WaitRestored can detect a wiped leader.
+func TestAssignedDurablesRecordsPreRaiseProgress(t *testing.T) {
+	t.Parallel()
+	nc := startFakeBus(t)
+	namesResp, _ := json.Marshal(map[string]any{"total": 1, "consumers": []string{"worker"}})
+	if _, err := nc.Subscribe("$JS.API.CONSUMER.NAMES.TASKS", func(m *nats.Msg) {
+		_ = m.Respond(namesResp)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	infoResp, _ := json.Marshal(map[string]any{
+		"name":      "worker",
+		"config":    map[string]any{"durable_name": "worker"},
+		"ack_floor": map[string]any{"stream_seq": 2},
+		"delivered": map[string]any{"stream_seq": 4},
+	})
+	if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
+		_ = m.Respond(infoResp)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := AssignedDurables(context.Background(), nc, "TASKS", 1, nats.StreamConfig{Retention: nats.LimitsPolicy}, 3)
+	if err != nil {
+		t.Fatalf("AssignedDurables = %v, want nil", err)
+	}
+	want := DurableSpec{Name: "worker", Replicas: 3, AckFloorStream: 2, DeliveredStream: 4}
+	if len(d) != 1 || d[0] != want {
+		t.Fatalf("AssignedDurables = %+v, want [%+v]", d, want)
+	}
 }
 
 // When WaitRestored returns ErrLostRestoredState, restoreAllDirected deletes
@@ -703,6 +1042,7 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
 // RaiseReplicas without duplicating drift warnings, stopping with
 // ErrLostRestoredState once restoreRetries attempts are exhausted.
 func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing.T) {
+	// Serial: swaps package-level restoreSettlePoll, restoreLog, restoreSettleTimeout, restoreDeleteTimeout, abandonedRestoreWait, and verifyRestored, and asserts 1s wall-clock bounds.
 	oldPoll := restoreSettlePoll
 	restoreSettlePoll = 5 * time.Millisecond
 	t.Cleanup(func() { restoreSettlePoll = oldPoll })
@@ -717,13 +1057,16 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 	dir, run := stageTasks(t, meta, data, policy)
 
 	type fakeOpts struct {
-		wipeRaises         int
-		failDeletes        int
-		failTerminalDelete int
-		leaderlessInfos    int
-		laggingFollower    bool
-		laggingWhileWiped  bool
-		retryRestoreLag    time.Duration
+		wipeRaises           int
+		wipeConsumerRaises   int
+		failDeletes          int
+		failTerminalDelete   int
+		leaderlessInfos      int
+		leaderlessConsumers  int
+		laggingFollower      bool
+		laggingWhileWiped    bool
+		laggingConsumerWiped bool
+		retryRestoreLag      time.Duration
 	}
 
 	runAgainstFakeCluster := func(t *testing.T, ctx context.Context, opts fakeOpts) ([]string, time.Duration, error, int, int, int, bool) {
@@ -734,7 +1077,8 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		exists := false
 		var curCfg nats.StreamConfig
 		var curMsgs, curLastSeq uint64
-		restores, raises, deletes, terminalDeletes, raisedInfos := 0, 0, 0, 0, 0
+		var curAckFloor, curDelivered uint64
+		restores, raises, deletes, terminalDeletes, raisedInfos, raisedConsumerInfos := 0, 0, 0, 0, 0, 0
 
 		notFoundResp, _ := json.Marshal(map[string]any{
 			"error": map[string]any{"code": 404, "err_code": jsStreamNotFound, "description": "stream not found"},
@@ -790,6 +1134,8 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 			curCfg = pendingCfg
 			curMsgs = meta.State.Msgs
 			curLastSeq = meta.State.LastSeq
+			curAckFloor = 2
+			curDelivered = 2
 			mu.Unlock()
 			_ = m.Respond(restoreFinResp)
 		}); err != nil {
@@ -800,6 +1146,7 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 			present := exists
 			cfg := curCfg
 			msgs, lastSeq := curMsgs, curLastSeq
+			ackFloor, delivered := curAckFloor, curDelivered
 			raisedCall := 0
 			if present && cfg.Replicas > 1 {
 				raisedInfos++
@@ -816,7 +1163,7 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 			}
 			if cfg.Replicas > 1 {
 				peers := currentPeers
-				if opts.laggingFollower || (opts.laggingWhileWiped && lastSeq < meta.State.LastSeq) {
+				if opts.laggingFollower || (opts.laggingWhileWiped && (lastSeq < meta.State.LastSeq || ackFloor < 2 || delivered < 2)) {
 					peers = laggingPeers
 				}
 				leader := "a2a-nats-0"
@@ -839,6 +1186,10 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 			if raises <= opts.wipeRaises {
 				curMsgs = 0
 				curLastSeq = 0
+			}
+			if raises <= opts.wipeConsumerRaises {
+				curAckFloor = 0
+				curDelivered = 0
 			}
 			mu.Unlock()
 			b, _ := json.Marshal(map[string]any{"config": cfg})
@@ -877,14 +1228,35 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		}
 		if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
 			mu.Lock()
+			present := exists
 			rep := curCfg.Replicas
+			ackFloor, delivered := curAckFloor, curDelivered
+			raisedCall := 0
+			if present && rep > 1 {
+				raisedConsumerInfos++
+				raisedCall = raisedConsumerInfos
+			}
 			mu.Unlock()
+			if !present {
+				_ = m.Respond(notFoundResp)
+				return
+			}
 			resp := map[string]any{
-				"name":   "worker",
-				"config": map[string]any{"durable_name": "worker"},
+				"name":      "worker",
+				"config":    map[string]any{"durable_name": "worker"},
+				"ack_floor": map[string]any{"stream_seq": ackFloor},
+				"delivered": map[string]any{"stream_seq": delivered},
 			}
 			if rep > 1 {
-				resp["cluster"] = map[string]any{"leader": "a2a-nats-0", "replicas": currentPeers}
+				leader := "a2a-nats-0"
+				if raisedCall <= opts.leaderlessConsumers {
+					leader = ""
+				}
+				peers := currentPeers
+				if opts.laggingConsumerWiped && (ackFloor < 2 || delivered < 2) {
+					peers = laggingPeers
+				}
+				resp["cluster"] = map[string]any{"leader": leader, "replicas": peers}
 			}
 			b, _ := json.Marshal(resp)
 			_ = m.Respond(b)
@@ -1126,6 +1498,85 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		}
 		if !present || restores != 1 || raises != 1 || deletes != 0 {
 			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=true restores=1 raises=1 deletes=0",
+				present, restores, raises, deletes)
+		}
+	})
+
+	t.Run("recovers after wiped durable consumer raises without duplicating warnings", func(t *testing.T) {
+		baseWarnings, _, err, _, _, _, _ := runAgainstFakeCluster(t, context.Background(), fakeOpts{})
+		if err != nil {
+			t.Fatalf("clean baseline restoreAllDirected = %v", err)
+		}
+		warnings, settled, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeConsumerRaises:   2,
+			laggingConsumerWiped: true,
+		})
+		if err != nil {
+			t.Fatalf("restoreAllDirected after 2 consumer-wiped raises = %v, want nil", err)
+		}
+		if settled >= time.Second {
+			t.Errorf("settled = %s, want immediate retry on consumer-wiped leader", settled)
+		}
+		if !present || restores != 3 || raises != 3 || deletes != 2 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=true restores=3 raises=3 deletes=2", present, restores, raises, deletes)
+		}
+		if len(warnings) != len(baseWarnings) {
+			t.Errorf("warnings = %v (%d), want %v (%d) without duplicates", warnings, len(warnings), baseWarnings, len(baseWarnings))
+		}
+	})
+
+	t.Run("stops at restoreRetries and deletes stream when durable consumer is wiped on every raise", func(t *testing.T) {
+		_, settled, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeConsumerRaises: restoreRetries + 5,
+		})
+		if !errors.Is(err, ErrLostRestoredState) || !strings.Contains(err.Error(), "consumer worker") {
+			t.Fatalf("restoreAllDirected with every consumer raise wiped = %v, want ErrLostRestoredState naming consumer worker", err)
+		}
+		if settled != 0 {
+			t.Errorf("settled = %s on failed restore, want 0", settled)
+		}
+		if present || restores != restoreRetries || raises != restoreRetries || deletes != restoreRetries {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=false restores=%d raises=%d deletes=%d",
+				present, restores, raises, deletes, restoreRetries, restoreRetries, restoreRetries)
+		}
+	})
+
+	t.Run("deletes consumer-wiped stream on settle timeout after polling consumer leader", func(t *testing.T) {
+		oldSettleTimeout := restoreSettleTimeout
+		restoreSettleTimeout = 0
+		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
+
+		_, _, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeConsumerRaises:  1,
+			leaderlessConsumers: 3,
+			failDeletes:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not at R3 with its consumers") {
+			t.Fatalf("restoreAllDirected with zero settle budget and wiped consumer = %v, want settle timeout error", err)
+		}
+		if present || restores != 1 || raises != 1 || deletes != 2 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=false restores=1 raises=1 deletes=2",
+				present, restores, raises, deletes)
+		}
+	})
+
+	t.Run("retries consumer-wiped stream immediately even when a stream follower is not current", func(t *testing.T) {
+		oldSettleTimeout := restoreSettleTimeout
+		restoreSettleTimeout = 5 * time.Second
+		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
+
+		_, settled, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeConsumerRaises: 1,
+			laggingWhileWiped:  true,
+		})
+		if err != nil {
+			t.Fatalf("restoreAllDirected with lagging stream follower and wiped consumer = %v, want immediate delete-and-retry recovery", err)
+		}
+		if settled >= time.Second {
+			t.Errorf("settled = %s, want immediate retry without waiting out settle timeout", settled)
+		}
+		if !present || restores != 2 || raises != 2 || deletes != 1 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=true restores=2 raises=2 deletes=1",
 				present, restores, raises, deletes)
 		}
 	})
