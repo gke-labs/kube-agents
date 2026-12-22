@@ -19,7 +19,8 @@ and starts no worker when memory is short. It stops a worker whose processes gro
 refuses a card that waited too long for a slot. Each refusal blocks the card with the new kind
 `capacity` and a reason the requester can act on. When the dispatcher cannot read memory, it starts
 nothing and logs why. Four settings on the `PlatformAgent` resource tune the mechanisms. Each
-setting has a default. Later changes add a budget per class of work, a cost estimate before a
+setting has a default. A second change adds hysteresis: the dispatcher keeps its last decision
+until the headroom clears the threshold by 256 MiB, for 30 seconds at most. Later changes add a budget per class of work, a cost estimate before a
 request starts, the same refusal in the credential proxy, and metrics.
 
 ## Status
@@ -28,10 +29,11 @@ request starts, the same refusal in the credential proxy, and metrics.
 container sampler, the pressure guard that fails closed, the headroom cap on a tick's spawns, the
 resident cap per worker, the refusal by queue age, the `capacity` block kind, the four
 `spec.harness.tuning.admission` fields, and the operator's default memory request for the agent
-container raised from 2 GiB to 4 GiB. The front door's rule for a `capacity` block is built too. Not
-built: the rest of Stage 1 (the cost estimate, hysteresis and the fault-injection cases of
-Verification, item 3) and Stage 2. The first change edits no SOUL, prompt or SOP. The tracker
-entries, the measurements and the sibling changes are listed under References.
+container raised from 2 GiB to 4 GiB. Hysteresis between admit and refuse (N3) is built too, in
+its own section below, and so is the front door's rule for a `capacity` block. Not built: the rest
+of Stage 1 (the cost estimate and the fault-injection cases of Verification, item 3) and Stage 2.
+The first change edits no SOUL, prompt or SOP. The tracker entries, the measurements and the
+sibling changes are listed under References.
 
 ## Goals
 
@@ -106,7 +108,8 @@ Where each lands:
 | ---------------------- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | Stage 0                | R9, the restart alert                                                                                           | no new machinery; separate changes                                           |
 | Stage 1, first change  | R1, R2, R4, R8, N1; the one-tick hold of N3; the `capacity` kind and the reason R6 relies on; the request raise | the dispatcher patch, the operator fields and default request, this document |
-| Stage 1, later changes | R3, the front door's reply of R6, hysteresis (N3), the cases of N4                                              | a SOUL rule, the estimate, eval cases                                        |
+| Stage 1, later changes | R3, the front door's reply of R6, the cases of N4                                                               | a SOUL rule, the estimate, eval cases                                        |
+| Stage 1, hysteresis    | N3: a band between admit and refuse, held 30 s at most                                                          | the dispatcher patch, this document                                          |
 | Stage 2                | R5, R7, N2, the soak                                                                                            | class budgets, the proxy's refusal, metrics                                  |
 
 ## The state before the first change
@@ -219,7 +222,7 @@ admitted is the headroom cap's decision below: at 4 GiB the 614 MiB left is one,
 307 MiB left is under one reserve, so none. The classifier's 15% band is the reserve the guard keeps under the request. One setting
 carries it; there is no second constant for the reserve, and the reserve moves with the request.
 
-The sample is taken once per tick, 5 s on the gateway's profile (`kanban.dispatch_interval_seconds`), and the tick's spawns are then bounded by the budget's headroom at one worker per 512 MiB (`cap_spawn_budget`, the reserve upstream's memory-derived default cap divides by). An `ok` reading therefore cannot let one tick spawn the whole slot budget past the budget, and a decision holds for a tick by construction: the one-tick half of N3.
+The sample is taken once per tick, 5 s on the gateway's profile (`kanban.dispatch_interval_seconds`), and the tick's spawns are then bounded by the budget's headroom at one worker per 512 MiB (`cap_spawn_budget`, the reserve upstream's memory-derived default cap divides by). An `ok` reading therefore cannot let one tick spawn the whole slot budget past the budget, and a decision holds for a tick by construction: the one-tick half of N3. The other half is the band in [Hysteresis between admit and refuse](#hysteresis-between-admit-and-refuse).
 
 `sample_memory()` itself and the cgroup v2 patch stay as they are. The heartbeat, the dashboard and
 the OOM heuristics keep reading them; only the dispatcher's guard switches to the new sampler,
@@ -305,8 +308,9 @@ the same four questions, the per-profile cap from the running counts. Nor does i
 a request already running (a card with a dependency parent in `task_links`, or one a worker filed,
 which the `created` event records as `creator_task_id`): a fan-out's per-cluster cards wait for the
 coordinator's own slots, the thread is subscribed to the coordinator, and a refusal would tell the
-user to narrow a scope they did not exceed. The age is the time since the card last
-entered the ready lane: the latest of its creation, the end of its last run, and the event that
+user to narrow a scope they did not exceed. Nor does it refuse on a tick the hysteresis held
+([Hysteresis between admit and refuse](#hysteresis-between-admit-and-refuse)). The age is the time
+since the card last entered the ready lane: the latest of its creation, the end of its last run, and the event that
 returned it to the lane (a promotion, an unblock, an assignment, a reviewer's changes request, a
 review reopened, a reclaim). The reason follows the same shape:
 `capacity: the card waited 700 s for a worker slot against the 600 s bound; the install cannot take this now. Options: ...`.
@@ -376,7 +380,8 @@ spec:
 2. `_tick_spawn_budget()`: the slot arithmetic, then the pressure level from the container's
    sample. `critical`, or `unknown` with `fail_closed`, returns before the loops.
 3. The ready and review loops, unchanged.
-4. The pass by queue age over the ready rows that step 2 or the budget in step 3 left waiting.
+4. The pass by queue age over the ready rows that step 2 or the budget in step 3 left waiting,
+   except on a tick the hysteresis held.
 
 ## Settings and defaults
 
@@ -387,6 +392,68 @@ spec:
 | `queue_bound_seconds`        | `queueBoundSeconds` | 600                                                               | 10 to 3,600   | ten minutes is 120 ticks at the 5 s dispatch interval; a two-minute bound refused eighteen ordinary cards in one presubmit run, each waiting behind other work while memory was healthy, so the bound sits past the waits a busy board produces and the queued line carries the feedback until then; the floor is two ticks, so no card is refused before the dispatcher has tried twice; the ceiling is an hour, past which a refusal tells the user nothing                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `fail_closed`                | `failClosed`        | `true`                                                            |               | a dispatcher that cannot read memory and spawns anyway is the one that evicted the pod; the chain of sources ends at `/proc/self/status`, so the closed state marks a real fault, which the log names; `false` is the way out where the fault is permanent and accepted                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
+## Hysteresis between admit and refuse
+
+One sample per tick makes a decision hold for that tick. Hysteresis (N3) keeps a decision across
+ticks while the reading stays near a line. A tick decides one of three things: up to the headroom
+cap (`ok`), at most one worker (`elevated`), or no worker (`critical`, a sampler that failed closed,
+or headroom under one 512 MiB worker reserve). A reading that admits less than the last decision,
+or the same, decides at once. A reading that admits more is classified again with 256 MiB
+(`HYSTERESIS_BAND_MIB`, half a worker reserve) taken off its headroom, and the tick admits what
+that reading admits, never less than the last decision. The band covers the two steps between the
+decisions, from no worker to one and from one to the headroom cap; past them, the cap of one worker
+per 512 MiB of headroom follows each reading with no band. At the default 4,096 MiB budget the
+dispatcher stops admitting below 512 MiB of headroom and admits again from 768 MiB. It turns
+`elevated` below 15% free, 614.4 MiB, and returns to `ok` from 870.4 MiB. From just under one
+reserve, the exit of one idle worker, about 430 MiB, clears the band.
+
+A hold lasts at most 30 s from its first tick (`HYSTERESIS_HOLD_SECONDS`, six ticks at the 5 s
+interval); after that, the first tick whose reading admits more decides on its reading alone.
+Without the limit, a working set inside the band holds until a worker exits. With no worker left to
+exit, as with an idle set near a line or coordinators that wait on their children, the dispatcher
+would then admit nothing until the gateway restarts. The limit is measured in seconds because the
+wake nudge and a second board each add ticks. A reading that falls back to the last decision keeps
+the hold's start while it stays within one band under the line, where the band added to its
+headroom would admit more. Restarting the hold at each such dip lets noise across the line hold the
+decision for as long as the noise lasts, and the queue bound never refuses a coordinator's
+children, so they would wait without a reply. A deeper reading, a reading that admits less than the
+last decision, or one the band clears ends the hold.
+
+A held `ok` reading reaches upstream's guard as `elevated`, so the tick spawns at most one worker; a
+hold at no worker sets the headroom cap to zero. A held tick refuses no card. Its record still says
+it is limited, but `tick_was_limited` answers no for it, because its reading would have spawned a
+card the tick cannot name. So no tick refuses a card that its own reading would have spawned, at
+any queue bound down to the 10 s floor. A tick the hysteresis did not hold refuses an overdue card
+as any limited tick does: a dip under the line inside the hold, a tick that ends the hold, or a tick
+at a full slot cap. A hold can therefore carry a card past the bound, to be refused by such a tick
+where without the band it could have spawned in time; at the 600 s default, only a card that had
+already waited almost that long when the hold began. Capping the hold at half the bound was the
+alternative; it shortens the hysteresis on an install with a short bound, and its held ticks refuse
+cards their own readings would have spawned.
+
+The pressure line of a held tick names the band and the hold's age; the headroom line names the
+band only on a hold at no worker, the one hold that changes the cap. The last decision lives in the
+gateway process: a restart starts without one, a tick that failed closed counts as one that
+admitted no worker, and a tick decided on upstream's `/proc/meminfo` reading clears it. A tick at a
+full slot cap reads no sample and leaves the decision as it was.
+
+A hold at no worker sets the cap to zero while at least one worker reserve of headroom remains, so
+on a held tick a zero cap does not mean an exhausted budget. A change that lets a tick spawn at a
+zero cap tells the two apart: it reads the headroom, `budget - usage` against one worker reserve,
+or it runs before the hold sets the cap to zero. A check on the cap alone would spawn on every hold
+at no worker.
+
+[`test_kanban_admission.py`](../../deploy/docker/patches/test_kanban_admission.py) drives the two
+patched calls over seeded random memory curves near each line: no tick admits more than its own
+reading, no hold outlasts the limit, and between steps a decision reverses on the next tick only
+where a hold ran out. The seed's curves reverse 88 times in 36,000 ticks, and 742 times with the
+band at zero. A second set reads ±30 MiB of noise around the one-reserve line after a tick that
+admitted no worker, and checks that from any reading that admits, an admission follows within the
+hold and the longest run of readings that admit none. In a simulation of 200 runs around 505 MiB
+free at 4,096 MiB, the first admission came at a median of about 50 s (p90 about 70 s); with the
+hold restarted at every dip, the median was over 2,500 s, and some runs admitted nothing in
+10,000 s.
+
 ## What later stages add
 
 The rest of Stage 1, each with its red-to-green case:
@@ -394,8 +461,6 @@ The rest of Stage 1, each with its red-to-green case:
 - The cost estimate (R3): before a request starts, clusters in scope times the per-cluster cost the
   collector reports; a request over its class budget refused at once, not queued. It is the
   mechanism that bounds a cold burst inside one tick (Failure modes, item 3).
-- Hysteresis between admit and refuse (N3), beyond the one-tick hold: a band the level has to cross
-  on its way back to `ok` before the full spawn budget returns.
 - The fault-injection cases of N4 (Verification, item 3), the first change's eval cases with a model
   in the loop. They wait on a way to grow a worker inside the container (open question 5).
 

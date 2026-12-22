@@ -62,6 +62,7 @@ jobs:
         github.event.workflow_run.head_branch == 'main'
       ))
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: autopush
     permissions:
       contents: read
@@ -133,6 +134,7 @@ jobs:
     needs: [resolve-candidate, deploy]
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

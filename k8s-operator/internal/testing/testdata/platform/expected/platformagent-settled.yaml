@@ -990,6 +990,8 @@ spec:
               value: /var/run/secrets/kubernetes.io/serviceaccount/token
             - name: KUBE_DEFAULT_NAMESPACE
               value: kubeagents-system
+            - name: KUBE_PROXY_TIER_PERMISSIONS_FILE
+              value: /etc/a2a-tier-permissions/tier-permissions.json
             - name: OTEL_SERVICE_NAME
               value: platformagent-kube-proxy
             - name: OTEL_SDK_DISABLED
@@ -1054,6 +1056,9 @@ spec:
             - mountPath: /var/run/secrets/kubeagents/profile-identities
               name: profile-identities
               readOnly: true
+            - mountPath: /etc/a2a-tier-permissions
+              name: a2a-tier-permissions
+              readOnly: true
       dnsConfig:
         options:
           - name: ndots
@@ -1100,6 +1105,10 @@ spec:
                 path: identities.json
             optional: true
             secretName: platformagent-profile-identities
+        - configMap:
+            name: platformagent-a2a-tier-permissions
+            optional: true
+          name: a2a-tier-permissions
         - name: kube-proxy-tls
           secret:
             defaultMode: 288
@@ -1709,6 +1718,10 @@ spec:
               value: /etc/kube-agents/scope/scope.json
             - name: CREDENTIAL_PROXY_HOLD_FILE
               value: /etc/kube-agents/hold/hold.json
+            - name: CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT
+              value: example-project
+            - name: CREDENTIAL_PROXY_TIER_PERMISSIONS_FILE
+              value: /etc/a2a-tier-permissions/tier-permissions.json
             - name: CREDENTIAL_PROXY_A2A_REPORTS_AUDIENCE
               value: kubeagents-credential-proxy-a2a-reports
             - name: CREDENTIAL_PROXY_A2A_REPORTS_CALLERS
@@ -1813,6 +1826,9 @@ spec:
             - mountPath: /var/run/secrets/kubeagents/profile-identities
               name: profile-identities
               readOnly: true
+            - mountPath: /etc/a2a-tier-permissions
+              name: a2a-tier-permissions
+              readOnly: true
             - mountPath: /var/run/secrets/kubeagents/audit-report-store
               name: audit-report-store-ksa
               readOnly: true
@@ -1903,6 +1919,10 @@ spec:
                 path: identities.json
             optional: true
             secretName: platformagent-profile-identities
+        - configMap:
+            name: platformagent-a2a-tier-permissions
+            optional: true
+          name: a2a-tier-permissions
         - name: audit-report-store-ksa
           projected:
             defaultMode: 256
@@ -3263,6 +3283,9 @@ data:
   cap-signing-seed: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
 kind: Secret
 metadata:
+  annotations:
+    kubeagents.x-k8s.io/cap-signing-key-active-id: <GENERATED_FOR_TESTS>
+    kubeagents.x-k8s.io/cap-signing-key-active-type: nkey-ed25519
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -3375,7 +3398,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "de35b880e8718bd9",
+      "version": "d54e0d69bcdc08e1",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3409,6 +3432,9 @@ data:
               "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
+              "$JS.API.STREAM.CREATE.KV_SCHEDULED_RUN_STEPS",
+              "$JS.API.STREAM.CREATE.KV_EVENT_RUN_STEPS",
+              "$JS.API.STREAM.CREATE.KV_user-memory",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3426,6 +3452,9 @@ data:
               "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+              "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+              "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+              "$JS.API.STREAM.INFO.KV_user-memory",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3562,6 +3591,9 @@ data:
               "$KV.NOTIFY_THREADS.>",
               "$KV.SCHEDULE_PROPOSALS.>",
               "$KV.EVENT_REPORTS.>",
+              "$KV.SCHEDULED_RUN_STEPS.>",
+              "$KV.EVENT_RUN_STEPS.>",
+              "$KV.user-memory.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
@@ -3571,6 +3603,7 @@ data:
               "credential.session.turnend",
               "credential.session.turnreply.>",
               "credential.schedule.reply.>",
+              "tools.session.reply.>",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3602,6 +3635,12 @@ data:
               "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
               "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
               "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
+              "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+              "$JS.API.DIRECT.GET.KV_SCHEDULED_RUN_STEPS.>",
+              "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+              "$JS.API.DIRECT.GET.KV_EVENT_RUN_STEPS.>",
+              "$JS.API.STREAM.INFO.KV_user-memory",
+              "$JS.API.DIRECT.GET.KV_user-memory.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3632,6 +3671,7 @@ data:
               "chat.incident.reply.gateway.>",
               "credential.session.turn.*",
               "credential.schedule.ask.*",
+              "tools.session.ask.*",
               "_INBOX.gateway.>"
             ],
             "denyPublish": [
@@ -3685,7 +3725,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: de35b880e8718bd9
+    kubeagents.x-k8s.io/a2a-authmap-version: d54e0d69bcdc08e1
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -3866,7 +3906,7 @@ spec:
   template:
     metadata:
       annotations:
-        a2a.kubeagents.x-k8s.io/identity-map-schema: "10"
+        a2a.kubeagents.x-k8s.io/identity-map-schema: "11"
       labels:
         app: platformagent-a2a-callout
         app.kubernetes.io/instance: kubeagents-system-platformagent
@@ -4229,6 +4269,7 @@ stringData:
           { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
           { stream: "a2a.cap.reply.>", accounts: [ APP ] }
           { stream: "credential.session.turnreply.>", accounts: [ APP ] }
+          { stream: "tools.session.reply.>", accounts: [ APP ] }
           { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
           { stream: "chat.board", accounts: [ APP ] }
           { stream: "chat.incident", accounts: [ APP ] }
@@ -4247,6 +4288,7 @@ stringData:
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
           { stream: { account: APP, subject: "a2a.cap.verify.*" } }
           { stream: { account: APP, subject: "credential.session.turn.*" } }
+          { stream: { account: APP, subject: "tools.session.ask.*" } }
           { stream: { account: APP, subject: "chat.notify.gchat" } }
           { stream: { account: APP, subject: "chat.notify.slack" } }
           { stream: { account: APP, subject: "chat.notify.teams" } }
@@ -4271,7 +4313,10 @@ stringData:
           # which the console's report channels list; INFO and DIRECT.GET on
           # KV_SCHEDULE_THREADS, a schedule's thread for the day, on
           # KV_NOTIFY_THREADS, the threads its keyed notify posts opened, and on
-          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.
+          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm,
+          # on KV_SCHEDULED_RUN_STEPS and KV_EVENT_RUN_STEPS, unattended
+          # runs' steps, and on KV_user-memory, per-user and shared
+          # conversational memory notes.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -4296,6 +4341,9 @@ stringData:
                   "$KV.NOTIFY_THREADS.>",
                   "$KV.SCHEDULE_PROPOSALS.>",
                   "$KV.EVENT_REPORTS.>",
+                  "$KV.SCHEDULED_RUN_STEPS.>",
+                  "$KV.EVENT_RUN_STEPS.>",
+                  "$KV.user-memory.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
@@ -4305,6 +4353,7 @@ stringData:
                   "credential.session.turnend",
                   "credential.session.turnreply.>",
                   "credential.schedule.reply.>",
+                  "tools.session.reply.>",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -4336,6 +4385,12 @@ stringData:
                   "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
                   "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
                   "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+                  "$JS.API.DIRECT.GET.KV_SCHEDULED_RUN_STEPS.>",
+                  "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+                  "$JS.API.DIRECT.GET.KV_EVENT_RUN_STEPS.>",
+                  "$JS.API.STREAM.INFO.KV_user-memory",
+                  "$JS.API.DIRECT.GET.KV_user-memory.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4382,6 +4437,7 @@ stringData:
                   "chat.incident.reply.gateway.>",
                   "credential.session.turn.*",
                   "credential.schedule.ask.*",
+                  "tools.session.ask.*",
                   "_INBOX.gateway.>"
                 ]
                 deny = [
@@ -4451,6 +4507,12 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
                   "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
                   "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+                  "$JS.API.STREAM.CREATE.KV_SCHEDULED_RUN_STEPS",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+                  "$JS.API.STREAM.CREATE.KV_EVENT_RUN_STEPS",
+                  "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+                  "$JS.API.STREAM.CREATE.KV_user-memory",
+                  "$JS.API.STREAM.INFO.KV_user-memory",
                   "_INBOX.seed.>"
                 ]
               }
@@ -4556,6 +4618,7 @@ stringData:
           { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
           { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
           { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
+          { stream: "tools.session.ask.*", accounts: [ TRUSTED ] }
           { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
           { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
           { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
@@ -4587,6 +4650,7 @@ stringData:
           { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
           { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
           { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
+          { stream: { account: TRUSTED, subject: "tools.session.reply.>" } }
           { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
           { stream: { account: TRUSTED, subject: "chat.board" } }
           { stream: { account: TRUSTED, subject: "chat.incident" } }
@@ -4846,7 +4910,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-          image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
+          image: nats:2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055
           lifecycle:
             preStop:
               exec:
@@ -6531,6 +6595,8 @@ spec:
                 secretKeyRef:
                   key: gateway-password
                   name: platformagent-a2a-nats-creds
+            - name: A2A_MEMORY_MODE
+              value: file
             - name: A2A_CONSOLE_DOOR
               value: "true"
             - name: A2A_MAX_SESSIONS
@@ -6788,7 +6854,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-c71c13c4
+  name: platformagent-a2a-provision-e3b7f027
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -7114,7 +7180,36 @@ spec:
               JSON escaping, and 64MiB, about\n# 2,500 full-size records.\n$NATS kv info
               EVENT_REPORTS >/dev/null 2>&1 || $NATS kv add EVENT_REPORTS --history=1
               --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=67108864
-              --max-value-size=262144 --ttl=336h\n\n# PROFILE_SUBMITS: new tasks for AgentProfiles,
+              --max-value-size=262144 --ttl=336h\n\n# SCHEDULED_RUN_STEPS: one record
+              per finished run of a schedule trigger, the\n# run's steps (progress and
+              tool titles, never thinking) and its result, under\n# the same <jobKey>.<taskId>
+              key as its SCHEDULED_REPORTS record, so the\n# console can show a run after
+              TASKS has aged its events out. Written only by\n# the gateway. Its own bucket
+              so the steps never eat the reports' byte budget\n# and an older gateway,
+              which re-puts a report it reads back, never drops\n# them. History 1; the
+              90-day max age matches SCHEDULED_REPORTS', and a\n# change to one needs
+              the same change to the other. A value is capped at\n# 256KiB, the record's
+              own bound; 1GiB holds about ten thousand records at\n# an assumed 100KB
+              each, not yet measured on a live install.\n$NATS kv info SCHEDULED_RUN_STEPS
+              >/dev/null 2>&1 || $NATS kv add SCHEDULED_RUN_STEPS --history=1 --replicas=\"${STREAM_REPLICAS}\"
+              --storage=file --max-bucket-size=1073741824 --max-value-size=262144 --ttl=2160h\n\n#
+              EVENT_RUN_STEPS: the same record for an event trigger's finished runs,\n#
+              under the same key as its EVENT_REPORTS record. Written only by the\n# gateway.
+              Its own bucket for the reason EVENT_REPORTS has one: both are\n# discard=new,
+              so a burst of event runs fills this one and never refuses a\n# schedule's
+              steps. History 1; the 14-day max age matches EVENT_REPORTS',\n# a value
+              capped at 256KiB, and 256MiB, about 2,500 records at 100KB.\n$NATS kv info
+              EVENT_RUN_STEPS >/dev/null 2>&1 || $NATS kv add EVENT_RUN_STEPS --history=1
+              --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=268435456
+              --max-value-size=262144 --ttl=336h\n\n# user-memory: per-user and shared
+              conversational memory notes for the\n# gateway's file-mode memory store
+              (a2a/usermemory). Read and written only\n# by the gateway; session pods
+              and profile workers hold no grant on it.\n# History 1; no TTL (memory persists
+              until a user forgets it). A value is\n# capped at 64KiB (one user's note
+              record, or the shared record), and 64MiB\n# holds over a thousand full-size
+              records.\n$NATS kv info user-memory >/dev/null 2>&1 || $NATS kv add user-memory
+              --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=67108864
+              --max-value-size=65536\n\n# PROFILE_SUBMITS: new tasks for AgentProfiles,
               one subject per task\n# (a2a.submit.<profile>.<tier>.<kind>.<task>), published
               by the gateway and\n# held by the dispatcher on the operator's durables
               (contract on #3655). It is\n# its own stream so that the operator is the

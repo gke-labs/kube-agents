@@ -79,14 +79,15 @@ type stagedTestConversations struct {
 	reports pushedReports
 }
 
-func (s *stagedTestConversations) KeepReportMemory(conversation, root, message, text string) (func(), func()) {
-	s.fakeConversations.KeepReport(conversation, root, message, text, "")
-	store, rollback := s.reports.keepMemory(conversation, root, message, text)
+func (s *stagedTestConversations) KeepReportMemory(conversation, root, message, text, incidentSource string) (func(), func()) {
+	s.fakeConversations.KeepReport(conversation, root, message, text, incidentSource)
+	store, rollback := s.reports.keepMemoryAs(conversation, root, message, text, incidentSource)
 	return store, func() {
 		s.fakeConversations.mu.Lock()
 		if n := len(s.fakeConversations.kept); n > 0 {
 			s.fakeConversations.kept = s.fakeConversations.kept[:n-1]
 			s.fakeConversations.keptMessages = s.fakeConversations.keptMessages[:n-1]
+			s.fakeConversations.keptSources = s.fakeConversations.keptSources[:n-1]
 		}
 		s.fakeConversations.mu.Unlock()
 		if rollback != nil {

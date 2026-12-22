@@ -78,9 +78,7 @@ on is touched, and a review pass raises it on that line, not on the backlog arou
   in prose (a bare `#NNN` of three or more digits, or a repository `pull/` or `issues/` URL or
   Markdown link, outside fenced code, inline code, and comments; `contributing.md` is exempt). The
   project IDs are read from `hack/ci-env.sh` at run time rather than copied, so the denylist never
-  repeats them. Pages that carried findings when a backlog shape arrived are pinned per page and
-  shape in `scripts/docs_audience_allowlist.txt`, which only shrinks and refuses shapes that held at
-  zero: a rise fails, and a drop fails until the allowlist entry is lowered or removed. The check
+  repeats them. Every page is held at zero, with no allowlist. The check
   also fails when it finds no site page or derives no project ID, so a moved site root or a
   reworded export cannot turn it green. Neither the denylist nor this file spells out the values:
   refer to them by shape or by the file that holds them.

@@ -16,6 +16,8 @@ from unittest import mock
 
 import feedback_summary as fs
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 NOW = dt.datetime(2026, 10, 20, 18, 0, tzinfo=dt.timezone.utc)
 CLUSTER = "prod-eu-1"
 PROJECT = "acme-platform-prod"
@@ -1206,7 +1208,7 @@ class BrokerMetricsProgramTest(unittest.TestCase):
                 pass
 
         server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(server.server_close)

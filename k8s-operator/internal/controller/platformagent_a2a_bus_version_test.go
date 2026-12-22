@@ -445,6 +445,9 @@ func TestTheCurrentPinsDigestSaysItsVersion(t *testing.T) {
 	if v, ok := a2aBusImageVersion("nats@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"); !ok || v.String() != "2.10.29" {
 		t.Errorf("2.10.29's digest reads as %v, %v", v, ok)
 	}
+	if v, ok := a2aBusImageVersion("nats@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"); !ok || v.String() != "2.14.10" {
+		t.Errorf("2.14.10's digest reads as %v, %v", v, ok)
+	}
 }
 
 // An unknown digest alone is refused once there is a record, and the message

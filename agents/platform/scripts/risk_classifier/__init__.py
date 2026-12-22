@@ -7,6 +7,8 @@ handling for unsupported files/CRDs and zero LLM/network/clock dependencies.
 
 from __future__ import annotations
 
+import sys as _sys
+
 from .classifier import classify_changes
 from .git_loader import classify_git_range, load_git_changes, load_path_pair
 from .parser import (
@@ -79,6 +81,14 @@ from .types import (
     risk_label_for,
     unknown_result,
 )
+
+_GO_TEMPLATE_AUDIT_SUBMODULE = "go_template_audit"
+# Bind `go_template_audit` when `helm_renderer_server` pre-loaded it by path into
+# `sys.modules` before this package was imported, so a bare
+# `import risk_classifier.go_template_audit` exposes the attribute on the package.
+_preloaded_go_template_audit = _sys.modules.get(f"{__name__}.{_GO_TEMPLATE_AUDIT_SUBMODULE}")
+if _preloaded_go_template_audit is not None:
+    go_template_audit = _preloaded_go_template_audit
 
 __all__ = [
     "ACTION_ADD",

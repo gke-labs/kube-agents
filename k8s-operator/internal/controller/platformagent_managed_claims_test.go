@@ -241,15 +241,15 @@ func TestVolumesDroppedNamesTheManagedClaimEntries(t *testing.T) {
 // TestEveryClaimBuilderIsCoveredByTheManagedClaimTest until it is added to
 // that test, and to the patterns if it belongs to another component.
 var managedClaimBuilders = map[string]string{
-	"buildPVC":                     "the agent's own data claim",
-	"buildSystemPVC":               "the agent's own system-metadata claim",
-	"buildCustomPVCInstance":       "a storage's claim, named by the CR",
-	"buildRWOVolumeClaimTemplates": "a storage's claim template, named by the CR",
-	"buildShellSandboxStatefulSet": "managed: rendered above",
-	"buildA2ANATSStatefulSet":      "managed: rendered above",
-	"buildBusStagePVC":             "managed: rendered above",
-	"buildStatefulSet":             "the gateway's claim templates, from buildRWOVolumeClaimTemplates",
-	"cleanupBusMigration":          "names the staging claim to delete it; buildBusStagePVC creates it",
+	"buildPVC":                        "the agent's own data claim",
+	"buildSystemPVC":                  "the agent's own system-metadata claim",
+	"buildCustomPVCInstance":          "a storage's claim, named by the CR",
+	"buildRWOVolumeClaimTemplates":    "a storage's claim template, named by the CR",
+	"buildShellSandboxStatefulSetFor": "managed: rendered above",
+	"buildA2ANATSStatefulSet":         "managed: rendered above",
+	"buildBusStagePVC":                "managed: rendered above",
+	"buildStatefulSet":                "the gateway's claim templates, from buildRWOVolumeClaimTemplates",
+	"cleanupBusMigration":             "names the staging claim to delete it; buildBusStagePVC creates it",
 }
 
 // Every function in the module's non-test sources that constructs a

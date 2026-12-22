@@ -15,7 +15,8 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 
 | Field | Type | Required | Default | Constraints | Description |
 | ----- | ---- | -------- | ------- | ----------- | ----------- |
-| `schedule` | `string` | yes |  | max length `128` | Schedule is a 5-field cron expression, read in UTC. |
+| `schedule` | `string` | yes |  | max length `128` | Schedule is a 5-field cron expression, read in spec.timeZone (UTC when unset). |
+| `timeZone` | `string` | no |  | min length `1`; max length `64`; pattern `^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$` | TimeZone is the IANA time zone spec.schedule is read in, such as Europe/Paris, as CronJob's spec.timeZone takes; unset or UTC reads it in UTC, and Local is refused. Every local time the schedule matches fires once: a time a daylight-saving change repeats fires at its first occurrence, and a time a change skips fires as far past the gap as it was into it (02:30 on a day 02:00 becomes 03:00 fires at 03:30), as Hermes' scheduler did. A name the operator's time zone database doesn't hold reads Accepted=False UnknownTimeZone and never fires. A built-in schedule is read in UTC: one that names another zone, Local included, reads Accepted=False InvalidSchedule (UTC or an alias of it is accepted, and an unknown zone reads UnknownTimeZone). |
 | `suspend` | `boolean` | no |  |  | Suspend skips every run while true. A slot that passes while suspended is counted, not run later. |
 | `profileRef` | `object` | yes |  |  | ProfileRef is the AgentProfile the runs go to. A built-in schedule's must allow the unattended tier. A user schedule's must exist and not set scriptsOnly: its runs go at its creator's tier and ask a prompt. |
 | `profileRef.name` | `string` | yes |  | min length `1`; max length `63` | Name is the AgentProfile's name, in the schedule's namespace. |
@@ -41,6 +42,7 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 | `lastScheduleTime` | `metav1.Time` | no |  |  | LastScheduleTime is the last slot that was run. |
 | `nextScheduleTime` | `metav1.Time` | no |  |  | NextScheduleTime is the next slot due. |
 | `schedule` | `string` | no |  |  | Schedule is the cron expression NextScheduleTime was computed from. A spec.schedule that differs moves the next slot to the new schedule's. |
+| `timeZone` | `string` | no |  |  | TimeZone is the spec.timeZone NextScheduleTime was computed in, empty for UTC and its aliases. A spec.timeZone that differs moves the next slot to the new zone's. |
 | `pendingSlot` | `object` | no |  |  | PendingSlot is a claimed run not yet accepted by the gateway. |
 | `pendingSlot.slotTime` | `metav1.Time` | yes |  |  | SlotTime is the slot being run (now, for a run-now). |
 | `pendingSlot.idempotencyKey` | `string` | yes |  |  | IdempotencyKey identifies this run to the gateway. |
@@ -60,12 +62,15 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 | `skipCounts.alreadyRunning` | `integer` | yes |  |  | AlreadyRunning: the last run was still going (Forbid). |
 | `skipCounts.missedWindow` | `integer` | yes |  |  | MissedWindow: the slot was more than the starting deadline late. |
 | `skipCounts.suspended` | `integer` | yes |  |  | Suspended: the schedule was suspended. |
+| `skipCounts.idleHeld` | `integer` | no |  |  | IdleHeld: nobody had written to the install for long enough that the idle hold kept a built-in, migrated or chat-made schedule's slot from running (the CRON_IDLE_THROTTLE_DAYS and CRON_IDLE_HIBERNATE_DAYS stages). |
 | `skipCounts.gatewayUnavailable` | `integer` | yes |  |  | GatewayUnavailable: the gateway did not accept the run within the starting deadline. |
 | `skipCounts.rateLimited` | `integer` | yes |  |  | RateLimited: the gateway refused the run under the trigger's cap. |
 | `skipCounts.creatorUnauthorized` | `integer` | no |  |  | CreatorUnauthorized: the gateway refused a user schedule's run because its creator isn't accepted: the install no longer has an identity for them, or the target profile's allowlist excludes them. |
 | `skipCounts.runClaimsOff` | `integer` | no |  |  | RunClaimsOff: the gateway refused a user schedule's run because it mints no run claims; user schedules need run claims on. |
 | `postFailed` | `integer` | no |  |  | PostFailed counts runs whose report the gateway couldn't post to chat, after its redeliveries or with no time left to try (Delivery post_failed). |
 | `postUnknown` | `integer` | no |  |  | PostUnknown counts runs whose report post started or timed out with no outcome (Delivery post_unknown): it may be in the channel, and the gateway never posts it again. |
+| `deliveryFailing` | `boolean` | no |  |  | DeliveryFailing is true from the run whose post failed for the second time with no post between (post_failed twice in a row, silent, local and post_unknown runs being no evidence either way) until a run's report is posted again. It outlives the runs RecentRuns keeps, so a streak that silent runs push out of the list still counts: the PlatformAgent's ChatDeliveryHealthy condition reads it. |
+| `deliveryFailingReason` | `string` | no |  | pattern `^[a-z][a-z0-9_]{0,63}$` | DeliveryFailingReason is the gateway's reason token on the newest failed post while DeliveryFailing holds. |
 | `recentRuns` | `[]object` | no |  | max items `10` | RecentRuns are the last ten runs, newest first. |
 | `recentRuns[].taskID` | `string` | yes |  |  | TaskID is the run's task. |
 | `recentRuns[].slotTime` | `metav1.Time` | yes |  |  | SlotTime is the slot it ran for. |
