@@ -1,0 +1,133 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+const (
+	pinDryRunActivation = 30 * time.Second
+	pinDryRunPoll       = 250 * time.Millisecond
+	pinDryRunLabel      = "kubeagents.x-k8s.io/pin-dry-run-probe"
+)
+
+// TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest: in a real API
+// server, a server-side dry-run of the empty merge patch {} on an AgentProfile
+// goes through the admission policy that pins it. Each profile is changed to
+// a shape its policy refuses while the policy is absent; once the policy and
+// binding are back, the empty patch is refused, as is a patch that changes a
+// label. With the profile in its pinned shape the empty patch is admitted.
+func TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest(t *testing.T) {
+	harness, persona := helpersPolicyRepositories(t, helpersPinPolicyFile)
+	fleetAudit := chartFleetAuditProfile(t, fleetAuditPinProfile)
+	cases := []struct {
+		name, policyFile string
+		pinned           *agentv1alpha1.AgentProfile
+		loosen           func(*agentv1alpha1.AgentProfile)
+	}{
+		{
+			name:       "helpers, sa-role-watch repointed",
+			policyFile: helpersPinPolicyFile,
+			pinned:     pinnedHelpersProfile(helpersProfileName, harness+":1.2.3", persona+":1.2.3", saRoleWatchAt(helpersSaRoleWatchPath)),
+			loosen: func(p *agentv1alpha1.AgentProfile) {
+				p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{saRoleWatchAt("/opt/kube-agents/scripts/fleet-audit/collect.py")}
+			},
+		},
+		{
+			name:       "fleet-audit, a tool added",
+			policyFile: fleetAuditPinPolicyFile,
+			pinned:     fleetAudit,
+			loosen: func(p *agentv1alpha1.AgentProfile) {
+				p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
+			},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, scheme := startEnvtestConfig(t)
+			admin, err := client.New(cfg, client.Options{Scheme: scheme})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: pinTestNS}})
+			mustCreate(ctx, t, admin, c.pinned.DeepCopy())
+			key := types.NamespacedName{Namespace: c.pinned.Namespace, Name: c.pinned.Name}
+
+			// The policy absent: the profile is changed to the loosened shape.
+			var live agentv1alpha1.AgentProfile
+			if err := admin.Get(ctx, key, &live); err != nil {
+				t.Fatal(err)
+			}
+			c.loosen(&live)
+			if err := admin.Update(ctx, &live); err != nil {
+				t.Fatalf("loosen the profile with no policy: %v", err)
+			}
+
+			// The policy and binding back. A dry-run that changes a label shows
+			// the policy is loaded; the empty patch must then be refused too.
+			applyAdmissionPolicyFile(ctx, t, admin, c.policyFile)
+			labelPatch := []byte(`{"metadata":{"labels":{"` + pinDryRunLabel + `":"1"}}}`)
+			deadline := time.Now().Add(pinDryRunActivation)
+			for {
+				err := pinDryRunPatch(ctx, admin, key, labelPatch)
+				if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the policy did not refuse a label change of the loosened profile within %s (last: %v)", pinDryRunActivation, err)
+				}
+				time.Sleep(pinDryRunPoll)
+			}
+			err = pinDryRunPatch(ctx, admin, key, []byte(profilePinDryRunPatch))
+			if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
+				t.Fatalf("the empty dry-run patch of the loosened profile: %v, want a refusal from the policy", err)
+			}
+			t.Logf("the empty dry-run patch of the loosened profile: %v", err)
+
+			// Restored to the pinned shape (the policy admits that), the empty
+			// patch is admitted.
+			if err := admin.Get(ctx, key, &live); err != nil {
+				t.Fatal(err)
+			}
+			live.Spec = c.pinned.Spec
+			if err := admin.Update(ctx, &live); err != nil {
+				t.Fatalf("restore the pinned shape: %v", err)
+			}
+			if err := pinDryRunPatch(ctx, admin, key, []byte(profilePinDryRunPatch)); err != nil {
+				t.Fatalf("the empty dry-run patch of the pinned profile: %v", err)
+			}
+		})
+	}
+}
+
+// pinDryRunPatch sends a server-side dry-run merge patch of the AgentProfile.
+func pinDryRunPatch(ctx context.Context, c client.Client, key types.NamespacedName, patch []byte) error {
+	p := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+	return c.Patch(ctx, p, client.RawPatch(types.MergePatchType, patch), client.DryRunAll)
+}

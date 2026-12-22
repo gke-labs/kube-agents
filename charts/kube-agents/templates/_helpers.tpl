@@ -76,7 +76,7 @@ imagePullSecrets:
 
 {{/* doc: docs/helpers.md#kube-agentsprofilepinexpectedenvnames */}}
 {{- define "kube-agents.profilePinExpectedEnvNames" -}}
-{{- list "KUBEAGENTS_HELPERS_PROFILE_PIN_EXPECTED" "KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED" | toJson -}}
+{{- list "KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED" | toJson -}}
 {{- end }}
 
 {{/* doc: docs/helpers.md#kube-agentsthirdpartyimage */}}

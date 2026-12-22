@@ -801,15 +801,15 @@ spec:
     {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $upgradeReadinessWatchRoutesName) }}
     {{- end }}
     {{- /*
-      KUBEAGENTS_HELPERS_PROFILE_PIN_EXPECTED=1 and
-      KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED=1 tell the operator that the
-      release ships the admission policy that pins the helpers profile and the
-      one that pins the fleet-audit profile, each under the guard that policy
-      renders under. While an entry is set and its policy is not in force, the
-      operator renders the profile's built-in schedules suspended
-      (platformagent_profile_pins.go). Neither deployment.env nor
-      operator.extraEnv may name them: the render fails rather than let a
-      value decide them.
+      KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED=1 tells the operator that the
+      release ships the admission policy that pins the fleet-audit profile,
+      under the guard that policy renders under. While it is set and the
+      policy is not in force, the operator renders the profile's built-in
+      schedules suspended and runs no AgentSchedule on the profile
+      (platformagent_profile_pins.go). The helpers profile's pin has no such
+      entry: the helper route switches above are its expectation. Neither
+      deployment.env nor operator.extraEnv may name it: the render fails
+      rather than let a value decide it.
     */}}
     {{- $pinExpectedNames := include "kube-agents.profilePinExpectedEnvNames" . | fromJsonArray }}
     {{- range $name := $pinExpectedNames }}
@@ -823,12 +823,11 @@ spec:
     {{- end }}
     {{- end }}
     {{- if include "kube-agents.helpersScriptPinShips" . }}
-    {{- $env = append $env (dict "name" (index $pinExpectedNames 0) "value" "1") }}
     {{- $env = append $env (dict "name" $saRoleWatchRoutesName "value" "1") }}
     {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}
     {{- end }}
     {{- if include "kube-agents.fleetAuditPinShips" . }}
-    {{- $env = append $env (dict "name" (index $pinExpectedNames 1) "value" "1") }}
+    {{- $env = append $env (dict "name" (index $pinExpectedNames 0) "value" "1") }}
     {{- end }}
     {{- with concat $env $userEnv }}
     env:

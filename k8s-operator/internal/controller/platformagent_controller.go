@@ -1827,11 +1827,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	// The admission policy that pins the helpers profile, for the broker's
 	// helper route switches, read after kube-proxy for the same reason; carried
-	// on the context to the BuiltinSchedules condition. A failed read is the
-	// broker step's to return.
-	if brokerProfiles.err == nil {
-		brokerProfiles.config.HelpersPin, brokerProfiles.err = r.helpersPinForBroker(ctx, renderAgent)
-	}
+	// on the context to the BuiltinSchedules condition. A read that fails is
+	// not in force: the routes stay off and the pass looks again
+	// (helpersPinRecheck).
+	brokerProfiles.config.HelpersPin = r.helpersPinForBroker(ctx, renderAgent)
 	ctx = withHelpersPinRead(ctx, brokerProfiles.config.HelpersPin)
 
 	// 10c. Reconcile the shell sandbox before the credential proxy, and both before
@@ -1879,6 +1878,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	earlyRequeue := func(base time.Duration) time.Duration {
 		d := minPositive(base, handoffRequeue)
 		d = minPositive(d, proxyProfileMap.requeue)
+		// The helpers pin, while the helper routes are requested: nothing
+		// watches its policy or binding.
+		d = minPositive(d, helpersPinRecheck(renderAgent))
 		d = minPositive(d, r.sizingStepBackRequeue(instance))
 		return minPositive(d, r.sizingAutoRequeue(instance))
 	}
@@ -2317,6 +2319,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A proxy replica not yet on the map: its reload moves nothing watched.
 	if proxyProfileMap.requeue > 0 {
 		requeueAfter = min(requeueAfter, proxyProfileMap.requeue)
+	}
+	// The helpers pin, while the helper routes are requested: nothing
+	// watches its policy or binding, so the pass looks again in
+	// profilePinRetry, in force or not.
+	if d := helpersPinRecheck(renderAgent); d > 0 {
+		requeueAfter = min(requeueAfter, d)
 	}
 	// A tier drain ending: its teardown is the pass after its end.
 	if a2aState.drainEndRequeue > 0 {

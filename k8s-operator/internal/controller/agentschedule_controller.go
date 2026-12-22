@@ -152,6 +152,14 @@ const (
 	// gateway would refuse every run, so none is submitted; a user schedule
 	// can't name a script, so one on such a profile never runs.
 	agentScheduleReasonProfileScriptsOnly = "ProfileScriptsOnly"
+	// agentScheduleReasonProfilePinNotInForce: the schedule's profile is one
+	// whose admission policy the PlatformAgent expects (the fleet-audit
+	// profile while the chart's entry says its policy ships, the helpers
+	// profile while the helper routes are requested), and that policy is not
+	// in force (scheduleProfilePinRefusal). No scheduled run or run-now
+	// fires, a run-now's token is marked handled, and the schedule is looked
+	// at again in profilePinRetry, since nothing watches the policy.
+	agentScheduleReasonProfilePinNotInForce = builtinSchedulesReasonProfilePinNotInForce
 )
 
 // The Submitted condition's reasons.
@@ -349,6 +357,10 @@ type schedulePass struct {
 	// neighbours' own status moves don't requeue it, so such a schedule is
 	// retried.
 	capReadPolicy bool
+	// pinRefused: accept() refused the schedule because its profile's
+	// admission policy is expected and not in force
+	// (agentScheduleReasonProfilePinNotInForce).
+	pinRefused bool
 }
 
 func (p *schedulePass) count(c prometheus.Counter) { p.metrics = append(p.metrics, c) }
@@ -530,6 +542,14 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if !accepted && pass.pinRefused {
+		// Refused for its profile's pin, whatever its origin: a run-now asked
+		// for meanwhile is marked handled, so it doesn't fire once the pin is
+		// in force again, and the schedule is looked at again soon, since
+		// nothing watches the policy.
+		r.ignoreRunNowWhilePinNotInForce(&sched)
+		return ctrl.Result{RequeueAfter: profilePinRetry}, r.writeStatus(ctx, &sched, pass)
+	}
 	if !accepted {
 		// A user schedule that isn't admitted runs no run-now: its token is
 		// marked handled and a Warning says why (#5624). Left pending, a
@@ -647,6 +667,14 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	if msg := agentScheduleScriptProblem(sched, origin); msg != "" {
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule, msg
+		meta.SetStatusCondition(&sched.Status.Conditions, cond)
+		return nil, nil, false, nil
+	}
+	// Ahead of every origin's own checks, so no schedule on a pinned profile
+	// fires while its pin is expected and not in force.
+	if why := scheduleProfilePinRefusal(ctx, r.profilePinChecker(), agent, sched); why != "" {
+		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, agentScheduleReasonProfilePinNotInForce, why
+		pass.pinRefused = true
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
 	}
@@ -790,6 +818,31 @@ func (r *AgentScheduleReconciler) ignoreUserRunNow(sched *agentv1alpha1.AgentSch
 		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
 			"run-now %q ignored: %s, so a run-now on a user schedule doesn't run", token, why)
 	}
+}
+
+// ignoreRunNowWhilePinNotInForce marks the schedule's unhandled run-now
+// token handled while its profile's pin is not in force, for any origin, and
+// says so in a Warning.
+func (r *AgentScheduleReconciler) ignoreRunNowWhilePinNotInForce(sched *agentv1alpha1.AgentSchedule) {
+	token := sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation]
+	if token == "" || token == sched.Status.LastHandledRunNow {
+		return
+	}
+	sched.Status.LastHandledRunNow = token
+	if r.Recorder != nil {
+		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
+			"run-now %q ignored: the schedule isn't admitted (%s), so it doesn't run", token, agentScheduleReasonProfilePinNotInForce)
+	}
+}
+
+// profilePinChecker is the reconciler's reading of the profile pins: the
+// policies uncached through APIReader, the profile through the client.
+func (r *AgentScheduleReconciler) profilePinChecker() profilePinChecker {
+	policies := r.APIReader
+	if policies == nil {
+		policies = r.Client
+	}
+	return profilePinChecker{policies: policies, profiles: r.Client}
 }
 
 // positivelyBuiltin is whether a schedule is known to be built-in: its origin

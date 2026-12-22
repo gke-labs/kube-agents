@@ -1781,9 +1781,13 @@ operator's finalizer removal completes the delete of a profile that no longer
 matches. The chart turns the broker's sa-role-watch and upgrade-readiness watch
 routes on where it renders this policy, and the operator passes them to the
 broker only while the policy is in force: the policy and its binding are as the
-chart renders them, and the live `helpers` profile's images are in the
-repositories the policy names. Otherwise the routes are off and the
-PlatformAgent's `BuiltinSchedules` condition reads `ProfilePinNotInForce`.
+chart renders them, the live `helpers` profile passes the same pins the
+operator checks before it renders `sa-role-watch-canary`, and a server-side
+dry-run of an unchanged update of that profile is admitted. Otherwise the
+routes are off, no AgentSchedule on the `helpers` profile runs (each reads
+`Accepted=False`, `ProfilePinNotInForce`), and the PlatformAgent's
+`BuiltinSchedules` condition reads `ProfilePinNotInForce`. The operator looks
+again every 2 minutes while the routes are set.
 
 Another, `kube-agents-fleet-audit-shape`, is also written in the chart
 (`templates/fleet-audit-admission-policy.yaml`), with no copy under
@@ -1804,9 +1808,14 @@ as the helpers one does. It renders whether or not `profiles.fleetAudit.enabled`
 and the profile doesn't depend on it: where admission policies are off, the
 profile renders unpinned. An update that leaves `spec` as it was on a profile
 being deleted passes. Where the chart renders the policy it also tells the
-operator so, and the operator then runs the fleet-audit built-ins only while
-the policy is in force, as for the helpers one: otherwise they are suspended,
-not removed, and the `BuiltinSchedules` condition reads `ProfilePinNotInForce`.
+operator so, and the operator then runs AgentSchedules on the `fleet-audit`
+profile only while the policy is in force (the policy and its binding as the
+chart renders them, and a server-side dry-run of an unchanged update of the
+live profile admitted): otherwise the built-ins are suspended, not removed,
+every AgentSchedule on the profile reads `Accepted=False`
+(`ProfilePinNotInForce`) and runs nothing, run-now included, and the
+`BuiltinSchedules` condition reads `ProfilePinNotInForce`. The operator looks
+again every 2 minutes while the chart says the policy ships.
 Like the other admission policies, it checks writes only: a profile edited by
 hand before the policy shipped keeps its edits until it is written again. Helm
 updates the profile before the policy, so a change of the profile's image

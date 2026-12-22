@@ -1,16 +1,18 @@
 """The chart tells the operator which profile pins ship, and the operator's copy of each pin is the chart's.
 
-The operator uses the credential broker's helper routes only while the admission
-policy that pins the helpers profile is in force, and renders the built-in
-schedules on the fleet-audit profile suspended while the policy that pins that
-profile is expected and not in force
-(k8s-operator/internal/controller/platformagent_profile_pins.go). "Expected" is a
-reserved entry of the PlatformAgent's spec.deployment.env that
-charts/kube-agents/templates/platform-agent-cr.yaml sets under the guard each
-policy renders under. This holds:
+The operator uses the credential broker's helper routes, and runs AgentSchedules
+on the helpers profile, only while the admission policy that pins the helpers
+profile is in force, and runs no AgentSchedule on the fleet-audit profile (its
+built-ins render suspended) while the policy that pins that profile is expected
+and not in force (k8s-operator/internal/controller/platformagent_profile_pins.go).
+For fleet-audit, "expected" is a reserved entry of the PlatformAgent's
+spec.deployment.env that charts/kube-agents/templates/platform-agent-cr.yaml
+sets under the guard the policy renders under; for helpers it is the helper
+route switches, which the chart sets under its policy's guard. This holds:
 
-- each entry is on the PlatformAgent, a regular resource, exactly where its policy
-  renders, also in a render of regular resources alone;
+- each expectation is on the PlatformAgent, a regular resource, exactly where
+  its policy renders, also in a render of regular resources alone, and the
+  helpers pin has no entry of its own;
 - no value sets or clears an entry: platformAgent.deployment.env and
   operator.extraEnv naming one fail the render;
 - the names in the operator's source are the chart's: the entries, the policies
@@ -47,10 +49,16 @@ NAMESPACE = "kubeagents-system"
 ADMISSION_GROUP = "admissionregistration.k8s.io"
 POLICY_RESOURCES = ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
 HOOK_ANNOTATION = "helm.sh/hook"
-# Each pin: the operator's constant names for its entry and its policy, the
-# profile, and the define its guard is.
+# The entry the helpers pin had before its route switches became its
+# expectation: nothing renders it.
+DROPPED_HELPERS_ENTRY = "KUBEAGENTS_HELPERS_PROFILE_PIN_EXPECTED"
+# The pins with an entry of their own, reserved from values.
+PINS_WITH_ENTRY = ("fleet-audit",)
+# Each pin: the operator's constant names for its expectation (the entry, or
+# for helpers the helper route switch) and its policy, and the define its guard
+# is.
 PINS = {
-    "helpers": ("helpersProfilePinExpectedEnv", "helpersProfilePinPolicyName", "kube-agents.helpersScriptPinShips"),
+    "helpers": ("helperRoutesSaRoleWatchEnv", "helpersProfilePinPolicyName", "kube-agents.helpersScriptPinShips"),
     "fleet-audit": ("fleetAuditProfilePinExpectedEnv", "fleetAuditProfilePinPolicyName", "kube-agents.fleetAuditPinShips"),
 }
 # The templates that render under each pin's guard: its policy, the
@@ -144,17 +152,20 @@ class TheProfilePinsAreTheChartsAndTheOperatorsAlike(unittest.TestCase):
                         policies = named(docs, "ValidatingAdmissionPolicy", self.policy(pin)) + named(docs, "ValidatingAdmissionPolicyBinding", self.policy(pin))
                         self.assertEqual(2 if ships else 0, len(policies), pin)
                         self.assertEqual("1" if ships else None, env.get(self.entry(pin)), pin)
+                    self.assertNotIn(DROPPED_HELPERS_ENTRY, env)
 
     def test_each_guard_is_one_define(self) -> None:
         for pin, (_, _, define) in PINS.items():
             with self.subTest(pin=pin):
                 callers = sorted(f.name for f in TEMPLATES.iterdir() if f.is_file() and f'include "{define}"' in f.read_text())
                 self.assertEqual(GUARD_CALLERS[pin], callers)
+                if pin not in PINS_WITH_ENTRY:
+                    continue
                 setters = sorted(f.name for f in TEMPLATES.iterdir() if f.is_file() and f'"{self.entry(pin)}"' in f.read_text())
                 self.assertEqual(["_helpers.tpl"], setters, f"{self.entry(pin)} is set outside the reserved list")
 
     def test_no_value_sets_or_clears_an_entry(self) -> None:
-        for pin in PINS:
+        for pin in PINS_WITH_ENTRY:
             name = self.entry(pin)
             for policy_on in ("true", "false"):
                 for value in ("1", "0", ""):
@@ -178,7 +189,8 @@ class TheProfilePinsAreTheChartsAndTheOperatorsAlike(unittest.TestCase):
     def test_the_reserved_list_is_the_operators_names(self) -> None:
         tpl = (TEMPLATES / "_helpers.tpl").read_text()
         block = tpl.split('define "kube-agents.profilePinExpectedEnvNames"', 1)[1].split("{{- end }}", 1)[0]
-        self.assertEqual([self.entry("helpers"), self.entry("fleet-audit")], re.findall(r'"([A-Z_]+)"', block))
+        self.assertEqual([self.entry(pin) for pin in PINS_WITH_ENTRY], re.findall(r'"([A-Z_]+)"', block))
+        self.assertNotIn(DROPPED_HELPERS_ENTRY, " ".join(f.read_text() for f in TEMPLATES.iterdir() if f.is_file()))
 
     def test_the_operators_cluster_role_reads_each_policy_by_name(self) -> None:
         docs = docs_of(render(kube="1.30.0"))

@@ -18,9 +18,7 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -46,11 +44,14 @@ import (
 //     CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES in spec.deployment.env:
 //     the operator leaves both out of the broker's env unless the policy that
 //     pins the helpers profile is in force;
-//   - the built-in schedules on the fleet-audit profile: while the chart says
+//   - the AgentSchedules on the fleet-audit profile: while the chart says
 //     the policy that pins that profile ships (a reserved entry of
-//     spec.deployment.env) and the policy is not in force, each such row is
-//     rendered suspended. Where the chart says it does not ship, the rows
-//     render as they would without the policy.
+//     spec.deployment.env) and the policy is not in force, no AgentSchedule
+//     whose spec.profileRef names the profile runs, scheduled or run-now
+//     (the AgentSchedule reconciler refuses it at fire time,
+//     scheduleProfilePinRefusal), and the built-in rows on it render
+//     suspended. Where the chart says it does not ship, they run as they
+//     would without the policy.
 //
 // In force, for a profile's pin: the policy and its binding are in the
 // cluster; the binding names the policy, denies, takes no params and narrows
@@ -58,23 +59,29 @@ import (
 // AgentProfile in the PlatformAgent's namespace, carries the match conditions,
 // the image variables and the two image rules the chart renders
 // (profilePin*Rule and the rest below, which
-// tests/test_chart_profile_pins.py holds equal to the render); and the
-// profile's live harness and persona images are in the repositories the policy
-// names. The operator reads the policy and the binding by name with no cache,
-// at each pass that needs them, and looks again after profilePinRetry while
-// they are not in force: nothing watches the two, and Helm may apply them
-// after the operator rolls.
+// tests/test_chart_profile_pins.py holds equal to the render); for the helpers
+// profile, the live profile passes the pins saRoleWatchPinFailures checks,
+// against the repositories in helpersImageRepositoriesEnv; and a server-side
+// dry-run of the empty merge patch on the live profile is admitted, so the
+// stored profile is one the policy admits. The
+// operator reads the policy and the binding by name with no cache, at each
+// pass that needs them, and the PlatformAgent pass looks again every
+// profilePinRetry while the helper routes are requested or the fleet-audit
+// pin is expected, in force or not: nothing watches the two, and Helm may
+// apply them after the operator rolls. A read or a check that fails reads as
+// not in force; no pass keeps an earlier reading.
 const (
 	// The policy and binding name of each pin. One place: a later change of
 	// the names changes these two and the RBAC marker below.
 	helpersProfilePinPolicyName    = "kube-agents-helpers-script-paths"
 	fleetAuditProfilePinPolicyName = "kube-agents-fleet-audit-shape"
 
-	// The chart's entries in spec.deployment.env that say the pin of a
-	// profile ships with the release: set to profilePinExpectedValue under
-	// the guard the policy renders under, and no value may name them
-	// (charts/kube-agents/templates/platform-agent-cr.yaml).
-	helpersProfilePinExpectedEnv    = "KUBEAGENTS_HELPERS_PROFILE_PIN_EXPECTED"
+	// The chart's entry in spec.deployment.env that says the fleet-audit
+	// profile's pin ships with the release: set to profilePinExpectedValue
+	// under the guard the policy renders under, and no value may name it
+	// (charts/kube-agents/templates/platform-agent-cr.yaml). The helpers pin
+	// has none: the helper route switches, which the chart sets under the
+	// same guard, are its expectation.
 	fleetAuditProfilePinExpectedEnv = "KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED"
 	profilePinExpectedValue         = "1"
 
@@ -86,8 +93,6 @@ const (
 	profilePinPolicyKind              = "ValidatingAdmissionPolicy"
 	profilePinBindingKind             = "ValidatingAdmissionPolicyBinding"
 	profilePinAgentProfileKind        = "AgentProfile"
-	profilePinHarnessRepositoryName   = "harnessRepository"
-	profilePinPersonaRepositoryName   = "personaRepository"
 	profilePinImageSuffixName         = "imageSuffix"
 	profilePinHarnessImageName        = "harnessImage"
 	profilePinPersonaImageName        = "personaImage"
@@ -95,13 +100,22 @@ const (
 	profilePinNamespaceConditionName  = "is-this-releases-namespace"
 	profilePinFinalizerConditionName  = "is-not-a-finalizer-removal"
 
-	// profilePinRetry is how soon a pass looks again while a pin the pass
-	// needs is not in force.
+	// profilePinRetry is how soon a pass looks again at a pin it needs: the
+	// PlatformAgent pass while the helper routes are requested or the
+	// fleet-audit pin is expected, and the AgentSchedule pass while it
+	// refuses a schedule for its pin.
 	profilePinRetry = 2 * time.Minute
 
+	// profilePinDryRunPatch is the merge patch the pin check sends, as a
+	// server-side dry-run, on the live pinned AgentProfile: it changes
+	// nothing, and admission still runs the pin's policy on it.
+	profilePinDryRunPatch = `{}`
+
 	// builtinSchedulesReasonProfilePinNotInForce: the admission policy that
-	// pins a profile is not in force, so the built-in schedules on the
-	// fleet-audit profile are suspended or the broker's helper routes are off.
+	// pins a profile is not in force, so the AgentSchedules on the
+	// fleet-audit profile don't run or the broker's helper routes are off.
+	// The AgentSchedule's Accepted condition takes the same reason
+	// (agentScheduleReasonProfilePinNotInForce).
 	builtinSchedulesReasonProfilePinNotInForce = "ProfilePinNotInForce"
 )
 
@@ -124,30 +138,32 @@ const (
 const (
 	profilePinNotInClusterFormat = "the %s %s is not in the cluster"
 	profilePinNoGetGrantFormat   = "the operator can't read the %s %s (its role lacks the get grant)"
-	profilePinReadFailedFormat   = "read the %s %s: %w"
+	profilePinReadFailedFormat   = "the operator could not read the %s %s: %v"
+	profilePinDryRunRefused      = "a server-side dry-run of an unchanged update of the AgentProfile %s is refused: %v"
+	profilePinDryRunFailed       = "a server-side dry-run of an unchanged update of the AgentProfile %s failed: %v"
 	profilePinNotAsRendered      = "the %s %s is not as the chart renders it: %s"
-	profilePinImageOutsideFormat = "the %s image %q of the AgentProfile %s is outside the repository %q that the policy names"
-	profilePinRepositoryFormat   = "its variable %s is not one string"
+	profilePinNoRepositories     = helpersImageRepositoriesEnv + " is unset, so there is nothing to check the AgentProfile %s against"
+	profilePinBadRepositories    = helpersImageRepositoriesEnv + " is not what the chart writes, so there is nothing to check the AgentProfile %s against"
+	profilePinFailsPinsFormat    = "the AgentProfile %s fails the pins: %s"
 	profilePinProfilesUnreadable = "the operator can't read AgentProfiles"
 	// profilePinConditionFormat is the condition's text for one pin: the
 	// profile, why, and what the operator does meanwhile.
 	profilePinConditionFormat = "the admission policy that pins the %s profile is not in force: %s; %s"
-	profilePinSuspendedFormat = "its built-in schedule(s) %s are suspended"
-	profilePinRoutesOff       = "the credential broker's sa-role-watch and upgrade-readiness watch routes are off"
-	profilePinPartSeparator   = "; "
-	profilePinNameSeparator   = ", "
-	harnessImageField         = "harness"
-	personaImageField         = "persona"
+	profilePinSuspendedFormat = "its built-in schedule(s) %s are suspended, and no AgentSchedule on it runs"
+	profilePinNoneRuns        = "no AgentSchedule on it runs"
+	// profilePinScheduleRefusedFormat is an AgentSchedule's Accepted
+	// message while its profile's pin is expected and not in force.
+	profilePinScheduleRefusedFormat = "the admission policy %s that pins the %s AgentProfile is not in force, so no scheduled run or run-now of this schedule runs; the operator looks again every 2 minutes"
+	profilePinRoutesOff             = "the credential broker's sa-role-watch and upgrade-readiness watch routes are off"
+	profilePinPartSeparator         = "; "
+	profilePinNameSeparator         = ", "
 )
 
 // `get` on the two pins' admission policies and bindings, by name: the reads
-// of readProfilePin. No list, watch or write.
+// of profilePinChecker. No list, watch or write. The dry-run patch of the
+// pinned AgentProfile takes the role's existing patch on agentprofiles.
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=kube-agents-helpers-script-paths,verbs=get
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=kube-agents-fleet-audit-shape,verbs=get
-
-// profilePinImageSuffixPattern is profilePinImageSuffix compiled: CEL's
-// matches() and Go's regexp both take RE2.
-var profilePinImageSuffixPattern = regexp.MustCompile(profilePinImageSuffix)
 
 // helperRoutesEnv is the broker's helper route switches.
 var helperRoutesEnv = []string{helperRoutesSaRoleWatchEnv, helperRoutesUpgradeReadinessEnv}
@@ -159,22 +175,50 @@ type profilePin struct {
 	// policy names the admission policy and its binding.
 	policy string
 	// expectedEnv is the chart's entry of spec.deployment.env that says the
-	// policy ships with the release.
+	// policy ships with the release, or "" for a pin with none.
 	expectedEnv string
+	// expectedByRoutes: the pin is expected while spec.deployment.env names a
+	// helper route switch (helperRoutesRequested).
+	expectedByRoutes bool
+	// liveMatch is why the live profile fails the pin's own checks, or "";
+	// nil for a pin whose live check is the dry-run alone.
+	liveMatch func(profile *agentv1alpha1.AgentProfile) string
 }
 
 var (
-	helpersProfilePin    = profilePin{profile: helpersProfileName, policy: helpersProfilePinPolicyName, expectedEnv: helpersProfilePinExpectedEnv}
+	helpersProfilePin    = profilePin{profile: helpersProfileName, policy: helpersProfilePinPolicyName, expectedByRoutes: true, liveMatch: helpersProfileLiveMatch}
 	fleetAuditProfilePin = profilePin{profile: fleetAuditProfileName, policy: fleetAuditProfilePinPolicyName, expectedEnv: fleetAuditProfilePinExpectedEnv}
 )
 
-// scheduleProfilePins are the pins that gate built-in schedules: a row on
-// one of these profiles is rendered suspended while its pin is expected and
-// not in force.
+// scheduleProfilePins are the pins whose built-in rows render suspended
+// while the pin is expected and not in force. The helpers profile's
+// sa-role-watch row renders by its own rule (saRoleWatchVerdict).
 var scheduleProfilePins = []profilePin{fleetAuditProfilePin}
 
+// fireTimeProfilePins are the pins that gate AgentSchedules at fire time:
+// while one is expected and not in force, no AgentSchedule whose
+// spec.profileRef names its profile runs (scheduleProfilePinRefusal).
+var fireTimeProfilePins = []profilePin{fleetAuditProfilePin, helpersProfilePin}
+
+// helpersProfileLiveMatch is the helpers pin's live check: the pins
+// saRoleWatchPinFailures checks, against the repositories the chart sets in
+// helpersImageRepositoriesEnv.
+func helpersProfileLiveMatch(profile *agentv1alpha1.AgentProfile) string {
+	harness, persona, set, ok := helpersImageRepositories()
+	switch {
+	case !set:
+		return fmt.Sprintf(profilePinNoRepositories, profile.Name)
+	case !ok:
+		return fmt.Sprintf(profilePinBadRepositories, profile.Name)
+	}
+	if failed := saRoleWatchPinFailures(profile, harness, persona); len(failed) > 0 {
+		return fmt.Sprintf(profilePinFailsPinsFormat, profile.Name, strings.Join(failed, profilePinPartSeparator))
+	}
+	return ""
+}
+
 // profilePinExpectedEnvNames are the chart's entries that say a pin ships.
-var profilePinExpectedEnvNames = []string{helpersProfilePinExpectedEnv, fleetAuditProfilePinExpectedEnv}
+var profilePinExpectedEnvNames = []string{fleetAuditProfilePinExpectedEnv}
 
 // literalDeploymentEnv is the literal value of spec.deployment.env's entry
 // named name, and whether there is one. An entry with a valueFrom is none.
@@ -190,10 +234,17 @@ func literalDeploymentEnv(agent *agentv1alpha1.PlatformAgent, name string) (stri
 	return "", false
 }
 
-// profilePinExpected reports whether the chart says the pin ships with the
-// release: spec.deployment.env carries the pin's entry, set to
-// profilePinExpectedValue.
+// profilePinExpected reports whether the pin is expected: for a pin with an
+// entry, spec.deployment.env carries it set to profilePinExpectedValue (the
+// chart says the policy ships); for the helpers pin, spec.deployment.env
+// names a helper route switch.
 func profilePinExpected(agent *agentv1alpha1.PlatformAgent, pin profilePin) bool {
+	if pin.expectedByRoutes {
+		return helperRoutesRequested(agent)
+	}
+	if pin.expectedEnv == "" {
+		return false
+	}
 	value, ok := literalDeploymentEnv(agent, pin.expectedEnv)
 	return ok && value == profilePinExpectedValue
 }
@@ -240,72 +291,121 @@ func (p profilePinRead) reportable() bool {
 	return p.checked && p.notInForce != "" && !p.noProfile
 }
 
-// readProfilePin reads the pin's policy and binding by name, with no cache,
-// and the pinned AgentProfile, and says whether the pin is in force for the
-// PlatformAgent. Not in the cluster, a kind the API server does not serve, a
-// read the role refuses and a policy or binding that is not as the chart
-// renders it are not in force. Any other failed read says nothing either way
-// and comes back as err.
-func (r *PlatformAgentReconciler) readProfilePin(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pin profilePin) (profilePinRead, error) {
-	reader := r.a2aReader()
+// profilePinChecker reads whether a pin is in force. The PlatformAgent pass
+// and the AgentSchedule pass share it.
+type profilePinChecker struct {
+	// policies reads the policy and the binding: uncached, since the role
+	// may get them by name and nothing more.
+	policies client.Reader
+	// profiles reads the pinned AgentProfile and sends the dry-run patch on
+	// it.
+	profiles client.Client
+	// profilesUnreadable is the role refusing to read AgentProfiles.
+	profilesUnreadable bool
+}
+
+// profilePinChecker is the reconciler's checker.
+func (r *PlatformAgentReconciler) profilePinChecker() profilePinChecker {
+	return profilePinChecker{policies: r.a2aReader(), profiles: r.Client, profilesUnreadable: r.agentProfilesUnreadable}
+}
+
+// readProfilePin is the reconciler's reading of the pin for the
+// PlatformAgent (profilePinChecker.read).
+func (r *PlatformAgentReconciler) readProfilePin(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pin profilePin) profilePinRead {
+	return r.profilePinChecker().read(ctx, agent.Namespace, pin)
+}
+
+// read reads the pin's policy and binding by name, with no cache, and the
+// pinned AgentProfile in namespace, and says whether the pin is in force: the
+// policy and binding as the chart renders them, the live profile passing the
+// pin's own checks (liveMatch), and a server-side dry-run of the empty merge
+// patch on the live profile admitted. Anything else is not in force, with the
+// reason: an object not in the cluster, a kind the API server does not serve,
+// a read the role refuses, any other failed read, and a dry-run refused or
+// failed.
+func (c profilePinChecker) read(ctx context.Context, namespace string, pin profilePin) profilePinRead {
 	var policy admissionregistrationv1.ValidatingAdmissionPolicy
-	if read, err := profilePinGet(ctx, reader, profilePinPolicyKind, pin.policy, &policy); read != nil || err != nil {
-		return profilePinValue(read), err
+	if read := profilePinGet(ctx, c.policies, profilePinPolicyKind, pin.policy, &policy); read != nil {
+		return *read
 	}
 	var binding admissionregistrationv1.ValidatingAdmissionPolicyBinding
-	if read, err := profilePinGet(ctx, reader, profilePinBindingKind, pin.policy, &binding); read != nil || err != nil {
-		return profilePinValue(read), err
+	if read := profilePinGet(ctx, c.policies, profilePinBindingKind, pin.policy, &binding); read != nil {
+		return *read
 	}
-	if why := profilePinPolicyLoosened(&policy, pin, agent.Namespace); why != "" {
-		return profilePinRead{checked: true, notInForce: fmt.Sprintf(profilePinNotAsRendered, profilePinPolicyKind, pin.policy, why)}, nil
+	if why := profilePinPolicyLoosened(&policy, pin, namespace); why != "" {
+		return profilePinNotInForce(fmt.Sprintf(profilePinNotAsRendered, profilePinPolicyKind, pin.policy, why))
 	}
-	if why := profilePinBindingLoosened(&binding, pin, agent.Namespace); why != "" {
-		return profilePinRead{checked: true, notInForce: fmt.Sprintf(profilePinNotAsRendered, profilePinBindingKind, pin.policy, why)}, nil
+	if why := profilePinBindingLoosened(&binding, pin, namespace); why != "" {
+		return profilePinNotInForce(fmt.Sprintf(profilePinNotAsRendered, profilePinBindingKind, pin.policy, why))
 	}
-	if r.agentProfilesUnreadable {
-		return profilePinRead{checked: true, notInForce: profilePinProfilesUnreadable}, nil
+	if c.profilesUnreadable {
+		return profilePinNotInForce(profilePinProfilesUnreadable)
 	}
 	var profile agentv1alpha1.AgentProfile
-	err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: pin.profile}, &profile)
+	err := c.profiles.Get(ctx, client.ObjectKey{Namespace: namespace, Name: pin.profile}, &profile)
 	switch {
 	case err == nil:
 	case apierrors.IsNotFound(err):
-		return profilePinRead{checked: true, noProfile: true, notInForce: fmt.Sprintf(profilePinNotInClusterFormat, profilePinAgentProfileKind, pin.profile)}, nil
+		return profilePinRead{checked: true, noProfile: true, notInForce: fmt.Sprintf(profilePinNotInClusterFormat, profilePinAgentProfileKind, pin.profile)}
 	case apierrors.IsForbidden(err), apimeta.IsNoMatchError(err):
-		return profilePinRead{checked: true, notInForce: profilePinProfilesUnreadable}, nil
+		return profilePinNotInForce(profilePinProfilesUnreadable)
 	default:
-		return profilePinRead{}, fmt.Errorf(profilePinReadFailedFormat, profilePinAgentProfileKind, pin.profile, err)
+		return profilePinNotInForce(fmt.Sprintf(profilePinReadFailedFormat, profilePinAgentProfileKind, pin.profile, err))
 	}
-	if why := profilePinImagesOutside(&policy, &profile); why != "" {
-		return profilePinRead{checked: true, notInForce: why}, nil
+	if profile.DeletionTimestamp != nil {
+		return profilePinRead{checked: true, noProfile: true, notInForce: fmt.Sprintf(profilePinNotInClusterFormat, profilePinAgentProfileKind, pin.profile)}
 	}
-	return profilePinRead{checked: true}, nil
+	if pin.liveMatch != nil {
+		if why := pin.liveMatch(&profile); why != "" {
+			return profilePinNotInForce(why)
+		}
+	}
+	if why := c.dryRunRefused(ctx, &profile); why != "" {
+		return profilePinNotInForce(why)
+	}
+	return profilePinRead{checked: true}
+}
+
+// dryRunRefused sends a server-side dry-run of profilePinDryRunPatch on the
+// live profile and is why it was not admitted, or "". The API server runs
+// the profile's admission policies on it as on any update, so a stored
+// profile the policy would refuse (written while the policy was absent) is
+// refused here (TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest).
+func (c profilePinChecker) dryRunRefused(ctx context.Context, profile *agentv1alpha1.AgentProfile) string {
+	probe := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Namespace: profile.Namespace, Name: profile.Name}}
+	err := c.profiles.Patch(ctx, probe, client.RawPatch(types.MergePatchType, []byte(profilePinDryRunPatch)), client.DryRunAll)
+	switch {
+	case err == nil:
+		return ""
+	case apierrors.IsForbidden(err), apierrors.IsInvalid(err):
+		return fmt.Sprintf(profilePinDryRunRefused, profile.Name, err)
+	}
+	return fmt.Sprintf(profilePinDryRunFailed, profile.Name, err)
+}
+
+// profilePinNotInForce is a reading of a pin not in force, for why.
+func profilePinNotInForce(why string) profilePinRead {
+	return profilePinRead{checked: true, notInForce: why}
 }
 
 // profilePinGet reads one object of a pin by name. It returns the reading
-// for an object that is not in the cluster or that the role can't read, an
-// error for any other failed read, and neither for a read that worked.
-func profilePinGet(ctx context.Context, reader client.Reader, kind, name string, obj client.Object) (*profilePinRead, error) {
+// for a read that failed, and nil for a read that worked.
+func profilePinGet(ctx context.Context, reader client.Reader, kind, name string, obj client.Object) *profilePinRead {
 	err := reader.Get(ctx, types.NamespacedName{Name: name}, obj)
+	var read profilePinRead
 	switch {
 	case err == nil:
-		return nil, nil
+		return nil
 	case apierrors.IsNotFound(err), apimeta.IsNoMatchError(err):
 		// An API server that does not serve the kind (Kubernetes 1.29,
 		// where the chart renders no policy) has no such object.
-		return &profilePinRead{checked: true, notInForce: fmt.Sprintf(profilePinNotInClusterFormat, kind, name)}, nil
+		read = profilePinNotInForce(fmt.Sprintf(profilePinNotInClusterFormat, kind, name))
 	case apierrors.IsForbidden(err):
-		return &profilePinRead{checked: true, notInForce: fmt.Sprintf(profilePinNoGetGrantFormat, kind, name)}, nil
+		read = profilePinNotInForce(fmt.Sprintf(profilePinNoGetGrantFormat, kind, name))
+	default:
+		read = profilePinNotInForce(fmt.Sprintf(profilePinReadFailedFormat, kind, name, err))
 	}
-	return nil, fmt.Errorf(profilePinReadFailedFormat, kind, name, err)
-}
-
-// profilePinValue is read, or the zero reading for nil.
-func profilePinValue(read *profilePinRead) profilePinRead {
-	if read == nil {
-		return profilePinRead{}
-	}
-	return *read
+	return &read
 }
 
 // profilePinMatchConditions is the chart's match conditions of the pin's
@@ -381,48 +481,6 @@ func profilePinBindingLoosened(binding *admissionregistrationv1.ValidatingAdmiss
 	return ""
 }
 
-// profilePinRepository is the string that the policy's variable name holds:
-// the chart renders it as a JSON string literal, which CEL reads as the same
-// string.
-func profilePinRepository(policy *admissionregistrationv1.ValidatingAdmissionPolicy, name string) (string, bool) {
-	for _, v := range policy.Spec.Variables {
-		if v.Name != name {
-			continue
-		}
-		var repository string
-		if err := json.Unmarshal([]byte(strings.TrimSpace(v.Expression)), &repository); err != nil || repository == "" {
-			return "", false
-		}
-		return repository, true
-	}
-	return "", false
-}
-
-// inPinnedRepository is the policy's image rule: image is repository
-// followed by a tag, a sha256 digest, or a tag and then a digest.
-func inPinnedRepository(image, repository string) bool {
-	return len(image) > len(repository) && strings.HasPrefix(image, repository) &&
-		profilePinImageSuffixPattern.MatchString(image[len(repository):])
-}
-
-// profilePinImagesOutside is why profile's live harness or persona image is
-// outside the repository the policy names for it, or "".
-func profilePinImagesOutside(policy *admissionregistrationv1.ValidatingAdmissionPolicy, profile *agentv1alpha1.AgentProfile) string {
-	for _, image := range []struct{ field, variable, value string }{
-		{harnessImageField, profilePinHarnessRepositoryName, profile.Spec.Harness.Image},
-		{personaImageField, profilePinPersonaRepositoryName, profile.Spec.Persona.Image},
-	} {
-		repository, ok := profilePinRepository(policy, image.variable)
-		if !ok {
-			return fmt.Sprintf(profilePinNotAsRendered, profilePinPolicyKind, policy.Name, fmt.Sprintf(profilePinRepositoryFormat, image.variable))
-		}
-		if !inPinnedRepository(image.value, repository) {
-			return fmt.Sprintf(profilePinImageOutsideFormat, image.field, image.value, profile.Name, repository)
-		}
-	}
-	return ""
-}
-
 // admissionMatchesEveryWrite is whether mc matches every CREATE and UPDATE of
 // resource in the operator's group, at every version and by any name, in
 // namespace, and excludes none.
@@ -443,12 +501,23 @@ func admissionMatchesEveryWrite(mc *admissionregistrationv1.MatchResources, name
 
 // helpersPinForBroker is the pass's reading of the helpers pin for the
 // broker's env: read only while spec.deployment.env names a helper route
-// switch, and the zero reading otherwise.
-func (r *PlatformAgentReconciler) helpersPinForBroker(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (profilePinRead, error) {
+// switch, and the zero reading, not in force, otherwise.
+func (r *PlatformAgentReconciler) helpersPinForBroker(ctx context.Context, agent *agentv1alpha1.PlatformAgent) profilePinRead {
 	if !helperRoutesRequested(agent) {
-		return profilePinRead{}, nil
+		return profilePinRead{}
 	}
 	return r.readProfilePin(ctx, agent, helpersProfilePin)
+}
+
+// helpersPinRecheck is how soon the PlatformAgent pass looks at the helpers
+// pin again: profilePinRetry while spec.deployment.env names a helper route
+// switch, in force or not, and zero otherwise. Nothing watches the policy or
+// its binding.
+func helpersPinRecheck(agent *agentv1alpha1.PlatformAgent) time.Duration {
+	if helperRoutesRequested(agent) {
+		return profilePinRetry
+	}
+	return 0
 }
 
 // helpersPinReadKey carries the broker step's reading of the helpers pin on
@@ -472,6 +541,9 @@ func helpersPinReadFrom(ctx context.Context) profilePinRead {
 type profilePinProblems struct {
 	// parts is the condition's text for each pin not in force.
 	parts []string
+	// recheck: a pin the pass read is one it looks at again in
+	// profilePinRetry, in force or not.
+	recheck bool
 }
 
 // any reports whether there is anything to say.
@@ -480,9 +552,10 @@ func (p profilePinProblems) any() bool {
 }
 
 // requeue is how soon the pass looks again for the pins: profilePinRetry
-// while one is not in force, zero otherwise.
+// while one is not in force or a pin the pass read is rechecked, zero
+// otherwise.
 func (p profilePinProblems) requeue() time.Duration {
-	if p.any() {
+	if p.any() || p.recheck {
 		return profilePinRetry
 	}
 	return 0
@@ -520,38 +593,51 @@ func (p profilePinProblems) onto(agent *agentv1alpha1.PlatformAgent, condition *
 
 // rowsWithProfilePins is rows with PinNotInForce set on each row whose
 // profile's pin is expected (profilePinExpected) and not in force, and what
-// the condition says about them. A pin is read only when it is expected and a
-// row runs on its profile. rows is not changed.
-func (r *PlatformAgentReconciler) rowsWithProfilePins(ctx context.Context, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule) ([]builtinSchedule, profilePinProblems, error) {
+// the condition says about them. Each expected pin is read, whether or not a
+// row runs on its profile, and rechecked. rows is not changed.
+func (r *PlatformAgentReconciler) rowsWithProfilePins(ctx context.Context, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule) ([]builtinSchedule, profilePinProblems) {
 	var problems profilePinProblems
 	out := slices.Clone(rows)
 	for _, pin := range scheduleProfilePins {
 		if !profilePinExpected(agent, pin) {
 			continue
 		}
-		var on []int
-		for i, row := range out {
-			if row.Spec.ProfileRef.Name == pin.profile {
-				on = append(on, i)
-			}
-		}
-		if len(on) == 0 {
-			continue
-		}
-		read, err := r.readProfilePin(ctx, agent, pin)
-		if err != nil {
-			return nil, profilePinProblems{}, err
-		}
+		problems.recheck = true
+		read := r.readProfilePin(ctx, agent, pin)
 		if read.inForce() {
 			continue
 		}
-		names := make([]string, 0, len(on))
-		for _, i := range on {
-			out[i].PinNotInForce = true
-			names = append(names, out[i].Name)
+		var names []string
+		for i, row := range out {
+			if row.Spec.ProfileRef.Name == pin.profile {
+				out[i].PinNotInForce = true
+				names = append(names, row.Name)
+			}
 		}
-		p := fmt.Sprintf(profilePinConditionFormat, pin.profile, read.notInForce, fmt.Sprintf(profilePinSuspendedFormat, strings.Join(names, profilePinNameSeparator)))
-		problems.parts = append(problems.parts, p)
+		if !read.reportable() {
+			continue
+		}
+		what := profilePinNoneRuns
+		if len(names) > 0 {
+			what = fmt.Sprintf(profilePinSuspendedFormat, strings.Join(names, profilePinNameSeparator))
+		}
+		problems.parts = append(problems.parts, fmt.Sprintf(profilePinConditionFormat, pin.profile, read.notInForce, what))
 	}
-	return out, problems, nil
+	return out, problems
+}
+
+// scheduleProfilePinRefusal is why sched may not run at this pass, or "":
+// its spec.profileRef names a profile whose pin the PlatformAgent expects and
+// that is not in force. A profile not in the cluster is no refusal here: the
+// schedule's own checks refuse it for that.
+func scheduleProfilePinRefusal(ctx context.Context, checker profilePinChecker, agent *agentv1alpha1.PlatformAgent, sched *agentv1alpha1.AgentSchedule) string {
+	for _, pin := range fireTimeProfilePins {
+		if sched.Spec.ProfileRef.Name != pin.profile || !profilePinExpected(agent, pin) {
+			continue
+		}
+		if read := checker.read(ctx, agent.Namespace, pin); !read.inForce() && !read.noProfile {
+			return fmt.Sprintf(profilePinScheduleRefusedFormat, pin.policy, pin.profile)
+		}
+	}
+	return ""
 }

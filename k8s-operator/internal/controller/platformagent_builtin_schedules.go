@@ -87,8 +87,9 @@ type builtinSchedule struct {
 	// PinNotInForce marks a row whose profile's admission policy is expected
 	// and not in force at this pass (rowsWithProfilePins): it renders
 	// suspended, whatever an override, spec.schedules.suspendAll or the row's
-	// default says, and its run-now is never set. Set by the pass, never in
-	// the table.
+	// default says; the AgentSchedule reconciler refuses its runs, run-now
+	// included, at fire time (scheduleProfilePinRefusal). Set by the pass,
+	// never in the table.
 	PinNotInForce bool
 	// SARoleWatchGate marks the sa-role-watch row, whose script the credential broker grants
 	// reads to: it renders only where saRoleWatchVerdict says so (the release namespace, a
@@ -390,12 +391,11 @@ func builtinSuspendAll(agent *agentv1alpha1.PlatformAgent) bool {
 	return agent.Spec.Schedules != nil && agent.Spec.Schedules.SuspendAll
 }
 
-// builtinRunNowSuspended reports a run-now-only built-in that an override suspends, or whose
-// profile's pin is not in force (PinNotInForce): the operator then never sets its run-now, so an
-// operator can stop it without a release.
+// builtinRunNowSuspended reports a run-now-only built-in that an override suspends: the
+// operator then never sets its run-now, so an operator can stop it without a release.
 func builtinRunNowSuspended(agent *agentv1alpha1.PlatformAgent, row builtinSchedule) bool {
 	o, ok := overrideFor(agent, row.Name)
-	return row.RunNowOnly && (row.PinNotInForce || (ok && o.Suspend))
+	return row.RunNowOnly && ok && o.Suspend
 }
 
 // ownedBuiltinSchedule reports a schedule carrying the operator's marks for this PlatformAgent:
@@ -623,10 +623,8 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	rows = rowsWithUnattendedWrites(rows, writes)
 	// Each row on a profile whose pin is expected and not in force renders
 	// suspended.
-	rows, schedulePins, err := r.rowsWithProfilePins(ctx, agent, rows)
-	if err != nil {
-		return nil, 0, err
-	}
+	rows, schedulePins := r.rowsWithProfilePins(ctx, agent, rows)
+	pins.recheck = schedulePins.recheck
 	pins.parts = append(pins.parts, schedulePins.parts...)
 	requeue = minPositive(requeue, pins.requeue())
 	want := map[string]builtinSchedule{}

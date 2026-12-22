@@ -137,9 +137,9 @@ operator-deployment.yaml sets HELPERS_PROFILE_IMAGE_REPOSITORIES on the operator
 under it. The broker serves its sa-role-watch and upgrade-readiness watch routes
 only with those variables, and the operator renders sa-role-watch-canary only
 with its own, so none of them is on where the profile they trust isn't pinned.
-platform-agent-cr.yaml also sets KUBEAGENTS_HELPERS_PROFILE_PIN_EXPECTED=1 under
-it, and the operator passes the two route variables to the broker only while
-the policy is in force.
+The operator passes the two route variables to the broker, and runs
+AgentSchedules on the helpers profile while they are set, only while the policy
+is in force.
 ```
 
 ## kube-agents.fleetAuditPinShips
@@ -152,7 +152,8 @@ policy (admissionPolicy.enabled, on Kubernetes >= 1.30), else "". The policy
 template renders under it, and platform-agent-cr.yaml sets
 KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED=1 on the PlatformAgent under it.
 While that entry is set and the policy is not in force, the operator renders
-the built-in schedules on the fleet-audit profile suspended.
+the built-in schedules on the fleet-audit profile suspended and runs no
+AgentSchedule on the profile.
 ```
 
 ## kube-agents.profilePinExpectedEnvNames
@@ -161,9 +162,10 @@ _before the define, above:_ `{{- define "kube-agents.profilePinExpectedEnvNames"
 
 ```text
 The PlatformAgent's spec.deployment.env names that say a profile's pin ships,
-as a JSON list: the helpers profile's first, the fleet-audit profile's second.
-platform-agent-cr.yaml sets each under its pin's guard and fails the render
-when platformAgent.deployment.env or operator.extraEnv names one.
+as a JSON list: today only the fleet-audit profile's (the helpers profile's pin
+is expected wherever the helper route switches are set). platform-agent-cr.yaml
+sets each under its pin's guard and fails the render when
+platformAgent.deployment.env or operator.extraEnv names one.
 ```
 
 ## kube-agents.thirdPartyImage

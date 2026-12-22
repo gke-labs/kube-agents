@@ -5093,7 +5093,9 @@ func buildAgentAPIAuthEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	// API-audience token, which the listener reads the JWKS with, are here.
 	envVars = append(envVars, auditReportStoreSidecarEnv(agent)...)
 	if agent.Spec.Deployment != nil {
-		envVars = mergeCredentialProxyEnv(envVars, agent.Spec.Deployment.Env)
+		// The helper route switches are the broker's alone: this container
+		// serves no helper route, so it never gets them.
+		envVars = mergeCredentialProxyEnv(envVars, withoutHelperRoutes(agent.Spec.Deployment.Env))
 	}
 	return envVars
 }
@@ -5634,10 +5636,9 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		credentialProxyScopeManagementProjectEnvVar,
 		// One that could set the hold file would lift an operator's hold.
 		credentialProxyHoldFileEnvVar,
-		// The chart's entries that say a profile's pin ships, which the
-		// operator alone reads (profilePinExpected); no broker-side container
-		// gets them.
-		helpersProfilePinExpectedEnv,
+		// The chart's entry that says the fleet-audit profile's pin ships,
+		// which the operator alone reads (profilePinExpected); no broker-side
+		// container gets it.
 		fleetAuditProfilePinExpectedEnv,
 		credentialProxyCuratorAudienceEnvVar,
 		credentialProxyCuratorCallersEnvVar,
