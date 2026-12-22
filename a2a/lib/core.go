@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/nats-io/nats.go"
 )
@@ -101,7 +100,7 @@ func (c *Client) resubscribeCore(cores []*coreSub, nc *nats.Conn) bool {
 		pending = failed
 		if len(pending) > 0 {
 			attempt++
-			time.Sleep(fullJitterBackoff(attempt))
+			c.sleepUnlessClosing(resubscribeBackoff(attempt))
 		}
 	}
 	return !nc.IsClosed()

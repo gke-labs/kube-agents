@@ -202,8 +202,11 @@ var (
 	streamWaitWarnEvery   = 10 * time.Minute
 	// bindBackoff spaces the first bind's attempts; a test may fix it.
 	bindBackoff = fullJitterBackoff
+	// resubscribeBackoff spaces a rebuild's re-subscribe retries; a test may fix it.
+	resubscribeBackoff = fullJitterBackoff
 	// reconnectPoll paces Reconnect's wait for the rebuild to complete, and
-	// how often a rebuild waiting between dials checks for Close.
+	// how often a rebuild waiting between dials or re-subscribe attempts
+	// checks for Close.
 	reconnectPoll = 20 * time.Millisecond
 	// afterBind, when set, runs between a first-bind attempt succeeding and
 	// startWithRetry checking that it landed on the current connection, so a
@@ -714,8 +717,8 @@ func (c *Client) rebuild() {
 }
 
 // sleepUnlessClosing waits d, or less if Close is called meanwhile, so a
-// rebuild between refused dials doesn't outlive its client by up to the
-// refused cap.
+// rebuild waiting between dials or re-subscribe attempts doesn't outlive its
+// client.
 func (c *Client) sleepUnlessClosing(d time.Duration) {
 	end := time.Now().Add(d)
 	for !c.closing.Load() {
@@ -768,7 +771,7 @@ func (c *Client) resubscribe(subs []*durableSub, js jetstream.JetStream, nc *nat
 		}
 		pending = failed
 		attempt++
-		time.Sleep(fullJitterBackoff(attempt))
+		c.sleepUnlessClosing(resubscribeBackoff(attempt))
 	}
 	return !nc.IsClosed()
 }
