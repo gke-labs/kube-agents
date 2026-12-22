@@ -1138,8 +1138,8 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 // Unknown false says the gateway read a listing and nothing was admitted.
 //
 // The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
-// (worker-adapter/declaredfiles.go); fleet_waste.py's merge reads it
-// (--cluster-set), the other merges in later steps.
+// (worker-adapter/declaredfiles.go). The one reader today is fleet_waste.py's
+// merge (--merge-records with --cluster-set); no other merge reads the file.
 type ScopeClusterSet struct {
 	Unknown    bool                     `json:"unknown,omitempty"`
 	Projects   []ScopeClusterSetProject `json:"projects"`
