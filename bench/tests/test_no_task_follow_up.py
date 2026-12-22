@@ -204,9 +204,9 @@ class _OfflineTask(inject.InjectTask):
         return inject.Probe(grace_seconds=1.0)
 
 
-def _follow_up_through_the_door(monkeypatch, entries: list[dict]) -> AgentResult:
+def _follow_up_through_the_door(monkeypatch, entries: list[dict], **body) -> AgentResult:
     def request(url, timeout, token, payload=None):
-        return {"conversation": CONVERSATION, "refusal": inject.REFUSAL_NO_TASK, "note": "answered", "entries": entries}
+        return {"conversation": CONVERSATION, "refusal": inject.REFUSAL_NO_TASK, "note": "answered", "entries": entries, **body}
 
     monkeypatch.setenv("AGENT_TRANSPORT", "inject")
     monkeypatch.setenv("AGENT_INJECT_TOKEN", "tok")
@@ -234,6 +234,49 @@ def test_the_door_answers_entries_reach_the_follow_up_result(monkeypatch):
     assert got.metadata["outcome"] == inject.OUTCOME_NOT_ACCEPTED
     assert got.metadata["answer_texts"] == [COMMIT_LINE]
     assert got.metadata["settled_lines"] == [COMMIT_LINE]
+
+
+# A repeat of the message id answered from the first submission: the door
+# hands back every entry from the start of the conversation, here an old
+# settled confirm (edit and post) and a confirm refusal from earlier turns.
+WHOLE_TRANSCRIPT = [
+    {"seq": 1, "kind": inject.ENTRY_EDIT, "text": COMMIT_LINE},
+    {"seq": 2, "kind": inject.ENTRY_POST, "text": COMMIT_LINE},
+    {"seq": 3, "kind": inject.ENTRY_POST, "text": GONE},
+]
+DEDUPLICATED = {
+    "in-memory": {"deduplicated": True},
+    "durable-matched": {"note": inject.INJECT_MATCHED_NOTE + "answered with the task it started, and nothing was started for this one"},
+}
+
+
+@pytest.mark.parametrize("body", list(DEDUPLICATED.values()), ids=list(DEDUPLICATED))
+def test_a_deduplicated_answer_keeps_no_entries_as_its_answer(monkeypatch, body):
+    got = _follow_up_through_the_door(monkeypatch, WHOLE_TRANSCRIPT, **body)
+    assert got.metadata["answer_texts"] == [] and got.metadata["settled_lines"] == []
+    assert got.metadata["deduplicated_answer"] is True
+
+
+@pytest.mark.parametrize("body", list(DEDUPLICATED.values()), ids=list(DEDUPLICATED))
+def test_a_deduplicated_no_task_answer_is_retried_then_infrastructure_never_answered(monkeypatch, body):
+    """The whole transcript must never grade a typed confirm: even with a confirm line and an
+    old edit-and-post pair in it, a deduplicated answer is retried, then infrastructure."""
+    door = _follow_up_through_the_door(monkeypatch, WHOLE_TRANSCRIPT, **body)
+    _assert_retried_then_infra(*_send(monkeypatch, [door]))
+
+
+def test_the_harness_does_not_answer_from_a_deduplicated_answer_even_with_texts(monkeypatch):
+    """The second guard: a deduplicated answer that still carries texts is not classified."""
+    answer = _no_task(GONE, settled=(COMMIT_LINE,))
+    answer.metadata["deduplicated_answer"] = True
+    _assert_retried_then_infra(*_send(monkeypatch, [answer]))
+
+
+def test_the_matched_note_is_the_gateways():
+    source = (GATEWAY / "inject_recovery.go").read_text(encoding="utf-8")
+    found = re.search(r'const injectMatchedNote = "([^"]*)"', source)
+    assert found, "injectMatchedNote is gone from inject_recovery.go"
+    assert found.group(1) == inject.INJECT_MATCHED_NOTE
 
 
 # --- the gateway's texts ---------------------------------------------------

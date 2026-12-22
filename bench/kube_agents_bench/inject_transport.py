@@ -69,6 +69,7 @@ __all__ = [
     "CANCEL_SUFFIX",
     "DEFAULT_AUTHOR",
     "ENTRY_EDIT",
+    "INJECT_MATCHED_NOTE",
     "ENTRY_POST",
     "ENTRY_TASK",
     "ENTRY_TERMINAL",
@@ -671,6 +672,11 @@ REFUSAL_NO_ANSWER = "no-answer"
 REFUSAL_QUEUED = "queued"
 # The cancel route's own: the turn ended without a cancel reaching the bus.
 REFUSAL_NO_CANCEL = "cancel-not-published"
+# The start of the note the door gives a message id it already accepted on the
+# conversation, when it answers from its durable record (``injectMatchedNote``
+# in ``a2a/gateway/inject_recovery.go``). Such an answer is deduplicated: see
+# ``InjectTask.deduplicated``. A test holds this to the Go source.
+INJECT_MATCHED_NOTE = "this message id was already accepted on this conversation; "
 
 # The gateway's acknowledgements of a steer it sent onto a running task
 # (``ackSteerQueued``, ``ackSteerSession`` and ``steerNoFirstEventAck`` in
@@ -2109,6 +2115,10 @@ class InjectTask:
         # The entries of the door's answer to the POST. For a turn that
         # started no task, the gateway's reply is in them.
         self.answer_entries: list[dict[str, Any]] = []
+        # Whether the door answered this POST as a repeat of a message id it
+        # already had (``deduplicated``, or its durable "already accepted"
+        # note); answer_entries is then empty.
+        self.deduplicated = False
         # The conversation's session record (its contextId) as the last read
         # the door answered reported it, kept across a transport failure so a
         # caller that has to clean up after the turn still knows its session.
@@ -2256,7 +2266,15 @@ class InjectTask:
         self.note = str(body.get("note") or "")
         self.refusal = str(body.get("refusal") or "")
         self.task_id = str(body.get("taskId") or "")
-        self.answer_entries = [entry for entry in body.get("entries") or [] if isinstance(entry, dict)]
+        # A deduplicated answer (the door answering a repeat of a message id
+        # from the first submission, in memory or from its durable record)
+        # carries the whole transcript, every entry from the start, not this
+        # turn's answer. Its entries say nothing about what this message got,
+        # so none are kept as its answer.
+        self.deduplicated = bool(body.get("deduplicated")) or self.note.startswith(INJECT_MATCHED_NOTE)
+        self.answer_entries = (
+            [] if self.deduplicated else [entry for entry in body.get("entries") or [] if isinstance(entry, dict)]
+        )
         if self.refusal == REFUSAL_QUEUED:
             seqs, notice = [], ""
             for entry in body.get("entries") or []:

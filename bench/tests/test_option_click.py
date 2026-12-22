@@ -327,8 +327,8 @@ def test_the_refusal_notice_is_the_gateways():
 
 
 def test_the_steer_acknowledgements_are_the_gateways():
-    """Shared with the harness's follow-up turns (inject_transport.STEER_ACKS); the
-    no-first-event ack is a format string, matched by its text before the task id."""
+    """inject_transport.STEER_ACKS, which option_click uses; the no-first-event ack is
+    a format string, matched by its text before the task id."""
     assert option_click.STEER_ACKS == (
         _go_string("gateway.go", "ackSteerQueued"),
         _go_string("gateway.go", "ackSteerSession"),

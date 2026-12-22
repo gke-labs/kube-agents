@@ -557,6 +557,7 @@ _PUSHED_REPLY_RETRY_SECONDS = 10.0
 _ANSWER_TEXTS_KEY = "answer_texts"
 _REFUSAL_ERROR_KEY = "refusal_error"
 _SETTLED_LINES_KEY = "settled_lines"
+_DEDUPLICATED_KEY = "deduplicated_answer"
 # The words of a follow-up message's failure texts: what the message is, and
 # the turn whose record the relay holds while it absorbs the message.
 _MESSAGE_REPLY = "reply"
@@ -7271,7 +7272,8 @@ class KubeAgentsHarness(AgentHarness):
                 and reply.metadata.get("refusal") == inject.REFUSAL_NO_TASK
             )
             texts = [t for t in reply.metadata.get(_ANSWER_TEXTS_KEY) or [] if t]
-            if no_task and inject.is_gateway_answer(texts, reply.metadata.get(_SETTLED_LINES_KEY)):
+            deduplicated = bool(reply.metadata.get(_DEDUPLICATED_KEY))
+            if no_task and not deduplicated and inject.is_gateway_answer(texts, reply.metadata.get(_SETTLED_LINES_KEY)):
                 # One of the gateway's known answers to the message itself,
                 # without a task: a typed confirm's outcome line or refusal.
                 # That answer is the turn's: it is never retried, and never
@@ -7279,8 +7281,10 @@ class KubeAgentsHarness(AgentHarness):
                 return self._answered_without_task(reply, conversation, texts), None
             # Any other no-task answer (a steer the relay absorbed, a notice
             # that a task is still running, a transient "not started"
-            # refusal, or entries with no text) is sent again under a fresh
-            # id, and after the attempts it is infrastructure, as before.
+            # refusal, entries with no text, or a deduplicated answer, whose
+            # entries are the whole transcript rather than this message's)
+            # is sent again under a fresh id, and after the attempts it is
+            # infrastructure, as before.
             absorbed = no_task
             if not absorbed:
                 break
@@ -7326,6 +7330,7 @@ class KubeAgentsHarness(AgentHarness):
         note = "\n\n".join(inject.distinct(texts))
         refusal_error = reply.metadata.pop(_REFUSAL_ERROR_KEY, None)
         reply.metadata.pop(_SETTLED_LINES_KEY, None)
+        reply.metadata.pop(_DEDUPLICATED_KEY, None)
         reply.errors = [e for e in reply.errors if e != refusal_error]
         reply.output = note
         # It ran no task: no terminal state and no session pod, set rather
@@ -8423,6 +8428,7 @@ class KubeAgentsHarness(AgentHarness):
                     # answered itself, and retries any other no-task answer.
                     result.metadata[_ANSWER_TEXTS_KEY] = inject.distinct(inject.shown_texts(task.answer_entries))
                     result.metadata[_SETTLED_LINES_KEY] = inject.settled_lines(task.answer_entries)
+                    result.metadata[_DEDUPLICATED_KEY] = bool(getattr(task, "deduplicated", False))
                     refusal_error = f"{task.refusal_text}, on {exchange.conversation}: {task.note}"
                     result.metadata[_REFUSAL_ERROR_KEY] = refusal_error
                     result.errors.append(refusal_error)
