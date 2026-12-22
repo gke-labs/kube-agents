@@ -62,9 +62,9 @@ type pinEnvtestStep struct {
 // exists: no policy; the policy with no binding; a binding that warns only; a
 // binding that denies, with the live image outside the repository (imageWhy
 // names why that is not in force); the image moved into it; the policy's
-// image rule edited; the rule restored; the operator's repositoriesEnv unset;
+// image rule edited; the rule restored; the operator's pin document unset;
 // it set again; the policy deleted while in force.
-func pinEnvtestSteps(ctx context.Context, admin client.Client, policyFile string, profile *agentv1alpha1.AgentProfile, inRepository, imageWhy, repositoriesEnv string) []pinEnvtestStep {
+func pinEnvtestSteps(ctx context.Context, admin client.Client, policyFile string, profile *agentv1alpha1.AgentProfile, inRepository, imageWhy string) []pinEnvtestStep {
 	policy, binding := (*admissionregistrationv1.ValidatingAdmissionPolicy)(nil), (*admissionregistrationv1.ValidatingAdmissionPolicyBinding)(nil)
 	must := func(t *testing.T, err error) {
 		t.Helper()
@@ -116,10 +116,10 @@ func pinEnvtestSteps(ctx context.Context, admin client.Client, policyFile string
 		{name: "the image rule restored", change: func(t *testing.T) {
 			setRule(t, "true", profilePinHarnessImageRule)
 		}},
-		{name: "the operator's repositories env unset", change: func(t *testing.T) {
-			t.Setenv(repositoriesEnv, "")
-		}, why: repositoriesEnv + " is unset"},
-		{name: "the operator's repositories env set again", change: func(t *testing.T) {
+		{name: "the operator's pin document unset", change: func(t *testing.T) {
+			t.Setenv(profilePinsEnv, "")
+		}, why: profilePinNoDocument},
+		{name: "the operator's pin document set again", change: func(t *testing.T) {
 			pinRepositories(t)
 		}},
 		{name: "the policy deleted", change: func(t *testing.T) {
@@ -191,7 +191,7 @@ func TestTheHelperRoutesFollowTheHelpersPinEnvtest(t *testing.T) {
 	agent := pinTestAgent(pinRoutes()...)
 	r := &PlatformAgentReconciler{Client: admin, APIReader: admin, Scheme: scheme, Recorder: record.NewFakeRecorder(pinTestEventBuffer)}
 
-	for _, step := range pinEnvtestSteps(ctx, admin, helpersPinPolicyFile, profile, harness+":1.2.3", "images.harness", profilePinsEnv) {
+	for _, step := range pinEnvtestSteps(ctx, admin, helpersPinPolicyFile, profile, harness+":1.2.3", "images.harness") {
 		step.change(t)
 		want := 0
 		if step.why == "" {
@@ -231,8 +231,6 @@ func TestTheFleetAuditBuiltinsFollowTheirPinEnvtest(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: pinTestNS},
 		Spec: agentv1alpha1.PlatformAgentSpec{
 			Harness: &agentv1alpha1.HarnessSpec{ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster},
-			// The chart's entry: the fleet-audit pin ships with this release.
-			Deployment: &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{pinEnv(fleetAuditProfilePinExpectedEnv)}},
 		},
 	}
 	mustCreate(ctx, t, admin, agent)
@@ -242,7 +240,7 @@ func TestTheFleetAuditBuiltinsFollowTheirPinEnvtest(t *testing.T) {
 	clock := time.Now()
 	scheds, _ := pinScheduleReconciler(admin, &clock, pinRowFirst)
 
-	for _, step := range pinEnvtestSteps(ctx, admin, fleetAuditPinPolicyFile, profile, inRepository, "harness image", fleetAuditImageRepositoriesEnv) {
+	for _, step := range pinEnvtestSteps(ctx, admin, fleetAuditPinPolicyFile, profile, inRepository, "images.harness") {
 		step.change(t)
 		withheld := step.why != ""
 		pinEventually(t, step.name, func() (bool, string) {

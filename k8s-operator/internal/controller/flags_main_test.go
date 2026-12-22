@@ -32,6 +32,9 @@ func TestMain(m *testing.M) {
 	// an hour away) never undercuts the steady requeue the tests assert;
 	// a test about the compact's own clock sets it.
 	a2aKVCompactClock = func() time.Time { return time.Date(2026, 12, 1, 14, 0, 30, 0, time.UTC) }
+	// The chart's pin document with admission policies off
+	// (pinDocumentWithoutPolicies): a test of the pins sets its own.
+	_ = os.Setenv(profilePinsEnv, pinDocumentWithoutPolicies)
 	code := m.Run()
 	// The envtest pool's servers outlive the tests that used them; wait for
 	// them here. One that failed to stop fails the run, as it did when each

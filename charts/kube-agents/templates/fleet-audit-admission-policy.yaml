@@ -44,8 +44,8 @@ fleet_audit_policy_envtest_test.go runs rendered copies of this template
 (testdata/fleet-audit-profile-*.yaml), and tests/test_chart_fleet_audit_policy.py holds those
 copies equal to the render and the policy to the chart's fleet-audit profile.
 
-Rendered under kube-agents.fleetAuditPinShips, the one guard platform-agent-cr.yaml also sets
-KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED under: while that entry is set and this policy is
+Rendered under kube-agents.fleetAuditPinShips, the one guard the fleet-audit entry of
+kube-agents.profilePins takes its admissionPolicy from: while that is true and this policy is
 not in force, the operator renders the fleet-audit built-ins suspended and runs no AgentSchedule
 on the profile.
 

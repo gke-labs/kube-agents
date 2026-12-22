@@ -19,6 +19,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -98,7 +99,6 @@ func pinPolicyObjects(t *testing.T, path string) (*admissionregistrationv1.Valid
 	return policy, binding
 }
 
-
 // pinnedHelpersProfileFor is a helpers profile whose images are in the
 // repositories the rendered policy names, which pinRepositories gives the
 // operator too.
@@ -108,29 +108,104 @@ func pinnedHelpersProfileFor(t *testing.T) *agentv1alpha1.AgentProfile {
 	return pinnedHelpersProfile(helpersProfileName, harness+":1.2.3", persona+"@"+helpersTestDigest, saRoleWatchAt(helpersSaRoleWatchPath))
 }
 
-// pinRepositories sets helpersImageRepositoriesEnv and
-// fleetAuditImageRepositoriesEnv to the repositories the rendered helpers and
-// fleet-audit policies name, as the chart does.
-func pinRepositories(t *testing.T) {
+// pinDocumentEntries is the pin document as the chart writes it where both
+// policies render, with the repositories the rendered policies name: the
+// helpers entry and the fleet-audit entry, by profile.
+func pinDocumentEntries(t *testing.T) map[string]map[string]any {
 	t.Helper()
-	for _, c := range []struct {
-		pin  profilePin
-		file string
-	}{{helpersProfilePin, helpersPinPolicyFile}, {fleetAuditProfilePin, fleetAuditPinPolicyFile}} {
-		pin := c.pin
-		harness, persona := helpersPolicyRepositories(t, c.file)
-		t.Setenv(pin.repositoriesEnv, pinRepositoriesValue(pin, harness, persona))
+	helpersHarness, helpersPersona := helpersPolicyRepositories(t, helpersPinPolicyFile)
+	auditHarness, auditPersona := helpersPolicyRepositories(t, fleetAuditPinPolicyFile)
+	return map[string]map[string]any{
+		helpersProfileName: {
+			"admissionPolicy": true, "profileShips": true,
+			"images":      map[string]any{"harness": helpersHarness, "persona": helpersPersona},
+			"scriptsOnly": true, "tools": "none",
+			"scriptPaths": map[string]any{saRoleWatchScript: testSARoleWatchPath, upgradeReadinessWatchScriptForTest: "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"},
+		},
+		fleetAuditProfileName: {
+			"admissionPolicy": true,
+			"images":          map[string]any{"harness": auditHarness, "persona": auditPersona},
+		},
 	}
 }
 
-// pinRepositoriesValue is what the chart sets pin.repositoriesEnv to for
-// harness and persona: for helpers, the pin document with its helpers entry.
-func pinRepositoriesValue(pin profilePin, harness, persona string) string {
-	if pin.repositoriesEnv == profilePinsEnv {
-		return fmt.Sprintf(`{"helpers":{"admissionPolicy":true,"profileShips":true,"images":{"harness":%q,"persona":%q},"scriptsOnly":true,"tools":"none","scriptPaths":{"sa-role-watch":%q,"upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}}}`,
-			harness, persona, testSARoleWatchPath)
+// pinDocumentWithoutPolicies is the pin document a chart writes with
+// admission policies off: a fleet-audit entry whose admissionPolicy is false,
+// so schedules on the profile run as they would without the pin. TestMain
+// sets it as the package's default, so a test that isn't about the pins
+// doesn't meet them; a test about the document sets its own.
+const pinDocumentWithoutPolicies = `{"fleet-audit":{"admissionPolicy":false,"images":{"harness":"ghcr.io/gke-labs/kube-agents/a2a-worker","persona":"ghcr.io/gke-labs/kube-agents/persona-fleet-audit"}}}`
+
+// setPinDocument sets profilePinsEnv to entries, each edit applied first.
+func setPinDocument(t *testing.T, entries map[string]map[string]any, edits ...func(map[string]map[string]any)) {
+	t.Helper()
+	for _, edit := range edits {
+		edit(entries)
 	}
-	return `{"harness":"` + harness + `","persona":"` + persona + `"}`
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(profilePinsEnv, string(raw))
+}
+
+// pinRepositories sets profilePinsEnv to the chart's pin document
+// (pinDocumentEntries), each edit applied.
+func pinRepositories(t *testing.T, edits ...func(map[string]map[string]any)) {
+	t.Helper()
+	setPinDocument(t, pinDocumentEntries(t), edits...)
+}
+
+// pinImages is an edit of the pin document that sets profile's images.
+func pinImages(profile, harness, persona string) func(map[string]map[string]any) {
+	return func(e map[string]map[string]any) {
+		e[profile]["images"] = map[string]any{"harness": harness, "persona": persona}
+	}
+}
+
+// pinAdmissionPolicy is an edit of the pin document that sets profile's
+// admissionPolicy.
+func pinAdmissionPolicy(profile string, on bool) func(map[string]map[string]any) {
+	return func(e map[string]map[string]any) { e[profile]["admissionPolicy"] = on }
+}
+
+// withoutPinChecks removes profile's checks (profilePinChecks) for the test.
+func withoutPinChecks(t *testing.T, profile string) {
+	t.Helper()
+	check := profilePinChecks[profile]
+	delete(profilePinChecks, profile)
+	t.Cleanup(func() { profilePinChecks[profile] = check })
+}
+
+// pinDocumentCases are the pin document's own cases, for pin: each fails
+// closed but an unknown key and the other pin's entry gone.
+func pinDocumentCases(pin profilePin, other string) []pinCase {
+	return []pinCase{
+		{name: "no pin document", env: func(t *testing.T) { t.Setenv(profilePinsEnv, "") }, why: profilePinNoDocument},
+		{name: "a malformed pin document", env: func(t *testing.T) { t.Setenv(profilePinsEnv, "{") }, why: "the pin document is malformed"},
+		{name: "a null pin document", env: func(t *testing.T) { t.Setenv(profilePinsEnv, "null") }, why: "the pin document is malformed"},
+		{name: "no entry for the profile", env: func(t *testing.T) {
+			pinRepositories(t, func(e map[string]map[string]any) { delete(e, pin.profile) })
+		}, why: "no pins configured for profile " + pin.profile},
+		{name: "a null entry", env: func(t *testing.T) { t.Setenv(profilePinsEnv, `{"`+pin.profile+`":null}`) }, why: "no pins configured for profile " + pin.profile},
+		{name: "an entry that is not an object", env: func(t *testing.T) { t.Setenv(profilePinsEnv, `{"`+pin.profile+`":"on"}`) }, why: "the pins for profile " + pin.profile + " are malformed"},
+		{name: "an entry without admissionPolicy", env: func(t *testing.T) {
+			pinRepositories(t, func(e map[string]map[string]any) { delete(e[pin.profile], "admissionPolicy") })
+		}, why: "the pins for profile " + pin.profile + " are malformed"},
+		{name: "an entry without images", env: func(t *testing.T) {
+			pinRepositories(t, func(e map[string]map[string]any) { delete(e[pin.profile], "images") })
+		}, why: "the pins for profile " + pin.profile + " are malformed"},
+		{name: "a profile the operator has no checks for", env: func(t *testing.T) { withoutPinChecks(t, pin.profile) }, why: "the operator has no pin checks for profile " + pin.profile},
+		{name: "a key the operator doesn't know", env: func(t *testing.T) {
+			pinRepositories(t, func(e map[string]map[string]any) { e["another-profile"] = map[string]any{"anything": 1} })
+		}},
+		{name: "a field the operator doesn't know in the entry", env: func(t *testing.T) {
+			pinRepositories(t, func(e map[string]map[string]any) { e[pin.profile]["later"] = "x" })
+		}},
+		{name: "the other pin's entry gone", env: func(t *testing.T) {
+			pinRepositories(t, func(e map[string]map[string]any) { delete(e, other) })
+		}},
+	}
 }
 
 // pinTestAgent is a PlatformAgent in pinTestNS with env as spec.deployment.env.
@@ -140,10 +215,6 @@ func pinTestAgent(env ...corev1.EnvVar) *agentv1alpha1.PlatformAgent {
 		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: env}
 	}
 	return agent
-}
-
-func pinEnv(name string) corev1.EnvVar {
-	return corev1.EnvVar{Name: name, Value: profilePinExpectedValue}
 }
 
 // pinRoutes is spec.deployment.env's helper route switches, as the chart sets
@@ -362,10 +433,8 @@ func structuralPinCases(t *testing.T, pin profilePin, policyFile string) []pinCa
 			p.Spec.Variables = slices.DeleteFunc(p.Spec.Variables, func(v admissionregistrationv1.Variable) bool { return v.Name == profilePinHarnessRepositoryName })
 			return true
 		}, why: "its variable harnessRepository is not the one string"},
-		{name: "no repositories env", env: func(t *testing.T) { t.Setenv(pin.repositoriesEnv, "") }, why: pin.repositoriesEnv + " is unset"},
-		{name: "a repositories env the chart wouldn't write", env: func(t *testing.T) { t.Setenv(pin.repositoriesEnv, "{") }, why: pin.repositoriesEnv + " is not what the chart writes"},
-		{name: "a repositories env naming another repository", env: func(t *testing.T) {
-			t.Setenv(pin.repositoriesEnv, pinRepositoriesValue(pin, "registry.example/worker", "registry.example/persona"))
+		{name: "a pin document naming another repository", env: func(t *testing.T) {
+			pinRepositories(t, pinImages(pin.profile, "registry.example/worker", "registry.example/persona"))
 		}, why: "is not the one string"},
 		{name: "the live profile refused by a dry-run update", faults: pinFaults{dryRun: pinDryRunRefusal(pin.profile)}, why: "a server-side dry-run of an unchanged update of the AgentProfile " + pin.profile + " is refused"},
 		{name: "a dry-run update that fails otherwise", faults: pinFaults{dryRun: apierrors.NewServiceUnavailable("busy")}, why: "a server-side dry-run of an unchanged update of the AgentProfile " + pin.profile + " failed"},
@@ -436,7 +505,9 @@ func heldPartPinCases(pin profilePin) []pinCase {
 	}
 	for i, rule := range pin.policyCopy.validations {
 		cases = append(cases, pinCase{name: fmt.Sprintf("validation %d removed", i+1), policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
-			p.Spec.Validations = slices.DeleteFunc(p.Spec.Validations, func(v admissionregistrationv1.Validation) bool { return normalizeCEL(v.Expression) == normalizeCEL(rule) })
+			p.Spec.Validations = slices.DeleteFunc(p.Spec.Validations, func(v admissionregistrationv1.Validation) bool {
+				return normalizeCEL(v.Expression) == normalizeCEL(rule)
+			})
 			return true
 		}, why: fmt.Sprintf("it lacks validation %d of the %d", i+1, len(pin.policyCopy.validations))})
 	}
@@ -489,7 +560,7 @@ func runPinCases(t *testing.T, pin profilePin, policyFile string, profile func(t
 // against each pin the operator checks (helpersPinFailures); and with
 // the dry-run update refused or failed.
 func TestTheHelpersPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
-	cases := append(slices.Concat(structuralPinCases(t, helpersProfilePin, helpersPinPolicyFile), heldPartPinCases(helpersProfilePin)),
+	cases := append(slices.Concat(structuralPinCases(t, helpersProfilePin, helpersPinPolicyFile), heldPartPinCases(helpersProfilePin), pinDocumentCases(helpersProfilePin, fleetAuditProfileName)),
 		pinCase{name: "a harness image outside the repository", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Harness.Image = "registry.example/elsewhere:1"
 		}, why: "images.harness: \"registry.example/elsewhere:1\""},
@@ -505,29 +576,27 @@ func TestTheHelpersPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
 		pinCase{name: "a tool added", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
 		}, why: "tools: spec.tools has 1 entries"},
-		pinCase{name: "the other pin's repositories env unset", env: func(t *testing.T) { t.Setenv(fleetAuditImageRepositoriesEnv, "") }},
 	)
 	runPinCases(t, helpersProfilePin, helpersPinPolicyFile, pinnedHelpersProfileFor, cases)
 }
 
 // TestTheFleetAuditPinIsInForceOnlyAsTheChartRendersIt: the same for the
 // fleet-audit pin, whose live checks are its images against the repositories
-// in fleetAuditImageRepositoriesEnv and the dry-run update: a live profile
+// in its entry of the pin document and the dry-run update: a live profile
 // whose images are in place but which the policy refuses otherwise (a tool
 // added) is in force here unless the API server refuses the dry-run, which
 // the envtest shows it does.
 func TestTheFleetAuditPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
-	cases := append(slices.Concat(structuralPinCases(t, fleetAuditProfilePin, fleetAuditPinPolicyFile), heldPartPinCases(fleetAuditProfilePin)),
+	cases := append(slices.Concat(structuralPinCases(t, fleetAuditProfilePin, fleetAuditPinPolicyFile), heldPartPinCases(fleetAuditProfilePin), pinDocumentCases(fleetAuditProfilePin, helpersProfileName)),
 		pinCase{name: "a harness image outside the repository", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Harness.Image = "registry.example/elsewhere:1"
-		}, why: "harness image: \"registry.example/elsewhere:1\""},
+		}, why: "images.harness: \"registry.example/elsewhere:1\""},
 		pinCase{name: "a persona image beside the repository", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Persona.Image += "-other:1"
-		}, why: "persona image:"},
+		}, why: "images.persona:"},
 		pinCase{name: "a tool added, the dry-run refused", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
 		}, faults: pinFaults{dryRun: pinDryRunRefusal(fleetAuditProfileName)}, why: "is refused"},
-		pinCase{name: "the other pin's repositories env unset", env: func(t *testing.T) { t.Setenv(profilePinsEnv, "") }},
 	)
 	runPinCases(t, fleetAuditProfilePin, fleetAuditPinPolicyFile, func(t *testing.T) *agentv1alpha1.AgentProfile {
 		p := chartFleetAuditProfile(t, fleetAuditPinProfile)
@@ -584,9 +653,13 @@ func TestAPinReadThatCannotSeeTheObjects(t *testing.T) {
 		faults pinFaults
 		why    string
 	}{
-		"policy read refused":  {pinFaults{policyGet: func(client.Object) error { return apierrors.NewForbidden(gr, helpersProfilePinPolicyName, errors.New("no get grant")) }}, "lacks the get grant"},
-		"policy kind unserved": {pinFaults{policyGet: func(client.Object) error { return &apimeta.NoKindMatchError{GroupKind: schema.GroupKind{Group: admissionregistrationv1.GroupName, Kind: profilePinPolicyKind}} }}, "is not in the cluster"},
-		"policy read failed":   {pinFaults{policyGet: func(client.Object) error { return apierrors.NewServiceUnavailable("busy") }}, "could not read the ValidatingAdmissionPolicy"},
+		"policy read refused": {pinFaults{policyGet: func(client.Object) error {
+			return apierrors.NewForbidden(gr, helpersProfilePinPolicyName, errors.New("no get grant"))
+		}}, "lacks the get grant"},
+		"policy kind unserved": {pinFaults{policyGet: func(client.Object) error {
+			return &apimeta.NoKindMatchError{GroupKind: schema.GroupKind{Group: admissionregistrationv1.GroupName, Kind: profilePinPolicyKind}}
+		}}, "is not in the cluster"},
+		"policy read failed": {pinFaults{policyGet: func(client.Object) error { return apierrors.NewServiceUnavailable("busy") }}, "could not read the ValidatingAdmissionPolicy"},
 		"binding read failed": {pinFaults{policyGet: func(obj client.Object) error {
 			if _, ok := obj.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding); ok {
 				return apierrors.NewTimeoutError("slow", 1)
@@ -606,12 +679,13 @@ func TestAPinReadThatCannotSeeTheObjects(t *testing.T) {
 // The same reading gates the broker's helper route switches: they reach the
 // broker only while the pin is in force, and a pass that does not ask for
 // them reads nothing, changes nothing and doesn't look again. A pass that
-// asks for them looks again in profilePinRetry, in force or not. The
-// fleet-audit pin's expected entry never reaches a broker-side container.
+// asks for them looks again in profilePinRetry, in force or not. Where the
+// pin document says the helpers policy doesn't ship, they reach it as they
+// would without the pin.
 func TestTheHelperRoutesReachTheBrokerOnlyWhileTheHelpersPinIsInForce(t *testing.T) {
 	pinRepositories(t)
 	routes := pinRoutes()
-	requested := pinTestAgent(append(routes, pinEnv(fleetAuditProfilePinExpectedEnv))...)
+	requested := pinTestAgent(routes...)
 	inForce := credentialProxyProfileConfig{HelpersPin: profilePinRead{checked: true}}
 	notInForce := credentialProxyProfileConfig{HelpersPin: profilePinRead{checked: true, notInForce: "the binding is not in the cluster"}}
 	for name, c := range map[string]struct {
@@ -622,6 +696,8 @@ func TestTheHelperRoutesReachTheBrokerOnlyWhileTheHelpersPinIsInForce(t *testing
 		"requested, in force":     {requested, inForce, 1},
 		"requested, not in force": {requested, notInForce, 0},
 		"requested, not read":     {requested, credentialProxyProfileConfig{}, 0},
+		"requested, not expected": {requested, credentialProxyProfileConfig{HelpersPin: profilePinRead{notExpected: true}}, 1},
+		"requested, waiting":      {requested, credentialProxyProfileConfig{HelpersPin: profilePinRead{checked: true, waiting: true, notInForce: profilePinNoDocument}}, 0},
 		"not requested":           {pinTestAgent(), inForce, 0},
 	} {
 		env := buildCredentialProxyEnvForPlugins(c.agent, nil, allBrokerCallersOwned, c.config)
@@ -630,12 +706,7 @@ func TestTheHelperRoutesReachTheBrokerOnlyWhileTheHelpersPinIsInForce(t *testing
 				t.Errorf("%s: the broker has %s %d times (value %q), want %d", name, route, count, value, c.want)
 			}
 		}
-		for _, expected := range profilePinExpectedEnvNames {
-			if _, count := envValueCount(env, expected); count != 0 {
-				t.Errorf("%s: the broker has %s", name, expected)
-			}
-		}
-		if got := requested.Spec.Deployment.Env; len(got) != len(routes)+len(profilePinExpectedEnvNames) {
+		if got := requested.Spec.Deployment.Env; len(got) != len(routes) {
 			t.Fatalf("%s: the render changed spec.deployment.env: %v", name, got)
 		}
 	}
@@ -653,6 +724,13 @@ func TestTheHelperRoutesReachTheBrokerOnlyWhileTheHelpersPinIsInForce(t *testing
 	}
 	if d := helpersPinRecheck(requested); d != profilePinRetry {
 		t.Errorf("requested, in force: recheck in %v, want %v", d, profilePinRetry)
+	}
+
+	// The document says the helpers policy doesn't ship: nothing is read.
+	pinRepositories(t, pinAdmissionPolicy(helpersProfileName, false))
+	r, counts = pinReader(t, pinFaults{}, policy.DeepCopy(), binding.DeepCopy(), pinnedHelpersProfileFor(t))
+	if read := r.helpersPinForBroker(context.Background(), requested); !read.notExpected || read.checked || counts.policyReads != 0 {
+		t.Errorf("requested, not expected: read = %+v after %d reads, want not expected and no read", read, counts.policyReads)
 	}
 }
 
@@ -707,17 +785,16 @@ func pinSuspended(t *testing.T, g *builtinRig) map[string]bool {
 	return got
 }
 
-// The fleet-audit built-ins are suspended while the chart says the pin ships
-// and it is not in force, with the condition naming why; they run while it
-// is in force; the pass looks again in profilePinRetry either way. Where the
-// chart says it does not ship they render as they always have, with no read
-// of the policy and no pass again for it.
+// The fleet-audit built-ins are suspended while the pin document says the
+// policy ships and it is not in force, with the condition naming why; they
+// run while it is in force; the pass looks again in profilePinRetry either
+// way. Where the document says it does not ship they render as they always
+// have, with no read of the policy and no pass again for it.
 func TestTheFleetAuditBuiltinsFollowTheirPin(t *testing.T) {
 	pinRepositories(t)
-	expected := pinEnv(fleetAuditProfilePinExpectedEnv)
 	policy, binding := pinPolicyObjects(t, fleetAuditPinPolicyFile)
 
-	g, _ := newPinRig(t, pinTestAgent(expected), pinFaults{}, policy.DeepCopy())
+	g, _ := newPinRig(t, pinTestAgent(), pinFaults{}, policy.DeepCopy())
 	cond, requeue := g.pass(t)
 	want := map[string]bool{pinRowFirst: true, pinRowSecond: true, pinRowHelpers: false}
 	if got := pinSuspended(t, g); !maps.Equal(got, want) {
@@ -760,24 +837,85 @@ func TestTheFleetAuditBuiltinsFollowTheirPin(t *testing.T) {
 	}
 
 	// A read that fails is not in force, never the last reading.
-	g, _ = newPinRig(t, pinTestAgent(expected), pinFaults{policyGet: func(client.Object) error { return apierrors.NewServiceUnavailable("busy") }}, policy.DeepCopy(), binding.DeepCopy())
+	g, _ = newPinRig(t, pinTestAgent(), pinFaults{policyGet: func(client.Object) error { return apierrors.NewServiceUnavailable("busy") }}, policy.DeepCopy(), binding.DeepCopy())
 	cond, requeue = g.pass(t)
 	if got := pinSuspended(t, g); !got[pinRowFirst] || !got[pinRowSecond] || requeue != profilePinRetry || cond == nil || !strings.Contains(cond.Message, "could not read") {
 		t.Errorf("expected, read failing: suspended = %v, condition = %+v, requeue = %v, want both suspended, the read named, a pass again in %v", got, cond, requeue, profilePinRetry)
 	}
 
-	for name, agent := range map[string]*agentv1alpha1.PlatformAgent{
-		"no entry":       pinTestAgent(),
-		"another value":  pinTestAgent(corev1.EnvVar{Name: fleetAuditProfilePinExpectedEnv, Value: "0"}),
-		"from valueFrom": pinTestAgent(corev1.EnvVar{Name: fleetAuditProfilePinExpectedEnv, ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "k"}}}),
-	} {
-		g, counts := newPinRig(t, agent, pinFaults{})
-		cond, requeue := g.pass(t)
-		if got := pinSuspended(t, g); !maps.Equal(got, map[string]bool{pinRowFirst: false, pinRowSecond: false, pinRowHelpers: false}) {
-			t.Errorf("not expected (%s), no policy: suspended = %v, want none", name, got)
+	// The document says the policy doesn't ship: as without the pin.
+	pinRepositories(t, pinAdmissionPolicy(fleetAuditProfileName, false))
+	g, counts := newPinRig(t, pinTestAgent(), pinFaults{})
+	cond, requeue = g.pass(t)
+	if got := pinSuspended(t, g); !maps.Equal(got, map[string]bool{pinRowFirst: false, pinRowSecond: false, pinRowHelpers: false}) {
+		t.Errorf("not expected, no policy: suspended = %v, want none", got)
+	}
+	if cond != nil || requeue != 0 || counts.policyReads != 0 {
+		t.Errorf("not expected: condition = %+v, requeue = %v, %d policy reads, want none", cond, requeue, counts.policyReads)
+	}
+}
+
+// With no pin document, an operator ahead of its chart, the fleet-audit
+// built-ins are suspended with no read of the cluster, and the condition
+// says once that the operator waits for the chart, naming what it holds back
+// on each profile: one part, however many pins wait.
+func TestTheBuiltinsWaitForThePinDocument(t *testing.T) {
+	t.Setenv(profilePinsEnv, "")
+	policy, binding := pinPolicyObjects(t, fleetAuditPinPolicyFile)
+	agent := pinTestAgent(pinRoutes()...)
+	g, counts := newPinRig(t, agent, pinFaults{}, policy, binding)
+	helpersRead := g.r.helpersPinForBroker(context.Background(), agent)
+	if !helpersRead.waiting || helpersRead.inForce() {
+		t.Fatalf("helpers read = %+v, want waiting", helpersRead)
+	}
+	cond, requeue, err := g.r.reconcileBuiltinSchedules(withHelpersPinRead(context.Background(), helpersRead), g.agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pinSuspended(t, g); !got[pinRowFirst] || !got[pinRowSecond] || got[pinRowHelpers] {
+		t.Errorf("suspended = %v, want both fleet-audit rows only", got)
+	}
+	if counts.policyReads != 0 || counts.dryRuns != 0 {
+		t.Errorf("%d policy reads and %d dry-runs, want none", counts.policyReads, counts.dryRuns)
+	}
+	if cond == nil || cond.Reason != builtinSchedulesReasonProfilePinNotInForce || strings.Count(cond.Message, profilePinNoDocument) != 1 ||
+		!strings.Contains(cond.Message, "on the fleet-audit profile, its built-in schedule(s)") ||
+		!strings.Contains(cond.Message, "on the helpers profile, "+profilePinRoutesOff) ||
+		strings.Contains(cond.Message, "the admission policy that pins") {
+		t.Errorf("condition = %+v, want one waiting part naming both profiles", cond)
+	}
+	if requeue != profilePinRetry {
+		t.Errorf("requeue = %v, want %v", requeue, profilePinRetry)
+	}
+}
+
+// Each pass writes one BuiltinSchedules condition, whichever pins are not in
+// force and for whatever reasons: their parts in its one message.
+func TestOnePinConditionPerPass(t *testing.T) {
+	pinRepositories(t)
+	agent := pinTestAgent(pinRoutes()...)
+	g, _ := newPinRig(t, agent, pinFaults{})
+	off := profilePinRead{checked: true, notInForce: "the ValidatingAdmissionPolicy kube-agents-helpers-script-paths is not in the cluster"}
+	for range 2 {
+		cond, _, err := g.r.reconcileBuiltinSchedules(withHelpersPinRead(context.Background(), off), g.agent)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if cond != nil || requeue != 0 || counts.policyReads != 0 {
-			t.Errorf("not expected (%s): condition = %+v, requeue = %v, %d policy reads, want none", name, cond, requeue, counts.policyReads)
+		if err := g.c.Get(context.Background(), client.ObjectKeyFromObject(g.agent), g.agent); err != nil {
+			t.Fatal(err)
+		}
+		if cond == nil || strings.Count(cond.Message, "the admission policy that pins the") != 2 ||
+			!strings.Contains(cond.Message, "pins the helpers profile") || !strings.Contains(cond.Message, "pins the fleet-audit profile") {
+			t.Fatalf("condition = %+v, want one message with both pins", cond)
+		}
+		var found int
+		for _, c := range g.agent.Status.Conditions {
+			if c.Type == builtinSchedulesConditionType {
+				found++
+			}
+		}
+		if found > 1 {
+			t.Errorf("%d %s conditions on the agent, want at most one", found, builtinSchedulesConditionType)
 		}
 	}
 }
@@ -787,9 +925,8 @@ func TestTheFleetAuditBuiltinsFollowTheirPin(t *testing.T) {
 // is not in force, nor does a direct edit of spec.suspend.
 func TestAnOverrideCannotRunAFleetAuditBuiltinWhosePinIsNotInForce(t *testing.T) {
 	pinRepositories(t)
-	expected := pinEnv(fleetAuditProfilePinExpectedEnv)
 	policy, binding := pinPolicyObjects(t, fleetAuditPinPolicyFile)
-	agent := pinTestAgent(expected)
+	agent := pinTestAgent()
 	agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{Overrides: []agentv1alpha1.AgentScheduleOverride{
 		{Name: pinRowFirst, Suspend: false},
 		{Name: pinRowSecond, Suspend: true},
@@ -821,6 +958,7 @@ func TestAnOverrideCannotRunAFleetAuditBuiltinWhosePinIsNotInForce(t *testing.T)
 // The broker step's reading of the helpers pin reaches the BuiltinSchedules
 // condition while spec.deployment.env asks for the helper routes.
 func TestTheConditionSaysWhenTheHelperRoutesAreOff(t *testing.T) {
+	pinRepositories(t, pinAdmissionPolicy(fleetAuditProfileName, false))
 	routes := corev1.EnvVar{Name: helperRoutesSaRoleWatchEnv, Value: "1"}
 	off := profilePinRead{checked: true, notInForce: "the ValidatingAdmissionPolicy kube-agents-helpers-script-paths is not in the cluster"}
 	for name, c := range map[string]struct {
@@ -847,23 +985,6 @@ func TestTheConditionSaysWhenTheHelperRoutesAreOff(t *testing.T) {
 		}
 		if wantRequeue := map[bool]time.Duration{true: profilePinRetry, false: 0}[c.report]; requeue != wantRequeue {
 			t.Errorf("%s: requeue = %v, want %v", name, requeue, wantRequeue)
-		}
-	}
-}
-
-// The operator's reserved env handling drops the fleet-audit pin's expected
-// entry from every broker-side container, as it drops each name it renders
-// itself.
-func TestThePinEntriesAreReservedFromBrokerSideContainers(t *testing.T) {
-	agent := pinTestAgent(pinEnv(fleetAuditProfilePinExpectedEnv))
-	for name, env := range map[string][]corev1.EnvVar{
-		"broker":         buildCredentialProxyEnv(agent),
-		"agent-api-auth": buildAgentAPIAuthEnv(agent),
-	} {
-		for _, expected := range profilePinExpectedEnvNames {
-			if _, count := envValueCount(env, expected); count != 0 {
-				t.Errorf("%s has %s", name, expected)
-			}
 		}
 	}
 }

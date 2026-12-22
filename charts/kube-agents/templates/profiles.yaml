@@ -150,9 +150,9 @@ resources:
 {{- /* The fleet-audit profile's values: values.yaml's profiles.fleetAudit block
 over the defaults above, the merge the profile below makes. The admission policy
 on the profile (fleet-audit-admission-policy.yaml) reads them through
-kube-agents.fleetAuditProfileImageRepositories, as operator-deployment.yaml does for
-the operator's FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES, so all three follow one set of
-values.
+kube-agents.fleetAuditProfileImageRepositories, as kube-agents.profilePins does for
+the fleet-audit entry of the operator's KUBE_AGENTS_PROFILE_PINS, so all three follow
+one set of values.
 The profile keeps its own merge, without this define's JSON round trip, so its
 integers render as they did. */}}
 {{- define "kube-agents.fleetAuditProfileValues" -}}

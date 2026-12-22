@@ -215,10 +215,10 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `KUBE_AGENTS_PROFILE_PINS`, the
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced, and
-`FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES`: an entry of any of these names fails
-the render.
+therefore wins, except `KUBE_AGENTS_PROFILE_PINS` and the
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` and
+`FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES` it replaced: an entry of any of these
+names fails the render.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -1810,17 +1810,19 @@ as the helpers one does. It renders whether or not `profiles.fleetAudit.enabled`
 and the profile doesn't depend on it: where admission policies are off, the
 profile renders unpinned. An update that leaves `spec` as it was on a profile
 being deleted passes. Where the chart renders the policy it also tells the
-operator so, and the operator then runs AgentSchedules on the `fleet-audit`
+operator so (the fleet-audit entry's `admissionPolicy` in
+`KUBE_AGENTS_PROFILE_PINS`), and the operator then runs AgentSchedules on the `fleet-audit`
 profile only while the policy is in force (the policy and its binding as the
 chart renders them, and a server-side dry-run of an unchanged update of the
 live profile admitted; and its repository variables, and the live profile's
-images, are those in the operator's `FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES`,
-which the chart sets from the same values where it renders the policy):
+images, are those in the fleet-audit entry of the operator's
+`KUBE_AGENTS_PROFILE_PINS`, which the chart sets from the same values):
 otherwise the built-ins are suspended, not removed,
 every AgentSchedule on the profile reads `Accepted=False`
 (`ProfilePinNotInForce`) and runs nothing, run-now included, and the
 `BuiltinSchedules` condition reads `ProfilePinNotInForce`. The operator looks
-again every 2 minutes while the chart says the policy ships.
+again every 2 minutes while the chart says the policy ships. Where that entry,
+or the document, is missing or malformed, the same holds.
 Like the other admission policies, it checks writes only: a profile edited by
 hand before the policy shipped keeps its edits until it is written again. Helm
 updates the profile before the policy, so a change of the profile's image

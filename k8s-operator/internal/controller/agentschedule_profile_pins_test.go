@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -127,13 +128,13 @@ func pinRefused(t *testing.T, f *scheduleFixture, what, policy string) {
 	}
 }
 
-// A built-in on the fleet-audit profile, while the chart says the pin ships
+// A built-in on the fleet-audit profile, while the pin document says the policy ships
 // and it is not in force: its run-now is refused and marked handled, with a
 // Warning, its due slot doesn't fire, and the schedule is looked at again in
 // profilePinRetry. Once the policy and binding are in, the next pass accepts
 // it and the next slot runs; the run-now handled meanwhile doesn't.
 func TestARunNowOnAFleetAuditBuiltinIsRefusedWhileItsPinIsNotInForce(t *testing.T) {
-	f, rec := pinScheduleFixture(t, nil, "", pinEnv(fleetAuditProfilePinExpectedEnv))
+	f, rec := pinScheduleFixture(t, nil, "")
 	pinAnnotateRunNow(t, f)
 	res := f.at(t, hourAt(0, 45))
 	pinRefused(t, f, "run-now, not in force", fleetAuditProfilePinPolicyName)
@@ -167,7 +168,7 @@ const scheduleRunNowKeyPrefixForTest = "run-now/"
 // the pin is expected and not in force, and its run-now is marked handled;
 // once the pin is in force it reads what it reads today.
 func TestAUserScheduleOnFleetAuditIsRefusedWhileItsPinIsNotInForce(t *testing.T) {
-	f, _ := pinScheduleFixture(t, userScheduleMut(true), "", pinEnv(fleetAuditProfilePinExpectedEnv))
+	f, _ := pinScheduleFixture(t, userScheduleMut(true), "")
 	pinAnnotateRunNow(t, f)
 	f.at(t, hourAt(0, 45))
 	pinRefused(t, f, "user schedule, not in force", fleetAuditProfilePinPolicyName)
@@ -182,15 +183,17 @@ func TestAUserScheduleOnFleetAuditIsRefusedWhileItsPinIsNotInForce(t *testing.T)
 	}
 }
 
-// Where the chart says the fleet-audit pin does not ship, a schedule on the
-// profile runs as it does today, with no policy in the cluster.
+// Where the pin document says the fleet-audit policy does not ship, a
+// schedule on the profile runs as it does today, with no policy in the
+// cluster and none read.
 func TestAScheduleOnFleetAuditRunsAsTodayWhereItsPinIsNotExpected(t *testing.T) {
 	for name, env := range map[string][]corev1.EnvVar{
-		"no entry":      nil,
-		"another value": {{Name: fleetAuditProfilePinExpectedEnv, Value: "0"}},
-		"helper routes": pinRoutes(),
+		"no route switches": nil,
+		"helper routes":     pinRoutes(),
 	} {
 		f, _ := pinScheduleFixture(t, nil, "", env...)
+		pinRepositories(t, pinAdmissionPolicy(fleetAuditProfileName, false))
+		f.r.APIReader = pinFailingReader{Reader: f.r.APIReader, err: errors.New("the policy was read")}
 		pinAnnotateRunNow(t, f)
 		f.at(t, hourAt(0, 45))
 		if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionTrue {
@@ -202,10 +205,70 @@ func TestAScheduleOnFleetAuditRunsAsTodayWhereItsPinIsNotExpected(t *testing.T) 
 	}
 }
 
+// With no pin document, an operator ahead of its chart, a schedule on the
+// fleet-audit profile is refused and its message says the operator waits for
+// the chart; with a malformed one it is refused as not in force. A schedule
+// on any other profile runs as it does today either way, and with the
+// document in place.
+func TestThePinDocumentGatesOnlyPinnedProfilesSchedules(t *testing.T) {
+	unset := func(t *testing.T) { t.Setenv(profilePinsEnv, "") }
+	malformed := func(t *testing.T) { t.Setenv(profilePinsEnv, "{") }
+	present := func(t *testing.T) {}
+	onOther := func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Spec.ProfileRef.Name = "another-profile"
+	}
+	withOtherProfile := func(t *testing.T, f *scheduleFixture) {
+		t.Helper()
+		var p agentv1alpha1.AgentProfile
+		if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: fleetAuditProfileName}, &p); err != nil {
+			t.Fatal(err)
+		}
+		other := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "another-profile", Namespace: p.Namespace}, Spec: p.Spec}
+		if err := f.c.Create(context.Background(), other); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, c := range map[string]struct {
+		doc     func(t *testing.T)
+		other   bool
+		refused string
+	}{
+		"fleet-audit, no document":        {doc: unset, refused: profilePinNoDocument},
+		"fleet-audit, malformed document": {doc: malformed, refused: fleetAuditProfilePinPolicyName},
+		"another profile, no document":    {doc: unset, other: true},
+		"another profile, malformed":      {doc: malformed, other: true},
+		"another profile, document":       {doc: present, other: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mutate := func(*agentv1alpha1.AgentSchedule) {}
+			if c.other {
+				mutate = onOther
+			}
+			f, _ := pinScheduleFixture(t, mutate, "")
+			if c.other {
+				withOtherProfile(t, f)
+				f.r.APIReader = pinFailingReader{Reader: f.r.APIReader, err: errors.New("the policy was read")}
+			}
+			c.doc(t)
+			f.at(t, hourAt(0, 45))
+			f.at(t, hourAt(1, 0))
+			cond := acceptedOf(t, f)
+			if c.refused != "" {
+				pinRefused(t, f, name, c.refused)
+				return
+			}
+			if cond == nil || cond.Reason == agentScheduleReasonProfilePinNotInForce {
+				t.Fatalf("Accepted = %+v, want what it reads without the pin", cond)
+			}
+		})
+	}
+}
+
 // A read of the policy that fails is not in force: the schedule is refused,
 // never run on an earlier reading.
 func TestAFleetAuditPinReadThatFailsRefusesTheSchedule(t *testing.T) {
-	f, _ := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile, pinEnv(fleetAuditProfilePinExpectedEnv))
+	f, _ := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile)
 	f.at(t, hourAt(0, 45))
 	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionTrue {
 		t.Fatalf("in force: Accepted = %+v, want True", cond)
@@ -215,10 +278,10 @@ func TestAFleetAuditPinReadThatFailsRefusesTheSchedule(t *testing.T) {
 	pinRefused(t, f, "read failing", fleetAuditProfilePinPolicyName)
 }
 
-// A schedule on the helpers profile is refused while the helper routes are
-// requested and the helpers pin is not in force, and runs while it is in
-// force, or where the routes are not requested.
-func TestAScheduleOnHelpersFollowsTheHelpersPinWhileTheRoutesAreRequested(t *testing.T) {
+// A schedule on the helpers profile is refused while the pin document says
+// the helpers policy ships and it is not in force, route switches or not, and
+// runs while it is in force, or where the document says it doesn't ship.
+func TestAScheduleOnHelpersFollowsTheHelpersPin(t *testing.T) {
 	onHelpers := func(s *agentv1alpha1.AgentSchedule) {
 		s.Spec.ProfileRef.Name = helpersProfileName
 		s.Spec.Script, s.Spec.Prompt = saRoleWatchScript, ""
@@ -233,16 +296,22 @@ func TestAScheduleOnHelpersFollowsTheHelpersPinWhileTheRoutesAreRequested(t *tes
 		}
 	}
 	for name, c := range map[string]struct {
-		env     []corev1.EnvVar
-		policy  string
-		refused bool
+		env         []corev1.EnvVar
+		policy      string
+		notExpected bool
+		refused     bool
 	}{
-		"routes requested, not in force": {pinRoutes(), "", true},
-		"routes requested, in force":     {pinRoutes(), helpersPinPolicyFile, false},
-		"routes not requested":           {nil, "", false},
+		"routes requested, not in force":     {env: pinRoutes(), refused: true},
+		"routes requested, in force":         {env: pinRoutes(), policy: helpersPinPolicyFile},
+		"routes not requested, not in force": {refused: true},
+		"routes not requested, in force":     {policy: helpersPinPolicyFile},
+		"not expected":                       {env: pinRoutes(), notExpected: true},
 	} {
 		f, _ := pinScheduleFixture(t, onHelpers, c.policy, c.env...)
 		withHelpersProfile(t, f)
+		if c.notExpected {
+			pinRepositories(t, pinAdmissionPolicy(helpersProfileName, false))
+		}
 		f.at(t, hourAt(0, 45))
 		f.at(t, hourAt(1, 0))
 		if c.refused {
@@ -258,7 +327,7 @@ func TestAScheduleOnHelpersFollowsTheHelpersPinWhileTheRoutesAreRequested(t *tes
 // A fleet-audit profile being deleted, held by a finalizer, is not absent:
 // the pin is not in force and the schedule is refused.
 func TestAScheduleOnAFleetAuditProfileBeingDeletedIsRefused(t *testing.T) {
-	f, _ := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile, pinEnv(fleetAuditProfilePinExpectedEnv))
+	f, _ := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile)
 	var profile agentv1alpha1.AgentProfile
 	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: fleetAuditProfileName}, &profile); err != nil {
 		t.Fatal(err)
@@ -293,7 +362,7 @@ func pinRemovePolicy(t *testing.T, f *scheduleFixture, policyFile string) {
 // through the gateway, and its canceled terminal settles it, while the
 // schedule reads ProfilePinNotInForce throughout.
 func TestAnAdminStopEndsARunInFlightWhileItsPinIsNotInForce(t *testing.T) {
-	f, _ := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile, pinEnv(fleetAuditProfilePinExpectedEnv))
+	f, _ := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile)
 	f.at(t, hourAt(0, 45))
 	f.at(t, hourAt(1, 0))
 	active := f.get(t).Status.ActiveTaskID
@@ -324,7 +393,7 @@ func TestAClaimedSlotIsDroppedWhenItsPinStopsBeingInForce(t *testing.T) {
 	for _, runNow := range []bool{false, true} {
 		name := map[bool]string{false: "a cadence slot", true: "a run-now"}[runNow]
 		t.Run(name, func(t *testing.T) {
-			f, _ := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile, pinEnv(fleetAuditProfilePinExpectedEnv))
+			f, _ := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile)
 			f.at(t, hourAt(0, 45))
 			f.gw.err = fmt.Errorf("dial: %w", ErrScheduleGatewayUnavailable)
 			if runNow {

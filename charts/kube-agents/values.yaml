@@ -199,8 +199,8 @@ operator:
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
   # appended afterwards and therefore still wins. The exceptions are
-  # KUBE_AGENTS_PROFILE_PINS, the HELPERS_PROFILE_IMAGE_REPOSITORIES it
-  # replaced, and FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES: an entry of any of
+  # KUBE_AGENTS_PROFILE_PINS and the HELPERS_PROFILE_IMAGE_REPOSITORIES and
+  # FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES it replaced: an entry of any of
   # these names fails the render.
   extraEnv: []
   image:

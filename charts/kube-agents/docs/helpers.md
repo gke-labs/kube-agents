@@ -147,23 +147,10 @@ _before the define, above:_ `{{- define "kube-agents.fleetAuditPinShips" -}}`
 ```text
 "true" when the release renders the kube-agents-fleet-audit-shape admission
 policy (admissionPolicy.enabled, on Kubernetes >= 1.30), else "". The policy
-template renders under it, and platform-agent-cr.yaml sets
-KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED=1 on the PlatformAgent under it.
-While that entry is set and the policy is not in force, the operator renders
-the built-in schedules on the fleet-audit profile suspended and runs no
-AgentSchedule on the profile.
-```
-
-## kube-agents.profilePinExpectedEnvNames
-
-_before the define, above:_ `{{- define "kube-agents.profilePinExpectedEnvNames" -}}`
-
-```text
-The PlatformAgent's spec.deployment.env names that say a profile's pin ships,
-as a JSON list: today only the fleet-audit profile's (the helpers profile's pin
-is expected wherever the helper route switches are set). platform-agent-cr.yaml
-sets each under its pin's guard and fails the render when
-platformAgent.deployment.env or operator.extraEnv names one.
+template renders under it, and the fleet-audit entry of kube-agents.profilePins
+takes its admissionPolicy from it. While that is true and the policy is not in
+force, the operator renders the built-in schedules on the fleet-audit profile
+suspended and runs no AgentSchedule on the profile.
 ```
 
 ## kube-agents.helpersScriptPaths
@@ -217,7 +204,9 @@ admission policy renders either way, and pins a hand-made fleet-audit profile):
   images           {harness, persona}: kube-agents.fleetAuditProfileImageRepositories,
                    the repositories the kube-agents-fleet-audit-shape policy pins
 While its admissionPolicy is true, the operator runs AgentSchedules on the
-fleet-audit profile only while that policy is in force.
+fleet-audit profile only while that policy is in force; with no document, a
+malformed one, or no fleet-audit entry, it runs none. Where admissionPolicy is
+false, they run as they would without the policy.
 ```
 
 ## kube-agents.thirdPartyImage

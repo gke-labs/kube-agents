@@ -19,8 +19,8 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -46,14 +46,17 @@ import (
 //     CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES in spec.deployment.env:
 //     the operator leaves both out of the broker's env unless the policy that
 //     pins the helpers profile is in force;
-//   - the AgentSchedules on the fleet-audit profile: while the chart says
-//     the policy that pins that profile ships (a reserved entry of
-//     spec.deployment.env) and the policy is not in force, no AgentSchedule
-//     whose spec.profileRef names the profile runs, scheduled or run-now
-//     (the AgentSchedule reconciler refuses it at fire time,
-//     scheduleProfilePinRefusal), and the built-in rows on it render
-//     suspended. Where the chart says it does not ship, they run as they
-//     would without the policy.
+//   - the AgentSchedules on the helpers and fleet-audit profiles: while the
+//     chart's pin document (profilePinsEnv, readProfilePins) says the
+//     profile's policy ships (its entry's admissionPolicy is true) and the
+//     policy is not in force, no AgentSchedule whose spec.profileRef names
+//     the profile runs, scheduled or run-now (the AgentSchedule reconciler
+//     refuses it at fire time, scheduleProfilePinRefusal), and the built-in
+//     rows on the fleet-audit profile render suspended. Where the entry says
+//     the policy does not ship, they run as they would without the policy.
+//     Where the document is unset (an operator ahead of its chart) or
+//     malformed, has no entry for the profile, or names one the operator has
+//     no checks for, the profile's pin reads not in force (profilePinGateFor).
 //
 // In force, for a profile's pin: the policy and its binding are in the
 // cluster; the binding names the policy, denies, takes no params and narrows
@@ -62,17 +65,15 @@ import (
 // and exactly the variables (each name once) and validation expressions the
 // chart renders (helpersPinPolicyCopy, fleetAuditPinPolicyCopy, which
 // tests/test_chart_profile_pins.py holds equal to the render), and its
-// repository variables are the repositories in the pin's operator env
-// (the helpers entry of the pin document, fleetAuditImageRepositoriesEnv), the trusted
-// source; the live profile, not being deleted, passes the pin's own checks
-// against those repositories (for helpers, helpersPinFailures; for
-// fleet-audit, its images); and a server-side
+// repository variables are the images in the profile's entry of the pin
+// document, the trusted source; the live profile, not being deleted, passes
+// its pins in that entry (profilePinVerdict); and a server-side
 // dry-run of a merge patch carrying only the resourceVersion read, on the live profile, is admitted, so the
 // stored profile is one the policy admits. The
 // operator reads the policy and the binding by name with no cache, at each
 // pass that needs them, and the PlatformAgent pass looks again every
 // profilePinRetry while the helper routes are requested or the fleet-audit
-// pin is expected, in force or not: nothing watches the two, and Helm may
+// entry's admissionPolicy is true, in force or not: nothing watches the two, and Helm may
 // apply them after the operator rolls. A read or a check that fails reads as
 // not in force; no pass keeps an earlier reading.
 const (
@@ -80,15 +81,6 @@ const (
 	// the names changes these two and the RBAC marker below.
 	helpersProfilePinPolicyName    = "kube-agents-helpers-script-paths"
 	fleetAuditProfilePinPolicyName = "kube-agents-fleet-audit-shape"
-
-	// The chart's entry in spec.deployment.env that says the fleet-audit
-	// profile's pin ships with the release: set to profilePinExpectedValue
-	// under the guard the policy renders under, and no value may name it
-	// (charts/kube-agents/templates/platform-agent-cr.yaml). The helpers pin
-	// has none: the helper route switches, which the chart sets under the
-	// same guard, are its expectation.
-	fleetAuditProfilePinExpectedEnv = "KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED"
-	profilePinExpectedValue         = "1"
 
 	// The broker's switches for the helper routes, which the chart sets in
 	// spec.deployment.env under the helpers pin's guard.
@@ -137,14 +129,14 @@ const (
 // helpersPinPolicyCopy and fleetAuditPinPolicyCopy, and holds them equal to
 // the render.
 const (
-	profilePinImageSuffixVariable    = `'^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$'`
-	profilePinHarnessImageVariable   = `has(object.spec.harness) && has(object.spec.harness.image) ? object.spec.harness.image : ''`
-	profilePinPersonaImageVariable   = `has(object.spec.persona) && has(object.spec.persona.image) ? object.spec.persona.image : ''`
-	profilePinHarnessImageRule       = `size(variables.harnessImage) > size(variables.harnessRepository) && variables.harnessImage.startsWith(variables.harnessRepository) && variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)`
-	profilePinPersonaImageRule       = `size(variables.personaImage) > size(variables.personaRepository) && variables.personaImage.startsWith(variables.personaRepository) && variables.personaImage.substring(size(variables.personaRepository)).matches(variables.imageSuffix)`
-	profilePinNameConditionFormat    = `object.metadata.name == '%s'`
-	profilePinNamespaceCondition     = `object.metadata.namespace == '%s'`
-	profilePinFinalizerCondition     = `request.operation != 'UPDATE' || !has(object.metadata.deletionTimestamp) || has(object.spec) != has(oldObject.spec) || (has(object.spec) && object.spec != oldObject.spec)`
+	profilePinImageSuffixVariable  = `'^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$'`
+	profilePinHarnessImageVariable = `has(object.spec.harness) && has(object.spec.harness.image) ? object.spec.harness.image : ''`
+	profilePinPersonaImageVariable = `has(object.spec.persona) && has(object.spec.persona.image) ? object.spec.persona.image : ''`
+	profilePinHarnessImageRule     = `size(variables.harnessImage) > size(variables.harnessRepository) && variables.harnessImage.startsWith(variables.harnessRepository) && variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)`
+	profilePinPersonaImageRule     = `size(variables.personaImage) > size(variables.personaRepository) && variables.personaImage.startsWith(variables.personaRepository) && variables.personaImage.substring(size(variables.personaRepository)).matches(variables.imageSuffix)`
+	profilePinNameConditionFormat  = `object.metadata.name == '%s'`
+	profilePinNamespaceCondition   = `object.metadata.namespace == '%s'`
+	profilePinFinalizerCondition   = `request.operation != 'UPDATE' || !has(object.metadata.deletionTimestamp) || has(object.spec) != has(oldObject.spec) || (has(object.spec) && object.spec != oldObject.spec)`
 
 	profilePinHelpersPinnedVariable  = `{'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py', 'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}`
 	profilePinHelpersScriptsRule     = `!has(object.spec.scripts) || object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])`
@@ -216,11 +208,18 @@ const (
 	profilePinDryRunFailed       = "a server-side dry-run of an unchanged update of the AgentProfile %s failed: %v"
 	profilePinDryRunStale        = "the AgentProfile %s changed while the operator checked it"
 	profilePinNotAsRendered      = "the %s %s is not as the chart renders it: %s"
-	profilePinNoRepositories     = "%s is unset, so there is nothing to check the AgentProfile %s against"
-	profilePinBadRepositories    = "%s is not what the chart writes, so there is nothing to check the AgentProfile %s against"
-	profilePinRepositoryDiffers  = "its variable %s is not the one string %q that %s names"
+	// profilePinNoDocument: the chart's pin document is not on the operator,
+	// an operator ahead of its chart. The condition says the operator waits
+	// for the chart (profilePinWaitingFormat).
+	profilePinNoDocument         = "the chart's profile pin document (" + profilePinsEnv + ") is not set on the operator"
+	profilePinMalformedDoc       = "the pin document is malformed: %v"
+	profilePinNoEntry            = "no pins configured for profile %s"
+	profilePinNoChecks           = "the operator has no pin checks for profile %s"
+	profilePinMalformedEntry     = "the pins for profile %s are malformed: %v"
+	profilePinEntryWithoutKeys   = "not the {admissionPolicy, images: {harness, persona}} the chart writes"
+	profilePinRepositoryDiffers  = "its variable %s is not the one string %q that the pin document (%s) names"
 	profilePinProfileDeleting    = "the AgentProfile %s is being deleted"
-	profilePinImageOutside       = "%s image: %q isn't in the repository %q"
+	profilePinImageOutside       = "images.%s: %q isn't in the repository %q"
 	profilePinFailsPinsFormat    = "the AgentProfile %s fails the pins: %s"
 	profilePinProfilesUnreadable = "the operator can't read AgentProfiles"
 	// profilePinConditionFormat is the condition's text for one pin: the
@@ -228,9 +227,17 @@ const (
 	profilePinConditionFormat = "the admission policy that pins the %s profile is not in force: %s; %s"
 	profilePinSuspendedFormat = "its built-in schedule(s) %s are suspended, and no AgentSchedule on it runs"
 	profilePinNoneRuns        = "no AgentSchedule on it runs"
+	// profilePinWaitingFormat is the condition's one text while the pin
+	// document is unset, for every pin it holds back: what the operator
+	// does meanwhile, for each.
+	profilePinWaitingFormat = profilePinNoDocument + ", so until the chart sets it: %s"
+	profilePinWaitingPart   = "on the %s profile, %s"
 	// profilePinScheduleRefusedFormat is an AgentSchedule's Accepted
 	// message while its profile's pin is expected and not in force.
 	profilePinScheduleRefusedFormat = "the admission policy %s that pins the %s AgentProfile is not in force, so no scheduled run or run-now of this schedule runs; the operator looks again every 2 minutes"
+	// profilePinScheduleWaitingFormat is that message while the chart's pin
+	// document is not set on the operator.
+	profilePinScheduleWaitingFormat = profilePinNoDocument + ", so no scheduled run or run-now of this schedule on the %s AgentProfile runs; the operator looks again every 2 minutes"
 	profilePinRoutesOff             = "the credential broker's sa-role-watch and upgrade-readiness watch routes are off"
 	profilePinPartSeparator         = "; "
 	profilePinNameSeparator         = ", "
@@ -251,131 +258,122 @@ type profilePin struct {
 	profile string
 	// policy names the admission policy and its binding.
 	policy string
-	// expectedEnv is the chart's entry of spec.deployment.env that says the
-	// policy ships with the release, or "" for a pin with none.
-	expectedEnv string
-	// expectedByRoutes: the pin is expected while spec.deployment.env names a
-	// helper route switch (helperRoutesRequested).
-	expectedByRoutes bool
-	// repositoriesEnv names the operator env the chart sets to the
-	// profile's harness and persona image repositories, under the policy's
-	// guard: the source the policy's repository variables and the live
-	// profile are both checked against.
-	repositoriesEnv string
-	// repositories reads repositoriesEnv: set is false when it is unset or
-	// empty, ok false too when it isn't what the chart writes.
-	repositories func() (harness, persona string, set, ok bool)
 	// policyCopy is the operator's copy of the pin's policy.
 	policyCopy profilePinPolicyCopy
-	// liveMatch is why the live profile fails the pin's own checks against
-	// the repositories, or "".
-	liveMatch func(profile *agentv1alpha1.AgentProfile, harness, persona string) string
 }
 
 var (
-	helpersProfilePin = profilePin{profile: helpersProfileName, policy: helpersProfilePinPolicyName, expectedByRoutes: true,
-		repositoriesEnv: profilePinsEnv, repositories: helpersImageRepositories, policyCopy: helpersPinPolicyCopy, liveMatch: helpersProfileLiveMatch}
-	fleetAuditProfilePin = profilePin{profile: fleetAuditProfileName, policy: fleetAuditProfilePinPolicyName, expectedEnv: fleetAuditProfilePinExpectedEnv,
-		repositoriesEnv: fleetAuditImageRepositoriesEnv, repositories: fleetAuditImageRepositories, policyCopy: fleetAuditPinPolicyCopy, liveMatch: fleetAuditProfileLiveMatch}
+	helpersProfilePin    = profilePin{profile: helpersProfileName, policy: helpersProfilePinPolicyName, policyCopy: helpersPinPolicyCopy}
+	fleetAuditProfilePin = profilePin{profile: fleetAuditProfileName, policy: fleetAuditProfilePinPolicyName, policyCopy: fleetAuditPinPolicyCopy}
 )
 
 // scheduleProfilePins are the pins whose built-in rows render suspended
 // while the pin is expected and not in force. The helpers profile's
-// sa-role-watch row renders by its own rule (saRoleWatchVerdict).
+// sa-role-watch row renders by its own rule (pinGateVerdict).
 var scheduleProfilePins = []profilePin{fleetAuditProfilePin}
 
 // fireTimeProfilePins are the pins that gate AgentSchedules at fire time:
 // while one is expected and not in force, no AgentSchedule whose
-// spec.profileRef names its profile runs (scheduleProfilePinRefusal).
+// spec.profileRef names its profile runs (scheduleProfilePinRefusal). An
+// AgentSchedule on any other profile is never held to the pin document.
 var fireTimeProfilePins = []profilePin{fleetAuditProfilePin, helpersProfilePin}
 
-// helpersImageRepositories is the helpers pin's trusted repositories: the
-// images of the helpers entry in the chart's pin document (profilePinsEnv,
-// readProfilePins). set is false while the document is unset or has no
-// helpers entry; ok is false too when the document or the entry isn't what
-// the chart writes.
-func helpersImageRepositories() (harness, persona string, set, ok bool) {
-	doc, docSet, err := readProfilePins()
-	if !docSet {
-		return "", "", false, false
-	}
-	if err != nil {
-		return "", "", true, false
-	}
-	entry, listed := doc[helpersProfileName]
-	if !listed {
-		return "", "", false, false
-	}
-	var pins helpersPins
-	if err := json.Unmarshal(entry, &pins); err != nil || pins.Images.Harness == "" || pins.Images.Persona == "" {
-		return "", "", true, false
-	}
-	return pins.Images.Harness, pins.Images.Persona, true, true
+// profilePinGate is what the chart's pin document says of one pin at one
+// read: the seam between the document and the in-force check.
+type profilePinGate struct {
+	// expected: the pin must be in force for the paths it gates. False only
+	// where the profile's entry says its admission policy does not ship.
+	expected bool
+	// why the pin is not in force before any read of the cluster, or "": the
+	// document unset or malformed, no entry for the profile, an entry that
+	// isn't what the chart writes, or a profile with no checks here.
+	why string
+	// waiting: why is the document unset.
+	waiting bool
+	// doc is the document, for profilePinVerdict.
+	doc map[string]json.RawMessage
+	// harness and persona are the entry's image repositories: the trusted
+	// source the policy's repository variables are held to.
+	harness, persona string
 }
 
-// helpersProfileLiveMatch is the helpers pin's live check: the profile as a
-// whole against the helpers entry of the chart's pin document
-// (profilePinVerdict).
-func helpersProfileLiveMatch(profile *agentv1alpha1.AgentProfile, _, _ string) string {
-	doc, _, _ := readProfilePins()
-	if pass, failed := profilePinVerdict(doc, profile); !pass {
-		return fmt.Sprintf(profilePinFailsPinsFormat, profile.Name, strings.Join(failed, profilePinPartSeparator))
-	}
-	return ""
-}
-
-// fleetAuditImageRepositoriesEnv is the fleet-audit profile's harness and
-// persona image repositories, as its admission policy pins them: JSON
-// {"harness": ..., "persona": ...}. The chart sets it on the operator from
-// kube-agents.fleetAuditProfileImageRepositories, the helper the policy
-// renders its repositories from, under the guard the policy ships under
-// (kube-agents.fleetAuditPinShips), and no value may name it. Unset, the
-// fleet-audit pin is never in force: there is no compiled default.
-const fleetAuditImageRepositoriesEnv = "FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES"
-
-// fleetAuditImageRepositories reads fleetAuditImageRepositoriesEnv, as
-// helpersImageRepositories reads its own.
-func fleetAuditImageRepositories() (harness, persona string, set, ok bool) {
-	raw := strings.TrimSpace(os.Getenv(fleetAuditImageRepositoriesEnv))
-	if raw == "" {
-		return "", "", false, false
-	}
-	var repos struct {
+// profilePinEntryHead is the part of a profile's entry every pin reads.
+type profilePinEntryHead struct {
+	AdmissionPolicy *bool `json:"admissionPolicy"`
+	Images          struct {
 		Harness string `json:"harness"`
 		Persona string `json:"persona"`
-	}
-	if err := json.Unmarshal([]byte(raw), &repos); err != nil || repos.Harness == "" || repos.Persona == "" {
-		return "", "", true, false
-	}
-	return repos.Harness, repos.Persona, true, true
+	} `json:"images"`
 }
 
-// fleetAuditProfileLiveMatch is the fleet-audit pin's live check: the
-// profile's harness and persona images are in the repositories, followed by
-// a tag, a digest or both (helpersImageInRepository, the policies' own
-// rule).
-func fleetAuditProfileLiveMatch(profile *agentv1alpha1.AgentProfile, harness, persona string) string {
+// profilePinGateFor reads the chart's pin document (readProfilePins) for
+// pin. It fails closed: the document unset or malformed, no entry for the
+// profile, an entry without admissionPolicy or images, or a profile with no
+// checks (profilePinChecks) all read not in force. Only an entry whose
+// admissionPolicy is false leaves the pin not expected. Keys for other
+// profiles are not read.
+func profilePinGateFor(pin profilePin) profilePinGate {
+	doc, set, err := readProfilePins()
+	switch {
+	case !set:
+		return profilePinGate{expected: true, waiting: true, why: profilePinNoDocument}
+	case err != nil:
+		return profilePinGate{expected: true, why: fmt.Sprintf(profilePinMalformedDoc, err)}
+	}
+	entry, ok := doc[pin.profile]
+	if !ok || len(entry) == 0 || string(entry) == "null" {
+		return profilePinGate{expected: true, why: fmt.Sprintf(profilePinNoEntry, pin.profile)}
+	}
+	var head profilePinEntryHead
+	if err := json.Unmarshal(entry, &head); err != nil {
+		return profilePinGate{expected: true, why: fmt.Sprintf(profilePinMalformedEntry, pin.profile, err)}
+	}
+	if head.AdmissionPolicy == nil || head.Images.Harness == "" || head.Images.Persona == "" {
+		return profilePinGate{expected: true, why: fmt.Sprintf(profilePinMalformedEntry, pin.profile, profilePinEntryWithoutKeys)}
+	}
+	if !*head.AdmissionPolicy {
+		return profilePinGate{}
+	}
+	if _, ok := profilePinChecks[pin.profile]; !ok {
+		return profilePinGate{expected: true, why: fmt.Sprintf(profilePinNoChecks, pin.profile)}
+	}
+	return profilePinGate{expected: true, doc: doc, harness: head.Images.Harness, persona: head.Images.Persona}
+}
+
+// fleetAuditPinFailures is the fleet-audit profile's pin check
+// (profilePinChecks): its entry's admission policy rendering, and the
+// profile's harness and persona images in the entry's repositories, followed
+// by a tag, a digest or both (helpersImageInRepository, the policies' own
+// rule). It checks the profile as a whole, whatever the row.
+func fleetAuditPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfile, _ builtinSchedule) ([]string, error) {
+	var head profilePinEntryHead
+	if err := json.Unmarshal(entry, &head); err != nil {
+		return nil, err
+	}
+	if head.AdmissionPolicy == nil || head.Images.Harness == "" || head.Images.Persona == "" {
+		return nil, errors.New(profilePinEntryWithoutKeys)
+	}
 	var failed []string
-	if !helpersImageInRepository(profile.Spec.Persona.Image, persona) {
-		failed = append(failed, fmt.Sprintf(profilePinImageOutside, "persona", truncateForCondition(profile.Spec.Persona.Image, pinValueCap), persona))
+	if !*head.AdmissionPolicy {
+		failed = append(failed, "no-admission-policy: the "+fleetAuditProfilePinPolicyName+" admission policy doesn't render on this install")
 	}
-	if !helpersImageInRepository(profile.Spec.Harness.Image, harness) {
-		failed = append(failed, fmt.Sprintf(profilePinImageOutside, "harness", truncateForCondition(profile.Spec.Harness.Image, pinValueCap), harness))
+	if !helpersImageInRepository(profile.Spec.Persona.Image, head.Images.Persona) {
+		failed = append(failed, fmt.Sprintf(profilePinImageOutside, "persona", truncateForCondition(profile.Spec.Persona.Image, pinValueCap), head.Images.Persona))
 	}
-	if len(failed) > 0 {
-		return fmt.Sprintf(profilePinFailsPinsFormat, profile.Name, strings.Join(failed, profilePinPartSeparator))
+	if !helpersImageInRepository(profile.Spec.Harness.Image, head.Images.Harness) {
+		failed = append(failed, fmt.Sprintf(profilePinImageOutside, "harness", truncateForCondition(profile.Spec.Harness.Image, pinValueCap), head.Images.Harness))
 	}
-	return ""
+	return failed, nil
 }
 
 // profilePinRepositoriesDiffer is why the policy's repository variables are
-// not each one string literal equal to the repository the operator env
-// names, or "".
-func profilePinRepositoriesDiffer(policy *admissionregistrationv1.ValidatingAdmissionPolicy, env, harness, persona string) string {
+// not each one string literal equal to the repository source (the pin
+// document) names, or "".
+func profilePinRepositoriesDiffer(policy *admissionregistrationv1.ValidatingAdmissionPolicy, source, harness, persona string) string {
 	for _, want := range [][2]string{{profilePinHarnessRepositoryName, harness}, {profilePinPersonaRepositoryName, persona}} {
 		got, ok := profilePinStringVariable(policy, want[0])
 		if !ok || got != want[1] {
-			return fmt.Sprintf(profilePinRepositoryDiffers, want[0], want[1], env)
+			return fmt.Sprintf(profilePinRepositoryDiffers, want[0], want[1], source)
 		}
 	}
 	return ""
@@ -396,38 +394,6 @@ func profilePinStringVariable(policy *admissionregistrationv1.ValidatingAdmissio
 		return literal, true
 	}
 	return "", false
-}
-
-// profilePinExpectedEnvNames are the chart's entries that say a pin ships.
-var profilePinExpectedEnvNames = []string{fleetAuditProfilePinExpectedEnv}
-
-// literalDeploymentEnv is the literal value of spec.deployment.env's entry
-// named name, and whether there is one. An entry with a valueFrom is none.
-func literalDeploymentEnv(agent *agentv1alpha1.PlatformAgent, name string) (string, bool) {
-	if agent.Spec.Deployment == nil {
-		return "", false
-	}
-	for _, env := range agent.Spec.Deployment.Env {
-		if env.Name == name && env.ValueFrom == nil {
-			return env.Value, true
-		}
-	}
-	return "", false
-}
-
-// profilePinExpected reports whether the pin is expected: for a pin with an
-// entry, spec.deployment.env carries it set to profilePinExpectedValue (the
-// chart says the policy ships); for the helpers pin, spec.deployment.env
-// names a helper route switch.
-func profilePinExpected(agent *agentv1alpha1.PlatformAgent, pin profilePin) bool {
-	if pin.expectedByRoutes {
-		return helperRoutesRequested(agent)
-	}
-	if pin.expectedEnv == "" {
-		return false
-	}
-	value, ok := literalDeploymentEnv(agent, pin.expectedEnv)
-	return ok && value == profilePinExpectedValue
 }
 
 // helperRoutesRequested reports whether spec.deployment.env names a helper
@@ -459,6 +425,11 @@ type profilePinRead struct {
 	// nothing and looks again on the profile's create, which the operator
 	// watches.
 	noProfile bool
+	// notExpected: the pin document says the profile's admission policy does
+	// not ship, so nothing waits on the pin; it is not in force either.
+	notExpected bool
+	// waiting: the pin document is unset (profilePinNoDocument).
+	waiting bool
 }
 
 // inForce reports whether the pass read the pin in force.
@@ -498,13 +469,31 @@ func (r *PlatformAgentReconciler) readProfilePin(ctx context.Context, agent *age
 
 // read reads the pin's policy and binding by name, with no cache, and the
 // pinned AgentProfile in namespace, and says whether the pin is in force: the
-// policy and binding as the chart renders them, the live profile passing the
-// pin's own checks (liveMatch), and a server-side dry-run of the empty merge
-// patch on the live profile admitted. Anything else is not in force, with the
+// policy and binding as the chart renders them, the live profile passing its
+// pins in the pin document (profilePinVerdict), and a server-side dry-run of
+// a merge patch of the resourceVersion read on the live profile admitted.
+// The pin document comes first (profilePinGateFor): an entry that says the
+// policy doesn't ship reads not expected, with nothing read. Anything else is not in force, with the
 // reason: an object not in the cluster, a kind the API server does not serve,
 // a read the role refuses, any other failed read, and a dry-run refused or
 // failed.
 func (c profilePinChecker) read(ctx context.Context, namespace string, pin profilePin) profilePinRead {
+	gate := profilePinGateFor(pin)
+	switch {
+	case !gate.expected:
+		return profilePinRead{notExpected: true}
+	case gate.why != "":
+		// A pinned profile not in the cluster is nothing to say, as below;
+		// any other reading of it leaves the pin document's failure.
+		read := profilePinRead{checked: true, notInForce: gate.why, waiting: gate.waiting}
+		if !c.profilesUnreadable {
+			var profile agentv1alpha1.AgentProfile
+			if err := c.profiles.Get(ctx, client.ObjectKey{Namespace: namespace, Name: pin.profile}, &profile); apierrors.IsNotFound(err) {
+				read.noProfile = true
+			}
+		}
+		return read
+	}
 	var policy admissionregistrationv1.ValidatingAdmissionPolicy
 	if read := profilePinGet(ctx, c.policies, profilePinPolicyKind, pin.policy, &policy); read != nil {
 		return *read
@@ -519,16 +508,9 @@ func (c profilePinChecker) read(ctx context.Context, namespace string, pin profi
 	if why := profilePinBindingLoosened(&binding, pin, namespace); why != "" {
 		return profilePinNotInForce(fmt.Sprintf(profilePinNotAsRendered, profilePinBindingKind, pin.policy, why))
 	}
-	// The operator env is the trusted source of the repositories: the
+	// The pin document is the trusted source of the repositories: the
 	// policy's variables and the live profile are both held to it.
-	harness, persona, set, ok := pin.repositories()
-	switch {
-	case !set:
-		return profilePinNotInForce(fmt.Sprintf(profilePinNoRepositories, pin.repositoriesEnv, pin.profile))
-	case !ok:
-		return profilePinNotInForce(fmt.Sprintf(profilePinBadRepositories, pin.repositoriesEnv, pin.profile))
-	}
-	if why := profilePinRepositoriesDiffer(&policy, pin.repositoriesEnv, harness, persona); why != "" {
+	if why := profilePinRepositoriesDiffer(&policy, profilePinsEnv, gate.harness, gate.persona); why != "" {
 		return profilePinNotInForce(fmt.Sprintf(profilePinNotAsRendered, profilePinPolicyKind, pin.policy, why))
 	}
 	if c.profilesUnreadable {
@@ -550,8 +532,8 @@ func (c profilePinChecker) read(ctx context.Context, namespace string, pin profi
 		// finalizer is still there, and not in force.
 		return profilePinNotInForce(fmt.Sprintf(profilePinProfileDeleting, pin.profile))
 	}
-	if why := pin.liveMatch(&profile, harness, persona); why != "" {
-		return profilePinNotInForce(why)
+	if pass, failed := profilePinVerdict(gate.doc, &profile); !pass {
+		return profilePinNotInForce(fmt.Sprintf(profilePinFailsPinsFormat, profile.Name, strings.Join(failed, profilePinPartSeparator)))
 	}
 	if why := c.dryRunRefused(ctx, &profile); why != "" {
 		return profilePinNotInForce(why)
@@ -745,7 +727,9 @@ func admissionMatchesEveryWrite(mc *admissionregistrationv1.MatchResources, name
 
 // helpersPinForBroker is the pass's reading of the helpers pin for the
 // broker's env: read only while spec.deployment.env names a helper route
-// switch, and the zero reading, not in force, otherwise.
+// switch, and the zero reading, not in force, otherwise. Where the pin
+// document says the helpers policy does not ship, the reading is not
+// expected and the switches pass as they would without the pin.
 func (r *PlatformAgentReconciler) helpersPinForBroker(ctx context.Context, agent *agentv1alpha1.PlatformAgent) profilePinRead {
 	if !helperRoutesRequested(agent) {
 		return profilePinRead{}
@@ -785,6 +769,10 @@ func helpersPinReadFrom(ctx context.Context) profilePinRead {
 type profilePinProblems struct {
 	// parts is the condition's text for each pin not in force.
 	parts []string
+	// waiting is, while the pin document is unset, what the operator does
+	// meanwhile on each pin's profile: one text in the condition
+	// (profilePinWaitingFormat).
+	waiting []string
 	// recheck: a pin the pass read is one it looks at again in
 	// profilePinRetry, in force or not.
 	recheck bool
@@ -792,7 +780,18 @@ type profilePinProblems struct {
 
 // any reports whether there is anything to say.
 func (p profilePinProblems) any() bool {
-	return len(p.parts) > 0
+	return len(p.parts) > 0 || len(p.waiting) > 0
+}
+
+// add adds what the condition says of pin, read not in force, with what the
+// operator does meanwhile.
+func (p profilePinProblems) add(pin profilePin, read profilePinRead, what string) profilePinProblems {
+	if read.waiting {
+		p.waiting = append(p.waiting, fmt.Sprintf(profilePinWaitingPart, pin.profile, what))
+		return p
+	}
+	p.parts = append(p.parts, fmt.Sprintf(profilePinConditionFormat, pin.profile, read.notInForce, what))
+	return p
 }
 
 // requeue is how soon the pass looks again for the pins: profilePinRetry
@@ -809,7 +808,7 @@ func (p profilePinProblems) requeue() time.Duration {
 // names a helper route switch and the broker step read the pin not in force.
 func (p profilePinProblems) helpersRoutes(agent *agentv1alpha1.PlatformAgent, read profilePinRead) profilePinProblems {
 	if helperRoutesRequested(agent) && read.reportable() {
-		p.parts = append(p.parts, fmt.Sprintf(profilePinConditionFormat, helpersProfilePin.profile, read.notInForce, profilePinRoutesOff))
+		return p.add(helpersProfilePin, read, profilePinRoutesOff)
 	}
 	return p
 }
@@ -821,7 +820,11 @@ func (p profilePinProblems) onto(agent *agentv1alpha1.PlatformAgent, condition *
 	if !p.any() {
 		return condition
 	}
-	message := strings.Join(p.parts, profilePinPartSeparator)
+	parts := p.parts
+	if len(p.waiting) > 0 {
+		parts = append(slices.Clone(parts), fmt.Sprintf(profilePinWaitingFormat, strings.Join(p.waiting, profilePinPartSeparator)))
+	}
+	message := strings.Join(parts, profilePinPartSeparator)
 	if condition == nil {
 		return &metav1.Condition{
 			Type:               builtinSchedulesConditionType,
@@ -836,18 +839,18 @@ func (p profilePinProblems) onto(agent *agentv1alpha1.PlatformAgent, condition *
 }
 
 // rowsWithProfilePins is rows with PinNotInForce set on each row whose
-// profile's pin is expected (profilePinExpected) and not in force, and what
+// profile's pin is expected (profilePinGateFor) and not in force, and what
 // the condition says about them. Each expected pin is read, whether or not a
 // row runs on its profile, and rechecked. rows is not changed.
 func (r *PlatformAgentReconciler) rowsWithProfilePins(ctx context.Context, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule) ([]builtinSchedule, profilePinProblems) {
 	var problems profilePinProblems
 	out := slices.Clone(rows)
 	for _, pin := range scheduleProfilePins {
-		if !profilePinExpected(agent, pin) {
+		read := r.readProfilePin(ctx, agent, pin)
+		if read.notExpected {
 			continue
 		}
 		problems.recheck = true
-		read := r.readProfilePin(ctx, agent, pin)
 		if read.inForce() {
 			continue
 		}
@@ -865,23 +868,30 @@ func (r *PlatformAgentReconciler) rowsWithProfilePins(ctx context.Context, agent
 		if len(names) > 0 {
 			what = fmt.Sprintf(profilePinSuspendedFormat, strings.Join(names, profilePinNameSeparator))
 		}
-		problems.parts = append(problems.parts, fmt.Sprintf(profilePinConditionFormat, pin.profile, read.notInForce, what))
+		problems = problems.add(pin, read, what)
 	}
 	return out, problems
 }
 
 // scheduleProfilePinRefusal is why sched may not run at this pass, or "":
-// its spec.profileRef names a profile whose pin the PlatformAgent expects and
-// that is not in force. A profile not in the cluster is no refusal here: the
-// schedule's own checks refuse it for that.
+// its spec.profileRef names a pinned profile whose pin is expected
+// (profilePinGateFor) and not in force. A schedule on any other profile is
+// refused nothing here and the pin document is not read for it. A profile not
+// in the cluster is no refusal here: the schedule's own checks refuse it for
+// that.
 func scheduleProfilePinRefusal(ctx context.Context, checker profilePinChecker, agent *agentv1alpha1.PlatformAgent, sched *agentv1alpha1.AgentSchedule) string {
 	for _, pin := range fireTimeProfilePins {
-		if sched.Spec.ProfileRef.Name != pin.profile || !profilePinExpected(agent, pin) {
+		if sched.Spec.ProfileRef.Name != pin.profile {
 			continue
 		}
-		if read := checker.read(ctx, agent.Namespace, pin); !read.inForce() && !read.noProfile {
-			return fmt.Sprintf(profilePinScheduleRefusedFormat, pin.policy, pin.profile)
+		read := checker.read(ctx, agent.Namespace, pin)
+		switch {
+		case read.notExpected, read.inForce(), read.noProfile:
+			continue
+		case read.waiting:
+			return fmt.Sprintf(profilePinScheduleWaitingFormat, pin.profile)
 		}
+		return fmt.Sprintf(profilePinScheduleRefusedFormat, pin.policy, pin.profile)
 	}
 	return ""
 }

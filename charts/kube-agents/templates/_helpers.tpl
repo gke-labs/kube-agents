@@ -74,11 +74,6 @@ imagePullSecrets:
 {{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}true{{- end -}}
 {{- end }}
 
-{{/* doc: docs/helpers.md#kube-agentsprofilepinexpectedenvnames */}}
-{{- define "kube-agents.profilePinExpectedEnvNames" -}}
-{{- list "KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED" | toJson -}}
-{{- end }}
-
 {{/* doc: docs/helpers.md#kube-agentshelpersscriptpaths */}}
 {{- define "kube-agents.helpersScriptPaths" -}}
 {"sa-role-watch":"/opt/kube-agents/scripts/helpers/sa_role_watch.py","upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}

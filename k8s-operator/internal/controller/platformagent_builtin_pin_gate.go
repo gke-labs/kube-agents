@@ -63,7 +63,8 @@ const (
 // document the operator doesn't know of is otherwise ignored, so a newer chart's extra
 // profile doesn't break an older operator in a rollback.
 var profilePinChecks = map[string]func(entry json.RawMessage, profile *agentv1alpha1.AgentProfile, row builtinSchedule) ([]string, error){
-	helpersProfileName: helpersPinFailures,
+	helpersProfileName:    helpersPinFailures,
+	fleetAuditProfileName: fleetAuditPinFailures,
 }
 
 // pinRowRequirements is each gated row's own requirement, outside its profile's pins: a
