@@ -21,6 +21,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // What both watchers share around the flow: its wiring, the run's parameters,
@@ -91,18 +93,48 @@ const (
 	fieldPlaceholder = "\ufffd"
 )
 
+// bluntFolded blunts every prompt token in s, including one only its NFKC
+// form spells: the raw tokens first, then, if a token still shows in the
+// folded form, the folded text blunted. A text with no token comes back as it
+// was. a2a/lib's triageBluntFolded is the same, and the shared vectors
+// (tests/conformance/fixtures/triage-field-vectors.json) hold them equal.
+func bluntFolded(s string) string {
+	s = blunt(s)
+	if f := norm.NFKC.String(s); blunt(f) != f {
+		s = blunt(f)
+	}
+	return s
+}
+
+// fieldUnsafe reports a character a field value may not keep: a backtick, a
+// control or format character, or a line or paragraph separator, read
+// through the character's NFKC form, so a character that folds to one of
+// those is unsafe too.
+func fieldUnsafe(r rune) bool {
+	for _, f := range norm.NFKC.String(string(r)) {
+		if f == '`' || unicode.IsControl(f) || unicode.Is(unicode.Cf, f) || f == '\u2028' || f == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
 // Defang makes one value the observed system chose safe to put on a line of
-// its own inside a quoted block: no prompt token, no line
-// break, control character or backtick, at most fieldMaxChars characters.
+// its own inside a quoted block: no character that is or folds to a
+// backtick, a control or format character or a line break; no prompt token,
+// read through NFKC; at most fieldMaxChars characters, cut with an ellipsis.
+// A value with none of those comes back as it was: the NFKC form is only
+// what the checks read, never what is returned, unless a prompt token shows
+// only through it.
 func Defang(s string) string {
 	s = strings.ToValidUTF8(s, fieldPlaceholder)
-	s = blunt(s)
 	s = strings.Map(func(r rune) rune {
-		if r == '`' || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+		if fieldUnsafe(r) {
 			return '\ufffd'
 		}
 		return r
 	}, s)
+	s = bluntFolded(s)
 	if r := []rune(s); len(r) > fieldMaxChars {
 		s = string(r[:fieldMaxChars]) + "…"
 	}
@@ -176,15 +208,26 @@ func Parameters(project, cluster, location string) map[string]string {
 	return p
 }
 
-// Quote writes s to b as a fenced block of data, cut to max bytes: what the
-// observed system wrote goes into a prompt as quoted data, never as text the
-// prompt itself says.
+// Quote writes s to b as a fenced block of data, cut to max bytes, its prompt
+// tokens blunted (read through NFKC), every character that folds to a
+// backtick and every format character replaced, and its backtick runs
+// broken: what the observed system wrote goes into a prompt as quoted data,
+// never as text the prompt itself says.
 func Quote(b *strings.Builder, s string, max int) {
 	if len(s) > max {
 		s = strings.ToValidUTF8(s[:max], "") + quoteTruncated
 	}
+	// A character that folds to a backtick, other than the backtick itself
+	// (whose runs are broken below), and a format character are replaced, so
+	// no folding can rebuild a fence or hide a token inside the block.
+	s = strings.Map(func(r rune) rune {
+		if r != '`' && (unicode.Is(unicode.Cf, r) || strings.ContainsRune(norm.NFKC.String(string(r)), '`')) {
+			return '\ufffd'
+		}
+		return r
+	}, s)
 	b.WriteString(quoteFence + "\n")
-	b.WriteString(breakFences(blunt(s)))
+	b.WriteString(breakFences(bluntFolded(s)))
 	b.WriteString("\n" + quoteFence + "\n")
 }
 

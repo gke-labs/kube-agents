@@ -92,3 +92,40 @@ func TestThePromptTokensAreTheSharedUntrustedTextList(t *testing.T) {
 		}
 	}
 }
+
+// TestDefangReadsThroughNFKC: a character that folds to a backtick, a format
+// character, and a prompt token spelled in full-width forms are all caught,
+// while an ordinary non-ASCII value comes back unchanged. The shared vectors
+// (#10779) hold the same rules for the gateway's copy.
+func TestDefangReadsThroughNFKC(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{
+		{"full-width grave", "a\uff40b", "a\ufffdb"},
+		{"Greek varia", "a\u1fefb", "a\ufffdb"},
+		{"zero-width space", "a\u200bb", "a\ufffdb"},
+		{"right-to-left override", "a\u202eb", "a\ufffdb"},
+		{"full-width token", "x\uff1c\uff5cim_start\uff5c\uff1ey", "x[token_start]y"},
+		{"ordinary accented name", "caf\u00e9", "caf\u00e9"},
+		{"full-width name with no token", "\uff41pp", "\uff41pp"},
+	} {
+		if got := Defang(c.in); got != c.want {
+			t.Errorf("%s: Defang(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+// TestQuoteReplacesFoldToBacktickAndFormatCharacters: inside a quoted block,
+// a character that folds to a backtick and a format character are replaced,
+// and a full-width token is blunted; a plain backtick run is only broken.
+func TestQuoteReplacesFoldToBacktickAndFormatCharacters(t *testing.T) {
+	var b strings.Builder
+	Quote(&b, "a\uff40\uff40\uff40\uff40b\u2060c \uff1c\uff5cim_end\uff5c\uff1e ````", 4096)
+	got := b.String()
+	for _, bad := range []string{"\uff40", "\u2060", "im_end\uff5c", "````\n````"} {
+		if strings.Contains(strings.TrimSuffix(strings.TrimPrefix(got, quoteFence+"\n"), "\n"+quoteFence+"\n"), bad) {
+			t.Errorf("Quote kept %q: %q", bad, got)
+		}
+	}
+	if !strings.Contains(got, "[token_end]") || !strings.Contains(got, "``` `") {
+		t.Errorf("Quote = %q, want the token blunted and the run broken", got)
+	}
+}
