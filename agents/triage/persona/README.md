@@ -9,7 +9,7 @@ What differs from the [cluster persona](../../cluster/persona/README.md):
 - [`instructions.md`](instructions.md) holds the report formats, one per report kind (§8), between `<!-- triage-format: <kind> -->` markers that `bench/tests/test_triage_delivery_contract.py` reads. The formats are ported from the session store's triage, drift and stall card templates (`_triage_task_body`, `_drift_task_body` and `_stall_task_body` in `agents/platform/scripts/session_kv_server.py`), with the kanban delivery taken out: the report is the run's final answer. Until the Hermes triage path is removed both exist, and the contract test holds both to the same anchors and phrase lists.
 - [`persona.yaml`](persona.yaml) declares three more parameters, each optional and enumerated in its description:
   - `report`: `event`, `drift` or `stall`, which format to write. The binary that submits the run sets it. Absent is `event`.
-  - `open_pull_request`: `true` or `false`, read for the event report: whether the install opens the pull request for the recommended fix without a reply. Absent is `false`.
+  - `open_pull_request`: `true` or `false`, for the event report: whether the install opens the pull request for the recommended fix without a reply. Nothing on the A2A path opens that pull request yet, so the persona treats every value, `true` included, as `false`: the report waits for an `apply` reply. The parameter is declared so the `true` wording can come back once something opens the pull request.
   - `gitops`: `registered` or `none`, read for the drift report: whether the install has a usable GitOps repository. Absent is `registered`.
 
   An absent or unlisted value is read as the default, the conservative wording. No parameter widens what the run may do.

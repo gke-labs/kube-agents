@@ -89,19 +89,23 @@ func TestTheTriageReportCorpusIsKeptExactlyWhenActionable(t *testing.T) {
 	}
 }
 
-// The corpus carries each wording the parameters pick: the event report with
-// the pull request opened without a reply, which keeps the call to action's
-// label and invites no bare apply, and the drift report with no GitOps
+// The corpus carries each parameter value whose wording is pinned: the event
+// report with open_pull_request=true, which the persona reads as false (no
+// automatic pull request: the report invites the apply reply and never says
+// the pull request is being opened), and the drift report with no GitOps
 // repository, which offers nothing.
 func TestTheTriageReportCorpusCoversEachParameterWording(t *testing.T) {
 	t.Parallel()
 	var openPR, noGitops bool
 	for _, c := range readTriageReports(t) {
+		if strings.Contains(c.Text, "opened automatically") {
+			t.Errorf("%s: says a pull request is opened automatically; nothing on the A2A path opens one", c.Name)
+		}
 		switch {
 		case c.Report == TriageReportEvent && c.Params["open_pull_request"] == "true":
 			openPR = true
-			if !c.Actionable || !strings.Contains(c.Text, "is being opened automatically") || strings.Contains(c.Text, "reply **'apply'** to open") {
-				t.Errorf("%s: want an actionable report saying the pull request is being opened automatically, with no bare apply invitation", c.Name)
+			if !c.Actionable || !strings.Contains(c.Text, "reply **'apply'** to open") {
+				t.Errorf("%s: want an actionable report that waits for the apply reply", c.Name)
 			}
 		case c.Report == TriageReportDrift && c.Params["gitops"] == "none":
 			noGitops = true

@@ -37,9 +37,11 @@ parameters:
     required: false
   - name: open_pull_request
     description: >-
-      "true" when the install opens the pull request for the recommended fix
-      without a reply, "false" when it waits for one. Read for the event report
-      only. Absent or any other value is "false".
+      "true" or "false", for the event report: whether the install opens the
+      pull request for the recommended fix without a reply. Nothing on this
+      path opens one yet, so the persona currently treats every value, "true"
+      included, as "false": no automatic pull request, and the report waits
+      for an apply reply.
     required: false
   - name: gitops
     description: >-

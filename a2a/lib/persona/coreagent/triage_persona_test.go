@@ -92,6 +92,11 @@ func TestTheTriagePersonaIsTheClusterPersonasSkillsAndTools(t *testing.T) {
 				t.Errorf("parameter %q's description does not name the value %q", p.Name, v)
 			}
 		}
+		// Nothing on the A2A path opens the pull request, so the card says the
+		// persona treats every open_pull_request value as no automatic one.
+		if p.Name == "open_pull_request" && !strings.Contains(strings.Join(strings.Fields(p.Description), " "), `treats every value, "true" included, as "false"`) {
+			t.Errorf("parameter %q's description does not say every value is treated as \"false\": %q", p.Name, p.Description)
+		}
 	}
 	if len(names) != len(triageReportParams) {
 		t.Errorf("report parameters = %v, want each of %v once", names, triageReportParams)
@@ -119,6 +124,7 @@ func TestTheTriagePersonaStatesItsRedLinesAndDefaults(t *testing.T) {
 		"an unlisted value is absent":   "An empty or absent value, or any value not listed, is read as its default",
 		"report defaults to event":      "| `report`            | `event`, `drift`, `stall` | `event`      |",
 		"open_pull_request is false":    "| `open_pull_request` | `true`, `false`           | `false`      |",
+		"no automatic pull request":     "The `To authorize:` bullet** is the same whatever `open_pull_request` says",
 		"gitops defaults to registered": "| `gitops`            | `registered`, `none`      | `registered` |",
 		"no kanban delivery":            "return the entire report, not a summary of it",
 	} {
@@ -126,7 +132,7 @@ func TestTheTriagePersonaStatesItsRedLinesAndDefaults(t *testing.T) {
 			t.Errorf("instructions.md no longer says %s (%q)", what, phrase)
 		}
 	}
-	for _, banned := range []string{"kanban_", "get-credentials", "skill_view", "$HERMES_"} {
+	for _, banned := range []string{"kanban_", "get-credentials", "skill_view", "$HERMES_", "opened automatically"} {
 		if strings.Contains(text, banned) {
 			t.Errorf("instructions.md says %q", banned)
 		}

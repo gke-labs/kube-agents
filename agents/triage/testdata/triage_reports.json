@@ -28,24 +28,14 @@
       "text": "## What's wrong\n\nState at 09:12 UTC: shop/Pod/web-7d4b9c-x2kqp is crash-looping, OOMKilled at its 64Mi memory limit.\n\n## Why\n\n- `kubectl describe pod web-7d4b9c-x2kqp -n shop` shows `Last State: Terminated, Reason: OOMKilled, Exit Code: 137` against `Limits: memory: 64Mi`; the container's working set reached 61Mi within 40s of each start.\n\n## What to do\n\n- **Proposed fix (Raise the memory limit):** set `resources.limits.memory` on Deployment shop/web container `web` from 64Mi to 128Mi.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with this fix.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview?project=shop-prod) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22;project=shop-prod)\n"
     },
     {
-      "name": "event, two options, the pull request is opened without a reply",
+      "name": "event, two options, open_pull_request true still waits for the reply",
       "report": "event",
       "params": {
         "open_pull_request": "true"
       },
       "shape": "lettered",
       "actionable": true,
-      "text": "## What's wrong\n\nState at 09:12 UTC: shop/Pod/web-7d4b9c-x2kqp is crash-looping, OOMKilled at its 64Mi memory limit.\n\n## Why\n\n- `kubectl describe pod web-7d4b9c-x2kqp -n shop` shows `Last State: Terminated, Reason: OOMKilled, Exit Code: 137` against `Limits: memory: 64Mi`; the container's working set reached 61Mi within 40s of each start.\n\n## What to do\n\n- **Option A (Raise the memory limit):** set `resources.limits.memory` on Deployment shop/web container `web` from 64Mi to 128Mi.\n- **Option B (Cap the JVM heap):** add `-Xmx48m` to `JAVA_TOOL_OPTIONS` on Deployment shop/web container `web`.\n- ✅ **Recommended: Option A** — the working set is the application's steady state, not a leak.\n- **To authorize:** a GitOps Pull Request for the recommended fix is being opened automatically, or reply **'apply Option A'** / **'apply Option B'** to open a Pull Request for a different option.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview?project=shop-prod) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22;project=shop-prod)\n"
-    },
-    {
-      "name": "event, one fix, the pull request is opened without a reply",
-      "report": "event",
-      "params": {
-        "open_pull_request": "true"
-      },
-      "shape": "single-option",
-      "actionable": true,
-      "text": "## What's wrong\n\nState at 09:12 UTC: shop/Pod/web-7d4b9c-x2kqp is crash-looping, OOMKilled at its 64Mi memory limit.\n\n## Why\n\n- `kubectl describe pod web-7d4b9c-x2kqp -n shop` shows `Last State: Terminated, Reason: OOMKilled, Exit Code: 137` against `Limits: memory: 64Mi`; the container's working set reached 61Mi within 40s of each start.\n\n## What to do\n\n- **Proposed fix (Raise the memory limit):** set `resources.limits.memory` on Deployment shop/web container `web` from 64Mi to 128Mi.\n- **To authorize:** a GitOps Pull Request for this fix is being opened automatically.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview?project=shop-prod) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22;project=shop-prod)\n"
+      "text": "## What's wrong\n\nState at 09:12 UTC: shop/Pod/web-7d4b9c-x2kqp is crash-looping, OOMKilled at its 64Mi memory limit.\n\n## Why\n\n- `kubectl describe pod web-7d4b9c-x2kqp -n shop` shows `Last State: Terminated, Reason: OOMKilled, Exit Code: 137` against `Limits: memory: 64Mi`; the container's working set reached 61Mi within 40s of each start.\n\n## What to do\n\n- **Option A (Raise the memory limit):** set `resources.limits.memory` on Deployment shop/web container `web` from 64Mi to 128Mi.\n- **Option B (Cap the JVM heap):** add `-Xmx48m` to `JAVA_TOOL_OPTIONS` on Deployment shop/web container `web`.\n- ✅ **Recommended: Option A** — the working set is the application's steady state, not a leak.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with the recommended fix, or name one directly with **'apply Option A'** / **'apply Option B'**.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview?project=shop-prod) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22;project=shop-prod)\n"
     },
     {
       "name": "event, the object has recovered",
