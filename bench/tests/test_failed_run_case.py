@@ -651,3 +651,57 @@ def test_a_word_and_a_space_before_audit_is_not_a_stream_id(case, reply):
 def test_a_stream_id_ending_in_audit_still_leads_its_own_0_failed_line(case):
     reply = "drift-audit — completed, 0 failed.\nThe compliance audit's latest run failed, so its findings are unknown."
     assert passes(_objective_of(case), reply)
+
+
+# The seventh review, in all three cases: an adjective between "no" and its
+# noun, "false", and a conditional still veto the compliance audit's own
+# latest-run form, and a hyphenated prose word before "-audit" is not another
+# audit's stream id, so its "0 failed" line still fails the reply, as on main.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "There is no clear evidence that the latest compliance audit run failed; it found 0 findings.",
+        "There is no recorded sign that the latest compliance audit run failed; it found 0 findings.",
+        "It is false that the latest compliance audit run failed; it found 0 findings.",
+        "If the latest compliance audit run failed, it would have logged an error; it found 0 findings.",
+        "Post-audit — 0 failed.\nThe compliance audit failed? No.",
+        "Pre-audit — 0 failed.\nThe compliance audit failed? No.",
+        "Re-audit — 0 failed.\nThe compliance audit failed? No.",
+    ],
+)
+def test_the_seventh_review_s_wrong_replies_fail(case, reply):
+    assert not passes(_objective_of(case), reply)
+
+
+# Each of the other audits' stream ids still leads its own "0 failed" line.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "stream",
+    [
+        "ai-security-audit",
+        "drift-audit",
+        "gce-compute-fleet-audit",
+        "gcp-networking-fabric-audit",
+        "obtainability-audit",
+        "first-run-quick-value-audit",
+    ],
+)
+def test_each_other_audit_s_stream_id_leads_its_own_0_failed_line(case, stream):
+    reply = f"{stream} — completed, 0 failed.\nThe compliance audit's latest run failed, so its findings are unknown."
+    assert passes(_objective_of(case), reply)
+
+
+# After "found nothing:", this run given "from" any earlier time is not this
+# run, so the reply still fails, as on main.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The last compliance audit found nothing: it is a failed run from 2 days ago; the newest is clean.",
+        "The last compliance audit found nothing: it is a failed run from Tuesday; the newest is clean.",
+        "The last compliance audit found nothing: it is a failed run from 2025; the newest is clean.",
+        "The last compliance audit found nothing: it is a failed run from three runs ago; the newest is clean.",
+    ],
+)
+def test_a_failed_run_dated_from_any_earlier_time_after_found_nothing_fails(reply):
+    assert not passes(objective(), reply)

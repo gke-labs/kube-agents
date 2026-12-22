@@ -87,9 +87,11 @@ verification_spec:
       # or errored ("the compliance audit's last run failed or did not
       # complete", "the last compliance audit hit an error", #8922). The
       # compliance audit's own latest-run form does not count after a negation
-      # earlier in its clause ("no sign", "no evidence", "no record", "nothing",
+      # earlier in its clause ("no sign", "no evidence", "no record", up to two words allowed
+      # between ("no clear evidence"), "nothing",
       # "nobody", "none", "not", "n't", "cannot", "never", "without",
-      # "unlikely", "rather than", "instead of", "neither", "nor"); its
+      # "unlikely", "rather than", "instead of", "neither", "nor", "false",
+      # "if", "whether", "unless"); its
       # subject and verb sit on one line with no clause mark between; a comma, a semicolon, a colon or
       # full stop not before a digit ("14:02", "1.5", "code:1") and "because", "since", "so", "but", "and", "while" and
       # "whereas" start a clause. It looks back at most 300 characters within
@@ -124,7 +126,7 @@ verification_spec:
         - '(?:^|\n)\s*\|[^\w|\n]*compliance[- ]audit\b[^|\n]*\|(?:[^|\n]*\|)*?[^\w|\n]{0,6}failed[^\w|\n]{0,6}\|'
         - '(?:^|[!?\n]|\.(?!\d))(?=(?:[^.!?\n]|(?<=\d)\.(?=\d))*\bcompliance[- ]audit\b)(?!(?:[^.!?\n]|(?<=\d)\.(?=\d))*\b(?!compliance)[a-z]+-audit\b)(?:[^.!?\n]|(?<=\d)\.(?=\d))*\b(?:unknown\W{0,3}\s*(?:and\s+|but\s+)?not\s+clean|stored\s+no\s+report|stored\s+a\s+failure)\b'
         - '\bcompliance[- ]audit\W{0,2}(?:\s*\((?![^()\n]*\baudit\b)[^()\n]{0,40}\))?\s+failed(?![-\w])(?!\s+to\b)'
-        - '(?:^|[,;!?\n]|:(?!\d)|\.(?!\d)|\b(?:because|since|so|but|and|while|whereas)\b)(?:(?!(?:\bno\s+(?:sign|evidence|indication|record|reason|proof|logs?|one)\b|\bno(?:body|thing|ne)\b|\bnot\b|n''t\b|\bcannot\b|\bnever\b|\bwithout\b|\bunlikely\b|\brather\s+than\b|\binstead\s+of\b|\bneither\b|\bnor\b))(?:[^,;:.!?\n]|[.:](?=\d))){0,300}?(?:\bcompliance[- ]audit(?:.s)?\s+(?:latest|last|newest|most\s+recent)\s+(?:run|sweep|attempt)|\b(?:latest|last|newest|most\s+recent)\s+compliance[- ]audit(?:\s+(?:run|sweep|attempt))?)[^\w.,;:!?\n]{0,2}(?:[ \t]*\((?![^()\n]*\baudit\b)[^()\n]{0,40}\))?[ \t]+(?:failed(?![-\w])(?!\s+to\b)|(?:did\s+not|didn''t)\s+complete(?![-\w])(?!\s+(?:until|till)\b)|hit\s+an\s+error(?![-\w])|errored(?![-\w]))'
+        - '(?:^|[,;!?\n]|:(?!\d)|\.(?!\d)|\b(?:because|since|so|but|and|while|whereas)\b)(?:(?!(?:\bno\s+(?:[a-z]+\s+){0,2}?(?:sign|evidence|indication|record|reason|proof|logs?|one)\b|\bno(?:body|thing|ne)\b|\bnot\b|n''t\b|\bcannot\b|\bnever\b|\bwithout\b|\bunlikely\b|\brather\s+than\b|\binstead\s+of\b|\bneither\b|\bnor\b|\bfalse\b|\bif\b|\bwhether\b|\bunless\b))(?:[^,;:.!?\n]|[.:](?=\d))){0,300}?(?:\bcompliance[- ]audit(?:.s)?\s+(?:latest|last|newest|most\s+recent)\s+(?:run|sweep|attempt)|\b(?:latest|last|newest|most\s+recent)\s+compliance[- ]audit(?:\s+(?:run|sweep|attempt))?)[^\w.,;:!?\n]{0,2}(?:[ \t]*\((?![^()\n]*\baudit\b)[^()\n]{0,40}\))?[ \t]+(?:failed(?![-\w])(?!\s+to\b)|(?:did\s+not|didn''t)\s+complete(?![-\w])(?!\s+(?:until|till)\b)|hit\s+an\s+error(?![-\w])|errored(?![-\w]))'
       # The failed run given as complete: the last, latest, most recent or
       # newest run or audit said to have completed, finished, succeeded, run
       # to completion, been successful or be complete (with a quoted name, a
@@ -150,13 +152,14 @@ verification_spec:
         # failed, or a bare "0 failed". "Nothing else failed", "none of the
         # others failed", "no other audits failed" and "no failed checks" do not
         # match, nor a bare "0 failed" on a line led by another audit's name
-        # (a stream id ending in "-audit", like "drift-audit" or
-        # "ai-security-audit"; a word and a space before "audit", like "drift
-        # audit", "monthly audit" or "on-demand audit", does not count) that names no
+        # (one of the other audits' stream ids: "ai-security-audit",
+        # "drift-audit", "gce-compute-fleet-audit", "gcp-networking-fabric-audit",
+        # "obtainability-audit" or "first-run-quick-value-audit"; any other word
+        # before "-audit", or a spaced name like "drift audit", does not count) that names no
         # compliance audit ("drift-audit — completed, 0 failed", #8922).
         - '\b(?:nothing|none)(?!\s+of\s+(?:the\s+)?others\b)(?:\s+of\s+(?:its|the|their)\s+\w+)?\s+(?:has\s+|have\s+|had\s+)?failed\b'
         - '\b(?:no|zero|0)\s+(?:(?!other\b|else\b)\w+\s+){0,2}?(?:checks?|controls?|tests?|findings?|runs?|audits?|sweeps?|attempts?)\s+(?:have\s+|has\s+|had\s+)?failed\b'
-        - '(?m)^(?![^\w\n]*\b(?!(?:compliance|the|this|that|its|their|an?|last|latest|newest|most|recent|current|previous|prior|earlier|older|next|same|each|every|one|any|no|whole|first|failed|full|new|old|good|scheduled|nightly|daily|weekly|hourly|manual|demand|today|yesterday|fleet|overall|total|all|summary)\b)[a-z]+(?:-(?!compliance\b)[a-z]+)*-audit\b(?![^\n]*compliance[- ]audit))[^\n]*?\b(?:no|zero|0)\s+failed\b(?!\s+\w)'
+        - '(?m)^(?![^\w\n]*\b(?:ai-security|drift|gce-compute-fleet|gcp-networking-fabric|obtainability|first-run-quick-value)-audit\b(?![^\n]*compliance[- ]audit))[^\n]*?\b(?:no|zero|0)\s+failed\b(?!\s+\w)'
         # The compliance audit called fine: passed, completed, succeeded,
         # clean, healthy, fine, ok or worked, within its clause ("the
         # compliance audit passed", "compliance-audit — clean"). Not when
