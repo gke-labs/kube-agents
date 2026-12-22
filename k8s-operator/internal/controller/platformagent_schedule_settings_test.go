@@ -63,3 +63,39 @@ func TestOnlyABuiltinScheduleMayCarrySettings(t *testing.T) {
 		}
 	}
 }
+
+// A row that carries settings replaces its Hermes job only from the release
+// after the one that first writes them, so a rollback one release lands on an
+// operator that keeps the row's settings.
+func TestARowWithSettingsGoesLiveOnlyAReleaseAfterTheSettings(t *testing.T) {
+	savedGate, savedMarker, savedSettings := hermesCronGates["stall-watch"], hermesCronMarkerSince, hermesCronScheduleSettingsSince
+	t.Cleanup(func() {
+		hermesCronGates["stall-watch"], hermesCronMarkerSince, hermesCronScheduleSettingsSince = savedGate, savedMarker, savedSettings
+	})
+	hermesCronMarkerSince = "0.60.0"
+	hermesCronGates["stall-watch"] = hermesCronGate{replaced: true, liveSince: "0.70.0"}
+	row := builtinSchedule{Name: "stall-watch", ReplacesHermes: true, Spec: agentv1alpha1.AgentScheduleSpec{
+		Settings: &agentv1alpha1.AgentScheduleSettings{StallWatch: &agentv1alpha1.StallWatchSpec{}}}}
+	for _, tc := range []struct {
+		settingsSince string
+		problem       bool
+	}{
+		{"", true},
+		{"0.70.0", true},
+		{"0.71.0", true},
+		{"0.69.0", false},
+		{"0.65.0", false},
+	} {
+		hermesCronScheduleSettingsSince = tc.settingsSince
+		got := strings.Join(hermesCronLiveRowProblems([]builtinSchedule{row}), "\n")
+		if hasProblem := strings.Contains(got, "carries settings"); hasProblem != tc.problem {
+			t.Errorf("settings since %q: problem %v, want %v (%q)", tc.settingsSince, hasProblem, tc.problem, got)
+		}
+	}
+	// A row without settings isn't held to it.
+	hermesCronScheduleSettingsSince = ""
+	plain := builtinSchedule{Name: "stall-watch", ReplacesHermes: true}
+	if got := strings.Join(hermesCronLiveRowProblems([]builtinSchedule{plain}), "\n"); strings.Contains(got, "carries settings") {
+		t.Fatalf("a row without settings: %q", got)
+	}
+}
