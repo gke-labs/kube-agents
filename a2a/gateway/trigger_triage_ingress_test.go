@@ -54,7 +54,7 @@ func startTriageRig(t *testing.T, terms string, state lib.TaskState, parts []lib
 	ctx := context.Background()
 	if err := tr.g.reg.Put(ctx, &SessionRecord{Key: triageConv, ContextID: "ctx-stall", Addressee: "helpers", Kind: "trigger",
 		Tasks: []TaskRef{
-			{ID: triageRunID, Addressee: "helpers", TriggerScript: "stall-watch", TriggerOrigin: lib.TriggerOriginBuiltin, Children: []string{"task-stall-child-1"}},
+			{ID: triageRunID, Addressee: "helpers", TriggerScript: "stall-watch", TriggerOrigin: lib.TriggerOriginBuiltin, Children: []string{"task-stall-child-1"}, StartedAt: time.Now().UTC()},
 			{ID: "task-stall-child-1", Role: taskRoleChild, ParentTaskID: triageRunID, Addressee: "helpers-cluster", Scope: triageCluster},
 		}}); err != nil {
 		t.Fatal(err)
@@ -117,10 +117,12 @@ func TestATriageSubmissionStartsATaskWithTheDerivedPrompt(t *testing.T) {
 func TestATriageOriginIsTheSchedulesTopLevelBuiltinScriptRun(t *testing.T) {
 	parts := triageRunRequests(t, triageGoodRow("checkout"))
 	cases := map[string]func(*TaskRef){
-		"a prompt run":        func(r *TaskRef) { r.TriggerScript = "" },
-		"a user-origin run":   func(r *TaskRef) { r.TriggerOrigin = lib.TriggerOriginUser },
-		"a child run":         func(r *TaskRef) { r.Role = taskRoleChild },
-		"a run with a parent": func(r *TaskRef) { r.ParentTaskID = "task-parent" },
+		"a prompt run":                      func(r *TaskRef) { r.TriggerScript = "" },
+		"a user-origin run":                 func(r *TaskRef) { r.TriggerOrigin = lib.TriggerOriginUser },
+		"a child run":                       func(r *TaskRef) { r.Role = taskRoleChild },
+		"a run with a parent":               func(r *TaskRef) { r.ParentTaskID = "task-parent" },
+		"a run started past the key window": func(r *TaskRef) { r.StartedAt = time.Now().UTC().Add(-triggerKeyTTL - time.Minute) },
+		"a run with no start time":          func(r *TaskRef) { r.StartedAt = time.Time{} },
 	}
 	for name, edit := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -180,6 +182,12 @@ func TestATriageSubmissionThatFailsItsOriginCheckIsRefused(t *testing.T) {
 			}},
 		{name: "a parameter beyond the episode's cluster", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
 			edit: func(s *lib.TriggerSubmit) { s.Parameters["namespace"] = "shop" }},
+		{name: "skills of its own", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
+			edit: func(s *lib.TriggerSubmit) { s.Skills = []string{"some-skill"} }},
+		{name: "a turn cap of its own", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
+			edit: func(s *lib.TriggerSubmit) { s.MaxTurns = 5 }},
+		{name: "a deadline of its own", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
+			edit: func(s *lib.TriggerSubmit) { s.ActiveDeadlineSeconds = 600 }},
 		{name: "another profile", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
 			edit: func(s *lib.TriggerSubmit) { s.Profile = "cluster" }},
 		{name: "parameters of another cluster", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,

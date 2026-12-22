@@ -264,7 +264,8 @@ func TriageIdempotencyKey(origin TriggerTriageOrigin) string {
 
 // validateTriageOrigin holds a triage submission to its shape: an origin
 // naming a schedule conversation, a task id and an episode within the
-// triage requests' bounds, its own idempotency key, and no prompt.
+// triage requests' bounds, its own idempotency key, and no prompt, skills,
+// turn cap or deadline.
 func validateTriageOrigin(s TriggerSubmit) error {
 	o := s.TriageOf
 	switch {
@@ -278,6 +279,8 @@ func validateTriageOrigin(s TriggerSubmit) error {
 		return errors.New("a triage submission's origin names no episode")
 	case s.Prompt != "":
 		return errors.New("a triage submission carries no prompt: the gateway derives it")
+	case len(s.Skills) != 0 || s.MaxTurns != 0 || s.ActiveDeadlineSeconds != 0:
+		return errors.New("a triage submission carries no skills, turn cap or deadline: the profile's apply")
 	case s.IdempotencyKey != TriageIdempotencyKey(*o):
 		return errors.New("a triage submission's idempotency key is not its origin's")
 	}

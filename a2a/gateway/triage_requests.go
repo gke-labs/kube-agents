@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -250,6 +251,11 @@ func (g *Gateway) triageOriginCheck(ctx context.Context, s lib.TriggerSubmit) (p
 	}
 	if run.TriggerScript == "" || run.TriggerOrigin != lib.TriggerOriginBuiltin {
 		return refused("the run is not a built-in script run")
+	}
+	// The run's own key window: a triage run's dedupe outlives it only that
+	// long, so an older run names no triage at all.
+	if run.StartedAt.IsZero() || time.Since(run.StartedAt) > triggerKeyTTL {
+		return refused("the run started outside the key window")
 	}
 	name, ok := scheduleNameOfConversation(rec.Key, g.cfg.Namespace)
 	if !ok || g.schedules == nil || !g.schedules.synced() {
