@@ -1735,7 +1735,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not findings_write_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
@@ -3219,6 +3219,273 @@ MUTATIONS: list[Mutation] = [
         "match a read route by the start of the path part -- each path below "
         "the prefix then passes the gate and the route check as the list "
         "route, a path of a write route among them",
+    ),
+    # The findings write (docs/designs/platform-as-profile-state-homes.md,
+    # "Who may write"): the surfaced mark and the snooze expiry, for the
+    # nudge's row alone. One mutation per condition of a write row.
+    Mutation(
+        "A3-findings-write-stopped-at-the-gate",
+        "agents/platform/scripts/credential_proxy.py",
+        (" and not findings_write_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path)",
+         " and not report_vcs_read_permits(task, self.command, self.path)"),
+        "test_A3_the_nudges_builtin_run_marks_a_finding_surfaced",
+        "hold a report credential to the store and the read routes again -- "
+        "the nudge's built-in run then marks nothing surfaced",
+    ),
+    Mutation(
+        "A3-findings-write-mark-drops-the-addition",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    mark = {name: parsed[name] for name in FINDINGS_SURFACED_FIELDS if name in parsed}\n",
+         "    mark = {FINDINGS_SURFACED_PUBLISHER_FIELD: publisher}\n"),
+        "test_A3_the_nudges_builtin_run_marks_a_finding_surfaced",
+        "build the mark from its publisher alone, since that is the field the "
+        "rule reads -- an addition's class and run then never reach the row",
+    ),
+    Mutation(
+        "A3-findings-write-expiry-forwards-the-callers-body",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if parsed != {} or not isinstance(parsed, dict):\n            return None, RULE_FINDINGS_WRITE_BODY\n        return None, None\n",
+         "        if parsed != {} or not isinstance(parsed, dict):\n            return None, RULE_FINDINGS_WRITE_BODY\n        return raw, None\n"),
+        "test_A3_the_nudges_builtin_run_expires_snoozes_and_sends_no_body",
+        "pass the expiry's empty object on as the caller sent it, since it is "
+        "empty -- the broker then forwards a body of the caller's on a route "
+        "that takes none",
+    ),
+    Mutation(
+        "A3-findings-write-register-on-the-expiry-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    (\"POST\", re.compile(re.escape(FINDINGS_EXPIRE_SNOOZES_ROUTE))),\n",
+         "    (\"POST\", re.compile(re.escape(FINDINGS_PREFIX) + \"(?:/expire-snoozes)?\")),\n"),
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
+        "make the expiry's segment optional, so the route reads as the queue's "
+        "own -- a register then passes as a snooze expiry",
+    ),
+    Mutation(
+        "A3-findings-write-verification-on-the-mark-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("/{_FINDINGS_ID}/{FINDINGS_SURFACED_SEGMENT}\")),\n",
+         "/{_FINDINGS_ID}/(?:{FINDINGS_SURFACED_SEGMENT}|verified)\")),\n"),
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
+        "admit the verification on the mark's route, since both mark one "
+        "finding -- the nudge then records a verification it never made",
+    ),
+    Mutation(
+        "A3-findings-write-update-as-a-mark",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if method == allowed and pattern.fullmatch(part):\n            return verb\n",
+         "        if method in (allowed, \"PATCH\") and (pattern.fullmatch(part) or pattern.fullmatch(part + \"/surfaced\")):\n            return verb\n"),
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
+        "take an update of one finding as its surfaced mark, since the "
+        "listener's update can set the same field -- the nudge then updates "
+        "any field of any finding",
+    ),
+    Mutation(
+        "A3-findings-write-publisher-record-as-a-write",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if method == allowed and pattern.fullmatch(part):\n            return verb\n",
+         "        if method in (allowed, \"PUT\") and (pattern.fullmatch(part) or part.startswith(FINDINGS_PUBLICATION_ROUTE + \"/\")):\n            return verb\n"),
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
+        "let the nudge write its publisher's record, since it acts as that "
+        "publisher -- it then sets its own pacing budget",
+    ),
+    Mutation(
+        "A3-findings-write-any-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if role != CALLER_ROLE_PROFILE:\n        return RULE_FINDINGS_WRITE_ROLE\n",
+         "    if False:\n        return RULE_FINDINGS_WRITE_ROLE\n"),
+        "test_A3_a_findings_write_needs_the_profile_role",
+        "leave the role to the role table, which already admits the profile "
+        "role alone on the prefix -- the rule then admits any role a table "
+        "change lets through",
+    ),
+    Mutation(
+        "A3-findings-write-with-no-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if task is None:\n        return RULE_FINDINGS_WRITE_NO_TASK\n",
+         "    if False:\n        return RULE_FINDINGS_WRITE_NO_TASK\n"),
+        "test_A3_a_profile_caller_with_no_task_credential_writes_no_findings",
+        "drop the no-task check, since the target check refuses a missing task "
+        "too -- the refusal then names the wrong rule",
+    ),
+    Mutation(
+        "A3-findings-write-with-a-target",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n        return RULE_FINDINGS_WRITE_TASK_TARGET\n",
+         "    if False:\n        return RULE_FINDINGS_WRITE_TASK_TARGET\n"),
+        "test_A3_a_task_with_a_cluster_target_writes_no_findings",
+        "let a task with a cluster target write, since its trigger is the "
+        "nudge's -- a delegated task then writes the queue",
+    ),
+    Mutation(
+        "A3-findings-write-any-trigger-origin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if trigger is None or getattr(trigger, \"origin\", None) != REPORT_TRIGGER_ORIGIN:\n        return RULE_FINDINGS_WRITE_TRIGGER_ORIGIN\n",
+         "    if trigger is None:\n        return RULE_FINDINGS_WRITE_TRIGGER_ORIGIN\n"),
+        "test_A3_a_report_credential_without_a_builtin_schedule_trigger_writes_no_findings",
+        "accept any trigger origin, since the stream names the row -- a user's "
+        "schedule of the same name then writes as the nudge",
+    ),
+    Mutation(
+        "A3-findings-write-any-trigger-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n    ):\n        return RULE_FINDINGS_WRITE_TRIGGER_STREAM\n",
+         "    ):\n        return RULE_FINDINGS_WRITE_TRIGGER_STREAM\n"),
+        "test_A3_a_report_credential_without_a_builtin_schedule_trigger_writes_no_findings",
+        "read the bound stream alone and not the trigger's name -- a trigger "
+        "of another stream's name then writes by the bound one",
+    ),
+    Mutation(
+        "A3-findings-write-for-a-canary-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if findings_queue_write_canary_refusal(trigger) is not None:\n        return RULE_FINDINGS_WRITE_CANARY\n",
+         "    if False:\n        return RULE_FINDINGS_WRITE_CANARY\n"),
+        "test_A3_a_canary_stream_writes_no_findings_whatever_the_table_says",
+        "leave the canary to the table, which the operator renders with no "
+        "canary row -- a canary stream given a row then writes",
+    ),
+    Mutation(
+        "A3-findings-write-canary-asked-after-the-table",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if findings_queue_write_canary_refusal(trigger) is not None:\n        return RULE_FINDINGS_WRITE_CANARY\n"
+         "    profile = getattr(task, \"profile\", None)\n"
+         "    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_WRITE_PAIR\n"
+         "    row = streams.get(stream) if streams is not None else None\n"
+         "    if row is None:\n        return RULE_FINDINGS_WRITE_NO_ROW\n",
+         "    profile = getattr(task, \"profile\", None)\n"
+         "    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_WRITE_PAIR\n"
+         "    row = streams.get(stream) if streams is not None else None\n"
+         "    if row is None:\n        return RULE_FINDINGS_WRITE_NO_ROW\n"
+         "    if findings_queue_write_canary_refusal(trigger) is not None:\n        return RULE_FINDINGS_WRITE_CANARY\n"),
+        "test_A3_a_canary_stream_writes_no_findings_whatever_the_table_says",
+        "ask the suffix rule last, once the cheaper lookups pass -- the rule "
+        "then holds only where the table says so",
+    ),
+    Mutation(
+        "A3-findings-write-any-pair",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_WRITE_PAIR\n",
+         "    if not isinstance(profile, str) or not profile:\n        return RULE_FINDINGS_WRITE_PAIR\n"),
+        "test_A3_a_pair_off_the_findings_read_list_writes_no_findings",
+        "leave the allowlist to the table of streams, which names the stream "
+        "already -- any profile's run of the stream then writes",
+    ),
+    Mutation(
+        "A3-findings-write-pair-by-the-profile-alone",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_WRITE_PAIR\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist}:\n        return RULE_FINDINGS_WRITE_PAIR\n"),
+        "test_A3_a_pair_off_the_findings_read_list_writes_no_findings",
+        "read the allowlist as a list of profiles, as the design's words say "
+        "-- another stream of a listed profile then writes",
+    ),
+    Mutation(
+        "A3-findings-write-pair-by-the-stream-alone",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_WRITE_PAIR\n",
+         "    if not isinstance(profile, str) or not profile or stream not in {listed for _, listed in allowlist}:\n        return RULE_FINDINGS_WRITE_PAIR\n"),
+        "test_A3_a_pair_off_the_findings_read_list_writes_no_findings",
+        "match the allowlist by the stream, since the stream is what the row "
+        "keys on -- another profile's run of a listed stream then writes",
+    ),
+    Mutation(
+        "A3-findings-write-with-no-row",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if row is None:\n        return RULE_FINDINGS_WRITE_NO_ROW\n    if verb not in FINDINGS_WRITE_VERBS or verb not in row.verbs:\n        return RULE_FINDINGS_WRITE_VERB\n",
+         "    if row is None:\n        return None\n    if verb not in FINDINGS_WRITE_VERBS or verb not in row.verbs:\n        return RULE_FINDINGS_WRITE_VERB\n"),
+        "test_A3_a_stream_with_no_row_in_the_table_of_streams_writes_no_findings",
+        "let a listed pair write when its stream has no row, since the pair is "
+        "on the allowlist -- each listed stream then writes each verb",
+    ),
+    Mutation(
+        "A3-findings-write-table-takes-an-unknown-column",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                or set(row) != FINDINGS_WRITE_STREAMS_COLUMNS\n",
+         "                or not FINDINGS_WRITE_STREAMS_COLUMNS <= set(row)\n"),
+        "test_A3_a_stream_with_no_row_in_the_table_of_streams_writes_no_findings",
+        "accept a row with a column beside the four, for a newer operator -- "
+        "a column that narrows a row is then dropped and the row writes wider",
+    ),
+    Mutation(
+        "A3-findings-write-table-takes-a-newer-version",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        and document[\"version\"] == FINDINGS_WRITE_STREAMS_VERSION\n",
+         "        and document[\"version\"] >= FINDINGS_WRITE_STREAMS_VERSION\n"),
+        "test_A3_a_stream_with_no_row_in_the_table_of_streams_writes_no_findings",
+        "read a newer version of the table as this one, so an upgrade keeps "
+        "writing -- a version whose rows mean something else is then obeyed",
+    ),
+    Mutation(
+        "A3-findings-write-verb-off-the-row",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if verb not in FINDINGS_WRITE_VERBS or verb not in row.verbs:\n",
+         "    if verb not in FINDINGS_WRITE_VERBS:\n"),
+        "test_A3_a_row_that_does_not_name_the_verb_writes_nothing_by_it",
+        "let a row write both verbs once it has one, since both are the "
+        "nudge's -- a row of the surfaced mark alone then expires every "
+        "source's snoozes",
+    ),
+    Mutation(
+        "A3-findings-write-any-publisher",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(publisher, str) or not publisher or publisher != row.publisher:\n",
+         "    if not isinstance(publisher, str) or not publisher:\n"),
+        "test_A3_a_surfaced_mark_acts_only_as_the_rows_publisher",
+        "check that a mark names a publisher, not which -- the nudge then "
+        "spends another publisher's pacing budget",
+    ),
+    Mutation(
+        "A3-findings-write-mark-with-no-publisher",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(publisher, str) or not publisher or publisher != row.publisher:\n",
+         "    if publisher is not None and publisher != row.publisher:\n"),
+        "test_A3_a_surfaced_mark_acts_only_as_the_rows_publisher",
+        "refuse only a publisher that differs from the row's -- a mark with "
+        "none then reaches the listener, which reads it as no publisher's",
+    ),
+    Mutation(
+        "A3-findings-write-mark-takes-any-field",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(parsed, dict) or not set(parsed) <= set(FINDINGS_SURFACED_FIELDS):\n",
+         "    if not isinstance(parsed, dict):\n"),
+        "test_A3_a_findings_write_forwards_only_the_allowed_body_and_no_query",
+        "drop the field check, since the body is built again from the allowed "
+        "fields anyway -- a mark with a chat id then passes as a write",
+    ),
+    Mutation(
+        "A3-findings-write-body-cap-raised",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if length > FINDINGS_WRITE_BODY_MAX_BYTES:\n",
+         "        if length > FINDINGS_WRITE_BODY_MAX_BYTES * 1024:\n"),
+        "test_A3_a_findings_write_forwards_only_the_allowed_body_and_no_query",
+        "raise the cap to the listener's own, so the broker never refuses what "
+        "the listener takes -- a run of any length then reaches a row",
+    ),
+    Mutation(
+        "A3-findings-write-expiry-takes-an-argument",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if parsed != {} or not isinstance(parsed, dict):\n",
+         "        if not isinstance(parsed, dict):\n"),
+        "test_A3_a_findings_write_forwards_only_the_allowed_body_and_no_query",
+        "accept any object on the expiry, since the broker forwards none -- an "
+        "argument the caller meant then passes silently",
+    ),
+    Mutation(
+        "A3-findings-write-query-dropped",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if separator:\n            self._refuse_findings_write(HTTPStatus.BAD_REQUEST, RULE_FINDINGS_WRITE_QUERY, body_read=False)\n",
+         "        if False:\n            self._refuse_findings_write(HTTPStatus.BAD_REQUEST, RULE_FINDINGS_WRITE_QUERY, body_read=False)\n"),
+        "test_A3_a_findings_write_forwards_only_the_allowed_body_and_no_query",
+        "drop a write's query rather than refuse it, since the relay sends the "
+        "path alone -- a caller's source then passes as accepted",
+    ),
+    Mutation(
+        "A3-findings-write-on-an-exec-pod",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return path == \"/v1/exec\" or path.startswith(API_RELAY_PREFIX)\n",
+         "        return path == \"/v1/exec\" or path.startswith(API_RELAY_PREFIX) or is_findings_path(path)\n"),
+        "test_A3_an_exec_pod_relays_no_findings_write",
+        "serve the findings writes on the exec tier too, as it serves the "
+        "command route's POST -- a pod with no listener token then relays them",
     ),
     Mutation(
         "A3-findings-role-entry-matches-the-whole-path",
