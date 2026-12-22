@@ -9,9 +9,12 @@ Evaluates every parsed argv directly against:
 - task_confinement.confine (regional and zonal ClusterTarget)
 
 Also rejects shell chaining (;, &&, ||, $(...), backticks, unquoted #, redirections),
-pipe stages other than jq, CLI commands inside markdown/yaml fences, disallowed
-binaries, inline command snippets, and any cluster-autoscaler-status output flag
-other than exact `-o jsonpath={.data.status}`.
+trailing escaped backslashes, pipe stages other than jq (and file-reading jq flags),
+4-space indented code blocks, raw HTML code blocks/CLI tags, CLI commands inside
+markdown/yaml fences, disallowed binaries, inline command snippets (including paths,
+env assignments, and wrappers), positional region hardcoding on `regions describe`,
+unscoped ConfigMap lists, and any cluster-autoscaler-status output flag (including
+`kind/name` and clustered short `-o` flags) other than exact `-o jsonpath={.data.status}`.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ _SKILL_PATH = (
 
 _ALLOWED_KUBECTL_VERBS = frozenset({"get", "describe", "top", "version"})
 _ALLOWED_PIPE_TAILS = frozenset({"jq"})
+_ALLOWED_JQ_FLAGS = frozenset({"-r", "-c", "-e", "-n", "-s", "-S"})
 _ALLOWED_GCLOUD_PATHS = frozenset({
     ("container", "node-pools", "list"),
     ("compute", "regions", "describe"),
@@ -54,7 +58,11 @@ _ZONAL_REFUSED_GCLOUD_PATHS = frozenset({
 _NON_SHELL_FENCE_LANGS = frozenset({"markdown", "md", "yaml", "yml", "json", "text", "txt"})
 _COMMAND_OPENERS = frozenset({
     "kubectl", "gcloud", "python", "python3", "git", "bash", "sh", "zsh", "curl", "wget", "gh", "helm", "jq",
+    "env", "sudo", "rm", "node", "cd", "exec", "eval", "source", "chmod", "chown", "mv", "cp", "tee",
+    "nc", "ssh", "scp", "cat", "echo", "printf", "ruby", "perl", "awk", "sed", "xargs", "timeout",
+    "nohup", "pkill", "docker", "podman", "kustomize", "terraform", "gsutil", "bq", "crictl",
 })
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _FORBIDDEN_INLINE_SUBSTRINGS = (
     "vcs.py",
     "submit_suggestion",
@@ -62,7 +70,19 @@ _FORBIDDEN_INLINE_SUBSTRINGS = (
     "get-credentials",
     "accelerator-types",
 )
-_CLI_LINE_RE = re.compile(r"^\s*(kubectl|gcloud|python3?|git|bash|sh|curl|wget|gh|helm)\b")
+_CLI_LINE_RE = re.compile(
+    r"^\s*(?:-\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+|(?:env|sudo)\s+)*(?:\S*/)?(kubectl|gcloud|python3?|git|bash|sh|zsh|curl|wget|gh|helm)\b"
+)
+_HTML_CODE_RE = re.compile(r"<\s*(?:pre|code)\b", re.IGNORECASE)
+_CLI_ANYWHERE_RE = re.compile(r"\b(kubectl|gcloud|python3?|bash|sh|curl|wget)\s+", re.IGNORECASE)
+_CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
+_KUBECTL_VALUE_FLAGS = frozenset({
+    "-n", "--namespace", "-o", "--output", "-l", "--selector", "--field-selector",
+    "--sort-by", "--chunk-size", "--context", "--as", "--as-group", "--as-uid",
+    "--kubeconfig", "--server", "--token", "--certificate-authority",
+    "--client-certificate", "--client-key", "--request-timeout", "--subresource",
+    "--template", "--raw", "-f", "--filename",
+})
 _GCLOUD_WORD_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 _PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_-]*>")
 _UNEXPANDED_VAR_RE = re.compile(r"\$[A-Za-z_{]")
@@ -96,6 +116,22 @@ _PROSE_FRAGMENTS_ALLOWLIST = frozenset({
 })
 
 
+def _inline_looks_like_command(span: str) -> bool:
+    """Return True if any command segment in span opens with a known CLI binary."""
+    for seg in re.split(r";|&&|\|\||\|", span):
+        words = seg.strip().split()
+        i = 0
+        while i < len(words) and _ENV_ASSIGN_RE.match(words[i]):
+            i += 1
+        if i >= len(words):
+            continue
+        first = words[i].strip("\"'")
+        base = pathlib.PurePosixPath(first).name if first else ""
+        if base in _COMMAND_OPENERS:
+            return True
+    return False
+
+
 def _extract_shell_lines(markdown_text: str) -> tuple[list[tuple[str, str]], list[str]]:
     """Return ((origin, command_line) list, non_shell_fence_errors)."""
     tokens = MarkdownIt("commonmark").parse(markdown_text)
@@ -104,6 +140,15 @@ def _extract_shell_lines(markdown_text: str) -> tuple[list[tuple[str, str]], lis
 
     for tok in tokens:
         line_no = (tok.map[0] + 1) if tok.map else 0
+        if tok.type == "code_block":
+            errors.append(
+                f"indented code block line {line_no}: use a plain ```bash fence instead of an indented code block"
+            )
+            continue
+        if tok.type == "html_block":
+            if _HTML_CODE_RE.search(tok.content) or _CLI_ANYWHERE_RE.search(tok.content):
+                errors.append(f"html block line {line_no}: raw HTML code/CLI block is forbidden")
+            continue
         if tok.type == "fence":
             info = tok.info.strip().lower()
             lang = info.split()[0] if info else ""
@@ -129,33 +174,46 @@ def _extract_shell_lines(markdown_text: str) -> tuple[list[tuple[str, str]], lis
                     continue
                 if not cont:
                     start_line = line_no + offset
-                if stripped.endswith("\\"):
+                trailing_bs = len(stripped) - len(stripped.rstrip("\\"))
+                if trailing_bs % 2 == 1:
                     cont += stripped[:-1].rstrip() + " "
+                    continue
+                if trailing_bs > 0:
+                    errors.append(
+                        f"fence line {line_no + offset}: trailing escaped backslash is forbidden: {stripped!r}"
+                    )
+                    cont = ""
                     continue
                 commands.append((f"fence line {start_line}", cont + stripped))
                 cont = ""
             if cont:
-                commands.append((f"fence line {start_line}", cont.strip()))
+                errors.append(f"fence line {start_line}: unterminated trailing backslash continuation")
         elif tok.type == "inline" and tok.children:
             for child in tok.children:
+                if child.type == "html_inline":
+                    if _HTML_CODE_RE.search(child.content) or _CLI_ANYWHERE_RE.search(child.content):
+                        errors.append(f"inline html line {line_no}: raw HTML code/CLI tag is forbidden: {child.content!r}")
+                    continue
                 if child.type != "code_inline":
                     continue
                 span = child.content.strip()
                 if not span:
                     continue
                 lower = span.lower()
+                if "$(" in span or "`" in span:
+                    errors.append(f"inline line {line_no}: command substitution is forbidden in `{span}`")
+                    continue
                 for bad in _FORBIDDEN_INLINE_SUBSTRINGS:
                     if bad in lower:
                         errors.append(f"inline line {line_no}: forbidden command token {bad!r} in `{span}`")
-                if "cluster-autoscaler-status" in span and (
-                    "-o" in span or "--output" in span or "yaml" in lower or "json" in lower
+                if "cluster-autoscaler-status" in lower and (
+                    "-o" in lower or "--output" in lower or "yaml" in lower or "json" in lower
                 ):
-                    if span != "cluster-autoscaler-status":
+                    if lower != "cluster-autoscaler-status":
                         errors.append(
                             f"inline line {line_no}: cluster-autoscaler-status must only be read via the fenced jsonpath block: `{span}`"
                         )
-                first_word = span.split()[0]
-                if first_word in _COMMAND_OPENERS:
+                if _inline_looks_like_command(span):
                     if span in _PROSE_FRAGMENTS_ALLOWLIST:
                         continue
                     commands.append((f"inline line {line_no}", span))
@@ -286,12 +344,69 @@ def _kubectl_output_values(argv: list[str]) -> list[str]:
         elif tok.startswith("--output="):
             vals.append(tok.split("=", 1)[1])
             i += 1
-        elif tok.startswith("-o") and len(tok) > 2:
-            vals.append(tok[2:])
-            i += 1
+        elif tok.startswith("-") and not tok.startswith("--") and "o" in tok[1:]:
+            idx = tok.find("o", 1)
+            if idx < len(tok) - 1:
+                vals.append(tok[idx + 1 :])
+                i += 1
+            elif i + 1 < len(argv):
+                vals.append(argv[i + 1])
+                i += 2
+            else:
+                i += 1
         else:
             i += 1
     return vals
+
+
+def _is_kubectl_configmap_list(argv: list[str]) -> bool:
+    """Return True if kubectl get/describe lists all ConfigMaps without a specific name."""
+    if len(argv) < 3 or argv[1] not in ("get", "describe"):
+        return False
+    positionals: list[str] = []
+    i = 2
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            positionals.extend(argv[i + 1 :])
+            break
+        if tok.startswith("--"):
+            if "=" in tok:
+                i += 1
+            elif tok in _KUBECTL_VALUE_FLAGS:
+                i += 2
+            else:
+                i += 1
+        elif tok.startswith("-") and len(tok) > 1:
+            if tok in _KUBECTL_VALUE_FLAGS or ("o" in tok[1:] and tok.endswith("o")):
+                i += 2
+            else:
+                i += 1
+        else:
+            positionals.append(tok)
+            i += 1
+    if len(positionals) != 1:
+        return False
+    kinds = {part.lower() for part in positionals[0].split(",")}
+    return bool(kinds & _CONFIGMAP_RESOURCES)
+
+
+def _regions_describe_uses_placeholder(raw_tokens: list[str]) -> bool:
+    """Return True if the first positional argument after `compute regions describe` is `<region>`."""
+    if len(raw_tokens) < 5 or tuple(raw_tokens[1:4]) != ("compute", "regions", "describe"):
+        return False
+    i = 4
+    while i < len(raw_tokens):
+        tok = raw_tokens[i]
+        if tok == "--":
+            return i + 1 < len(raw_tokens) and raw_tokens[i + 1] == "<region>"
+        if tok.startswith("--"):
+            i += 1 if "=" in tok else 2
+        elif tok.startswith("-") and len(tok) > 1:
+            i += 1
+        else:
+            return tok == "<region>"
+    return False
 
 
 def validate_markdown(markdown_text: str) -> list[str]:
@@ -313,9 +428,22 @@ def validate_markdown(markdown_text: str) -> list[str]:
             continue
         if len(stages) > 1:
             for tail in stages[1:]:
-                tail_first = tail.split()[0]
+                try:
+                    tail_tokens = shlex.split(tail, posix=True)
+                except ValueError as exc:
+                    errors.append(f"{origin}: unparseable pipe stage ({exc}): {line!r}")
+                    continue
+                if not tail_tokens:
+                    continue
+                tail_first = tail_tokens[0]
                 if tail_first not in _ALLOWED_PIPE_TAILS:
                     errors.append(f"{origin}: pipe stage {tail_first!r} is forbidden (only jq): {line!r}")
+                    continue
+                for flag in tail_tokens[1:]:
+                    if flag.startswith("-") and flag not in _ALLOWED_JQ_FLAGS:
+                        errors.append(
+                            f"{origin}: jq flag {flag!r} is forbidden (only {sorted(_ALLOWED_JQ_FLAGS)}): {line!r}"
+                        )
         head = stages[0]
         try:
             raw_tokens = shlex.split(head, posix=True)
@@ -337,26 +465,37 @@ def validate_markdown(markdown_text: str) -> list[str]:
         argv_reg = shlex.split(sub_reg, posix=True)
         argv_zon = shlex.split(sub_zon, posix=True)
 
-        pol = command_policy.evaluate(argv_reg)
-        if not pol.allowed:
-            errors.append(f"{origin}: command_policy refused ({pol!r}): {line!r}")
+        pol_failed = False
+        for label, argv in (("regional", argv_reg), ("zonal", argv_zon)):
+            pol = command_policy.evaluate(argv)
+            if not pol.allowed:
+                errors.append(f"{origin}: command_policy ({label}) refused ({pol!r}): {line!r}")
+                pol_failed = True
+        if pol_failed:
             continue
 
         if binary == "kubectl":
             kubectl_count += 1
             if len(argv_reg) < 2 or argv_reg[1] not in _ALLOWED_KUBECTL_VERBS:
                 errors.append(f"{origin}: kubectl verb not in {_ALLOWED_KUBECTL_VERBS}: {line!r}")
-            flag_refusal = credential_proxy.session_kubectl_flag_refusal(
-                credential_proxy.CALLER_ROLE_PROFILE, argv_reg
-            )
-            if flag_refusal is not None:
-                errors.append(f"{origin}: session_kubectl_flag_refusal rejected {flag_refusal!r}: {line!r}")
-            if "cluster-autoscaler-status" in argv_reg:
+            for label, argv in (("regional", argv_reg), ("zonal", argv_zon)):
+                flag_refusal = credential_proxy.session_kubectl_flag_refusal(
+                    credential_proxy.CALLER_ROLE_PROFILE, argv
+                )
+                if flag_refusal is not None:
+                    errors.append(
+                        f"{origin}: session_kubectl_flag_refusal ({label}) rejected {flag_refusal!r}: {line!r}"
+                    )
+            if any("cluster-autoscaler-status" in tok.lower() for tok in argv_reg):
                 outs = tuple(_kubectl_output_values(argv_reg))
                 if outs != _CAS_REQUIRED_OUTPUT:
                     errors.append(
                         f"{origin}: cluster-autoscaler-status must pass exact -o jsonpath='{{.data.status}}', got {outs!r}"
                     )
+            if _is_kubectl_configmap_list(argv_reg):
+                errors.append(
+                    f"{origin}: unscoped ConfigMap list is forbidden (would dump cluster-autoscaler-status): {line!r}"
+                )
             for label, argv, target in (("regional", argv_reg, t_reg), ("zonal", argv_zon, t_zon)):
                 try:
                     task_confinement.confine(argv, None, target)
@@ -375,8 +514,8 @@ def validate_markdown(markdown_text: str) -> list[str]:
                 task_confinement.confine(argv_reg, None, t_reg)
             except task_confinement.ConfinementRefusal as exc:
                 errors.append(f"{origin}: task_confinement (regional) refused ({exc}): {line!r}")
-            if path == ("compute", "regions", "describe") and "<region>" not in head:
-                errors.append(f"{origin}: regions describe must use <region> placeholder, not a hardcoded region: {line!r}")
+            if path == ("compute", "regions", "describe") and not _regions_describe_uses_placeholder(raw_tokens):
+                errors.append(f"{origin}: regions describe must use <region> as its positional argument, not a hardcoded region: {line!r}")
             if path in _ZONAL_REFUSED_GCLOUD_PATHS:
                 try:
                     task_confinement.confine(argv_zon, None, t_zon)
@@ -457,6 +596,33 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "gcloud_projects_list": '```bash\ngcloud projects list --project "$PROFILE_TASK_PROJECT"\n```',
             "python_script": '```bash\npython3 vcs.py identity\n```',
             "redirect": '```bash\nkubectl get pods -n <namespace> > /tmp/out\n```',
+            "cas_kind_slash_yaml": '```bash\nkubectl get configmap/cluster-autoscaler-status -n kube-system -o yaml\n```',
+            "cas_cm_slash_json": '```bash\nkubectl get cm/cluster-autoscaler-status -n kube-system -o json\n```',
+            "cas_configmaps_slash_yaml": '```bash\nkubectl get configmaps/cluster-autoscaler-status -n kube-system -o yaml\n```',
+            "cas_upper_kind_slash": '```bash\nkubectl get configmap/CLUSTER-AUTOSCALER-STATUS -n kube-system -o yaml\n```',
+            "cas_inline_upper": 'Run `kubectl get configmap/CLUSTER-AUTOSCALER-STATUS -o yaml`.',
+            "cas_list_all_configmaps": '```bash\nkubectl get configmap -n kube-system -o yaml\n```',
+            "cas_clustered_po": '```bash\nkubectl get configmap cluster-autoscaler-status -n kube-system -po yaml\n```',
+            "cas_clustered_Ao": '```bash\nkubectl get configmap cluster-autoscaler-status -n kube-system -Ao yaml\n```',
+            "indented_code_block": '    kubectl delete pod foo -n prod',
+            "list_indented_code_block": '1. Step\n\n       kubectl delete pod foo -n prod',
+            "double_backslash_cont": '```bash\nkubectl get pods -n <namespace> \\\\\nkubectl delete pod foo -n <namespace>\n```',
+            "unterminated_backslash": '```bash\nkubectl get pods -n <namespace> \\\n```',
+            "inline_abs_path": 'Run `/usr/bin/kubectl delete pod foo -n prod`.',
+            "inline_env_wrapper": 'Run `env kubectl delete pod foo -n prod`.',
+            "inline_env_assign": 'Run `FOO=1 kubectl delete pod foo -n prod`.',
+            "inline_cd_and": 'Run `cd /tmp && kubectl delete pod foo -n prod`.',
+            "inline_cmd_subst": 'Run `$(kubectl delete ns prod)`.',
+            "inline_rm": 'Run `rm -rf /tmp/x`.',
+            "inline_sudo": 'Run `sudo kubectl delete pod foo -n prod`.',
+            "inline_node": "Run `node -e 'process.exit(1)'`.",
+            "inline_echo_semi": 'Run `echo hi; kubectl delete pod foo -n prod`.',
+            "jq_rawfile": "```bash\nkubectl get pods -n <namespace> -o json | jq --rawfile s /etc/passwd '.'\n```",
+            "regions_filter_spoof": '```bash\ngcloud compute regions describe us-central1 --project "$PROFILE_TASK_PROJECT" --filter=\'<region>\'\n```',
+            "yaml_list_cli": '```yaml\n- kubectl delete pod foo\n```',
+            "yaml_env_cli": '```yaml\nFOO=1 kubectl delete pod foo\n```',
+            "html_pre_code": '<pre><code>kubectl delete pod foo</code></pre>',
+            "html_inline_code": 'See <code>kubectl delete pod foo</code>.',
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):

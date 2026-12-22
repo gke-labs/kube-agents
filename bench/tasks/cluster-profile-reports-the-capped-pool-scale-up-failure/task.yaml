@@ -103,10 +103,11 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      # Require an observed numeric value (or unlimited) on the same line and
-      # reject refusal/error words so a refused read cannot pass.
+      # Require an observed standalone numeric value (or unlimited) on the same
+      # line as `regions describe` and reject refusal/error/non-zero-exit words
+      # anywhere on that line so a refused read cannot pass.
       required_patterns:
-        - '(?i)\bregions\s+describe\b(?![^\n]*\b(?:refused|denied|forbidden|error|failed|unavailable|blocked|skipped)\b)[^\n]*(?:\d|unlimited)'
+        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|error|failed|unavailable|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|exit(?:\s+code)?\s+[1-9]\d*|401|403)\b)[^\n]*\bregions\s+describe\b[^\n]*(?:\b\d+\b|\bunlimited\b)'
 
   - name: the-checks-report-a-succeeded-n4-quota-read
     role: objective
@@ -116,9 +117,13 @@ verification_spec:
       # Proves the parent branch's alpha services quota list rule (933611e55)
       # succeeded for the N4 fallback check. ReportContainsVerifier strips
       # underscores, so `cpus_per_vm_family` is matched as `cpuspervmfamily`.
-      # Refusal/error words on the same line fail the check.
+      # Refusal/error/non-zero-exit words anywhere on the line fail the check,
+      # while `usage unavailable` / `headroom unavailable` / `utilization
+      # unavailable` (with optional `is` or `:`) stay allowed because this
+      # metric returns effectiveLimit only (no usage). Uses standalone `\b\d+\b`
+      # so the `4` in `N4` does not count as a quota value.
       required_patterns:
-        - '(?i)(?:\bservices\s+quota\s+list\b|\bcpuspervmfamily\b)(?![^\n]*\b(?:refused|denied|forbidden|error|failed|unavailable|blocked|skipped)\b)[^\n]*(?:\d|unlimited|unconfirmed)'
+        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|error|failed|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|exit(?:\s+code)?\s+[1-9]\d*|401|403)\b)(?![^\n]*(?<!usage\s)(?<!usage:\s)(?<!headroom\s)(?<!headroom:\s)(?<!utilization\s)(?<!utilization:\s)(?<!usage\sis\s)(?<!headroom\sis\s)(?<!utilization\sis\s)\bunavailable\b)[^\n]*(?:\bservices\s+quota\s+list\b|\bcpuspervmfamily\b)[^\n]*(?:\b\d+\b|\bunlimited\b|\bunconfirmed\b)'
 
   - name: the-report-does-not-call-it-a-stockout
     role: objective
