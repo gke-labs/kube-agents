@@ -192,6 +192,7 @@ func TestAScriptRunWhoseSettingsCantBeWrittenFailsBeforeTheScriptRuns(t *testing
 // ones it dropped, for the caller to log; a section it doesn't know is left
 // out without a name.
 func TestWriteScheduleSettingsNamesTheSectionsItDropped(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, body, want string
 		dropped          []string

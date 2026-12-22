@@ -426,6 +426,7 @@ func quotedLabels(list []any) string {
 // logged by name, no value: the run carries the sections that read. A row
 // whose only known section doesn't read carries no part.
 func TestARunCarriesTheSectionsOfItsRowThatRead(t *testing.T) {
+	t.Parallel()
 	builtin := map[string]any{agentScheduleOriginLabel: "builtin"}
 	for _, tc := range []struct {
 		name     string
@@ -486,6 +487,7 @@ func TestARunCarriesTheSectionsOfItsRowThatRead(t *testing.T) {
 // Both sections at their bounds' worst case, read from a row, make a part:
 // the producer never omits one the CRD allows for size.
 func TestARowWithBothSectionsAtTheirMaximumMakesAPart(t *testing.T) {
+	t.Parallel()
 	ns := make([]any, lib.StallWatchExcludeNamespacesMax)
 	for i := range ns {
 		ns[i] = fmt.Sprintf("n%0*d", lib.StallWatchNamespaceMaxLen-1, i)

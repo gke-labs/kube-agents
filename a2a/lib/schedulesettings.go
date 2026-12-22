@@ -13,7 +13,7 @@ import (
 // AgentSchedule row to the run's script and every script child of the run
 // (#10787). The gateway attaches it as a data part,
 // {"scheduleSettings": <this>}, always copied from the run's root row; the
-// worker writes this object verbatim to a file named by
+// worker writes the sections that read, re-encoded, to a file named by
 // EnvScheduleSettingsFile. Settings holds one section per helper, so the next
 // helper adds a sibling without a version bump.
 //

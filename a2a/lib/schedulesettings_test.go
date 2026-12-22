@@ -212,6 +212,7 @@ func quoted(list []string) string {
 // defaults), [] (exclude nothing) and a list. A plain list with omitempty
 // would write [] as absent.
 func TestTheRecapSectionKeepsAbsentEmptyAndSetApart(t *testing.T) {
+	t.Parallel()
 	if f, ok := reflect.TypeOf(EODEventWatcherDailyReportSettings{}).FieldByName("ExcludeNamespaces"); !ok ||
 		f.Type.Kind() != reflect.Pointer || f.Type.Elem().Kind() != reflect.Slice {
 		t.Fatal("excludeNamespaces must be a pointer to a list, or [] and absent read alike")
@@ -250,6 +251,7 @@ func TestTheRecapSectionKeepsAbsentEmptyAndSetApart(t *testing.T) {
 // beside it kept), and the producer refuses a pointer to a nil list, which
 // encodes as null.
 func TestTheRecapSectionRefusesAnExplicitNull(t *testing.T) {
+	t.Parallel()
 	for name, section := range map[string]string{
 		"null":         `{"excludeNamespaces":null}`,
 		"null by case": `{"ExcludeNamespaces":null}`,
@@ -277,6 +279,7 @@ func TestTheRecapSectionRefusesAnExplicitNull(t *testing.T) {
 // most 63 characters. A section past one is dropped on read, the stallWatch
 // beside it kept, and refused by the producer; no message quotes a value.
 func TestTheRecapSectionHoldsItsBounds(t *testing.T) {
+	t.Parallel()
 	for name, list := range map[string][]string{
 		"64 entries":     labels(EODEventWatcherExcludeNamespacesMax, 8),
 		"a 63-char name": {strings.Repeat("a", EODEventWatcherNamespaceMaxLen)},
@@ -327,6 +330,7 @@ func TestTheRecapSectionHoldsItsBounds(t *testing.T) {
 // dropped by name with the others kept, either way round, and a section this
 // build doesn't know is ignored, neither an error nor written back.
 func TestEachSectionIsReadAlone(t *testing.T) {
+	t.Parallel()
 	const goodSW = `"stallWatch":{"excludeNamespaces":["payments"],"minStallAgeMinutes":15}`
 	const goodEOD = `"eodEventWatcherDailyReport":{"excludeNamespaces":["kube-system"]}`
 	for _, tc := range []struct {
@@ -364,6 +368,7 @@ func TestEachSectionIsReadAlone(t *testing.T) {
 // Both sections at their bounds' worst case fit inside the part's byte bound,
 // so the producer never omits a part the CRD allows.
 func TestBothSectionsAtTheirMaximumFitThePart(t *testing.T) {
+	t.Parallel()
 	kinds := make([]string, StallWatchKindsMax)
 	for i := range kinds {
 		k := fmt.Sprintf("k%02d.", i)
@@ -393,6 +398,8 @@ func TestBothSectionsAtTheirMaximumFitThePart(t *testing.T) {
 // was, reads a part carrying both and keeps its own: the recap section, good
 // or bad, is an unknown section to it, never an error and never a drop.
 func TestAReaderThatKnowsOnlyStallWatchIgnoresTheRecapSection(t *testing.T) {
+	// Swaps the package's section reader table.
+	t.Setenv(swapsPackageStateEnv, "1")
 	saved := scheduleSettingsSectionReaders
 	t.Cleanup(func() { scheduleSettingsSectionReaders = saved })
 	scheduleSettingsSectionReaders = nil
@@ -418,6 +425,7 @@ func TestAReaderThatKnowsOnlyStallWatchIgnoresTheRecapSection(t *testing.T) {
 // every reader names a field: a section added to one and not the other would
 // be ignored on read, or never written.
 func TestEverySectionHasAReader(t *testing.T) {
+	t.Parallel()
 	fields := map[string]bool{}
 	typ := reflect.TypeOf(ScheduleSettingsSections{})
 	for i := range typ.NumField() {
@@ -437,6 +445,7 @@ func TestEverySectionHasAReader(t *testing.T) {
 // as an unknown one, so the run's own script finds its section missing and
 // fails visibly, rather than reading a spelling no producer writes.
 func TestASectionNamedInAnotherCaseIsIgnored(t *testing.T) {
+	t.Parallel()
 	body := `{"v":1,"settings":{"StallWatch":{"kinds":["all"]},"eodEventWatcherDailyReport":{"excludeNamespaces":[]}}}`
 	got, dropped := readBody(t, body)
 	if got != `{"v":1,"settings":{"eodEventWatcherDailyReport":{"excludeNamespaces":[]}}}` || dropped != nil {
