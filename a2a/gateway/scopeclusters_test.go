@@ -15,10 +15,6 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/fake"
-
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -37,9 +33,10 @@ const (
 // scTestDocument is the resolved scope the publisher would write for
 // scTestScope at now: member-a and member-b listed, member-c a member no
 // probe has listed, member-denied a row its probe can't read, legacy-old a
-// listed project the exclusion drops. withClusters false is the document with
-// its `clusters` map left out, as the publisher writes it when the map would
-// pass its budget.
+// listed project the exclusion drops. The `clusters` map is inline, as tests
+// build it; armResolvedScope moves it to the listing ConfigMap as the
+// publisher writes it (#10680). withClusters false is the document with no
+// listing, as when the publisher wrote none.
 func scTestDocument(t *testing.T, decl *scopeDeclaration, now time.Time, withClusters bool) string {
 	t.Helper()
 	stamp := now.UTC().Format(time.RFC3339)
@@ -67,8 +64,8 @@ func scTestDocument(t *testing.T, decl *scopeDeclaration, now time.Time, withClu
 }
 
 // startScopeClustersRig is the trigger rig under scTestScope, reading the
-// resolved scope from a ConfigMap that holds scTestDocument, through the
-// gateway's own ConfigMap reader.
+// resolved scope from a ConfigMap that holds scTestDocument, and its listing
+// from the listing ConfigMap, through the gateway's own ConfigMap reader.
 func startScopeClustersRig(t *testing.T, withClusters bool) *triggerRig {
 	t.Helper()
 	scope := filepath.Join(t.TempDir(), "scope.json")
@@ -81,11 +78,7 @@ func startScopeClustersRig(t *testing.T, withClusters bool) *triggerRig {
 		c.DelegationWidthMax = scTestWidth
 	})
 	decl := scopeFrom(t, scTestScope)
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "kubeagents-system", Name: scTestConfigMap},
-		Data:       map[string]string{resolvedScopeDataKey: scTestDocument(t, decl, time.Now(), withClusters)},
-	})
-	tr.g.SetResolvedScope(client, "kubeagents-system", scTestConfigMap)
+	armResolvedScope(t, tr.g, "kubeagents-system", scTestConfigMap, scTestDocument(t, decl, time.Now(), withClusters))
 	return tr
 }
 
@@ -183,8 +176,8 @@ func TestAScheduledRunsScopeClustersAreWhatAClusterChildIsAcceptedFor(t *testing
 }
 
 // TestScopeClustersWithoutTheResolvedScopesMapAreUnknown: a document with no
-// `clusters` map (the publisher dropped it for size, or never wrote one)
-// gives no count to trust, so the page says unknown and truncated, and every
+// cluster listing (the publisher wrote none: over one object's budget, or the
+// write refused) gives no count to trust, so the page says unknown and truncated, and every
 // project in scope reads as listed elsewhere.
 func TestScopeClustersWithoutTheResolvedScopesMapAreUnknown(t *testing.T) {
 	t.Parallel()
@@ -215,12 +208,22 @@ func scBuild(decl *scopeDeclaration, doc *resolvedScope, now time.Time, parentSc
 	return scGateway(doc).buildScopeClustersFor(decl, doc, parentScope, now)
 }
 
+// scParseDoc is raw decoded, with its inline `clusters` map (scTestDocument)
+// attached as the listing a source attaches (doc.Clusters), which the
+// decode itself never reads (#10680).
 func scParseDoc(t *testing.T, raw string) *resolvedScope {
 	t.Helper()
 	var doc resolvedScope
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		t.Fatal(err)
 	}
+	var wire struct {
+		Clusters json.RawMessage `json:"clusters"`
+	}
+	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
+		t.Fatal(err)
+	}
+	doc.Clusters = wire.Clusters
 	return &doc
 }
 
@@ -440,8 +443,9 @@ func TestTheLineOfAnUnreadableResolvedScopeCarriesTheTaskOfTheSubmission(t *test
 	requester := TaskRequester{Backend: consoleBackend, Subject: "hmac:00"}
 	// The ref as a turn builds it: no ID.
 	parent := TaskRef{Addressee: "chat", CorrelationID: "corr-1", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester}
-	if parts := g.scopeClustersParts(g.profileScopeClusters(parent, "task-1"), "task-1", parent.CorrelationID); len(parts) != 1 {
-		t.Fatalf("parts = %d, want the one page", len(parts))
+	// The page and, beside it, the cluster set (#10284), both empty and known.
+	if parts := g.scopeClustersParts(parent, "task-1"); len(parts) != 2 {
+		t.Fatalf("parts = %d, want the page and the cluster set", len(parts))
 	}
 	line := lineKeys(t, strings.TrimSpace(logs.String()))
 	if line["msg"] != "resolved scope unreadable; the scope clusters page lists none" || line[lib.LogKeyTask] != "task-1" || line[lib.LogKeyCorrelationID] != "corr-1" {
@@ -510,13 +514,9 @@ func TestScopeClustersAtScale(t *testing.T) {
 	for _, withClusters := range []bool{true, false} {
 		now := time.Now()
 		raw := scScaleDocument(t, decl, now, rows, perProject, withClusters)
-		client := fake.NewSimpleClientset(&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "kubeagents-system", Name: scTestConfigMap},
-			Data:       map[string]string{resolvedScopeDataKey: raw},
-		})
 		g := scGateway(nil)
 		g.cfg.ScopeFile = scope
-		g.SetResolvedScope(client, "kubeagents-system", scTestConfigMap)
+		armResolvedScope(t, g, "kubeagents-system", scTestConfigMap, raw)
 		requester := TaskRequester{Backend: consoleBackend, Subject: "hmac:00"}
 		parent := TaskRef{Addressee: "chat", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester}
 		g.cfg.Namespace = chainTestNamespace
@@ -572,65 +572,133 @@ func TestScopeClustersAtScale(t *testing.T) {
 	}
 }
 
-// TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument (#9649): a
-// document the publisher marked as published without its clusters map
-// (clustersOmitted) is logged once per resolvedAt, with the count; a document
-// with its map, or with no mark, logs nothing.
-func TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument(t *testing.T) {
+// TestAResolvedScopeWithNoListingIsWarnedOncePerDocument (#10680): a
+// document whose run wrote no cluster listing, marked clustersListingOverflow
+// or clustersListingUnwritten, is logged once per resolvedAt for each mark,
+// with the count (and the fixed code); a document with no mark, one the
+// listing ConfigMap served, one whose state admits nothing and one of another
+// version log nothing.
+func TestAResolvedScopeWithNoListingIsWarnedOncePerDocument(t *testing.T) {
 	t.Parallel()
+	const line = "resolved scope has no cluster listing"
+	overflow := func(at string, n int) *resolvedScope {
+		return &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersListingOverflow: json.RawMessage(fmt.Sprint(n))}
+	}
+	unwritten := func(at, code string, n int) *resolvedScope {
+		return &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at,
+			ClustersListingUnwritten: json.RawMessage(fmt.Sprintf(`{"code":%q,"projects":%d}`, code, n))}
+	}
+	for name, c := range map[string]struct {
+		doc  func(at string) *resolvedScope
+		want string
+	}{
+		"overflow":           {doc: func(at string) *resolvedScope { return overflow(at, 3630) }, want: "projectsOverflow=3630"},
+		"unwritten":          {doc: func(at string) *resolvedScope { return unwritten(at, "forbidden", 12) }, want: "projectsUnwritten=12 code=forbidden"},
+		"unwritten-notfound": {doc: func(at string) *resolvedScope { return unwritten(at, "not-found", 3) }, want: "projectsUnwritten=3 code=not-found"},
+		"unwritten-apierror": {doc: func(at string) *resolvedScope { return unwritten(at, "api-error", 4) }, want: "projectsUnwritten=4 code=api-error"},
+		// Only the publisher's fixed codes are logged as given: anything
+		// else, API text that could carry names included, logs "unknown".
+		"unwritten-other-code": {doc: func(at string) *resolvedScope { return unwritten(at, "projects/secret-name is forbidden", 5) }, want: "projectsUnwritten=5 code=unknown"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			logs := &lockedBuffer{}
+			g := &Gateway{log: slog.New(slog.NewTextHandler(logs, nil))}
+			g.warnNoListing(c.doc("2026-12-14T10:00:00Z"), false)
+			g.warnNoListing(c.doc("2026-12-14T10:00:00Z"), false)
+			if n := strings.Count(logs.String(), line); n != 1 {
+				t.Fatalf("warned %d times for one document, want once: %s", n, logs.String())
+			}
+			if !strings.Contains(logs.String(), c.want) {
+				t.Fatalf("warning lacks %q: %s", c.want, logs.String())
+			}
+			if strings.Contains(logs.String(), "secret-name") {
+				t.Fatalf("a code that isn't a fixed one was logged: %s", logs.String())
+			}
+			g.warnNoListing(c.doc("2026-12-14T10:15:00Z"), false)
+			if n := strings.Count(logs.String(), line); n != 2 {
+				t.Fatalf("a new document warned %d times in all, want 2", n)
+			}
+			before := logs.String()
+			// A page the listings' own ConfigMap served isn't short of them.
+			g.warnNoListing(c.doc("2026-12-14T12:00:00Z"), true)
+			tooLarge := c.doc("2026-12-14T12:15:00Z")
+			tooLarge.State = "too-large"
+			g.warnNoListing(tooLarge, false)
+			newer := c.doc("2026-12-14T12:30:00Z")
+			newer.V = resolvedScopeVersion + 1
+			g.warnNoListing(newer, false)
+			if logs.String() != before {
+				t.Fatalf("a served, non-ok or other-version document warned: %s", strings.TrimPrefix(logs.String(), before))
+			}
+		})
+	}
+
+	// No mark, or a malformed overflow mark, warns nothing. An unwritten mark
+	// of any shape is said, as the operator says ListingNotWritten for it; a
+	// malformed one costs only its detail.
 	logs := &lockedBuffer{}
 	g := &Gateway{log: slog.New(slog.NewTextHandler(logs, nil))}
-	omitted := func(at string, n int) *resolvedScope {
-		return &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersOmitted: json.RawMessage(fmt.Sprint(n))}
-	}
-	const line = "resolved scope has no clusters map (omitted for size)"
-	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630), false)
-	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630), false)
-	if n := strings.Count(logs.String(), line); n != 1 {
-		t.Fatalf("warned %d times for one document, want once: %s", n, logs.String())
-	}
-	if !strings.Contains(logs.String(), "projectsOmitted=3630") {
-		t.Fatalf("warning lacks the count: %s", logs.String())
-	}
-	g.warnClustersOmitted(omitted("2026-12-14T10:15:00Z", 3631), false)
-	if n := strings.Count(logs.String(), line); n != 2 {
-		t.Fatalf("a new document warned %d times in all, want 2", n)
-	}
-	before := logs.String()
-	seven := json.RawMessage("7")
 	for _, doc := range []*resolvedScope{
 		nil,
-		{V: resolvedScopeVersion, State: "too-large", ResolvedAt: "2026-12-14T11:00:00Z", ClustersOmitted: seven},
-		{V: resolvedScopeVersion + 1, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T11:15:00Z", ClustersOmitted: seven},
-		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T11:30:00Z", ClustersOmitted: json.RawMessage(`"many"`)},
+		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T11:30:00Z", ClustersListingOverflow: json.RawMessage(`"many"`)},
+		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T11:31:00Z", ClustersListingOverflow: json.RawMessage(`-1`)},
+		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T11:32:00Z", ClustersListingUnwritten: json.RawMessage(`null`)},
 		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:30:00Z", Clusters: json.RawMessage(`{}`)},
 		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:45:00Z"},
 	} {
-		g.warnClustersOmitted(doc, false)
+		g.warnNoListing(doc, false)
 	}
-	// A page the listings' own ConfigMap served isn't short of them (#9662).
-	g.warnClustersOmitted(omitted("2026-12-14T12:00:00Z", 3632), true)
-	if logs.String() != before {
-		t.Fatalf("a document without the mark warned: %s", strings.TrimPrefix(logs.String(), before))
+	if logs.String() != "" {
+		t.Fatalf("a document with no usable mark warned: %s", logs.String())
+	}
+	g.warnNoListing(&resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T13:00:00Z",
+		ClustersListingOverflow: json.RawMessage(`"many"`), ClustersListingUnwritten: json.RawMessage(`{"code":7,"projects":9}`)}, false)
+	if got := logs.String(); !strings.Contains(got, "projectsUnwritten=9 code=unknown") || strings.Contains(got, "projectsOverflow") {
+		t.Fatalf("a malformed overflow mark beside a good unwritten one: %s", got)
+	}
+	// A malformed count keeps a valid code (#10686 review).
+	for at, mark := range map[string]string{"2026-12-14T13:30:00Z": `{"code":"forbidden","projects":"many"}`, "2026-12-14T13:31:00Z": `{"code":"forbidden","projects":1.5}`, "2026-12-14T13:32:00Z": `{"code":"forbidden","projects":null}`} {
+		before := logs.String()
+		g.warnNoListing(&resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersListingUnwritten: json.RawMessage(mark)}, false)
+		got := strings.TrimPrefix(logs.String(), before)
+		if !strings.Contains(got, "code=forbidden") || strings.Contains(got, "projectsUnwritten") {
+			t.Fatalf("a malformed count beside a valid code %s: %q, want code=forbidden and no count", mark, got)
+		}
+	}
+	for at, mark := range map[string]string{"2026-12-14T14:00:00Z": `"forbidden"`, "2026-12-14T14:01:00Z": `{"code":"forbidden"}`} {
+		before := logs.String()
+		g.warnNoListing(&resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersListingUnwritten: json.RawMessage(mark)}, false)
+		got := strings.TrimPrefix(logs.String(), before)
+		if !strings.Contains(got, "resolved scope has no cluster listing") || strings.Contains(got, "projectsUnwritten") {
+			t.Fatalf("a malformed unwritten mark %s: %q, want a warning without a count", mark, got)
+		}
 	}
 }
 
-// TestAMalformedClustersOmittedMarkLeavesTheRowsReadable: the mark is kept
-// raw, so a value that isn't a whole number costs only the warning; the
-// document still decodes and its rows still decide admissions.
-func TestAMalformedClustersOmittedMarkLeavesTheRowsReadable(t *testing.T) {
+// TestAMalformedNoListingMarkLeavesTheRowsReadable (#10680): each mark is
+// kept raw, so a value of any shape costs only the warning; the document
+// still decodes and its rows still decide admissions.
+func TestAMalformedNoListingMarkLeavesTheRowsReadable(t *testing.T) {
 	t.Parallel()
-	for _, mark := range []string{`"many"`, `3630.5`, `-1`, `null`} {
-		raw := `{"v":1,"resolvedAt":"2026-12-14T10:00:00Z","memberHash":"sha256:x","state":"ok","excludedProjects":[],"projects":[{"id":"p1","via":["folders/1"],"outcome":"ok"}],"clustersOmitted":` + mark + `}`
-		var doc resolvedScope
-		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-			t.Fatalf("mark %s: the document no longer decodes: %v", mark, err)
-		}
-		if len(doc.Projects) != 1 || doc.Projects[0].ID != "p1" {
-			t.Fatalf("mark %s: rows = %+v, want p1", mark, doc.Projects)
-		}
-		if _, ok := clustersOmittedCount(&doc); ok {
-			t.Fatalf("mark %s read as a count", mark)
+	for _, mark := range []string{`"many"`, `3630.5`, `-1`, `null`, `{"code":5}`, `[1,2]`} {
+		for _, key := range []string{"clustersListingOverflow", "clustersListingUnwritten"} {
+			raw := `{"v":1,"resolvedAt":"2026-12-14T10:00:00Z","memberHash":"sha256:x","state":"ok","excludedProjects":[],"projects":[{"id":"p1","via":["folders/1"],"outcome":"ok"}],"` + key + `":` + mark + `}`
+			var doc resolvedScope
+			if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+				t.Fatalf("%s %s: the document no longer decodes: %v", key, mark, err)
+			}
+			if len(doc.Projects) != 1 || doc.Projects[0].ID != "p1" {
+				t.Fatalf("%s %s: rows = %+v, want p1", key, mark, doc.Projects)
+			}
+			logs := &lockedBuffer{}
+			g := &Gateway{log: slog.New(slog.NewTextHandler(logs, nil))}
+			g.warnNoListing(&doc, false)
+			// A malformed overflow costs its warning; an unwritten mark of any
+			// shape but null is still said, without its detail.
+			if wantWarn := key == "clustersListingUnwritten" && mark != `null`; (logs.String() != "") != wantWarn {
+				t.Fatalf("%s %s: warned=%v, want %v: %s", key, mark, logs.String() != "", wantWarn, logs.String())
+			}
 		}
 	}
 }

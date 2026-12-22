@@ -72,8 +72,9 @@ func fixedPointCorpus(seed uint64, n int) []string {
 	return out
 }
 
-// gatewayScrub is the gateway's pass over a child's result (#9807): the
-// whole chain after a last scrub.
+// gatewayScrub is the whole chain after a last scrub, run again over an
+// executor's output: what the gateway's pass over a child's result
+// (a2a/gateway/child_scrub.go, #9860) runs.
 func gatewayScrub(s string) string {
 	return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(ScrubInline(s)))
 }
@@ -98,10 +99,10 @@ func bracketStepRounds(out string, limit int) int {
 	return limit + 1
 }
 
-// TestTheBracketStepSettles: over a fixed-seed corpus, the gateway's pass
-// changes nothing in what an executor publishes, and is a fixed point of
-// itself, so a record sealed over the executor's output survives the
-// gateway (#9847). No text of this corpus needs more than half the round
+// TestTheBracketStepSettles: over a fixed-seed corpus, running the chain
+// again changes nothing in what an executor publishes, and the chain is a
+// fixed point of itself, so a record sealed over the executor's output
+// survives a later pass of the same chain (#9847). No text of this corpus needs more than half the round
 // bound; a text that needs more than the whole bound is
 // TestATextPastTheRoundBoundIsLeftUnsettled's.
 func TestTheBracketStepSettles(t *testing.T) {

@@ -42,8 +42,10 @@ the declaration of record. Retire a job by shipping ``enabled: false`` and
 leaving the entry in place; dropping the id is safe only once every live cluster
 has merged that disabled form, since nothing here prunes.
 
-``RUNTIME_WINS`` is the single exception, for the one shipped key a runtime hook
-owns.
+``RUNTIME_WINS`` is one exception, for the one shipped key a runtime hook owns.
+The Hermes cron off-switch's mark is the other, and only ever holds ``enabled``
+false: while the operator's yield list marks a job whose built-in AgentSchedule
+runs it (``YIELD_MARK_FIELD``, ``profile_scaffold.yield_mark_holds``).
 
 The ledger
 ----------
@@ -117,7 +119,7 @@ from pathlib import Path
 
 # Beside this script in /opt/defaults/scripts (deploy/docker/Dockerfile copies
 # both directories there); the lock and its timeout have one owner.
-from profile_scaffold import cron_jobs_lock
+from profile_scaffold import cron_jobs_lock, yield_mark_holds, yield_profile_for_store
 
 # The one key the image ships whose value the *deployment* nevertheless owns.
 #
@@ -130,6 +132,21 @@ from profile_scaffold import cron_jobs_lock
 # below already leaves it alone. Neither does any scheduler field — that is the
 # point of the rule. See `merge_job`.
 RUNTIME_WINS = ("deliver",)
+
+# The Hermes cron off-switch's persistent mark (#5625), as the entrypoint's
+# hermes_cron_yield_mark.py writes it on a job whose built-in AgentSchedule
+# runs it (MARK_FIELD/MARK_VALUE in deploy/docker/patches/cron_off_gate.py;
+# tests hold the copies equal). While a job carries it and the operator's list
+# still marks it (profile_scaffold.yield_mark_holds), `enabled` stays false
+# whatever the image ships, so a rollback to an image without the off-switch's
+# gate doesn't run the job beside its schedule. The mark only ever holds a job
+# off: an image that ships `enabled: false` still wins, and clearing the mark
+# returns the job to the image's value on the next start.
+YIELD_MARK_FIELD = "disabled_by"
+YIELD_MARK_VALUE = "kube-agents-hermes-cron"
+# Beside the mark: the job's `enabled` before the mark set it false
+# (MARK_PRIOR_FIELD in cron_off_gate.py), given back when the mark is lifted.
+YIELD_MARK_PRIOR_FIELD = "enabled_before_yield_mark"
 
 # oobe took over the delivery job's chat link (docs/designs/oobe.md section 5). The plugin
 # links once, on the first human turn, so an install that spoke before oobe ran has the link
@@ -175,7 +192,7 @@ def load_ledger(path: Path) -> set[str]:
     return set()
 
 
-def merge_job(image_job: dict, runtime_job: dict) -> dict:
+def merge_job(image_job: dict, runtime_job: dict, profile: str | None = None) -> dict:
     """Refresh one job from the image, key by key.
 
     **The image wins every key it ships, and every key it does not ship is left
@@ -200,18 +217,36 @@ def merge_job(image_job: dict, runtime_job: dict) -> dict:
     job is not one the deployment owns, so the image's value stands — otherwise
     adding ``deliver: "all"`` to an existing job would be stripped on arrival,
     which is the silent-alert-drop this file's own history is about.
+
+    The Hermes cron off-switch's mark is the other exception, and it can only
+    hold a job off: a job carrying it that the operator's list still marks
+    keeps ``enabled: false`` whatever the image ships (YIELD_MARK_FIELD), and
+    the enabled the mark replaced (YIELD_MARK_PRIOR_FIELD) becomes the image's,
+    so the lift gives back today's value.
+    ``profile`` is the store's profile, whose ids the list applies there (None,
+    the front door's store, takes the top-level ids alone).
     """
     merged = {**image_job, **{k: v for k, v in runtime_job.items() if k not in image_job}}
     for field in RUNTIME_WINS:
         if field in runtime_job:
             merged[field] = runtime_job[field]
+    if runtime_job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE and yield_mark_holds(
+        str(runtime_job.get("id", "")), profile
+    ):
+        # What this would write without the mark: the image's value. The lift
+        # gives back the prior, so it follows the image while the job stays
+        # marked rather than keeping the value it had at first mark (#10537).
+        merged[YIELD_MARK_PRIOR_FIELD] = bool(image_job.get("enabled", True))
+        merged["enabled"] = False
     return merged
 
 
 def reconcile(
-    image_jobs: list[dict], runtime_jobs: list[dict], ledger: set[str]
+    image_jobs: list[dict], runtime_jobs: list[dict], ledger: set[str], profile: str | None = None
 ) -> tuple[list[dict], set[str], dict[str, list[str]]]:
     """Merge image declarations into the runtime job list.
+
+    ``profile`` is the runtime store's profile, for ``merge_job``'s mark.
 
     Returns the new job list, the new ledger, and a summary of what changed.
 
@@ -235,7 +270,7 @@ def reconcile(
         seen.add(job_id)
         existing = by_id.get(job_id)
         if existing is not None:
-            merged = merge_job(image_job, existing)
+            merged = merge_job(image_job, existing, profile)
             result.append(merged)
             if merged != existing:
                 summary["refreshed"].append(job_id)
@@ -379,7 +414,9 @@ def sync(
             return 1
 
         ledger = load_ledger(ledger_path) | (assume_retired or set())
-        merged, new_ledger, summary = reconcile(image_jobs, runtime_jobs, ledger)
+        merged, new_ledger, summary = reconcile(
+            image_jobs, runtime_jobs, ledger, yield_profile_for_store(runtime_path)
+        )
 
         for label, ids in summary.items():
             if ids:

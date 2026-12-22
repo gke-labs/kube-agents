@@ -80,6 +80,10 @@ __all__ = [
     "INFRASTRUCTURE_REASONS",
     "INTENTS",
     "INTENT_CONFIRM",
+    "MEMORY_RESET_PATH",
+    "MEMORY_SCOPE_FIELD",
+    "MEMORY_SCOPE_HEX_LEN",
+    "MEMORY_SCOPE_PREFIX",
     "OFFER_ID_FIELD",
     "OUTCOME_DEADLINE",
     "OUTCOME_NEVER_STARTED",
@@ -124,6 +128,7 @@ __all__ = [
     "message_id",
     "parse_reason",
     "refusal_detail",
+    "reset_inject_memory",
     "shows_a_run",
 ]
 
@@ -133,12 +138,27 @@ _log = logging.getLogger("kube_agents_bench.inject_transport")
 INJECT_PATH = "/inject"
 CONVERSATIONS_PATH = "/conversations/"
 CANCEL_SUFFIX = "/cancel"
+# Dev/eval-only memory reset route on the inject door (POST /memory/reset):
+# clears personal conversational memory for an eval author (optionally scoped
+# by MEMORY_SCOPE_FIELD) after a multi-conversation eval repetition finishes.
+MEMORY_RESET_PATH = "/memory/reset"
+MEMORY_SCOPE_FIELD = "memoryScope"
+MEMORY_RESET_AUTHOR_FIELD = "author"
+MEMORY_RESET_TIMEOUT_SECONDS = 15.0
+MEMORY_SCOPE_PREFIX = "mc-"
+MEMORY_SCOPE_HEX_LEN = 12
 # The eval-only route's plant: POST ``CONVERSATIONS_PATH + <key> + PLANT_REPORT_SUFFIX``
 # with ``{"text": ...}`` posts a report into the conversation the way the notify
 # route posts a scheduled report, keeps it under a root task id the gateway
 # mints, and answers with that ``root`` (:mod:`planted_report`). A door without
 # the eval route answers the path as unknown.
 PLANT_REPORT_SUFFIX = "/plant-report"
+# The plant's optional mark (``plantReportRequest.AlertRun`` in
+# ``a2a/gateway/inject_plant.go``): with ``{PLANT_ALERT_RUN_FIELD: true}`` beside
+# the text, the door plants the report as the post of an alert route's run, and
+# its answer has the same field. A door from before the mark drops the key and
+# answers without it, so the answer says if the plant has the mark.
+PLANT_ALERT_RUN_FIELD = "alertRun"
 
 # The bearer credential the door requires on every request. There is no
 # unauthenticated mode: the gateway refuses to arm the door without a token,
@@ -607,7 +627,9 @@ PERSONA_REASONS = frozenset(
 # The two canceled terminals. After this transport's own cancel the executor
 # answers canceled-by-request, which is the graded timeout; a task the bridge
 # cancelled out of its queue before ever spawning answers
-# canceled-before-start, which is infrastructure -- nothing ran.
+# canceled-before-start, which is infrastructure -- nothing ran -- unless
+# the harness's own stop for a session chain dropped it (the harness's
+# ``_inject_infrastructure`` leaves that one to the stop hook).
 REASON_CANCELED_BEFORE_START = "canceled-before-start"
 REASON_CANCELED_BY_REQUEST = "canceled-by-request"
 
@@ -1442,7 +1464,8 @@ class Fold:
         canceled-before-start says the bridge dropped a queued task that
         never ran. None is an answer. Every other failed or canceled
         terminal, including one with a reason this side does not know, is
-        graded.
+        graded. The harness overrides one case: a canceled-before-start
+        after its own stop for a session chain goes to the stop hook.
         """
         if not self.final or self.gateway_declared:
             return ""
@@ -1942,6 +1965,7 @@ class InjectTask:
         reply_to: str = "",
         clicked: str = "",
         offer_id: str = "",
+        memory_scope: str = "",
     ) -> None:
         # Refused here, before anything is sent: a typo would otherwise cost a
         # lease to learn from the door's 400.
@@ -1979,6 +2003,9 @@ class InjectTask:
         # The offer a confirm names (OFFER_ID_FIELD); empty sends a confirm
         # naming none, or no confirm at all.
         self.offer_id = offer_id
+        # Optional per-invocation memory isolation scope for dev/eval
+        # multi-conversation runs (MEMORY_SCOPE_FIELD); empty leaves it unset.
+        self.memory_scope = memory_scope
         # The entries of the door's answer to the POST. For a turn that
         # started no task, the gateway's reply is in them.
         self.answer_entries: list[dict[str, Any]] = []
@@ -2105,6 +2132,8 @@ class InjectTask:
             payload[REPLY_TO_FIELD] = self.reply_to
         if self.clicked:
             payload[CLICKED_FIELD] = self.clicked
+        if self.memory_scope:
+            payload[MEMORY_SCOPE_FIELD] = self.memory_scope
         self.unanswered_post = True
         try:
             body = _request(
@@ -2825,3 +2854,27 @@ class InjectTask:
         except InjectUnavailable as exc:
             _log.warning("inject: could not read what the cancel of %s found: %s", task_id, exc)
             return None
+
+
+def reset_inject_memory(
+    base_url: str,
+    token: str,
+    *,
+    author: str = DEFAULT_AUTHOR,
+    memory_scope: str = "",
+) -> dict[str, Any]:
+    """Clear personal conversational memory for an eval author on the inject door.
+
+    Posts ``{"author": author, "memoryScope": memory_scope}`` (omitting
+    ``memoryScope`` when empty) to :data:`MEMORY_RESET_PATH` with the door's
+    bearer token.
+    """
+    payload: dict[str, Any] = {MEMORY_RESET_AUTHOR_FIELD: author}
+    if memory_scope:
+        payload[MEMORY_SCOPE_FIELD] = memory_scope
+    return _request(
+        base_url.rstrip("/") + MEMORY_RESET_PATH,
+        MEMORY_RESET_TIMEOUT_SECONDS,
+        token,
+        payload,
+    )

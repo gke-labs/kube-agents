@@ -44,3 +44,41 @@ func TestBrokerGitHubSlugMatchesTheSharedRows(t *testing.T) {
 		}
 	}
 }
+
+// TestBrokerRepoKeyMatchesTheSharedRows reads the gateway column of
+// tests/data/managed_repo_keys.json. The broker's gate is held to the broker
+// column of the same rows (agents/platform/scripts/test_gitops_workspace.py),
+// and every key the gateway counts must be the key the broker gives.
+func TestBrokerRepoKeyMatchesTheSharedRows(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "data", "managed_repo_keys.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Cases []struct {
+			Type       string  `json:"type"`
+			URL        string  `json:"url"`
+			GitHubHost string  `json:"github_host"`
+			Broker     *string `json:"broker"`
+			Gateway    *string `json:"gateway"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Cases) < 30 {
+		t.Fatalf("%d rows, want the whole table", len(doc.Cases))
+	}
+	for _, c := range doc.Cases {
+		want := ""
+		if c.Gateway != nil {
+			want = *c.Gateway
+			if c.Broker == nil || *c.Broker != want {
+				t.Errorf("%q %q: the gateway counts %q, which the broker doesn't key the same", c.Type, c.URL, want)
+			}
+		}
+		if got := brokerRepoKey(c.Type, c.URL, c.GitHubHost); got != want {
+			t.Errorf("brokerRepoKey(%q, %q, %q) = %q, want %q", c.Type, c.URL, c.GitHubHost, got, want)
+		}
+	}
+}

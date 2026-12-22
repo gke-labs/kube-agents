@@ -782,7 +782,6 @@ DOWNLOADS_WITHOUT_A_DIGEST = frozenset({"/usr/share/keyrings/cloud.google.asc"})
 # architectures the build has a digest for.
 CHECKED_DOWNLOADS = {
     "/usr/local/bin/kubectl": "KUBECTL_SHA256",
-    "/tmp/gh.deb": "GH_SHA256",
 }
 PINNED_ARCHES = ("amd64", "arm64")
 ARCH_ARM = r"^\s*{arch}\)(.*?);;"
