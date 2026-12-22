@@ -65,7 +65,9 @@ class C1IsolationIsStructural(unittest.TestCase):
     # door sidecar, which holds credentials (it was `agent-api-proxy`).
     SANDBOX_CONTAINER = "platform-agent"
     AGENT_CONTAINERS = frozenset({"platform-agent", "shell"})
-    CREDENTIAL_CONTAINERS = frozenset({"envoy-credential-proxy", "agent-api-auth"})
+    CREDENTIAL_CONTAINERS = frozenset({"envoy-credential-proxy", "agent-api-auth", "kube-proxy"})
+    # The pods that hold a credential for the model, as distinct from beside it.
+    BROKER_CONTAINERS = frozenset({"envoy-credential-proxy", "kube-proxy"})
     # The agent's user in the shell sandbox: sshd drops each session to the
     # image's `agent` user (deploy/sandbox/Dockerfile). The pod pins no
     # runAsUser, because sshd has to start as root
@@ -76,18 +78,33 @@ class C1IsolationIsStructural(unittest.TestCase):
     # reloader signals nats-server by PID. It holds no agent or credential
     # container, which the test asserts rather than assumes.
     PID_SHARING_PODS = frozenset({"platformagent-a2a-nats"})
-    # platform-agent and agent-api-auth are an accepted pair until Hermes
-    # removal, when the pod goes away. The UID test fails if the pair stops
-    # rendering, so the carve-out can't outlive it.
-    ACCEPTED_PAIRS = frozenset({("platform-agent", "agent-api-auth")})
+    # platform-agent and agent-api-auth, in the gateway pod, are an accepted
+    # pair until Hermes removal, when the pod goes away. The UID test fails if
+    # the pair stops rendering there, so the carve-out can't outlive it.
+    ACCEPTED_PAIRS = frozenset({("platformagent-gateway", "platform-agent", "agent-api-auth")})
+
+    _EXPECTED = h.REPO_ROOT / "k8s-operator/internal/testing/testdata/platform/expected"
 
     def _workloads(self):
-        """Every pod template the goldens render, as (fixture/name, pod spec, containers)."""
-        for name, documents in h.golden_documents().items():
-            for kind in ("Deployment", "StatefulSet", "DaemonSet"):
-                for d in h.objects_of_kind(documents, kind):
-                    pod = d["spec"]["template"]["spec"]
-                    yield f"{name}/{d['metadata']['name']}", d["metadata"]["name"], pod, h.containers_of(d)
+        """Every pod template every golden renders, as (fixture/name, name, pod spec, containers)."""
+        files = sorted(self._EXPECTED.glob("*.yaml"))
+        self.assertTrue(files, "no rendered goldens found")
+        for path in files:
+            for d in yaml.safe_load_all(path.read_text()):
+                if not d:
+                    continue
+                kind, spec = d.get("kind"), d.get("spec") or {}
+                if kind in ("Deployment", "StatefulSet", "DaemonSet", "Job"):
+                    template = spec.get("template") or {}
+                elif kind == "CronJob":
+                    template = ((spec.get("jobTemplate") or {}).get("spec") or {}).get("template") or {}
+                elif kind == "Pod":
+                    template = d
+                else:
+                    continue
+                pod = template.get("spec") or {}
+                containers = list(pod.get("initContainers") or []) + list(pod.get("containers") or [])
+                yield f"{path.stem}/{d['metadata']['name']}", d["metadata"]["name"], pod, containers
 
     @staticmethod
     def _effective_uids(pod: dict, containers: list[dict]) -> dict:
@@ -994,7 +1011,10 @@ class C1IsolationIsStructural(unittest.TestCase):
                 if name in self.PID_SHARING_PODS:
                     sharing_seen = True
                     self.assertFalse(guarded, f"the pod that shares its process namespace holds {sorted(guarded)}")
-                elif guarded:
+                if guarded:
+                    self.assertIsNot(pod.get("hostPID"), True, f"a pod holding {sorted(guarded)} uses the host's PID namespace")
+                    self.assertIsNot(pod.get("hostIPC"), True, f"a pod holding {sorted(guarded)} uses the host's IPC namespace")
+                if guarded and name not in self.PID_SHARING_PODS:
                     self.assertIsNot(pod.get("shareProcessNamespace"), True,
                                      f"a pod holding {sorted(guarded)} shares its process namespace")
         self._assert_every_name_renders(seen)
@@ -1021,7 +1041,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             credential_uids |= {u for n, u in uids.items() if n in self.CREDENTIAL_CONTAINERS}
         self.assertNotIn(None, credential_uids, "a credential container has no effective runAsUser, so its image decides")
         carved_seen = set()
-        for subject, _, pod, containers in self._workloads():
+        for subject, pod_name, pod, containers in self._workloads():
             uids = self._effective_uids(pod, containers)
             seen |= set(uids)
             with self.subTest(pod=subject):
@@ -1031,9 +1051,10 @@ class C1IsolationIsStructural(unittest.TestCase):
                     self.assertEqual(pinned, {}, "a container in the shell sandbox pins a credential container's UID")
                 for cred in set(uids) & self.CREDENTIAL_CONTAINERS:
                     self.assertNotEqual(uids[cred], self.SANDBOX_SESSION_UID, f"{cred} runs as the sandbox's session user")
+                    self.assertNotEqual(uids[cred], 0, f"{cred} runs as root")
                     for agent in set(uids) & self.AGENT_CONTAINERS:
-                        if (agent, cred) in self.ACCEPTED_PAIRS:
-                            carved_seen.add((agent, cred))
+                        if (pod_name, agent, cred) in self.ACCEPTED_PAIRS:
+                            carved_seen.add((pod_name, agent, cred))
                             continue
                         self.assertNotEqual(uids[agent], uids[cred], f"{cred} shares {agent}'s UID in one pod")
         self._assert_every_name_renders(seen)
@@ -1042,13 +1063,13 @@ class C1IsolationIsStructural(unittest.TestCase):
 
     def test_C1_the_split_broker_pod_holds_no_sandbox_container(self) -> None:
         """The broker's pod is only a boundary if nothing the model drives is
-        in it. Every pod holding the credential proxy holds no agent
-        container, on every rendered shape.
+        in it. Every pod holding the credential proxy or the kube proxy holds
+        no agent container, on every rendered shape.
         """
         proxies = 0
         for subject, _, _, containers in self._workloads():
             names = {c["name"] for c in containers}
-            if "envoy-credential-proxy" not in names:
+            if not names & self.BROKER_CONTAINERS:
                 continue
             proxies += 1
             with self.subTest(pod=subject):
