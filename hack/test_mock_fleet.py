@@ -631,6 +631,15 @@ class MainExitCodeTest(unittest.TestCase):
                 self.assertEqual(code, mock_fleet.EXIT_USAGE)
                 self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
 
+    def test_a_host_cluster_with_a_mode_that_applies_nothing_exits_2(self) -> None:
+        path = self._write("host.json", json.dumps({"name": "host"}))
+        for mode in ("--grade-only", "--trigger-chaos"):
+            with self.subTest(mode=mode):
+                code, _, err = self._main("--profile", "small", "--admin-url", self.url, mode, "--host-cluster", f"host={path}")
+                self.assertEqual(code, mock_fleet.EXIT_USAGE)
+                self.assertIn("--host-cluster", err)
+                self.assertNotIn("applies", _FakeAdminHandler.state)
+
 
 if __name__ == "__main__":
     unittest.main()

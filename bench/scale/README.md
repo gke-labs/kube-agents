@@ -50,7 +50,7 @@ console's Harness limits page reads `harness-limits.json`.
 - `mock-profiles/`: the fleet profiles (`small.yaml`, `l3-enterprise.yaml`, `medium-250.yaml`, `large-2500.yaml`) of the
   mock fleet scale twin ([`mock-fleet-scale-twin.md`](../../docs/designs/mock-fleet-scale-twin.md)).
   `hack/mock_fleet.py` applies one to a running `mocks/fleet/` and grades a measurements file
-  against its limits. Nothing collects those measurements yet, and no lane runs a profile.
+  against its limits. `hack/mock_fleet_collect.py` writes that file from an install. No lane runs a profile.
 - `harness-limits.json`: every measured run. A run merges its records in and replaces only a record with the same key; a record leaves the file only by hand, as Phase 1's runs spoiled by an outside IAM change did before their re-runs.
 - `harness-limits.sample.json`: a small fake data set the console page and its tests use when
   `harness-limits.json` does not exist.

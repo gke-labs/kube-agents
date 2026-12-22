@@ -123,7 +123,7 @@ The Kustomize manifests under `deploy/mock-fleet/` use locally built images (`mo
 
 No script does this. These are the settings a run needs, on a development install with the mocks in the same cluster.
 
-1. Model. In `install.env`, set `MODEL_PROVIDER=openai_compatible`, `OPENAI_COMPATIBLE_API_BASE` to the `/v1` address of the mock LLM Service and `OPENAI_COMPATIBLE_TARGET_PORT=8080`.
+1. Model. In `install.env`, set `MODEL_PROVIDER=openai_compatible`, `MODEL_DEFAULT_NAME` to the model that the mock LLM serves, `OPENAI_COMPATIBLE_API_BASE` to the `/v1` address of the mock LLM Service and `OPENAI_COMPATIBLE_TARGET_PORT=8080`.
 2. Proxy. Set `platformAgent.proxy` in the Helm values: `httpsProxy` to the mock fleet on port 3128, `caBundleRef` to a Secret that holds the certificate from `/admin/ca.crt` of the mock, `trustCABundleForCloudAPIRelay: true`, and `egress` to the pod and Service ranges on port 3128.
 3. Host cluster. The credential broker reads the install's own cluster by name from the Container API when it starts. The mock answers `404` for a name it does not generate, and the broker does not start. Give the mock the real description:
 
@@ -136,9 +136,9 @@ No script does this. These are the settings a run needs, on a development instal
      --host-cluster <cluster>=/tmp/host.json
    ```
 
-   The mock returns the file on a get of that name and leaves the cluster out of the list. Put the endpoint of the host cluster, its DNS name and its addresses, in `noProxy`, so that the calls to it do not go to the mock.
+   The mock returns the file on a get of that name and leaves the cluster out of the list. The mock answers that name at any location. A later apply without `--host-cluster` removes the host cluster, because an apply replaces the config. Give the flag on each apply of the run. Put the endpoint of the host cluster, its DNS name and its addresses, in `noProxy`, so that the calls to it do not go to the mock.
 
-4. Token minter. An install with the GitHub token minter calls Cloud KMS when the minter starts. Add `cloudkms.googleapis.com` to `noProxy`.
+4. Token minter. An install with the GitHub token minter calls Cloud KMS when the minter starts. Add `cloudkms.googleapis.com` to `noProxy`. One run with this setting counted no unmocked request.
 
 The certificate authority and the config of the mock live in its process. After a restart of the mock, write the new certificate to the Secret, apply the profile and the host cluster again, and restart the pods that loaded the old certificate.
 
@@ -159,15 +159,17 @@ python3 hack/mock_fleet_collect.py \
 
 | Measurement              | Source                                                                                                             |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `restarts`               | The restart counts of the containers of each running pod in the namespace.                                         |
+| `restarts`               | The restart counts of the containers of each pod that has not completed, plus the exits of the watcher process.    |
 | `watcher_rss_mib`        | The peak resident set (`VmHWM`) of the event watcher process, from `/proc` in the `agent-api-auth` container.      |
 | `kube_proxy_rss_mib`     | The largest `kube-proxy` container figure of `kubectl top`. The image has no shell, so this is not a peak.         |
-| `watcher_sync_seconds`   | The time from the `watching events` line of the watcher to its last `informer synced` line, in the current log.    |
+| `watcher_sync_seconds`   | The time from the `watching N cluster(s)` line of the watcher to the `informer synced` line of its last cluster.   |
 | `paged_pod_walk_seconds` | The slowest of `--walk-count` runs of `kubectl get pods -A --chunk-size=100` in the shell sandbox for one cluster. |
 
-A measurement that the install cannot give is not in the file, and the script names it on stderr. The runner then reports `UNMEASURED`. The script does not read `unmocked_egress`; `--grade-only` takes that from the mock.
+A measurement that the install cannot give is not in the file, and the script names it on stderr. The runner then reports `UNMEASURED`. When the script cannot list the pods, or no pod runs, it writes no file and its exit code is `2`. The script does not read `unmocked_egress`; `--grade-only` takes that from the mock.
 
-`watcher_sync_seconds` comes from the log of the current gateway pod. Restart the gateway after the fleet is complete, so that one start of the watcher syncs every cluster.
+The watcher runs in a loop in its container, so an exit of the watcher does not restart the container. The script counts each `k8s-event-watcher exited after` line of the current log as a restart. A restart count is for the life of a pod, so a restart from before the run is in the figure.
+
+`watcher_sync_seconds` is not in the file until each of the N clusters has an `informer synced` line. It comes from the log of the current gateway pod. Restart the gateway after the fleet is complete, so that one start of the watcher syncs every cluster.
 
 ## What ships
 

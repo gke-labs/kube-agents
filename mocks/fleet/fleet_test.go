@@ -833,6 +833,20 @@ func TestAHostClusterIsDescribedVerbatimAndLeftOutOfTheList(t *testing.T) {
 	if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), "203.0.113.7") || strings.Contains(get.Body.String(), "RUNNING") {
 		t.Fatalf("host cluster get = %d %s", get.Code, get.Body.String())
 	}
+	// The real cluster has its own region or zone, which need not be the
+	// one the mock generates its fleet in.
+	for _, location := range []string{"europe-west1", "us-central1-a"} {
+		elsewhere := httptest.NewRecorder()
+		handler.ServeContainer(elsewhere, httptest.NewRequest(http.MethodGet, "https://container.googleapis.com/v1/projects/p/locations/"+location+"/clusters/install-host", nil))
+		if elsewhere.Code != http.StatusOK {
+			t.Errorf("host cluster get at %s = %d, want 200", location, elsewhere.Code)
+		}
+		generated := httptest.NewRecorder()
+		handler.ServeContainer(generated, httptest.NewRequest(http.MethodGet, "https://container.googleapis.com/v1/projects/p/locations/"+location+"/clusters/"+clusterName(1), nil))
+		if generated.Code != http.StatusNotFound {
+			t.Errorf("generated cluster get at %s = %d, want 404", location, generated.Code)
+		}
+	}
 	list := httptest.NewRecorder()
 	handler.ServeContainer(list, httptest.NewRequest(http.MethodGet, base, nil))
 	if strings.Contains(list.Body.String(), "install-host") {

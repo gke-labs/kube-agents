@@ -220,12 +220,14 @@ func (g *GCPHandler) ServeContainer(w http.ResponseWriter, r *http.Request) {
 		g.writeJSON(w, http.StatusOK, map[string]any{"clusters": clusters})
 	case containerPathGetParts:
 		g.containerGetCalls.Add(1)
-		if location != cfg.Location {
-			http.NotFound(w, r)
-			return
-		}
+		// A host cluster is a real one, in its own region or zone, so it
+		// is answered at any location.
 		if host, isHost := cfg.HostClusters[parts[6]]; isHost {
 			g.writeJSON(w, http.StatusOK, applyFieldProjection(host, fields))
+			return
+		}
+		if location != cfg.Location {
+			http.NotFound(w, r)
 			return
 		}
 		idx, ok := parseClusterIndex(parts[6], cfg.ClusterDomain)

@@ -4,15 +4,17 @@
 Reads an install with kubectl and writes the JSON object that
 hack/mock_fleet.py grades with --measurements:
 
-  restarts                the container restarts of the namespace's running pods;
+  restarts                the container restarts of the namespace's pods that
+                          have not completed, plus the exits of the watcher
+                          process, which restarts inside its container;
   watcher_rss_mib         the event watcher's peak resident set (VmHWM), read
                           from /proc in the agent-api-auth container;
   kube_proxy_rss_mib      the largest kube-proxy container working set that
                           `kubectl top` reports now (the image has no shell,
                           so this is a current figure and not a peak);
-  watcher_sync_seconds    from the watcher's "watching events" log line to its
-                          last "informer synced" line, in the gateway pod's
-                          current log;
+  watcher_sync_seconds    from the watcher's "watching N cluster(s)" log line
+                          to the "informer synced" line of the last of the N,
+                          in the gateway pod's current log;
   paged_pod_walk_seconds  the slowest of --walk-count runs of
                           `kubectl get pods -A --chunk-size=100` in the shell
                           sandbox, against the fleet cluster --walk-kubeconfig
@@ -49,6 +51,14 @@ SHELL_CONTAINER = "shell"
 KUBE_PROXY_CONTAINER = "kube-proxy"
 WATCHER_BINARY = "/usr/local/bin/k8s-event-watcher"
 POD_PHASE_RUNNING = "Running"
+POD_PHASE_SUCCEEDED = "Succeeded"
+POD_ITEMS = "items"
+POD_STATUS = "status"
+POD_PHASE = "phase"
+POD_RESTART_COUNT = "restartCount"
+POD_STATUS_LISTS = ("containerStatuses", "initContainerStatuses")
+# argv[0] of the walk script, so the kubeconfig path is its $1.
+WALK_SCRIPT_NAME = "walk"
 
 # Prints the VmHWM line of each process whose command line starts with the
 # watcher binary. The container has sh and no ps.
@@ -63,9 +73,9 @@ KIB_PER_MIB = 1024
 # One timed paged list. Prints "<pod count> <seconds>" on stdout.
 WALK_PAGE_SIZE = 100
 WALK_SCRIPT = (
-    's=$(date +%s.%N); n=$(KUBECONFIG="$1" kubectl get pods -A --chunk-size='
+    's=$(date +%s.%N); out=$(KUBECONFIG="$1" kubectl get pods -A --chunk-size='
     + str(WALK_PAGE_SIZE)
-    + ' -o name | wc -l); e=$(date +%s.%N); echo "$n $s $e"'
+    + ' -o name) || exit 1; e=$(date +%s.%N); echo "$(printf "%s\n" "$out" | grep -c .) $s $e"'
 )
 
 TOP_MEMORY_RE = re.compile(r"^(\d+)(Ki|Mi|Gi)$")
@@ -76,8 +86,11 @@ TOP_COLUMNS = 4
 
 LOG_TIME_FORMAT = "%Y/%m/%d %H:%M:%S"
 LOG_TIME_CHARS = 19
-LOG_WATCH_START = "watching events"
-LOG_INFORMER_SYNCED = "informer synced"
+LOG_WATCH_START_RE = re.compile(r"k8s-event-watcher: watching (\d+) cluster\(s\)")
+LOG_INFORMER_SYNCED_RE = re.compile(r"k8s-event-watcher: \[([^\]]+)\] informer synced")
+# start-services.sh prints this each time the watcher process ends; the loop
+# there starts it again, so the container does not restart.
+LOG_WATCHER_EXITED = "start-services: k8s-event-watcher exited after"
 
 METRIC_RESTARTS = "restarts"
 METRIC_WATCHER_RSS = "watcher_rss_mib"
@@ -118,23 +131,33 @@ def kubectl_runner(kubeconfig: str | None, context: str | None, timeout: float) 
     return run
 
 
-def running_pods(kubectl: Kubectl, namespace: str) -> list[dict]:
+def live_pods(kubectl: Kubectl, namespace: str) -> list[dict]:
+    """The namespace's pods less the ones that ran to completion (finished Jobs)."""
     pods = json.loads(kubectl(["-n", namespace, "get", "pods", "-o", "json"]))
-    return [pod for pod in pods.get("items", []) if pod.get("status", {}).get("phase") == POD_PHASE_RUNNING]
+    return [pod for pod in pods.get(POD_ITEMS, []) if pod.get(POD_STATUS, {}).get(POD_PHASE) != POD_PHASE_SUCCEEDED]
 
 
 def restarts(pods: list[dict]) -> int:
-    """The restart counts of every container and init container of the running pods."""
+    """The restart counts of every container and init container of the pods."""
     total = 0
     for pod in pods:
-        status = pod.get("status", {})
-        for key in ("containerStatuses", "initContainerStatuses"):
-            total += sum(entry.get("restartCount", 0) for entry in status.get(key) or [])
+        status = pod.get(POD_STATUS, {})
+        for key in POD_STATUS_LISTS:
+            total += sum(entry.get(POD_RESTART_COUNT, 0) for entry in status.get(key) or [])
     return total
 
 
+def watcher_exits(log: str) -> int:
+    """How many times the watcher process ended in the container's current log."""
+    return sum(1 for line in log.splitlines() if LOG_WATCHER_EXITED in line)
+
+
 def gateway_pod(pods: list[dict], agent: str) -> str:
-    names = [pod["metadata"]["name"] for pod in pods if pod["metadata"]["name"].startswith(agent + GATEWAY_POD_INFIX)]
+    names = [
+        pod["metadata"]["name"]
+        for pod in pods
+        if pod["metadata"]["name"].startswith(agent + GATEWAY_POD_INFIX) and pod.get(POD_STATUS, {}).get(POD_PHASE) == POD_PHASE_RUNNING
+    ]
     if len(names) != 1:
         raise CollectError(f"expected one running {agent}{GATEWAY_POD_INFIX}* pod, found {len(names)}")
     return names[0]
@@ -165,18 +188,30 @@ def kube_proxy_mib(kubectl: Kubectl, namespace: str) -> float:
 
 
 def watcher_sync_seconds(log: str) -> float:
-    """Seconds from the last "watching events" line to the last "informer synced" line after it."""
-    started = synced = None
+    """Seconds from the watcher's last "watching N cluster(s)" line to the sync of the last of the N.
+
+    Refused until N distinct clusters have synced after that line: a figure
+    taken while the watcher still syncs, or with a cluster that never syncs,
+    is the time to the last cluster so far and not the time to a synced fleet.
+    """
+    started = None
+    expected = 0
+    synced: dict[str, datetime] = {}
     for line in log.splitlines():
-        if LOG_WATCH_START in line:
-            started, synced = _log_time(line), None
-        elif LOG_INFORMER_SYNCED in line and started is not None:
-            synced = _log_time(line)
+        start = LOG_WATCH_START_RE.search(line)
+        if start is not None:
+            started, expected, synced = _log_time(line), int(start.group(1)), {}
+            continue
+        done = LOG_INFORMER_SYNCED_RE.search(line)
+        if done is not None and started is not None:
+            synced.setdefault(done.group(1), _log_time(line))
     if started is None:
-        raise CollectError(f'the watcher log has no "{LOG_WATCH_START}" line; it may have rotated')
-    if synced is None:
-        raise CollectError(f'the watcher log has no "{LOG_INFORMER_SYNCED}" line after the watch started')
-    return (synced - started).total_seconds()
+        raise CollectError('the watcher log has no "watching N cluster(s)" line; it may have rotated')
+    if expected == 0:
+        raise CollectError("the watcher watches no cluster")
+    if len(synced) < expected:
+        raise CollectError(f"{len(synced)} of {expected} clusters have synced")
+    return (max(synced.values()) - started).total_seconds()
 
 
 def _log_time(line: str) -> datetime:
@@ -189,7 +224,7 @@ def _log_time(line: str) -> datetime:
 def paged_walk_seconds(kubectl: Kubectl, namespace: str, pod: str, kubeconfig: str, count: int) -> float:
     slowest = 0.0
     for _ in range(count):
-        out = kubectl(["-n", namespace, "exec", pod, "-c", SHELL_CONTAINER, "--", "sh", "-c", WALK_SCRIPT, "walk", kubeconfig])
+        out = kubectl(["-n", namespace, "exec", pod, "-c", SHELL_CONTAINER, "--", "sh", "-c", WALK_SCRIPT, WALK_SCRIPT_NAME, kubeconfig])
         try:
             pods, start, end = out.split()
             listed, seconds = int(pods), float(end) - float(start)
@@ -203,10 +238,10 @@ def paged_walk_seconds(kubectl: Kubectl, namespace: str, pod: str, kubeconfig: s
 
 def collect(kubectl: Kubectl, namespace: str, agent: str, walk_kubeconfig: str | None, walk_count: int) -> tuple[dict, list[str]]:
     """The measurements the install gives, and one line for each it does not."""
-    pods = running_pods(kubectl, namespace)
+    pods = live_pods(kubectl, namespace)
     if not pods:
-        raise CollectError(f"namespace {namespace} has no running pod")
-    measurements: dict = {METRIC_RESTARTS: restarts(pods)}
+        raise CollectError(f"namespace {namespace} has no pod")
+    measurements: dict = {}
     missing: list[str] = []
 
     def measure(name: str, read: Callable[[], float]) -> None:
@@ -215,19 +250,19 @@ def collect(kubectl: Kubectl, namespace: str, agent: str, walk_kubeconfig: str |
         except CollectError as err:
             missing.append(f"{name}: {err}")
 
-    gateway: list[str] = []
-
-    def the_gateway() -> str:
-        if not gateway:
-            gateway.append(gateway_pod(pods, agent))
-        return gateway[0]
-
-    measure(METRIC_WATCHER_RSS, lambda: watcher_peak_mib(kubectl, namespace, the_gateway()))
+    # The watcher's figures all come from the one gateway pod and its log.
+    # Without them the restart count would leave out the watcher's own exits,
+    # so it is not written either.
+    try:
+        gateway = gateway_pod(pods, agent)
+        log = kubectl(["-n", namespace, "logs", gateway, "-c", WATCHER_CONTAINER])
+    except CollectError as err:
+        missing += [f"{name}: {err}" for name in (METRIC_RESTARTS, METRIC_WATCHER_RSS, METRIC_WATCHER_SYNC)]
+    else:
+        measurements[METRIC_RESTARTS] = restarts(pods) + watcher_exits(log)
+        measure(METRIC_WATCHER_RSS, lambda: watcher_peak_mib(kubectl, namespace, gateway))
+        measure(METRIC_WATCHER_SYNC, lambda: watcher_sync_seconds(log))
     measure(METRIC_KUBE_PROXY_RSS, lambda: kube_proxy_mib(kubectl, namespace))
-    measure(
-        METRIC_WATCHER_SYNC,
-        lambda: watcher_sync_seconds(kubectl(["-n", namespace, "logs", the_gateway(), "-c", WATCHER_CONTAINER])),
-    )
     if walk_kubeconfig:
         shell = agent + SHELL_POD_SUFFIX
         measure(METRIC_PAGED_WALK, lambda: paged_walk_seconds(kubectl, namespace, shell, walk_kubeconfig, walk_count))

@@ -33,6 +33,7 @@ PODS = {
         _pod("platform-agent-shell-0"),
         _pod("platform-agent-kube-proxy-x", restarts=(3,)),
         _pod("a-finished-job", phase="Succeeded", restarts=(9,)),
+        _pod("an-evicted-pod", phase="Failed", restarts=(4,)),
     ]
 }
 TOP = """\
@@ -44,6 +45,7 @@ WATCHER_LOG = """\
 start-services: k8s-event-watcher /metrics listener on :9095
 2026/12/21 21:30:10 k8s-event-watcher: /metrics listening on [::]:9095
 2026/12/21 21:32:52 k8s-event-watcher: agent gateway at http://127.0.0.1:8642 answered; watching events
+2026/12/21 21:32:52 k8s-event-watcher: watching 2 cluster(s) → daemon http://127.0.0.1:8699 (mode=per-incident, owner=platform)
 2026/12/21 21:32:52 k8s-event-watcher: [c-0004] informer synced, now watching
 2026/12/21 21:33:02 k8s-event-watcher: [c-0055] informer synced, now watching
 """
@@ -84,7 +86,7 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(
             measurements,
             {
-                "restarts": 6,
+                "restarts": 10,
                 "watcher_rss_mib": 73.8,
                 "kube_proxy_rss_mib": 31.0,
                 "watcher_sync_seconds": 10.0,
@@ -92,8 +94,17 @@ class CollectTest(unittest.TestCase):
             },
         )
 
-    def test_a_pod_that_is_not_running_adds_no_restart(self):
-        self.assertEqual(collect.restarts(collect.running_pods(FakeKubectl(), NAMESPACE)), 6)
+    def test_a_completed_pod_adds_no_restart_and_a_failed_pod_does(self):
+        self.assertEqual(collect.restarts(collect.live_pods(FakeKubectl(), NAMESPACE)), 10)
+
+    def test_each_exit_of_the_watcher_process_is_a_restart(self):
+        log = (
+            "start-services: k8s-event-watcher exited after 400s (consecutive short exits: 0); retrying in 5s\n"
+            + WATCHER_LOG
+            + "start-services: k8s-event-watcher exited after 12s (consecutive short exits: 1); retrying in 5s\n"
+        )
+        measurements, _ = _collect(FakeKubectl(logs=log))
+        self.assertEqual(measurements["restarts"], 12)
 
     def test_the_slowest_walk_is_kept(self):
         kubectl = FakeKubectl(walk=["500 0.0 2.0", "500 0.0 7.25", "500 0.0 1.0"])
@@ -130,12 +141,18 @@ class CollectTest(unittest.TestCase):
         self.assertNotIn("watcher_rss_mib", measurements)
         self.assertIn("k8s-event-watcher", missing[0])
 
-    def test_two_gateway_pods_leave_the_watcher_figures_out(self):
+    def test_two_gateway_pods_leave_the_watcher_figures_and_the_restarts_out(self):
         pods = {"items": PODS["items"] + [_pod("platform-agent-gateway-abc-2")]}
         measurements, missing = _collect(FakeKubectl(pods=json.dumps(pods)))
-        self.assertNotIn("watcher_rss_mib", measurements)
-        self.assertNotIn("watcher_sync_seconds", measurements)
-        self.assertEqual(len(missing), 2)
+        for name in ("restarts", "watcher_rss_mib", "watcher_sync_seconds"):
+            self.assertNotIn(name, measurements)
+        self.assertEqual(len(missing), 3)
+
+    def test_a_gateway_pod_that_does_not_run_is_not_the_gateway(self):
+        pods = {"items": PODS["items"] + [_pod("platform-agent-gateway-abc-2", phase="Pending")]}
+        measurements, missing = _collect(FakeKubectl(pods=json.dumps(pods)))
+        self.assertEqual(missing, [])
+        self.assertEqual(measurements["watcher_rss_mib"], 73.8)
 
     def test_no_running_pod_is_an_error(self):
         with self.assertRaises(collect.CollectError):
@@ -147,13 +164,30 @@ class WatcherSyncTest(unittest.TestCase):
         with self.assertRaises(collect.CollectError):
             collect.watcher_sync_seconds("2026/12/21 21:33:02 k8s-event-watcher: [c-1] informer synced, now watching\n")
 
-    def test_a_log_with_no_sync_after_the_start_is_refused(self):
+    def test_a_fleet_that_has_not_all_synced_is_refused(self):
+        log = (
+            "2026/12/21 21:32:52 k8s-event-watcher: watching 2500 cluster(s) → daemon http://127.0.0.1:8699\n"
+            "2026/12/21 21:32:55 k8s-event-watcher: [c-0001] informer synced, now watching\n"
+        )
+        with self.assertRaisesRegex(collect.CollectError, "1 of 2500"):
+            collect.watcher_sync_seconds(log)
+
+    def test_a_cluster_that_syncs_twice_counts_once(self):
+        log = (
+            "2026/12/21 21:32:52 k8s-event-watcher: watching 2 cluster(s) → daemon http://127.0.0.1:8699\n"
+            "2026/12/21 21:32:55 k8s-event-watcher: [c-0001] informer synced, now watching\n"
+            "2026/12/21 21:40:00 k8s-event-watcher: [c-0001] informer synced, now watching\n"
+        )
+        with self.assertRaisesRegex(collect.CollectError, "1 of 2"):
+            collect.watcher_sync_seconds(log)
+
+    def test_a_watcher_with_no_cluster_is_refused(self):
         with self.assertRaises(collect.CollectError):
-            collect.watcher_sync_seconds("2026/12/21 21:32:52 k8s-event-watcher: answered; watching events\n")
+            collect.watcher_sync_seconds("2026/12/21 21:32:52 k8s-event-watcher: watching 0 cluster(s) → daemon x\n")
 
     def test_the_last_start_is_the_one_measured(self):
         log = WATCHER_LOG + (
-            "2026/12/21 22:00:00 k8s-event-watcher: agent gateway answered; watching events\n"
+            "2026/12/21 22:00:00 k8s-event-watcher: watching 1 cluster(s) → daemon http://127.0.0.1:8699\n"
             "2026/12/21 22:00:04 k8s-event-watcher: [c-0001] informer synced, now watching\n"
         )
         self.assertEqual(collect.watcher_sync_seconds(log), 4.0)
@@ -175,7 +209,7 @@ class MainTest(unittest.TestCase):
             out = Path(tmp) / "measurements.json"
             code = collect.main(["--out", str(out), "--walk-kubeconfig", "/k/one.yaml", "--walk-count", "1"], kubectl=FakeKubectl())
             self.assertEqual(code, 0)
-            self.assertEqual(json.loads(out.read_text())["restarts"], 6)
+            self.assertEqual(json.loads(out.read_text())["restarts"], 10)
 
     def test_an_unreadable_install_writes_no_file(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -110,7 +110,7 @@ TIER2_LIMITS = {
 TIER_LIMITS = {KEY_TIER1: TIER1_LIMITS, KEY_TIER2: TIER2_LIMITS}
 
 STATS_UNMOCKED_REFUSALS = "unmocked_refusals"
-GRADE_ONLY_EXCLUDES = ("chaos", "trigger_chaos", "dry_run")
+GRADE_ONLY_EXCLUDES = ("chaos", "trigger_chaos", "dry_run", "host_cluster")
 
 VERDICT_PASS = "PASS"
 VERDICT_FAIL = "FAIL"
@@ -571,6 +571,8 @@ def _run(args: argparse.Namespace) -> int:
         return EXIT_VERDICT_PASS
 
     if args.trigger_chaos:
+        if host_clusters:
+            raise ValueError("--trigger-chaos does not change the config; it cannot go with --host-cluster")
         result = trigger_runtime_chaos(args.admin_url)
         print(json.dumps(result, indent=JSON_INDENT))
         return EXIT_VERDICT_PASS
