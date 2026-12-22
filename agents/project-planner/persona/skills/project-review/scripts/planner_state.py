@@ -233,23 +233,26 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
 
 
 # A digest's plan lines are save's own (with_plan_lines): any line the run wrote that reads as one is
-# refused, however it's spelled. The line is read as it renders, word by word:
-# - HTML entities unescaped; HTML comments and tags (quoted attributes included) dropped, and a Markdown
-#   link read as its text;
+# refused, however it's spelled. The line is read as it renders:
+# - HTML entities unescaped and HTML comments and tags (quoted attributes included) dropped; a Markdown
+#   link's destination (balanced parentheses, escapes, a quoted title) and a reference link's
+#   label dropped, and a bracket that touches a word from outside read as part of it ([pl]an, p[lan]);
 # - NFKD (NFKC's compatibility folding, decomposed), with format characters, combining marks and blank
 #   fillers dropped; dash and letter look-alikes folded, then casefold;
 # - emphasis, code and escape characters (* _ ~ ` \\) dropped, since they can split a word and still
 #   render it whole.
-# Then each whitespace-separated word is read from its first letter or digit. Words that are only
-# markup, numbers (1. #1 2026-12-14: ①) and lettered or roman list markers with their punctuation
-# (a) [x] B. iv: ) are passed over. The line is a plan claim when the first other word is the plan
-# keyword or a whole plan id. A plan id elsewhere in a line is a cross-reference, and a repository name
-# like acme/datapln-2 is never an id. The letter fold is a hand-picked set, not Unicode's full
+# Where the rendering is ambiguous, every reading is checked and any claim refuses the line: a | as a
+# table border and as an l (|plan| and p|an), and a quote inside a link destination as a title's and as
+# part of the address. In each reading, the runs of letters, digits and dashes are read in order. Runs
+# that are numbers (1. #1 2026-12-14: ①) and lettered or roman list markers directly followed by their
+# punctuation (a) [x] B. iv: ) are passed over. The line is a plan claim when the first other run is the
+# plan keyword or a whole plan id. A plan id elsewhere in a line is a cross-reference, and a repository
+# name like acme/datapln-2 is never an id. The letter fold is a hand-picked set, not Unicode's full
 # confusables table.
 _DASH_LOOKALIKES = "‐‑‒–—―⁃−⸺⸻﹘﹣"
 # Letters that pass for those of the keyword and an id's prefix (p, l, a, n): Cyrillic, Greek, Armenian,
 # small capitals and others NFKD leaves alone. Folded before casefold, so their capitals count too. The
-# ASCII | isn't here: it's markup (a table cell), and folding it would join a cell's word to its border.
+# ASCII | is read both ways in plan_claim, since it is also table markup.
 _LETTER_LOOKALIKES = {
     "p": "рРρΡ⍴ᴘ",
     "l": "IǀІӀӏΙ׀∣ʟ",
@@ -263,32 +266,79 @@ _BLANK_LETTERS = frozenset("\u115f\u1160\u3164")
 # HTML that renders as nothing: a comment (to its end, or the line's), then a tag whose quoted attribute
 # values may hold > or <, then anything else between < and >.
 _PLAN_HTML_RE = re.compile(r"<!--.*?(?:-->|\Z)|</?[A-Za-z][^\s/>\"']*(?:\s+[^\s=/>\"']+(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>\"']+))?)*\s*/?>|<[^<>]*>", re.S)
-# A Markdown link or image renders as its text.
-_PLAN_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+# A bracket that a word touches from outside: if it closes or opens a link, the word renders whole.
+_PLAN_JOINING_BRACKET_RE = re.compile(r"(?<=\w)\[|\](?=\w)")
 # Characters that can split a word and still render it whole: emphasis, code and escapes.
 _PLAN_INWORD_RE = re.compile(r"[*_~`\\]")
-# A word, from its first letter or digit: the run of letters, digits and dashes there, and what follows.
-_PLAN_WORD_RE = re.compile(r"\W*([\w-]*)(.*)", re.S)
+_PLAN_RUN_RE = re.compile(r"[\w-]+")
 _PLAN_NUMBER_RE = re.compile(r"[0-9][0-9-]*")
 _PLAN_LIST_MARKER_RE = re.compile(r"[a-z]|[ivxl]{1,4}")
+_PLAN_MARKER_PUNCT = frozenset(".):]")
 _PLAN_CLAIM_RE = re.compile(r"plan|pln-[0-9]{4}-[0-9]+")
 # Bidirectional overrides, embeddings and isolates: they can show a line in an order other than its text's.
 # The directional marks (U+200E, U+200F, U+061C) only place neutral characters, so they can't reverse a word.
 _BIDI_CONTROLS_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
 
 
+def _link_target_end(text: str, start: int, quotes: bool) -> int | None:
+    """The index just past a link destination's closing parenthesis, from just after the opening one."""
+    depth, closer, i = 1, None, start
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if closer:
+            closer = None if c == closer else closer
+        elif quotes and c in "\"'":
+            closer = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return i + 1
+        i += 1
+    return None
+
+
+def _without_link_targets(text: str, quotes: bool) -> str:
+    """The text with each link's destination and each reference link's label dropped."""
+    out, i = [], 0
+    while i < len(text):
+        if text.startswith("](", i) and (end := _link_target_end(text, i + 2, quotes)) is not None:
+            out.append("]")
+            i = end
+        elif text.startswith("][", i) and (end := text.find("]", i + 2)) != -1:
+            out.append("]")
+            i = end + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _first_run_claims(text: str) -> bool:
+    for match in _PLAN_RUN_RE.finditer(text):
+        run = match.group().strip("-")
+        marker_punct = text[match.end():match.end() + 1] in _PLAN_MARKER_PUNCT
+        if not run or _PLAN_NUMBER_RE.fullmatch(run) or (marker_punct and _PLAN_LIST_MARKER_RE.fullmatch(run)):
+            continue  # a number, or a list marker
+        return _PLAN_CLAIM_RE.fullmatch(run) is not None
+    return False
+
+
 def plan_claim(line: str) -> bool:
     """Whether a digest line reads as a plan line, however it's spelled."""
-    text = _PLAN_LINK_RE.sub(r"\1", _PLAN_HTML_RE.sub("", html.unescape(line)))
-    text = "".join(c for c in unicodedata.normalize("NFKD", text)
-                   if unicodedata.category(c) not in ("Cf", "Mn", "Me") and c not in _BLANK_LETTERS)
-    text = _PLAN_INWORD_RE.sub("", text.translate(_PLAN_FOLD).casefold())
-    for word in text.split():
-        run, rest = _PLAN_WORD_RE.match(word).groups()
-        run = run.strip("-")
-        if not run or _PLAN_NUMBER_RE.fullmatch(run) or (rest and _PLAN_LIST_MARKER_RE.fullmatch(run)):
-            continue  # markup, a number, or a list marker
-        return _PLAN_CLAIM_RE.fullmatch(run) is not None
+    markup_free = _PLAN_HTML_RE.sub("", html.unescape(line))
+    for quotes in (True, False):
+        text = _without_link_targets(markup_free, quotes)
+        text = "".join(c for c in unicodedata.normalize("NFKD", text)
+                       if unicodedata.category(c) not in ("Cf", "Mn", "Me") and c not in _BLANK_LETTERS)
+        text = _PLAN_INWORD_RE.sub("", text.translate(_PLAN_FOLD).casefold())
+        text = _PLAN_JOINING_BRACKET_RE.sub("", text)
+        if _first_run_claims(text.replace("|", " ")) or _first_run_claims(text.replace("|", "l")):
+            return True
     return False
 
 

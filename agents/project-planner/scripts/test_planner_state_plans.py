@@ -1151,6 +1151,23 @@ class APlanClaimInAnySpelling(unittest.TestCase):
         "- ![pl](https://example.com/i.png)an: met",
         "- plan:PLN-2026-014 met",
         "- plan— met",
+        # A link's destination with balanced parentheses, a quoted title, angle brackets, an escaped
+        # parenthesis or a quote in the address, and reference links: each renders as its text.
+        "- [pl](https://example.com/a_(b))an: met",
+        '- [pl](https://example.com "a ) title")an: met',
+        "- [pl](https://example.com/it's)an: met",
+        "- [pl](<https://example.com/a)b>)an: met",
+        "- [pl](https://example.com/a\\)b)an: met",
+        "- [pl][ref]an: met",
+        "- [pl][]an: met",
+        "- [pl]an: met",
+        "- p[lan]: met",
+        # A | inside the word reads as an l; one at its edge as a table border.
+        "- p|an: met",
+        "- P|N-2026-014 met",
+        # Text straight after punctuation is still read.
+        "- 1.plan: met",
+        "- a)plan: met",
     )
     ORDINARY = (
         "Project review, 2026-12-14: 1 item",
@@ -1177,6 +1194,10 @@ class APlanClaimInAnySpelling(unittest.TestCase):
         "- <!-- plan: an unclosed comment hides this, so it renders as a bare bullet",
         "- [docs](https://example.com) plan notes",
         "- x plan: no marker without its punctuation",
+        "- a, plan was approved: a letter with a comma isn't a list marker",
+        "- p|AN-2026-014 isn't an id however the | reads",
+        "- [docs](https://example.com/a_(b)) plan notes",
+        "- [docs][ref] plan notes",
     )
 
     def test_every_spelling_of_a_plan_line_is_a_claim(self):
