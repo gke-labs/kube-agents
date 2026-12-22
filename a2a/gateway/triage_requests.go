@@ -238,6 +238,9 @@ func (g *Gateway) triageOriginCheck(ctx context.Context, s lib.TriggerSubmit) (p
 	if err != nil {
 		return "", lib.TriggerRefusedUnavailable, "triage origin: the run's record could not be read"
 	}
+	if rec == nil {
+		return refused("no such conversation")
+	}
 	if rec.Key != o.Conversation || !isScheduleConversation(rec.Key) {
 		return refused("not a schedule conversation")
 	}

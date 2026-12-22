@@ -136,6 +136,15 @@ func TestATriageSubmissionThatFailsItsOriginCheckIsRefused(t *testing.T) {
 				s.TriageOf.TaskID = "task-other"
 				s.IdempotencyKey = lib.TriageIdempotencyKey(*s.TriageOf)
 			}},
+		{name: "a schedule conversation with no record", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
+			edit: func(s *lib.TriggerSubmit) {
+				s.TriageOf.Conversation = "trigger:schedule/no-such-schedule"
+				s.IdempotencyKey = lib.TriageIdempotencyKey(*s.TriageOf)
+			}},
+		{name: "a key that is not the origin's", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
+			edit: func(s *lib.TriggerSubmit) { s.IdempotencyKey = lib.TriageTriggerSource + "/" + lib.TriageKindStallWatch + "/other" }},
+		{name: "a parameter beyond the episode's cluster", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
+			edit: func(s *lib.TriggerSubmit) { s.Parameters["namespace"] = "shop" }},
 		{name: "another profile", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
 			edit: func(s *lib.TriggerSubmit) { s.Profile = "cluster" }},
 		{name: "parameters of another cluster", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
