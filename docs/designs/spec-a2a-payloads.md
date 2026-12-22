@@ -1134,7 +1134,9 @@ list. At runtime, the session pod invokes a declared tool with a core-NATS reque
 `tools.session.ask.{pod}` carrying `lib.SessionToolRequest` (`{"taskId", "tool", "args"?}`, capped
 at 32 KiB, `args` a JSON object when set) and receives `lib.SessionToolResponse`
 (`{"result"?}` or `{"error"?}`, never both, capped at 96 KiB with `error` at most 512 bytes) on
-`tools.session.reply.{pod}.{id}`.
+`tools.session.reply.{pod}.{id}`. Use `tools.session.*` for gateway-owned in-process tools that
+authorize against gateway session state without adding an MCP server process or JSON-RPC layer;
+use MCP only when integrating an external MCP server.
 
 **Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
 gate: a card that says it delegates, no `via`, a route set) carries

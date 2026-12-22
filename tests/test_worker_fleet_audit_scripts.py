@@ -52,6 +52,11 @@ SOURCES = (
     # of the scope's cluster set its merge takes (--cluster-set).
     "agents/platform/skills/fleet-audit/scripts/patch_readiness.py",
     "agents/platform/skills/fleet-audit/scripts/cluster_set.py",
+    # The weekly brief's queue read (#10246), which the brief's turn on
+    # fleet-audit runs first, and the queue module it imports. It reads through
+    # the broker client above and never imports the weekly review.
+    "agents/platform/scripts/upgrade_readiness_brief_queue.py",
+    "agents/platform/scripts/findings_queue.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
