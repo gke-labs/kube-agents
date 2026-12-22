@@ -133,22 +133,29 @@ func TestTheRepoWatcherGateNamesEverySweep(t *testing.T) {
 	}
 }
 
-// The tick is derived: it waits while any other job's gate or the migration
-// does, and is met once they all are, though it is still rostered.
+// The tick is derived: it waits while any other job's gate, the migration or
+// the idle hold does, and is met once they all are, though it is still
+// rostered.
 func TestTheTicksGateWaitsForEveryOtherGate(t *testing.T) {
 	live := []builtinSchedule{{Name: "compliance-audit", ReplacesHermes: true}}
 	roster := []string{"compliance-audit", hermesCronTickJob}
-	tick := hermesCronTickJob + " (after every other job and the migration)"
-	if got := hermesCronUnmet(live, roster, true); len(got) != 0 {
-		t.Errorf("every other gate met and the migration in: the tick should be met, got %v", got)
+	tick := hermesCronTickJob + " (after every other job, the migration and the idle hold)"
+	if got := hermesCronUnmet(live, roster, true, true); len(got) != 0 {
+		t.Errorf("every other gate met, the migration and the idle hold in: the tick should be met, got %v", got)
 	}
-	if got := hermesCronUnmet(live, roster, false); !slices.Equal(got, []string{hermesCronMigrationPrerequisite, tick}) {
+	if got := hermesCronUnmet(live, roster, false, true); !slices.Equal(got, []string{hermesCronMigrationPrerequisite, tick}) {
 		t.Errorf("without the migration the tick waits: got %v", got)
 	}
-	if got := hermesCronUnmet(nil, roster, true); !slices.Equal(got, []string{"compliance-audit", tick}) {
+	// Without the idle hold the tick waits even with everything else met:
+	// stopping it would end Hermes' idle policy before the operator's starts
+	// (#10784).
+	if got := hermesCronUnmet(live, roster, true, false); !slices.Equal(got, []string{tick}) {
+		t.Errorf("without the idle hold the tick waits: got %v", got)
+	}
+	if got := hermesCronUnmet(nil, roster, true, true); !slices.Equal(got, []string{"compliance-audit", tick}) {
 		t.Errorf("with a job unreplaced the tick waits: got %v", got)
 	}
-	if got := hermesCronUnmet(nil, []string{"chat-delivery-watch", "github-repo-watcher"}, true); !slices.Contains(got, "chat-delivery-watch (dropped with #5622)") ||
+	if got := hermesCronUnmet(nil, []string{"chat-delivery-watch", "github-repo-watcher"}, true, true); !slices.Contains(got, "chat-delivery-watch (dropped with #5622)") ||
 		!slices.ContainsFunc(got, func(u string) bool {
 			return strings.HasPrefix(u, "github-repo-watcher (moves with its sweeps: issues (#5622), listing_none (")
 		}) {
@@ -172,7 +179,7 @@ func TestTheRemovalReleaseMeetsEveryGate(t *testing.T) {
 	roster := []string{"compliance-audit", hermesCronTickJob}
 	ok := hermesCronRemovalSinces{marker: "0.68.0", profiles: "0.67.0", migrated: "0.68.0", timeZone: "0.68.0"}
 	with := func(f func(*hermesCronRemovalSinces)) hermesCronRemovalSinces { s := ok; f(&s); return s }
-	tick := "unmet: " + hermesCronTickJob + " (after every other job and the migration)"
+	tick := "unmet: " + hermesCronTickJob + " (after every other job, the migration and the idle hold)"
 	for _, tc := range []struct {
 		name, removal, liveSince string
 		rows                     []builtinSchedule
@@ -216,7 +223,7 @@ func TestTheRemovalReleaseMeetsEveryGate(t *testing.T) {
 // migration isn't in, so Off is refused and names them.
 func TestHermesCronGatesAreUnmetInThisRelease(t *testing.T) {
 	unmet := hermesCronUnmetInRelease(builtinSchedules(a2aTestAgent()), hermesCronShippedRoster)
-	for _, want := range []string{"compliance-audit", "post-merge-check", "oobe", "profile-cron-tick (after every other job and the migration)", hermesCronMigrationPrerequisite} {
+	for _, want := range []string{"compliance-audit", "post-merge-check", "oobe", "profile-cron-tick (after every other job, the migration and the idle hold)", hermesCronMigrationPrerequisite} {
 		if !slices.Contains(unmet, want) {
 			t.Errorf("unmet gates lack %q: %v", want, unmet)
 		}

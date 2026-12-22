@@ -179,7 +179,8 @@ var hermesCronGates = map[string]hermesCronGate{
 	// with oobe's replacement, together with cron_jobs_sync's re-enable path.
 	"bootstrap-inventory-scan": {droppedWith: "#5623"},
 	// The tick runs every named profile's store, the platform roster's
-	// included, so it goes only after every other job and the migration.
+	// included, so it goes only after every other job, the migration and the
+	// idle hold (hermesCronIdleHoldInRelease).
 	"profile-cron-tick": {derived: true},
 }
 
@@ -202,6 +203,14 @@ var hermesCronRoster = hermesCronShippedRoster
 // of a person's hand-made Hermes cron jobs into AgentSchedules (#5624 Track 7
 // piece 5). That pull request sets it.
 var hermesCronMigrationInRelease = false
+
+// hermesCronIdleHoldInRelease is whether this release's AgentSchedule
+// reconciler holds an idle install's built-in and migrated schedules
+// (agentschedule_idle_hold.go, #10784), as profile-cron-tick's idle policy
+// does on Hermes. The tick's derived gate waits for it, so stopping the tick
+// never ends that hold before the operator's starts. True from the release
+// that ports it.
+var hermesCronIdleHoldInRelease = true
 
 // hermesCronMarkerSince is the first release whose agent image honours the
 // yield mark (#9913: the cron syncs keep a marked job off while the list marks
@@ -377,12 +386,12 @@ func hermesCronSetting(agent *agentv1alpha1.PlatformAgent) string {
 // or still rostered though it retires, and the migration when this release
 // lacks it.
 func hermesCronUnmetInRelease(rows []builtinSchedule, roster []string) []string {
-	return hermesCronUnmet(rows, roster, hermesCronMigrationInRelease)
+	return hermesCronUnmet(rows, roster, hermesCronMigrationInRelease, hermesCronIdleHoldInRelease)
 }
 
 // hermesCronUnmet is hermesCronUnmetInRelease for a release that does or
-// doesn't carry the migration.
-func hermesCronUnmet(rows []builtinSchedule, roster []string, migration bool) []string {
+// doesn't carry the migration and the idle hold.
+func hermesCronUnmet(rows []builtinSchedule, roster []string, migration, idleHold bool) []string {
 	live := map[string]bool{}
 	for _, row := range rows {
 		if hermesCronReplacingRow(row) {
@@ -408,10 +417,12 @@ func hermesCronUnmet(rows []builtinSchedule, roster []string, migration bool) []
 	if !migration {
 		unmet = append(unmet, hermesCronMigrationPrerequisite)
 	}
-	// A derived gate is met by the others: it waits while any of them does.
-	if len(unmet) > 0 {
+	// A derived gate is met by the others: it waits while any of them does,
+	// and while this release lacks the idle hold that takes over the tick's
+	// idle policy (#10784).
+	if len(unmet) > 0 || !idleHold {
 		for _, id := range derived {
-			unmet = append(unmet, id+" (after every other job and the migration)")
+			unmet = append(unmet, id+" (after every other job, the migration and the idle hold)")
 		}
 	}
 	return unmet
@@ -448,7 +459,7 @@ func hermesCronRemovalProblems(removal string, rows []builtinSchedule, roster []
 	pMajor, pMinor := rMajor, rMinor-1
 	prior := fmt.Sprintf("%d.%d.0", pMajor, pMinor)
 	var problems []string
-	for _, u := range hermesCronUnmet(rows, roster, migration) {
+	for _, u := range hermesCronUnmet(rows, roster, migration, hermesCronIdleHoldInRelease) {
 		problems = append(problems, "unmet: "+u)
 	}
 	for _, s := range []struct{ name, value string }{
