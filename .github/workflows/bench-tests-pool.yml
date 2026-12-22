@@ -14,10 +14,12 @@ name: Bench Harness Tests on the self-hosted pool
 # The repository guard, because a fork has no pool and a job there would wait
 # for a runner that never comes. And the two steps before `Set up Python`,
 # taken from the `test-shard` job of python-tests.yml: the pool's image has no
-# Python in its toolcache, and those steps restore it from the Actions cache so
-# that `setup-python` downloads nothing (#10568). The copy does not take that
-# job's second try of `setup-python`; a download that fails on a cache miss
-# fails the copy.
+# Python in its toolcache, and those steps restore the toolcache that
+# `test-shard` saves, which holds the Python of the root `.python-version`.
+# While `bench/.python-version` names the same version, `setup-python`
+# downloads nothing (#10568). When the two differ, it downloads bench's Python
+# on every run. The copy does not take that job's second try of
+# `setup-python`; a download that fails fails the copy.
 #
 # A pool job writes no cache that a required check restores. The restore step
 # only reads, `setup-python` has no `cache` input here as in the hosted job,
