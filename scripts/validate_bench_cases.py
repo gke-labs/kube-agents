@@ -115,6 +115,9 @@ REQUIRED_ROUTES = ("platform", "session")
 # The runner's reader of `scope_hold:` (hack/ci-eval-pr.sh), loaded the same way.
 SCOPE_HOLD_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_hold.py"
 SCOPE_HOLD_MODULE_NAME = "bench_scope_hold"
+# The runner's reader of `watcher_submit:` (hack/ci-eval-pr.sh), loaded the same way.
+WATCHER_SUBMIT_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "watcher_submit.py"
+WATCHER_SUBMIT_MODULE_NAME = "bench_watcher_submit"
 # The top-level key a case declares its total of requested pull requests under
 # (bench/kube_agents_bench/lane.py's REQUESTED_KEY); the check types that request a
 # pull request, as lane.py's REQUESTING_CHECK_TYPES names them; and the keys a check
@@ -1672,6 +1675,15 @@ def scope_hold_reader() -> Any:
     return module
 
 
+def watcher_submit_reader() -> Any:
+    spec = importlib.util.spec_from_file_location(WATCHER_SUBMIT_MODULE_NAME, WATCHER_SUBMIT_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{WATCHER_SUBMIT_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def platform_job_ids() -> set[str]:
     """The Platform Agent's cron job ids, the audit streams among them."""
     try:
@@ -2841,6 +2853,19 @@ def validate_case(
             problems.append(f"{exc}")
         if "scope_exclude" in spec:
             problems.append("'scope_hold:' and 'scope_exclude:' in one case: the runner runs each in a phase of its own; declare one")
+
+    # The triage watchers' submit switch (a bare true). The runner runs such a
+    # case alone after every other phase, in a loop of its own; a case that also
+    # excluded scope or held a cluster would run twice.
+    if "watcher_submit" in spec:
+        reader = watcher_submit_reader()
+        try:
+            reader.validate(spec["watcher_submit"], str(path))
+        except reader.WatcherSubmitError as exc:
+            problems.append(f"{exc}")
+        for other in ("scope_exclude", "scope_hold"):
+            if other in spec:
+                problems.append(f"'watcher_submit:' and '{other}:' in one case: the runner runs each in a phase of its own; declare one")
 
     # The expected-fail marker. bench-gate inverts a marked case's verdict,
     # and its loader (bench/kube_agents_bench/cases.py, _coerce_bool) refuses

@@ -665,6 +665,22 @@ get_cluster_credentials() {
   return "${rc}"
 }
 
+# The release description ci-deploy.sh's helm install stamps, and
+# kube_agents_bench.watcher_submit's toggle compares (its DESCRIPTION_PREFIX,
+# kept in step by scripts/test_ci_eval_watcher_submit.py): the digest of the
+# chart tree the release was installed from. The chart's version does not
+# change from commit to commit, so it cannot say whether a release came from
+# this checkout's chart; the toggle upgrades it with --reuse-values and must
+# not do so over a release some other chart made.
+# shellcheck disable=SC2034 # read by hack/ci-deploy.sh, which sources this file
+readonly CHART_DIGEST_DESCRIPTION_PREFIX="chart-digest="
+
+# chart_digest <chart dir>: one sha256 over every file under the chart, by
+# path relative to it, in byte order. Prints the hex digest.
+chart_digest() {
+  (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+}
+
 ensure_helm() {
   if command -v helm >/dev/null 2>&1; then
     return 0
