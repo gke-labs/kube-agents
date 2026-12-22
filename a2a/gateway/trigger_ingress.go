@@ -463,6 +463,14 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a run at tier "+string(tier)+" must name a cluster; a run that names none runs only at the built-in unattended tier")
 		}
 	}
+	// A migrated run (#9880) gets no report credential, so with no cluster
+	// the dispatcher refuses it at admission. It is refused here instead,
+	// before a grant is minted or a task published that can only fail.
+	if s.Trigger.Origin == lib.TriggerOriginMigrated {
+		if _, ok := scopeCluster(route.Scope); !ok {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a migrated schedule's run must name a cluster: it gets no report credential")
+		}
+	}
 
 	// A run recorded but not yet published (its publish failed, or the
 	// gateway stopped) is published again with the same grant and envelope

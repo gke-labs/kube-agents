@@ -21,8 +21,8 @@ import (
 // EVENT_REPORTS for #alerts, each page newest first and only the reports the
 // asker may read:
 //
-//   - an event run, and a built-in schedule's run: everyone the console
-//     admits;
+//   - an event run, a built-in schedule's run, and a migrated schedule's
+//     run (#9880, #10427): everyone the console admits;
 //   - a user schedule's run: its creator, and people whose tier, from an
 //     explicit membership entry, is the creator's tier. The default tier
 //     every unlisted person gets doesn't count, on either side: it would

@@ -16,8 +16,8 @@ import (
 // in place and the profile allows unattended.
 
 func migratedSchedule() scheduleView {
-	return scheduleView{Name: "nightly-digest", Profile: "fleet-audit", Prompt: "Summarise last night's alerts.",
-		Migrated: true, Accepted: true}
+	return scheduleView{Name: "nightly-digest", Profile: "cluster", Prompt: "Summarise last night's alerts.",
+		Parameters: targetParams("p1", "us-east1", "prod"), Migrated: true, Accepted: true}
 }
 
 func migratedSubmit() lib.TriggerSubmit {
@@ -25,7 +25,8 @@ func migratedSubmit() lib.TriggerSubmit {
 		Trigger:        lib.TriggerClaim{Name: "schedule/nightly-digest", Origin: lib.TriggerOriginMigrated},
 		IdempotencyKey: "schedule/kubeagents-system/nightly-digest/1763100000",
 		Schedule:       lib.ScheduleRef{Namespace: "kubeagents-system", Name: "nightly-digest"},
-		Profile:        "fleet-audit",
+		Profile:        "cluster",
+		Parameters:     targetParams("p1", "us-east1", "prod"),
 		Prompt:         "Summarise last night's alerts.",
 		Delivery:       lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryChat, JobKey: "nightly-digest"},
 	}
@@ -57,7 +58,7 @@ func TestAMigratedSchedulesRunGoesAtUnattendedWithItsTriggerAndNoRunClaims(t *te
 	}
 	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
 	m := tr.submissions()[0]
-	if want := lib.TaskSubmitSubject("fleet-audit", "unattended", lib.SubmitKindTop, reply.TaskID); m.Subject != want {
+	if want := lib.TaskSubmitSubject("cluster", "unattended", lib.SubmitKindTop, reply.TaskID); m.Subject != want {
 		t.Fatalf("published on %s, want %s", m.Subject, want)
 	}
 	env := envelopeOf(t, m)
