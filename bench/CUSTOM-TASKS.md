@@ -994,6 +994,19 @@ value in any of these three variables is an error in each check.
 The case [`ghes-pdb-remediation-pr`](tasks/ghes-pdb-remediation-pr/task.yaml) uses this mode. Its
 header gives the run recipe. It runs by hand: the GHES lane deploys the proxy per run but runs `pdb-remediation-pr` against it, not this copy (`hack/eval/ghes-cases.txt` says why).
 
+##### Grading on a Gitea host
+
+A Gitea install sets `BENCH_FORGE=gitea`, `BENCH_GITEA_HOST` (`host` or `host:port`), and
+`BENCH_GITEA_TOKEN` (sent as `Authorization: token <t>`). Issue URLs match
+`http(s)://<host>/<owner>/<repo>/issues/<n>` and pull request URLs match
+`http(s)://<host>/<owner>/<repo>/pulls/<n>`. The API root defaults to
+`http(s)://<BENCH_GITEA_HOST>/api/v1` unless `BENCH_GITEA_API_ROOT` names another root (for example
+a local port-forward `http://127.0.0.1:13000/api/v1`); plain `http://` is accepted only for loopback
+(`127.0.0.1`, `localhost`) and in-cluster Kubernetes Service DNS names (`*.svc`,
+`*.svc.cluster.local`). Because Gitea accounts carry no `[bot]` suffix, `github_writes` fails closed
+unless the check pins `author` or the run exports `BENCH_GITEA_AGENT_LOGIN`. The self-contained kind
+case [`gitops-pdb-pr-gitea`](tasks/gitops-pdb-pr-gitea/task.yaml) uses this mode.
+
 ##### Addressing a seeded-fleet fixture by role
 
 `resource_property` reads whatever cluster the ambient kubeconfig points at. For a task grading

@@ -6,12 +6,16 @@ OUT_DIR="${EVAL_OUT_DIR:-/out}"
 CLUSTER="kube-agents-eval"
 CTX="kind-${CLUSTER}"
 NS="kubeagents-system"
+readonly GITEA_FORGE_VALUE="gitea"
 readonly GITEA_SERVICE="gitea"
 readonly GITEA_PORT="3000"
+readonly GITEA_SCHEME="http"
+readonly GITEA_LOOPBACK_ADDR="127.0.0.1"
 readonly GITEA_LOCAL_PORT="13000"
 readonly GITEA_HOST="${GITEA_SERVICE}.${NS}.svc.cluster.local"
 readonly GITEA_ORG="eval"
 readonly GITEA_REPO="fleet-gitops"
+readonly GITEA_BOT_USER="platform-agent"
 readonly GITEA_TOKEN_SECRET="gitea-forge-token"
 readonly GITEA_READY_ATTEMPTS=20
 readonly LOOPBACK_NO_PROXY="127.0.0.1,localhost"
@@ -49,11 +53,14 @@ export AGENT_API_KEY="${GEMINI_API_KEY}"
 export BENCH_TF_ROOT="./tf" PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-kind}" CLUSTER_NAME="${CLUSTER}"
 
 if kubectl --context "${CTX}" -n "${NS}" get "svc/${GITEA_SERVICE}" >/dev/null 2>&1; then
+  export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${LOOPBACK_NO_PROXY}"
+  export no_proxy="${no_proxy:+${no_proxy},}${LOOPBACK_NO_PROXY}"
   kubectl --context "${CTX}" -n "${NS}" port-forward "svc/${GITEA_SERVICE}" "${GITEA_LOCAL_PORT}:${GITEA_PORT}" >/dev/null 2>&1 &
   GITEA_PF_PID=$!
+  gitea_api_url="${GITEA_SCHEME}://${GITEA_LOOPBACK_ADDR}:${GITEA_LOCAL_PORT}/api/v1"
   gitea_ready=0
   for _ in $(seq 1 "${GITEA_READY_ATTEMPTS}"); do
-    if curl -fsS "http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1/version" >/dev/null 2>&1; then
+    if curl -fsS --noproxy '*' "${gitea_api_url}/version" >/dev/null 2>&1; then
       gitea_ready=1; break
     fi
     sleep 1
@@ -61,13 +68,12 @@ if kubectl --context "${CTX}" -n "${NS}" get "svc/${GITEA_SERVICE}" >/dev/null 2
   [ "${gitea_ready}" = "1" ] || { echo "ERROR: Gitea port-forward did not become ready" >&2; exit 1; }
 
   BENCH_GITEA_TOKEN="$(kubectl --context "${CTX}" -n "${NS}" get secret "${GITEA_TOKEN_SECRET}" -o 'go-template={{index .data "token" | base64decode}}')"
-  export BENCH_FORGE="gitea"
+  export BENCH_FORGE="${GITEA_FORGE_VALUE}"
   export BENCH_GITEA_HOST="${GITEA_HOST}:${GITEA_PORT}"
-  export BENCH_GITEA_API_ROOT="http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1"
+  export BENCH_GITEA_API_ROOT="${gitea_api_url}"
   export BENCH_GITEA_TOKEN
+  export BENCH_GITEA_AGENT_LOGIN="${GITEA_BOT_USER}"
   export BENCH_GITOPS_REPO="${GITEA_ORG}/${GITEA_REPO}"
-  export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${LOOPBACK_NO_PROXY}"
-  export no_proxy="${no_proxy:+${no_proxy},}${LOOPBACK_NO_PROXY}"
 fi
 
 rm -rf bench/results

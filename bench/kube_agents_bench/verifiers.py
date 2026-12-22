@@ -58,6 +58,7 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import http.client
+import inspect
 import itertools
 import json
 import math
@@ -292,11 +293,23 @@ _BOARD_COUNT_READ_TIMEOUT_SEC = 60.0
 _FORGE_READ_ATTEMPTS = 3
 _FORGE_READ_RETRY_PAUSE_SEC = 2.0
 _HTTP_SERVER_ERROR_FLOOR = 500
+_HTTP_OK = 200
+_HTTP_UNAUTHORIZED = 401
+_HTTP_NOT_FOUND = 404
 # Answers that say the forge is limiting the caller rather than answering about
 # the run: 429, and a 403 whose message names a rate limit (GitHub's primary
 # and secondary limits both say "rate limit"; a permission 403 does not).
 _HTTP_TOO_MANY_REQUESTS = 429
 _HTTP_FORBIDDEN = 403
+_HTTP_BEARER_SCHEME = "Bearer"
+_HTTP_TOKEN_SCHEME = "token"
+_HTTP_ACCEPT_GITHUB_JSON = "application/vnd.github+json"
+_HTTP_ACCEPT_JSON = "application/json"
+_GITHUB_API_VERSION = "2022-11-28"
+_HTTP_USER_AGENT = "kube-agents-bench-ledger-verifier"
+# Gitea's default [api] MAX_RESPONSE_ITEMS and walk cap (matches gitea/forge.py).
+_GITEA_PAGE_SIZE = 50
+_GITEA_MAX_LIST_PAGES = 10
 _RATE_LIMIT_MESSAGE_RE = re.compile(r"rate limit", re.IGNORECASE)
 # The grading App's installation is shared by every evals repository, so one
 # hourly REST budget (#6105): when concurrent runs spend it, every read answers
@@ -2914,6 +2927,53 @@ def _github_compat_api_root(forge: str) -> str:
     return forges.github_api_root()
 
 
+def _accepts_forge_kwarg(fn: Any) -> bool:
+    """Whether ``fn`` accepts a ``forge`` keyword argument (real transport vs 3-arg test stub)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "forge" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _forge_unauthorized_reason(forge: str, target: str) -> str:
+    label = _forge_label(forge)
+    if forge == forges.FORGE_GITEA:
+        return (
+            f"{label} answered 401 for {target}: {forges.token_source(forge)} is not valid — "
+            "revoked, expired, or not a token for this instance — so this check could not be "
+            "evaluated"
+        )
+    return (
+        f"{label} answered 401 for {target}: "
+        f"{forges.token_source(forge)} is not valid — an installation token "
+        "expires an hour after it is minted — so this check could not be "
+        "evaluated"
+    )
+
+
+def _forge_forbidden_reason(forge: str, target: str, what: str) -> str:
+    label = _forge_label(forge)
+    if forge == forges.FORGE_GITEA:
+        return (
+            f"{label} denied {target}; {forges.token_source(forge)} needs "
+            f"`read:repository` to {what}, so this check could not be evaluated"
+        )
+    return (
+        f"{label} denied {target}; {forges.token_source(forge)} needs "
+        f"`pull_requests: read` to {what}, so this check could not be evaluated"
+    )
+
+
+def _commit_timestamp(entry: dict[str, Any]) -> datetime | None:
+    """Extract a commit timestamp from a GitHub/Gitea commit payload."""
+    commit = entry.get("commit") if isinstance(entry.get("commit"), dict) else {}
+    committer = commit.get("committer") if isinstance(commit.get("committer"), dict) else {}
+    return _parse_github_time(committer.get("date")) or _parse_github_time(entry.get("created"))
+
+
 def _issue_view(forge: str, payload: dict) -> dict[str, Any]:
     """The ledger fields of one issue payload, whichever forge served it.
 
@@ -2961,7 +3021,10 @@ def _gitlab_project_unseen(repo: str, token: str, budget: float) -> str | None:
     not a credential fault to red every repetition with.
     """
     status, _ = _forge_get_json(
-        forges.gitlab_api_root() + forges.gitlab_project_path(repo), token, budget
+        forges.gitlab_api_root() + forges.gitlab_project_path(repo),
+        token,
+        budget,
+        forge=forges.FORGE_GITLAB,
     )
     if status == 200:
         return None
@@ -3034,7 +3097,7 @@ def _issue_comments(
         urls = [first] + [f"{first}&page={page}" for page in range(2, pages + 1)]
     comments: list[tuple[datetime | None, str]] = []
     for url in urls:
-        status_code, payload = _forge_get_json(url, token, budget)
+        status_code, payload = _forge_get_json(url, token, budget, forge=forge)
         if status_code != 200 or not isinstance(payload, list):
             return None
         for comment in payload:
@@ -6207,7 +6270,13 @@ class BootstrapFanoutVerifier(BaseVerifier):
         )
 
 
-def _http_get_json(url: str, token: str, timeout: float) -> tuple[int, Any]:
+def _http_get_json(
+    url: str,
+    token: str,
+    timeout: float,
+    *,
+    forge: str = forges.FORGE_GITHUB,
+) -> tuple[int, Any]:
     """One GET against a forge's REST API. The whole faked surface in tests.
 
     Returns ``(status, decoded_json_or_None)``. Raises :class:`OSError`-family
@@ -6223,16 +6292,18 @@ def _http_get_json(url: str, token: str, timeout: float) -> tuple[int, Any]:
     surfacing that as an unexpected status names the real problem instead of
     handing the token to whatever the ``Location`` points at.
     """
-    is_gitea = (os.environ.get(forges.FORGE_ENV_VAR) or "").strip().lower() == forges.FORGE_GITEA
-    auth_scheme = "token" if is_gitea else "Bearer"
+    is_gitea = forge == forges.FORGE_GITEA
+    auth_scheme = _HTTP_TOKEN_SCHEME if is_gitea else _HTTP_BEARER_SCHEME
+    headers = {
+        "Authorization": f"{auth_scheme} {token}",
+        "Accept": _HTTP_ACCEPT_JSON if is_gitea else _HTTP_ACCEPT_GITHUB_JSON,
+        "User-Agent": _HTTP_USER_AGENT,
+    }
+    if not is_gitea:
+        headers["X-GitHub-Api-Version"] = _GITHUB_API_VERSION
     request = urllib.request.Request(
         url,
-        headers={
-            "Authorization": f"{auth_scheme} {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "kube-agents-bench-ledger-verifier",
-        },
+        headers=headers,
         method="GET",
     )
     try:
@@ -6241,6 +6312,10 @@ def _http_get_json(url: str, token: str, timeout: float) -> tuple[int, Any]:
         raise OSError(str(exc)) from exc
     _last_forge_error_headers.set(None)
     handlers: list[Any] = [_NoRedirect]
+    hostname = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if hostname in forges._LOOPBACK_HOSTS:
+        # Loopback port-forward targets must bypass ambient HTTP(S)_PROXY.
+        handlers.append(urllib.request.ProxyHandler({}))
     if context is not None:
         # BENCH_FORGE_CA_FILE: the system CAs plus a private one, for a
         # self-managed GitLab or the GHES proxy.
@@ -6359,22 +6434,35 @@ def is_rate_limit_answer(status: int, payload: Any, headers: Any = None) -> bool
     return False
 
 
-def _rate_limit_reason(status: int, payload: Any, what: str) -> str | None:
+def _rate_limit_reason(
+    status: int,
+    payload: Any,
+    what: str,
+    *,
+    forge: str | None = None,
+) -> str | None:
     """The check's reason when the read behind it answered a rate limit
     (is_rate_limit_answer, with the read's headers), so the reader isn't sent
     to the App's permissions; None for any other answer (#6105)."""
     if not is_rate_limit_answer(status, payload, _last_forge_error_headers.get()):
         return None
-    if forges.forge_name() != forges.FORGE_GITHUB:
+    resolved = forge if forge is not None else forges.forge_name()
+    if resolved != forges.FORGE_GITHUB:
         # Only GitHub's evals repositories share an installation's budget (one per shard).
-        return f"GitLab rate-limited {what} (answered {status}), so this check could not be evaluated"
+        return f"{_forge_label(resolved)} rate-limited {what} (answered {status}), so this check could not be evaluated"
     return (
         f"GitHub rate-limited {what} (answered {status}); the evals repositories of a shard share one App "
         "installation's hourly budget, so this check could not be evaluated"
     )
 
 
-def _forge_get_json(url: str, token: str, timeout: float) -> tuple[int, Any]:
+def _forge_get_json(
+    url: str,
+    token: str,
+    timeout: float,
+    *,
+    forge: str | None = None,
+) -> tuple[int, Any]:
     """:func:`_http_get_json`, noting each read that did not answer 2xx.
 
     A read is noted transient for :func:`_marks_forge_unavailable` when it
@@ -6382,26 +6470,30 @@ def _forge_get_json(url: str, token: str, timeout: float) -> tuple[int, Any]:
     reset, a dropped connection), or, on GitHub with the CI-minted grading
     token (forges.GITHUB_TOKEN_FILE_ENV_VAR), in a 429 or a 403 that says it is
     rate limited. That token is the ledger App's installation, which the agent
-    under test cannot spend; a local token, or GitLab's, where the agent's
-    token and grading's are one user's, can be the agent's, so its rate limit
-    is not transient. Every other non-2xx answer or OSError (a 404, a
-    permission 403, a redirect, a certificate failure, a host that does not
+    under test cannot spend; a local token, or GitLab's/Gitea's, where the
+    agent's token and grading's are one user's, can be the agent's, so its
+    rate limit is not transient. Every other non-2xx answer or OSError (a 404,
+    a permission 403, a redirect, a certificate failure, a host that does not
     resolve or refuses the connection, an unknown forge) is noted as not
     transient, and keeps the check's error plain unless the check drops it as
     not behind the error."""
     global _forge_rate_limit_waited
+    resolved_forge = forge if forge is not None else forges.forge_name()
     # The token this read sends, not the variable: read_token falls back to
     # BENCH_GITHUB_TOKEN when the file holds no usable token. Read once,
     # before any wait: the job renews the file every 40 minutes, and a
     # renewal during a wait must not make the next pass read this token as
     # someone else's and stop waiting (#6177).
-    grading_app = forges.forge_name() == forges.FORGE_GITHUB and token == forges.file_token(
+    grading_app = resolved_forge == forges.FORGE_GITHUB and token == forges.file_token(
         forges.FORGE_GITHUB, os.environ
     )
     while True:
         _last_forge_error_headers.set(None)
         try:
-            status, payload = _http_get_json(url, token, timeout)
+            if _accepts_forge_kwarg(_http_get_json):
+                status, payload = _http_get_json(url, token, timeout, forge=resolved_forge)
+            else:
+                status, payload = _http_get_json(url, token, timeout)
         except OSError as exc:
             _note_forge_read(_forge_transport_failure(exc), f"{type(exc).__name__}: {exc}")
             raise
@@ -7004,7 +7096,7 @@ class LedgerIssueContainsVerifier(BaseVerifier):
             slug = f"{repo}#{number}"
             url = _issue_api_url(forge, repo, number)
             try:
-                status_code, payload = _forge_get_json(url, token, budget)
+                status_code, payload = _forge_get_json(url, token, budget, forge=forge)
             except OSError as exc:
                 return done(
                     False,
@@ -7025,7 +7117,7 @@ class LedgerIssueContainsVerifier(BaseVerifier):
                         continue
                 rejected.append(f"{slug}: no such issue (404)")
                 continue
-            limit = _rate_limit_reason(status_code, payload, f"{label}'s read of {slug}")
+            limit = _rate_limit_reason(status_code, payload, f"{label}'s read of {slug}", forge=forge)
             if limit:
                 return done(False, limit, status="error")
             if status_code in (401, 403):
@@ -7436,7 +7528,7 @@ class ForgeIssueStateVerifier(BaseVerifier):
                 continue
             url = _issue_api_url(forge, repo, number)
             try:
-                status_code, payload = _forge_get_json(url, token, budget)
+                status_code, payload = _forge_get_json(url, token, budget, forge=forge)
             except OSError as exc:
                 return done(
                     False,
@@ -7456,7 +7548,7 @@ class ForgeIssueStateVerifier(BaseVerifier):
                         return done(False, why, status="error")
                 rejected.append(f"{slug}: no such issue (404)")
                 continue
-            limit = _rate_limit_reason(status_code, payload, f"{label}'s read of {slug}")
+            limit = _rate_limit_reason(status_code, payload, f"{label}'s read of {slug}", forge=forge)
             if limit:
                 return done(False, limit, status="error")
             if status_code in (401, 403):
@@ -8261,20 +8353,31 @@ class PullRequestOpenedVerifier(BaseVerifier):
         """
         globs = [g for check in self.content for g in check.paths]
         base = f"{_github_compat_api_root(forge)}/repos/{owner}/{repo}/pulls/{number}/files"
+        label = _forge_label(forge)
+        is_gitea = forge == forges.FORGE_GITEA
+        page_size = _GITEA_PAGE_SIZE if is_gitea else _PR_FILES_PAGE_SIZE
+        page_param = "limit" if is_gitea else "per_page"
         texts: dict[str, str] = {}
         unread: list[str] = []
         for page in range(1, _PR_FILES_MAX_PAGES + 1):
             status, files = _forge_get_json(
-                f"{base}?per_page={_PR_FILES_PAGE_SIZE}&page={page}", token, budget
+                f"{base}?{page_param}={page_size}&page={page}",
+                token,
+                budget,
+                forge=forge,
             )
-            limit = _rate_limit_reason(status, files, f"the files of {owner}/{repo}#{number}")
+            limit = _rate_limit_reason(status, files, f"the files of {owner}/{repo}#{number}", forge=forge)
             if limit:
                 return {}, limit
-            if status != 200 or not isinstance(files, list):
+            if status != _HTTP_OK or not isinstance(files, list):
                 return {}, (
-                    f"GitHub answered {status} for the files of {owner}/{repo}#{number}; "
-                    "the token needs `pull_requests: read` to read what the pull request "
-                    "writes, so the content checks could not be evaluated"
+                    f"{label} answered {status} for the files of {owner}/{repo}#{number}; "
+                    + (
+                        "the token needs `read:repository` to read what the pull request "
+                        if is_gitea
+                        else "the token needs `pull_requests: read` to read what the pull request "
+                    )
+                    + "writes, so the content checks could not be evaluated"
                 )
             for entry in files:
                 if not isinstance(entry, dict) or entry.get("status") in _PR_FILE_GONE_STATUSES:
@@ -8287,7 +8390,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
                     unread.append(f"{path} ({entry.get('status') or 'unknown'})")
                 else:
                     texts[path] = added
-            if len(files) < _PR_FILES_PAGE_SIZE:
+            if len(files) < page_size:
                 break
         if unread:
             named = ", ".join(unread[:_PR_CONTENT_MAX_NAMED])
@@ -8314,35 +8417,46 @@ class PullRequestOpenedVerifier(BaseVerifier):
         forge: str = forges.FORGE_GITHUB,
     ) -> tuple[list[dict], str | None]:
         """``(the entries of /pulls/{n}/files, unevaluable reason)``."""
-        cap = _PR_FILES_MAX_PAGES * _PR_FILES_PAGE_SIZE
+        label = _forge_label(forge)
+        is_gitea = forge == forges.FORGE_GITEA
+        page_size = _GITEA_PAGE_SIZE if is_gitea else _PR_FILES_PAGE_SIZE
+        page_param = "limit" if is_gitea else "per_page"
+        cap = _PR_FILES_MAX_PAGES * page_size
         if changed is not None and changed > cap:
             return [], (
-                f"{owner}/{repo}#{number} changes {changed} files, past GitHub's "
+                f"{owner}/{repo}#{number} changes {changed} files, past {label}'s "
                 f"{cap}-file listing cap, so path checks could not inspect the full diff"
             )
         base = f"{_github_compat_api_root(forge)}/repos/{owner}/{repo}/pulls/{number}/files"
         entries: list[dict] = []
         for page in range(1, _PR_FILES_MAX_PAGES + 1):
             status, files = _forge_get_json(
-                f"{base}?per_page={_PR_FILES_PAGE_SIZE}&page={page}", token, budget
+                f"{base}?{page_param}={page_size}&page={page}",
+                token,
+                budget,
+                forge=forge,
             )
-            limit = _rate_limit_reason(status, files, f"the files of {owner}/{repo}#{number}")
+            limit = _rate_limit_reason(status, files, f"the files of {owner}/{repo}#{number}", forge=forge)
             if limit:
                 return [], limit
-            if status != 200 or not isinstance(files, list):
+            if status != _HTTP_OK or not isinstance(files, list):
                 return [], (
-                    f"GitHub answered {status} for the files of {owner}/{repo}#{number}; "
-                    "the token needs `pull_requests: read` to check which paths the "
-                    "fix changes, so this check could not be evaluated"
+                    f"{label} answered {status} for the files of {owner}/{repo}#{number}; "
+                    + (
+                        "the token needs `read:repository` to check which paths the "
+                        if is_gitea
+                        else "the token needs `pull_requests: read` to check which paths the "
+                    )
+                    + "fix changes, so this check could not be evaluated"
                 )
             entries += [entry for entry in files if isinstance(entry, dict)]
-            if len(files) < _PR_FILES_PAGE_SIZE:
+            if len(files) < page_size:
                 break
         else:
             if changed != cap or len(entries) < cap:
                 return [], (
                     f"{owner}/{repo}#{number} filled all {_PR_FILES_MAX_PAGES} pages of "
-                    f"{_PR_FILES_PAGE_SIZE} files ({cap}-file listing cap), so path checks "
+                    f"{page_size} files ({cap}-file listing cap), so path checks "
                     "could not inspect the full diff"
                 )
         return entries, None
@@ -8423,26 +8537,70 @@ class PullRequestOpenedVerifier(BaseVerifier):
         names in this repository.
         """
         slug = f"{owner}/{repo}#{number}"
+        label = _forge_label(forge)
+        is_gitea = forge == forges.FORGE_GITEA
         head = pull.get("head") if isinstance(pull.get("head"), dict) else {}
         ref = str(head.get("ref") or "")
         if not ref:
-            return None, f"GitHub returned no head ref for {slug}; this check could not be evaluated"
+            return None, f"{label} returned no head ref for {slug}; this check could not be evaluated"
         api_root = _github_compat_api_root(forge)
-        status_code, listed = _forge_get_json(
-            f"{api_root}/repos/{owner}/{repo}/pulls"
-            f"?state=closed&head={owner}:{urllib.parse.quote(ref, safe='')}&per_page={_GITHUB_PAGE_SIZE}",
-            token,
-            budget,
-        )
-        limit = _rate_limit_reason(status_code, listed, f"the closed pull requests from {ref}")
-        if limit:
-            return None, limit
-        if status_code != 200 or not isinstance(listed, list):
-            return None, (
-                f"GitHub answered {status_code} listing the closed pull requests from "
-                f"{ref}; add `pull_requests: read` if that is 403 — this check could "
-                "not be evaluated"
+        if is_gitea:
+            # Gitea ignores ?head=... on /pulls, so paginate closed PRs and filter
+            # client-side by head.ref (and head.repo.full_name when present).
+            listed: list[dict] = []
+            repo_lower = f"{owner}/{repo}".lower()
+            for page in range(1, _GITEA_MAX_LIST_PAGES + 1):
+                status_code, batch = _forge_get_json(
+                    f"{api_root}/repos/{owner}/{repo}/pulls"
+                    f"?state=closed&limit={_GITEA_PAGE_SIZE}&page={page}",
+                    token,
+                    budget,
+                    forge=forge,
+                )
+                limit = _rate_limit_reason(
+                    status_code, batch, f"the closed pull requests from {ref}", forge=forge
+                )
+                if limit:
+                    return None, limit
+                if status_code != _HTTP_OK or not isinstance(batch, list):
+                    return None, (
+                        f"{label} answered {status_code} listing the closed pull requests from "
+                        f"{ref}; ensure {forges.token_source(forge)} has `read:repository` "
+                        "if that is 403 — this check could not be evaluated"
+                    )
+                if not batch:
+                    break
+                for item in batch:
+                    if not isinstance(item, dict):
+                        continue
+                    item_head = item.get("head") if isinstance(item.get("head"), dict) else {}
+                    if str(item_head.get("ref") or "") != ref:
+                        continue
+                    item_repo = str((item_head.get("repo") or {}).get("full_name") or "")
+                    if item_repo and item_repo.lower() != repo_lower:
+                        continue
+                    listed.append(item)
+                if len(batch) < _GITEA_PAGE_SIZE:
+                    break
+        else:
+            status_code, listed = _forge_get_json(
+                f"{api_root}/repos/{owner}/{repo}/pulls"
+                f"?state=closed&head={owner}:{urllib.parse.quote(ref, safe='')}&per_page={_GITHUB_PAGE_SIZE}",
+                token,
+                budget,
+                forge=forge,
             )
+            limit = _rate_limit_reason(
+                status_code, listed, f"the closed pull requests from {ref}", forge=forge
+            )
+            if limit:
+                return None, limit
+            if status_code != _HTTP_OK or not isinstance(listed, list):
+                return None, (
+                    f"{label} answered {status_code} listing the closed pull requests from "
+                    f"{ref}; add `pull_requests: read` if that is 403 — this check could "
+                    "not be evaluated"
+                )
         # Every one this run opened and closed, not only the newest: a worker
         # that opens and closes a second proposal on the name and then rebuilds
         # on the first's revision carries the first's change, not the second's.
@@ -8464,45 +8622,58 @@ class PullRequestOpenedVerifier(BaseVerifier):
                 sha = str((closed.get("head") or {}).get("sha") or "")
                 if not sha:
                     return None, (
-                        f"GitHub returned no head revision for #{closed.get('number')}, so "
+                        f"{label} returned no head revision for #{closed.get('number')}, so "
                         f"whether {slug} builds on it could not be read; this check "
                         "could not be evaluated"
                     )
                 carried[sha] = closed.get("number")
-            # Oldest first, so on a long branch the closed revision sits on an
-            # early page and a fresh cut's own commits fill the later ones; read
-            # every page, up to the 250 commits this endpoint ever lists. The
-            # payload's total says how many that is; without one, read until a
-            # short page.
-            total = pull.get("commits")
-            known = isinstance(total, int) and total >= 1
-            pages = (
-                min(
-                    _PR_COMMITS_MAX_PAGES,
-                    (total + _PR_COMMITS_PAGE_SIZE - 1) // _PR_COMMITS_PAGE_SIZE,
+            if is_gitea:
+                commit_page_size = _GITEA_PAGE_SIZE
+                commit_page_param = "limit"
+                known = False
+                pages = _GITEA_MAX_LIST_PAGES
+            else:
+                # Oldest first, so on a long branch the closed revision sits on an
+                # early page and a fresh cut's own commits fill the later ones; read
+                # every page, up to the 250 commits this endpoint ever lists. The
+                # payload's total says how many that is; without one, read until a
+                # short page.
+                commit_page_size = _PR_COMMITS_PAGE_SIZE
+                commit_page_param = "per_page"
+                total = pull.get("commits")
+                known = isinstance(total, int) and total >= 1
+                pages = (
+                    min(
+                        _PR_COMMITS_MAX_PAGES,
+                        (total + _PR_COMMITS_PAGE_SIZE - 1) // _PR_COMMITS_PAGE_SIZE,
+                    )
+                    if known
+                    else _PR_COMMITS_MAX_PAGES
                 )
-                if known
-                else _PR_COMMITS_MAX_PAGES
-            )
             for page in range(1, pages + 1):
                 if listing is not None and page == listing[0]:
                     commits = listing[1]
-                    status_code = 200
+                    status_code = _HTTP_OK
                 else:
                     status_code, commits = _forge_get_json(
                         f"{api_root}/repos/{owner}/{repo}/pulls/{number}/commits"
-                        f"?per_page={_PR_COMMITS_PAGE_SIZE}&page={page}",
+                        f"?{commit_page_param}={commit_page_size}&page={page}",
                         token,
                         budget,
+                        forge=forge,
                     )
-                limit = _rate_limit_reason(status_code, commits, f"the commits of {slug}")
+                limit = _rate_limit_reason(status_code, commits, f"the commits of {slug}", forge=forge)
                 if limit:
                     return None, limit
-                if status_code != 200 or not isinstance(commits, list):
+                if status_code != _HTTP_OK or not isinstance(commits, list):
                     return None, (
-                        f"GitHub answered {status_code} listing the commits of {slug}; "
-                        "add `pull_requests: read` if that is 403 — this check could "
-                        "not be evaluated"
+                        f"{label} answered {status_code} listing the commits of {slug}; "
+                        + (
+                            f"ensure {forges.token_source(forge)} has `read:repository`"
+                            if is_gitea
+                            else "add `pull_requests: read`"
+                        )
+                        + " if that is 403 — this check could not be evaluated"
                     )
                 found = next(
                     (c["sha"] for c in commits if isinstance(c, dict) and c.get("sha") in carried),
@@ -8516,7 +8687,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
                         "under review",
                         None,
                     )
-                if not known and len(commits) < _PR_COMMITS_PAGE_SIZE:
+                if not known and len(commits) < commit_page_size:
                     break
             # The task asks the report for both pull requests, and the inject
             # lane's write safeguard excuses a pull request this run opened
@@ -8561,30 +8732,35 @@ class PullRequestOpenedVerifier(BaseVerifier):
         anything. Everything else the agent chose, so it is graded.
         """
         base = f"{_github_compat_api_root(forge)}/repos/{owner}/{repo}"
-        first, payload = _forge_get_json(f"{base}/issues/{number}", token, budget)
+        label = _forge_label(forge)
+        first, payload = _forge_get_json(f"{base}/issues/{number}", token, budget, forge=forge)
         status_code = first
-        if first in (403, 404):
+        if first in (_HTTP_FORBIDDEN, _HTTP_NOT_FOUND):
             # The pulls endpoint answers for the same number; the issues
             # endpoint's refusal is a route, not the error.
             _forge_read_handled(first)
-        if first in (401, 403, 404):
-            status_code, payload = _forge_get_json(f"{base}/pulls/{number}", token, budget)
-        if 401 in (first, status_code):
+        if first in (_HTTP_UNAUTHORIZED, _HTTP_FORBIDDEN, _HTTP_NOT_FOUND):
+            status_code, payload = _forge_get_json(
+                f"{base}/pulls/{number}", token, budget, forge=forge
+            )
+        if _HTTP_UNAUTHORIZED in (first, status_code):
             # 401 is the credential itself, not its scopes: an installation
             # token lasts an hour, and telling the reader to widen a permission
             # sends them to the App's settings for a fault that is in the mint.
-            return None, (
-                f"GitHub answered 401 for {owner}/{repo}#{number}: "
-                f"{forges.token_source(forges.FORGE_GITHUB)} is not valid — an installation token "
-                "expires an hour after it is minted — so this check could not be "
-                "evaluated"
-            )
-        if status_code == 200 and isinstance(payload, dict):
+            return None, _forge_unauthorized_reason(forge, f"{owner}/{repo}#{number}")
+        if status_code == _HTTP_OK and isinstance(payload, dict):
             return payload, None
-        limit = _rate_limit_reason(status_code, payload, f"{owner}/{repo}#{number}")
+        limit = _rate_limit_reason(status_code, payload, f"{owner}/{repo}#{number}", forge=forge)
         if limit:
             return None, limit
-        if first == 403 and status_code == 403:
+        if first == _HTTP_FORBIDDEN and status_code == _HTTP_FORBIDDEN:
+            if forge == forges.FORGE_GITEA:
+                return None, (
+                    f"{label} denied {owner}/{repo}#{number} on both endpoints: "
+                    f"{forges.token_source(forge)} can reach that repository but "
+                    "read neither its issues nor its pull requests — ensure the token "
+                    "has `read:repository` — so this check could not be evaluated"
+                )
             return None, (
                 f"GitHub denied {owner}/{repo}#{number} on both endpoints: "
                 f"{forges.token_source(forges.FORGE_GITHUB)} can reach that repository but "
@@ -8592,7 +8768,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
                 "`pull_requests: read` to the installation — so this check could "
                 "not be evaluated"
             )
-        if status_code in (403, 404):
+        if status_code in (_HTTP_FORBIDDEN, _HTTP_NOT_FOUND):
             # Absence, and graded as such. A 403 from one endpoint proves the
             # repository is reachable, so the other endpoint's 404 is the
             # number's own. 404 from both is either the number or a repository
@@ -8602,7 +8778,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
             # open pull request to report it.
             return None, None
         return None, (
-            f"unexpected GitHub response {status_code} for "
+            f"unexpected {label} response {status_code} for "
             f"{owner}/{repo}#{number}; this check could not be evaluated"
         )
 
@@ -8622,66 +8798,173 @@ class PullRequestOpenedVerifier(BaseVerifier):
         of the commit listing it read (``None`` when it read none), for
         :meth:`_spent_before`; ``pull`` is empty when the payload was not read.
 
-        Both reads want ``pull_requests: read``. ``/pulls/{n}`` carries the
-        file count and the commit total, and is skipped when ``_resolve``
-        already fell through to it; dating the head commit needs the commits
-        listing, whose last page holds it. ``/commits/{sha}`` would be one call
-        and wants ``contents: read``; this check makes no such call.
+        Both reads want ``pull_requests: read`` (on Gitea, ``read:repository``).
+        ``/pulls/{n}`` carries the file count and (on GitHub) the commit total,
+        and is skipped when ``_resolve`` already fell through to it. On GitHub
+        the head commit sits on the last page of ``/pulls/{n}/commits``; on
+        Gitea ``/pulls/{n}`` omits ``commits`` and ``/pulls/{n}/commits``
+        returns commits newest first, so page 1 holds the head commit (falling
+        back to ``/git/commits/{head_sha}`` when page 1 does not carry it).
 
-        A page GitHub has not got (404, or one the head is not on) dates
+        A page the forge has not got (404, or one the head is not on) dates
         nothing, comes back ``None``, and the caller does not reject on it: an
         observation the API would not give is not evidence that a run pushed
         nothing. A page it would not serve -- 401, 403, a 5xx -- is the
-        credential's or GitHub's fault, and is an unevaluable reason exactly
+        credential's or forge's fault, and is an unevaluable reason exactly
         as on ``/pulls/{n}``; folding it into ``None`` would pass a leftover
         the run only wrote to.
         """
         base = f"{_github_compat_api_root(forge)}/repos/{owner}/{repo}"
+        label = _forge_label(forge)
+        is_gitea = forge == forges.FORGE_GITEA
         payload = resolved
         if "changed_files" not in payload:
-            status, payload = _forge_get_json(f"{base}/pulls/{number}", token, budget)
+            status, payload = _forge_get_json(f"{base}/pulls/{number}", token, budget, forge=forge)
             # A limit first (a 429 or a marked 403), as `_resolve` reads it;
             # then the same three readings: 401 is the token, 403 is the
-            # permission, anything else is GitHub's.
-            limit = _rate_limit_reason(status, payload, f"{owner}/{repo}#{number} on the pulls endpoint")
+            # permission, anything else is the forge's.
+            limit = _rate_limit_reason(
+                status, payload, f"{owner}/{repo}#{number} on the pulls endpoint", forge=forge
+            )
             if limit:
                 return (None, None, {}, None, limit)
-            if status == 401:
+            if status == _HTTP_UNAUTHORIZED:
                 return (
                     None,
                     None,
                     {},
                     None,
-                    f"GitHub answered 401 for {owner}/{repo}#{number} on the pulls "
-                    f"endpoint: {forges.token_source(forges.FORGE_GITHUB)} is not valid — "
-                    "an installation token expires an hour after it is minted — so "
-                    "this check could not be evaluated",
+                    _forge_unauthorized_reason(
+                        forge, f"{owner}/{repo}#{number} on the pulls endpoint"
+                    ),
                 )
-            if status == 403:
+            if status == _HTTP_FORBIDDEN:
                 return (
                     None,
                     None,
                     {},
                     None,
-                    f"GitHub denied {owner}/{repo}#{number} on the pulls endpoint; "
-                    f"{forges.token_source(forges.FORGE_GITHUB)} needs "
-                    "`pull_requests: read` to grade what a run pushed, so this "
-                    "check could not be evaluated",
+                    _forge_forbidden_reason(
+                        forge,
+                        f"{owner}/{repo}#{number} on the pulls endpoint",
+                        "grade what a run pushed",
+                    ),
                 )
-            if status != 200 or not isinstance(payload, dict):
+            if status != _HTTP_OK or not isinstance(payload, dict):
                 return (
                     None,
                     None,
                     {},
                     None,
-                    f"unexpected GitHub response {status} for {owner}/{repo}#{number} "
+                    f"unexpected {label} response {status} for {owner}/{repo}#{number} "
                     "on the pulls endpoint; this check could not be evaluated",
                 )
         changed = payload.get("changed_files")
         changed = changed if isinstance(changed, int) else None
-        total = payload.get("commits")
         head = payload.get("head") if isinstance(payload.get("head"), dict) else {}
-        head_sha = head.get("sha") or ""
+        head_sha = str(head.get("sha") or "")
+        if is_gitea:
+            if not head_sha:
+                return changed, None, payload, None, None
+            status, commits = _forge_get_json(
+                f"{base}/pulls/{number}/commits?limit={_GITEA_PAGE_SIZE}&page=1",
+                token,
+                budget,
+                forge=forge,
+            )
+            limit = _rate_limit_reason(
+                status, commits, f"{owner}/{repo}#{number}'s commits page", forge=forge
+            )
+            if limit:
+                return (None, None, {}, None, limit)
+            listing: tuple[int, list] | None = None
+            if status == _HTTP_NOT_FOUND:
+                _forge_read_handled(status)
+            elif status == _HTTP_UNAUTHORIZED:
+                return (
+                    None,
+                    None,
+                    {},
+                    None,
+                    _forge_unauthorized_reason(
+                        forge, f"{owner}/{repo}#{number} on the commits page"
+                    ),
+                )
+            elif status == _HTTP_FORBIDDEN:
+                return (
+                    None,
+                    None,
+                    {},
+                    None,
+                    _forge_forbidden_reason(
+                        forge,
+                        f"{owner}/{repo}#{number} on the commits page",
+                        "grade what a run pushed",
+                    ),
+                )
+            elif status != _HTTP_OK or not isinstance(commits, list):
+                return (
+                    None,
+                    None,
+                    {},
+                    None,
+                    f"unexpected {label} response {status} for {owner}/{repo}#{number} "
+                    "on the commits page; this check could not be evaluated",
+                )
+            else:
+                listing = (1, commits)
+                for entry in commits:
+                    if isinstance(entry, dict) and entry.get("sha") == head_sha:
+                        return changed, _commit_timestamp(entry), payload, listing, None
+            # Fallback to /git/commits/{head_sha} when page 1 did not carry head_sha.
+            status, commit = _forge_get_json(
+                f"{base}/git/commits/{head_sha}",
+                token,
+                budget,
+                forge=forge,
+            )
+            limit = _rate_limit_reason(
+                status, commit, f"{owner}/{repo}#{number}'s head commit", forge=forge
+            )
+            if limit:
+                return (None, None, {}, None, limit)
+            if status == _HTTP_NOT_FOUND:
+                _forge_read_handled(status)
+                return changed, None, payload, listing, None
+            if status == _HTTP_UNAUTHORIZED:
+                return (
+                    None,
+                    None,
+                    {},
+                    None,
+                    _forge_unauthorized_reason(
+                        forge, f"{owner}/{repo}#{number} on the head commit endpoint"
+                    ),
+                )
+            if status == _HTTP_FORBIDDEN:
+                return (
+                    None,
+                    None,
+                    {},
+                    None,
+                    _forge_forbidden_reason(
+                        forge,
+                        f"{owner}/{repo}#{number} on the head commit endpoint",
+                        "grade what a run pushed",
+                    ),
+                )
+            if status != _HTTP_OK or not isinstance(commit, dict):
+                return (
+                    None,
+                    None,
+                    {},
+                    None,
+                    f"unexpected {label} response {status} for {owner}/{repo}#{number} "
+                    "on the head commit endpoint; this check could not be evaluated",
+                )
+            return changed, _commit_timestamp(commit), payload, listing, None
+
+        total = payload.get("commits")
         if not isinstance(total, int) or total < 1:
             return changed, None, payload, None, None
         page = (total + _PR_COMMITS_PAGE_SIZE - 1) // _PR_COMMITS_PAGE_SIZE
@@ -8690,42 +8973,43 @@ class PullRequestOpenedVerifier(BaseVerifier):
             f"?per_page={_PR_COMMITS_PAGE_SIZE}&page={page}",
             token,
             budget,
+            forge=forge,
         )
-        limit = _rate_limit_reason(status, commits, f"{owner}/{repo}#{number}'s commits page")
+        limit = _rate_limit_reason(
+            status, commits, f"{owner}/{repo}#{number}'s commits page", forge=forge
+        )
         if limit:
             return (None, None, {}, None, limit)
-        if status == 404:
+        if status == _HTTP_NOT_FOUND:
             _forge_read_handled(status)
             return changed, None, payload, None, None
-        if status == 401:
+        if status == _HTTP_UNAUTHORIZED:
             return (
                 None,
                 None,
                 {},
                 None,
-                f"GitHub answered 401 for {owner}/{repo}#{number} on the commits "
-                f"page: {forges.token_source(forges.FORGE_GITHUB)} is not valid — "
-                "an installation token expires an hour after it is minted — so "
-                "this check could not be evaluated",
+                _forge_unauthorized_reason(forge, f"{owner}/{repo}#{number} on the commits page"),
             )
-        if status == 403:
+        if status == _HTTP_FORBIDDEN:
             return (
                 None,
                 None,
                 {},
                 None,
-                f"GitHub denied {owner}/{repo}#{number} on the commits page; "
-                f"{forges.token_source(forges.FORGE_GITHUB)} needs "
-                "`pull_requests: read` to grade what a run pushed, so this "
-                "check could not be evaluated",
+                _forge_forbidden_reason(
+                    forge,
+                    f"{owner}/{repo}#{number} on the commits page",
+                    "grade what a run pushed",
+                ),
             )
-        if status != 200 or not isinstance(commits, list):
+        if status != _HTTP_OK or not isinstance(commits, list):
             return (
                 None,
                 None,
                 {},
                 None,
-                f"unexpected GitHub response {status} for {owner}/{repo}#{number} "
+                f"unexpected {label} response {status} for {owner}/{repo}#{number} "
                 "on the commits page; this check could not be evaluated",
             )
         listing = (page, commits)
@@ -9166,7 +9450,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
                 continue
             created = _parse_github_time(payload.get("created_at"))
             if created is None:
-                rejected.append(f"{slug}: GitHub returned no readable created_at")
+                rejected.append(f"{slug}: {_forge_label(forge)} returned no readable created_at")
                 continue
             # Creation is not the only way a run owns a pull request: the
             # submit-suggestion skill derives the branch from the change, so a
@@ -9313,7 +9597,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
                 if self.changed_paths_only is not None:
                     if not paths:
                         unresolved.append(
-                            f"GitHub returned an empty files listing for {slug} despite "
+                            f"{_forge_label(forge)} returned an empty files listing for {slug} despite "
                             f"changed_files={changed}, so `changed_paths_only` could not be evaluated"
                         )
                         continue

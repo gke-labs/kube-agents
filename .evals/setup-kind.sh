@@ -18,18 +18,34 @@ readonly GITEA_FORGE_VALUE="gitea"
 readonly GITEA_FORGE_NAME="in-cluster-gitea"
 readonly GITEA_SERVICE="gitea"
 readonly GITEA_PORT="3000"
+readonly GITEA_SCHEME="http"
 readonly GITEA_HOST="${GITEA_SERVICE}.${NS}.svc.cluster.local"
 readonly GITEA_ORG="eval"
 readonly GITEA_REPO="fleet-gitops"
+readonly GITEA_REPO_ROLE="gitops"
+readonly GITEA_DEFAULT_BRANCH="main"
 readonly GITEA_BOT_USER="platform-agent"
 readonly GITEA_BOT_EMAIL="platform-agent@kube-agents.invalid"
 readonly GITEA_TOKEN_NAME="kube-agents-eval"
+readonly GITEA_TOKEN_SUFFIX_BYTES=4
+readonly GITEA_BOOTSTRAP_PASS_BYTES=24
 readonly GITEA_TOKEN_SECRET="gitea-forge-token"
+readonly GITEA_LOOPBACK_ADDR="127.0.0.1"
 readonly GITEA_LOCAL_PORT="13000"
 readonly GITEA_READY_ATTEMPTS=30
+readonly GITEA_ROLLOUT_TIMEOUT="180s"
+readonly GITEA_CPU_REQUEST="50m"
+readonly GITEA_MEMORY_REQUEST="128Mi"
+readonly GITEA_MEMORY_LIMIT="512Mi"
+readonly GITEA_PROBE_DELAY_SECONDS=2
+readonly GITEA_PROBE_PERIOD_SECONDS=2
+readonly GITEA_SEED_SCRIPT=".evals/gitea_seed.py"
 readonly DEMO_NS="demo-app"
 readonly DEMO_WORKLOAD="checkout-gateway"
-readonly DEMO_PAUSE_IMAGE="registry.k8s.io/pause:3.9"
+# Held on 3.10 (latest upstream is 3.11) because kindest/node:v1.32.2 (kind v0.27.0)
+# preloads registry.k8s.io/pause:3.10 so the demo Deployment starts with no external pull;
+# lift when KIND_VERSION moves to a node image preloading 3.11+.
+readonly DEMO_PAUSE_IMAGE="registry.k8s.io/pause:3.10"
 
 export DEBIAN_FRONTEND=noninteractive
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
@@ -197,7 +213,7 @@ spec:
             - name: GITEA__service__DISABLE_REGISTRATION
               value: "true"
             - name: GITEA__server__ROOT_URL
-              value: "http://${GITEA_HOST}:${GITEA_PORT}/"
+              value: "${GITEA_SCHEME}://${GITEA_HOST}:${GITEA_PORT}/"
             - name: GITEA__server__DOMAIN
               value: "${GITEA_HOST}"
             - name: GITEA__server__HTTP_PORT
@@ -205,19 +221,19 @@ spec:
             - name: GITEA__server__DISABLE_SSH
               value: "true"
             - name: GITEA__repository__DEFAULT_BRANCH
-              value: main
+              value: ${GITEA_DEFAULT_BRANCH}
           resources:
             requests:
-              cpu: 50m
-              memory: 128Mi
+              cpu: ${GITEA_CPU_REQUEST}
+              memory: ${GITEA_MEMORY_REQUEST}
             limits:
-              memory: 512Mi
+              memory: ${GITEA_MEMORY_LIMIT}
           readinessProbe:
             httpGet:
               path: /api/v1/version
               port: http
-            initialDelaySeconds: 2
-            periodSeconds: 2
+            initialDelaySeconds: ${GITEA_PROBE_DELAY_SECONDS}
+            periodSeconds: ${GITEA_PROBE_PERIOD_SECONDS}
           volumeMounts:
             - name: data
               mountPath: /var/lib/gitea
@@ -241,12 +257,29 @@ spec:
       port: ${GITEA_PORT}
       targetPort: http
 EOF
-  kubectl --context "${CTX}" -n "${NS}" rollout status "deployment/${GITEA_SERVICE}" --timeout=180s >>"${LOG_FILE}" 2>&1
+  kubectl --context "${CTX}" -n "${NS}" rollout status "deployment/${GITEA_SERVICE}" --timeout="${GITEA_ROLLOUT_TIMEOUT}" >>"${LOG_FILE}" 2>&1
+
+  kubectl --context "${CTX}" -n "${NS}" port-forward "svc/${GITEA_SERVICE}" "${GITEA_LOCAL_PORT}:${GITEA_PORT}" >/dev/null 2>&1 &
+  GITEA_PF_PID=$!
+  gitea_api_url="${GITEA_SCHEME}://${GITEA_LOOPBACK_ADDR}:${GITEA_LOCAL_PORT}/api/v1"
+  gitea_ready=0
+  for _ in $(seq 1 "${GITEA_READY_ATTEMPTS}"); do
+    if curl -fsS --noproxy '*' "${gitea_api_url}/version" >/dev/null 2>&1; then
+      gitea_ready=1; break
+    fi
+    sleep 1
+  done
+  [ "${gitea_ready}" = "1" ] || { echo "ERROR: Gitea port-forward did not become ready" | tee -a "${LOG_FILE}" >&2; exit 1; }
 
   kubectl --context "${CTX}" -n "${NS}" get secret "${GITEA_TOKEN_SECRET}" \
     -o 'go-template={{index .data "token" | base64decode}}' 2>/dev/null >"${KEY_DIR}/gitea_token" || true
-  if [ ! -s "${KEY_DIR}/gitea_token" ]; then
-    gitea_pass="$(openssl rand -hex 24)"
+  token_valid=0
+  if [ -s "${KEY_DIR}/gitea_token" ] && python3 "${GITEA_SEED_SCRIPT}" check-token \
+      --api-url "${gitea_api_url}" --token-file "${KEY_DIR}/gitea_token" >>"${LOG_FILE}" 2>&1; then
+    token_valid=1
+  fi
+  if [ "${token_valid}" != "1" ]; then
+    gitea_pass="$(openssl rand -hex "${GITEA_BOOTSTRAP_PASS_BYTES}")"
     kubectl --context "${CTX}" -n "${NS}" exec "deploy/${GITEA_SERVICE}" -- \
       gitea admin user create \
         --username "${GITEA_BOT_USER}" \
@@ -255,118 +288,37 @@ EOF
         --admin \
         --must-change-password=false >>"${LOG_FILE}" 2>&1 || true
     unset gitea_pass
+    token_name="${GITEA_TOKEN_NAME}-$(openssl rand -hex "${GITEA_TOKEN_SUFFIX_BYTES}")"
     kubectl --context "${CTX}" -n "${NS}" exec "deploy/${GITEA_SERVICE}" -- \
       gitea admin user generate-access-token \
         --username "${GITEA_BOT_USER}" \
-        --token-name "${GITEA_TOKEN_NAME}" \
+        --token-name "${token_name}" \
         --scopes all \
         --raw 2>>"${LOG_FILE}" | tr -d '\r\n' >"${KEY_DIR}/gitea_token"
     [ -s "${KEY_DIR}/gitea_token" ] || { echo "ERROR: failed to generate Gitea access token" | tee -a "${LOG_FILE}" >&2; exit 1; }
+    python3 "${GITEA_SEED_SCRIPT}" check-token \
+      --api-url "${gitea_api_url}" --token-file "${KEY_DIR}/gitea_token" >>"${LOG_FILE}" 2>&1 \
+      || { echo "ERROR: generated Gitea access token was rejected by /api/v1/user" | tee -a "${LOG_FILE}" >&2; exit 1; }
     kubectl --context "${CTX}" -n "${NS}" create secret generic "${GITEA_TOKEN_SECRET}" \
       --from-file="token=${KEY_DIR}/gitea_token" --dry-run=client -o yaml \
       | kubectl --context "${CTX}" apply --server-side --force-conflicts -f - >>"${LOG_FILE}" 2>&1
   fi
 
-  cat >"${KEY_DIR}/${DEMO_WORKLOAD}.yaml" <<EOF
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: ${DEMO_WORKLOAD}
-  namespace: ${DEMO_NS}
-spec:
-  replicas: 2
-  selector:
-    matchLabels:
-      app: ${DEMO_WORKLOAD}
-  template:
-    metadata:
-      labels:
-        app: ${DEMO_WORKLOAD}
-    spec:
-      automountServiceAccountToken: false
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65534
-        seccompProfile:
-          type: RuntimeDefault
-      containers:
-        - name: gateway
-          image: ${DEMO_PAUSE_IMAGE}
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-            limits:
-              memory: 32Mi
-EOF
+  python3 "${GITEA_SEED_SCRIPT}" render-manifest \
+    --namespace "${DEMO_NS}" \
+    --workload "${DEMO_WORKLOAD}" \
+    --pause-image "${DEMO_PAUSE_IMAGE}" >"${KEY_DIR}/${DEMO_WORKLOAD}.yaml"
   kubectl --context "${CTX}" create namespace "${DEMO_NS}" --dry-run=client -o yaml \
     | kubectl --context "${CTX}" apply -f - >>"${LOG_FILE}" 2>&1
   kubectl --context "${CTX}" apply -f "${KEY_DIR}/${DEMO_WORKLOAD}.yaml" >>"${LOG_FILE}" 2>&1
 
-  kubectl --context "${CTX}" -n "${NS}" port-forward "svc/${GITEA_SERVICE}" "${GITEA_LOCAL_PORT}:${GITEA_PORT}" >/dev/null 2>&1 &
-  GITEA_PF_PID=$!
-  gitea_ready=0
-  for _ in $(seq 1 "${GITEA_READY_ATTEMPTS}"); do
-    if curl -fsS "http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1/version" >/dev/null 2>&1; then
-      gitea_ready=1; break
-    fi
-    sleep 1
-  done
-  [ "${gitea_ready}" = "1" ] || { echo "ERROR: Gitea port-forward did not become ready" | tee -a "${LOG_FILE}" >&2; exit 1; }
-
-  env \
-    "GITEA_API_URL=http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1" \
-    "GITEA_TOKEN_FILE=${KEY_DIR}/gitea_token" \
-    "GITEA_ORG=${GITEA_ORG}" \
-    "GITEA_REPO=${GITEA_REPO}" \
-    "GITEA_SEED_PATH=clusters/${CLUSTER}/${DEMO_NS}/${DEMO_WORKLOAD}.yaml" \
-    "GITEA_SEED_FILE=${KEY_DIR}/${DEMO_WORKLOAD}.yaml" \
-    python3 - >>"${LOG_FILE}" 2>&1 <<'PY'
-import base64
-import json
-import os
-import pathlib
-import urllib.error
-import urllib.request
-
-api = os.environ["GITEA_API_URL"]
-token = pathlib.Path(os.environ["GITEA_TOKEN_FILE"]).read_text(encoding="utf-8").strip()
-org = os.environ["GITEA_ORG"]
-repo = os.environ["GITEA_REPO"]
-seed_path = os.environ["GITEA_SEED_PATH"]
-seed_content = pathlib.Path(os.environ["GITEA_SEED_FILE"]).read_bytes()
-
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-def req(method, path, body=None, allow=(200, 201)):
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Authorization": f"token {token}", "Accept": "application/json"}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(api + path, data=data, headers=headers, method=method)
-    try:
-        with opener.open(request, timeout=30) as resp:
-            return resp.status
-    except urllib.error.HTTPError as exc:
-        if exc.code in allow:
-            return exc.code
-        raise RuntimeError(f"{method} {path} returned {exc.code}: {exc.read().decode('utf-8', 'replace')}") from exc
-
-req("POST", "/orgs", {"username": org}, allow=(201, 422))
-req("POST", f"/orgs/{org}/repos", {"name": repo, "default_branch": "main", "auto_init": True}, allow=(201, 409))
-status = req("GET", f"/repos/{org}/{repo}/contents/{seed_path}", allow=(200, 404))
-if status == 404:
-    req(
-        "POST",
-        f"/repos/{org}/{repo}/contents/{seed_path}",
-        {
-            "branch": "main",
-            "content": base64.b64encode(seed_content).decode("ascii"),
-            "message": f"Seed {seed_path}",
-        },
-        allow=(201,),
-    )
-PY
+  python3 "${GITEA_SEED_SCRIPT}" seed \
+    --api-url "${gitea_api_url}" \
+    --token-file "${KEY_DIR}/gitea_token" \
+    --org "${GITEA_ORG}" \
+    --repo "${GITEA_REPO}" \
+    --seed-path "clusters/${CLUSTER}/${DEMO_NS}/${DEMO_WORKLOAD}.yaml" \
+    --seed-file "${KEY_DIR}/${DEMO_WORKLOAD}.yaml" >>"${LOG_FILE}" 2>&1
   kill "${GITEA_PF_PID}" 2>/dev/null || true
   wait "${GITEA_PF_PID}" 2>/dev/null || true
   GITEA_PF_PID=""
@@ -376,12 +328,12 @@ PY
     --set-string "platformAgent.integration.forges[0].provider=${GITEA_FORGE_VALUE}"
     --set-string "platformAgent.integration.forges[0].host=${GITEA_HOST}"
     --set "platformAgent.integration.forges[0].port=${GITEA_PORT}"
-    --set-string "platformAgent.integration.forges[0].scheme=http"
+    --set-string "platformAgent.integration.forges[0].scheme=${GITEA_SCHEME}"
     --set-string "platformAgent.integration.forges[0].namespace=${GITEA_ORG}"
     --set-string "platformAgent.integration.forges[0].credentialsRef.name=${GITEA_TOKEN_SECRET}"
     --set-string "platformAgent.integration.repositories[0].forge=${GITEA_FORGE_NAME}"
     --set-string "platformAgent.integration.repositories[0].repository=${GITEA_REPO}"
-    --set-string "platformAgent.integration.repositories[0].role=gitops"
+    --set-string "platformAgent.integration.repositories[0].role=${GITEA_REPO_ROLE}"
   )
 fi
 

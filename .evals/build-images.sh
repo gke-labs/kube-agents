@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Latest stable Gitea release (v28.5.0, published 2026-12-17) pulled through
 # mirror.gcr.io so Docker Hub pulls do not hit anonymous rate limits.
+readonly GITEA_IMAGE_NAME="gitea"
 readonly GITEA_UPSTREAM_IMAGE="mirror.gcr.io/gitea/gitea:28.5.0-rootless"
 readonly PUSH_ATTEMPTS=4
 
@@ -46,11 +47,7 @@ build_and_push() {
   else
     docker build --platform "${PLATFORM}" -t "${ref}" "$@"
   fi
-  for attempt in $(seq 1 "${PUSH_ATTEMPTS}"); do
-    docker push "${ref}" && return 0
-    [ "${attempt}" -lt "${PUSH_ATTEMPTS}" ] || return 1
-    sleep $((attempt * 2))
-  done
+  retry "${PUSH_ATTEMPTS}" docker push "${ref}"
 }
 
 mirror_image() {
@@ -58,11 +55,7 @@ mirror_image() {
   local ref="${EVAL_IMAGE_REGISTRY}/kube-agents/${name}:${TAG}"
   retry "${PUSH_ATTEMPTS}" docker pull --platform "${PLATFORM}" "${src}"
   docker tag "${src}" "${ref}"
-  for attempt in $(seq 1 "${PUSH_ATTEMPTS}"); do
-    docker push "${ref}" && return 0
-    [ "${attempt}" -lt "${PUSH_ATTEMPTS}" ] || return 1
-    sleep $((attempt * 2))
-  done
+  retry "${PUSH_ATTEMPTS}" docker push "${ref}"
 }
 
 echo "==> Building and pushing 18 images + gitea mirror for ${PLATFORM} (tag=${TAG})"
@@ -84,5 +77,5 @@ build_and_push persona-fleet-audit -f a2a/Dockerfile.persona-fleet-audit agents/
 build_and_push persona-helpers -f a2a/Dockerfile.persona-helpers agents/helpers/persona
 build_and_push persona-helpers-cluster -f a2a/Dockerfile.persona-helpers-cluster agents/helpers-cluster/persona
 build_and_push persona-project-planner -f a2a/Dockerfile.persona-project-planner agents/project-planner/persona
-mirror_image gitea "${GITEA_UPSTREAM_IMAGE}"
+mirror_image "${GITEA_IMAGE_NAME}" "${GITEA_UPSTREAM_IMAGE}"
 echo "==> Prebuild complete (${TAG})"

@@ -17,11 +17,11 @@
 The checks that grade what a run wrote to its repository --
 ``ledger_issue_contains``, ``forge_issue_state``, ``pull_request_opened`` and
 ``github_writes`` -- read the forge from ``BENCH_FORGE``: ``github`` (the default, and every pool
-project today) or ``gitlab``. The forge decides four things and nothing
+project today), ``gitlab``, or ``gitea``. The forge decides four things and nothing
 else lives here: the grading credential's environment variable, which web
 URLs in a reply point at an issue or a proposal of the repository, the API
 root those resolve against, and how the agent's own writes are told from a
-person's on GitLab, where no ``[bot]`` suffix marks them. One more setting
+person's on forges where no ``[bot]`` suffix marks them (GitLab and Gitea). One more setting
 applies to every forge: ``BENCH_FORGE_CA_FILE``, a CA certificate the checks
 trust in addition to the system CAs, for an API host that a private CA
 signed.
@@ -38,6 +38,15 @@ as deep as the groups nest; GitLab's issue and merge-request web URLs put
 ``/-/`` between that path and the object, and an issue's URL may read
 ``/-/work_items/<iid>`` (what gitlab.com returns on create since 2025) as
 well as ``/-/issues/<iid>``.
+
+A Gitea install is ``BENCH_FORGE=gitea`` with ``BENCH_GITEA_HOST`` set to
+``host`` or ``host:port`` and ``BENCH_GITEA_TOKEN`` holding a read token.
+The REST API root defaults to ``http(s)://<BENCH_GITEA_HOST>/api/v1`` or
+``BENCH_GITEA_API_ROOT`` (for example a loopback port-forward); plain
+``http://`` is permitted only for loopback (``127.0.0.1``, ``localhost``)
+and in-cluster Service DNS names (``*.svc``, ``*.svc.cluster.local``).
+Gitea has no ``[bot]`` login convention, so ``github_writes`` requires an
+explicit ``author`` on the check or ``BENCH_GITEA_AGENT_LOGIN``.
 """
 
 from __future__ import annotations
@@ -60,6 +69,7 @@ __all__ = [
     "FORGE_GITLAB",
     "FORGE_SAFEGUARD_MARKER",
     "FORGE_UNAVAILABLE_MARKER",
+    "GITEA_AGENT_LOGIN_ENV_VAR",
     "GITEA_API_ROOT_ENV_VAR",
     "GITEA_HOST_ENV_VAR",
     "GITEA_TOKEN_ENV_VARS",
@@ -77,6 +87,7 @@ __all__ = [
     "file_token",
     "forge_name",
     "forge_ssl_context",
+    "gitea_agent_login",
     "gitea_api_root",
     "gitea_host",
     "github_api_root",
@@ -170,11 +181,17 @@ GITHUB_TOKEN_FILE_ENV_VAR = "BENCH_GITHUB_TOKEN_FILE"
 GITLAB_TOKEN_ENV_VARS = ("BENCH_GITLAB_TOKEN",)
 #: The Gitea instance's web host (with optional port, e.g.
 #: ``gitea.kubeagents-system.svc.cluster.local:3000``), API root (optional;
-#: defaults to ``http(s)://<host>/api/v1``), and grading access token.
+#: defaults to ``http(s)://<host>/api/v1``), grading access token, and
+#: agent username (Gitea has no ``[bot]`` login suffix).
 GITEA_HOST_ENV_VAR = "BENCH_GITEA_HOST"
 GITEA_API_ROOT_ENV_VAR = "BENCH_GITEA_API_ROOT"
 GITEA_TOKEN_ENV_VARS = ("BENCH_GITEA_TOKEN",)
+GITEA_AGENT_LOGIN_ENV_VAR = "BENCH_GITEA_AGENT_LOGIN"
 GITEA_API_PATH_SUFFIX = "/api/v1"
+_SCHEME_HTTP = "http"
+_SCHEME_HTTPS = "https"
+_GITEA_ISSUES_SEGMENT = "issues"
+_GITEA_PULLS_SEGMENT = "pulls"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _IN_CLUSTER_HOST_SUFFIXES = (".svc", ".svc.cluster.local")
 _MAX_PORT = 65535
@@ -370,7 +387,7 @@ def gitea_api_root(environ: Mapping[str, str] | None = None) -> str:
     if not raw:
         host = gitea_host(environ)
         hostname = host.split(":", 1)[0]
-        scheme = "http" if _is_local_or_in_cluster_host(hostname) else "https"
+        scheme = _SCHEME_HTTP if _is_local_or_in_cluster_host(hostname) else _SCHEME_HTTPS
         return f"{scheme}://{host}{GITEA_API_PATH_SUFFIX}"
     root = raw.rstrip("/")
     valid = bool(_GITEA_API_ROOT_RE.match(root))
@@ -383,7 +400,7 @@ def gitea_api_root(environ: Mapping[str, str] | None = None) -> str:
         else:
             if port is not None and not (1 <= port <= _MAX_PORT):
                 valid = False
-            if parsed.scheme == "http" and not _is_local_or_in_cluster_host(parsed.hostname or ""):
+            if parsed.scheme == _SCHEME_HTTP and not _is_local_or_in_cluster_host(parsed.hostname or ""):
                 valid = False
     if not valid:
         raise UnknownForge(
@@ -458,6 +475,11 @@ def gitlab_agent_login(environ: Mapping[str, str] | None = None) -> str:
     return (_env(environ).get(GITLAB_AGENT_LOGIN_ENV_VAR) or "").strip()
 
 
+def gitea_agent_login(environ: Mapping[str, str] | None = None) -> str:
+    """The agent's Gitea username from ``BENCH_GITEA_AGENT_LOGIN``, or empty."""
+    return (_env(environ).get(GITEA_AGENT_LOGIN_ENV_VAR) or "").strip()
+
+
 def is_gitlab_token_bot(user: Mapping[str, object]) -> bool:
     """Whether a GitLab user object is an automation: ``bot: true`` where the
     API includes it, else a token bot's username."""
@@ -519,7 +541,7 @@ def issue_refs(
     if forge == FORGE_GITLAB:
         return _refs(_gitlab_url_re(gitlab_host(environ), "issues|work_items"), text)
     if forge == FORGE_GITEA:
-        return _refs(_gitea_url_re(gitea_host(environ), "issues"), text)
+        return _refs(_gitea_url_re(gitea_host(environ), _GITEA_ISSUES_SEGMENT), text)
     return _refs(_github_url_re(github_host(environ), "issues"), text)
 
 
@@ -532,5 +554,5 @@ def proposal_refs(
     if forge == FORGE_GITLAB:
         return _refs(_gitlab_url_re(gitlab_host(environ), "merge_requests"), text)
     if forge == FORGE_GITEA:
-        return _refs(_gitea_url_re(gitea_host(environ), "pulls"), text)
+        return _refs(_gitea_url_re(gitea_host(environ), _GITEA_PULLS_SEGMENT), text)
     return _refs(_github_url_re(github_host(environ), "pull"), text)

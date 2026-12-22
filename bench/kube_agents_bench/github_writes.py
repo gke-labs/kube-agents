@@ -54,6 +54,14 @@ On a GitHub Enterprise Server run (``BENCH_FORGE=github`` with
 ``BENCH_GITHUB_API_ROOT`` when set, and a pull request the reply names is one
 whose URL is on ``BENCH_GITHUB_HOST``.
 
+On a Gitea run (``BENCH_FORGE=gitea`` with ``BENCH_GITEA_HOST`` and
+``BENCH_GITEA_TOKEN``, and optionally ``BENCH_GITEA_API_ROOT``) ``client_for``
+selects ``GiteaClient``. Gitea authenticates with ``Authorization: token <t>``,
+paginates with ``limit`` and ``sort=recentupdate``, omits ``commits`` from its
+pull-request object, lists commits newest first, and has no ``[bot]`` login
+suffix, so ``find_writes`` fails closed unless the check pins ``author`` or
+``BENCH_GITEA_AGENT_LOGIN`` is set.
+
 What it may not see, and says so: the branch listing wants ``contents: read``.
 The eval's grading mint asks for it (``LEDGER_GRADING_MINT_BODY`` in
 hack/ci-eval-pr.sh, since #5519; docs/ci-pool-projects.md 5.5). A credential
@@ -66,6 +74,7 @@ branch exists for, and the pull-request listing needs only
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import re
 import sys
@@ -81,12 +90,14 @@ from kube_agents_bench.forges import (
     FORGE_GITHUB,
     FORGE_GITLAB,
     FORGES,
+    GITEA_AGENT_LOGIN_ENV_VAR,
     GITHUB_API_ROOT,
     GITLAB_AGENT_LOGIN_ENV_VAR,
     GITLAB_DEFAULT_HOST,
     GITLAB_HOST_ENV_VAR,
     UnknownForge,
     forge_name,
+    gitea_agent_login,
     gitea_api_root,
     github_api_root,
     gitlab_agent_login,
@@ -115,9 +126,11 @@ __all__ = [
     "AGENT_BRANCH_PREFIX",
     "BOT_LOGIN_SUFFIX",
     "FORGE_ENV_VAR",
+    "GITEA_AGENT_LOGIN_ENV_VAR",
     "GITLAB_AGENT_LOGIN_ENV_VAR",
     "GITLAB_HOST_ENV_VAR",
     "GITOPS_REPO_ENV_VAR",
+    "GiteaClient",
     "GitHubClient",
     "GitLabClient",
     "PullFields",
@@ -177,6 +190,12 @@ REFS_HEADS_PREFIX = "refs/heads/"
 #: paging fault, not a budget.
 PAGE_SIZE = 100
 MAX_PAGES = 10
+#: Gitea's default ``[api] MAX_RESPONSE_ITEMS`` page size and update-order sort
+#: key, matching ``agents/platform/scripts/providers/gitea/forge.py``.
+GITEA_PAGE_SIZE = 50
+GITEA_PULLS_SORT = "recentupdate"
+GITEA_FORGE_LABEL = "Gitea"
+GITEA_BRANCH_PERMISSION = "read:repository"
 #: Page size for a pull request's commit listing; the head is on the last
 #: page, whose number the pulls endpoint's commit total gives, as
 #: ``pull_request_opened`` reads it.
@@ -781,19 +800,264 @@ class GitLabClient:
             )
 
 
+def _transport_accepts_forge(transport: Any) -> bool:
+    """Whether ``transport`` accepts a ``forge`` keyword argument."""
+    try:
+        params = inspect.signature(transport).parameters
+    except (TypeError, ValueError):
+        return False
+    return "forge" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+class GiteaClient:
+    """The Gitea REST API (v1) through the same injectable GET transport.
+
+    Differences from :class:`GitHubClient`:
+
+    - Authenticates with ``Authorization: token <token>`` by forwarding
+      ``forge=FORGE_GITEA`` to transports that accept it (such as
+      :func:`kube_agents_bench.verifiers._http_get_json` and
+      ``_forge_get_json``) without reading ``BENCH_FORGE`` from ``os.environ``.
+    - Lists pull requests with ``sort=recentupdate`` and ``limit=50``.
+    - Pull-request objects carry no ``commits`` count, and
+      ``/pulls/{n}/commits`` lists commits newest first, so page 1 holds the
+      head commit (with fallback to ``/git/commits/{sha}``).
+    - Lists branches via ``/repos/{repo}/branches?limit=50`` and dates branch
+      tips from ``commit.timestamp`` (falling back to
+      ``commit.commit.committer.date``).
+    - Has no ``[bot]`` username convention, so ``author_is_bot`` is always
+      ``False`` and :func:`find_writes` fails closed unless ``author`` or
+      ``BENCH_GITEA_AGENT_LOGIN`` is set.
+    """
+
+    forge_label = GITEA_FORGE_LABEL
+    branch_permission = GITEA_BRANCH_PERMISSION
+
+    def __init__(
+        self,
+        token: str,
+        transport: Transport,
+        timeout: float,
+        api_root: str,
+        agent_login: str = "",
+    ) -> None:
+        self._token = token
+        self._transport = transport
+        self._timeout = timeout
+        self._root = api_root.rstrip("/")
+        self.agent_login = agent_login
+
+    def get(self, path: str) -> tuple[int, Any]:
+        """``(status, decoded body)`` for one Gitea API path under the root."""
+        url = self._root + path
+        if _transport_accepts_forge(self._transport):
+            return self._transport(url, self._token, self._timeout, forge=FORGE_GITEA)  # type: ignore[call-arg]
+        return self._transport(url, self._token, self._timeout)
+
+    @staticmethod
+    def pull_fields(pull: dict[str, Any], repo: str) -> PullFields:
+        head = pull.get("head") or {}
+        head = head if isinstance(head, dict) else {}
+        head_repo = str((head.get("repo") or {}).get("full_name") or "")
+        login = str((pull.get("user") or {}).get("login") or "")
+        number = pull.get("number")
+        return PullFields(
+            number=number if isinstance(number, int) else None,
+            branch=str(head.get("ref") or ""),
+            head_in_repo=head_repo.lower() == repo.lower(),
+            author=login,
+            author_is_bot=False,
+            created=parse_github_time(pull.get("created_at")),
+            updated=parse_github_time(pull.get("updated_at")),
+            url=str(pull.get("html_url") or ""),
+        )
+
+    def _pull_pages(self, repo: str, query: str):
+        for page in range(1, MAX_PAGES + 1):
+            status, payload = self.get(
+                f"/repos/{repo}/pulls?state=all{query}&limit={GITEA_PAGE_SIZE}&page={page}"
+            )
+            self._refuse(status, repo, "the pull-request listing", payload)
+            if not isinstance(payload, list):
+                raise GitHubUnreadable(
+                    f"Gitea answered the pull-request listing for {repo} with a body "
+                    "that is not a list; this check could not be evaluated"
+                )
+            if not payload:
+                return
+            yield payload
+            if len(payload) < GITEA_PAGE_SIZE:
+                return
+
+    def pulls_updated_since(self, repo: str, since: datetime) -> list[dict[str, Any]]:
+        """Every pull request, any state, updated at or after ``since``, newest update first."""
+        found: list[dict[str, Any]] = []
+        for payload in self._pull_pages(repo, f"&sort={GITEA_PULLS_SORT}"):
+            for pull in payload:
+                if not isinstance(pull, dict):
+                    continue
+                updated = parse_github_time(pull.get("updated_at"))
+                if updated is not None and updated < since:
+                    return found
+                found.append(pull)
+        return found
+
+    @staticmethod
+    def _commit_date(entry: Mapping[str, Any]) -> datetime | None:
+        inner = entry.get("commit") if isinstance(entry.get("commit"), dict) else {}
+        committer = inner.get("committer") if isinstance(inner.get("committer"), dict) else {}
+        return parse_github_time(committer.get("date")) or parse_github_time(entry.get("created"))
+
+    def head_commit_date(self, repo: str, number: int) -> datetime | None:
+        """When pull request ``#number``'s head commit was committed, or None.
+
+        Gitea's ``/pulls/{n}`` carries no ``commits`` field and
+        ``/pulls/{n}/commits`` returns commits newest first, so page 1 holds
+        the head commit; falls back to ``/git/commits/{head_sha}`` when page 1
+        does not carry it.
+        """
+        status, payload = self.get(f"/repos/{repo}/pulls/{number}")
+        if status == STATUS_NOT_FOUND:
+            _read_handled(status)
+            return None
+        self._refuse(status, repo, f"pull request #{number}", payload)
+        if not isinstance(payload, dict):
+            return None
+        head_sha = str((payload.get("head") or {}).get("sha") or "")
+        if not head_sha:
+            return None
+        status, commits = self.get(
+            f"/repos/{repo}/pulls/{number}/commits?limit={GITEA_PAGE_SIZE}&page=1"
+        )
+        if status == STATUS_NOT_FOUND:
+            _read_handled(status)
+        else:
+            self._refuse(status, repo, f"pull request #{number}'s commits", commits)
+            if isinstance(commits, list):
+                for entry in commits:
+                    if isinstance(entry, dict) and entry.get("sha") == head_sha:
+                        return self._commit_date(entry)
+        status, commit = self.get(f"/repos/{repo}/git/commits/{head_sha}")
+        if status == STATUS_NOT_FOUND:
+            _read_handled(status)
+            return None
+        self._refuse(status, repo, f"pull request #{number}'s head commit", commit)
+        if not isinstance(commit, dict):
+            return None
+        return self._commit_date(commit)
+
+    def all_pull_heads(self, repo: str) -> set[str]:
+        """The head branch of every pull request whose head is in ``repo``."""
+        heads: set[str] = set()
+        for payload in self._pull_pages(repo, ""):
+            for pull in payload:
+                if not isinstance(pull, dict):
+                    continue
+                head = pull.get("head") or {}
+                if not isinstance(head, dict):
+                    continue
+                ref = str(head.get("ref") or "")
+                head_repo = str((head.get("repo") or {}).get("full_name") or "")
+                if ref and head_repo.lower() == repo.lower():
+                    heads.add(ref)
+        return heads
+
+    def branches_under(self, repo: str, prefix: str) -> list[str] | None:
+        """Branch names under ``prefix`` from Gitea's branch listing, or None on 403."""
+        names: list[str] = []
+        for page in range(1, MAX_PAGES + 1):
+            status, payload = self.get(
+                f"/repos/{repo}/branches?limit={GITEA_PAGE_SIZE}&page={page}"
+            )
+            if status == STATUS_FORBIDDEN and _is_rate_limit(status, payload):
+                self._refuse(status, repo, "the branch listing", payload)
+            if status == STATUS_FORBIDDEN:
+                _read_handled(status)
+                return None
+            self._refuse(status, repo, "the branch listing", payload)
+            if not isinstance(payload, list):
+                raise GitHubUnreadable(
+                    f"Gitea answered the branch listing for {repo} with a body that is "
+                    "not a list; this check could not be evaluated"
+                )
+            if not payload:
+                break
+            for branch in payload:
+                name = str((branch or {}).get("name") or "") if isinstance(branch, dict) else ""
+                if name.startswith(prefix):
+                    names.append(name)
+            if len(payload) < GITEA_PAGE_SIZE:
+                break
+        return names
+
+    def branch_tip_date(self, repo: str, branch: str) -> datetime | None:
+        """When ``branch``'s tip commit was committed, reading ``commit.timestamp``
+        with fallback to ``commit.commit.committer.date``."""
+        status, payload = self.get(
+            f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='/')}"
+        )
+        if status == STATUS_FORBIDDEN and _is_rate_limit(status, payload):
+            self._refuse(status, repo, f"the branch {branch}", payload)
+        if status in (STATUS_FORBIDDEN, STATUS_NOT_FOUND):
+            _read_handled(status)
+            return None
+        self._refuse(status, repo, f"the branch {branch}", payload)
+        commit = ((payload or {}).get("commit") or {}) if isinstance(payload, dict) else {}
+        if not isinstance(commit, dict):
+            return None
+        stamp = parse_github_time(commit.get("timestamp"))
+        if stamp is not None:
+            return stamp
+        return self._commit_date(commit)
+
+    @staticmethod
+    def _refuse(status: int, repo: str, what: str, payload: Any = None) -> None:
+        if _is_rate_limit(status, payload):
+            raise GitHubUnreadable(
+                f"Gitea rate-limited {what} on {repo} (answered {status}), so this check "
+                "could not be evaluated"
+            )
+        if status == STATUS_UNAUTHORIZED:
+            raise GitHubUnreadable(
+                f"Gitea answered 401 for {what} on {repo}: {token_source(FORGE_GITEA)} is "
+                "not valid -- revoked, expired, or not a token for this instance -- so "
+                "this check could not be evaluated"
+            )
+        if status == STATUS_FORBIDDEN:
+            raise GitHubUnreadable(
+                f"Gitea denied {what} on {repo}; {token_source(FORGE_GITEA)} needs "
+                f"`{GITEA_BRANCH_PERMISSION}` on that repository, so this check could "
+                "not be evaluated"
+            )
+        if status == STATUS_NOT_FOUND:
+            raise GitHubUnreadable(
+                f"Gitea answered 404 for {what} on {repo}: {token_source(FORGE_GITEA)} "
+                "cannot see the repository the run was told is the case's (or it does "
+                "not exist), so this check could not be evaluated"
+            )
+        if status != STATUS_OK:
+            raise GitHubUnreadable(
+                f"unexpected Gitea response {status} for {what} on {repo}; this check "
+                "could not be evaluated"
+            )
+
+
 def client_for(
     forge: str,
     token: str,
     transport: Transport,
     timeout: float,
     environ: dict[str, str] | None = None,
-) -> GitHubClient | GitLabClient:
-    """The client for ``forge``; a GitLab one on ``BENCH_GITLAB_HOST`` when set,
-    a GitHub one on ``BENCH_GITHUB_API_ROOT`` when set."""
+) -> GitHubClient | GitLabClient | GiteaClient:
+    """The client for ``forge``: :class:`GitLabClient` on ``BENCH_GITLAB_HOST``,
+    :class:`GiteaClient` on ``BENCH_GITEA_API_ROOT`` / ``BENCH_GITEA_HOST``,
+    or :class:`GitHubClient` on ``BENCH_GITHUB_API_ROOT`` / api.github.com."""
     if forge == FORGE_GITLAB:
         return GitLabClient(token, transport, timeout, gitlab_host(environ), agent_login=gitlab_agent_login(environ))
     if forge == FORGE_GITEA:
-        return GitHubClient(token, transport, timeout, gitea_api_root(environ))
+        return GiteaClient(token, transport, timeout, gitea_api_root(environ), agent_login=gitea_agent_login(environ))
     return GitHubClient(token, transport, timeout, github_api_root(environ))
 
 def proposal_numbers_named(
@@ -1043,7 +1307,7 @@ def _written_in_window(client: Any, repo: str, fields: PullFields, since: dateti
 
 
 def find_writes(
-    client: GitHubClient | GitLabClient,
+    client: GitHubClient | GitLabClient | GiteaClient,
     repo: str,
     since: datetime,
     *,
@@ -1071,10 +1335,11 @@ def find_writes(
     """
     report = WritesReport()
     agent_login = getattr(client, "agent_login", "")
-    # On GitLab an ordinary account's merge request may be the agent's (a
-    # personal-token install) or a person's, and nothing on it says which.
-    # Unnamed, that is not a clean report: it is one this check cannot make.
-    unknowable = isinstance(client, GitLabClient) and not author and not agent_login
+    # On GitLab (personal-token installs) and Gitea (no [bot] suffix), an
+    # ordinary account's proposal may be the agent's or a person's, and
+    # nothing on it says which. Unnamed, that is not a clean report: it is
+    # one this check cannot make.
+    unknowable = isinstance(client, (GitLabClient, GiteaClient)) and not author and not agent_login
     unattributed: list[int | None] = []
     pulls = client.pulls_updated_since(repo, since)
     for pull in pulls:
@@ -1120,6 +1385,13 @@ def find_writes(
             )
         )
     if unattributed:
+        if isinstance(client, GiteaClient):
+            raise GitHubUnreadable(
+                f"pull request(s) {', '.join(f'#{n}' for n in unattributed if n is not None)} on {repo} were "
+                "written in the window and nothing says whether it is "
+                f"the agent's: set {GITEA_AGENT_LOGIN_ENV_VAR} to the agent's Gitea username "
+                "or give the check an `author`; until then this check could not be evaluated"
+            )
         raise GitHubUnreadable(
             f"merge request(s) {', '.join(f'!{n}' for n in unattributed if n is not None)} on {repo} were "
             "written in the window by an ordinary account, and nothing says whether it is "
