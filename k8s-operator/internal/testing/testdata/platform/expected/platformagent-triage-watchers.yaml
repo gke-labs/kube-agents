@@ -3438,7 +3438,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "2a76dc8dacb09c1b",
+      "version": "e3d2bb9626293f55",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3702,7 +3702,8 @@ data:
               "$JS.ACK.TASKS.>",
               "$JS.FC.>",
               "_INBOX.gateway.>",
-              "a2a.console.reply.>"
+              "a2a.console.reply.>",
+              "a2a.trigger.triage.submit"
             ],
             "subscribe": [
               "a2a.tasks.*.*.events",
@@ -3781,7 +3782,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 2a76dc8dacb09c1b
+    kubeagents.x-k8s.io/a2a-authmap-version: e3d2bb9626293f55
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4458,7 +4459,8 @@ stringData:
                   "$JS.ACK.TASKS.>",
                   "$JS.FC.>",
                   "_INBOX.gateway.>",
-                  "a2a.console.reply.>"
+                  "a2a.console.reply.>",
+                  "a2a.trigger.triage.submit"
                 ]
                 deny = [
                   "$JS.API.*.*.KV_cap",
