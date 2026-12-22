@@ -10,9 +10,7 @@
 // whose lease expires or whose deadline passes ends in a terminal failure
 // and is never run again. When a task whose broker credential carries a
 // permit ends, it publishes that credential's end on
-// lib.TaskCredentialEndSubject, heartbeats there, and holds back offering
-// permit tasks until the revocation process can vouch for their
-// credentials (task_end.go).
+// lib.TaskCredentialEndSubject, and heartbeats there (task_end.go).
 //
 // The wire shapes and the install config are #3655's interface contract
 // (lib/dispatch.go, from PR 2); the reason codes and the terminal notice

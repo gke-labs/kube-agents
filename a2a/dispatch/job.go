@@ -195,42 +195,11 @@ func (d *Dispatcher) runJob(ctx context.Context, log *slog.Logger, del lib.Deliv
 		// Not the worker's failure: the submission stays queued, and the
 		// next pass finds this Job by its task.
 		return lib.LeaseRecord{}, "", false, fmt.Errorf("the offer to the task's Job worker %s was not sent", pod)
-	case offerPermitHeld:
-		// Held before the offer: the Job's pod never heard one and still
-		// waits, so the Job stays, and the next pass finds it by its task.
-		return lib.LeaseRecord{}, "", false, fmt.Errorf("the task's Job worker %s was not offered the task: %w", pod, errPermitHeld)
-	case offerPermitHeldAccepted:
-		// Held at the mint, after the pod accepted: it was told to drop
-		// the task, and a Job's pod ends on that, so its Job never takes
-		// the task again. The Job goes and the submission stays queued,
-		// not failed: the next pass launches the task a new one. A pass
-		// while the old Job is still being deleted is requeued too, and so
-		// is one that finds it finished because the delete failed: Launch
-		// refuses the first and replaces the second (ErrJobTerminating).
-		d.deleteHeldJob(ctx, log, h)
-		return lib.LeaseRecord{}, "", false, fmt.Errorf("the task's Job worker %s accepted, and was told to drop the task: %w", pod, errPermitHeld)
 	}
 	if taken != offerTaken {
 		return noWorker(fmt.Sprintf("the task's Job worker %s did not take the task", pod))
 	}
 	return rec, key, false, nil
-}
-
-// heldJobDeleteTimeout bounds deleteHeldJob's delete.
-const heldJobDeleteTimeout = 10 * time.Second
-
-// deleteHeldJob deletes the Job of a task held at its mint after its pod
-// accepted (runJob), on a context shutdown doesn't cancel, bounded by
-// heldJobDeleteTimeout: the pod ends on the abandon, and its Job, left
-// behind, would be found finished. Launch replaces a finished Job it finds
-// anyway (replaceFinished), so a delete that still fails costs a pass, not
-// the task.
-func (d *Dispatcher) deleteHeldJob(ctx context.Context, log *slog.Logger, h *holding) {
-	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heldJobDeleteTimeout)
-	defer cancel()
-	if err := d.jobs.Delete(dctx, h.profile, h.tier, h.kind, h.taskID); err != nil {
-		log.Warn("delete the held task's Job; the next Launch replaces it", "err", err)
-	}
 }
 
 // endJob deletes an unattended task's Job once the task is over. hold

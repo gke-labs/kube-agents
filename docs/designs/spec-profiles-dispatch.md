@@ -503,11 +503,8 @@ leave open:
   never carries either, and renewals mint nothing. A pod with no UID in the pool isn't
   offered the task. When a permit-carrying task's Job is ended, the dispatcher publishes the
   end of its `proxyToken` on `credential.task.end` for the broker's revocation process, and it
-  heartbeats on that subject. It doesn't offer a permit-carrying task (it waits as
-  `permit-hold`) until `taskcred.Skew` plus 5s past its first confirmed heartbeat, and again
-  during and after a heartbeat silence longer than the stale bound. A long hold is logged at
-  Warn and counted on the health line (`permitHeld`). The payload spec's credential section
-  has the subject and the check. The credentials are minted on the accept, before the lease is recorded.
+  heartbeats on that subject. The payload spec's credential section has the subject and the
+  check. The credentials are minted on the accept, before the lease is recorded.
   If the pod's UID changed since the offer, or the mint fails, the offer is withdrawn as a
   declined one is, and the task is offered again. With the variable unset, confirms carry neither, a worker runs no
   task for such a confirm (the task fails `lease-expired`), and the dispatcher warns at startup. A file that is set but can't be read

@@ -56,14 +56,11 @@ type KubeJobs struct {
 	// Job's pod to. Pod refuses a Job Launch didn't check.
 	mu       sync.Mutex
 	launched map[string]string
-	// replaced counts, by name, the finished Jobs Launch deleted to make
-	// way for a new one (replaceFinished); Delete clears it.
-	replaced map[string]int
 }
 
 // NewKubeJobs returns a JobRunner reading the current config from config.
 func NewKubeJobs(kube kubernetes.Interface, config func() lib.DispatchConfig) *KubeJobs {
-	k := &KubeJobs{kube: kube, config: config, launched: map[string]string{}, replaced: map[string]int{}}
+	k := &KubeJobs{kube: kube, config: config, launched: map[string]string{}}
 	k.getTemplate = k.getJobTemplate
 	return k
 }
@@ -216,11 +213,6 @@ func (k *KubeJobs) forget(name string) {
 // ErrJobRefusedByPolicy marks a Launch the dispatcher Job admission policy
 // refused: the Job, built from the operator's template, didn't match the
 // policy's copy of it.
-// ErrJobTerminating marks a Launch that found the task's Job still being
-// deleted: not adopted, and no failure. The task stays queued until the Job
-// is gone.
-var ErrJobTerminating = errors.New("the task's Job is still being deleted")
-
 var ErrJobRefusedByPolicy = errors.New("the dispatcher Job admission policy refused the Job")
 
 // jobPolicyName is the dispatcher Job admission policy's name, as its
@@ -259,20 +251,9 @@ func (k *KubeJobs) Launch(ctx context.Context, profile, tier, kind, taskID strin
 		if err != nil {
 			return time.Time{}, fmt.Errorf("read the task's existing Job: %w", err)
 		}
-		// A Job being deleted (its pod ended and the dispatcher deleted it, as
-		// runJob does for a pod told to drop a held permit task) is never
-		// adopted: Pod would read it as failed and the task would fail
-		// no-worker. Until it is gone the submission stays queued, and a
-		// later pass creates the task a new one.
-		if found.DeletionTimestamp != nil {
-			return time.Time{}, fmt.Errorf("%w: %s", ErrJobTerminating, job.Name)
-		}
 		// Found by name only: adopted only if it is the Job this task's
 		// would be, so no permit is minted for a pod someone else shaped.
 		if err := ourJob(found, profile, tier, kind, taskID, job.Spec.Template.Spec.ServiceAccountName); err != nil {
-			return time.Time{}, err
-		}
-		if replaced, err := k.replaceFinished(ctx, found); err != nil || replaced {
 			return time.Time{}, err
 		}
 		k.remember(job.Name, job.Spec.Template.Spec.ServiceAccountName)
@@ -281,71 +262,6 @@ func (k *KubeJobs) Launch(ctx context.Context, profile, tier, kind, taskID strin
 		return time.Time{}, fmt.Errorf("%w: %v", ErrJobRefusedByPolicy, err)
 	}
 	return time.Time{}, err
-}
-
-// maxFinishedJobReplacements is how many finished Jobs Launch replaces for
-// one task (replaceFinished) before it adopts the next as it did before: a
-// pod that keeps ending cleanly with no task then fails the task no-worker
-// rather than churning Jobs until the submission's queue timeout.
-const maxFinishedJobReplacements = 3
-
-// replaceFinished deletes found, the task's Job, when it finished cleanly
-// (the Job complete, or its pod succeeded), and reports a replacement as
-// ErrJobTerminating: the submission stays queued, and a later Launch creates
-// a new Job. Launch runs only for a task with no lease record (handle reads
-// it first, and a recorded task is adopted, never launched), so a Job found
-// here never ran a confirmed task: a worker that ends with no error and no
-// task dropped an offer it was never confirmed on, as a Job's pod does when
-// the dispatcher withdraws one (a permit held at its mint, a stop) and, for
-// that one, couldn't then delete the Job (runJob). Read as failed (Pod),
-// that Job would fail the task no-worker for the dispatcher's own
-// withdrawal. A Job that failed is no such case (its pod crashed, or was
-// evicted): it is left to Pod, and the task fails no-worker, counted by the
-// breaker, as before. Past maxFinishedJobReplacements for one task a
-// finished Job is adopted too.
-func (k *KubeJobs) replaceFinished(ctx context.Context, found *batchv1.Job) (bool, error) {
-	finished, err := k.finishedCleanly(ctx, found)
-	if err != nil || !finished {
-		return false, err
-	}
-	k.mu.Lock()
-	if k.replaced[found.Name] >= maxFinishedJobReplacements {
-		k.mu.Unlock()
-		return false, nil
-	}
-	k.replaced[found.Name]++
-	k.mu.Unlock()
-	k.forget(found.Name)
-	// Preconditioned on the UID read, so a Job made since under the name
-	// is never the one deleted.
-	err = k.kube.BatchV1().Jobs(found.Namespace).Delete(ctx, found.Name, metav1.DeleteOptions{
-		PropagationPolicy: ptr.To(metav1.DeletePropagationBackground),
-		Preconditions:     &metav1.Preconditions{UID: ptr.To(found.UID)},
-	})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return true, fmt.Errorf("%w: %s finished with no task confirmed, and its delete failed: %v", ErrJobTerminating, found.Name, err)
-	}
-	return true, fmt.Errorf("%w: %s finished with no task confirmed, and was deleted", ErrJobTerminating, found.Name)
-}
-
-// finishedCleanly is whether job completed, or its own pod succeeded (the
-// Job controller may not have marked the Job yet).
-func (k *KubeJobs) finishedCleanly(ctx context.Context, job *batchv1.Job) (bool, error) {
-	for _, c := range job.Status.Conditions {
-		if (c.Type == batchv1.JobComplete || c.Type == batchv1.JobSuccessCriteriaMet) && c.Status == corev1.ConditionTrue {
-			return true, nil
-		}
-	}
-	pods, err := k.kube.CoreV1().Pods(job.Namespace).List(ctx, metav1.ListOptions{LabelSelector: jobNameLabel + "=" + job.Name})
-	if err != nil {
-		return false, fmt.Errorf("list the task's existing Job's pods: %w", err)
-	}
-	for i := range pods.Items {
-		if p := &pods.Items[i]; metav1.IsControlledBy(p, job) && p.Status.Phase == corev1.PodSucceeded {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // buildJob is the task's Job from cfg and prof's template. The template is
@@ -451,9 +367,6 @@ func (k *KubeJobs) Delete(ctx context.Context, profile, tier, kind, taskID strin
 	}
 	jobs := k.kube.BatchV1().Jobs(k.config().ProfileNamespace)
 	k.forget(JobName(profile, tier, kind, taskID))
-	k.mu.Lock()
-	delete(k.replaced, JobName(profile, tier, kind, taskID))
-	k.mu.Unlock()
 	err := jobs.Delete(ctx, JobName(profile, tier, kind, taskID),
 		metav1.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationBackground)})
 	if err != nil && !apierrors.IsNotFound(err) {
