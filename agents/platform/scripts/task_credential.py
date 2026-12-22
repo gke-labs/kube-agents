@@ -788,8 +788,8 @@ def verify(
     if claims.target is not None and claims.target.is_project and claims.permits:
         raise TaskCredentialError("task credential with a project target may not carry permits")
     # Only three shapes omit the target, taskcred's ReportOnly, ClaimsOnly and
-    # RepoReadOnly: a report credential (an unattended task that a trigger
-    # started), a claims-only one (a requester, interactive, and nothing else,
+    # RepoReadOnly: a report credential (an unattended task that a builtin
+    # trigger started), a claims-only one (a requester, interactive, and nothing else,
     # at any tier but REPORT_TIER) and a repository-read one (repo_read, no
     # permit, trigger, interactive or run claim, at any tier but REPORT_TIER).
     # The properties state each shape whole, so this check stands without
@@ -797,7 +797,7 @@ def verify(
     # target is refused as before.
     if claims.target is None and not claims.report_only and not claims.claims_only and not claims.repo_read_only:
         raise TaskCredentialError(
-            "task credential names no target; only an unattended task started by a trigger, "
+            "task credential names no target; only an unattended task started by a builtin trigger, "
             "an interactive one naming its requester and nothing else, or a repository-read one may omit it"
         )
     return claims

@@ -586,7 +586,7 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //     AudienceCredentialProxy; permits, when present, is a non-empty list of
 //     known permits, none twice; and an AudienceCredentialProxy credential
 //     with no target must be a report credential (ReportOnly: tier
-//     ReportTier and a trigger), a claims-only one (ClaimsOnly: a
+//     ReportTier and a builtin trigger), a claims-only one (ClaimsOnly: a
 //     requester and interactive, no permit, trigger or scheduled run, at
 //     any other tier) or a repository-read one (RepoReadOnly).
 //   - PermitVCSUnattendedWrite needs a builtin schedule/<name> trigger that
@@ -820,7 +820,7 @@ func (c Claims) validate() error {
 	// repository-read credential. The Python verifier's rule, held here too
 	// so Mint never makes a shape the broker refuses (#5619, #5624, #8290).
 	if c.Audience == AudienceCredentialProxy && c.Target == nil && !c.ReportOnly() && !c.ClaimsOnly() && !c.RepoReadOnly() {
-		return fmt.Errorf("a %q task credential names no target; only a %q task started by a trigger, an interactive one naming its requester and nothing else, or a repository-read one may omit it", AudienceCredentialProxy, ReportTier)
+		return fmt.Errorf("a %q task credential names no target; only a %q task started by a builtin trigger, an interactive one naming its requester and nothing else, or a repository-read one may omit it", AudienceCredentialProxy, ReportTier)
 	}
 	return nil
 }
