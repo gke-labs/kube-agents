@@ -1136,7 +1136,7 @@ that credential's life.
 So that a credential minted just after a dispatcher restart isn't caught by that rule, the
 dispatcher doesn't offer a task whose credential would carry a permit until `taskcred.Skew` plus 5
 seconds after its first confirmed heartbeat, and again after a heartbeat silence longer than the
-stale bound, and during one. Tasks without a permit aren't held. The broker doesn't call the task
+stale bound, and during one ([permit-hold.md](permit-hold.md)). Tasks without a permit aren't held. The broker doesn't call the task
 check yet; the follow-up that enforces it does, behind `A2A_TASK_REVOCATIONS=1`.
 
 **Session tools.** A task submitted to a session pod may carry
