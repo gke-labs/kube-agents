@@ -123,8 +123,96 @@ class TestBlockerCheck(unittest.TestCase):
         self.assertEqual(report.status, ab.STATUS_BLOCKED)
         self.assertEqual(
             report.summary,
-            "Won't merge on its own: main needs 2 approvals (bypass configured); auto-merge disabled",
+            "Won't merge on its own: main needs 2 approvals (bypass configured)",
         )
+        self.assertEqual(report.blockers, ("main needs 2 approvals (bypass configured)",))
+        self.assertEqual(report.warnings, (ab.AUTOMERGE_SETTING_NOTE,))
+        self.assertIn(f"(Also: {ab.AUTOMERGE_SETTING_NOTE}.)", report.pr_note)
+
+    def test_disabled_automerge_is_a_note_where_a_workflow_merges(self):
+        self._add_workflow()
+        ans = _protection_answer(allow_auto_merge=False)
+        report = ab.check(self.tree, "main", lambda verb, payload: ans)
+        self.assertEqual(report.status, ab.STATUS_CLEAR)
+        self.assertEqual(report.blockers, ())
+        self.assertEqual(report.summary, "")
+        self.assertEqual(report.warnings, (ab.AUTOMERGE_SETTING_NOTE,))
+        self.assertEqual(
+            report.pr_note,
+            f"**Unattended merge check:** {ab.AUTOMERGE_SETTING_NOTE}. See [automation rules setup]({ab.SETUP_DOC_URL}).",
+        )
+
+    def test_disabled_automerge_stays_a_blocker_without_a_workflow(self):
+        ans = _protection_answer(allow_auto_merge=False)
+        report = ab.check(self.tree, "main", lambda verb, payload: ans)
+        self.assertEqual(report.status, ab.STATUS_BLOCKED)
+        self.assertEqual(report.blockers, ("auto-merge disabled", "no workflow for kube-agents:auto-merge"))
+        self.assertEqual(
+            report.summary,
+            "Won't merge on its own: auto-merge disabled; no workflow for kube-agents:auto-merge",
+        )
+        self.assertEqual(report.warnings, ())
+
+    def test_disabled_automerge_stays_a_blocker_where_the_workflow_uses_the_forge_setting(self):
+        wf = self.tree / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        ans = _protection_answer(allow_auto_merge=False)
+        for body in (
+            'run: if [[ $LABEL == "kube-agents:auto-merge" ]]; then gh pr merge --auto --squash "$PR"; fi\n',
+            "if: github.event.label.name == 'kube-agents:auto-merge'\nrun: gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'\n",
+            "if: github.event.label.name == 'kube-agents:auto-merge'\nuses: peter-evans/enable-pull-request-automerge@v3\n",
+        ):
+            with self.subTest(body=body):
+                (wf / "merge.yml").write_text(body)
+                self.assertTrue(ab.uses_forge_automerge(self.tree))
+                report = ab.check(self.tree, "main", lambda verb, payload: ans)
+                self.assertEqual(report.status, ab.STATUS_BLOCKED)
+                self.assertEqual(report.summary, "Won't merge on its own: auto-merge disabled")
+                self.assertEqual(report.warnings, ())
+
+    def test_forge_automerge_use_in_another_workflow_file_keeps_the_blocker(self):
+        wf = self.tree / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        # The labelled workflow hands the merge to a second file, which uses the forge's auto-merge.
+        (wf / "gate.yml").write_text(
+            "if: github.event.label.name == 'kube-agents:auto-merge'\nuses: ./.github/workflows/do-merge.yml\n"
+        )
+        (wf / "do-merge.yml").write_text('run: gh pr merge "$PR" --squash --auto\n')
+        self.assertTrue(ab.uses_forge_automerge(self.tree))
+        ans = _protection_answer(allow_auto_merge=False)
+        report = ab.check(self.tree, "main", lambda verb, payload: ans)
+        self.assertEqual(report.status, ab.STATUS_BLOCKED)
+        self.assertEqual(report.summary, "Won't merge on its own: auto-merge disabled")
+
+    def test_forge_automerge_use_ignores_comments_and_look_alike_flags(self):
+        wf = self.tree / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        (wf / "merge.yml").write_text(
+            "if: github.event.label.name == 'kube-agents:auto-merge'\n"
+            "# run: gh pr merge --auto\n"
+            "run: terraform apply --auto-approve && git pull --rebase --autostash\n"
+            'run: gh api -X PUT "repos/$REPO/pulls/$PR/merge"\n'
+        )
+        self.assertFalse(ab.uses_forge_automerge(self.tree))
+        ans = _protection_answer(allow_auto_merge=False)
+        report = ab.check(self.tree, "main", lambda verb, payload: ans)
+        self.assertEqual(report.status, ab.STATUS_CLEAR)
+        self.assertEqual(report.warnings, (ab.AUTOMERGE_SETTING_NOTE,))
+
+    def test_disabled_automerge_note_stays_out_of_the_unreadable_summary(self):
+        self._add_workflow()
+        ans = _protection_answer(status="unreadable", reason="HTTP 403", allow_auto_merge=False)
+        report = ab.check(self.tree, "main", lambda verb, payload: ans)
+        self.assertEqual(report.status, ab.STATUS_UNREADABLE)
+        self.assertEqual(
+            report.summary,
+            "Could not verify unattended merge: branch protection unreadable on main (missing admin read access)",
+        )
+        self.assertEqual(
+            report.warnings,
+            ("branch protection unreadable on main (missing admin read access)", ab.AUTOMERGE_SETTING_NOTE),
+        )
+        self.assertIn(f"(Also: {ab.AUTOMERGE_SETTING_NOTE}.)", report.pr_note)
 
     def test_three_blockers_with_bypass_stay_within_slack_home_line_limit(self):
         ans = _protection_answer(status="ok", approvals=1, codeowners=True, bypass=True, allow_auto_merge=False)
