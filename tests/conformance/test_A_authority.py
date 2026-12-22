@@ -453,8 +453,8 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             "authentication of any kind",
         )
 
-    def test_A3_the_findings_key_opens_the_findings_routes_alone(self) -> None:
-        """The findings key reaches no route but the ten under /v1/findings.
+    def test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone(self) -> None:
+        """The findings key reaches no route but the ten under /v1/findings, and the events key only GET /v1/events.
 
         The findings key is the key the planned findings listener in
         agent-api-auth is to forward with (#6669). A path check in front of it
@@ -462,6 +462,10 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         routes alone, so a request to any other route, the autonomy dial's two
         included (`GET /v1/board` returns the admin list, `POST
         /v1/board/actions` moves the dial), is refused by the key itself.
+
+        The events key, the listener's second key, has one route of its own,
+        `GET /v1/events`, whose check (`verify_events_key`) takes that key and
+        no other: not the session-KV key, not the findings key.
 
         Read from the route declarations: each route is one decorator line on
         the app, so the check each one names is the check it has. A route
@@ -488,6 +492,8 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             with self.subTest(route=" ".join(route)):
                 if route in findings:
                     self.assertEqual(checks[route], "verify_findings_key")
+                elif route == ("get", "/v1/events"):
+                    self.assertEqual(checks[route], "verify_events_key")
                 elif route == ("get", "/healthz"):
                     self.assertEqual(checks[route], "")
                 else:
@@ -500,9 +506,17 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertIn("verify_api_key(authorization, x_api_key)", check)
         self.assertIn("_is_findings_key(authorization, x_api_key)", check)
         self.assertIn("findings_key.matches(_presented_api_key(authorization, x_api_key), _expected_api_key())", source)
+        self.assertEqual([route for route, check in checks.items() if check == "verify_events_key"], [("get", "/v1/events")])
+        # The events check does not run the session-KV check, which would admit
+        # that key; it refuses an unset key itself, then compares the events key.
+        events_check = source.split("def verify_events_key(", 1)[1].split("\ndef ", 1)[0]
+        self.assertNotIn("verify_api_key(", events_check)
+        self.assertNotIn("_is_findings_key(", events_check)
+        self.assertIn("if not expected:", events_check)
+        self.assertIn("findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected)", events_check)
 
-    def test_A3_no_findings_key_derives_from_an_empty_key(self) -> None:
-        """The three rules of the derived findings key, on the functions Session KV calls.
+    def test_A3_no_findings_or_events_key_derives_from_an_empty_key(self) -> None:
+        """The three rules of the derived findings and events keys, on the functions Session KV calls.
 
         The findings key is stored nowhere: it is derived from the session-KV
         key. A key derived from an empty value is one anyone can compute, so
@@ -528,9 +542,24 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             with self.subTest(matches=empty):
                 self.assertFalse(module.matches(hmac_of_an_empty_key, empty))
                 self.assertFalse(module.matches("", empty))
+        # The events key: the same rules, under a label of its own, and never the findings key.
+        derive_events = module.derive_events
+        for empty in ("", " ", "\t\n"):
+            with self.subTest(events_key=empty):
+                self.assertEqual(derive_events(empty), "")
+                self.assertFalse(module.matches_events(hmac.new(b"", module.EVENTS_LABEL, hashlib.sha256).hexdigest(), empty))
+        events = derive_events(key)
+        self.assertRegex(events, r"^[0-9a-f]{64}$")
+        self.assertNotIn(key, events)
+        self.assertNotEqual(events, derived)
+        self.assertNotEqual(events, derive_events(key + "-rotated"))
+        self.assertTrue(module.matches_events(events, key))
+        self.assertFalse(module.matches_events(derived, key))
+        self.assertFalse(module.matches_events(key, key))
+        self.assertFalse(module.matches(events, key))
 
-    def test_A3_the_findings_listener_forwards_the_findings_routes_alone(self) -> None:
-        """The findings listener's allowlist is the ten findings routes of Session KV and no other.
+    def test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone(self) -> None:
+        """The findings listener's allowlist is the ten findings routes and the events read of Session KV, no other.
 
         The listener forwards with the findings key. Its allowlist (`ROUTES`)
         is the second limit of a forward, beside the key: the listener
@@ -541,9 +570,14 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         each such route is in `ROUTES` once. `ROUTES` gets its value in one
         place.
 
-        The path of a forward is built from FINDINGS_PREFIX: `match_route`
-        returns the prefix plus the matched segments, and the target the
-        listener forwards is that path plus the admitted query.
+        The second family, `EVENTS_ROUTES`, is the one route that
+        session_kv_server.py declares at /v1/events, a GET with the query
+        parameters since, since_id and limit. `FAMILIES` is the two families.
+
+        The path of a forward is built from its family's prefix: `match_route`
+        returns that prefix plus the matched segments, and the target the
+        listener forwards is that path plus the admitted query. The key of a
+        forward is its family's own (`_family_key`).
         """
         declared = re.findall(
             r'^@app\.(get|post|put|patch|delete)\("(/v1/findings(?:/[^"]*)?)"',
@@ -577,6 +611,23 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             routes.append((ast.literal_eval(entry.args[0]), ast.literal_eval(entry.args[1])))
         self.assertEqual(sorted(routes, key=repr), sorted(served, key=repr))
 
+        events_declared = re.findall(
+            r'^@app\.(get|post|put|patch|delete)\("(/v1/events(?:[/?][^"]*)?)"',
+            h.text("session_kv_server"),
+            flags=re.MULTILINE,
+        )
+        self.assertEqual(events_declared, [("get", "/v1/events")])
+        assigned = {
+            node.targets[0].id: ast.unparse(node.value)
+            for node in tree.body
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+        }
+        self.assertEqual(assigned.get("EVENTS_ROUTES"), "(Route('GET', (), query=('since', 'since_id', 'limit')),)")
+        self.assertEqual(assigned.get("FINDINGS"), "Family('findings', FINDINGS_PREFIX, ROUTES)")
+        self.assertEqual(assigned.get("EVENTS"), "Family('events', EVENTS_PREFIX, EVENTS_ROUTES)")
+        self.assertEqual(assigned.get("FAMILIES"), "(FINDINGS, EVENTS)")
+        self.assertIn('\nEVENTS_PREFIX = "/v1/events"\n', source)
+
         self.assertIn('\nFINDINGS_PREFIX = "/v1/findings"\n', source)
         functions = {
             node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -585,17 +636,21 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertEqual(len(returned), 1, "match_route returns in more than one place")
         self.assertIsInstance(returned[0], ast.Tuple)
         self.assertTrue(
-            ast.unparse(returned[0].elts[1]).startswith("FINDINGS_PREFIX + "),
-            "match_route returns a path that does not start with FINDINGS_PREFIX",
+            ast.unparse(returned[0].elts[1]).startswith("family.prefix + "),
+            "match_route returns a path that does not start with its family's prefix",
         )
+        family_key = ast.unparse(functions["_family_key"])
+        self.assertIn("if family is FINDINGS:\n        return os.environ.get(LISTENER_KEY_ENV, '').strip()", family_key)
+        self.assertIn("if family is EVENTS:\n        return os.environ.get(LISTENER_EVENTS_KEY_ENV, '').strip()", family_key)
         relay = functions["relay"]
         stored = [node.id for node in ast.walk(relay) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)]
         self.assertEqual((stored.count("path"), stored.count("target")), (1, 1))
         relay_code = ast.unparse(relay)
-        self.assertIn("route, path = match_route(request.method, raw_path)", relay_code)
+        self.assertIn("route, path, family = match_route(request.method, raw_path)", relay_code)
         self.assertIn("target = path + admitted_query(route, ", relay_code)
+        self.assertIn("family_api_key = _family_key(family)", relay_code)
         self.assertIn(
-            "run_in_threadpool(request.app.state.forward, request.method, target, body, findings_api_key)", relay_code
+            "run_in_threadpool(request.app.state.forward, request.method, target, body, family_api_key)", relay_code
         )
 
 
@@ -10436,9 +10491,12 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # under the curator's _R_.> grant too.
         manifests = (h.REPO_ROOT / self._MANIFESTS).read_text()
         app = manifests[manifests.index("  APP {\n    exports [\n"):]
-        exports = app[: app.index("\n    ]\n")]
+        # The list closes on its own line, or straight after the last
+        # appended helper's call.
+        exports = app[: re.search(r"[\n`]    \]\n", app).start()]
         self.assertNotIn("service:", exports)
-        calls = re.findall(r"\b(a2a\w+)\(\)", exports)
+        # Every helper appended to the list, with or without the agent.
+        calls = re.findall(r"\b(\w+ExportLines)\((?:agent)?\)", exports)
         self.assertIn("a2aMemoryProjectExportLines", calls)
         services = []
         for fn in calls:
@@ -13050,7 +13108,7 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         body = h.go_function_body(src, "consoleRead")
         # The person comes from the token the gateway verified, never the ask.
         self.assertIn("subject, err := identity.Verify(ctx, ask.Token)", body)
-        self.assertIn("consolePersonPrefix+subject", body)
+        self.assertIn("consolePersonPrefix+consolePersonID(identity.Issuer(), subject)", body)
         # Owned is the owner, exactly, on a console conversation.
         self.assertIn("rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)", body)
         self.assertIn("if !owned(rec) {\n\t\t\treturn notFound", body)
@@ -13072,6 +13130,40 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertIn("\t\t\tg.postConsoleRefusal(msg, notice)\n\t\t\treturn\n\t\t}\n\t\tg.takeConsoleReply(", route)
         check = route.index("g.consoleOwnerCheck(rec, msg)")
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
+
+
+class A3AConsoleTurnRunsAboveReadOnlyForAVerifiedListedPerson(unittest.TestCase):
+    """A console person's tier (#9346), read as source.
+
+    The first path for a console turn above read. A membership entry names a
+    console person by the login token's subject, keyed under the issuer of
+    the gateway's own login check. The person's id on a turn is set only
+    after that check verifies the token. The console's shared principal can
+    never match an entry, and with no check no console entry is keyed at all.
+    """
+
+    _CONSOLE = "a2a/gateway/console.go"
+    _TIERS = "a2a/gateway/tier_membership.go"
+    _GATEWAY = "a2a/gateway/gateway.go"
+
+    def test_A3_a_console_person_is_named_only_after_the_gateway_verifies_the_token(self) -> None:
+        src = (h.REPO_ROOT / self._CONSOLE).read_text()
+        verify = src.index("subject, err := a.identity.Verify(ctx, f.Token)")
+        refuse = src.index("if err != nil || !consoleSubjectUsable(subject) {", verify)
+        person = src.index("msg.ConsolePerson = consolePersonID(a.identity.Issuer(), subject)", verify)
+        self.assertLess(refuse, person, "the person must be set only after a refusal returns")
+        self.assertIn("return issuer + \" \" + subject", h.go_function_body(src, "consolePersonID"))
+
+    def test_A3_a_console_member_is_keyed_under_the_login_checks_issuer_or_not_at_all(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._TIERS).read_text(), "buildTierMembers")
+        self.assertIn("if consoleIssuer == \"\" {\n\t\t\t\tcontinue", body)
+        self.assertIn("id = consolePersonPrefix + consolePersonID(consoleIssuer, strings.TrimSpace(id))", body)
+        gw = (h.REPO_ROOT / self._GATEWAY).read_text()
+        self.assertIn("consoleIssuer = consoleIdentity.Issuer()", gw)
+        self.assertIn("tierMembers := buildTierMembers(o.Config.TierMembership, ps, consoleIssuer)", gw)
+        tier = h.go_function_body((h.REPO_ROOT / self._TIERS).read_text(), "tierOf")
+        self.assertIn("if t, ok := g.tierMembers[r]; ok {", tier)
+        self.assertIn("return capability.TierRead", tier)
 
 
 class A3TheWebConsoleReachesTheBusOnlyWithItsSwitchOn(unittest.TestCase):
