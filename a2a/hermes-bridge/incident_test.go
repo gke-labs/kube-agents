@@ -1010,10 +1010,11 @@ func TestAPI_AnApplyUnderARelayedTriageReportActsOnTheStoredRow(t *testing.T) {
 // the first (incidentApplyReport) and the gateway relays the newest. A colon
 // or label apply naming the first report's option is not an apply against the
 // relayed text, so the bridge checks lib.MayBeIncidentApply, reads the stored
-// home-thread a2a-triage row, and judges the reply against it (refused today
-// while a2a-triage is off lib.IncidentApplySources, rather than framing the
-// newest report as ordinary chat). An apply naming the newest report's option
-// or an ordinary question still does no store read.
+// home-thread a2a-triage row, and judges the reply against it rather than
+// framing the newest report as ordinary chat. a2a-triage is on
+// lib.IncidentApplySources, so that apply is acted on and recorded. An apply
+// naming only the newest report's option reads the stored row too and is
+// refused with its options. An ordinary question does no store read.
 func TestAPI_AnApplyUnderARelayedTriageReportChecksTheStoredFirstReport(t *testing.T) {
 	const secondTriageReport = "## What's wrong\nCrashLoopBackOff.\n\n## What to do\n" +
 		"- **Option A (Scale the deployment to 3 replicas):** edit replicas.\n" +
@@ -1025,6 +1026,7 @@ func TestAPI_AnApplyUnderARelayedTriageReportChecksTheStoredFirstReport(t *testi
 		storedSource  string
 		reply         string
 		wantReads     int
+		wantApplies   int
 		want          string
 	}{
 		{
@@ -1033,7 +1035,8 @@ func TestAPI_AnApplyUnderARelayedTriageReportChecksTheStoredFirstReport(t *testi
 			storedSource:  lib.IncidentSourceTriage,
 			reply:         "apply Option A: Raise the memory limit to 128Mi",
 			wantReads:     1,
-			want:          lib.IncidentApplyRefusedReply("apply Option A: Raise the memory limit to 128Mi"),
+			wantApplies:   1,
+			want:          incidentReply(incidentApplyReport, "apply Option A: Raise the memory limit to 128Mi"),
 		},
 		{
 			name:          "label apply naming stored first report",
@@ -1041,15 +1044,16 @@ func TestAPI_AnApplyUnderARelayedTriageReportChecksTheStoredFirstReport(t *testi
 			storedSource:  lib.IncidentSourceTriage,
 			reply:         "Raise the memory limit to 128Mi — apply Option A",
 			wantReads:     1,
-			want:          lib.IncidentApplyRefusedReply("Raise the memory limit to 128Mi — apply Option A"),
+			wantApplies:   1,
+			want:          incidentReply(incidentApplyReport, "Raise the memory limit to 128Mi — apply Option A"),
 		},
 		{
 			name:          "colon apply naming newest relayed report",
 			relayedSource: lib.IncidentSourceTriage,
 			storedSource:  lib.IncidentSourceTriage,
 			reply:         "apply Option A: Scale the deployment to 3 replicas",
-			wantReads:     0,
-			want:          lib.IncidentApplyRefusedReply("apply Option A: Scale the deployment to 3 replicas"),
+			wantReads:     1,
+			want:          lib.IncidentApplyNotStoredOptionReply("apply Option A: Scale the deployment to 3 replicas", incidentApplyReport),
 		},
 		{
 			name:          "colon apply naming neither report",
@@ -1101,14 +1105,131 @@ func TestAPI_AnApplyUnderARelayedTriageReportChecksTheStoredFirstReport(t *testi
 			if task := waitTerminal(t, c, "task-rtr2"); task.State != lib.StateCompleted {
 				t.Fatalf("state = %s, want completed", task.State)
 			}
-			if got := store.applied(); len(got) != 0 {
-				t.Fatalf("applies = %+v, want none", got)
+			if got := store.applied(); len(got) != tc.wantApplies {
+				t.Fatalf("applies = %+v, want %d", got, tc.wantApplies)
 			}
-			if got := store.seen(); len(got) != tc.wantReads {
+			got := store.seen()
+			if len(got) != tc.wantReads {
 				t.Fatalf("store reads = %d (%+v), want %d", len(got), got, tc.wantReads)
+			}
+			// Each read is of the stored first report's row, at the home thread.
+			for _, read := range got {
+				if read.chatID != key[0] || read.threadID != key[1] {
+					t.Fatalf("store read %+v, want only the home thread's row %v", read, key)
+				}
 			}
 			if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != tc.want {
 				t.Fatalf("prompt = %+v, want %q", calls, tc.want)
+			}
+		})
+	}
+}
+
+// storedTriageReport is the first triage report the store kept in a thread,
+// and laterTriageReport the gateway's later relay in it: their options
+// differ, so a button or colon reply names an option of one only.
+const (
+	storedTriageReport = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n" +
+		"- **Option A (Raise the memory limit to 128Mi):** edit the limit.\n" +
+		"- **Option B (Scale the deployment down):** set replicas to one.\n" +
+		"- ✅ **Recommended: Option A**\n" +
+		"- **To authorize:** reply **'apply'**, or name one with **'apply Option A'** / **'apply Option B'**.\n"
+	laterTriageReport = "## What's wrong\nCrashLoopBackOff on start.\n\n## What to do\n" +
+		"- **Option A (Restore the secret):** restore it from the backup.\n" +
+		"- **Option B (Pin the previous image):** roll the tag back.\n" +
+		"- ✅ **Recommended: Option A**\n" +
+		"- **To authorize:** reply **'apply'**, or name one with **'apply Option A'** / **'apply Option B'**.\n"
+)
+
+// #11019: under a relayed a2a-triage report, a reply is judged an apply
+// against the stored home-thread a2a-triage row first. The store keeps the
+// thread's first triage report and the gateway relays the newest, so a button
+// or colon apply naming the stored report's option is an apply there even
+// though the relayed text has no such option; one naming only the relayed
+// report's option is refused with the stored report's options, since the
+// stored row is what an apply acts on, not as a report that offers no fix;
+// when the stored row itself offers no fix, the same apply gets the
+// nothing-to-apply refusal; and a reply that is an apply under neither goes on under the relayed
+// report, recording nothing.
+func TestAPI_AnApplyNamingTheStoredTriageReportsOptionIsActedOnUnderALaterRelay(t *testing.T) {
+	key := [2]string{"C0HOME", "1712.0001"}
+	const noFixReport = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- Wait for the node to drain.\n"
+	for _, tc := range []struct {
+		name   string
+		stored string
+		reply  string
+		want   string // "stored", "refused", "nothing" or "relayed"
+	}{
+		{"", storedTriageReport, "apply B: Scale the deployment down", "stored"},
+		{"", storedTriageReport, "Scale the deployment down — apply Option B", "stored"},
+		{"", storedTriageReport, "apply B: Pin the previous image", "refused"},
+		{"", storedTriageReport, "apply B: delete the namespace", "relayed"},
+		{"stored row offers no fix", noFixReport, "apply B: Pin the previous image", "nothing"},
+	} {
+		name := tc.reply
+		if tc.name != "" {
+			name = tc.name + "/" + tc.reply
+		}
+		t.Run(name, func(t *testing.T) {
+			_, url := startServer(t)
+			store := newIncidentStore(t, map[[2]string]string{key: tc.stored})
+			store.sources = map[[2]string]string{key: lib.IncidentSourceTriage}
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+			c := gatewayClient(t, url)
+			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-later", Text: laterTriageReport, IncidentSource: lib.IncidentSourceTriage})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			submitParts(t, c, "task-rso", "ctx-rso", "slack:C0HOME/1712.0001", tc.reply, relayed)
+			if task := waitTerminal(t, c, "task-rso"); task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			calls := stub.seen()
+			applies := store.applied()
+			switch tc.want {
+			case "stored":
+				if len(applies) != 1 || applies[0]["chat_id"] != "C0HOME" || applies[0]["thread_id"] != "1712.0001" {
+					t.Fatalf("applies = %+v, want one at the home thread", applies)
+				}
+				if len(calls) != 1 || calls[0].prompt != incidentReply(storedTriageReport, tc.reply) {
+					t.Fatalf("prompt = %+v, want the stored row framed ahead of the reply", calls)
+				}
+			case "refused":
+				if len(applies) != 0 {
+					t.Fatalf("applies = %+v, want none", applies)
+				}
+				want := lib.IncidentApplyNotStoredOptionReply(tc.reply, storedTriageReport)
+				if len(calls) != 1 || calls[0].prompt != want {
+					t.Fatalf("prompt = %+v, want %q", calls, want)
+				}
+				for _, line := range []string{
+					"not one of the stored report's options",
+					"Only the first triage report in this thread can be applied",
+					"its options are: Option A; Option B.",
+				} {
+					if !strings.Contains(calls[0].prompt, line) {
+						t.Errorf("prompt = %q, lacks %q", calls[0].prompt, line)
+					}
+				}
+				if strings.Contains(calls[0].prompt, "offers no fix") || strings.Contains(calls[0].prompt, "Pin the previous image (") {
+					t.Errorf("prompt = %q, says the report offers no fix or lists the relayed report's option", calls[0].prompt)
+				}
+			case "nothing":
+				if len(applies) != 0 {
+					t.Fatalf("applies = %+v, want none", applies)
+				}
+				if want := lib.IncidentApplyRefusedReply(tc.reply); len(calls) != 1 || calls[0].prompt != want {
+					t.Fatalf("prompt = %+v, want %q", calls, want)
+				}
+			case "relayed":
+				if len(applies) != 0 {
+					t.Fatalf("applies = %+v, want none", applies)
+				}
+				if len(calls) != 1 || calls[0].prompt != incidentReply(laterTriageReport, tc.reply) {
+					t.Fatalf("prompt = %+v, want the relayed report framed ahead of the reply", calls)
+				}
 			}
 		})
 	}
