@@ -12,6 +12,7 @@ SANDBOX_IMAGE = "ubuntu:24.04"
 UNSUPPORTED_PLACEHOLDERS = ("{{AGENT_CLUSTER_", "{{PROJECT_ID}}")
 CAP2_TASK = "session-front-door-cap-busy-notice"
 API_TASK = "chat-question-typed-answer-fresh-session"
+SESSION_ROUTE_PREFIXES = ("chat-", "session-")
 SKIP_TASKS = {
     CAP2_TASK,
     API_TASK,
@@ -85,9 +86,9 @@ def is_kind_task(path):
     return not has_external_verifier(task)
 
 
-def make_eval(case_id, prefix=()):
+def make_eval(case_id, prefix=(), id_prefix="kube-agents"):
     return {
-        "id": f"kube-agents/{case_id}",
+        "id": f"{id_prefix}/{case_id}",
         "spec": f"bench/tasks/{case_id}/task.yaml",
         "command": [*prefix, "bash", ".evals/run-kind-case.sh", case_id],
         # Above KubeAgentsHarness's 1800s default timeouts so results.json and logs are flushed.
@@ -113,7 +114,16 @@ def make_eval_set(name, evals, setup_prefix=()):
 
 
 tasks = sorted(p.parent.name for p in pathlib.Path("bench/tasks").glob("*/task.yaml") if is_kind_task(p))
+session_tasks = [t for t in tasks if t.startswith(SESSION_ROUTE_PREFIXES)]
 eval_sets = [make_eval_set("kind-kube-agents", [make_eval(t) for t in tasks])]
+if session_tasks:
+    eval_sets.append(
+        make_eval_set(
+            "kind-kube-agents-session",
+            [make_eval(t, id_prefix="kube-agents-session") for t in session_tasks],
+            ["env", "EVAL_DEFAULT_ROUTE=session"],
+        )
+    )
 if pathlib.Path(f"bench/tasks/{CAP2_TASK}/task.yaml").exists():
     eval_sets.append(make_eval_set("kind-kube-agents-cap2", [make_eval(CAP2_TASK)], ["env", "EVAL_MAX_SESSIONS=2"]))
 if pathlib.Path(f"bench/tasks/{API_TASK}/task.yaml").exists():

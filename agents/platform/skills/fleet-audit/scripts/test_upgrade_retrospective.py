@@ -6068,6 +6068,25 @@ class ManifestTest(unittest.TestCase):
         return {"audit": ur.AUDIT_ID, "scope": {"clusters": clusters, "skipped": skipped}, "findings": findings}
 
 
+    def test_assemble_takes_the_collectors_manifest_as_draft_does(self):
+        # The persona's one-step route for this audit: `assemble --manifest-file`
+        # on what the collector wrote gives draft's document and passes
+        # `finish --assembled`'s check.
+        result, _ = self.collect()
+        path = Path(result["manifest_path"])
+        manifest = json.loads(path.read_text())
+        self.assertTrue(any(e.get("candidates") for e in manifest["clusters"]), "no candidate to carry")
+        out = self.home / "findings.json"
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            rc = self.audit_report.main(["assemble", "--audit", ur.AUDIT_ID, "--manifest-file", str(path), "--out", str(out)])
+        self.assertEqual(rc, 0, err.getvalue())
+        document = json.loads(out.read_text())
+        drafted = self.audit_report.draft_findings(manifest, ur.AUDIT_ID)
+        self.assertEqual({k: v for k, v in document.items() if k in drafted}, drafted)
+        self.assertTrue(document["findings"])
+        self.audit_report.check_assembled(str(out))
+
     def test_manifest_is_the_finish_contract(self):
         result, _ = self.collect()
         path = Path(result["manifest_path"])
@@ -7325,11 +7344,50 @@ class LogVolumeTest(unittest.TestCase):
         self.assertEqual((before["interval.startTime"], before["interval.endTime"]), ("2026-09-29T03:27:00Z", "2026-10-06T03:27:00Z"))
         self.assertEqual((after["interval.startTime"], after["interval.endTime"]), ("2026-10-06T03:35:00Z", "2026-10-13T03:35:00Z"))
         self.assertEqual(before["aggregation.alignmentPeriod"], "604800s")
-        self.assertEqual(before["aggregation.groupByFields"], ["resource.labels.namespace_name", "resource.labels.container_name"])
+        self.assertEqual(before["aggregation.groupByFields"], [
+            "resource.labels.namespace_name", "resource.labels.container_name",
+            "resource.labels.project_id", "resource.labels.location", "resource.labels.cluster_name",
+        ])
         self.assertIn('resource.labels.cluster_name="seeded-a"', before["filter"])
         self.assertTrue(volume["after_complete"])
         self.assertGreater(volume["before_total"], 0)
         self.assertGreater(volume["after_total"], 0)
+
+    def test_the_log_volume_read_is_one_the_broker_admits_while_a_cluster_is_excluded(self):
+        # monitoring_exclusion holds a profile task's timeSeries read to an
+        # anchored filter and a reducer grouped by the three cluster labels.
+        import urllib.parse
+
+        import monitoring_exclusion
+        session = FakeSession()
+        ur.fetch_log_volume(session, PROJECT, "seeded-a", LOCATION, *WINDOW, now=LATER)
+        for _, params, _ in session.calls:
+            with self.subTest(start=params["interval.startTime"]):
+                query = urllib.parse.urlencode(params, doseq=True)
+                monitoring_exclusion.rebuilt_query(query, PROJECT, LOCATION, "seeded-a")
+
+    def test_the_printed_log_volume_is_unchanged_by_the_cluster_group_by(self):
+        # Grouping by the three cluster labels adds them to each series of a
+        # one-cluster read and splits nothing: the rows the gate prints, and
+        # the totals, are byte-identical. Only the request parameters change.
+        class Labelled(FakeSession):
+            def get(self, url, params=None, timeout=None):
+                answer = super().get(url, params, timeout)
+                body = json.loads(answer.text)
+                for series in body["timeSeries"]:
+                    series["resource"]["labels"].update(project_id=PROJECT, location=LOCATION, cluster_name="seeded-a")
+                return FakeResponse(200, json.dumps(body))
+
+        printed = []
+        for session in (FakeSession(scale={("kube-system", "fluentbit-gke"): 5}),
+                        Labelled(scale={("kube-system", "fluentbit-gke"): 5})):
+            volume = ur.fetch_log_volume(session, PROJECT, "seeded-a", LOCATION, *WINDOW, now=LATER)
+            gate = {"verdict": ur.GATE_RISK, "reasons": ["r"], "first_start": volume["first_start"],
+                    "last_end": volume["last_end"], "after_complete_at": volume["after_end"],
+                    "after_complete": volume["after_complete"], "log_volume": volume}
+            printed.append(("\n".join(ur._gate_lines(gate)), {k: v for k, v in volume.items() if k != "requests"}))
+        self.assertTrue(printed[0][1]["rows"])
+        self.assertEqual(printed[0], printed[1])
 
     def test_an_incomplete_after_week_is_clamped_to_now_and_breaches_nothing(self):
         now = WINDOW[1] + timedelta(days=2)

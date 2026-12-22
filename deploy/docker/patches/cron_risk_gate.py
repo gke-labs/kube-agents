@@ -239,7 +239,7 @@ _TOOL_FLAGS_WITH_VALUE = {
         "--timeout",
         "--profile", "--profile-output",
         "--password", "--username",
-        "--log-flush-frequency", "--kuberc",
+        "--log-flush-frequency", "--kuberc", "--proxy-url",
         "--raw", "--field-manager", "--cascade", "--resource-version",
     }),
     "oc": frozenset({
