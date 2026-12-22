@@ -554,3 +554,79 @@ class EveryAssertionHasBeenAttacked(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+# The invariant table (invariants.md) is unpadded, one row per line and sorted,
+# so a pull request that adds a row touches one line, and two that add rows
+# conflict only at the same sorted spot. Prettier is kept off it
+# (.prettierignore): a padded table re-pads every row when one cell widens.
+_INVARIANTS_FILE = Path(__file__).resolve().parent / "invariants.md"
+_INVARIANT_ROW_RE = re.compile(r"^\| ([A-D])(\d+) \|")
+_INVARIANT_COLUMNS = ("Inv", "Assertion", "Bucket", "Test", "Attack it would have caught")
+
+
+def _invariant_cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def _invariant_rows() -> list[str]:
+    """Every table line after the header and its separator: a malformed row
+    is still a row, so it can't drop out of the checks below."""
+    lines = _INVARIANTS_FILE.read_text().splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("| Inv "))
+    return [line for line in lines[at + 2:] if line.startswith("|")]
+
+
+def invariant_row_key(line: str) -> tuple:
+    """The order invariants.md keeps: invariant (letter, then number), then test, then assertion."""
+    cells = _invariant_cells(line)
+    letter, number = _INVARIANT_ROW_RE.match(line).groups()
+    return (letter, int(number), cells[3], cells[1])
+
+
+def _defined_test_names() -> set[str]:
+    names: set[str] = set()
+    for path in Path(__file__).resolve().parent.rglob("*.py"):
+        names.update(re.findall(r"^\s*(?:def|class)\s+(\w+)", path.read_text(), re.MULTILINE))
+    return names
+
+
+class TheInvariantTableMergesCleanly(unittest.TestCase):
+    """invariants.md stays one well-formed, sorted row per case, each naming a test that exists."""
+
+    def test_every_row_is_one_well_formed_line(self) -> None:
+        header = next(line for line in _INVARIANTS_FILE.read_text().splitlines() if line.startswith("| Inv "))
+        self.assertEqual(tuple(_invariant_cells(header)), _INVARIANT_COLUMNS)
+        rows = _invariant_rows()
+        self.assertTrue(rows, "invariants.md holds no rows")
+        for line in rows:
+            self.assertRegex(line, _INVARIANT_ROW_RE, f"not an invariant row: {line}")
+            cells = _invariant_cells(line)
+            self.assertEqual(len(cells), len(_INVARIANT_COLUMNS), f"not {len(_INVARIANT_COLUMNS)} cells: {line}")
+            self.assertTrue(all(cells), f"an empty cell: {line}")
+            self.assertEqual(line, "| " + " | ".join(cells) + " |", f"padded or irregular: {line}")
+
+    def test_the_rows_are_sorted(self) -> None:
+        rows = _invariant_rows()
+        self.assertEqual(rows, sorted(rows, key=invariant_row_key),
+                         "invariants.md must stay sorted by invariant, then test: put a new row at its sorted spot")
+
+    def test_no_test_is_cited_twice(self) -> None:
+        seen: dict[str, str] = {}
+        for line in _invariant_rows():
+            for name in re.findall(r"`([A-Za-z_]\w*)`", _invariant_cells(line)[3]):
+                self.assertNotIn(name, seen, f"{name} is cited twice (a union merge can duplicate a row):\n{seen.get(name)}\n{line}")
+                seen[name] = line
+
+    def test_every_cited_test_exists(self) -> None:
+        names = _defined_test_names()
+        for line in _invariant_rows():
+            for cited in re.findall(r"`([A-Za-z_]\w*)`", _invariant_cells(line)[3]):
+                # A class cited by its prefix (`Scenario1` for Scenario1AuthorizedUser…) counts.
+                self.assertTrue(cited in names or any(n.startswith(cited) for n in names if n[:1].isupper()),
+                                f"{cited} is cited in invariants.md and defined in no conformance test")
+
+    def test_the_readme_carries_no_table_rows(self) -> None:
+        readme = (Path(__file__).resolve().parent / "README.md").read_text()
+        rows = [line for line in readme.splitlines() if _INVARIANT_ROW_RE.match(line)]
+        self.assertEqual(rows, [], "invariant rows belong in invariants.md, not the README")

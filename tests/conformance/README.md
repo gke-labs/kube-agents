@@ -282,6 +282,10 @@ suite once at the end: a run that ends red says so and exits non-zero.
 5. If it fails against current code, decorate it `@known_violation` with the
    invariant and the document that records the finding — and give its class a
    `..._precondition_...` test, which the self-check requires.
+6. Add its row to [invariants.md](invariants.md) at its sorted spot: by
+   invariant, then test name. One line, cells separated by `|` with no
+   padding. The self-check holds the file sorted and well-formed, and every
+   test it names must exist.
 
 ## `chat/` and `chat-ux/` hold data, not tests
 
