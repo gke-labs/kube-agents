@@ -883,10 +883,10 @@ func scrubMarkerTails(s string) string {
 // the seen values are masked by then.
 // When it settles within the bound, its output is a fixed point of the whole
 // chain after a last scrub (ScrubInline, ScrubKeySeparatorForms, this step),
-// which both executors run: running the chain over it again changes
-// nothing, so a record sealed over an executor's output survives a later
-// pass of the same chain, such as the gateway pass over a child's result
-// that #9860 plans (#9847). A text that needs more rounds stops at the bound, having masked
+// which both executors and the gateway's pass over a child's result
+// (a2a/gateway/child_scrub.go, #9860) run: running the chain over it again
+// changes nothing, so a record sealed over an executor's output survives
+// that pass (#9847). A text that needs more rounds stops at the bound, having masked
 // no less than any earlier round; a caller that needs a settled text runs
 // the chain once more and refuses a text it changes.
 //

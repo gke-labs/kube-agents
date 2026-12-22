@@ -73,9 +73,8 @@ func fixedPointCorpus(seed uint64, n int) []string {
 }
 
 // gatewayScrub is the whole chain after a last scrub, run again over an
-// executor's output: what a later pass of the same chain does, such as the
-// gateway pass over a child's result that #9860 plans. It is this test's
-// copy of that chain, not gateway code.
+// executor's output: what the gateway's pass over a child's result
+// (a2a/gateway/child_scrub.go, #9860) runs.
 func gatewayScrub(s string) string {
 	return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(ScrubInline(s)))
 }
