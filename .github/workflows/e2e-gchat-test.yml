@@ -37,7 +37,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 env:
   # Cap @actions/cache's wait on one cache segment so a restore the service
@@ -50,6 +49,12 @@ jobs:
   e2e-test:
     name: Run GChat E2E Test
     runs-on: ubuntu-latest
+    # Covers gchat_agent_test.py's gateway rollout pre-flight (1500s) plus
+    # TEST_TIMEOUT_SEC (default 120s, operator-configurable) and runner setup.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - name: Checkout Repository
