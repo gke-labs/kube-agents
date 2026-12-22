@@ -226,14 +226,23 @@ func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 	}
 }
 
+// testDropped is the dropped set read from the runtime's own Unicode tables,
+// not the table under test: the five categories, and Default_Ignorable_Code_Point
+// as UCD derives it, whose additions beyond those categories are exactly
+// Other_Default_Ignorable_Code_Point (Variation_Selector is all Mn).
+func testDropped(c rune) bool {
+	return unicode.In(c, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc,
+		unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+}
+
 // testTokenView is the tests' own view, independent of the code under test:
-// each character decomposed for compatibility, every Mn, Me, Mc, Cf and Cc
-// code point dropped by the runtime's own categories, composed again.
+// each character decomposed for compatibility, every code point testDropped
+// names dropped, composed again.
 func testTokenView(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		d := strings.Map(func(c rune) rune {
-			if unicode.In(c, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc) {
+			if testDropped(c) {
 				return -1
 			}
 			return c
@@ -262,8 +271,13 @@ func TestTriageViewTableIsTheSharedTable(t *testing.T) {
 		t.Fatalf("%d ranges and %d code points, want %d and %d", len(triageViewDropped), n, triageViewTableRanges, triageViewTableRunes)
 	}
 	for r := rune(0); r <= unicode.MaxRune; r++ {
-		if unicode.In(r, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc) && !triageViewDroppedRune(r) {
+		if testDropped(r) && !triageViewDroppedRune(r) {
 			t.Fatalf("U+%04X: Unicode added a member: regenerate the table", r)
+		}
+		// At the table's own Unicode version the runtime's tables and the
+		// table are the same set, member for member.
+		if unicode.Version == triageViewTableUnicode && triageViewDroppedRune(r) && !testDropped(r) {
+			t.Fatalf("U+%04X is in the table but in none of the categories or the property", r)
 		}
 	}
 }
