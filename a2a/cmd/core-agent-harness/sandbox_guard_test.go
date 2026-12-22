@@ -1,10 +1,17 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona/toolgrant"
+	"github.com/go-steer/core-agent/v3/pkg/permissions"
 )
 
 // workerDockerfile is the one image the session and profile workers run
@@ -15,14 +22,23 @@ const workerDockerfile = "../../Dockerfile.worker"
 // name or its binary's.
 var bwrapInstall = regexp.MustCompile(`(?i)\b(bubblewrap|bwrap)\b`)
 
-// dockerfileShipsBwrap says whether the Dockerfile at path names bubblewrap.
+// dockerfileShipsBwrap says whether the Dockerfile at path names bubblewrap
+// outside its comment lines.
 func dockerfileShipsBwrap(t *testing.T, path string) bool {
 	t.Helper()
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
-	return bwrapInstall.Match(b)
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		if bwrapInstall.MatchString(line) {
+			return true
+		}
+	}
+	return false
 }
 
 // TestTheWorkerImageShipsNoBwrap: core-agent 3.3.1's default "auto" sandbox
@@ -40,22 +56,51 @@ func TestTheWorkerImageShipsNoBwrap(t *testing.T) {
 	}
 }
 
-// TestTheBwrapGuardSeesAnInstall: the guard's match, on a copy of the worker
-// Dockerfile with bubblewrap added to its apt line.
-func TestTheBwrapGuardSeesAnInstall(t *testing.T) {
+// TestTheBwrapGuardSeesAnInstallAndSkipsComments: the guard's match, on
+// copies of the worker Dockerfile: an install line naming bubblewrap is
+// caught, and a comment naming it isn't.
+func TestTheBwrapGuardSeesAnInstallAndSkipsComments(t *testing.T) {
 	b, err := os.ReadFile(workerDockerfile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	added := regexp.MustCompile(`apt-get install -y --no-install-recommends `).ReplaceAll(b, []byte("apt-get install -y --no-install-recommends bubblewrap "))
-	if string(added) == string(b) {
-		t.Fatal("the worker Dockerfile has no apt-get install line to add bubblewrap to")
+	for name, c := range map[string]struct {
+		extra string
+		want  bool
+	}{
+		"an install line": {"RUN apt-get update && apt-get install -y bubblewrap\n", true},
+		"the binary":      {"COPY --from=tools /usr/bin/bwrap /usr/bin/bwrap\n", true},
+		"a comment":       {"# no bwrap here: see the sandbox guard test\n", false},
+	} {
+		path := filepath.Join(t.TempDir(), "Dockerfile.worker")
+		if err := os.WriteFile(path, append(append([]byte{}, b...), c.extra...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := dockerfileShipsBwrap(t, path); got != c.want {
+			t.Errorf("%s: guard says %v, want %v", name, got, c.want)
+		}
 	}
-	path := filepath.Join(t.TempDir(), "Dockerfile.worker")
-	if err := os.WriteFile(path, added, 0o600); err != nil {
+}
+
+// TestBashRunsUnwrappedWithoutBwrapOnPath: with no bwrap on PATH, as in a
+// worker pod, the persona shell's gate runs a bash command as a plain
+// /bin/sh -c, so CI, the pod and a machine that has bwrap exercise the same
+// path.
+func TestBashRunsUnwrappedWithoutBwrapOnPath(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	g, err := toolgrant.Policy{Shell: true}.CoreAgent("/scratch")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !dockerfileShipsBwrap(t, path) {
-		t.Fatal("the guard missed bubblewrap on the apt line")
+	_, opts, _, err := policySetup(coreagentwire.Policy{Tools: g.Builtins, Allow: g.Allow, Deny: g.Deny}, nil, "/scratch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, args, err := permissions.New(opts).WrapBashCommand(context.Background(), "echo hi", "/scratch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bin != "/bin/sh" || !slices.Equal(args, []string{"-c", "echo hi"}) {
+		t.Errorf("WrapBashCommand = %q %q, want /bin/sh -c \"echo hi\" (unwrapped)", bin, args)
 	}
 }

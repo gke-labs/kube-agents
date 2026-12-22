@@ -90,7 +90,9 @@ func policySetup(p coreagentwire.Policy, mcp []coreagentwire.MCPServer, workdir 
 		// agent's one gate. So such a turn runs in the mode that doesn't
 		// refuse an unmatched call. What still holds: registration (only
 		// the policy's built-ins), this plugin (only the policy's tools),
-		// deny rules, core-agent's built-in shell denylist, and two of its
+		// deny rules, core-agent's built-in shell denylist, its control-plane
+		// check (since v3.3.1 a bash command that writes .git/**, AGENTS.md,
+		// .agents/ or mcp.json is refused in this mode too), and two of its
 		// gate's checks left at their defaults, each a best-effort narrowing
 		// and neither a boundary: a scan of a command's visible write
 		// targets (a top-level redirection, or a cp, mv, mkdir, tee and the
@@ -255,9 +257,10 @@ func logRefusal(w io.Writer, tool, callID string, err error) {
 	case errors.Is(err, permissions.ErrSandboxDenied), errors.Is(err, permissions.ErrCredentialFile):
 		reason = "the sandbox"
 	case errors.Is(err, permissions.ErrControlPlaneWrite):
-		// core-agent 3.3.1 refuses, in every mode, a bash command that
-		// writes a control-plane file (.git/**, AGENTS.md, .agents/,
-		// mcp.json and the like) with no prompter to approve it.
+		// core-agent refuses, in every mode, a write to a control-plane file
+		// (.git/**, AGENTS.md, .agents/, mcp.json and the like) with no
+		// prompter to approve it: a file tool's, and since v3.3.1 a bash
+		// command's.
 		reason = "writes a control-plane file"
 	default:
 		for _, r := range refusalReasons {
