@@ -85,7 +85,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/a2a-worker",
       "tagPolicy": "release",
       "override": "A2A_WORKER_IMAGE",
-      "pulledBy": "The session pods the A2A gateway spawns; the operator passes its resolution to the gateway as A2A_WORKER_IMAGE. Also the chart's pre-delete cleanup hook Job, which runs the image's stock `kubectl` under `/bin/sh` (`platformAgent.cleanupHook.image`). The image carries stock `kubectl` (wired to `<name>-kube-proxy` on session pods under their cluster view, on by default on the session route or with A2A_SESSION_CLUSTER_VIEW, and on AgentProfile workers once that proxy admits them; a worker not routed there falls back to the credential broker shim) plus the credential broker's shim as `gcloud`. Under that view, and on a routed worker, its kubectl uses the kubectl memory admission, its guard library, the kubectl cost table and the session fast-path figures the image carries.",
+      "pulledBy": "The session pods the A2A gateway spawns; the operator passes its resolution to the gateway as A2A_WORKER_IMAGE. Also the chart's pre-delete cleanup hook Job, which runs the image's stock `kubectl` under `/bin/sh` (`platformAgent.cleanupHook.image`). The image carries stock `kubectl` (wired to `<name>-kube-proxy` on session pods under their cluster view, on by default on the session route or with A2A_SESSION_CLUSTER_VIEW, and on AgentProfile workers once that proxy admits them; a worker not routed there falls back to the credential broker shim) plus the credential broker's shim as `gcloud`, and the decision-memory curator's client at `/usr/local/bin/curator`, for a helpers script whose entry opts in to the bus. Under that view, and on a routed worker, its kubectl uses the kubectl memory admission, its guard library, the kubectl cost table and the session fast-path figures the image carries.",
       "description": "The session worker of the A2A next stack (a2a/Dockerfile.worker): the worker adapter and the core-agent harness, the session agent's persona and read-only skills (a2a/cmd/session-persona), stock kubectl wired to kube-proxy for session pods and for AgentProfile workers once kube-proxy admits them (falling back to the credential broker shim for a worker not routed there), the credential broker's shim as gcloud, jq, and a local-only git with no credential helper and the version-control client beside the shim, which the cluster agent's persona requires when the image runs its profile workers."
     },
     {
@@ -202,7 +202,7 @@
       "name": "litellm",
       "origin": "third-party",
       "repository": "ghcr.io/berriai/litellm",
-      "tag": "v1.108.18@sha256:1b20db644161125f239a8ed50b8c5f7a337ffdea730260099861190cc6bb8080",
+      "tag": "v1.108.33@sha256:3cb4df70b7ef8029c6b8cbf7421b11b96e4eee9636bb8e49bdf47f4737eef35c",
       "override": "LITELLM_IMAGE",
       "pulledBy": "The LiteLLM gateway, from either the chart or the kustomize integration.",
       "description": "The model gateway the agent's baked default endpoint points at."
@@ -295,7 +295,7 @@
       "name": "hindsight-api",
       "origin": "third-party",
       "repository": "ghcr.io/vectorize-io/hindsight-api",
-      "tag": "1.3.2@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a",
+      "tag": "1.3.3@sha256:531b56f3d7085e26c7616f5a8fe17694a3e154f09b55dfba59ee2991ae2a2774",
       "override": "HINDSIGHT_API_IMAGE",
       "pulledBy": "The chart, when the memory provider uses Hindsight (make deploy-hindsight for the kustomize dev path).",
       "description": "Serves the agents' long-term memory. Pinned by digest as well as tag; a mirrored install pulls the copy by tag, because that is what 'make mirror-images' pushes."

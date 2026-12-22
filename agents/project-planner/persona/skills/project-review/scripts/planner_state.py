@@ -486,9 +486,13 @@ def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed
 # The digest reports a plan only when that result changed since the last run,
 # by id, phase and gate items' refs: never the plan's own text.
 #
-# This version reads pr-merged and issue-closed items. A record-active or
-# quiet-for item is unknown: the project repository's records and history
-# aren't read here yet, so nothing they say can make a gate read met.
+# This version reads pr-merged and issue-closed items. A record-active item is
+# unknown: reading it from the project repository's record files would re-parse
+# their frontmatter, which can't be kept equal to the curator's decode, so it
+# waits for a curator-side listing of what the index holds (#10456). record_set
+# below mirrors the curator's record loaders for that work and its shared table.
+# A quiet-for item is unknown too: the project repository's history isn't read
+# here yet, so nothing it says can make a gate read met.
 #
 # Everything is read from git objects at one revision of the clone (the
 # default branch the review cloned), never from its working tree: a link in
@@ -502,7 +506,7 @@ SKIP_RECORD_FILES = frozenset({"index.md", "log.md", "readme.md", "state_of_bein
 # Bounds, so a large knowledge tree can't stall the weekly run. A plan file
 # past them is skipped and counted; a gate item past them is unknown.
 PLAN_FILES_MAX = 100
-RECORD_FILE_MAX_BYTES = 1 << 20
+RECORD_FILE_MAX_BYTES = 4 << 20  # the curator's maxRecordFileBytes
 # Every git read one run makes, and every pull request or issue it reads.
 GIT_CALLS_MAX = 1000
 FORGE_READS_MAX = 50
@@ -651,15 +655,326 @@ def load_mapping(text: str | None) -> dict | None:
     return loaded if isinstance(loaded, dict) else None
 
 
+# The frontmatter the review is sure of: a line grammar it owns, not a mirror of either YAML reader. A file
+# inside it reads the same in PyYAML and in the curator's sigs.k8s.io/yaml (go-yaml v2, YAML 1.1): block
+# mappings and lists, one-line flow lists, RecordMeta's keys but declares, intent and phases, lower-case extra
+# keys, scalars no YAML 1.1 resolver reads as other than text, double-quoted text with escapes both read
+# alike, single-quoted text, and comments. Outside it, the file's ids are uncertain (RecordSet.unsure). What proposal writes is inside.
+# With plan, the grammar is a plan's: type plan, a plan id, intent, and the phases block plan_proposal writes
+# (_fm_phases); the other keys are as above, and declares is still outside. plan_read leaves out a file outside it.
+
+_FM_ID = r"(?:DEC|LES)-[0-9]{4}-[0-9]{3,71}"  # reSafeDocRecordID keeps 80 characters; a longer id is renamed
+_FM_ODD = "\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff"
+# \" \\ and \t, and \u for a printable code point from U+00A0 on that isn't a line or paragraph separator,
+# the byte-order mark, a surrogate, U+FFFE or U+FFFF: both readers decode these alike. json.dumps writes only these.
+_FM_DQ_ESC = (r'\\["\\t]|\\u(?:00[a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F]{2}|1[0-9a-fA-F]{3}'
+              r'|20[013-9a-fA-F][0-9a-fA-F]|202[0-7a-fA-F]|2[1-9a-fA-F][0-9a-fA-F]{2}|[3-9a-cA-C][0-9a-fA-F]{3}'
+              r'|[eE][0-9a-fA-F]{3}|[fF][0-9a-dA-D][0-9a-fA-F]{2}|[fF][eE][0-9a-eA-E][0-9a-fA-F]|[fF][eE][fF][0-9a-eA-E]'
+              r'|[fF][fF][0-9a-eA-E][0-9a-fA-F]|[fF][fF][fF][0-9a-dA-D])')
+# Every odd character but LF, anywhere in the frontmatter: CR, tab, NEL, U+2028 and U+2029 are line breaks or
+# white space to YAML, so one inside a comment would start a line the grammar never reads.
+_FM_NOT_LF = re.compile("[\\x00-\\x09\\x0b-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff]")
+_FM_DQ = re.compile(rf'"(?:[^"\\{_FM_ODD}]|{_FM_DQ_ESC})*"')
+_FM_SQ = re.compile(rf"'(?:[^'{_FM_ODD}]|'')*'")
+_FM_PLAIN = re.compile(rf"[A-Za-z0-9/.(][^{_FM_ODD}]*")
+# In a flow list, no ":" or "?" either: older readers part on a colon inside a flow scalar.
+_FM_FLOW_PLAIN = re.compile(rf"[A-Za-z0-9/.(][^{_FM_ODD},:?\[\]{{}}]*")
+# Anything a YAML 1.1 resolver could read as other than text.
+_FM_NOT_TEXT = re.compile(
+    r"(?:y|Y|yes|Yes|YES|n|N|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF"
+    r"|~|null|Null|NULL|=|<<"
+    r"|[-+]?\.(?:inf|Inf|INF|nan|NaN|NAN)"
+    r"|[-+]?[0-9.][0-9a-fA-FxXoObB_.:eE+-]*"
+    r"|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt ].*)?)")
+
+
+def _fm_plain_ok(v: str, pattern=_FM_PLAIN) -> bool:
+    return (bool(pattern.fullmatch(v)) and ": " not in v and " #" not in v and not v.endswith((":", " "))
+            and not _FM_NOT_TEXT.fullmatch(v))
+
+
+def _fm_text(v: str) -> bool:
+    return bool(_FM_DQ.fullmatch(v) or _FM_SQ.fullmatch(v)) or _fm_plain_ok(v)
+
+
+def _fm_uncomment(v: str | None) -> str | None:
+    """The value with a trailing comment dropped, as both readers drop it."""
+    if v is None:
+        return None
+    m = _FM_DQ.match(v) or _FM_SQ.match(v)
+    if m:
+        rest = v[m.end():]
+        return m.group(0) if re.fullmatch(r"(?: +#.*)?", rest) else v
+    if not v.strip(" ") or v.lstrip(" ").startswith("#"):
+        return None  # `key: `, `key:  ` and `key:  # note` are null, with any number of spaces
+    cut = v.find(" #")
+    return v[:cut].rstrip(" ") if cut >= 0 else v
+
+
+def _fm_token(v: str) -> bool:
+    return bool(re.fullmatch(r"[a-z][a-z0-9_-]*", v)) and not _FM_NOT_TEXT.fullmatch(v)
+
+
+def _fm_date(v: str) -> bool:
+    return bool(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}|'[0-9]{4}-[0-9]{2}-[0-9]{2}'|\"[0-9]{4}-[0-9]{2}-[0-9]{2}\"", v))
+
+
+def _fm_rid(v: str) -> bool:
+    return bool(re.fullmatch(rf"{_FM_ID}|'{_FM_ID}'|\"{_FM_ID}\"", v))
+
+
+def _fm_flow(v: str, item) -> bool:
+    """A one-line flow list of items, or []."""
+    if not (v.startswith("[") and v.endswith("]")):
+        return False
+    inner = v[1:-1].strip(" ")
+    if not inner:
+        return True
+    parts, i = [], 0
+    while True:
+        m = _FM_DQ.match(inner, i) or _FM_SQ.match(inner, i)
+        if m:
+            parts.append(m.group(0)); j = m.end()
+        else:
+            j = inner.find(",", i)
+            j = len(inner) if j < 0 else j
+            part = inner[i:j].strip(" ")
+            if not _fm_plain_ok(part, _FM_FLOW_PLAIN):
+                return False
+            parts.append(part)
+        rest = inner[j:]
+        if not rest.strip(" "):
+            break
+        sep = re.match(r" *, *", rest)
+        if not sep or sep.end() == len(rest):
+            return False
+        i = j + sep.end()
+    return all(item(p) for p in parts)
+
+
+_FM_SCALARS = {"type": lambda v: v in ("decision", "lesson"), "id": _fm_rid, "title": _fm_text,
+               "status": lambda v: _fm_token(v) or v in ('""', "''"),
+               "date": _fm_date, "superseded_by": lambda v: _fm_rid(v) or v in ('""', "''"),
+               "untrusted": lambda v: v in ("true", "false"), "repo": _fm_text, "role": _fm_token}
+_FM_BLOCKS = {"scope", "sources", "evidence", "supersedes", "guard"}
+_FM_SCOPE_KEYS = {"paths", "resources", "clusters", "checks"}
+_FM_EXTRA_KEY = re.compile(r"[a-z][a-z0-9_-]*")
+_FM_KNOWN = set(_FM_SCALARS) | _FM_BLOCKS | {"declares", "intent", "phases"}  # RECORD_META_KEYS, a test holds
+
+
+def _fm_lines(head: str) -> list[str]:
+    # Blank means spaces only: YAML's white space is space and tab, so a line of U+00A0 or U+3000 is text to
+    # both readers (a value's continuation), never a blank line.
+    return [ln for ln in head.split("\n") if ln.strip(" ") and not re.fullmatch(r" *#.*", ln)]
+
+
+def frontmatter_outside_grammar(head: str, plan: bool = False) -> str:
+    """"" when every line of the frontmatter fits the grammar, else the first reason it doesn't. With plan,
+    the grammar is a plan's: type plan, a plan id, and the intent and phases plan_proposal writes."""
+    if _FM_NOT_LF.search(head):
+        return "a control character or a line break other than LF"
+    lines = _fm_lines(head)
+    seen, i = set(), 0
+    while i < len(lines):
+        ln = lines[i]
+        m = re.fullmatch(r"([a-zA-Z_][^:]*):(?: (.*))?", ln)
+        if not m:
+            return f"top line: {ln[:60]!r}"
+        key, val = m.group(1), _fm_uncomment(m.group(2))
+        if key in seen:
+            return f"duplicate {key}"
+        seen.add(key)
+        i += 1
+        body = []
+        while i < len(lines) and lines[i].startswith((" ", "-")):
+            body.append(lines[i]); i += 1
+        if plan and key in _FM_PLAN_SCALARS:
+            if body or val is None or not _FM_PLAN_SCALARS[key](val):
+                return f"{key} value {val!r}"
+        elif plan and key == "phases":
+            why = _fm_phases(val, body)
+            if why:
+                return f"phases: {why}"
+        elif key in _FM_SCALARS:
+            if body or val is None or not _FM_SCALARS[key](val):
+                return f"{key} value {val!r}"
+        elif key in _FM_BLOCKS:
+            why = {"scope": _fm_scope, "sources": _fm_sources, "evidence": _fm_evidence, "supersedes": _fm_supersedes,
+                   "guard": _fm_guard}[key](val, body)
+            if why:
+                return f"{key}: {why}"
+        elif key in ("declares", "intent", "phases"):
+            return key
+        elif _FM_EXTRA_KEY.fullmatch(key) and not _FM_NOT_TEXT.fullmatch(key):  # a key such as null or y is no text key
+            if not _fm_text_list(val, body, 0) and (body or val is None or not _fm_text(val)):
+                return f"extra {key} value"
+        else:
+            return f"key {key!r}"
+    return ""
+
+
+_FM_PLAN_ID = r"PLN-[0-9]{4}-[0-9]+"  # plan_problems refuses a malformed one, as the curator does
+_FM_PLAN_SCALARS = {"type": lambda v: v == "plan",
+                    "id": lambda v: bool(re.fullmatch(rf"{_FM_PLAN_ID}|'{_FM_PLAN_ID}'|\"{_FM_PLAN_ID}\"", v)),
+                    "intent": _fm_text}
+
+
+def _fm_unquoted(v: str) -> str:
+    """A text value as written, quotes off: the gate kinds are compared with it (escapes keep it out of the set)."""
+    return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
+
+
+def _fm_phases(val, body):
+    """The phases block plan_proposal writes: each phase `- name:`, `approved: true|false` and `gate:`, in that
+    order, and each gate item `- kind:` first, then ref, cites or days, each once."""
+    if val is not None or not body:
+        return "shape"
+    pre = re.match(r" *", body[0]).group(0)
+    if len(pre) not in (0, 2):
+        return "indent"
+    i = 0
+    while i < len(body):
+        heads = [re.fullmatch(re.escape(pre) + pat, body[i + k]) if i + k < len(body) else None
+                 for k, pat in enumerate((r"- name: (.*)", r"  approved: (true|false)(?: +#.*)?", r"  gate:(?: +#.*)?"))]
+        if not all(heads):
+            return f"phase at {body[i][:50]!r}"
+        name = _fm_uncomment(heads[0].group(1))
+        if name is None or not _fm_text(name):
+            return "name"
+        i += 3
+        items = 0
+        # The gate list sits under `gate:` at the key's indent or two more, the same for every item.
+        item_pre = pre + ("    " if i < len(body) and body[i].startswith(pre + "    - ") else "  ")
+        while i < len(body) and body[i].startswith(item_pre + "- "):
+            m = re.fullmatch(re.escape(item_pre) + r"- kind: (.*)", body[i])
+            kind = _fm_uncomment(m.group(1)) if m else None
+            if kind is None or not _fm_text(kind):  # an unknown kind is plan_problems' to refuse
+                return f"gate item at {body[i][:50]!r}"
+            i += 1
+            seen = set()
+            while i < len(body) and body[i].startswith(item_pre + "  ") and not body[i].startswith(item_pre + "   "):
+                m = re.fullmatch(re.escape(item_pre) + r"  (ref|cites|days): (.*)", body[i])
+                v = _fm_uncomment(m.group(2)) if m else None
+                if v is None or m.group(1) in seen:
+                    return f"gate key at {body[i][:50]!r}"
+                seen.add(m.group(1))
+                if m.group(1) == "days" and not re.fullmatch(r"[1-9][0-9]{0,2}", v):
+                    return "days"
+                if m.group(1) != "days" and not _fm_text(v):
+                    return m.group(1)
+                i += 1
+            items += 1
+        if not items:
+            return "a phase without gate items"
+    return ""
+
+
+def _fm_text_list(val, body, indent, item=_fm_text) -> bool:
+    """A flow list on the key's line, or a block list at indent or indent+2."""
+    if val is not None:
+        return not body and _fm_flow(val, item)
+    if not body:
+        return False
+    pre = re.match(r" *", body[0]).group(0)
+    if len(pre) not in (indent, indent + 2):
+        return False
+    for ln in body:
+        if not ln.startswith(pre + "- "):
+            return False
+        v = _fm_uncomment(ln[len(pre) + 2:])
+        if v is None or not item(v):
+            return False
+    return True
+
+
+def _fm_submap(body, allowed=None):
+    """(key, value, body) for each two-space key of a block mapping, or None."""
+    out, i, seen = [], 0, set()
+    while i < len(body):
+        m = re.fullmatch(r"  ([a-z_]+):(?: (.*))?", body[i])
+        if not m or m.group(1) in seen or _FM_NOT_TEXT.fullmatch(m.group(1)) or (allowed is not None and m.group(1) not in allowed):
+            return None
+        seen.add(m.group(1)); i += 1
+        sub = []
+        while i < len(body) and not re.match(r"  [a-z_]+:", body[i]):
+            sub.append(body[i]); i += 1
+        out.append((m.group(1), _fm_uncomment(m.group(2)), sub))
+    return out
+
+
+def _fm_scope(val, body):
+    if val is not None:
+        return "" if val == "{}" and not body else "inline"
+    parts = _fm_submap(body, _FM_SCOPE_KEYS)
+    if parts is None:
+        return "keys"
+    for k, v, sub in parts:
+        if not _fm_text_list(v, sub, 2):
+            return f"{k} items"
+    return ""
+
+
+def _fm_sources(val, body):
+    if val is not None or not body:
+        return "shape"
+    pre = re.match(r" *", body[0]).group(0)
+    if len(pre) not in (0, 2):
+        return "indent"
+    i = 0
+    while i < len(body):
+        m = re.fullmatch(re.escape(pre) + r"- type: (.*)", body[i])
+        t = _fm_uncomment(m.group(1)) if m else None
+        if t is None or not _fm_token(t):
+            return f"line {body[i][:50]!r}"
+        r = re.fullmatch(re.escape(pre) + r"  ref: (.*)", body[i + 1]) if i + 1 < len(body) else None
+        ref = _fm_uncomment(r.group(1)) if r else None
+        if ref is None or not _fm_text(ref):
+            return "ref"
+        i += 2
+    return ""
+
+
+def _fm_evidence(val, body):
+    if val is not None:
+        return "inline"
+    parts = _fm_submap(body)
+    if parts is None:
+        return "keys"
+    for k, v, sub in parts:
+        if k == "rejected_proposals":
+            if not _fm_text_list(v, sub, 2):
+                return "rejected_proposals items"
+        elif sub or v is None or not _fm_text(v):
+            return f"{k} value"
+    return ""
+
+
+def _fm_guard(val, body):
+    if val is not None:
+        return "inline"
+    parts = _fm_submap(body, {"rule", "severity"})
+    if parts is None:
+        return "keys"
+    for k, v, sub in parts:
+        if sub or v is None or not _fm_text(v):
+            return f"{k} value"
+    return ""
+
+
+def _fm_supersedes(val, body):
+    return "" if _fm_text_list(val, body, 0, _fm_rid) else "items"
+
+
 # What a record file's text is to the review.
 NO_FRONTMATTER = "no-frontmatter"   # the curator skips it too
 UNREADABLE = "unreadable"           # it has frontmatter the review couldn't load: maybe a record the curator reads
 
 
-def record_meta(text: str | None) -> dict | str:
+def record_meta(text: str | None, strict: bool = False, plan: bool = False) -> dict | str:
     """A record file's frontmatter as the curator's ParseRecord finds it
     (a2a/memory/types.go: a leading BOM dropped, `---` and a newline first,
-    the frontmatter up to the next newline-`---`), else NO_FRONTMATTER or UNREADABLE."""
+    the frontmatter up to the next newline-`---`), else NO_FRONTMATTER or UNREADABLE, or MERGED when strict
+    and the frontmatter is outside the grammar (a plan's grammar with plan)."""
     if text is None:
         return UNREADABLE
     trimmed = text[1:] if text.startswith("\ufeff") else text
@@ -669,8 +984,32 @@ def record_meta(text: str | None) -> dict | str:
     end = rest.find("\n---")
     if end < 0:
         return NO_FRONTMATTER
-    meta = load_mapping(rest[:end])
-    return as_curator_keys(meta) if meta is not None else UNREADABLE
+    # Nothing between the fences decodes to an empty record for the curator, which validation then refuses.
+    meta = {} if not rest[:end].strip() else load_mapping(rest[:end])
+    if meta is None:
+        return UNREADABLE
+    if strict and frontmatter_outside_grammar(rest[:end], plan):
+        return MERGED
+    return as_curator_keys(meta)
+
+
+def _frontmatter_head(text: str) -> str:
+    """The frontmatter record_meta loads, as text ("" when there's none)."""
+    trimmed = text[1:] if text.startswith("\ufeff") else text
+    return trimmed[4:].split("\n---", 1)[0] if trimmed.startswith("---") else ""
+
+
+MERGED = "merged"  # frontmatter outside the grammar (frontmatter_outside_grammar): the review isn't sure of it
+
+
+def _yaml_tagged(head: str) -> bool:
+    """An explicit tag in the YAML events; True when it won't parse."""
+    import yaml  # noqa: PLC0415
+
+    try:
+        return any(getattr(event, "tag", None) is not None for event in yaml.parse(head, Loader=_no_alias_loader()))
+    except Exception:  # noqa: BLE001 -- what won't parse is not settled
+        return True
 
 
 # RecordMeta's json tags (a2a/memory/types.go; a test holds the two equal).
@@ -753,13 +1092,14 @@ class Git:
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         try:
             done = subprocess.run(["git", "--literal-pathspecs", "-C", str(self.repo), *args], capture_output=True,
-                                  stdin=subprocess.DEVNULL, env=env, text=True, errors="replace", check=False,
-                                  timeout=min(60, left))
+                                  stdin=subprocess.DEVNULL, env=env, check=False, timeout=min(60, left))
         except (OSError, subprocess.SubprocessError, ValueError):
             # ValueError: a path from the clone's own files with a NUL or a lone surrogate, which no argv
             # can carry. git couldn't say, so the path is left out, as an unreadable one is.
             return None
-        return done.stdout if done.returncode == 0 else None
+        # Decoded from bytes, as the curator reads the snapshot's: text mode would turn CR and CRLF into LF,
+        # and a fence the curator refuses into one it takes.
+        return done.stdout.decode("utf-8", errors="replace") if done.returncode == 0 else None
 
     def _entries(self, spec: str) -> list[tuple[str, str, int | None]] | None:
         out = self._run("ls-tree", "-z", "--long", self.rev, "--", spec)
@@ -808,7 +1148,7 @@ class Git:
 
 def linked_on_the_way(git: Git, path: str) -> bool | None:
     """Whether any directory on ``path``'s way, or ``path`` itself, is a link (None: git couldn't say).
-    The curator follows a link that stays in the clone; the review doesn't, so such a path is uncertain."""
+    The curator reads a broker snapshot, whose unpack drops every link, so a path behind one holds nothing."""
     parts = path.split("/")
     for i in range(1, len(parts) + 1):
         mode = git.mode("/".join(parts[:i]))
@@ -827,27 +1167,51 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
     couldn't be told for sure."""
     intent_path = ".kube-agents/intent.yaml"
     linked = linked_on_the_way(git, intent_path)
-    if linked is not False:
+    if linked is None:
         return ["knowledge"], True
+    if linked:
+        return ["knowledge"], False  # the snapshot drops it
     found = git.entry(intent_path)
     if found is None:
         return ["knowledge"], True
     mode, size = found
-    if mode in FILE_MODES and (size is None or size > RECORD_FILE_MAX_BYTES):
+    if mode in FILE_MODES and size is None:
         return ["knowledge"], True
+    if mode in FILE_MODES and size > RECORD_FILE_MAX_BYTES:
+        return ["knowledge"], False  # the snapshot drops it
     text = git.read(intent_path) if mode in FILE_MODES else None
     if mode in FILE_MODES and text is None:
         return ["knowledge"], True
-    roots = []
-    intent = load_mapping(text)
-    if text is not None and intent is None and text.strip():
-        # The curator falls back to knowledge on a file it can't read too; this one may be one it can.
+    if text is None or not text.strip():
+        return ["knowledge"], False
+    # The review is sure of one shape, the one intent files are written in: a `paths` key holding a list of
+    # text, in the frontmatter grammar, and comments. Anything else (another key, which the curator's decode
+    # must still read; a key in another case, which it matches; a value it might decode otherwise or fail
+    # on) makes the roots uncertain.
+    # A line break other than LF, even inside a comment, starts a line both readers read and the lines below
+    # never see, as in the frontmatter grammar.
+    if _FM_NOT_LF.search(text) or "\ufffd" in text:
         return ["knowledge"], True
-    if intent and isinstance(intent.get("paths"), list):
-        for raw in intent["paths"]:
-            clean = _plain(raw).strip("/") if isinstance(raw, str) else ""
-            if clean and clean != "." and ".." not in clean and clean not in roots:
-                roots.append(clean)
+    lines = _fm_lines(text)
+    if not lines:
+        return ["knowledge"], False
+    m = re.fullmatch(r"paths:(?: (.*))?", lines[0])
+    if not m:
+        return ["knowledge"], True
+    value, body = _fm_uncomment(m.group(1)), lines[1:]
+    if value is None and not body:
+        return ["knowledge"], False  # paths: with nothing is null, which reads knowledge
+    if not _fm_text_list(value, body, 0):
+        return ["knowledge"], True
+    intent = load_mapping(text)
+    paths = intent.get("paths") if isinstance(intent, dict) else None
+    if not isinstance(paths, list) or not all(isinstance(raw, str) for raw in paths):
+        return ["knowledge"], True
+    roots = []
+    for raw in paths:
+        clean = _plain(raw).strip("/")
+        if clean and clean != "." and ".." not in clean and clean not in roots:
+            roots.append(clean)
     return roots or ["knowledge"], False
 
 
@@ -878,31 +1242,43 @@ def plan_folders(roots: list[str]) -> list[str]:
 
 def plan_files(git: Git) -> tuple[list[str], int]:
     """The plan files the curator reads, at most PLAN_FILES_MAX of them, and how
-    many the review left out: past a bound, behind a link, or unreadable."""
+    many the review left out: past the file count, an unlistable folder or one git can't tell is linked, or
+    roots intent.yaml leaves uncertain. A link, a file over 4 MiB, or a path the snapshot doesn't carry holds
+    nothing: the snapshot drops it."""
     roots, uncertain = record_roots(git)
     found, left_out = [], int(uncertain)
+    plan_dirs = frozenset(plan_folders(roots))
     for folder in plan_folders(roots):
         linked = linked_on_the_way(git, folder)
-        if linked is not False:
+        if linked is None:
             left_out += 1
             continue
-        if git.entry(folder) == ("", None):
-            continue  # no such folder: nothing to list
+        if linked or git.entry(folder) == ("", None):
+            continue  # no such folder in the snapshot: nothing to list
         listed = git.files(folder)
         if listed is None:
             left_out += 1
             continue
-        files, links = listed
-        left_out += links
+        files, _links = listed
         for path, size in files:
             name = path.rsplit("/", 1)[-1]
-            if not name.endswith(".md") or name.lower() in SKIP_RECORD_FILES or path in found:
+            # Lowered as the curator's strings.ToLower lowers it; a path the snapshot doesn't carry holds nothing.
+            if "\ufffd" in path:
+                left_out += 1  # a name that isn't UTF-8 (git's listing read with replacement): it may be any file
                 continue
-            if size > RECORD_FILE_MAX_BYTES or len(found) >= PLAN_FILES_MAX:
+            if not name.endswith(".md") or go_lower(name) in SKIP_RECORD_FILES or path in found:
+                continue
+            if not snapshot_admits(path, plan_dirs):
+                continue
+            if size > RECORD_FILE_MAX_BYTES:
+                continue  # the snapshot drops it
+            if len(found) >= PLAN_FILES_MAX:
                 left_out += 1
                 continue
             found.append(path)
-    return found, left_out
+    # The curator's order (plan.go LoadPlanRecords sorts by path, byte-wise, which for UTF-8 is code point
+    # order), not intent.yaml's: a read stopped partway then holds what the curator would keep of twins.
+    return sorted(found), left_out
 
 
 class ManagedUnreadable(Exception):
@@ -994,6 +1370,7 @@ class Evidence:
     def __init__(self, managed: dict[str, str], forge: Forge, deadline: float):
         self.managed, self.forge, self.deadline = managed, forge, deadline
         self._states: dict[tuple[str, str], str | None] = {}
+        self.git: Git | None = None
 
     def state(self, kind: str, ref: str, repo: str) -> str | None:
         if (kind, ref) not in self._states:
@@ -1012,7 +1389,7 @@ class Evidence:
         """One gate item's result and the ref the digest names it by."""
         kind = _plain(item.get("kind"))
         ref = _plain(item.get("cites") if kind == GATE_QUIET_FOR else item.get("ref"))
-        # Not read here yet: the records and history they need come in their own change.
+        # record-active and quiet-for are not read here yet: each comes in its own change (#10456 for record-active).
         repo = self.managed.get(ref.partition("#")[0].lower())
         if kind not in (GATE_PR_MERGED, GATE_ISSUE_CLOSED) or repo is None:
             return GATE_UNKNOWN, ref
@@ -1036,37 +1413,385 @@ def plan_line(plan_id: str, result: dict) -> str:
     return head + "unknown: " + refs + " can't be read here."
 
 
+# --- the project records the curator indexes (record-active) -------------------------
+#
+# The curator indexes a project repository from a broker snapshot (curator.go indexProjectRepo):
+# links and files past 4 MiB dropped, only the paths isAllowedVerifiedArchivePath admits, then
+# LoadRecords and the external doc folders, each record checked by ValidateRecord and, as a project
+# record, SourcesRefusal (projectRecords). tests/data/project_record_set.json holds this reading
+# and the curator's to the same rows.
+
+# types.go externalDocDirs, in its order.
+EXTERNAL_DOC_DIRS = (
+    "knowledge/runbook", "knowledge/runbooks", "knowledge/cluster-blueprint", "knowledge/cluster-blueprints",
+    "knowledge/blueprints", "knowledge/tenancy-model", "knowledge/tenancy-models", "knowledge/tenancy",
+    "knowledge/metric-definition", "knowledge/metric-definitions", "knowledge/metrics", "knowledge/escalation",
+    "knowledge/escalations", "knowledge/observation", "knowledge/observations", "docs/adr", "docs/adrs",
+    "docs/decisions", "docs/rfcs", "docs/runbooks", "docs/playbooks", "adr", "decisions", "rfcs", "runbooks",
+    "playbooks",
+)
+RECORD_ID_IN_TEXT_RE = re.compile(r"(?:DEC|LES)-[0-9]{4}-[0-9]{3,}")
+RECORD_STATUSES = ("proposed", "active", "rejected", "superseded", "retired")
+# Below the snapshot's 32 MiB, with room for what else it carries: past it, nothing is certain.
+RECORD_BYTES_MAX = 24 << 20
+
+
+def _go_ext(path: str) -> str:
+    """filepath.Ext: from the last dot in the last segment, so ".md" and "..md" end in ".md"."""
+    name = path.rsplit("/", 1)[-1]
+    return name[name.rfind("."):] if "." in name else ""
+
+
+def snapshot_admits(path: str, plan_dirs: frozenset = frozenset()) -> bool:
+    """Whether the snapshot unpack keeps this file (curator.go isAllowedVerifiedArchivePath, then
+    isAllowedVerifiedPlanPath): .kube-agents/intent.yaml, a .md, .yaml or .yml under knowledge/, a .md
+    under an external doc folder, or a .md directly in a plan folder with no dot-led segment."""
+    segs = path.split("/")
+    if any(seg in ("..", ".git") for seg in segs):
+        return False
+    if path == ".kube-agents/intent.yaml":
+        return True
+    ext = go_lower(_go_ext(path))
+    if path.startswith("knowledge/") and ext in (".md", ".yaml", ".yml"):
+        return True
+    if ext != ".md":
+        return False
+    if any(path.startswith(d + "/") for d in EXTERNAL_DOC_DIRS):
+        return True
+    return posixpath.dirname(path) in plan_dirs and not any(seg.startswith(".") for seg in segs)
+
+
+SNAPSHOT_BYTES_MAX = 32 << 20  # maxBrokerSnapshotBytes, and the broker's default ceiling on the tar
+_SNAPSHOT_JSON_BYTES = 4096  # the snapshot answer's JSON around archiveBase64, generously
+# vcs_broker.py's tar measure (_tar_bytes), mirrored; a test holds the two equal.
+_TAR_BLOCK = 512
+_TAR_NAME_FIELD = 100
+_TAR_PAX_RECORD_OVERHEAD = 32
+_TAR_RECORD = 20 * _TAR_BLOCK
+_GIT_DIRECTORY_MODES = ("040000", "160000")
+
+
+def _tar_padded(size: int, unit: int) -> int:
+    return -(-size // unit) * unit
+
+
+def _tar_pax(length: int) -> int:
+    return 0 if length <= _TAR_NAME_FIELD else _TAR_BLOCK + _tar_padded(length + _TAR_PAX_RECORD_OVERHEAD, _TAR_BLOCK)
+
+
+def snapshot_measure(listing: str) -> tuple[int, int]:
+    """(the tar's bytes, the regular files' bytes) for `ls-tree -r -t -z` in the broker's listing format,
+    as vcs_broker.py's _tar_bytes and _unpacked_bytes count them."""
+    tar, unpacked = 2 * _TAR_BLOCK, 0
+    for entry in listing.split("\0"):
+        if not entry:
+            continue
+        mode, size, path = entry.split(" ", 2)
+        name_bytes = len(path.encode("utf-8", "surrogateescape")) + (mode in _GIT_DIRECTORY_MODES)
+        tar += _TAR_BLOCK + _tar_pax(name_bytes)
+        if mode == LINK_MODE:
+            tar += _tar_pax(int(size))
+        elif mode not in _GIT_DIRECTORY_MODES:
+            tar += _tar_padded(int(size), _TAR_BLOCK)
+            unpacked += int(size)
+    return _tar_padded(tar + 2 * _TAR_BLOCK, _TAR_RECORD), unpacked
+
+
+def tree_fits_snapshot(git: Git) -> bool | None:
+    """Whether the whole tree surely comes back as one snapshot the curator unpacks whole: the broker
+    serves it (its tar within the default ceiling, its files within the curator's maxBytes) and the
+    answer, the tar as base64 text in JSON, is within the curator's read bound. Past any of those the
+    curator narrows the snapshot or fails, which isn't mirrored. None when git couldn't say."""
+    listing = git._run("ls-tree", "-r", "-t", "-z", "--format=%(objectmode) %(objectsize) %(path)", git.rev)
+    if listing is None:
+        return None
+    try:
+        tar, _ = snapshot_measure(listing)
+    except ValueError:
+        return None
+    # The answer is the bound that binds: it is longer than the tar, which is longer than its files, so within
+    # it the broker's ceiling and the curator's maxBytes hold too.
+    return -(-tar // 3) * 4 + _SNAPSHOT_JSON_BYTES <= SNAPSHOT_BYTES_MAX
+
+
+class RecordSet:
+    """Each indexed record id's statuses (a duplicated id keeps every copy), the ids a file the review
+    couldn't settle may carry, and whether nothing at all can be told."""
+
+    def __init__(self):
+        self.statuses: dict[str, list[str]] = {}
+        self.uncertain: set[str] = set()
+        self.unknown = False
+
+    def unsure(self, text: str | None, path: str = "") -> None:
+        """A file the review can't read as the curator does: the ids its frontmatter and its file name
+        name are uncertain (a loader may give it either), and if it could spell one some other way (an
+        escape), every id is."""
+        self.uncertain.update(id_.upper() for id_ in re.findall(RECORD_ID_IN_TEXT_RE.pattern, path.rsplit("/", 1)[-1], re.I))
+        parsed = record_meta(text)
+        if isinstance(parsed, dict) and not _yaml_tagged(_frontmatter_head(text)):
+            # It loads: the ids are in its scalars as the parser decodes them (escapes and all), read from
+            # the events so a value a merge key brings in counts too, though the loader drops it.
+            scalars = _yaml_scalars(_frontmatter_head(text))
+            if scalars is not None:
+                self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall("\n".join(scalars)))
+                self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(_frontmatter_head(text)))
+                return
+        head = None if text is None else _frontmatter_head(text)
+        # It doesn't load, or it is tagged (a tag such as !!binary spells an id the loader shows otherwise):
+        # with an escape or a tag, any id may be in it.
+        if head is None or "\\" in head or "!" in head or "\ufffd" in head:
+            self.unknown = True
+            return
+        self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(head))
+
+    def unsure_doc(self, text: str, path: str) -> None:
+        """An external doc that isn't a full record: the ids its file name, or its frontmatter as either of the
+        curator's readers slices it, could give; every id when an escape, a tag or bytes that weren't UTF-8 could
+        spell one otherwise."""
+        self.uncertain.update(id_.upper() for id_ in re.findall(RECORD_ID_IN_TEXT_RE.pattern, path.rsplit("/", 1)[-1], re.I))
+        heads = [_frontmatter_head(text)]
+        if text.startswith("---\r\n"):
+            heads.append(text[5:].split("\n---", 1)[0])  # the fallback's slice drops the CR's newline too
+        elif text.startswith("---\n"):
+            heads.append(text[4:].split("\n---", 1)[0])
+        for head in heads:
+            if "\\" in head or "!" in head or "\ufffd" in head:
+                self.unknown = True
+                return
+            self.uncertain.update(id_.upper() for id_ in re.findall(RECORD_ID_IN_TEXT_RE.pattern, head, re.I))
+
+    def active(self, ref: str) -> str:
+        """record-active for ref: met while every copy is active, not met while none is or there's none."""
+        if self.unknown or ref in self.uncertain:
+            return GATE_UNKNOWN
+        found = self.statuses.get(ref, [])
+        if found and all(status == "active" for status in found):
+            return GATE_MET
+        if any(status == "active" for status in found):
+            return GATE_UNKNOWN  # the curator keeps one copy, and which one isn't fixed
+        return GATE_NOT_MET
+
+
+def _yaml_scalars(head: str) -> list[str] | None:
+    """Every scalar in the YAML events, decoded, keys and merged-in values included; None when it won't parse."""
+    import yaml  # noqa: PLC0415
+
+    try:
+        return [event.value for event in yaml.parse(head, Loader=_no_alias_loader()) if isinstance(event, yaml.ScalarEvent)]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _go_has_text(value: Any, trim: bool = True) -> bool:
+    """Whether a string field the curator decodes value into is non-empty: a number, bool or date
+    becomes its text, which never is."""
+    if value is None:
+        return False
+    if not isinstance(value, str):
+        return True
+    return bool(_go_trim(value) if trim else value)
+
+
+def record_problems(meta: dict) -> list[str]:
+    """ValidateRecord for a decision or lesson as a project record (types.go), the source check included.
+    Only frontmatter inside the grammar reaches it, so every value is text, a list of text, or a bool."""
+    errs = []
+    raw_status = meta.get("status")
+    status = "active" if raw_status in (None, "") else raw_status
+    if meta.get("type") not in ("decision", "lesson"):
+        errs.append("type")
+    if not (isinstance(meta.get("id"), str) and RECORD_ID_RE.fullmatch(meta["id"])):
+        errs.append("id")
+    if status not in RECORD_STATUSES:
+        errs.append("status")
+    if not _go_has_text(meta.get("title")):
+        errs.append("title")
+    scope = meta.get("scope") or {}
+    if not any(scope.get(k) for k in ("paths", "resources", "checks")):
+        errs.append("scope")
+    guard = meta.get("guard") or {}
+    if guard.get("severity") not in (None, "", "block", "warn", "info"):
+        errs.append("guard")
+    if meta.get("type") == "lesson" and status == "active" and not _go_has_text((meta.get("evidence") or {}).get("pull_request"), trim=False):
+        errs.append("evidence")
+    if status == "superseded" and not _go_has_text(meta.get("superseded_by"), trim=False):
+        errs.append("superseded_by")
+    sources = meta.get("sources")
+    # A single source not in a list reads as a bare one (RecordSources), which the project check refuses.
+    if not isinstance(sources, list) or not sources or any(source_refusal(src, None) for src in sources):
+        errs.append("sources")
+    return errs
+
+
+def go_lower(text: str) -> str:
+    """strings.ToLower: each code point by its simple lowercase mapping. str.lower uses the full mapping,
+    which differs only for U+0130 (Go gives "i", Python "i" and a combining dot above)."""
+    return text.replace("\u0130", "i").lower()
+
+
+def _meta_shaped(meta: dict) -> bool:
+    """The value types RecordMeta's fields take, for what record_problems reads: a belt to the grammar's
+    braces, so a value of another type is never read as one the curator decodes."""
+    return (all(isinstance(meta.get(k), (str, type(None))) for k in ("type", "id", "title", "status", "date", "repo", "role", "superseded_by"))
+            and isinstance(meta.get("untrusted"), (bool, type(None)))
+            and all(isinstance(meta.get(k), (dict, type(None))) for k in ("scope", "evidence", "guard"))
+            and isinstance(meta.get("sources"), (list, type(None)))
+            and all(isinstance(src, dict) for src in meta.get("sources") or []))
+
+
+def record_set(git: Git) -> RecordSet:
+    """The decisions and lessons the curator indexes from this revision, by id."""
+    found = RecordSet()
+    roots, uncertain = record_roots(git)
+    # LoadRecords reads a root through filepath.Join, which cleans it (./knowledge is knowledge); not mirrored.
+    if uncertain or any(posixpath.normpath(root) != root for root in roots):
+        found.unknown = True
+        return found
+    dirs: list[str] = []
+    for root in roots:
+        base = strip_knowledge_leaf(root)
+        for d in (root, base, *(f"{base}/{leaf}" for leaf in ("decision", "lesson", "decisions", "lessons"))):
+            d = d.strip("/")
+            if d and d not in dirs:
+                dirs.append(d)
+    plan_dirs = frozenset(plan_folders(roots))
+    if not tree_fits_snapshot(git):
+        found.unknown = True
+        return found
+    loaded_ids: set[str] = set()
+    total = 0
+
+    def read_dir(folder: str, external: bool) -> list[tuple[str, str]]:
+        nonlocal total
+        linked = linked_on_the_way(git, folder)
+        if linked is None:
+            found.unknown = True
+            return []
+        if linked or git.entry(folder) == ("", None):
+            return []  # a link is dropped from the snapshot, as a missing folder holds nothing
+        listed = git.files(folder)
+        if listed is None:
+            found.unknown = True
+            return []
+        out = []
+        for path, size in sorted(listed[0]):
+            name = go_lower(path.rsplit("/", 1)[-1])
+            # LoadRecords and the doc loader take a ".md" suffix as written: a.MD is admitted, never loaded.
+            if not path.endswith(".md") or name in SKIP_RECORD_FILES or not snapshot_admits(path, plan_dirs):
+                continue
+            if external and (name == "template.md" or name.startswith("0000-")):
+                continue
+            if size > RECORD_FILE_MAX_BYTES:
+                continue  # the snapshot drops it
+            total += size
+            if total > RECORD_BYTES_MAX:
+                found.unknown = True
+                return []
+            text = git.read(path)
+            if text is None:
+                found.unknown = True
+                return []
+            out.append((path, text))
+        return out
+
+    def index(meta: dict) -> None:
+        status = "active" if meta.get("status") in (None, "") else meta["status"]
+        found.statuses.setdefault(meta["id"], []).append(status)
+
+    for folder in dirs:
+        for path, text in read_dir(folder, False):
+            meta = record_meta(text, strict=True)
+            if isinstance(meta, dict) and "\ufffd" in _frontmatter_head(text):
+                meta = UNREADABLE  # git's bytes weren't UTF-8 (read with replacement), which the curator's decode refuses
+            if meta == NO_FRONTMATTER:
+                continue  # ParseRecord refuses it
+            if not isinstance(meta, dict) or not _meta_shaped(meta):
+                found.unsure(text, path)
+                continue
+            if isinstance(meta.get("id"), str):
+                loaded_ids.add(meta["id"])
+            if not record_problems(meta):
+                index(meta)
+    # loadExternalDocRecordsFromRoots: a doc that reads as a full record keeps its id, and is skipped
+    # when an earlier record or doc has it; any other doc takes an id from its frontmatter or file
+    # name and is never indexed (it has no sources), but it still holds that id against later docs.
+    for folder in EXTERNAL_DOC_DIRS:
+        for path, text in read_dir(folder, True):
+            meta = record_meta(text, strict=True)
+            if isinstance(meta, dict) and "\ufffd" in _frontmatter_head(text):
+                meta = UNREADABLE
+            full = isinstance(meta, dict) and _meta_shaped(meta)
+            errs = record_problems(meta) if full else ["not a record"]
+            project = full and meta.get("role") == "project"
+            if full and not [e for e in errs if e != "sources" or project]:
+                if meta["id"] in loaded_ids:
+                    continue
+                loaded_ids.add(meta["id"])
+                if not errs:
+                    index(meta)
+                continue
+            # Any other doc takes the id parseExternalDocRecord's fallback finds in its frontmatter, else its
+            # file name's. That fallback is a third reader (exact keys, its own fence slicing, a BOM kept),
+            # not mirrored: every id the doc could name there, and its file name's, is uncertain.
+            found.unsure_doc(text, path)
+            loaded_ids.update(found.uncertain)
+    return found
+
+
 def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> dict:
     """Each active, valid plan's open phase and gate result, by plan id. No project repository: no plans."""
     return plan_read(repo, managed, forge, rev, git_for)[0]
 
 
 def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> tuple[dict, bool]:
-    """plan_results, and whether every plan file was read: a file left out or unreadable, a bound or the
-    deadline reached, or a --repo that isn't a directory, and a plan missing here may only be unread."""
+    """plan_results, and whether every plan file was read. No plan is read when a file is left out (past the
+    bound, unlistable, a name that isn't UTF-8), unreadable or outside the plan form, since it may be a twin the
+    curator keeps in place of one read here; when intent.yaml leaves the roots uncertain; when the tree may not
+    fit one broker snapshot or its size can't be read; or when --repo isn't a directory. The deadline or the git
+    budget reached mid-read stops the reads, and the plans already read stand. A plan missing here may only be unread."""
     if repo is None or not repo.is_dir():
         return {}, False
     deadline = time.monotonic() + RUN_SECONDS_MAX
     evidence = Evidence(managed_names(managed), forge, deadline)
     try:
         git = git_for(repo, rev, deadline)
+        evidence.git = git
+        fits = tree_fits_snapshot(git)
+        if not fits:
+            why = "the project tree may not fit one broker snapshot" if fits is False else "the project tree's size couldn't be read"
+            _log(f"{why}; no plan was read")
+            return {}, False
         paths, left_out = plan_files(git)
     except TooMany as exc:
         _log(f"{exc}; no plan was read")
+        return {}, False
+    if left_out:
+        # A file left out may be a twin of a plan read here that the curator keeps instead, and uncertain roots
+        # may be other folders entirely: no plan is read, and each keeps its last result.
+        _log(f"{left_out} plan files or folders past the bound of {PLAN_FILES_MAX} files, unreadable, or roots "
+             "intent.yaml leaves uncertain; no plan was read")
         return {}, False
     seen: dict[str, int] = {}
     found = {}
     complete = True
     for path in paths:
         try:
-            meta = record_meta(git.read(path))
+            text = git.read(path)
+            meta = record_meta(text, strict=True, plan=True)
         except TooMany as exc:
             _log(f"{exc}; the plans left were not read")
             complete = False
             break
-        if meta == UNREADABLE:
-            left_out += 1
-            continue
+        if isinstance(meta, dict) and "\ufffd" in _frontmatter_head(text):
+            meta = UNREADABLE  # git's bytes weren't UTF-8 (read with replacement), which the curator's decode refuses
+        if meta == MERGED and isinstance(record_meta(text, strict=True), dict):
+            continue  # a decision or lesson in the record form: surely no plan
+        if meta in (UNREADABLE, MERGED):
+            # Outside the plan form: the review isn't sure how the curator reads it, and it may be a twin the
+            # curator keeps in place of one read here, so no plan is read.
+            _log(f"{path} is unreadable or outside the plan form; no plan was read")
+            return {}, False
         if not isinstance(meta, dict) or meta.get("type") != "plan" or plan_problems(meta):
             continue
         plan_id = record_id(meta)
@@ -1089,11 +1814,8 @@ def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "H
             "of": len(results),
             "unknown": sorted({ref for result, ref in items if result == GATE_UNKNOWN}),
         }
-    if left_out:
-        _log(f"{left_out} plan files or folders past the bounds ({PLAN_FILES_MAX} files, {RECORD_FILE_MAX_BYTES} bytes each),"
-             " behind a link, or unreadable were not read")
     # Two files claiming one id: the review can't tell which the curator kept, so it reports neither.
-    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete and not left_out
+    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete
 
 
 def changed_plans(previous: dict, current: dict) -> list[str]:
@@ -1346,7 +2068,8 @@ def plan_proposal(plan_id: str, title: str, intent: str, sources: list[dict], ph
             first = True
             for key in ("kind", "ref", "days", "cites"):
                 if key in item:
-                    value = item[key] if key == "days" else _yaml_text(_go_trim(item[key]))
+                    # A whole-valued float (7.0) passes the gate check; the plan form takes digits only.
+                    value = int(item[key]) if key == "days" else _yaml_text(_go_trim(item[key]))
                     lines.append(f"      {'- ' if first else '  '}{key}: {value}")
                     first = False
     text = "\n".join(lines) + "\n---\n\n" + body.strip() + "\n"
