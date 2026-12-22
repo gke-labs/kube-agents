@@ -10684,12 +10684,13 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("!strings.HasPrefix(hit.DocumentID, prefix)", handle)
         # Decision records (records: decisions) are the one answer from the
         # shared bank: the file names that bank in the body of the decision
-        # branch's one function and nowhere else, and every tag list in that
-        # body is the shared tag, fixed, with no value of the request.
+        # branch's one function and nowhere else, and that body names a tag
+        # list in one place, which sets it to the shared tag, fixed, with no
+        # value of the request.
         decisions = body(query, "func (c *Curator) answerDecisionRecords(")
         self.assertEqual(query.count("DefaultBankID"), decisions.count("DefaultBankID"))
-        self.assertEqual(re.findall(r"\bTags:([^\n]*)", decisions),
-                         [" []string{SharedTag}, TagsMatch: tagsMatchAllStrict,"])
+        self.assertEqual(re.findall(r"\bTags\b([^\n]*)", decisions),
+                         [": []string{SharedTag}, TagsMatch: tagsMatchAllStrict,"])
         recall = body(hindsight, "func (h *HindsightClient) RecallScoped(")
         self.assertIn('resp.Results[i].Repo, resp.Results[i].Source = "", nil', recall)
 

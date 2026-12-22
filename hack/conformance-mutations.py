@@ -2729,6 +2729,20 @@ MUTATIONS: list[Mutation] = [
         "the request then sits in the tag list the shared bank is read with",
     ),
     Mutation(
+        "A3-project-query-decisions-tag-added-later",
+        "a2a/memory/project_query.go",
+        ("\thits, err := c.cfg.Hindsight.RecallScoped(ctx, DefaultBankID, RecallQuery{\n"
+         "\t\tQuery: query, Tags: []string{SharedTag}, TagsMatch: tagsMatchAllStrict,\n\t})\n",
+         "\trq := RecallQuery{\n"
+         "\t\tQuery: query, Tags: []string{SharedTag}, TagsMatch: tagsMatchAllStrict,\n\t}\n"
+         "\trq.Tags = append(rq.Tags, task)\n"
+         "\thits, err := c.cfg.Hindsight.RecallScoped(ctx, DefaultBankID, rq)\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "add the asking task's tag to the list after the recall query is "
+        "built -- a value of the request then sits in the tag list, and the "
+        "line that sets the list reads as before",
+    ),
+    Mutation(
         "A3-project-query-any-status",
         "a2a/memory/project_query.go",
         ("Tags: []string{repoTag, \"status:\" + string(StatusActive)}", "Tags: []string{repoTag}"),
