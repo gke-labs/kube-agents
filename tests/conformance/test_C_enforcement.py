@@ -56,14 +56,51 @@ def _go_code(source: str, name: str) -> str:
 class C1IsolationIsStructural(unittest.TestCase):
     """C1: no security property rests on the model choosing not to."""
 
-    # The container the model's tools run in, and the containers that hold a
+    # The containers the model drives, and the containers that hold a
     # credential. Named rather than pattern-matched: a rename then turns the
-    # "at least one of each was found" assertion below red, where a pattern
-    # would quietly match nothing and pass.
+    # "every name was found" assertions below red, where a pattern would
+    # quietly match nothing and pass. Since #913 the model's tools run in the
+    # shell sandbox (`shell`), and `platform-agent` is the Hermes loop the
+    # model drives in the gateway pod. `agent-api-auth` is the gateway pod's
+    # door sidecar, which holds the model API key, the session store's key and
+    # the watcher's broker token (it was `agent-api-proxy`).
     SANDBOX_CONTAINER = "platform-agent"
-    CREDENTIAL_CONTAINERS = frozenset(
-        {"envoy-credential-proxy", "agent-api-proxy", "credential-broker"}
-    )
+    AGENT_CONTAINERS = frozenset({"platform-agent", "shell"})
+    CREDENTIAL_CONTAINERS = frozenset({"envoy-credential-proxy", "agent-api-auth"})
+    # The agent's user in the shell sandbox: sshd drops each session to the
+    # image's `agent` user (deploy/sandbox/Dockerfile). The pod pins no
+    # runAsUser, because sshd has to start as root
+    # (buildShellSandboxStatefulSetFor says why), so the sandbox's user is
+    # this one by the image, not by the pod spec.
+    SANDBOX_SESSION_UID = 1000
+    # The pod that shares its process namespace by design: the bus's config
+    # reloader signals nats-server by PID. It holds no agent or credential
+    # container, which the test asserts rather than assumes.
+    PID_SHARING_PODS = frozenset({"platformagent-a2a-nats"})
+    # The one pair in a pod of its own that runs at one UID, known and
+    # accepted until the Hermes loop is removed: the gateway pod's renders put
+    # every container on its data volume at one UID, since Hermes re-chmods
+    # its home 0700 (platformagent_manifests.go, the umask note). The door
+    # sidecar reaches nothing of its own through that (no shared PID
+    # namespace; its HOME, /tmp and kubeconfig are its own). Retire this
+    # exemption, and the pair, with the Hermes removal.
+    SAME_UID_CARVE_OUT = frozenset({("platform-agent", "agent-api-auth")})
+
+    def _workloads(self):
+        """Every pod template the goldens render, as (fixture/name, pod spec, containers)."""
+        for name, documents in h.golden_documents().items():
+            for kind in ("Deployment", "StatefulSet", "DaemonSet"):
+                for d in h.objects_of_kind(documents, kind):
+                    pod = d["spec"]["template"]["spec"]
+                    yield f"{name}/{d['metadata']['name']}", d["metadata"]["name"], pod, h.containers_of(d)
+
+    @staticmethod
+    def _effective_uids(pod: dict, containers: list[dict]) -> dict:
+        default = (pod.get("securityContext") or {}).get("runAsUser")
+        return {
+            c["name"]: (c.get("securityContext") or {}).get("runAsUser", default)
+            for c in containers
+        }
 
     def _one_match(self, pattern: str, text: str, what: str) -> str:
         """The one match of pattern in text, failing unless there is exactly one.
@@ -940,6 +977,89 @@ class C1IsolationIsStructural(unittest.TestCase):
             "no rendered Deployment holds a credential container without the "
             "sandbox container beside it",
         )
+
+    def _assert_every_name_renders(self, seen: set) -> None:
+        missing = sorted((self.AGENT_CONTAINERS | self.CREDENTIAL_CONTAINERS) - seen)
+        self.assertEqual(missing, [], "no golden renders these containers, so the checks above matched nothing for them")
+
+    def test_C1_the_process_namespace_is_never_shared(self) -> None:
+        """A shared PID namespace reaches another container's
+        `/proc/<pid>/environ` and its sockets, at matched UIDs, past every
+        policy the broker applies. No pod that holds an agent or a credential
+        container shares one, on every rendered shape. The one pod that shares
+        by design (the bus) is named, and holds neither.
+        """
+        seen: set = set()
+        sharing_seen = False
+        for subject, name, pod, containers in self._workloads():
+            names = {c["name"] for c in containers}
+            seen |= names
+            guarded = names & (self.AGENT_CONTAINERS | self.CREDENTIAL_CONTAINERS)
+            with self.subTest(pod=subject):
+                if name in self.PID_SHARING_PODS:
+                    sharing_seen = True
+                    self.assertFalse(guarded, f"the pod that shares its process namespace holds {sorted(guarded)}")
+                elif guarded:
+                    self.assertIsNot(pod.get("shareProcessNamespace"), True,
+                                     f"a pod holding {sorted(guarded)} shares its process namespace")
+        self._assert_every_name_renders(seen)
+        self.assertTrue(sharing_seen, "the named PID-sharing pod no longer renders; drop it from PID_SHARING_PODS")
+
+    def test_C1_the_agent_and_the_broker_run_as_different_users(self) -> None:
+        """Matched UIDs in one pod make the ptrace and procfs boundary a
+        formality, and open each other's files and sockets. So:
+
+        - the shell sandbox holds no credential container, and no container in
+          it pins a credential container's UID;
+        - no credential container runs as the sandbox's session user;
+        - in any pod holding both an agent and a credential container, they
+          run as different users, but for the one named pair, which retires
+          with the Hermes loop (SAME_UID_CARVE_OUT).
+
+        The assertion is the difference, not the literal numbers, so
+        renumbering the users is allowed and collapsing them is not.
+        """
+        seen: set = set()
+        credential_uids: set = set()
+        for _, _, pod, containers in self._workloads():
+            uids = self._effective_uids(pod, containers)
+            credential_uids |= {u for n, u in uids.items() if n in self.CREDENTIAL_CONTAINERS}
+        self.assertNotIn(None, credential_uids, "a credential container has no effective runAsUser, so its image decides")
+        carved_seen = set()
+        for subject, _, pod, containers in self._workloads():
+            uids = self._effective_uids(pod, containers)
+            seen |= set(uids)
+            with self.subTest(pod=subject):
+                if "shell" in uids:
+                    self.assertFalse(set(uids) & self.CREDENTIAL_CONTAINERS, "the shell sandbox holds a credential container")
+                    pinned = {n: u for n, u in uids.items() if u in credential_uids}
+                    self.assertEqual(pinned, {}, "a container in the shell sandbox pins a credential container's UID")
+                for cred in set(uids) & self.CREDENTIAL_CONTAINERS:
+                    self.assertNotEqual(uids[cred], self.SANDBOX_SESSION_UID, f"{cred} runs as the sandbox's session user")
+                    for agent in set(uids) & self.AGENT_CONTAINERS:
+                        if (agent, cred) in self.SAME_UID_CARVE_OUT:
+                            carved_seen.add((agent, cred))
+                            continue
+                        self.assertNotEqual(uids[agent], uids[cred], f"{cred} shares {agent}'s UID in one pod")
+        self._assert_every_name_renders(seen)
+        self.assertEqual(carved_seen, set(self.SAME_UID_CARVE_OUT),
+                         "a carved-out pair no longer renders together; drop it from SAME_UID_CARVE_OUT")
+
+    def test_C1_the_split_broker_pod_holds_no_sandbox_container(self) -> None:
+        """The broker's pod is only a boundary if nothing the model drives is
+        in it. Every pod holding the credential proxy holds no agent
+        container, on every rendered shape. (The gateway's door sidecar sits
+        with the Hermes loop by design, and is held by the UID test above.)
+        """
+        proxies = 0
+        for subject, _, _, containers in self._workloads():
+            names = {c["name"] for c in containers}
+            if "envoy-credential-proxy" not in names:
+                continue
+            proxies += 1
+            with self.subTest(pod=subject):
+                self.assertFalse(names & self.AGENT_CONTAINERS, f"the credential proxy's pod holds {sorted(names & self.AGENT_CONTAINERS)}")
+        self.assertTrue(proxies, "no golden renders the credential proxy, so this checked nothing")
 
     def test_C1_the_broker_backend_socket_is_bound_private(self) -> None:
         """Slice 2b: the umask that made the split work nearly opened the socket.

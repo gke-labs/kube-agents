@@ -6883,6 +6883,49 @@ Mutation(
         "edit the chart's CRD copy by hand -- the copy is what an install applies",
     ),
     Mutation(
+        "C1-gateway-pod-shares-its-process-namespace",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      serviceAccountName: platformagent-gateway-agent\n      terminationGracePeriodSeconds: 60\n",
+         "      serviceAccountName: platformagent-gateway-agent\n      shareProcessNamespace: true\n      terminationGracePeriodSeconds: 60\n"),
+        "test_C1_the_process_namespace_is_never_shared",
+        "share the gateway pod's process namespace so a sidecar can signal "
+        "the agent -- the Hermes loop then reads the door sidecar's environ",
+    ),
+    Mutation(
+        "C1-shell-sandbox-shares-its-process-namespace",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      serviceAccountName: platformagent-shell\n      shareProcessNamespace: false\n",
+         "      serviceAccountName: platformagent-shell\n      shareProcessNamespace: true\n"),
+        "test_C1_the_process_namespace_is_never_shared",
+        "flip the sandbox's explicit false to true for a debugging sidecar",
+    ),
+    Mutation(
+        "C1-credential-proxy-runs-as-the-sandbox-user",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("        runAsUser: 10000\n        seccompProfile:\n          type: RuntimeDefault\n      serviceAccountName: kubeagents-platform-agent\n      terminationGracePeriodSeconds: 45\n",
+         "        runAsUser: 1000\n        seccompProfile:\n          type: RuntimeDefault\n      serviceAccountName: kubeagents-platform-agent\n      terminationGracePeriodSeconds: 45\n"),
+        "test_C1_the_agent_and_the_broker_run_as_different_users",
+        "align the credential proxy's UID with the sandbox's `agent` user so "
+        "files on a shared volume stay readable to both",
+    ),
+    Mutation(
+        "C1-shell-sandbox-pins-the-credential-uid",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      serviceAccountName: platformagent-shell\n      shareProcessNamespace: false\n",
+         "      securityContext:\n        runAsUser: 10000\n      serviceAccountName: platformagent-shell\n      shareProcessNamespace: false\n"),
+        "test_C1_the_agent_and_the_broker_run_as_different_users",
+        "pin the sandbox to the platform's usual UID for tidiness -- it then "
+        "matches the credential proxy's",
+    ),
+    Mutation(
+        "C1-credential-proxy-pod-gains-the-sandbox",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      containers:\n        - command:\n            - /usr/local/bin/start-services\n",
+         "      containers:\n        - name: shell\n          image: sandbox\n        - command:\n            - /usr/local/bin/start-services\n"),
+        "test_C1_the_split_broker_pod_holds_no_sandbox_container",
+        "run a shell beside the broker for one-pod installs",
+    ),
+    Mutation(
         "C1-broker-colocation-flag-restored",
         "k8s-operator/internal/controller/platformagent_manifests.go",
         ("// buildPodTemplateSpec generates the shared PodTemplateSpec for Deployment and StatefulSet\n",
