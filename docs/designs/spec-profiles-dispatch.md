@@ -445,7 +445,7 @@ leave open:
   with one it gets a `proxyToken` for that cluster carrying its trigger. The broker admits a report credential to
   the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). There are four exceptions. The
   first is the seven version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its
-  profile; the table lists the compliance audit, on the fleet-audit profile, ahead of its
+  profile; the table lists the compliance audit and the security-patch audit (`security-patch-orchestrator`), each on the fleet-audit profile, ahead of its
   flip. The second is the three `sa-role-watch` reads under `/v1/helpers/sa-role-watch/`, for a
   built-in run of that script on the `helpers` profile while `CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES` is on (#5622). The third
   is the upgrade-readiness watch's two reads under `/v1/helpers/upgrade-readiness-watch/`, for a built-in run of that script on
