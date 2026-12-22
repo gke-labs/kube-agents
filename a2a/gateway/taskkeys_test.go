@@ -1154,6 +1154,11 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"schedule_confirm.go: proposeScheduleWrite: schedule list failed",
 		"schedule_confirm.go: proposeScheduleWrite: schedule read failed",
 		"schedule_writer.go: handleScheduleAsk: list",
+		"schedule_writer.go: scheduleAction: schedule delete failed",
+		"schedule_writer.go: scheduleAction: schedule list failed",
+		"schedule_writer.go: scheduleAction: schedule read failed",
+		"schedule_writer.go: scheduleAction: schedule run-now write failed",
+		"schedule_writer.go: scheduleAction: schedule suspend write failed",
 		// A trigger run's mint loop: the run's correlation id is minted with
 		// the run, after its grant.
 		"trigger_ingress.go: handleTriggerSubmit: trigger attempt write failed",

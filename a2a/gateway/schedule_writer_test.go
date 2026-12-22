@@ -696,6 +696,29 @@ func TestScheduleAsk_StoreErrorsAreLogged(t *testing.T) {
 	}
 }
 
+// A failed read of the named schedule is logged and answered as unreadable
+// for every action that reads one, not as a schedule that isn't the
+// person's; a missing schedule still gets the not-yours answer.
+func TestScheduleAsk_AFailedReadIsLoggedAndToldApartFromAMissingSchedule(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startScheduleRig(t, "discord:g1/t-sched-readerr", "chat-otter-0216", firing(liveOwnSchedule("mine", mine)))
+	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
+	if ans := r.call(t, r.pod, "get", "nobody-has-this"); ans.Code != lib.ScheduleCodeNotFound || ans.Text != scheduleNotYoursText {
+		t.Fatalf("get of a missing schedule = %+v, want the not-yours answer", ans)
+	}
+	r.store.mu.Lock()
+	r.store.failGet = true
+	r.store.mu.Unlock()
+	for _, action := range []string{"get", "history", "run", "pause", "resume", "delete"} {
+		ans := r.call(t, r.pod, action, "mine")
+		if ans.Code != lib.ScheduleCodeNotAvailable || !strings.Contains(ans.Text, "could not be read") || ans.Text == scheduleNotYoursText {
+			t.Fatalf("%s over an unreadable schedule = %+v, want not available, could not be read", action, ans)
+		}
+		waitFor(t, action+"'s read failure", loggedContaining(r.rig, "schedule read failed", "action="+action, "unreadable"))
+	}
+}
+
 // An unusable credential lifetime ceiling refuses every schedule ask, as
 // the session credential mint does, rather than verifying against the
 // default.

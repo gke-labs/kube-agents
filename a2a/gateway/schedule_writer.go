@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -399,7 +400,7 @@ func (g *Gateway) handleScheduleAsk(ctx context.Context, pod string, data []byte
 			return scheduleRefused(lib.ScheduleCodeInvalid, "the arguments are not well formed")
 		}
 	}
-	ans := g.scheduleAction(ctx, requester, ask.Action, args)
+	ans := g.scheduleAction(ctx, requester, claims.Task, ask.Action, args)
 	g.log.Info("schedule ask answered", append(logArgs, "name", args.Name, "code", ans.Code)...)
 	return ans
 }
@@ -624,7 +625,7 @@ func scheduleOK(text string, result any) lib.ScheduleAnswer {
 
 // scheduleAction serves action for requester, who the caller's checks
 // already verified.
-func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, action string, args scheduleArguments) lib.ScheduleAnswer {
+func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, taskID, action string, args scheduleArguments) lib.ScheduleAnswer {
 	switch action {
 	case scheduleActionCreate, scheduleActionUpdate:
 		// Proposed, never written here (proposeScheduleWrite).
@@ -632,7 +633,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 	case scheduleActionList:
 		items, err := g.scheduleStore.List(ctx)
 		if err != nil {
-			g.log.Warn("schedule list failed", "action", action, "err", err)
+			g.log.Warn("schedule list failed", lib.LogKeyTask, taskID, "action", action, "err", err)
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "your schedules could not be read")
 		}
 		out := []scheduleSummary{}
@@ -651,9 +652,15 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		return scheduleRefused(lib.ScheduleCodeInvalid, fmt.Sprintf("%s needs a name", action))
 	}
 	u, err := g.scheduleStore.Get(ctx, args.Name)
+	if err != nil && !apierrors.IsNotFound(err) {
+		// A failed read is not a missing schedule: logged, and answered as
+		// unreadable rather than as not the person's.
+		g.log.Warn("schedule read failed", lib.LogKeyTask, taskID, "action", action, "name", args.Name, "err", err)
+		return scheduleRefused(lib.ScheduleCodeNotAvailable, "your schedule could not be read; nothing was done")
+	}
 	if err != nil || u == nil || !scheduleOwnedBy(u, requester) {
-		// A read error, a missing schedule, a built-in and another person's
-		// all answer the same, so a name says nothing about which.
+		// A missing schedule, a built-in and another person's all answer
+		// the same, so a name says nothing about which.
 		return scheduleRefused(lib.ScheduleCodeNotFound, scheduleNotYoursText)
 	}
 	switch action {
@@ -663,7 +670,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		return scheduleOK("your schedule's run history", summarize(u, false, true))
 	case scheduleActionDelete:
 		if err := g.scheduleStore.Delete(ctx, u.GetName(), u.GetUID(), u.GetResourceVersion()); err != nil {
-			g.log.Warn("schedule delete failed", "action", action, "name", u.GetName(), "err", err)
+			g.log.Warn("schedule delete failed", lib.LogKeyTask, taskID, "action", action, "name", u.GetName(), "err", err)
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be deleted; it may have changed, so look again")
 		}
 		return scheduleOK("deleted", map[string]string{"name": u.GetName()})
@@ -695,7 +702,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		annotations[agentScheduleRunNowAnnotation] = scheduleRunToken()
 		u.SetAnnotations(annotations)
 		if err := g.scheduleStore.Update(ctx, u); err != nil {
-			g.log.Warn("schedule run-now write failed", "action", action, "name", u.GetName(), "err", err)
+			g.log.Warn("schedule run-now write failed", lib.LogKeyTask, taskID, "action", action, "name", u.GetName(), "err", err)
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the run could not be asked for; the schedule may have changed, so look again")
 		}
 		return scheduleOK("a run was asked for; it starts shortly", map[string]string{"name": u.GetName()})
@@ -705,7 +712,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be changed")
 		}
 		if err := g.scheduleStore.Update(ctx, u); err != nil {
-			g.log.Warn("schedule suspend write failed", "action", action, "name", u.GetName(), "err", err)
+			g.log.Warn("schedule suspend write failed", lib.LogKeyTask, taskID, "action", action, "name", u.GetName(), "err", err)
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be changed; it may have changed, so look again")
 		}
 		return scheduleOK(map[bool]string{true: "paused", false: "resumed"}[suspend], summarize(u, false, false))
