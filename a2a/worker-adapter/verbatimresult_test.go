@@ -171,6 +171,19 @@ func TestAnAllowlistedRunWithNoWholeRecordReturnsNone(t *testing.T) {
 	}
 }
 
+// A whole record whose JSON quotes core-agent's marker text (a collector's
+// error excerpt, say) is not a cut output: the marker counts only as a line of
+// its own, at the start of stdout or after a newline.
+func TestARecordQuotingTheMarkerIsStillTheRecord(t *testing.T) {
+	record := testDriftPrefix + `{"error":"listing said: ... [truncated by core-agent: dropped 9 of 99 bytes]","digest":"0123"}`
+	c := newVerbatimCapture(testVerbatim())
+	c.started(bashCall(t, "c1", driftCmd))
+	c.ended(bashResult(t, "c1", 0, record+"\n"))
+	if got := c.compose("ok"); !strings.HasPrefix(got, record+"\n") {
+		t.Errorf("compose = %q, want the record that quotes the marker", got)
+	}
+}
+
 // The last allowlisted run decides: a retry that succeeds returns its record,
 // and a good run followed by a failed one returns none.
 func TestTheLastAllowlistedRunDecides(t *testing.T) {

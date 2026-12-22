@@ -352,9 +352,12 @@ func TestAPersonaShellCannotWriteAControlPlaneFileAndTheRefusalIsLogged(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, opts, _, err := policySetup(coreagentwire.Policy{Tools: g.Builtins, Allow: g.Allow, Deny: g.Deny}, nil, "/scratch")
+	_, opts, _, err := policySetup(coreagentwire.Policy{Tools: g.Builtins, Allow: g.Allow, Deny: g.Deny, AnyShellCommand: g.AnyShellCommand}, nil, "/scratch")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if opts.Mode != permissions.ModeYolo {
+		t.Fatalf("the persona shell gate runs in mode %v, want yolo", opts.Mode)
 	}
 	gate := permissions.New(opts)
 	for _, cmd := range []string{
