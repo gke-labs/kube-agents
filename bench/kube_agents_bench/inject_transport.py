@@ -59,10 +59,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 __all__ = [
+    "ANSWERED_WITHOUT_TASK_ENTRY",
+    "answered_without_task_entry",
     "CANCEL_SUFFIX",
     "DEFAULT_AUTHOR",
     "ENTRY_EDIT",
@@ -125,6 +127,9 @@ __all__ = [
     "parse_reason",
     "refusal_detail",
     "shows_a_run",
+    "STEER_ACKS",
+    "holds_steer_ack",
+    "shown_texts",
 ]
 
 _log = logging.getLogger("kube_agents_bench.inject_transport")
@@ -348,6 +353,12 @@ ROUTE_SESSION = "session"
 #: for a case that declares ``requires_route`` (``cases.REQUIRES_ROUTE_KEY``,
 #: #7741). A door that reports no route writes none.
 ROUTE_ENTRY = "harness_door_route"
+#: The trajectory entry the harness writes for a follow-up message the
+#: gateway answered without starting a task, and not as a steer (no
+#: :data:`STEER_ACKS` text among what the conversation was shown): a typed
+#: confirm's commit line or refusal, a refused steer. ``result.note`` is what
+#: the gateway said, which is also the turn's answer.
+ANSWERED_WITHOUT_TASK_ENTRY = "harness_answered_without_task"
 # How many child tasks the chain minted, every delegation counted, so two to
 # platform read 2 where ``childAddressees`` names platform once. Sent on every
 # read like the addressees: ``0`` when nothing was delegated, ``null`` for a
@@ -638,6 +649,21 @@ REFUSAL_NO_ANSWER = "no-answer"
 REFUSAL_QUEUED = "queued"
 # The cancel route's own: the turn ended without a cancel reaching the bus.
 REFUSAL_NO_CANCEL = "cancel-not-published"
+
+# The gateway's acknowledgements of a steer it sent onto a running task
+# (``ackSteerQueued``, ``ackSteerSession`` and ``steerNoFirstEventAck`` in
+# ``a2a/gateway/gateway.go``; the last is a format string, so only its text
+# before the task id is matched). A turn the door answers with
+# REFUSAL_NO_TASK and one of these in its entries was taken as a steer; any
+# other no-task answer is the gateway answering without a task (a typed
+# confirm, a refused steer, a status answer). A test holds these texts to the
+# Go source, so a reworded ack fails CI rather than turning steers into graded
+# answers.
+STEER_ACKS = (
+    "✏️ got it, I'll take that next",
+    "✏️ steering sent — the worker picks it up at its next turn boundary if the task is still running",
+    "✏️ steering sent — task `",
+)
 # What each one means, in the words the run's record carries. The publish
 # failure is its own class rather than part of the refusal above because it
 # says something different about the install: the door and the principal map
@@ -810,6 +836,33 @@ POLL_PAUSE_SECONDS = 1.0
 RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 RETRY_AFTER_HEADER = "Retry-After"
 
+
+
+def shown_texts(entries: Any) -> list[str]:
+    """The texts the conversation shows in ``entries``: posts and edits, not a relayed report."""
+    return [
+        str(entry.get("text") or "")
+        for entry in entries or []
+        if isinstance(entry, Mapping)
+        and entry.get("kind") in (ENTRY_POST, ENTRY_EDIT)
+        and entry.get(ENTRY_REPORT_FIELD) is not True
+    ]
+
+
+def answered_without_task_entry(conversation: str, note: str) -> dict[str, Any]:
+    """:data:`ANSWERED_WITHOUT_TASK_ENTRY` for a follow-up on ``conversation``
+    that the gateway answered with ``note`` and no task."""
+    return {
+        "name": ANSWERED_WITHOUT_TASK_ENTRY,
+        "args": {"conversation": conversation},
+        "result": {"note": note},
+        "status": "completed",
+    }
+
+
+def holds_steer_ack(texts: Any) -> bool:
+    """Whether any of ``texts`` holds one of the gateway's :data:`STEER_ACKS`."""
+    return any(ack in str(text) for ack in STEER_ACKS for text in texts or [])
 
 def conversation_key(run_id: str, case_id: str, repetition: str) -> str:
     """The conversation key for one case's repetition in one run, unprefixed."""

@@ -551,6 +551,10 @@ _CHAIN_STOP_POLL_SECONDS = 5.0
 # many times in all, this long apart.
 _PUSHED_REPLY_ATTEMPTS = 3
 _PUSHED_REPLY_RETRY_SECONDS = 10.0
+# The not-accepted follow-up's keys: what the door's answer showed the
+# conversation, and the refusal line it put on the errors.
+_ANSWER_TEXTS_KEY = "answer_texts"
+_REFUSAL_ERROR_KEY = "refusal_error"
 # The words of a follow-up message's failure texts: what the message is, and
 # the turn whose record the relay holds while it absorbs the message.
 _MESSAGE_REPLY = "reply"
@@ -7257,10 +7261,22 @@ class KubeAgentsHarness(AgentHarness):
                     **address,
                 ),
             )
-            absorbed = (
+            no_task = (
                 reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED
                 and reply.metadata.get("refusal") == inject.REFUSAL_NO_TASK
             )
+            texts = [t for t in reply.metadata.get(_ANSWER_TEXTS_KEY) or [] if t]
+            if no_task and texts and not inject.holds_steer_ack(texts):
+                # The gateway answered the message without starting a task
+                # and without taking it as a steer: a typed confirm (its
+                # commit line or its refusal), a refused steer, a status
+                # answer. That answer is the turn's: it is never retried,
+                # and never infrastructure.
+                return self._answered_without_task(reply, conversation, texts), None
+            # A steer the relay absorbed shows the gateway's steer ack. An
+            # answer with no shown text at all (a deduped or silent one) is
+            # still read as one, as before.
+            absorbed = no_task
             if not absorbed:
                 break
             _log.warning(
@@ -7289,6 +7305,24 @@ class KubeAgentsHarness(AgentHarness):
             # beside an infrastructure failure.
             return None, reply
         return reply, None
+
+    @staticmethod
+    def _answered_without_task(reply: AgentResult, conversation: str, texts: list[str]) -> AgentResult:
+        """``reply``, a follow-up the gateway answered without a task, as the turn's result.
+
+        The gateway's note is the turn's answer: the result's output and
+        final message, so a case grades it (a confirm's commit line, a
+        refusal's notice). :data:`inject.ANSWERED_WITHOUT_TASK_ENTRY` records it on
+        the trajectory, and the door's refusal line, which said only that no
+        task started, leaves the errors.
+        """
+        note = "\n\n".join(texts)
+        refusal_error = reply.metadata.pop(_REFUSAL_ERROR_KEY, None)
+        reply.errors = [e for e in reply.errors if e != refusal_error]
+        reply.output = note
+        reply.metadata["final_message"] = note
+        reply.trajectory.append(inject.answered_without_task_entry(conversation, note))
+        return reply
 
     def _confirm_live_offer(
         self,
@@ -8343,9 +8377,14 @@ class KubeAgentsHarness(AgentHarness):
         if follow_up is not None:
             if exchange.outcome == inject.OUTCOME_NOT_ACCEPTED:
                 result.metadata["refusal"] = task.refusal
-                result.errors.append(
-                    f"{task.refusal_text}, on {exchange.conversation}: {task.note}"
-                )
+                # What the conversation was shown in the door's answer: a
+                # follow-up that started no task tells a steer the relay
+                # absorbed from the gateway answering without a task by it
+                # (_send_follow_up_turn).
+                result.metadata[_ANSWER_TEXTS_KEY] = inject.shown_texts(task.answer_entries)
+                refusal_error = f"{task.refusal_text}, on {exchange.conversation}: {task.note}"
+                result.metadata[_REFUSAL_ERROR_KEY] = refusal_error
+                result.errors.append(refusal_error)
             return result
 
         if target is not None and target.confirm_offer:

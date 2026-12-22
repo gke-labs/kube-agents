@@ -281,6 +281,18 @@ verification_spec:
 Each field is one line, stripped; there are no regex flags (use inline ones such as `(?i)`); a
 quantified group that holds a quantifier (`(?:a+)+`) is refused, against catastrophic backtracking;
 and at most 65536 characters of the transcript are searched. Inject transport only.
+A follow-up message the harness sends on a conversation (a templated or pushed-report reply, a
+confirm, a reply after idle) that the door answers with `no-task` is read by what the
+conversation was shown. With one of the gateway's steer acknowledgements in it, the message landed
+as a steer on a task the relay still held: it is sent again under a fresh id, and after three
+tries the run is infrastructure, as before. With no text at all (a deduped or silent answer), it is
+treated the same way, so that case keeps today's retry. With text and no steer acknowledgement,
+the gateway answered the message itself without starting a task, as it does for a typed
+`Confirm proposal <code>` (its commit line or its refusal) or a refused steer: that note becomes the
+turn's answer and output, `harness_answered_without_task` records it, and it is never retried or
+infrastructure
+([`bench/kube_agents_bench/inject_transport.py`](../../bench/kube_agents_bench/inject_transport.py)).
+The acknowledgements are read from the gateway's Go source by a test, so a reworded one fails CI.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy

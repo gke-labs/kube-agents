@@ -136,15 +136,9 @@ NO_TASK_ENTRY = "harness_option_click_no_task"
 #: (``noticeOptionClickWhileRunning`` in ``a2a/gateway/profiles.go``), after
 #: its "not started" prefix. A test holds this text to the Go source.
 REFUSED_NOTICE = "a task is still running here; click the option again once it has finished"
-#: The gateway's two acknowledgements of a steer (``ackSteerQueued`` and
-#: ``ackSteerSession`` in ``a2a/gateway/gateway.go``). A test holds these
-#: texts to the Go source.
-STEER_ACKS = (
-    "✏️ got it, I'll take that next",
-    "✏️ steering sent — the worker picks it up at its next turn boundary if the task is still running",
-)
-#: The entry kinds whose text the conversation shows.
-_SHOWN_KINDS = (inject_transport.ENTRY_POST, inject_transport.ENTRY_EDIT)
+#: The gateway's acknowledgements of a steer, shared with the harness's
+#: follow-up turns (:data:`inject_transport.STEER_ACKS`, held to the Go source).
+STEER_ACKS = inject_transport.STEER_ACKS
 
 
 @dataclass(frozen=True)
@@ -287,13 +281,7 @@ def planted_entry(
 
 def _shown_texts(entries: Iterable[Any]) -> list[str]:
     """The texts that the conversation shows in ``entries``. A relayed report is not one."""
-    return [
-        str(entry.get("text") or "")
-        for entry in entries
-        if isinstance(entry, Mapping)
-        and entry.get("kind") in _SHOWN_KINDS
-        and entry.get(inject_transport.ENTRY_REPORT_FIELD) is not True
-    ]
+    return inject_transport.shown_texts(list(entries))
 
 
 def refused_entry(answer_entries: Iterable[Any], code: str, task_id: str) -> dict[str, Any]:
@@ -301,7 +289,7 @@ def refused_entry(answer_entries: Iterable[Any], code: str, task_id: str) -> dic
     ``code``, its ``task_id`` and its entries."""
     texts = _shown_texts(answer_entries)
     noticed = any(REFUSED_NOTICE in text for text in texts)
-    steered = any(ack in text for ack in STEER_ACKS for text in texts)
+    steered = inject_transport.holds_steer_ack(texts)
     args = {"code": code or None, "task_id": task_id or None, "refusal_notice": noticed, "steer_acknowledged": steered}
     problems = []
     if task_id:
