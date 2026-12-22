@@ -3594,7 +3594,8 @@ scope_hold_restore() { # <label> [wait]
 # fan-out runs such a case's repetitions alone, after every other unit
 # (unit_phase 4). bench/kube_agents_bench/watcher_submit.py does the work: one
 # `helm upgrade --reuse-values --set <value>=true` on the release ci-deploy.sh
-# installed, its output discarded, then the gateway's render and rollout; the
+# installed, its output discarded, then every rolling workload's new template and
+# rollout (the gateway, the A2A gateway, the auth callout, the bus); the
 # restore is the same with false, run only when the install shows the switch on,
 # then every read-back (the CR field, the chart's triage AgentProfile, the
 # watchers' bus identity, the gateway container) must come back clear. Both refuse

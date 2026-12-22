@@ -85,6 +85,17 @@ class FakeInstall:
         self.cm_restarts = 0
         self.nats_uid = "uid-nats-0"
         self.tse_pool_gen = 1
+        # The A2A fabric's three rolling workloads, by kind/name -> generation;
+        # empty for an install without the fabric. `stuck` never take a new
+        # template; `rollout_fail` never finish a rollout.
+        self.a2a = {
+            f"deployment/{NAME}-a2a-gateway": 1,
+            f"deployment/{NAME}-a2a-callout": 1,
+            f"statefulset/{NAME}-a2a-nats": 1,
+        }
+        self.stuck = set()
+        self.rollout_fail = set()
+        self.rollouts = []
         if chart_on:
             self._render(True)
 
@@ -92,6 +103,12 @@ class FakeInstall:
         self.on = on
         self.gateway_gen += 1
         self.gateway_pod = f"platform-agent-gateway-5d8f-{self.gateway_gen:05d}"
+        for key in self.a2a:
+            if key not in self.stuck:
+                self.a2a[key] += 1
+
+    def _a2a(self, kind):
+        return "".join(f"{k.split('/', 1)[1]} {g}\n" for k, g in self.a2a.items() if k.startswith(kind + "/"))
 
     # The seams Install takes.
     def kubectl(self, *args):
@@ -148,10 +165,10 @@ class FakeInstall:
         if args[:3] == ("get", "deployment", "-o"):
             return _done(
                 args,
-                f"{NAME}-gateway {self.gateway_gen}\ncontroller-manager {self.other_gen}\n",
+                f"{NAME}-gateway {self.gateway_gen}\ncontroller-manager {self.other_gen}\n" + self._a2a("deployment"),
             )
         if args[:3] == ("get", "statefulset", "-o"):
-            return _done(args, "nats 3\n")
+            return _done(args, "nats 3\n" + self._a2a("statefulset"))
         if args[:3] == ("get", "pod", "-o"):
             return _done(args, "\n".join([
                 f"{self.gateway_pod} uid-{self.gateway_pod} ReplicaSet platform-agent-gateway-5d8f 0,0,",
@@ -160,7 +177,8 @@ class FakeInstall:
                 "session-xyz uid-s Job session 0,",
             ]) + "\n")  # fmt: skip
         if args[:2] == ("rollout", "status"):
-            return _done(args, rc=self.rollout_rc)
+            self.rollouts.append(args[2])
+            return _done(args, rc=1 if self.rollout_rc or args[2] in self.rollout_fail else 0)
         raise AssertionError(f"unexpected kubectl {args}")
 
     def helm(self, *args):
@@ -592,7 +610,8 @@ def test_a_restore_over_an_unstamped_release_stops_as_infrastructure(chart, desc
 
 @pytest.mark.parametrize(
     "workload",
-    ["deployment/platform-agent-gateway", "deployment/platform-agent-a2a-callout",
+    ["deployment/platform-agent-gateway", "deployment/platform-agent-a2a-gateway",
+     "deployment/platform-agent-a2a-callout", "statefulset/platform-agent-a2a-nats",
      "profiles:deployment/agentprofile-triage-unattended"],
 )  # fmt: skip
 def test_what_the_switch_rolls_may_change(workload):
@@ -605,8 +624,7 @@ def test_what_the_switch_rolls_may_change(workload):
 
 @pytest.mark.parametrize(
     "workload",
-    ["statefulset/platform-agent-a2a-callout", "deployment/platform-agent-a2a-gateway",
-     "statefulset/platform-agent-a2a-nats",
+    ["statefulset/platform-agent-a2a-callout", "deployment/platform-agent-a2a-nats",
      "deployment/platform-agent-a2a-dispatcher", "profiles:deployment/agentprofile-tse-unattended",
      "deployment/other-gateway"],
 )  # fmt: skip
@@ -620,5 +638,59 @@ def test_nothing_else_may(workload):
 def test_the_apply_logs_what_it_rolled(chart):
     logs = []
     _run(ws.apply, FakeInstall(), chart, logs)
-    assert "Watcher submit: workloads rolled by the switch: deployment/platform-agent-gateway, " \
-        "profiles:deployment/agentprofile-triage-default" in logs
+    assert (
+        "Watcher submit: workloads rolled by the switch: deployment/platform-agent-a2a-callout, "
+        "deployment/platform-agent-a2a-gateway, deployment/platform-agent-gateway, "
+        "profiles:deployment/agentprofile-triage-default, statefulset/platform-agent-a2a-nats"
+    ) in logs
+
+
+ROLLING = sorted(
+    [f"deployment/{NAME}-gateway", f"deployment/{NAME}-a2a-gateway", f"deployment/{NAME}-a2a-callout", f"statefulset/{NAME}-a2a-nats"]
+)
+
+
+@pytest.mark.parametrize("step", ["apply", "restore"])
+def test_every_rolling_workload_finishes_its_rollout_before_the_step_returns(chart, step):
+    fake = FakeInstall()
+    if step == "restore":
+        _run(ws.apply, fake, chart)
+        fake.rollouts = []
+    assert _run(getattr(ws, step), fake, chart) == 0
+    assert sorted(fake.rollouts) == ROLLING
+
+
+@pytest.mark.parametrize("step", ["apply", "restore"])
+@pytest.mark.parametrize("workload", ROLLING[:3] + [f"statefulset/{NAME}-a2a-nats"])
+def test_a_rollout_that_times_out_fails_the_step(chart, step, workload):
+    fake = FakeInstall()
+    if step == "restore":
+        _run(ws.apply, fake, chart)
+    fake.rollout_fail = {workload}
+    with pytest.raises(ws.WatcherSubmitError, match=f"{workload} did not finish its rollout"):
+        _run(getattr(ws, step), fake, chart)
+
+
+@pytest.mark.parametrize("workload", [f"statefulset/{NAME}-a2a-nats", f"deployment/{NAME}-a2a-gateway"])
+def test_a_workload_that_never_takes_its_new_template_fails_rather_than_passing_on_the_old_one(chart, workload):
+    fake = FakeInstall()
+    fake.stuck = {workload}
+    with pytest.raises(ws.WatcherSubmitError, match=f"{workload} did not take a new template"):
+        _run(ws.apply, fake, chart)
+    assert workload not in fake.rollouts
+
+
+def test_an_install_without_the_a2a_fabric_waits_on_the_gateway_alone(chart):
+    fake = FakeInstall()
+    fake.a2a = {}
+    assert _run(ws.apply, fake, chart) == 0
+    assert fake.rollouts == [f"deployment/{NAME}-gateway"]
+
+
+def test_the_lease_restore_after_a_crash_waits_on_the_bus_too(chart):
+    fake = FakeInstall()
+    _run(ws.apply, fake, chart)
+    fake.rollouts = []
+    fake.rollout_fail = {f"statefulset/{NAME}-a2a-nats"}
+    with pytest.raises(ws.WatcherSubmitError, match="a2a-nats did not finish its rollout"):
+        _run(ws.restore, fake, chart)

@@ -51,15 +51,16 @@ any of READ_BACKS: the CR field true, the ``triage`` AgentProfile present, the
 ``agent-api-auth`` container with TRIAGE_SUBMIT or the watchers' bus-token
 mount. Eval installs never set the value, so on every lease start the restore
 is a read and nothing else. After an upgrade it waits for the operator to
-render the gateway and for its rollout, and reads all four back; any one still
-on is a failure the runner stops on.
+render the gateway, for every workload in ROLLING_WORKLOADS to take its new
+template and finish its rollout, and reads all four back; any one still on, or a
+rollout that times out, is a failure the runner stops on.
 
 Both upgrades are bounded (``--wait --timeout``, never ``--atomic``, whose
 rollback would run a second upgrade nobody asked for), and both check the blast
 radius: every Deployment and StatefulSet in the namespace and in the profiles
 namespace beside it keeps its generation, its pods and their restart counts,
-except what the switch rolls (ROLLING_WORKLOADS: the gateway and the auth
-callout), and the triage
+except what the switch rolls (ROLLING_WORKLOADS: the gateway, the A2A gateway,
+the auth callout and the bus), and the triage
 profile's own warm pools (TRIAGE_POOL_PREFIX). A change anywhere else is a
 failure.
 
@@ -124,15 +125,19 @@ PROFILES_KEY = "profiles:"
 TRIAGE_POOL_PREFIX = "agentprofile-triage-"
 # The workloads the switch rolls, by suffix on the CR's name; every other
 # Deployment and StatefulSet in the namespace must come through untouched.
-# What the switch changes the pod template of, per #10110's operator goldens:
-# the gateway (agent-api-auth's bus-token mount and TRIAGE_SUBMIT) and the auth
-# callout (its extra token audience). By kind and suffix on the CR's name. The
-# CRD's text also names the A2A gateway and the bus, whose templates the
-# goldens leave unchanged; a roll of either fails the step, to be reported and
-# pinned from a live run rather than allowed ahead of one.
+# What a change of the switch rolls, as the CRD field's own text (#10110) says:
+# the gateway (agent-api-auth's bus-token mount and TRIAGE_SUBMIT), the A2A
+# gateway (the trigger ingress's event kinds and thread sources as env), the
+# auth callout (its extra token audience), and the bus, whose nats.conf gains
+# or loses the watchers' stream crossings and whose pod template carries that
+# render's hash (a2a-config-hash). By kind and suffix on the CR's name. The
+# operator's goldens normalise that hash, so they show the bus unchanged; do
+# not read the set off them.
 ROLLING_WORKLOADS = (
     ("deployment", GATEWAY_SUFFIX),
+    ("deployment", "-a2a-gateway"),
     ("deployment", "-a2a-callout"),
+    ("statefulset", "-a2a-nats"),
 )
 # Stamped on each release revision by the deploy and by this helper.
 DESCRIPTION_PREFIX = "chart-digest="
@@ -479,10 +484,14 @@ def check_release(install: Install, chart_digest: str, allow_failed: bool) -> No
 def _settle(
     install: Install,
     want_on: bool,
+    before: dict[str, Any],
     sleep: Callable[[float], None],
     clock: Callable[[], float],
 ) -> None:
-    """Wait for the operator to render the gateway for the switch, then for the rollout."""
+    """Wait for the operator to render the gateway for the switch, then for every
+    rolling workload the install has to take its new template and finish its
+    rollout. Nothing runs on the install, a case or the next lease, mid-roll:
+    a bus still rolling is the likeliest way for a flaky failure to leak."""
     gateway = install.name + GATEWAY_SUFFIX
     deadline = clock() + SETTLE_SECONDS
     while True:
@@ -496,13 +505,26 @@ def _settle(
                 f"deployment/{gateway} was not rendered with the switch {'on' if want_on else 'off'} after {SETTLE_SECONDS}s"
             )
         sleep(POLL_SECONDS)
-    result = install.kubectl(
-        "rollout", "status", f"deployment/{gateway}", f"--timeout={ROLLOUT_TIMEOUT}"
-    )
-    if result.returncode != 0:
-        raise WatcherSubmitError(
-            f"deployment/{gateway} did not finish its rollout within {ROLLOUT_TIMEOUT}"
-        )
+    # The rolling workloads this install runs (an install without the A2A
+    # fabric has only the gateway), each waited on until the operator has
+    # written its new template, so a rollout status read before that write
+    # cannot pass on the old one.
+    targets = sorted(k for k in before if install.rolling(k) and not k.startswith(PROFILES_KEY))
+    while True:
+        now = install.workloads()
+        unmoved = [k for k in targets if now.get(k, {}).get("generation") == before[k]["generation"]]
+        if not unmoved:
+            break
+        if clock() >= deadline:
+            raise WatcherSubmitError(
+                f"{', '.join(unmoved)} did not take a new template within {SETTLE_SECONDS}s of the switch "
+                f"turning {'on' if want_on else 'off'}"
+            )
+        sleep(POLL_SECONDS)
+    for target in targets:
+        result = install.kubectl("rollout", "status", target, f"--timeout={ROLLOUT_TIMEOUT}")
+        if result.returncode != 0:
+            raise WatcherSubmitError(f"{target} did not finish its rollout within {ROLLOUT_TIMEOUT}")
 
 
 def _upgrade(
@@ -550,7 +572,7 @@ def apply(
     check_release(install, chart_digest, allow_failed=False)
     before = install.workloads()
     _upgrade(install, chart, chart_digest, True, log)
-    _settle(install, True, sleep, clock)
+    _settle(install, True, before, sleep, clock)
     if not cr_field_on(install.get_json("platformagent", install.name) or {}):
         raise WatcherSubmitError(
             f"platformagent/{install.name} does not carry {'.'.join(CR_FIELD)}: true after the upgrade"
@@ -585,7 +607,7 @@ def restore(
     check_release(install, chart_digest, allow_failed=True)
     before = install.workloads()
     _upgrade(install, chart, chart_digest, False, log)
-    _settle(install, False, sleep, clock)
+    _settle(install, False, before, sleep, clock)
     still = [k for k, v in install.read_backs(crd_has_field).items() if v]
     if still:
         raise WatcherSubmitError(
