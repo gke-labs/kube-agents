@@ -205,8 +205,9 @@ func (d *Dispatcher) runJob(ctx context.Context, log *slog.Logger, del lib.Deliv
 		// the task again. The Job goes and the submission stays queued,
 		// not failed: the next pass launches the task a new one. A pass
 		// while the old Job is still being deleted is requeued too, and so
-		// is one that finds it finished because the delete failed: Launch
-		// refuses the first and replaces the second (ErrJobTerminating).
+		// is one that finds it left because the delete failed: Launch
+		// refuses the first, and deletes the second again whatever its
+		// pod's phase (ErrJobTerminating).
 		d.deleteHeldJob(ctx, log, h)
 		return lib.LeaseRecord{}, "", false, fmt.Errorf("the task's Job worker %s accepted, and was told to drop the task: %w", pod, errPermitHeld)
 	}
@@ -219,16 +220,29 @@ func (d *Dispatcher) runJob(ctx context.Context, log *slog.Logger, del lib.Deliv
 // heldJobDeleteTimeout bounds deleteHeldJob's delete.
 const heldJobDeleteTimeout = 10 * time.Second
 
+// heldJobDeleter is a JobRunner that keeps the Job of a held mint whose
+// delete failed, and deletes it at the task's next Launch whatever its pod's
+// phase, rather than adopt it (KubeJobs.DeleteHeld).
+type heldJobDeleter interface {
+	DeleteHeld(ctx context.Context, profile, tier, kind, taskID string) error
+}
+
 // deleteHeldJob deletes the Job of a task held at its mint after its pod
 // accepted (runJob), on a context shutdown doesn't cancel, bounded by
 // heldJobDeleteTimeout: the pod ends on the abandon, and its Job, left
-// behind, would be found finished. Launch replaces a finished Job it finds
-// anyway (replaceFinished), so a delete that still fails costs a pass, not
-// the task.
+// behind, would be adopted by the next pass while its pod exits, or found
+// finished. When the delete fails, KubeJobs keeps the Job's UID and the next
+// Launch deletes it, whatever its pod's phase (DeleteHeld); a Job found
+// finished cleanly is replaced anyway (replaceFinished). So a delete that
+// fails costs a pass, not the task.
 func (d *Dispatcher) deleteHeldJob(ctx context.Context, log *slog.Logger, h *holding) {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heldJobDeleteTimeout)
 	defer cancel()
-	if err := d.jobs.Delete(dctx, h.profile, h.tier, h.kind, h.taskID); err != nil {
+	del := d.jobs.Delete
+	if hd, ok := d.jobs.(heldJobDeleter); ok {
+		del = hd.DeleteHeld
+	}
+	if err := del(dctx, h.profile, h.tier, h.kind, h.taskID); err != nil {
 		log.Warn("delete the held task's Job; the next Launch replaces it", "err", err)
 	}
 }
