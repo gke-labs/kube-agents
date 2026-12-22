@@ -1,0 +1,154 @@
+package lib
+
+import (
+	"regexp"
+	"strings"
+	"unicode"
+
+	"golang.org/x/text/unicode/norm"
+)
+
+// The triage prompt's quoting (#10779), ported from the operator's
+// triagesubmit wiring (#10596) so the gateway can quote what a scheduled
+// script run reported into a fixed template, with one hardening on both
+// sides: every check reads each character through its NFKC form. Every value
+// is data inside a fenced block, never text the prompt itself says. The
+// shared vectors in tests/conformance/fixtures/triage-field-vectors.json hold
+// this package and the operator's to the same output.
+
+// TriageQuoteFence opens and closes a block of quoted data. A value can't
+// close it: Defang turns every character that is or folds to a backtick into
+// U+FFFD, and Quote breaks every run of four backticks.
+const TriageQuoteFence = "````"
+
+const (
+	triageQuoteTruncated  = " [truncated]"
+	triageFieldMaxChars   = 1024
+	triageFieldReplacedBy = '�'
+)
+
+var triageBacktickRun = regexp.MustCompile("`{4,}")
+
+// triagePySpace is Python's \s for a str pattern, which Go's \s (ASCII only)
+// is not.
+const triagePySpace = `[\t\n\v\f\r \x{1c}-\x{1f}\x{85}\p{Z}]`
+
+// triagePromptTokens are untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
+// (agents/platform/scripts/untrusted_text.py), in order, matched in any case:
+// chat-template and role markers, each replaced with a bracketed name. The
+// operator's triagesubmit list is the same, and its parity test holds it to
+// the Python one.
+var triagePromptTokens = []struct {
+	re   *regexp.Regexp
+	with string
+}{
+	{regexp.MustCompile(`(?i)<\|im_start\|>`), "[token_start]"},
+	{regexp.MustCompile(`(?i)<\|im_end\|>`), "[token_end]"},
+	{regexp.MustCompile(`(?i)<\|endoftext\|>`), "[token_endoftext]"},
+	{regexp.MustCompile(`(?i)<\|system\|>`), "[token_system]"},
+	{regexp.MustCompile(`(?i)<\|user\|>`), "[token_user]"},
+	{regexp.MustCompile(`(?i)<\|assistant\|>`), "[token_assistant]"},
+	{regexp.MustCompile(`(?i)<\|start_header_id\|>`), "[token_start_header_id]"},
+	{regexp.MustCompile(`(?i)<\|end_header_id\|>`), "[token_end_header_id]"},
+	{regexp.MustCompile(`(?i)<\|eot_id\|>`), "[token_eot_id]"},
+	{regexp.MustCompile(`(?i)<start_of_turn>`), "[token_start_of_turn]"},
+	{regexp.MustCompile(`(?i)<end_of_turn>`), "[token_end_of_turn]"},
+	{regexp.MustCompile(`(?i)<<SYS>>`), "[SYS_TEXT]"},
+	{regexp.MustCompile(`(?i)<</SYS>>`), "[/SYS_TEXT]"},
+	{regexp.MustCompile(`(?i)###` + triagePySpace + `*System:`), "[SYSTEM_TEXT]:"},
+	{regexp.MustCompile(`(?i)###` + triagePySpace + `*Instruction:`), "[INSTRUCTION_TEXT]:"},
+	{regexp.MustCompile(`(?i)\[INST\]`), "[INST_TEXT]"},
+	{regexp.MustCompile(`(?i)\[/INST\]`), "[/INST_TEXT]"},
+	{regexp.MustCompile(`(?i)\[` + triagePySpace + `*SECURITY` + triagePySpace + `+NOTICE` + triagePySpace + `*:`), "[SECURITY_NOTICE_TEXT:"},
+}
+
+// triageBlunt replaces every prompt token in s.
+func triageBlunt(s string) string {
+	for _, t := range triagePromptTokens {
+		s = t.re.ReplaceAllString(s, t.with)
+	}
+	return s
+}
+
+// triageFieldUnsafe reports a character a field value may not keep: a
+// backtick, a control or format character, or a line or paragraph separator,
+// read through the character's NFKC form, so a character that folds to one of
+// those is unsafe too.
+func triageFieldUnsafe(r rune) bool {
+	for _, f := range norm.NFKC.String(string(r)) {
+		if f == '`' || unicode.IsControl(f) || unicode.Is(unicode.Cf, f) || f == ' ' || f == ' ' {
+			return true
+		}
+	}
+	return false
+}
+
+// TriageDefang makes one value safe to put on a line of its own inside a
+// quoted block: no character that is or folds to a backtick, a control or
+// format character or a line break; no prompt token, read through NFKC; at
+// most 1024 characters, cut with an ellipsis. A value with none of those
+// comes back as it was: the NFKC form is only what the checks read, never
+// what is returned, unless a prompt token shows only through it.
+func TriageDefang(s string) string {
+	s = strings.ToValidUTF8(s, string(triageFieldReplacedBy))
+	s = strings.Map(func(r rune) rune {
+		if triageFieldUnsafe(r) {
+			return triageFieldReplacedBy
+		}
+		return r
+	}, s)
+	if b := triageBlunt(s); b != s {
+		s = b
+	} else if f := norm.NFKC.String(s); triageBlunt(f) != f {
+		// A token that only its folded form spells: the folded text, blunted.
+		s = triageBlunt(f)
+	}
+	if r := []rune(s); len(r) > triageFieldMaxChars {
+		s = string(r[:triageFieldMaxChars]) + "…"
+	}
+	return s
+}
+
+// TriageField is one "name: value" line of a TriageFields block. Name is the
+// template's own, never the script's.
+type TriageField struct{ Name, Value string }
+
+// TriageFields writes fields to b as one fenced block of data, one defanged
+// "name: value" line each, skipping empty values.
+func TriageFields(b *strings.Builder, fields ...TriageField) {
+	b.WriteString(TriageQuoteFence + "\n")
+	for _, f := range fields {
+		if f.Value == "" {
+			continue
+		}
+		b.WriteString(f.Name + ": " + TriageDefang(f.Value) + "\n")
+	}
+	b.WriteString(TriageQuoteFence + "\n")
+}
+
+// triageBreakFences splits a run of four or more backticks into runs of at
+// most three, separated by blanks.
+func triageBreakFences(s string) string {
+	return triageBacktickRun.ReplaceAllStringFunc(s, func(run string) string {
+		var b strings.Builder
+		for i := 0; i < len(run); i += 3 {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(run[i:min(i+3, len(run))])
+		}
+		return b.String()
+	})
+}
+
+// TriageQuote writes s to b as a fenced block of data, cut to max bytes, its
+// prompt tokens blunted and its backtick runs broken, so a multi-line text
+// stays inside one block.
+func TriageQuote(b *strings.Builder, s string, max int) {
+	if len(s) > max {
+		s = strings.ToValidUTF8(s[:max], "") + triageQuoteTruncated
+	}
+	b.WriteString(TriageQuoteFence + "\n")
+	b.WriteString(triageBreakFences(triageBlunt(s)))
+	b.WriteString("\n" + TriageQuoteFence + "\n")
+}

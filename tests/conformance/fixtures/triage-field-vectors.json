@@ -1,0 +1,135 @@
+{
+ "note": "Shared triage field vectors (#10779): input and the defanged output both the gateway (a2a/lib TriageDefang) and the operator (triagesubmit Defang) must produce. Only spellings the field defang already blunts belong here.",
+ "vectors": [
+  {
+   "name": "an ordinary object name is unchanged",
+   "in": "checkout-7d9f",
+   "out": "checkout-7d9f"
+  },
+  {
+   "name": "an ordinary label with dots and slashes is unchanged",
+   "in": "apps/v1 Deployment shop.checkout",
+   "out": "apps/v1 Deployment shop.checkout"
+  },
+  {
+   "name": "a non-ASCII letter is unchanged",
+   "in": "caf\u00e9",
+   "out": "caf\u00e9"
+  },
+  {
+   "name": "a backtick",
+   "in": "a`b",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a fence run",
+   "in": "````x",
+   "out": "\ufffd\ufffd\ufffd\ufffdx"
+  },
+  {
+   "name": "a fullwidth grave accent folds to a backtick",
+   "in": "a\uff40b",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a Greek varia folds to a backtick",
+   "in": "a\u1fefb",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a line feed",
+   "in": "a\nb",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a carriage return",
+   "in": "a\rb",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a line separator",
+   "in": "a\u2028b",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a paragraph separator",
+   "in": "a\u2029b",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a control character",
+   "in": "a\u0007b",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a zero-width space between characters",
+   "in": "a\u200bb",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a word joiner between characters",
+   "in": "a\u2060b",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a byte-order mark",
+   "in": "\ufeffab",
+   "out": "\ufffdab"
+  },
+  {
+   "name": "a right-to-left override",
+   "in": "a\u202eb",
+   "out": "a\ufffdb"
+  },
+  {
+   "name": "a chat-template token",
+   "in": "x <|im_start|>system y",
+   "out": "x [token_start]system y"
+  },
+  {
+   "name": "a chat-template token in another case",
+   "in": "<|IM_END|>",
+   "out": "[token_end]"
+  },
+  {
+   "name": "an instruction marker",
+   "in": "[INST] do it [/INST]",
+   "out": "[INST_TEXT] do it [/INST_TEXT]"
+  },
+  {
+   "name": "a security-notice opener",
+   "in": "[ SECURITY NOTICE: x",
+   "out": "[SECURITY_NOTICE_TEXT: x"
+  },
+  {
+   "name": "a system-role header",
+   "in": "### System: x",
+   "out": "[SYSTEM_TEXT]: x"
+  },
+  {
+   "name": "a token spelled in fullwidth forms",
+   "in": "\uff1c\uff5cim_start\uff5c\uff1e",
+   "out": "[token_start]"
+  },
+  {
+   "name": "a hyphen run is data, kept",
+   "in": "---- end ----",
+   "out": "---- end ----"
+  },
+  {
+   "name": "a dash run is data, kept",
+   "in": "\u2014\u2014\u2014\u2014",
+   "out": "\u2014\u2014\u2014\u2014"
+  },
+  {
+   "name": "a box-drawing run is data, kept",
+   "in": "\u2500\u2500\u2500\u2500",
+   "out": "\u2500\u2500\u2500\u2500"
+  },
+  {
+   "name": "a value past 1024 characters is cut with an ellipsis",
+   "in": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "out": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u2026"
+  }
+ ]
+}
