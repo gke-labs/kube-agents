@@ -47,7 +47,8 @@ INSTALL_KEY = ("acme", "fleet-gitops")
 CANARY = "stall-watch-canary"
 LIVE = "stall-watch"
 NS = "eval-stall-watch"
-SCOPE = f"proj.us-east4.host{helper_run.SCOPE_SEPARATOR}{NS}"
+# stall_watch.cluster_id: <project>:<cluster>@<location>, then the scope separator.
+SCOPE = f"proj:host@us-east4{helper_run.SCOPE_SEPARATOR}{NS}"
 STATE_FILE = "/opt/data/.bench-builtin-schedule-run-now.json"
 SECOND_FILE = "/opt/data/.bench-stall-watch-second.json"
 TASK = "task-1"
@@ -118,9 +119,12 @@ def _ring(root: Path, stream: str, task: str, body: dict[str, Any], digest: str 
         sidecar.write_text(json.dumps({"writer": f"builtin-schedule:{stream}:{task}", "sha256": digest}), encoding="ascii")
 
 
-def _record(root: Path, stream: str, task: str, episodes: dict[str, Any] | None = None) -> None:
+def _record(root: Path, stream: str, task: str, episodes: dict[str, Any] | None = None, unrouted: list[str] | None = None) -> None:
     """The task's state record PUT through the listener, as helper_state saves it."""
-    record = {"run_id": task, "v": 1, "state": {"episodes": episodes or {}}, "failure": None}
+    state: dict[str, Any] = {"episodes": episodes or {}}
+    if unrouted is not None:
+        state["unrouted"] = unrouted
+    record = {"run_id": task, "v": 1, "state": state, "failure": None}
     status, _, _ = listener.handle(str(root), "PUT", [stream, KEY_SEGMENT, "runs", f"state-{task}"], json.dumps(record).encode("utf-8"), writer=f"builtin-schedule:{stream}:{task}")
     assert status in (200, 201, 204)
 
@@ -232,6 +236,22 @@ def test_a_namespace_on_a_cluster_with_no_profile_is_an_error_naming_it(store, g
     assert "no Cluster Agent profile" in result.reason
 
 
+def test_a_namespace_said_unrouted_on_an_earlier_tick_is_an_error(store, gateway):
+    # The line is said once per stall; a canary tick before the fire said it, and the ledger keeps the scope.
+    _ring(store, CANARY, TASK, _canary_body(["[SILENT]"]))
+    _record(store, CANARY, TASK, unrouted=[SCOPE, "proj:host@us-east4/seeded-a"])
+    result = _canary()
+    assert result.status == "error"
+    assert "no Cluster Agent profile" in result.reason
+    assert result.raw["unrouted"] == [SCOPE]
+
+
+def test_another_namespace_in_the_unrouted_list_is_still_a_fail(store, gateway):
+    _ring(store, CANARY, TASK, _canary_body(["[SILENT]"]))
+    _record(store, CANARY, TASK, unrouted=["proj:host@us-east4/seeded-a"])
+    assert _canary().status == "fail"
+
+
 def test_an_unrouted_line_for_another_namespace_is_still_a_fail(store, gateway):
     line = "dry run: 🧭 stall noticed in 1 namespace with no Cluster Agent profile to alert (`other` (proj, us-east4) / `seeded-a`); no alert was raised"
     _ring(store, CANARY, TASK, _canary_body([line]))
@@ -276,7 +296,7 @@ def test_an_episode_for_the_namespace_in_the_canary_ledger_fails(store, gateway)
 
 def test_an_episode_for_another_namespace_is_not_read(store, gateway):
     _ring(store, CANARY, TASK, _canary_body())
-    _record(store, CANARY, TASK, {f"proj.us-east4.host/seeded-a": {"session": "s0"}})
+    _record(store, CANARY, TASK, {"proj:host@us-east4/seeded-a": {"session": "s0"}})
     assert _canary().status == "pass"
 
 
@@ -407,6 +427,7 @@ def test_the_stall_watch_names_are_the_scripts():
         ("FOLDED_KEY", helper_run.FOLDED_KEY),
         ("SCOPE_SEPARATOR", helper_run.SCOPE_SEPARATOR),
         ("UNROUTED_MARK", helper_run.UNROUTED_MARK),
+        ("UNROUTED_KEY", helper_run.UNROUTED_KEY),
     ):
         assert _constant(STALL_WATCH, name) == value, name
     text = STALL_WATCH.read_text()

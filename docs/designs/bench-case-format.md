@@ -800,7 +800,8 @@ entry (by the writer sidecar the broker stamps) and its state record. `stall_wat
 exactly one `dry run: would raise an alert for` line naming the namespace (and `object_phrase`, when given), the
 task kept a state record there with no episode for the namespace, and the task wrote nothing on the live stream;
 with no line for the namespace, a run that held namespaces past its alert cap or named the namespace's cluster as
-having no Cluster Agent profile is an error, since the install kept the line off.
+having no Cluster Agent profile (in its lines, or in its ledger's `unrouted` list, since that line is said once per
+stall) is an error, since the install kept the line off.
 `stall_watch_episode_raised` takes the live `stream`, and passes when the task's state record holds one episode
 for the namespace with an alert session (a folded episode fails); with `then_state_file`, a second fire's task
 must hold the same episode with the same session. Both fail on a state file the stack marked `absent`, which it

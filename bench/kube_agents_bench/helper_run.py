@@ -100,7 +100,10 @@ CARD_KEY = "card"
 FOLDED_KEY = "folded"
 SCOPE_SEPARATOR = "/"
 WOULD_RAISE = "dry run: would raise an alert for "
-# stall_watch.py: NOTICED_PREFIX and UNROUTED_MARK, as a dry run prints them.
+# stall_watch.py: NOTICED_PREFIX and UNROUTED_MARK, as a dry run prints them,
+# and UNROUTED_KEY, the ledger's list of scopes already said as unrouted: that
+# line is said once per stall, so a canary tick before the fire (the canary
+# persists its ledger) leaves the fired run with no line at all.
 # A tick raises at most MAX_ALERTS_PER_TICK, oldest stall first, and says how
 # many more it held; a cluster with no Cluster Agent profile is said once,
 # named, instead of a raise. Either keeps the planted namespace's line off a
@@ -108,6 +111,7 @@ WOULD_RAISE = "dry run: would raise an alert for "
 HELD_PREFIX = "dry run: 🧭 stall noticed in "
 HELD_MARK = " more namespace"
 UNROUTED_MARK = "with no Cluster Agent profile to alert"
+UNROUTED_KEY = "unrouted"
 
 STREAM_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 NAMESPACE_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
@@ -116,7 +120,7 @@ NAMESPACE_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 # `stream` whose writer sidecar names the task and holds the SHA-256 of the
 # entry's bytes, projected to its lines, outcome, shadow mark and failure
 # stage; and the task's state record, projected to the episodes of scopes in
-# `namespace` (session, card, folded). With `other`, the tasks that wrote a
+# `namespace` (session, card, folded) and its unrouted scopes in `namespace`. With `other`, the tasks that wrote a
 # ring entry on that stream too. Prints one JSON object after the sentinel.
 # argv: root, stream, tasks (JSON), writer prefix, scripts dir, helpers dir,
 # no-forge repo, namespace, other stream ("" for none), state dir, sentinel.
@@ -171,7 +175,7 @@ def writers(name):
 ring = writers(stream)
 for task in tasks:
     wanted = "%s:%s:%s" % (writer_prefix, stream, task)
-    run = {"run": None, "body": None, "record": "absent", "episodes": {}}
+    run = {"run": None, "body": None, "record": "absent", "episodes": {}, "unrouted": []}
     for stem, writer, data in ring:
         if writer == wanted:
             run["run"] = stem
@@ -209,6 +213,8 @@ for task in tasks:
         for scope, episode in episodes.items():
             if str(scope).partition("/")[2] == namespace and isinstance(episode, dict):
                 run["episodes"][scope] = {k: episode.get(k) for k in ("session", "card", "folded")}
+        unrouted = state.get("unrouted") if isinstance(state.get("unrouted"), list) else []
+        run["unrouted"] = [str(scope) for scope in unrouted if str(scope).partition("/")[2] == namespace]
     elif record is not None:
         run["record"] = "not an object"
     out["runs"][task] = run
@@ -322,7 +328,8 @@ class StallWatchCanaryRunVerifier(_HelperRunVerifier):
     A state file with no fired task, a store the read could not reach, and a
     run with no line for the namespace that held namespaces past its alert
     cap or named the namespace's cluster as having no Cluster Agent profile
-    are ``status="error"``: the install, not the run, kept the line off.
+    (in its lines, or in its ledger's unrouted list, since that is said once
+    per stall) are ``status="error"``: the install, not the run, kept the line off.
     """
 
     type: Literal["stall_watch_canary_run"]
@@ -349,7 +356,7 @@ class StallWatchCanaryRunVerifier(_HelperRunVerifier):
             return "error", why, None
         run = parsed["runs"].get(task) or {}
         body = run.get("body")
-        raw = {"task": task, "run": run.get("run"), "record": run.get("record"), "episodes": run.get("episodes"), "other_writers": parsed.get("other_writers")}
+        raw = {"task": task, "run": run.get("run"), "record": run.get("record"), "episodes": run.get("episodes"), "unrouted": run.get("unrouted"), "other_writers": parsed.get("other_writers")}
         if run.get("run") is None:
             return "fail", f"the fired run {task} stored no run record on {self.stream}", raw
         if not isinstance(body, dict):
@@ -366,7 +373,7 @@ class StallWatchCanaryRunVerifier(_HelperRunVerifier):
         raw["would_raise"] = matched
         if not matched:
             marker = f" / `{self.namespace}`"
-            if any(UNROUTED_MARK in line and marker in line for line in lines):
+            if run.get("unrouted") or any(UNROUTED_MARK in line and marker in line for line in lines):
                 return "error", f"the run found namespace {self.namespace} on a cluster with no Cluster Agent profile, so no alert, real or dry, is routed: the install lacks what the case needs", raw
             if any(line.startswith(HELD_PREFIX) and HELD_MARK in line for line in lines):
                 return "error", f"the run held namespaces past its alert cap, oldest stall first, so the planted namespace {self.namespace} may be one held: older stalls on the install fill the cap, and the case cannot grade this run", raw
