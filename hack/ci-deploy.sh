@@ -1102,6 +1102,20 @@ A2A_OPERATOR_ENV_ARGS=()
 # both of which build from main's checkout: the lane refuses any pull-request
 # ref. A presubmit stays in shadow mode unless EVAL_REPLAY_PRESUBMIT replays
 # the cases its base lists, with the proxy built from that base.
+# webConsole.gatewayTurns (#10581): on the nightly tier the web console sends
+# its turns through the A2A gateway on the bus, so the console-door eval case
+# (bench/tasks/console-card-synthesis) grades the path every console user takes
+# once that is the default. The nightly only, a smaller blast radius than every
+# lane: a presubmit keeps the agent API door. EVAL_TIER is the nightly
+# periodics' (hack/ci-eval-pr.sh reads the same variable).
+web_console_gateway_turns_helm_args() {
+  if [ "${EVAL_TIER:-}" = "nightly" ]; then
+    echo "--set webConsole.gatewayTurns=true"
+  fi
+}
+WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS=()
+read -r -a WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS <<<"$(web_console_gateway_turns_helm_args)"
+
 REPLAY_SHADOW_PROXY_URI=""
 REPLAY_SHADOW_HELM_ARGS=()
 if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
@@ -2973,6 +2987,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set "plugins.stockoutInvestigator.enabled=true" \
     --set "plugins.stockoutInvestigator.applyTuning=false" \
     --set "webConsole.enabled=true" \
+    ${WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS[@]+"${WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS[@]}"} \
     ${A2A_OPERATOR_ENV_ARGS[@]+"${A2A_OPERATOR_ENV_ARGS[@]}"} \
     ${REPLAY_SHADOW_HELM_ARGS[@]+"${REPLAY_SHADOW_HELM_ARGS[@]}"} \
     ${EVAL_RUN_TAGS_HELM_ARGS[@]+"${EVAL_RUN_TAGS_HELM_ARGS[@]}"} \

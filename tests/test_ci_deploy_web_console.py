@@ -284,6 +284,29 @@ class HelmInvocationTest(unittest.TestCase):
         self.assertNotIn("webConsole.image", helm_call)
 
 
+class GatewayTurnsTest(unittest.TestCase):
+    """webConsole.gatewayTurns is on for the nightly tier only (#10581): the
+    console-door eval case needs it, and a presubmit keeps the agent API door."""
+
+    def _args(self, tier: str | None) -> str:
+        env = {k: v for k, v in os.environ.items() if k != "EVAL_TIER"}
+        if tier is not None:
+            env["EVAL_TIER"] = tier
+        result = run_bash(shell_function(_CI_DEPLOY, "web_console_gateway_turns_helm_args") + "\nweb_console_gateway_turns_helm_args", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def test_only_the_nightly_turns_it_on(self) -> None:
+        self.assertEqual(self._args("nightly"), "--set webConsole.gatewayTurns=true")
+        for tier in (None, "", "presubmit", "validated-capabilities", "Nightly"):
+            self.assertEqual(self._args(tier), "", tier)
+
+    def test_the_helm_install_takes_the_args(self) -> None:
+        text = _CI_DEPLOY.read_text()
+        self.assertIn('${WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS[@]+"${WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS[@]}"}', text)
+        self.assertIn('read -r -a WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS <<<"$(web_console_gateway_turns_helm_args)"', text)
+
+
 class CallSitesTest(unittest.TestCase):
     def test_the_gate_is_defined_in_6a_and_runs_once_at_the_end_of_6b(self) -> None:
         script = text(_CI_DEPLOY)
@@ -420,6 +443,11 @@ class _Console(http.server.BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
         elif self.path.startswith("/api/sessions/") and self.path.endswith("/messages"):
             sid = self.path[len("/api/sessions/") : -len("/messages")]
+            if sc.get("messages_forbidden"):
+                # A gateway-door console's answer to a tokenless history read
+                # (doorreads.go), or another refusal.
+                self._json(403, {"error": sc["messages_forbidden"], "detail": "Conversation history needs the ingress login; turns still work."})
+                return
             messages = [{"id": 1, "role": "user", "content": "hi"}]
             if not sc.get("messages_no_assistant"):
                 messages.append({"id": 2, "role": "assistant", "content": "pong"})
@@ -608,6 +636,23 @@ class GateTest(unittest.TestCase):
         result = self.run_gate(page_plain=True)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("ERROR: the web console failed: /: HTTP 200 but the body is not the console page (no <html): service unavailable", result.stdout)
+
+    def test_a_gateway_door_consoles_history_needing_the_login_passes_after_the_turn(self) -> None:
+        """With webConsole.gatewayTurns on (the nightly tier, #10581), a
+        console lists a session's history only to a reader with the ingress
+        login, which a port-forward doesn't have (#10256): its 403
+        history_needs_login passes, since the turn itself answered."""
+        result = self.run_gate(messages_forbidden="history_needs_login")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("is listed only with the ingress login (history_needs_login)", result.stdout)
+        self.assertIn("✓ web console verified", result.stdout)
+        self.assertEqual(len(self.chat_calls), 1)
+
+    def test_any_other_403_on_the_history_read_still_fails(self) -> None:
+        result = self.run_gate(messages_forbidden="forbidden")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("listed only with the ingress login", result.stdout)
+        self.assertIn("/messages: HTTP 403", result.stdout)
 
     def test_a_session_without_the_assistants_row_gets_another_turn_then_fails(self) -> None:
         """A turn that ended with no text is the model's doing, not the

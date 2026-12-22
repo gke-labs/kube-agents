@@ -46,6 +46,9 @@ readonly WEB_CONSOLE_CHAT_PATH="/api/chat"
 readonly WEB_CONSOLE_CHAT_KEYS="session_id reply"
 readonly WEB_CONSOLE_MESSAGES_PATH_FORMAT="/api/sessions/%s/messages"
 readonly WEB_CONSOLE_MESSAGES_KEYS="messages"
+# The error code a gateway-door console answers a tokenless history read with
+# (a2a/cmd/web-console/doorreads.go).
+readonly WEB_CONSOLE_HISTORY_NEEDS_LOGIN="history_needs_login"
 readonly WEB_CONSOLE_SESSION_ID_PREFIX="web-console-"
 readonly WEB_CONSOLE_SESSION_ID_HEX_BYTES=16
 readonly WEB_CONSOLE_CHAT_PROMPT="Reply with the single word pong. Do not run any tools."
@@ -200,6 +203,15 @@ web_console_probe() { # <base url> <route max-time seconds> <chat max-time secon
   # shellcheck disable=SC2059
   printf -v messages_path "${WEB_CONSOLE_MESSAGES_PATH_FORMAT}" "${sid}"
   web_console_request "${url}" GET "${messages_path}" "${route_max_time}"
+  # With webConsole.gatewayTurns on, a console session's history is listed only
+  # to a reader with the ingress login, which a port-forward doesn't have: the
+  # console answers 403 history_needs_login, and the turn itself worked (above).
+  # Only that refusal passes; any other is a failure as before (#10256, #10581).
+  if [ "${WEB_CONSOLE_STATUS}" = "403" ] && grep -qF "\"${WEB_CONSOLE_HISTORY_NEEDS_LOGIN}\"" "${WEB_CONSOLE_BODY_FILE}"; then
+    echo "  ${messages_path} is listed only with the ingress login (${WEB_CONSOLE_HISTORY_NEEDS_LOGIN}): the console sends turns through the gateway door"
+    WEB_CONSOLE_DETAIL="every route answered 200 and the turn on session ${sid} got a reply; its history needs the ingress login (gateway door)"
+    return 0
+  fi
   read -r -a keys <<<"${WEB_CONSOLE_MESSAGES_KEYS}"
   web_console_expect_json "${messages_path}" "${keys[@]}" || return $?
   web_console_expect_roles "${messages_path}" || return $?
