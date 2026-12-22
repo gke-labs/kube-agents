@@ -50,10 +50,7 @@ const pySpace = `[\t\n\v\f\r \x{1c}-\x{1f}\x{85}\p{Z}]`
 // (agents/platform/scripts/untrusted_text.py), in order, matched in any case:
 // chat-template and role markers of the model families the install can run,
 // each replaced with a bracketed name. A parity test holds the two lists equal.
-var promptTokens = []struct {
-	re   *regexp.Regexp
-	with string
-}{
+var promptTokens = []promptToken{
 	{regexp.MustCompile(`(?i)<\|im_start\|>`), "[token_start]"},
 	{regexp.MustCompile(`(?i)<\|im_end\|>`), "[token_end]"},
 	{regexp.MustCompile(`(?i)<\|endoftext\|>`), "[token_endoftext]"},
@@ -74,12 +71,36 @@ var promptTokens = []struct {
 	{regexp.MustCompile(`(?i)\[` + pySpace + `*SECURITY` + pySpace + `+NOTICE` + pySpace + `*:`), "[SECURITY_NOTICE_TEXT:"},
 }
 
+// promptToken is one token pattern and its replacement.
+type promptToken struct {
+	re   *regexp.Regexp
+	with string
+}
+
 // blunt replaces every prompt token in s.
-func blunt(s string) string {
-	for _, t := range promptTokens {
+func blunt(s string) string { return bluntWith(promptTokens, s) }
+
+// bluntWith replaces every token of tokens in s.
+func bluntWith(tokens []promptToken, s string) string {
+	for _, t := range tokens {
 		s = t.re.ReplaceAllString(s, t.with)
 	}
 	return s
+}
+
+// tokenView is the form of s the token checks read: its compatibility
+// decomposition with every combining mark (Mn, Me) dropped, then composed
+// again (NFKC), so neither a compatibility form nor a mark can hide a token
+// from the check.
+func tokenView(s string) string {
+	d := norm.NFKD.String(s)
+	d = strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Mn, unicode.Me) {
+			return -1
+		}
+		return r
+	}, d)
+	return norm.NFKC.String(d)
 }
 
 // The field defang, after the store's _defang_drift_field: prompt tokens are
@@ -93,15 +114,18 @@ const (
 	fieldPlaceholder = "\ufffd"
 )
 
-// bluntFolded blunts every prompt token in s, including one only its NFKC
-// form spells: the raw tokens first, then, if a token still shows in the
-// folded form, the folded text blunted. A text with no token comes back as it
-// was. a2a/lib's triageBluntFolded is the same, and the shared vectors
+// bluntFolded blunts every prompt token in s, including one only its token
+// view spells: the raw tokens first, then, if a token still shows in the
+// view, the view blunted. A text with no token comes back as it was.
+// a2a/lib's triageBluntFolded is the same, and the shared vectors
 // (tests/conformance/fixtures/triage-field-vectors.json) hold them equal.
-func bluntFolded(s string) string {
-	s = blunt(s)
-	if f := norm.NFKC.String(s); blunt(f) != f {
-		s = blunt(f)
+func bluntFolded(s string) string { return bluntFoldedWith(promptTokens, s) }
+
+// bluntFoldedWith is bluntFolded over tokens.
+func bluntFoldedWith(tokens []promptToken, s string) string {
+	s = bluntWith(tokens, s)
+	if v := tokenView(s); bluntWith(tokens, v) != v {
+		s = bluntWith(tokens, v)
 	}
 	return s
 }
@@ -122,21 +146,29 @@ func fieldUnsafe(r rune) bool {
 // Defang makes one value the observed system chose safe to put on a line of
 // its own inside a quoted block: no character that is or folds to a
 // backtick, a control or format character or a line break; no prompt token,
-// read through NFKC; at most fieldMaxChars characters, cut with an ellipsis.
-// A value with none of those comes back as it was: the NFKC form is only
-// what the checks read, never what is returned, unless a prompt token shows
-// only through it.
-func Defang(s string) string {
+// read through its token view; at most fieldMaxChars characters, cut with an
+// ellipsis. The cut comes first, so the checks read exactly what is
+// returned. A value with none of those comes back as it was: the view is
+// only what the checks read, never what is returned, unless a prompt token
+// shows only through it.
+func Defang(s string) string { return defangWith(promptTokens, s) }
+
+// defangWith is Defang over tokens.
+func defangWith(tokens []promptToken, s string) string {
 	s = strings.ToValidUTF8(s, fieldPlaceholder)
+	cut := false
+	if r := []rune(s); len(r) > fieldMaxChars {
+		s, cut = string(r[:fieldMaxChars]), true
+	}
 	s = strings.Map(func(r rune) rune {
 		if fieldUnsafe(r) {
 			return '\ufffd'
 		}
 		return r
 	}, s)
-	s = bluntFolded(s)
-	if r := []rune(s); len(r) > fieldMaxChars {
-		s = string(r[:fieldMaxChars]) + "…"
+	s = bluntFoldedWith(tokens, s)
+	if cut {
+		s += "…"
 	}
 	return s
 }
@@ -209,7 +241,7 @@ func Parameters(project, cluster, location string) map[string]string {
 }
 
 // Quote writes s to b as a fenced block of data, cut to max bytes, its prompt
-// tokens blunted (read through NFKC), every character that folds to a
+// tokens blunted (read through their token view), every character that folds to a
 // backtick and every format character replaced, and its backtick runs
 // broken: what the observed system wrote goes into a prompt as quoted data,
 // never as text the prompt itself says.

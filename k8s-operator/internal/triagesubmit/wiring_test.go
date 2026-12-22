@@ -19,6 +19,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 func TestQuoteLeavesNoRunOfFourInsideTheFence(t *testing.T) {
@@ -127,5 +130,76 @@ func TestQuoteReplacesFoldToBacktickAndFormatCharacters(t *testing.T) {
 	}
 	if !strings.Contains(got, "[token_end]") || !strings.Contains(got, "``` `") {
 		t.Errorf("Quote = %q, want the token blunted and the run broken", got)
+	}
+}
+
+// placeholderTokens stand in for the real prompt tokens in the property
+// tests below: what is checked is the defang's shape, not any token list.
+var placeholderTokens = []promptToken{
+	{regexp.MustCompile(`(?i)<\|zq\|>`), "[ZQ]"},
+	{regexp.MustCompile(`(?i)<<QZ>>`), "[QZ]"},
+}
+
+// independentView is the token view written again for the tests, so a bug
+// in tokenView can't hide itself.
+func independentView(s string) string {
+	var b strings.Builder
+	for _, r := range norm.NFKD.String(s) {
+		if !unicode.Is(unicode.Mn, r) && !unicode.Is(unicode.Me, r) {
+			b.WriteRune(r)
+		}
+	}
+	return norm.NFKC.String(b.String())
+}
+
+// spellings returns s written in ways a reader takes as s: each character in
+// its full-width form, a combining mark or a default-ignorable after each
+// character, and those together.
+func spellings(s string) []string {
+	wide := func(r rune) rune {
+		if r >= 0x21 && r <= 0x7e {
+			return r + 0xfee0
+		}
+		return r
+	}
+	var out []string
+	rs := []rune(s)
+	for i := range rs {
+		for _, w := range []bool{false, true} {
+			for _, after := range []string{"", "\u0301", "\u0338", "\u20d2", "\u0353", "\u200b", "\u2060", "\ufe0f"} {
+				var b strings.Builder
+				for j, r := range rs {
+					if j == i && w {
+						r = wide(r)
+					}
+					b.WriteRune(r)
+					if j == i {
+						b.WriteString(after)
+					}
+				}
+				out = append(out, b.String())
+			}
+		}
+	}
+	return out
+}
+
+// TestDefangVerdictHoldsAcrossSpellingsAndCuts: for a placeholder token list,
+// no spelling of a token survives the defang where a reader's normalised
+// view would still see the token, wherever the length cut falls.
+func TestDefangVerdictHoldsAcrossSpellingsAndCuts(t *testing.T) {
+	for _, tok := range []string{"<|zq|>", "<<QZ>>"} {
+		for _, sp := range spellings(tok) {
+			for pad := fieldMaxChars - len([]rune(sp)) - 1; pad <= fieldMaxChars; pad++ {
+				in := strings.Repeat("a", max(pad, 0)) + sp + " tail"
+				out := strings.TrimSuffix(defangWith(placeholderTokens, in), "…")
+				v := independentView(out)
+				for _, pt := range placeholderTokens {
+					if pt.re.MatchString(v) {
+						t.Fatalf("pad %d, spelling %+q: output view %+q still spells a token", pad, sp, v[max(len(v)-24, 0):])
+					}
+				}
+			}
+		}
 	}
 }
