@@ -3721,7 +3721,8 @@ type PlatformAgentOnboardingStatus struct {
 	// schedule hasn't started it), Running, Succeeded or Failed. A run that
 	// was cancelled or lost reads Failed, with Reason saying which, and so
 	// does a run-now the schedule dropped without starting a task (Reason
-	// NotStarted), which nothing tries again.
+	// NotStarted), which nothing tries again, and one a person's run-now
+	// replaced before this record saw its task (Reason Superseded).
 	// +kubebuilder:validation:Enum=Requested;Running;Succeeded;Failed
 	Phase string `json:"phase"`
 
@@ -3739,7 +3740,7 @@ type PlatformAgentOnboardingStatus struct {
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 
 	// Reason is how the run ended when it didn't succeed: the schedule's
-	// lastOutcome (Cancelled, Lost) or lastReason, or NotStarted.
+	// lastOutcome (Cancelled, Lost) or lastReason, NotStarted or Superseded.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{0,64}$`
 	// +optional
 	Reason string `json:"reason,omitempty"`

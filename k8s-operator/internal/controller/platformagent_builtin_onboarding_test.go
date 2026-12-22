@@ -43,9 +43,37 @@ func (g *builtinRig) runNow(t *testing.T) string {
 	return s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation]
 }
 
-// The shipped row: run-now only, a canary storing its report, on the fleet-audit profile, and
-// the table's only first-boot row.
+// withFirstBootShipped turns the onboarding row's first-boot run-now on for t.
+func withFirstBootShipped(t *testing.T) {
+	t.Helper()
+	was := onboardingFirstBootShipped
+	onboardingFirstBootShipped = true
+	t.Cleanup(func() { onboardingFirstBootShipped = was })
+}
+
+// The row ships with its first-boot run-now off: until the record route lands, every run would
+// end Failed no-stored-report and that record would keep the PlatformAgent from onboarding
+// again. A session-route first boot sets no run-now and records nothing.
+func TestTheOnboardingRowShipsWithItsFirstBootRunNowOff(t *testing.T) {
+	if onboardingFirstBootShipped {
+		t.Fatal("the onboarding row ships with its first-boot run-now on")
+	}
+	for _, row := range builtinSchedules(builtinTestAgent()) {
+		if row.FirstBootRunNow {
+			t.Fatalf("shipped first-boot row %s", row.Name)
+		}
+	}
+	g := newOnboardingRig(t, onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession))
+	g.pass(t)
+	if got := g.runNow(t); got != "" {
+		t.Fatalf("run-now = %q on a shipped row, want none", got)
+	}
+}
+
+// The row, with its first-boot run-now on: run-now only, a canary storing its report, on the
+// fleet-audit profile, and the table's only first-boot row.
 func TestTheShippedOnboardingRowIsARunNowOnlyCanary(t *testing.T) {
+	withFirstBootShipped(t)
 	var first []string
 	for _, row := range builtinSchedules(builtinTestAgent()) {
 		if row.FirstBootRunNow {
@@ -66,6 +94,7 @@ func TestTheShippedOnboardingRowIsARunNowOnlyCanary(t *testing.T) {
 // A session-route install's first boot sets the first-boot run-now on the schedule it creates,
 // once: a token handled and then removed isn't set again.
 func TestASessionRouteFirstBootRunsOnboardingOnce(t *testing.T) {
+	withFirstBootShipped(t)
 	g := newOnboardingRig(t, onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession))
 	g.pass(t)
 	if got := g.runNow(t); got != onboardingFirstBootToken {
@@ -105,6 +134,7 @@ func TestAnotherRunNowOnTheOnboardingScheduleIsLeftAlone(t *testing.T) {
 // The platform route renders the row and leaves it alone: oobe onboards that install. A route
 // that becomes session within the window onboards on the existing schedule.
 func TestThePlatformRouteDoesNotOnboardUntilTheRouteIsSession(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRoutePlatform)
 	g := newOnboardingRig(t, agent)
 	g.pass(t)
@@ -150,6 +180,7 @@ func TestAScheduleCreatedOnAnOlderPlatformAgentDoesNotOnboard(t *testing.T) {
 // A PlatformAgent deleted and created again (a reinstall, a GitOps re-apply) has a new
 // creation time, so it onboards again.
 func TestARecreatedPlatformAgentOnboardsAgain(t *testing.T) {
+	withFirstBootShipped(t)
 	old := onboardingTestAgent(48*time.Hour, agentv1alpha1.DefaultRouteSession)
 	if onboardingRunNowDue(old, onboardingRow(), nil, onboardingTestNow) {
 		t.Fatal("onboarding due on a two-day-old install")
@@ -162,6 +193,7 @@ func TestARecreatedPlatformAgentOnboardsAgain(t *testing.T) {
 
 // The operator's clock behind the API server's reads a new PlatformAgent as just created.
 func TestAClockBehindTheCreationTimeStillOnboards(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(-time.Second, agentv1alpha1.DefaultRouteSession)
 	if !onboardingRunNowDue(agent, onboardingRow(), nil, onboardingTestNow) {
 		t.Fatal("a creation time a second ahead of the clock didn't onboard")
@@ -174,6 +206,7 @@ func TestAClockBehindTheCreationTimeStillOnboards(t *testing.T) {
 
 // An override suspending onboarding stops its run-now; suspendAll doesn't.
 func TestASuspendingOverrideStopsOnboarding(t *testing.T) {
+	withFirstBootShipped(t)
 	g := newOnboardingRig(t, onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession,
 		agentv1alpha1.AgentScheduleOverride{Name: onboardingCanaryName, Suspend: true}))
 	g.pass(t)
@@ -214,6 +247,7 @@ func (g *builtinRig) note(t *testing.T) (string, bool) {
 // The schedule says why it is idle, so a suspended schedule that never runs reads as meant to,
 // and the note follows what the operator did.
 func TestTheOnboardingScheduleSaysWhyItIsIdle(t *testing.T) {
+	withFirstBootShipped(t)
 	for name, tc := range map[string]struct {
 		agent *agentv1alpha1.PlatformAgent
 		want  string
@@ -236,6 +270,7 @@ func TestTheOnboardingScheduleSaysWhyItIsIdle(t *testing.T) {
 // The note is put back when it's edited or removed, and a route that becomes session updates it
 // in the same write that sets the run-now.
 func TestTheOnboardingNoteIsKeptCurrent(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRoutePlatform)
 	g := newOnboardingRig(t, agent)
 	g.pass(t)
@@ -325,6 +360,31 @@ func TestOnboardingStatusFollowsTheFirstBootRun(t *testing.T) {
 		LastHandledRunNow: onboardingFirstBootToken, LastTaskID: "t1", LastOutcome: agentv1alpha1.AgentScheduleOutcomeSucceeded, LastCompletionTime: &later}), now)
 	if ok.Phase != onboardingPhaseSucceeded || ok.Reason != "" {
 		t.Fatalf("succeeded: %+v", ok)
+	}
+}
+
+// A run-now a person sets before the record sees the first-boot task ends the record Failed
+// Superseded rather than Requested forever, whether the schedule ran theirs instead or
+// adopted the first-boot task under their token.
+func TestAFirstBootRunNowReplacedBeforeItsTaskEndsSuperseded(t *testing.T) {
+	now := onboardingTestNow
+	req := onboardingStatusFor(nil, onboardingSchedule(onboardingFirstBootToken, agentv1alpha1.AgentScheduleStatus{}), now)
+	for name, st := range map[string]agentv1alpha1.AgentScheduleStatus{
+		"theirs set before first-boot was claimed": {},
+		"theirs claimed instead":                   {LastHandledRunNow: "by-hand", PendingSlot: &agentv1alpha1.AgentSchedulePendingSlot{RunNow: "by-hand"}},
+		"first-boot's task adopted under theirs":   {LastHandledRunNow: "by-hand", ActiveTaskID: "t1"},
+		"first-boot's task ended under theirs":     {LastHandledRunNow: "by-hand", LastTaskID: "t1", LastOutcome: agentv1alpha1.AgentScheduleOutcomeSucceeded},
+	} {
+		got := onboardingStatusFor(req, onboardingSchedule("by-hand", st), now.Add(time.Minute))
+		if got == nil || got.Phase != onboardingPhaseFailed || got.Reason != onboardingReasonSuperseded || got.CompletedAt == nil || got.TaskID != "" || !got.RequestedAt.Time.Equal(now) {
+			t.Fatalf("%s: %+v", name, got)
+		}
+	}
+	// First-boot's slot still pending under the gateway's retries is still requested.
+	pending := onboardingStatusFor(req, onboardingSchedule("by-hand", agentv1alpha1.AgentScheduleStatus{
+		PendingSlot: &agentv1alpha1.AgentSchedulePendingSlot{RunNow: onboardingFirstBootToken}}), now.Add(time.Minute))
+	if pending != req {
+		t.Fatalf("a pending first-boot slot ended the record: %+v", pending)
 	}
 }
 
@@ -423,6 +483,7 @@ func TestARefusedOnboardingScheduleReadLeavesTheStatus(t *testing.T) {
 // A PlatformAgent that has onboarded doesn't onboard again when its schedule is deleted and
 // created again, inside its first day too.
 func TestARecordedOnboardingStopsAnotherFirstBootRun(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
 	agent.Status.Onboarding = &agentv1alpha1.PlatformAgentOnboardingStatus{Phase: onboardingPhaseSucceeded}
 	g := newOnboardingRig(t, agent)
@@ -437,6 +498,7 @@ func TestARecordedOnboardingStopsAnotherFirstBootRun(t *testing.T) {
 
 // The pass reads the operator's own onboarding schedule only.
 func TestOnboardingStatusReadsOnlyTheOperatorsSchedule(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
 	g := newOnboardingRig(t, agent)
 	if got, err := g.r.onboardingStatus(context.Background(), agent); err != nil || got != nil {
