@@ -260,7 +260,7 @@ from devops_bench.agents.result import empty_tokens
 from kube_agents_bench import console_transport as console
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, templated_reply, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, console_directive, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, templated_reply, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -551,6 +551,13 @@ _CHAIN_STOP_POLL_SECONDS = 5.0
 # many times in all, this long apart.
 _PUSHED_REPLY_ATTEMPTS = 3
 _PUSHED_REPLY_RETRY_SECONDS = 10.0
+# The not-accepted follow-up's keys: what the door's answer showed the
+# conversation, the lines it showed as a settled proposal's, and the refusal
+# line it put on the errors.
+_ANSWER_TEXTS_KEY = "answer_texts"
+_REFUSAL_ERROR_KEY = "refusal_error"
+_SETTLED_LINES_KEY = "settled_lines"
+_DEDUPLICATED_KEY = "deduplicated_answer"
 # The words of a follow-up message's failure texts: what the message is, and
 # the turn whose record the relay holds while it absorbs the message.
 _MESSAGE_REPLY = "reply"
@@ -3838,6 +3845,12 @@ _KNOWN_DIRECTIVES = (
     stop_hook.MID_TURN_DIRECTIVE,
     stop_hook.CARD_WAIT_DIRECTIVE,
     a2a_door.DIRECTIVE,
+    # The console directive as whole tokens, closed or followed by a space
+    # (which parse refuses as a field): a longer name with its prefix
+    # ([bench:console-x]), or an unclosed one, is a directive this harness
+    # doesn't know, refused as infrastructure before it reaches any reader.
+    console_directive.DIRECTIVE + console_directive.DIRECTIVE_END,
+    console_directive.DIRECTIVE + " ",
     pushed_report.DIRECTIVE,
     idle_reply.DIRECTIVE,
     templated_reply.DIRECTIVE,
@@ -3966,6 +3979,12 @@ _OPTION_CLICK_SUFFIX = "/click"
 #: have the click. It answers a second POST of it with the whole transcript,
 #: or it delivers the click again (``answerDuplicate`` and ``handleInject`` in
 #: ``a2a/gateway/inject.go``). Neither is its first answer to the click.
+# The failure text of a click whose answer the door gave from the click's
+# first submission (a deduplicated answer).
+_CLICK_ANSWER_DEDUPLICATED = (
+    "the door answered the click as a repeat of its message id, so its answer is the whole transcript "
+    "and what the click got is unknown"
+)
 _CLICK_REPLY_LOST = "the reply to the click was lost, so the first answer of the door is not known; the click was not sent again"
 _KEPT_REPORT_POLL_SECONDS = 5
 #: How long the inject door may take to answer after the restart.
@@ -4249,7 +4268,7 @@ def _skips_agent_transport(prompt: str) -> bool:
             return True
     except ValueError:
         return False
-    return stop_hook.is_card_wait(prompt) or a2a_door.is_door_ask(prompt)
+    return stop_hook.is_card_wait(prompt) or a2a_door.is_door_ask(prompt) or console_directive.is_console_ask(prompt)
 
 
 def _default_transport_refusal(prompt: str) -> str | None:
@@ -4918,6 +4937,15 @@ def _inject_tokens_note(fold: inject.Fold) -> str:
     return note
 
 
+def _console_transcript_fields(metadata: dict[str, Any]) -> dict[str, Any]:
+    """The turn's own reply for the transcript, from the console transport's
+    metadata only (#10581): any other transport can't say, so it stays
+    ``None`` there, whatever its metadata carries."""
+    if metadata.get("transport") != TRANSPORT_CONSOLE:
+        return {"turn_reply": None}
+    return {"turn_reply": str(metadata.get("turn_reply") or "")}
+
+
 def _execute_console(prompt: str) -> AgentResult:
     """The console transport: one turn on the web console's HTTP door, graded on what the session delivered.
 
@@ -5020,6 +5048,11 @@ def _execute_console(prompt: str) -> AgentResult:
             "console_reply_id": turn.reply_id or None,
             "console_progress_lines": len(turn.status_lines),
             "console_later_messages": len(exchange.reports),
+            # "" when the session's history was read; otherwise why not
+            # (a gateway-door console lists it only to a logged-in reader, or
+            # one older than its own history reads can't find it), and the
+            # later reports and steps are unknown rather than absent.
+            "console_history_unavailable": exchange.history_unavailable,
             "console_steps": exchange.steps,
         },
     )
@@ -5491,6 +5524,7 @@ class KubeAgentsHarness(AgentHarness):
             child_count=result.metadata.get("child_count"),
             answer_chat=result.metadata.get("answer_chat"),
             broker_vcs_first=broker_vcs_first,
+            **_console_transcript_fields(result.metadata),
         )
         # After the stash, and guarded: the model time is reported, never
         # graded, and this read runs outside the base class's safety net. One
@@ -5562,6 +5596,16 @@ class KubeAgentsHarness(AgentHarness):
             # Through the A2A door whatever the lane's transport: the case
             # is about what a door caller's turn may do.
             return self._execute_door_ask(prompt)
+        if console_directive.is_console_ask(prompt):
+            # Through the web console's gateway door whatever the lane's
+            # transport: the case is about the console's own turn (the
+            # in-turn card wait and synthesis). Only the ask after the
+            # directive is sent: the directive is the harness's alone.
+            try:
+                ask = console_directive.parse(prompt)
+            except ValueError as exc:
+                return AgentResult.errored(str(exc))
+            return _execute_console(ask)
         transport = _agent_transport()
         if transport not in _TRANSPORTS:
             return AgentResult.errored(
@@ -5851,6 +5895,13 @@ class KubeAgentsHarness(AgentHarness):
             if not click_task and clicker.refusal in (inject.REFUSAL_PUBLISH_FAILED, inject.REFUSAL_UNVERIFIED_AUTHOR):
                 # The door did not hand the click to the gateway.
                 return _infra_failure(f"{directive}: the click started no task ({clicker.refusal_text}): {clicker.note}")
+            if not click_task and clicker.deduplicated:
+                # The door answered a repeat of the click's message id from
+                # its first submission, so its entries are the whole
+                # transcript and what the click got is unknown. A repeat
+                # would be answered the same way, so it is not sent again,
+                # and nothing here is graded.
+                return _infra_failure(f"{directive}: {_CLICK_ANSWER_DEDUPLICATED}: {clicker.note}")
             did = ""
             if click_task:
                 # The case requests no work from a task that the click opened.
@@ -7260,10 +7311,25 @@ class KubeAgentsHarness(AgentHarness):
                     **address,
                 ),
             )
-            absorbed = (
+            no_task = (
                 reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED
                 and reply.metadata.get("refusal") == inject.REFUSAL_NO_TASK
             )
+            texts = [t for t in reply.metadata.get(_ANSWER_TEXTS_KEY) or [] if t]
+            deduplicated = bool(reply.metadata.get(_DEDUPLICATED_KEY))
+            if no_task and not deduplicated and inject.is_gateway_answer(texts, reply.metadata.get(_SETTLED_LINES_KEY)):
+                # One of the gateway's known answers to the message itself,
+                # without a task: a typed confirm's outcome line or refusal.
+                # That answer is the turn's: it is never retried, and never
+                # infrastructure.
+                return self._answered_without_task(reply, conversation, texts), None
+            # Any other no-task answer (a steer the relay absorbed, a notice
+            # that a task is still running, a transient "not started"
+            # refusal, entries with no text, or a deduplicated answer, whose
+            # entries are the whole transcript rather than this message's)
+            # is sent again under a fresh id, and after the attempts it is
+            # infrastructure, as before.
+            absorbed = no_task
             if not absorbed:
                 break
             _log.warning(
@@ -7292,6 +7358,40 @@ class KubeAgentsHarness(AgentHarness):
             # beside an infrastructure failure.
             return None, reply
         return reply, None
+
+    @staticmethod
+    def _answered_without_task(reply: AgentResult, conversation: str, texts: list[str]) -> AgentResult:
+        """``reply``, a follow-up the gateway answered itself without a task, as the turn's result.
+
+        The gateway's note is the turn's answer: the result's output and
+        final message, so a case grades it (a confirm's commit line, a
+        refusal's notice). :data:`inject.ANSWERED_WITHOUT_TASK_ENTRY` records it on
+        the trajectory, and the door's refusal line, which said only that no
+        task started, leaves the errors.
+        """
+        # settleProposal edits the card and posts the same line, so a text
+        # can be shown twice; the answer says it once.
+        note = "\n\n".join(inject.distinct(texts))
+        refusal_error = reply.metadata.pop(_REFUSAL_ERROR_KEY, None)
+        reply.metadata.pop(_SETTLED_LINES_KEY, None)
+        reply.metadata.pop(_DEDUPLICATED_KEY, None)
+        reply.errors = [e for e in reply.errors if e != refusal_error]
+        reply.output = note
+        # It ran no task: no terminal state and no session pod, set rather
+        # than left out so a merge doesn't carry the earlier turn's over it
+        # (``""`` is the pod read's "found none"; None would read as a read
+        # that failed).
+        reply.metadata.pop("refusal", None)
+        reply.metadata.update(
+            {
+                "final_message": note,
+                "outcome": inject.OUTCOME_ANSWERED_WITHOUT_TASK,
+                "terminal_state": None,
+                "session_pod": "",
+            }
+        )
+        reply.trajectory.append(inject.answered_without_task_entry(conversation, note))
+        return reply
 
     def _confirm_live_offer(
         self,
@@ -8366,9 +8466,16 @@ class KubeAgentsHarness(AgentHarness):
             if follow_up is not None:
                 if exchange.outcome == inject.OUTCOME_NOT_ACCEPTED:
                     result.metadata["refusal"] = task.refusal
-                    result.errors.append(
-                        f"{task.refusal_text}, on {exchange.conversation}: {task.note}"
-                    )
+                    # What the conversation was shown in the door's answer, each
+                    # text once, and the lines it shows as both an edit and a
+                    # post: _send_follow_up_turn keeps a follow-up the gateway
+                    # answered itself, and retries any other no-task answer.
+                    result.metadata[_ANSWER_TEXTS_KEY] = inject.distinct(inject.shown_texts(task.answer_entries))
+                    result.metadata[_SETTLED_LINES_KEY] = inject.settled_lines(task.answer_entries)
+                    result.metadata[_DEDUPLICATED_KEY] = bool(getattr(task, "deduplicated", False))
+                    refusal_error = f"{task.refusal_text}, on {exchange.conversation}: {task.note}"
+                    result.metadata[_REFUSAL_ERROR_KEY] = refusal_error
+                    result.errors.append(refusal_error)
                 return result
 
             if target is not None and target.confirm_offer:
