@@ -2223,6 +2223,9 @@ func buildGitopsStateConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.Confi
 			}
 		}
 	}
+	if forges, ok := declaredServedForges(agent); ok {
+		data[gitopsStateServedForgesKey] = forges
+	}
 
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{
@@ -2993,6 +2996,9 @@ type renderOptions struct {
 	// inference gateway key (inference_key_callers.go). The zero value gives
 	// none, so it renders the agent as an install without keys.
 	inferenceKeys inferenceKeyCallers
+	// autopilot reports whether the host cluster is GKE Autopilot, used to
+	// select Autopilot-sized requests on medium/fleet tiers for agent-api-auth.
+	autopilot bool
 }
 
 const enabledProfilesEnvVar = "KUBE_AGENTS_ENABLED_PROFILES"
@@ -4026,7 +4032,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// buildAgentAPIAuthSidecar stays because it hosts the k8s-event-watcher as
 	// well as the front door, and the watcher posts to the Session KV server on
 	// this Pod's loopback with nowhere else to deliver.
-	initContainers = append(initContainers, asNativeSidecar(buildAgentAPIAuthSidecar(agent, homeDir)))
+	initContainers = append(initContainers, asNativeSidecar(buildAgentAPIAuthSidecarFor(agent, homeDir, opts.autopilot)))
 	// The agent reaches the runtime over the network now, so it has to present a
 	// token to be served.
 	mountIntoContainer(containers, "platform-agent", corev1.VolumeMount{
@@ -4103,6 +4109,11 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	volumes = append(volumes, buildAgentAPIAuthVolumes(agent)...)
 	volumes = append(volumes, buildAgentCredentialProxyTokenVolume())
 	volumes = append(volumes, buildWatcherTokenVolume())
+	if triageWatcherSubmitEnabled(agent) {
+		// The watchers' bus token, for agent-api-auth alone
+		// (platformagent_triage_watchers.go).
+		volumes = append(volumes, buildTriageWatchersBusTokenVolume())
+	}
 	if a2aHomeChannelProjected(agent) {
 		// The home-channel projection (platformagent_home_channel_record.go):
 		// Optional and out of the pod-template hashes, so its content rolls
@@ -4820,7 +4831,11 @@ func asNativeSidecar(c corev1.Container) corev1.Container {
 // quota preflight carry. ValidateAgentAPIAuthResources reads the same merged
 // result.
 func resolveAgentAPIAuthResources(deployment *agentv1alpha1.DeploymentSpec, tier sizingTier) corev1.ResourceRequirements {
-	resolved := agentAPIAuthTierResources(tier)
+	return resolveAgentAPIAuthResourcesFor(deployment, false, tier)
+}
+
+func resolveAgentAPIAuthResourcesFor(deployment *agentv1alpha1.DeploymentSpec, autopilot bool, tier sizingTier) corev1.ResourceRequirements {
+	resolved := agentAPIAuthTierResourcesFor(tier, autopilot)
 	if deployment == nil || deployment.AgentAPIAuth == nil || deployment.AgentAPIAuth.Resources == nil {
 		return resolved
 	}
@@ -4830,6 +4845,9 @@ func resolveAgentAPIAuthResources(deployment *agentv1alpha1.DeploymentSpec, tier
 	}
 	for name, quantity := range override.Limits {
 		resolved.Limits[name] = quantity.DeepCopy()
+	}
+	if autopilot {
+		clampAutopilotOverrideRequests(&resolved, override)
 	}
 	return resolved
 }
@@ -4857,6 +4875,10 @@ func resolveAgentAPIAuthResources(deployment *agentv1alpha1.DeploymentSpec, tier
 // see credential_proxy_manifests.go — so this is what the gateway Pod carries
 // on every install.
 func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string) corev1.Container {
+	return buildAgentAPIAuthSidecarFor(agent, homeDir, false)
+}
+
+func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir string, autopilot bool) corev1.Container {
 	image := resolveCredentialProxyImage(agent.Spec.Deployment)
 	pullPolicy := corev1.PullAlways
 	if agent.Spec.Deployment != nil && agent.Spec.Deployment.ImagePullPolicy != nil {
@@ -4948,6 +4970,13 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 		)
 	}
 	envVars = append(envVars, corev1.EnvVar{Name: "CREDENTIAL_PROXY_ROLE", Value: "api-proxy"})
+	// The watchers' own trigger principal, only with
+	// spec.harness.tuning.triage.watcherSubmit on: the switch, the bus, its
+	// CA and the path of the token below. Appended after
+	// mergeCredentialProxyEnv like the watcher variables above, and every
+	// name is reserved there or in SensitiveEnvVars, so a CR entry can't sit
+	// beside one.
+	envVars = append(envVars, triageWatchersAgentAPIAuthEnv(agent)...)
 	// The plain hardened context, with no UID of its own. The credential runtime
 	// used to sit in this Pod under a second uid, so that the shell could not
 	// read its memory or its files; neither is here any more — the shell is in
@@ -4994,8 +5023,12 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 		// delivered (watcher.go, Run). The event watcher reads the memory limit
 		// through EVENT_WATCHER_MEMORY_LIMIT_BYTES below and sets GOMEMLIMIT to
 		// half of it, so a raised limit raises the soft limit with no other change.
-		Resources: resolveAgentAPIAuthResources(agent.Spec.Deployment, renderedSizingTier(agent)),
-		VolumeMounts: []corev1.VolumeMount{
+		Resources: resolveAgentAPIAuthResourcesFor(agent.Spec.Deployment, autopilot, renderedSizingTier(agent)),
+		// The watchers' bus token and the bus CA come last, and only with
+		// spec.harness.tuning.triage.watcherSubmit on: the token here and in
+		// no other container of this Pod, since it is what the callout maps
+		// to triage-watchers (triageWatchersAgentAPIAuthMounts).
+		VolumeMounts: append([]corev1.VolumeMount{
 			// No policy mount: the executor it configures is not built in this
 			// role, and a policy file here would only be misleading.
 			{Name: "credential-proxy-tmp", MountPath: "/tmp"},
@@ -5013,7 +5046,7 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 			// The alert-exclude rules. No subPath: a subPath mount never sees
 			// a change to the ConfigMap.
 			{Name: eventWatcherAlertExcludeVolume, MountPath: eventWatcherAlertExcludeMountPath, ReadOnly: true},
-		},
+		}, triageWatchersAgentAPIAuthMounts(agent)...),
 		SecurityContext: securityContext,
 	}
 }
@@ -5665,6 +5698,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		watcherSubscriptionEnvVar,
 		watcherBrokerURLEnvVar,
 		watcherBrokerTokenFileEnvVar,
+		// The watchers' submit switch, rendered on agent-api-auth only with
+		// spec.harness.tuning.triage.watcherSubmit on: one that could set it
+		// would arm the submit path the field leaves off.
+		triageSubmitEnvVar,
 		// The platform Pub/Sub relay's set, by name: it is rendered only
 		// when a plugin configures a Pub/Sub platform, so the managed-names
 		// loop does not protect it on an install without one, and a CR
@@ -5792,6 +5829,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// in the render would fail to say so.
 		"KSA_TOKEN_FILE",
 		"TOKEN_BROKER_URL",
+		// Rendered only when spec.proxy.trustCABundleForCloudAPIRelay is true;
+		// reserved by name so spec.deployment.env cannot opt the Cloud API
+		// relay into trusting a non-public CA bundle.
+		agentv1alpha1.CredentialProxyCloudAPIRelayCABundleEnv,
 		agentv1alpha1.GoogleCloudUniverseDomainEnv,
 		agentv1alpha1.CloudSDKUniverseDomainEnv,
 		agentv1alpha1.KubeProxyUniverseDomainEnv,
@@ -6067,6 +6108,17 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		// to 25, and anything else means the default, so it bounds how much
 		// one run reads and adds no job, path, destination or credential.
 		"POST_MERGE_READS_PER_TICK": {},
+
+		// Whether the pull request comment sweep reads the broker's kept
+		// listing of the install's open proposals before it asks a repository
+		// (PR_LISTING_ENV in github_scan_gate.py). "on" and "off", and the
+		// other spellings in PR_LISTING_ON_VALUES and PR_LISTING_OFF_VALUES
+		// there, decide it; unset, and any other value, leaves the choice to
+		// the count of managed repositories. Either way the sweep reads the same
+		// repositories with the same credential, so it changes how many
+		// forge calls a run makes and adds no job, path, destination or
+		// credential.
+		"PR_AGENT_SHARED_LISTING": {},
 	}
 	// KAGE_SLACK_UX also gates Slack's agent-view manifest text
 	// (`apply_slack_agent_view.py`), under the same

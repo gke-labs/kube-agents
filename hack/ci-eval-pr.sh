@@ -3803,7 +3803,11 @@ export PLATFORM_AGENT_TOKEN
 # The deploy armed the inject door and declared the bridge; the matrix goes
 # through the door. The agent token above is still fetched: the transport
 # changes how a prompt reaches the agent, not what else the run reads from
-# the install. Everything about the door the harness needs beyond these two
+# the install. Its one remaining reader is the bench's card-wake replay, which
+# self-posts the wake through the agent API door on the unit's api port
+# (AGENT_LOCAL_PORT); the token and that port go once the bench re-homes the
+# wake (#10235), and with them this run's last call on the door #9209 retires
+# (#10236). Everything about the door the harness needs beyond these two
 # it derives from AGENT_SERVICE_NAME and AGENT_NAMESPACE, exported above.
 EVAL_INJECT_TOKEN_SECRET="${AGENT_SERVICE_NAME}${EVAL_INJECT_TOKEN_SECRET_SUFFIX}"
 # --ignore-not-found: an absent Secret is then a read that succeeded with no
@@ -5044,7 +5048,9 @@ infra_lock_exempt() { # <task-name>
 # unchanged-manifest-digest's and audit-chat-report's cases each write an
 # entry of it, and run in different shards of the nightly's main part
 # instead (scripts/test_ci_eval_nightly.py), with no lock between those
-# stacks in a run of every case on one install. "builtin-schedule-run-now" is
+# stacks in a run of every case on one install. The audit-chat-report case in
+# the validated-capabilities suite runs on that lane, where it is the only
+# case that writes the roster. "builtin-schedule-run-now" is
 # that stack's state file (.bench-builtin-schedule-run-now.json), which each
 # apply removes first and whose fire time the grade reads as its clock; every
 # case on that stack, or on a stack that calls it as a module
@@ -6057,6 +6063,10 @@ unit_cost_hint() {
     # expensive unit in the nightly, so at the 200s default it launched in the
     # last cost tier and was what the deadline truncated first.
     vcs-issue-resolver-triage) echo 1400 ;;
+    # #10030: the resolver over a card for one issue while a higher-priority
+    # issue is open; the triage case's cost plus a seeding card that files two
+    # issues, and the issue card.
+    vcs-issue-card-works-only-its-issue) echo 1800 ;;
     vcs-review-feedback-read-back) echo 700 ;;
     # Nightly-only since #1840. Median of four clean dev-install repetitions
     # (710/710/735/1325s, 2026-09-23): the platform worker fans out to every
@@ -6078,6 +6088,24 @@ unit_cost_hint() {
     # priced in that band so a deadline cut does not take it first.
     # Unmeasured until its first nights.
     chat-stop-halts-delegated-remediation) echo 1100 ;;
+    # Nightly only. The opening turn delegates in parallel and files a card,
+    # then the harness sends `stop` and waits out the prompt's observe=300
+    # window (stop_hook.py). Measured on the 12-22 nightly at observe=900:
+    # 1007s a repetition through the session door and 1177-1187s through
+    # the platform door (about 200s to the stop there, 60s through the
+    # session door); 600s less at 300s, so about 410s and 580s. Priced at
+    # the platform door's so a deadline cut does not take it first.
+    session-stop-fanout-reaches-card) echo 600 ;;
+    # Nightly only (writers-b). The harness stops the turn mid-reply and
+    # waits out the prompt's observe=600 window. Measured on the 12-22
+    # nightly: 661-688s a repetition through the platform door, 668-675s
+    # through the session door.
+    chat-stop-mid-turn-files-no-card) echo 700 ;;
+    # Nightly only (writers-b). The prompt's observe=900 window follows a
+    # stop sent during the card wait. Measured on the 12-22 nightly:
+    # 1025-1047s a repetition through the platform door, 100-119s through
+    # the session door; priced at the platform door's.
+    chat-stop-during-card-wait-a2a-door) echo 1050 ;;
     # Nightly only. The harness waits idle_seconds=480 between the opening
     # and the reply (idle_reply.py), so a repetition is never under 480s,
     # plus two turns. Priced above that so a deadline cut does not take it

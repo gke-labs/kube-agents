@@ -56,6 +56,7 @@ CONTENT_TYPE_SSE = "text/event-stream"
 SSE_DONE_FRAME = b"data: [DONE]\n\n"
 AUDIT_TOOL_COMMAND = "kubectl get deploy,sts,ds,cronjob -A --chunk-size=500 -o json | head -c 4096"
 INCIDENT_TOOL_COMMAND = "kubectl get events -A --chunk-size=500 -o json | head -c 4096"
+READY_LINE_PREFIX = "listening on "
 
 
 class MockLLMState:
@@ -345,8 +346,10 @@ def main() -> None:
 
     state = MockLLMState(sse_delay_ms=args.sse_delay_ms)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
-    signal.signal(signal.SIGTERM, _stop_on_sigterm)
     try:
+        signal.signal(signal.SIGTERM, _stop_on_sigterm)
+        host, port = server.server_address[0], server.server_address[1]
+        print(f"{READY_LINE_PREFIX}{host}:{port}", flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass

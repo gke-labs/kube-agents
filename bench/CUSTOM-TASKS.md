@@ -401,7 +401,8 @@ Placeholders are substituted in the prompt, the expected output, and the verific
 
 The prompt, and only the prompt, may also name a cluster the harness fills in before sending it.
 `{{AGENT_CLUSTER_PROJECT}}`, `{{AGENT_CLUSTER_LOCATION}}` and `{{AGENT_CLUSTER_NAME}}` are the
-agent's own cluster, from `AGENT_CLUSTER_CONTEXT`. `{{FLEET_CLUSTER_PROJECT:<role>}}`,
+agent's own cluster, from `AGENT_CLUSTER_CONTEXT` (a `gke_<project>_<location>_<cluster>` context,
+or a renamed one whose kubeconfig cluster entry still has that name). `{{FLEET_CLUSTER_PROJECT:<role>}}`,
 `{{FLEET_CLUSTER_LOCATION:<role>}}` and `{{FLEET_CLUSTER_NAME:<role>}}` are the seeded-fleet
 cluster that carries a fixture role, from the context `hack/fleet-kubeconfigs.sh` writes; the role
 must be in the case's `fixtures:`, which `scripts/validate_bench_cases.py` checks. A placeholder the
@@ -1287,10 +1288,12 @@ must have no side effects.
 ## A worked example
 
 Everything above is in use in this directory: `kube_agents_bench/harness.py` and
-`kube_agents_bench/parsing.py` are a harness that talks to an in-cluster agent over a port-forward,
+`kube_agents_bench/parsing.py` are a harness that talks to an in-cluster agent over a port-forward
+(to the A2A gateway's inject door by default, or to the agent API with `AGENT_TRANSPORT=api`),
 `tasks/` holds both a no-infrastructure smoke task and provisioned ones, and `tf/prebuilt/` holds
 their stacks.
 
-That port-forward cannot reach an agent running under GKE Sandbox, so the harness needs either a
-standard-runtime install or a relay named by `AGENT_URL` ([README](README.md#sandboxed-installs)).
+On the `api` transport that port-forward cannot reach an agent running under GKE Sandbox, so the
+harness needs either a standard-runtime install or a relay named by `AGENT_URL`
+([README](README.md#sandboxed-installs)).
 If you model your own transport on it, `scripts/exec_tunnel.py` is the relay this repository uses.
