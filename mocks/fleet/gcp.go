@@ -224,6 +224,10 @@ func (g *GCPHandler) ServeContainer(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		if host, isHost := cfg.HostClusters[parts[6]]; isHost {
+			g.writeJSON(w, http.StatusOK, applyFieldProjection(host, fields))
+			return
+		}
 		idx, ok := parseClusterIndex(parts[6], cfg.ClusterDomain)
 		if !ok || idx > cfg.Clusters || parts[6] != clusterName(idx) {
 			http.NotFound(w, r)

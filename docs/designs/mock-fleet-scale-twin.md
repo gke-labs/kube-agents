@@ -43,7 +43,7 @@ kube-agents components
 5. Scale profiles, manifests, and runner (`bench/scale/mock-profiles/`, `deploy/mock-fleet/`, `hack/mock_fleet.py`).
    Four declarative profiles (`small.yaml`, `l3-enterprise.yaml`, `medium-250.yaml`, `large-2500.yaml`) define fleet dimensions, a chaos default, and the limits of a two-tier verdict. The runner refuses an unknown key outside `fleet`, so a misspelled limit cannot pass by checking nothing. The mock refuses an unknown `fleet` key when the profile is applied, so `--dry-run` does not catch one. `throttle_every_n` goes under `chaos`, not under `fleet`.
 
-   The runner reads the measurements from the JSON object in `--measurements <path>`; it collects none itself, with two exceptions: `--grade-only` reads `unmocked_egress` from the mock, and an apply records `apply_seconds`, which no limit reads. Tier 1 (`tier1_stability`) bounds `restarts`, `unmocked_egress`, `watcher_rss_mib` and `kube_proxy_rss_mib`. Tier 2 (`tier2_latency`) bounds `watcher_sync_seconds` and `paged_pod_walk_seconds`. A limit the profile sets is checked, and a limit it does not set is not.
+   The runner reads the measurements from the JSON object in `--measurements <path>`. `hack/mock_fleet_collect.py` writes that file from an install ([Collect the measurements](#collect-the-measurements)). The runner collects none itself, with two exceptions: `--grade-only` reads `unmocked_egress` from the mock, and an apply records `apply_seconds`, which no limit reads. Tier 1 (`tier1_stability`) bounds `restarts`, `unmocked_egress`, `watcher_rss_mib` and `kube_proxy_rss_mib`. Tier 2 (`tier2_latency`) bounds `watcher_sync_seconds` and `paged_pod_walk_seconds`. A limit the profile sets is checked, and a limit it does not set is not.
 
    | Tier 1 result                                 | `overall`    | Exit code |
    | --------------------------------------------- | ------------ | --------- |
@@ -119,17 +119,66 @@ This ends every open watch with `410` and injects Warning events into the cluste
 
 The Kustomize manifests under `deploy/mock-fleet/` use locally built images (`mock-fleet:local` from `mocks/fleet/Dockerfile` and `mock-llm:local` from `mocks/llm/Dockerfile`, with `imagePullPolicy: IfNotPresent`). Build the two images and load them onto the nodes of a test cluster that takes side-loaded images, such as kind, then run `kubectl apply -k deploy/mock-fleet/`. Neither mock has authentication, so the manifests include a NetworkPolicy that lets only pods of the `mock-fleet` and `kubeagents-system` namespaces reach them; it has an effect only on a cluster that enforces NetworkPolicy. The manifests create the two mocks in the `mock-fleet` namespace and change nothing in a kube-agents install: nothing here points an install at them (its proxy, its certificate bundle, its model endpoint).
 
+### Put an install behind the mocks
+
+No script does this. These are the settings a run needs, on a development install with the mocks in the same cluster.
+
+1. Model. In `install.env`, set `MODEL_PROVIDER=openai_compatible`, `OPENAI_COMPATIBLE_API_BASE` to the `/v1` address of the mock LLM Service and `OPENAI_COMPATIBLE_TARGET_PORT=8080`.
+2. Proxy. Set `platformAgent.proxy` in the Helm values: `httpsProxy` to the mock fleet on port 3128, `caBundleRef` to a Secret that holds the certificate from `/admin/ca.crt` of the mock, `trustCABundleForCloudAPIRelay: true`, and `egress` to the pod and Service ranges on port 3128.
+3. Host cluster. The credential broker reads the install's own cluster by name from the Container API when it starts. The mock answers `404` for a name it does not generate, and the broker does not start. Give the mock the real description:
+
+   ```bash
+   gcloud container clusters describe <cluster> --region <region> --format=json > /tmp/host.json
+   python3 hack/mock_fleet.py \
+     --profile l3-enterprise \
+     --admin-url=http://127.0.0.1:8090 \
+     --allow-unmeasured \
+     --host-cluster <cluster>=/tmp/host.json
+   ```
+
+   The mock returns the file on a get of that name and leaves the cluster out of the list. Put the endpoint of the host cluster, its DNS name and its addresses, in `noProxy`, so that the calls to it do not go to the mock.
+
+4. Token minter. An install with the GitHub token minter calls Cloud KMS when the minter starts. Add `cloudkms.googleapis.com` to `noProxy`.
+
+The certificate authority and the config of the mock live in its process. After a restart of the mock, write the new certificate to the Secret, apply the profile and the host cluster again, and restart the pods that loaded the old certificate.
+
+The mock does not read the project in a Container API path, so an install with a scope of two projects sees each generated cluster two times.
+
+The fleet reconcile of the Platform Agent runs each hour and makes a limited number of Cluster Agent profiles in one pass. A fleet larger than that limit needs more than one pass before the watcher has every cluster.
+
+### Collect the measurements
+
+`hack/mock_fleet_collect.py` reads the install with `kubectl` and writes the file that the runner grades. It changes nothing on the install.
+
+```bash
+python3 hack/mock_fleet_collect.py \
+  --kubeconfig <kubeconfig of the host cluster> \
+  --walk-kubeconfig <path of one fleet cluster's kubeconfig in the shell sandbox> \
+  --out /tmp/measurements.json
+```
+
+| Measurement              | Source                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `restarts`               | The restart counts of the containers of each running pod in the namespace.                                         |
+| `watcher_rss_mib`        | The peak resident set (`VmHWM`) of the event watcher process, from `/proc` in the `agent-api-auth` container.      |
+| `kube_proxy_rss_mib`     | The largest `kube-proxy` container figure of `kubectl top`. The image has no shell, so this is not a peak.         |
+| `watcher_sync_seconds`   | The time from the `watching events` line of the watcher to its last `informer synced` line, in the current log.    |
+| `paged_pod_walk_seconds` | The slowest of `--walk-count` runs of `kubectl get pods -A --chunk-size=100` in the shell sandbox for one cluster. |
+
+A measurement that the install cannot give is not in the file, and the script names it on stderr. The runner then reports `UNMEASURED`. The script does not read `unmocked_egress`; `--grade-only` takes that from the mock.
+
+`watcher_sync_seconds` comes from the log of the current gateway pod. Restart the gateway after the fleet is complete, so that one start of the watcher syncs every cluster.
+
 ## What ships
 
 The mock fleet, the mock LLM, the profiles, the manifests and the runner exist and have unit tests. These parts of a scale run do not exist yet:
 
-- Nothing collects the measurements. A run has to produce the JSON file the runner grades.
 - No continuous integration lane and no `make` target runs a profile.
-- Nothing configures a kube-agents install to use the mocks.
-- No profile has been run against an install, so the limits in the profiles are starting values, not measured ones.
+- No script configures a kube-agents install to use the mocks. [Put an install behind the mocks](#put-an-install-behind-the-mocks) has the settings.
+- No shipped profile has been run against an install, so the limits in the profiles are starting values, not measured ones.
 
 ## Limitations
 
 - `github_repos` in a profile is accepted but the GitHub stub does not read it: it answers for any owner and repository name.
 - The twin measures control-plane, proxy, watcher, and forge-client behavior, not real GKE control-plane scheduling latency or real kubelet throughput.
-- The Google API relays of `credential_proxy.py` and its fleet-Kubernetes relay read `HTTPS_PROXY` and ask the proxy for a `CONNECT` tunnel. They verify a Google host and a DNS endpoint against the public roots only, so against `mock-egress-proxy`, which terminates TLS with its own CA, they need `spec.proxy.caBundleRef` with `spec.proxy.trustCABundleForCloudAPIRelay: true`. No run has put those relays through the mock.
+- The Google API relays of `credential_proxy.py` and its fleet-Kubernetes relay read `HTTPS_PROXY` and ask the proxy for a `CONNECT` tunnel. They verify a Google host and a DNS endpoint against the public roots only, so against `mock-egress-proxy`, which terminates TLS with its own CA, they need `spec.proxy.caBundleRef` with `spec.proxy.trustCABundleForCloudAPIRelay: true`.

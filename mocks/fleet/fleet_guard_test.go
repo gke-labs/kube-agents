@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -279,7 +280,7 @@ func TestLoadFleetConfig_ReadsAProfileOverTheDefaults(t *testing.T) {
 	}
 	defaults := defaultFleetConfig()
 
-	if cfg, err := loadFleetConfig(""); err != nil || cfg != defaults {
+	if cfg, err := loadFleetConfig(""); err != nil || !reflect.DeepEqual(cfg, defaults) {
 		t.Errorf("no profile: %+v, %v; want the defaults", cfg, err)
 	}
 	cfg, err := loadFleetConfig(write("ok.json", `{"clusters": 60, "nodes_per_cluster": 50}`))

@@ -602,6 +602,35 @@ class MainExitCodeTest(unittest.TestCase):
         self.assertEqual(json.loads(out)["config"]["clusters"], 10)
         self.assertNotIn("applies", _FakeAdminHandler.state)
 
+    def test_a_host_cluster_goes_into_the_config_as_the_file_describes_it(self) -> None:
+        described = {"name": "host", "endpoint": "203.0.113.7", "location": "us-central1"}
+        path = self._write("host.json", json.dumps(described))
+        code, out, _ = self._main("--profile", "small", "--dry-run", "--host-cluster", f"host={path}")
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS)
+        self.assertEqual(json.loads(out)["config"]["host_clusters"], {"host": described})
+
+    def test_an_apply_posts_the_host_cluster(self) -> None:
+        path = self._write("host.json", json.dumps({"name": "host"}))
+        code, _, err = self._main(
+            "--profile", "small", "--admin-url", self.url, "--allow-unmeasured", "--host-cluster", f"host={path}",
+        )
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS, err)
+        self.assertEqual(_FakeAdminHandler.state["config"]["host_clusters"], {"host": {"name": "host"}})
+
+    def test_no_host_cluster_flag_leaves_the_key_out(self) -> None:
+        code, out, _ = self._main("--profile", "small", "--dry-run")
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS)
+        self.assertNotIn("host_clusters", json.loads(out)["config"])
+
+    def test_a_host_cluster_flag_that_is_not_a_pair_or_not_json_exits_2(self) -> None:
+        not_an_object = self._write("list.json", "[]")
+        not_json = self._write("bad.json", "{")
+        for value in ("host", "=x.json", "host=", f"host={not_an_object}", f"host={not_json}", "host=/no/such/file.json"):
+            with self.subTest(value=value):
+                code, _, err = self._main("--profile", "small", "--dry-run", "--host-cluster", value)
+                self.assertEqual(code, mock_fleet.EXIT_USAGE)
+                self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
+
 
 if __name__ == "__main__":
     unittest.main()

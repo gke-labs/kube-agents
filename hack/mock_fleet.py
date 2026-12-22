@@ -12,6 +12,9 @@ Loads a scale profile from bench/scale/mock-profiles/ and does one of:
   --grade-only     grade with no change to the mock fleet, and take the
                    unmocked egress count from its /admin/stats.
 
+--host-cluster NAME=FILE adds a real cluster to the applied config, for the
+host cluster of an install that sends its Container API calls to the mock.
+
 A replace sets the unmocked egress count of the mock fleet to zero, so apply
 the profile before a run and use --grade-only after it.
 
@@ -73,6 +76,10 @@ KEY_TIER2 = "tier2_latency"
 KEY_THROTTLE_EVERY_N = "throttle_every_n"
 KEY_RETRY_AFTER_SECONDS = "retry_after_seconds"
 KEY_PUBSUB_BATCH_BYTES = "pubsub_batch_bytes"
+# The config key for the real clusters the mock describes verbatim, and the
+# NAME=FILE form --host-cluster takes.
+KEY_HOST_CLUSTERS = "host_clusters"
+HOST_CLUSTER_SEPARATOR = "="
 
 KEY_PROFILE = "profile"
 KEY_CONFIG = "config"
@@ -226,9 +233,28 @@ def load_profile(name_or_path: str, profiles_dir: Path = PROFILES_DIR) -> ScaleP
     )
 
 
-def build_runtime_config(profile: ScaleProfile, *, chaos: bool = False) -> dict[str, Any]:
+def load_host_clusters(pairs: list[str]) -> dict[str, Any]:
+    """Read each --host-cluster NAME=FILE into {name: the cluster's Container API describe}."""
+    clusters: dict[str, Any] = {}
+    for pair in pairs:
+        name, sep, path = pair.partition(HOST_CLUSTER_SEPARATOR)
+        if not name or not sep or not path:
+            raise ValueError(f"--host-cluster takes NAME{HOST_CLUSTER_SEPARATOR}FILE, got {pair!r}")
+        try:
+            described = json.loads(Path(path).read_text(encoding=ENCODING_UTF8))
+        except (OSError, json.JSONDecodeError) as err:
+            raise ValueError(f"--host-cluster {name}: cannot read {path}: {err}") from err
+        if not isinstance(described, dict):
+            raise ValueError(f"--host-cluster {name}: {path} is not a JSON object")
+        clusters[name] = described
+    return clusters
+
+
+def build_runtime_config(profile: ScaleProfile, *, chaos: bool = False, host_clusters: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build the POST /admin/config payload for mock-fleet."""
     cfg = dict(profile.fleet)
+    if host_clusters:
+        cfg[KEY_HOST_CLUSTERS] = host_clusters
     throttle = profile.chaos.get(KEY_THROTTLE_EVERY_N, 0)
     if chaos:
         throttle = throttle if throttle > 0 else CHAOS_THROTTLE_EVERY_N
@@ -387,6 +413,7 @@ def apply_profile_to_admin(
     profile: ScaleProfile,
     *,
     chaos: bool = False,
+    host_clusters: dict[str, Any] | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Push a profile configuration to a running mock-fleet admin listener.
@@ -395,7 +422,7 @@ def apply_profile_to_admin(
     server's mutated state) so ``POST /admin/config`` resets omitted chaos and
     fault fields to defaults.
     """
-    desired = build_runtime_config(profile, chaos=chaos)
+    desired = build_runtime_config(profile, chaos=chaos, host_clusters=host_clusters)
     applied = _admin_request(
         admin_url,
         ADMIN_CONFIG_PATH,
@@ -458,6 +485,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--trigger-chaos",
         action="store_true",
         help="Trigger watch 410 rollovers and Warning event injection against active clusters without resetting config.",
+    )
+    parser.add_argument(
+        "--host-cluster",
+        action="append",
+        default=[],
+        metavar="NAME=FILE",
+        help="A real cluster the mock describes verbatim on a Container API get: its name and a file holding "
+        "`gcloud container clusters describe --format=json`. For the host cluster of an install under test. Repeatable.",
     )
     parser.add_argument(
         "--measurements",
@@ -529,7 +564,8 @@ def _run(args: argparse.Namespace) -> int:
             flags = ", ".join("--" + name.replace("_", "-") for name in clash)
             raise ValueError(f"--grade-only changes nothing on the mock fleet; it cannot go with {flags}")
     profile = load_profile(args.profile)
-    runtime_cfg = build_runtime_config(profile, chaos=args.chaos)
+    host_clusters = load_host_clusters(args.host_cluster)
+    runtime_cfg = build_runtime_config(profile, chaos=args.chaos, host_clusters=host_clusters)
     if args.dry_run:
         print(json.dumps({KEY_PROFILE: profile.name, KEY_CONFIG: runtime_cfg}, indent=JSON_INDENT))
         return EXIT_VERDICT_PASS
@@ -548,7 +584,7 @@ def _run(args: argparse.Namespace) -> int:
         measurements[METRIC_UNMOCKED_EGRESS] = read_unmocked_egress(args.admin_url)
     else:
         started = time.monotonic()
-        apply_profile_to_admin(args.admin_url, profile, chaos=args.chaos)
+        apply_profile_to_admin(args.admin_url, profile, chaos=args.chaos, host_clusters=host_clusters)
         measurements[METRIC_APPLY_SECONDS] = round(time.monotonic() - started, APPLY_SECONDS_DIGITS)
 
     verdict = evaluate_verdict(profile, measurements)
