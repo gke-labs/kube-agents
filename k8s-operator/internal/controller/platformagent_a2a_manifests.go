@@ -7480,7 +7480,8 @@ func buildA2AGatewayServiceAccount(agent *agentv1alpha1.PlatformAgent) *corev1.S
 }
 
 // buildA2AGatewayRole carries exactly what the gateway's boot, its session
-// spawning and its "/feedback summary" answer need, and nothing else. Each
+// spawning, its "/feedback summary" answer and its migrated-run gate need,
+// and nothing else. Each
 // rule arrives with its consumer: the owner read shipped with the Deployment
 // that reads it, the pod verbs ship here with the worker image and the
 // A2A_SPAWN_SESSIONS that make the gateway use them, and the PlatformAgent
@@ -7537,8 +7538,10 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			},
 			// One more read, on one named object: "/feedback summary" prints
 			// the PlatformAgent's status.usage counters, mode, tag and age
-			// (a2a/gateway/feedback_summary.go). resourceNames pins it to this
-			// agent's resource; the gateway cannot list or write any.
+			// (a2a/gateway/feedback_summary.go). The migrated-run gate (#9880)
+			// reads the ProvenancePolicy condition through the same grant.
+			// resourceNames pins it to this agent's resource; the gateway
+			// cannot list or write any.
 			{
 				APIGroups:     []string{agentv1alpha1.GroupVersion.Group},
 				Resources:     []string{"platformagents"},

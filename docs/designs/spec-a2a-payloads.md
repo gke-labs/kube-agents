@@ -241,7 +241,8 @@ delegation the wake asks for meets the gateway's checks as any turn's does.
 `{"name": "schedule/compliance-audit", "origin": "builtin", "stream": "compliance-audit"}`.
 `name` is `schedule/<name>` or a bare trigger source, `origin` is `builtin`, or `migrated`
 (#9880: a migrated schedule's run, `schedule/<name>` with no `stream` or `script` and no run
-claims; readers accept it, and the gateway doesn't submit it yet). A user's schedule runs at its
+claims; the gateway admits one only behind the migrated-run checks in
+[`scheduling-on-profiles.md`](scheduling-on-profiles.md) §3). A user's schedule runs at its
 creator's tier and carries no trigger. `stream` is
 the report stream the grant binds, absent when it binds none. A stream is only ever the
 schedule's own name: `schedule/<stream>`, nothing else. `script`, absent on a prompt run, names
