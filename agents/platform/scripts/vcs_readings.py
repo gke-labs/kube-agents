@@ -1365,6 +1365,10 @@ class ReadingsSweep:
                 record is not None
                 and record.updated == proposal.get("updated")
                 and record.state == proposal.get("state")
+                and (
+                    record.state != STATE_OPEN
+                    or getattr(bound.forge, "proposal_updated_tracks_activity", True)
+                )
             ):
                 continue
             cut = (key,) == first and quota not in self._cut_read

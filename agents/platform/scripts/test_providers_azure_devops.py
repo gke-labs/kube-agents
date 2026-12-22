@@ -129,11 +129,39 @@ class AzureDevOpsForgeTest(unittest.TestCase):
         with self.assertRaises(WorkspaceError):
             org_forge.parse("https://dev.azure.com/myorg/infra")
 
-    def test_repo_ref_knows_dev_azure_com(self) -> None:
+    def test_repo_ref_knows_dev_azure_com_and_normalizes_git_segment(self) -> None:
+        import clean_merges
+        import github_scan_gate
+
         ref = repo_ref.parse("dev.azure.com/myorg/myproj/_git/infra")
         self.assertEqual(ref.host, "dev.azure.com")
         self.assertTrue(ref.host_inferred)
-        self.assertEqual(ref.path, "myorg/myproj/_git/infra")
+        self.assertEqual(ref.path, "myorg/myproj/infra")
+
+        default_ref = repo_ref.parse("https://dev.azure.com/myorg/_git/myproj")
+        self.assertEqual(default_ref.host, "dev.azure.com")
+        self.assertEqual(default_ref.path, "myorg/myproj/myproj")
+
+        self.assertEqual(
+            clean_merges.repo_key("https://dev.azure.com/myorg/myproj/_git/infra"),
+            clean_merges.repo_key("https://dev.azure.com/myorg/myproj/infra"),
+        )
+        self.assertEqual(
+            clean_merges.repo_key("https://dev.azure.com/myorg/myproj/_git/infra"),
+            "dev.azure.com/myorg/myproj/infra",
+        )
+        self.assertEqual(
+            clean_merges.repo_key("https://ado.example.com/DefaultCollection/myproj/_git/infra"),
+            clean_merges.repo_key("https://ado.example.com/DefaultCollection/myproj/infra"),
+        )
+        self.assertEqual(
+            github_scan_gate._resolve_record_repo(
+                {"pull_request": "https://dev.azure.com/myorg/myproj/_git/infra/pullrequest/42"},
+                "default/repo",
+                ["https://dev.azure.com/myorg/myproj/infra"],
+            ),
+            "https://dev.azure.com/myorg/myproj/infra",
+        )
 
     def test_read_credential_uses_optional_read_token(self) -> None:
         forge = self._build(read_token_path=self.read_token_path)
@@ -641,8 +669,170 @@ class AzureDevOpsForgeTest(unittest.TestCase):
         registry = providers.Registry({"forges": []})
         forge, repo = registry.resolve("https://dev.azure.com/myorg/myproj/_git/infra")
         self.assertEqual(forge.name, "azure-devops")
-        self.assertEqual(repo, "myorg/myproj/_git/infra")
+        self.assertEqual(repo, "myorg/myproj/infra")
         self.assertTrue(forge.capabilities(repo)["missing"])
+
+    def test_cold_start_proposal_view_resolves_guid_identity_before_whoami(self) -> None:
+        guid = "11111111-2222-3333-4444-555555555555"
+        own_pr = {
+            "pullRequestId": 10,
+            "status": "active",
+            "createdBy": {"id": guid, "uniqueName": "agent@acme.example"},
+        }
+        connection_calls = 0
+
+        def cold_api(_method, path, **_kw):
+            nonlocal connection_calls
+            if path.endswith("_apis/connectionData"):
+                connection_calls += 1
+                return {"authenticatedUser": {"id": guid}}
+            return own_pr
+
+        # Cold-start forge with no configured identity: proposal_view runs before whoami().
+        forge = self._build(allowed_paths=("myorg/myproj",))
+        first = forge.proposal_view(cold_api, "myorg/myproj/infra", {"number": 10})
+        self.assertEqual(first["proposal"]["author"], guid)
+        self.assertEqual(connection_calls, 1)
+        # Second proposal_view does not re-probe connectionData.
+        second = forge.proposal_view(cold_api, "myorg/myproj/infra", {"number": 10})
+        self.assertEqual(second["proposal"]["author"], guid)
+        self.assertEqual(connection_calls, 1)
+        # Explicit whoami() agrees with proposal_view().
+        self.assertEqual(forge.whoami(cold_api), guid)
+
+    def test_unified_hunks_preserves_no_newline_marker_on_double_dash_or_plus_lines(self) -> None:
+        import subprocess
+        from pathlib import Path
+        from providers.azure_devops.forge import _unified_hunks
+
+        old_text = "select 1;\n-- end"
+        new_text = "select 1;\n++ end"
+        hunks = _unified_hunks(old_text, new_text, "a/query.sql", "b/query.sql")
+        self.assertIn("--- end", hunks)
+        self.assertIn("+++ end", hunks)
+        self.assertEqual(hunks.count("\\ No newline at end of file"), 2)
+
+        patch = "\n".join(
+            [
+                "diff --git a/query.sql b/query.sql",
+                *hunks,
+                "",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as repo_dir:
+            root = Path(repo_dir)
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            (root / "query.sql").write_text(new_text, encoding="utf-8")
+            subprocess.run(["git", "add", "query.sql"], cwd=root, check=True)
+            diff_file = root / "pr.diff"
+            diff_file.write_text(patch, encoding="utf-8")
+            applied = subprocess.run(
+                ["git", "apply", "--reverse", "--index", str(diff_file)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            self.assertEqual((root / "query.sql").read_text(encoding="utf-8"), old_text)
+
+    def test_vcs_readings_rereads_open_azure_devops_pr_when_updated_unchanged(self) -> None:
+        import vcs_readings
+
+        forge = self._build(identity="agent@acme.example")
+        self.assertFalse(forge.proposal_updated_tracks_activity)
+
+        reviews_by_sweep = [
+            [],
+            [{"id": "reviewer-1", "uniqueName": "human@acme.example", "vote": 10}],
+        ]
+        detail_calls = {"open": 0, "merged": 0}
+        sweep_index = {"n": 0}
+
+        def fake_api(_method, path, **_kw):
+            if path.endswith("/pullrequests/42/reviewers"):
+                detail_calls["open"] += 1
+                return {"value": reviews_by_sweep[sweep_index["n"]]}
+            if path.endswith("/pullrequests/42/threads"):
+                return {"value": []}
+            if path.endswith("/pullrequests/42/commits"):
+                return {"value": []}
+            if path.endswith("/pullrequests/42"):
+                return {
+                    "pullRequestId": 42,
+                    "status": "active",
+                    "sourceRefName": "refs/heads/fix",
+                    "targetRefName": "refs/heads/main",
+                }
+            if path.endswith("/pullrequests/41/reviewers"):
+                detail_calls["merged"] += 1
+                return {"value": []}
+            if path.endswith("/pullrequests/41/threads"):
+                return {"value": []}
+            if path.endswith("/pullrequests/41/commits"):
+                return {"value": []}
+            if path.endswith("/pullrequests/41"):
+                return {
+                    "pullRequestId": 41,
+                    "status": "completed",
+                    "sourceRefName": "refs/heads/old",
+                    "targetRefName": "refs/heads/main",
+                }
+            return {"value": []}
+
+        readings = vcs_readings.ReadingsSweep(
+            registry=providers.Registry({"forges": []}),
+            transport_for=lambda _f, _p: None,
+            metrics=None,
+            managed_repositories=lambda: frozenset({"https://dev.azure.com/myorg/myproj/infra"}),
+        )
+        repo_key = "https://dev.azure.com/myorg/myproj/infra"
+        readings._bound[repo_key] = vcs_readings._Repository(
+            key=repo_key,
+            forge=forge,
+            path="myorg/myproj/infra",
+            host="dev.azure.com",
+            transport=None,
+            api=fake_api,
+        )
+        readings._logins[repo_key] = "agent@acme.example"
+        readings._emails[repo_key] = frozenset()
+        readings._budget = 100
+
+        proposals = [
+            {
+                "number": 42,
+                "state": "open",
+                "updated": "2026-10-01T12:00:00Z",
+                "created": "2026-10-01T12:00:00Z",
+            },
+            {
+                "number": 41,
+                "state": "merged",
+                "updated": "2026-09-20T12:00:00Z",
+                "created": "2026-09-19T12:00:00Z",
+            },
+        ]
+
+        # Sweep 1: both open and merged PRs are read.
+        readings._warm(repo_key, proposals)
+        open_key = ("dev.azure.com", "myorg/myproj/infra", 42)
+        self.assertEqual(detail_calls["open"], 1)
+        self.assertEqual(detail_calls["merged"], 1)
+        self.assertEqual(readings._cache[open_key].touches, {})
+
+        # Sweep 2: same `updated` timestamp; open PR is re-read and picks up the new vote,
+        # while the merged PR stays cached.
+        sweep_index["n"] = 1
+        readings._warm(repo_key, proposals)
+        self.assertEqual(detail_calls["open"], 2)
+        self.assertEqual(detail_calls["merged"], 1)
+        self.assertEqual(
+            readings._cache[open_key].touches.get(
+                vcs_readings.Touch(vcs_readings.KIND_REVIEW_APPROVED, vcs_readings.ACTOR_HUMAN)
+            ),
+            1,
+        )
 
 
 if __name__ == "__main__":

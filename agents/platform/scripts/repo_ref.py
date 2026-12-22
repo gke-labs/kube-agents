@@ -114,6 +114,14 @@ BITBUCKET_CANONICAL_HOST = "bitbucket.org"
 #: Server host is the install's to declare and is not known here.
 AZURE_DEVOPS_CANONICAL_HOST = "dev.azure.com"
 
+#: Path segment Azure DevOps inserts into clone and web URLs:
+#: `<org>/<project>/_git/<repo>` or `<org>/_git/<project>` (default repo).
+AZURE_DEVOPS_GIT_SEGMENT = "_git"
+AZURE_DEVOPS_GIT_PATH_DEPTH = 4
+AZURE_DEVOPS_GIT_SEGMENT_INDEX = 2
+AZURE_DEVOPS_DEFAULT_REPO_GIT_DEPTH = 3
+AZURE_DEVOPS_DEFAULT_REPO_GIT_INDEX = 1
+
 #: Hosts a schemeless value may name in its first segment — see "On the host".
 #: Spelled out rather than aliased to `GITHUB_HOSTS`: this set is the shorthand
 #: an operator types, not the set of remotes git can produce, and the two grow
@@ -217,6 +225,24 @@ def _trim(path: str) -> str:
     return path.strip(PATH_SEPARATOR)
 
 
+def _normalize_azure_devops_git_path(segments: list[str]) -> str:
+    """Collapse Azure DevOps `/_git/` URL paths to canonical `<org>/<project>/<repo>`."""
+    if (
+        len(segments) == AZURE_DEVOPS_GIT_PATH_DEPTH
+        and segments[AZURE_DEVOPS_GIT_SEGMENT_INDEX] == AZURE_DEVOPS_GIT_SEGMENT
+    ):
+        return PATH_SEPARATOR.join(
+            (segments[0], segments[1], segments[AZURE_DEVOPS_GIT_PATH_DEPTH - 1])
+        )
+    if (
+        len(segments) == AZURE_DEVOPS_DEFAULT_REPO_GIT_DEPTH
+        and segments[AZURE_DEVOPS_DEFAULT_REPO_GIT_INDEX] == AZURE_DEVOPS_GIT_SEGMENT
+    ):
+        project = segments[AZURE_DEVOPS_DEFAULT_REPO_GIT_DEPTH - 1]
+        return PATH_SEPARATOR.join((segments[0], project, project))
+    return PATH_SEPARATOR.join(segments)
+
+
 def parse(value: object) -> RepoRef:
     """A `RepoRef` from a URL, an scp-style remote, or a bare path.
 
@@ -270,8 +296,12 @@ def parse(value: object) -> RepoRef:
         if first.lower() in KNOWN_HOSTS and rest:
             host, path, inferred = first, rest, True
 
-    if not path or not all(_safe_segment(s) for s in path.split(PATH_SEPARATOR)):
+    if not path:
         raise RepoRefError(value)
+    segments = path.split(PATH_SEPARATOR)
+    if not all(_safe_segment(s) for s in segments):
+        raise RepoRefError(value)
+    path = _normalize_azure_devops_git_path(segments)
     return RepoRef(host=host.lower(), path=path, host_inferred=inferred)
 
 

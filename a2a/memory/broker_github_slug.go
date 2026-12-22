@@ -22,11 +22,16 @@ import (
 // same rows.
 
 const (
-	githubCanonicalHost   = "github.com"
-	githubRepoType        = "github"
-	githubHostStateKey    = "github_host"
-	brokerMaxRepoLength   = 256
-	githubRepoPathSegment = 2
+	githubCanonicalHost         = "github.com"
+	githubRepoType              = "github"
+	githubHostStateKey          = "github_host"
+	brokerMaxRepoLength         = 256
+	githubRepoPathSegment       = 2
+	azureDevOpsGitSegment       = "_git"
+	azureDevOpsGitPathDepth     = 4
+	azureDevOpsGitSegmentIndex  = 2
+	azureDevOpsDefaultRepoDepth = 3
+	azureDevOpsDefaultRepoIndex = 1
 )
 
 var (
@@ -114,10 +119,18 @@ func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 	if strings.HasSuffix(strings.ToLower(path), ".git") {
 		return "", "", false
 	}
-	for _, s := range strings.Split(path, "/") {
+	segments := strings.Split(path, "/")
+	for _, s := range segments {
 		if !brokerSegmentRE.MatchString(s) || s == "." || s == ".." || s == ".git" || strings.HasPrefix(s, "-") {
 			return "", "", false
 		}
+	}
+	switch {
+	case len(segments) == azureDevOpsGitPathDepth && segments[azureDevOpsGitSegmentIndex] == azureDevOpsGitSegment:
+		path = segments[0] + "/" + segments[1] + "/" + segments[azureDevOpsGitPathDepth-1]
+	case len(segments) == azureDevOpsDefaultRepoDepth && segments[azureDevOpsDefaultRepoIndex] == azureDevOpsGitSegment:
+		project := segments[azureDevOpsDefaultRepoDepth-1]
+		path = segments[0] + "/" + project + "/" + project
 	}
 	return host, path, true
 }

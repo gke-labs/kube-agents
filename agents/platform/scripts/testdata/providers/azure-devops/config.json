@@ -4,7 +4,8 @@
       "provider": "azure-devops",
       "host": "dev.azure.com",
       "token_path": "/var/run/kube-agents/forge-credentials/azure-devops/token",
-      "allowed_paths": []
+      "allowed_paths": [],
+      "identity": "bot@example.com"
     }
   ]
 }

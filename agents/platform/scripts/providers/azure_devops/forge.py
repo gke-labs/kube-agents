@@ -194,9 +194,7 @@ def _unified_hunks(old_text: str, new_text: str, from_path: str, to_path: str) -
     )
     out: list[str] = []
     for line in raw:
-        if line.startswith(("--- ", "+++ ", "@@ ")):
-            out.append(line.rstrip("\n"))
-        elif line.endswith("\n"):
+        if line.endswith("\n"):
             out.append(line[:-1])
         else:
             out.append(line)
@@ -302,6 +300,7 @@ class AzureDevOpsForge(Forge):
     labels = False
     commit_statuses = True
     identity_required = True
+    proposal_updated_tracks_activity = False
     codeowners_paths = ("CODEOWNERS", ".azuredevops/CODEOWNERS")
     default_hosts = (HOST,)
     unconfigured = (
@@ -336,6 +335,7 @@ class AzureDevOpsForge(Forge):
         self.ca_source = ca_source
         self.identity = identity.strip()
         self._guid_identity = self.identity if _UUID_RE.fullmatch(self.identity) else ""
+        self._identity_probed = bool(self.identity)
         self._resolved_creator_ids: dict[str, str] = {}
 
     def _stored(self, token_path: str) -> StaticFileCredential:
@@ -396,6 +396,16 @@ class AzureDevOpsForge(Forge):
 
     # -- identity -----------------------------------------------------------
 
+    def _ensure_identity(self, api: Callable) -> None:
+        """Resolve `self._guid_identity` once before translating actors when `identity` is unset."""
+        if self._identity_probed:
+            return
+        try:
+            self.whoami(api)
+        except WorkspaceError:
+            return
+        self._identity_probed = True
+
     def whoami(self, api: Callable) -> str | None:
         """The login or account ID this token acts as."""
         if self.identity:
@@ -406,8 +416,10 @@ class AzureDevOpsForge(Forge):
             answer = api("GET", path, params={"api-version": CONNECTION_DATA_API_VERSION})
         except WorkspaceError as exc:
             if exc.status in IDENTITY_REFUSED_STATUSES:
+                self._identity_probed = True
                 return ""
             raise
+        self._identity_probed = True
         if not isinstance(answer, dict):
             return ""
         user = answer.get("authenticatedUser")
@@ -509,6 +521,7 @@ class AzureDevOpsForge(Forge):
             params={"api-version": API_VERSION},
             body=body,
         )
+        self._ensure_identity(api)
         return {
             "proposal": translate.proposal(
                 node or {}, repo, self._web_base(repo), identity_guid=self._guid_identity
@@ -536,6 +549,7 @@ class AzureDevOpsForge(Forge):
             )
         web_base = self._web_base(repo)
         path = f"{self._repo_api(repo)}/pullrequests"
+        self._ensure_identity(api)
         if neutral != "closed":
             params["$top"] = limit
             params["$skip"] = (page - 1) * limit
@@ -581,6 +595,7 @@ class AzureDevOpsForge(Forge):
         number = validate_number(payload.get("number"))
         base = f"{self._repo_api(repo)}/pullrequests/{number}"
         web_base = self._web_base(repo)
+        self._ensure_identity(api)
         node = api("GET", base, params={"api-version": API_VERSION}) or {}
         result: dict[str, Any] = {
             "proposal": translate.proposal(node, repo, web_base, identity_guid=self._guid_identity)
@@ -773,6 +788,7 @@ class AzureDevOpsForge(Forge):
         ) or {}
         comments = thread.get("comments") if isinstance(thread, dict) else None
         first = comments[0] if isinstance(comments, list) and comments and isinstance(comments[0], dict) else {}
+        self._ensure_identity(api)
         return {
             "comment": translate.comment(
                 first,
@@ -793,6 +809,7 @@ class AzureDevOpsForge(Forge):
             body["description"] = validate_text(payload.get("body"), "body", required=False)
         path = f"{self._repo_api(repo)}/pullrequests/{number}"
         web_base = self._web_base(repo)
+        self._ensure_identity(api)
         if not body:
             current = api("GET", path, params={"api-version": API_VERSION}) or {}
             return {
@@ -813,6 +830,7 @@ class AzureDevOpsForge(Forge):
             params={"api-version": API_VERSION},
             body={"status": "abandoned"},
         ) or {}
+        self._ensure_identity(api)
         return {
             "proposal": translate.proposal(
                 node, repo, self._web_base(repo), identity_guid=self._guid_identity
@@ -948,6 +966,7 @@ class AzureDevOpsForge(Forge):
         page = validate_page(payload.get("page"))
         path = f"{self._repo_api(repo)}/pullrequests"
         web_base = self._web_base(repo)
+        self._ensure_identity(api)
         creator_id = self._creator_id(payload, author)
         if creator_id is not None:
             answer = api(
@@ -1029,6 +1048,7 @@ class AzureDevOpsForge(Forge):
             params={"api-version": API_VERSION},
         ) or {}
         rows = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
+        self._ensure_identity(api)
         found = [
             item
             for item in (
@@ -1049,6 +1069,7 @@ class AzureDevOpsForge(Forge):
             f"{self._repo_api(repo)}/pullrequests/{number}",
             params={"api-version": API_VERSION},
         ) or {}
+        self._ensure_identity(api)
         return translate.closer(node, identity_guid=self._guid_identity)
 
     # -- batch listing, one call per repository -----------------------------
@@ -1078,6 +1099,7 @@ class AzureDevOpsForge(Forge):
         ) or {}
         nodes = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
         web_base = self._web_base(repo)
+        self._ensure_identity(api)
         items = newest_update_first(
             translate.proposal(node, repo, web_base, identity_guid=self._guid_identity)
             for node in nodes
