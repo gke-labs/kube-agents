@@ -330,14 +330,30 @@ func TestTriageTokenSpanKeepsTheRestOfTheValue(t *testing.T) {
 // The view is linear: a long value of droppable characters, and a long value
 // with many tokens, both finish well under a second.
 func TestTriageTokenViewIsLinear(t *testing.T) {
-	for name, v := range map[string]string{
-		"all droppable": strings.Repeat("\u0301\u200b\u0903", 40000),
-		"many tokens":   strings.Repeat("<|im_start|>a", 20000),
+	// The ratio of two sizes, not a wall-clock bound: a shared or -race
+	// runner is several times slower than a laptop, but it is so at both
+	// sizes. Linear work grows about 4x from n to 4n, quadratic about 16x.
+	best := func(v string) time.Duration {
+		var d time.Duration
+		for i := range 3 {
+			start := time.Now()
+			triageBluntFolded(v)
+			if e := time.Since(start); i == 0 || e < d {
+				d = e
+			}
+		}
+		return d
+	}
+	for name, unit := range map[string]string{
+		"all droppable": "\u0301\u200b\u0903",
+		"many tokens":   "<|im_start|>a",
 	} {
-		start := time.Now()
-		triageBluntFolded(v)
-		if d := time.Since(start); d > 2*time.Second {
-			t.Errorf("%s: %v for %d bytes", name, d, len(v))
+		small, large := best(strings.Repeat(unit, 5000)), best(strings.Repeat(unit, 20000))
+		if small <= 0 {
+			small = time.Microsecond
+		}
+		if r := float64(large) / float64(small); r > 9 {
+			t.Errorf("%s: %v at n, %v at 4n (%.1fx); want about 4x", name, small, large, r)
 		}
 	}
 }
