@@ -162,6 +162,8 @@ import credential_proxy_client  # noqa: E402
 # `$HERMES_HOME/.kubeconfigs`), read once at import.
 KUBECONFIG_DIR = credential_proxy_client.kubeconfig_dir()
 from collect import declaration_for, indexed_workspace, release_declaration_for, release_declarations, workload_declarations  # noqa: E402
+# The scope's cluster set, beside this file as in the skill and the worker image (#10284).
+import cluster_set  # noqa: E402
 
 # The scope this collector was handed, set by main from the scope flags.
 declared_scope = fleet_scope_args.DeclaredScope()
@@ -1228,6 +1230,26 @@ SPLIT_DISK_LIMITATION = (
     "since a cluster it was not handed, or one of the same name in another location, may still bind "
     "it; it gave no disk the 7-day floor for a cluster this "
     "project no longer runs, and judged no node boot disk."
+)
+# With `--cluster-set` (#10284) a project the set covers -- its listing
+# complete, every listed cluster and every delegated one collected, and no
+# cluster of it excluded -- is judged as the sweep judges it, against the set's
+# clusters. A disk, address or forwarding rule created after the listing's
+# `at` is not judged (cluster_set.REASON_TOO_NEW): a cluster created since is
+# not in the set, so nothing can show the object is not its. A project the set
+# doesn't cover keeps split mode's limits and reasons above.
+# The project-half reads the creation-time rule holds back: the ones whose
+# objects a check clears against the clusters' Services, annotations and
+# PersistentVolumes. A target pool or backend service is judged on its own
+# instances and backends, whatever cluster made it.
+CLUSTER_SET_DATED_READS = frozenset({"disks", "addresses", "forwarding-rules"})
+TOO_NEW_NOTE = (
+    "{count} of this project's disks, addresses and forwarding rules were not judged: "
+    + cluster_set.REASON_TOO_NEW + " (the project's cluster list was read at {at}), so a cluster created since may own them."
+)
+CLUSTER_SET_UNREAD_WARNING = (
+    "--cluster-set {path!r} was not read: the merge reads only the absolute path ${env} names, a regular "
+    "file holding a valid cluster set; every project keeps split mode's limits"
 )
 # A read the merge's replay of the project half asks for and the
 # --project-reads child did not make: failed, never sent live.
@@ -8267,6 +8289,36 @@ def _merged_cluster_entry(body: dict, traffic: dict | None) -> dict:
     return entry
 
 
+def _covering_set(
+    cs: cluster_set.ClusterSet | None,
+    project: str,
+    *,
+    delegated: set[tuple[str, str]],
+    collected: set[tuple[str, str]],
+    now: datetime,
+) -> tuple[bool, str]:
+    """Whether `cs` covers `project` for this merge, and why not.
+
+    `delegated` and `collected` are (name, location) pairs: every cluster the
+    parent named, and those whose record was valid and collected. Covered
+    only when the set's listing of the project is complete and not stale at
+    `now` (aware), every listed cluster is collected (`covers`), every
+    delegated one is too (a delegated cluster the listing predates still owns
+    Services), and no --scope-exclude-clusters entry names the project: the
+    gateway drops an excluded cluster from the set and still calls the
+    project complete, and its Services are unread."""
+    if cs is None:
+        return False, cluster_set.REASON_NO_SET
+    ok, why = cs.covers(project, {(location, name) for name, location in collected}, now=now)
+    if not ok:
+        return False, why
+    if not delegated <= collected:
+        return False, f"{len(delegated - collected)} delegated cluster(s) of this project returned no record"
+    if any(excluded == project for excluded, _, _ in declared_scope.excluded_clusters):
+        return False, "the install excludes a cluster of this project, which the set leaves out"
+    return True, ""
+
+
 def _merged_project_entry(
     project: str,
     reads: dict,
@@ -8274,29 +8326,65 @@ def _merged_project_entry(
     facts: dict,
     delegated: set[tuple[str, str]],
     collected: set[tuple[str, str]],
+    cs: cluster_set.ClusterSet | None = None,
 ) -> dict | None:
     """`collect_project_compute` over the --project-reads child's reads, the
-    replay `collect_fleet` runs over its prefetched ones, reading nothing live,
-    in split mode: `delegated` is every cluster the parent named for the
-    project, which need not be all of them."""
+    replay `collect_fleet` runs over its prefetched ones, reading nothing live.
+    `delegated` is every cluster the parent named for the project, which need
+    not be all of them: split mode, unless `cs` covers the project
+    (`_covering_set`), which judges it as the sweep does against the set's
+    clusters, holding back what was created after the set's `at`."""
     if reads["error"]:
         return _gate_failed_project(project, reads["error"])
-    recorded = {tuple(read["argv"]): _run_from_record(read) for read in reads["reads"]}
+    now = datetime.fromisoformat(reads["now"])
+    covered, why = _covering_set(cs, project, delegated=delegated, collected=collected, now=now)
+    if cs is not None and not covered:
+        log(f"{project}: the cluster set does not cover this project ({why}); split mode's limits apply")
+    too_new = 0
+
+    def dated(read: dict) -> Run:
+        """A dated list read without the objects created after the set's `at`."""
+        nonlocal too_new
+        if not (covered and read["json"] and _read_resource(read["argv"]) in CLUSTER_SET_DATED_READS and object_list(read["stdout"]) is not None):
+            return _run_from_record(read)
+        kept = [item for item in read["stdout"] if cs.judgeable(project, item.get("creationTimestamp"), now=now)]
+        too_new += len(read["stdout"]) - len(kept)
+        return _run_from_record({**read, "stdout": kept})
+
+    recorded = {tuple(read["argv"]): dated(read) for read in reads["reads"]}
 
     def replay(argv: list[str], **kwargs) -> Run:
         return recorded.get(tuple(argv)) or Run(list(argv), PROJECT_READ_MISSING_RC, "", PROJECT_READ_MISSING, 0.0)
 
-    entry = collect_project_compute(
-        project, False, facts, run=replay, now=datetime.fromisoformat(reads["now"]),
-        known_clusters={name for name, _ in delegated}, clusters_read=len(delegated & collected),
-        unread_clusters=_unread_names(delegated, collected), unread_labels=_unread_labels(delegated, collected),
-        read_clusters=frozenset(name for name, _ in collected),
-    )
+    if covered:
+        # The sweep's call, with the set's clusters as the project's: every one
+        # is collected, so none is unread, and a name the set gives several
+        # locations counts as read only when all of them are.
+        listed = {(name, location) for location, name in cs.status(project, now=now).clusters}
+        known = listed | delegated
+        unread = frozenset(
+            name for name, _ in known
+            if not {(name, location) for location in cs.locations_named(project, name)} <= collected
+        )
+        entry = collect_project_compute(
+            project, True, facts, run=replay, now=now,
+            known_clusters={name for name, _ in known}, clusters_read=len(known & collected),
+            unread_clusters=unread, unread_labels=_unread_labels(known, collected),
+        )
+    else:
+        entry = collect_project_compute(
+            project, False, facts, run=replay, now=now,
+            known_clusters={name for name, _ in delegated}, clusters_read=len(delegated & collected),
+            unread_clusters=_unread_names(delegated, collected), unread_labels=_unread_labels(delegated, collected),
+            read_clusters=frozenset(name for name, _ in collected),
+        )
     if entry and entry.get("outcome") == COLLECTED_OUTCOME:
         # The digest of each read's output as gcloud printed it, as the sweep records it.
         printed = {shlex.join(read["argv"]): read["output_sha256"] for read in reads["reads"]}
         for command in entry["commands"]:
             command["output_sha256"] = printed.get(command["command"], command["output_sha256"])
+        if too_new:
+            _append_entry_text(entry, RECOMMENDER_NOTES_KEY, TOO_NEW_NOTE.format(count=too_new, at=cs.status(project).at))
     return entry
 
 
@@ -8324,6 +8412,7 @@ def merge_records(
     *,
     scope_projects: list[str] | None = None,
     scope_note: str | None = None,
+    cs: cluster_set.ClusterSet | None = None,
 ) -> dict:
     """The manifest a parent writes from its children's records.
 
@@ -8337,7 +8426,10 @@ def merge_records(
     Split mode can't know it was handed every cluster of a project, so the
     project half withholds idle-address and orphan-lb and runs unattached-disk
     without the sub-rules a complete cluster list decides
-    (`collect_project_compute`'s `read_clusters`).
+    (`collect_project_compute`'s `read_clusters`). `cs`, the scope's cluster
+    set (`--cluster-set`), lifts that for each project it covers
+    (`_covering_set`), which is then judged as the sweep judges it, but for
+    what was created after the set's listing (`_merged_project_entry`).
 
     `scope_projects` and `scope_note` are `--scope-projects` and
     `--scope-unread`, as the sweep reads them: a declared project no record
@@ -8436,7 +8528,7 @@ def merge_records(
             (row["name"].split(QUALIFIED_TARGET_SEPARATOR)[2], row["location"]) for row in rows if row.get("outcome") == COLLECTED_OUTCOME
         }
         try:
-            entry = _merged_project_entry(project, reads, facts=facts, delegated=delegated, collected=collected)
+            entry = _merged_project_entry(project, reads, facts=facts, delegated=delegated, collected=collected, cs=cs)
         except Exception as exc:  # noqa: BLE001 -- see crashed_project_error
             entry = _gate_failed_project(project, crashed_project_error(project, exc))
         if entry:
@@ -8570,6 +8662,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--merge-records", nargs="+", metavar="PROJECT/LOCATION/CLUSTER=FILE", help="profile work: read nothing; merge the children's results, each a cluster the parent delegated and the file holding that child's result, and print the manifest")
     parser.add_argument("--location", help="with --cluster-record: the cluster's location")
     parser.add_argument("--cluster", help="with --cluster-record: the cluster's name")
+    cluster_set.add_argument(parser)
     parser.add_argument("--project-reads", action="store_true", help="with --cluster-record, on exactly one child per project: also read the project's disks, addresses, load balancers, registries and their traffic, and the recommender at the cluster's location")
     args = parser.parse_args(argv)
     if args.cluster_record and not (args.project and args.location and args.cluster):
@@ -8580,6 +8673,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--workspace goes with the sweep only: split mode reads no repository, since a cluster child has no workspace and the candidates it groups depend on one")
     if args.merge_records and args.project:
         parser.error("--merge-records reads no project: its records name their clusters")
+    if args.cluster_set is not None and not args.merge_records:
+        parser.error("--cluster-set goes with --merge-records")
     declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
     if args.cluster_record:
         return _print_cluster_record(args)
@@ -8619,10 +8714,14 @@ def main(argv: list[str] | None = None) -> int:
             "clusters": [],
         }
     elif args.merge_records:
+        cs = cluster_set.load(args.cluster_set) if args.cluster_set is not None else None
+        if args.cluster_set is not None and cs is None:
+            log(f"WARNING: {CLUSTER_SET_UNREAD_WARNING.format(path=args.cluster_set, env=cluster_set.ENV_VAR)}")
         manifest = merge_records(
             results,
             scope_projects=list(declared_scope.projects) if declared_scope.declared and declared_scope.projects is not None else None,
             scope_note=declared_scope.note(),
+            cs=cs,
         )
     else:
         # Possibly content mode: no clone, so `collect.py`'s mirror decides

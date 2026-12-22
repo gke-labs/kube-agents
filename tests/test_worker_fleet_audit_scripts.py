@@ -47,6 +47,8 @@ SOURCES = (
     # session it shares with the waste collector.
     "agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py",
     "agents/platform/skills/fleet-audit/scripts/fleet_waste.py",
+    # The cluster set reader fleet_waste.py's merge imports (#10284).
+    "agents/platform/skills/fleet-audit/scripts/cluster_set.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
