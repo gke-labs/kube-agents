@@ -42,6 +42,8 @@ from credential_proxy_test_support import (
     _SHORT_IDLE_SECONDS,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 
 def setUpModule():
     # No test here reaches a cluster: a read of the state ConfigMap that a test
@@ -74,7 +76,7 @@ class _ExecRouteServer(unittest.TestCase):
         )
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -304,7 +306,7 @@ class ResourcePressureRouteTest(unittest.TestCase):
         self.addCleanup(setattr, CredentialProxyHandler, "metrics", CredentialProxyHandler.metrics)
         CredentialProxyHandler.metrics = self.metrics
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -524,7 +526,7 @@ class ExecRouteTruncationReplyTest(unittest.TestCase):
         )
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -623,7 +625,7 @@ class ExecOutputRedactionTest(unittest.TestCase):
         priority.start()
         self.addCleanup(priority.stop)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -1543,7 +1545,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         CredentialProxyHandler.executor.executables["kubectl"] = str(stub)
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -1752,7 +1754,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         unix_server = credential_proxy.ThreadingUnixHTTPServer(
             str(socket_path), CredentialProxyHandler
         )
-        threading.Thread(target=unix_server.serve_forever, daemon=True).start()
+        threading.Thread(target=unix_server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(unix_server.server_close)
         self.addCleanup(unix_server.shutdown)
         held = threading.Event()
@@ -2264,7 +2266,7 @@ class SessionSlotCapTest(unittest.TestCase):
         CredentialProxyHandler.session_slots = credential_proxy.SessionSlots(1)
         self.addCleanup(setattr, CredentialProxyHandler, "session_slots", None)
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 

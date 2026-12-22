@@ -639,12 +639,41 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 		}
 		defer endDelegate()
 	}
+	// The run's install settings, from its root built-in row (#10787), for a
+	// parent and a gateway-minted child alike; none when the task carries no
+	// part, so the variable stays unset.
+	settingsRoot := a.cfg.ScriptDelegateRoot
+	if settingsRoot == "" && a.cfg.DelegateSocket != "" {
+		settingsRoot = filepath.Dir(a.cfg.DelegateSocket)
+	}
+	var endSettings func() error
+	var serr error
+	sr, endSettings, serr = writeScheduleSettings(settingsRoot, origin, sr)
+	if serr != nil && endSettings == nil {
+		endDelegate()
+		state := lib.StateFailed
+		return done(Result{State: state}, a.finalize(state, "reason: schedule-settings-failed - "+serr.Error(), ""))
+	}
+	if serr != nil {
+		// A part that doesn't read: the script runs without the file and
+		// fails on the missing settings; the kind of fault is logged, no value.
+		a.log.Warn("the task's schedule settings don't read; the script runs without them", "err", serr)
+	}
+	// Gone before the terminal, like the delegate directory, and on a panic
+	// too (the end runs once).
+	removeSettings := func() {
+		if err := endSettings(); err != nil {
+			a.log.Warn("script's settings directory not removed", "err", err)
+		}
+	}
+	defer removeSettings()
 	res := execScript(ctx, sr, scriptSignals{abandon: a.abandon, cancel: cancelCh, onAbandon: func(reason string) {
 		a.mu.Lock()
 		a.abandonSeen, a.abandonReason = true, reason
 		a.mu.Unlock()
 	}})
 	endDelegate()
+	removeSettings()
 	// The stderr's size only, never its text: a script, or a tool it calls, can print a credential, and a
 	// log line is not where a redactor's misses should land (#5954 review). Whoever debugs a failure reruns
 	// the script by hand.
