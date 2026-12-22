@@ -286,7 +286,9 @@ const (
 // child per cluster printing its record, one merge into the manifest, and the finish steps on
 // it. The merge takes the declared projects, since a profile worker refuses a collector run that
 // names none, and an empty file for a cluster with no saved result, since it refuses an empty
-// pair; the child's command takes --config-connector, as the Hermes job's collector run does.
+// pair; and the cluster set file the worker writes, which the merge reads to judge 3.3 and name
+// the fleet's notification topic only when its records are every cluster of the run. The child's
+// command takes --config-connector, as the Hermes job's collector run does.
 func patchReadinessChildSteps() string {
 	return "Run the skill's `start` first. " +
 		"Then run `python3 " + patchReadinessCollector + " --delegation-order <project>/<location>/<cluster> ...`, naming every in-scope cluster, " +
@@ -294,7 +296,7 @@ func patchReadinessChildSteps() string {
 		"Each cluster task's text: run, as its own command, exactly `" + patchReadinessChildCommand + "`, " +
 		"and end with a one-line reply; the worker returns the record that command prints, starting FLEET_PATCH_RECORD, so never copy it into your reply.\n\n" +
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
-		"Run `python3 " + patchReadinessCollector + " --scope-projects <every in-scope cluster's project, comma-separated> --merge-records <project>/<location>/<cluster>=<that child's saved path> ... > " + patchReadinessManifestFile + "`, " +
+		"Run `python3 " + patchReadinessCollector + " --scope-projects <every in-scope cluster's project, comma-separated> --merge-records <project>/<location>/<cluster>=<that child's saved path> ... --cluster-set \"$KA_SCOPE_CLUSTER_SET_FILE\" > " + patchReadinessManifestFile + "`, " +
 		"one pair for each cluster you delegated; that file is the merge's manifest path. " +
 		"A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file, `/dev/null`, for it. " +
 		"Run that merge once. A record it can't read leaves that cluster not inspected: never edit a saved file or run the merge again. " +
