@@ -623,7 +623,7 @@ class ScenarioScriptsTest(unittest.TestCase):
                         args=cmd, returncode=0, stdout="investigation started: ok\n", stderr=""
                     )
 
-                with mock.patch.dict(os.environ, env, clear=False), \
+                with mock.patch.dict(os.environ, env, clear=True), \
                         mock.patch.object(sof, "_kubectl", return_value=_completed(stdout='{"nvidia.com/gpu":"1"}')), \
                         mock.patch.object(sof, "_wait_for_agent_available", return_value="gw-pod"), \
                         mock.patch.object(sof, "_clean_stale_kanban_tasks", return_value=0), \
