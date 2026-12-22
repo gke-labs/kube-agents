@@ -8510,8 +8510,8 @@ class RequiredRoleTest(unittest.TestCase):
 
     def test_the_teams_routes_admit_the_a2a_gateway_only_when_the_operator_says_so(self):
         """The Teams relay has one consumer per install, Hermes or the A2A
-        gateway's teams backend (spec.integration.teams.backend, or the operator's
-        A2A_TEAMS_BACKEND=false for an agent that names none). The
+        gateway's teams backend (the gateway under this release's operator;
+        an older operator can still keep Teams on Hermes). The
         broker learns which from CREDENTIAL_PROXY_TEAMS_A2A_CALLER: without it
         the routes are the chat role's alone, so a Chat-armed gateway's token
         cannot reach a Hermes-served Teams queue; with it both roles are

@@ -982,16 +982,14 @@ type TeamsSpec struct {
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// Backend names what serves Teams: "gateway", the A2A chat gateway's
-	// Teams backend (cards with buttons, the Stop button, answer feedback,
-	// the typing indicator and marks on a person's message), or "hermes",
-	// the Hermes gateway's Teams adapter (text and Adaptive Card replies).
-	// One of the two reads the install's Teams queue. No schema default: the
-	// API server would write one into every stored object it reads, so the
-	// operator reads absent as "gateway", unless it runs with
-	// A2A_TEAMS_BACKEND=false, which keeps every agent that names no backend
-	// on "hermes".
-	// +kubebuilder:validation:Enum=gateway;hermes
+	// Backend names what serves Teams. The A2A chat gateway's Teams backend
+	// serves it on every install (cards with buttons, the Stop button, answer
+	// feedback, the typing indicator and marks on a person's message), and
+	// "gateway" is the one value: the field stays for an install that names
+	// it. The value "hermes", the Hermes gateway's Teams adapter, is refused.
+	// No schema default: the API server would write one into every stored
+	// object it reads, so the operator reads absent as "gateway".
+	// +kubebuilder:validation:Enum=gateway
 	// +optional
 	Backend string `json:"backend,omitempty"`
 

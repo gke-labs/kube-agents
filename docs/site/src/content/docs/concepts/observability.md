@@ -333,7 +333,7 @@ The four stockout proposal fields (`stockoutProposalsAuthored`, `stockoutProposa
 
 After a broker restart the three details fields (`remediationsClosedUnmergedTotal`, `proposalHumanTouches`, `proposalsMergedUntouched`) and the four stockout proposal fields clear once two polls in a row find no details reading. They return when the broker has read every proposal again: within the first sweep on a small install, after hours on a large one. The outcomes fields return on the first sweep. That is where an install without a collector sees the counts and how much of its fleet is being watched ([CRD reference](/operator/platformagent-crd/#status)).
 
-The people fields (`peopleSeen7d`, `peopleSeen30d`) clear once two polls in a row find no people reading, including polls that find no running gateway pod. They are absent while a chat platform the install enables is served through Hermes, that is, Microsoft Teams on the Hermes path (`spec.integration.teams.backend: hermes`, or the operator's `A2A_TEAMS_BACKEND=false` with no backend named). They are also absent on an install that does not run the A2A gateway.
+The people fields (`peopleSeen7d`, `peopleSeen30d`) clear once two polls in a row find no people reading, including polls that find no running gateway pod. They are absent on an install that does not run the A2A gateway.
 
 `topTools` is the credential broker's five most-invoked tool and subcommand pairs since its pod started, so a broker restart starts it over. It clears once two polls in a row find no broker body, and is absent while the broker has run nothing.
 

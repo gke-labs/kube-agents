@@ -395,11 +395,8 @@ func (p *UsageCounterPoller) noteFleetShapeReading(agent *agentv1alpha1.Platform
 
 // noteReadings records, per reading, whether this poll's bodies carried it for
 // the CR, and returns each reading's run of misses: a reading read ends its
-// run. The people reading is not counted, and any run it had is dropped,
-// while peopleReadingEnabled is false (a chat platform on Hermes): its kind is then absent from the map returned, and
-// usageReadingsForPoll clears its fields without a miss. With the gate open,
-// a poll that reads no A2A gateway body, its pod missing or unreadable, is a
-// miss like any other.
+// run. For the people reading, a poll that reads no A2A gateway body, its pod
+// missing or unreadable, is a miss like any other.
 func (p *UsageCounterPoller) noteReadings(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod) map[usageReadingKind]int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -412,10 +409,6 @@ func (p *UsageCounterPoller) noteReadings(agent *agentv1alpha1.PlatformAgent, sc
 	}
 	misses := map[usageReadingKind]int{}
 	for _, kind := range usageReadingKinds {
-		if kind == usageReadingPeople && !peopleReadingEnabled(agent) {
-			delete(p.readingMisses[key], kind)
-			continue
-		}
 		read := slices.ContainsFunc(scraped, func(s usageScrapedPod) bool { return s.ReadingsPresent[kind] })
 		if read {
 			delete(p.readingMisses[key], kind)
@@ -688,7 +681,7 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 	pace := usageForgePaceForPoll(scraped)
 	clusterRefs, clusterRefsKnown := usageClusterRefsForPoll(cached, scraped, gatewayRead, watcherDown)
 	misses := p.noteReadings(cached, scraped)
-	readings, readingsKnown := usageReadingsForPoll(cached, scraped, misses)
+	readings, readingsKnown := usageReadingsForPoll(scraped, misses)
 	topTools, topToolsKnown := usageTopToolsForPoll(scraped, misses[usageReadingTopTools])
 	slackSample := usageSlackConnectedSample(scraped)
 	slackMisses, slackDown := p.noteSlackConnected(cached, slackSample)
@@ -845,19 +838,17 @@ func usageFleetShapeFields(reading *usageFleetShape) (nodes, nodePools, controll
 // reading is a poll that says nothing about its fields: no body of its target
 // carried it, for fewer polls in a row than the event streak, so the fields
 // keep their last values. known true with nil values clears the reading's
-// fields to absent: no body has carried it for the event streak, or, for the
-// people reading, peopleReadingEnabled is false. known true with values is
+// fields to absent: no body has carried it for the event streak. known true with values is
 // the largest of each field across the bodies that carried the reading: the
 // broker is one pod by design, every A2A gateway replica counts from the
 // one shared bucket, and the chat listener is read on the gateway leader
 // alone. A zero is a reading, and is written as one.
-func usageReadingsForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod, misses map[usageReadingKind]int) (values map[string]*int64, known map[usageReadingKind]bool) {
+func usageReadingsForPoll(scraped []usageScrapedPod, misses map[usageReadingKind]int) (values map[string]*int64, known map[usageReadingKind]bool) {
 	values = map[string]*int64{}
 	known = map[usageReadingKind]bool{}
-	peopleOpen := peopleReadingEnabled(agent)
 	for _, s := range scraped {
 		for _, spec := range usageReadingSpecs {
-			if !s.ReadingsPresent[spec.reading] || (spec.reading == usageReadingPeople && !peopleOpen) {
+			if !s.ReadingsPresent[spec.reading] {
 				continue
 			}
 			known[spec.reading] = true
@@ -871,9 +862,6 @@ func usageReadingsForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageScr
 		if !known[kind] && misses[kind] >= usageScrapeFailureEventStreak {
 			known[kind] = true
 		}
-	}
-	if !peopleOpen {
-		known[usageReadingPeople] = true
 	}
 	return values, known
 }

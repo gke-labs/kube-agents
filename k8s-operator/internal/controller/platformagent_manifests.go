@@ -834,8 +834,10 @@ func dialAdmins(agent *agentv1alpha1.PlatformAgent) string {
 	return strings.Join(kept, ",")
 }
 
-// renderManagedEnvForPlugins pins the platform settings that decide whether the agent can reach
-// chat at all, for the ones that have no config.yaml equivalent.
+// renderManagedEnvForPlugins pins the settings the agent must not answer for itself, for
+// the ones that have no config.yaml equivalent. No chat platform key is among them now:
+// the A2A gateway is the one consumer of Google Chat, Slack and Teams, so the text below
+// about chat keys describes how a pin works, not a key this file holds.
 //
 // The config layer alone would not hold them. load_gateway_config applies the managed
 // overlay early and then calls _apply_env_overrides LAST (gateway/config.py), so an env
@@ -1031,52 +1033,14 @@ func renderManagedEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins
 	// relays below: pinned so the agent cannot write its own and pull from
 	// somewhere else. Pinned on every render, empty when no plugin configures a
 	// Pub/Sub platform, so the agent cannot supply one either (pubsubRelayURL).
-	// Before the integration guard: a Pub/Sub platform needs no chat
-	// integration. Not a "platform" for the gateway-wide allowlist pair below,
-	// which is about chat users.
+	// A Pub/Sub platform needs no chat integration.
 	add(pubsubRelayURLEnvVar, pubsubRelayURL(agent, agentPlugins))
 	add(pubsubRelayProjectEnvVar, pubsubRelayProject(agent))
 
-	integration := agent.Spec.Integration
-	if integration == nil {
-		return strings.Join(lines, "\n") + "\n"
-	}
-
-	// The gateway-wide pair below is pinned only when a platform is, so the chat block
-	// records where it started rather than testing `lines` for emptiness.
-	platformStart := len(lines)
-
-	// Google Chat and Slack have no pins: the A2A gateway is their one
-	// consumer, so the Hermes google_chat and slack platforms never run
-	// (a2aChatArmed, a2aSlackArmed), and a pin would pin a platform that
-	// does not run.
-	if teams := integration.Teams; teams != nil && teamsOnHermes(agent) {
-		add("TEAMS_RELAY_URL", credentialProxyBaseURL(agent))
-		add("TEAMS_ALLOWED_USERS", strings.Join(teams.AllowedUsers, ","))
-		allowAll := false
-		if teams.AllowAllUsers != nil {
-			allowAll = *teams.AllowAllUsers
-		}
-		add("TEAMS_ALLOW_ALL_USERS", strconv.FormatBool(allowAll))
-		if teams.TenantId != "" {
-			add("TEAMS_TENANT_ID", teams.TenantId)
-		}
-	}
-
-	if len(lines) == platformStart {
-		return strings.Join(lines, "\n") + "\n"
-	}
-
-	// The gateway-wide pair, pinned empty/false whenever any platform is pinned above.
-	// _is_user_authorized (gateway/authz_mixin.py) unions GATEWAY_ALLOWED_USERS into the
-	// per-platform allowlist and falls back to GATEWAY_ALLOW_ALL_USERS when no allowlist
-	// is set at all, so leaving either unpinned would let one save_env_value call
-	// re-open a restricted deployment by a route the per-platform pins do not cover.
-	// An empty GATEWAY_ALLOWED_USERS reads as "not configured" (_auth_env), so this
-	// pins the key without adding an allowlist of its own.
-	add("GATEWAY_ALLOWED_USERS", "")
-	add("GATEWAY_ALLOW_ALL_USERS", "false")
-
+	// Google Chat, Slack and Teams have no pins: the A2A gateway is their
+	// one consumer, so the Hermes google_chat, slack and teams platforms
+	// never run (a2aChatArmed, a2aSlackArmed, a2aTeamsArmed), and a pin
+	// would pin a platform that does not run.
 	return strings.Join(lines, "\n") + "\n"
 }
 
@@ -2438,9 +2402,8 @@ func renderConfigYAMLWith(agent *agentv1alpha1.PlatformAgent, agentPlugins []*ag
 				Extra map[string]any `json:"extra,omitempty"`
 			} `json:"slack"`
 			Teams struct {
-				Enabled          bool           `json:"enabled"`
-				TypingStatusText string         `json:"typing_status_text,omitempty"`
-				Extra            map[string]any `json:"extra,omitempty"`
+				Enabled bool           `json:"enabled"`
+				Extra   map[string]any `json:"extra,omitempty"`
 			} `json:"teams"`
 		} `json:"platforms"`
 		// Chat verbosity, keyed by platform. Read by the gateway's chat adapters
@@ -2613,16 +2576,11 @@ func renderConfigYAMLWith(agent *agentv1alpha1.PlatformAgent, agentPlugins []*ag
 			cfg.Platforms.Slack.Enabled = false
 		}
 		if teams := agent.Spec.Integration.Teams; teams != nil && teams.Enabled != nil {
-			// Off whenever the A2A gateway's teams backend is the consumer
-			// (a2aTeamsArmed): an enabled platform with no TEAMS_RELAY_URL
-			// would start and find nothing to pull.
-			cfg.Platforms.Teams.Enabled = teamsOnHermes(agent)
-			if cfg.Platforms.Teams.Enabled {
-				cfg.Platforms.Teams.TypingStatusText = "Kage is thinking…"
-				if teams.AdaptiveCards != nil {
-					cfg.Platforms.Teams.Extra["adaptive_cards"] = *teams.AdaptiveCards
-				}
-			}
+			// The Hermes teams platform stays off as well: the A2A gateway's
+			// teams backend is the one consumer of the broker's Teams queue,
+			// and this platform would pull the same queue beside it
+			// (a2aTeamsArmed).
+			cfg.Platforms.Teams.Enabled = false
 		}
 	}
 
@@ -3506,8 +3464,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	}
 
 	if integration := agent.Spec.Integration; integration != nil {
-		// No Google Chat or Slack relay env: the A2A gateway carries both
-		// (a2aChatArmed, a2aSlackArmed). The Slack home channel the agent's
+		// No Google Chat, Slack or Teams relay env: the A2A gateway carries all
+		// three (a2aChatArmed, a2aSlackArmed, a2aTeamsArmed). The Slack home channel the agent's
 		// readers want renders with the notify lists (agentSlackHomeChannelEnvVar).
 		// GITHUB_ORG still names GitHub because that is what the agent reads it
 		// as; docs/designs/version-control-support.md §2 renames the vocabulary,
@@ -3527,44 +3485,6 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 				Name:  "GITHUB_ORG",
 				Value: org,
 			})
-		}
-		if teams := integration.Teams; teams != nil && teamsOnHermes(agent) {
-			allowAll := false
-			if teams.AllowAllUsers != nil {
-				allowAll = *teams.AllowAllUsers
-			}
-			envVars = append(envVars, []corev1.EnvVar{
-				{
-					Name:  "TEAMS_RELAY_URL",
-					Value: credentialProxyBaseURL(agent),
-				},
-				{
-					Name:  "TEAMS_ALLOWED_USERS",
-					Value: strings.Join(teams.AllowedUsers, ","),
-				},
-				{
-					Name:  "TEAMS_ALLOW_ALL_USERS",
-					Value: strconv.FormatBool(allowAll),
-				},
-			}...)
-			if teams.TenantId != "" {
-				envVars = append(envVars, corev1.EnvVar{
-					Name:  "TEAMS_TENANT_ID",
-					Value: teams.TenantId,
-				})
-			}
-			if teams.HomeChannel != "" {
-				envVars = append(envVars, corev1.EnvVar{
-					Name:  "TEAMS_HOME_CHANNEL",
-					Value: teams.HomeChannel,
-				})
-			}
-			if teams.HomeChannelName != "" {
-				envVars = append(envVars, corev1.EnvVar{
-					Name:  "TEAMS_HOME_CHANNEL_NAME",
-					Value: teams.HomeChannelName,
-				})
-			}
 		}
 	}
 
@@ -3776,9 +3696,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// plugin able to supply the URL is that wiring, arriving from a field further
 	// down the same CR.
 	//
-	// This is tidiness, not containment. TEAMS_RELAY_URL above names the broker
-	// when Teams is on, and anything in this container that can form an HTTP
-	// request can reach it anyway — what stops that being free is the token
+	// This is tidiness, not containment. Anything in this container that can
+	// form an HTTP request can reach the broker anyway — what stops that being free is the token
 	// below, which the broker now checks on every call.
 	envVars = append(envVars, corev1.EnvVar{
 		Name:  "CREDENTIAL_PROXY_URL",
@@ -5472,9 +5391,8 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 			)
 		}
 		// The broker opens its Teams routes to the a2a-chat role only on this
-		// word, so a Chat-armed gateway on an install whose Teams stays on
-		// Hermes cannot reach that queue (credential_proxy.py,
-		// _teams_route_roles).
+		// word, so a Chat-armed gateway on an install with Teams off cannot
+		// reach that queue (credential_proxy.py, _teams_route_roles).
 		if a2aTeamsArmed(agent) {
 			envVars = append(envVars, corev1.EnvVar{Name: credentialProxyTeamsA2ACallerEnvVar, Value: strconv.FormatBool(true)})
 		}
@@ -5597,8 +5515,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		a2aReportStoreURLEnvVar,
 		a2aReportStoreTokenFileEnvVar,
 		// One that could set the Teams caller word would open the broker's
-		// Teams routes to the a2a-chat role on an install whose Teams stays
-		// on Hermes, which is the reach the word exists to close.
+		// Teams routes to the a2a-chat role on an install with Teams off,
+		// which is the reach the word exists to close.
 		credentialProxyTeamsA2ACallerEnvVar,
 		// The organization the token minter is bound to: one that could set
 		// it would choose the owner the broker names to the minter. Rendered
@@ -8093,11 +8011,11 @@ func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, p
 	})
 
 	// 12. The credential broker. The gateway holds no credential and calls nothing
-	//     on the broker's credential surface, but the chat relay moved into that
-	//     pod with it, so TEAMS_RELAY_URL addresses this Service — see
+	//     on the broker's credential surface, but the remote MCP relay is in that
+	//     pod, so KUBE_AGENTS_MCP_RELAY_URL addresses this Service — see
 	//     credentialProxyBaseURL. Without the rule the
-	//     gateway's pull against /v1/chat/events is dropped and the agent stops
-	//     receiving chat, while every pod stays Running and the CR reads Ready.
+	//     agent's calls to that relay are dropped,
+	//     while every pod stays Running and the CR reads Ready.
 	//     buildCredentialProxyNetworkPolicy already admits the gateway on this
 	//     port; this is the other half, and rule 11's comment is there because
 	//     the same pair was written one-sided once already.

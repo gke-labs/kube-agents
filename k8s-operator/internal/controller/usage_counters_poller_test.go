@@ -4477,36 +4477,22 @@ func TestUsagePoller_ThePeopleReadingsLandAsPointerFieldsAndNeverMoveLastActiveT
 	}
 }
 
-func TestUsagePoller_ThePeopleReadingStaysAbsentWhileTeamsIsOnHermes(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
+// The gateway serves Teams on every install, so the people reading is read
+// beside an enabled Teams: the operator switch that once kept Teams on Hermes
+// has no effect, and neither has a stored object that still names "hermes".
+func TestUsagePoller_ThePeopleReadingIsReadWithTeamsEnabled(t *testing.T) {
+	t.Setenv(teamsTestRetiredSwitch, "false")
 	created := usageClock(0).Add(-time.Hour)
 	agent := usagePeopleTestAgent(created, true)
+	agent.Spec.Integration.Teams.Backend = teamsTestBackendHermes
 	h := newUsageHarness(t, agent, usagePeopleObjects(created)...)
 	h.stub.set(gatewayAddr(), 0, nil)
 	h.stub.set(brokerAddr(), 0, nil)
 	h.setPeople(3, 11)
 	h.poll(5)
-	h.poll(10)
 	status := h.status()
-	if status.PeopleSeen7d != nil || status.PeopleSeen30d != nil {
-		t.Fatalf("people = %d/%d with Teams on Hermes, want absent", gaugeValue(status.PeopleSeen7d), gaugeValue(status.PeopleSeen30d))
-	}
-	if misses, _ := h.peopleMisses(agent); misses != 0 {
-		t.Fatalf("a closed gate recorded %d people misses, want 0", misses)
-	}
-	stored := &agentv1alpha1.PlatformAgent{}
-	if err := h.cl.Get(context.Background(), client.ObjectKeyFromObject(agent), stored); err != nil {
-		t.Fatalf("reading the agent: %v", err)
-	}
-	stored.Spec.Integration.Teams.Enabled = ptr.To(false)
-	if err := h.cl.Update(context.Background(), stored); err != nil {
-		t.Fatalf("disabling Teams: %v", err)
-	}
-	h.poll(15)
-	status = h.status()
 	if gaugeValue(status.PeopleSeen7d) != 3 || gaugeValue(status.PeopleSeen30d) != 11 {
-		t.Fatalf("people = %d/%d after Teams left Hermes, want 3/11", gaugeValue(status.PeopleSeen7d), gaugeValue(status.PeopleSeen30d))
+		t.Fatalf("people = %d/%d with Teams enabled, want 3/11", gaugeValue(status.PeopleSeen7d), gaugeValue(status.PeopleSeen30d))
 	}
 }
 

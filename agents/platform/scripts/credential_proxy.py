@@ -4642,8 +4642,8 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # The Teams relay serves whichever gateway the install arms on it: the
     # Hermes consumer (chat role), or the A2A gateway's teams backend
     # (a2a-chat role) when the operator makes it the consumer
-    # (spec.integration.teams.backend, or none named and no
-    # A2A_TEAMS_BACKEND=false on the operator)
+    # (this release's operator does wherever Teams is enabled; an older
+    # operator can still keep Teams on the Hermes consumer)
     # and says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
     # queue, one consumer per install; the prefix sits before the bare chat
     # prefix so it is reachable.

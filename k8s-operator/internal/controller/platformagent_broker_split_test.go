@@ -122,8 +122,6 @@ func hasVolume(volumes []corev1.Volume, name string) bool {
 // rests on: nothing in the gateway Pod mints a credential, and nothing in it
 // holds the configuration that would let it.
 func TestTheBrokerIsNotInTheAgentPod(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := brokerPodAgent()
 	pod := buildPodTemplateSpec(agent, "c", "f", "s", "p", nil, renderOptions{})
 
@@ -147,26 +145,24 @@ func TestTheBrokerIsNotInTheAgentPod(t *testing.T) {
 	// CREDENTIAL_PROXY_URL is emitted empty: the agent runs no wrapped CLI, so an
 	// address for the broker in its environment is an invitation and not a
 	// dependency. Emitted rather than omitted so an AgentPlugin cannot be the
-	// only writer of the name — see buildPodTemplateSpec. TEAMS_RELAY_URL is
-	// different; the Hermes Teams platform, which the agent container runs, polls it.
+	// only writer of the name — see buildPodTemplateSpec. The MCP relay URL is
+	// different; mcp-remote, which the agent container runs, calls it.
 	if value, found := brokerEnvValue(agentContainer.Env, "CREDENTIAL_PROXY_URL"); !found || value != "" {
 		t.Errorf("the agent container must not be told where the broker is, got %q (present=%v)", value, found)
 	}
 	// With Chat and Slack both on, the A2A gateway consumes both, so neither
-	// relay URL is rendered on the agent container; Teams, which only Hermes
-	// serves, is the relay that still addresses the broker Service.
+	// relay URL is rendered on the agent container; with Teams on it consumes
+	// Teams too, so no chat relay URL addresses the broker Service from here.
 	for _, name := range []string{"SLACK_RELAY_URL", "GOOGLE_CHAT_RELAY_URL"} {
 		if value, found := brokerEnvValue(agentContainer.Env, name); found {
 			t.Errorf("%s = %q on the agent container; the gateway consumes Chat and Slack", name, value)
 		}
 	}
-	wantURL := "http://test-agent-credential-proxy.test-ns.svc.cluster.local:8765"
 	teamsPod := buildPodTemplateSpec(brokerPodAgentWithTeams(), "c", "f", "s", "p", nil, renderOptions{})
-	if value, found := brokerEnvValue(brokerContainerNamed(teamsPod.Spec.Containers, "platform-agent").Env, "TEAMS_RELAY_URL"); !found {
-		t.Error("expected TEAMS_RELAY_URL to be set so the assertion below means something")
-	} else if value != wantURL {
-		t.Errorf("expected TEAMS_RELAY_URL to address the broker Service, got %q", value)
+	if value, found := brokerEnvValue(brokerContainerNamed(teamsPod.Spec.Containers, "platform-agent").Env, "TEAMS_RELAY_URL"); found {
+		t.Errorf("TEAMS_RELAY_URL = %q on the agent container; the gateway consumes Teams", value)
 	}
+	wantURL := "http://test-agent-credential-proxy.test-ns.svc.cluster.local:8765"
 	if value, _ := brokerEnvValue(agentContainer.Env, "CREDENTIAL_PROXY_TOKEN_FILE"); value != credentialProxyTokenMountPath+"/token" {
 		t.Errorf("expected the agent to present a projected token, got %q", value)
 	}
@@ -386,21 +382,20 @@ func TestTheBrokerServiceAddressesTheBrokerPod(t *testing.T) {
 // time, which is why this checks the URL the agent is actually given rather
 // than a port somebody remembered to write down.
 func TestTheGatewayMayReachTheRelayItIsPointedAt(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
-	// Teams is the one chat relay Hermes still polls: the A2A gateway holds
-	// Chat and Slack, so their relay URLs are not rendered.
+	// The MCP relay is the relay the agent container still calls on the
+	// broker: the A2A gateway holds Chat, Slack and Teams, so no chat relay
+	// URL is rendered here.
 	agent := brokerPodAgentWithTeams()
 	pod := buildPodTemplateSpec(agent, "c", "f", "s", "p", nil, renderOptions{})
 	agentContainer := brokerContainerNamed(pod.Spec.Containers, "platform-agent")
 
-	relay, found := brokerEnvValue(agentContainer.Env, "TEAMS_RELAY_URL")
+	relay, found := brokerEnvValue(agentContainer.Env, mcpRelayURLEnvVar)
 	if !found || relay == "" {
-		t.Fatal("TEAMS_RELAY_URL is unset, so this test asserts nothing")
+		t.Fatalf("%s is unset, so this test asserts nothing", mcpRelayURLEnvVar)
 	}
 	target, err := url.Parse(relay)
 	if err != nil {
-		t.Fatalf("TEAMS_RELAY_URL is not a URL: %v", err)
+		t.Fatalf("%s is not a URL: %v", mcpRelayURLEnvVar, err)
 	}
 	if target.Hostname() == "127.0.0.1" || target.Hostname() == "localhost" {
 		t.Fatalf("the relay is back on loopback (%q); this test and the rule it "+
@@ -408,13 +403,13 @@ func TestTheGatewayMayReachTheRelayItIsPointedAt(t *testing.T) {
 	}
 	port, err := strconv.ParseInt(target.Port(), 10, 32)
 	if err != nil {
-		t.Fatalf("TEAMS_RELAY_URL names no port: %v", err)
+		t.Fatalf("%s names no port: %v", mcpRelayURLEnvVar, err)
 	}
 
 	gateway := buildNetworkPolicy(agent, nil, defaultTestNetpolProfile(), false, "", false)
 	if !allowsPeerOnPort(gateway, agent.Namespace, credentialProxySelector(agent), int32(port)) {
-		t.Errorf("the gateway policy has no egress rule reaching %s on %d — the chat "+
-			"clients poll the relay there and an enforcing dataplane drops every "+
+		t.Errorf("the gateway policy has no egress rule reaching %s on %d — the MCP "+
+			"clients call the relay there and an enforcing dataplane drops every "+
 			"request while the agent reads Ready", relay, port)
 	}
 

@@ -107,8 +107,9 @@ func scheduleDestinationsAgents() map[string]struct {
 		"slack":                {slackTestAgent("next", true), true},
 		"google chat":          {gchatTestAgent("next", true), true},
 		"slack and chat":       {chatAndSlackTestAgent("next"), true},
-		"teams on the gateway": {teamsBackendAgent(teamsBackendGateway), true},
-		"teams on hermes":      {teamsBackendAgent(teamsBackendHermes), false},
+		"teams on the gateway": {teamsBackendAgent(teamsTestBackendGateway), true},
+		"teams, stored hermes": {teamsBackendAgent(teamsTestBackendHermes), true},
+		"teams disabled":       {teamsTestAgent(false), false},
 		"slack disabled":       {slackTestAgent("next", false), false},
 		"no chat":              {a2aTestAgent(), false},
 	}
@@ -204,15 +205,15 @@ func TestScheduleDestinationsMountFollowsTheGatewaysChatBackends(t *testing.T) {
 		})
 	}
 
-	// A CR with Teams and no backend named follows the operator's switch.
+	// A CR with Teams and no backend named is on the gateway, and the retired
+	// operator switch does not move it.
 	unnamed := teamsTestAgent(true)
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
-	if scheduleDestinationsMounted(unnamed) {
-		t.Error("the table is mounted for a Teams the operator's switch keeps on Hermes")
-	}
-	t.Setenv(a2aTeamsBackendEnvVar, "")
 	if !scheduleDestinationsMounted(unnamed) {
 		t.Error("the table is not mounted for a Teams the gateway serves by default")
+	}
+	t.Setenv(teamsTestRetiredSwitch, "false")
+	if !scheduleDestinationsMounted(unnamed) {
+		t.Error("the table is not mounted with the retired operator switch off")
 	}
 }
 
@@ -512,11 +513,11 @@ func TestADestinationNotHonouredIsLeftOutAndReported(t *testing.T) {
 			func(p scheduleDestinationProblems) []string { return p.local }, "quiet-audit", "delivers locally"},
 		"a platform not enabled": {slackTestAgent("next", true), agentv1alpha1.AgentScheduleDestination{Name: "quiet-audit-2", GoogleChat: "spaces/AAAA"},
 			func(p scheduleDestinationProblems) []string { return p.unrouted }, "quiet-audit-2 (googleChat)", "does not serve here"},
-		"teams on hermes": {teamsBackendAgent(teamsBackendHermes), agentv1alpha1.AgentScheduleDestination{Name: "quiet-audit-2", Teams: "19:abc@thread.tacv2"},
+		"teams not enabled": {teamsTestAgent(false), agentv1alpha1.AgentScheduleDestination{Name: "quiet-audit-2", Teams: "19:abc@thread.tacv2"},
 			func(p scheduleDestinationProblems) []string { return p.unrouted }, "quiet-audit-2 (teams)", "does not serve here"},
 		"a slack value that is no channel id": {slackTestAgent("next", true), agentv1alpha1.AgentScheduleDestination{Name: "quiet-audit-2", Slack: "#audits"},
 			func(p scheduleDestinationProblems) []string { return p.malformed }, "quiet-audit-2 (slack)", "not a channel of their platform"},
-		"a teams value with a thread suffix": {teamsBackendAgent(teamsBackendGateway), agentv1alpha1.AgentScheduleDestination{Name: "quiet-audit-2", Teams: "19:abc@thread.tacv2;messageid=17"},
+		"a teams value with a thread suffix": {teamsBackendAgent(teamsTestBackendGateway), agentv1alpha1.AgentScheduleDestination{Name: "quiet-audit-2", Teams: "19:abc@thread.tacv2;messageid=17"},
 			func(p scheduleDestinationProblems) []string { return p.malformed }, "quiet-audit-2 (teams)", "not a channel of their platform"},
 		"a chat value that is no space": {gchatTestAgent("next", true), agentv1alpha1.AgentScheduleDestination{Name: "quiet-audit-2", GoogleChat: "spaces/AAAA/messages/1"},
 			func(p scheduleDestinationProblems) []string { return p.malformed }, "quiet-audit-2 (googleChat)", "not a channel of their platform"},
@@ -742,7 +743,7 @@ func TestTheOperatorPassesEveryDestinationTheCRDAdmits(t *testing.T) {
 	}
 	// The known gap, in the safe direction: left out and reported.
 	const noBreakSpace = "\u00a0"
-	agent := withDestinations(teamsBackendAgent(teamsBackendGateway),
+	agent := withDestinations(teamsBackendAgent(teamsTestBackendGateway),
 		agentv1alpha1.AgentScheduleDestination{Name: "compliance-audit", Teams: "19:abc" + noBreakSpace + "def"})
 	if !regexp.MustCompile(props["teams"].(map[string]any)["pattern"].(string)).MatchString(agent.Spec.Schedules.Destinations[0].Teams) {
 		t.Fatal("the CRD's Teams pattern refuses a no-break space; the gap this holds is closed, so drop these lines")

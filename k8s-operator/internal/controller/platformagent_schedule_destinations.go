@@ -139,8 +139,8 @@ type scheduleDestinationProblems struct {
 	// posts nothing.
 	local []string
 	// unrouted is "<name> (<key>)" for a platform the gateway has no route
-	// for on this install: not enabled, Teams on Hermes, or a home channel
-	// that is set and malformed, which turns the platform's route off.
+	// for on this install: not enabled, or a home channel that is set and
+	// malformed, which turns the platform's route off.
 	unrouted []string
 	// malformed is "<name> (<key>)" for a value that is not a channel of its
 	// platform.

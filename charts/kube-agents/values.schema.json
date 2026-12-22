@@ -2811,7 +2811,7 @@
                 },
                 "backend": {
                   "type": "string",
-                  "enum": ["", "gateway", "hermes"]
+                  "enum": ["", "gateway"]
                 },
                 "answerFeedback": {
                   "type": "boolean"

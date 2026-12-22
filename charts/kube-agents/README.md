@@ -1152,18 +1152,15 @@ in its startup log and rendered as `1`.
 
 The A2A gateway's `teams` backend consumes the credential broker's Teams queue for every
 `PlatformAgent` whose `integration.teams` is enabled, in place of the Planning Agent's Teams
-adapter, unless the CR's `spec.integration.teams.backend` is `hermes`. An `operator.extraEnv` entry
-`A2A_TEAMS_BACKEND=false` keeps every `PlatformAgent` that names no backend on the Planning Agent's
-adapter; `true` or unset changes nothing, and the field on the CR wins either way.
-`platformAgent.integration.teams.backend` and `platformAgent.integration.teams.answerFeedback` set
-the two CR fields.
+adapter. `platformAgent.integration.teams.backend` takes `gateway` or stays empty; the values schema
+and the CRD refuse `hermes`. An `operator.extraEnv` entry `A2A_TEAMS_BACKEND` has no effect.
+`platformAgent.integration.teams.answerFeedback` sets the CR's `answerFeedback`.
 
-On the gateway, replies render as Adaptive Cards, the gateway's `chat.notify` route posts proactive
+Replies render as Adaptive Cards, the gateway's `chat.notify` route posts proactive
 alerts and reports into `integration.teams.homeChannel`, and the agent's delivery resolver names
 Teams for the roster's scheduled reports. A Hermes cron job that names `deliver: teams` or
-`deliver: chat` by hand does not reach Teams there: the Hermes scheduler has no Teams platform on
-such an install. The broker admits the gateway on its Teams routes only while the gateway serves
-Teams. `docs/chatops/microsoft-teams.md` in the repository has the details.
+`deliver: chat` by hand does not reach Teams: the Hermes scheduler has no Teams platform. The
+broker admits the gateway on its Teams routes only while Teams is enabled. `docs/chatops/microsoft-teams.md` in the repository has the details.
 
 ### Data volume size (`platformAgent.storage.size`)
 

@@ -7160,9 +7160,8 @@ func slackHomeChannelUnsetMessage(agent *agentv1alpha1.PlatformAgent, rec homeCh
 // noChatPlatformMsg is the NoChatPlatform condition's message for this spec,
 // or "" when the condition is to be absent: the install has a chat platform
 // the agent's proactive posts reach (HomeChannelUnset then says what a
-// missing home channel costs). Teams counts with the gateway backend armed,
-// which is when the delivery resolver names it; on the Hermes path it never
-// did, and that is unchanged here.
+// missing home channel costs). Teams counts whenever it is enabled: the
+// gateway serves it, and the delivery resolver names it.
 func noChatPlatformMsg(agent *agentv1alpha1.PlatformAgent) string {
 	if googleChatEnabled(agent) || slackEnabled(agent) || a2aTeamsArmed(agent) {
 		return ""

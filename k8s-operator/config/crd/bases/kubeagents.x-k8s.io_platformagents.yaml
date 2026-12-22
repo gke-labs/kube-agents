@@ -6762,18 +6762,15 @@ spec:
                           x-kubernetes-map-type: atomic
                         backend:
                           description: |-
-                            Backend names what serves Teams: "gateway", the A2A chat gateway's
-                            Teams backend (cards with buttons, the Stop button, answer feedback,
-                            the typing indicator and marks on a person's message), or "hermes",
-                            the Hermes gateway's Teams adapter (text and Adaptive Card replies).
-                            One of the two reads the install's Teams queue. No schema default: the
-                            API server would write one into every stored object it reads, so the
-                            operator reads absent as "gateway", unless it runs with
-                            A2A_TEAMS_BACKEND=false, which keeps every agent that names no backend
-                            on "hermes".
+                            Backend names what serves Teams. The A2A chat gateway's Teams backend
+                            serves it on every install (cards with buttons, the Stop button, answer
+                            feedback, the typing indicator and marks on a person's message), and
+                            "gateway" is the one value: the field stays for an install that names
+                            it. The value "hermes", the Hermes gateway's Teams adapter, is refused.
+                            No schema default: the API server would write one into every stored
+                            object it reads, so the operator reads absent as "gateway".
                           enum:
                             - gateway
-                            - hermes
                           type: string
                         enabled:
                           default: false
@@ -9380,10 +9377,7 @@ spec:
                         kubeagents_a2a_gateway_people_seen under window 7d, the largest reading
                         across gateway pods. A reading, not an accumulation: it falls as a
                         person's last message ages out of the window. A 0 is a reading. Absent
-                        until the first reading, after two polls in a row without one, while a
-                        chat platform the install enables is served through Hermes (Microsoft
-                        Teams on the Hermes path: spec.integration.teams.backend: hermes, or the
-                        operator's A2A_TEAMS_BACKEND=false with no backend named), and
+                        until the first reading, after two polls in a row without one, and
                         while the served CRD
                         predates the field. Moves neither LastActiveTime nor
                         LastHumanActiveTime.
