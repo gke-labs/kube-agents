@@ -11191,20 +11191,21 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     source. Replace without a source is refused, so it can never reach the ''
     rows.
 
-    One exception to first-write-wins: a write under a source on
-    INCIDENT_APPLY_SOURCES (the kanban notifier's ``kanban-triage``, the A2A
-    gateway's ``a2a-triage``, which the hermes-bridge sends without replace) takes
-    over a row whose source is '' (a row from before the column or from
-    before the notifier and the relay named their rows, or a
-    ``send_notification`` post that landed first), replacing its
-    report and source and restarting its ``created_at``, so an `apply` under
-    the notifier's report is acted on. A row with any other source stays as
-    it was, and the answer is ``stored`` either way, as for any write
-    without ``replace``.
+    One exception to first-write-wins: a write under the kanban notifier's
+    ``kanban-triage`` takes over a row whose source is '' (a row from before
+    the column or from before the notifier and the relay named their rows,
+    or a ``send_notification`` post that landed first), replacing its report
+    and source and restarting its ``created_at``, so an `apply` under the
+    notifier's report, which is on INCIDENT_APPLY_SOURCES, is acted on. A
+    row with any other source stays as it was, and the answer is ``stored``
+    either way, as for any write without ``replace``.
 
-    A write under ``a2a-triage`` (INCIDENT_TRIAGE_SOURCE) is refused with 400
-    unless its report offers options, and with ``replace``: the bridge sends
-    it only for such a report, first one kept.
+    A write under the A2A gateway's ``a2a-triage`` (INCIDENT_TRIAGE_SOURCE),
+    the other apply source, is plain first-write-wins: it takes over no row,
+    not even a '' one, so it never displaces a card's report stored before
+    the notifier named its rows. It is refused with 400 when it sets
+    ``replace`` or its report offers no options: the hermes-bridge sends it
+    only for a report that offers options, without replace.
     """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
@@ -11235,9 +11236,11 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
                     (chat_id, thread_id, report, source),
                 )
                 stored = cur.rowcount > 0
-            elif source in INCIDENT_APPLY_SOURCES:
-                # An apply source's write also takes over a row that names no
-                # source; a row any other writer named stays as it was.
+            elif source in INCIDENT_APPLY_SOURCES and source != INCIDENT_TRIAGE_SOURCE:
+                # The kanban notifier's write also takes over a row that
+                # names no source; a row any other writer named stays as it
+                # was. a2a-triage takes over nothing (the else below), so it
+                # can't displace an unnamed card's report.
                 conn.execute(
                     "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
                     "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "

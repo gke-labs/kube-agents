@@ -17696,6 +17696,15 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self._store("## What to do\n- **Option A (Other):** other.\n", "a2a-triage")
         self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "a2a-triage"))
 
+    def test_the_gateways_triage_write_takes_over_no_row_with_no_source(self):
+        # Unlike the notifier's, an a2a-triage write is plain first-wins: a
+        # row from before the notifier named its rows stays as it was.
+        self._store("an earlier post with no source")
+        self._store(APPLY_OFFERS_REPORT, "a2a-triage")
+        self.assertEqual(self._row(), ("an earlier post with no source", ""))
+        self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
+
     def test_a_store_from_before_a2a_triage_acts_on_no_such_row(self):
         # Rolled back to a release whose list is the notifier's alone, an
         # a2a-triage row is any other writer's: 409, nothing recorded.
