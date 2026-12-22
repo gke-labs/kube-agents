@@ -120,12 +120,12 @@ func TestTheTaskReaderReadsTaskCredentialEndsAlone(t *testing.T) {
 		t.Fatal("the render carries no task reader")
 	}
 	checkPublish(t, reader.nc, reader.v, map[string]bool{
-		"_INBOX.broker-taskends.x":     false,
-		lib.TaskCredentialEndSubject:   true,
-		lib.SessionTurnEndSubject:      true,
+		"_INBOX.broker-taskends.x":      false,
+		lib.TaskCredentialEndSubject:    true,
+		lib.SessionTurnEndSubject:       true,
 		lib.ScheduleAskPrefix + "pod-a": true,
-		"_INBOX.broker.x":              true,
-		"a2a.tasks.t.x.in":             true,
+		"_INBOX.broker.x":               true,
+		"a2a.tasks.t.x.in":              true,
 	})
 	for _, subject := range []string{lib.SessionTurnEndSubject, lib.ScheduleReplyWildcard, "_INBOX.broker.>", "credential.>", "a2a.>", ">"} {
 		if !subscribeRefused(t, reader.nc, reader.v, subject) {
