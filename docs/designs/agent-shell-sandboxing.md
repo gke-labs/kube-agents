@@ -2565,7 +2565,7 @@ the script deleted. An operator back-fills a card with no subscription with the 
 `agents/platform/skills/fleet-audit/references/on-demand.md`. Both spell it
 `/opt/hermes/.venv/bin/hermes`, which is absent from the sandbox twice over. The other
 matches across `agents/` are either prose mentioning the binary or agent-side processes
-that stay put; `agentplugins/gke-stockout-investigator/scenarios/lib/common.sh:617`
+that stay put; `tests/e2e/stockout_scenarios/lib/common.sh:617`
 runs `hermes kanban ls --json` and has not been classified.
 
 Installing `hermes` in the sandbox image is ruled out. The command needs

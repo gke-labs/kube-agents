@@ -9,7 +9,8 @@ They serve two callers. Run by hand they are demo and skill-exercise tools; they
 also driven by the E2E suite, where `tests/e2e/test_stockout_investigation.py` executes
 `<slug>.sh --teardown` and fails on a non-zero exit. The RC promotion gate runs scenario
 04 and the nightly matrix runs whatever `STOCKOUT_SCENARIOS` selects, so a scenario that
-exits non-zero reds a release gate. `verify.sh` in the parent directory is the narrower
+exits non-zero reds a release gate. The plugin's
+[`verify.sh`](../../../agentplugins/gke-stockout-investigator/verify.sh) is the narrower
 probe the same suite runs first: it checks only that an alert reaches the agent.
 
 ## Why each scenario deploys a workload
