@@ -449,6 +449,7 @@ func TestTheShippedAllowlistQualifiesOnlyTheExactSeal(t *testing.T) {
 	for name, cmd := range map[string]string{
 		"the drift record":                  driftCmd,
 		"the retrospective review":          retroCmd,
+		"the stockout record":               "python3 " + lib.ScriptRoot + "fleet-audit/fleet_stockout.py --cluster-record --project p1 --location us-central1 --cluster c1 --project-reads --scope-projects p1 --config-connector",
 		"the compliance seal":               auditSealCmd,
 		"the ai-security seal":              strings.Replace(auditSealCmd, "compliance-audit", "ai-security-audit", 1),
 		"a domain-scoped project":           strings.Replace(auditSealCmd, "p1/", "example.com:p1/", 1),

@@ -11,6 +11,11 @@
       "prefix": "UPGRADE_RETROSPECTIVE_REVIEW "
     },
     {
+      "script": "/opt/kube-agents/scripts/fleet-audit/fleet_stockout.py",
+      "flag": "--cluster-record",
+      "prefix": "FLEET_STOCKOUT_RECORD "
+    },
+    {
       "script": "/opt/kube-agents/scripts/fleet-audit/audit_report.py",
       "flag": "--seal",
       "prefix": "FLEET_AUDIT_RECORD ",
