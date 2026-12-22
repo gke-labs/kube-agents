@@ -174,10 +174,10 @@ _before the define, above:_ `{{- define "kube-agents.profilePins" -}}`
 The pins of the profiles gated built-in rows run on, as one compact JSON object
 keyed by profile name: operator-deployment.yaml sets it, always, as the
 operator's KUBE_AGENTS_PROFILE_PINS (it replaced HELPERS_PROFILE_IMAGE_REPOSITORIES).
-Today only "helpers", present wherever kube-agents.helpersProfileShips holds,
-whether or not the admission policy ships; otherwise the object is {}. The
-helpers entry:
+Today only "helpers", present always: the admission policy can pin a hand-made
+helpers profile even where the chart ships none. The helpers entry:
   admissionPolicy  true where kube-agents.helpersScriptPinShips holds, else false
+  profileShips     true where kube-agents.helpersProfileShips holds, else false
   images           {harness, persona}: kube-agents.helpersProfileImageRepositories,
                    the repositories the admission policy pins
   scriptsOnly      true

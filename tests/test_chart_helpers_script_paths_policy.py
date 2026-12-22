@@ -221,7 +221,8 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 pins = self.operator_pins(docs)
                 self.assertEqual(["helpers"], list(pins))
                 helpers = pins["helpers"]
-                self.assertEqual({"admissionPolicy", "images", "scriptsOnly", "tools", "scriptPaths"}, set(helpers))
+                self.assertEqual({"admissionPolicy", "profileShips", "images", "scriptsOnly", "tools", "scriptPaths"}, set(helpers))
+                self.assertIs(True, helpers["profileShips"])
                 self.assertEqual({"harness": worker, "persona": persona}, helpers["images"])
                 self.assertEqual(
                     {"harness": json.loads(found["harnessRepository"]), "persona": json.loads(found["personaRepository"])},
@@ -241,9 +242,10 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                     self.assertEqual(helpers["scriptPaths"][name], listed[name], name)
 
     def test_the_operator_gets_the_pins_wherever_the_profile_ships(self) -> None:
-        """The document renders always; its helpers entry wherever the chart
-        ships the helpers profile, with admissionPolicy true exactly where the
-        policy ships."""
+        """The document and its helpers entry render always: admissionPolicy true
+        exactly where the policy ships, and profileShips exactly where the chart
+        ships the helpers profile. The policy can pin a hand-made helpers profile
+        with the chart's off, so the entry is there for it too."""
         for sets, kube, entry, ships in (
             (("profiles.helpers.enabled=true",), None, True, True),
             (("profiles.helpers.enabled=true", "admissionPolicy.enabled=false"), None, True, False),
@@ -260,11 +262,9 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 pins = self.operator_pins(docs)
                 self.assertEqual(1 if ships else 0, len(named(docs, "ValidatingAdmissionPolicy", POLICY)))
                 self.assertEqual(1 if entry else 0, len(named(docs, "AgentProfile", "helpers")))
-                if entry:
-                    self.assertEqual(["helpers"], list(pins))
-                    self.assertIs(ships, pins["helpers"]["admissionPolicy"])
-                else:
-                    self.assertEqual({}, pins)
+                self.assertEqual(["helpers"], list(pins))
+                self.assertIs(ships, pins["helpers"]["admissionPolicy"])
+                self.assertIs(entry, pins["helpers"]["profileShips"])
 
     def test_the_operator_reads_the_charts_variable(self) -> None:
         """The operator takes the pins, script paths included, from the

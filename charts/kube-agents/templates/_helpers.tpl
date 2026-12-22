@@ -82,14 +82,13 @@ imagePullSecrets:
 {{/* doc: docs/helpers.md#kube-agentsprofilepins */}}
 {{- define "kube-agents.profilePins" -}}
 {{- $pins := dict -}}
-{{- if include "kube-agents.helpersProfileShips" . -}}
 {{- $_ := set $pins "helpers" (dict
   "admissionPolicy" (eq (include "kube-agents.helpersScriptPinShips" .) "true")
+  "profileShips" (eq (include "kube-agents.helpersProfileShips" .) "true")
   "images" (include "kube-agents.helpersProfileImageRepositories" . | fromJson)
   "scriptsOnly" true
   "tools" "none"
   "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)) -}}
-{{- end -}}
 {{- $pins | toJson -}}
 {{- end }}
 

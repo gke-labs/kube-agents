@@ -37,6 +37,7 @@ func pinDoc(t *testing.T, admissionPolicy bool, paths map[string]string) map[str
 	t.Helper()
 	entry := map[string]any{
 		"admissionPolicy": admissionPolicy,
+		"profileShips":    true,
 		"images":          map[string]string{"harness": saRoleWatchTestWorkerRepo, "persona": saRoleWatchTestPersonaRepo},
 		"scriptsOnly":     true,
 		"tools":           "none",
@@ -76,6 +77,22 @@ func TestPinVerdictTable(t *testing.T) {
 		{"sa-role-watch passes", pinDoc(t, true, paths), sa, true, nil},
 		{"another pinned script on helpers passes", pinDoc(t, true, paths), gatedRow("other-watch-canary", helpersProfileName, "other-watch"), true, nil},
 		{"no admission policy", pinDoc(t, false, paths), sa, false, []string{"no-admission-policy"}},
+		{"the chart doesn't ship the profile", func() map[string]json.RawMessage {
+			d := pinDoc(t, true, paths)
+			var e map[string]any
+			_ = json.Unmarshal(d[helpersProfileName], &e)
+			e["profileShips"] = false
+			d[helpersProfileName], _ = json.Marshal(e)
+			return d
+		}(), sa, false, []string{"profile-not-shipped"}},
+		{"no profileShips field", func() map[string]json.RawMessage {
+			d := pinDoc(t, true, paths)
+			var e map[string]any
+			_ = json.Unmarshal(d[helpersProfileName], &e)
+			delete(e, "profileShips")
+			d[helpersProfileName], _ = json.Marshal(e)
+			return d
+		}(), sa, false, []string{"the pins for profile helpers are malformed"}},
 		{"a script with no pinned path", pinDoc(t, true, map[string]string{}), sa, false, []string{"scriptPaths.sa-role-watch: no pinned path"}},
 		{"a row that runs no script", pinDoc(t, true, paths), gatedRow("prompt-canary", helpersProfileName, ""), false, []string{"scriptPaths: the row runs no script"}},
 		{"a profile the document doesn't cover", pinDoc(t, true, paths), gatedRow("fap-canary", "fleet-audit-project", "x"), false, []string{"no pins configured for profile fleet-audit-project"}},

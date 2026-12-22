@@ -129,7 +129,11 @@ func pinVerdict(doc map[string]json.RawMessage, profile *agentv1alpha1.AgentProf
 // and each script entry's pinned path.
 type helpersPins struct {
 	AdmissionPolicy *bool `json:"admissionPolicy"`
-	Images          struct {
+	// ProfileShips is whether the chart ships the helpers profile. The entry renders
+	// whether or not it does (its admission policy can pin a hand-made helpers profile),
+	// and a gated row on a profile the chart doesn't ship is withheld.
+	ProfileShips *bool `json:"profileShips"`
+	Images       struct {
 		Harness string `json:"harness"`
 		Persona string `json:"persona"`
 	} `json:"images"`
@@ -147,10 +151,13 @@ func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfi
 	if err := json.Unmarshal(entry, &pins); err != nil {
 		return nil, err
 	}
-	if pins.AdmissionPolicy == nil || pins.ScriptsOnly == nil || pins.Images.Harness == "" || pins.Images.Persona == "" || pins.Tools != "none" {
-		return nil, fmt.Errorf("not the {admissionPolicy, images: {harness, persona}, scriptsOnly, tools: \"none\", scriptPaths} the chart writes")
+	if pins.AdmissionPolicy == nil || pins.ProfileShips == nil || pins.ScriptsOnly == nil || pins.Images.Harness == "" || pins.Images.Persona == "" || pins.Tools != "none" {
+		return nil, fmt.Errorf("not the {admissionPolicy, profileShips, images: {harness, persona}, scriptsOnly, tools: \"none\", scriptPaths} the chart writes")
 	}
 	var failed []string
+	if !*pins.ProfileShips {
+		failed = append(failed, "profile-not-shipped: the chart doesn't ship the helpers profile, so this one isn't the chart's")
+	}
 	if !*pins.AdmissionPolicy {
 		failed = append(failed, "no-admission-policy: the kube-agents-helpers-script-paths admission policy doesn't render on this install")
 	}
