@@ -1,8 +1,9 @@
 ---
-// A scripted replay of a real ChatOps exchange: someone asks in a chat
-// space, the agent opens a thread on the message and posts a fleet
-// health report. It exists to answer "what does this thing actually do"
-// above the fold, without the reader having to install anything.
+// A scripted replay of a real ChatOps exchange: someone asks in Slack
+// whether a service is ready for production, the agent checks live state
+// and opens a GitOps pull request, and after human merge it verifies the
+// rollout. It exists to answer "what does this thing actually do" above
+// the fold, without the reader having to install anything.
 //
 // The whole transcript is in the markup, not built by the script. Three
 // reasons: Astro's scoped styles only reach elements that exist at build
@@ -21,23 +22,22 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const agentIcon = `${base}/agent-icon.png`;
 ---
 
-<figure class="ka-chat not-content" aria-label="Example: the agent reporting a fleet health check in a chat thread">
+<figure class="ka-chat not-content" aria-label="Example: the agent hardening a production rollout and opening a reviewed GitOps pull request in Slack">
   <div class="ka-chat__frame">
     <div class="ka-chat__titlebar">
       <span class="ka-chat__dots" aria-hidden="true"><i></i><i></i><i></i></span>
-      <span class="ka-chat__space">#sre-platform</span>
-      <span class="ka-chat__hint">Google Chat</span>
+      <span class="ka-chat__space">#prod-readiness</span>
+      <span class="ka-chat__hint">Slack</span>
     </div>
 
     <div class="ka-chat__scroll" data-scroll>
-      <!-- The prompt that starts it all. -->
       <div class="ka-msg" data-step="0">
-        <div class="ka-avatar ka-avatar--human" aria-hidden="true">LP</div>
+        <div class="ka-avatar ka-avatar--human" aria-hidden="true">DS</div>
         <div class="ka-msg__body">
-          <div class="ka-msg__meta"><b>Louis P.</b><time>09:41</time></div>
+          <div class="ka-msg__meta"><b>Dave S.</b><time>09:41</time></div>
           <p class="ka-msg__text">
             <span class="ka-mention">@kube-agents</span>
-            <span data-type>run a full self-health check across the fleet</span><span
+            <span data-type>is checkout-api ready for production, and what is missing before deploy?</span><span
               class="ka-caret"
               data-caret
               aria-hidden="true"></span>
@@ -50,7 +50,6 @@ const agentIcon = `${base}/agent-icon.png`;
         kube-agents started a thread
       </div>
 
-      <!-- Everything below is the agent's threaded reply. -->
       <div class="ka-thread">
         <div class="ka-msg ka-msg--agent" data-step="2">
           <img
@@ -73,148 +72,78 @@ const agentIcon = `${base}/agent-icon.png`;
 
             <div class="ka-report" data-report>
               <p class="ka-report__lede" data-step="3">
-                Completed fleet self-health check across 4 active GKE clusters. All clusters,
-                agent profiles, platform components, and scheduled watchdogs are healthy with no
-                degraded states reported.
+                Checked live pods, GitOps manifests, and Argo CD for <code>checkout-api</code>.
+                Two pods are running, and two rollout safeguards are missing before deploy.
               </p>
 
               <section data-step="4">
-                <h4>Executive Summary</h4>
-                <ul>
-                  <li>
-                    All <b>4 GKE clusters</b> in project <code>acme-platform</code> are in the{" "}
-                    <code>RUNNING</code> state.
-                  </li>
-                  <li>
-                    The <b>Platform Agent</b> pod (<code>platform-agent-gateway</code>) is fully
-                    operational with zero restarts, under gVisor runtime separation.
-                  </li>
-                  <li>
-                    All <b>4 Cluster Agent profiles</b> are active, registered, and have completed
-                    every historical security, RBAC, and workload audit.
-                  </li>
-                  <li>
-                    <b>Platform integrations</b> — LiteLLM, Managed Service for Prometheus, and
-                    Managed OpenTelemetry — are verified and operational.
-                  </li>
-                  <li>
-                    The <b>cron scheduler</b> is active, managing all daily and weekly fleet-wide
-                    compliance, reliability, security, and cost audits.
-                  </li>
-                </ul>
+                <h4>Launch readiness gaps</h4>
+                <div class="ka-tablewrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Check</th><th>Current</th><th>Risk</th><th>Recommended fix</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td>Readiness &amp; liveness probes</td><td class="ka-dim">Missing</td><td><span class="ka-pill ka-pill--warn">Medium</span></td><td>Add HTTP <code>/</code> probes on port <code>http</code></td>
+                      </tr>
+                      <tr>
+                        <td>PodDisruptionBudget</td><td class="ka-dim">Missing</td><td><span class="ka-pill ka-pill--warn">Medium</span></td><td>Add <code>minAvailable: 1</code> PDB</td>
+                      </tr>
+                      <tr>
+                        <td>Argo CD sync state</td><td><span class="ka-pill ka-pill--ok">Synced</span></td><td class="ka-dim">None</td><td>Ready to track new PR</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
               </section>
 
               <section data-step="5">
-                <h4>GKE clusters state</h4>
-                <div class="ka-tablewrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Cluster</th><th>Location</th><th>Status</th><th>Version</th><th>Nodes</th
-                        ><th>Autopilot</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td><code>platform-agent-host</code></td><td>us-east4</td><td
-                          ><span class="ka-pill ka-pill--ok">RUNNING</span></td
-                        ><td><code>1.35.6-gke.125</code></td><td>6</td><td class="ka-dim"
-                          >Disabled</td
-                        >
-                      </tr>
-                      <tr>
-                        <td><code>checkout-prod</code></td><td>us-east4</td><td
-                          ><span class="ka-pill ka-pill--ok">RUNNING</span></td
-                        ><td><code>1.35.6-gke.125</code></td><td>3</td><td>Enabled</td>
-                      </tr>
-                      <tr>
-                        <td><code>acme-gitops</code></td><td>us-east4</td><td
-                          ><span class="ka-pill ka-pill--ok">RUNNING</span></td
-                        ><td><code>1.35.6-gke.125</code></td><td>3</td><td>Enabled</td>
-                      </tr>
-                      <tr>
-                        <td><code>ml-serving-test</code></td><td>us-east4</td><td
-                          ><span class="ka-pill ka-pill--ok">RUNNING</span></td
-                        ><td><code>1.35.6-gke.125</code></td><td>3</td><td>Enabled</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-
-              <section data-step="6">
-                <h4>Agent &amp; component health</h4>
-                <p class="ka-report__note">
-                  All microservices, controllers, and proxy sidecars are healthy and responsive.
-                </p>
-                <ul class="ka-tight">
+                <h4>Proposed GitOps pull request</h4>
+                <ul>
                   <li>
-                    <code>platform-agent-gateway</code> — <span class="ka-pill ka-pill--ok"
-                      >Running</span
-                    > 0 restarts, age 9h · CPU <code>222m/3</code> · memory <code>1.23Gi/8Gi</code>
-                  </li>
-                  <li>Runtime class <code>gvisor</code> — sandboxing active and enforced.</li>
-                  <li>
-                    Sidecars: <code>platform-agent</code>, <code>platform-agent-dashboard</code>,{" "}
-                    <code>fluent-bit</code>, <code>agent-api-auth</code> — all{" "}
-                    <span class="ka-pill ka-pill--ok">Running</span>
+                    <code>argocd-apps/checkout-api/deployment.yaml</code> — add{" "}
+                    <code>readinessProbe</code> and <code>livenessProbe</code> (<code>httpGet /</code>).
                   </li>
                   <li>
-                    4 Cluster Agent profiles — <span class="ka-pill ka-pill--ok">Healthy</span>, all
-                    audits completed.
+                    <code>argocd-apps/checkout-api/pdb.yaml</code> — create{" "}
+                    <code>PodDisruptionBudget</code> with <code>minAvailable: 1</code>.
+                  </li>
+                  <li>
+                    Risk gate: <code>risk:medium</code> (moderate impact). Human approval required to merge.
                   </li>
                 </ul>
               </section>
+
+              <div class="ka-followup" data-step="6">
+                <div class="ka-msg__meta">
+                  <b>Dave S.</b><time>09:43</time>
+                </div>
+                <p>Merged the PR — can you verify Argo CD and the live pods?</p>
+              </div>
 
               <section data-step="7">
-                <h4>Scheduler &amp; active cron jobs</h4>
-                <div class="ka-tablewrap">
-                  <table>
-                    <thead>
-                      <tr><th>Job</th><th>Schedule</th><th>Last run</th><th>Status</th></tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td>Security &amp; RBAC posture audit</td><td><code>20 6 * * *</code></td><td
-                          class="ka-dim">06:28</td
-                        ><td><span class="ka-pill ka-pill--ok">ok</span></td>
-                      </tr>
-                      <tr>
-                        <td>Workload reliability audit</td><td><code>50 6 * * *</code></td><td
-                          class="ka-dim">07:09</td
-                        ><td><span class="ka-pill ka-pill--ok">ok</span></td>
-                      </tr>
-                      <tr>
-                        <td>Fleet waste audit</td><td><code>50 7 * * 1</code></td><td class="ka-dim"
-                          >07:39</td
-                        ><td><span class="ka-pill ka-pill--ok">ok</span></td>
-                      </tr>
-                      <tr>
-                        <td>AI workload security audit</td><td><code>50 8 * * *</code></td><td
-                          class="ka-dim">08:56</td
-                        ><td><span class="ka-pill ka-pill--ok">ok</span></td>
-                      </tr>
-                      <tr>
-                        <td class="ka-dim" colspan="4">+ 3 more scheduled audits, all healthy</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-
-              <section data-step="8">
-                <h4>Active warnings &amp; system audits</h4>
+                <h4>Post-merge verification</h4>
                 <ul class="ka-tight">
                   <li>
-                    <b>Zero failures or errors</b> across <code>logs/errors.log</code> and{" "}
-                    <code>cron/executions.db</code>.
+                    Argo CD sync — <span class="ka-pill ka-pill--ok">Synced</span> &amp;{" "}
+                    <span class="ka-pill ka-pill--ok">Healthy</span>
+                  </li>
+                  <li>
+                    Pods — <b>2/2 Running</b> (1/1 ready each), <code>0</code> restarts, HTTP probes passing.
+                  </li>
+                  <li>
+                    Availability — <code>checkout-api</code> PDB active with <code>1</code> allowed disruption.
                   </li>
                 </ul>
               </section>
 
-              <p class="ka-report__foot" data-step="9">
-                No remediation required. Next scheduled audit: <b>upgrade &amp; patch readiness</b>,
-                today at 07:20.
+              <p class="ka-report__foot" data-step="8">
+                Ready for production. The agent stayed read-only in the cluster; every change
+                shipped through a reviewed pull request. Automated post-merge checks are off by
+                default and opt-in for supported changes.
               </p>
             </div>
           </div>
@@ -484,9 +413,10 @@ const agentIcon = `${base}/agent-icon.png`;
   .ka-report__lede {
     color: var(--sl-color-gray-2);
   }
-  .ka-report__note {
-    color: var(--sl-color-gray-3);
-    margin-bottom: 0.4rem !important;
+  .ka-followup {
+    border-top: 1px dashed var(--sl-color-hairline);
+    padding-top: 0.7rem;
+    color: var(--sl-color-gray-1);
   }
   .ka-report__foot {
     border-top: 1px solid var(--sl-color-hairline-light);
@@ -547,6 +477,10 @@ const agentIcon = `${base}/agent-icon.png`;
   .ka-pill--ok {
     background: var(--ka-green-soft);
     color: var(--ka-green-text);
+  }
+  .ka-pill--warn {
+    background: var(--sl-color-orange-low);
+    color: var(--sl-color-orange-high);
   }
 
   .ka-tablewrap {
