@@ -1302,8 +1302,9 @@ func (s autopilotAdjustmentSide) container(name string) (autopilotAdjustedContai
 // a record the container is not in, and on every name the record shows
 // unchanged, an equal pair the operator wrote itself included. Autopilot
 // leaves the record of an earlier rewrite on a workload it later admits
-// unchanged, so a name whose limit on the template is no longer the record's
-// output is not clamped either; a template with no container to compare (a
+// unchanged, so a name whose limit and request on the template are no longer
+// the record's output is not clamped either: a later row can carry the old
+// clamped limit over a lower request; a template with no container to compare (a
 // caller that has only the annotations) is read from the record alone. The
 // error is autopilotAdjustmentOf's.
 func autopilotClampedLimits(template corev1.PodTemplateSpec, name string) (map[corev1.ResourceName]bool, error) {
@@ -1325,7 +1326,9 @@ func autopilotClampedLimits(template corev1.PodTemplateSpec, name string) (map[c
 			continue
 		}
 		if running != nil {
-			if now, limited := running.Resources.Limits[resourceName]; !limited || now.Cmp(limit) != 0 {
+			nowLimit, limited := running.Resources.Limits[resourceName]
+			nowRequest, nowRequested := running.Resources.Requests[resourceName]
+			if !limited || !nowRequested || nowLimit.Cmp(limit) != 0 || nowRequest.Cmp(request) != 0 {
 				continue
 			}
 		}

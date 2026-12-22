@@ -208,6 +208,23 @@ func TestARecordOfAnEarlierRewriteIsNotAClampOfTheTemplateNow(t *testing.T) {
 	}
 }
 
+// A later row can carry the limit an earlier clamp left: the medium
+// agent-api-auth row clamps to the memory limit the small row writes over a
+// lower request. The limit alone matches the record; the request does not.
+func TestARecordOfAnEarlierClampIsNotAClampOfALowerRowWithTheSameLimit(t *testing.T) {
+	t.Parallel()
+	agent := sizingAgent(sizingProfileAuto, sizingProfileSmall, nil, nil)
+	earlier := recordMovedToTheWorkload(autopilotClamped(sizedWorkloadsOn(agent, sizingTierMedium, true)))
+	now := sizedWorkloadsOn(agent, sizingTierSmall, true)
+	for i, obj := range now {
+		obj.SetAnnotations(earlier[i].GetAnnotations())
+	}
+	r := sizingRecordReconciler(agent, now)
+	if r.sizingRunningLimitsClamped(context.Background(), agent) {
+		t.Fatal("sizingRunningLimitsClamped = true on the small rows: the record is of the medium rows' clamp")
+	}
+}
+
 // The flag is true when any one sized workload shows the clamp, so each
 // workload's record is read on its own. At the fleet tier each of the three
 // rows has a limit above its request for the clamp to lower.
