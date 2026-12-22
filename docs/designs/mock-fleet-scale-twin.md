@@ -105,7 +105,7 @@ python3 hack/mock_fleet.py \
   --verdict-out=/tmp/verdict.json
 ```
 
-`--grade-only` changes nothing on the mock. It reads the unmocked-egress count from `/admin/stats`, and that count replaces an `unmocked_egress` value in the file. Stats without the count are an error, not a reason to use the file: the mock LLM serves the same path. The file supplies the other measurements. Without `--grade-only`, one invocation applies the profile and then grades the file, so the count of the mock is already zero and the file must supply `unmocked_egress`.
+`--grade-only` changes nothing on the mock. It reads the unmocked-egress count from `/admin/stats`, and that count replaces an `unmocked_egress` value in the file. The mock logs the host of each request that it refuses. Stats without the count are an error, not a reason to use the file: the mock LLM serves the same path. The file supplies the other measurements. Without `--grade-only`, one invocation applies the profile and then grades the file, so the count of the mock is already zero and the file must supply `unmocked_egress`.
 
 ```bash
 python3 hack/mock_fleet.py \
@@ -142,7 +142,9 @@ No script does this. These are the settings a run needs, on a development instal
 
 The certificate authority and the config of the mock live in its process. After a restart of the mock, write the new certificate to the Secret, apply the profile and the host cluster again, and restart the pods that loaded the old certificate.
 
-The mock does not read the project in a Container API path, so an install with a scope of two projects sees each generated cluster two times.
+The mock does not read the project in a Container API path, so an install with a scope of two projects sees each generated cluster two times. The install's own project is always in the scope. Name it as the only scope project to see each cluster one time.
+
+A change of the scope projects is a change of the install. The full upgrade removes the role bindings of a project that leaves the scope. The fleet reconcile removes the Cluster Agent profiles of that project and makes new ones when the project returns. Copy the profiles first if their history matters.
 
 The fleet reconcile of the Platform Agent runs each hour and makes a limited number of Cluster Agent profiles in one pass. A fleet larger than that limit needs more than one pass before the watcher has every cluster.
 
@@ -169,7 +171,7 @@ A measurement that the install cannot give is not in the file, and the script na
 
 The watcher runs in a loop in its container, so an exit of the watcher does not restart the container. The script counts each `k8s-event-watcher exited after` line of the current log as a restart. A restart count is for the life of a pod, so a restart from before the run is in the figure.
 
-`watcher_sync_seconds` is not in the file until each of the N clusters has an `informer synced` line. It comes from the log of the current gateway pod. Restart the gateway after the fleet is complete, so that one start of the watcher syncs every cluster.
+`watcher_sync_seconds` is not in the file until each of the N clusters has an `informer synced` line. It comes from the log of the current gateway pod. Restart the gateway after the fleet is complete, so that one start of the watcher syncs every cluster. The watcher logs a cluster by its name. Two clusters with one name in two projects count as one, and the script then gives no figure.
 
 ## What ships
 
@@ -177,7 +179,7 @@ The mock fleet, the mock LLM, the profiles, the manifests and the runner exist a
 
 - No continuous integration lane and no `make` target runs a profile.
 - No script configures a kube-agents install to use the mocks. [Put an install behind the mocks](#put-an-install-behind-the-mocks) has the settings.
-- One run has put an install behind the mocks, with `l3-enterprise` and a scope of two projects, so the install saw 120 clusters. One run does not calibrate a profile: the limits in the profiles are starting values.
+- Two runs have put an install behind the mocks with `l3-enterprise`. The first had a scope of two projects, so the install saw 120 clusters. The second had a scope of one project and 60 clusters. Two runs do not calibrate a profile: the limits in the profiles are starting values.
 
 ## Limitations
 

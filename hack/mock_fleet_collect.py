@@ -210,7 +210,10 @@ def watcher_sync_seconds(log: str) -> float:
     if expected == 0:
         raise CollectError("the watcher watches no cluster")
     if len(synced) < expected:
-        raise CollectError(f"{len(synced)} of {expected} clusters have synced")
+        raise CollectError(
+            f"{len(synced)} of {expected} clusters have synced (the watcher logs a cluster by name, "
+            "so two clusters with one name count once)"
+        )
     return (max(synced.values()) - started).total_seconds()
 
 
