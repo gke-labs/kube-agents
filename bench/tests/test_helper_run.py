@@ -22,6 +22,7 @@ entries with the writer sidecar the broker stamps, and state records under
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -100,33 +101,33 @@ def gateway(monkeypatch: pytest.MonkeyPatch) -> Gateway:
 _clock = {"n": 0}
 # The store key as a profile task's request names it: one path segment.
 KEY_SEGMENT = "%2F".join(INSTALL_KEY)
-_spec = importlib.util.spec_from_file_location("audit_report_store", STORE)
-listener = importlib.util.module_from_spec(_spec)
-sys.path.insert(0, str(INSTALL_SCRIPTS))
-listener = sys.modules.setdefault("audit_report_store", listener)
-if not hasattr(listener, "handle"):
-    _spec.loader.exec_module(listener)
 
 
-def _ring(root: Path, stream: str, task: str, body: dict[str, Any], digest: str | None = None) -> None:
-    """A ring entry PUT through the listener, with the writer the broker stamps; ``digest`` then breaks its sidecar."""
+def _ring(root: Path, stream: str, task: str, body: dict[str, Any], digest: str | None = None) -> str:
+    """A ring entry and the writer sidecar the listener keeps for a profile task's PUT; ``digest`` breaks the sidecar."""
+    directory = root / stream / INSTALL_KEY[0] / INSTALL_KEY[1] / "runs"
+    directory.mkdir(parents=True, exist_ok=True)
     _clock["n"] += 1
     stamp = f"20261222T10{_clock['n']:04d}.000000Z"
-    status, _, _ = listener.handle(str(root), "PUT", [stream, KEY_SEGMENT, "runs", stamp], json.dumps(body).encode("utf-8"), writer=f"builtin-schedule:{stream}:{task}")
-    assert status in (200, 201, 204)
-    if digest is not None:
-        sidecar = root / stream / INSTALL_KEY[0] / INSTALL_KEY[1] / "runs" / f"{stamp}.writer"
-        sidecar.write_text(json.dumps({"writer": f"builtin-schedule:{stream}:{task}", "sha256": digest}), encoding="ascii")
+    data = json.dumps(body).encode("utf-8")
+    (directory / f"{stamp}.json").write_bytes(data)
+    sidecar = {"writer": f"builtin-schedule:{stream}:{task}", "sha256": digest or hashlib.sha256(data).hexdigest()}
+    (directory / f"{stamp}.writer").write_bytes(json.dumps(sidecar, sort_keys=True).encode("ascii"))
+    return stamp
+
+
+def _record_bytes(task: str, episodes: dict[str, Any] | None, unrouted: list[str] | None) -> bytes:
+    state: dict[str, Any] = {helper_run.EPISODES_KEY: episodes or {}}
+    if unrouted is not None:
+        state[helper_run.UNROUTED_KEY] = unrouted
+    return json.dumps({"run_id": task, "v": 1, helper_run.STATE_KEY: state, helper_run.FAILURE_KEY: None}).encode("utf-8")
 
 
 def _record(root: Path, stream: str, task: str, episodes: dict[str, Any] | None = None, unrouted: list[str] | None = None) -> None:
-    """The task's state record PUT through the listener, as helper_state saves it."""
-    state: dict[str, Any] = {"episodes": episodes or {}}
-    if unrouted is not None:
-        state["unrouted"] = unrouted
-    record = {"run_id": task, "v": 1, "state": state, "failure": None}
-    status, _, _ = listener.handle(str(root), "PUT", [stream, KEY_SEGMENT, "runs", f"state-{task}"], json.dumps(record).encode("utf-8"), writer=f"builtin-schedule:{stream}:{task}")
-    assert status in (200, 201, 204)
+    """The task's state record where the listener keeps it, as helper_state saves it."""
+    directory = root / helper_run.STATE_DIR / stream / INSTALL_KEY[0] / INSTALL_KEY[1]
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{task}.json").write_bytes(_record_bytes(task, episodes, unrouted))
 
 
 def _canary_body(lines: list[str] | None = None, **extra: Any) -> dict[str, Any]:
@@ -439,6 +440,44 @@ def test_the_stall_watch_names_are_the_scripts():
     assert 'f"{NOTICED_PREFIX} in {held} more namespace' in text
 
 
+def test_the_read_uses_the_record_keys_it_is_handed(store, gateway, monkeypatch):
+    """A key renamed in the copies is the key read: a record under the old name is then not seen."""
+    _ring(store, CANARY, TASK, _canary_body())
+    _record(store, CANARY, TASK, {SCOPE: {"session": "s1"}})
+    assert _canary().status == "fail"  # the episode is read under the shipped key
+    monkeypatch.setitem(helper_run.RECORD_KEYS, "episodes", "renamed-episodes")
+    assert _canary().status == "pass"  # and not under any other
+
+
+def test_every_record_key_is_a_held_copy():
+    assert set(helper_run.RECORD_KEYS.values()) <= {
+        helper_run.LINES_KEY, helper_run.OUTCOME_KEY, helper_run.SHADOW_KEY, helper_run.FAILURE_KEY,
+        helper_run.STAGE_KEY, helper_run.ERROR_CLASS_KEY, helper_run.STATE_KEY, helper_run.EPISODES_KEY,
+        helper_run.SCOPE_SEPARATOR, helper_run.SESSION_KEY, helper_run.CARD_KEY, helper_run.FOLDED_KEY,
+        helper_run.UNROUTED_KEY,
+    }
+    assert _constant(STALL_WATCH, "CARD_KEY") in (None, helper_run.CARD_KEY)
+
+
+def test_the_helper_state_keys_are_its():
+    # helper_state (#10807) is not on main yet; until it is there is nothing to compare.
+    path = INSTALL_SCRIPTS / "helper_state.py"
+    if not path.exists():
+        pytest.skip("helper_state.py is not on main yet")
+    for name, value in (("STATE_KEY", helper_run.STATE_KEY), ("FAILURE_KEY", helper_run.FAILURE_KEY), ("STAGE_KEY", helper_run.STAGE_KEY), ("ERROR_CLASS_KEY", helper_run.ERROR_CLASS_KEY)):
+        assert _constant(path, name) == value, name
+    report = REPORT_HELPERS / "report_status.py"
+    assert _constant(report, "OUTCOME_KEY") == helper_run.OUTCOME_KEY
+    assert _constant(report, "SHADOW_KEY") == helper_run.SHADOW_KEY
+
+
+def test_the_report_status_keys_are_its():
+    report = REPORT_HELPERS / "report_status.py"
+    assert _constant(report, "OUTCOME_KEY") == helper_run.OUTCOME_KEY
+    assert _constant(report, "OK_OUTCOME") == helper_run.OK_OUTCOME
+    assert _constant(report, "SHADOW_KEY") == helper_run.SHADOW_KEY
+
+
 def test_the_lines_key_is_the_run_records():
     # The run-record path (#5622 S1) adds the key; until it is on main there is nothing to compare.
     value = _constant(STALL_WATCH, "RUN_RECORD_LINES_KEY")
@@ -451,6 +490,33 @@ def test_the_store_names_are_the_listeners_and_the_stacks():
     assert _constant(STORE, "REPORT_WRITER_BUILTIN") == helper_run.REPORT_WRITER_BUILTIN
     assert _constant(STORE, "STATE_DIR") == helper_run.STATE_DIR
     assert _constant(RUN_NOW, "ABSENT_KEY") == helper_run.ABSENT_KEY
+
+
+def test_the_hand_layout_is_the_listeners(tmp_path, monkeypatch):
+    """The fixtures above write what the report-store listener writes for the same PUTs: same paths, same bytes."""
+    pytest.importorskip("fastapi")  # the listener's module imports it; the bench job's deps do not carry it
+    monkeypatch.syspath_prepend(str(INSTALL_SCRIPTS))
+    spec = importlib.util.spec_from_file_location("audit_report_store_for_layout", STORE)
+    listener = importlib.util.module_from_spec(spec)
+    # Its dataclasses look their module up by name while they are made.
+    monkeypatch.setitem(sys.modules, spec.name, listener)
+    spec.loader.exec_module(listener)
+    by_hand, by_listener = tmp_path / "hand", tmp_path / "listener"
+    stamp = _ring(by_hand, CANARY, TASK, _canary_body())
+    _record(by_hand, CANARY, TASK, {SCOPE: {"session": "s1"}}, [SCOPE])
+    writer = f"builtin-schedule:{CANARY}:{TASK}"
+    for segments, data in (
+        ([CANARY, KEY_SEGMENT, "runs", stamp], json.dumps(_canary_body()).encode("utf-8")),
+        ([CANARY, KEY_SEGMENT, "runs", f"state-{TASK}"], _record_bytes(TASK, {SCOPE: {"session": "s1"}}, [SCOPE])),
+    ):
+        status, _, _ = listener.handle(str(by_listener), "PUT", segments, data, writer=writer)
+        assert status in (200, 201, 204)
+
+    def tree(root: Path) -> dict[str, bytes]:
+        # The listener's own seed-supersession mark (#10820) is no file the read opens.
+        return {str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file() and f.name != "had-builtin-run"}
+
+    assert tree(by_hand) == tree(by_listener)
 
 
 def test_both_checks_are_registered():
