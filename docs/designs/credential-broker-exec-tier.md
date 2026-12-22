@@ -189,9 +189,10 @@ one pod's CPU is one limit.
 | `/v1/watcher/*`, `/v1/k8s/*`, `/v1/feedback/submit`         | Stateful broker (first step)                                  | Safe on N pods: `/v1/k8s/*` keeps only a 300 s endpoint cache                                                                                                              |
 | `/v1/audit-reports*` (#5619)                                | Stateful broker                                               | The exec tier has no audit-report store token (`credential_proxy_exec_tier.go` drops it), so an exec pod answers these routes 404                                          |
 
-Two route groups need the single pod: the chat relays' event, ack and nack routes, and the
-`scope` role's `/v1/exec` calls (#4119), whose member window lives in one process. The content
-workspace's handles were a third group; the content workspace is retired (#4243). The rest
+Four route groups need the single pod: the chat relays' event, ack and nack routes, the
+`scope` role's `/v1/exec` calls (#4119), whose member window lives in one process, `POST /v1/dial`,
+which holds the dial's level, and `POST /v1/automerge-switch`, which reads it. The content
+workspace's handles were another group; the content workspace is retired (#4243). The rest
 stay on it as a first step, not because they keep state:
 
 - **The A2A Google Chat relay stays a broker route.** With Chat on, the install's

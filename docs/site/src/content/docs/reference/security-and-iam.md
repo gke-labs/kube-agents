@@ -528,10 +528,12 @@ request bodies on the forge. Below Auto-merge proven fixes the broker also withh
 adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`. `session-kv` reports the stored level (defaulting to Propose fixes) on startup and every minute while `KUBEAGENTS_DIAL` is `on`, and the Slack Home tab raises or lowers it.
 
 The broker also serves `POST /v1/automerge-switch`, under the same chat-role-only guard. For one
-repository, fix kind and environment, it closes the install's open pull request from the dial's
-**Request auto-merge** or **Stop** button for the opposite state, and deletes its branch. The caller
-names no branch and no pull request. The route answers only while `KUBEAGENTS_DIAL` is `on` and the
-write mode is not `none`, and only for a repository that the install manages.
+repository, fix kind and environment, it closes each open pull request of the install from the dial's
+**Request auto-merge** or **Stop** button for the opposite state. It deletes the branch of each one
+when the checks of the broker's branch delete pass; else the branch stays. The caller names no branch
+and no pull request. The buttons do not call this route: they still run the switch in the shell
+sandbox. The route answers only while `KUBEAGENTS_DIAL` is `on` and the write mode is not `none`, and
+only for a repository that the install manages.
 
 At Propose fixes, a green `kube-agents/auto-merge` status already on a pull request is set back to
 pending when the broker next judges it. At Explain the broker refuses the judgement too, as it does

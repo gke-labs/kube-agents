@@ -1786,10 +1786,10 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ('        mode, raw = vcs_broker.write_mode()\n'
          '        if mode == vcs_broker.WRITE_MODE_NONE:\n'
-         '            LOGGER.warning("switch run refused by the write mode rule=%s", RULE_VCS_WRITE_MODE)\n',
+         '            LOGGER.warning(AUTOMERGE_SWITCH_WRITE_MODE_LOG, RULE_VCS_WRITE_MODE)\n',
          '        mode, raw = vcs_broker.write_mode()\n'
          '        if False:\n'
-         '            LOGGER.warning("switch run refused by the write mode rule=%s", RULE_VCS_WRITE_MODE)\n'),
+         '            LOGGER.warning(AUTOMERGE_SWITCH_WRITE_MODE_LOG, RULE_VCS_WRITE_MODE)\n'),
         "test_A3_the_switch_run_stays_behind_the_dial_the_write_mode_and_the_managed_list",
         "skip the write mode on the switch route, since the route is no verb "
         "of the version-control route -- an explain-only install then closes "
@@ -1798,8 +1798,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-switch-run-ignores-the-managed-list",
         "agents/platform/scripts/credential_proxy.py",
-        ('        if not self._repository_is_permitted(repository, forge):\n',
-         '        if False:\n'),
+        ('        if not self._repository_is_permitted(repository, forge):\n'
+         '            # Refused on the managed list, or the list could not be read: the\n',
+         '        if False:\n'
+         '            # Refused on the managed list, or the list could not be read: the\n'),
         "test_A3_the_switch_run_stays_behind_the_dial_the_write_mode_and_the_managed_list",
         "leave the managed list to the credential, which asks it on a "
         "refresh -- a forge with a static token then serves a repository "

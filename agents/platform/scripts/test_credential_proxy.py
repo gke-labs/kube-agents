@@ -8960,30 +8960,25 @@ class AutomergeSwitchRouteTest(unittest.TestCase):
 
     # -- the run, its log line and its errors -----------------------------
 
-    def test_a_run_that_closed_something_writes_one_log_line(self):
+    def test_the_handler_writes_no_line_of_a_run_but_its_audit_record(self):
+        # The operation logs each close itself, right behind the close: one place logs.
         self.answer["switch"]["closed"] = [{"number": 7}, {"number": 12}]
         with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
             self.assertEqual((HTTPStatus.OK, self.answer), self._post())
-        self.assertEqual(
-            ["INFO:credential-proxy:switch run closed repository=acme/infra kind=no-pdb environment=dev state=on numbers=7,12"],
-            [line for line in logs.output if "switch run closed" in line],
-        )
-
-    def test_the_log_line_holds_a_value_of_the_request_only_through_the_sanitizer(self):
-        self.answer["switch"]["closed"] = [{"number": 7}]
-        long_name = "acme/" + "r" * 80
-        managed = frozenset({f"github:github.com/{long_name}"})
-        with mock.patch.object(credential_proxy, "managed_repositories", return_value=managed), \
-                self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            self.assertEqual(HTTPStatus.OK, self._post({**self.BODY, "repo": f"https://github.com/{long_name}"})[0])
-        self.assertIn(f"repository={credential_proxy._sanitize_for_logging(long_name)} kind=", logs.output[0])
-        self.assertNotIn(long_name, logs.output[0])
-
-    def test_a_run_that_closed_nothing_writes_no_log_line_but_its_audit_record(self):
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            self.assertEqual(HTTPStatus.OK, self._post()[0])
         self.assertEqual(1, len(logs.output), logs.output)
         self.assertTrue(hasattr(logs.records[0], credential_proxy.AUDIT_EXTRA_KEY))
+
+    def test_an_unreadable_managed_list_counts_as_a_failure_of_version_control(self):
+        path = credential_proxy.AUTOMERGE_SWITCH_PATH
+        self.assertEqual(path, credential_proxy._endpoint_label(path))
+        self.assertEqual(credential_proxy.BROKER_FAILURE_VCS_FAILED, credential_proxy._route_failure_kind(path))
+        self.assertEqual(credential_proxy.BROKER_FAILURE_VCS_FAILED, credential_proxy._broker_failure_kind(path, "502"))
+        self.assertIsNone(credential_proxy._broker_failure_kind(path, "503"))
+        with mock.patch.object(credential_proxy, "managed_repositories", side_effect=OSError("unmounted")), \
+                mock.patch.object(CredentialProxyHandler, "metrics", mock.Mock(), create=True) as metrics, \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, self._post()[0])
+        metrics.record_failure.assert_called_once_with(credential_proxy.BROKER_FAILURE_VCS_FAILED)
 
     # -- one audit record for each request --------------------------------
 
@@ -8999,6 +8994,7 @@ class AutomergeSwitchRouteTest(unittest.TestCase):
                 self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
             handler._handle_automerge_switch_post(handler.principal)
         metrics.record_vcs.assert_not_called()
+        self.warned = [line for line in logs.output if line.startswith("WARNING")]
         key = credential_proxy.AUDIT_EXTRA_KEY
         return handler.replies, [(record.getMessage(), getattr(record, key)) for record in logs.records if hasattr(record, key)]
 
@@ -9108,6 +9104,48 @@ class AutomergeSwitchRouteTest(unittest.TestCase):
                 replies, audits = self._audited(change=lambda handler: setattr(handler, "_request_slot", slot))
                 self.assertEqual([], replies)
                 self.assert_one_audit(audits, outcome)
+
+    def test_a_body_that_does_not_arrive_writes_one_failed_audit_record(self):
+        class Stalled:
+            def read(self, size):
+                raise TimeoutError("the body stalled")
+
+        replies, audits = self._audited(change=lambda handler: setattr(handler, "rfile", Stalled()))
+        self.assertEqual([], replies)
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_ERROR)
+        self.assertEqual(["WARNING:credential-proxy:switch run body not received type=TimeoutError"], self.warned)
+        self.assert_nothing_ran()
+
+    def test_a_body_of_deeply_nested_brackets_writes_one_failed_audit_record(self):
+        nested = b"[" * credential_proxy.AUTOMERGE_SWITCH_MAX_REQUEST_BYTES
+        replies, audits = self._audited(nested)
+        self.assertEqual([HTTPStatus.BAD_REQUEST], [status for status, _ in replies])
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_ERROR)
+        # Whatever depth this interpreter takes: the error of a parser that ran too deep is a 400 too.
+        with mock.patch.object(credential_proxy.json, "loads", side_effect=RecursionError("too deep")):
+            replies, audits = self._audited()
+        self.assertEqual([(HTTPStatus.BAD_REQUEST, {"error": "too deep"})], replies)
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_ERROR)
+        self.assert_nothing_ran()
+
+    def test_an_error_in_front_of_the_request_slot_still_writes_its_audit_record(self):
+        with mock.patch.object(vcs_broker, "dial_enabled", side_effect=RuntimeError("acme/infra")):
+            replies, audits = self._audited()
+        self.assertEqual([(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "switch run failed"})], replies)
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_ERROR)
+        self.assertEqual(["WARNING:credential-proxy:switch run error: RuntimeError"], self.warned)
+
+        def cannot_answer(handler):
+            def refuse(status, payload, headers=None):
+                raise BrokenPipeError("the caller is gone")
+
+            handler._json = refuse
+
+        with mock.patch.object(vcs_broker, "write_mode", side_effect=RuntimeError("acme/infra")):
+            replies, audits = self._audited(change=cannot_answer)
+        self.assertEqual([], replies)
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_ERROR)
+        self.assert_nothing_ran()
 
     def test_an_outcome_word_outside_the_vocabulary_is_recorded_as_an_error(self):
         replies, audits = self._audited(

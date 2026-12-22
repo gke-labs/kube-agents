@@ -1896,9 +1896,9 @@ BROKER_FAILURE_EXEC_TIMEOUT = "exec_timeout"
 # (BROKER_FAILURE_KIND_BY_ROUTE). On the broker's own routes a 500, 502 or
 # 504 is one and a 503 is not: that 503 is the broker's busy, contention
 # rather than failure, and the exec route's busy is already an outcome of the
-# tool counter. The one 503 of the broker's that is a fault, the
-# version-control route's unreadable managed-repository list, is recorded at
-# its site. On the relays the upstream's status passes through, so any 5xx is
+# tool counter. The one 503 of the broker's that is a fault, the unreadable
+# managed-repository list of the version-control route and of the switch
+# route, is recorded at its site. On the relays the upstream's status passes through, so any 5xx is
 # one, a 503 included: there it is the upstream saying unavailable.
 BROKER_FAILURE_EXEC_FAILED = "exec_failed"
 BROKER_FAILURE_VCS_FAILED = "vcs_failed"
@@ -2254,8 +2254,27 @@ AUTOMERGE_SWITCH_NOT_MANAGED = {
 }
 AUTOMERGE_SWITCH_GIT_FAILED = {"error": "switch run failed", "code": "GIT_FAILED"}
 AUTOMERGE_SWITCH_FAILED = {"error": "switch run failed"}
+# The answer to a body that the broker cannot read: this key, with the reason.
+AUTOMERGE_SWITCH_ERROR_KEY = "error"
+AUTOMERGE_SWITCH_SIZE_ERROR = "invalid request size"
+# Where the write-mode refusal names why the mode reads as `none`.
+AUTOMERGE_SWITCH_DETAIL_KEY = "detail"
+# The header that says how long the body is, and its value when it is absent.
+AUTOMERGE_SWITCH_LENGTH_HEADER = "Content-Length"
+AUTOMERGE_SWITCH_NO_LENGTH = "0"
 # How much of git's stderr the route's log line keeps, as the dispatch keeps.
 AUTOMERGE_SWITCH_STDERR_LOG_CHARS = 2000
+# The route's log lines. A role is named through the sanitizer, and a caller
+# with no role by AUTOMERGE_SWITCH_NO_ROLE. An error is named by its type
+# alone, and git's stderr goes through the redactor.
+AUTOMERGE_SWITCH_NO_ROLE = "none"
+AUTOMERGE_SWITCH_ROLE_LOG = "refused a switch run from role=%s"
+AUTOMERGE_SWITCH_WRITE_MODE_LOG = "switch run refused by the write mode rule=%s"
+AUTOMERGE_SWITCH_BODY_LOG = "switch run body not received type=%s"
+AUTOMERGE_SWITCH_ABANDONED_LOG = "switch run abandoned: %s"
+AUTOMERGE_SWITCH_GIT_LOG = "switch run failed rc=%s: %s"
+AUTOMERGE_SWITCH_BUSY_LOG = "command %s switch run: %s"
+AUTOMERGE_SWITCH_ERROR_LOG = "switch run error: %s"
 RULE_GIT_ARGUMENT_REFUSED = "git.argument.refused"
 RULE_GIT_WORKSPACE_LEASE = "git.workspace.lease"
 RULE_SCOPED_SA_UNMAPPED_SCOPE = "gcp.scoped-sa.unmapped-scope"
@@ -4798,6 +4817,9 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
 BROKER_FAILURE_KIND_BY_ROUTE: dict[str, str | None] = {
     "/v1/exec": BROKER_FAILURE_EXEC_FAILED,
     "/v1/vcs": BROKER_FAILURE_VCS_FAILED,
+    # The switch route's faults are the version-control route's: the forge,
+    # git, and the unreadable managed-repository list.
+    AUTOMERGE_SWITCH_PATH: BROKER_FAILURE_VCS_FAILED,
     "/v1/forge": BROKER_FAILURE_FORGE_REFRESH_FAILED,
     # The legacy name of the forge refresh route, served for one release of
     # skew: the same mint, the same kind.
@@ -27291,9 +27313,17 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         answer took: the fixed label AUTOMERGE_SWITCH_AUDIT_LABEL and the audit
         word of the outcome, never the path, the repository or a value of the
         body. The route is no verb of the version-control counter's vocabulary,
-        so it does not count there.
+        so it does not count there. An error that leaves the answer is an
+        outcome too: it is logged by its type, answered 500 where an answer
+        can still be sent, and recorded as an error.
         """
-        status = self._answer_automerge_switch(principal)
+        try:
+            status = self._answer_automerge_switch(principal)
+        except Exception as exc:  # noqa: BLE001 -- the audit record is still written
+            LOGGER.warning(AUTOMERGE_SWITCH_ERROR_LOG, type(exc).__name__)
+            with contextlib.suppress(OSError):
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, AUTOMERGE_SWITCH_FAILED)
+            status = TOOL_STATUS_ERROR
         # A word outside VCS_STATUSES is a fault of the broker's own.
         outcome = status if status in VCS_STATUSES else TOOL_STATUS_ERROR
         request_id = str(uuid.uuid4())
@@ -27312,19 +27342,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         fault, busy, abandoned, success. A body that is not the four fields is
         a refusal of the fixed operation, so it is blocked.
         """
-        role = getattr(principal, "role", "")
+        role = principal.role if principal is not None else ""
         if role != CALLER_ROLE_CHAT:
-            LOGGER.warning("refused a switch run from role=%s", _sanitize_for_logging(role or "none"))
+            LOGGER.warning(AUTOMERGE_SWITCH_ROLE_LOG, _sanitize_for_logging(role or AUTOMERGE_SWITCH_NO_ROLE))
             self._json(HTTPStatus.FORBIDDEN, AUTOMERGE_SWITCH_ROLE_REFUSAL)
             return TOOL_STATUS_BLOCKED
         try:
-            content_length = int(self.headers.get("Content-Length", "0"))
+            content_length = int(self.headers.get(AUTOMERGE_SWITCH_LENGTH_HEADER, AUTOMERGE_SWITCH_NO_LENGTH))
             if content_length <= 0 or content_length > AUTOMERGE_SWITCH_MAX_REQUEST_BYTES:
-                raise ValueError("invalid request size")
+                raise ValueError(AUTOMERGE_SWITCH_SIZE_ERROR)
             payload = json.loads(self.rfile.read(content_length))
-            repo, kind, environment, state = vcs_broker.switch_run_request(payload)
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            repo = vcs_broker.switch_run_request(payload)[0]
+        except (json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
+            # RecursionError: a body of deeply nested brackets, inside the size limit.
+            self._json(HTTPStatus.BAD_REQUEST, {AUTOMERGE_SWITCH_ERROR_KEY: str(exc)})
+            return TOOL_STATUS_ERROR
+        except OSError as exc:
+            # The body did not arrive, as in the dispatch: no answer can be sent.
+            LOGGER.warning(AUTOMERGE_SWITCH_BODY_LOG, type(exc).__name__)
             return TOOL_STATUS_ERROR
         except providers.WorkspaceError as exc:
             self._json(HTTPStatus(exc.status), _redacted_fields(exc))
@@ -27334,10 +27369,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return TOOL_STATUS_BLOCKED
         mode, raw = vcs_broker.write_mode()
         if mode == vcs_broker.WRITE_MODE_NONE:
-            LOGGER.warning("switch run refused by the write mode rule=%s", RULE_VCS_WRITE_MODE)
+            LOGGER.warning(AUTOMERGE_SWITCH_WRITE_MODE_LOG, RULE_VCS_WRITE_MODE)
             refusal = dict(AUTOMERGE_SWITCH_WRITE_MODE_REFUSAL)
             if detail := vcs_broker.write_mode_detail(raw):
-                refusal["detail"] = detail
+                refusal[AUTOMERGE_SWITCH_DETAIL_KEY] = detail
             self._json(HTTPStatus.FORBIDDEN, refusal)
             return TOOL_STATUS_BLOCKED
         if self.vcs is None:
@@ -27361,21 +27396,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         try:
             with self._request_slot(admission_class(role)):
                 admitted = True
+                # The operation logs each close itself, right behind the close.
                 answer = self.vcs.automerge_switch_run(payload)
-                closed = answer[vcs_broker.SWITCH_ANSWER_KEY][vcs_broker.SWITCH_CLOSED_KEY]
-                if closed:
-                    LOGGER.info(
-                        "switch run closed repository=%s kind=%s environment=%s state=%s numbers=%s",
-                        _sanitize_for_logging(repository),
-                        _sanitize_for_logging(kind),
-                        _sanitize_for_logging(environment),
-                        _sanitize_for_logging(state),
-                        ",".join(str(entry["number"]) for entry in closed),
-                    )
                 self._json(HTTPStatus.OK, answer)
                 return TOOL_STATUS_SUCCESS
         except CallerHungUp as exc:
-            LOGGER.info("switch run abandoned: %s", exc)
+            LOGGER.info(AUTOMERGE_SWITCH_ABANDONED_LOG, exc)
             return TOOL_STATUS_ABANDONED
         except PermissionError:
             # The credential strategy asks the managed list too, as in the dispatch.
@@ -27387,18 +27413,18 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         except subprocess.CalledProcessError as exc:
             # git's stderr can hold a credential: to the log, redacted, never to the caller.
             LOGGER.warning(
-                "switch run failed rc=%s: %s",
+                AUTOMERGE_SWITCH_GIT_LOG,
                 exc.returncode,
                 redact_credentials(str(exc.stderr or "")[:AUTOMERGE_SWITCH_STDERR_LOG_CHARS]),
             )
             self._json(HTTPStatus.BAD_GATEWAY, AUTOMERGE_SWITCH_GIT_FAILED)
             return TOOL_STATUS_ERROR
         except CommandSlotUnavailable as exc:
-            LOGGER.warning("command %s switch run: %s", _busy_phrase(exc), exc)
+            LOGGER.warning(AUTOMERGE_SWITCH_BUSY_LOG, _busy_phrase(exc), exc)
             self._busy(exc, before_admission=not admitted)
             return TOOL_STATUS_BUSY
         except Exception as exc:
-            LOGGER.warning("switch run error: %s", type(exc).__name__)
+            LOGGER.warning(AUTOMERGE_SWITCH_ERROR_LOG, type(exc).__name__)
             self._json(HTTPStatus.INTERNAL_SERVER_ERROR, AUTOMERGE_SWITCH_FAILED)
             return TOOL_STATUS_ERROR
 

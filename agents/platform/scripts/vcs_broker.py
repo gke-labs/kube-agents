@@ -224,7 +224,11 @@ AGENT_BRANCH_PREFIX = "platform-agent/"
 # proposals of the per-kind auto-merge switch of the opposite state and deletes
 # their branches. A request holds these four fields and no other. No branch
 # name and no proposal number comes from the caller.
-SWITCH_RUN_FIELD_NAMES = ("repo", "kind", "environment", "state")
+SWITCH_REPO_FIELD = "repo"
+SWITCH_KIND_FIELD = "kind"
+SWITCH_ENVIRONMENT_FIELD = "environment"
+SWITCH_STATE_FIELD = "state"
+SWITCH_RUN_FIELD_NAMES = (SWITCH_REPO_FIELD, SWITCH_KIND_FIELD, SWITCH_ENVIRONMENT_FIELD, SWITCH_STATE_FIELD)
 SWITCH_RUN_FIELDS = frozenset(SWITCH_RUN_FIELD_NAMES)
 SWITCH_STATE_ON = "on"
 SWITCH_STATE_OFF = "off"
@@ -260,10 +264,24 @@ SWITCH_RUN_LOGIN_FAILED_CODE = "FORGE_CALL_FAILED"
 # another repository, or another account opened it.
 SWITCH_SKIPPED_FORK = "fork"
 SWITCH_SKIPPED_AUTHOR = "author"
-# The keys of a switch run's answer that the route's log line reads.
+# The keys of a switch run's answer: the object, its two lists, and the keys of
+# an entry of a list. The object also names the kind, the environment and the
+# state of the request, under their field names.
 SWITCH_ANSWER_KEY = "switch"
 SWITCH_CLOSED_KEY = "closed"
 SWITCH_SKIPPED_KEY = "skipped"
+SWITCH_ENTRY_NUMBER_KEY = "number"
+SWITCH_ENTRY_URL_KEY = "url"
+SWITCH_ENTRY_BRANCH_KEY = "branch"
+SWITCH_ENTRY_BRANCH_DELETED_KEY = "branchDeleted"
+SWITCH_ENTRY_BRANCH_KEPT_KEY = "branchKept"
+SWITCH_ENTRY_REASON_KEY = "reason"
+# The log line for each close of a switch run, written right behind the close
+# and its delete attempt, so that a run that fails later still leaves a record
+# of what it closed. The line for a git failure of the delete holds git's
+# return code and nothing of its output, which can hold a credential.
+SWITCH_RUN_CLOSED_LOG = "switch run closed repo=%s number=%s branch=%s branchDeleted=%s branchKept=%s"
+SWITCH_RUN_GIT_FAILED_LOG = "switch run kept a branch, git failed on its delete rc=%s repo=%s number=%s"
 # The branches of a built-in schedule's unattended writes
 # (docs/designs/unattended-write-permit.md, rows 7 and 13):
 # `platform-agent/schedule/<stream>/...`. This name and every name below it are
@@ -3822,7 +3840,9 @@ class VcsBroker:
         has no code. For a git failure it names SWITCH_BRANCH_KEPT_GIT_FAILED,
         and the log gets git's return code and nothing of its output. A branch
         that was already gone has `branchDeleted` false and no `branchKept`. A
-        close that fails is raised.
+        close that fails is raised. Each close is logged right behind its
+        delete attempt, so a run that fails later leaves a record of what it
+        closed.
 
         A forge that cannot list or close proposals is refused before a write,
         and so is a list of open proposals that is longer than
@@ -3848,18 +3868,19 @@ class VcsBroker:
         ours: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         # Each proposal is judged before the first write, so a login lookup
-        # that fails closes nothing.
+        # that fails closes nothing. The lookup is made one time for a run.
+        login = functools.cache(lambda: self._viewer(bound))
         for item in pending:
-            reason = self._switch_proposal_not_ours(bound, item)
+            reason = self._switch_proposal_not_ours(bound, item, login)
             if reason is None:
                 ours.append(item)
                 continue
             skipped.append(
                 {
-                    "number": item["number"],
-                    "url": str(item.get("url") or ""),
-                    "branch": str(item["source"]),
-                    "reason": reason,
+                    SWITCH_ENTRY_NUMBER_KEY: item["number"],
+                    SWITCH_ENTRY_URL_KEY: str(item.get("url") or ""),
+                    SWITCH_ENTRY_BRANCH_KEY: str(item["source"]),
+                    SWITCH_ENTRY_REASON_KEY: reason,
                 }
             )
         closed: list[dict[str, Any]] = []
@@ -3867,33 +3888,36 @@ class VcsBroker:
             number, branch = item["number"], str(item["source"])
             self.proposal_close({"repository": repo, "number": number})
             entry: dict[str, Any] = {
-                "number": number,
-                "url": str(item.get("url") or ""),
-                "branch": branch,
-                "branchDeleted": False,
+                SWITCH_ENTRY_NUMBER_KEY: number,
+                SWITCH_ENTRY_URL_KEY: str(item.get("url") or ""),
+                SWITCH_ENTRY_BRANCH_KEY: branch,
+                SWITCH_ENTRY_BRANCH_DELETED_KEY: False,
             }
             try:
                 deleted = self.branch_delete(
                     {"repository": repo, "branch": branch, "revision": str(item.get("sourceRevision") or "")}
                 )
-                entry["branchDeleted"] = bool(deleted["branch"]["deleted"])
+                entry[SWITCH_ENTRY_BRANCH_DELETED_KEY] = bool(deleted["branch"]["deleted"])
             except WorkspaceError as kept:
-                entry["branchKept"] = str(kept.fields.get("code") or kept.status)
+                entry[SWITCH_ENTRY_BRANCH_KEPT_KEY] = str(kept.fields.get("code") or kept.status)
             except subprocess.CalledProcessError as failed:
                 # git's stderr can hold a credential, and this module has no
                 # redactor for it: the return code alone goes to the log.
-                LOGGER.warning(
-                    "switch run kept a branch, git failed on its delete rc=%s repo=%s number=%s",
-                    failed.returncode, bound.repo, number,
-                )
-                entry["branchKept"] = SWITCH_BRANCH_KEPT_GIT_FAILED
+                LOGGER.warning(SWITCH_RUN_GIT_FAILED_LOG, failed.returncode, bound.repo, number)
+                entry[SWITCH_ENTRY_BRANCH_KEPT_KEY] = SWITCH_BRANCH_KEPT_GIT_FAILED
+            # At once, not after the run: a later close that fails is raised,
+            # and this line is then the record of what the run closed.
+            LOGGER.info(
+                SWITCH_RUN_CLOSED_LOG, bound.repo, number, branch,
+                entry[SWITCH_ENTRY_BRANCH_DELETED_KEY], entry.get(SWITCH_ENTRY_BRANCH_KEPT_KEY, ""),
+            )
             closed.append(entry)
         return bound.stamp(
             {
                 SWITCH_ANSWER_KEY: {
-                    "state": state,
-                    "kind": kind,
-                    "environment": environment,
+                    SWITCH_STATE_FIELD: state,
+                    SWITCH_KIND_FIELD: kind,
+                    SWITCH_ENVIRONMENT_FIELD: environment,
                     SWITCH_CLOSED_KEY: closed,
                     SWITCH_SKIPPED_KEY: skipped,
                 }
@@ -3904,16 +3928,20 @@ class VcsBroker:
         """Every open proposal of the repository, read page by page, or a refusal.
 
         The list is whole when a page says that it is the last. A list that is
-        still not whole after SWITCH_RUN_MAX_PAGES pages is refused.
+        still not whole after SWITCH_RUN_MAX_PAGES pages is refused. The list
+        of the forge can move between two pages: a proposal that is read two
+        times is kept one time, and a proposal that the walk misses stays open
+        until a later run finds it.
         """
-        found: list[dict[str, Any]] = []
+        found: dict[Any, dict[str, Any]] = {}
         for page in range(1, SWITCH_RUN_MAX_PAGES + 1):
             answer = bound.forge.proposal_list(
                 bound.api, bound.repo, {"state": OPEN_PROPOSAL_STATE, "limit": MAX_PAGE_SIZE, "page": page}
             )
-            found.extend(answer.get("proposals") or [])
+            for item in answer.get("proposals") or []:
+                found.setdefault(item.get("number"), item)
             if not answer.get("truncated"):
-                return found
+                return list(found.values())
         raise WorkspaceError(
             f"{bound.repo} has more than {SWITCH_RUN_MAX_PAGES * MAX_PAGE_SIZE} open proposals, "
             "so the pending switch proposals cannot be established and none is closed.",
@@ -3921,19 +3949,22 @@ class VcsBroker:
             code=SWITCH_RUN_LIST_INCOMPLETE_CODE,
         )
 
-    def _switch_proposal_not_ours(self, bound: Binding, proposal: Mapping[str, Any]) -> str | None:
+    def _switch_proposal_not_ours(
+        self, bound: Binding, proposal: Mapping[str, Any], login: Callable[[], str]
+    ) -> str | None:
         """Why a switch run leaves `proposal` open, or None when it is the install's own.
 
         The bar that `_refuse_a_carrier_not_ours` holds a delete to. The
         proposal is from this repository and not from a fork. When the
         credential can name itself, the proposal is also by that login. An
         empty login leaves the same-repository rule as the bar. A login lookup
-        that failed is raised.
+        that failed is raised. `login` is the run's lookup of the credential's
+        login, asked only for a proposal of this repository.
         """
         if str(proposal.get("sourceRepo") or "").casefold() != bound.repo.casefold():
             return SWITCH_SKIPPED_FORK
         try:
-            viewer = self._viewer(bound)
+            viewer = login()
         except IdentityUnknown:
             raise
         except WorkspaceError as failed:

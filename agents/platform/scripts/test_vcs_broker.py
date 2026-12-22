@@ -2562,6 +2562,12 @@ class SwitchBranchFormTest(unittest.TestCase):
         self.assertTrue(vcs_broker.is_switch_branch(made, "on", SWITCH_KIND, "dev"))
         self.assertTrue(vcs_broker.is_switch_branch(switch_branch("off"), "off", SWITCH_KIND, "dev"))
 
+    def test_no_known_kind_is_another_known_kind_with_a_hyphen_and_more_text(self):
+        # The name holds `<kind>-<environment>`. With a kind `a` and a kind `a-b`, the
+        # name for `a` and the environment `b-c` is also the name for `a-b` and `c`.
+        kinds = sorted(automation_rules.KNOWN_FIX_TYPES)
+        self.assertEqual([], [(short, long) for short in kinds for long in kinds if long.startswith(short + "-")])
+
     def test_a_branch_of_dev_eu_is_no_branch_of_dev(self):
         self.assertFalse(vcs_broker.is_switch_branch(switch_branch("on", "dev-eu"), "on", SWITCH_KIND, "dev"))
         self.assertTrue(vcs_broker.is_switch_branch(switch_branch("on", "dev-eu"), "on", SWITCH_KIND, "dev-eu"))
@@ -2786,6 +2792,59 @@ class SwitchRunTest(SwitchRunCase):
             for word in (leaked, "x-access-token", "forge.example", "unable to access"):
                 self.assertNotIn(word, text)
 
+    def test_each_close_is_logged_at_once_so_a_run_that_fails_later_leaves_its_record(self):
+        first, second = switch_branch("off", stamp="20261111000001"), switch_branch("off", stamp="20261111000002")
+        self.pending(first, 5)
+        self.pending(second, 12)
+        close = self.forge.proposal_close
+
+        def second_fails(api, repo, payload):
+            if payload.get("number") == 12:
+                raise WorkspaceError("the forge answered 502", status=502, code="FORGE_CALL_FAILED")
+            return close(api, repo, payload)
+
+        self.forge.proposal_close = second_fails
+        with self.assertLogs(vcs_broker.LOGGER, level="INFO") as logs:
+            self.assertEqual(502, self.refused().status)
+        self.assertEqual(
+            [f"INFO:credential-proxy.vcs:switch run closed repo=acme/infra number=5 branch={first} branchDeleted=True branchKept="],
+            logs.output,
+        )
+        self.assertEqual([("proposal-close", 5), ("push", f":refs/heads/{first}")], self.forge.writes)
+
+    def test_the_line_of_a_close_names_the_code_of_a_kept_branch(self):
+        branch = switch_branch("off")
+        self.pending(branch, 7)
+        self.push_branch(branch, "moved after the listing\n")
+        with self.assertLogs(vcs_broker.LOGGER, level="INFO") as logs:
+            self.run_switch()
+        self.assertEqual(
+            [f"INFO:credential-proxy.vcs:switch run closed repo=acme/infra number=7 branch={branch} branchDeleted=False branchKept=BRANCH_MOVED"],
+            logs.output,
+        )
+
+    def test_a_proposal_that_two_pages_list_is_closed_one_time(self):
+        branch = switch_branch("off")
+        self.pending(branch, 7)
+        listed = self.forge.proposal_list
+
+        def moving(api, repo, payload):
+            if payload.get("source") is not None or payload.get("target") is not None:
+                return listed(api, repo, payload)
+            item = dict(self.forge.history[branch][0])
+            self.forge.listed.append(dict(payload))
+            if item["state"] != "open":
+                return {"proposals": [], "truncated": False}
+            filler = {"number": 900, "state": "open", "source": "feature/filler", "sourceRepo": "acme/infra"}
+            # The list moved between the two pages: the second page repeats an item of the first.
+            return {"proposals": [filler, item], "truncated": payload["page"] == 1}
+
+        self.forge.proposal_list = moving
+        answer = self.run_switch()
+        self.assertEqual([1, 2], [asked["page"] for asked in self.forge.listed if "page" in asked])
+        self.assertEqual([7], [entry["number"] for entry in answer["closed"]])
+        self.assertEqual([("proposal-close", 7), ("push", f":refs/heads/{branch}")], self.forge.writes)
+
     def test_a_close_that_fails_is_raised_and_no_branch_is_deleted(self):
         branch = switch_branch("off")
         self.pending(branch, 7)
@@ -2885,6 +2944,30 @@ class SwitchRunOwnershipBarTest(SwitchRunCase):
                 self.assertIn("nothing was closed", str(refusal))
                 self.assertEqual([], self.forge.writes)
         self.assertTrue(self.exists(switch_branch("off")))
+
+    def test_a_run_asks_for_the_login_one_time_and_only_for_a_proposal_of_this_repository(self):
+        class Counting(SelfAware):
+            asked = 0
+
+            def whoami(self) -> str:
+                Counting.asked += 1
+                return self.login
+
+        self.broker._transport = lambda _forge, _repo: Counting("kube-agents[bot]")
+        for number in (1, 2, 3):
+            self.pending(switch_branch("off", stamp=f"2026111100000{number}"), number, source_repo="stranger/infra")
+        self.assertEqual([1, 2, 3], [entry["number"] for entry in self.run_switch()["skipped"]])
+        self.assertEqual(0, Counting.asked, "a run whose proposals are all from forks asked for the login")
+        for number in (4, 5, 6):
+            self.pending(switch_branch("off", stamp=f"2026111100000{number}"), number, author="a-maintainer")
+        # Another account's, so that the run closes nothing: a delete asks for the login itself.
+        answer = self.run_switch()
+        self.assertEqual(([], []), (answer["closed"], self.forge.writes))
+        self.assertEqual(
+            [(4, vcs_broker.SWITCH_SKIPPED_AUTHOR), (5, vcs_broker.SWITCH_SKIPPED_AUTHOR), (6, vcs_broker.SWITCH_SKIPPED_AUTHOR)],
+            [(entry["number"], entry["reason"]) for entry in answer["skipped"] if entry["number"] > 3],
+        )
+        self.assertEqual(1, Counting.asked, "three proposals of this repository made more than one login lookup")
 
     def test_a_forge_that_must_name_itself_and_cannot_is_refused_with_its_own_code(self):
         self.pending(switch_branch("off"), 7)
