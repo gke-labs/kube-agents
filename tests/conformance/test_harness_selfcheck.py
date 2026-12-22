@@ -552,9 +552,6 @@ class EveryAssertionHasBeenAttacked(unittest.TestCase):
             )
 
 
-if __name__ == "__main__":  # pragma: no cover
-    unittest.main()
-
 
 # The invariant table (invariants.md) is unpadded, one row per line and sorted,
 # so a pull request that adds a row touches one line, and two that add rows
@@ -584,11 +581,23 @@ def invariant_row_key(line: str) -> tuple:
     return (letter, int(number), cells[3], cells[1])
 
 
-def _defined_test_names() -> set[str]:
-    names: set[str] = set()
+def _defined_tests() -> tuple[set[str], set[str]]:
+    """The suite's test functions (test_*) and its classes, by name."""
+    functions: set[str] = set()
+    classes: set[str] = set()
     for path in Path(__file__).resolve().parent.rglob("*.py"):
-        names.update(re.findall(r"^\s*(?:def|class)\s+(\w+)", path.read_text(), re.MULTILINE))
-    return names
+        text = path.read_text()
+        functions.update(re.findall(r"^\s*def\s+(test_\w+)", text, re.MULTILINE))
+        classes.update(re.findall(r"^\s*class\s+(\w+)", text, re.MULTILINE))
+    return functions, classes
+
+
+def _names_a_test(cited: str, functions: set[str], classes: set[str]) -> bool:
+    """A test function, a class, or a class cited by a prefix that ends at a
+    word: `Scenario1` names Scenario1AuthorizedUser…, never Scenario10…."""
+    if cited in functions or cited in classes:
+        return True
+    return any(c.startswith(cited) and c[len(cited)].isupper() for c in classes if len(c) > len(cited))
 
 
 class TheInvariantTableMergesCleanly(unittest.TestCase):
@@ -611,6 +620,14 @@ class TheInvariantTableMergesCleanly(unittest.TestCase):
         self.assertEqual(rows, sorted(rows, key=invariant_row_key),
                          "invariants.md must stay sorted by invariant, then test: put a new row at its sorted spot")
 
+    def test_no_row_repeats(self) -> None:
+        """A union merge of two edits to one row keeps both versions, whatever its Test cell holds."""
+        rows = _invariant_rows()
+        self.assertEqual(len(rows), len(set(rows)), "a row appears twice")
+        pairs = [tuple(_invariant_cells(line)[:2]) for line in rows]
+        repeated = sorted({p for p in pairs if pairs.count(p) > 1})
+        self.assertEqual(repeated, [], f"an invariant's assertion has more than one row: {repeated}")
+
     def test_no_test_is_cited_twice(self) -> None:
         seen: dict[str, str] = {}
         for line in _invariant_rows():
@@ -619,14 +636,18 @@ class TheInvariantTableMergesCleanly(unittest.TestCase):
                 seen[name] = line
 
     def test_every_cited_test_exists(self) -> None:
-        names = _defined_test_names()
+        functions, classes = _defined_tests()
         for line in _invariant_rows():
             for cited in re.findall(r"`([A-Za-z_]\w*)`", _invariant_cells(line)[3]):
-                # A class cited by its prefix (`Scenario1` for Scenario1AuthorizedUser…) counts.
-                self.assertTrue(cited in names or any(n.startswith(cited) for n in names if n[:1].isupper()),
-                                f"{cited} is cited in invariants.md and defined in no conformance test")
+                self.assertTrue(_names_a_test(cited, functions, classes),
+                                f"{cited} is cited in invariants.md and names no conformance test")
 
     def test_the_readme_carries_no_table_rows(self) -> None:
         readme = (Path(__file__).resolve().parent / "README.md").read_text()
-        rows = [line for line in readme.splitlines() if _INVARIANT_ROW_RE.match(line)]
+        # Loosely, so a row in the old padded form (`| C1  |`) is caught too.
+        rows = [line for line in readme.splitlines() if re.match(r"^\|\s*[A-D]\d+\s*\|", line)]
         self.assertEqual(rows, [], "invariant rows belong in invariants.md, not the README")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

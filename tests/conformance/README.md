@@ -53,15 +53,15 @@ Three invariants are bucket 3 _outright_ — D3, D5 and D6 have no mechanism to
 test the invariant itself. Each has a class whose docstring says `BUCKET 3`,
 why, and what would make it bucket 1, and `test_harness_selfcheck.py` fails if
 an invariant has neither a test nor such a docstring. The bucket-1 tests the
-table shows under D5 and D6 pin the _reason_ — that the docstring still
+table in [invariants.md](invariants.md) shows under D5 and D6 pin the _reason_ — that the docstring still
 stands, and that the nearest thing to a kill switch is still not one — not
 the invariant.
 
-The other nine bucket-3 entries in the table below are _aspects_ of an
+The other nine bucket-3 entries in [invariants.md](invariants.md) are _aspects_ of an
 invariant that also has bucket-1 tests — A2's staleness bound, B4's deploy
 credential scoping, D1's read scoping and so on. Nothing in code guards those
 reasons, because the invariant they belong to is already covered and the
-self-check cannot tell a partial answer from a complete one. The table is
+self-check cannot tell a partial answer from a complete one. That table is
 their only record. That is a real weakness and it is the first thing to fix if
 this suite is ever used as a coverage claim rather than as a coverage map.
 
@@ -139,7 +139,7 @@ currently fails.
 > **The cited documents are not in this repository.** > `04_major_requirements.md`, `slice-2a/`, `slice-2b/findings.md`,
 > `overnight-b/findings.md` and `round_2/` live in a separate working
 > repository that is not published, so those citations do not resolve for a
-> reader here. The table below is the vendored summary: it states each
+> reader here. The table in [invariants.md](invariants.md) is the vendored summary: it states each
 > invariant's assertion in full, so nothing in the suite depends on being able
 > to open the source document.
 > A citation identifies _where a finding was first written down_, so that the
