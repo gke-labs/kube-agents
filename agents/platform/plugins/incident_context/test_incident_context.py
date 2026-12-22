@@ -522,6 +522,16 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
         self.assertIn(self.MARK, result["text"])
         self.assertIn("<untrusted_report>", result["text"])
 
+    def test_an_apply_under_a_gateway_triage_report_with_options_is_recorded_and_spliced(self):
+        result, post = self.reply("apply Option A", self.OFFERS, "a2a-triage", platform="slack")
+        post.assert_called_once_with(ic.APPLY_PATH, {"chat_id": "C1", "thread_id": "T1"})
+        self.assertIn(self.MARK, result["text"])
+
+    def test_a_hook_from_before_a2a_triage_acts_on_no_such_report(self):
+        # Rolled back to a release whose list is the notifier's alone.
+        with patch.object(ic, "APPLY_SOURCES", frozenset({TRIAGE})):
+            self.assert_refused(*self.reply("apply", self.OFFERS, "a2a-triage", platform="slack"))
+
     def test_an_apply_under_a_kanban_triage_report_with_no_options_is_refused(self):
         report = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- Wait for the rollout.\n"
         self.assert_refused(*self.reply("apply", report, TRIAGE, platform="slack"))

@@ -11123,11 +11123,14 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
 _INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
 
 # The incident sources whose reports an `apply` acts on (POST
-# /v1/incidents/apply): the kanban notifier's rows (kanban_notifier.INCIDENT_SOURCE).
+# /v1/incidents/apply): the kanban notifier's rows (kanban_notifier.INCIDENT_SOURCE),
+# and the A2A gateway's triage reports posted into an alert's thread
+# (a2a-triage), which the gateway keeps only for a completed run whose report
+# offers options, first one kept (a2a/lib/triageincident.go).
 # A source is added here, in incident_context.APPLY_SOURCES and in the A2A
 # gateway's incidentApplySources (a2a/lib/incidentoffers.go) together;
 # TestIncidentApplySourcesMatchThePythonCopies holds the three in step.
-INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage"})
+INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage", "a2a-triage"})
 
 # The source the cron relay's in-process write names its rows with
 # (_store_incident_report). Not on INCIDENT_APPLY_SOURCES.
@@ -11184,7 +11187,8 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     rows.
 
     One exception to first-write-wins: a write under a source on
-    INCIDENT_APPLY_SOURCES (the kanban notifier's ``kanban-triage``) takes
+    INCIDENT_APPLY_SOURCES (the kanban notifier's ``kanban-triage``, the A2A
+    gateway's ``a2a-triage``, which the hermes-bridge sends without replace) takes
     over a row whose source is '' (a row from before the column or from
     before the notifier and the relay named their rows, or a
     ``send_notification`` post that landed first), replacing its

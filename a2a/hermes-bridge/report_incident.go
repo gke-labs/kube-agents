@@ -155,6 +155,12 @@ func (b *Bridge) keepIncident(data []byte) error {
 		}
 		source = keep.Source
 	}
+	// A triage report is acted on by an apply (lib.IncidentApplySources), so
+	// it is checked here as the gateway checks it before asking: a gateway
+	// from before that check can't store a report that offers nothing.
+	if source == lib.IncidentSourceTriage && !lib.ActionableReport(keep.Report) {
+		return fmt.Errorf("a report kept under %s must offer options; this one offers none", source)
+	}
 	return b.storeIncident(addr, keep.Report, source)
 }
 
@@ -245,10 +251,14 @@ func readHomeFile(path string) string {
 	return strings.TrimSpace(string(raw))
 }
 
-// incidentStoreBody is POST /v1/incidents' request. Replace is always set,
-// with this writer's source: a schedule posts every report of its UTC day
-// into one thread, and a reply there is answered with the newest, aged from
-// when it was stored. session-kv replaces only a row this source wrote.
+// incidentStoreBody is POST /v1/incidents' request. Replace is set, with
+// this writer's source, for every source but lib.IncidentSourceTriage: a
+// schedule posts every report of its UTC day into one thread, and a reply
+// there is answered with the newest, aged from when it was stored.
+// session-kv replaces only a row this source wrote. A triage report is
+// written without it, so the thread keeps its first, as the kanban
+// notifier's do: the report an apply under the alert acts on can't be
+// swapped for a later one.
 type incidentStoreBody struct {
 	ChatID   string `json:"chat_id"`
 	ThreadID string `json:"thread_id"`
@@ -258,9 +268,11 @@ type incidentStoreBody struct {
 }
 
 // storeIncident writes report at addr with session-kv's POST /v1/incidents,
-// replacing the thread's earlier report when source wrote it.
+// replacing the thread's earlier report when source wrote it, except under
+// lib.IncidentSourceTriage (incidentStoreBody).
 func (b *Bridge) storeIncident(addr incidentAddress, report, source string) error {
-	body, err := json.Marshal(incidentStoreBody{ChatID: addr.chatID, ThreadID: addr.threadID, Report: report, Replace: true, Source: source})
+	replace := source != lib.IncidentSourceTriage
+	body, err := json.Marshal(incidentStoreBody{ChatID: addr.chatID, ThreadID: addr.threadID, Report: report, Replace: replace, Source: source})
 	if err != nil {
 		return err
 	}

@@ -118,6 +118,8 @@ func TestIncidentOffersFix(t *testing.T) {
 	}{
 		{IncidentSourceKanbanTriage, offers, true},
 		{IncidentSourceKanbanTriage, none, false},
+		{IncidentSourceTriage, offers, true},
+		{IncidentSourceTriage, none, false},
 		{"", offers, false},
 		{IncidentSourceSchedule, offers, false},
 		{IncidentSourceAlert, offers, false},

@@ -3,11 +3,12 @@
     python3 -m unittest discover -s agents/platform/scripts -p 'test_incident_writers.py'
 
 An `apply` acts only on rows whose source is on
-session_kv_server.INCIDENT_APPLY_SOURCES (today the kanban notifier's
-``kanban-triage``). This module lists every place in the agent images' Python
-that writes the table, so a new writer fails here and its source is decided on
-purpose, and checks that ``kanban-triage`` is written by the notifier alone.
-The A2A gateway's writer is Go and has its own test
+session_kv_server.INCIDENT_APPLY_SOURCES (the kanban notifier's
+``kanban-triage`` and the A2A gateway's ``a2a-triage``). This module lists
+every place in the agent images' Python that writes the table, so a new writer
+fails here and its source is decided on purpose, and checks that
+``kanban-triage`` is written by the notifier alone and that no Python writer
+names ``a2a-triage``. The A2A gateway's writer is Go and has its own test
 (a2a/hermes-bridge/report_incident_test.go).
 """
 
@@ -92,6 +93,13 @@ _REFERENCED = {name for _, _, name in EXPECTED_REFERENCES}
 KANBAN_TRIAGE_FILES = {
     "deploy/docker/patches/kanban_notifier.py",
     "deploy/docker/patches/kanban_chat_notify.py",
+    "agents/platform/scripts/session_kv_server.py",
+    "agents/platform/plugins/incident_context/__init__.py",
+}
+
+# The files that may hold the literal a2a-triage: the two Python copies of the
+# apply sources. Only the A2A gateway writes it, through the hermes-bridge.
+A2A_TRIAGE_FILES = {
     "agents/platform/scripts/session_kv_server.py",
     "agents/platform/plugins/incident_context/__init__.py",
 }
@@ -216,7 +224,11 @@ class IncidentWritersTest(unittest.TestCase):
         holders = {rel for rel, path in _sources() if "kanban-triage" in path.read_text(encoding="utf-8")}
         self.assertEqual(holders, KANBAN_TRIAGE_FILES)
 
-    def test_only_the_notifiers_source_is_on_the_apply_list(self):
+    def test_a2a_triage_is_named_only_by_the_apply_lists(self):
+        holders = {rel for rel, path in _sources() if "a2a-triage" in path.read_text(encoding="utf-8")}
+        self.assertEqual(holders, A2A_TRIAGE_FILES)
+
+    def test_the_apply_list_is_the_notifiers_source_and_the_gateways_triage(self):
         sys.path.append(str(_REPO_ROOT / "deploy" / "docker" / "patches"))
         import importlib.util
 
@@ -225,7 +237,7 @@ class IncidentWritersTest(unittest.TestCase):
         )
         notifier = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(notifier)
-        self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({notifier.INCIDENT_SOURCE}))
+        self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({notifier.INCIDENT_SOURCE, "a2a-triage"}))
 
     def test_the_relays_rows_are_named_cron_relay(self):
         session_kv_server.init_db()
