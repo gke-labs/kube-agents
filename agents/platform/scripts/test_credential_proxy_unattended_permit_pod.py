@@ -151,6 +151,20 @@ class UnattendedPermitLivePodTest(unittest.TestCase):
         self.assertEqual(HTTPStatus.FORBIDDEN, status, log)
         self.assertIn("this broker binds no pod", log)
 
+    def test_a_confirm_minted_credential_on_a_running_pod_is_accepted(self):
+        """A person's confirm mints vcs:proposal-create today, so a false refusal
+        here would break console confirms: while its pod runs, every request
+        passes the live-pod check and reaches the executor, the cached request
+        included, each with a pod read of its own."""
+        self.assertIn(task_credential.PERMIT_VCS_PROPOSAL_CREATE, PROPOSAL_PERMIT["claims"]["permits"])
+        for attempt in range(3):
+            with self.subTest(attempt=attempt):
+                calls, reads = len(self.executor.calls), len(self.api.requests)
+                status, log = self.call(self.pod(), PROPOSAL_PERMIT)
+                self.assertEqual(HTTPStatus.OK, status, log)
+                self.assertEqual(calls + 1, len(self.executor.calls), "an admitted request didn't reach the executor")
+                self.assertGreater(len(self.api.requests), reads, "the permit's own pod read didn't happen")
+
     def test_a_running_pod_admits_the_permit_with_a_read_of_its_own(self):
         reads = self.warm()
         self.assertEqual(2, reads, "the binding's read, then the permit's own")
