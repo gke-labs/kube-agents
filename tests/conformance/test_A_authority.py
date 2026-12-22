@@ -4152,17 +4152,17 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # I-145: a report credential also reaches the seven read verbs a
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
-        # it. The table lists the compliance audit, the AI security audit and
-        # the security-patch audit, each on the fleet-audit profile, and
-        # nothing else. Driven
+        # it. The table lists the compliance audit, the AI security audit, the
+        # security-patch audit and the stockout audit, each on the fleet-audit
+        # profile, and nothing else. Driven
         # through _admit_task with a gate that admits a stand-in: first the
         # table as shipped, then one schedule listed for the test.
         cp = h.credential_proxy
         self.assertEqual(
             {"compliance-audit": "fleet-audit", "ai-security-audit": "fleet-audit",
-             "security-patch-orchestrator": "fleet-audit"},
+             "security-patch-orchestrator": "fleet-audit", "stockout-prevention": "fleet-audit"},
             dict(cp.REPORT_VCS_READ_SCHEDULES),
-            "the table names the compliance, AI security and security-patch audits, "
+            "the table names the compliance, AI security, security-patch and stockout audits, "
             "each on the fleet-audit profile, and nothing else",
         )
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
@@ -4215,12 +4215,13 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertIn(("POST", "/v1/vcs/publish"), refused)
         # As shipped: each listed audit's built-in run (the compliance audit,
         # the AI security audit, and the security-patch audit, keyed on its Hermes job's name,
-        # security-patch-orchestrator, which its built-in row will carry)
+        # security-patch-orchestrator, which its built-in row will carry, and
+        # the stockout audit, stockout-prevention, whose row a later release adds)
         # reaches the reads on the
         # fleet-audit profile, and no write, exec or relay. Its canary,
         # another schedule, and the audit on another profile get no
         # version-control read verb.
-        for stream in ("compliance-audit", "ai-security-audit", "security-patch-orchestrator"):
+        for stream in ("compliance-audit", "ai-security-audit", "security-patch-orchestrator", "stockout-prevention"):
             audit = dict(name=f"schedule/{stream}", origin="builtin", stream=stream)
             listed = tick(trigger=audit, profile="fleet-audit")
             for method, path in reads + [("GET", f"/v1/audit-reports/{stream}/no_forge%2Flocal/latest")]:
