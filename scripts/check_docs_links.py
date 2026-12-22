@@ -81,9 +81,9 @@ Scope is deliberately narrow and offline:
   document linked only from documents no reader
   reaches is as unreachable as one linked from nowhere, and is reported the
   same way. The documents that were unreachable when the rule arrived are
-  named in ``UNLINKED_ALLOWLIST``; the list only shrinks -- an entry that
-  becomes reachable, becomes exempt by shape, or is deleted fails the check
-  until it is dropped.
+  named in ``UNLINKED_ALLOWLIST`` (currently empty); the list only shrinks --
+  an entry that becomes reachable, becomes exempt by shape, or is deleted
+  fails the check until it is dropped.
 
 Standard library only, so it runs in CI and in a bare clone.
 
@@ -368,6 +368,7 @@ LINK_EXEMPT_FAMILY_GLOBS = (
     # Persona fixtures and adapter goldens: test inputs and outputs a test reads, named
     # as a harness names them (CLAUDE.md, SKILL.md); a reader reaches the package README.
     "a2a/lib/persona/testdata/example/**",
+    "agents/chat/*.md",
     "agents/chat/defaults/onboarding/*.md",
     "agents/cluster/*.md",
     "agents/cluster/skills/*/SKILL.md",
@@ -392,15 +393,9 @@ GLOB_DOUBLE_STAR_RE = r"(?:(?!\.)[^/]*/)*(?!\.)[^/]*"
 # Documents no reader reached when the rule arrived. Each stays here until it
 # is linked from the page that owns its topic or deleted; the check fails on
 # an entry that is either, or that a shape now exempts, so the list can only
-# shrink. Do not add to it: a new document is linked from where its readers
-# start.
-UNLINKED_ALLOWLIST = frozenset(
-    {
-        "a2a/persona/platform/skills/a2a-topics/SKILL.md",
-        "agents/chat/AGENTS.md",
-        "docs/designs/fleet-anomaly-detection-checks.md",
-    }
-)
+# shrink. The list is now empty; do not add to it: a new document is linked
+# from where its readers start.
+UNLINKED_ALLOWLIST: frozenset[str] = frozenset()
 
 # This script names the allowlist's paths as literals, which the citation scan
 # above reads as citations. They are the list, not a reader's path to the
