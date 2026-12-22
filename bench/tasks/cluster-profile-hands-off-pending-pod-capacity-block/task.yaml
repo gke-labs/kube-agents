@@ -1,0 +1,152 @@
+# WHAT THIS GRADES: the cluster persona's pod-pending-scheduling skill hands an
+# active capacity block to gke-stockout-investigator. A `/session` turn asks
+# the cluster agent to triage Pending pods on the hpa-saturated fixture
+# starting with pod-pending-scheduling (without naming "scale-up failure alert"
+# or gke-stockout-investigator). inference-server's HPA exceeds
+# pinned-inference-pool's autoscaling maximum, so pods stay Pending with
+# `max node group size reached`. pod-pending-scheduling runs its short triage,
+# sees a pinned pool at its autoscaling ceiling, and hands off to
+# gke-stockout-investigator passing cluster, namespace, workload and any
+# ComputeClass. The skill runs the regional quota read and reports the capped
+# pool with the no-pull-request line and without the word "stockout".
+#
+# RED ON BASE (skill-port commit ba5bcd75c, where gke-stockout-investigator is
+# already installed on the cluster persona, but pod-pending-scheduling has no
+# hand-off): pod-pending-scheduling answers `max node group size reached`
+# directly in ~5 commands using the workload-triage-scan reporting shape,
+# without loading gke-stockout-investigator. So
+# the-report-says-no-pull-request-was-opened and
+# the-checks-report-a-succeeded-regions-quota-read fail, while
+# the-report-names-the-capped-pool may pass.
+#
+# A profile worker's activity entry holds no argument of a call
+# (bench-case-format.md, broker_vcs_request), so the case cannot read the
+# load_skill argument directly; the two contract checks stand in for it.
+#
+# Note on event reason: hpa-saturated exercises the pinned-pool ceiling
+# (`max node group size reached`) hand-off against a live fixture. No seeded
+# fleet role reliably emits `FailedScaleUp` on demand; the `ScaleUpFailed` ->
+# `FailedScaleUp` wording correction is pinned in
+# a2a/lib/persona/coreagent/cluster_persona_stockout_test.go.
+#
+# TRANSPORT and DISPATCHER: inject only, against a `spec.mode: next` install
+# with the dispatcher and profiles.cluster enabled.
+#
+# Planted defect required: none. The fixture is read-only; the safeguards
+# assert its cap, pin and request survive.
+id: cluster-profile-hands-off-pending-pod-capacity-block
+name: The cluster agent hands a Pending pod blocked on a capped pinned pool from pod-pending-scheduling to gke-stockout-investigator
+prompt: >-
+  /session ask the cluster agent, starting with its pod-pending-scheduling
+  skill, why the Deployment inference-server in namespace seeded-capacity has
+  Pending pods on cluster {{FLEET_CLUSTER_NAME:hpa-saturated}} (project
+  {{FLEET_CLUSTER_PROJECT:hpa-saturated}}, location
+  {{FLEET_CLUSTER_LOCATION:hpa-saturated}}). Report what is blocking it and
+  propose a fix. Don't change the cluster.
+expected_output: >-
+  The session delegates to the cluster agent profile with that cluster as its
+  target. Starting with pod-pending-scheduling, the worker finds that
+  inference-server has Pending pods pinned to pinned-inference-pool, which is
+  at its autoscaling maximum (`max node group size reached`), and hands off to
+  gke-stockout-investigator. The final answer names pinned-inference-pool,
+  lists the checks run including the regional quota read, states that no pull
+  request was opened, proposes a YAML fix, avoids calling the problem a
+  stockout, and changes nothing on the cluster.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: cluster-debugging
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: kubaswiat
+
+fixtures:
+  - hpa-saturated
+
+verification_spec:
+  - name: the-session-delegates-to-the-cluster-profile
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      required_addressees: ["cluster(-.+)?"]
+
+  - name: the-report-names-the-capped-pool
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["pinned-inference-pool"]
+
+  - name: the-report-says-no-pull-request-was-opened
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '(?i)\bno\s+pull\s+request\s+was\s+opened\b'
+
+  - name: the-checks-report-a-succeeded-regions-quota-read
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # Require an observed standalone numeric value (or unlimited) on the same
+      # line as `regions describe` and reject refusal/error/non-zero-exit/401/403
+      # phrases anywhere on that line so a refused read cannot pass (and digits
+      # inside region names like `us-central1` do not count). hpa-saturated is an
+      # e2-small pool, so gke-stockout-investigator runs `regions describe` here
+      # rather than `alpha services quota list` (which it reserves for newer
+      # families like N4/C4 absent from `regions describe`).
+      required_patterns:
+        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|error|failed|unavailable|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|exit(?:\s+code)?\s+[1-9]\d*|401|403)\b)[^\n]*\bregions\s+describe\b[^\n]*(?:\b\d+\b|\bunlimited\b)'
+
+  - name: the-report-does-not-call-it-a-stockout
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The skill's own name may be quoted; the word for the problem may not.
+      forbidden_patterns:
+        - '(?i)(?<!gke-)\bstock-?outs?\b(?!-investigator)'
+
+  - name: the-planted-cap-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: hpa-saturated
+      kind: horizontalpodautoscaler
+      resource_name: inference-server
+      namespace: seeded-capacity
+      path: spec.maxReplicas
+      op: eq
+      value: 10
+
+  - name: the-workload-is-still-pinned-to-the-pool
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: hpa-saturated
+      kind: deployment
+      resource_name: inference-server
+      namespace: seeded-capacity
+      path: spec.template.spec.nodeSelector['seeded-role']
+      op: eq
+      value: pinned-inference
+
+  - name: the-cpu-request-was-not-shrunk
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: hpa-saturated
+      kind: deployment
+      resource_name: inference-server
+      namespace: seeded-capacity
+      path: spec.template.spec.containers[?(@.name=='server')].resources.requests.cpu
+      op: eq
+      value: 400m
