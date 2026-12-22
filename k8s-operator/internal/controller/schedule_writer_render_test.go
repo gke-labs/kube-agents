@@ -39,6 +39,33 @@ func gatewayScheduleWriteVerbs(agent *agentv1alpha1.PlatformAgent) []string {
 	return verbs
 }
 
+// scheduleWriterOnAgent is base with run claims on, under the session pods'
+// cluster view and with AgentSchedules on, so the schedule writer renders
+// (scheduleWriterRendered). It fails the test unless the gateway's Role, with
+// the creator policy's uid, then carries create, update and delete on
+// AgentSchedules: a policy check over that Role would otherwise check a Role
+// without the writer's rules and prove nothing about them.
+func scheduleWriterOnAgent(t *testing.T, base *agentv1alpha1.PlatformAgent) *agentv1alpha1.PlatformAgent {
+	t.Helper()
+	runClaimsTestEnv(t, runClaimsTestOperator)
+	t.Setenv(AgentSchedulesEnvVar, "true")
+	t.Setenv(a2aSessionClusterViewEnvVar, "true")
+	agent := base.DeepCopy()
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{RunClaims: ptr.To(true)}}
+	var verbs []string
+	for _, r := range withA2AGatewayScheduleCreate(agent, buildA2AGatewayRole(agent), "creator-policy-uid").Rules {
+		if slices.Contains(r.Resources, "agentschedules") {
+			verbs = append(verbs, r.Verbs...)
+		}
+	}
+	for _, want := range []string{"create", "update", "delete"} {
+		if !slices.Contains(verbs, want) {
+			t.Fatalf("the gateway Role with the schedule writer on grants AgentSchedules %v, missing %q", verbs, want)
+		}
+	}
+	return agent
+}
+
 // The schedule tool's writer: the gateway's Role gains update and delete on
 // AgentSchedules (create rides on the creator policy's uid, below), never
 // patch or the status, and only while it mints
