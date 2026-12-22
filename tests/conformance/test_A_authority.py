@@ -13011,6 +13011,90 @@ class A3AProjectTaskReadsOnlyItsProject(unittest.TestCase):
                 self._exclusions(directory, [], {"all": True}).check_project("proj-a", self.MANAGEMENT)
 
 
+class A3ATriageSubmissionIsHeldToTheScriptRunItNames(unittest.TestCase):
+    """A triage submission (#10779) starts a run under the reserved triage
+    profile, so it is held to the scheduled script run it names.
+
+    Only the triage source carries an origin and it carries no prompt: the
+    gateway reads the named run back (a completed, top-level, built-in script
+    run of a built-in row whose triage terms name this source, profile and
+    the unattended tier), re-plans that run's requests now and takes the
+    prompt from the matching episode alone, with the parameters held to the
+    episode's cluster. Every other gate of the ingress still runs.
+    """
+
+    _LIB = "a2a/lib/trigger_submit.go"
+    _TRIAGE = "a2a/gateway/triage_requests.go"
+    _RC = A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn
+
+    def _go(self, path: str, name: str) -> str:
+        return self._RC._code((h.REPO_ROOT / path).read_text(encoding="utf-8"), name)
+
+    def test_A3_only_the_triage_source_names_an_origin_and_it_carries_no_prompt(self) -> None:
+        validate = self._go(self._LIB, "ValidateTriggerSubmit")
+        self.assertIn(
+            "if source == TriageTriggerSource { if err := validateTriageOrigin(s); err != nil { return err } } "
+            "else { if s.TriageOf != nil {",
+            validate,
+            "the origin is no longer required on the triage source alone and refused on every other",
+        )
+        origin = self._go(self._LIB, "validateTriageOrigin")
+        for case, why in (
+            ("case o == nil:", "a triage submission may name no originating run"),
+            ('case !strings.HasPrefix(o.Conversation, "trigger:schedule/")', "the origin may be a conversation other than a schedule's"),
+            ('case s.Prompt != "":', "a triage submission may carry its own prompt"),
+            ("case s.IdempotencyKey != TriageIdempotencyKey(*o):", "a triage submission's key is not held to its origin"),
+        ):
+            self.assertIn(case, origin, why)
+        self.assertRegex(
+            (h.REPO_ROOT / "a2a/lib/triage_requests.go").read_text(encoding="utf-8"),
+            r'\n\tTriageTriggerSource\s+= "triage"\n',
+            "the triage source is not the `triage` the operator grants the gateway",
+        )
+
+    def test_A3_the_ingress_takes_a_triage_prompt_from_the_origin_check_alone(self) -> None:
+        submit = self._RC._code(h.text("a2a_trigger_grant"), "handleTriggerSubmit")
+        branch = (
+            "if source == lib.TriageTriggerSource { prompt, reason, detail := g.triageOriginCheck(ctx, s) "
+            'if reason != "" { return g.triggerRefused(s.Trigger.Name, reason, detail) } s.Prompt = prompt }'
+        )
+        self.assertIn(branch, submit, "a triage submission no longer takes the originating-run check, or its refusal")
+        self.assertEqual(len(re.findall(r"\bs\.Prompt\s*=", submit)), 1, "the ingress sets a submission's prompt elsewhere too")
+        validate = "if err := lib.ValidateTriggerSubmit(source, s); err != nil {"
+        kinds = "case event && !slices.Contains(g.cfg.TriggerEventKinds, s.Trigger.Name):"
+        self.assertLess(submit.index(validate), submit.index(kinds), "the event-kind gate moved ahead of validation")
+        self.assertLess(submit.index(kinds), submit.index(branch), "the origin check runs ahead of the event-kind gate")
+        for later in ("lock := g.lockSession(key)", "rec.triggerRun(s.IdempotencyKey)"):
+            self.assertLess(submit.index(branch), submit.index(later), f"the origin check runs after `{later}`")
+        self.assertIn("event := source != lib.TriggerSourceSchedule", submit, "the triage source is no longer held as an event kind")
+
+    def test_A3_the_origin_check_holds_each_of_its_parts(self) -> None:
+        check = self._go(self._TRIAGE, "triageOriginCheck")
+        for part, why in (
+            ("if rec.Key != o.Conversation || !isScheduleConversation(rec.Key) {", "the origin need not be a schedule conversation"),
+            ('if !ok || run.Role != "" || run.ParentTaskID != "" {', "the origin need not be a top-level run"),
+            ('if run.TriggerScript == "" || run.TriggerOrigin != lib.TriggerOriginBuiltin {', "the origin need not be a built-in script run"),
+            ('if !ok || !sched.Builtin || sched.TriageTerms == "" {', "the origin's row need not be built-in with triage terms"),
+            (
+                'if s.Trigger.Name != lib.TriageTriggerSource+"/"+terms.Source || s.Profile != terms.Profile '
+                "|| terms.Tier != string(capability.TierUnattended) {",
+                "the submission need not be the row's triage source, profile and unattended tier",
+            ),
+            ("if task.State != lib.StateCompleted {", "the origin need not have completed"),
+            ("reqs, found, err := lib.TriageRequestsOf(art.Parts)", "the requests are not read from the run's own result"),
+            ("eps, _ := planTriage(reqs, rec.triageChildClusters(run), inScope, terms)", "the episodes are not re-planned from the run's requests"),
+            ("if ep.Key != o.Episode { continue }", "the episode is not the one the origin names"),
+            ('want := map[string]string{"project": t.Project, "location": t.Location, "cluster": t.Cluster}', "the parameters are not held to the episode's cluster"),
+            ("if len(s.Parameters) != len(want) {", "the submission may carry parameters beyond the episode's cluster"),
+        ):
+            self.assertIn(part, check, why)
+        self.assertEqual(
+            re.findall(r'return ((?:(?!return ).)*?), "", ""', check), ["triagePrompt(ep)"],
+            "the origin check admits a submission other than with the matched episode's prompt",
+        )
+        self.assertLess(check.index("if task.State != lib.StateCompleted {"), check.index("lib.TriageRequestsOf("))
+
+
 class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
     """The web console server's bus principal (#9208) asks and nothing else.
 
