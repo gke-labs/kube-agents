@@ -4658,6 +4658,20 @@ class TestFrontDoorDelegation(unittest.TestCase):
         self.assertLess(query.index("Leave `goal_mode` off"), query.index("--- BEGIN TASK BODY"))
 
 
+def _token_view_ignorable_sample(count):
+    """`count` assigned code points the view drops for the
+    Default_Ignorable_Code_Point property alone (in none of the five
+    categories), spread over the table, taken from it rather than listed."""
+    members = [
+        chr(cp)
+        for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS
+        for cp in range(lo, hi + 1)
+        if unicodedata.category(chr(cp)) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Cn")
+    ]
+    step = max(1, len(members) // count)
+    return members[::step][:count]
+
+
 def _token_view_sample(categories, count):
     """`count` code points of each of `categories`, spread over the whole
     range this Python knows, taken from unicodedata rather than listed."""
@@ -4675,12 +4689,13 @@ def _token_view_sample(categories, count):
 
 
 class TestTheTokenViewTable(unittest.TestCase):
-    """The token view's dropped set is a literal Unicode 17.0 table, the same
+    """The token view's dropped set is a literal Unicode 17.0 table (five
+    categories and the Default_Ignorable_Code_Point property), the same
     ranges the gateway's Go copy holds. These tests ran under Python's Unicode
     15.1.0 and 16.0.0 tables."""
 
-    COUNT = 2778
-    SHA256 = "0f8a52ad4f64c419402a92af4770814a492358ad34a0bd77b0ac70cec653d18c"
+    COUNT = 6551
+    SHA256 = "0e561a822fa31c49e97b3e05ac2e94dee4fe02f5724b11cf433ccb24556ef734"
 
     def test_the_table_is_the_shared_one(self):
         lines = "".join(f"{lo:04X}-{hi:04X}\n" for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS)
@@ -4702,12 +4717,12 @@ class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase)
     not the real ones), no equivalent spelling of a token or of the words
     survives the event, drift and copy-line defangs where a reader's
     normalised view would still see it: each character in its full-width
-    form, and a mark, format or control character after a character, drawn
-    from every category the view drops."""
+    form, and a mark, format, control or default-ignorable character after
+    a character, drawn from every class the view drops."""
 
     TOKENS = ("<|zq|>", "<<QZ>>")
     WORDS = ("zqa", "zqb")
-    MARKS = ("", *_token_view_sample(("Mn", "Me", "Mc", "Cf", "Cc"), 6))
+    MARKS = ("", *_token_view_sample(("Mn", "Me", "Mc", "Cf", "Cc"), 6), *_token_view_ignorable_sample(6))
 
     def setUp(self):
         token_res = tuple(
