@@ -9,7 +9,7 @@ sidebar:
 
 This is the canonical answer. Other pages summarize it and link here; if they appear to disagree, this page is correct.
 
-[How permissions flow](/kube-agents/concepts/permissions/) follows one request from the person or schedule that started it to each tool call, and shows how each hop narrows it within the limits on this page.
+[How permissions flow](/kube-agents/concepts/permissions/) follows one request from the person or schedule that started it to each tool call, showing how each hop narrows its permissions within the limits on this page.
 
 "Is the agent read-only?" has **three different answers depending on which plane you mean.** Conflating them is the most common misreading of this project's security posture.
 
