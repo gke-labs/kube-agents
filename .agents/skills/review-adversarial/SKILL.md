@@ -258,9 +258,10 @@ regression test, and new error paths nothing exercises, are the usual cases.
 **Read a new or changed test for the ways it fails at random**, against
 `.agents/rules/test_flakes.md`. For every wait in it, name the event the test waits for and check
 that it is the effect the assertion reads: a sleep, a deadline of under a few seconds that the
-result depends on, an upper bound on elapsed time, one read straight after an asynchronous step, or
-one event taken as proof of another is a candidate. So is a port picked and released before its
-use, state left behind for the next test, and a pipe into `grep -q` under `pipefail`. The failure
+result depends on, one read straight after an asynchronous step, or one event taken as proof of
+another is a candidate. So is state left behind for the next test, a pipe into `grep -q` under
+`pipefail`, and an upper bound on elapsed time or a port freed and bound again in a test that is
+not serial with its `// Serial:` comment. The failure
 scenario is the loaded CI runner on which the window the test assumes is missed. A line "N of N
 passed under load" in **Testing** does not answer it: that many runs do not see a test that fails
 once in several hundred.

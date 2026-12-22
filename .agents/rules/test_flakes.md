@@ -6,12 +6,12 @@ paths:
   - "**/*_test.py"
   - "tests/**"
 trigger: model_decision
-description: "Writing and reviewing tests that do not fail at random: wait for the event not for time, no bound measured on an idle machine, no host state shared between tests, and the shell and fetch idioms that flake."
+description: "Writing and reviewing tests that do not fail at random: wait for the event not for time, no bound measured on an idle machine, no host state shared between tests, and the shell idioms that flake."
 ---
 
 # Tests that do not fail at random
 
-A test that fails once in a thousand runs fails on `main` several times a week: each test workflow
+A test that fails once in a thousand runs fails in CI several times a week, on other people's pull requests and in the merge queue: each test workflow
 runs a few hundred times a day. Ten runs under `scripts/dev/repeat_under_load.sh`
 ([`pre_pr_review.md`](pre_pr_review.md), "Repeat a new or changed test") catch a test that fails
 often and almost never one that fails that rarely, so the author and the reviewer catch the rest by
@@ -34,10 +34,12 @@ milliseconds stands in for "the handler has run by now". On a loaded runner it h
   step, a poll of the state with a deadline long enough that only a hang reaches it.
 - A deadline in a test exists to end a hang. Give it tens of seconds. A short deadline that the
   test also depends on for its result is the bug, however generous it looked when measured.
-- Do not assert an upper bound on elapsed wall clock time. Count the calls, the requests or the
-  passes over the input instead. Where the claim is about growth, compare two input sizes by a
-  count; where only time can show it, use process CPU time and a ratio with a wide margin, and
-  measure the margin under coverage and under load, which is where the test runs.
+- Count the calls, the requests or the passes over the input instead of asserting an upper bound
+  on elapsed wall clock time. Where the claim is about growth, compare two input sizes by a count.
+  Where only time can show it, the test is serial and says so in a `// Serial:` comment
+  ([`pre_pr_review.md`](pre_pr_review.md), "Repeat a new or changed test"), and the bound has a
+  wide margin measured under coverage and under load, which is where the test runs; process CPU
+  time and a ratio hold better than a wall clock figure.
 
 It waits for the wrong event. The test treats one event as proof of another: a log line written
 while a batch is applied as proof that the record is written, an acknowledgement as proof of the
@@ -54,9 +56,10 @@ request held. The two are a few microseconds apart on an idle machine.
 
 ## Share nothing with the host or with another test
 
-- **Ports.** Do not pick a port by binding and closing a listener and then use the number later:
-  another test takes it in between. Bind once and hand the listener over, or hold the port until
-  the server under test binds it.
+- **Ports.** A port picked by binding and closing a listener is free for another test to take
+  before its use. Bind once and hand the listener over, or hold the port until the server under
+  test binds it (`holdPort` in `a2a`). A test that has to free a port and bind it again is serial
+  and says so in a `// Serial:` comment.
 - **Process ids.** No fixed process id stands for "a process that does not exist".
 - **Files.** A test writes under its own temporary directory, including what a tool it starts
   writes by default (a git repository's background maintenance, a cache).
@@ -75,13 +78,6 @@ request held. The two are a few microseconds apart on an idle machine.
 - Send a signal when the child says it is ready for it (a line it prints from inside its handler's
   scope), not after a nap.
 - Bash's `SECONDS` counts whole seconds. It is not a stopwatch.
-
-## A fetch has a retry
-
-A step in a workflow, a `Makefile` recipe or a `Dockerfile` that fetches from another service
-(`curl`, `go install`, `terraform init`, `pip install` of a VCS pin, an image pull, an artifact
-download) retries, or reads from a mirror. One call with no retry fails the job on a bad second at
-the other end ([`github_actions.md`](github_actions.md)).
 
 ## When the test is right
 
