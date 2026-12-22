@@ -17668,9 +17668,27 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self.assertEqual(self._applies(), 1)
 
     def test_a_gateway_triage_failure_notice_is_refused(self):
-        self._store("Triage run did not finish: the run timed out after 600s.\n", "a2a-triage")
-        self.assertEqual(self._apply().status_code, 409)
+        # The store refuses to keep it, so an apply under the thread finds no
+        # row and records nothing.
+        body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "source": "a2a-triage",
+                "report": "Triage run did not finish: the run timed out after 600s.\n"}
+        self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 400)
+        self.assertIsNone(self._row())
+        self.assertNotEqual(self._apply().status_code, 200)
         self.assertEqual(self._applies(), 0)
+
+    def test_a_gateway_triage_report_that_offers_nothing_is_not_stored(self):
+        for report in ("No action needed: the pod is not found.\n", "## What to do\nNothing; it recovered.\n"):
+            body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "report": report, "source": "a2a-triage"}
+            self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 400, report)
+        self.assertIsNone(self._row())
+
+    def test_a_gateway_triage_write_with_replace_is_refused(self):
+        self._store(APPLY_OFFERS_REPORT, "a2a-triage")
+        body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "source": "a2a-triage", "replace": True,
+                "report": "## What to do\n- **Option A (Other):** other.\n"}
+        self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 400)
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "a2a-triage"))
 
     def test_the_gateways_second_triage_write_keeps_its_first(self):
         # The hermes-bridge writes a2a-triage without replace: first one kept.

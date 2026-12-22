@@ -11136,6 +11136,11 @@ INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage", "a2a-triage"})
 # (_store_incident_report). Not on INCIDENT_APPLY_SOURCES.
 INCIDENT_RELAY_SOURCE = "cron-relay"
 
+# The A2A gateway's triage source. The hermes-bridge stores it only for a
+# report that offers options, first one kept, so the store holds a write
+# under it to the same: a report that offers options, and never replace.
+INCIDENT_TRIAGE_SOURCE = "a2a-triage"
+
 # kanban_notifier.actionable_report's patterns, copied because the notifier is
 # a gateway patch this server cannot import. One shared test table holds both
 # to the same answers.
@@ -11196,6 +11201,10 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     the notifier's report is acted on. A row with any other source stays as
     it was, and the answer is ``stored`` either way, as for any write
     without ``replace``.
+
+    A write under ``a2a-triage`` (INCIDENT_TRIAGE_SOURCE) is refused with 400
+    unless its report offers options, and with ``replace``: the bridge sends
+    it only for such a report, first one kept.
     """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
@@ -11211,6 +11220,11 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     if source == INCIDENT_RELAY_SOURCE:
         # The cron relay writes its rows in-process (_store_incident_report).
         raise HTTPException(status_code=400, detail=f"source {INCIDENT_RELAY_SOURCE} is the cron relay's own")
+    if source == INCIDENT_TRIAGE_SOURCE:
+        if replace:
+            raise HTTPException(status_code=400, detail=f"source {INCIDENT_TRIAGE_SOURCE} is kept first-wins; replace is refused")
+        if not _report_offers_options(report):
+            raise HTTPException(status_code=400, detail=f"source {INCIDENT_TRIAGE_SOURCE} needs a report that offers options")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
             if replace:
