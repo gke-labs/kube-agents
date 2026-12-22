@@ -1244,7 +1244,7 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
         # A tag can render a second line inside one (<br>), and a reference can spell a tag.
         for line in ("- stalled: acme/gitops#7 <br>- plan: PLN-2026-014 phase 1: gate met (2/2).",
                      "- stalled: acme/gitops#7 <p>plan: PLN-2026-014 met</p>", "- drift: x &lt;br&gt;- plan: met",
-                     "- stalled: x &#60;br> plan", "- stalled: x &#x3C;br> plan", "What I didn't check: <br>- plan: met"):
+                     "- stalled: x &#60;br> plan", "- stalled: x &#x3C;br> plan", "- stalled: x &ltbr&gt plan", "- stalled: x &amp;lt;br&amp;gt; plan", "- stalled: x &#60br> plan", "What I didn't check: <br>- plan: met"):
             with self.subTest(line=line):
                 with self.assertRaisesRegex(ps.Refused, "raw HTML or a character reference"):
                     ps.check_digest(digest(line), plans_read=True)
