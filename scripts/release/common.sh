@@ -105,6 +105,7 @@ export REQUIRED_RELEASE_IMAGES=(
   "persona-helpers"
   "persona-helpers-cluster"
   "persona-project-planner"
+  "persona-triage"
   "a2a-authcallout"
   "a2a-verifier"
   "a2a-dispatcher"
