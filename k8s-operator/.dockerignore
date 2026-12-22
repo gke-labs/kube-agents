@@ -16,6 +16,13 @@ bin/
 cover.out
 *.test
 
+# Deployment manifests outside `config/admission/` (the only `config/` package
+# compiled into the operator); fails closed if a second compiled package is
+# added under `config/`, and precedes test/doc rules so negation cannot
+# re-include tests or Markdown under `config/admission/`.
+config/*
+!config/admission/
+
 # Tests and fixtures (the image build does not run `go test` or Python tests)
 *_test.go
 **/*_test.go
@@ -44,15 +51,3 @@ Dockerfile*
 .dockerignore
 **/.dockerignore
 .gcloudignore
-
-# Deployment manifests outside `config/admission/` (the only `config/` package
-# compiled into the operator)
-config/audit/
-config/certmanager/
-config/crd/
-config/default/
-config/integrations/
-config/manager/
-config/profiles/
-config/rbac/
-config/webhook/

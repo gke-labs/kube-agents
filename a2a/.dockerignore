@@ -1,10 +1,11 @@
 # Applies to the Go service Dockerfiles built with `a2a/` as context
 # (authcallout, dispatcher, gateway, hermes-bridge, teams-inbound, tools,
-# verifier, web-console). `a2a/Dockerfile.worker` and `deploy/docker/Dockerfile`
-# build from the repository root (reading the root `.dockerignore`, so
-# `persona/session/persona.md` and `persona/platform/skills/` stay reachable
-# there), and each `a2a/Dockerfile.persona-*` uses its own sidecar
-# `.dockerignore` with a persona directory as context.
+# verifier, web-console). `a2a/Dockerfile.worker`, `deploy/docker/Dockerfile`,
+# and `deploy/kube-proxy/Dockerfile` build from the repository root and read
+# the root `.dockerignore` (keeping `persona/session/persona.md` and
+# `persona/platform/skills/` reachable for the worker and platform images), and
+# each `a2a/Dockerfile.persona-*` uses its own sidecar `.dockerignore` with a
+# persona directory as context.
 #
 # Docker still reads the `-f` Dockerfile and this file when ignored; listing
 # them here only keeps them out of `COPY . .` layers and cache keys.
