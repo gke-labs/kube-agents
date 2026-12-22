@@ -64,6 +64,9 @@ readonly KUBE_AGENTS_RELEASE_BUNDLE_MARKER=".release-bundle"
 # The schema the re-tag modes filter the release's recorded values against,
 # relative to the sources this run applies.
 readonly KUBE_AGENTS_VALUES_SCHEMA="charts/kube-agents/values.schema.json"
+# The composition a full upgrade applies, where lifecycle.sh runs, relative to
+# the same sources.
+readonly KUBE_AGENTS_COMPOSITION_DIR="terraform/examples/full-install"
 readonly SIZING_PROFILE_SCHEMA_JQ='.properties.platformAgent.properties.deployment.properties.sizingProfile != null'
 readonly RETAG_SIZING_PROFILE_JQ='.platformAgent.deployment.sizingProfile // ""'
 # The once-only notice for an install.env that records request redaction off
@@ -2745,6 +2748,13 @@ main() {
     operator)
       print_step "4. Upgrading Kubernetes Operator (CRDs & Controller Manager)"
       retag_values "$KUBE_AGENTS_HELM_RELEASE" "$target_namespace" "${repo_dir}/${KUBE_AGENTS_VALUES_SCHEMA}"
+      # A Teams backend of hermes in the values the chart step sends back,
+      # which the target's chart refuses: refused before the pin, so that a
+      # refusal has patched no PlatformAgent. Guarded: the check is the target
+      # tree's, and a target whose chart still accepts the value has none.
+      if declare -F refuse_teams_backend_hermes_in_recorded_values >/dev/null; then
+        refuse_teams_backend_hermes_in_recorded_values "$KUBE_AGENTS_HELM_RELEASE" "$RETAG_VALUES_JSON" || exit 1
+      fi
       # The pin is apply_crd_upgrades' first step; run here, its refusal comes
       # before the gate, and the call there returns at once. Guarded: an older
       # target's installer_common.sh lacks it.
@@ -2771,6 +2781,10 @@ main() {
       # calls, not substitutions: a failed read stops the run here, once, with
       # its own message shown.
       retag_values "$KUBE_AGENTS_HELM_RELEASE" "$target_namespace" "${repo_dir}/${KUBE_AGENTS_VALUES_SCHEMA}"
+      # The Teams backend check, as in the operator arm.
+      if declare -F refuse_teams_backend_hermes_in_recorded_values >/dev/null; then
+        refuse_teams_backend_hermes_in_recorded_values "$KUBE_AGENTS_HELM_RELEASE" "$RETAG_VALUES_JSON" || exit 1
+      fi
       HARNESS_EXTRA_SET_ARGS=()
       local existing_retag_sizing crd_sizing_rc=0 target_harness_sizing schema_file schema_has_sizing="true" crd_name="${PLATFORM_AGENT_CRD_NAME:-$UPGRADE_PLATFORM_AGENT_CRD_NAME}"
       existing_retag_sizing="$(jq -r "$RETAG_SIZING_PROFILE_JQ" <<<"$RETAG_VALUES_JSON" 2>/dev/null || echo "")"
@@ -2919,6 +2933,20 @@ main() {
       # new fixed-name GSA on an install that has been running without one, so
       # the 409 check install.sh runs before its apply runs here too.
       check_service_account_ownership || exit 1
+      # And a Teams backend of hermes in the Terraform variable
+      # extra_helm_values, the one way the value reaches the release in this
+      # mode. The target's chart refuses it, but only at the Terraform apply,
+      # after the CRD step, so Terraform is asked for the resolved variable
+      # here. Last of the read-only guards because it needs a Terraform init,
+      # and before the pin, so that a refusal has patched no PlatformAgent.
+      # Guarded as in the operator arm. A refusal removes the generated
+      # tfvars, as the GitOps and Slack refusals above do.
+      if declare -F refuse_teams_backend_hermes_in_terraform_values >/dev/null; then
+        if ! refuse_teams_backend_hermes_in_terraform_values run_lifecycle "${repo_dir}/${KUBE_AGENTS_COMPOSITION_DIR}"; then
+          rm -f "$tfvars_file"
+          exit 1
+        fi
+      fi
       # And the CRD step's spec.mode pin, as in the operator arm.
       if declare -F pin_unset_platform_agent_mode >/dev/null; then
         pin_unset_platform_agent_mode || exit 1

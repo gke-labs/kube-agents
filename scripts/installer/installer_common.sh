@@ -372,6 +372,22 @@ readonly PLATFORM_AGENT_MODE_LIST_JSONPATH='{range .items[*]}{.metadata.namespac
 # Whether pin_unset_platform_agent_mode has finished this run. upgrade.sh runs
 # it before its apply gate, and apply_crd_upgrades then does not read again.
 PLATFORM_AGENT_MODE_PINNED="false"
+# The chart value that chooses what serves Microsoft Teams, and the value of
+# it that this chart's values schema refuses. upgrade.sh refuses a run whose
+# chart values hold it before the run applies the new CRDs
+# (refuse_teams_backend_hermes_in_recorded_values and
+# refuse_teams_backend_hermes_in_terraform_values).
+readonly TEAMS_BACKEND_VALUES_PATH="platformAgent.integration.teams.backend"
+readonly TEAMS_BACKEND_REFUSED_VALUE="hermes"
+# What the full upgrade's refusal says first. A plan or an apply of the
+# composition says the same sentence first: it opens the error message of the
+# precondition on the output kube_agents_helm_values in
+# terraform/examples/full-install/outputs.tf (tests/test_installer_common.py
+# holds the two equal).
+readonly TEAMS_BACKEND_TERRAFORM_REFUSAL="The Terraform variable extra_helm_values sets platformAgent.integration.teams.backend to hermes, which this release refuses."
+# The lifecycle.sh subcommand that prints the value the resolved
+# extra_helm_values gives the key.
+readonly TEAMS_BACKEND_LIFECYCLE_SUBCOMMAND="teams-backend"
 # The Slack app setup page's allowlist section, which says how to find a
 # member ID; refuse_slack_gateway_settings points at it.
 readonly SLACK_ALLOWLIST_DOC="https://kubeagents.dev/install/slack-app/#allowed-users"
@@ -3924,6 +3940,140 @@ _scope_check_failed() {
   fi
   print_error "Refusing to apply: ${reason}."
   print_info "The apply would render spec.scope from install.env over whatever the PlatformAgent holds, and a scope it holds that install.env does not declare would be replaced. Fix the read, or record the live declaration in install.env, and re-run."
+  return 1
+}
+
+# The chart in this file's tree refuses platformAgent.integration.teams.backend:
+# hermes, and upgrade.sh's operator and harness modes send the release's
+# recorded values back to it. In operator mode the chart step would refuse the
+# value only after the new CRDs were applied, so upgrade.sh refuses it here
+# first, in both modes, before its apply gate. $1 the Helm release, $2 the
+# values the chart step sends, as JSON (upgrade.sh's RETAG_VALUES_JSON);
+# nothing else is read. Only the answer hermes refuses: retag_values parsed the
+# same text just before, so a read that fails here has no cause of its own to
+# report. Caller defines print_error / print_info.
+refuse_teams_backend_hermes_in_recorded_values() {
+  local release="${1:-}" values="${2:-}" backend
+  backend="$(trap - ERR; printf '%s' "$values" | python3 -c '
+import json
+import sys
+
+PATH_SEPARATOR = "."
+
+node = json.load(sys.stdin)
+for key in sys.argv[1].split(PATH_SEPARATOR):
+    node = node.get(key) if isinstance(node, dict) else None
+print(node if isinstance(node, str) else "")
+' "$TEAMS_BACKEND_VALUES_PATH" 2>/dev/null)" || backend=""
+  [ "$backend" = "$TEAMS_BACKEND_REFUSED_VALUE" ] || return 0
+  print_error "The recorded values of Helm release '${release}' set platformAgent.integration.teams.backend to hermes, which this release refuses."
+  print_info "The recorded values change in two ways: your own helm upgrade of the installed chart version that sets the key to gateway or removes it; or a run with --upgrade-mode=full, which applies the Terraform values in the place of the record (if the Terraform variable extra_helm_values sets the key, remove it there first). Then run this upgrade again. No CRD and no chart value of the new release was applied."
+  return 1
+}
+
+# A full upgrade renders the chart values from Terraform, where only the
+# variable extra_helm_values can carry platformAgent.integration.teams.backend
+# to the release. A precondition of the composition (outputs.tf beside
+# lifecycle.sh) refuses hermes at the plan, but upgrade.sh's Terraform apply
+# comes after its CRD step. So upgrade.sh asks Terraform for the resolved
+# variable first, before its apply gate, through lifecycle.sh's teams-backend
+# subcommand: Terraform's own precedence over install.env, the shell,
+# TF_CLI_ARGS and the tfvars files, with no parser of the value here. "$@" is
+# the command that runs lifecycle.sh in the composition (upgrade.sh's
+# run_lifecycle and the composition directory); the subcommand is appended.
+#
+# `terraform console` does not read TF_CLI_ARGS_apply, which the apply does.
+# So the -var and -var-file words of that variable (-var=..., -var <value>,
+# -var-file=..., -var-file <path>, with one dash or two) go to the read in
+# TF_CLI_ARGS_console, in their order, behind any text that variable already
+# holds: console reads it behind TF_CLI_ARGS, as the apply reads its own. In
+# the environment and not on a command line, because a -var value can hold a
+# credential. Each word is written in single quotes, which Terraform's word
+# splitter reads back as it stands. No other word of TF_CLI_ARGS_apply goes
+# along: console refuses a flag it does not know.
+#
+# Terraform splits TF_CLI_ARGS_apply with its own word splitter and this
+# splits it with Python's shlex, which gives the same words for plain words,
+# single quotes, double quotes and \" inside double quotes. It differs for a
+# backslash in front of another character inside double quotes (Terraform
+# drops the backslash, shlex keeps it) and for an unquoted backtick, $(, ;,
+# &, |, < or >: such a text can make this read fail, or answer for another
+# value than the apply gets.
+#
+# The subcommand prints hermes: refused. A read that fails, for any cause, is
+# a refusal with Terraform's error shown, since the apply this run goes on to
+# needs the same init and variables; so is a TF_CLI_ARGS_apply that does not
+# split (an open quote), which the apply refuses too. Any other answer passes.
+# Caller defines print_error / print_info.
+refuse_teams_backend_hermes_in_terraform_values() {
+  local err_file console_args backend read_rc=0
+  err_file="$(trap - ERR; mktemp)" || return 1
+  if ! console_args="$(trap - ERR; printf '%s' "${TF_CLI_ARGS_apply:-}" | python3 -c '
+import shlex
+import sys
+
+VARIABLE_FLAGS = ("var", "var-file")
+FLAG_DASHES = ("--", "-")
+FLAG_VALUE_SEPARATOR = "="
+SINGLE_QUOTE = "\x27"
+# A single quote inside single quotes: close them, an escaped quote, open them.
+QUOTE_INSIDE_QUOTES = SINGLE_QUOTE + "\\" + SINGLE_QUOTE + SINGLE_QUOTE
+WORD_SEPARATOR = " "
+
+
+def flag_of(word):
+    """The name of the flag a word sets, and whether the word holds its value."""
+    for dashes in FLAG_DASHES:
+        if word.startswith(dashes):
+            name, separator, _ = word[len(dashes):].partition(FLAG_VALUE_SEPARATOR)
+            return name, bool(separator)
+    return None, False
+
+
+def quoted(word):
+    return SINGLE_QUOTE + word.replace(SINGLE_QUOTE, QUOTE_INSIDE_QUOTES) + SINGLE_QUOTE
+
+
+try:
+    words = shlex.split(sys.stdin.read())
+except ValueError as error:
+    sys.exit(str(error))
+kept = []
+value_follows = False
+for word in words:
+    if value_follows:
+        kept.append(word)
+        value_follows = False
+        continue
+    name, has_value = flag_of(word)
+    if name in VARIABLE_FLAGS:
+        kept.append(word)
+        value_follows = not has_value
+sys.stdout.write(WORD_SEPARATOR.join(quoted(word) for word in kept))
+' 2>"$err_file")"; then
+    print_error "Could not read the Terraform variable extra_helm_values, so no CRD was applied: TF_CLI_ARGS_apply does not split into shell words ($(tr '\n' ' ' <"$err_file" | sed 's/[[:space:]]*$//'))."
+    print_info "Fix the quotes in TF_CLI_ARGS_apply and run again."
+    rm -f "$err_file"
+    return 1
+  fi
+  print_info "Reading the Terraform variable extra_helm_values (a terraform init, then one evaluation)..."
+  backend="$(
+    trap - ERR
+    if [ -n "$console_args" ]; then
+      export TF_CLI_ARGS_console="${TF_CLI_ARGS_console:+${TF_CLI_ARGS_console} }${console_args}"
+    fi
+    "$@" "$TEAMS_BACKEND_LIFECYCLE_SUBCOMMAND" 2>"$err_file"
+  )" || read_rc=$?
+  cat "$err_file" >&2
+  rm -f "$err_file"
+  if [ "$read_rc" -ne 0 ]; then
+    print_error "Could not read the Terraform variable extra_helm_values, so no CRD was applied: see the Terraform error above."
+    print_info "Fix what Terraform names (its init, its credentials, a state lock, the text of the variable) and run again."
+    return 1
+  fi
+  [ "$backend" = "$TEAMS_BACKEND_REFUSED_VALUE" ] || return 0
+  print_error "$TEAMS_BACKEND_TERRAFORM_REFUSAL"
+  print_info "Remove the key, or set it to gateway, where you set the variable: install.env, the shell, a -var or -var-file argument, or a tfvars file beside the generated one. Then run again. No CRD and no chart value of the new release was applied."
   return 1
 }
 

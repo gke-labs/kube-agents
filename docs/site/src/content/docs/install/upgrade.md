@@ -1254,6 +1254,15 @@ Terraform apply itself, so a full upgrade it stops has already applied the new r
   `--upgrade-mode=full`, which renders `install.env` onto the chart instead. On a rollback to a
   release that predates the value, re-run with `--drop-undeclared-values`. A full upgrade refuses
   that flag, since it has no recorded values to drop.
+- **The chart values set the Teams backend to `hermes`.** The chart refuses
+  `platformAgent.integration.teams.backend: hermes`. The operator and harness modes stop when the
+  values the release recorded hold it. Change the record with your own `helm upgrade` of the
+  installed chart version, or run `--upgrade-mode=full`, which applies the Terraform values in
+  place of the record. A full upgrade stops when the Terraform variable `extra_helm_values` holds
+  it. Remove the key, or set it to `gateway`, where you set the variable, for example on the
+  `TF_VAR_extra_helm_values` line of `install.env`. `--plan` does not make this check. With the
+  value in `extra_helm_values`, a plan and an apply of the Terraform composition stop with the
+  same first sentence, before a resource changes. A destroy does not stop.
 - **A Slack setting the A2A gateway cannot use.** With Slack on, the A2A gateway takes Slack, with or without Google Chat. The run
   refuses three settings it cannot use, naming each one:
   - a `SLACK_ALLOWED_USERS` entry with an `@`: the list matches Slack member IDs exactly, so an
