@@ -148,7 +148,8 @@ const (
 // collectorChildSealCommand is the one command a cluster child runs to draft, create and print
 // its sealed record, alone, so the worker returns its stdout record verbatim. Every token is
 // plain once the placeholders are filled: a quote, a variable or a second command would take it
-// off the allowlist (verbatim-results.json, whose entry matches this form and no other).
+// off the allowlist (verbatim-results.json, whose entry matches this form, the collecting seal
+// and the item route's seal, and no other).
 func collectorChildSealCommand(audit string) string {
 	return "python3 " + fleetAuditScripts + "audit_report.py record --audit " + audit + " --file " + collectorChildRecordFile +
 		" --from-manifest " + collectorChildManifestFile + " --cluster <project>/<location>/<cluster> --seal"
