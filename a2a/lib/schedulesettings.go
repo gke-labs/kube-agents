@@ -144,13 +144,6 @@ func ScheduleSettingsPart(s ScheduleSettings) (Part, error) {
 	return Part{Kind: "data", Data: data}, nil
 }
 
-// IsScheduleSettingsPart reports whether p is a scheduleSettings part,
-// whatever it holds, so a producer can drop one it didn't make.
-func IsScheduleSettingsPart(p Part) bool {
-	_, ok := wrappedData(p, scheduleSettingsKey)
-	return ok
-}
-
 // ScheduleSettingsOf finds the scheduleSettings part among parts. A part that
 // breaks the version or the bounds, or a second one, is an error: the reader
 // then treats it as absent, and the script fails visibly.
@@ -167,12 +160,19 @@ func ScheduleSettingsOf(parts []Part) (ScheduleSettings, bool, error) {
 		if len(raw) > ScheduleSettingsMaxBytes {
 			return ScheduleSettings{}, true, fmt.Errorf("schedule settings: encoded past %d bytes", ScheduleSettingsMaxBytes)
 		}
+		// Strict as the delegate request's reader: no unknown field and no key
+		// twice (case folded, as encoding/json matches fields). raw is one
+		// value cut from the part's object, so nothing can follow it.
+		if noRepeatedKeys(raw) != nil {
+			return ScheduleSettings{}, true, errors.New("schedule settings: a key is given twice")
+		}
 		dec := json.NewDecoder(strings.NewReader(string(raw)))
 		dec.DisallowUnknownFields()
 		var s ScheduleSettings
 		if err := dec.Decode(&s); err != nil {
 			return ScheduleSettings{}, true, errors.New("schedule settings: the part doesn't read as settings")
 		}
+
 		if err := ValidateScheduleSettings(s); err != nil {
 			return ScheduleSettings{}, true, err
 		}

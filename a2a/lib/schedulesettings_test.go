@@ -127,10 +127,12 @@ func TestScheduleSettingsRefusesRatherThanTruncates(t *testing.T) {
 		t.Fatal("two parts were accepted")
 	}
 	for name, body := range map[string]string{
-		"an unknown field":   `{"v":1,"settings":{"stallWatch":{"excludeEverything":true}}}`,
-		"a wrong type":       `{"v":1,"settings":{"stallWatch":{"kinds":"deployments"}}}`,
-		"not an object":      `"settings"`,
-		"an unknown section": `{"v":1,"settings":{"leewayWatch":{}}}`,
+		"an unknown field":    `{"v":1,"settings":{"stallWatch":{"excludeEverything":true}}}`,
+		"a wrong type":        `{"v":1,"settings":{"stallWatch":{"kinds":"deployments"}}}`,
+		"not an object":       `"settings"`,
+		"an unknown section":  `{"v":1,"settings":{"leewayWatch":{}}}`,
+		"a key twice":         `{"v":1,"settings":{"stallWatch":{"kinds":["pods"],"kinds":["deployments"]}}}`,
+		"a key twice by case": `{"v":1,"settings":{"stallWatch":{"kinds":["pods"],"Kinds":["deployments"]}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			data, _ := json.Marshal(map[string]json.RawMessage{"scheduleSettings": json.RawMessage(body)})
@@ -138,8 +140,5 @@ func TestScheduleSettingsRefusesRatherThanTruncates(t *testing.T) {
 				t.Fatalf("ok=%v err=%v", ok, err)
 			}
 		})
-	}
-	if !IsScheduleSettingsPart(good) || IsScheduleSettingsPart(Part{Kind: "text", Text: "scheduleSettings"}) {
-		t.Fatal("IsScheduleSettingsPart misreads")
 	}
 }

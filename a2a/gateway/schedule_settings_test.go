@@ -1,13 +1,19 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
 
 func settingsMin(v int32) *int32 { return &v }
@@ -306,5 +312,61 @@ func TestEachSchedulesRecordNamesItsOwnRow(t *testing.T) {
 	g.cfg.Namespace = ""
 	if got := read(key(lib.TriggerSourceSchedule, "", "compliance-audit")); got != "" {
 		t.Fatalf("with no install namespace, settings %q", got)
+	}
+}
+
+// The watch's fingerprint of a view compares settings by value: the same row
+// decoded twice fingerprints the same (so a status write leaves the check's
+// grace alone), and a change to the settings changes it.
+func TestTheScheduleViewFingerprintComparesSettingsByValue(t *testing.T) {
+	spec := func(ns string) map[string]any {
+		return map[string]any{"schedule": "0 * * * *", "profileRef": map[string]any{"name": "helpers"}, "script": "stall-watch",
+			"settings": map[string]any{"stallWatch": map[string]any{"excludeNamespaces": []any{ns}, "minStallAgeMinutes": int64(15)}}}
+	}
+	builtin := map[string]any{agentScheduleOriginLabel: "builtin"}
+	fp := func(ns string) string {
+		v, ok := scheduleViewOf(agentScheduleUnstructured("stall-watch", builtin, platformAgentOwner(true), spec(ns)))
+		if !ok || v.Settings == nil {
+			t.Fatalf("the row didn't read with its settings: %+v", v)
+		}
+		return scheduleViewFingerprint(ok, v)
+	}
+	if a, b := fp("payments"), fp("payments"); a != b {
+		t.Fatalf("the same row fingerprints differently on two decodes:\n%s\n%s", a, b)
+	}
+	if fp("payments") == fp("billing") {
+		t.Fatal("a change to the settings leaves the fingerprint as it was")
+	}
+}
+
+// Through the watch: a status write to a row with settings doesn't stamp it,
+// so the grace a change started isn't started again.
+func TestAStatusWriteToARowWithSettingsLeavesItsStampAlone(t *testing.T) {
+	spec := map[string]any{"schedule": "0 * * * *", "profileRef": map[string]any{"name": "helpers"}, "script": "stall-watch",
+		"settings": map[string]any{"stallWatch": map[string]any{"excludeNamespaces": []any{"payments"}}}}
+	u := agentScheduleUnstructured("stall-watch", map[string]any{agentScheduleOriginLabel: "builtin"}, platformAgentOwner(true), spec)
+	scheme := runtime.NewScheme()
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme,
+		map[schema.GroupVersionResource]string{agentScheduleGVR: "AgentScheduleList"}, u)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	src := newInformerScheduleSource(ctx, client, "kubeagents-system", func(string, ...any) {})
+	waitFor(t, "the watch to sync", src.synced)
+	src.mu.Lock()
+	first := src.events["stall-watch"]
+	src.now = func() time.Time { return first.Add(time.Hour) }
+	src.mu.Unlock()
+	updated := u.DeepCopy()
+	updated.Object["status"] = map[string]any{"lastRun": "2026-12-22T00:00:00Z"}
+	updated.SetResourceVersion("2")
+	if _, err := client.Resource(agentScheduleGVR).Namespace("kubeagents-system").Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	src.mu.Lock()
+	got := src.events["stall-watch"]
+	src.mu.Unlock()
+	if !got.Equal(first) {
+		t.Fatalf("a status write restamped the row: %v, was %v", got, first)
 	}
 }

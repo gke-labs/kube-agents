@@ -279,7 +279,7 @@ func newInformerScheduleSource(ctx context.Context, client dynamic.Interface, na
 	_ = inf.SetTransform(func(obj any) (any, error) {
 		if u, ok := obj.(*unstructured.Unstructured); ok {
 			v, readable := scheduleViewOf(u)
-			view := fmt.Sprintf("%t %#v", readable, v)
+			view := scheduleViewFingerprint(readable, v)
 			src.mu.Lock()
 			if src.views[u.GetName()] != view {
 				src.views[u.GetName()] = view
@@ -430,6 +430,20 @@ func scheduleViewOf(u *unstructured.Unstructured) (scheduleView, bool) {
 		v.Settings, v.SettingsUnreadable = scheduleSettingsOfRow(u)
 	}
 	return v, true
+}
+
+// scheduleViewFingerprint is what the watch compares to tell a change to what
+// the check reads from a write that leaves it alone (the operator's status
+// writes): the view by value. Settings is a pointer, which %#v prints as an
+// address that differs on every decode, so it is compared by its encoding.
+func scheduleViewFingerprint(readable bool, v scheduleView) string {
+	settings := v.Settings
+	v.Settings = nil
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		raw = []byte("unencodable")
+	}
+	return fmt.Sprintf("%t %#v %s", readable, v, raw)
 }
 
 // scheduleSettingsOfRow reads u's spec.settings apart from the rest of the
