@@ -135,9 +135,9 @@ func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 //     with at least two path segments (a group alone is skipped).
 //
 // Entries the broker keys are left out when no forge ever asks for their
-// key, so the planner can't read them: a type that is github in another
-// case, another forge's type on a spelling of github.com, and a type that
-// holds a colon.
+// key, so the planner can't read them. They include a type that is github in
+// another case, another forge's type on a spelling of github.com, and a type
+// that holds a colon.
 //
 // The type must be written exactly, with no padding the broker would strip,
 // and is kept as written, as the broker keeps it. A spelling brokerRepoRef
