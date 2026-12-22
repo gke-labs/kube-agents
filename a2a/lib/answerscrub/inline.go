@@ -872,9 +872,11 @@ func scrubMarkerTails(s string) string {
 
 // ScrubMarkerBracketRuns reads out, the output of Scrub or ScrubInline, for
 // this package's marker with a "]" straight after it (markerWithBracket).
-// Where a token-shaped run of letters and digits is glued onto that "]",
-// the marker takes the "]" and the run, and any further "]" and run glued
-// on after it. Then it settles the text: with a run gone, ScrubInline can
+// The marker takes the "]" and the run of letters and digits glued onto it,
+// and any further "]" and run glued on after it, through the chain's last
+// token-shaped run; where the taken text ends in a credential key glued onto
+// a separator, that key's one unquoted value is taken too
+// (gluedKeyValueEnd). Then it settles the text: with a run gone, ScrubInline can
 // read words or punctuation the run had hidden, the separator step can read
 // a pair it moved, and one scrub pass can leave a value a second pass takes,
 // so it runs ScrubInline, ScrubKeySeparatorForms and the step again until
