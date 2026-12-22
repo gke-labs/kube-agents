@@ -150,9 +150,17 @@ class AzureDevOpsForgeTest(unittest.TestCase):
             clean_merges.repo_key("https://dev.azure.com/myorg/myproj/_git/infra"),
             "dev.azure.com/myorg/myproj/infra",
         )
+        # Non-dev.azure.com hosts are not rewritten without provider context
+        # (so self-hosted GitLab `_git` subgroups stay intact); AzureDevOpsForge.parse
+        # collapses `/_git/` for custom Azure DevOps Server hosts.
         self.assertEqual(
             clean_merges.repo_key("https://ado.example.com/DefaultCollection/myproj/_git/infra"),
-            clean_merges.repo_key("https://ado.example.com/DefaultCollection/myproj/infra"),
+            "ado.example.com/defaultcollection/myproj/_git/infra",
+        )
+        server_forge = self._build(host="ado.example.com", allowed_paths=("DefaultCollection",))
+        self.assertEqual(
+            server_forge.parse("https://ado.example.com/DefaultCollection/myproj/_git/infra"),
+            "DefaultCollection/myproj/infra",
         )
         self.assertEqual(
             github_scan_gate._resolve_record_repo(
@@ -1011,13 +1019,106 @@ class AzureDevOpsForgeTest(unittest.TestCase):
         server_forge = self._build(host="ado.example.com", identity="agent@acme.example")
         self.assertEqual(server_forge.parse("ado.example.com/myorg/_git/myproj"), "myorg/myproj/myproj")
 
-        # GitLab repositories with a `_git` subgroup are not rewritten by repo_ref.parse.
-        gl_ref_4 = repo_ref.parse("https://gitlab.com/acme/sub/_git/infra")
-        self.assertEqual(gl_ref_4.host, "gitlab.com")
-        self.assertEqual(gl_ref_4.path, "acme/sub/_git/infra")
-        gl_ref_3 = repo_ref.parse("https://gitlab.com/acme/_git/infra")
-        self.assertEqual(gl_ref_3.host, "gitlab.com")
-        self.assertEqual(gl_ref_3.path, "acme/_git/infra")
+        # GitLab repositories with a `_git` subgroup are not rewritten by repo_ref.parse
+        # on either gitlab.com or a self-hosted GitLab instance.
+        for host in ("gitlab.com", "gitlab.example.com"):
+            gl_ref_4 = repo_ref.parse(f"https://{host}/acme/sub/_git/infra")
+            self.assertEqual(gl_ref_4.host, host)
+            self.assertEqual(gl_ref_4.path, "acme/sub/_git/infra")
+            gl_ref_3 = repo_ref.parse(f"https://{host}/acme/_git/infra")
+            self.assertEqual(gl_ref_3.host, host)
+            self.assertEqual(gl_ref_3.path, "acme/_git/infra")
+
+        gitlab_cls = next(cls for cls in providers.AVAILABLE if cls.name == "gitlab")
+        gitlab_forge = list(
+            gitlab_cls.for_config(
+                {
+                    "forges": [
+                        {
+                            "provider": "gitlab",
+                            "host": "gitlab.example.com",
+                            "token_path": str(self.token_path),
+                            "allowed_paths": ["acme/sub/_git"],
+                        }
+                    ]
+                }
+            )
+        )[0]
+        self.assertEqual(
+            gitlab_forge.parse("https://gitlab.example.com/acme/sub/_git/infra"),
+            "acme/sub/_git/infra",
+        )
+        self.assertEqual(
+            gitlab_forge.clone_url("acme/sub/_git/infra"),
+            "https://gitlab.example.com/acme/sub/_git/infra.git",
+        )
+
+    def test_diff_fetch_item_re_raises_transient_and_auth_errors_and_handles_404(self) -> None:
+        forge = self._build(identity="agent@acme.example")
+        pr_node = {
+            "pullRequestId": 42,
+            "title": "Edit two files",
+            "status": "active",
+            "createdBy": {"id": "11111111-1111-1111-1111-111111111111", "uniqueName": "agent@acme.example"},
+            "creationDate": "2026-04-01T10:00:00Z",
+            "sourceRefName": "refs/heads/fix",
+            "targetRefName": "refs/heads/main",
+            "lastMergeTargetCommit": {"commitId": "base111"},
+            "lastMergeSourceCommit": {"commitId": "head222"},
+        }
+        diff_answer = {
+            "allChangesIncluded": True,
+            "commonCommit": "base111",
+            "changes": [
+                {"changeType": "edit", "item": {"path": "/a.yaml"}},
+                {"changeType": "edit", "item": {"path": "/b.yaml"}},
+            ],
+        }
+
+        # 404 on /items falls back to the hunkless stub comment.
+        def api_404(method: str, path: str, *, params=None, body=None, raw=None):
+            if path.endswith("/pullrequests/42"):
+                return pr_node
+            if path.endswith("/threads") or path.endswith("/reviewers"):
+                return {"value": []}
+            if path.endswith("/diffs/commits"):
+                return diff_answer
+            if path.endswith("/items"):
+                if params.get("path") == "/a.yaml":
+                    raise WorkspaceError("not found", status=404, code="FORGE_NOT_FOUND")
+                return "old\n" if params.get("versionDescriptor.version") == "base111" else "new\n"
+            raise AssertionError(f"unexpected call {method} {path}")
+
+        view = forge.proposal_view(api_404, "myorg/myproj/infra", {"number": 42, "diff": True})
+        self.assertIn("# Azure DevOps did not include the changes to a.yaml: file content unavailable or binary", view["diff"])
+        self.assertIn("@@ -1 +1 @@", view["diff"])
+
+        # 401, 429, and 502 propagate and abort the loop before fetching later files.
+        for status, code in (
+            (401, "FORGE_UNAUTHENTICATED"),
+            (429, "FORGE_RATE_LIMITED"),
+            (502, "FORGE_CALL_FAILED"),
+        ):
+            item_calls = 0
+
+            def api_fail(method: str, path: str, *, params=None, body=None, raw=None, _s=status, _c=code):
+                nonlocal item_calls
+                if path.endswith("/pullrequests/42"):
+                    return pr_node
+                if path.endswith("/threads") or path.endswith("/reviewers"):
+                    return {"value": []}
+                if path.endswith("/diffs/commits"):
+                    return diff_answer
+                if path.endswith("/items"):
+                    item_calls += 1
+                    raise WorkspaceError(f"failed {_s}", status=_s, code=_c)
+                raise AssertionError(f"unexpected call {method} {path}")
+
+            with self.assertRaises(WorkspaceError) as ctx:
+                forge.proposal_view(api_fail, "myorg/myproj/infra", {"number": 42, "diff": True})
+            self.assertEqual(ctx.exception.status, status)
+            self.assertEqual(ctx.exception.fields.get("code"), code)
+            self.assertEqual(item_calls, 1)
 
 
 if __name__ == "__main__":

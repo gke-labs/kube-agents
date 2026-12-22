@@ -24,6 +24,8 @@ import (
 const (
 	githubCanonicalHost         = "github.com"
 	githubRepoType              = "github"
+	azureDevOpsCanonicalHost    = "dev.azure.com"
+	azureDevOpsRepoType         = "azure-devops"
 	githubHostStateKey          = "github_host"
 	brokerMaxRepoLength         = 256
 	githubRepoPathSegment       = 2
@@ -43,17 +45,6 @@ var (
 	// githubHostSpellings are repo_ref.GITHUB_HOSTS: a github_host value naming
 	// one of them is github.com.
 	githubHostSpellings = map[string]bool{"github.com": true, "www.github.com": true, "ssh.github.com": true}
-	// nonAzureDevOpsHostedDomains are hosted domains of other forges where
-	// `/_git/` is a literal path segment rather than Azure DevOps URL syntax.
-	nonAzureDevOpsHostedDomains = map[string]bool{
-		"github.com":        true,
-		"www.github.com":    true,
-		"ssh.github.com":    true,
-		"gitlab.com":        true,
-		"www.gitlab.com":    true,
-		"bitbucket.org":     true,
-		"www.bitbucket.org": true,
-	}
 )
 
 // brokerGitHubSlug is the lower-cased owner/name the broker keys a
@@ -136,19 +127,18 @@ func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 			return "", "", false
 		}
 	}
-	path = normalizeAzureDevOpsGitPath(host, path)
+	if host == azureDevOpsCanonicalHost {
+		path = normalizeAzureDevOpsGitPath(path)
+	}
 	return host, path, true
 }
 
 // normalizeAzureDevOpsGitPath collapses Azure DevOps `/_git/` URL paths
 // (<org>/<project>/_git/<repo> -> <org>/<project>/<repo> and
-// <org>/_git/<project> -> <org>/<project>/<project>) when host is non-empty
-// and not one of the other forges' hosted domains, matching
-// repo_ref._normalize_azure_devops_git_path.
-func normalizeAzureDevOpsGitPath(host, path string) string {
-	if host == "" || nonAzureDevOpsHostedDomains[host] {
-		return path
-	}
+// <org>/_git/<project> -> <org>/<project>/<project>), matching
+// repo_ref.normalize_azure_devops_git_path. Callers gate this on
+// host == dev.azure.com or repoType == "azure-devops".
+func normalizeAzureDevOpsGitPath(path string) string {
 	segments := strings.Split(path, "/")
 	switch {
 	case len(segments) == azureDevOpsGitPathDepth && segments[azureDevOpsGitSegmentIndex] == azureDevOpsGitSegment:
@@ -204,7 +194,13 @@ func brokerRepoKey(repoType, rawURL, installHost string) string {
 		return githubRepoType + ":" + host + "/" + strings.ToLower(path)
 	}
 	host, path, ok := brokerRepoRef(rawURL, true)
-	if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {
+	if !ok || host == "" || githubHostSpellings[host] {
+		return ""
+	}
+	if repoType == azureDevOpsRepoType {
+		path = normalizeAzureDevOpsGitPath(path)
+	}
+	if len(strings.Split(path, "/")) < githubRepoPathSegment {
 		return ""
 	}
 	return repoType + ":" + host + "/" + strings.ToLower(path)

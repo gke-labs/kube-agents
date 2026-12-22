@@ -6019,7 +6019,9 @@ spec:
                               chart also gives them to the token minter, which trusts them for all of
                               its outbound calls. It is
                               for a forge at a self-managed host, GitLab, GitHub Enterprise Server,
-                              Bitbucket Data Center, or Azure DevOps Server: it is refused when host
+                              Bitbucket Data Center, or a custom Azure DevOps Server host (accepted
+                              by the schema, though on-premises Server cannot authenticate until PAT
+                              Basic authentication is added): it is refused when host
                               is empty, gitlab.com, github.com, bitbucket.org, or dev.azure.com, whose
                               certificates the public CAs sign.
 
@@ -6106,7 +6108,9 @@ spec:
                               it does serve resolves to the provider's canonical host. It may also be a
                               self-managed instance's hostname: a GitLab instance, a Gitea instance, a
                               GitHub Enterprise Server instance, a Bitbucket Data Center instance, or
-                              an Azure DevOps Server instance.
+                              a custom Azure DevOps Server host (accepted by the schema, though
+                              on-premises Server does not accept Microsoft Entra bearer tokens and is
+                              not usable until PAT Basic authentication is added).
                               Every repository on the forge must then name that host or leave it
                               implied. A self-managed provider such as "gitea" or
                               "bitbucket-datacenter" has no default, so the host is required there. A
@@ -6201,9 +6205,11 @@ spec:
                               "github", "gitlab", "gitea", "bitbucket" (Bitbucket Cloud, at
                               bitbucket.org), "bitbucket-datacenter" (a Bitbucket Data Center
                               instance at the declared host), and "azure-devops" (Azure DevOps
-                              Services at dev.azure.com, or self-hosted Azure DevOps Server at the
-                              declared host) are registered; the enum grows with each agent-side
-                              provider. Omitted, it is "github".
+                              Services at dev.azure.com; the schema also accepts a custom Azure
+                              DevOps Server host, though on-premises Server does not accept
+                              Microsoft Entra bearer tokens and is not usable until Personal Access
+                              Token Basic authentication is added) are registered; the enum grows
+                              with each agent-side provider. Omitted, it is "github".
 
                               A forge at a host other than a spelling of github.com must name it, so
                               a forge written for another instance is never read as a GitHub

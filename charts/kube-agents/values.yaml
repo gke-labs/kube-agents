@@ -2525,12 +2525,10 @@ platformAgent:
     #     caBundleRef:            # optional: the private CA that signed the instance's certificate
     #       name: bitbucket-dc-ca
     #   - name: azure-devops
-    #     provider: azure-devops  # dev.azure.com by default, or a self-hosted Azure DevOps Server host
+    #     provider: azure-devops  # Azure DevOps Services (dev.azure.com); Server is not usable until PAT Basic auth is added
     #     namespace: my-org/my-project # organization or organization/project
     #     credentialsRef:         # required: a Secret with a Microsoft Entra bearer token under `token`
     #       name: azure-devops-token
-    #     caBundleRef:            # optional, self-hosted Azure DevOps Server only
-    #       name: azure-devops-ca
     forges: []
     # repositories:
     #   - forge: github

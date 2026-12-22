@@ -447,6 +447,62 @@
       "github_host": "github.com",
       "broker": "gitlab:gitlab.com/acme/_git/infra",
       "gateway": "gitlab:gitlab.com/acme/_git/infra"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.com./acme/_git/infra",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.com./acme/_git/infra",
+      "gateway": "gitlab:gitlab.com./acme/_git/infra"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/acme/sub/_git/infra",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/sub/_git/infra",
+      "gateway": "gitlab:gitlab.example.com/acme/sub/_git/infra"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/acme/_git/infra",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/_git/infra",
+      "gateway": "gitlab:gitlab.example.com/acme/_git/infra"
+    },
+    {
+      "type": "azure-devops",
+      "url": "https://ado.example.com/Org/Proj/_git/Repo",
+      "github_host": "github.com",
+      "broker": "azure-devops:ado.example.com/org/proj/repo",
+      "gateway": "azure-devops:ado.example.com/org/proj/repo"
+    },
+    {
+      "type": "azure-devops",
+      "url": "https://ado.example.com/Org/_git/Proj",
+      "github_host": "github.com",
+      "broker": "azure-devops:ado.example.com/org/proj/proj",
+      "gateway": "azure-devops:ado.example.com/org/proj/proj"
+    },
+    {
+      "type": "azure-devops",
+      "url": "https://org@ado.example.com/Org/Proj/_git/Repo",
+      "github_host": "github.com",
+      "broker": "azure-devops:ado.example.com/org/proj/repo",
+      "gateway": null
+    },
+    {
+      "type": "azure-devops",
+      "url": "https://org@dev.azure.com/Org/Proj/_GIT/Repo",
+      "github_host": "github.com",
+      "broker": "azure-devops:dev.azure.com/org/proj/_git/repo",
+      "gateway": null
+    },
+    {
+      "type": "azure-devops",
+      "url": "https://org@dev.azure.com/Org/_GIT/Proj",
+      "github_host": "github.com",
+      "broker": "azure-devops:dev.azure.com/org/_git/proj",
+      "gateway": null
     }
   ]
 }

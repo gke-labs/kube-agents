@@ -133,6 +133,9 @@ IDENTITY_REFUSED_STATUSES = frozenset({401, 403})
 #: HTTP status for disallowed repository outside allowedPaths.
 HTTP_FORBIDDEN = 403
 
+#: HTTP status for a file path absent at a commit when building a diff.
+HTTP_NOT_FOUND = 404
+
 #: HTTP status for a forge listing that exceeds the broker's read ceiling.
 HTTP_BAD_GATEWAY = 502
 
@@ -636,7 +639,7 @@ class AzureDevOpsForge(Forge):
         return kept[:limit], len(kept) > limit
 
     def _fetch_item_text(self, api: Callable, repo: str, file_path: str, commit: str) -> str | None:
-        """Read a text file at `commit` via the Git Items endpoint, or None if unreadable/binary."""
+        """Read a text file at `commit` via the Git Items endpoint, or None if absent or binary."""
         try:
             content = api(
                 "GET",
@@ -649,8 +652,10 @@ class AzureDevOpsForge(Forge):
                 },
                 raw=DIFF_RAW_MEDIA_TYPE,
             )
-        except WorkspaceError:
-            return None
+        except WorkspaceError as exc:
+            if exc.status == HTTP_NOT_FOUND:
+                return None
+            raise
         if not isinstance(content, str) or DIFF_BINARY_SENTINEL in content:
             return None
         return content

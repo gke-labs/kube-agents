@@ -1000,7 +1000,7 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `platformAgent.integration.repositories` the repositories on them (`forge`,
   `repository`, optional `namespace`, and `role`: `gitops` for the one the
   agent publishes to, `managed` for others it may change, `context` for
-  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud), `bitbucket-datacenter`, or `azure-devops` (Azure DevOps Services or Server). If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
+  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud), `bitbucket-datacenter`, or `azure-devops` (Azure DevOps Services at `dev.azure.com`; the schema also accepts a self-hosted Server host, which cannot authenticate until PAT Basic auth is added). If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
   ignored for `github` and required for `gitlab`, `gitea`, `bitbucket`, `bitbucket-datacenter`, and `azure-devops`: a Secret holding the access
   token under the key `token`, mounted into the credential broker only. A
   `gitlab` forge's `host` is gitlab.com by default or a self-managed instance,
@@ -1012,8 +1012,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   fails the render. A self-managed
   instance whose certificate a private CA signed (`gitlab` at a self-managed
   host, `github` at a GitHub Enterprise Server host, `https` `gitea`,
-  `bitbucket-datacenter`, or `azure-devops` at a self-hosted Azure DevOps Server
-  host) also sets `caBundleRef`
+  `bitbucket-datacenter`, or `azure-devops` at a custom host — though on-premises
+  Azure DevOps Server cannot authenticate until PAT Basic auth is added) also sets `caBundleRef`
   (`name`, and an optional `key` that defaults to `ca.crt`): a Secret that
   holds the CA, which the broker trusts for that host only. On a GitHub
   Enterprise Server forge, the token minter also gets the CA, and it trusts
@@ -1040,8 +1040,10 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `identity` is for `bitbucket`, `bitbucket-datacenter`, and `azure-devops` only: the account the token acts as,
   1 to 255 letters, digits and `. _ @ + { } -`; on `bitbucket` it is the
   account UUID, which a workspace, project or repository access token needs.
-  An `azure-devops` forge defaults to `dev.azure.com` or targets a self-hosted
-  Azure DevOps Server hostname (with optional `caBundleRef`), its `namespace` is
+  An `azure-devops` forge targets Azure DevOps Services (`dev.azure.com` by
+  default; the schema accepts a custom Azure DevOps Server hostname and optional
+  `caBundleRef`, but on-premises Server does not accept Microsoft Entra bearer
+  tokens and is not usable until PAT Basic auth is added), its `namespace` is
   `<org>` or `<org>/<project>`, and repositories use `<org>/<project>/<repo>`
   (pasted `/_git/` URLs are normalized).
   A repository must name a declared forge.

@@ -100,15 +100,19 @@ func repoShadow(repoType, rawURL, installHost string) RepoShadow {
 			host = installHost
 		}
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	path = strings.ToLower(strings.Trim(path, "/"))
+	rawHost := strings.ToLower(host)
+	host = strings.TrimSuffix(rawHost, ".")
+	path = strings.Trim(path, "/")
 	if name := strings.TrimSuffix(path, ".git"); name != path && name != "" {
 		path = strings.Trim(name, "/")
 	}
 	if path == "" {
 		return RepoShadow{}
 	}
-	path = normalizeAzureDevOpsGitPath(host, path)
+	if rawHost == azureDevOpsCanonicalHost || (rawHost != "" && repoType == azureDevOpsRepoType) {
+		path = normalizeAzureDevOpsGitPath(path)
+	}
+	path = strings.ToLower(path)
 	return RepoShadow{Host: host, Path: path}
 }
 
