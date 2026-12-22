@@ -570,9 +570,9 @@ func TestAWakeWithNoListIsToldThereIsNoOne(t *testing.T) {
 	}
 }
 
-// The script width is the readers' batch ceiling (#9950): every reader
-// refuses a longer batch, so a wider script width is a readers-first change,
-// never this constant alone.
+// The script width is lib.DelegateBatchMax, the most any gateway offers
+// (#9950); readers take up to lib.DelegateBatchReadMax. A wider script width
+// raises lib.DelegateBatchMax first, never this constant alone.
 func TestTheScriptWidthIsTheReadersBatchCeiling(t *testing.T) {
 	if scriptDelegationWidth != lib.DelegateBatchMax {
 		t.Fatalf("scriptDelegationWidth = %d, want lib.DelegateBatchMax (%d)", scriptDelegationWidth, lib.DelegateBatchMax)
