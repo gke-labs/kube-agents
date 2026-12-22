@@ -44,11 +44,12 @@ readonly DEFAULT_RESPAWN_DELAY_SECONDS=2
 # old leader's pod survives (its container restarts as a standby) leaves the
 # port-forward up, so only a read notices.
 readonly DEFAULT_HOLDER_POLL_SECONDS=5
-# Positive decimal number (integer or fractional with digits on both sides of
-# the point, at least one non-zero digit). Both GNU and BSD sleep accept this
-# form, and anchoring rejects flags, suffixes, and whitespace.
-readonly POSITIVE_DECIMAL_PATTERN='^[0-9]+(\.[0-9]+)?$'
-readonly NONZERO_DIGIT_PATTERN='[1-9]'
+# Positive ASCII decimal number (integer or fractional with digits on both
+# sides of the point, at least one non-zero digit). Both GNU and BSD sleep
+# accept this form, explicit digit lists avoid locale-collated ranges under
+# UTF-8 locales, and anchoring rejects flags, suffixes, and whitespace.
+readonly POSITIVE_DECIMAL_PATTERN='^[0123456789]+(\.[0123456789]+)?$'
+readonly NONZERO_DIGIT_PATTERN='[123456789]'
 # A Service's selector as a label selector, with a trailing comma to trim.
 # shellcheck disable=SC2016 # a go-template, not a shell expansion
 readonly SELECTOR_TEMPLATE='{{range $k, $v := .spec.selector}}{{$k}}={{$v}},{{end}}'
@@ -155,6 +156,13 @@ stop_children() {
   fi
 }
 
+stop_and_exit() {
+  local code="${1:-0}"
+  trap '' INT TERM
+  stop_children
+  exit "${code}"
+}
+
 # shellcheck disable=SC2329 # invoked by the INT and TERM trap
 cleanup() {
   stopping=1
@@ -162,9 +170,7 @@ cleanup() {
   # pid, return without installing SIG_IGN (which a not-yet-forked child would
   # inherit across exec) so the caller stores $! and stops both children.
   if [ -z "${defer_exit}" ]; then
-    trap '' INT TERM
-    stop_children
-    exit 0
+    stop_and_exit 0
   fi
 }
 
@@ -176,12 +182,17 @@ interruptible_sleep() {
   sleep_pid=$!
   defer_exit=""
   if [ -n "${stopping}" ]; then
-    trap '' INT TERM
-    stop_children
-    exit 0
+    stop_and_exit 0
   fi
-  wait "${sleep_pid}" 2>/dev/null || true
+  local rc=0
+  wait "${sleep_pid}" 2>/dev/null || rc=$?
   sleep_pid=""
+  if [ -n "${stopping}" ]; then
+    stop_and_exit 0
+  fi
+  if [ "${rc}" -ne 0 ]; then
+    stop_and_exit "${rc}"
+  fi
 }
 
 trap cleanup INT TERM
@@ -201,9 +212,7 @@ while true; do
   pf_pid=$!
   defer_exit=""
   if [ -n "${stopping}" ]; then
-    trap '' INT TERM
-    stop_children
-    exit 0
+    stop_and_exit 0
   fi
   while kill -0 "${pf_pid}" 2>/dev/null; do
     interruptible_sleep "${HOLDER_POLL_SECONDS}"
