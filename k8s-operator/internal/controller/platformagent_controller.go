@@ -905,10 +905,10 @@ type PlatformAgentReconciler struct {
 	// informer would never sync.
 	agentProfilesUnreadable bool
 
-	// saRoleWatchNoPolicyLogged is set once this process has logged that the
-	// sa-role-watch row is withheld for want of the admission policy
-	// (saRoleWatchVerdict): one line per operator process, no condition.
-	saRoleWatchNoPolicyLogged atomic.Bool
+	// noPinDocumentLogged is set once this process has logged that pin-gated rows are
+	// withheld for want of the chart's pin document (pinGateVerdict): one line per
+	// operator process, no condition.
+	noPinDocumentLogged atomic.Bool
 
 	// tiersUnreadable is the same for Tiers (TierAccessDenied): the Tier
 	// watch is skipped and the tiers file renders an empty list, which serves
@@ -1365,11 +1365,11 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			result.RequeueAfter = d
 		}
 	}()
-	// 0. The sa-role-watch row, before every other stage: a withheld one is deleted
+	// 0. The pin-gated rows, before every other stage: a withheld one is deleted
 	// here, so a stage below that fails or parks the pass cannot leave it in place to
-	// fire (withdrawSARoleWatchRow). It never stops the pass; a failure asks for another
+	// fire (withdrawPinGateRows). It never stops the pass; a failure asks for another
 	// look, which an error or a sooner requeue below takes precedence over.
-	if d := r.withdrawSARoleWatchRow(ctx, instance); d > 0 {
+	if d := r.withdrawPinGateRows(ctx, instance); d > 0 {
 		defer func() {
 			if retErr != nil || result.Requeue {
 				return
