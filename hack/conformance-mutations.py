@@ -6427,6 +6427,15 @@ Mutation(
         "test_C1_the_executor_refuses_an_executable_it_does_not_ship",
         "add sh to the allowlist, giving a compound command somewhere to land",
     ),
+    Mutation(
+        "C1-executor-fixture-leaks-its-directory",
+        "tests/conformance/test_C_enforcement.py",
+        ("    test.addCleanup(shutil.rmtree, directory, ignore_errors=True)\n", ""),
+        "test_C1_the_executor_state_directory_is_removed_by_the_test_cleanup",
+        "drop the fixture's cleanup, since a temp directory is harmless -- every "
+        "run then leaves the broker's state tree behind and a shared host's "
+        "temp directory fills (#10961)",
+    ),
     # C1-share-process-namespace and C1-uid-collapse are retired WITH their
     # tests, not orphaned. Both attacked same-Pod mitigations the split-broker
     # layout needed -- a shared PID namespace, and the credential holder running
