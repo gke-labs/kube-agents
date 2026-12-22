@@ -276,6 +276,7 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
      agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
      agents/platform/skills/fleet-audit/scripts/patch_readiness.py \
+     agents/platform/skills/fleet-audit/scripts/cluster_set.py \
      /opt/kube-agents/scripts/fleet-audit/
 # The helpers profile's scripts (#5622), each a Hermes job's port that a
 # built-in schedule runs as a script-run task: exec'd by path, so the entry
@@ -316,11 +317,12 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.js
 # (--cluster-review), and the parent runs over the state with every read
 # answered from the children's records (--merge-reviews), reading no cluster.
 # The security-patch audit's collector (patch_readiness.py, #10244) needs
-# nothing beyond collect.py's closure and the readiness modules below, which
-# it imports at load: each cluster child prints its cluster's record
-# (--cluster-record), and the parent orders the clusters (--delegation-order)
-# and merges the records (--merge-records), reading no cluster. Its 3.11
-# (upgrade-blocked) runs the fleet-upgrade-verification reporter, which this
+# collect.py's closure, cluster_set.py (the reader of the scope's cluster set
+# the worker writes, for its merge's --cluster-set) and the readiness modules
+# below, all of which it imports at load: each cluster child prints its
+# cluster's record (--cluster-record), and the parent orders the clusters
+# (--delegation-order) and merges the records (--merge-records), reading no
+# cluster. Its 3.11 (upgrade-blocked) runs the fleet-upgrade-verification reporter, which this
 # image does not carry, so on a worker a behind cluster's 3.11 is recorded
 # unevaluated.
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
