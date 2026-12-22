@@ -234,6 +234,16 @@ MUTATIONS: list[Mutation] = [
         "holds one context anyway -- until the broker regenerates the one it names",
     ),
     Mutation(
+        "A3-profile-quota-consumer-optional",
+        "agents/platform/scripts/task_confinement.py",
+        ("    if mode == NAMES_BY_CONSUMER and GCLOUD_QUOTA_CONSUMER_FLAG not in names:\n",
+         "    if False and mode == NAMES_BY_CONSUMER and GCLOUD_QUOTA_CONSUMER_FLAG not in names:\n"),
+        "test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer",
+        "let a profile task's quota read run without --consumer, since the broker "
+        "already put the task's --project on it and the read-only policy asks for "
+        "a consumer anyway -- --project does not choose whose quotas come back",
+    ),
+    Mutation(
         "A3-profile-logging-read-clause-dropped",
         "agents/platform/scripts/credential_proxy.py",
         ("        return cluster_metadata_scope.without_namespace_logs(argv, namespaces)\n",

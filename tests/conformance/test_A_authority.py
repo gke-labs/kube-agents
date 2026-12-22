@@ -2055,6 +2055,25 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         confined = h.task_confinement.confine(["kubectl", "get", "pods"], None, self.TARGET)
         self.assertEqual(self.TARGET.context_name, confined.kubeconfig_context)
 
+    def test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer(self) -> None:
+        # The quota read's project is its --consumer; the --project the broker
+        # puts on every call does not choose whose quotas come back. So the
+        # consumer must be there, and be the task's.
+        refusal = h.task_confinement.ConfinementRefusal
+        quota = ["gcloud", "alpha", "services", "quota", "list", "--service=compute.googleapis.com"]
+        confined = h.task_confinement.confine([*quota, "--consumer=projects/proj-a"], None, self.TARGET)
+        self.assertIn("--consumer=projects/proj-a", confined.argv)
+        self.assertIn("--project=proj-a", confined.argv)
+        for argv in (
+            quota,
+            [*quota, "--project=proj-a"],
+            [*quota, "--consumer=projects/proj-b"],
+            [*quota, "--consumer=folders/9"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(refusal):
+                    h.task_confinement.confine(argv, None, self.TARGET)
+
     def test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing(self) -> None:
         # The operator tells a profile worker pod that its scope is its task's (KUBEAGENTS_SCOPE_DECLARED),
         # so a fleet collector run there without scope flags lists nothing rather than falling back to its

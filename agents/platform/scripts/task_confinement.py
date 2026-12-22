@@ -28,7 +28,9 @@ to it before the broker runs anything:
     what is read-only; GCLOUD_CONFINED_COMMANDS says, for each read this
     module understands, how the command names a project: by ``--project``
     alone, by a positional project id, by a metrics scope, by an Artifact
-    Registry or Container Registry image path. A read-list entry missing
+    Registry or Container Registry image path, by a required
+    ``--scope=projects/<id>``, or by a required quota consumer
+    ``--consumer=projects/<id>``. A read-list entry missing
     here is refused for a profile caller, so a command added to the read list
     later fails closed until someone says how it names a project.
   * **Local-only commands** (ruling (d), as narrowed to what command_policy
@@ -283,6 +285,10 @@ NAMES_BY_POSITIONAL = "positional"  # every positional is the project id (or pro
 NAMES_BY_METRICS_SCOPE = "metrics-scope"  # <id> or locations/<loc>/metricsScopes/<id>
 NAMES_BY_IMAGE = "image"          # <loc>-docker.pkg.dev/<project>/... or [<region>.]gcr.io/<project>/...
 NAMES_BY_SCOPE = "scope"          # --scope=projects/<id>, required
+# --consumer=projects/<id>, required: the read's parent is
+# <consumer>/services/<service>, so the consumer, not the --project injected
+# below, names the project whose quotas come back.
+NAMES_BY_CONSUMER = "consumer"
 NAMES_A_CLUSTER = "cluster"       # container clusters: the positional is the cluster (see below)
 
 # The gcloud reads a profile caller may run, each with how it names a project.
@@ -295,6 +301,11 @@ NAMES_A_CLUSTER = "cluster"       # container clusters: the positional is the cl
 GCLOUD_CONFINED_COMMANDS: dict[tuple[str, ...], str] = {
     ("alpha", "monitoring", "policies", "describe"): NAMES_BY_FLAG,
     ("alpha", "monitoring", "policies", "list"): NAMES_BY_FLAG,
+    # The per-family CPU quota limits `compute regions describe` lists no
+    # metric for (N4, C4 and the other newer families), which the stockout
+    # investigation reads. Limits for every region of the consumer project:
+    # the command has no location flag to hold to the target's.
+    ("alpha", "services", "quota", "list"): NAMES_BY_CONSUMER,
     ("artifacts", "docker", "images", "describe"): NAMES_BY_IMAGE,
     ("artifacts", "repositories", "describe"): NAMES_BY_FLAG,
     ("artifacts", "repositories", "list"): NAMES_BY_FLAG,
@@ -948,6 +959,15 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
     if mode == NAMES_BY_SCOPE and not scopes:
         raise ConfinementRefusal(
             f"gcloud {' '.join(command)} needs --scope=projects/{target.project} for a profile task"
+        )
+    # A consumer that names a project is held to the task's project with every
+    # other `projects/<id>` value (_check_embedded, below); one above a project
+    # was refused at the top. Here it must be present: without it nothing on
+    # this side names the project whose quotas are read.
+    if mode == NAMES_BY_CONSUMER and GCLOUD_QUOTA_CONSUMER_FLAG not in names:
+        raise ConfinementRefusal(
+            f"gcloud {' '.join(command)} needs {GCLOUD_QUOTA_CONSUMER_FLAG}=projects/{target.project} "
+            "for a profile task"
         )
     if mode == NAMES_BY_POSITIONAL:
         for value in positionals:

@@ -290,6 +290,61 @@ class GcloudConfinementTest(unittest.TestCase):
                       self.refused(["gcloud", "--consumer=folders/9", "alpha", "services", "quota", "list",
                                     "--service=compute.googleapis.com"]))
 
+    QUOTA = ["gcloud", "alpha", "services", "quota", "list", "--service=compute.googleapis.com"]
+    QUOTA_RAN = ["gcloud", "alpha", "services", "quota", "list", "--project=proj-a", "--service=compute.googleapis.com"]
+
+    def test_the_quota_read_of_the_targets_project_runs_with_the_target_project(self):
+        # The stockout skill's per-family CPU limit read. It names the project
+        # by its consumer, and gets the target's --project like every call.
+        for argv, want in (
+            ([*self.QUOTA, "--consumer=projects/proj-a"], [*self.QUOTA_RAN, "--consumer=projects/proj-a"]),
+            ([*self.QUOTA, "--consumer", "projects/proj-a"], [*self.QUOTA_RAN, "--consumer=projects/proj-a"]),
+            (["gcloud", "--project", "proj-a", *self.QUOTA[1:], "--consumer=projects/proj-a"],
+             [*self.QUOTA_RAN, "--consumer=projects/proj-a"]),
+            ([*self.QUOTA, "--consumer=projects/proj-a", "--flatten=consumerQuotaLimits[].quotaBuckets[]",
+              "--format=json"],
+             [*self.QUOTA_RAN, "--consumer=projects/proj-a", "--flatten=consumerQuotaLimits[].quotaBuckets[]",
+              "--format=json"]),
+        ):
+            with self.subTest(argv=argv):
+                confined = confine(argv, None, TARGET)
+                self.assertEqual(want, confined.argv)
+                self.assertFalse(confined.isolated)
+
+    def test_the_quota_read_must_name_a_consumer(self):
+        # Without one, nothing this side reads names the project whose quotas
+        # come back; --project does not.
+        for argv in (self.QUOTA, [*self.QUOTA, "--project=proj-a"]):
+            with self.subTest(argv=argv):
+                self.assertIn("needs --consumer=projects/proj-a", self.refused(argv))
+
+    def test_the_quota_read_of_another_project_is_refused(self):
+        for argv, message in (
+            ([*self.QUOTA, "--consumer=projects/proj-b"], "--consumer names projects/proj-b"),
+            # Each value is checked: gcloud reads the last.
+            ([*self.QUOTA, "--consumer=projects/proj-a", "--consumer=projects/proj-b"], "projects/proj-b"),
+            # A project number is refused, not resolved.
+            ([*self.QUOTA, "--consumer=projects/123456789012"], "projects/123456789012"),
+            # The placeholder the read-only policy's hint gives.
+            ([*self.QUOTA, "--consumer=projects/<project>"], "projects/<project>"),
+            ([*self.QUOTA, "--consumer=projects/proj-a", "--project=proj-b"], "--project must be"),
+            ([*self.QUOTA, "--consumer=projects/proj-a", "--billing-project=proj-b"], "--billing-project must be"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn(message, self.refused(argv))
+
+    def test_the_quota_read_naming_another_location_is_refused(self):
+        # The read takes no location flag (it returns every region's limits),
+        # so the general rule is the one that applies: a location flag must be
+        # the target's, exactly; a zone of the target's region is not.
+        for argv, flag in (
+            ([*self.QUOTA, "--consumer=projects/proj-a", "--region=europe-west1"], "--region"),
+            ([*self.QUOTA, "--consumer=projects/proj-a", "--zone=us-central1-a"], "--zone"),
+            ([*self.QUOTA, "--consumer=projects/proj-a", "--location=us-east1"], "--location"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn(f"{flag} must be this task's location, us-central1", self.refused(argv))
+
     def test_project_less_reads_are_named_as_such(self):
         # The allowlist refuses these too; the explicit lists are what tell
         # the model why, so the message is pinned.
@@ -455,6 +510,15 @@ class ProjectTargetConfinementTest(unittest.TestCase):
                 self.assertIn("project task doesn't read", self.refused(argv))
         # A cluster target keeps them for its own project.
         confine(["gcloud", "compute", "shared-vpc", "list-associated-resources", "proj-a"], None, TARGET)
+
+    def test_the_quota_read_is_held_to_the_target_project(self):
+        quota = GcloudConfinementTest.QUOTA
+        self.assertEqual(
+            [*GcloudConfinementTest.QUOTA_RAN, "--consumer=projects/proj-a"],
+            confine([*quota, "--consumer=projects/proj-a"], None, PROJECT).argv,
+        )
+        self.assertIn("--consumer names projects/proj-b", self.refused([*quota, "--consumer=projects/proj-b"]))
+        self.assertIn("needs --consumer=projects/proj-a", self.refused(quota))
 
     def test_a_projectless_read_and_a_scope_above_a_project_stay_refused(self):
         for argv in (
@@ -880,6 +944,44 @@ class ProfileRouteTest(ProfileRouteHarness):
             with self.subTest(argv=argv):
                 status, body = self.post({"argv": argv})
                 self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
+
+    def test_a_quota_read_of_the_tasks_project_runs(self):
+        status, body = self.post({"argv": [*GcloudConfinementTest.QUOTA, "--consumer=projects/proj-a"]})
+        self.assertEqual(200, status, body)
+        (argv, kwargs), = self.executor.calls
+        self.assertEqual([*GcloudConfinementTest.QUOTA_RAN, "--consumer=projects/proj-a"], argv)
+        self.assertEqual(argv, kwargs["confined"].argv)
+
+    def test_a_quota_read_outside_the_tasks_project_or_the_compute_service_is_refused(self):
+        quota = GcloudConfinementTest.QUOTA
+        for argv, rule in (
+            ([*quota, "--consumer=projects/proj-b"], task_confinement.RULE_TASK_TARGET),
+            (quota, task_confinement.RULE_TASK_TARGET),
+            ([*quota, "--consumer=folders/9"], task_confinement.RULE_TASK_TARGET),
+            ([*quota, "--consumer=projects/proj-a", "--region=europe-west1"], task_confinement.RULE_TASK_TARGET),
+            # Confinement holds the project; the read-only policy after it
+            # holds the service, for the command that will run.
+            (["gcloud", "alpha", "services", "quota", "list", "--service=iam.googleapis.com",
+              "--consumer=projects/proj-a"], "gcp.quota-service-required"),
+        ):
+            with self.subTest(argv=argv):
+                status, body = self.post({"argv": argv})
+                self.assert_refused(status, body, rule)
+
+    def test_a_shell_quota_read_is_not_held_to_a_task(self):
+        # The platform agent's shell has no task: its quota read of another
+        # project is bounded by the read-only policy and IAM, not confinement.
+        shell = credential_proxy.Principal(workload="system:serviceaccount:ns:shell", role=credential_proxy.CALLER_ROLE_SHELL)
+        CredentialProxyHandler.authenticator = _StubAuthenticator(shell)
+        argv = [*GcloudConfinementTest.QUOTA, "--consumer=projects/proj-b"]
+        status, body = self.post({"argv": argv})
+        self.assertEqual(200, status, body)
+        (ran, kwargs), = self.executor.calls
+        self.assertEqual(argv, ran)
+        self.assertNotIn("confined", kwargs)
+        status, body = self.post({"argv": [*GcloudConfinementTest.QUOTA, "--consumer=folders/9"]})
+        self.assertEqual(403, status, body)
+        self.assertEqual("gcp.quota-consumer-project", body["rule"])
 
     def test_a_task_whose_target_the_install_excludes_is_refused_metadata_reads_included(self):
         import scope_exclude
