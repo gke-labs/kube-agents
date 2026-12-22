@@ -6088,6 +6088,15 @@ unit_cost_hint() {
     # priced in that band so a deadline cut does not take it first.
     # Unmeasured until its first nights.
     chat-stop-halts-delegated-remediation) echo 1100 ;;
+    # Nightly only. The opening turn delegates in parallel and files a card,
+    # then the harness sends `stop` and waits out the prompt's observe=300
+    # window (stop_hook.py). Measured on the 12-22 nightly at observe=900:
+    # 1007s a repetition through the session door (about 60s to the stop,
+    # about 65s grading) and 1177-1187s through the platform door (about
+    # 200s to the stop, about 75s grading); at 300s that is about 425s and
+    # 575s. Priced at the platform door's so a deadline cut does not take
+    # it first.
+    session-stop-fanout-reaches-card) echo 600 ;;
     # Nightly only. The harness waits idle_seconds=480 between the opening
     # and the reply (idle_reply.py), so a repetition is never under 480s,
     # plus two turns. Priced above that so a deadline cut does not take it
