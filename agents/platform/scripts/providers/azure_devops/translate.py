@@ -118,7 +118,9 @@ def proposal(node: dict[str, Any], repo: str = "", web_base: str = "") -> dict[s
     state = STATES.get(raw_status, STATE_CLOSED)
     created = str(node.get("creationDate") or "")
     closed = "" if state == STATE_OPEN else str(node.get("closedDate") or "")
-    updated = str(node.get("lastMergeSourceCommit", {}).get("date") or closed or created)
+    last_source = node.get("lastMergeSourceCommit")
+    source_date = last_source.get("date") if isinstance(last_source, dict) else ""
+    updated = str(source_date or closed or created)
     merge_commit = _commit_id(node, "lastMergeCommit") if state == STATE_MERGED else None
     return {
         "number": node.get("pullRequestId"),

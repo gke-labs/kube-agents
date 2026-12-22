@@ -21,9 +21,7 @@
       "count": 5
     },
     {
-      "value": [
-        { "pullRequestId": 8, "status": "abandoned" }
-      ],
+      "value": [{ "pullRequestId": 8, "status": "abandoned" }],
       "count": 1
     }
   ]

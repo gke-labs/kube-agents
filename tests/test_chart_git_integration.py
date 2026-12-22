@@ -1127,6 +1127,8 @@ class ChartGiteaForgeTest(unittest.TestCase):
             ("ado ca on default host", ("name=ado", "provider=azure-devops", "credentialsRef.name=t", "caBundleRef.name=ca"), "caBundleRef"),
             ("ado ca on dev.azure.com", ("name=ado", "provider=azure-devops", "host=dev.azure.com", "credentialsRef.name=t", "caBundleRef.name=ca"), "caBundleRef"),
             ("ado bad namespace depth", ("name=ado", "provider=azure-devops", "namespace=a/b/c", "credentialsRef.name=t"), "namespace"),
+            ("gitea at visualstudio.com", ("name=g", "provider=gitea", "host=acme.visualstudio.com", "credentialsRef.name=t"), "host"),
+            ("gitea at sub.dev.azure.com", ("name=g", "provider=gitea", "host=sub.dev.azure.com", "credentialsRef.name=t"), "host"),
         )
         for label, args, want in bad_cases:
             with self.subTest(case=label):

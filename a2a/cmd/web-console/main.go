@@ -423,7 +423,7 @@ func repositoryURL(r repositoryInfo) string {
 	browseScheme := ""
 	if scheme, _, isURL := strings.Cut(repo, "://"); isURL {
 		web := browseSchemes[strings.ToLower(scheme)]
-		if web && r.Provider != providerBitbucketDataCenter {
+		if web && r.Provider != providerBitbucketDataCenter && r.Provider != providerAzureDevOps {
 			return repo
 		}
 		u, err := url.Parse(repo)

@@ -167,10 +167,59 @@ class AzureDevOpsForgeTest(unittest.TestCase):
         self.assertEqual(dynamic.whoami(fake_api), "agent@acme.example")
         self.assertEqual(calls[0][1], "myorg/_apis/connectionData")
 
+        # When properties.Account is absent, fall back to `id` (not providerDisplayName)
+        # so the login stays compatible with translate.actor() and _AUTHOR_RE.
+        self.assertEqual(
+            dynamic.whoami(
+                lambda *_a, **_kw: {
+                    "authenticatedUser": {
+                        "id": "11111111-2222-3333-4444-555555555555",
+                        "providerDisplayName": "Agent Bot",
+                    }
+                }
+            ),
+            "11111111-2222-3333-4444-555555555555",
+        )
+
         def refused_api(*_a, **_kw):
             raise WorkspaceError("unauthorized", status=401)
 
         self.assertEqual(dynamic.whoami(refused_api), "")
+
+    def test_proposal_handles_null_last_merge_source_commit(self) -> None:
+        forge = self._build()
+        answer = forge.proposal_view(
+            lambda *_a, **_kw: {
+                "pullRequestId": 7,
+                "title": "Draft",
+                "status": "active",
+                "creationDate": "2026-10-01T12:00:00Z",
+                "lastMergeSourceCommit": None,
+                "sourceRefName": "refs/heads/fix",
+                "targetRefName": "refs/heads/main",
+            },
+            "myorg/myproj/infra",
+            {"number": 7},
+        )
+        self.assertEqual(answer["proposal"]["updated"], "2026-10-01T12:00:00Z")
+        self.assertEqual(answer["proposal"]["sourceRevision"], "")
+
+    def test_proposal_tally_bounds_pagination(self) -> None:
+        forge = self._build()
+        call_count = 0
+
+        def repeating_api(*_a, **_kw):
+            nonlocal call_count
+            call_count += 1
+            return {"value": [{"pullRequestId": i} for i in range(100)]}
+
+        tally = forge.proposal_tally(
+            repeating_api,
+            "myorg/myproj/infra",
+            {"author": "agent@acme.example"},
+        )
+        self.assertEqual(tally, {"open": 1000, "merged": 1000, "closed": 1000})
+        self.assertEqual(call_count, 30)
 
     def test_commit_status_get_maps_states(self) -> None:
         forge = self._build()

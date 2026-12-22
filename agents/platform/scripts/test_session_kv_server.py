@@ -3479,10 +3479,17 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             "bitbucket-datacenter",
             "bitbucket.example.com",
             "https://bitbucket.example.com/projects/ACME/repos/fleet/pull-requests/7/overview",
-            "https://dev.azure.com/acme/proj/_git/fleet/pullrequest/7",
             "https://bitbucket.example.com/projects/ACME/repos/fleet",
             7,
             "ACME/fleet",
+        ),
+        (
+            "azure-devops",
+            "dev.azure.com",
+            "https://dev.azure.com/acme/proj/_git/fleet/pullrequest/7",
+            "https://dev.azure.com/acme/proj/_git/fleet",
+            7,
+            "acme/proj/fleet",
         ),
     )
     #: What a forge entry needs beyond provider and host; the in-cluster Gitea

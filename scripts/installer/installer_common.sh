@@ -6665,18 +6665,13 @@ write_tfvars_from_state() {
       if [ -n "${GITOPS_CA_SECRET:-}" ]; then
         echo "gitlab_ca_secret_name     = $(hcl_str "${GITOPS_CA_SECRET}")"
       fi
-    elif [ "${GITOPS_FORGE:-}" = "bitbucket" ] || [ "${GITOPS_FORGE:-}" = "bitbucket-datacenter" ] || [ "${GITOPS_FORGE:-}" = "azure-devops" ]; then
-      # A Bitbucket (Cloud or Data Center) or Azure DevOps install: the neutral
-      # variables. GITOPS_REPO is workspace/slug on Cloud, KEY/slug on Data
-      # Center, and org/project/repo on Azure DevOps.
-      local default_token_secret="${DEFAULT_BITBUCKET_TOKEN_SECRET:-bitbucket-forge-token}"
-      if [ "${GITOPS_FORGE:-}" = "azure-devops" ]; then
-        default_token_secret="${DEFAULT_AZURE_DEVOPS_TOKEN_SECRET:-azure-devops-forge-token}"
-      fi
+    elif [ "${GITOPS_FORGE:-}" = "bitbucket" ] || [ "${GITOPS_FORGE:-}" = "bitbucket-datacenter" ]; then
+      # A Bitbucket install, Cloud or Data Center: the neutral variables.
+      # GITOPS_REPO is workspace/slug on Cloud and KEY/slug on Data Center.
       echo "gitops_forge              = $(hcl_str "${GITOPS_FORGE}")"
       echo "gitops_host               = $(hcl_str "${GITOPS_HOST:-}")"
       echo "gitops_repo_path          = $(hcl_str "${GITOPS_REPO:-}")"
-      echo "gitops_token_secret_name  = $(hcl_str "${GITLAB_TOKEN_SECRET:-${default_token_secret}}")"
+      echo "gitops_token_secret_name  = $(hcl_str "${GITLAB_TOKEN_SECRET:-${DEFAULT_BITBUCKET_TOKEN_SECRET:-bitbucket-forge-token}}")"
       if [ -n "${GITOPS_CA_SECRET:-}" ]; then
         echo "gitops_ca_secret_name     = $(hcl_str "${GITOPS_CA_SECRET}")"
       fi

@@ -125,7 +125,7 @@ TALLY_STATUSES = {
 }
 
 #: HTTP statuses that indicate connectionData cannot identify this token.
-IDENTITY_REFUSED_STATUSES = frozenset({401, 403, 203})
+IDENTITY_REFUSED_STATUSES = frozenset({401, 403})
 
 #: HTTP status for disallowed repository outside allowedPaths.
 HTTP_FORBIDDEN = 403
@@ -319,7 +319,7 @@ class AzureDevOpsForge(Forge):
             account = props.get("Account")
             if isinstance(account, dict) and account.get("$value"):
                 return str(account["$value"]).strip()
-        return str(user.get("providerDisplayName") or user.get("id") or "").strip()
+        return str(user.get("id") or "").strip()
 
     # -- repository addressing ----------------------------------------------
 
@@ -668,7 +668,7 @@ class AzureDevOpsForge(Forge):
         for neutral, ado_status in TALLY_STATUSES.items():
             total_for_state = 0
             skip = 0
-            while True:
+            while total_for_state < MAX_CONVERSATION_SIZE:
                 answer = api(
                     "GET",
                     path,
@@ -681,11 +681,13 @@ class AzureDevOpsForge(Forge):
                     },
                 ) or {}
                 batch = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
+                if not batch:
+                    break
                 total_for_state += len(batch)
                 if len(batch) < PAGE_SIZE:
                     break
                 skip += len(batch)
-            tally[neutral] = total_for_state
+            tally[neutral] = min(total_for_state, MAX_CONVERSATION_SIZE)
         return tally
 
     def proposal_reviews(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:

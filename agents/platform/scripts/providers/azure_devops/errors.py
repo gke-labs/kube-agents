@@ -3,9 +3,10 @@
 
 401 from the REST API is a stored token that expired or was revoked. Nothing
 in this broker refreshes an Azure DevOps token: an administrator replaces it
-in the Secret. 203 is returned by Azure DevOps Services when a request with
-an expired or invalid PAT is redirected to sign-in HTML instead of returning
-JSON, so it is treated as an unauthenticated refusal.
+in the Secret. Note that Azure DevOps Services may also return HTTP 203 with
+sign-in HTML for an expired PAT; because `HTTPTransport` treats 2xx responses
+as success and fails JSON decoding with 502 `FORGE_CALL_FAILED`, only HTTP
+error statuses are overridden here.
 
 400 is where Azure DevOps puts a request whose fields it validated and refused,
 such as a pull request from a branch that does not exist or a duplicate active
@@ -18,7 +19,6 @@ from ..errors import GUIDANCE, Guidance
 
 HTTP_BAD_REQUEST = 400
 HTTP_UNAUTHORIZED = 401
-HTTP_NON_AUTHORITATIVE = 203
 HTTP_UNPROCESSABLE = 422
 
 TOKEN_REFUSED = Guidance(
@@ -42,5 +42,4 @@ GIT_REFUSED = (
 ERROR_OVERRIDES = {
     HTTP_BAD_REQUEST: GUIDANCE[HTTP_UNPROCESSABLE],
     HTTP_UNAUTHORIZED: TOKEN_REFUSED,
-    HTTP_NON_AUTHORITATIVE: TOKEN_REFUSED,
 }
