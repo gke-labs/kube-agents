@@ -17,7 +17,7 @@ func TestAMigratedTriggerIsForTheUnattendedTierAloneWithNoStream(t *testing.T) {
 	}
 	read := profileGrant(TierRead, "tse")
 	read.Trigger = &ok
-	mustRefuse(t, read.Validate(), "trigger at a tier that is not unattended")
+	mustRefuse(t, read.Validate(), "trigger at a tier that is not of the unattended mode")
 	stream := Trigger{Name: "schedule/nightly-digest", Origin: "migrated", Stream: "nightly-digest"}
 	mustRefuse(t, triggeredGrant(&stream).Validate(), "trigger whose shape is not valid")
 	script := Trigger{Name: "schedule/nightly-digest", Origin: "migrated", Script: "feedback-prompt"}
@@ -29,6 +29,23 @@ func TestAMigratedTriggerIsForTheUnattendedTierAloneWithNoStream(t *testing.T) {
 	r := testRequester
 	requested.Requester = &r
 	mustRefuse(t, requested.Validate(), "requester beside a migrated trigger")
+}
+
+// A Tier resource of the unattended mode takes a built-in trigger (#9769),
+// but not a migrated one: its credential is carried at the built-in
+// unattended tier alone.
+func TestAMigratedTriggerIsRefusedAtATierResourceOfTheUnattendedMode(t *testing.T) {
+	restoreTiers(t)
+	LoadTiers([]TierDefinition{{Name: "read", Mode: TierModeInteractive}, {Name: "nightly", Mode: TierModeUnattended}})
+	builtin := Trigger{Name: "schedule/nightly-digest", Origin: "builtin"}
+	atNightly := profileGrant("nightly", "fleet-audit")
+	atNightly.Trigger = &builtin
+	if err := atNightly.Validate(); err != nil {
+		t.Fatalf("a built-in trigger at a Tier resource of the unattended mode should validate: %v", err)
+	}
+	migrated := migratedTrigger
+	atNightly.Trigger = &migrated
+	mustRefuse(t, atNightly.Validate(), "migrated trigger at a tier other than the built-in unattended")
 }
 
 // The verifier holds the request's trigger to the grant's whole: a built-in
