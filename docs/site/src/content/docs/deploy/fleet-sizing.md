@@ -26,12 +26,14 @@ need the raises below.
 | ------------------------------------------------------------------- | ----------------------- | ---------------- | -------------- |
 | Registered clusters                                                 | under 10                | 10 to 24         | 25 or more     |
 | Fleet nodes                                                         | under 1,000             | 1,000 to 14,999  | 15,000 or more |
+| Fleet node pools                                                    | under 100               | 100 to 499       | 500 or more    |
 | Fleet controllers (Deployments, StatefulSets, DaemonSets, CronJobs) | under 500               | 500 to 2,999     | 3,000 or more  |
 | Fleet pods                                                          | under 5,000             | 5,000 to 29,999  | 30,000 or more |
 | Pods in the largest single cluster                                  | under 2,500             | 2,500 to 7,499   | 7,500 or more  |
+| Open remediation pull requests                                      | under 25                | 25 to 99         | 100 or more    |
 | Objects in the host cluster                                         | under 15,000            | 15,000 to 49,999 | 50,000 or more |
 
-(`charts/kube-agents/values.yaml` defaults an omitted `sizingProfile` to `small`; `install.sh` and `upgrade.sh` default `PLATFORM_AGENT_SIZING_PROFILE`, and Terraform defaults `platform_agent_sizing_profile`, to `auto`, which begins at `small` below 10 clusters and steps up automatically at the 10- and 25-cluster thresholds above.)
+(`charts/kube-agents/values.yaml` defaults an omitted `sizingProfile` to `small`; `install.sh` and `upgrade.sh` default `PLATFORM_AGENT_SIZING_PROFILE`, and Terraform defaults `platform_agent_sizing_profile`, to `auto`, which begins at `small` and steps up on every row above except the host cluster's objects, which the operator does not read.)
 
 The `fleet` column has no upper bound, and the page's figures are not sized for every fleet in
 it. The measured fleet had 29 clusters. [A fleet of 60 clusters](#a-fleet-of-60-clusters) works
@@ -175,15 +177,17 @@ has that row. It is not the example values file's column in
 [the pod table](#what-each-pod-needs): the credential proxy is the same, the sidecar's memory
 limit is 8 GiB and the shell's is 4 GiB.
 
-The row raises memory limits on the sidecar and the shell and leaves their requests alone. On
-GKE Autopilot without Pod bursting, where a limit follows its request, the sidecar therefore
-keeps its 384 MiB request and the shell its 512 MiB request at this fleet size. Set
-`requests.memory` on
-[`agentAPIAuth.resources`](/operator/platformagent-crd/#specdeployment) and
-[`shellSandbox.resources`](/operator/platformagent-crd/#shellsandbox) there; each
-key merges over the row. The example file's `agentAPIAuth` block does that with a 2 GiB
-request, and its 4 GiB limit replaces the row's 8 GiB. On Standard, or with bursting, the row
-needs no override.
+On Standard, the row raises memory limits on the sidecar and the shell and leaves their
+requests alone. On GKE Autopilot, the row also raises both requests, to 1 vCPU and 4 GiB each.
+A cluster without Pod bursting, where a limit follows its request, therefore needs no override
+at this fleet size.
+
+A `requests.memory` on
+[`agentAPIAuth.resources`](/operator/platformagent-crd/#specdeployment) or
+[`shellSandbox.resources`](/operator/platformagent-crd/#shellsandbox) replaces the
+row's figure. The example file's `agentAPIAuth` block sets a 2 GiB request and a 4 GiB limit,
+which on Autopilot are below the row's 4 GiB request and 8 GiB limit. Leave that block out
+under `auto` on Autopilot.
 
 The data volume needs no raise: [the formula](#the-data-volume) gives 32Gi for 60 profiles,
 under the 50Gi default. The host cluster is either option below, sized for the proxy's 4 vCPU
@@ -241,11 +245,15 @@ Resize or add them before applying the example. An `e2-standard-4` node has unde
 the system DaemonSets take theirs, so the example's 4 vCPU proxy request fits on none of them.
 On default and fixed profiles (`""`, `small`, `medium`, `fleet`), the proxy Deployment recreates its pod (`Recreate`) and leaves the new proxy pod `Pending` until a node fits.
 
-Under `spec.deployment.sizingProfile: auto`, the cluster-count floor sets `medium` at 10 clusters and `fleet` at 25. It also promotes or steps down proactively from live pod and broker metrics with no human in the loop. Under `auto` in-cluster, the proxy Deployment rolls with active-standby `RollingUpdate` (`maxSurge: 1, maxUnavailable: 0`): if the new surge pod stays `Pending`, the existing active broker pod keeps serving. Only a fresh install with no running pod stays unavailable until a node fits.
+Under `spec.deployment.sizingProfile: auto`, the proactive floor is the largest tier any row of [the table](#tiers) earns, the host cluster's objects excepted: the operator does not read that row. Once the install runs at a tier, a row other than the cluster count keeps that tier until its reading falls below 80% of the tier's threshold. A fleet that hovers at a threshold therefore does not restart the three workloads each way. It also promotes or steps down from live pod and broker metrics with no human in the loop.
 
-Before each tier transition, the operator checks
+On GKE Autopilot, `medium` and `fleet` raise requests on `agent-api-auth` and the shell sandbox (`500m / 2Gi` on `medium`, `1 / 4Gi` on `fleet`) so non-bursting clusters do not clamp them to their `small` rows. Under `auto` in-cluster, the proxy Deployment rolls with active-standby `RollingUpdate` (`maxSurge: 1, maxUnavailable: 0`): if the new surge pod stays `Pending`, the existing active broker pod keeps serving. Only a fresh install with no running pod stays unavailable until a node fits.
+
+Under `auto`, before each tier transition — and before raising Autopilot gateway or shell requests on a same-tier upgrade — the operator checks
 the namespace's `ResourceQuota` (including the broker's surge pod) and `LimitRange` bounds, not node
-allocatable capacity. It rolls back a `Pending` surge pod past two minutes with `SizingCappedByQuota` (`SurgeUnschedulable`) while keeping the running pod active. A Standard pool still needs nodes that fit the `fleet` row's 4 vCPU proxy
+allocatable capacity. It rolls back a `Pending` surge pod past two minutes with `SizingCappedByQuota` (`SurgeUnschedulable`) while keeping the running pod active. Explicit profiles (`small`, `medium`, `fleet`) bypass this quota and `LimitRange` gate and apply the selected row directly; ensure the namespace has headroom for the raised Autopilot gateway and shell requests before upgrading on an explicit `medium` or `fleet` profile.
+
+A Standard pool still needs nodes that fit the `fleet` row's 4 vCPU proxy
 request (`e2-standard-8` or larger) before load or count reaches `fleet` (`medium`'s 1 vCPU request fits an `e2-standard-4`). A `LimitRange` whose `max`, per container or per pod, is below a row's figure holds
 the tier at the row it admits, and the CR's `SizingCappedByQuota` condition names it.
 
@@ -361,8 +369,8 @@ helm upgrade kube-agents ./charts/kube-agents -n kubeagents-system \
 ```
 
 An install made with `install.sh` and `upgrade.sh` defaults `PLATFORM_AGENT_SIZING_PROFILE` to
-`auto` (`spec.deployment.sizingProfile: auto`), which promotes runtime pod sizes at 10 and 25
-clusters when namespace quota allows. Both `install.sh` and `upgrade.sh` (`--plan`, `full`,
+`auto` (`spec.deployment.sizingProfile: auto`), which promotes runtime pod sizes across clusters,
+nodes, node pools, controllers, pods, PR volume, and live utilization when namespace quota allows. Both `install.sh` and `upgrade.sh` (`--plan`, `full`,
 `harness`, and `operator`, though `--upgrade-mode=operator` refuses `--sizing-profile` and leaves
 chart values unchanged) scan visible clusters in scope and print host and storage guidance
 before applying. On a fresh Standard install with 25 or more clusters and `auto` or `fleet`

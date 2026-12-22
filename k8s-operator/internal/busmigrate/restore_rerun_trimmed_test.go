@@ -98,7 +98,7 @@ func TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid(t *t
 	restoreLog = &logged
 	defer func() { restoreLog = os.Stderr }()
 	if _, _, err := restoreAll(ctx, nc, []string{"TASKS"}, dir, run, 3); err != nil {
-		t.Fatalf("second run: %v", err)
+		t.Fatalf("second run: %v\nattempt log:\n%s", err, logged.String())
 	}
 	// The second run took the held name's path: its first attempt refused
 	// 10130, the name freed, and a later attempt restored.
