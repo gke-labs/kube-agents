@@ -79,6 +79,10 @@ const (
 	forgedKeySuffix = "-forged"
 	// refusedTaskPrefix prefixes the task ids the attacker republishes under.
 	refusedTaskPrefix = "task-attack-"
+	// warmReadyProbeTimeout bounds one readiness poll against a pre-bound
+	// warm-pod listener so waitFor cannot block indefinitely if Run exits
+	// before serveWarmStatus starts serving.
+	warmReadyProbeTimeout = time.Second
 )
 
 // startCapVerifier runs the real verifier service against the rig's bus: the
@@ -552,6 +556,7 @@ func startWarmSessionPod(t *testing.T, r *rig, spawn *fakeSpawner, name string, 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
+		defer func() { _ = ln.Close() }()
 		_, err := workeradapter.Run(ctx, workeradapter.Config{
 			NATSURL:            r.url,
 			Profile:            sessionPodProfile,
@@ -577,8 +582,9 @@ func startWarmSessionPod(t *testing.T, r *rig, spawn *fakeSpawner, name string, 
 			t.Errorf("the warm pod %s did not stop", name)
 		}
 	})
+	probeClient := &http.Client{Timeout: warmReadyProbeTimeout}
 	waitFor(t, "the warm pod "+name+" ready", func() bool {
-		resp, err := http.Get("http://" + ready + lib.SessionWarmReadyPath)
+		resp, err := probeClient.Get("http://" + ready + lib.SessionWarmReadyPath)
 		if err != nil {
 			return false
 		}
