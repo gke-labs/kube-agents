@@ -363,6 +363,12 @@ SOURCES: dict[str, Source] = {
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("kube-agents.a2aGatewayPodPolicyEnabled", "policyName"),
     ),
+    # The fleet-audit profile's content pin (#10332): a chart
+    # ValidatingAdmissionPolicy in the shape of the helpers profile's.
+    "chart_fleet_audit_policy": Source(
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("name: kube-agents-fleet-audit-shape", "validationActions: [\"Deny\"]"),
+    ),
     # C3 reads the AgentProfile CRD's rule holding the chart's helper
     # profiles to scriptsOnly when they list unattended, in the generated CRD
     # and the chart's copy.
