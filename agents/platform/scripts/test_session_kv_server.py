@@ -3479,6 +3479,7 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             "bitbucket-datacenter",
             "bitbucket.example.com",
             "https://bitbucket.example.com/projects/ACME/repos/fleet/pull-requests/7/overview",
+            "https://dev.azure.com/acme/proj/_git/fleet/pullrequest/7",
             "https://bitbucket.example.com/projects/ACME/repos/fleet",
             7,
             "ACME/fleet",

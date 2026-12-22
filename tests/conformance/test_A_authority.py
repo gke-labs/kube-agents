@@ -5324,6 +5324,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "gitea": ("CODEOWNERS", "docs/CODEOWNERS", ".gitea/CODEOWNERS"),
             "bitbucket": (".bitbucket/CODEOWNERS",),
             "bitbucket-datacenter": (".bitbucket/CODEOWNERS",),
+            "azure-devops": ("CODEOWNERS", ".azuredevops/CODEOWNERS"),
         }
 
         def reader(files: dict, fails: tuple = ()):

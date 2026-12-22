@@ -199,6 +199,7 @@ FORGE_PROPOSAL_NOUNS = {
     GITEA_REPO_TYPE: "pull request",
     "bitbucket": "pull request",
     "bitbucket-datacenter": "pull request",
+    "azure-devops": "pull request",
 }
 
 #: How a host-qualified name's `/` is spelt in its workspace directory name.

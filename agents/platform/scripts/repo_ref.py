@@ -110,6 +110,10 @@ GITLAB_CANONICAL_HOST = "gitlab.com"
 #: the install's to declare and is not known here.
 BITBUCKET_CANONICAL_HOST = "bitbucket.org"
 
+#: The default host of the Azure DevOps provider. A self-hosted Azure DevOps
+#: Server host is the install's to declare and is not known here.
+AZURE_DEVOPS_CANONICAL_HOST = "dev.azure.com"
+
 #: Hosts a schemeless value may name in its first segment — see "On the host".
 #: Spelled out rather than aliased to `GITHUB_HOSTS`: this set is the shorthand
 #: an operator types, not the set of remotes git can produce, and the two grow
@@ -120,7 +124,14 @@ BITBUCKET_CANONICAL_HOST = "bitbucket.org"
 #: self-managed host is not here: it is lifted by the broker's registry, which
 #: knows the hosts this install configured, and `repo_ref.go` lifts it from the
 #: forge it was declared on.
-KNOWN_HOSTS = frozenset({GITHUB_CANONICAL_HOST, GITLAB_CANONICAL_HOST, BITBUCKET_CANONICAL_HOST})
+KNOWN_HOSTS = frozenset(
+    {
+        GITHUB_CANONICAL_HOST,
+        GITLAB_CANONICAL_HOST,
+        BITBUCKET_CANONICAL_HOST,
+        AZURE_DEVOPS_CANONICAL_HOST,
+    }
+)
 
 #: Matches `forge.RepoUnparseable`, whose reason codes are operator-facing.
 REASON_UNPARSEABLE = "GIT_REPO_UNPARSEABLE"
