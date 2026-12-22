@@ -196,7 +196,7 @@ event-triage card from an ordinary one by the time it runs, so the artifact is t
 
 The remote writers go through `POST /v1/incidents`, which is `INSERT OR IGNORE` by default: later chatter in the
 thread cannot overwrite the decision record. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
-every report of its UTC day into one thread and a reply there is answered with the newest; `a2a-alert` for the report of an alert route's run; and a thread delivery's own source (`a2a-trigger` when it names none). A replaced row's age
+every report of its UTC day into one thread and a reply there is answered with the newest; `a2a-alert` for the report of an alert route's run; and a thread delivery's own source (`a2a-trigger` when it names none); [`scheduling-on-profiles.md`](../../../docs/designs/scheduling-on-profiles.md#4-where-an-unattended-result-goes), item 6, has the two cases where the report of an alert route's run is kept as a scheduled report's. A replaced row's age
 restarts. A replace updates only a row the same source wrote, so a report another writer stored in that thread
 (the relay, the notifier, a triage card, every row from before the `source` column) stays first-write-wins, and
 replace without a source is refused. The relay writes in-process (`_store_incident_report`) and

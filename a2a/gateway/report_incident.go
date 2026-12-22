@@ -30,6 +30,12 @@ const (
 	errIncidentNoBridge = "nothing answers the incident route; the agent pod's bridge is not running, or has no session-kv key and never bound the route"
 )
 
+// errIncidentRowKept is a write the bridge did not store because the thread
+// holds a row another source wrote (lib.IncidentKeepResult.RowKept). A
+// bridge from before that field answers the state as an error text alone,
+// which is not this error.
+var errIncidentRowKept = errors.New("the thread holds another writer's row, which was kept")
+
 // busIncidentWriter keeps reports over client's connection.
 type busIncidentWriter struct{ client *lib.Client }
 
@@ -78,6 +84,9 @@ func keepIncidentOver(ctx context.Context, nc *nats.Conn, keep lib.IncidentKeep)
 	var r lib.IncidentKeepResult
 	if err := json.Unmarshal(msg.Data, &r); err != nil {
 		return fmt.Errorf("incident: unreadable answer: %w", err)
+	}
+	if !r.OK && r.RowKept {
+		return fmt.Errorf("incident: %w: %s", errIncidentRowKept, r.Error)
 	}
 	if !r.OK {
 		return fmt.Errorf("incident: the bridge did not keep it: %s", r.Error)

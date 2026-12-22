@@ -282,6 +282,7 @@ channel, or the Slack or Google Chat home a gateway learned, read from its proje
 `A2A_BRIDGE_GCHAT_HOME_FILE`; or a channel the operator's schedule destinations table names for
 the request's platform), stores it with session-kv's `POST /v1/incidents` under the address its own lookup reads, and
 answers under `chat.incident.reply.gateway.`. A request naming any other channel is refused.
+When session-kv keeps the thread's row because another source wrote it, the answer is an error with `rowKept` set.
 The bridge reads the table at `/etc/kube-agents/schedule-destinations/destinations.json`, a fixed
 path that no environment variable changes, on each request for a channel that is not the home
 channel. A table that is missing or does not parse names no channel, and neither does a value

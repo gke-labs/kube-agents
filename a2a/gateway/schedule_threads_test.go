@@ -67,6 +67,8 @@ type incidentRecorder struct {
 	mu      sync.Mutex
 	kept    []string
 	sources []string
+	// answer, when set, is the writer's answer to the nth keep (from 1).
+	answer func(n int) error
 }
 
 func (r *incidentRecorder) keepReportIncident(_ context.Context, platform, chatID, threadID, report, source string) error {
@@ -74,6 +76,9 @@ func (r *incidentRecorder) keepReportIncident(_ context.Context, platform, chatI
 	defer r.mu.Unlock()
 	r.kept = append(r.kept, platform+"|"+chatID+"|"+threadID+"|"+report)
 	r.sources = append(r.sources, source)
+	if r.answer != nil {
+		return r.answer(len(r.kept))
+	}
 	return nil
 }
 
