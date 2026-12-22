@@ -97,7 +97,10 @@ lists as a known limit rather than pretending to cover:
     recommender results may name a zone of a regional cluster's region
     (``GCLOUD_REGION_OF_ZONE_COMMANDS``, ``GCLOUD_ZONE_OF_REGION_COMMANDS``).
     Containment applies only where both are of the public region or zone
-    form. A region positional (``compute regions describe``) must be the
+    form. So every other read of a zone under a regional target (``--zone
+    us-central1-a`` for a ``us-central1`` cluster) is refused, and so is
+    every other read of a region under a zonal target, ``global`` included.
+    A region positional (``compute regions describe``) must be the
     target's region, a ``zones/`` or ``regions/`` segment of a resource path
     is held as a location flag is, a capacity ``--location-policy`` names
     only zones of the target's region, and ``--zones`` and ``--regions`` are
