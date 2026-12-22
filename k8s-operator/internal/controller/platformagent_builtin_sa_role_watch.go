@@ -65,6 +65,22 @@ const (
 // a sha256 digest, or a tag and then a digest. The admission policy's `imageSuffix`.
 var helpersImageSuffix = regexp.MustCompile(`^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$`)
 
+// pinGateWithdrawRequeue is how soon a pass looks again after withdrawPinGateRows could not
+// finish: a read or delete that failed. The retry comes from this requeue alone, never from
+// a status write: the condition is written at most once per pass, and once per fault
+// (pinGateWithdrawFailed), so a delete refused for good costs one pass a minute, not a loop.
+const pinGateWithdrawRequeue = time.Minute
+
+// The operations withdrawPinGateRows reports a failure of.
+const (
+	pinGateWithdrawRead   = "read"
+	pinGateWithdrawDelete = "deleted"
+)
+
+// pinGateRetiredRows are gated rows' names that may still be rendered from an earlier
+// release though their row has left the table: the withdraw deletes them too.
+var pinGateRetiredRows = []string{saRoleWatchCanaryName}
+
 // saRoleWatchRow is the canary row. Its parameters are the PlatformAgent's management
 // project, which the script requires, and the PlatformAgent's own namespace, where the
 // script reads the PlatformAgent and its ServiceAccounts. A run that finds nothing posts
@@ -95,22 +111,6 @@ func helpersImageInRepository(image, repository string) bool {
 	return len(image) > len(repository) && strings.HasPrefix(image, repository) &&
 		helpersImageSuffix.MatchString(image[len(repository):])
 }
-
-// pinGateWithdrawRequeue is how soon a pass looks again after withdrawPinGateRows could not
-// finish: a read or delete that failed. The retry comes from this requeue alone, never from
-// a status write: the condition is written at most once per pass, and once per fault
-// (pinGateWithdrawFailed), so a delete refused for good costs one pass a minute, not a loop.
-const pinGateWithdrawRequeue = time.Minute
-
-// The operations withdrawPinGateRows reports a failure of.
-const (
-	pinGateWithdrawRead   = "read"
-	pinGateWithdrawDelete = "deleted"
-)
-
-// pinGateRetiredRows are gated rows' names that may still be rendered from an earlier
-// release though their row has left the table: the withdraw deletes them too.
-var pinGateRetiredRows = []string{saRoleWatchCanaryName}
 
 // withdrawPinGateRows runs first in every PlatformAgent pass, before any stage that can fail
 // or park it: it deletes the operator's own schedule for each PinGate row that may not render

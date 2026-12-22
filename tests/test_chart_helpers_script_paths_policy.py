@@ -270,7 +270,9 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         """The operator takes the pins, script paths included, from the
         variable the chart sets, and holds no copy of the paths."""
         source = "\n".join(f.read_text() for f in sorted(CONTROLLER.glob("*.go")) if not f.name.endswith("_test.go"))
-        self.assertNotIn(f'"{SCRIPT_PATH}"', source)
+        for path in (SCRIPT_PATH, UR_SCRIPT_PATH):
+            self.assertNotIn(f'"{path}"', source)
+            self.assertNotIn(f"`{path}`", source)
         self.assertEqual([OPERATOR_PINS_ENV], re.findall(r'^\s*profilePinsEnv\s*=\s*"([^"]+)"', source, re.M))
 
     def test_the_helpers_script_paths_are_one_define(self) -> None:

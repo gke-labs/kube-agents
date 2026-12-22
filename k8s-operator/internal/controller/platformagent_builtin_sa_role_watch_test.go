@@ -331,10 +331,12 @@ func TestSARoleWatchIsWithheldWithoutItsPins(t *testing.T) {
 	}
 }
 
-// Without the image repositories the row is withheld with no condition, and where the
-// helpers profile is installed the operator says so in its log once per process, across
-// passes and both callers of the verdict; with them set, or with no profile, it says nothing.
-func TestSARoleWatchWithoutTheAdmissionPolicyIsLoggedOnce(t *testing.T) {
+// Without the pin document (an operator ahead of its chart) the row is withheld with no
+// condition, and where the helpers profile is installed the operator says so in its log once
+// per process, across passes and both callers of the verdict; with the document set, or
+// with no profile, it says nothing. A document whose admission policy doesn't render is
+// loud instead (no-admission-policy, in the table above).
+func TestSARoleWatchWithNoPinDocumentIsLoggedOnce(t *testing.T) {
 	said := func(t *testing.T, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, passes int) int {
 		t.Helper()
 		var lines []string

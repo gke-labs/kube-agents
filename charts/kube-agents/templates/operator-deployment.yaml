@@ -243,8 +243,8 @@ spec:
             {{- end }}
             {{- /* The pins of the profiles gated built-in rows run on, one JSON
                    document keyed by profile name (kube-agents.profilePins). The
-                   helpers entry is there wherever the chart ships the helpers
-                   profile, with its images and script paths rendered from the
+                   helpers entry is there always, profileShips saying whether
+                   the chart ships the helpers profile, with its images and script paths rendered from the
                    same defines the kube-agents-helpers-script-paths admission
                    policy renders its pins from, and admissionPolicy true only
                    where that policy ships; the operator checks the live profile
