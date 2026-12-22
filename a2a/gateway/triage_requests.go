@@ -22,6 +22,8 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
 )
 
 // triageTermsAnnotation is the operator-owned annotation a built-in
@@ -306,4 +308,44 @@ func (g *Gateway) triageOriginCheck(ctx context.Context, s lib.TriggerSubmit) (p
 		return triagePrompt(ep), "", ""
 	}
 	return refused("the run's requests yield no such episode now")
+}
+
+// triageSubmission is the trigger submission for one episode of a scheduled
+// script run: source lib.TriageTriggerSource, the row's kind and profile,
+// the episode's cluster as parameters, the run named, and no prompt.
+func triageSubmission(conversation string, run TaskRef, ep triageEpisode, terms triageTerms, delivery lib.ScheduleDelivery) (lib.TriggerSubmit, bool) {
+	t, ok := scopeCluster(capability.Scope(ep.Cluster))
+	if !ok {
+		return lib.TriggerSubmit{}, false
+	}
+	origin := lib.TriggerTriageOrigin{Conversation: conversation, TaskID: run.ID, Episode: ep.Key}
+	return lib.TriggerSubmit{
+		Trigger:        lib.TriggerClaim{Name: lib.TriageTriggerSource + "/" + terms.Source, Origin: lib.TriggerOriginBuiltin},
+		IdempotencyKey: lib.TriageIdempotencyKey(origin),
+		Profile:        terms.Profile,
+		Parameters:     map[string]string{"project": t.Project, "location": t.Location, "cluster": t.Cluster},
+		Delivery:       delivery,
+		TriageOf:       &origin,
+	}, true
+}
+
+// publishTriageSubmission publishes s on the triage source's submit subject,
+// fire and forget: the gateway is the submission's own handler, so the
+// outcome is in its record and log, not an answer. The reply subject is on
+// the source's own reply namespace, as the ingress requires; nothing reads
+// it, and the gateway holds no grant to.
+func (g *Gateway) publishTriageSubmission(s lib.TriggerSubmit) error {
+	data, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	nc := g.client.Conn()
+	if nc == nil {
+		return errors.New("triage submission: no bus connection")
+	}
+	return nc.PublishMsg(&nats.Msg{
+		Subject: lib.TriggerSubmitSubject(lib.TriageTriggerSource),
+		Reply:   lib.TriggerReplySubject(lib.TriageTriggerSource, nuid.Next()),
+		Data:    data,
+	})
 }

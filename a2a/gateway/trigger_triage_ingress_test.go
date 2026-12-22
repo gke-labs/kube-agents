@@ -211,3 +211,23 @@ func TestATriageSubmissionRedeliveredStartsNothingTwice(t *testing.T) {
 		t.Fatalf("%d tasks started, want one", n)
 	}
 }
+
+// The gateway's own publisher reaches its own ingress: the submission it
+// builds for an episode, published fire and forget, starts the triage task.
+func TestTheGatewaysTriagePublisherStartsTheTaskThroughItsOwnIngress(t *testing.T) {
+	tr := startTriageRig(t, triageTermsJSON("unattended"), lib.StateCompleted, triageRunRequests(t, triageGoodRow("checkout")))
+	terms, err := parseTriageTerms(triageTermsJSON("unattended"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := triageGoodRow("checkout")
+	ep := triageEpisode{Key: row.Episode, Cluster: row.Cluster, Objects: []lib.TriageRequest{row}}
+	s, ok := triageSubmission(triageConv, TaskRef{ID: triageRunID}, ep, terms, lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryChat, JobKey: "stall-watch-triage"})
+	if !ok || s.Prompt != "" {
+		t.Fatalf("submission %+v, want one with no prompt", s)
+	}
+	if err := tr.g.publishTriageSubmission(s); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the triage task", func() bool { return len(tr.submissions()) == 1 })
+}
