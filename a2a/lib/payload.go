@@ -1134,7 +1134,8 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 // boundary, or the parent is scoped to one cluster. An empty set with
 // Unknown false says the gateway read a listing and nothing was admitted.
 //
-// Nothing reads it yet: the worker adapter's file for it is a later step.
+// The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
+// (worker-adapter/declaredfiles.go); no merge reads that file yet.
 type ScopeClusterSet struct {
 	Unknown    bool                     `json:"unknown,omitempty"`
 	Projects   []ScopeClusterSetProject `json:"projects"`

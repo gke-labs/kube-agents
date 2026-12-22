@@ -1,0 +1,355 @@
+package controller
+
+import (
+	"encoding/json"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// triageWatchersFixturePath is the map with the watchers' submit on, which the
+// callout parses in its own test (a2a/authcallout: triage_watchers_contract_test.go).
+const triageWatchersFixturePath = "../../../a2a/authcallout/testdata/rendered-identity-map-triage-watchers.json"
+
+// withTriageWatcherSubmit sets spec.harness.tuning.triage.watcherSubmit.
+func withTriageWatcherSubmit(agent *agentv1alpha1.PlatformAgent, on bool) {
+	if agent.Spec.Harness == nil {
+		agent.Spec.Harness = &agentv1alpha1.HarnessSpec{}
+	}
+	if agent.Spec.Harness.Tuning == nil {
+		agent.Spec.Harness.Tuning = &agentv1alpha1.TuningSpec{}
+	}
+	agent.Spec.Harness.Tuning.Triage = &agentv1alpha1.TriageTuning{WatcherSubmit: ptr.To(on)}
+}
+
+// triageWatchersTestAgent is a2aTestAgent with the watchers' submit on.
+func triageWatchersTestAgent() *agentv1alpha1.PlatformAgent {
+	agent := a2aTestAgent()
+	withTriageWatcherSubmit(agent, true)
+	return agent
+}
+
+// triageEnv is the value of the one env entry named name, and how many there are.
+func triageEnv(env []corev1.EnvVar, name string) (string, int) {
+	value, n := "", 0
+	for _, e := range env {
+		if e.Name == name {
+			value, n = e.Value, n+1
+		}
+	}
+	return value, n
+}
+
+// mapEntry is id as the map renders it, without the render's additions.
+func mapEntry(id a2aIdentity) a2aAuthMapIdentity {
+	return a2aAuthMapIdentity{ServiceAccount: id.serviceAccount, Audience: id.audience, User: id.user, Account: id.account,
+		Grants: a2aAuthMapGrants{Publish: id.publish, Subscribe: id.subscribe}, Narrowing: id.narrowing}
+}
+
+// triageMapEntries decodes the rendered map and returns the entries keyed on
+// the agent-api-auth audience, and the whole entry list.
+func triageMapEntries(t *testing.T, agent *agentv1alpha1.PlatformAgent) ([]a2aAuthMapIdentity, []a2aAuthMapIdentity, string) {
+	t.Helper()
+	cm, _ := singleA2AAuthMapShard(t, agent, nil)
+	rendered := cm.Data[a2aAuthMapKey]
+	var doc a2aAuthMapDocument
+	if err := json.Unmarshal([]byte(rendered), &doc); err != nil {
+		t.Fatalf("decoding the rendered map: %v", err)
+	}
+	var withAudience []a2aAuthMapIdentity
+	for _, id := range doc.Identities {
+		if id.Audience != "" {
+			withAudience = append(withAudience, id)
+		}
+	}
+	return withAudience, doc.Identities, rendered
+}
+
+// The switch off, or unset, renders none of it: no map entry, no audience key
+// anywhere in the map, no callout or gateway env, and a gateway pod with no
+// token volume, no agent-api-auth mount or env of the feature's. And false is
+// unset: the two render the same objects, which is what holds an install that
+// never set the field where it was.
+func TestTheTriageWatcherSubmitSwitchOffRendersNothing(t *testing.T) {
+	// Both with a harness block, so the one difference is the field.
+	unset := a2aTestAgent()
+	unset.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{}}
+	off := a2aTestAgent()
+	withTriageWatcherSubmit(off, false)
+	for name, agent := range map[string]*agentv1alpha1.PlatformAgent{"unset": unset, "false": off} {
+		if triageWatcherSubmitEnabled(agent) {
+			t.Fatalf("%s: the switch reads on", name)
+		}
+		entries, _, rendered := triageMapEntries(t, agent)
+		if len(entries) != 0 || strings.Contains(rendered, `"audience"`) {
+			t.Errorf("%s: the map carries an audience entry or key: %v", name, entries)
+		}
+		for _, id := range a2aIdentities(agent) {
+			if id.user == a2aTriageWatchersUser {
+				t.Errorf("%s: %s is a principal with the switch off", name, a2aTriageWatchersUser)
+			}
+		}
+		callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
+		if _, n := triageEnv(callout.Env, a2aCalloutExtraAudiencesEnvVar); n != 0 {
+			t.Errorf("%s: the callout carries %s", name, a2aCalloutExtraAudiencesEnvVar)
+		}
+		gw := containerByName(t, buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers, "gateway")
+		for _, env := range []string{a2aTriggerEventKindsEnvVar, a2aTriggerThreadSourcesEnvVar} {
+			if _, n := triageEnv(gw.Env, env); n != 0 {
+				t.Errorf("%s: the gateway carries %s", name, env)
+			}
+		}
+		pod := renderGatewayPod(agent)
+		if slices.ContainsFunc(pod.Volumes, func(v corev1.Volume) bool { return v.Name == triageWatchersBusTokenVolume }) {
+			t.Errorf("%s: the gateway pod carries %s", name, triageWatchersBusTokenVolume)
+		}
+		auth, _ := findContainer(pod, agentAPIAuthContainerName)
+		for _, env := range []string{triageSubmitEnvVar, a2aBusTokenFileEnv, "NATS_URL", a2aNATSCAFileEnv} {
+			if _, n := triageEnv(auth.Env, env); n != 0 {
+				t.Errorf("%s: agent-api-auth carries %s", name, env)
+			}
+		}
+	}
+	if !reflect.DeepEqual(renderGatewayPod(unset), renderGatewayPod(off)) {
+		t.Error("watcherSubmit: false renders another gateway pod than the field unset")
+	}
+	if !reflect.DeepEqual(buildA2AGatewayDeployment(unset), buildA2AGatewayDeployment(off)) {
+		t.Error("watcherSubmit: false renders another A2A gateway than the field unset")
+	}
+	if !reflect.DeepEqual(buildA2ACalloutDeployment(unset, "", 1), buildA2ACalloutDeployment(off, "", 1)) {
+		t.Error("watcherSubmit: false renders another callout than the field unset")
+	}
+}
+
+// With the switch on, the map holds one entry for the agent-api-auth audience:
+// triage-watchers, on the gateway pod's ServiceAccount, in APP, publishing on
+// the two watchers' submit subjects and reading their reply namespaces, and
+// nothing else (no .status or .stop, no chat.notify, no KV, no inbox). The
+// gateway pod's bus-audience entry, the agent, is still there and unchanged.
+func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
+	agent := triageWatchersTestAgent()
+	entries, all, _ := triageMapEntries(t, agent)
+	if len(entries) != 1 {
+		t.Fatalf("the map carries %d audience entries, want 1: %v", len(entries), entries)
+	}
+	got := entries[0]
+	want := a2aAuthMapIdentity{
+		ServiceAccount: a2aServiceAccountName(agent.Namespace, gatewayServiceAccountName(agent)),
+		Audience:       agentv1alpha1.A2AAgentAPIAuthBusTokenAudience,
+		User:           "triage-watchers",
+		Account:        a2aAccountApp,
+		Grants: a2aAuthMapGrants{
+			Publish:   []string{"a2a.trigger.event-watcher.submit", "a2a.trigger.drift-detector.submit"},
+			Subscribe: []string{"a2a.trigger.reply.event-watcher.>", "a2a.trigger.reply.drift-detector.>"},
+		},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the triage-watchers entry is\n%+v\nwant\n%+v", got, want)
+	}
+	var agentEntry *a2aAuthMapIdentity
+	for i := range all {
+		if all[i].User == a2aAgentBusUser {
+			agentEntry = &all[i]
+		}
+	}
+	if agentEntry == nil || agentEntry.ServiceAccount != want.ServiceAccount || agentEntry.Audience != "" {
+		t.Errorf("the agent's bus-audience entry on the same ServiceAccount is %+v", agentEntry)
+	}
+	off := a2aTestAgent()
+	_, offAll, _ := triageMapEntries(t, off)
+	for _, id := range offAll {
+		if id.User == a2aAgentBusUser && !reflect.DeepEqual(id, *agentEntry) {
+			t.Errorf("the switch changes the agent's entry:\n%+v\nwas\n%+v", *agentEntry, id)
+		}
+	}
+	if len(all) != len(offAll)+1 {
+		t.Errorf("the switch adds %d entries, want 1", len(all)-len(offAll))
+	}
+}
+
+// The callout accepts the audience, and the gateway admits the two event kinds
+// and thread delivery from both sources, each env once.
+func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testing.T) {
+	agent := triageWatchersTestAgent()
+	callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
+	if v, n := triageEnv(callout.Env, a2aCalloutExtraAudiencesEnvVar); n != 1 || v != "a2a-bus-agent-api-auth" {
+		t.Errorf("callout %s = %q (%d entries), want a2a-bus-agent-api-auth once", a2aCalloutExtraAudiencesEnvVar, v, n)
+	}
+	if v, _ := triageEnv(callout.Env, "A2A_TOKEN_AUDIENCE"); v != agentv1alpha1.A2ABusTokenAudience {
+		t.Errorf("callout A2A_TOKEN_AUDIENCE = %q, want the bus audience", v)
+	}
+	gw := containerByName(t, buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers, "gateway")
+	for env, want := range map[string]string{
+		"A2A_TRIGGER_EVENT_KINDS":    "event-watcher/k8s-event,drift-detector/gitops-drift",
+		"A2A_TRIGGER_THREAD_SOURCES": "event-watcher,drift-detector",
+	} {
+		if v, n := triageEnv(gw.Env, env); n != 1 || v != want {
+			t.Errorf("gateway %s = %q (%d entries), want %q once", env, v, n, want)
+		}
+	}
+}
+
+// The process boundary, pinned: with the switch on, the gateway pod shares no
+// process namespace, the token volume projects the agent-api-auth audience,
+// and agent-api-auth is the one container that mounts it or anything at its
+// path; the platform-agent container in particular mounts neither. The
+// agent-api-auth container carries the switch and the token path.
+func TestTheTriageWatchersTokenIsAgentAPIAuthsAlone(t *testing.T) {
+	agent := triageWatchersTestAgent()
+	pod := renderGatewayPod(agent)
+	if pod.ShareProcessNamespace != nil && *pod.ShareProcessNamespace {
+		t.Error("the gateway pod shares one process namespace across its containers")
+	}
+	var vol *corev1.Volume
+	for i := range pod.Volumes {
+		if pod.Volumes[i].Name == triageWatchersBusTokenVolume {
+			vol = &pod.Volumes[i]
+		}
+	}
+	if vol == nil || vol.Projected == nil || len(vol.Projected.Sources) != 1 || vol.Projected.Sources[0].ServiceAccountToken == nil ||
+		vol.Projected.Sources[0].ServiceAccountToken.Audience != agentv1alpha1.A2AAgentAPIAuthBusTokenAudience {
+		t.Fatalf("the token volume is %+v", vol)
+	}
+	var holders []string
+	for _, list := range [][]corev1.Container{pod.InitContainers, pod.Containers} {
+		for _, c := range list {
+			for _, m := range c.VolumeMounts {
+				if m.Name == triageWatchersBusTokenVolume || strings.HasPrefix(m.MountPath, triageWatchersBusTokenMountPath) {
+					holders = append(holders, c.Name)
+				}
+			}
+		}
+	}
+	if !slices.Equal(holders, []string{agentAPIAuthContainerName}) {
+		t.Errorf("the token is mounted in %v, want agent-api-auth alone", holders)
+	}
+	auth, _ := findContainer(pod, agentAPIAuthContainerName)
+	for env, want := range map[string]string{
+		"TRIAGE_SUBMIT":      "true",
+		"A2A_BUS_TOKEN_FILE": "/var/run/secrets/a2a-bus-agent-api-auth/token",
+		"NATS_URL":           a2aNATSClientURL(agent),
+		"NATS_CA_FILE":       a2aNATSCAFile(),
+	} {
+		if v, n := triageEnv(auth.Env, env); n != 1 || v != want {
+			t.Errorf("agent-api-auth %s = %q (%d entries), want %q once", env, v, n, want)
+		}
+	}
+	agentContainer, _ := findContainer(pod, a2aAgentContainerName)
+	if _, n := triageEnv(agentContainer.Env, triageSubmitEnvVar); n != 0 {
+		t.Errorf("the platform-agent container carries %s", triageSubmitEnvVar)
+	}
+}
+
+// A CR can't put the token anywhere else, with the switch on: a sidecar or an
+// init container mounting the operator's volume by name, extraVolumeMounts
+// naming it, a CR volume under its name, and a CR volume projecting the
+// reserved audience under another name (with a sidecar mounting that) are all
+// stripped, and a CR entry setting TRIAGE_SUBMIT is dropped rather than set
+// beside the operator's.
+func TestACRCannotHandTheTriageWatchersTokenToAnotherContainer(t *testing.T) {
+	agent := triageWatchersTestAgent()
+	projected := corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
+		ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: agentv1alpha1.A2AAgentAPIAuthBusTokenAudience, Path: "token"},
+	}}}}
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		SidecarVolumes: []corev1.Volume{
+			{Name: "innocuous-cache", VolumeSource: projected},
+			{Name: triageWatchersBusTokenVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		},
+		ExtraVolumes:      []corev1.Volume{{Name: "innocuous-extra", VolumeSource: projected}},
+		ExtraVolumeMounts: []corev1.VolumeMount{{Name: triageWatchersBusTokenVolume, MountPath: "/x/extra"}},
+		Sidecars: []corev1.Container{{Name: "nosy", Image: "busybox", VolumeMounts: []corev1.VolumeMount{
+			{Name: triageWatchersBusTokenVolume, MountPath: "/x/by-name"},
+			{Name: "innocuous-cache", MountPath: "/x/by-source"},
+		}}},
+		InitContainers: []corev1.Container{{Name: "nosy-init", Image: "busybox", VolumeMounts: []corev1.VolumeMount{
+			{Name: triageWatchersBusTokenVolume, MountPath: "/x/init"},
+			{Name: "innocuous-extra", MountPath: "/x/init-source"},
+		}}},
+		Env: []corev1.EnvVar{{Name: triageSubmitEnvVar, Value: "false"}},
+	}
+	pod := renderGatewayPod(agent)
+	var audienceVolumes []string
+	for _, v := range pod.Volumes {
+		if v.Projected != nil {
+			for _, src := range v.Projected.Sources {
+				if src.ServiceAccountToken != nil && src.ServiceAccountToken.Audience == agentv1alpha1.A2AAgentAPIAuthBusTokenAudience {
+					audienceVolumes = append(audienceVolumes, v.Name)
+				}
+			}
+		}
+		if v.Name == triageWatchersBusTokenVolume && v.EmptyDir != nil {
+			t.Error("the CR's volume under the token's name survived the render")
+		}
+	}
+	if !slices.Equal(audienceVolumes, []string{triageWatchersBusTokenVolume}) {
+		t.Errorf("volumes projecting the agent-api-auth audience: %v, want the operator's alone", audienceVolumes)
+	}
+	for _, list := range [][]corev1.Container{pod.InitContainers, pod.Containers} {
+		for _, c := range list {
+			if c.Name == agentAPIAuthContainerName {
+				continue
+			}
+			for _, m := range c.VolumeMounts {
+				if m.Name == triageWatchersBusTokenVolume || m.Name == "innocuous-cache" || m.Name == "innocuous-extra" {
+					t.Errorf("container %s mounts %s at %s", c.Name, m.Name, m.MountPath)
+				}
+			}
+		}
+	}
+	auth, _ := findContainer(pod, agentAPIAuthContainerName)
+	if v, n := triageEnv(auth.Env, triageSubmitEnvVar); n != 1 || v != "true" {
+		t.Errorf("agent-api-auth %s = %q (%d entries), want the operator's true alone", triageSubmitEnvVar, v, n)
+	}
+}
+
+// The operator's copy of the callout's duplicate rule is keyed on
+// (ServiceAccount, audience): the gateway pod's bus-audience entry and its
+// agent-api-auth-audience entry pass together, and two entries on one
+// (ServiceAccount, audience) fail, whichever audience. An extra audience's
+// entry narrows on nothing and is unpadded, as the callout requires.
+func TestTheRenderedMapIsKeyedOnServiceAccountAndAudience(t *testing.T) {
+	agent := triageWatchersTestAgent()
+	primary := mapEntry(agentIdentity(agent, agent.Namespace))
+	extra := mapEntry(triageWatchersIdentity(agent, agent.Namespace))
+	if err := validateA2AAuthMapIdentities([]a2aAuthMapIdentity{primary, extra}); err != nil {
+		t.Errorf("a bus-audience and an agent-api-auth-audience entry on one ServiceAccount: %v", err)
+	}
+	twin := extra
+	twin.User = "triage-watchers-twin"
+	if err := validateA2AAuthMapIdentities([]a2aAuthMapIdentity{primary, extra, twin}); err == nil ||
+		!strings.Contains(err.Error(), "duplicate serviceAccount") {
+		t.Errorf("two entries on one (ServiceAccount, audience): %v, want a duplicate refusal", err)
+	}
+	other := primary
+	other.User = "agent-twin"
+	if err := validateA2AAuthMapIdentities([]a2aAuthMapIdentity{primary, other}); err == nil ||
+		!strings.Contains(err.Error(), "duplicate serviceAccount") {
+		t.Errorf("two bus-audience entries on one ServiceAccount: %v, want a duplicate refusal", err)
+	}
+	padded := extra
+	padded.Audience = " " + extra.Audience
+	if err := validateA2AAuthMapIdentities([]a2aAuthMapIdentity{primary, padded}); err == nil {
+		t.Error("a padded audience was accepted")
+	}
+	narrowed := mapEntry(sessionIdentity(agent, agent.Namespace))
+	narrowed.Audience = triageWatchersBusTokenAudience
+	if err := validateA2AAuthMapIdentities([]a2aAuthMapIdentity{primary, narrowed}); err == nil {
+		t.Error("an extra audience's entry that narrows was accepted")
+	}
+}
+
+// The map with the switch on, as the callout reads it
+// (a2a/authcallout: triage_watchers_contract_test.go).
+func TestRenderedTriageWatchersFixture(t *testing.T) {
+	agent := authMapTestAgent()
+	withTriageWatcherSubmit(agent, true)
+	_, _, rendered := triageMapEntries(t, agent)
+	checkFixture(t, triageWatchersFixturePath, rendered)
+}
