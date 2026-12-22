@@ -894,36 +894,38 @@ class ArrayHygieneTest(unittest.TestCase):
                 )
 
     def test_every_observe_window_case_is_priced_at_least_its_window(self):
-        # A stopped-ask case waits out the `observe=` window its prompt names
-        # (stop_hook.py), so no repetition is shorter than that window. At
-        # the 200s default it launched in the last cost tier, where a 6-hour
-        # cut took its third repetition (session-stop-fanout-reaches-card on
-        # the 12-22 nightly, #10868). Every nightly case with a window carries
-        # a price of at least the window, and the measured ones their floor.
+        # A stopped ask waits out its stop directive's observe window
+        # (stop_hook.py; 900s when the directive names none), so no repetition
+        # is shorter than that window. At the 200s default it launched in the
+        # last cost tier, where a 6-hour cut took its third repetition
+        # (session-stop-fanout-reaches-card on the 12-22 nightly, #10868).
+        # Every stopped ask on either roster carries a price of at least its
+        # window, read the way the harness reads it, and the measured ones
+        # their floor.
+        sys.path.insert(0, str(BENCH_DIR))
+        import yaml
+        from kube_agents_bench import stop_hook
+
         hint_fn = lifted_block(r"^unit_cost_hint\(\) \{.*?^\}$")
-        windows = {}
-        for name in eval_rosters.nightly_cases():
-            text = (TASKS_DIR / name / "task.yaml").read_text(encoding="utf-8")
-            found = re.search(r"\[bench:stop-[a-z-]+\][^\n]*\bobserve=(\d+)", text)
-            if found:
-                windows[name] = int(found.group(1))
-        self.assertIn("session-stop-fanout-reaches-card", windows)
         measured = {
             "session-stop-fanout-reaches-card": 600,
             "chat-stop-mid-turn-files-no-card": 700,
             "chat-stop-during-card-wait-a2a-door": 1050,
         }
-        for case, window in sorted(windows.items()):
+        self.assertLessEqual(set(measured), set(STOPPED_ASKS))
+        for case in STOPPED_ASKS:
             with self.subTest(case=case):
+                doc = yaml.safe_load((TASKS_DIR / case / "task.yaml").read_text(encoding="utf-8"))
+                stop = stop_hook.parse(doc.get("prompt") or "")
+                self.assertIsNotNone(stop, f"{case} is a stopped ask but its prompt has no stop directive")
+                floor = max(int(stop.observe_seconds), measured.get(case, 0))
                 result = run_bash(f"{hint_fn}\nunit_cost_hint {case}")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                floor = max(window, measured.get(case, 0))
                 self.assertGreaterEqual(
                     int(result.stdout.strip()),
                     floor,
-                    f"{case} waits observe={window}s and must carry an explicit unit_cost_hint of at least {floor}",
+                    f"{case} waits observe={int(stop.observe_seconds)}s and must carry an explicit unit_cost_hint of at least {floor}",
                 )
-
 
 def exclusions_block() -> str:
     """The inject lane's exclusion step (#2039): the read, the existence
