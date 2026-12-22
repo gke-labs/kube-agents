@@ -118,6 +118,7 @@ func TestASessionRouteFirstBootRunsOnboardingOnce(t *testing.T) {
 
 // A run-now someone else set (a person running onboarding by hand) is left as it is.
 func TestAnotherRunNowOnTheOnboardingScheduleIsLeftAlone(t *testing.T) {
+	withFirstBootShipped(t)
 	g := newOnboardingRig(t, onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession))
 	g.pass(t)
 	s, _ := g.get(t, onboardingCanaryName)
@@ -151,6 +152,7 @@ func TestThePlatformRouteDoesNotOnboardUntilTheRouteIsSession(t *testing.T) {
 // The route that counts is the one rendered: a session route held on platform (a session cap
 // below one) doesn't onboard.
 func TestASessionRouteHeldOnPlatformDoesNotOnboard(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
 	agent.Status.EffectiveSessionCap = ptr.To(0)
 	if onboardingRunNowDue(agent, onboardingRow(), nil, onboardingTestNow) {
@@ -162,6 +164,7 @@ func TestASessionRouteHeldOnPlatformDoesNotOnboard(t *testing.T) {
 // (a release adding the row, the profile enabled later, the schedule deleted and created
 // again) doesn't onboard.
 func TestAScheduleCreatedOnAnOlderPlatformAgentDoesNotOnboard(t *testing.T) {
+	withFirstBootShipped(t)
 	g := newOnboardingRig(t, onboardingTestAgent(onboardingFirstBootWindow+time.Minute, agentv1alpha1.DefaultRouteSession))
 	g.pass(t)
 	if got := g.runNow(t); got != "" {
@@ -464,12 +467,15 @@ func TestAFirstBootRunSettledInTheSamePassAsALaterRunNowStillEnds(t *testing.T) 
 // A refused read of the onboarding schedule leaves status.onboarding as it is and doesn't fail
 // the pass: the BuiltinSchedules condition shows a refused read.
 func TestARefusedOnboardingScheduleReadLeavesTheStatus(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
 	g := newOnboardingRig(t, agent)
 	g.pass(t)
+	refused := 0
 	g.r.Client = interceptor.NewClient(g.c.(client.WithWatch), interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*agentv1alpha1.AgentSchedule); ok {
+				refused++
 				return apierrors.NewForbidden(schema.GroupResource{Resource: "agentschedules"}, key.Name, errors.New("denied"))
 			}
 			return c.Get(ctx, key, obj, opts...)
@@ -477,6 +483,9 @@ func TestARefusedOnboardingScheduleReadLeavesTheStatus(t *testing.T) {
 	})
 	if got, err := g.r.onboardingStatus(context.Background(), agent); err != nil || got != nil {
 		t.Fatalf("a refused read: %+v, %v", got, err)
+	}
+	if refused == 0 {
+		t.Fatal("onboardingStatus never read the onboarding schedule")
 	}
 }
 
