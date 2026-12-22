@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -289,6 +290,41 @@ func TestTheGCECanaryIsWithheldWhenTheProfileCannotBeRead(t *testing.T) {
 	reason, render := r.fleetAuditProjectVerdict(context.Background(), agent, gceCanaryOnly(agent)[0])
 	if render || !strings.Contains(reason, "could not be read") {
 		t.Fatalf("verdict %v %q, want withheld naming the read", render, reason)
+	}
+}
+
+// With no fleet-audit-project profile to read (not found, or no AgentProfile CRD) or a role
+// that can't read AgentProfiles, the gate itself withholds the row, whatever else would also
+// drop it.
+func TestTheGCECanaryIsWithheldWithNoReadableProfile(t *testing.T) {
+	withFleetAuditProjectImageRepositories(t)
+	agent := saRoleWatchTestAgent()
+	noMatch := &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "kubeagents.x-k8s.io", Kind: "AgentProfile"}}
+	for _, c := range []struct {
+		name   string
+		objs   []client.Object
+		get    error
+		unread bool
+	}{
+		{name: "profile not found"},
+		{name: "no AgentProfile CRD", objs: []client.Object{passingFleetAuditProjectProfile(agent.Namespace)}, get: noMatch},
+		{name: "AgentProfiles unreadable", objs: []client.Object{passingFleetAuditProjectProfile(agent.Namespace)}, unread: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			getErr := c.get
+			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append([]client.Object{agent}, c.objs...)...).
+				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, w client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*agentv1alpha1.AgentProfile); ok && getErr != nil {
+						return getErr
+					}
+					return w.Get(ctx, key, obj, opts...)
+				}}).Build()
+			r := saRoleWatchReconciler(cl, gceCanaryOnly)
+			r.agentProfilesUnreadable = c.unread
+			if _, render := r.fleetAuditProjectVerdict(context.Background(), agent, gceCanaryOnly(agent)[0]); render {
+				t.Fatalf("%s: the gate rendered the row", c.name)
+			}
+		})
 	}
 }
 

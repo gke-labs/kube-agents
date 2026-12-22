@@ -144,8 +144,10 @@ func stageBoom(suffix, op string) func(string, client.Object) error {
 }
 
 // A pass that fails at any stage, ahead of the built-in schedules or inside them, still
-// deletes a withheld sa-role-watch row first: the row is gone in every case.
-func TestAWithheldSARoleWatchRowGoesWhicheverStageFails(t *testing.T) {
+// deletes every withheld gated row first: the sa-role-watch row on a failing helpers profile
+// and the gce-compute-fleet-audit row on a failing fleet-audit-project profile are gone in
+// every case.
+func TestAWithheldGatedRowGoesWhicheverStageFails(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		agent   func() *agentv1alpha1.PlatformAgent
@@ -184,8 +186,11 @@ func TestAWithheldSARoleWatchRowGoesWhicheverStageFails(t *testing.T) {
 			for k, v := range c.env {
 				t.Setenv(k, v)
 			}
+			withFleetAuditProjectImageRepositories(t)
 			agent := c.agent()
-			extra := []client.Object{failingHelpersProfile(agent.Namespace)}
+			failingProject := passingFleetAuditProjectProfile(agent.Namespace)
+			failingProject.Spec.Delegates = true
+			extra := []client.Object{failingHelpersProfile(agent.Namespace), failingProject, ownedGCECanarySchedule(t, agent)}
 			if c.extra != nil {
 				extra = append(extra, c.extra(agent)...)
 			}
@@ -200,6 +205,9 @@ func TestAWithheldSARoleWatchRowGoesWhicheverStageFails(t *testing.T) {
 			}
 			if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) != nil {
 				t.Fatalf("the withheld sa-role-watch row survived a pass where %s (err %v)", c.name, err)
+			}
+			if scheduleIn(t, cl, agent.Namespace, gceComputeFleetAuditCanaryName) != nil {
+				t.Fatalf("the withheld gce-compute-fleet-audit row survived a pass where %s (err %v)", c.name, err)
 			}
 		})
 	}
