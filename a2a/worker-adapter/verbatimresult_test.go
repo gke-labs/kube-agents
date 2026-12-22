@@ -588,6 +588,11 @@ func TestTheShippedAllowlistQualifiesOnlyTheExactPatchRecord(t *testing.T) {
 		"a second line":              patchRecordCmd + "\necho " + testPatchPrefix + "{}",
 		"another script path":        strings.Replace(patchRecordCmd, testPatchScript, "/tmp/patch_readiness.py", 1),
 		"a cluster with a slash":     strings.Replace(patchRecordCmd, "--cluster c1", "--cluster c1/x", 1),
+		"a project with a slash":     strings.Replace(patchRecordCmd, "--project p1", "--project p1/x", 1),
+		"a project with an =":        strings.Replace(patchRecordCmd, "--project p1", "--project a=b", 1),
+		"an option as the project":   strings.Replace(patchRecordCmd, "--project p1", "--project --help", 1),
+		"an option as the cluster":   strings.Replace(patchRecordCmd, "--cluster c1", "--cluster -h", 1),
+		"an option as the location":  strings.Replace(patchRecordCmd, "--location us-central1", "--location --scope-unread", 1),
 		"the model's echo":           "echo " + testPatchPrefix + `{"digest":"0"}`,
 	} {
 		if got := v.match(cmd); got != nil {

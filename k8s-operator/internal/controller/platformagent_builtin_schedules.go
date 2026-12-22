@@ -251,7 +251,9 @@ var upgradeRetroCanaryPrompt = "Run the upgrade-retrospective fleet audit (audit
 // in shadow on the fleet-audit profile, beside the Hermes job, on the compliance canary's terms.
 // Its collector (patch_readiness.py, in the worker image) keeps the served order, which clusters
 // it reached least recently, in the scratch's last-run.json files, which `start` restores from
-// the stream's carry and only the parent holds: the parent orders the clusters
+// the stream's carry and only the parent holds. A canary is a shadow run, which neither restores
+// nor saves the carry (audit_report.py's _carry_target), so on this row the order is by name
+// and the rotation is the live row's to exercise. The parent orders the clusters
 // (`--delegation-order`) and delegates in that order; each child reads its one cluster and prints
 // a sealed record (`--cluster-record`); and the parent, which reaches no cluster, merges the
 // records, each paired with the cluster its child was delegated, into the manifest
@@ -285,7 +287,7 @@ const (
 // names none, and an empty file for a cluster with no saved result, since it refuses an empty
 // pair; the child's command takes --config-connector, as the Hermes job's collector run does.
 func patchReadinessChildSteps() string {
-	return "Run the skill's `start` first: it restores the served-order files the order command reads. " +
+	return "Run the skill's `start` first. " +
 		"Then run `python3 " + patchReadinessCollector + " --delegation-order <project>/<location>/<cluster> ...`, naming every in-scope cluster, " +
 		"and delegate one cluster task per cluster in the order it prints, one cluster a line.\n\n" +
 		"Each cluster task's text: run, as its own command, exactly `" + patchReadinessChildCommand + "`, " +
