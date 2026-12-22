@@ -9,7 +9,8 @@
 // written a key; and every reference pins a revision, so an entry rewritten
 // after it was resolved no longer resolves. The gateway also signs the entries
 // it mints, and the verifier checks a signature when an entry carries one
-// (signing.go); an unsigned entry is still accepted.
+// (signing.go); an unsigned entry is still accepted, below the signed-since
+// gate (gate.go).
 //
 // The package holds the data shapes and the rules. The chain walk is in
 // verify.go and is the verification service's alone — 09 §4 is explicit that no

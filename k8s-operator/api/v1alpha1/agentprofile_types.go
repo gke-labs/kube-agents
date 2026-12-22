@@ -129,10 +129,16 @@ type AgentProfileSpec struct {
 	YieldToPinned bool `json:"yieldToPinned,omitempty"`
 
 	// Delegates lets this profile's tasks hand tasks on to other profiles.
-	// With it set, the profile's worker offers each task a delegate tool,
-	// and a task that delegates stays open until its children report back
-	// (or its deadline nears), then answers from their reports. A task that
-	// is itself a delegated child gets no tool. The gateway refuses a
+	// With it set, the profile's worker offers its model tasks a delegate
+	// tool, and a task that delegates stays open until its children report
+	// back (or its deadline nears), then answers from their reports. On a
+	// profile that sets scriptsOnly, it lets a scheduled script run ask for
+	// script children instead: the worker serves the running script a socket of its
+	// own for that task (A2A_DELEGATE_SOCKET, with the run's targets in
+	// KA_DELEGATE_TARGETS_FILE), on which the script starts a round of
+	// children, each naming a script the target profile lists and carrying no
+	// prompt, and waits for their results. A task that is itself a delegated
+	// child gets neither the tool nor the socket. The gateway refuses a
 	// delegation from a task of a profile without it, and a child it starts
 	// is held to the gateway's delegation checks (tier, scope, chain, the
 	// target's allow-lists) whatever this says.
