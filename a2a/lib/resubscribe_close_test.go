@@ -16,6 +16,12 @@ const (
 	resubscribeReachLimit   = 5 * time.Second
 	resubscribeWakeLimit    = time.Second
 	resubscribeCleanupLimit = 10 * time.Second
+
+	rebuildCloseClientName = "rebuild-close"
+	rebuildCloseStream     = "MISSING"
+	rebuildCloseSession    = "chatops"
+	rebuildCloseTaskID     = "task-rebuild-close"
+	rebuildCloseDurable    = "rebuild-close"
 )
 
 // assertResubscribeWakesOnClose runs fn with a fixed 5s resubscribe backoff,
@@ -115,4 +121,81 @@ func TestResubscribeCoreEndsOnClose(t *testing.T) {
 	assertResubscribeWakesOnClose(t, "resubscribeCore", c, func() bool {
 		return c.resubscribeCore([]*coreSub{sub}, nc)
 	})
+}
+
+func TestRebuildSuppressesMidRebuildWarningOnClose(t *testing.T) {
+	t.Parallel()
+	s := startServer(t)
+	capture := &logCapture{}
+	c, err := Connect(testCtx(t), clientURL(s), WithName(rebuildCloseClientName), WithLogger(slog.New(capture)))
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	sub := &durableSub{
+		c: c,
+		cfg: SubscribeConfig{
+			Stream:  rebuildCloseStream,
+			Subject: TaskInSubject(rebuildCloseSession, rebuildCloseTaskID),
+			Durable: rebuildCloseDurable,
+			Session: rebuildCloseSession,
+		},
+	}
+	sub.bound.Store(true)
+
+	waiting := make(chan struct{}, 1)
+	var attempts atomic.Int32
+	c.resubscribeBackoff = func(int) time.Duration {
+		attempts.Add(1)
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+		return resubscribeTestBackoff
+	}
+
+	c.mu.Lock()
+	oldNC := c.nc
+	c.nc = nil
+	c.subs = append(c.subs, sub)
+	c.mu.Unlock()
+	oldNC.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.rebuild()
+	}()
+	t.Cleanup(func() {
+		c.Close()
+		select {
+		case <-done:
+		case <-time.After(resubscribeCleanupLimit):
+		}
+	})
+
+	select {
+	case <-waiting:
+	case <-time.After(resubscribeReachLimit):
+		t.Fatalf("rebuild did not reach resubscribe backoff within %v", resubscribeReachLimit)
+	}
+
+	start := time.Now()
+	c.Close()
+	select {
+	case <-done:
+	case <-time.After(resubscribeWakeLimit):
+		t.Fatalf("rebuild stayed blocked for %v after Close (backoff %v)", time.Since(start), resubscribeTestBackoff)
+	}
+	if !capture.contains("nats terminal close: rebuilding connection") {
+		t.Fatalf("expected rebuild start warning in captured logs, got:\n%s", capture.String())
+	}
+	if capture.contains("mid-rebuild") || capture.contains("dialing again") {
+		t.Fatalf("rebuild logged mid-rebuild warning on clean Close:\n%s", capture.String())
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("rebuild requested backoff %d times, want 1", got)
+	}
+	if got := c.rebuilds.Load(); got != 0 {
+		t.Fatalf("rebuilds = %d after Close, want 0", got)
+	}
 }
