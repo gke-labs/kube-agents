@@ -376,10 +376,8 @@ unconfirmed, never as open. It is a limit only: no read the agent has returns
 these families' usage, so report the limit and say the headroom is unknown,
 never `limit - usage`.
 
-Run this read from the Platform Agent itself when checking another project. A
-task handed to a per-cluster profile can run it only for that task's own project
-(passing `--service=compute.googleapis.com` and
-`--consumer=projects/<project>`).
+Run this read from the Platform Agent itself. A task handed to a per-cluster
+profile cannot run it: task confinement admits no `alpha services quota` read.
 
 #### B. Reservations Check
 

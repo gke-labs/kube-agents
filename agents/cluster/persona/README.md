@@ -42,8 +42,11 @@ profile, which reaches a narrower set of the broker's verbs than the platform
 agent, and `cluster_persona_vcs_test.go` holds it to that set, and
 `gke-stockout-investigator`, whose source is the platform agent's
 `agentplugins/gke-stockout-investigator` plugin skill: the persona's copy only
-diagnoses and reports, runs only the reads a profile task is allowed, and
-`cluster_persona_stockout_test.go` holds it to both. Every other file
+diagnoses and reports. `cluster_persona_stockout_test.go` pins its rules and
+clauses, and `tests/test_stockout_persona_skill_commands.py` (alongside
+`TestAShippedPersonasCommandsGetPastTheGatesOwnChecks`) checks its fenced and
+inline commands against `session_kubectl_flag_refusal`, `command_policy`, and
+`task_confinement`. Every other file
 is a byte-identical copy: the assets of the same path under
 `agents/cluster/skills`, and the four scripts of
 `agents/platform/scripts/stall_report.py`,

@@ -139,7 +139,9 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   rendered for no harness that runs a profile worker today.
   [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) says that nothing can require one
   harness's feature, so a record that the platform needs cannot depend on a persona hook.
-- Skills from AgentPlugins. No persona holds the stockout investigator's skill.
+- Skills from AgentPlugins. `agents/cluster/persona/skills/gke-stockout-investigator/SKILL.md`
+  now holds a standalone, diagnosis-only copy of the stockout investigator's skill (with the
+  opening chat post and pull-request creation dropped).
   [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) plans shared skill packs that mount
   as plugins (#1726). No code does that.
 
@@ -322,13 +324,13 @@ needs that proof.
 
 ### What an AgentPlugin carries
 
-| Part                                                                   | Example                                           | Where it will go                                                                                                                                                                                                              |
-| ---------------------------------------------------------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A skill                                                                | The stockout investigator's skill                 | A persona artifact. No persona holds it today. Its first step posts to chat, so the move waits for the chat delivery work (#6668)                                                                                             |
-| An ingress route or a platform adapter                                 | The Pub/Sub subscription route; `pubsub-platform` | The event-trigger path into profile tasks. The inventory puts it in the #6528 group and records no bus or trigger counterpart; the issue's list does not name it                                                              |
-| `config`, merged into a Hermes profile's configuration                 | The `platforms` block of the stockout plugin      | No counterpart. A profile's configuration is the AgentProfile and the persona                                                                                                                                                 |
-| `env` and a Secret                                                     | The optional service-account key                  | No counterpart. A worker holds no long-lived secret; a credentialed call goes through the broker                                                                                                                              |
-| The plugin's own code: the tools and hooks that it registers in Hermes | An install's own AgentPlugin image                | No counterpart on a profile worker. The plugin surface for agents (#1726) is its home. Until that exists, the plugin keeps running on the Hermes path of the platform agent, and work that moves to a profile runs without it |
+| Part                                                                   | Example                                           | Where it will go                                                                                                                                                                                                                            |
+| ---------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A skill                                                                | The stockout investigator's skill                 | A persona artifact. `agents/cluster/persona/skills/gke-stockout-investigator/SKILL.md` now holds a standalone, diagnosis-only copy (opening chat post and PR creation dropped); the full legacy plugin still ships for Hermes until removal |
+| An ingress route or a platform adapter                                 | The Pub/Sub subscription route; `pubsub-platform` | The event-trigger path into profile tasks. The inventory puts it in the #6528 group and records no bus or trigger counterpart; the issue's list does not name it                                                                            |
+| `config`, merged into a Hermes profile's configuration                 | The `platforms` block of the stockout plugin      | No counterpart. A profile's configuration is the AgentProfile and the persona                                                                                                                                                               |
+| `env` and a Secret                                                     | The optional service-account key                  | No counterpart. A worker holds no long-lived secret; a credentialed call goes through the broker                                                                                                                                            |
+| The plugin's own code: the tools and hooks that it registers in Hermes | An install's own AgentPlugin image                | No counterpart on a profile worker. The plugin surface for agents (#1726) is its home. Until that exists, the plugin keeps running on the Hermes path of the platform agent, and work that moves to a profile runs without it               |
 
 Row 14 is about the AgentPlugin CRD only. It does not replace the line of
 [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) that plans shared skill packs as
