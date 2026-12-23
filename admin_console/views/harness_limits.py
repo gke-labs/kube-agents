@@ -209,7 +209,7 @@ with st.expander("Measurement data"):
         "Mode",
         available_modes,
         index=hl.default_mode_index(available_modes),
-        help="The results hold only for the mode measured.",
+        help="The results hold only for the mode and door measured; |inject marks the inject door.",
         key=f"{KEY_PREFIX}:mode:{commit}",
     )
 records = hl.select(dataset.records, commit, mode)

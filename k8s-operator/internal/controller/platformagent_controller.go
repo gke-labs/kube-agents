@@ -639,6 +639,11 @@ type PlatformAgentReconciler struct {
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
 
+	// OperatorUsername overrides how the operator learns its own username
+	// for the AgentSchedule creator policy check (creatorPolicyOperator);
+	// nil asks the API server.
+	OperatorUsername func(context.Context) (string, error)
+
 	// prunedUsageStatus records, per CR, when the served CRD was last seen to
 	// drop status.usage on a write: the operator is running ahead of its CRD.
 	// While the record is fresh the Ready writer stops gating on
@@ -718,6 +723,11 @@ type PlatformAgentReconciler struct {
 	// Cleared by an echo that carries the field, and when the CR is deleted;
 	// a restart of the operator after the CRD is applied clears it too.
 	prunedBusMigrationStatus sync.Map
+	// prunedOnboardingStatus records, per CR, when a status write carrying
+	// status.onboarding came back without it: the served CRD predates the
+	// field. Reprobed on the status.usage cadence, as prunedBusReplicasStatus
+	// is, so a CRD applied later takes the record.
+	prunedOnboardingStatus sync.Map
 	// singleServerBusWarned holds, per CR, the UID of the one-server bus pod
 	// the A2ABusSingleServer Event last named (noteA2ABusSingleServer), so
 	// the Event is written once per pod, not on every pass. Cleared when the
@@ -905,10 +915,10 @@ type PlatformAgentReconciler struct {
 	// informer would never sync.
 	agentProfilesUnreadable bool
 
-	// saRoleWatchNoPolicyLogged is set once this process has logged that the
-	// sa-role-watch row is withheld for want of the admission policy
-	// (saRoleWatchVerdict): one line per operator process, no condition.
-	saRoleWatchNoPolicyLogged atomic.Bool
+	// noPinDocumentLogged is set once this process has logged that pin-gated rows are
+	// withheld for want of the chart's pin document (pinGateVerdict): one line per
+	// operator process, no condition.
+	noPinDocumentLogged atomic.Bool
 
 	// tiersUnreadable is the same for Tiers (TierAccessDenied): the Tier
 	// watch is skipped and the tiers file renders an empty list, which serves
@@ -941,6 +951,9 @@ type PlatformAgentReconciler struct {
 	// reconciler renders (builtinSchedules), whatever A2A_AGENT_SCHEDULES
 	// says. Tests set it.
 	BuiltinSchedules func(*agentv1alpha1.PlatformAgent) []builtinSchedule
+	// builtinClock is the clock the built-in renderer reads (the onboarding first-boot
+	// window); nil is time.Now. Tests only.
+	builtinClock func() time.Time
 
 	// BrokerControlClient overrides the HTTP client used to query
 	// credential-proxy /control/* and /metrics listeners in tests.
@@ -1365,11 +1378,11 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			result.RequeueAfter = d
 		}
 	}()
-	// 0. The sa-role-watch row, before every other stage: a withheld one is deleted
+	// 0. The pin-gated rows, before every other stage: a withheld one is deleted
 	// here, so a stage below that fails or parks the pass cannot leave it in place to
-	// fire (withdrawSARoleWatchRow). It never stops the pass; a failure asks for another
+	// fire (withdrawPinGateRows). It never stops the pass; a failure asks for another
 	// look, which an error or a sooner requeue below takes precedence over.
-	if d := r.withdrawSARoleWatchRow(ctx, instance); d > 0 {
+	if d := r.withdrawPinGateRows(ctx, instance); d > 0 {
 		defer func() {
 			if retErr != nil || result.Requeue {
 				return
@@ -2338,7 +2351,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
+	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.onboardingStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -6135,6 +6148,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			scopeClustersListedConditionCurrent(a, a2a.scopeClustersCondition) &&
 			tierPermissionsConditionCurrent(a, a2a.tierPermissions) &&
 			builtinSchedulesConditionCurrent(a, a2a.builtinSchedulesCondition) &&
+			r.onboardingStatusCurrent(a, a2a.onboarding) &&
 			gatewayElectedConditionCurrent(a, gatewayElectedImage(a, a2a.gatewayElected))
 	}
 	if conditionsCurrent(agent, want, homeMsg, noChatMsg, sandboxPinnedMsg) &&
@@ -6174,6 +6188,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
 	if err := r.Status().Update(ctx, agent); err != nil {
@@ -6182,6 +6197,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	r.noteProvisionRetrying(agent, retryingRose, a2a.provisionRetrying)
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
+	r.noteOnboardingEcho(agent, wroteOnboarding)
 	return nil
 }
 
@@ -6744,7 +6760,8 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
 	tierPermissionsUnchanged := tierPermissionsConditionCurrent(agent, a2a.tierPermissions)
-	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition)
+	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
+		r.onboardingStatusCurrent(agent, a2a.onboarding)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
 
@@ -6949,6 +6966,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setExternalModelEgressCondition(agent, externalEgressMsg, now)
@@ -6966,6 +6984,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	r.noteUsageStatusEcho(ctx, agent, newActiveInterfaces)
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
+	r.noteOnboardingEcho(agent, wroteOnboarding)
 	r.noteInferenceEcho(ctx, agent, wroteInference)
 	r.noteUniverseDomainEcho(ctx, agent, resolvedUniverseDomain, universeDomainSource)
 	r.noteObservedVersionEcho(ctx, agent, newObservedVersion)
@@ -7097,6 +7116,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.prunedUsageStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedBusReplicasStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedBusMigrationStatus.Delete(client.ObjectKeyFromObject(agent))
+	r.prunedOnboardingStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.singleServerBusWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedObservedVersion.Delete(client.ObjectKeyFromObject(agent))
 	r.driftDetectorNotHonouredRecorded.Delete(client.ObjectKeyFromObject(agent))
@@ -8637,9 +8657,11 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	// The built-in AgentSchedules (reconcileBuiltinSchedules), so an edit to
-	// one, or its deletion, is put back. Spec and deletion only: a schedule's
-	// status moves at every slot, and the PlatformAgent pass needn't follow
-	// it. Registered only when the CRD is installed and the role reads
+	// one, or its deletion, is put back. Spec and deletion, and for the
+	// onboarding canary alone its run-now and run status too
+	// (onboardingScheduleStatusChanged): status.onboarding follows that run.
+	// Any other schedule's status moves at every slot, and the PlatformAgent
+	// pass needn't follow it. Registered only when the CRD is installed and the role reads
 	// schedules: an operator image ahead of its CRD or ClusterRole would
 	// otherwise never sync the informer, and the manager would stop. Without
 	// it the renderer reads and writes no schedule (schedulesUnreadable).
@@ -8651,7 +8673,7 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			"denied", denied)
 	} else if mgr != nil && mgr.GetRESTMapper() != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(scheduleGVK.GroupKind(), scheduleGVK.Version); err == nil {
-			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, onboardingScheduleStatusChanged())))
 			// A migrated schedule (the Hermes cron import's, owned by no
 			// PlatformAgent) that stops firing must drop its job from the
 			// yield list at once, or the job runs nowhere until the next

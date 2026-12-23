@@ -4,8 +4,10 @@ import (
 	"testing"
 )
 
-// The step alone: this package's marker takes the "]" after it and the
-// token-shaped run of letters and digits glued onto that "]".
+// One round of the step alone (scrubMarkerBracketRunsOnce): this package's
+// marker takes the "]" after it and the token-shaped run of letters and
+// digits glued onto that "]", and nothing else changes. The exported step
+// also scrubs again until the text settles (TestTheBracketStepSettles).
 func TestScrubMarkerBracketRuns(t *testing.T) {
 	for _, c := range []struct{ name, in, want string }{
 		{"the text ends after the run", "token=[redacted]]quietpasture77", "token=[redacted]"},
@@ -19,6 +21,7 @@ func TestScrubMarkerBracketRuns(t *testing.T) {
 		{"two markers", "a=[redacted]]quietpasture77, b=[redacted]]zz99aa88bb.", "a=[redacted], b=[redacted]."},
 		{"a run after the second marker only", "a=[redacted]] and token=[redacted]]quietpasture77", "a=[redacted]] and token=[redacted]"},
 		{"a marker after the bracket", "a=[redacted]][redacted]]quietpasture77", "a=[redacted]][redacted]"},
+		{"a chain of glued runs, in one round", "token=[redacted]]a1b2c3d4e5]f6g7h8i9j0", "token=[redacted]"},
 		{"nothing glued", "token=[redacted]]", "token=[redacted]]"},
 		{"a name that is no token", "host=[redacted]]us-central1", "host=[redacted]]us-central1"},
 		{"no bracket after the marker", "token=[redacted] quietpasture77", "token=[redacted] quietpasture77"},
@@ -26,8 +29,8 @@ func TestScrubMarkerBracketRuns(t *testing.T) {
 		{"empty", "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := ScrubMarkerBracketRuns(c.in); got != c.want {
-				t.Errorf("ScrubMarkerBracketRuns(%q) = %q, want %q", c.in, got, c.want)
+			if got := scrubMarkerBracketRunsOnce(c.in); got != c.want {
+				t.Errorf("scrubMarkerBracketRunsOnce(%q) = %q, want %q", c.in, got, c.want)
 			}
 		})
 	}

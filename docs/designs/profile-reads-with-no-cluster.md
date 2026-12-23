@@ -37,10 +37,11 @@ none. Both verifiers hold that rule (`agents/platform/scripts/task_credential.py
   name no project (`GCLOUD_PROJECTLESS_SURFACES`, among them `billing`, `storage`,
   `organizations` and `resource-manager`), `projects list` and `projects search`, the flags
   `--organization`, `--folder` and `--billing-account`, and `gcloud config` and `gcloud auth`.
-- With no target, a task gets a broker credential only at the `unattended` tier with a trigger.
+- With no target, a task gets a broker credential only at a tier in unattended mode with a trigger:
+  the built-in `unattended` tier, or a tier the tiers file defines in that mode.
   That credential reaches the audit-report routes of `REPORT_CREDENTIAL_ROUTES` in
   `credential_proxy.py`, plus the seven version-control read verbs for a schedule the broker's
-  `REPORT_VCS_READ_SCHEDULES` table lists on the task's profile (the compliance audit, the AI security audit, the fleet-wide cost analysis (`fleet-wide-cost-analysis`) and the security-patch audit (`security-patch-orchestrator`), each on the fleet-audit profile, ahead of its flip), plus, for a
+  `REPORT_VCS_READ_SCHEDULES` table lists on the task's profile (the compliance audit, the AI security audit, the fleet-wide cost analysis (`fleet-wide-cost-analysis`), the obtainability audit, the security-patch audit (`security-patch-orchestrator`) and the stockout audit (`stockout-prevention`), each on the fleet-audit profile, ahead of its flip), plus, for a
   built-in run of the `sa-role-watch` script on the `helpers` profile, the broker's three
   sa-role-watch reads (`report_sa_role_watch_permits`, #5622), plus, for a built-in run of the
   `upgrade-readiness-watch` script on the same profile, its two reads

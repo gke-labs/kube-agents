@@ -14,6 +14,7 @@ import argparse
 import copy
 import base64
 import errno
+import hashlib
 import inspect
 import io
 import json
@@ -2754,11 +2755,30 @@ class BrokerStateTest(unittest.TestCase):
     def test_a_half_finished_seed_is_completed_on_retry(self):
         self.seed_files()
         # A first export wrote state-seed and the store refused report-seed.
-        self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = b"{}"
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        self.assertEqual(0, self.export()[0])
+        state = self.store.records[state_key]
+        self.store.records = {state_key: state}
         rc, line = self.export()
         self.assertEqual(0, rc, line)
-        self.assertEqual(b"{}", self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")])
+        self.assertEqual(state, self.store.records[state_key])
         self.assertEqual("# report\n", self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")["markdown"])
+
+    def test_a_stored_seed_that_isnt_this_file_stores_is_named_and_nothing_written(self):
+        # #10820: a seed is written once. A retry from files that moved on
+        # since, or from another store, says so with both digests, nonzero,
+        # and writes nothing, not even the half the store lacks.
+        self.seed_files()
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = b'{"run_id": "seed", "other": true}'
+        self.store.records = {state_key: stored}
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn(f"state-seed sha256 {hashlib.sha256(stored).hexdigest()} stored", line)
+        self.assertRegex(line, r"state-seed sha256 [0-9a-f]{64} stored, [0-9a-f]{64} here")
+        self.assertNotIn("report-seed", line)
+        self.assertTrue(line.startswith(f"{ur.AUDIT_ID}'s seed in the audit-report store isn't this file store's"))
+        self.assertEqual({state_key: stored}, self.store.records)
 
     def test_a_file_store_a_run_would_refuse_is_not_seeded(self):
         cases = (

@@ -642,6 +642,7 @@ class PrOpenedTest(unittest.TestCase):
         ("gitea", "https://gitea.example.com/acme/infra/pulls/7", "acme/infra"),
         ("bitbucket", "https://bitbucket.org/acme/infra/pull-requests/7", "acme/infra"),
         ("bitbucket-datacenter", "https://bitbucket.example.com/projects/K/repos/s/pull-requests/7", "K/s"),
+        ("azure-devops", "https://dev.azure.com/acme/proj/_git/infra/pullrequest/7", "acme/proj/infra"),
     )
 
     def test_every_forges_url_shape_is_claimed_counted_and_recorded(self):
