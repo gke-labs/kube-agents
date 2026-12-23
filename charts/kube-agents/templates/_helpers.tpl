@@ -1094,14 +1094,15 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 
 {{- /* doc: docs/helpers.md#kube-agentsforgeproviders */}}
 {{- define "kube-agents.forgeProviders" -}}
-{{- $registered := list "github" "gitlab" "gitea" "bitbucket" "bitbucket-datacenter" -}}
+{{- $registered := list "github" "gitlab" "gitea" "bitbucket" "bitbucket-datacenter" "azure-devops" -}}
 {{- $selfManaged := list "gitea" -}}
 {{- $defaultScheme := "https" -}}
 {{- $githubHosts := list "github.com" "www.github.com" "ssh.github.com" -}}
-{{- $reservedHosted := list "github.com" "www.github.com" "ssh.github.com" "gitlab.com" "www.gitlab.com" "bitbucket.org" "www.bitbucket.org" -}}
+{{- $reservedHosted := list "github.com" "www.github.com" "ssh.github.com" "gitlab.com" "www.gitlab.com" "bitbucket.org" "www.bitbucket.org" "dev.azure.com" -}}
 {{- $bitbucketHosts := list "bitbucket.org" "www.bitbucket.org" -}}
 {{- /* */ -}}
 {{- $bitbucketReserved := "(^|\\.)(bitbucket\\.org|bitbucket\\.io|atlassian\\.com|atlassian\\.net)$" -}}
+{{- $azureDevOpsReserved := "(^|\\.)(dev\\.azure\\.com|visualstudio\\.com)$" -}}
 {{- $integ := .Values.platformAgent.integration -}}
 {{- $forges := $integ.forges | default list -}}
 {{- $repos := $integ.repositories | default list -}}
@@ -1136,10 +1137,10 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- /* */ -}}
 {{- /* */ -}}
 {{- if and (not $f.provider) $host (regexMatch "^[A-Za-z0-9.-]+$" $host) (not (has (lower $host) $githubHosts)) -}}
-{{- fail (printf "platformAgent.integration.forges[%d].provider is required: the forge is at %q, not github.com; name it github for a GitHub Enterprise Server, gitlab for a GitLab instance, or bitbucket-datacenter for a Bitbucket Data Center instance" $i $f.host) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].provider is required: the forge is at %q, not github.com; name it github for a GitHub Enterprise Server, gitlab for a GitLab instance, bitbucket-datacenter for a Bitbucket Data Center instance, or azure-devops for an Azure DevOps Server instance" $i $f.host) -}}
 {{- end -}}
 {{- /* */ -}}
-{{- if and (eq $provider "github") $host (not (and (regexMatch "^[A-Za-z0-9.-]+$" $host) (has (lower $host) $githubHosts))) (or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host))) -}}
+{{- if and (eq $provider "github") $host (not (and (regexMatch "^[A-Za-z0-9.-]+$" $host) (has (lower $host) $githubHosts))) (or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) (regexMatch $azureDevOpsReserved (lower $host))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is %q, which provider github does not serve: name github.com or a GitHub Enterprise Server host" $i $f.host) -}}
 {{- end -}}
 {{- /* */ -}}
@@ -1158,6 +1159,8 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- fail (printf "platformAgent.integration.forges[%d].host is %q, but provider bitbucket is Bitbucket Cloud at bitbucket.org only; for a Bitbucket Data Center instance, use provider bitbucket-datacenter" $i $f.host) -}}
 {{- end -}}
 {{- $canon = "bitbucket.org" -}}
+{{- else if eq $provider "azure-devops" -}}
+{{- if not $canon }}{{ $canon = "dev.azure.com" }}{{ end -}}
 {{- end -}}
 {{- if and $canon (hasKey $hostProviders $canon) (ne (get $hostProviders $canon) $provider) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host: %s is already the host of a %s forge; one host is one forge's" $i $canon (get $hostProviders $canon)) -}}
@@ -1180,8 +1183,8 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- if eq $provider "bitbucket" -}}
 {{- fail (printf "platformAgent.integration.forges[%d].caBundleRef cannot be set on provider bitbucket: bitbucket.org uses the public CAs" $i) -}}
 {{- end -}}
-{{- if and (has $provider (list "github" "gitlab")) (or (not $host) (has (lower $host) (concat (list "gitlab.com" "www.gitlab.com") $githubHosts))) -}}
-{{- fail (printf "platformAgent.integration.forges[%d].caBundleRef is for a self-managed host; gitlab.com and github.com use the public CAs, so set host to the instance's hostname or drop caBundleRef" $i) -}}
+{{- if and (has $provider (list "github" "gitlab" "azure-devops")) (or (not $host) (has (lower $host) (concat (list "gitlab.com" "www.gitlab.com" "dev.azure.com") $githubHosts))) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].caBundleRef is for a self-managed host; gitlab.com, github.com and dev.azure.com use the public CAs, so set host to the instance's hostname or drop caBundleRef" $i) -}}
 {{- end -}}
 {{- if eq ($f.scheme | default $defaultScheme) "http" -}}
 {{- fail (printf "platformAgent.integration.forges[%d].caBundleRef cannot be set when scheme is http" $i) -}}
@@ -1212,7 +1215,7 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- if eq $provider "gitlab" -}}
 {{- /* */ -}}
 {{- /* */ -}}
-{{- if and $host (or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) (regexMatch $githubReserved (lower $host)) (regexMatch $bitbucketReserved (lower $host))) -}}
+{{- if and $host (or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) (regexMatch $githubReserved (lower $host)) (regexMatch $bitbucketReserved (lower $host)) (regexMatch $azureDevOpsReserved (lower $host))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is %q, which is not a hostname a gitlab forge can be at" $i $f.host) -}}
 {{- end -}}
 {{- if not $secret -}}
@@ -1239,7 +1242,7 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- if not $host -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is required: provider bitbucket-datacenter is self-managed and has no default host" $i) -}}
 {{- end -}}
-{{- if or (has (lower $host) $reservedHosted) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) -}}
+{{- if or (has (lower $host) $reservedHosted) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) (regexMatch $azureDevOpsReserved (lower $host)) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is %q, which is a hosted SaaS domain and cannot be targeted by self-managed provider bitbucket-datacenter; Bitbucket Cloud is provider bitbucket" $i $f.host) -}}
 {{- end -}}
 {{- if or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) -}}
@@ -1254,11 +1257,24 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- end -}}
 {{- $_ := set $credentialHosts $canonHost (toString $i) -}}
 {{- $_ := set $forgeHosts $f.name (list $canonHost) -}}
+{{- else if eq $provider "azure-devops" -}}
+{{- if and $host (ne (lower $host) "dev.azure.com") (or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) (regexMatch $azureDevOpsReserved (lower $host))) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].host is %q, which is not a hostname an azure-devops forge can be at" $i $f.host) -}}
+{{- end -}}
+{{- if not $secret -}}
+{{- fail (printf "platformAgent.integration.forges[%d] is an azure-devops forge with no credentialsRef.name; name the Secret that holds its access token under the key token" $i) -}}
+{{- end -}}
+{{- $adoHost := lower ($host | default "dev.azure.com") -}}
+{{- if hasKey $credentialHosts $adoHost -}}
+{{- fail (printf "platformAgent.integration.forges[%d].host: %s is already served by forges[%s]; the broker holds one credential per host, so declare one %s forge there" $i $adoHost (get $credentialHosts $adoHost) $provider) -}}
+{{- end -}}
+{{- $_ := set $credentialHosts $adoHost (toString $i) -}}
+{{- $_ := set $forgeHosts $f.name (list $adoHost) -}}
 {{- else if $isSelfManaged -}}
 {{- if not $host -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is required: provider %s is self-managed and has no default host" $i $provider) -}}
 {{- end -}}
-{{- if or (has (lower $host) $reservedHosted) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) -}}
+{{- if or (has (lower $host) $reservedHosted) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) (regexMatch $azureDevOpsReserved (lower $host)) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is %q, which is a hosted SaaS domain and cannot be targeted by self-managed provider %s" $i $f.host $provider) -}}
 {{- end -}}
 {{- if or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) -}}
@@ -1296,7 +1312,7 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- end -}}
 {{- /* */ -}}
 {{- $first := lower (first (splitList "/" $namespace)) -}}
-{{- if or (has $first (list "github.com" "www.github.com" "ssh.github.com" "gitlab.com" "www.gitlab.com")) (eq $first (lower ($host | default "gitlab.com"))) -}}
+{{- if or (has $first $reservedHosted) (eq $first (lower ($host | default "gitlab.com"))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which starts with the forge host %q; name the group alone" $i $namespace $first) -}}
 {{- end -}}
 {{- end -}}
@@ -1325,10 +1341,30 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which is not a Bitbucket Data Center project key (a letter, then letters, digits and _)" $i $namespace) -}}
 {{- end -}}
 {{- end -}}
+{{- if eq $provider "azure-devops" -}}
+{{- if gt (len $namespace) 255 -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is longer than 255 characters" $i) -}}
+{{- end -}}
+{{- if and $namespace (not (regexMatch "^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?(/[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?)?$" $namespace)) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which is not an Azure DevOps organization or organization/project path" $i $namespace) -}}
+{{- end -}}
+{{- if $namespace -}}
+{{- if regexMatch "(?i)\\.git(/|$)" $namespace -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q; an Azure DevOps organization or project segment may not end in .git" $i $namespace) -}}
+{{- end -}}
+{{- if regexMatch "(?i)(^|/)_git(/|$)" $namespace -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q; _git is reserved for Azure DevOps URL syntax" $i $namespace) -}}
+{{- end -}}
+{{- $first := lower (first (splitList "/" $namespace)) -}}
+{{- if or (has $first $reservedHosted) (eq $first (lower ($host | default "dev.azure.com"))) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which starts with the forge host %q; name the organization alone" $i $namespace $first) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- /* */ -}}
 {{- with $f.identity -}}
-{{- if not (has $provider (list "bitbucket" "bitbucket-datacenter")) -}}
-{{- fail (printf "platformAgent.integration.forges[%d].identity is set, but provider %s does not read it; only bitbucket and bitbucket-datacenter do" $i $provider) -}}
+{{- if not (has $provider (list "bitbucket" "bitbucket-datacenter" "azure-devops")) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].identity is set, but provider %s does not read it; only bitbucket, bitbucket-datacenter and azure-devops do" $i $provider) -}}
 {{- end -}}
 {{- /* */ -}}
 {{- if not (regexMatch "^[A-Za-z0-9._@+{}-]{1,255}$" (toString .)) -}}
@@ -1336,6 +1372,9 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- end -}}
 {{- if and (eq $provider "bitbucket") (not (regexMatch "^(\\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$" (toString .))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].identity is %q; on provider bitbucket it is the account UUID the token acts as, with or without its braces" $i (toString .)) -}}
+{{- end -}}
+{{- if and (eq $provider "azure-devops") (not (regexMatch "^[A-Za-z0-9._@+-]{1,255}$" (toString .))) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].identity is %q; on provider azure-devops it is the bare account GUID (without braces) or unique name (email)" $i (toString .)) -}}
 {{- end -}}
 {{- end -}}
 {{- $names = append $names $f.name -}}

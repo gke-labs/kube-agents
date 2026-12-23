@@ -312,7 +312,9 @@ operator:
   # gateway; an A2A_SLACK_TEST_USERS entry in extraEnv wins.
   slackTestUsers: []
   # How many delegate requests one AgentProfile task may make, each minted or
-  # refused using one up (the A2A gateway's delegation.rounds rule). 1, the
+  # refused using one up (the A2A gateway's delegation.rounds rule), except a
+  # scheduled script run, which gets the rounds its scope sweep needs
+  # (A2A_SCRIPT_DELEGATION_ROUNDS_MAX on the gateway, 16 by default). 1, the
   # only value supported for now (lifting it is a later change): the schema
   # and the render refuse anything else. Rendered onto the gateway as
   # A2A_DELEGATION_ROUNDS_MAX by the controller manager, which renders 1 for
@@ -2489,8 +2491,8 @@ platformAgent:
     #
     # forges:
     #   - name: github            # what repositories[].forge refers to
-    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud) or
-    #                             # bitbucket-datacenter; required when host is not github.com
+    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud),
+    #                             # bitbucket-datacenter or azure-devops; required when host is not github.com
     #     host: ""                # empty is the provider's default (github.com), or a GitHub Enterprise
     #                             # Server hostname; required for gitea, which has none
     #     scheme: https           # https (default); http only for gitea on an
@@ -2526,6 +2528,11 @@ platformAgent:
     #       name: bitbucket-dc-token
     #     caBundleRef:            # optional: the private CA that signed the instance's certificate
     #       name: bitbucket-dc-ca
+    #   - name: azure-devops
+    #     provider: azure-devops  # Azure DevOps Services (dev.azure.com); Server is not usable until PAT Basic auth is added
+    #     namespace: my-org/my-project # organization or organization/project
+    #     credentialsRef:         # required: a Secret with a Microsoft Entra bearer token under `token`
+    #       name: azure-devops-token
     forges: []
     # repositories:
     #   - forge: github

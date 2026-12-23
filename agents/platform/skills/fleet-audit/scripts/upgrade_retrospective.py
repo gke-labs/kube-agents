@@ -314,6 +314,11 @@ LATEST_REPORT_WITH_OTHERS_TEXT = "--latest-report takes no other mode, path or s
 EXPORT_WITH_OTHERS_TEXT = "--export-state takes no other mode flag: it seeds the audit-report store and does nothing else"
 EXPORT_NOTHING_TEXT = "no ledger at {path}: nothing to seed"
 EXPORT_UNAVAILABLE_TEXT = "the audit-report store could not take the seed: {error}"
+EXPORT_DIFFERS_TEXT = (
+    "{stream}'s seed in the audit-report store isn't this file store's: {records}. A seed is written once, so "
+    "nothing written; export from the file store the stored seed came from, or leave it"
+)
+EXPORT_DIFFERS_RECORD_TEXT = "{run} sha256 {stored} stored, {local} here"
 EXPORT_SUPERSEDED_TEXT = "{stream} has had a completed scheduled run, so the audit-report store no longer takes or serves its seed; nothing written"
 REPORT_IS_LINK_TEXT = "--report must not be named {name}: that is the link a full run points at the newest report"
 LOCK_HELD_TEXT = "another retrospective run holds {path} since {since}; waited {minutes} min for it; nothing written"
@@ -1948,8 +1953,12 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
     `report-seed`, which a profile run reads until a run of its own saves a
     record. The file store is read as a run reads it: under the lock, and
     refused where a run would refuse it (a crash record, guards absent beside
-    a ledger, a reset pending its baseline). Safe to retry: each record the
-    store lacks is written, and one already there is left as it is.
+    a ledger, a reset pending its baseline). Safe to retry from the same
+    files: each record the store lacks is written, and one already there with
+    these bytes is left as it is. A stored seed with other bytes (the files
+    moved on since, or another store) stops the export with both digests and
+    nothing written (#10820), and once one of the stream's scheduled runs has
+    completed the store takes no seed at all.
     """
     _sibling_scripts()
     import audit_report  # noqa: PLC0415
@@ -1980,9 +1989,24 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
         store = report_status.BrokerReportStore(os.environ.get(report_status.BROKER_URL_ENV, ""))
         repo = audit_report.shadow_store_repo(AUDIT_ID)
         records = run_records(report_status.SEED_RUN, ledger, guards, markdown, index)
+        # Every stored seed is compared before anything is written (#10820): a
+        # retry whose files moved on since would otherwise report the seed as
+        # done while the store holds another one, and write half of a pair.
+        stored = {prefix: store.read_run_record(prefix, stream, repo, report_status.SEED_RUN) for prefix, _ in records}
+        differs = [
+            EXPORT_DIFFERS_RECORD_TEXT.format(
+                run=f"{prefix}{report_status.SEED_RUN}",
+                stored=hashlib.sha256(stored[prefix]).hexdigest(),
+                local=hashlib.sha256(data).hexdigest(),
+            )
+            for prefix, data in records
+            if stored[prefix] is not None and stored[prefix] != data
+        ]
+        if differs:
+            return EXIT_USAGE, EXPORT_DIFFERS_TEXT.format(stream=stream, records="; ".join(differs))
         written = []
         for prefix, data in records:
-            if store.read_run_record(prefix, stream, repo, report_status.SEED_RUN) is None:
+            if stored[prefix] is None:
                 store.write_run_record(prefix, stream, repo, report_status.SEED_RUN, data)
                 written.append(prefix)
     except report_status.SeedSuperseded:

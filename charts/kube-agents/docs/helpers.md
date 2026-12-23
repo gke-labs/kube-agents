@@ -1416,8 +1416,10 @@ credentialsRef, a host that is a hostname and not GitHub's, and a namespace that
 is a GitLab group path, a self-managed forge (gitea) must
 name its host and credentialsRef, a bitbucket forge is at bitbucket.org with a credentialsRef and a
 workspace ID as its namespace, a bitbucket-datacenter forge names its host and credentialsRef and a
-project key as its namespace, only the Bitbucket providers accept an identity (an account UUID on
-bitbucket), only a self-managed forge may declare a port or plain http, and a repository must name a
+project key as its namespace, an azure-devops forge defaults to dev.azure.com (or names a self-hosted
+Azure DevOps Server host with optional caBundleRef, refusing caBundleRef on dev.azure.com) with a
+credentialsRef and an `<org>` or `<org>/<project>` namespace, only `bitbucket`, `bitbucket-datacenter`
+and `azure-devops` accept an identity (an account UUID on bitbucket; a bare GUID without braces or unique name on azure-devops), only a self-managed forge may declare a port or plain http, and a repository must name a
 declared forge, be neither empty nor the alias's `None`, and be qualified by a
 namespace if it is a bare name; and at most one repository has role gitops. The namespace checks matter beyond the error
 text: a single-forge declaration renders as the alias, so without them the
@@ -1436,11 +1438,11 @@ declares nothing -- reading it as a declaration would make it collide with the
 make.
 
 The provider list mirrors the CRD's enum on ForgeSpec.Provider. The self-managed list mirrors the
-providers with AcceptsPort set (gitea), the host list mirrors githubHosts, the Bitbucket reserved
-domains mirror the bitbucket provider's ReservedDomains, and the GitLab, Gitea and Bitbucket
-namespace and identity patterns mirror gitlabNamespaceRegex, giteaNamespaceRegex,
-bitbucketWorkspaceRegex, bitbucketProjectKeyRegex and bitbucketAccountUUIDRegex, all in
-k8s-operator/api/v1alpha1.
+providers with AcceptsPort set (gitea), the host list mirrors githubHosts, the Bitbucket and Azure
+DevOps reserved domains (`$bitbucketReserved`, `$azureDevOpsReserved`) mirror their providers'
+ReservedDomains, and the GitLab, Gitea, Bitbucket and Azure DevOps namespace and identity patterns
+mirror gitlabNamespaceRegex, giteaNamespaceRegex, bitbucketWorkspaceRegex, bitbucketProjectKeyRegex,
+azureDevOpsNamespaceRegex, bitbucketAccountUUIDRegex and azureDevOpsIdentityRegex, all in k8s-operator/api/v1alpha1.
 ```
 
 _inside the define, above:_ `{{- $bitbucketReserved := "(^|\\.)(bitbucket\\.org|bitbucket\\.io|atlassian\\.com|atlassian\\.net)$" -}}`

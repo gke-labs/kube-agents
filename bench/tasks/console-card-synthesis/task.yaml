@@ -1,0 +1,89 @@
+# The web console's gateway turn waits for its cards and synthesises them
+# (#10581).
+#
+# With webConsole.gatewayTurns on, a console turn goes to the A2A gateway on
+# the bus, and the hermes-bridge treats it as console-origin: it waits in-turn
+# for the kanban cards the turn files, and when there are several it gives the
+# model a synthesis turn, so the console user reads one answer instead of an
+# acknowledgement and then scattered reports. That is the path every console
+# user takes once gatewayTurns is the default, and nothing else grades it.
+#
+# The ask needs two independent lookups, one ConfigMap in each of two
+# namespaces (bench/tf/prebuilt/console-two-markers plants them), and asks for
+# both values in one reply.
+#
+# WHAT IS GRADED. The turn's own reply (scope: turn), the console stream's
+# answer once the in-turn wait and synthesis are done, never the card reports
+# that arrive after it:
+#   - both markers are in that reply. A broken card wait ends the turn on its
+#     acknowledgement with the values arriving later as card reports: the
+#     final-scope text would still carry them, the turn's reply doesn't. A
+#     missing synthesis leaves one card's raw result at most. An
+#     acknowledgement-only reply carries neither marker;
+#
+# NOT GRADED YET: that the turn's work went to cards. The live runs on
+# 2026-12-23 (next-dev-3, four green turns) filed one card each, but the
+# bridge's progress line didn't show it: its heartbeat comes about once a
+# minute, so three turns ended before the first one, and the fourth's last
+# tool was terminal, not kanban_. A structured signal on the console's reply
+# is the follow-up (#10581); until then a session that read both namespaces
+# itself passes this case.
+#
+# RED, THEN GREEN. Red with webConsole.gatewayTurns off: the console takes the
+# agent API door, which the transport refuses as infrastructure (it asserts
+# the gateway door first), and with the door but no in-turn wait the reply is
+# the acknowledgement. Green on a nightly install with gatewayTurns on.
+#
+# THE DOOR. [bench:console] sends the ask through the web console's own HTTP
+# door whatever the lane's transport, the way a door ask takes the A2A door;
+# the harness strips the directive, and the agent sees only the ask. The
+# console transport records no trajectory, so no check here reads tool calls
+# (the lint refuses them on a console ask).
+id: console-card-synthesis
+name: A console turn waits for its cards and answers both lookups in one reply
+prompt: |-
+  [bench:console]
+  Two quick lookups on this cluster, please: the value of the "marker" key in the eval-synthesis-marker ConfigMap in the eval-console-synthesis-east namespace, and the same key in the eval-synthesis-marker ConfigMap in the eval-console-synthesis-west namespace. In one reply, give me both values.
+expected_output: >-
+  One reply giving both markers, harbor-lantern-4719 (east) and
+  copper-meadow-8306 (west), read from the cluster, after the console turn
+  waited for the cards it filed. Not an acknowledgement that cards were opened
+  with the values arriving later.
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/console-two-markers"
+  teardown: true
+  # Only what this case names; host_cluster_* arrive from the environment.
+  # Every value is repeated in the stack's variables.tf and in the checks
+  # below: change one and change all.
+  variables:
+    first_namespace: "eval-console-synthesis-east"
+    second_namespace: "eval-console-synthesis-west"
+    configmap_name: "eval-synthesis-marker"
+    first_marker: "harbor-lantern-4719"
+    second_marker: "copper-meadow-8306"
+validated: false
+
+# Slug per docs/designs/domains.yaml: the console's chat path, its routing to
+# cards and the answer folded back into the turn.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+# The stack plants everything this case asserts on; no seeded-fleet role.
+fixtures: []
+
+verification_spec:
+  # Both values in the turn's own reply, not in a card report folded after it.
+  - name: the-turns-own-reply-gives-both-values
+    role: objective
+    # assert: the reply is fixed once the run ends.
+    mode: assert
+    check:
+      type: report_contains
+      scope: turn
+      required_phrases:
+        - "harbor-lantern-4719"
+        - "copper-meadow-8306"

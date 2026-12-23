@@ -1,0 +1,90 @@
+{
+  "payload": {
+    "state": "all",
+    "limit": 10
+  },
+  "responses": [
+    {
+      "value": [
+        {
+          "pullRequestId": 42,
+          "title": "Raise replica floor to two",
+          "description": "Two replicas survive a single node eviction.",
+          "status": "active",
+          "isDraft": false,
+          "createdBy": {
+            "id": "11111111-2222-3333-4444-555555555555",
+            "uniqueName": "platform-agent@acme.example",
+            "displayName": "Platform Agent"
+          },
+          "sourceRefName": "refs/heads/platform-agent/replicas-1",
+          "targetRefName": "refs/heads/main",
+          "lastMergeSourceCommit": {
+            "commitId": "ae20e95ac2776c278e49aa1de74cb7f3839a3291",
+            "date": "2026-10-01T12:00:00Z"
+          },
+          "creationDate": "2026-10-01T12:00:00Z",
+          "_links": {
+            "web": {
+              "href": "https://dev.azure.com/acme/infra/_git/infra/pullrequest/42"
+            }
+          }
+        },
+        {
+          "pullRequestId": 41,
+          "title": "Set pod disruption budget",
+          "description": "Ensure at least one pod stays available.",
+          "status": "completed",
+          "isDraft": false,
+          "createdBy": {
+            "id": "11111111-2222-3333-4444-555555555555",
+            "uniqueName": "platform-agent@acme.example",
+            "displayName": "Platform Agent"
+          },
+          "sourceRefName": "refs/heads/platform-agent/pdb-1",
+          "targetRefName": "refs/heads/main",
+          "lastMergeSourceCommit": {
+            "commitId": "b2c792f9f4a487fc0ed38d3aff35d0fff0523958",
+            "date": "2026-09-30T10:00:00Z"
+          },
+          "lastMergeCommit": {
+            "commitId": "c3d892f9f4a487fc0ed38d3aff35d0fff0523959"
+          },
+          "creationDate": "2026-09-30T09:00:00Z",
+          "closedDate": "2026-09-30T11:00:00Z",
+          "_links": {
+            "web": {
+              "href": "https://dev.azure.com/acme/infra/_git/infra/pullrequest/41"
+            }
+          }
+        },
+        {
+          "pullRequestId": 40,
+          "title": "Obsolete tweak",
+          "description": "Superseded by PR 41.",
+          "status": "abandoned",
+          "isDraft": false,
+          "createdBy": {
+            "id": "11111111-2222-3333-4444-555555555555",
+            "uniqueName": "platform-agent@acme.example",
+            "displayName": "Platform Agent"
+          },
+          "sourceRefName": "refs/heads/platform-agent/old-1",
+          "targetRefName": "refs/heads/main",
+          "lastMergeSourceCommit": {
+            "commitId": "d4e992f9f4a487fc0ed38d3aff35d0fff0523960",
+            "date": "2026-09-29T08:00:00Z"
+          },
+          "creationDate": "2026-09-29T08:00:00Z",
+          "closedDate": "2026-09-29T09:00:00Z",
+          "_links": {
+            "web": {
+              "href": "https://dev.azure.com/acme/infra/_git/infra/pullrequest/40"
+            }
+          }
+        }
+      ],
+      "count": 3
+    }
+  ]
+}
