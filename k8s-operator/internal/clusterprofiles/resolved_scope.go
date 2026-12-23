@@ -91,12 +91,12 @@ func ScopeProfileName(id Identity) string {
 // for id. Used only to seed a newly scope-named cluster's dedup cache from its
 // pre-retirement snapshot file when Hermes profiles are removed.
 func LegacyProfileName(id Identity) string {
-	raw := strings.ToLower("cluster-" + id.Project + "-" + id.Cluster + "-" + id.Location)
+	raw := strings.ToLower(clusterProfilePrefix + id.Project + "-" + id.Cluster + "-" + id.Location)
 	name := strings.Trim(multiDashPattern.ReplaceAllString(nonProfileCharPattern.ReplaceAllString(raw, "-"), "-"), "-")
 	if len(name) > maxScopeProfileNameLen {
 		sum := sha1.Sum([]byte(name)) // #nosec G401 -- Matches cluster_agent_profile.py profile_name for legacy snapshot lookup, non-cryptographic
 		digest := hex.EncodeToString(sum[:])[:scopeProfileHashLen]
-		name = name[:maxScopeProfileNameLen-9] + "-" + digest
+		name = name[:maxScopeProfileNameLen-1-scopeProfileHashLen] + "-" + digest
 	}
 	return name
 }
@@ -438,18 +438,24 @@ func ReadScopeSnapshot(files ScopeFiles) ScopeSnapshot {
 			snap.hasFailedContainers = true
 		}
 	}
-	if len(doc.Carried) > 0 && string(doc.Carried) != "null" {
+	if trimmed := bytes.TrimSpace(doc.Carried); len(trimmed) > 0 && string(trimmed) != "null" {
 		var carried []struct {
 			ID      string `json:"id"`
 			Outcome string `json:"outcome"`
 		}
-		if json.Unmarshal(doc.Carried, &carried) == nil {
+		if err := json.Unmarshal(trimmed, &carried); err != nil {
+			// Fail safe on malformed carried entries (e.g. object instead of
+			// array or non-string id), matching a2a/gateway/scheduled_reports.go.
+			snap.hasUnresolvedCarried = true
+		} else {
 			for _, item := range carried {
 				// Match scope_publisher.py's settled rule: any carried member
-				// with outcome "unreachable" OR an all-digit unnamed project
-				// number (regardless of outcome, e.g. denied/api-disabled)
-				// leaves the pass unsettled so missing rows are retained.
-				if item.Outcome == resolvedOutcomeUnreachable || isProjectNumber(item.ID) {
+				// with outcome "unreachable", a missing/blank id, OR an
+				// all-digit unnamed project number (regardless of outcome, e.g.
+				// denied/api-disabled) leaves the pass unsettled so missing
+				// rows are retained.
+				id := strings.TrimSpace(item.ID)
+				if id == "" || item.Outcome == resolvedOutcomeUnreachable || isProjectNumber(id) {
 					snap.hasUnresolvedCarried = true
 					break
 				}
@@ -936,15 +942,6 @@ func clusterExcluded(decl *scopeDeclaration, id Identity) bool {
 		}
 	}
 	return false
-}
-
-// checkTargetScope mirrors a2a/gateway/profiles.go's checkTargetScope for
-// cluster targets.
-func checkTargetScope(decl *scopeDeclaration, management string, id Identity) error {
-	if decl == nil {
-		return scopeVerdictError{kind: scopeUnconfirmed, reason: "no scope declaration"}
-	}
-	return checkTargetScopeWith(decl, compileProjectExcludes(decl.Exclude.Projects), management, id)
 }
 
 func checkTargetScopeWith(decl *scopeDeclaration, excludes compiledProjectExcludes, management string, id Identity) error {

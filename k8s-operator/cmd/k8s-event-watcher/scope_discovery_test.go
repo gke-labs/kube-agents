@@ -779,7 +779,7 @@ func TestReconcileWatchSet_ExplicitDirectTripleAbsorbsAutopilotAndIgnoresSameNam
 // broker refuses /v1/k8s/ with 403 (scope.held-cluster), and automatically
 // resumes watching (cluster_up=1) once the hold lifts.
 func TestScopeDiscovery_HeldClusterHonouredViaBroker(t *testing.T) {
-	captureLog(t)
+	logs := captureLog(t)
 	tokFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokFile, []byte("watcher-token"), 0o600); err != nil {
 		t.Fatal(err)
@@ -898,6 +898,25 @@ func TestScopeDiscovery_HeldClusterHonouredViaBroker(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for broker 403 on held cluster")
 	}
+
+	// Prove the broker's 403 actually reached watcher.handleWatchError (setting
+	// w.held and logging the hold with the broker's scope.held-cluster reason)
+	// before lifting the hold, rather than racing ahead of client-go's response
+	// handling.
+	holdDeadline := time.Now().Add(30 * time.Second)
+	for {
+		w.stateMu.Lock()
+		isHeld := w.held
+		w.stateMu.Unlock()
+		logText := logs.String()
+		if isHeld && strings.Contains(logText, "[held-c] events forbidden, holding") && strings.Contains(logText, "scope.held-cluster") {
+			break
+		}
+		if time.Now().After(holdDeadline) {
+			t.Fatalf("timed out waiting for watcher to enter 403 hold (w.held=%v); logs:\n%s", isHeld, logText)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	select {
 	case got := <-watchingCh:
 		t.Fatalf("received onWatching(%v) while cluster was held at 403", got)
@@ -918,6 +937,12 @@ func TestScopeDiscovery_HeldClusterHonouredViaBroker(t *testing.T) {
 	case <-watchOpened:
 	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for Events watch stream after hold lifted")
+	}
+	w.stateMu.Lock()
+	stillHeld := w.held
+	w.stateMu.Unlock()
+	if stillHeld {
+		t.Fatal("w.held = true after hold lifted and watch opened, want false")
 	}
 	cancel()
 	select {

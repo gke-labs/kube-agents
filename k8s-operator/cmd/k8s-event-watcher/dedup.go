@@ -585,10 +585,10 @@ func (c *dedupCache) Snapshot() error {
 	return nil
 }
 
-// restore reads persistPath (if it exists) and hydrates the cache.
-// Called by newDedupCache during construction. Entries load oldest LastSeen
-// first, so the eviction order survives a restart, and a snapshot that holds
-// more entries than the cap keeps the newest.
+// restoreFrom reads path (if it exists) and hydrates the cache.
+// Called by newDedupCacheWithPeer during construction. Entries load oldest
+// LastSeen first, so the eviction order survives a restart, and a snapshot
+// that holds more entries than the cap keeps the newest.
 //
 // No read failure is fatal. A missing file is the normal first startup, and
 // anything else — EIO on a network-backed volume, a restored PVC whose
@@ -601,11 +601,11 @@ func (c *dedupCache) Snapshot() error {
 // supervisor alert would fire. Corrupt JSON below is tolerated for the same
 // reason; an unreadable file is not a stronger signal than an unparseable one.
 //
-// It returns nothing for that reason: there is no failure a caller could act
-// on, and an error return here previously meant dropping the cluster.
-// restoreFrom reads path (if it exists) and hydrates the cache. It returns
+// For that reason restoreFrom returns no error; instead it returns
 // existed=true whenever the file existed on disk (even if unreadable or
-// corrupt) and loaded=true only when JSON unmarshaling succeeded.
+// corrupt) and loaded=true only when JSON unmarshaling succeeded, so
+// newDedupCacheWithPeer can decide whether to fall back to a peer snapshot
+// without ever failing cluster startup.
 func (c *dedupCache) restoreFrom(path string) (existed, loaded bool) {
 	data, err := os.ReadFile(path) // #nosec G304 -- Dedup snapshot path derived from --dedup-persist and sanitized profile key
 	if err != nil {

@@ -657,6 +657,70 @@ func TestScopeSnapshot_ShouldDropFailSafeRetentionAndImmediateExclusion(t *testi
 		if drop, reason := snapOverCap.ShouldDrop(Identity{Project: "p2", Location: "us-central1", Cluster: "c2"}); !drop || !strings.Contains(reason, "over cap") {
 			t.Fatalf("over-cap container ShouldDrop = (%v, %q), want (true, containing 'over cap')", drop, reason)
 		}
+
+		// Malformed carried or containers payloads, blank/missing carried IDs,
+		// and named unreachable carried entries must fail safe and retain
+		// missing project rows rather than dropping running watches.
+		malformedCarriedCases := []struct {
+			name    string
+			carried any
+		}{
+			{"object_instead_of_array", map[string]any{"id": "p2", "outcome": "ok"}},
+			{"string_instead_of_array", "not-an-array"},
+			{"numeric_id", []map[string]any{{"id": 12345, "outcome": "ok"}}},
+			{"empty_id", []map[string]any{{"id": "", "outcome": "ok"}}},
+			{"whitespace_id", []map[string]any{{"id": "   ", "outcome": "ok"}}},
+			{"missing_id", []map[string]any{{"outcome": "ok"}}},
+			{"null_element", []any{nil}},
+			{"named_unreachable", []map[string]any{{"id": "p2", "outcome": "unreachable"}}},
+		}
+		for _, tc := range malformedCarriedCases {
+			docBad := validDoc(at, hash, sha, rows, nil)
+			docBad["containers"] = []map[string]any{{"id": "folders/1", "outcome": "ok", "projects": 1}}
+			docBad["carried"] = tc.carried
+			fx.writeResolved(t, docBad)
+			snapBad := ReadScopeSnapshot(fx.files())
+			if !snapBad.Usable {
+				t.Fatalf("carried=%s: Usable = false (%s), want true (retaining via hasUnresolvedCarried)", tc.name, snapBad.DegradedReason)
+			}
+			if drop, reason := snapBad.ShouldDrop(Identity{Project: "p2", Location: "us-central1", Cluster: "c2"}); drop {
+				t.Fatalf("carried=%s dropped missing project p2 (%q), want fail-safe retain", tc.name, reason)
+			}
+		}
+
+		// Explicit empty array or null carried must not block confirmed departure.
+		for _, okCarried := range []any{[]any{}, nil} {
+			docOK := validDoc(at, hash, sha, rows, nil)
+			docOK["containers"] = []map[string]any{{"id": "folders/1", "outcome": "ok", "projects": 1}}
+			docOK["carried"] = okCarried
+			fx.writeResolved(t, docOK)
+			snapOK := ReadScopeSnapshot(fx.files())
+			if drop, _ := snapOK.ShouldDrop(Identity{Project: "p2", Location: "us-central1", Cluster: "c2"}); !drop {
+				t.Fatalf("carried=%v blocked confirmed departure of p2", okCarried)
+			}
+		}
+
+		// Malformed containers payloads fail safe too: non-array fails document
+		// decode (Usable=false), and null array elements have empty outcome
+		// (hasFailedContainers=true).
+		docObjContainers := validDoc(at, hash, sha, rows, nil)
+		docObjContainers["containers"] = map[string]any{"id": "folders/1", "outcome": "ok"}
+		fx.writeResolved(t, docObjContainers)
+		snapObjContainers := ReadScopeSnapshot(fx.files())
+		if snapObjContainers.Usable {
+			t.Fatal("object containers unexpectedly decoded as Usable=true")
+		}
+		if drop, reason := snapObjContainers.ShouldDrop(Identity{Project: "p2", Location: "us-central1", Cluster: "c2"}); drop {
+			t.Fatalf("object containers dropped missing project p2 (%q), want fail-safe retain", reason)
+		}
+
+		docNullContainer := validDoc(at, hash, sha, rows, nil)
+		docNullContainer["containers"] = []any{nil}
+		fx.writeResolved(t, docNullContainer)
+		snapNullContainer := ReadScopeSnapshot(fx.files())
+		if drop, reason := snapNullContainer.ShouldDrop(Identity{Project: "p2", Location: "us-central1", Cluster: "c2"}); drop {
+			t.Fatalf("null container entry dropped missing project p2 (%q), want fail-safe retain", reason)
+		}
 	})
 
 	t.Run("explicit-only scope with project-number exclusion retains running watches (scopeUnconfirmed)", func(t *testing.T) {

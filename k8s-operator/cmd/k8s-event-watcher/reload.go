@@ -67,14 +67,18 @@ type clusterSet struct {
 
 	mu      sync.Mutex
 	running map[string]*clusterRun // keyed by targetCluster.Profile
-	// directIdentity is the project/location the direct cluster
-	// (directProfile) stands for, when a profile has said: the one
-	// buildWatchSet absorbed at boot, or one absorbed on a rescan (see
-	// reconcileProfiles). Empty while no profile has named it.
+	// directIdentity is the project/location/cluster triple the direct cluster
+	// (directProfile) stands for: stamped at boot from the explicit
+	// --management-project / --cluster-location flags, or absorbed from a
+	// matching profile or scope entry at boot (buildWatchSet) or on rescan
+	// (reconcileWatchSet). Empty until stamped or absorbed.
 	directIdentity clusterprofiles.Identity
-	// directSource is the profile directIdentity was read from: the one
-	// buildWatchSet absorbed at boot, carried on the direct entry's Source,
-	// or the one a rescan absorbed. Set and cleared with directIdentity, so
+	// directSource is the profile or scope key directIdentity was absorbed
+	// from: carried on the direct entry's Source at boot, or set when a rescan
+	// absorbs a matching profile or scope entry. Empty while directIdentity is
+	// empty or came only from the explicit direct-identity flags (so
+	// watchedIdentities still lets the matching entry be described once to
+	// learn its Autopilot bit). Cleared with directIdentity on ambiguity, so
 	// reportClaimedDuplicates can name the owner of the direct cluster's
 	// identity without inferring it from the directory.
 	directSource string
