@@ -2981,6 +2981,12 @@
 # is a later pull request that cites its record.
 ./tasks/upgrades-zonal-skew-replicas-warned/task.yaml
 
+# Conditional clone reuse on vcs.py clone (#10845): a second vcs.py clone of a
+# clean, unchanged managed GitOps working copy without --force reuses the copy
+# in place (`reused: true`, `bundleBytes: 0`) via broker ls-remote instead of
+# re-downloading the bundle. deployer: noop, read-only, no fixture.
+./tasks/vcs-conditional-clone-reuse/task.yaml
+
 # An issue card's worker claims the card's issue and never polls for another
 # (#10030): a card for an unlabelled issue while a priority:critical issue is
 # open in the same repository. Red on main, where the skill's Step 1 polls and
