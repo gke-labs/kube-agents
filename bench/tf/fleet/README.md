@@ -570,6 +570,26 @@ the list plans and applies none of it. Adding a new pool project to the list is 
 its pool steps, reviewed like any fixture change; a dev fleet passes
 `-var 'post_merge_sync_projects=["<project>"]'`.
 
+## The standing RolloutSequence, per project
+
+`rollout-sequence.tf` gives a project a fleet resource and one RolloutSequence, `seeded-train`,
+for a project listed in `var.rollout_sequence_projects` and for no other. It's the fixture of
+`upgrades-readiness-rollout-sequence-precheck` (#3798, #11122). The sequence has three stages on
+the project itself: the canary and rest selectors on `upgrade_stage`, then a catch-all. It has no
+members and starts nothing, so a worker's `gcloud container fleet rolloutsequences list` answers
+`existing 1; plan blocked`, the line the case pins.
+
+The list is empty by default, so merging a change to this file applies nothing until a project is
+listed. Listing projects is the apply, and the scheduled reconcile then creates both resources on
+its next pass. List a project only once `gkehub.googleapis.com` is enabled and the reconciler
+holds `roles/gkehub.editor`. Both resources are create-only:
+- `deletion_policy = "PREVENT"`;
+- no `reconcile-allow.json` entry lets a plan delete or replace either one.
+
+A project that already holds a fleet or a sequence made by hand is imported, never replaced. A host
+project holds one sequence at most, so the create fails with "already exists" and the reconcile
+names the project.
+
 ## The one fixture a reconciler writes
 
 `seeded-post-merge` on `seeded-a` is the one namespace with a second writer, on a project listed

@@ -156,3 +156,9 @@ variable "post_merge_gitops_branch" {
   type        = string
   default     = "main"
 }
+
+variable "rollout_sequence_projects" {
+  description = "Project IDs that get a fleet resource and the standing RolloutSequence seeded-train (rollout-sequence.tf), the rollout-sequence precheck case's fixture (#3798, #11122). Empty by default, so this plans nothing anywhere until a project is listed. List one only after its pool steps hold: gkehub.googleapis.com enabled and roles/gkehub.editor for the reconciler. A project that already holds a fleet or a sequence made by hand is imported, never replaced."
+  type        = list(string)
+  default     = []
+}
