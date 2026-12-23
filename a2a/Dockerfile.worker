@@ -280,8 +280,12 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/skills/fleet-audit/scripts/fleet_drift.py \
      agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
      agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
+     agents/platform/skills/fleet-audit/scripts/patch_readiness.py \
      agents/platform/scripts/upgrade_readiness_brief_queue.py \
      agents/platform/scripts/findings_queue.py \
+     agents/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py \
+     agents/platform/skills/fleet-audit/scripts/fleet_stockout.py \
+     agents/platform/scripts/logging_reads.py \
      /opt/kube-agents/scripts/fleet-audit/
 # The helpers profile's scripts (#5622), each a Hermes job's port that a
 # built-in schedule runs as a script-run task: exec'd by path, so the entry
@@ -292,9 +296,11 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
 RUN mkdir -p /opt/kube-agents/scripts/helpers
 COPY --chmod=0644 agents/platform/scripts/feedback_prompt.py /opt/kube-agents/scripts/helpers/
 COPY --chmod=0755 agents/platform/scripts/feedback_prompt_row.py /opt/kube-agents/scripts/helpers/
-# memory_dream_row.py (#9951), the memory_dream sweep's port: it imports only the
+# memory_dream_row.py (#9951), the memory_dream sweep's port: it imports the
 # fleet-audit report_status.py, audit_report.py, gitops_workspace.py and
-# repo_ref.py above, from that directory.
+# repo_ref.py above, and dream_diary.py (the sweep's diary text, shared so the
+# two cannot drift), from that directory.
+COPY --chmod=0644 agents/platform/scripts/dream_diary.py /opt/kube-agents/scripts/helpers/
 COPY --chmod=0755 agents/platform/scripts/memory_dream_row.py /opt/kube-agents/scripts/helpers/
 # Each entry's copy names its interpreter by absolute path, isolated, as every
 # helper script entry in this image does (#9877, sa_role_watch.py below says
@@ -332,6 +338,18 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.js
 # reviews its one cluster over the parent's slice of the state
 # (--cluster-review), and the parent runs over the state with every read
 # answered from the children's records (--merge-reviews), reading no cluster.
+# The security-patch audit's collector (patch_readiness.py, #10244) needs
+# nothing beyond collect.py's closure and the readiness modules below, which
+# it imports at load: each cluster child prints its cluster's record
+# (--cluster-record), and the parent orders the clusters (--delegation-order)
+# and merges the records (--merge-records), reading no cluster. Its 3.11
+# (upgrade-blocked) runs the fleet-upgrade-verification reporter, which this
+# image does not carry, so on a worker a behind cluster's 3.11 is recorded
+# unevaluated.
+# The stockout audit's collector (fleet_stockout.py, #10269) adds
+# logging_reads.py, its Cloud Logging reads through the broker: each cluster
+# child prints its cluster's record (--cluster-record) and the parent merges
+# them (--merge-records), which reads no cluster.
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
@@ -346,11 +364,13 @@ COPY agents/platform/skills/fleet-upgrade-verification/scripts/readiness_rules/ 
 # deploy/docker/test_script_root_ownership.py can't vouch for.
 RUN chmod -R u=rwX,go=rX /opt/kube-agents/fleet-upgrade-verification
 RUN cd /opt/kube-agents/scripts/fleet-audit \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, declared_intent_search, audit_report, collect, upgrade_readiness_brief_queue; assert collect._upgrade_readiness() is not None" \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, declared_intent_search, audit_report, collect, upgrade_readiness_brief_queue, logging_reads, fleet_stockout; assert collect._upgrade_readiness() is not None" \
     && PYTHONDONTWRITEBYTECODE=1 python3 audit_report.py finish --help | grep -q -- --dry-run \
     && PYTHONDONTWRITEBYTECODE=1 python3 collect.py --help | grep -q -- compliance-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
     && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
+    && PYTHONDONTWRITEBYTECODE=1 python3 patch_readiness.py --help | grep -q -- --merge-records \
+    && PYTHONDONTWRITEBYTECODE=1 python3 fleet_stockout.py --help | grep -q -- --merge-records \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
 # The findings nudge (agents/platform/scripts/findings_nudge.py, #5622) and
 # the modules it imports, flat in its own directory under the script root, for
@@ -358,14 +378,21 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
 # path, so it alone is executable; the modules it imports are not. Nothing
 # names it yet: no profile's spec.scripts lists it and no schedule row runs it.
 # Run as a script task it prints [SILENT] when it has nothing to say, and
-# KA_PARAM_DRY_RUN makes a run change nothing. tests/test_worker_findings_nudge_script.py holds this list to
-# the script's import closure; the RUN fails the build if one no longer
-# imports from here alone. The image's copy names its interpreter by absolute
-# path, as the helpers' sa_role_watch.py does below (#9877, which says why).
-# The source keeps its env line for the platform agent's Hermes job.
+# KA_PARAM_DRY_RUN makes a run change nothing. It reads the queue through the
+# broker (credential_proxy_client). gitops_workspace and repo_ref are here for
+# slack_audit_report's install GitHub host, which it imports inside a function
+# and, without them, takes to be github.com. tests/test_worker_findings_nudge_script.py
+# holds this list to the script's import closure, imports inside functions
+# included; the RUN fails the build if one no longer imports from here alone.
+# The image's copy names its interpreter by absolute path, as the helpers'
+# sa_role_watch.py does below (#9877, which says why). The source keeps its
+# env line for the platform agent's Hermes job.
 RUN mkdir -p /opt/kube-agents/scripts/findings-nudge
 COPY --chmod=0755 agents/platform/scripts/findings_nudge.py /opt/kube-agents/scripts/findings-nudge/
 COPY --chmod=0644 agents/platform/scripts/findings_nudge_card.py \
+     agents/platform/scripts/credential_proxy_client.py \
+     agents/platform/scripts/gitops_workspace.py \
+     agents/platform/scripts/repo_ref.py \
      agents/platform/scripts/findings_queue.py \
      agents/platform/scripts/chat_message.py \
      agents/platform/scripts/chat_notify.py \
@@ -378,8 +405,8 @@ RUN cd /opt/kube-agents/scripts/findings-nudge \
     && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' findings_nudge.py \
     && test "$(head -n 1 findings_nudge.py)" = '#!/usr/bin/python3 -sE' \
     && test "$(stat -c '%U %a' findings_nudge.py)" = 'root 755' \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = ['.']; import findings_nudge" \
-    && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/findings-nudge && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = [\".\"]; import findings_nudge"'
+    && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = ['.']; import findings_nudge, gitops_workspace" \
+    && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/findings-nudge && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = [\".\"]; import findings_nudge, gitops_workspace"'
 # A helper script's client for its delegate socket
 # (a2a/worker-adapter/scriptdelegate.go): a script run on a scriptsOnly profile
 # that delegates imports delegate_client from here to ask for script children

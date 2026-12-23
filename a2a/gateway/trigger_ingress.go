@@ -367,6 +367,13 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
 			return g.triggerRefused(s.Trigger.Name, reason, detail)
 		}
+		// The triage source is held to the standard of one an apply acts
+		// on (lib.IncidentApplySources, once it is added), so only a
+		// triage trigger may name it (triageIncidentRefusal checks it again where
+		// the row is written).
+		if s.Delivery.IncidentSource == lib.IncidentSourceTriage && !lib.TriageIncidentTrigger(s.Trigger.Name) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+s.Trigger.Name+" may not name incident source "+lib.IncidentSourceTriage)
+		}
 	}
 	// The tier the run goes at: for a built-in schedule or an event, the
 	// unattended-mode tier the profile's card lists (the built-in unattended,
@@ -692,10 +699,14 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// worker to apply below its own (#8121).
 	taskRoute := *route
 	taskRoute.MaxTurns = s.MaxTurns
+	// A script run's sweep first: it records the rounds the run is held to
+	// and what it leaves out, which the targets part then advertises.
+	sweepParts := g.scriptSweepParts(&entry, taskID)
 	extra, page := g.profileTargetsPartsWithPage(rec, entry, taskID)
 	// What the run's own page said of its listing, kept for the cause of a
 	// run that stores no report: that page, not one built later.
 	entry.ScopeListingUnavailable = page != nil && scopeListingUnavailable(*page)
+	extra = append(extra, sweepParts...)
 	// A run of the project planner (its tick) carries the project records
 	// its prompt recalls, as a turn's task does (project_recall.go). The run
 	// is its chain's root; a planner child delegated below it gets none.

@@ -181,7 +181,7 @@ SCRIPTS_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
 #: record with no ``repo`` (one an older client wrote), and for the card
 #: event's number when the broker's answer has none. The Session KV server
 #: pins its own pattern equal to this one.
-PROPOSAL_URL = re.compile(r"^(https?://[^/\s]+/\S+)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/)(\d+)(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/merge_requests/)\S)*)?$")
+PROPOSAL_URL = re.compile(r"^(https?://[^/\s]+/\S+)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/)(\d+)(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/pullrequest/|/merge_requests/)\S)*)?$")
 
 #: A ``"claim": "<token>"`` member wherever it sits on a line, for a record that
 #: does not parse as a whole line (one ``2>&1`` merged after other text). Its

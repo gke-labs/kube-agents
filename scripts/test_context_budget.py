@@ -159,6 +159,54 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(sizes, {"AGENTS.md": 501, "CLAUDE.md": len("rule\n")})
 
 
+class MeasureRulesTest(unittest.TestCase):
+    """`measure_rules` -- every rule file is measured independently and missing/empty fails."""
+
+    def test_measures_each_rule_file_independently(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rules_dir = root / ".agents" / "rules"
+            rules_dir.mkdir(parents=True)
+            (root / "shared.md").write_text("x" * 100 + "\n", encoding="utf-8")
+            (rules_dir / "a.md").write_text("@../../shared.md\nrule a\n", encoding="utf-8")
+            (rules_dir / "b.md").write_text("@../../shared.md\nrule b\n", encoding="utf-8")
+            (rules_dir / "notes.txt").write_text("ignored\n", encoding="utf-8")
+            with mock.patch.object(check_context_budget, "REPO", root):
+                sizes = check_context_budget.measure_rules()
+        self.assertEqual(
+            sizes,
+            {
+                ".agents/rules/a.md": 101 + len("rule a\n"),
+                ".agents/rules/b.md": 101 + len("rule b\n"),
+            },
+        )
+
+    def test_missing_rules_dir_raises(self):
+        with TemporaryDirectory() as tmp:
+            with mock.patch.object(check_context_budget, "REPO", Path(tmp)):
+                with self.assertRaises(FileNotFoundError):
+                    check_context_budget.measure_rules()
+
+    def test_empty_rules_dir_raises(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".agents" / "rules").mkdir(parents=True)
+            with mock.patch.object(check_context_budget, "REPO", root):
+                with self.assertRaises(FileNotFoundError):
+                    check_context_budget.measure_rules()
+
+    def test_broken_symlink_raises_clean_relative_path(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rules_dir = root / ".agents" / "rules"
+            rules_dir.mkdir(parents=True)
+            (rules_dir / "dangling.md").symlink_to(rules_dir / "nonexistent.md")
+            with mock.patch.object(check_context_budget, "REPO", root):
+                with self.assertRaises(FileNotFoundError) as ctx:
+                    check_context_budget.measure_rules()
+        self.assertEqual(str(ctx.exception), ".agents/rules/dangling.md")
+
+
 class RealFilesTest(unittest.TestCase):
     """The repository's own files are inside the budget."""
 
@@ -172,16 +220,14 @@ class RealFilesTest(unittest.TestCase):
         )
 
     def test_each_rule_file_within_byte_cap(self):
-        rules_dir = check_context_budget.REPO / check_context_budget.RULES_DIR
-        rule_files = sorted(rules_dir.glob(check_context_budget.RULE_GLOB))
-        self.assertTrue(rule_files, f"no rule files found in {rules_dir}")
-        for rule in rule_files:
-            with self.subTest(rule=rule.name):
-                size = check_context_budget.loaded_size(rule)
+        rule_sizes = check_context_budget.measure_rules()
+        self.assertTrue(rule_sizes, "no rule files measured")
+        for rel_path, size in rule_sizes.items():
+            with self.subTest(rule=rel_path):
                 self.assertLessEqual(
                     size,
                     check_context_budget.RULE_FILE_BYTE_CAP,
-                    f"{rule.relative_to(check_context_budget.REPO)} is {size} bytes, "
+                    f"{rel_path} is {size} bytes, "
                     f"exceeding RULE_FILE_BYTE_CAP ({check_context_budget.RULE_FILE_BYTE_CAP})",
                 )
 
@@ -199,6 +245,7 @@ class RealFilesTest(unittest.TestCase):
         code, output = run_main()
         self.assertEqual(code, 0)
         self.assertIn("under the", output)
+        self.assertIn("per-file cap", output)
 
 
 class FailurePathTest(unittest.TestCase):
@@ -208,6 +255,13 @@ class FailurePathTest(unittest.TestCase):
     gate that passes on every input -- and every other test in this file still
     goes green, because they exercise the classifier rather than the verdict.
     """
+
+    def _make_temp_repo(self, root: Path, rule_bytes: int) -> None:
+        (root / "AGENTS.md").write_text("# AGENTS\n", encoding="utf-8")
+        (root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+        rules_dir = root / check_context_budget.RULES_DIR
+        rules_dir.mkdir(parents=True)
+        (rules_dir / "oversized.md").write_bytes(b"a" * rule_bytes)
 
     def test_over_budget_fails(self):
         with mock.patch.object(check_context_budget, "BUDGET", 100):
@@ -232,6 +286,70 @@ class FailurePathTest(unittest.TestCase):
             code, output = run_main()
         self.assertEqual(code, 1)
         self.assertIn("MISSING", output)
+
+    def test_over_cap_rule_file_fails(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_temp_repo(root, check_context_budget.RULE_FILE_BYTE_CAP + 250)
+            with mock.patch.object(check_context_budget, "REPO", root):
+                code, output = run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL", output)
+        self.assertIn(".agents/rules/oversized.md", output)
+        self.assertIn("250 over", output)
+        self.assertIn(f"{check_context_budget.RULE_FILE_BYTE_CAP:,}-byte per-file cap", output)
+
+    def test_rule_file_at_exact_cap_passes_and_one_byte_over_fails(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_temp_repo(root, check_context_budget.RULE_FILE_BYTE_CAP)
+            with mock.patch.object(check_context_budget, "REPO", root):
+                at_cap_code, _ = run_main()
+            (root / check_context_budget.RULES_DIR / "oversized.md").write_bytes(
+                b"a" * (check_context_budget.RULE_FILE_BYTE_CAP + 1)
+            )
+            with mock.patch.object(check_context_budget, "REPO", root):
+                over_cap_code, over_output = run_main()
+        self.assertEqual(at_cap_code, 0)
+        self.assertEqual(over_cap_code, 1)
+        self.assertIn("1 over", over_output)
+
+    def test_missing_rules_dir_fails(self):
+        with mock.patch.object(check_context_budget, "RULES_DIR", Path(".agents/no-such-rules")):
+            code, output = run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("MISSING", output)
+
+    def test_empty_rules_dir_fails(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AGENTS.md").write_text("# AGENTS\n", encoding="utf-8")
+            (root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+            (root / check_context_budget.RULES_DIR).mkdir(parents=True)
+            with mock.patch.object(check_context_budget, "REPO", root):
+                code, output = run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("MISSING", output)
+
+    def test_broken_symlink_rule_file_fails_with_clean_path(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_temp_repo(root, 10)
+            rules_dir = root / check_context_budget.RULES_DIR
+            (rules_dir / "dangling.md").symlink_to(rules_dir / "nonexistent.md")
+            with mock.patch.object(check_context_budget, "REPO", root):
+                code, output = run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("MISSING  .agents/rules/dangling.md -- expected readable rule file(s)", output)
+        self.assertNotIn(str(root), output)
+
+    def test_budget_above_rule_cap_fails(self):
+        with mock.patch.object(
+            check_context_budget, "BUDGET", check_context_budget.RULE_FILE_BYTE_CAP + 1
+        ):
+            code, output = run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL: BUDGET", output)
 
 
 if __name__ == "__main__":
