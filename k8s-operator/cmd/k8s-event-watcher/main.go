@@ -843,14 +843,17 @@ type targetCluster struct {
 	// derives it from the whole triple — so it doubles as the per-cluster
 	// filename for dedup snapshots, where the bare name would collide.
 	Profile string
-	// Source is the profile the direct entry was absorbed from, set by
-	// buildWatchSet at boot and by clusterSet.restartDirect on a rescan, and
-	// empty on every other entry. clusterSet records it as the owner of the
-	// direct cluster's identity, so a later copy of that profile is reported
-	// against the one that was absorbed rather than the first in directory
-	// order, which boot need not have chosen (a refused describe skips it).
-	Source string
-	Client clusterClient
+	// Source is the profile or scope key the direct entry was absorbed from,
+	// set by buildWatchSet at boot and by clusterSet.restartDirect on a rescan,
+	// and empty on every other entry. clusterSet records it as the owner of
+	// the direct cluster's identity, so a later copy of that profile is
+	// reported against the one that was absorbed rather than the first in
+	// directory order, which boot need not have chosen (a refused describe
+	// skips it). SourceFromScope records whether Source came from scope
+	// ConfigMap discovery rather than --profiles-dir.
+	Source          string
+	SourceFromScope bool
+	Client          clusterClient
 	// WatchClient is the client the Events watch is opened with: Client's
 	// twin with no pooled connections where Client shares the process's
 	// default transport (see watchConfig), else Client itself. Nil means
@@ -874,6 +877,12 @@ type targetCluster struct {
 	// would then not apply; that combination is not a deployed path, since the
 	// entrypoint passes --in-cluster with --profiles-dir.
 	Autopilot bool
+	// FromScope records explicitly that this entry was discovered from the
+	// scope ConfigMaps (discoverScopeClustersWanting) rather than from
+	// --profiles-dir. Watch lifecycle rules, dedup snapshot pairing, and
+	// duplicate-owner checks read this provenance directly instead of
+	// inferring it from Profile's string prefix.
+	FromScope bool
 	// ScopeBacked records that the scope ConfigMaps positively listed this
 	// cluster at boot (or that it was discovered from scope ConfigMaps), so
 	// dual-source rescans distinguish scope-backed clusters from profile-only
@@ -909,6 +918,13 @@ var discovery clusterprofiles.Discoverer
 // nil uses time.Now. Replaced only in tests.
 var scopeClock func() time.Time
 
+// isReservedProfileName reports whether name is reserved by the watcher itself
+// (directProfile always, and the ScopeProfilePrefix namespace when scope
+// discovery is enabled) and therefore cannot be admitted from --profiles-dir.
+func isReservedProfileName(name string, reserveScopePrefix bool) bool {
+	return name == directProfile || (reserveScopePrefix && strings.HasPrefix(name, clusterprofiles.ScopeProfilePrefix))
+}
+
 func buildTargetCluster(c clusterprofiles.Cluster) (targetCluster, error) {
 	// The running set is keyed by profile and the direct entry's key is
 	// directProfile, so a profile directory of that name would share the
@@ -934,6 +950,28 @@ func buildTargetCluster(c clusterprofiles.Cluster) (targetCluster, error) {
 	}, nil
 }
 
+func buildProfileTargetCluster(reserveScopePrefix bool) func(clusterprofiles.Cluster) (targetCluster, error) {
+	return func(c clusterprofiles.Cluster) (targetCluster, error) {
+		// When scope discovery is enabled, synthetic scope- keys share the
+		// running set and dedup snapshot namespace with --profiles-dir, so
+		// refuse scope-*-named directories on disk just like directProfile.
+		if reserveScopePrefix && strings.HasPrefix(c.Profile, clusterprofiles.ScopeProfilePrefix) {
+			return targetCluster{}, fmt.Errorf("the profile directory name %q uses the reserved %q prefix for scope-discovered clusters; rename the profile", c.Profile, clusterprofiles.ScopeProfilePrefix)
+		}
+		return buildTargetCluster(c)
+	}
+}
+
+func buildScopeTargetCluster(c clusterprofiles.Cluster) (targetCluster, error) {
+	tc, err := buildTargetCluster(c)
+	if err != nil {
+		return targetCluster{}, err
+	}
+	tc.FromScope = true
+	tc.ScopeBacked = true
+	return tc, nil
+}
+
 // discoverClusterProfiles scans a Hermes profiles directory (normally
 // /opt/data/profiles) and returns one targetCluster per Cluster Agent profile
 // found. clusterprofiles.DiscoverAndBuild does the scanning, the addressing and
@@ -952,15 +990,18 @@ func buildTargetCluster(c clusterprofiles.Cluster) (targetCluster, error) {
 // "this cluster is not being watched" stays visible and alertable without
 // being fatal.
 func discoverClusterProfiles(ctx context.Context, dir string, m *metrics) ([]targetCluster, error) {
-	return discoverClusterProfilesWanting(ctx, dir, m, nil)
+	return discoverClusterProfilesWanting(ctx, dir, m, false, nil)
 }
 
 // discoverClusterProfilesWanting is discoverClusterProfiles with a Want: the
-// rescan (reconcileProfiles) passes one that excludes every cluster already
-// watched, so a profile it has already turned into a watcher costs no describe
-// on the next read and is never started twice. nil wants every cluster, which
-// is the boot scan.
-func discoverClusterProfilesWanting(ctx context.Context, dir string, m *metrics, want func(clusterprofiles.Identity) bool) ([]targetCluster, error) {
+// rescan (reconcileProfiles / reconcileWatchSet) passes one that excludes every
+// cluster already watched, so a profile it has already turned into a watcher
+// costs no describe on the next read and is never started twice. nil wants
+// every cluster, which is the boot scan. When reserveScopePrefix is true
+// (scope discovery enabled), profile directories starting with
+// ScopeProfilePrefix are skipped like directProfile so they cannot collide
+// with synthetic scope keys or snapshot filenames.
+func discoverClusterProfilesWanting(ctx context.Context, dir string, m *metrics, reserveScopePrefix bool, want func(clusterprofiles.Identity) bool) ([]targetCluster, error) {
 	d := discovery
 	d.Want = want
 	scan, err := clusterprofiles.DiscoverAndBuild(ctx, d, dir, clusterprofiles.ScanOptions{
@@ -969,7 +1010,7 @@ func discoverClusterProfilesWanting(ctx context.Context, dir string, m *metrics,
 		OnSkip: func(profile string, _ error) {
 			m.clusterDiscoveryErrors.WithLabelValues(profile).Inc()
 		},
-	}, buildTargetCluster)
+	}, buildProfileTargetCluster(reserveScopePrefix))
 	if err != nil {
 		return nil, err
 	}
@@ -978,7 +1019,8 @@ func discoverClusterProfilesWanting(ctx context.Context, dir string, m *metrics,
 
 // discoverScopeClustersWanting turns validated scope ConfigMap cluster
 // identities into targetCluster entries through the exact same GKE describe,
-// broker, and client-build pipeline as discoverClusterProfilesWanting.
+// broker, and client-build pipeline as discoverClusterProfilesWanting, tagging
+// every built entry with FromScope=true and ScopeBacked=true.
 func discoverScopeClustersWanting(ctx context.Context, candidates []clusterprofiles.ProfileIdentity, m *metrics, want func(clusterprofiles.Identity) bool) ([]targetCluster, error) {
 	d := discovery
 	d.Want = want
@@ -988,7 +1030,7 @@ func discoverScopeClustersWanting(ctx context.Context, candidates []clusterprofi
 		OnSkip: func(profile string, _ error) {
 			m.clusterDiscoveryErrors.WithLabelValues(profile).Inc()
 		},
-	}, buildTargetCluster)
+	}, buildScopeTargetCluster)
 	if err != nil {
 		return nil, err
 	}
@@ -1881,50 +1923,63 @@ func realMain(argv []string) error {
 // additive rather than exclusive:
 //
 //   - --profiles-dir contributes one entry per Cluster Agent profile.
+//   - The scope ConfigMap triple (--scope-file, --resolved-scope-file,
+//     --scope-clusters-file, or an injected ScopeReader) contributes one entry
+//     per admitted cluster in the validated scope snapshot, deduplicated by
+//     (project, location, cluster) against --profiles-dir; when enabled, an
+//     absent --profiles-dir does not fail startup and profile directories using
+//     the reserved scope- prefix are skipped like direct.
 //   - --in-cluster / --kubeconfig contributes one directly-reachable cluster.
-//     Absent --profiles-dir this is the only source, which is the original
-//     single-cluster behavior.
+//     Absent --profiles-dir and scope discovery this is the only source, which
+//     is the original single-cluster behavior.
 //
-// The operator passes both, and the management cluster is reached through both:
-// it runs the platform agent, so --in-cluster covers it from the first second of
-// a fresh install, and cluster_agent_reconcile.py now also gives it a Cluster
-// Agent profile like every other cluster in the project.
+// The operator passes --in-cluster alongside --profiles-dir (and/or scope
+// ConfigMaps), so the management cluster is covered by the direct source from
+// the first second of a fresh install and also appears in discovery once
+// reconciled or published.
 //
-// Which means the two sources overlap, and the overlap has to be resolved here.
-// Each watched cluster gets its OWN dedup cache (see the loop in run), and
-// EventKey is (UID, reason) with no cluster in it, so two entries for one
-// cluster are not deduplicated anywhere downstream: the same pod crash would
-// raise two alerts, open two sessions, and burn two slots of the daily ceiling.
+// Which means the direct and discovered sources overlap, and the overlap has
+// to be resolved here. Each watched cluster gets its OWN dedup cache (see
+// clusterSet.start), and EventKey is (UID, reason) with no cluster in it, so
+// two entries for one cluster are not deduplicated anywhere downstream: the
+// same pod crash would raise two alerts, open two sessions, and burn two slots
+// of the daily ceiling.
 //
 // The two entries are not interchangeable, so which one survives matters. The
-// profile carries the project/location/cluster identity that stamps the payload
-// and labels every metric; the direct entry knows only a name. But the profile
-// also carries a credential that can be refused: it authenticates as a GSA
-// (the broker's, through the credential proxy, or the pod's without one), so a
-// permission set without roles/container.viewer, or master authorized networks
-// that exclude that identity's egress, denies it. The direct entry uses the
-// pod's own service account against kubernetes.default.svc and never leaves the
-// cluster.
+// discovered entry carries the project/location/cluster identity (and
+// Autopilot bit) that stamps the payload and labels every metric; the direct
+// entry knows only a name unless --management-project and --cluster-location
+// are given. But the discovered entry also carries a credential that can be
+// refused: it authenticates as a GSA (the broker's, through the credential
+// proxy, or the pod's without one), so a permission set without
+// roles/container.viewer, or master authorized networks that exclude that
+// identity's egress, denies it. The direct entry uses the pod's own service
+// account against kubernetes.default.svc and never leaves the cluster.
 //
-// Nothing here would notice the difference. discoverClusterProfiles contacts
-// the GKE API for the control plane's address, but nothing exercises that
-// address until the informer's initial list — so a profile still displaces on
-// the strength of an answer that says where the cluster is rather than one that
+// Nothing here would notice the difference. Discovery contacts the GKE API for
+// the control plane's address, but nothing exercises that address until the
+// informer's initial list — so a discovered entry still displaces on the
+// strength of an answer that says where the cluster is rather than one that
 // says the cluster will talk to us, and by the time it will not, the entry it
-// displaced is gone. On a single-cluster install that leaves a watch set of one,
-// and a watch set of one that never syncs trips the initialSyncGrace check in
-// run: the process exits and the pod crashloops watching nothing. On a fleet it
-// is quieter and worse — the peers sync, nothing restarts, and the one cluster
-// whose failure breaks everything else is silently unmonitored.
+// displaced is gone. On a single-cluster install that leaves a watch set of
+// one, and a watch set of one that never syncs trips the initialSyncGrace
+// check in realMain: the process exits and the pod crashloops watching
+// nothing. On a fleet it is quieter and worse — the peers sync, nothing
+// restarts, and the one cluster whose failure breaks everything else is
+// silently unmonitored.
 //
-// So the direct entry wins and takes the profile's identity triple with it.
-// Reachability is the half that cannot be reconstructed; project and location are
-// the half that can. The profile is untouched — it is still the agent that
-// answers the triage, it is just not how the events are read.
+// So the direct entry wins and takes the discovered entry's identity triple
+// and Autopilot bit with it. Reachability is the half that cannot be
+// reconstructed; project and location are the half that can.
 //
-// Unless the name is ambiguous. The direct entry can only match on the bare
-// name, and two profiles can share one, so a collision makes the match a guess:
-// the watch set then keeps every profile and drops the direct entry instead.
+// When both --management-project (non-numeric) and --cluster-location are set
+// (explicit direct identity), buildWatchSet stamps the full triple onto the
+// direct entry at boot and matches/absorbs only that exact triple, avoiding
+// bare-name collisions across projects or locations. Otherwise matching falls
+// back to the bare --cluster-name (narrowed to --management-project when a
+// non-numeric project ID is given), and if two candidates or an excluded
+// same-name cluster make the match ambiguous, the watch set keeps the
+// discovered entries and drops the direct entry instead.
 func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, error) {
 	var clusters []targetCluster
 	// Cluster name -> every discovered cluster with that name. A slice because
@@ -1966,6 +2021,9 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 					if ids, err := clusterprofiles.ReadIdentities(f.profilesDir, nil); err == nil {
 						profByID = make(map[string]string, len(ids))
 						for _, pi := range ids {
+							if isReservedProfileName(pi.Profile, true) {
+								continue
+							}
 							if _, exists := profByID[pi.Identity.String()]; !exists {
 								profByID[pi.Identity.String()] = pi.Profile
 							}
@@ -1992,7 +2050,7 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 					return true
 				}
 			}
-			discovered, err := discoverClusterProfilesWanting(ctx, f.profilesDir, m, want)
+			discovered, err := discoverClusterProfilesWanting(ctx, f.profilesDir, m, scopeReader != nil, want)
 			if err != nil {
 				return nil, err
 			}
@@ -2053,6 +2111,7 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 					clusters = removeProfile(clusters, tc.Profile)
 					direct.Autopilot = tc.Autopilot
 					direct.Source = tc.Profile
+					direct.SourceFromScope = tc.FromScope
 					log.Printf("k8s-event-watcher: %s is covered by %s and by the direct client; watching it once, directly, as %s (the pod's own credential cannot be denied by IAM or by master authorized networks)",
 						f.clusterName, tc.Profile, direct.identity())
 					break
@@ -2123,6 +2182,7 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 					direct.ProjectID, direct.Location = covered.ProjectID, covered.Location
 					direct.Autopilot = covered.Autopilot
 					direct.Source = covered.Profile
+					direct.SourceFromScope = covered.FromScope
 					log.Printf("k8s-event-watcher: %s is covered by profile %s and by the direct client; watching it once, directly, as %s (the pod's own credential cannot be denied by IAM or by master authorized networks)",
 						f.clusterName, covered.Profile, direct.identity())
 				}

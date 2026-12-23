@@ -41,6 +41,9 @@ type clusterRun struct {
 	cancel   context.CancelFunc
 	// done is closed once the cluster's watcher goroutine has returned.
 	done chan struct{}
+	// fromScope records explicit provenance: true when this watch was started
+	// from scope ConfigMap discovery rather than --profiles-dir.
+	fromScope bool
 	// scopeBacked records whether this running watch has been backed by the
 	// scope ConfigMaps (either started from scope discovery or confirmed in
 	// ScopeSnapshot.Lists), so dual-source rescans stop deleted profile-only
@@ -82,6 +85,10 @@ type clusterSet struct {
 	// reportClaimedDuplicates can name the owner of the direct cluster's
 	// identity without inferring it from the directory.
 	directSource string
+	// directSourceFromScope records whether directSource came from scope
+	// ConfigMap discovery rather than --profiles-dir, so
+	// reportClaimedDuplicates never infers provenance from the key prefix.
+	directSourceFromScope bool
 	// lastMalformedGlobs remembers the last set of malformed exclude.projects
 	// globs logged during rescan so repeated ticks do not spam the same line.
 	lastMalformedGlobs string
@@ -136,7 +143,7 @@ func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 			Cluster:  tc.Name,
 		}
 		switch {
-		case strings.HasPrefix(tc.Profile, clusterprofiles.ScopeProfilePrefix):
+		case tc.FromScope:
 			peerPath = dedupPersistPath(s.f.dedupPersist, clusterprofiles.LegacyProfileName(id))
 		case (s.scopeReader != nil || s.f.scopeEnabled()) && tc.Profile != directProfile && tc.Profile != clusterprofiles.NoProfile:
 			peerPath = dedupPersistPath(s.f.dedupPersist, clusterprofiles.ScopeProfileName(id))
@@ -156,7 +163,8 @@ func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 		excluded:    disp.excluded,
 		cancel:      cancel,
 		done:        make(chan struct{}),
-		scopeBacked: tc.ScopeBacked || strings.HasPrefix(tc.Profile, clusterprofiles.ScopeProfilePrefix),
+		fromScope:   tc.FromScope,
+		scopeBacked: tc.ScopeBacked || tc.FromScope,
 	}
 	// done closes once the watcher and both loops have returned, so a stop
 	// that waits on it deletes the cluster's gauge series after the last
@@ -187,6 +195,7 @@ func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 	if tc.Profile == directProfile && tc.ProjectID != "" {
 		s.directIdentity = clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}
 		s.directSource = tc.Source
+		s.directSourceFromScope = tc.SourceFromScope
 	}
 	s.mu.Unlock()
 
@@ -461,6 +470,9 @@ func (s *clusterSet) reconcileWatchSet(ctx context.Context) {
 				profilesDirOK = true
 				for _, pi := range ids {
 					profileByName[pi.Profile] = pi.Identity
+					if isReservedProfileName(pi.Profile, true) {
+						continue
+					}
 					if _, dup := profileByID[pi.Identity.String()]; !dup {
 						profileByID[pi.Identity.String()] = pi.Profile
 					}
@@ -501,8 +513,7 @@ func (s *clusterSet) reconcileWatchSet(ctx context.Context) {
 			toRemove = append(toRemove, removal{run: run, reason: reason})
 			continue
 		}
-		isScopeProfile := strings.HasPrefix(profile, clusterprofiles.ScopeProfilePrefix)
-		if !isScopeProfile {
+		if !run.fromScope {
 			// Rule 2: a profile-started cluster. Distinguish a profile
 			// directory that still exists on disk (even with a transiently
 			// unparseable config.yaml), a single deleted profile inside an
@@ -602,7 +613,7 @@ func (s *clusterSet) reconcileWatchSet(ctx context.Context) {
 	if snap.ScopeReadable && s.f.profilesDir != "" && profilesDirPresent && profilesDirOK {
 		s.reportClaimedDuplicates(s.f.profilesDir)
 		watched := s.watchedIdentities()
-		discovered, err := discoverClusterProfilesWanting(ctx, s.f.profilesDir, s.m, func(id clusterprofiles.Identity) bool {
+		discovered, err := discoverClusterProfilesWanting(ctx, s.f.profilesDir, s.m, true, func(id clusterprofiles.Identity) bool {
 			if watched[id.String()] {
 				return false
 			}
@@ -737,7 +748,7 @@ func (s *clusterSet) reconcileProfiles(ctx context.Context, dir string) {
 
 	s.reportClaimedDuplicates(dir)
 	watched := s.watchedIdentities()
-	discovered, err := discoverClusterProfilesWanting(ctx, dir, s.m, func(id clusterprofiles.Identity) bool {
+	discovered, err := discoverClusterProfilesWanting(ctx, dir, s.m, false, func(id clusterprofiles.Identity) bool {
 		return !watched[id.String()]
 	})
 	if err != nil {
@@ -802,13 +813,14 @@ func (s *clusterSet) absorbIntoDirect(tc targetCluster, snap *clusterprofiles.Sc
 			return notAbsorbed
 		}
 		if s.directSource == "" {
-			s.directIdentity, s.directSource = id, tc.Profile
+			s.directIdentity, s.directSource, s.directSourceFromScope = id, tc.Profile, tc.FromScope
 			log.Printf("k8s-event-watcher: %s names %s, which the direct client already watches as %s; starting no second watcher for it",
 				tc.Profile, id, s.f.clusterName)
 			if tc.Autopilot != run.cluster.Autopilot {
 				return absorbedNow
 			}
 			run.cluster.Source = tc.Profile
+			run.cluster.SourceFromScope = tc.FromScope
 			return absorbedBefore
 		}
 		return absorbedBefore
@@ -816,12 +828,12 @@ func (s *clusterSet) absorbIntoDirect(tc targetCluster, snap *clusterprofiles.Sc
 	if excludedProfileNamed || (snap != nil && snap.HasExcludedClusterNamed(tc.Name)) {
 		log.Printf("k8s-event-watcher: %q matches both %s and an excluded cluster and the in-cluster client cannot say which one it is; watching %s through %s and dropping the direct entry",
 			s.f.clusterName, id, id, tc.Profile)
-		s.directIdentity, s.directSource = clusterprofiles.Identity{}, ""
+		s.directIdentity, s.directSource, s.directSourceFromScope = clusterprofiles.Identity{}, "", false
 		return ambiguous
 	}
 	switch {
 	case s.directIdentity == (clusterprofiles.Identity{}):
-		s.directIdentity, s.directSource = id, tc.Profile
+		s.directIdentity, s.directSource, s.directSourceFromScope = id, tc.Profile, tc.FromScope
 		log.Printf("k8s-event-watcher: profile %s names %s, which the direct client already watches as %s; starting no second watcher for it",
 			tc.Profile, id, s.f.clusterName)
 		return absorbedNow
@@ -830,7 +842,7 @@ func (s *clusterSet) absorbIntoDirect(tc targetCluster, snap *clusterprofiles.Sc
 	default:
 		log.Printf("k8s-event-watcher: profiles name both %s and %s %q, and the in-cluster client cannot say which one it is; watching both through their profiles and dropping the direct entry",
 			s.directIdentity, id, s.f.clusterName)
-		s.directIdentity, s.directSource = clusterprofiles.Identity{}, ""
+		s.directIdentity, s.directSource, s.directSourceFromScope = clusterprofiles.Identity{}, "", false
 		return ambiguous
 	}
 }
@@ -860,6 +872,7 @@ func (s *clusterSet) restartDirect(ctx context.Context, absorbed targetCluster) 
 	direct := run.cluster
 	direct.ProjectID, direct.Location, direct.Autopilot = absorbed.ProjectID, absorbed.Location, absorbed.Autopilot
 	direct.Source = absorbed.Profile
+	direct.SourceFromScope = absorbed.FromScope
 	log.Printf("k8s-event-watcher: restarting the direct watcher as %s, so its payloads and series carry the project and location profile %s names", direct.identity(), absorbed.Profile)
 	s.stop(directProfile)
 	if ctx.Err() != nil {
@@ -899,7 +912,7 @@ func (s *clusterSet) reportClaimedDuplicates(dir string) {
 	defer s.mu.Unlock()
 	owners := make(map[string]string, len(s.running))
 	for profile, run := range s.running {
-		if profile == directProfile || strings.HasPrefix(profile, clusterprofiles.ScopeProfilePrefix) {
+		if profile == directProfile || run.fromScope {
 			continue
 		}
 		tc := run.cluster
@@ -910,7 +923,7 @@ func (s *clusterSet) reportClaimedDuplicates(dir string) {
 			continue
 		}
 		if s.directIdentity != (clusterprofiles.Identity{}) && pi.Identity == s.directIdentity {
-			if s.directSource != "" && !strings.HasPrefix(s.directSource, clusterprofiles.ScopeProfilePrefix) && pi.Profile != s.directSource {
+			if s.directSource != "" && !s.directSourceFromScope && pi.Profile != s.directSource {
 				s.reportSkip(pi.Profile, fmt.Errorf("cluster %s is already claimed by profile %s, which the direct client watches as %s", pi.Identity, s.directSource, s.f.clusterName))
 			}
 			continue

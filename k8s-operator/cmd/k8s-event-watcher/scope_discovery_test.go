@@ -1582,6 +1582,7 @@ func TestScopeDiscovery_DedupSnapshotSeedsFromLegacyProfileOnHermesRetirement(t 
 				ProjectID: tc.id.Project,
 				Location:  tc.id.Location,
 				Profile:   scopeProfile,
+				FromScope: true,
 				Client:    fake.NewClientset(),
 			}); err != nil {
 				t.Fatal(err)
@@ -1654,7 +1655,7 @@ func TestScopeDiscovery_DedupSnapshotSeedsFromLegacyProfileOnHermesRetirement(t 
 		// Newer legacyPath (t2 > t1) must win so k2 is deduplicated!
 		if err := fx.set.start(fx.ctx, targetCluster{
 			Name: id.Cluster, ProjectID: id.Project, Location: id.Location,
-			Profile: scopeProfile, Client: fake.NewClientset(),
+			Profile: scopeProfile, FromScope: true, Client: fake.NewClientset(),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2056,8 +2057,8 @@ func TestScopeDiscovery_FakeInMemoryScopeReader(t *testing.T) {
 	if reader.calls != 1 || reader.ctxs[0].Value(ctxKey{}) != "boot" {
 		t.Fatalf("boot Read calls=%d ctx=%v, want 1 with boot ctx", reader.calls, reader.ctxs)
 	}
-	if len(got) != 1 || got[0].identity() != "p1/us-central1/c1" || !got[0].ScopeBacked {
-		t.Fatalf("boot clusters = %+v, want [p1/us-central1/c1] ScopeBacked=true", got)
+	if len(got) != 1 || got[0].identity() != "p1/us-central1/c1" || !got[0].ScopeBacked || !got[0].FromScope {
+		t.Fatalf("boot clusters = %+v, want [p1/us-central1/c1] FromScope=true ScopeBacked=true", got)
 	}
 
 	// Rescan strictly through the same injected ScopeReader (still zero files on disk).
@@ -2137,4 +2138,246 @@ func TestReconcileWatchSet_UnreadableScopeStartsNoNewProfiles(t *testing.T) {
 	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/c1,p2/us-central1/allowed" {
 		t.Fatalf("after scope.json recovery = %v, want [p1/us-central1/c1 p2/us-central1/allowed]", got)
 	}
+}
+
+func TestScopeDiscovery_ScopePrefixProfilesAndExplicitProvenance(t *testing.T) {
+	t.Run("scope mode reserves scope- prefix in profiles-dir at boot and rescan without blocking scope watches", func(t *testing.T) {
+		logs := captureLog(t)
+		stubScopeClock(t, func() time.Time { return scopeTestNow })
+		stubGKE(t)
+		at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+
+		sd := newWatcherScopeDir(t)
+		sd.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[["us-central1","c-scope"]],"complete":true}}`,
+			nil, nil, at,
+		)
+		dir := t.TempDir()
+		writeClusterProfile(t, dir, "scope-unlisted", "p1", "c-unlisted", "us-central1")
+		writeClusterProfile(t, dir, "scope-shadow", "p1", "c-scope", "us-central1")
+		writeClusterProfile(t, dir, "cluster-ok", "p1", "c-ok", "us-central1")
+
+		m := newMetrics()
+		f := &flags{
+			profilesDir:       dir,
+			scopeFile:         sd.scopePath,
+			resolvedScopeFile: sd.resolvedPath,
+			scopeClustersFile: sd.scopeClustersPath,
+			managementProject: "mgmt",
+		}
+		got, err := buildWatchSet(context.Background(), f, m)
+		if err != nil {
+			t.Fatalf("buildWatchSet: %v", err)
+		}
+		if errCount := testutil.ToFloat64(m.clusterDiscoveryErrors.WithLabelValues("scope-unlisted")); errCount != 1 {
+			t.Fatalf("cluster_discovery_errors{scope-unlisted} = %v, want 1", errCount)
+		}
+		if errCount := testutil.ToFloat64(m.clusterDiscoveryErrors.WithLabelValues("scope-shadow")); errCount != 1 {
+			t.Fatalf("cluster_discovery_errors{scope-shadow} = %v, want 1", errCount)
+		}
+		if !strings.Contains(logs.String(), `uses the reserved "scope-" prefix`) {
+			t.Fatalf("expected reserved-prefix log, got:\n%s", logs.String())
+		}
+
+		byID := map[string]targetCluster{}
+		for _, tc := range got {
+			byID[tc.identity()] = tc
+		}
+		if len(byID) != 2 {
+			t.Fatalf("boot clusters = %+v, want [c-ok, c-scope] (and neither scope-* profile)", got)
+		}
+		if okTC, ok := byID["p1/us-central1/c-ok"]; !ok || okTC.FromScope || okTC.Profile != "cluster-ok" {
+			t.Fatalf("c-ok = %+v, want Profile=cluster-ok FromScope=false", okTC)
+		}
+		if scTC, ok := byID["p1/us-central1/c-scope"]; !ok || !scTC.FromScope || !scTC.ScopeBacked {
+			t.Fatalf("c-scope = %+v, want FromScope=true ScopeBacked=true despite scope-shadow dir", scTC)
+		}
+
+		// Rescan: a newly added scope-new profile is refused cleanly and counted,
+		// AND a reserved scope-shadow dir on disk must NOT keep a departing scope
+		// watch alive via profileByID under Rule 3.
+		fx, sd2, _ := newScopeReloadFixture(t, true)
+		sd2.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[["us-central1","c-scope"]],"complete":true}}`,
+			nil, nil, at,
+		)
+		writeClusterProfile(t, fx.dir, "scope-shadow", "p1", "c-scope", "us-central1")
+		writeClusterProfile(t, fx.dir, "scope-new", "p1", "c-new", "us-central1")
+		fx.set.reconcileWatchSet(fx.ctx)
+
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/c-scope" {
+			t.Fatalf("rescan running = %v, want only [p1/us-central1/c-scope]", got)
+		}
+		if errCount := testutil.ToFloat64(fx.set.m.clusterDiscoveryErrors.WithLabelValues("scope-new")); errCount != 1 {
+			t.Fatalf("rescan cluster_discovery_errors{scope-new} = %v, want 1", errCount)
+		}
+		// Now c-scope leaves scope cleanly -> scope-shadow is reserved so Rule 3
+		// must stop c-scope instead of treating scope-shadow as an active profile.
+		sd2.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[],"complete":true}}`,
+			nil, nil, at,
+		)
+		fx.set.reconcileWatchSet(fx.ctx)
+		if got := runningIdentities(fx.set); len(got) != 0 {
+			t.Fatalf("departed scope cluster kept alive by reserved scope-shadow dir: %v", got)
+		}
+	})
+
+	t.Run("non-scope mode still admits scope-prefixed profiles-dir entries", func(t *testing.T) {
+		captureLog(t)
+		stubGKE(t)
+		dir := t.TempDir()
+		writeClusterProfile(t, dir, "scope-custom", "p1", "c1", "us-central1")
+		m := newMetrics()
+		got, err := buildWatchSet(context.Background(), &flags{profilesDir: dir}, m)
+		if err != nil {
+			t.Fatalf("buildWatchSet (non-scope): %v", err)
+		}
+		if len(got) != 1 || got[0].Profile != "scope-custom" || got[0].FromScope {
+			t.Fatalf("non-scope buildWatchSet = %+v, want [Profile=scope-custom FromScope=false]", got)
+		}
+	})
+
+	t.Run("explicit FromScope=false on scope-named targetCluster governs start, dedup pairing, and scopeBacked", func(t *testing.T) {
+		fx, _, _ := newScopeReloadFixture(t, true)
+		id := clusterprofiles.Identity{Project: "p1", Location: "us-central1", Cluster: "c1"}
+		legacyPath := dedupPersistPath(fx.persist, clusterprofiles.LegacyProfileName(id))
+		scopePath := dedupPersistPath(fx.persist, clusterprofiles.ScopeProfileName(id))
+		now := time.Now()
+
+		// Seed legacy snapshot with kLegacy and scope snapshot with kScope.
+		kLegacy := EventKey{UID: "uid-legacy-only", Reason: "BackOff"}
+		kScope := EventKey{UID: "uid-scope-peer", Reason: "OOMKilled"}
+		lc, err := newDedupCache(5*time.Minute, legacyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lc.Observe(kLegacy, "legacy", now)
+		if err := lc.Snapshot(); err != nil {
+			t.Fatal(err)
+		}
+		sc, err := newDedupCache(5*time.Minute, scopePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc.Observe(kScope, "scope", now)
+		if err := sc.Snapshot(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Start a profile-originated watch (FromScope=false, ScopeBacked=false)
+		// whose Profile happens to start with "scope-".
+		if err := fx.set.start(fx.ctx, targetCluster{
+			Name:        id.Cluster,
+			ProjectID:   id.Project,
+			Location:    id.Location,
+			Profile:     "scope-custom",
+			FromScope:   false,
+			ScopeBacked: false,
+			Client:      fake.NewClientset(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.mu.Lock()
+		run := fx.set.running["scope-custom"]
+		fx.set.mu.Unlock()
+		if run.fromScope {
+			t.Fatal("run.fromScope = true for FromScope=false targetCluster, want false")
+		}
+		if run.scopeBacked {
+			t.Fatal("run.scopeBacked = true for FromScope=false ScopeBacked=false targetCluster, want false")
+		}
+		// Must pair with ScopeProfileName(id) (kScope deduped), NOT LegacyProfileName(id) (kLegacy fresh).
+		if res := run.cache.Observe(kScope, "scope", now.Add(time.Second)); res.Kind != dedupDuplicate {
+			t.Fatalf("FromScope=false did not pair dedup with ScopeProfileName(id): %+v", res)
+		}
+		if res := run.cache.Observe(kLegacy, "legacy", now.Add(time.Second)); res.Kind != dedupNewIncident {
+			t.Fatalf("FromScope=false wrongly paired dedup with LegacyProfileName(id): %+v", res)
+		}
+	})
+
+	t.Run("explicit FromScope=false scope-named run obeys Rule 2 delete and repoint under degraded scope", func(t *testing.T) {
+		fx, sd, _ := newScopeReloadFixture(t, true)
+		// Degrade scope (missing resolved-scope.json) while keeping scope.json readable.
+		if err := os.WriteFile(sd.scopePath, []byte(`{"present":true,"projects":["p1"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(sd.resolvedPath)
+
+		// Start two profile-originated watches whose names start with "scope-".
+		writeClusterProfile(t, fx.dir, "scope-del", "p1", "c-del", "us-central1")
+		writeClusterProfile(t, fx.dir, "scope-repoint", "p1", "c-old", "us-central1")
+		for _, tc := range []targetCluster{
+			{Name: "c-del", ProjectID: "p1", Location: "us-central1", Profile: "scope-del", FromScope: false, ScopeBacked: false, Client: fake.NewClientset()},
+			{Name: "c-old", ProjectID: "p1", Location: "us-central1", Profile: "scope-repoint", FromScope: false, ScopeBacked: false, Client: fake.NewClientset()},
+		} {
+			if err := fx.set.start(fx.ctx, tc); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Delete scope-del and repoint scope-repoint from c-old to c-new while scope is degraded.
+		if err := os.RemoveAll(filepath.Join(fx.dir, "scope-del")); err != nil {
+			t.Fatal(err)
+		}
+		writeClusterProfile(t, fx.dir, "scope-repoint", "p1", "c-new", "us-central1")
+
+		fx.set.reconcileWatchSet(fx.ctx)
+
+		// Rule 2 MUST stop BOTH (delete stopped scope-del immediately; repoint
+		// stopped scope-repoint for c-old, and scope-repoint is not re-admitted
+		// in scope mode because scope- is reserved).
+		if got := runningIdentities(fx.set); len(got) != 0 {
+			t.Fatalf("Rule 2 did not stop deleted/repointed FromScope=false scope-* watches under degraded scope: %v", got)
+		}
+	})
+
+	t.Run("explicit provenance governs reportClaimedDuplicates for profile and direct owners", func(t *testing.T) {
+		fx, _, _ := newScopeReloadFixture(t, true)
+
+		// Case A: profile-originated watch named scope-custom owns p1/us-central1/c1.
+		if err := fx.set.start(fx.ctx, targetCluster{
+			Name: "c1", ProjectID: "p1", Location: "us-central1",
+			Profile: "scope-custom", FromScope: false, Client: fake.NewClientset(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Case B: direct entry absorbed a profile-originated watch named scope-host (SourceFromScope=false).
+		if err := fx.set.start(fx.ctx, targetCluster{
+			Name: "host", ProjectID: "mgmt", Location: "us-central1",
+			Profile: directProfile, Source: "scope-host", SourceFromScope: false, Client: fake.NewClientset(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		writeClusterProfile(t, fx.dir, "cluster-dup-c1", "p1", "c1", "us-central1")
+		writeClusterProfile(t, fx.dir, "cluster-dup-host", "mgmt", "host", "us-central1")
+
+		fx.set.reportClaimedDuplicates(fx.dir)
+
+		if got := testutil.ToFloat64(fx.set.m.clusterDiscoveryErrors.WithLabelValues("cluster-dup-c1")); got != 1 {
+			t.Fatalf("duplicate against FromScope=false scope-custom owner: errors = %v, want 1", got)
+		}
+		if got := testutil.ToFloat64(fx.set.m.clusterDiscoveryErrors.WithLabelValues("cluster-dup-host")); got != 1 {
+			t.Fatalf("duplicate against SourceFromScope=false scope-host direct owner: errors = %v, want 1", got)
+		}
+
+		// Case C: direct entry absorbed a true scope watch (SourceFromScope=true) ->
+		// reportClaimedDuplicates must NOT report cluster-host as a duplicate.
+		fx2, _, _ := newScopeReloadFixture(t, true)
+		hostID := clusterprofiles.Identity{Project: "mgmt", Location: "us-central1", Cluster: "host"}
+		if err := fx2.set.start(fx2.ctx, targetCluster{
+			Name: "host", ProjectID: "mgmt", Location: "us-central1",
+			Profile: directProfile, Source: clusterprofiles.ScopeProfileName(hostID), SourceFromScope: true, Client: fake.NewClientset(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		writeClusterProfile(t, fx2.dir, "cluster-host", "mgmt", "host", "us-central1")
+		fx2.set.reportClaimedDuplicates(fx2.dir)
+		if got := testutil.ToFloat64(fx2.set.m.clusterDiscoveryErrors.WithLabelValues("cluster-host")); got != 0 {
+			t.Fatalf("false duplicate against SourceFromScope=true direct owner: errors = %v, want 0", got)
+		}
+	})
 }
