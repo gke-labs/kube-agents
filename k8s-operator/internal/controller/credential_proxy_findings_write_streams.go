@@ -18,6 +18,7 @@ package controller
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 )
 
@@ -35,7 +36,52 @@ const (
 	credentialProxyFindingsWriteStreamsEnv = "CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS" // #nosec G101 -- Environment variable name, not hardcoded credentials
 	// findingsWriteStreamsVersion is the one version the broker reads.
 	findingsWriteStreamsVersion = 1
+	// findingsWriteStreamNameMax is the broker's longest stream, a schedule
+	// name (credential_proxy.py UNATTENDED_WRITE_SCHEDULE_NAME_MAX).
+	findingsWriteStreamNameMax = 63
+	// The two verbs the broker routes, by its names for them
+	// (credential_proxy.py FINDINGS_WRITE_VERBS).
+	findingsWriteVerbSurfaced      = "surfaced"
+	findingsWriteVerbExpireSnoozes = "expire-snoozes"
 )
+
+var (
+	// findingsWriteStreamRE is the broker's form of a stream
+	// (credential_proxy.py _REPORT_AUDIT_ID), matched whole.
+	findingsWriteStreamRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
+	// findingsWritePublisherRE is a publisher in the findings listener's
+	// segment form (credential_proxy.py _FINDINGS_PUBLISHER).
+	findingsWritePublisherRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?$`)
+	findingsWriteVerbs       = map[string]bool{findingsWriteVerbSurfaced: true, findingsWriteVerbExpireSnoozes: true}
+)
+
+// findingsWriteStreamsRowValid reports whether a row renders: a stream the
+// broker reads as one, each verb one the broker routes and named once, a
+// publisher in the listener's segment form, and no surfaced mark beside a
+// source. The broker holds a mark to a row's source only by Session KV's
+// source parameter, which it does not forward, so it refuses such a mark
+// (findings.write.source); the operator renders no such row at all. A row
+// that does not pass is dropped alone, as a reserved env entry is, so it never
+// reaches the broker, which reads a table with one bad row as no table.
+func findingsWriteStreamsRowValid(stream string, queue *builtinFindingsQueueRow) bool {
+	if len(stream) > findingsWriteStreamNameMax || !findingsWriteStreamRE.MatchString(stream) {
+		return false
+	}
+	if !findingsWritePublisherRE.MatchString(queue.Publisher) {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, verb := range queue.Verbs {
+		if !findingsWriteVerbs[verb] || seen[verb] {
+			return false
+		}
+		seen[verb] = true
+	}
+	if seen[findingsWriteVerbSurfaced] && queue.Source != "" {
+		return false
+	}
+	return true
+}
 
 // builtinFindingsQueueRow is a built-in row's queue verbs: the writes to the
 // findings queue its runs may make (by the broker's names for them, such as
@@ -65,13 +111,17 @@ type findingsWriteStreamsDocument struct {
 // findingsWriteStreamsTable renders the broker's table of streams from the
 // built-in rows: one row, keyed by the row's name (its stream), for each row
 // that is live (neither marked Canary nor named with builtinCanarySuffix) and
-// whose FindingsQueue names at least one verb. With no such row it is the
-// empty table, which writes nothing.
+// whose FindingsQueue names at least one verb and passes
+// findingsWriteStreamsRowValid. With no such row it is the empty table, which
+// writes nothing.
 func findingsWriteStreamsTable(rows []builtinSchedule) string {
 	document := findingsWriteStreamsDocument{Version: findingsWriteStreamsVersion, Rows: map[string]findingsWriteStreamsRow{}}
 	for _, row := range rows {
 		queue := row.FindingsQueue
 		if queue == nil || len(queue.Verbs) == 0 || row.Canary || strings.HasSuffix(row.Name, builtinCanarySuffix) {
+			continue
+		}
+		if !findingsWriteStreamsRowValid(row.Name, queue) {
 			continue
 		}
 		document.Rows[row.Name] = findingsWriteStreamsRow{

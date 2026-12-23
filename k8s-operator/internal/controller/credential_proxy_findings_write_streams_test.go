@@ -18,7 +18,13 @@ package controller
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -196,6 +202,110 @@ func TestFindingsWriteStreamsTheAgentAndTheSandboxGetNoTable(t *testing.T) {
 			if value, count := envValueCount(container.Env, testFindingsWriteStreamsEnv); count != 0 {
 				t.Errorf("%s container %q carries %s=%q", pod, container.Name, testFindingsWriteStreamsEnv, value)
 			}
+		}
+	}
+}
+
+func TestFindingsWriteStreamsTableDropsASurfacedMarkBesideASource(t *testing.T) {
+	// The broker cannot hold a mark to a row's source (it forwards no source
+	// parameter), so it refuses such a mark; the operator renders no such row.
+	// A row with a source keeps the expiry, which names no finding.
+	got := findingsWriteStreamsTable([]builtinSchedule{
+		{Name: testNudgeStream, FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"surfaced", "expire-snoozes"}, Publisher: "nudge", Source: "inventory"}},
+		{Name: "weekly-review", FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"expire-snoozes"}, Publisher: "nudge", Source: "inventory"}},
+	})
+	wantFindingsWriteTable(t, got, map[string]any{
+		"weekly-review": map[string]any{
+			"verbs":       []any{"expire-snoozes"},
+			"publisher":   "nudge",
+			"source":      "inventory",
+			"checkFamily": "",
+		},
+	})
+}
+
+func TestFindingsWriteStreamsTableDropsARowTheBrokerWouldNotRead(t *testing.T) {
+	// The broker reads a table with one row it cannot read as no table at
+	// all, so the operator drops such a row alone and keeps the others.
+	bad := map[string]builtinSchedule{
+		"a stream with a capital":   {Name: "Findings-nudge", FindingsQueue: nudgeQueueRow()},
+		"a stream over 63":          {Name: "a" + strings.Repeat("b", 63), FindingsQueue: nudgeQueueRow()},
+		"a stream ending in a dash": {Name: "nudge-", FindingsQueue: nudgeQueueRow()},
+		"a verb of no route":        {Name: "weekly-review", FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"surfaced", "register"}, Publisher: "nudge"}},
+		"a verb twice":              {Name: "weekly-review", FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"surfaced", "surfaced"}, Publisher: "nudge"}},
+		"no publisher":              {Name: "weekly-review", FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"surfaced"}}},
+		"a publisher with a slash":  {Name: "weekly-review", FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"surfaced"}, Publisher: "a/b"}},
+	}
+	for name, row := range bad {
+		t.Run(name, func(t *testing.T) {
+			got := findingsWriteStreamsTable([]builtinSchedule{row, {Name: testNudgeStream, FindingsQueue: nudgeQueueRow()}})
+			rows := findingsWriteTable(t, got)["rows"].(map[string]any)
+			if _, ok := rows[row.Name]; ok || len(rows) != 1 {
+				t.Errorf("table of streams = %s, want the nudge's row alone", got)
+			}
+		})
+	}
+}
+
+func TestFindingsWriteStreamsEveryBuiltinRowWithVerbsRenders(t *testing.T) {
+	// A shipped row that declares queue verbs must render: a row the
+	// validation drops would give its stream no write with no other sign.
+	for _, agent := range []*agentv1alpha1.PlatformAgent{brokerPodAgent(), brokerPodAgentWithTeams()} {
+		for _, row := range builtinSchedules(agent) {
+			queue := row.FindingsQueue
+			if queue == nil || len(queue.Verbs) == 0 || row.Canary || strings.HasSuffix(row.Name, builtinCanarySuffix) {
+				continue
+			}
+			if !findingsWriteStreamsRowValid(row.Name, queue) {
+				t.Errorf("built-in row %q declares queue verbs the broker would not read", row.Name)
+			}
+		}
+	}
+}
+
+func TestFindingsWriteStreamsRowRulesAreTheBrokers(t *testing.T) {
+	// The validation's constants are the broker's parser's, read from its source.
+	source, err := os.ReadFile(filepath.Join("..", "..", "..", "agents", "platform", "scripts", "credential_proxy.py"))
+	if err != nil {
+		t.Fatalf("read the broker's source: %v", err)
+	}
+	text := string(source)
+	for name, want := range map[string]string{
+		`_REPORT_AUDIT_ID = r"`:                  findingsWriteStreamRE.String()[1 : len(findingsWriteStreamRE.String())-1],
+		`_FINDINGS_PUBLISHER = r"`:               findingsWritePublisherRE.String()[1 : len(findingsWritePublisherRE.String())-1],
+		`UNATTENDED_WRITE_SCHEDULE_NAME_MAX = `:  strconv.Itoa(findingsWriteStreamNameMax),
+		`FINDINGS_WRITE_VERB_SURFACED = "`:       findingsWriteVerbSurfaced,
+		`FINDINGS_WRITE_VERB_EXPIRE_SNOOZES = "`: findingsWriteVerbExpireSnoozes,
+	} {
+		line := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + `([^"\n]*)`).FindStringSubmatch(text)
+		if line == nil || line[1] != want {
+			t.Errorf("credential_proxy.py %s... = %v, the operator holds %q", name, line, want)
+		}
+	}
+	columns := regexp.MustCompile(`(?m)^FINDINGS_WRITE_STREAMS_COLUMNS = frozenset\(\{([^}]*)\}\)`).FindStringSubmatch(text)
+	if columns == nil {
+		t.Fatalf("credential_proxy.py has no FINDINGS_WRITE_STREAMS_COLUMNS")
+	}
+	var got []string
+	for _, part := range strings.Split(columns[1], ",") {
+		got = append(got, strings.Trim(strings.TrimSpace(part), `"`))
+	}
+	sort.Strings(got)
+	if want := []string{"checkFamily", "publisher", "source", "verbs"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the broker's columns are %v, the operator renders %v", got, want)
+	}
+}
+
+func TestFindingsWriteStreamsTheExecTierGetsNoTable(t *testing.T) {
+	agent := brokerPodAgent()
+	broker := buildCredentialProxyDeployment(agent, "hash")
+	if _, count := envValueCount(broker.Spec.Template.Spec.Containers[0].Env, testFindingsWriteStreamsEnv); count != 1 {
+		t.Fatalf("the broker carries %s %d times, want once", testFindingsWriteStreamsEnv, count)
+	}
+	exec := buildCredentialProxyExecTierDeployment(agent, broker.DeepCopy())
+	for _, container := range append(append([]corev1.Container{}, exec.Spec.Template.Spec.Containers...), exec.Spec.Template.Spec.InitContainers...) {
+		if value, count := envValueCount(container.Env, testFindingsWriteStreamsEnv); count != 0 {
+			t.Errorf("exec-tier container %q carries %s=%q", container.Name, testFindingsWriteStreamsEnv, value)
 		}
 	}
 }
