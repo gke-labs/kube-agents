@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -105,9 +106,20 @@ const (
 	// control bytes from extracted metadata fields.
 	asciiSpace = 0x20
 	asciiDEL   = 0x7f
+
+	// artifactTaskPrefix and taskIDBoundaryDash identify canonical A2A
+	// artifact IDs (`artifact-task-<hex>` / `artifact-task-<hex>-<name>`) and
+	// subject delimiters so sanitizeTaskField preserves real lowercase-hex
+	// task IDs without triggering answerscrub's glued-key `sk-...` pattern.
+	artifactTaskPrefix = "artifact-"
+	taskIDBoundaryDash = '-'
+	taskIDBoundaryDot  = '.'
 )
 
-var jsonNullLiteral = []byte("null")
+var (
+	jsonNullLiteral  = []byte("null")
+	taskHexIDPattern = regexp.MustCompile(`task-[0-9a-f]{16,64}`)
+)
 
 // Actor captures the pseudonymized requester identity from an envelope's
 // authority block when present. On a2a.tasks.*.*.in the gateway is the sole
@@ -263,14 +275,14 @@ func BuildRecord(stream, subject string, seq uint64, storedAt time.Time, deliver
 		Stream:     sanitizeField(stream, maxFieldBytes),
 		Sequence:   seq,
 		Delivered:  delivered,
-		Subject:    sanitizeField(subject, maxFieldBytes),
+		Subject:    sanitizeTaskField(subject, maxFieldBytes),
 		WireBytes:  len(raw),
 		WireSHA256: wireDigest,
 	}
 
 	if addressee, taskID, class, ok := lib.ParseTaskSubject(subject); ok {
 		rec.Addressee = sanitizeField(addressee, maxFieldBytes)
-		rec.TaskID = sanitizeField(taskID, maxFieldBytes)
+		rec.TaskID = sanitizeTaskField(taskID, maxFieldBytes)
 		rec.SubjectClass = class
 		if isProfileSupervisorSubject(subject, class) {
 			rec.Profile = rec.Addressee
@@ -292,7 +304,7 @@ func BuildRecord(stream, subject string, seq uint64, storedAt time.Time, deliver
 	rec.Traceparent = sanitizeField(env.Traceparent, maxFieldBytes)
 	rec.ConversationID = sanitizeField(env.ContextID, maxFieldBytes)
 	if rec.TaskID == "" && env.TaskID != "" {
-		rec.TaskID = sanitizeField(env.TaskID, maxFieldBytes)
+		rec.TaskID = sanitizeTaskField(env.TaskID, maxFieldBytes)
 	}
 	if !env.TS.IsZero() {
 		ets := env.TS.UTC()
@@ -414,7 +426,7 @@ func populateAuthority(rec *Record, raw json.RawMessage) {
 			authErrs = append(authErrs, authorityErrInvalidVia)
 		} else {
 			via := &ViaSummary{
-				TaskID:  sanitizeField(viaWire.TaskID, maxFieldBytes),
+				TaskID:  sanitizeTaskField(viaWire.TaskID, maxFieldBytes),
 				Session: sanitizeField(viaWire.Session, maxFieldBytes),
 				Scope:   sanitizeField(viaWire.Scope, maxFieldBytes),
 			}
@@ -513,7 +525,7 @@ func populatePayloadSummary(rec *Record, kind lib.Kind, payload json.RawMessage)
 			return
 		}
 		rec.ArtifactName = sanitizeField(art.Artifact.Name, maxFieldBytes)
-		rec.ArtifactID = sanitizeField(art.Artifact.ArtifactID, maxFieldBytes)
+		rec.ArtifactID = sanitizeTaskField(art.Artifact.ArtifactID, maxFieldBytes)
 		rec.PartCount = len(art.Artifact.Parts)
 	}
 }
@@ -537,10 +549,53 @@ func extractReasonToken(msg *lib.Message) string {
 	return ""
 }
 
-// sanitizeField strips ASCII control characters, scrubs credential-shaped
-// substrings via answerscrub.ScrubInline, and truncates on a UTF-8 rune
-// boundary to at most maxBytes.
-func sanitizeField(s string, maxBytes int) string {
+// sanitizeTaskField applies sanitizeField while preserving canonical
+// lowercase-hex A2A task IDs (`task-[0-9a-f]{16,64}`) in task-ID-bearing
+// fields (`subject`, `task_id`, `via.task_id`, `artifact_id`). Because
+// `task-` ends in `sk-`, passing a 24+ hex-char task ID straight to
+// answerscrub.ScrubInline trips the glued OpenAI `sk-...` pattern and turns
+// every real task ID into `ta[redacted]`. Only tokens at start-of-string,
+// immediately after `.`, or immediately after exact prefix `artifact-` (and
+// ending at end-of-string, `.`, or `-`) are preserved; every surrounding
+// segment is still scrubbed by answerscrub.ScrubInline.
+func sanitizeTaskField(s string, maxBytes int) string {
+	cleaned := stripControlAndTrim(s)
+	if cleaned == "" {
+		return ""
+	}
+	matches := taskHexIDPattern.FindAllStringIndex(cleaned, -1)
+	if len(matches) == 0 {
+		return truncateUTF8(answerscrub.ScrubInline(cleaned), maxBytes)
+	}
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	pos := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		if !isCanonicalTaskIDBoundary(cleaned, start, end) {
+			continue
+		}
+		if start > pos {
+			b.WriteString(answerscrub.ScrubInline(cleaned[pos:start]))
+		}
+		b.WriteString(cleaned[start:end])
+		pos = end
+	}
+	if pos < len(cleaned) {
+		b.WriteString(answerscrub.ScrubInline(cleaned[pos:]))
+	}
+	return truncateUTF8(b.String(), maxBytes)
+}
+
+func isCanonicalTaskIDBoundary(s string, start, end int) bool {
+	leadOK := start == 0 || s[start-1] == taskIDBoundaryDot || s[:start] == artifactTaskPrefix
+	if !leadOK {
+		return false
+	}
+	return end == len(s) || s[end] == taskIDBoundaryDot || s[end] == taskIDBoundaryDash
+}
+
+func stripControlAndTrim(s string) string {
 	if s == "" {
 		return ""
 	}
@@ -550,7 +605,14 @@ func sanitizeField(s string, maxBytes int) string {
 		}
 		return r
 	}, s)
-	cleaned = strings.TrimSpace(cleaned)
+	return strings.TrimSpace(cleaned)
+}
+
+// sanitizeField strips ASCII control characters, scrubs credential-shaped
+// substrings via answerscrub.ScrubInline, and truncates on a UTF-8 rune
+// boundary to at most maxBytes.
+func sanitizeField(s string, maxBytes int) string {
+	cleaned := stripControlAndTrim(s)
 	if cleaned == "" {
 		return ""
 	}

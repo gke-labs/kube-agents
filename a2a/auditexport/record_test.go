@@ -649,3 +649,60 @@ func TestBuildRecordScrubsCredentialShapedReasonTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildRecordPreservesCanonicalHexTaskIDsWhileScrubbingSecrets(t *testing.T) {
+	t.Parallel()
+
+	// Real A2A task IDs ("task-" + 24 lowercase hex chars) contain the
+	// substring "sk-<hex>" which trips answerscrub's glued OpenAI sk- rule
+	// unless canonical hex task IDs are preserved in task-ID-bearing fields.
+	const (
+		taskID      = "task-0123456789abcdef01234567"
+		parentID    = "task-fedcba9876543210fedcba98"
+		artifactID  = "artifact-" + taskID + "-steps"
+		ghFixture   = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		openAIFake  = "sk-SYNTHETIC0123456789abcdef"
+		slackSmuggl = "xoxb-1234-" + taskID
+	)
+
+	artPayload := mustMarshal(t, lib.ArtifactUpdate{
+		TaskID:    taskID,
+		ContextID: "ctx-0123456789abcdef01234567",
+		Artifact: lib.Artifact{
+			ArtifactID: artifactID,
+			Name:       "steps",
+			Parts:      []lib.Part{{Kind: "text", Text: "secret body never exported"}},
+		},
+	})
+	env, err := lib.NewArtifactUpdateEnvelope(lib.Party{Session: "platform-bridge", Profile: "platform"}, taskID, "ctx-0123456789abcdef01234567", "corr-0123456789abcdef01234567", artPayload)
+	if err != nil {
+		t.Fatalf("NewArtifactUpdateEnvelope: %v", err)
+	}
+	env.Authority = json.RawMessage(`{"via":{"taskId":"` + parentID + `","session":"chat-1"}}`)
+
+	subject := lib.TaskEventsSubject("platform", taskID)
+	rec := BuildRecord(DefaultStream, subject, 40, time.Now().UTC(), 1, mustMarshal(t, env), time.Now().UTC())
+	if rec.TaskID != taskID {
+		t.Errorf("task_id = %q, want %q", rec.TaskID, taskID)
+	}
+	if rec.Subject != subject {
+		t.Errorf("subject = %q, want %q", rec.Subject, subject)
+	}
+	if rec.ArtifactID != artifactID {
+		t.Errorf("artifact_id = %q, want %q", rec.ArtifactID, artifactID)
+	}
+	if rec.Via == nil || rec.Via.TaskID != parentID {
+		t.Errorf("via.task_id = %+v, want %q", rec.Via, parentID)
+	}
+
+	// Secrets adjacent to or disguised with a task ID must still be scrubbed.
+	if got := sanitizeTaskField("artifact-"+taskID+"-"+ghFixture, maxFieldBytes); strings.Contains(got, ghFixture) || !strings.Contains(got, taskID) {
+		t.Errorf("adjacent secret in artifact_id = %q, want taskID preserved and ghFixture scrubbed", got)
+	}
+	if got := sanitizeTaskField("task-"+openAIFake, maxFieldBytes); strings.Contains(got, openAIFake) {
+		t.Errorf("embedded sk- secret in task field leaked: %q", got)
+	}
+	if got := sanitizeTaskField(slackSmuggl, maxFieldBytes); strings.Contains(got, "xoxb-1234") {
+		t.Errorf("slack token prefixed to task ID must not split past scrubber: %q", got)
+	}
+}
