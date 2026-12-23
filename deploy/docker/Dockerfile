@@ -3821,6 +3821,8 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 #     in the image uses it (start-services names /usr/local/bin/python3). The
 #     end-to-end tests, scripts/exec_tunnel.py and the bench tools `kubectl
 #     exec` that path in a running container, on installs of either lineage.
+#     The operator names it as the command of the scope publisher's Job, which
+#     runs from this image.
 #   - procps: start-services signals its supervisors' children with pkill.
 #     curl is not kept: the build downloads with it, and the last RUN of
 #     this stage removes it. feedback_summary.py reads the broker's /metrics
@@ -4166,7 +4168,8 @@ FROM proxy-tools AS credential-proxy
 # audit_report_store.py, findings_key.py and findings_listener.py from this
 # path, and the broker runs
 # github_token_refresh.py and git_credential_token_file.py from it and imports
-# some three dozen modules from beside them. The rest of the directory is not
+# some three dozen modules from beside them. The operator's scope publisher
+# Job runs scope_publisher.py from this path. The rest of the directory is not
 # read here; the sidecar has always carried all of it and narrowing it is a
 # separate argument from this one.
 #

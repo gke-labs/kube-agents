@@ -12,13 +12,13 @@ import (
 )
 
 const (
-	hopRenderMirrorPin = "mirror.example/x/nats:2.14.10-alpine"
+	hopRenderMirrorPin = "mirror.example/x/nats:2.14.11-alpine"
 	hopRenderBad21215  = "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	hopRenderFix21215  = "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 )
 
 func hopRenderList(img21215 string) string {
-	return "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=" + img21215 + ",2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine"
+	return "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=" + img21215 + ",2.14.11=mirror.example/x/nats-hop-2-14-11:2.14.11-alpine"
 }
 
 // hopRenderStuckRig is a three-server bus walking to 2.12.15, whose step
@@ -88,7 +88,7 @@ func TestAHopImageWithAnUnknownServerIsKept(t *testing.T) {
 // a Warning says so once, and a stuck step's message names it and why.
 func TestARejectedHopListIsReportedOnceAndNamedWhenStuck(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
-	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.11=mirror.example/x/nats-hop-2-14-11:2.14.11-alpine")
 	rig.views(metaViews("test-agent-a2a-nats-0"))
 	rig.reconcile()
 	rig.clock = rig.clock.Add(15 * time.Minute)
@@ -169,7 +169,7 @@ func countBusEvents(rig *walkRig, reason string) int {
 // digest that won't pull, is in the operator's repository and is kept.
 func TestAnIgnoredHopListIsntTakenAsAnEntryForAStuckStep(t *testing.T) {
 	bad := "nats:2.12.15-alpine@sha256:" + strings.Repeat("c", 64)
-	rig := hopRenderStuckRig(t, bad, "", "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	rig := hopRenderStuckRig(t, bad, "", "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.11=mirror.example/x/nats-hop-2-14-11:2.14.11-alpine")
 	if g := rig.reconcile(); g.image != bad {
 		t.Fatalf("guard = %+v, want the running %s kept", g, bad)
 	}
@@ -210,23 +210,23 @@ func TestAStepImageNoPodNamesIsKept(t *testing.T) {
 // a hop entry for that version doesn't replace it, and an ignored hop list
 // isn't named there, since hop images no longer apply.
 func TestTheLastStepIsLeftToTheGuard(t *testing.T) {
-	bad := "mirror.example/x/nats:2.14.10-alpine@sha256:" + strings.Repeat("d", 64)
+	bad := "mirror.example/x/nats:2.14.11-alpine@sha256:" + strings.Repeat("d", 64)
 	for _, tc := range []struct{ name, hops string }{
-		{"entry", "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine"},
+		{"entry", "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine,2.14.11=mirror.example/x/nats-hop-2-14-11:2.14.11-alpine"},
 		{"ignored", "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rig := newWalkRig(t, 3, "2.12.15", bad, recJSON("2.14.10"))
+			rig := newWalkRig(t, 3, "2.12.15", bad, recJSON("2.14.11"))
 			t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
 			t.Setenv(a2aNATSHopImagesEnvVar, tc.hops)
 			setBusServerPod(t, rig, "test-agent-a2a-nats-0", "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine", true)
 			setBusServerPod(t, rig, "test-agent-a2a-nats-1", "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine", true)
 			setBusServerPod(t, rig, "test-agent-a2a-nats-2", bad, false)
 			unreadBusServers(rig, "test-agent-a2a-nats-2")
-			v, _ := parseA2ABusServerVersion("2.14.10")
+			v, _ := parseA2ABusServerVersion("2.14.11")
 			rig.poller.r.busWalkProgress.Store(rig.agent().UID, &a2aBusWalkProgress{Hop: v, Stepped: true, StepAt: rig.clock})
 			g := rig.reconcile()
-			if g.image == "mirror.example/x/nats-hop-2-14-10:2.14.10-alpine" {
+			if g.image == "mirror.example/x/nats-hop-2-14-11:2.14.11-alpine" {
 				t.Fatalf("guard = %+v, want the hop entry not rendered on the last step", g)
 			}
 			if strings.Contains(g.version.message, "was ignored") {
@@ -264,7 +264,7 @@ func TestAnIgnoredHopListDoesntRespellARunningMirroredStep(t *testing.T) {
 	running := "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine"
 	rig := newWalkRig(t, 3, "2.12.15", running, recJSON("2.12.15"))
 	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
-	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.11=mirror.example/x/nats-hop-2-14-11:2.14.11-alpine")
 	for i := 0; i < 3; i++ {
 		if g := rig.reconcile(); g.image != running {
 			t.Fatalf("pass %d: guard = %+v, want the running %s kept", i, g, running)
@@ -292,7 +292,7 @@ func TestAnIgnoredHopListDoesntKeepAForeignStepImage(t *testing.T) {
 	foreign := "evil.example/nats:2.12.15-alpine"
 	rig := newWalkRig(t, 3, "2.12.15", foreign, recJSON("2.12.15"))
 	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
-	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.11=mirror.example/x/nats-hop-2-14-11:2.14.11-alpine")
 	if g := rig.reconcile(); g.image == foreign {
 		t.Fatalf("guard = %+v, want the foreign %s replaced", g, foreign)
 	}
@@ -301,11 +301,11 @@ func TestAnIgnoredHopListDoesntKeepAForeignStepImage(t *testing.T) {
 // The last step renders the operator's own image: an ignored list doesn't
 // make the walk keep another image of that version.
 func TestAnIgnoredHopListDoesntKeepAnImageOnTheLastStep(t *testing.T) {
-	other := "mirror.example/x/nats-hop-2-14-10:2.14.10-alpine"
-	rig := newWalkRig(t, 3, "2.14.10", other, recJSON("2.14.10"))
+	other := "mirror.example/x/nats-hop-2-14-11:2.14.11-alpine"
+	rig := newWalkRig(t, 3, "2.14.11", other, recJSON("2.14.11"))
 	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
-	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10="+other)
-	v, _ := parseA2ABusServerVersion("2.14.10")
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.11="+other)
+	v, _ := parseA2ABusServerVersion("2.14.11")
 	rig.poller.r.busWalkProgress.Store(rig.agent().UID, &a2aBusWalkProgress{Hop: v, Stepped: true, StepAt: rig.clock})
 	if g := rig.reconcile(); g.image == other {
 		t.Fatalf("guard = %+v, want the operator's own image, not %s", g, other)
@@ -339,7 +339,7 @@ func TestAnIgnoredHopListDoesntKeepAnImageNestedUnderTheRegistryPath(t *testing.
 	nested := "mirror.example/x/other/nats:2.12.15-alpine"
 	rig := newWalkRig(t, 3, "2.12.15", nested, recJSON("2.12.15"))
 	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
-	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.11=mirror.example/x/nats-hop-2-14-11:2.14.11-alpine")
 	if g := rig.reconcile(); g.image == nested {
 		t.Fatalf("guard = %+v, want the nested %s replaced", g, nested)
 	}
