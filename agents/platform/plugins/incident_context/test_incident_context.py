@@ -582,13 +582,15 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
                 self.assertFalse(ic._offers_fix("", case["report"]))
 
     def test_the_triage_report_corpus(self):
-        # Kept for an apply under a2a-triage exactly when labelled actionable,
-        # as lib.ActionableReport and kanban_notifier.actionable_report answer.
+        # Kept under a2a-triage exactly when labelled actionable, as
+        # lib.ActionableReport and kanban_notifier.actionable_report answer,
+        # and acted on under a source on the apply list exactly then
+        # (a2a-triage is not on it yet).
         self.assertTrue(TRIAGE_REPORTS["cases"])
         for case in TRIAGE_REPORTS["cases"]:
             with self.subTest(case["name"]):
                 self.assertEqual(ic._offers_options(case["text"]), case["actionable"])
-                self.assertEqual(ic._offers_fix("a2a-triage", case["text"]), case["actionable"])
+                self.assertEqual(ic._offers_fix(TRIAGE, case["text"]), case["actionable"])
 
 
 class FailOpenTest(unittest.TestCase):

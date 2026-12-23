@@ -48,9 +48,10 @@ var triageReportParamValues = map[string][]string{
 	"gitops":            {"registered", "none"},
 }
 
-// Every report of the corpus is kept for an apply under a2a-triage exactly
-// when it is labelled actionable: ActionableReport, and IncidentOffersFix
-// under IncidentSourceTriage, the gate the gateway and the bridge apply. Each
+// Every report of the corpus is kept under a2a-triage exactly when it is
+// labelled actionable: ActionableReport, the gate the gateway and the bridge
+// apply, and IncidentOffersFix under a source on the apply list (the kanban
+// notifier's; a2a-triage is not on it yet), so an apply acts on it there. Each
 // report kind has both an actionable report and one that is not, so a gate
 // that takes everything, or nothing, of one kind fails here.
 func TestTheTriageReportCorpusIsKeptExactlyWhenActionable(t *testing.T) {
@@ -74,8 +75,8 @@ func TestTheTriageReportCorpusIsKeptExactlyWhenActionable(t *testing.T) {
 		if got := ActionableReport(c.Text); got != c.Actionable {
 			t.Errorf("%s: ActionableReport = %v, want %v", c.Name, got, c.Actionable)
 		}
-		if got := IncidentOffersFix(IncidentSourceTriage, c.Text); got != c.Actionable {
-			t.Errorf("%s: IncidentOffersFix(%s) = %v, want %v", c.Name, IncidentSourceTriage, got, c.Actionable)
+		if got := IncidentOffersFix(IncidentSourceKanbanTriage, c.Text); got != c.Actionable {
+			t.Errorf("%s: IncidentOffersFix(%s) = %v, want %v", c.Name, IncidentSourceKanbanTriage, got, c.Actionable)
 		}
 		// A lettered report is one an apply naming its second option acts on.
 		if c.Shape == "lettered" && !IsIncidentApply("apply Option B", c.Text) {

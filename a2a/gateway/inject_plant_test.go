@@ -345,7 +345,8 @@ const plantedTriageReport = "## What's wrong\n\nState at 09:12 UTC: web is OOMKi
 	"- **To authorize:** reply **'apply'**, or name one with **'apply Option A'** / **'apply Option B'**.\n"
 
 // A plant is never kept under a source an `apply` acts on
-// (lib.IncidentApplySources), a2a-triage included, whatever its body asks
+// (lib.IncidentApplySources) or under a2a-triage, which is held to that
+// standard whether or not it is on the list yet, whatever its body asks
 // for: the keeper sets the alert runs' source for the alertRun mark and no
 // source otherwise, and the door takes no source word of the caller. A plant
 // kept under a2a-triage would be an eval's report that an apply under it
@@ -358,17 +359,18 @@ func TestAPlantIsNeverKeptUnderASourceAnApplyActsOn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	held := append([]string{lib.IncidentSourceTriage}, lib.IncidentApplySources()...)
 	var bodies []string
 	for _, mark := range []string{"", `,"alertRun":true`, `,"alertRun":false`} {
 		bodies = append(bodies, `{"text":`+string(quoted)+mark+`}`)
-		for _, source := range lib.IncidentApplySources() {
+		for _, source := range held {
 			for _, field := range []string{"incidentSource", "source", "cardSource"} {
 				bodies = append(bodies, `{"text":`+string(quoted)+mark+`,"`+field+`":"`+source+`"}`)
 			}
 		}
 	}
 	onList := func(source string) bool {
-		for _, s := range lib.IncidentApplySources() {
+		for _, s := range held {
 			if s == source {
 				return true
 			}
