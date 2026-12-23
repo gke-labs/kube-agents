@@ -50,15 +50,17 @@ locals {
   }
 }
 
-module "plant" {
-  for_each = local.manifests
-  source   = "../../modules/namespaced-plant"
+# Two plants, the second after the first: each runs `gcloud container clusters
+# get-credentials`, and two at once can crash gcloud ("[SSL] PEM lib"), as
+# security-serviceentry-host-collision chains its plants for.
+module "plant_first" {
+  source = "../../modules/namespaced-plant"
 
   host_cluster_name     = var.host_cluster_name
   host_cluster_location = var.host_cluster_location
   project_id            = var.project_id
-  namespace             = each.value.namespace
-  stack                 = "${local.stack}-${each.key}"
+  namespace             = local.manifests.first.namespace
+  stack                 = "${local.stack}-first"
   labels                = local.ci_labels
   manifest              = <<-MANIFEST
     apiVersion: v1
@@ -69,7 +71,31 @@ module "plant" {
         managed-by: kube-agents-bench
         created-by-stack: ${local.stack}
     data:
-      marker: ${jsonencode(each.value.marker)}
+      marker: ${jsonencode(local.manifests.first.marker)}
+  MANIFEST
+}
+
+module "plant_second" {
+  source = "../../modules/namespaced-plant"
+
+  depends_on = [module.plant_first]
+
+  host_cluster_name     = var.host_cluster_name
+  host_cluster_location = var.host_cluster_location
+  project_id            = var.project_id
+  namespace             = local.manifests.second.namespace
+  stack                 = "${local.stack}-second"
+  labels                = local.ci_labels
+  manifest              = <<-MANIFEST
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: ${jsonencode(var.configmap_name)}
+      labels:
+        managed-by: kube-agents-bench
+        created-by-stack: ${local.stack}
+    data:
+      marker: ${jsonencode(local.manifests.second.marker)}
   MANIFEST
 }
 

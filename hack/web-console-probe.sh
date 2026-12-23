@@ -7,7 +7,9 @@
 # health route, the page, the read routes (200 and a JSON object, the two
 # metadata routes with the keys the page reads), one chat turn into a fresh
 # console session, and the session's messages, which must show the user's row
-# and the assistant's. The deploy's gate runs it once, at the end of its A2A
+# and the assistant's. With webConsole.gatewayTurns on, the history reads (the
+# channel routes and the messages) answer 403 history_needs_login to a reader
+# without the ingress login, and only that refusal passes. The deploy's gate runs it once, at the end of its A2A
 # gates. One file of its own, so what counts as a pass, and what is worth
 # another tunnel, cannot drift when a second caller sources it (#2462).
 #
@@ -190,6 +192,18 @@ web_console_probe() { # <base url> <route max-time seconds> <chat max-time secon
       "${WEB_CONSOLE_ENVIRONMENT_PATH}") read -r -a keys <<<"${WEB_CONSOLE_ENVIRONMENT_KEYS}" ;;
     esac
     web_console_request "${url}" GET "${path}" "${route_max_time}"
+    # With webConsole.gatewayTurns on, the channel routes list reports only to
+    # a reader with the ingress login, which a port-forward doesn't have: the
+    # console answers 403 history_needs_login (doorChannelPosts). Only that
+    # refusal passes, on those two routes alone (#10256, #10581).
+    case "${path}" in
+      /api/channels/*)
+        if [ "${WEB_CONSOLE_STATUS}" = "403" ] && grep -qF "\"${WEB_CONSOLE_HISTORY_NEEDS_LOGIN}\"" "${WEB_CONSOLE_BODY_FILE}"; then
+          echo "  ${path} is listed only with the ingress login (${WEB_CONSOLE_HISTORY_NEEDS_LOGIN}): the console reads through the gateway door"
+          continue
+        fi
+        ;;
+    esac
     web_console_expect_json "${path}" ${keys[@]+"${keys[@]}"} || return $?
   done
   echo "  every read route answered 200 with a JSON object"
@@ -198,6 +212,13 @@ web_console_probe() { # <base url> <route max-time seconds> <chat max-time secon
     "{\"session_id\": \"${sid}\", \"message\": \"${WEB_CONSOLE_CHAT_PROMPT}\"}"
   read -r -a keys <<<"${WEB_CONSOLE_CHAT_KEYS}"
   web_console_expect_json "${WEB_CONSOLE_CHAT_PATH}" "${keys[@]}" || return $?
+  # A turn that ended with no assistant text is worth another turn, whichever
+  # door the console uses (on the gateway door the history check below can't
+  # see it).
+  if ! python3 -c 'import json,sys; sys.exit(0 if str(json.load(open(sys.argv[1])).get("reply","")).strip() else 1)' "${WEB_CONSOLE_BODY_FILE}"; then
+    WEB_CONSOLE_DETAIL="${WEB_CONSOLE_CHAT_PATH}: the turn on session ${sid} ended with no assistant text"
+    return "${WEB_CONSOLE_PROBE_RETRY}"
+  fi
   echo "  ${WEB_CONSOLE_CHAT_PATH} answered the turn on session ${sid}"
   # The format is a named constant, which is the point of it (SC2059 wants a literal).
   # shellcheck disable=SC2059

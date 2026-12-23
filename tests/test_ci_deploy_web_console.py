@@ -438,8 +438,16 @@ class _Console(http.server.BaseHTTPRequestHandler):
                 del doc["counts"]
             self._json(200, doc)
         elif self.path in ("/api/channels/alerts/posts", "/api/channels/scheduled/posts"):
+            if sc.get("channels_forbidden"):
+                # A gateway-door console's channel read with no login
+                # (doorChannelPosts), or another refusal.
+                self._json(403, {"error": sc["channels_forbidden"], "detail": "Conversation history needs the ingress login; turns still work."})
+                return
             self._json(200, {"channel": self.path.split("/")[3], "posts": []})
         elif self.path in ("/api/models", "/api/repositories", "/api/patches"):
+            if sc.get("models_forbidden") and self.path == "/api/models":
+                self._json(403, {"error": sc["models_forbidden"]})
+                return
             self._json(200, {"ok": True})
         elif self.path.startswith("/api/sessions/") and self.path.endswith("/messages"):
             sid = self.path[len("/api/sessions/") : -len("/messages")]
@@ -475,7 +483,7 @@ class _Console(http.server.BaseHTTPRequestHandler):
         if status != 200:
             self._json(status, {"error": "turn_failed", "session_id": body.get("session_id", "")})
             return
-        self._json(200, {"session_id": body.get("session_id", ""), "reply": "pong", "created": True})
+        self._json(200, {"session_id": body.get("session_id", ""), "reply": "" if self.scenario.get("empty_reply") else "pong", "created": True})
 
 
 class GateTest(unittest.TestCase):
@@ -647,6 +655,31 @@ class GateTest(unittest.TestCase):
         self.assertIn("is listed only with the ingress login (history_needs_login)", result.stdout)
         self.assertIn("✓ web console verified", result.stdout)
         self.assertEqual(len(self.chat_calls), 1)
+
+    def test_a_gateway_door_console_passes_with_every_history_read_needing_the_login(self) -> None:
+        """On the gateway door the channel routes refuse a tokenless reader
+        too (doorChannelPosts); with the messages read, the whole gate still
+        passes on the turn."""
+        result = self.run_gate(channels_forbidden="history_needs_login", messages_forbidden="history_needs_login")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("/api/channels/alerts/posts is listed only with the ingress login", result.stdout)
+        self.assertIn("✓ web console verified", result.stdout)
+
+    def test_another_refusal_on_a_channel_route_still_fails(self) -> None:
+        result = self.run_gate(channels_forbidden="forbidden")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("/api/channels/alerts/posts: HTTP 403", result.stdout)
+
+    def test_the_login_refusal_passes_only_on_a_history_read(self) -> None:
+        result = self.run_gate(models_forbidden="history_needs_login")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("/api/models: HTTP 403", result.stdout)
+
+    def test_an_empty_reply_on_the_gateway_door_gets_another_turn_then_fails(self) -> None:
+        result = self.run_gate(empty_reply=True, messages_forbidden="history_needs_login")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ended with no assistant text", result.stdout)
+        self.assertGreater(len(self.chat_calls), 1)
 
     def test_any_other_403_on_the_history_read_still_fails(self) -> None:
         result = self.run_gate(messages_forbidden="forbidden")

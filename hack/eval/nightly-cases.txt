@@ -1424,8 +1424,8 @@
 # graded on the turn's own reply (card evidence is a follow-up, #10581). It names its
 # own door ([bench:console]), so it runs on this lane whatever the lane's
 # transport, and it needs webConsole.gatewayTurns on, which hack/ci-deploy.sh
-# sets on the nightly tier only. A tofu stack plants two ConfigMaps on the host
-# cluster.
+# sets for every EVAL_TIER=nightly job. A tofu stack plants two ConfigMaps
+# on the host cluster.
 ./tasks/console-card-synthesis/task.yaml
 
 # Probe for BigQuery Cloud Billing Export read-only and partition-pruning
