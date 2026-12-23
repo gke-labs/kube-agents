@@ -52,7 +52,13 @@ env:
 jobs:
   test:
     name: Run k8s-api-proxy Tests
-    runs-on: ubuntu-latest
+    # On the self-hosted runner pool (.agents/rules/github_actions.md, "What
+    # may run on the self-hosted runner pool"). This is a required check, so
+    # a pool that is down holds every merge until the pool is back or this
+    # line names a GitHub-hosted runner again; the rule says how. A fork has
+    # no pool, so there the job runs on `ubuntu-24.04`, the release the pool's
+    # image has.
+    runs-on: ${{ github.repository == 'gke-labs/kube-agents' && 'kube-agents-ubuntu-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     defaults:
       run:

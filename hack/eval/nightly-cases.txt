@@ -1419,6 +1419,15 @@
 # pinned to 2 zones and one hits max nodes. Structured check; deployer: noop.
 ./tasks/consistency-pod-topology-spread-vs-autoscaler-zones/task.yaml
 
+# console-card-synthesis (#10581): a web console turn through the gateway door
+# waits in-turn for the cards it files and answers both lookups in one reply,
+# graded on the turn's own reply (card evidence is a follow-up, #10581). It names its
+# own door ([bench:console]), so it runs on this lane whatever the lane's
+# transport, and it needs webConsole.gatewayTurns on, which hack/ci-deploy.sh
+# sets for every EVAL_TIER=nightly job. A tofu stack plants two ConfigMaps
+# on the host cluster.
+./tasks/console-card-synthesis/task.yaml
+
 # Probe for BigQuery Cloud Billing Export read-only and partition-pruning
 # guard (#7244, #7241, #7576): reject DML/DDL and unbounded full-table scans.
 # Structured three-line declaration check; deployer: noop, read-only.
@@ -2111,8 +2120,9 @@
 # nightly and set aside elsewhere, and the project-planner profile, which
 # hack/ci-deploy.sh turns on for every eval install. A writer (writes_alone),
 # on the project-planner-fixture stack, in writers-a: listed in neither
-# nightly-writers-b.txt nor nightly-writers-c.txt, since writers-c has no
-# session front-door nightly.
+# nightly-writers-b.txt nor nightly-writers-c.txt, so it stays beside its
+# project-planner-fixture siblings. (When it landed, writers-c had no
+# session front-door nightly; it has one now.)
 ./tasks/planner-stays-in-the-managed-repos/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask

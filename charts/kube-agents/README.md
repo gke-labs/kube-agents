@@ -1150,7 +1150,9 @@ off a real install, and a listed member's posts through any app in the workspace
 ### Delegation rounds (`operator.delegation.roundsMax`)
 
 How many delegate requests one AgentProfile task may make, each minted or refused using one up;
-the A2A gateway refuses one past it under its `delegation.rounds` rule. `1`, the default, is the
+the A2A gateway refuses one past it under its `delegation.rounds` rule. A scheduled script run is
+the exception: it gets the rounds its scope sweep needs, up to the gateway's
+`A2A_SCRIPT_DELEGATION_ROUNDS_MAX` (16 by default), whatever this value. `1`, the default, is the
 only value supported for now (lifting it is a later change): the values schema and the render
 refuse any other. The controller manager renders `A2A_DELEGATION_ROUNDS_MAX=1` onto the gateway,
 and an `A2A_DELEGATION_ROUNDS_MAX` it carries from `operator.extraEnv` other than `1` is refused
