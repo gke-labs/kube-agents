@@ -241,8 +241,9 @@ not handed those — read it on a reviewer's or a bot's pass, withhold it on a r
 
 A section that hands a required artifact to another pull request has not answered, and no rule
 opens the route for either artifact it is usually tried on, save one: the eval case of Hermes
-removal work that ships behind a canary row not yet replacing its Hermes job may go to a named
-follow-up issue, which the pull request flipping that row closes
+removal work that ships only behind a canary row not yet replacing its Hermes job, with nothing
+it changes live on merge, may go to a named follow-up issue, which the pull request flipping that
+row closes
 (`.agents/rules/eval_driven_development.md`, the Hermes-removal deferral). "The PR that installs it carries the
 eval case" — `.agents/rules/eval_driven_development.md`, "What does not count", says the answer to
 a stack is merge order, so the sibling lands first and this pull request runs the loop against the

@@ -43,7 +43,8 @@ more than the one line the exemptions above take.
 One more route stands until Hermes is removed: the **Hermes-removal deferral**. It covers a
 pull request that closes or advances an issue labelled `hermes` (Hermes runtime and removal
 work) and whose change ships behind a built-in schedule row that doesn't replace its Hermes job
-yet (a canary or shadow row), so nothing it changes is live when it merges. Such a pull request
+yet (a `-canary` row), so nothing it changes is live when it merges: a skill, script, broker
+route or wording that a live job or agent also uses is live. Such a pull request
 may land its eval case as a linked follow-up issue, named in its body under **Live
 validation**. The pull request that flips that row to replace the Hermes job closes the
 follow-up: it carries the case, red against `main` with the row not yet flipped and three
@@ -53,8 +54,8 @@ job, so its live half can't be graded before the flip. For such a row the flip p
 carries the canary half instead: red, then three greens on the canary's dry run doing the real
 read. The live half is graded right after the flip, and a red there hands the job back to Hermes
 cron, which runs it again once the row no longer replaces it.
-A change that is live when it merges, wording the model reads among them, still carries its case
-in its own pull request. The deferral ends when Hermes is removed.
+Any other change that is live when it merges, wording a live agent reads among them, still
+carries its case in its own pull request. The deferral ends when Hermes is removed.
 
 The loop needs a dev project with kube-agents installed ([`INSTALL.md`](../../INSTALL.md)),
 refreshed to the commit under test: build the images with `deploy/docker/cloudbuild-ci.yaml`
@@ -241,9 +242,8 @@ Outside the two agent-behaviour exemptions and the Hermes-removal deferral in "W
 - A case run once, or a green you did not see. Three passing runs, observed.
 - A red you did not see. If you cannot run the case before the change, you do not know it tests
   the change.
-- A case deferred to another pull request in a stack, in either direction, outside the
-  Hermes-removal deferral, whose change isn't live until the pull request carrying the case flips
-  its row. The change merges with this pull request, so the case merges with it. "The next one carries it" is a hand-off nobody has
+- A case deferred to another pull request in a stack, in either direction. The change merges
+  with this pull request, so the case merges with it. "The next one carries it" is a hand-off nobody has
   accepted, and two bodies that each point at the other leave `main` holding a change no case
   covers. No form of the hand-off survives: the sibling would have to merge first for the case to
   reach `main` at all, and once it has, the case is registered there and step 1 is available to you
