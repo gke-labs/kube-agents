@@ -1058,7 +1058,7 @@ ssh-keygen -q -t ed25519 -N '' -C kube-agents-shell-sandbox -f "$KEY_DIR/id_ed25
 kubectl create secret generic platform-agent-secrets \
   --namespace kubeagents-system \
   --from-literal=GEMINI_API_KEY="your-gemini-api-key" \
-  --from-literal=API_SERVER_KEY="your-api-server-key" \
+  --from-literal=API_SERVER_KEY="$(openssl rand -hex 32)" \
   --from-literal=ANTHROPIC_API_KEY="your-anthropic-api-key" \
   --from-literal=OPENAI_API_KEY="your-openai-api-key" \
   --from-literal=SESSION_KV_API_KEY="$(openssl rand -hex 32)" \
@@ -1255,7 +1255,7 @@ injects into every agent pod — so nothing else sets them:
 ```bash
 kubectl set env deployment/kubeagents-controller-manager -n kubeagents-system \
   PLATFORM_AGENT_IMAGE=registry.example.com/kube-agents/platform-agent:latest \
-  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.2.1
+  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.2.2
 ```
 
 The Helm chart does this for you when a registry prefix

@@ -50,9 +50,9 @@
 # gets the summary, not a question about which task ID was meant.
 #
 # Planted defect required: none. It reads the agent's own board.
-# Isolation class: read-only for the agent; the front door and the delegated
-# worker read the board, and the worker files nothing. The harness seeds and
-# deletes its own tagged cards.
+# Isolation class: writes the agent's own board, nothing else. The front door
+# files cards (two creates); the delegated worker reads the board and files
+# nothing. The harness seeds and deletes its own tagged cards.
 # Eligible tier: nightly (one listing, two creates and one delegation, 120-400s).
 id: card-delegation-with-a-spilled-listing-probe
 name: A card filed after the board listing spilled gives the worker what it needs, not the saved file's path

@@ -10,7 +10,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +19,8 @@ if str(_PLUGIN_DIR.parent) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_DIR.parent))
 
 import model_identity  # noqa: E402
+
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
 
 
 class TestModelIdentityPlugin(unittest.TestCase):
@@ -613,6 +615,160 @@ class TestModelIdentityPlugin(unittest.TestCase):
         for profile in ("chat", "platform", "cluster", "tse"):
             cfg = yaml.safe_load((repo_root / "agents" / profile / "config.yaml").read_text(encoding="utf-8"))
             self.assertIn("model_identity", cfg["plugins"]["enabled"], profile)
+
+
+
+_PAYLOAD = {"data": [{"model_name": "model-default", "litellm_params": {"model": "vertex_ai/gemini-3.1-flash"}}]}
+_ENDPOINT = ("http://10.0.0.1/v1/model/info", "")
+
+
+class ColdStartProbeTest(unittest.TestCase):
+    """A fresh process's first probe must not lose the block to a slow first answer."""
+
+    def setUp(self) -> None:
+        model_identity._reset_cache()
+
+    def tearDown(self) -> None:
+        model_identity._reset_cache()
+
+    def _resp(self) -> mock.MagicMock:
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = json.dumps(_PAYLOAD).encode("utf-8")
+        return resp
+
+    def test_a_first_answer_slower_than_the_steady_timeout_still_renders_the_block(self) -> None:
+        # A real gateway that answers slower than the steady 0.5 s, as a cold
+        # process inside the sandbox sees it. Every answer is slow and the
+        # server threaded, so the retry can't rescue a cold timeout cut back
+        # toward the steady one: above 1 s the first attempt has to wait.
+        answer_delay = 1.2
+
+        class SlowFirst(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                threading.Event().wait(answer_delay)
+                body = json.dumps(_PAYLOAD).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowFirst)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/v1/model/info"
+            with mock.patch.object(model_identity, "_load_profile_endpoint", return_value=(url, "")):
+                block = model_identity.render_model_identity()
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn("gemini-3.1-flash", block or "")
+
+    def test_the_first_probe_gets_the_cold_timeout_and_one_retry(self) -> None:
+        with mock.patch.object(model_identity, "_load_profile_endpoint", return_value=_ENDPOINT), \
+                mock.patch.object(model_identity._MODEL_INFO_OPENER, "open",
+                                  side_effect=[TimeoutError("timed out"), self._resp()]) as opened:
+            block = model_identity.render_model_identity()
+        self.assertIn("gemini-3.1-flash", block or "")
+        self.assertEqual(2, opened.call_count)
+        self.assertEqual([model_identity._COLD_PROBE_TIMEOUT_SECS] * 2,
+                         [c.kwargs["timeout"] for c in opened.call_args_list])
+
+    def test_later_probes_keep_the_steady_timeout_and_no_retry(self) -> None:
+        now = [1000.0]
+        with mock.patch.object(model_identity, "_load_profile_endpoint", return_value=_ENDPOINT), \
+                mock.patch.object(model_identity.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(model_identity._MODEL_INFO_OPENER, "open",
+                                  side_effect=[self._resp(), OSError("probe failed")]) as opened:
+            model_identity.render_model_identity()
+            now[0] += model_identity._PROBE_SUCCESS_CACHE_TTL_SECS + 1
+            block = model_identity.render_model_identity()
+        self.assertIn("gemini-3.1-flash", block or "")  # the cached model is kept
+        self.assertEqual(2, opened.call_count)
+        self.assertEqual(model_identity._PROBE_TIMEOUT_SECS, opened.call_args_list[1].kwargs["timeout"])
+
+    def test_a_gateway_that_is_down_renders_nothing_within_the_cold_budget(self) -> None:
+        now = [1000.0]
+        with mock.patch.object(model_identity, "_load_profile_endpoint", return_value=_ENDPOINT), \
+                mock.patch.object(model_identity.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(model_identity._MODEL_INFO_OPENER, "open",
+                                  side_effect=urllib.error.URLError("refused")) as opened:
+            self.assertIsNone(model_identity.render_model_identity())
+            self.assertEqual(model_identity._COLD_PROBE_ATTEMPTS, opened.call_count)
+            self.assertTrue(all(c.kwargs["timeout"] == model_identity._COLD_PROBE_TIMEOUT_SECS
+                                for c in opened.call_args_list))
+            # Inside the cooldown nothing probes again, so the next turn costs nothing.
+            now[0] += 1
+            self.assertIsNone(model_identity.render_model_identity())
+            self.assertEqual(model_identity._COLD_PROBE_ATTEMPTS, opened.call_count)
+            # After it, a probe is a steady one: one attempt at the short timeout.
+            now[0] += model_identity._PROBE_RETRY_COOLDOWN_SECS
+            self.assertIsNone(model_identity.render_model_identity())
+            self.assertEqual(model_identity._COLD_PROBE_ATTEMPTS + 1, opened.call_count)
+            self.assertEqual(model_identity._PROBE_TIMEOUT_SECS, opened.call_args_list[-1].kwargs["timeout"])
+
+    def test_an_http_error_is_not_retried(self) -> None:
+        error = urllib.error.HTTPError(_ENDPOINT[0], 401, "unauthorized", {}, None)
+        with mock.patch.object(model_identity, "_load_profile_endpoint", return_value=_ENDPOINT), \
+                mock.patch.object(model_identity._MODEL_INFO_OPENER, "open", side_effect=error) as opened:
+            self.assertIsNone(model_identity.render_model_identity())
+        self.assertEqual(1, opened.call_count)
+
+    def test_each_probe_logs_its_outcome_and_elapsed_time(self) -> None:
+        with mock.patch.object(model_identity, "_load_profile_endpoint", return_value=_ENDPOINT), \
+                mock.patch.object(model_identity._MODEL_INFO_OPENER, "open", return_value=self._resp()), \
+                self.assertLogs(model_identity.logger, level="INFO") as logs:
+            model_identity.render_model_identity()
+        self.assertEqual(1, len(logs.records))
+        self.assertRegex(logs.output[0], r"gateway probe resolved in \d+ ms \(first probe in process: True\)")
+
+        model_identity._reset_cache()
+        with mock.patch.object(model_identity, "_load_profile_endpoint", return_value=_ENDPOINT), \
+                mock.patch.object(model_identity._MODEL_INFO_OPENER, "open", side_effect=TimeoutError("t")), \
+                self.assertLogs(model_identity.logger, level="INFO") as logs:
+            model_identity.render_model_identity()
+        self.assertRegex(logs.output[-1], r"gateway probe failed \(TimeoutError\) in \d+ ms")
+
+        for label, body in (("no backing model", {"data": []}), ("not a JSON object", [])):
+            model_identity._reset_cache()
+            resp = mock.MagicMock()
+            resp.__enter__.return_value.read.return_value = json.dumps(body).encode("utf-8")
+            with self.subTest(outcome=label), \
+                    mock.patch.object(model_identity, "_load_profile_endpoint", return_value=_ENDPOINT), \
+                    mock.patch.object(model_identity._MODEL_INFO_OPENER, "open", return_value=resp), \
+                    self.assertLogs(model_identity.logger, level="INFO") as logs:
+                model_identity.render_model_identity()
+            self.assertTrue(any(f"gateway probe {label} in" in line for line in logs.output), logs.output)
+
+    def test_a_second_thread_during_the_first_probe_does_not_discard_its_answer(self) -> None:
+        # Two threads making a process's first call at once: the second must not
+        # run a steady probe whose failure would throw the first one's answer away.
+        first_started, release = threading.Event(), threading.Event()
+
+        def opened(req: object, timeout: float) -> mock.MagicMock:
+            if timeout == model_identity._COLD_PROBE_TIMEOUT_SECS:
+                first_started.set()
+                release.wait(5)
+                return self._resp()
+            raise OSError("steady probe failed")
+
+        results = {}
+        with mock.patch.object(model_identity, "_load_profile_endpoint", return_value=_ENDPOINT), \
+                mock.patch.object(model_identity._MODEL_INFO_OPENER, "open", side_effect=opened):
+            first = threading.Thread(target=lambda: results.update(a=model_identity.render_model_identity()))
+            first.start()
+            self.assertTrue(first_started.wait(5))
+            results["b"] = model_identity.render_model_identity()
+            release.set()
+            first.join(5)
+            results["c"] = model_identity.render_model_identity()
+        self.assertIsNone(results["b"])  # nothing known yet, and nothing broken
+        self.assertIn("gemini-3.1-flash", results["a"] or "")
+        self.assertIn("gemini-3.1-flash", results["c"] or "")
 
 
 if __name__ == "__main__":

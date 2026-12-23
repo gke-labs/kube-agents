@@ -35,9 +35,11 @@ import (
 //
 // Who can send one: only the gateway publishes on a2a.tasks.*.*.in, and it
 // builds every other payload from text (messagePayload), so no one can type
-// the control. Where it goes: the default addressee only, on a conversation
-// not on the session route, because only the bridge answers it and only the
-// bridge's session holds the conversation's cards (cardStopWanted).
+// the control. Where it goes: the platform bridge's addressee
+// (cardStopAddressee), on a conversation routed to the default addressee or on
+// the session route (cardStopRoute), because only the bridge answers it and a
+// session-routed conversation's delegated work on the bridge can file cards
+// under the conversation's context.
 //
 // It is answered or given up, never claimed: a rejected control (a bridge
 // older than the part answers no-text-parts), a failed or canceled one, one
@@ -155,17 +157,38 @@ type CardStopRun struct {
 // cardStopWanted reports whether this stop sends a card-stop control: armed,
 // a stop that names no task (a program's cancel of a named task stays a
 // cancel of that task alone), not one that roots its own conversation (it has
-// no cards), and on a conversation whose addressee is the default one, the
-// bridge. Never on the session route: a session pod answers no control.
+// no cards), and on a conversation whose route can reach the platform bridge
+// (cardStopRoute).
 func (g *Gateway) cardStopWanted(rec *SessionRecord, msg InboundMessage) bool {
 	return g.cfg.CardStop && msg.TaskID == "" && !msg.TopLevel && g.cardStopRoute(rec)
 }
 
-// cardStopRoute reports whether rec's tasks go where a control is answered:
-// the default addressee, off the session route.
+// cardStopRoute reports whether rec's conversation may have cards on the
+// platform bridge: either on the session route (where delegated work on the
+// platform bridge can file cards under rec.ContextID), on the default addressee
+// when not RouteSession, or directly addressed to the platform bridge.
 func (g *Gateway) cardStopRoute(rec *SessionRecord) bool {
-	return g.cfg.DefaultAddressee != RouteSession && !rec.SessionRouted &&
-		rec.Addressee == g.cfg.DefaultAddressee
+	if rec.SessionRouted {
+		return true
+	}
+	if g.cfg.DefaultAddressee != RouteSession && rec.Addressee == g.cfg.DefaultAddressee {
+		return true
+	}
+	return rec.Addressee == targetPlatform
+}
+
+// cardStopAddressee returns the addressee that holds the platform bridge's
+// session for rec's context: rec.Addressee when not session-routed, or the
+// platform bridge's addressee when session-routed (DefaultAddressee when it is
+// not RouteSession, otherwise targetPlatform).
+func (g *Gateway) cardStopAddressee(rec *SessionRecord) string {
+	if !rec.SessionRouted {
+		return rec.Addressee
+	}
+	if g.cfg.DefaultAddressee != "" && g.cfg.DefaultAddressee != RouteSession {
+		return g.cfg.DefaultAddressee
+	}
+	return targetPlatform
 }
 
 // markCardStopAgain records a stop that arrived while rec's control is in
@@ -218,7 +241,7 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 	unconfirmed, final := voice.unconfirmed(), voice.unconfirmedFinal()
 	taskID := "task-" + randHex(taskIDHexWidth)
 	correlationID := "corr-" + randHex(correlationIDHexWidth)
-	addressee := rec.Addressee
+	addressee := g.cardStopAddressee(rec)
 	g.log.Info("card stop", correlationAttr(correlationID), lib.LogKeyTask, taskID,
 		"conversation", rec.Key, "addressee", addressee, "followUp", quiet)
 	notStarted := func(why string, err error) {
@@ -286,7 +309,7 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 		notStarted("publish failed", err)
 		rec.CardStop = nil
 		g.retireTaskRoute(ctx, taskID, correlationID)
-		g.answerCardStop(rec.Key, statusMsgID, unconfirmed)
+		g.answerCardStop(rec.Key, statusMsgID, unconfirmed, taskID, correlationID)
 		return
 	}
 	// Only a stop's own turn tells a door its cancel went out. A quiet
@@ -313,14 +336,15 @@ func (g *Gateway) logCardStopEnded(conversation, taskID, correlationID string, s
 }
 
 // answerCardStop puts the control's answer where its placeholder is, or posts
-// it when there is none or the edit fails.
-func (g *Gateway) answerCardStop(conversation, statusMsgID, text string) {
+// it when there is none or the edit fails. taskID and correlationID are the
+// control task's, for the log line.
+func (g *Gateway) answerCardStop(conversation, statusMsgID, text, taskID, correlationID string) {
 	if statusMsgID != "" {
 		err := g.adapter.Edit(conversation, statusMsgID, text)
 		if err == nil {
 			return
 		}
-		g.log.Warn("card stop answer edit failed; posting it", "conversation", conversation, "err", err)
+		g.log.Warn("card stop answer edit failed; posting it", "conversation", conversation, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	g.post(conversation, text)
 }
@@ -401,7 +425,7 @@ func (g *Gateway) finishCardStop(ctx context.Context, rec *SessionRecord, rs *re
 		}
 	}
 	if post {
-		g.answerCardStop(rec.Key, run.StatusMsgID, answer)
+		g.answerCardStop(rec.Key, run.StatusMsgID, answer, taskID, run.CorrelationID)
 	}
 	g.logCardStopEnded(rec.Key, taskID, run.CorrelationID, s.Status.State, reason, outcome, "stopped", stopped, "source", source, "followUp", run.Quiet)
 	g.endCardStop(ctx, rec)
@@ -583,7 +607,7 @@ func (g *Gateway) abandonCardStop(ctx context.Context, rec *SessionRecord, autho
 	if err != nil {
 		g.log.Warn("card stop cancel not sent", lib.LogKeyTask, run.TaskID, correlationAttr(run.CorrelationID), "err", err)
 	}
-	g.answerCardStop(rec.Key, run.StatusMsgID, run.unconfirmed())
+	g.answerCardStop(rec.Key, run.StatusMsgID, run.unconfirmed(), run.TaskID, run.CorrelationID)
 	g.logCardStopEnded(rec.Key, run.TaskID, run.CorrelationID, "", "", outcome, "followUp", run.Quiet)
 	g.endCardStop(ctx, rec)
 }

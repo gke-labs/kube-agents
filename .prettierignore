@@ -73,6 +73,15 @@ bench/tasks/*/evidence/*/*.json
 # local prettier pass would pretty-print about a million bytes back into the file.
 bench/scale/harness-limits.json
 
+# Rendered copies of a chart template for the envtest. `helm template` owns them byte for byte and
+# tests/test_chart_helpers_script_paths_policy.py compares the render against what is on disk, so a
+# prettier pass would make that test fail. CI's prettier job reads this file.
+k8s-operator/internal/controller/testdata/helpers-script-paths-policy-*.yaml
+# The same for the fleet-audit policy's copies and the chart's fleet-audit AgentProfile, which
+# tests/test_chart_fleet_audit_policy.py compares with the render.
+k8s-operator/internal/controller/testdata/fleet-audit-policy-*.yaml
+k8s-operator/internal/controller/testdata/fleet-audit-profile-*.yaml
+
 # The operator writes this fixture (TestTheTiersFileIsUnchangedByPermissions, -update) and
 # compares it byte for byte with its render, so it keeps Go's json.MarshalIndent layout.
 agents/platform/scripts/testdata/operator-tier-permissions.json

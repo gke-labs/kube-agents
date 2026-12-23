@@ -227,8 +227,13 @@ type relayState struct {
 	// line as submitted. Cosmetic, and the next state replaces it anyway.
 	busyShown bool
 	// notices wait for the task's terminal and post after its deliverable:
-	// a delegation refusal follows the turn's "delegated to platform".
+	// a delegation refusal posts there, in place of the turn's bare
+	// "delegated to platform" (refusedHandOff).
 	notices []string
+	// refusedLine is the hand-off line of the request the held refusal
+	// answers, as the worker writes it (lib.DelegateRequest.HandOffLine): the
+	// turn's result is held back only when it is exactly this.
+	refusedLine string
 	// lagSeen is when this gateway first saw the task final on the stream
 	// with its delegate request unrelayed, for a terminal the replay could
 	// not time (relayLagStart). Zero otherwise.
@@ -1555,6 +1560,12 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 				// ahead of an answer whose opening the person had fixed
 				// (#8908).
 				g.log.Info("hand-off line not posted: the turn delegated", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
+			} else if rec.refusedHandOff(taskID) && g.heldRefusalLine(rs, result) {
+				// The gateway refused the turn's request, so nothing was
+				// delegated: the refusal's notice, posted below
+				// (flushNotices), is the turn's one post, without a
+				// "delegated to platform" above it that says otherwise.
+				g.log.Info("hand-off line not posted: the delegation was refused", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
 			} else if doneLine != "" && (toCards || (rs.turnsStarted == 0 && rs.steersSent == 0 && g.answersWholeOnLine(rec.Key, answer))) && result != completedNonTextResult {
 				// The task's live message becomes the acknowledgement, or
 				// the whole answer where the backend takes one that fits

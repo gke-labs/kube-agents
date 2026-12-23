@@ -562,17 +562,18 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
-	// clustersOmittedWarned is the resolvedAt of the last resolved scope
-	// warnClustersOmitted warned about, so it warns once per document.
-	clustersOmittedMu     sync.Mutex
-	clustersOmittedWarned string
-	// projectQueryFn, managedReposFn and projectReposFn stand in for the
-	// curator round trip and the two repository lists in tests
-	// (project_recall.go); nil uses the bus, /etc/gitops/managed_repos and
-	// /etc/gitops/project_repos.
+	// noListingWarned is the resolvedAt of the last resolved scope
+	// warnNoListing warned about, so it warns once per document.
+	noListingMu     sync.Mutex
+	noListingWarned string
+	// projectQueryFn, managedReposFn, projectReposFn and repoShadowsFn stand
+	// in for the curator round trip, the two repository lists and their
+	// entries' shadows in tests (project_recall.go); nil uses the bus,
+	// /etc/gitops/managed_repos and /etc/gitops/project_repos.
 	projectQueryFn func(context.Context, memory.ProjectQueryRequest) (memory.MemoryQueryResponse, error)
 	managedReposFn func() ([]string, error)
 	projectReposFn func() ([]string, error)
+	repoShadowsFn  func() ([]memory.RepoShadow, error)
 	// projectRecallPausedUntil is when the project recall may run again
 	// (UnixNano), after a round trip that timed out or found no curator.
 	projectRecallPausedUntil atomic.Int64
@@ -595,8 +596,8 @@ type Gateway struct {
 	// consoleReplies takes an admitted console turn's reply subject
 	// (SetConsoleReplySink); nil sends console output to .out alone.
 	consoleReplies ConsoleReplySink
-	log             *slog.Logger
-	spawner         spawner // nil until SpawnSessions arms (W4)
+	log            *slog.Logger
+	spawner        spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
 	// nil where the gateway has no cluster credentials, and the command then
 	// answers that the summary is unavailable.
@@ -857,6 +858,10 @@ type Gateway struct {
 	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
 	// zero there is no early pass, only the interval's. Tests set it.
 	reportPruneFirst time.Duration
+	// sessionTools are the gateway-executed session tool providers projected
+	// into session turns and authorized on tools.session.ask.<pod>
+	// (session_tools.go). Registered before RunWith.
+	sessionTools []sessionToolProvider
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -1010,7 +1015,19 @@ func New(o Options) (*Gateway, error) {
 	}
 	consoleIdentity := consoleIdentityOrNone(o.Config, log)
 	targetAllowed := buildTargetAllowed(o.Config, ps)
-	tierMembers := buildTierMembers(o.Config.TierMembership, ps)
+	// Console members are keyed under the check's own issuer, the only one
+	// a token is verified from; with no usable check there is none, and
+	// buildTierMembers leaves them out.
+	consoleIssuer := ""
+	if consoleIdentity != nil {
+		consoleIssuer = consoleIdentity.Issuer()
+	}
+	tierMembers := buildTierMembers(o.Config.TierMembership, ps, consoleIssuer)
+	if consoleIssuer == "" {
+		if n := countConsoleMembers(o.Config.TierMembership); n > 0 {
+			log.Warn("console tier members left out: no console login check, so no console turn is verified as anyone", "entries", n)
+		}
+	}
 	if len(tierMembers) > 0 {
 		log.Info("tier membership loaded", "entries", len(tierMembers))
 	}
@@ -1050,6 +1067,13 @@ func New(o Options) (*Gateway, error) {
 	}
 	if o.Config.DelegationWidthMax <= 0 {
 		o.Config.DelegationWidthMax = defaultDelegationWidthMax
+	}
+	// FromEnv refuses a width past the writers' ceiling; a Config built
+	// directly is held to it here, so no part offers a batch the readers of
+	// the release before may refuse.
+	if o.Config.DelegationWidthMax > lib.DelegateBatchMax {
+		log.Warn("delegation width past the writers' ceiling; clamped", "set", o.Config.DelegationWidthMax, "using", lib.DelegateBatchMax)
+		o.Config.DelegationWidthMax = lib.DelegateBatchMax
 	}
 	o.Config.DelegationRoundsMax = clampDelegationRounds(o.Config.DelegationRoundsMax, log)
 	if o.Config.TaskDeadline <= 0 {
@@ -1214,6 +1238,8 @@ func New(o Options) (*Gateway, error) {
 	if g.metrics == nil {
 		g.metrics = NewMetrics()
 	}
+	// The same test capMinter makes: a configured seed signs every mint.
+	g.metrics.setCapEntriesSigned(o.Config.CapSigningSeedFile != "")
 	return g, nil
 }
 
@@ -1465,6 +1491,9 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	// Session pods' asks for gateway-executed session tools (session_tools.go);
+	// inert when no provider is registered.
+	g.startSessionToolAsks(ctx)
 	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
 	if g.cfg.ConsoleRead {
 		g.startConsoleReads(ctx)
@@ -5012,6 +5041,17 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// attaches nothing.
 	if ts.Route != nil {
 		extra = append(extra, g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())...)
+	}
+	// A script child delegated below a schedule's run carries the run's root
+	// row's install settings (#10787): taken from the row the record names,
+	// never from the parent, whose delegate request can carry no part.
+	if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {
+		extra = append(extra, g.scheduleSettingsParts(rec, taskID, correlationID)...)
+	}
+	if part, ok, err := g.sessionToolsPartForTurn(rec, ts, taskID, addressee, correlationID, ownSession, capRef, credentialed, sessionCredential, credentialDue); err != nil {
+		g.log.Warn("session tools not attached; the turn runs without them", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
+	} else if ok {
+		extra = append(extra, part)
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {

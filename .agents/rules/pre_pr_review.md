@@ -145,6 +145,9 @@ scripts/dev/repeat_under_load.sh -- python3 -m pytest agents/platform/scripts/te
   fix; the test fails at the same rate for whoever runs it next.
 - **The template's Testing section carries the line the script prints**, one per test command.
   Reviewers and the review bot read it there; no check enforces it.
+- **The runs find a test that fails often, not one that fails once in several hundred runs.** CI
+  runs each test that many times in a day or two, so write the test, and read it in review, against
+  [`test_flakes.md`](test_flakes.md): it lists the shapes the script does not see.
 
 A new test in `a2a/dispatch`, `a2a/mcp`, `a2a/lib` or `a2a/authcallout` calls `t.Parallel()` on its
 first line: most of those packages' test time is waiting, and a serial test adds its whole wait to

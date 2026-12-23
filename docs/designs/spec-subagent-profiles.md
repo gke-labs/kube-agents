@@ -175,7 +175,7 @@ spec:
 | `queueTimeoutSeconds`                   | Optional, default 3600. How stale a queued submission may be before the dispatcher refuses to run it: at dequeue, if the message's JetStream server ingest timestamp is older than this, the dispatcher acks and publishes terminal `failed` (`reason: queue-deadline-exceeded`) instead of spawning a Job. A burst past `concurrency` cannot silently execute hours-stale diagnostics. The arbiter is the server ingest time, deliberately - the envelope's `ts` is publisher-asserted, and a freshness guard keyed to a spoofable field is not a guard.                                                                     |
 | `lifecycle.ttlSecondsAfterFinished`     | How long a finished Job lingers for `kubectl` inspection before GC.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `concurrency`                           | Max simultaneous tasks of one kind for this profile, across its tiers: top-level tasks and delegated children are each counted against it. A cap, not a guarantee: the install ceiling and the warm pool's pods can hold a task below it. Replaces the board-wide `max_in_progress`, per profile instead of global. Rendered onto the agent card (`concurrency`), from which the gateway tells a requester at submit that the profile is at it (the at-limit notice, #8830).                                                                                                                                                  |
-| `delegates`                             | Optional, default `false`. The profile's tasks may delegate; the gateway refuses a delegation from a profile without it (`delegation.profile-not-delegating`, #6789). Rendered onto the card, and onto the worker as `A2A_PROFILE_DELEGATES=true` in place of `A2A_DELEGATE_TOOL=off`, so its worker offers the delegate tool and a task that delegates waits open for its children (`spec-chatops-gateway.md`, "The profile parent's wait").                                                                                                                                                                                 |
+| `delegates`                             | Optional, default `false`. The profile's tasks may delegate; the gateway refuses a delegation from a profile without it (`delegation.profile-not-delegating`, #6789). Rendered onto the card, and onto the worker as `A2A_PROFILE_DELEGATES=true` in place of `A2A_DELEGATE_TOOL=off`, so its worker offers the delegate tool and a task that delegates waits open for its children (`spec-chatops-gateway.md`, "The profile parent's wait"). On a `scriptsOnly` profile it serves a script run a per-task delegate socket for script children instead (`profile-worker-hooks.md`).                                           |
 | `allowedTiers`                          | Optional, default `[read]`. The tiers this profile may run at, `read` and `unattended` (#3660, "Tiers and identity"). A task runs at its requester's tier and the dispatcher refuses one whose tier is not listed; a pinned production profile might allow only `read`. Tier is authority, so it lives on the CR, never in the persona.                                                                                                                                                                                                                                                                                       |
 | `parameters`                            | Optional. The task parameters the persona declares, `[{name, required}]`, at most 16 (amended 10/28, #3655). The gateway routes cluster work by them and the dispatcher refuses a submission missing a required one, since neither can read the persona image; the worker refuses to run when this list and the persona's differ.                                                                                                                                                                                                                                                                                             |
 | `targetShape`                           | Optional, with one value, `namespace`: the mark of a bound profile, as [`profile-namespace-bound.md`](profile-namespace-bound.md) proposes it ("The profile and the binding"). The CRD holds a profile with the mark to the closed list of fields of that proposal. It refuses each other field, the tier name `unattended` and a parameter named `project`, `location` or `cluster`, and the profile must declare `namespace` as a required parameter. The operator refuses a marked profile with a `Tier` of the mode `unattended` under another name, and reads the mark for that and for the warm pool (below the table). |
@@ -351,7 +351,13 @@ What the operator renders per profile, as built (amended 10/6):
   failing it for everyone.
 - Per-task credentials (#3889). A worker gets two connections. Its pod connection,
   which presents the ServiceAccount token alone, gets the dispatch subjects, its inbox and
-  its topics, and no task subject. After it accepts a task it opens a task connection with the token as the
+  its topics, and no task subject. On the `helpers` profile's `unattended` tier only, while the map the callout
+  serves holds the curator's own identity (the operator writes it only when it renders the
+  curator), the pod connection also gets the curator's subjects: publish on `a2a.memory.query`
+  and `a2a.topics.agent.platform.curator-outcomes`, and subscribe on
+  `a2a.memory.reply.<pod>.>`, its own reply prefix. A pod name that isn't one subject token
+  gets none of the three. The memory sweeps' helper scripts are to use these (#9951), once a
+  script entry can opt into the bus; a script without that opt-in has no bus connection. After it accepts a task it opens a task connection with the token as the
   connection token and a task credential as the password. The dispatcher signs the
   credential (`a2a/taskcred`) and sends it on the confirm as `taskCredential`, with a
   `proxyToken` for the credential proxy when the task names a cluster (contract addendum 8;
@@ -499,7 +505,8 @@ What the operator renders per profile, as built (amended 10/6):
     call naming none gets the target, not the host cluster; `--cluster`, `--server`, `--user`
     and `--insecure-skip-tls-verify` are refused. `gcloud --project` must be the target's, and
     a missing one is set to it, not the broker's default; `--cluster`, `--location`,
-    `--region` and `--zone` must be the target's; `get-credentials` must name the target
+    `--region`, `--zone` and `-z` must be the target's, past the containment cases under
+    Known limits; `--zones` and `--regions` are refused; `get-credentials` must name the target
     exactly; `--impersonate-service-account`, `--account` and the other identity flags are
     refused; reads with no project scope (`projects list`, `organizations`, `billing`,
     org-scoped `asset` searches, `storage`) are refused; and a `projects/<id>/...` name in any
@@ -533,8 +540,10 @@ What the operator renders per profile, as built (amended 10/6):
   - Known limits. It is a confinement layer over the broker's IAM, not a sandbox. A project
     named by number is refused; one inside a `--filter` or `--format` expression, or in a form
     the allowlist doesn't parse for a command it admits as flag-named, is bounded by IAM
-    alone. A zonal read
-    under a regional target is refused rather than matched. A warm pod's credential stays
+    alone. A zonal read under a regional target, or a regional read under a zonal one, is
+    refused rather than matched, except that capacity advice may name a zonal target's region,
+    a `compute regions describe` names the target's region, and the recommender may name a zone
+    of a regional target's region. A warm pod's credential stays
     valid until its task's deadline plus the skew: the adapter removes the file at task end,
     and a broker check that a newer credential supersedes an older one would need per-pod
     state across replicas. A change to the identity map re-renders the broker's environment

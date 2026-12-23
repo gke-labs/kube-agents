@@ -488,6 +488,12 @@ readonly REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR="hack/replay-proxy"
 # object count). A base whose fetch_cache.py predates a flag is asked without
 # it (_replay_presubmit_fetch_flags), never refused.
 readonly REPLAY_PRESUBMIT_FETCH_FLAGS=(--no-messages)
+# How many more times the lane seeds a proxy pod whose seed failed, each once
+# the pod reads Ready (collect_shadow.py --seed-retries). A lane can't start its
+# replay arm with a pod that lacks the cache, so it retries; a presubmit passes
+# none and keeps its own fallback (it warns, runs, and the collector seeds the
+# pod at its next pass).
+readonly REPLAY_LANE_SEED_RETRIES=2
 # The deploy starts that fetch in the background (start_replay_presubmit_fetch),
 # so its 20-40 minutes overlap the image build and the install, and the eval
 # waits for it before its first case (prepare_replay_presubmit_cache). The two
@@ -1899,7 +1905,8 @@ _replay_prerecord_check() {
 
 # replay_preclaim_check <namespace> <artifact dir>: the re-record's checks
 # before it claims (REPLAY_PRECLAIM_CHECKS), report-only: their findings and
-# failed reads are written as advisory and never stop the tick. Returns non-zero
+# failed reads are written as advisory (a refused or transient read as a note)
+# and never stop the tick. Returns non-zero
 # only when the check could not run (an error, or a timeout: its own deadline or
 # the outer one), so the job releases its lease without spending a claim.
 replay_preclaim_check() {
@@ -2143,12 +2150,14 @@ _replay_lane_check_ancestor_anchor() {
   return 0
 }
 
-# _replay_seed_once <collect_shadow.py> <keep dir> <seed dir>: one
-# collect_shadow.py --seed-once pass over every live proxy pod, in replay mode.
-# Returns its status; the caller decides whether a failure fails the run (the
-# lane) or only warns (a presubmit).
+# _replay_seed_once <collect_shadow.py> <keep dir> <seed dir> [collect_shadow.py flag...]:
+# one collect_shadow.py --seed-once pass over every live proxy pod, in replay
+# mode, with any further flags appended (the lane passes its retries; a
+# presubmit passes none). Returns its status; the caller decides whether a
+# failure fails the run (the lane) or only warns (a presubmit).
 _replay_seed_once() {
   local script="$1" keep_dir="$2" seed_dir="$3"
+  shift 3
   local namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}"
   local args=(
     --namespace "${namespace}" --selector "${REPLAY_SHADOW_POD_SELECTOR}" --container "${REPLAY_SHADOW_CONTAINER}"
@@ -2159,7 +2168,7 @@ _replay_seed_once() {
   if [ -n "${AGENT_CLUSTER_CONTEXT:-}" ]; then
     args+=(--context "${AGENT_CLUSTER_CONTEXT}")
   fi
-  python3 "${script}" "${args[@]}" < /dev/null
+  python3 "${script}" "${args[@]}" "$@" < /dev/null
 }
 
 # Seeds every live proxy pod with what prepare_replay_lane_cache fetched
@@ -2173,7 +2182,8 @@ _replay_seed_once() {
 seed_replay_lane_cache() {
   [ "${EVAL_REPLAY_LANE:-false}" = "true" ] || return 0
   [ -n "${REPLAY_LANE_SEED_DIR:-}" ] || return 0
-  if ! _replay_seed_once "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}"; then
+  if ! _replay_seed_once "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}" \
+    --seed-retries "${REPLAY_LANE_SEED_RETRIES}"; then
     echo "ERROR: no live replay proxy pod was running, or one did not take the cache (the lines above count them)." >&2
     return 1
   fi
@@ -3040,8 +3050,8 @@ dump_prow_artifacts_on_failure() {
       kubectl config current-context 2>&1 || true
       echo "=== RECENT CLOUD BUILDS ==="
       gcloud builds list --project="${PROJECT_ID}" --limit=5 2>&1 || true
-      echo "=== PORT FORWARD LOG (/tmp/pf-8642.log) ==="
-      cat /tmp/pf-8642.log 2>&1 || true
+      echo "=== PORT FORWARD LOG (/tmp/pf-inject.log, the connectivity check) ==="
+      cat /tmp/pf-inject.log 2>&1 || true
     } > "${artifact_dir}/ci-failure-summary.txt" 2>&1 || true
 
     # 2. Current running & previous crashed pod logs (crucial for rollout deadline / CrashLoopBackOff failures).

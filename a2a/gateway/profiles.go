@@ -44,7 +44,18 @@ const (
 	noticeProfilePinnedOther = "%s works only on cluster %s, not %s"
 	noticeProfileNoTarget    = "%s needs a target cluster (project, location and cluster)"
 	noticeProfileTakesNone   = "%s doesn't take a target cluster"
-	noticeProfileTier        = "%s doesn't run at tier %s"
+	// noticeProfileNoProject refuses a task for a project-shaped profile
+	// (#6667, row 4: project and no location or cluster) that names no
+	// project; noticeProfileProjectShape one that names a location or a
+	// cluster for it; noticeProjectTargetSource a project target from any
+	// source but a built-in schedule's own run (row 4, the I-97 narrowing).
+	noticeProfileNoProject    = "%s needs a target project (project)"
+	noticeProfileProjectShape = "%s reads a project: a task for it names no location or cluster"
+	noticeProjectTargetSource = "%s reads a project, which only a built-in schedule's own run may ask for"
+	// noticeProjectTargetNoScope refuses a project target on an install
+	// that declares no scope, other than the management project (row 4).
+	noticeProjectTargetNoScope = "project %s isn't this install's management project, and the install declares no scope"
+	noticeProfileTier          = "%s doesn't run at tier %s"
 	// noticeProfileScriptsOnly refuses a model turn for a profile that runs
 	// scheduled scripts alone (spec.scriptsOnly, #5622).
 	noticeProfileScriptsOnly = "%s accepts scripts only: it runs scheduled helper scripts, not requests; ask another agent"
@@ -101,7 +112,9 @@ const (
 	noticeOutsideParentScope   = "%s is outside this task's %s; it delegates only within that cluster"
 	noticeChildWiderThanParent = "a task with no target cluster is wider than this task's %s; name a cluster inside it"
 	noticeParentScopeUnknown   = "this task started before its delegations were checked, so it can't delegate; ask again to start a new task"
-	noticeParentChainMismatch  = "this task's delegation history can't be verified, so it can't delegate; ask again to start a new task"
+	// noticeProjectParent refuses a project task's delegation (#6667, row 10).
+	noticeProjectParent       = "a task that reads a project starts no other task"
+	noticeParentChainMismatch = "this task's delegation history can't be verified, so it can't delegate; ask again to start a new task"
 	// noticeParentScopeStale: the parent's scope is neither a cluster nor this
 	// install's, as when the install's namespace changed under an open task.
 	noticeParentScopeStale = "this task's scope no longer matches this install, so it can't delegate; ask again to start a new task"
@@ -316,22 +329,74 @@ func takesTarget(c lib.AgentCard) bool {
 	return have[paramProject] && have[paramLocation] && have[paramCluster]
 }
 
-// clusterTarget is a cluster a task is addressed to.
+// clusterTarget is a cluster a task is addressed to, or, with no location and
+// no cluster, a project (#6667: a project-shaped profile's target, resolved
+// for a built-in schedule's own run alone).
 type clusterTarget struct {
 	Project, Location, Cluster string
 }
 
 func (t clusterTarget) String() string {
+	if t.isProject() {
+		return t.Project
+	}
 	return strings.Join([]string{t.Project, t.Location, t.Cluster}, "/")
+}
+
+// isProject reports a project target: a project and no location or cluster.
+func (t clusterTarget) isProject() bool {
+	return t.Project != "" && t.Location == "" && t.Cluster == ""
 }
 
 func (t clusterTarget) matches(r *lib.ClusterRef) bool {
 	return r != nil && r.ProjectID == t.Project && r.Location == t.Location && r.Cluster == t.Cluster
 }
 
-// scope is the target as the verifier's resource: project/P/location/L/cluster/C.
+// covers reports whether a task at t reaches the cluster r pins: the same
+// cluster, or, for a project target, any cluster in its project.
+func (t clusterTarget) covers(r *lib.ClusterRef) bool {
+	if t.isProject() {
+		return r != nil && r.ProjectID == t.Project
+	}
+	return t.matches(r)
+}
+
+// scope is the target as the verifier's resource: project/P/location/L/cluster/C,
+// or project/P for a project target.
 func (t clusterTarget) scope() capability.Scope {
+	if t.isProject() {
+		return capability.Scope(scopeKindProject + "/" + t.Project)
+	}
 	return capability.Scope(strings.Join([]string{scopeKindProject, t.Project, scopeKindLocation, t.Location, scopeKindCluster, t.Cluster}, "/"))
+}
+
+// takesProjectTarget reports a project-shaped profile (#6667, row 4): its card
+// declares project as required and neither location nor cluster, and it isn't
+// pinned. The dispatcher mints the same shape (takesProjectTarget plus
+// projectRequired in a2a/dispatch).
+func takesProjectTarget(c lib.AgentCard) bool {
+	if c.ClusterRef != nil {
+		return false
+	}
+	project := false
+	for _, p := range c.Parameters {
+		switch p.Name {
+		case paramProject:
+			project = p.Required
+		case paramLocation, paramCluster:
+			return false
+		}
+	}
+	return project
+}
+
+// refusedFor is refused with notice for t, reading "project P" where a scope
+// notice reads "cluster %s" when t is a project target.
+func refusedFor(t clusterTarget, notice string, args ...any) error {
+	if t.isProject() {
+		notice = strings.Replace(notice, "cluster %s", "project %s", 1)
+	}
+	return refused(notice, args...)
 }
 
 // targetOf reads a cluster target out of task parameters. ok is false when
@@ -418,7 +483,7 @@ func (d *profileDirectory) pinnedTo(t clusterTarget) []string {
 	defer d.mu.RUnlock()
 	var out []string
 	for name, c := range d.cards {
-		if t.matches(c.ClusterRef) {
+		if t.covers(c.ClusterRef) {
 			out = append(out, name)
 		}
 	}
@@ -457,6 +522,11 @@ type routeAuthors struct {
 	// Unknown and Approximate are delegateAuthors' unknown and approximate.
 	Unknown     bool
 	Approximate bool
+	// BuiltinScheduleRun says the route is a built-in schedule's own run
+	// (its trigger submission), the one source a project target resolves
+	// for (#6667, row 4). Every other route leaves it false, and a
+	// project-shaped profile is refused there.
+	BuiltinScheduleRun bool
 }
 
 // errRefused carries a notice for the room.
@@ -487,10 +557,12 @@ func refused(format string, args ...any) error {
 //     gets it instead, and otherwise the addressed profile does;
 //   - addressed to any other profile that takes a target (a specialist), the
 //     addressed profile keeps it, pinned cluster or not;
+//   - addressed to an unpinned project-shaped profile, the target is the
+//     project alone, for a built-in schedule's own run only (#6667);
 //   - addressed to a profile that takes none, the task carries no target.
 //
 // Two profiles pinned to one cluster is refused rather than guessed between.
-func resolveProfile(dir *profileDirectory, addressee string, params map[string]string, _ routeAuthors) (string, *clusterTarget, error) {
+func resolveProfile(dir *profileDirectory, addressee string, params map[string]string, authors routeAuthors) (string, *clusterTarget, error) {
 	if err := lib.ValidateTaskParameters(params); err != nil {
 		return "", nil, refused(noticeTargetParamsInvalid, err)
 	}
@@ -502,6 +574,12 @@ func resolveProfile(dir *profileDirectory, addressee string, params map[string]s
 	target, hasTarget, partial := targetOf(params)
 	switch {
 	case card.ClusterRef != nil:
+		if card.ClusterRef.ProjectID == "" || card.ClusterRef.Location == "" || card.ClusterRef.Cluster == "" {
+			// A pin names a whole cluster (the CRD holds each field to at
+			// least one character); one that doesn't is refused, never read
+			// as a project target that skipped its source check.
+			return "", nil, refused(noticeProfileNoTarget, addressee)
+		}
 		if partial {
 			// Half a target names no cluster, and filling the rest from
 			// the pin would run the task somewhere the asker didn't say.
@@ -517,6 +595,23 @@ func resolveProfile(dir *profileDirectory, addressee string, params map[string]s
 			return "", nil, refused(noticeProfilePinnedOther, addressee, ref, target)
 		}
 		return addressee, &target, nil
+	case takesProjectTarget(card):
+		// A project target (#6667, row 4; this release mints the top task's
+		// alone, and a child below it follows): the project alone, and only
+		// for a built-in schedule's own run. A child, a person's turn, a
+		// session's delegation, a user schedule's run and an event trigger
+		// are refused.
+		if params[paramLocation] != "" || params[paramCluster] != "" {
+			return "", nil, refused(noticeProfileProjectShape, addressee)
+		}
+		if params[paramProject] == "" {
+			return "", nil, refused(noticeProfileNoProject, addressee)
+		}
+		if !authors.BuiltinScheduleRun {
+			return "", nil, refused(noticeProjectTargetSource, addressee)
+		}
+		t := clusterTarget{Project: params[paramProject]}
+		return addressee, &t, nil
 	case takesTarget(card):
 		if !hasTarget {
 			return "", nil, refused(noticeProfileNoTarget, addressee)
@@ -593,7 +688,7 @@ func loadScope(path string) (*scopeDeclaration, error) {
 // target.
 func checkTargetScope(decl *scopeDeclaration, management string, t clusterTarget) error {
 	if decl == nil {
-		return refused(noticeTargetUnconfirmed, t)
+		return refusedFor(t, noticeTargetUnconfirmed, t)
 	}
 	// The management project is always in scope, and an exclude.projects
 	// entry matching it is ignored, as the reconcile does. Its own
@@ -607,21 +702,27 @@ func checkTargetScope(decl *scopeDeclaration, management string, t clusterTarget
 	if !isManagement {
 		excluded, err := projectExcluded(t.Project, decl.Exclude.Projects)
 		if err != nil {
-			return refused(noticeTargetUnconfirmed, t)
+			return refusedFor(t, noticeTargetUnconfirmed, t)
 		}
 		if excluded {
-			return refused(noticeTargetExcluded, t)
+			return refusedFor(t, noticeTargetExcluded, t)
 		}
 		numberUnresolved = !isProjectNumber(t.Project) && slices.ContainsFunc(decl.Exclude.Projects, isProjectNumber)
 	}
 	for _, c := range decl.Exclude.Clusters {
 		if c.ProjectID == t.Project && c.Location == t.Location && c.ClusterName == t.Cluster {
-			return refused(noticeTargetExcluded, t)
+			return refusedFor(t, noticeTargetExcluded, t)
 		}
 	}
 	explicit := slices.Contains(decl.Projects, t.Project)
 	if numberUnresolved && (!decl.Present || explicit || !declaresResolution(decl)) {
-		return refused(noticeTargetUnconfirmed, t)
+		return refusedFor(t, noticeTargetUnconfirmed, t)
+	}
+	if !decl.Present && t.isProject() && !isManagement {
+		// With no scope declared a cluster target of any project is
+		// admitted (only exclusions apply), but a project target is the
+		// management project's alone (#6667, row 4).
+		return refused(noticeProjectTargetNoScope, t.Project)
 	}
 	if !decl.Present || isManagement {
 		return nil
@@ -632,9 +733,9 @@ func checkTargetScope(decl *scopeDeclaration, management string, t clusterTarget
 	if declaresResolution(decl) {
 		// Only the resolved scope can confirm a project a folder,
 		// organization or selector reaches (Gateway.checkScope).
-		return errUnresolved{errRefused{notice: fmt.Sprintf(noticeTargetUnconfirmed, t)}}
+		return errUnresolved{errRefused{notice: refusedFor(t, noticeTargetUnconfirmed, t).Error()}}
 	}
-	return refused(noticeTargetOutOfScope, t)
+	return refusedFor(t, noticeTargetOutOfScope, t)
 }
 
 // projectExcluded matches a project against exclude.projects as the
@@ -812,7 +913,12 @@ func (g *Gateway) profileRouteRunning(addressee string, params map[string]string
 	if route.Params == nil {
 		route.Params = map[string]string{}
 	}
-	route.Params[paramProject], route.Params[paramLocation], route.Params[paramCluster] = target.Project, target.Location, target.Cluster
+	if target.isProject() {
+		// A project target's task names its project alone (row 3).
+		route.Params[paramProject] = target.Project
+	} else {
+		route.Params[paramProject], route.Params[paramLocation], route.Params[paramCluster] = target.Project, target.Location, target.Cluster
+	}
 	// The merge can make a valid set invalid: a pin's cluster added to a set
 	// at the cap, or a clusterRef value the CRD admits and the parameter
 	// grammar doesn't. Refused here, before the mint, with the notice.
@@ -833,7 +939,9 @@ func (g *Gateway) profileRouteRunning(addressee string, params map[string]string
 // yield to pinned profiles keeps its persona there, but not a tier the pin
 // refuses (spec-profiles-dispatch.md, "Tiers and identity"). A pin only ever
 // narrows, so every profile pinned to the target is checked, and a card with
-// no tiers (an operator from before them) isn't.
+// no tiers (an operator from before them) isn't. The tier is matched by name:
+// a task runs with its tier's identity, so a pin that lists one tier of a mode
+// doesn't admit another of the same mode (#9769).
 func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier capability.Tier) error {
 	if target == nil {
 		return nil
@@ -843,7 +951,29 @@ func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier c
 			continue
 		}
 		if card, ok := g.profiles.lookup(pin); ok && len(card.Tiers) > 0 && !slices.Contains(card.Tiers, string(tier)) {
-			return refused(noticePinnedTier, *target, pin, tier)
+			return refusedFor(*target, noticePinnedTier, *target, pin, tier)
+		}
+	}
+	return nil
+}
+
+// checkPinnedScheduledWork holds every profile pinned to target, other than
+// profile, to taking scheduled work: a tier of the unattended mode on its
+// card, by mode, whatever it is called (#9769). It is the scheduled-child
+// rule's pin check alone: that child runs at read, with read's identity, which
+// checkPinnedTiers holds to each pin, so only the pin's consent to scheduled
+// work is asked here, not a tier the child never runs at. A card with no
+// tiers isn't checked, as in checkPinnedTiers.
+func (g *Gateway) checkPinnedScheduledWork(profile string, target *clusterTarget) error {
+	if target == nil {
+		return nil
+	}
+	for _, pin := range g.profiles.pinnedTo(*target) {
+		if pin == profile {
+			continue
+		}
+		if card, ok := g.profiles.lookup(pin); ok && len(card.Tiers) > 0 && !cardListsUnattendedMode(card) {
+			return refused(noticePinnedTier, *target, pin, capability.TierUnattended)
 		}
 	}
 	return nil
@@ -1100,13 +1230,22 @@ func (g *Gateway) parentEnded(ctx context.Context, parent TaskRef) bool {
 }
 
 // publishChildResult writes the childResult message on the parent's .in.
+//
+// The text goes through the gateway's scrub first (gatewayScrub), as defence in depth
+// behind the executor's own scrub (#9807): a credential an executor let
+// through is masked here before the parent's model reads it. The scrub runs
+// before the cut, over the part of the text that can survive it, and knows
+// nothing of sealed records: a sealed line it changes fails its digest at
+// the parent, which refuses the record (fail-closed). A changed text is
+// logged at Warn, naming the child and its profile, never the text.
 func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) error {
 	text := reason
 	if state == lib.StateCompleted {
 		text = result
 	}
-	if len(text) > lib.ChildResultTextCap {
-		text = truncateBytes(text, lib.ChildResultTextCap-len(childResultCutNote)) + childResultCutNote
+	text, scrubbed := childResultText(text)
+	if scrubbed {
+		g.noteChildScrubbed(scrubPathChildResult, child, parent.ID, state)
 	}
 	if g.childResultFails != nil && g.childResultFails() {
 		return errors.New("publish: failed by the test hook")
@@ -1136,6 +1275,64 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 		return fmt.Errorf("publish: %w", err)
 	}
 	return nil
+}
+
+// childResultText is a child's text as a profile parent's childResult
+// carries it, and whether the gateway's scrub changed it: scrubbed over the
+// part of it that can survive the cut (scrubWindow), then cut to
+// lib.ChildResultTextCap with childResultCutNote.
+func childResultText(text string) (string, bool) {
+	return childResultTextWith(text, gatewayScrub)
+}
+
+// childResultTextWith is childResultText with the scrub passed in, for tests.
+func childResultTextWith(text string, scrub func(string) string) (string, bool) {
+	out, changed, cut := scrubWindowWith(text, lib.ChildResultTextCap, scrub)
+	return capWithNote(out, cut, lib.ChildResultTextCap, childResultCutNote), changed
+}
+
+// wakeChildTexts is a child's result, reason and earlier turns' answers as a
+// session parent's wake carries them, each through scrubWakePiece, and
+// whether any the wake carries changed.
+func wakeChildTexts(state lib.TaskState, result, reason string, turns []string) (string, string, []string, bool) {
+	piece := scrubWakePiece
+	// Both are scrubbed, but only the one wakeText carries counts: the
+	// other never reaches the parent, so a change to it is no signal.
+	result, resultChanged := piece(result)
+	reason, reasonChanged := piece(reason)
+	scrubbed := resultChanged
+	if wakeCarriesReason(state) {
+		scrubbed = reasonChanged
+	}
+	if len(turns) > 0 {
+		out := make([]string, len(turns))
+		for i, t := range turns {
+			var changed bool
+			out[i], changed = piece(t)
+			scrubbed = scrubbed || changed
+		}
+		turns = out
+	}
+	return result, reason, turns, scrubbed
+}
+
+// scrubWakePiece is one piece of a child's words as a session parent's wake
+// carries it, and whether the scrub changed it: scrubbed over
+// lib.DelegateTextCap, the most of it a wake can carry (scrubWindow), and cut
+// there with wakeTruncatedNote; fenceWakeBody cuts it to the wake's budget.
+func scrubWakePiece(text string) (string, bool) {
+	out, changed, cut := scrubWindow(text, lib.DelegateTextCap)
+	return capWithNote(out, cut, lib.DelegateTextCap, wakeTruncatedNote), changed
+}
+
+// wakeCarriesReason is whether a wake for a child that ended in state
+// carries the child's reason rather than its result, as wakeText chooses.
+func wakeCarriesReason(state lib.TaskState) bool {
+	switch state {
+	case lib.StateFailed, lib.StateCanceled, lib.StateRejected:
+		return true
+	}
+	return false
 }
 
 // truncateBytes cuts s to at most n bytes without splitting a UTF-8 rune.

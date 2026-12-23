@@ -20,6 +20,8 @@ import credential_proxy
 import watcher_policy
 from credential_proxy import CredentialProxyHandler, Policy
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 CALLER = "system:serviceaccount:kubeagents-system:platform-agent-gateway-agent"
 ALERTS = "projects/kagents-dev/subscriptions/gke-stockout-alerts-sub"
 SECOND = "projects/kagents-dev/subscriptions/second-route-sub"
@@ -63,7 +65,7 @@ class PlatformPubsubRelayOverTheSocketTest(unittest.TestCase):
                 return
 
         self.google = ThreadingHTTPServer(("127.0.0.1", 0), Google)
-        threading.Thread(target=self.google.serve_forever, daemon=True).start()
+        threading.Thread(target=self.google.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.google.server_close)
         self.addCleanup(self.google.shutdown)
         google_port = self.google.server_address[1]
@@ -110,7 +112,7 @@ class PlatformPubsubRelayOverTheSocketTest(unittest.TestCase):
         authenticator._review = fake_review
         CredentialProxyHandler.authenticator = authenticator
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 

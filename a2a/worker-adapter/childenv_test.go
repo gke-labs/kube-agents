@@ -26,6 +26,9 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 		"SOME_FUTURE_SECRET", "SOME_NEW_SETTING", "api_key", "apiKey",
 		// allowlisted prefixes, overridden by a credential word
 		"PROFILE_TASK_API_KEY", "PROFILE_TRIGGER_TOKEN",
+		// #9852's script-only delegate targets file (scriptdelegate.go): never a
+		// tool child's.
+		"KA_DELEGATE_TARGETS_FILE",
 	}
 	keep := []string{
 		"PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ", "KUBECONFIG",
@@ -33,6 +36,8 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 		"PROFILE_TASK_PROJECT", "PROFILE_TASK_DRY_RUN", "PROFILE_TRIGGER_STREAM", "PROFILE_TRIGGER_ORIGIN",
 		"KUBE_PROXY_URL", "KUBEAGENTS_SCOPE_DECLARED", "FLEET_AUDIT_REPORT_STORE", "KUBE_AGENTS_KUBECONFIG_DIR", "GKE_PROJECT_ID",
 		"GOOGLE_CLOUD_UNIVERSE_DOMAIN", "KUBE_AGENTS_VCS_ROOT", "KUBE_AGENTS_VCS_AUTHOR_EMAIL", "GIT_AUTHOR_NAME",
+		// a tool-children declared file (declaredfiles.go)
+		EnvScopeClusterSetFile,
 	}
 	var env []string
 	for _, n := range append(slices.Clone(never), keep...) {
@@ -47,6 +52,25 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 	for _, n := range keep {
 		if !slices.Contains(got, n+"=v-"+n) {
 			t.Errorf("%s was withheld from a tool child, which needs it", n)
+		}
+	}
+}
+
+// TestDeclaredFileVariablesReachToolChildrenOnlyByScope: a declared file
+// whose scope takes in tool children reaches every tool child (the harness
+// hands one filtered environment to its shell, MCP stdio servers, hooks and
+// sciontool alike), and a script-only one, such as #9852's targets file,
+// reaches none, even when the pod's own environment carries it.
+func TestDeclaredFileVariablesReachToolChildrenOnlyByScope(t *testing.T) {
+	// A test-only script-only entry, shaped like #9852's targets file, which
+	// scriptdelegate.go writes itself rather than through declaredFiles.
+	scriptOnly := declaredFile{name: "delegate-targets.json", env: "KA_DELEGATE_TARGETS_FILE", scope: declaredScript,
+		build: func(*lib.Envelope) ([]byte, bool) { return nil, false }}
+	for _, e := range append(slices.Clone(declaredFiles), scriptOnly) {
+		got := toolChildEnv([]string{"PATH=/bin", e.env + "=/scratch/declared-x/" + e.name})
+		reaches := slices.Contains(got, e.env+"=/scratch/declared-x/"+e.name)
+		if want := e.scope&declaredToolChildren != 0; reaches != want {
+			t.Errorf("%s (scope %b) reaches tool children: %v, want %v", e.env, e.scope, reaches, want)
 		}
 	}
 }
@@ -215,15 +239,41 @@ func personaFiles(t *testing.T) []string {
 // toolChildWithheldOnPurpose is a variable a tool file or persona reads that
 // tool children still don't get, with the reason.
 var toolChildWithheldOnPurpose = map[string]string{
-	"NODE_NAME":               "a value the model fills in from its evidence (support-escalation-bundle's SKILL.md), not one the pod provides",
-	"NODE_ZONE":               "a value the model fills in from its evidence (support-escalation-bundle's SKILL.md), not one the pod provides",
-	"CUDA_VERSION":            "names a variable inside cluster workloads' container images, which upgrade_shape_tables.py reads from pod specs, not its own environment",
-	"NVIDIA_REQUIRE_CUDA":     "names a variable inside cluster workloads' container images, which upgrade_shape_tables.py reads from pod specs, not its own environment",
-	"GO_LICENSES_BIN":         "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
-	"LICENSE_FILE":            "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
-	"NOTICES_FOR":             "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
-	"FEEDBACK_PROMPT_DELAY":   "read by feedback_prompt.py's main(), the Hermes job's entry point; the helpers row runs feedback_prompt_row.py, which takes the delay as KA_PARAM_DELAY and imports feedback_prompt.py only for its message and delay parser",
-	"FEEDBACK_PROMPT_ENABLED": "read by feedback_prompt.py's main(), the Hermes job's entry point; the helpers row runs feedback_prompt_row.py, which takes the switch as KA_PARAM_ENABLED and imports feedback_prompt.py only for its message and delay parser",
+	"A2A_DELEGATE_SOCKET":      "read by scripts/lib/delegate_client.py, which a helper script runs: the worker sets it in that one script run's environment (startScriptDelegate), and a model's tool child must not reach a script's delegate socket",
+	"KA_DELEGATE_TARGETS_FILE": "read by scripts/lib/delegate_client.py, which a helper script runs: the worker sets it beside A2A_DELEGATE_SOCKET in that one script run's environment (startScriptDelegate), never a tool child's",
+	"NODE_NAME":                "a value the model fills in from its evidence (support-escalation-bundle's SKILL.md), not one the pod provides",
+	"NODE_ZONE":                "a value the model fills in from its evidence (support-escalation-bundle's SKILL.md), not one the pod provides",
+	"CUDA_VERSION":             "names a variable inside cluster workloads' container images, which upgrade_shape_tables.py reads from pod specs, not its own environment",
+	"NVIDIA_REQUIRE_CUDA":      "names a variable inside cluster workloads' container images, which upgrade_shape_tables.py reads from pod specs, not its own environment",
+	"GO_LICENSES_BIN":          "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
+	"LICENSE_FILE":             "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
+	"NOTICES_FOR":              "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
+	"FEEDBACK_PROMPT_DELAY":    "read by feedback_prompt.py's main(), the Hermes job's entry point; the helpers row runs feedback_prompt_row.py, which takes the delay as KA_PARAM_DELAY and imports feedback_prompt.py only for its message and delay parser",
+	"FEEDBACK_PROMPT_ENABLED":  "read by feedback_prompt.py's main(), the Hermes job's entry point; the helpers row runs feedback_prompt_row.py, which takes the switch as KA_PARAM_ENABLED and imports feedback_prompt.py only for its message and delay parser",
+	// sa_role_watch.py ships in the image as the helpers profile's script entry.
+	// Script mode starts it with its own environment (script.go's scriptHandoffEnv
+	// plus KA_PARAM_<NAME>), not a tool child's, and its Hermes path runs on the
+	// Platform Agent, outside this image.
+	"KA_PARAM_MANAGEMENT_PROJECT": "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_NAMESPACE":          "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_DRY_RUN":            "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands the script itself (sa_role_watch.py, the findings nudge); a script is not run as a tool child",
+	"SA_ROLE_WATCH_STATE":         "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	"SA_ROLE_WATCH_PROJECT":       "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	"GCP_PROJECT_ID":              "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	// The findings nudge and the modules it imports (scripts/findings-nudge,
+	// #5622): run as a profile's script task, which gets the script runner's
+	// own environment, never a tool child's.
+	"SESSION_KV_ENDPOINT":      "the findings nudge's queue endpoint on the platform agent; a profile pod is given no Session KV address",
+	"SESSION_KV_API_KEY":       "the findings nudge's queue key on the platform agent; a profile pod is given no Session KV key",
+	"SESSION_KV_DB_PATH":       "chat_notify.py's Session KV database on the platform agent, imported by the findings nudge; a profile pod has none",
+	"FINDINGS_NUDGE_HOME":      "the findings nudge's state-home override on the platform agent; a profile run keeps no state file there",
+	"A2A_NOTIFY_PLATFORM":      "chat_notify.py's home-channel routing on the platform agent, imported by the findings nudge; a profile pod posts no home message",
+	"A2A_NOTIFY_CONVERSATIONS": "chat_notify.py's home-channel routing on the platform agent, imported by the findings nudge; a profile pod posts no home message",
+	"NATS_URL":                 "chat_notify.py's bus connection on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"NATS_USER":                "chat_notify.py's bus identity on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"A2A_BUS_USER":             "chat_notify.py's bus identity on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"NATS_CA_FILE":             "chat_notify.py's bus CA on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"KAGE_SLACK_UX":            "the platform agent's Slack presentation switch, read by slack_presenter.py where the findings nudge imports it; unset means on",
 }
 
 var (

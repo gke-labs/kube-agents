@@ -374,6 +374,12 @@ func (s *server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "Session ID has characters a session ID does not use.")
 		return
 	}
+	if s.door != nil && sessionIDPattern.MatchString(sid) {
+		// The console door is on: the console's own thread is the
+		// gateway's conversation.
+		s.doorSessionTranscript(w, r, sid)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), transcriptTimeout)
 	defer cancel()
 	sess, failure := s.lookupSession(ctx, sid)
@@ -659,6 +665,7 @@ var knownPlatformSkills = []string{
 	"chat-delivery",
 	"cron-runs",
 	"fleet-upgrade-verification",
+	"upgrade-preflight-check",
 	"gce-compute-fleet-audit",
 	"gcp-networking-fabric-audit",
 	"gcp-config-connector",

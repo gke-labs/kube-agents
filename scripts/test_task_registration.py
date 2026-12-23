@@ -1392,6 +1392,35 @@ class TestTheRulesReject(unittest.TestCase):
         self._only("no closing", prompt="[bench:profile name=cluster what is failing")
         self._only("must open the prompt", prompt="what is failing [bench:profile name=cluster] here")
 
+    def test_a_confirm_offer_case_grades_the_offer(self):
+        # #4429: without a passing check on the offer entry, a reply that made
+        # no offer is graded on the opening turn alone and can pass.
+        prompt = "[bench:profile name=cluster then=confirm-offer project=p1 location=us-east1 cluster=prod] fix it"
+        self._only("needs a tool_called check on harness_offer_recorded", prompt=prompt)
+        offer = {"type": "tool_called", "tool_names": ["harness_offer_recorded"], "require_success": True}
+        graded = self._entry(name="the-offer-was-recorded", check=offer) + self.VALID["verification_spec"]
+        self.assertEqual(self._validate(prompt=prompt, verification_spec=graded), [])
+        lax = self._entry(name="the-offer-was-recorded", check={**offer, "require_success": False}) + self.VALID["verification_spec"]
+        self._only("needs a tool_called check", prompt=prompt, verification_spec=lax)
+        # Under all it still gates; under none or any, beside another tool
+        # name, or in a scope that drops the entry, a run without an offer
+        # could pass.
+        under_all = {"type": "all", "checks": [offer]}
+        self.assertEqual(
+            self._validate(prompt=prompt, verification_spec=self._entry(name="the-offer-was-recorded", check=under_all) + self.VALID["verification_spec"]),
+            [],
+        )
+        for why, check in (
+            ("under none", {"type": "none", "checks": [offer]}),
+            ("under any", {"type": "any", "checks": [offer, {**offer, "tool_names": ["kubectl"]}]}),
+            ("beside another tool", {**offer, "tool_names": ["harness_offer_recorded", "kubectl"]}),
+            ("workers scope", {**offer, "scope": "workers"}),
+        ):
+            with self.subTest(why=why):
+                spec = self._entry(name="the-offer-was-recorded", check=check) + self.VALID["verification_spec"]
+                problems = self._validate(prompt=prompt, verification_spec=spec)
+                self.assertTrue(any("needs a tool_called check" in p for p in problems), problems)
+
     def test_seeded_done_cards_are_declared_asked_for_and_run_alone(self):
         # #9417: the harness seeds the board only for the prompt's first line,
         # the key is what the tooling reads, and the cards sit on the shared
@@ -2290,6 +2319,7 @@ class TestTheAllowlistsAndTheSweep(unittest.TestCase):
                 path.write_text(text)
                 with self.assertRaises(validator.CaseError) as raised:
                     validator._load_yaml(path)
+                self.assertIsInstance(raised.exception.__cause__, yaml.constructor.ConstructorError)
                 self.assertIn("found duplicate key", str(raised.exception))
 
     def test_a_key_that_overrides_a_merged_one_is_not_a_repeat(self):
@@ -2313,6 +2343,199 @@ class TestTheAllowlistsAndTheSweep(unittest.TestCase):
             path = pathlib.Path(tmp) / "task.yaml"
             path.write_text(text)
             self.assertEqual(validator._load_yaml(path), yaml.safe_load(text))
+
+    def test_stat_keyed_caches_refresh_on_change_and_reject_mutation(self):
+        def atomic_write(target: pathlib.Path, content: str) -> None:
+            # Stage beside target before replace so the new file cannot share the old inode.
+            staged = target.with_name(f"{target.name}.next")
+            staged.write_text(content, encoding="utf-8")
+            staged.replace(target)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+
+            self.assertEqual(validator._cached_known_domains.__name__, "_cached_known_domains")
+            self.assertTrue(callable(validator._cached_known_domains.cache_clear))
+
+            def assert_delta(cached_fn, before, *, hits: int, misses: int) -> None:
+                after = cached_fn.cache_info()
+                self.assertEqual((after.hits - before.hits, after.misses - before.misses), (hits, misses))
+
+            domains = root / "domains.yaml"
+            domains.write_text("domains:\n  - slug: alpha\n    owner: alice\n", encoding="utf-8")
+            before = validator._cached_known_domains.cache_info()
+            with mock.patch.object(validator, "DOMAINS_FILE", domains):
+                first = validator.known_domains()
+                self.assertEqual(first, {"alpha"})
+                assert_delta(validator._cached_known_domains, before, hits=0, misses=1)
+                first.add("poisoned")
+                self.assertEqual(validator.known_domains(), {"alpha"})
+                assert_delta(validator._cached_known_domains, before, hits=1, misses=1)
+                atomic_write(domains, "domains:\n  - slug: beta\n    owner: bob\n")
+                self.assertEqual(validator.known_domains(), {"beta"})
+                assert_delta(validator._cached_known_domains, before, hits=1, misses=2)
+
+            fixtures = root / "fleet-fixtures.yaml"
+            fixtures.write_text(
+                "fixtures:\n  - role: one\n    slot: null\n    meta:\n      nested: [x, y]\n"
+                "    tags: !!set\n      a: null\n      b: null\n",
+                encoding="utf-8",
+            )
+            before = validator._cached_overlay_fixtures.cache_info()
+            with mock.patch.object(validator, "FIXTURES_FILE", fixtures):
+                loaded = validator._overlay_fixtures()
+                assert_delta(validator._cached_overlay_fixtures, before, hits=0, misses=1)
+                self.assertIsInstance(loaded, tuple)
+                self.assertEqual(len(loaded), 1)
+                self.assertEqual(loaded[0]["role"], "one")
+                self.assertEqual(loaded[0]["meta"]["nested"], ("x", "y"))
+                self.assertIsInstance(loaded[0]["meta"]["nested"], tuple)
+                self.assertEqual(loaded[0]["tags"], frozenset({"a", "b"}))
+                self.assertIsInstance(loaded[0]["tags"], frozenset)
+                with self.assertRaises(TypeError):
+                    loaded[0]["role"] = "poisoned"
+                with self.assertRaises(TypeError):
+                    loaded[0]["meta"]["nested"] = ()
+                self.assertIs(validator._overlay_fixtures(), loaded)
+                assert_delta(validator._cached_overlay_fixtures, before, hits=1, misses=1)
+                atomic_write(fixtures, "fixtures:\n  - role: two\n    slot: a\n")
+                reloaded = validator._overlay_fixtures()
+                self.assertIsNot(reloaded, loaded)
+                self.assertEqual(reloaded[0]["role"], "two")
+                assert_delta(validator._cached_overlay_fixtures, before, hits=1, misses=2)
+
+            catalog = root / "fixtures.json"
+            catalog.write_text(
+                json.dumps(
+                    {
+                        "cluster_slots": {"a": {}},
+                        "roles": {"r1": {"cluster_slot": "a", "probes": ["pod/p1"], "extra": {"k": "v"}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            before = validator._cached_role_catalog.cache_info()
+            with mock.patch.object(validator, "ROLE_CATALOG", catalog):
+                slots = validator._catalog_slots()
+                self.assertEqual(slots, {"a"})
+                assert_delta(validator._cached_role_catalog, before, hits=0, misses=1)
+                slots.add("z")
+                self.assertEqual(validator._catalog_slots(), {"a"})
+                assert_delta(validator._cached_role_catalog, before, hits=1, misses=1)
+                # _catalog_roles shares the same cached parse as _catalog_slots.
+                roles = validator._catalog_roles()
+                assert_delta(validator._cached_role_catalog, before, hits=2, misses=1)
+                self.assertIs(validator._catalog_roles(), roles)
+                assert_delta(validator._cached_role_catalog, before, hits=3, misses=1)
+                self.assertIsInstance(roles["r1"]["probes"], tuple)
+                with self.assertRaises(TypeError):
+                    roles["r1"] = {}
+                with self.assertRaises(TypeError):
+                    roles["r1"]["cluster_slot"] = "b"
+                with self.assertRaises(TypeError):
+                    roles["r1"]["extra"]["k"] = "w"
+                atomic_write(catalog, json.dumps({"cluster_slots": {"b": {}}, "roles": {"r2": {"cluster_slot": "c"}}}))
+                self.assertEqual(validator._catalog_slots(), {"b", "c"})
+                assert_delta(validator._cached_role_catalog, before, hits=3, misses=2)
+                roles_after = validator._catalog_roles()
+                self.assertIsNot(roles_after, roles)
+                self.assertEqual(set(roles_after), {"r2"})
+                assert_delta(validator._cached_role_catalog, before, hits=4, misses=2)
+
+            jobs = root / "jobs.json"
+            jobs.write_text(json.dumps({"jobs": [{"id": "j1"}]}), encoding="utf-8")
+            before = validator._cached_platform_job_ids.cache_info()
+            with mock.patch.object(validator, "PLATFORM_JOBS_FILE", jobs):
+                ids = validator.platform_job_ids()
+                self.assertEqual(ids, {"j1"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=0, misses=1)
+                ids.add("poisoned")
+                self.assertEqual(validator.platform_job_ids(), {"j1"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=1, misses=1)
+                atomic_write(jobs, json.dumps({"jobs": [{"id": "j2"}]}))
+                self.assertEqual(validator.platform_job_ids(), {"j2"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=1, misses=2)
+
+            seen_readers: list[object] = []
+            for idx, (attr, reader_fn) in enumerate(
+                (
+                    ("AUDIT_STREAMS_FILE", validator.audit_streams_reader),
+                    ("SCOPE_EXCLUDE_FILE", validator.scope_exclude_reader),
+                    ("SCOPE_HOLD_FILE", validator.scope_hold_reader),
+                ),
+                start=1,
+            ):
+                reader_mod = root / f"reader_{idx}.py"
+                reader_mod.write_text(f"VALUE = {idx}\n", encoding="utf-8")
+                before = validator._cached_module.cache_info()
+                with self.subTest(reader=attr), mock.patch.object(validator, attr, reader_mod):
+                    mod_a = reader_fn()
+                    assert_delta(validator._cached_module, before, hits=0, misses=1)
+                    self.assertIs(reader_fn(), mod_a)
+                    assert_delta(validator._cached_module, before, hits=1, misses=1)
+                    self.assertEqual(mod_a.VALUE, idx)
+                    seen_readers.append(mod_a)
+                    atomic_write(reader_mod, f"VALUE = {idx + 20}\n")
+                    mod_b = reader_fn()
+                    assert_delta(validator._cached_module, before, hits=1, misses=2)
+                    self.assertIsNot(mod_b, mod_a)
+                    self.assertEqual(mod_b.VALUE, idx + 20)
+            self.assertEqual(len({id(mod) for mod in seen_readers}), 3)
+
+            # _load_yaml stays uncached so a same-size in-place rewrite is visible immediately.
+            scratch = root / "task.yaml"
+            scratch.write_text("count: 1\n", encoding="utf-8")
+            doc = validator._load_yaml(scratch)
+            doc["count"] = 99
+            self.assertEqual(validator._load_yaml(scratch), {"count": 1})
+            scratch.write_text("count: 2\n", encoding="utf-8")
+            self.assertEqual(validator._load_yaml(scratch), {"count": 2})
+
+            # Missing backing files still raise CaseError rather than leaking OSError.
+            missing = root / "missing"
+            for attr, fn in (
+                ("DOMAINS_FILE", validator.known_domains),
+                ("FIXTURES_FILE", validator._overlay_fixtures),
+                ("ROLE_CATALOG", validator._catalog_slots),
+                ("ROLE_CATALOG", validator._catalog_roles),
+                ("PLATFORM_JOBS_FILE", validator.platform_job_ids),
+            ):
+                with self.subTest(missing=attr, fn=fn.__name__), mock.patch.object(validator, attr, missing):
+                    with self.assertRaises(validator.CaseError):
+                        fn()
+
+    def test_validate_all_parses_each_task_once_and_reuses_for_greet_collisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks_dir = pathlib.Path(tmp)
+            phrase = "just installed you today"
+            cases = {
+                "greeted": {
+                    **TestTheRulesReject.VALID,
+                    "id": "greeted",
+                    "prompt": f"hello, {phrase}",
+                    "infrastructure": {"stack": validator.GREET_EVAL_STACK, "variables": {"phrase": phrase}},
+                },
+                "other": {
+                    **TestTheRulesReject.VALID,
+                    "id": "other",
+                    "prompt": f"priya says {phrase}, check pods",
+                },
+                "broken": None,
+            }
+            for name, spec in cases.items():
+                path = tasks_dir / name / "task.yaml"
+                path.parent.mkdir()
+                path.write_text("id: [unclosed\n" if spec is None else yaml.safe_dump(spec), encoding="utf-8")
+            with (
+                mock.patch.object(validator, "TASKS_DIR", tasks_dir),
+                mock.patch.object(eval_rosters, "TASKS_DIR", tasks_dir),
+                mock.patch.object(validator, "_load_yaml", wraps=validator._load_yaml) as spy,
+            ):
+                results = validator.validate_all()
+        task_calls = [call.args[0] for call in spy.call_args_list if call.args[0].is_relative_to(tasks_dir)]
+        self.assertEqual(sorted(task_calls), sorted(tasks_dir / name / "task.yaml" for name in cases))
+        self.assertTrue(any("inside other's 'prompt:'" in p for p in results["greeted"]), results["greeted"])
+        self.assertTrue(any("could not be parsed as YAML" in p for p in results["broken"]), results["broken"])
 
     def test_one_unreadable_case_does_not_hide_the_others(self):
         with tempfile.TemporaryDirectory() as tmp:

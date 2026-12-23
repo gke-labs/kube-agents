@@ -120,7 +120,8 @@ NATS_CLAIMS = frozenset({
 # in both, except beside PERMIT_VCS_UNATTENDED_WRITE.
 NATS_REQUIRED = frozenset({"type", "version", "task", "profile", "tier", "pod", "pod_uid"})
 # A report credential (#5619): a proxy credential with no target, which only an
-# unattended task started by a trigger may carry. A fleet audit names no
+# unattended task started by a builtin trigger may carry; a migrated schedule's
+# run (#9880) always names a target. A fleet audit names no
 # cluster, so it confines nothing; the broker admits it to the audit-report
 # routes alone (credential_proxy.REPORT_CREDENTIAL_ROUTES) and refuses it on
 # every other route, /v1/exec and the relays included. capability.TierUnattended.
@@ -133,9 +134,13 @@ TARGET_CLAIMS = frozenset({"project", "location", "cluster"})
 TARGET_REQUIRED = ("project",)
 TRIGGER_CLAIMS = frozenset({"name", "origin", "stream", "script"})
 TRIGGER_REQUIRED = frozenset({"name", "origin"})
-# taskcred.TriggerOriginBuiltin: the one origin a trigger may name today (#4685).
+# taskcred.TriggerOriginBuiltin and TriggerOriginMigrated: the origins a trigger
+# may name (#4685, #9880). A migrated schedule's trigger is schedule/<name>, binds
+# no stream and no script, and is carried at REPORT_TIER (unattended) only; it
+# never makes a report credential or carries the unattended write permit.
 TRIGGER_ORIGIN_BUILTIN = "builtin"
-TRIGGER_ORIGINS = frozenset({TRIGGER_ORIGIN_BUILTIN})
+TRIGGER_ORIGIN_MIGRATED = "migrated"
+TRIGGER_ORIGINS = frozenset({TRIGGER_ORIGIN_BUILTIN, TRIGGER_ORIGIN_MIGRATED})
 # The one source whose triggers may bind a report stream, and only their own:
 # lib.ValidateTrigger's schedule/<stream> rule.
 TRIGGER_SCHEDULE_SOURCE = "schedule"
@@ -308,13 +313,15 @@ class TaskClaims:
     def report_only(self) -> bool:
         """True for a report credential (#5619, taskcred's ReportOnly).
 
-        No target, at REPORT_TIER, started by a trigger: it confines no
-        cluster, and the broker holds it to the audit-report routes.
+        No target, at REPORT_TIER, started by a builtin trigger: it confines
+        no cluster, and the broker holds it to the audit-report routes. A
+        migrated schedule's run (#9880) binds no report stream, so it is none.
         """
         return (
             self.target is None
             and self.tier == REPORT_TIER
             and self.trigger is not None
+            and self.trigger.origin == TRIGGER_ORIGIN_BUILTIN
             and not self.repo_read
         )
 
@@ -692,6 +699,10 @@ def verify(
                 "task credential target carries one of location and cluster; a target names both or neither"
             )
     trigger = _trigger(nats["trigger"]) if "trigger" in nats else None
+    # taskcred's rule: a migrated schedule's trigger is carried at REPORT_TIER
+    # (unattended) only, as the capability grant that binds it is (#9880).
+    if trigger is not None and trigger.origin == TRIGGER_ORIGIN_MIGRATED and nats.get("tier") != REPORT_TIER:
+        raise TaskCredentialError(f"task credential migrated trigger is not at tier {REPORT_TIER!r}")
 
     audience = claims["aud"]
     # taskcred's rule for permits, stated here although the audience check
@@ -778,8 +789,8 @@ def verify(
     if claims.target is not None and claims.target.is_project and claims.permits:
         raise TaskCredentialError("task credential with a project target may not carry permits")
     # Only three shapes omit the target, taskcred's ReportOnly, ClaimsOnly and
-    # RepoReadOnly: a report credential (an unattended task that a trigger
-    # started), a claims-only one (a requester, interactive, and nothing else,
+    # RepoReadOnly: a report credential (an unattended task that a builtin
+    # trigger started), a claims-only one (a requester, interactive, and nothing else,
     # at any tier but REPORT_TIER) and a repository-read one (repo_read, no
     # permit, trigger, interactive or run claim, at any tier but REPORT_TIER).
     # The properties state each shape whole, so this check stands without
@@ -787,7 +798,7 @@ def verify(
     # target is refused as before.
     if claims.target is None and not claims.report_only and not claims.claims_only and not claims.repo_read_only:
         raise TaskCredentialError(
-            "task credential names no target; only an unattended task started by a trigger, "
+            "task credential names no target; only an unattended task started by a builtin trigger, "
             "an interactive one naming its requester and nothing else, or a repository-read one may omit it"
         )
     return claims
@@ -900,6 +911,9 @@ def _run_claims(
         raise TaskCredentialError("task credential is interactive and names a scheduled run")
     if scheduled_run is not None and trigger is not None:
         raise TaskCredentialError("task credential names both a scheduled run and a trigger")
+    if requester is not None and trigger is not None and trigger.origin == TRIGGER_ORIGIN_MIGRATED:
+        # A migrated schedule's run carries no run claims (#9880).
+        raise TaskCredentialError("task credential names a requester beside a migrated trigger")
     if (interactive or scheduled_run is not None) and nats.get("tier") == REPORT_TIER:
         raise TaskCredentialError(f"task credential is interactive or names a scheduled run at tier {REPORT_TIER!r}")
     return requester, interactive, scheduled_run
@@ -1007,7 +1021,7 @@ def _trigger(claim: Any) -> TaskTrigger:
         raise TaskCredentialError("task credential trigger name is not <source> or <source>/<name> of labels")
     origin = _string(claim, "origin", "nats.trigger")
     if origin not in TRIGGER_ORIGINS:
-        raise TaskCredentialError("task credential trigger origin is not builtin")
+        raise TaskCredentialError("task credential trigger origin is not builtin or migrated")
     stream = _string(claim, "stream", "nats.trigger") if "stream" in claim else ""
     # A stream is only ever the trigger's own schedule name, compared whole: no
     # prefix stripping, so nothing but schedule/<stream> can bind <stream>.
@@ -1020,6 +1034,11 @@ def _trigger(claim: Any) -> TaskTrigger:
     # script; a bare schedule doesn't.
     if script and (source != TRIGGER_SCHEDULE_SOURCE or not slash):
         raise TaskCredentialError("task credential trigger script is not on a schedule's trigger")
+    if origin == TRIGGER_ORIGIN_MIGRATED:
+        if source != TRIGGER_SCHEDULE_SOURCE or not slash:
+            raise TaskCredentialError("task credential migrated trigger is not schedule/<name>")
+        if stream or script:
+            raise TaskCredentialError("task credential migrated trigger binds a stream or a script")
     return TaskTrigger(name=name, origin=origin, stream=stream, script=script)
 
 
