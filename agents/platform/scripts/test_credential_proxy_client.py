@@ -16,10 +16,12 @@ import json
 import os
 import random
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -3392,6 +3394,99 @@ class TestExecPreSendFallback(unittest.TestCase):
                 self.assertEqual(0, code, stderr)
                 self.assertEqual(["http://stateful:8765/v1/exec"], calls)
                 self.assertEqual(1, stderr.count(credential_proxy_client.EXEC_FALLBACK_NOTICE), stderr)
+
+
+class TestReadTimeout(unittest.TestCase):
+    """open_broker_request's opt-in read timeout (#11079), against a real
+    socket on 127.0.0.1: a broker that accepts and never answers fails the
+    read within the timeout, and without one the exchange stays unbounded."""
+
+    def serve(self, reply_after=None, body_after=None):
+        """A one-request-per-connection server. With neither delay it holds
+        every request unanswered until the test ends (or 10s pass)."""
+        released = threading.Event()
+        self.addCleanup(released.set)
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def run():
+            while not released.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.recv(65536)
+                    if reply_after is None:
+                        released.wait(10)
+                        continue
+                    released.wait(reply_after)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+                    released.wait(body_after or 0)
+                    conn.sendall(b"{}")
+
+        threading.Thread(target=run, daemon=True).start()
+        return "http://127.0.0.1:%d/x" % listener.getsockname()[1]
+
+    def test_a_broker_that_never_answers_times_out_within_the_read_timeout(self):
+        url = self.serve()
+        started = time.monotonic()
+        with self.assertRaises(OSError) as raised:
+            credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=0.3).read()
+        self.assertLess(time.monotonic() - started, 3)
+        exc = raised.exception
+        self.assertTrue(
+            isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError),
+            repr(exc),
+        )
+
+    def test_the_timeout_bounds_each_wait_not_the_whole_exchange(self):
+        # Status line at 0.2s, body 0.2s later: 0.4s in all under a 0.3s bound.
+        url = self.serve(reply_after=0.2, body_after=0.2)
+        with credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=0.3) as response:
+            self.assertEqual(b"{}", response.read())
+
+    def test_without_a_read_timeout_the_connected_socket_has_none(self):
+        # The exec shim's path: nothing but the connect is bounded.
+        url = self.serve(reply_after=0)
+        observed = []
+        real = credential_proxy_client.BrokerConnection.connect
+
+        def connect(connection):
+            real(connection)
+            observed.append(connection.sock.gettimeout())
+
+        with patch.object(credential_proxy_client.BrokerConnection, "connect", connect):
+            with credential_proxy_client.open_broker_request(urllib.request.Request(url)) as response:
+                response.read()
+            with credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=0.3) as response:
+                response.read()
+        self.assertEqual([None, 0.3], observed)
+
+    def test_the_connect_keeps_its_own_bound_with_a_read_timeout(self):
+        connection = credential_proxy_client.BrokerConnection("broker", 8765, read_timeout=0.3)
+        observed = {}
+
+        class FakeSocket:
+            def settimeout(self, value):
+                observed["after_connect"] = value
+
+        def fake_connect(self):
+            observed["during_connect"] = self.timeout
+            self.sock = FakeSocket()
+
+        with patch.object(credential_proxy_client.http.client.HTTPConnection, "connect", fake_connect):
+            connection.connect()
+        self.assertEqual(
+            (credential_proxy_client.BROKER_CONNECT_TIMEOUT_SECONDS, 0.3),
+            (observed["during_connect"], observed["after_connect"]),
+        )
+
+    def test_a_read_timeout_that_bounds_nothing_is_refused_before_any_connect(self):
+        with patch.object(credential_proxy_client.BrokerConnection, "connect", side_effect=AssertionError("connected")):
+            for bad in (0, -1, float("nan"), float("inf"), True, "5"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    credential_proxy_client.open_broker_request(urllib.request.Request("http://127.0.0.1:9/x"), read_timeout=bad)
 
 
 class TestBrokerUnreachable(unittest.TestCase):
