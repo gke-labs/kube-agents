@@ -3183,13 +3183,21 @@ profiles:
       ttlSecondsAfterFinished: 600
     # Tasks for different clusters run side by side.
     concurrency: 4
+    # The limit, not the request, is 1Gi: the worker's kubectl admission
+    # (deploy/sandbox/kubectl-admit.py) lets one cluster-wide read take the
+    # memory guard's watermark less a 256 MiB floor, less 3 MiB a process on
+    # gVisor. At 512Mi that is 128 MiB (about 38 MiB on gVisor at 30
+    # processes), under the 256 MiB the cost table charges a kind it doesn't
+    # list (a CRD), so such a read is refused there. At 1Gi it is 512 MiB
+    # (about 422 MiB on gVisor at 30 processes). The request, which
+    # scheduling reserves, is unchanged.
     resources:
       requests:
         cpu: 100m
         memory: 256Mi
       limits:
         cpu: 500m
-        memory: 512Mi
+        memory: 1Gi
   # Project planner (`agents/project-planner/persona`): reads the managed
   # repositories' issues, PRs, and reviewed decision/lesson records (owners,
   # active work, decisions). Read-only; not for clusters, alert history,

@@ -2202,7 +2202,14 @@ the dispatcher runs only a script child, in Job mode, on a cluster target
 persona is the `persona-helpers-cluster` image, built from
 `agents/helpers-cluster/persona`, which grants no tools and has no skills.
 `profiles.helpersCluster.{description,persona.image,harness,lifecycle,concurrency,resources}`
-control the rest of its spec. A tool image mounted on this profile alone assumes
+control the rest of its spec. Its memory limit defaults to `1Gi` over a `256Mi`
+request. The worker's kubectl admission (`deploy/sandbox/kubectl-admit.py`) refuses
+a cluster-wide read whose cost-table charge is over the memory guard's watermark
+less 256 MiB, and charges 256 MiB for a kind the table doesn't list, such as a CRD.
+At `512Mi` that refuses such a read (the cap is 128 MiB, less 3 MiB a process on
+gVisor). A limit much under `1Gi` brings the refusals back. On GKE Autopilot
+without Pod bursting, which clamps a container's limit to its request, the
+profile's Jobs don't get this limit either (#10823). A tool image mounted on this profile alone assumes
 every task on it is a helper script run.
 
 `profiles.projectPlanner.enabled` (default `false`) renders
