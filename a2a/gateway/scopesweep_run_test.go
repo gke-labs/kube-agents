@@ -234,3 +234,55 @@ func TestAScriptRunsRefusedFirstRoundLeavesItsSecond(t *testing.T) {
 		t.Fatalf("parent after round two = round %d end %q children %v", p.DelegationRound, p.DelegationEnd, p.Children)
 	}
 }
+
+// A script run's parent stays on the record through every round it may
+// take: after four rounds of scriptDelegationWidth children fill the task
+// history, a fifth round of one child still finds its parent, so the
+// child's end reaches the parent and the parent's entry keeps its rounds.
+func TestAScriptRunsParentSurvivesAOneChildRoundAfterFullRounds(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
+	ctx := context.Background()
+	conv := "console:tab-script-one-child-round"
+	turn := profileTurn(conv, "chat", nil)
+	turn.Backend, turn.AuthorID = consoleBackend, consoleAuthor
+	r.adapter.inbox <- turn
+	origin := submissionOn(t, r, "chat")
+	parent := r.execFor(t, origin, "chat")
+	if err := parent.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	const fullRounds = 4
+	markScriptRun(t, r, conv, origin.TaskID, fullRounds+1)
+	for round := range fullRounds {
+		tasks := make([]lib.DelegateTask, scriptDelegationWidth)
+		for i := range tasks {
+			c := fmt.Sprintf("r%d-c%d", round, i)
+			tasks[i] = lib.DelegateTask{Addressee: "cluster", Text: "look at " + c, Parameters: targetParams("p1", "us-east1", c)}
+		}
+		if err := parent.PublishArtifact(ctx, delegateBatchArtifact(t, tasks...)); err != nil {
+			t.Fatal(err)
+		}
+		minted := (round + 1) * scriptDelegationWidth
+		waitFor(t, fmt.Sprintf("round %d's children submitted", round+1), func() bool { return len(clusterSubmissions(t, r)) == minted })
+		for _, k := range clusterSubmissions(t, r)[minted-scriptDelegationWidth:] {
+			completeChild(t, r, k, "done")
+		}
+		waitFor(t, fmt.Sprintf("round %d's ends", round+1), func() bool { return len(childResultsOn(t, r, "chat", origin.TaskID)) == minted })
+	}
+	if rec, _ := r.g.reg.Get(ctx, conv); len(rec.Tasks) != taskHistoryCap {
+		t.Fatalf("history after %d full rounds = %d entries, want the cap %d", fullRounds, len(rec.Tasks), taskHistoryCap)
+	}
+	if err := parent.PublishArtifact(ctx, delegateArtifactWithParameters(t, "cluster", "look at last", targetParams("p1", "us-east1", "last"))); err != nil {
+		t.Fatal(err)
+	}
+	last := fullRounds*scriptDelegationWidth + 1
+	waitFor(t, "the one-child round submitted", func() bool { return len(clusterSubmissions(t, r)) == last })
+	rec, _ := r.g.reg.Get(ctx, conv)
+	if p, ok := rec.TaskRefFor(origin.TaskID); !ok || p.ScriptRounds != fullRounds+1 {
+		t.Fatalf("parent on the record after the one-child round = %v (rounds %d), want it kept with %d rounds", ok, p.ScriptRounds, fullRounds+1)
+	}
+	completeChild(t, r, clusterSubmissions(t, r)[last-1], "last is fine")
+	waitFor(t, "the one-child round's end at the parent", func() bool { return len(childResultsOn(t, r, "chat", origin.TaskID)) == last })
+}
