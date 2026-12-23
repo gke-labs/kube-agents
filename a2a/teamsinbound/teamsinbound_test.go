@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/jwks"
 )
 
 const (
@@ -300,8 +302,8 @@ func TestVerifierRefusesShortRSAKeys(t *testing.T) {
 		"zero-padded 1024-bit": paddedWeak,
 		"2047-bit":             bits2047,
 	} {
-		if _, err := rsaKey(base64.RawURLEncoding.EncodeToString(modulus), exp); err == nil {
-			t.Errorf("%s: rsaKey accepted a key shorter than 2048 bits", name)
+		if _, err := jwks.ParseRSAPublicKey(base64.RawURLEncoding.EncodeToString(modulus), exp); err == nil {
+			t.Errorf("%s: ParseRSAPublicKey accepted a key shorter than 2048 bits", name)
 		}
 	}
 
@@ -309,8 +311,8 @@ func TestVerifierRefusesShortRSAKeys(t *testing.T) {
 	// is refused as an unpublished key while the 2048-bit key still verifies.
 	r := newRig(t)
 	strong := r.ms.keys[testKid]
-	if _, err := rsaKey(base64.RawURLEncoding.EncodeToString(strong.N.Bytes()), base64.RawURLEncoding.EncodeToString(big.NewInt(int64(strong.E)).Bytes())); err != nil {
-		t.Errorf("2048-bit: rsaKey rejected a valid key: %v", err)
+	if _, err := jwks.ParseRSAPublicKey(base64.RawURLEncoding.EncodeToString(strong.N.Bytes()), base64.RawURLEncoding.EncodeToString(big.NewInt(int64(strong.E)).Bytes())); err != nil {
+		t.Errorf("2048-bit: ParseRSAPublicKey rejected a valid key: %v", err)
 	}
 	r.ms.keys[weakKid] = weak
 	r.ms.endorsements[weakKid] = []string{"msteams"}
