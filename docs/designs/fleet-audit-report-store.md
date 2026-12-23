@@ -468,6 +468,15 @@ the trigger's stream, as the broker also requires. A shadow envelope carries `sh
 stream, and `shadow_summary`, the summary a live run would have posted. The store is a shadow run's
 only output, so a write that fails fails the run.
 
+### Report-only runs
+
+A live fleet-audit built-in row carries `report_only=true` (#11071; the operator sets it, and never on a
+canary). Its run is live on the audit's own stream, not a shadow one, but writes only the store: `start`
+records the no-forge decision a shadow run does (no forge probe or clone), and `finish` stores the
+envelope under the install's store key, as a shadow run's, with `silent_ok` computed as for any
+scheduled run. No ledger, label, pull request or remediation. The JSON lines of `start` and `finish`
+carry `report_only: true`. A shadow run wins when both are set.
+
 ## 5. Liveness
 
 Whether a run is in flight comes from the lease `start` takes — the in-flight note

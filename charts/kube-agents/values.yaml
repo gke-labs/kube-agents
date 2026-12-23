@@ -3075,8 +3075,8 @@ profiles:
       maxTurns: 120
     # A scheduled audit runs at unattended. No read tier until the persona
     # can do an on-demand run: a read tier on the card makes the profile a
-    # delegate target of every chat session, and today a run without dry_run
-    # only says it can't and stops.
+    # delegate target of every chat session, and today a run with neither
+    # dry_run nor a built-in schedule's report_only only says it can't and stops.
     allowedTiers:
       - unattended
     # The profile's tasks delegate each cluster's checks to the cluster
