@@ -244,7 +244,8 @@ check_digest_pins
 # ---------------------------------------------------------------------------
 
 # The agent plugin images pin their base with a literal `FROM repo:tag@digest`
-# rather than an ARG pair, so the ARG check above never reaches them. This
+# rather than an ARG pair, so the ARG check in scripts/check_dockerfile_sources.py
+# skips them. This
 # fence does not parse Dockerfiles and carries no grammar of its own: a plugin
 # Dockerfile is exactly `FROM <ref>`, the upgrade line DEBIAN_UPGRADE_RUN and
 # `COPY <src> /`, so once comment and blank lines are dropped the remainder
@@ -385,8 +386,10 @@ check_go_directive() {
 }
 
 # Every tracked Dockerfile declaring ARG GOLANG_VERSION is checked against its
-# sibling go.mod if present, else GO_MOD (tests/test_go_toolchain_floor.py
-# holds every go.mod in the tree to one Go version).
+# sibling go.mod if present, else GO_MOD; every tracked go.mod is also checked
+# against k8s-operator/Dockerfile so modules without a co-located Dockerfile
+# (such as kube-proxy, k8s-api-proxy, and hack/licenses) stay tied to the
+# Go builder major.minor.
 check_all_go_directives() {
   local df go_mod checked=0
   while IFS= read -r df; do
@@ -395,9 +398,13 @@ check_all_go_directives() {
     [ -f "$go_mod" ] || go_mod="$GO_MOD"
     check_go_directive "$df" GOLANG_VERSION "$go_mod"
     checked=$((checked + 1))
-  done < <(git grep -l -E -e '^ARG GOLANG_VERSION(=|$)' -- '*Dockerfile*' ':!*.dockerignore')
+  done < <(git grep -l -E -e '^ARG GOLANG_VERSION(=|$)' -- '*Dockerfile*' ':(glob)**/Containerfile' ':!*.dockerignore')
   [ "$checked" -gt 0 ] ||
     fail "check_all_go_directives found no Dockerfile declaring ARG GOLANG_VERSION."
+  while IFS= read -r go_mod; do
+    [ -n "$go_mod" ] || continue
+    check_go_directive k8s-operator/Dockerfile GOLANG_VERSION "$go_mod"
+  done < <(git ls-files -- ':(glob)**/go.mod')
 }
 check_all_go_directives
 

@@ -217,7 +217,7 @@ def normalise(repository):
 
 def load_approved(root):
     """The approved base images: for each normalised repository of a `build-time` entry,
-    a list of (pin, `tagFrom` key or None)."""
+    a list of (pin, `tagFrom` key or None, `buildArg` or "")."""
     approved = {}
     for image in json.loads((root / INVENTORY).read_text(encoding=UTF8_ENCODING))["images"]:
         if image["origin"] != APPROVED_ORIGIN:
@@ -323,7 +323,7 @@ def resolve(text, args):
     return VARIABLE_RE.sub(lambda match: args.get(match[1] or match[2], match[0]), text)
 
 
-def image_fault(image, args, stages, approved, require_build_arg=False):
+def image_fault(image, args, stages, approved, require_build_arg=False, source_text=""):
     """Why `image` is not approved, or None when it is: `scratch`, one of `stages`, or the
     repository and the pin of an approved entry. `args` are the ARG defaults that resolve its variables."""
     resolved = resolve(image, args)
@@ -335,13 +335,22 @@ def image_fault(image, args, stages, approved, require_build_arg=False):
     for entry_pin, tag_key, build_arg in entries:
         # A tag variable is still in the pin only when no ARG gave it a default.
         if (pin and pin == entry_pin) or (tag_key and pin in (f"${{{tag_key}}}", f"${tag_key}")):
-            if require_build_arg and build_arg and (
-                raw_repo not in (f"${{{build_arg}}}", f"${build_arg}") or not VARIABLE_RE.fullmatch(raw_pin)
-            ):
-                return (
-                    f"the image `{image}` must parameterize repository (`${{{build_arg}}}`) and version via ARG "
-                    "so mirrored builds and Go-directive checks reach it."
+            if require_build_arg and build_arg:
+                version_arg = tag_key or (f"{build_arg.removesuffix('_IMAGE')}_VERSION" if build_arg.endswith("_IMAGE") else "")
+                pin_ok = (
+                    raw_pin in (f"${{{version_arg}}}", f"${version_arg}")
+                    if version_arg
+                    else bool(VARIABLE_RE.fullmatch(raw_pin))
                 )
+                go_arg_ok = version_arg != "GOLANG_VERSION" or bool(
+                    re.search(r"^ARG GOLANG_VERSION(?:=|$)", source_text, re.MULTILINE)
+                )
+                if raw_repo not in (f"${{{build_arg}}}", f"${build_arg}") or not pin_ok or not go_arg_ok:
+                    want_pin = f"`${{{version_arg}}}`" if version_arg else "an ARG"
+                    return (
+                        f"the image `{image}` must parameterize repository (`${{{build_arg}}}`) and version ({want_pin}, "
+                        "declared on its own `ARG` line for Go builders) so mirrored builds and Go-directive checks reach it."
+                    )
             return None
     if not entries:
         return (
@@ -470,7 +479,9 @@ def check_file(text, approved, require_build_arg=True):
                     args[name] = global_args[name]
         elif instruction.keyword == FROM:
             image, stage = from_parts(instruction)
-            reason = image_fault(image, global_args, earlier_stages, approved, require_build_arg=require_build_arg)
+            reason = image_fault(
+                image, global_args, earlier_stages, approved, require_build_arg=require_build_arg, source_text=text
+            )
             if reason:
                 faults.append((instruction.line, reason))
             if stage:

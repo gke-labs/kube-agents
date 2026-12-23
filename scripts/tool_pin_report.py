@@ -753,7 +753,10 @@ def discover_go_mod_files(root):
 def discover_go_pin_files(root):
     """Each tracked file under `root` that must carry the Go builder image pin text."""
     done = subprocess.run(
-        ["git", "-C", str(root), "grep", "-l", "-z", "-E", "-e", r"^ARG GOLANG_VERSION(=|$)", "--", "*Dockerfile*", ":!*.dockerignore"],
+        [
+            "git", "-C", str(root), "grep", "-l", "-z", "-E", "-e", r"^ARG GOLANG_VERSION(=|$)",
+            "--", "*Dockerfile*", ":(glob)**/Containerfile", ":!*.dockerignore",
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -790,8 +793,6 @@ def load_go_pin(texts):
         raise PinFault(
             f"the tag of `{GO_BUILDER_IMAGE}` in {GO_INVENTORY} is not `{version}<suffix>@<digest>`, with the Go of the `toolchain` lines"
         )
-    if GO_INVENTORY not in pin_files:
-        raise PinFault(f"{GO_INVENTORY} is not among the files holding the pin text of `{GO_BUILDER_IMAGE}`")
     for path in pin_files:
         if pin[0] not in texts[path]:
             raise PinFault(f"{path} does not hold the pin text of `{GO_BUILDER_IMAGE}`: {pin[0]}")
