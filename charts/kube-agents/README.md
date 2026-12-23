@@ -2141,8 +2141,8 @@ at. It has no `read` tier until its persona can do an on-demand run, since a
 enabled and the operator's schedules on, the operator runs the
 `compliance-audit-canary`, `obtainability-audit-canary`, `ai-security-audit-canary` and
 `stockout-prevention-canary` built-ins on it daily and the
-`fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
-weekly, shadow runs that keep their reports in the report store (and the
+`fleet-consistency-drift-canary`, `upgrade-retrospective-canary` and
+`security-patch-orchestrator-canary` built-ins weekly, shadow runs that keep their reports in the report store (and the
 retrospective its ledger and guards) and post nothing. It also renders `onboarding-canary`,
 onboarding's shadow run, which doesn't run yet: its first-boot run-now ships off.
 Its children go to the `cluster` profile,
