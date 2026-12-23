@@ -115,6 +115,17 @@ const (
 	// before the provenance policy in force: so no one's tier to run at. The
 	// schedule tool's confirm adopts it.
 	agentScheduleReasonNeedsAdoption = "NeedsAdoption"
+	// agentScheduleReasonKeptOnly: a record the Hermes cron import kept from
+	// a job it couldn't import to run (its store-only code is not one that
+	// runs, migratedStoreOnlyRunnable). It never runs, and no adoption lifts
+	// that: a confirm that brings the job back makes a new schedule from the
+	// kept record.
+	agentScheduleReasonKeptOnly = "KeptOnly"
+	// keptOnlyStoredNote and keptOnlySHA256OnlyNote end a KeptOnly message:
+	// the first only where the import stored the original record
+	// (MigratedOriginalAnnotation set), the second otherwise.
+	keptOnlyStoredNote     = "; its original Hermes record is kept in its profile's originals Secret"
+	keptOnlySHA256OnlyNote = "; only its original Hermes record's sha256 is kept"
 	// agentScheduleReasonUserLimitExceeded: a user schedule beyond the
 	// install's maxUserSchedules oldest, or firing more often than every
 	// userScheduleMinInterval (design section 6; the reconciler is the
@@ -1583,6 +1594,20 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	// the provenance policy keeping the marks to the operator: so it is
 	// admitted only while that policy is in place, and only if it was
 	// created under it.
+	// A record the import kept, never run, is held whether or not it still
+	// reads as migrated: a creator stamped on it later (an adoption in
+	// place, or a write in a window with no provenance policy) must not let
+	// it run. Default deny on the store-only code (MigratedStoreOnlyRuns).
+	if code, ok := sched.Annotations[MigratedStoreOnlyAnnotation]; ok && !MigratedStoreOnlyRuns(code) {
+		// The import sets the migrated-original mark only once the record is
+		// stored: past the size cap, a full or foreign Secret, or a key that
+		// holds another record, only its sha256 is kept.
+		note := keptOnlySHA256OnlyNote
+		if sched.Annotations[MigratedOriginalAnnotation] != "" {
+			note = keptOnlyStoredNote
+		}
+		return agentScheduleReasonKeptOnly, migratedWaitsForAdoption(sched) + note, nil
+	}
 	migrated := migratedSchedule(sched)
 	if migrated {
 		p, why, err := provenancePolicyInPlace(ctx, r.APIReader, self, sched.Namespace)
@@ -1596,6 +1621,8 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 			return agentScheduleReasonNeedsAdoption, "it carries the Hermes cron import's marks but was created before the provenance policy in force, so anyone could have set them; the schedule tool's confirm (not shipped yet) adopts it", nil
 		}
 		if why := migratedWaitsForAdoption(sched); why != "" {
+			// A kept record never reaches here: the store-only hold above
+			// answers first, whether or not it reads as migrated.
 			return agentScheduleReasonNeedsAdoption, why + " (the schedule tool's confirm, not shipped yet)", nil
 		}
 		provenancePolicy = func() (provenancePolicyInForce, error) { return p, nil }
@@ -1826,6 +1853,9 @@ func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1
 		agentScheduleScriptProblem(o, agentv1alpha1.AgentScheduleOriginUser) != "" ||
 		!(hasUserScheduleCreator(o) || migratedSchedule(o)) || !profiles[o.Spec.ProfileRef.Name] {
 		return false
+	}
+	if code, ok := o.Annotations[MigratedStoreOnlyAnnotation]; ok && !MigratedStoreOnlyRuns(code) {
+		return false // a kept record never runs, whatever else it carries
 	}
 	if migratedSchedule(o) && (migratedWaitsForAdoption(o) != "" || !unattended[o.Spec.ProfileRef.Name]) {
 		return false

@@ -287,8 +287,8 @@ operator:
     enabled: true
   # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
   # runs, submitting them to the A2A gateway as unattended tasks, and renders
-  # the built-in schedules (today only the compliance-audit canary, where
-  # profiles.fleetAudit is enabled). false sets
+  # the built-in schedules (shadow canaries, each where its profile is
+  # enabled: profiles.fleetAudit or profiles.helpers). false sets
   # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
   # stored and nothing fires, and the operator holds no trigger grant on the
   # bus. An A2A_AGENT_SCHEDULES entry in extraEnv wins.
@@ -1212,7 +1212,7 @@ a2aBus:
   images:
     nats:
       repository: docker.io/library/nats
-      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+      tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
     natsBox:
       repository: docker.io/natsio/nats-box
       tag: "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
@@ -1245,10 +1245,10 @@ a2aBus:
       name: nats-hop-2-12-15
       repository: docker.io/library/nats
       tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
-    - version: "2.14.10"
-      name: nats-hop-2-14-10
+    - version: "2.14.11"
+      name: nats-hop-2-14-11
       repository: docker.io/library/nats
-      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+      tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
 
 # The shell sandbox StatefulSet the operator renders beside every agent pod.
 # Same shape as fluentBit above and for the same reason: the chart never renders
@@ -2805,8 +2805,16 @@ webConsole:
   # older one still runs the turn but answers where the console can't read,
   # so the page says the gateway isn't answering and to check the
   # conversation before sending again. Roll the gateway before turning this
-  # on. Replies into the agent's own
-  # sessions (event triage, scheduled checks) stay on the agent API door.
+  # on. The console's reads move too (#9347): its conversation list, a
+  # thread's history, and #alerts and #scheduled, which show each run's
+  # report, come from the gateway's console read route. They need the
+  # ingress login (webConsole.gateway.identityToken); without it the page
+  # says history needs the login, and turns still work. Conversations older
+  # than 72 hours expire, and threads started before this was turned on
+  # show no history while it is on. Chat sessions aren't listed, report posts show no
+  # step transcript and take no reply, and only the newest reports show
+  # (#10221, #10222, #10223). Replies into the agent's own sessions (event
+  # triage, scheduled checks) stay on the agent API door.
   gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
@@ -3042,9 +3050,10 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary, ai-security-audit-canary,
-  # fleet-consistency-drift-canary and upgrade-retrospective-canary built-ins
-  # (shadow runs) on it.
+  # operator runs the compliance-audit-canary, obtainability-audit-canary,
+  # ai-security-audit-canary, fleet-consistency-drift-canary and
+  # upgrade-retrospective-canary built-ins (shadow runs) on it. It also renders
+  # onboarding-canary, which doesn't run yet: its first-boot run-now ships off.
   fleetAudit:
     enabled: false
     description: >-
@@ -3174,13 +3183,21 @@ profiles:
       ttlSecondsAfterFinished: 600
     # Tasks for different clusters run side by side.
     concurrency: 4
+    # The limit, not the request, is 1Gi: the worker's kubectl admission
+    # (deploy/sandbox/kubectl-admit.py) lets one cluster-wide read take the
+    # memory guard's watermark less a 256 MiB floor, less 3 MiB a process on
+    # gVisor. At 512Mi that is 128 MiB (about 38 MiB on gVisor at 30
+    # processes), under the 256 MiB the cost table charges a kind it doesn't
+    # list (a CRD), so such a read is refused there. At 1Gi it is 512 MiB
+    # (about 422 MiB on gVisor at 30 processes). The request, which
+    # scheduling reserves, is unchanged.
     resources:
       requests:
         cpu: 100m
         memory: 256Mi
       limits:
         cpu: 500m
-        memory: 512Mi
+        memory: 1Gi
   # Project planner (`agents/project-planner/persona`): reads the managed
   # repositories' issues, PRs, and reviewed decision/lesson records (owners,
   # active work, decisions). Read-only; not for clusters, alert history,
