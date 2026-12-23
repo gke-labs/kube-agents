@@ -178,10 +178,16 @@ func withoutPinChecks(t *testing.T, profile string) {
 }
 
 // pinDocumentCases are the pin document's own cases, for pin: each fails
-// closed but an unknown key and the other pin's entry gone.
+// closed but an unknown key and the other pin's entry gone, and the document
+// unset for a pin not expected without one (the fleet-audit pin), which
+// reads not expected.
 func pinDocumentCases(pin profilePin, other string) []pinCase {
+	noDocument := pinCase{name: "no pin document", env: func(t *testing.T) { t.Setenv(profilePinsEnv, "") }, why: profilePinNoDocument}
+	if pin.notExpectedWithoutDocument {
+		noDocument = pinCase{name: "no pin document", env: noDocument.env, notExpected: true}
+	}
 	return []pinCase{
-		{name: "no pin document", env: func(t *testing.T) { t.Setenv(profilePinsEnv, "") }, why: profilePinNoDocument},
+		noDocument,
 		{name: "a malformed pin document", env: func(t *testing.T) { t.Setenv(profilePinsEnv, "{") }, why: "the pin document is malformed"},
 		{name: "a null pin document", env: func(t *testing.T) { t.Setenv(profilePinsEnv, "null") }, why: "the pin document is malformed"},
 		{name: "no entry for the profile", env: func(t *testing.T) {
@@ -312,6 +318,8 @@ type pinCase struct {
 	faults  pinFaults
 	env     func(t *testing.T)
 	why     string
+	// notExpected: the pin reads not expected, with nothing read.
+	notExpected bool
 }
 
 // pinDryRunRefusal is the API server's answer to an update the pin's policy
@@ -542,6 +550,12 @@ func runPinCases(t *testing.T, pin profilePin, policyFile string, profile func(t
 			}
 			r, counts := pinReader(t, c.faults, append(objs, live)...)
 			read := r.readProfilePin(context.Background(), agent, pin)
+			if c.notExpected {
+				if !read.notExpected || read.inForce() || counts.policyReads != 0 || counts.dryRuns != 0 {
+					t.Errorf("read = %+v after %d policy reads and %d dry-runs, want not expected with nothing read", read, counts.policyReads, counts.dryRuns)
+				}
+				return
+			}
 			if c.why == "" {
 				if !read.inForce() {
 					t.Fatalf("not in force (%q), want in force", read.notInForce)
@@ -925,10 +939,14 @@ func TestTheFleetAuditBuiltinsFollowTheirPin(t *testing.T) {
 	}
 }
 
-// With no pin document, an operator ahead of its chart, the fleet-audit
-// built-ins are suspended with no read of the cluster, and the condition
-// says once that the operator waits for the chart, naming what it holds back
-// on each profile: one part, however many pins wait.
+// With no pin document on the operator, the helpers pin waits for the chart:
+// the route switches are off and the condition says once that the operator
+// waits, naming the helpers profile. The fleet-audit pin is not expected, as
+// on an install made without the chart, which has no fleet-audit policy: its
+// built-ins render as they would without the policy, its policy is not read,
+// the BuiltinSchedules condition says nothing of it, and FleetAuditNotGated
+// says, as information, that it is not gated. Once the document is set the
+// informational condition is gone.
 func TestTheBuiltinsWaitForThePinDocument(t *testing.T) {
 	t.Setenv(profilePinsEnv, "")
 	policy, binding := pinPolicyObjects(t, fleetAuditPinPolicyFile)
@@ -942,20 +960,39 @@ func TestTheBuiltinsWaitForThePinDocument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := pinSuspended(t, g); !got[pinRowFirst] || !got[pinRowSecond] || got[pinRowHelpers] {
-		t.Errorf("suspended = %v, want both fleet-audit rows only", got)
+	if got := pinSuspended(t, g); got[pinRowFirst] || got[pinRowSecond] || got[pinRowHelpers] {
+		t.Errorf("suspended = %v, want none", got)
 	}
 	if counts.policyReads != 0 || counts.dryRuns != 0 {
 		t.Errorf("%d policy reads and %d dry-runs, want none", counts.policyReads, counts.dryRuns)
 	}
 	if cond == nil || cond.Reason != builtinSchedulesReasonProfilePinNotInForce || strings.Count(cond.Message, profilePinNoDocument) != 1 ||
-		!strings.Contains(cond.Message, "on the fleet-audit profile, its built-in schedule(s)") ||
 		!strings.Contains(cond.Message, "on the helpers profile, "+profilePinRoutesOff) ||
+		strings.Contains(cond.Message, fleetAuditProfileName) ||
 		strings.Contains(cond.Message, "the admission policy that pins") {
-		t.Errorf("condition = %+v, want one waiting part naming both profiles", cond)
+		t.Errorf("condition = %+v, want one waiting part naming the helpers profile alone", cond)
 	}
 	if requeue != profilePinRetry {
 		t.Errorf("requeue = %v, want %v", requeue, profilePinRetry)
+	}
+	info := g.r.fleetAuditNotGatedCondition(context.Background(), g.agent)
+	if info == nil || info.Type != fleetAuditNotGatedConditionType || info.Status != metav1.ConditionTrue || info.Reason != fleetAuditNotGatedReason {
+		t.Errorf("FleetAuditNotGated = %+v, want True/%s", info, fleetAuditNotGatedReason)
+	}
+	pinRepositories(t)
+	if info := g.r.fleetAuditNotGatedCondition(context.Background(), g.agent); info != nil {
+		t.Errorf("with the document set: FleetAuditNotGated = %+v, want none", info)
+	}
+}
+
+// With no pin document and no fleet-audit AgentProfile in the namespace,
+// FleetAuditNotGated says nothing: there is nothing on the profile to gate.
+func TestFleetAuditNotGatedNeedsTheProfile(t *testing.T) {
+	t.Setenv(profilePinsEnv, "")
+	agent := pinTestAgent()
+	r, _ := pinReader(t, pinFaults{}, agent)
+	if info := r.fleetAuditNotGatedCondition(context.Background(), agent); info != nil {
+		t.Errorf("FleetAuditNotGated = %+v, want none", info)
 	}
 }
 

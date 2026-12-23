@@ -55,9 +55,14 @@ import (
 //     refuses it at fire time, scheduleProfilePinRefusal), and the built-in
 //     rows on the fleet-audit profile render suspended. Where the entry says
 //     the policy does not ship, they run as they would without the policy.
-//     Where the document is unset (an operator ahead of its chart) or
-//     malformed, has no entry for the profile, or names one the operator has
-//     no checks for, the profile's pin reads not in force (profilePinGateFor).
+//     Where the document is malformed, has no entry for the profile, or
+//     names one the operator has no checks for, the profile's pin reads not
+//     in force (profilePinGateFor). Where the document is unset, the helpers
+//     pin reads not in force (an operator ahead of its chart) and the
+//     fleet-audit pin reads not expected: an install made without the chart
+//     has no fleet-audit policy, and the chart always sets the document, so
+//     the fleet-audit profile's AgentSchedules run as they would without the
+//     policy and the FleetAuditNotGated condition says so.
 //
 // In force, for a profile's pin: the policy and its binding are in the
 // cluster; the binding names the policy, denies, takes no params and narrows
@@ -270,11 +275,14 @@ type profilePin struct {
 	policy string
 	// policyCopy is the operator's copy of the pin's policy.
 	policyCopy profilePinPolicyCopy
+	// notExpectedWithoutDocument: with no pin document on the operator the
+	// pin is not expected, rather than not in force (profilePinGateFor).
+	notExpectedWithoutDocument bool
 }
 
 var (
 	helpersProfilePin    = profilePin{profile: helpersProfileName, policy: helpersProfilePinPolicyName, policyCopy: helpersPinPolicyCopy}
-	fleetAuditProfilePin = profilePin{profile: fleetAuditProfileName, policy: fleetAuditProfilePinPolicyName, policyCopy: fleetAuditPinPolicyCopy}
+	fleetAuditProfilePin = profilePin{profile: fleetAuditProfileName, policy: fleetAuditProfilePinPolicyName, policyCopy: fleetAuditPinPolicyCopy, notExpectedWithoutDocument: true}
 )
 
 // scheduleProfilePins are the pins whose built-in rows render suspended
@@ -291,8 +299,9 @@ var fireTimeProfilePins = []profilePin{fleetAuditProfilePin, helpersProfilePin}
 // profilePinGate is what the chart's pin document says of one pin at one
 // read: the seam between the document and the in-force check.
 type profilePinGate struct {
-	// expected: the pin must be in force for the paths it gates. False only
-	// where the profile's entry says its admission policy does not ship.
+	// expected: the pin must be in force for the paths it gates. False
+	// where the profile's entry says its admission policy does not ship, and
+	// for a pin not expected without a document where the document is unset.
 	expected bool
 	// why the pin is not in force before any read of the cluster, or "": the
 	// document unset or malformed, no entry for the profile, an entry that
@@ -317,14 +326,18 @@ type profilePinEntryHead struct {
 }
 
 // profilePinGateFor reads the chart's pin document (readProfilePins) for
-// pin. It fails closed: the document unset or malformed, no entry for the
-// profile, an entry without admissionPolicy or images, or a profile with no
-// checks (profilePinChecks) all read not in force. Only an entry whose
-// admissionPolicy is false leaves the pin not expected. Keys for other
-// profiles are not read.
+// pin. It fails closed: the document malformed, no entry for the profile, an
+// entry without admissionPolicy or images, or a profile with no checks
+// (profilePinChecks) all read not in force, and so does the document unset,
+// for a pin expected without one. An entry whose admissionPolicy is false
+// leaves the pin not expected, and so does the document unset, for a pin not
+// expected without one (notExpectedWithoutDocument). Keys for other profiles
+// are not read.
 func profilePinGateFor(pin profilePin) profilePinGate {
 	doc, set, err := readProfilePins()
 	switch {
+	case !set && pin.notExpectedWithoutDocument:
+		return profilePinGate{}
 	case !set:
 		return profilePinGate{expected: true, waiting: true, why: profilePinNoDocument}
 	case err != nil:
@@ -934,4 +947,68 @@ func scheduleProfilePinRefusal(ctx context.Context, checker profilePinChecker, a
 		return fmt.Sprintf(profilePinScheduleRefusedFormat, pin.policy, pin.profile)
 	}
 	return ""
+}
+
+// The FleetAuditNotGated condition: informational, never a failure. It is
+// True while the chart's pin document is not set on the operator and the
+// fleet-audit AgentProfile is in the PlatformAgent's namespace: the profile's
+// pin is then not expected (profilePinGateFor), so its AgentSchedules run as
+// they would without its admission policy.
+const (
+	fleetAuditNotGatedConditionType = "FleetAuditNotGated"
+	fleetAuditNotGatedReason        = "NoPinDocument"
+	fleetAuditNotGatedMessage       = profilePinNoDocument + ", so the AgentSchedules on the fleet-audit profile are not gated by its admission policy and run as they would without it"
+)
+
+// fleetAuditNotGatedCondition is the FleetAuditNotGated condition to write,
+// nil for none: none while the pin document is set, the role can't read
+// AgentProfiles, or the fleet-audit profile is not in the namespace. A read
+// of the profile that fails otherwise keeps the condition as it stands.
+func (r *PlatformAgentReconciler) fleetAuditNotGatedCondition(ctx context.Context, agent *agentv1alpha1.PlatformAgent) *metav1.Condition {
+	if _, set, _ := readProfilePins(); set || r.agentProfilesUnreadable {
+		return nil
+	}
+	var profile agentv1alpha1.AgentProfile
+	err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: fleetAuditProfileName}, &profile)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		existing := apimeta.FindStatusCondition(agent.Status.Conditions, fleetAuditNotGatedConditionType)
+		if existing == nil {
+			return nil
+		}
+		kept := *existing
+		return &kept
+	}
+	return &metav1.Condition{
+		Type:               fleetAuditNotGatedConditionType,
+		Status:             metav1.ConditionTrue,
+		Reason:             fleetAuditNotGatedReason,
+		Message:            fleetAuditNotGatedMessage,
+		ObservedGeneration: agent.Generation,
+	}
+}
+
+// fleetAuditNotGatedConditionCurrent reports whether the agent already
+// carries want (nil: none).
+func fleetAuditNotGatedConditionCurrent(agent *agentv1alpha1.PlatformAgent, want *metav1.Condition) bool {
+	existing := apimeta.FindStatusCondition(agent.Status.Conditions, fleetAuditNotGatedConditionType)
+	if want == nil {
+		return existing == nil
+	}
+	return existing != nil && existing.Status == want.Status && existing.Reason == want.Reason &&
+		existing.Message == want.Message && existing.ObservedGeneration == want.ObservedGeneration
+}
+
+// setFleetAuditNotGatedCondition writes want, or removes the condition for
+// nil.
+func setFleetAuditNotGatedCondition(agent *agentv1alpha1.PlatformAgent, want *metav1.Condition, now metav1.Time) {
+	if want == nil {
+		apimeta.RemoveStatusCondition(&agent.Status.Conditions, fleetAuditNotGatedConditionType)
+		return
+	}
+	condition := *want
+	condition.LastTransitionTime = now
+	apimeta.SetStatusCondition(&agent.Status.Conditions, condition)
 }

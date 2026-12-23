@@ -1822,8 +1822,11 @@ otherwise the built-ins are suspended, not removed,
 every AgentSchedule on the profile reads `Accepted=False`
 (`ProfilePinNotInForce`) and runs nothing, run-now included, and the
 `BuiltinSchedules` condition reads `ProfilePinNotInForce`. The operator looks
-again every 2 minutes while the chart says the policy ships. Where that entry,
-or the document, is missing or malformed, the same holds.
+again every 2 minutes while the chart says the policy ships. Where that entry
+is missing or malformed, or the document is malformed, the same holds. With no
+document on the operator at all, as on an install made without the chart, which
+renders no such policy, the operator runs them as it would without the policy,
+and the PlatformAgent's `FleetAuditNotGated` condition says so.
 Like the other admission policies, it checks writes only: a profile edited by
 hand before the policy shipped keeps its edits until it is written again. Helm
 updates the profile before the policy, so a change of the profile's image

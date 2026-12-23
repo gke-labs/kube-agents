@@ -206,9 +206,11 @@ admission policy renders either way, and pins a hand-made fleet-audit profile):
   images           {harness, persona}: kube-agents.fleetAuditProfileImageRepositories,
                    the repositories the kube-agents-fleet-audit-shape policy pins
 While its admissionPolicy is true, the operator runs AgentSchedules on the
-fleet-audit profile only while that policy is in force; with no document, a
-malformed one, or no fleet-audit entry, it runs none. Where admissionPolicy is
-false, they run as they would without the policy.
+fleet-audit profile only while that policy is in force; with a malformed
+document, or no fleet-audit entry, it runs none. Where admissionPolicy is
+false, or the operator has no document at all (an install made without the
+chart, which renders no fleet-audit policy), they run as they would without
+the policy.
 ```
 
 ## kube-agents.thirdPartyImage

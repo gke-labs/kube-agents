@@ -55,6 +55,9 @@ type pinEnvtestStep struct {
 	change func(t *testing.T)
 	// why is part of the reason the pin is not in force, or "" for in force.
 	why string
+	// notExpected: the pin is not expected at this step, so nothing it
+	// gates is held back (why is "").
+	notExpected bool
 }
 
 // pinEnvtestSteps is the cluster's states, in order, for a profile created
@@ -63,7 +66,8 @@ type pinEnvtestStep struct {
 // binding that denies, with the live image outside the repository (imageWhy
 // names why that is not in force); the image moved into it; the policy's
 // image rule edited; the rule restored; the operator's pin document unset;
-// it set again; the policy deleted while in force.
+// it set again; the policy deleted while in force. With the pin document
+// unset the helpers pin is not in force and the fleet-audit pin not expected.
 func pinEnvtestSteps(ctx context.Context, admin client.Client, policyFile string, profile *agentv1alpha1.AgentProfile, inRepository, imageWhy string) []pinEnvtestStep {
 	policy, binding := (*admissionregistrationv1.ValidatingAdmissionPolicy)(nil), (*admissionregistrationv1.ValidatingAdmissionPolicyBinding)(nil)
 	must := func(t *testing.T, err error) {
@@ -84,6 +88,12 @@ func pinEnvtestSteps(ctx context.Context, admin client.Client, policyFile string
 			}
 		}
 		t.Fatalf("the stored policy has no rule %q", from)
+	}
+	unset := pinEnvtestStep{name: "the operator's pin document unset", change: func(t *testing.T) {
+		t.Setenv(profilePinsEnv, "")
+	}, why: profilePinNoDocument}
+	if policyFile == fleetAuditPinPolicyFile {
+		unset.why, unset.notExpected = "", true
 	}
 	return []pinEnvtestStep{
 		{name: "no policy", change: func(t *testing.T) {
@@ -116,9 +126,7 @@ func pinEnvtestSteps(ctx context.Context, admin client.Client, policyFile string
 		{name: "the image rule restored", change: func(t *testing.T) {
 			setRule(t, "true", profilePinHarnessImageRule)
 		}},
-		{name: "the operator's pin document unset", change: func(t *testing.T) {
-			t.Setenv(profilePinsEnv, "")
-		}, why: profilePinNoDocument},
+		unset,
 		{name: "the operator's pin document set again", change: func(t *testing.T) {
 			pinRepositories(t)
 		}},
@@ -256,7 +264,7 @@ func TestTheFleetAuditBuiltinsFollowTheirPinEnvtest(t *testing.T) {
 			if err := admin.Get(ctx, types.NamespacedName{Namespace: pinTestNS, Name: pinRowFirst}, &sched); err != nil {
 				t.Fatalf("%s: %v", step.name, err)
 			}
-			if sched.Spec.Suspend != withheld || requeue != profilePinRetry {
+			if sched.Spec.Suspend != withheld || (requeue != profilePinRetry) != step.notExpected {
 				return false, "suspend " + boolWord(sched.Spec.Suspend) + ", requeue " + requeue.String()
 			}
 			if withheld && (cond == nil || cond.Reason != builtinSchedulesReasonProfilePinNotInForce || !strings.Contains(cond.Message, step.why)) {

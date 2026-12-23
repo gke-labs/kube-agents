@@ -206,11 +206,11 @@ func TestAScheduleOnFleetAuditRunsAsTodayWhereItsPinIsNotExpected(t *testing.T) 
 	}
 }
 
-// With no pin document, an operator ahead of its chart, a schedule on the
-// fleet-audit profile is refused and its message says the operator waits for
-// the chart; with a malformed one it is refused as not in force. A schedule
-// on any other profile runs as it does today either way, and with the
-// document in place.
+// With no pin document, as on an install made without the chart, a schedule
+// on the fleet-audit profile runs as it would without the policy, with no
+// read of the policy; with a malformed document it is refused as not in
+// force. A schedule on any other profile runs as it does today either way,
+// and with the document in place.
 func TestThePinDocumentGatesOnlyPinnedProfilesSchedules(t *testing.T) {
 	unset := func(t *testing.T) { t.Setenv(profilePinsEnv, "") }
 	malformed := func(t *testing.T) { t.Setenv(profilePinsEnv, "{") }
@@ -235,7 +235,7 @@ func TestThePinDocumentGatesOnlyPinnedProfilesSchedules(t *testing.T) {
 		other   bool
 		refused string
 	}{
-		"fleet-audit, no document":        {doc: unset, refused: profilePinNoDocument},
+		"fleet-audit, no document":        {doc: unset},
 		"fleet-audit, malformed document": {doc: malformed, refused: fleetAuditProfilePinPolicyName},
 		"another profile, no document":    {doc: unset, other: true},
 		"another profile, malformed":      {doc: malformed, other: true},
@@ -249,6 +249,8 @@ func TestThePinDocumentGatesOnlyPinnedProfilesSchedules(t *testing.T) {
 			f, _ := pinScheduleFixture(t, mutate, "")
 			if c.other {
 				withOtherProfile(t, f)
+			}
+			if c.other || c.refused == "" {
 				f.r.APIReader = pinFailingReader{Reader: f.r.APIReader, err: errors.New("the policy was read")}
 			}
 			c.doc(t)
@@ -261,6 +263,9 @@ func TestThePinDocumentGatesOnlyPinnedProfilesSchedules(t *testing.T) {
 			}
 			if cond == nil || cond.Reason == agentScheduleReasonProfilePinNotInForce {
 				t.Fatalf("Accepted = %+v, want what it reads without the pin", cond)
+			}
+			if !c.other && (cond.Status != metav1.ConditionTrue || len(f.gw.sends) != 1) {
+				t.Fatalf("Accepted = %+v, sends = %v, want True and the slot", cond, f.gw.sends)
 			}
 		})
 	}
@@ -302,6 +307,7 @@ func TestAScheduleOnHelpersFollowsTheHelpersPin(t *testing.T) {
 		env         []corev1.EnvVar
 		policy      string
 		notExpected bool
+		noDocument  bool
 		refused     bool
 	}{
 		"routes requested, not in force":     {env: pinRoutes(), refused: true},
@@ -310,14 +316,23 @@ func TestAScheduleOnHelpersFollowsTheHelpersPin(t *testing.T) {
 		"routes not requested, in force":     {policy: helpersPinPolicyFile},
 		"not expected, routes requested":     {env: pinRoutes(), notExpected: true, refused: true},
 		"not expected":                       {notExpected: true},
+		"no document, routes requested":      {env: pinRoutes(), policy: helpersPinPolicyFile, noDocument: true, refused: true},
+		"no document":                        {policy: helpersPinPolicyFile, noDocument: true, refused: true},
 	} {
 		f, _ := pinScheduleFixture(t, onHelpers, c.policy, c.env...)
 		withHelpersProfile(t, f)
 		if c.notExpected {
 			pinRepositories(t, pinAdmissionPolicy(helpersProfileName, false))
 		}
+		if c.noDocument {
+			t.Setenv(profilePinsEnv, "")
+		}
 		f.at(t, hourAt(0, 45))
 		f.at(t, hourAt(1, 0))
+		if c.refused && c.noDocument {
+			pinRefused(t, f, name, profilePinNoDocument)
+			continue
+		}
 		if c.refused {
 			pinRefused(t, f, name, helpersProfilePinPolicyName)
 			continue
