@@ -904,7 +904,7 @@ class ArrayHygieneTest(unittest.TestCase):
         # their floor.
         sys.path.insert(0, str(BENCH_DIR))
         import yaml
-        from kube_agents_bench import stop_hook
+        from kube_agents_bench import board_seed, stop_hook
 
         hint_fn = lifted_block(r"^unit_cost_hint\(\) \{.*?^\}$")
         measured = {
@@ -916,7 +916,8 @@ class ArrayHygieneTest(unittest.TestCase):
         for case in STOPPED_ASKS:
             with self.subTest(case=case):
                 doc = yaml.safe_load((TASKS_DIR / case / "task.yaml").read_text(encoding="utf-8"))
-                stop = stop_hook.parse(doc.get("prompt") or "")
+                # As the harness hands it on: the ask after a seed line, if any.
+                stop = stop_hook.parse(board_seed.without_directive(str(doc.get("prompt") or "")))
                 self.assertIsNotNone(stop, f"{case} is a stopped ask but its prompt has no stop directive")
                 floor = max(int(stop.observe_seconds), measured.get(case, 0))
                 result = run_bash(f"{hint_fn}\nunit_cost_hint {case}")

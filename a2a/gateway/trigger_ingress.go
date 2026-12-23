@@ -345,7 +345,8 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// names (schedule_check.go): it exists, its origin is the submission's,
 	// it says everything the operator builds the submission from (profile,
 	// script, prompt, skills, parameters, delivery, deadline, turn cap and
-	// a user schedule's creator), and a slot isn't the suspended schedule's. A run already published is
+	// a user schedule's creator, or a migrated schedule's marks, its lack of
+	// a creator and Accepted), and a slot isn't the suspended schedule's. A run already published is
 	// answered above, so a schedule deleted since still gets its task back.
 	if !event && g.cfg.ScheduleCheck {
 		if reason, detail := scheduleCheck(g.schedules, s, time.Now()); reason != "" {
@@ -393,14 +394,24 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// The tier the run goes at: for a built-in schedule or an event, the
 	// unattended-mode tier the profile's card lists (the built-in unattended,
 	// or a Tier resource of that mode, #9769), set below once the card is
-	// read; for a user schedule (#5624) its creator's, resolved now by the
-	// lookup that person's own turn takes (tierFor), never unattended.
+	// read; for a migrated schedule (#9880) the built-in unattended alone;
+	// for a user schedule (#5624) its creator's, resolved now by the lookup
+	// that person's own turn takes (tierFor), never unattended.
 	// A creator with no identity the install still accepts
 	// (creatorAccepted) is refused, and not retried; nothing falls back to
 	// a wider tier.
 	tier := capability.TierUnattended
 	var creator *TaskRequester
 	user := s.Trigger.Origin == lib.TriggerOriginUser
+	// A migrated schedule's run (#9880) goes at unattended, as a built-in's
+	// does, with its own trigger and no run claims: the schedule check held
+	// it to an accepted, creatorless schedule with both provenance marks, and
+	// the PlatformAgent must say the provenance policy is in place now.
+	if s.Trigger.Origin == lib.TriggerOriginMigrated {
+		if reason, detail := g.migratedRunRefusal(ctx); reason != "" {
+			return g.triggerRefused(s.Trigger.Name, reason, detail)
+		}
+	}
 	if user {
 		// A user run carries its run claims, the scheduledRun marker the
 		// broker's scheduled-work rule reads above all, or it doesn't run:
@@ -425,7 +436,11 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	if !ok {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedProfileUnknown, "no profile "+s.Profile+" in the directory")
 	}
-	if !user {
+	// A migrated run stays at the built-in unattended tier, the only tier
+	// its credential is carried at (taskcred), so a profile whose
+	// unattended mode is a Tier resource refuses it below rather than
+	// minting a credential every reader refuses.
+	if !user && s.Trigger.Origin != lib.TriggerOriginMigrated {
 		// A profile that lists no unattended-mode tier is refused below as
 		// it always was, at the built-in tier's name.
 		if t := cardUnattendedTier(card); t != "" {
@@ -466,13 +481,23 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	if route.Profile != s.Profile {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the submission's target routes to profile "+route.Profile+", not "+s.Profile)
 	}
-	// A run naming no cluster gets a report credential, which the
-	// dispatcher, taskcred and the broker grant at the built-in unattended
-	// tier alone. A run at a Tier resource of that mode (#9769) names a
-	// cluster, or it is refused here rather than started with no credential.
-	if !user && tier != capability.TierUnattended {
+	// A run naming no cluster gets a report credential. The dispatcher mints
+	// it at any unattended-mode tier and the broker checks that mode from its
+	// tiers file, so a run at a Tier resource of that mode may name none. A
+	// script run is the exception: the worker re-verifies its credential with
+	// no tier table, so it takes one at the built-in tier alone, and a script
+	// run at a Tier resource names a cluster or is refused here.
+	if !user && tier != capability.TierUnattended && script != "" {
 		if _, ok := scopeCluster(route.Scope); !ok {
-			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a run at tier "+string(tier)+" must name a cluster; a run that names none runs only at the built-in unattended tier")
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a script run at tier "+string(tier)+" must name a cluster; a script run that names none runs only at the built-in unattended tier")
+		}
+	}
+	// A migrated run (#9880) gets no report credential, so with no cluster
+	// the dispatcher refuses it at admission. It is refused here instead,
+	// before a grant is minted or a task published that can only fail.
+	if s.Trigger.Origin == lib.TriggerOriginMigrated {
+		if _, ok := scopeCluster(route.Scope); !ok {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a migrated schedule's run must name a cluster: it gets no report credential")
 		}
 	}
 
@@ -487,7 +512,7 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		// now; if that isn't the tier recorded (their membership changed
 		// between attempts), the run is refused, never sent at the tier it
 		// held before. Nor is a run minted for one origin sent for another.
-		if user != (run.Creator != nil) {
+		if user != (run.Creator != nil) || (run.Trigger != nil && run.Trigger.Origin != s.Trigger.Origin) {
 			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the key's pending run was minted for another origin")
 		}
 		if user && (run.Tier != string(tier) || *run.Creator != *creator) {

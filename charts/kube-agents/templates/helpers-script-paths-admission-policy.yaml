@@ -20,7 +20,8 @@ applies the chart's profiles, so no identity check could tell the chart's write 
 else's. This is a content pin instead.
 
 WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named `helpers` by anyone:
-  1. every spec.scripts entry whose name is a key of `pinned` has exactly that key's path,
+  1. every spec.scripts entry whose name is a key of `pinned` (rendered from
+     kube-agents.helpersScriptPaths, the operator's pins' source too) has exactly that key's path,
      which is where a2a/Dockerfile.worker puts the script (upgrade-readiness-watch's and
      listing-none-watch's paths are reserved ahead of the image copying the script there, so no
      entry can take them elsewhere);
@@ -48,14 +49,22 @@ the policy to the chart's helpers profile.
 Rendered under kube-agents.helpersScriptPinShips, the one guard platform-agent-cr.yaml also
 sets the broker's CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES,
 CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES and CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES
-under, and operator-deployment.yaml the operator's HELPERS_PROFILE_IMAGE_REPOSITORIES: the
-broker serves those routes, and the operator renders sa-role-watch-canary, only where this
-policy ships.
+under, and operator-deployment.yaml the helpers entry's admissionPolicy in the operator's
+KUBE_AGENTS_PROFILE_PINS (kube-agents.profilePins): the broker serves those routes, and the
+operator renders sa-role-watch-canary, only where this policy ships.
 
 Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 */}}
 {{- if include "kube-agents.helpersScriptPinShips" . }}
 {{- $images := include "kube-agents.helpersProfileImageRepositories" . | fromJson }}
+{{- /* pinned, as CEL, from kube-agents.helpersScriptPaths: one entry a line, in key order. */}}
+{{- $pinned := list }}
+{{- range $name, $path := include "kube-agents.helpersScriptPaths" . | fromJson }}
+{{- if or (contains "'" $name) (contains "'" $path) }}
+{{- fail (printf "kube-agents.helpersScriptPaths: %s -> %s has a quote the policy's CEL can't hold" $name $path) }}
+{{- end }}
+{{- $pinned = append $pinned (printf "'%s': '%s'" $name $path) }}
+{{- end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -83,9 +92,7 @@ spec:
   variables:
     - name: pinned
       expression: >-
-        {'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py',
-         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py',
-         'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'}
+        {{ printf "{%s}" (join ",\n         " $pinned) }}
     - name: harnessRepository
       expression: {{ $images.harness | toJson | quote }}
     - name: personaRepository

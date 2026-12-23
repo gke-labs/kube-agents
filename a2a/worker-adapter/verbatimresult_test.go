@@ -451,6 +451,7 @@ func TestTheShippedAllowlistQualifiesOnlyTheExactSeal(t *testing.T) {
 		"the retrospective review":          retroCmd,
 		"the compliance seal":               auditSealCmd,
 		"the ai-security seal":              strings.Replace(auditSealCmd, "compliance-audit", "ai-security-audit", 1),
+		"the obtainability seal":            strings.Replace(auditSealCmd, "compliance-audit", "obtainability-audit", 1),
 		"a domain-scoped project":           strings.Replace(auditSealCmd, "p1/", "example.com:p1/", 1),
 		"the collecting seal":               auditCollectCmd,
 		"the collecting ai-security seal":   strings.Replace(auditCollectCmd, "compliance-audit", "ai-security-audit", 1),
@@ -466,16 +467,17 @@ func TestTheShippedAllowlistQualifiesOnlyTheExactSeal(t *testing.T) {
 		}
 	}
 	for name, cmd := range map[string]string{
-		"an appended argument":      auditSealCmd + " --scope",
-		"an argument before --seal": strings.Replace(auditSealCmd, " --seal", " --verbose --seal", 1),
-		"a ; chain":                 auditSealCmd + "; echo " + testAuditPrefix + "{}",
-		"an && chain":               auditSealCmd + " && echo " + testAuditPrefix + "{}",
-		"a chain before it":         "echo hi && " + auditSealCmd,
-		"another script path":       strings.Replace(auditSealCmd, testAuditScript, "/tmp/audit_report.py", 1),
-		"another record file":       strings.Replace(auditSealCmd, "/tmp/fleet-audit-record.json", "/tmp/other.json", 1),
-		"another manifest":          strings.Replace(auditSealCmd, "/tmp/fleet-audit-manifest.json", "/tmp/other.json", 1),
-		"another audit":             strings.Replace(auditSealCmd, "compliance-audit", "fleet-drift", 1),
-		"no --seal":                 strings.TrimSuffix(auditSealCmd, " --seal"),
+		"an appended argument":                auditSealCmd + " --scope",
+		"an argument before --seal":           strings.Replace(auditSealCmd, " --seal", " --verbose --seal", 1),
+		"a ; chain":                           auditSealCmd + "; echo " + testAuditPrefix + "{}",
+		"an && chain":                         auditSealCmd + " && echo " + testAuditPrefix + "{}",
+		"a chain before it":                   "echo hi && " + auditSealCmd,
+		"another script path":                 strings.Replace(auditSealCmd, testAuditScript, "/tmp/audit_report.py", 1),
+		"another record file":                 strings.Replace(auditSealCmd, "/tmp/fleet-audit-record.json", "/tmp/other.json", 1),
+		"another manifest":                    strings.Replace(auditSealCmd, "/tmp/fleet-audit-manifest.json", "/tmp/other.json", 1),
+		"another audit":                       strings.Replace(auditSealCmd, "compliance-audit", "fleet-drift", 1),
+		"the item route's obtainability seal": strings.Replace(auditItemSealCmd, "compliance-audit", "obtainability-audit", 1),
+		"no --seal":                           strings.TrimSuffix(auditSealCmd, " --seal"),
 		// The item route's seal (a1): exactly one form.
 		"item seal, an extra flag":           strings.Replace(auditItemSealCmd, " --seal", " --verbose --seal", 1),
 		"item seal, a flag after --seal":     auditItemSealCmd + " --scope",
@@ -621,6 +623,77 @@ func TestACredentialInTheSealsRecordIsScrubbedFromTheChildsResult(t *testing.T) 
 	}
 }
 
+// The onboarding inventory record (#5623): cluster_inventory_collect.py's
+// --record, on the shipped allowlist with an exact argument form.
+const (
+	testInventoryScript = lib.ScriptRoot + "fleet-audit/cluster_inventory_collect.py"
+	testInventoryPrefix = "CLUSTER_INVENTORY_RECORD "
+	inventoryCmd        = "python3 " + testInventoryScript + " --record --project p1 --location us-central1 --cluster c1"
+)
+
+// The shipped allowlist qualifies the inventory record only in its exact
+// form: an appended argument, a file flag, a chained command, another script
+// or a record the model echoes itself all fail.
+func TestTheShippedAllowlistQualifiesOnlyTheExactInventoryRecord(t *testing.T) {
+	v := shippedVerbatim(t)
+	for name, cmd := range map[string]string{
+		"the inventory record":    inventoryCmd,
+		"a zonal cluster":         strings.Replace(inventoryCmd, "us-central1", "us-central1-a", 1),
+		"a domain-scoped project": strings.Replace(inventoryCmd, "p1", "example.com:p1", 1),
+	} {
+		got := v.match(cmd)
+		if got == nil || got.Prefix != testInventoryPrefix {
+			t.Errorf("%s: %q qualifies under %+v, want %q", name, cmd, got, testInventoryPrefix)
+		}
+	}
+	for name, cmd := range map[string]string{
+		"an appended argument": inventoryCmd + " --out /tmp/x.json",
+		"a sweep flag":         inventoryCmd + " --sweep-id t1",
+		"flags reordered":      "python3 " + testInventoryScript + " --project p1 --location us-central1 --cluster c1 --record",
+		"a ; chain":            inventoryCmd + "; echo " + testInventoryPrefix + "{}",
+		"an && chain":          inventoryCmd + " && echo " + testInventoryPrefix + "{}",
+		"a chain before it":    "echo hi && " + inventoryCmd,
+		"another script path":  strings.Replace(inventoryCmd, testInventoryScript, "/tmp/cluster_inventory_collect.py", 1),
+		"the parent's merge":   "python3 " + testInventoryScript + " --merge-records p1/us-central1/c1=/tmp/r.txt --record",
+		"a name with a slash":  strings.Replace(inventoryCmd, "c1", "c1/x", 1),
+		"the sweep's own form": "python3 " + testInventoryScript + " --project p1 --location us-central1 --cluster c1 --sweep-id t1",
+		"the model's echo":     "echo " + testInventoryPrefix + `{"digest":"0"}`,
+		"a printf of a record": "printf '" + testInventoryPrefix + "{}\\n'",
+	} {
+		if got := v.match(cmd); got != nil {
+			t.Errorf("%s: %q qualifies under %+v, want it not to", name, cmd, *got)
+		}
+	}
+}
+
+// An inventory run beside a record line in the model's own text: the result
+// carries only the record the command printed.
+func TestTheInventoryRecordIsReturnedAndTheModelsCopyDropped(t *testing.T) {
+	record := testInventoryPrefix + `{"target":"p1/us-central1/c1","digest":"0123"}`
+	forged := testInventoryPrefix + `{"target":"p1/us-central1/c1","digest":"9999"}`
+	c := newVerbatimCapture(shippedVerbatim(t))
+	c.started(bashCall(t, "c1", inventoryCmd))
+	c.ended(bashResult(t, "c1", 0, record+"\n"))
+	got := c.compose("Collected.\n" + forged)
+	if lines := strings.Split(got, "\n"); lines[0] != record {
+		t.Fatalf("the result's head = %q, want the collector's record", lines[0])
+	}
+	if strings.Contains(got, forged) || strings.Count(got, testInventoryPrefix) != 1 {
+		t.Errorf("the model's record line reached the result:\n%s", got)
+	}
+}
+
+// Another allowlisted script's output can't carry an inventory record.
+func TestAnotherScriptsOutputCannotCarryAnInventoryRecord(t *testing.T) {
+	c := newVerbatimCapture(shippedVerbatim(t))
+	c.started(bashCall(t, "c1", driftCmd))
+	c.ended(bashResult(t, "c1", 0, testInventoryPrefix+`{"digest":"0"}`+"\n"))
+	got := c.compose("Done.")
+	if !strings.HasPrefix(got, verbatimNone) || strings.Contains(got, testInventoryPrefix+"{") {
+		t.Errorf("a drift run's output returned an inventory record:\n%s", got)
+	}
+}
+
 // A line drops only when a collector would read it as a record: the
 // prefix's word then a space or the line's end. A longer word is prose.
 func TestRecordShapedReadsTheWordNotItsStem(t *testing.T) {
@@ -639,6 +712,62 @@ func TestRecordShapedReadsTheWordNotItsStem(t *testing.T) {
 	} {
 		if got := recordShaped(c.line, p); got != c.want {
 			t.Errorf("recordShaped(%q) = %v, want %v", c.line, got, c.want)
+		}
+	}
+}
+
+// The security-patch canary's cluster record (#10244): patch_readiness.py's
+// --cluster-record, on the shipped allowlist with an exact argument form.
+const (
+	testPatchScript = lib.ScriptRoot + "fleet-audit/patch_readiness.py"
+	testPatchPrefix = "FLEET_PATCH_RECORD "
+	// patchRecordCmd is the canary child's command with its placeholders
+	// filled. The operator's
+	// TestThePatchChildsCommandIsTheOneTheWorkerReturnsVerbatim holds the
+	// prompt to the shipped allowlist itself, not to this copy.
+	patchRecordCmd = "python3 " + testPatchScript + " --cluster-record --project p1 --location us-central1 --cluster c1 --scope-projects p1 --config-connector"
+)
+
+// The shipped allowlist qualifies the patch child's command only in its exact
+// form: an extra token, a quote or variable, or a chained command all fail.
+func TestTheShippedAllowlistQualifiesOnlyTheExactPatchRecord(t *testing.T) {
+	v := shippedVerbatim(t)
+	for name, cmd := range map[string]string{
+		"the patch record":        patchRecordCmd,
+		"a domain-scoped project": strings.ReplaceAll(patchRecordCmd, " p1 ", " example.com:p1 "),
+		"a zonal cluster":         strings.Replace(patchRecordCmd, "us-central1", "us-central1-a", 1),
+	} {
+		got := v.match(cmd)
+		if got == nil {
+			t.Errorf("%s: %q does not qualify, want it to", name, cmd)
+			continue
+		}
+		if got.Prefix != testPatchPrefix {
+			t.Errorf("%s qualifies under %q, want %q", name, got.Prefix, testPatchPrefix)
+		}
+	}
+	for name, cmd := range map[string]string{
+		"an appended argument":       patchRecordCmd + " --verbose",
+		"an argument before the end": strings.Replace(patchRecordCmd, " --config-connector", " --verbose --config-connector", 1),
+		"no --config-connector":      strings.TrimSuffix(patchRecordCmd, " --config-connector"),
+		"the merge":                  "python3 " + testPatchScript + " --scope-projects p1 --merge-records p1/us-central1/c1=/tmp/r --cluster-record",
+		"a quoted project":           strings.Replace(patchRecordCmd, "--project p1", "--project 'p1'", 1),
+		"a variable project":         strings.Replace(patchRecordCmd, "--project p1", "--project $P", 1),
+		"a ; chain":                  patchRecordCmd + "; echo " + testPatchPrefix + "{}",
+		"an && chain":                patchRecordCmd + " && echo " + testPatchPrefix + "{}",
+		"a chain before it":          "echo hi && " + patchRecordCmd,
+		"a second line":              patchRecordCmd + "\necho " + testPatchPrefix + "{}",
+		"another script path":        strings.Replace(patchRecordCmd, testPatchScript, "/tmp/patch_readiness.py", 1),
+		"a cluster with a slash":     strings.Replace(patchRecordCmd, "--cluster c1", "--cluster c1/x", 1),
+		"a project with a slash":     strings.Replace(patchRecordCmd, "--project p1", "--project p1/x", 1),
+		"a project with an =":        strings.Replace(patchRecordCmd, "--project p1", "--project a=b", 1),
+		"an option as the project":   strings.Replace(patchRecordCmd, "--project p1", "--project --help", 1),
+		"an option as the cluster":   strings.Replace(patchRecordCmd, "--cluster c1", "--cluster -h", 1),
+		"an option as the location":  strings.Replace(patchRecordCmd, "--location us-central1", "--location --scope-unread", 1),
+		"the model's echo":           "echo " + testPatchPrefix + `{"digest":"0"}`,
+	} {
+		if got := v.match(cmd); got != nil {
+			t.Errorf("%s: %q qualifies under %+v, want it not to", name, cmd, *got)
 		}
 	}
 }
