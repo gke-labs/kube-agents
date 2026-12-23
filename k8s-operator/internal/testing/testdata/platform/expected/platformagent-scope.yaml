@@ -1807,6 +1807,7 @@ spec:
               memory: 2Gi
             requests:
               cpu: 500m
+              ephemeral-storage: 8Gi
               memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
