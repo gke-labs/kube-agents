@@ -35,7 +35,7 @@ import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from untrusted_text import strip_unsafe  # noqa: E402
+from untrusted_text import strip_unsafe, sub_folded  # noqa: E402
 
 KCC_DOMAIN_LABELS: tuple[str, str, str, str] = ("cnrm", "cloud", "google", "com")
 MIN_KCC_CRD_LABELS = 5
@@ -172,7 +172,7 @@ def sanitize_cell(value: object, limit: int = MAX_CELL_CHARS) -> str:
     """Fold untrusted cluster text to one bounded line and neutralize CLEAN_AUDIT_STOP markers."""
     raw = unicodedata.normalize("NFKC", "" if value is None else str(value))
     flat = " ".join(strip_unsafe(raw).split())
-    safe = STOP_MARKER_RE.sub(REDACTED_STOP_MARKER, flat)
+    safe = sub_folded(STOP_MARKER_RE, REDACTED_STOP_MARKER, flat)
     return safe[:limit] if limit else safe
 
 
