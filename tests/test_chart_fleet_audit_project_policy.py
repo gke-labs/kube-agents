@@ -7,9 +7,10 @@ fields, its tiers and its images. This test holds:
 - the policy and its binding render from Kubernetes 1.30 with admission policies
   on, whether or not the profile is enabled, and not otherwise;
 - its pinned image repositories follow the profile's own values;
-- the operator gets the same repositories (FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES,
-  which its pin gate on the profile's built-in rows checks the live profile
-  against) exactly where the policy ships, and operator.extraEnv can't set them;
+- the operator's pin document (KUBE_AGENTS_PROFILE_PINS, which the pin gate on
+  the profile's built-in rows checks the live profile against) carries a
+  fleet-audit-project entry always: the policy's repositories, and whether the
+  policy and the profile ship;
 - the envtest's rendered copies (k8s-operator/internal/controller/testdata/
   fleet-audit-project-policy-*.yaml) equal `helm template` of the template;
   run with FAP_POLICY_UPDATE=1 to rewrite them.
@@ -31,7 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _rendered_manifests import CHART, HELM, REPO_ROOT  # noqa: E402
 
 POLICY = "kube-agents-fleet-audit-project-shape"
-OPERATOR_REPOS_ENV = "FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES"
+PINS_ENV = "KUBE_AGENTS_PROFILE_PINS"
+PINS_KEY = "fleet-audit-project"
 GATE_SOURCE = REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_project_profile_gate.go"
 TEMPLATE = "templates/fleet-audit-project-admission-policy.yaml"
 TESTDATA = REPO_ROOT / "k8s-operator" / "internal" / "controller" / "testdata"
@@ -66,7 +68,7 @@ def _operator_env(docs: list[dict]) -> list[dict]:
     if len(deployments) != 1:
         raise AssertionError(f"want one operator Deployment, got {[d['metadata']['name'] for d in deployments]}")
     containers = deployments[0]["spec"]["template"]["spec"]["containers"]
-    return [e for c in containers for e in c.get("env") or [] if e["name"] == OPERATOR_REPOS_ENV]
+    return [e for c in containers for e in c.get("env") or [] if e["name"] == PINS_ENV]
 
 
 def _policy(*extra: str) -> dict | None:
@@ -100,46 +102,42 @@ class FleetAuditProjectPolicyTest(unittest.TestCase):
         self.assertEqual(json.loads(variables["harnessRepository"]), "mirror.example/m/a2a-worker")
         self.assertEqual(json.loads(variables["personaRepository"]), "mirror.example/m/persona-x")
 
-    def test_the_operator_gets_the_policys_repositories_exactly_where_it_ships(self) -> None:
+    def test_the_pin_document_carries_the_policys_repositories_and_where_it_ships(self) -> None:
         """The operator's pin gate checks the live profile against the same
-        repositories the policy pins, rendered from the same helper, and has
-        them only where the policy ships: unset, no row on the profile renders."""
-        for extra, ships in (
-            ((), True),
+        repositories the policy pins, rendered from the same helper. The entry
+        renders always; admissionPolicy and profileShips say whether the policy
+        and the profile ship, and a row renders only where both do."""
+        for extra, ships, enabled in (
+            ((), True, False),
             (("--set", "profiles.fleetAuditProject.enabled=true", "--set", "global.imageRegistry=mirror.example/m",
-              "--set", "profiles.fleetAuditProject.persona.image.repository=registry.example/team/persona-x"), True),
-            (("--set", "admissionPolicy.enabled=false"), False),
-            (("--kube-version", "1.29.0"), False),
-            (("--kube-version", "1.30.0"), True),
+              "--set", "profiles.fleetAuditProject.persona.image.repository=registry.example/team/persona-x"), True, True),
+            (("--set", "admissionPolicy.enabled=false"), False, False),
+            (("--kube-version", "1.29.0"), False, False),
+            (("--kube-version", "1.30.0"), True, False),
         ):
             with self.subTest(extra=extra):
                 docs = _docs(*extra)
                 env = _operator_env(docs)
+                self.assertEqual(1, len(env), env)
+                entry = json.loads(env[0]["value"])[PINS_KEY]
+                self.assertEqual({"admissionPolicy", "profileShips", "images"}, set(entry))
+                self.assertIs(ships, entry["admissionPolicy"])
+                self.assertIs(enabled, entry["profileShips"])
                 policies = [d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == POLICY]
-                self.assertEqual(1 if ships else 0, len(env), env)
                 self.assertEqual(1 if ships else 0, len(policies))
                 if ships:
                     variables = {v["name"]: v["expression"] for v in policies[0]["spec"]["variables"]}
                     self.assertEqual(
                         {"harness": json.loads(variables["harnessRepository"]), "persona": json.loads(variables["personaRepository"])},
-                        json.loads(env[0]["value"]),
+                        entry["images"],
                     )
 
-    def test_the_operators_variable_is_the_gates(self) -> None:
+    def test_the_operator_checks_this_profile_under_the_documents_key(self) -> None:
         source = GATE_SOURCE.read_text(encoding="utf-8")
-        self.assertIn(f'fleetAuditProjectImageRepositoriesEnv = "{OPERATOR_REPOS_ENV}"', source)
+        self.assertIn("profilePinChecks[fleetAuditProjectProfileName] = fleetAuditProjectPinCheck", source)
         self.assertIn(f'fleetAuditProjectPolicyName = "{POLICY}"', source)
-
-    def test_operator_extra_env_cannot_set_the_repositories(self) -> None:
-        """operator.extraEnv comes last in the operator's env and would win, so
-        an entry naming the variable fails the render, policy on or off."""
-        for policy_on in ("true", "false"):
-            with self.subTest(policy_on=policy_on):
-                result = _helm("--set", f"operator.extraEnv[0].name={OPERATOR_REPOS_ENV}",
-                               "--set", 'operator.extraEnv[0].value={"harness":"x"\\,"persona":"y"}',
-                               "--set", f"admissionPolicy.enabled={policy_on}")
-                self.assertNotEqual(0, result.returncode)
-                self.assertIn(f"operator.extraEnv sets {OPERATOR_REPOS_ENV}", result.stderr)
+        schedules = (GATE_SOURCE.parent / "platformagent_builtin_schedules.go").read_text(encoding="utf-8")
+        self.assertIn(f'fleetAuditProjectProfileName       = "{PINS_KEY}"', schedules)
 
     def test_the_envtest_copies_equal_the_render(self) -> None:
         for name, extra in COPIES.items():

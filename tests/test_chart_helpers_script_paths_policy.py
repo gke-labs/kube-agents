@@ -8,8 +8,9 @@ the repositories come from the profile's own values. This renders the chart unde
 default, registry-overridden and customized values and holds, for each, the policy's
 pins equal to the rendered helpers profile, so the chart can't refuse its own profile;
 holds the envtest's rendered copies (k8s-operator/internal/controller/testdata/
-helpers-script-paths-policy-*.yaml) equal to the render; and holds the policy to the
-admissionPolicy gate the chart's other policies share.
+helpers-script-paths-policy-*.yaml) equal to the render; holds the policy to the
+admissionPolicy gate the chart's other policies share; and holds the operator's
+KUBE_AGENTS_PROFILE_PINS (kube-agents.profilePins) to the policy's pins.
 
 Run:
   python3 -m unittest discover -s tests -p 'test_chart_helpers_script_paths_policy.py' -v
@@ -39,16 +40,19 @@ NO_HELM_ON_CI = "helm is not on PATH but CI is set: the policy would pass unread
 UPDATE_ENV = "UPDATE_HELPERS_POLICY_TESTDATA"
 POLICY = "kube-agents-helpers-script-paths"
 SWITCH = "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES"
-# The operator's copy of the repositories it checks the live profile against
-# before it renders sa-role-watch-canary (helpersImageRepositoriesEnv, #9905).
-OPERATOR_REPOS_ENV = "HELPERS_PROFILE_IMAGE_REPOSITORIES"
+# The operator's pin document (kube-agents.profilePins, profilePinsEnv): what it
+# checks a gated row's live profile against, keyed by profile name (#9905).
+OPERATOR_PINS_ENV = "KUBE_AGENTS_PROFILE_PINS"
+# The variable it replaced, which operator.extraEnv may not set either.
+OLD_OPERATOR_REPOS_ENV = "HELPERS_PROFILE_IMAGE_REPOSITORIES"
+CONTROLLER = REPO_ROOT / "k8s-operator" / "internal" / "controller"
 # The upgrade-readiness watch's switch (#5622), set under the same guard.
 UR_SWITCH = "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES"
 # The listing-none watch's switch (#5622, I-1030), set under the same guard.
 LN_SWITCH = "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES"
 SWITCHES = (SWITCH, UR_SWITCH, LN_SWITCH)
 TEMPLATE = "templates/helpers-script-paths-admission-policy.yaml"
-TESTDATA = REPO_ROOT / "k8s-operator" / "internal" / "controller" / "testdata"
+TESTDATA = CONTROLLER / "testdata"
 SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
 UR_SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
 LN_SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/listing_none_watch.py"
@@ -84,6 +88,10 @@ def variables(policy: dict) -> dict[str, str]:
     return {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
 
 
+def pinned_map(policy: dict) -> dict[str, str]:
+    return dict(re.findall(r"'([^']+)':\s*'([^']+)'", variables(policy)["pinned"]))
+
+
 def in_repository(image: str, repository: str) -> bool:
     """The policy's image check, as written in its CEL."""
     return len(image) > len(repository) and image.startswith(repository) and bool(IMAGE_SUFFIX.match(image[len(repository):]))
@@ -113,11 +121,8 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 self.assertEqual(1, len(policies), f"the chart renders no {POLICY} policy")
                 self.assertEqual(1, len(named(docs, "ValidatingAdmissionPolicyBinding", POLICY)))
                 found = variables(policies[0])
-                pinned = dict(re.findall(r"'([^']+)':\s*'([^']+)'", found["pinned"]))
-                self.assertEqual(
-                    {"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH, "listing-none-watch": LN_SCRIPT_PATH},
-                    pinned,
-                )
+                pinned = pinned_map(policies[0])
+                self.assertEqual({"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH, "listing-none-watch": LN_SCRIPT_PATH}, pinned)
                 self.assertEqual((worker, persona), (json.loads(found["harnessRepository"]), json.loads(found["personaRepository"])))
                 profile = named(docs, "AgentProfile", "helpers")
                 self.assertEqual(1, len(profile))
@@ -199,66 +204,113 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         deployments = [d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("controller-manager")]
         self.assertEqual(1, len(deployments), [d["metadata"]["name"] for d in docs if d.get("kind") == "Deployment"])
         containers = deployments[0]["spec"]["template"]["spec"]["containers"]
-        return [e for c in containers for e in c.get("env") or [] if e["name"] == OPERATOR_REPOS_ENV]
+        env = [e for c in containers for e in c.get("env") or []]
+        self.assertEqual([], [e for e in env if e["name"] == OLD_OPERATOR_REPOS_ENV])
+        return [e for e in env if e["name"] == OPERATOR_PINS_ENV]
 
-    def test_the_operator_gets_the_policys_repositories(self) -> None:
+    def operator_pins(self, docs: list) -> dict:
+        env = self.operator_env(docs)
+        self.assertEqual(1, len(env), env)
+        return json.loads(env[0]["value"])
+
+    def test_the_operator_gets_the_policys_pins(self) -> None:
         """The operator checks the live helpers profile against the same
-        repositories the policy pins, rendered from the same helper, under
-        each set of values."""
+        repositories and script paths the policy pins, rendered from the same
+        defines, under each set of values."""
         for case, (sets, worker, persona) in CASES.items():
             with self.subTest(case=case):
                 docs = rendered_chart(("profiles.helpers.enabled=true", *sets))
-                found = variables(named(docs, "ValidatingAdmissionPolicy", POLICY)[0])
-                env = self.operator_env(docs)
-                self.assertEqual(1, len(env), env)
-                self.assertEqual({"harness": worker, "persona": persona}, json.loads(env[0]["value"]))
+                policy = named(docs, "ValidatingAdmissionPolicy", POLICY)[0]
+                found = variables(policy)
+                pins = self.operator_pins(docs)
+                # The fleet-audit-project entry beside it is held by
+                # test_chart_fleet_audit_project_policy.py.
+                self.assertEqual(["fleet-audit-project", "helpers"], sorted(pins))
+                helpers = pins["helpers"]
+                self.assertEqual({"admissionPolicy", "profileShips", "images", "scriptsOnly", "tools", "scriptPaths"}, set(helpers))
+                self.assertIs(True, helpers["profileShips"])
+                self.assertEqual({"harness": worker, "persona": persona}, helpers["images"])
                 self.assertEqual(
-                    (json.loads(found["harnessRepository"]), json.loads(found["personaRepository"])),
-                    (worker, persona),
+                    {"harness": json.loads(found["harnessRepository"]), "persona": json.loads(found["personaRepository"])},
+                    helpers["images"],
                 )
+                self.assertEqual(pinned_map(policy), helpers["scriptPaths"])
+                self.assertEqual({"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH, "listing-none-watch": LN_SCRIPT_PATH}, helpers["scriptPaths"])
+                self.assertIs(True, helpers["admissionPolicy"])
+                self.assertIs(True, helpers["scriptsOnly"])
+                self.assertEqual("none", helpers["tools"])
+                # Each script the chart's profile lists under a pinned name has the pinned path.
+                profile = named(docs, "AgentProfile", "helpers")[0]
+                listed = {s["name"]: s["path"] for s in profile["spec"]["scripts"]}
+                shared = set(listed) & set(helpers["scriptPaths"])
+                self.assertIn("sa-role-watch", shared)
+                for name in shared:
+                    self.assertEqual(helpers["scriptPaths"][name], listed[name], name)
 
-    def test_the_operator_gets_the_repositories_exactly_where_the_policy_ships(self) -> None:
-        for sets, kube, ships in (
-            ((), None, True),
-            (("admissionPolicy.enabled=false",), None, False),
-            ((), "1.29.0", False),
-            ((), "1.30.0", True),
+    def test_the_operator_gets_the_pins_wherever_the_profile_ships(self) -> None:
+        """The document and its helpers entry render always: admissionPolicy true
+        exactly where the policy ships, and profileShips exactly where the chart
+        ships the helpers profile. The policy can pin a hand-made helpers profile
+        with the chart's off, so the entry is there for it too."""
+        for sets, kube, entry, ships in (
+            (("profiles.helpers.enabled=true",), None, True, True),
+            (("profiles.helpers.enabled=true", "admissionPolicy.enabled=false"), None, True, False),
+            (("profiles.helpers.enabled=true",), "1.29.0", True, False),
+            (("profiles.helpers.enabled=true",), "1.30.0", True, True),
+            (("profiles.helpers.enabled=false",), None, False, True),
+            (("profiles.helpers.enabled=false", "admissionPolicy.enabled=false"), None, False, False),
+            ((), None, False, True),
         ):
             with self.subTest(sets=sets, kube=kube):
                 out = self.render(*sets, kube=kube)
                 self.assertEqual(0, out.returncode, out.stderr)
                 docs = [d for d in yaml.safe_load_all(out.stdout) if isinstance(d, dict)]
-                self.assertEqual(1 if ships else 0, len(self.operator_env(docs)))
+                pins = self.operator_pins(docs)
                 self.assertEqual(1 if ships else 0, len(named(docs, "ValidatingAdmissionPolicy", POLICY)))
+                self.assertEqual(1 if entry else 0, len(named(docs, "AgentProfile", "helpers")))
+                # The fleet-audit-project entry beside it is held by
+                # test_chart_fleet_audit_project_policy.py.
+                self.assertEqual(["fleet-audit-project", "helpers"], sorted(pins))
+                self.assertIs(ships, pins["helpers"]["admissionPolicy"])
+                self.assertIs(entry, pins["helpers"]["profileShips"])
 
-    def test_the_operator_path_is_the_policys_pin(self) -> None:
-        """The operator's own path constant, which it checks the live profile's
-        entry against, is the path the policy pins."""
-        source = (REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_sa_role_watch.go").read_text()
-        found = re.findall(r'^\s*saRoleWatchScriptPath\s*=\s*"([^"]+)"', source, re.M)
-        self.assertEqual([SCRIPT_PATH], found)
-        self.assertEqual([OPERATOR_REPOS_ENV], re.findall(r'^\s*helpersImageRepositoriesEnv\s*=\s*"([^"]+)"', source, re.M))
+    def test_the_operator_reads_the_charts_variable(self) -> None:
+        """The operator takes the pins, script paths included, from the
+        variable the chart sets, and holds no copy of the paths."""
+        source = "\n".join(f.read_text() for f in sorted(CONTROLLER.glob("*.go")) if not f.name.endswith("_test.go"))
+        for path in (SCRIPT_PATH, UR_SCRIPT_PATH, LN_SCRIPT_PATH):
+            self.assertNotIn(f'"{path}"', source)
+            self.assertNotIn(f"`{path}`", source)
+        self.assertEqual([OPERATOR_PINS_ENV], re.findall(r'^\s*profilePinsEnv\s*=\s*"([^"]+)"', source, re.M))
 
-    def test_operator_extra_env_cannot_set_the_repositories(self) -> None:
+    def test_the_helpers_script_paths_are_one_define(self) -> None:
+        """The chart writes the pinned paths in kube-agents.helpersScriptPaths
+        alone: the policy and the profile render them from it."""
+        templates = REPO_ROOT / CHART / "templates"
+        for path in (SCRIPT_PATH, UR_SCRIPT_PATH, LN_SCRIPT_PATH):
+            holders = sorted(f.name for f in templates.iterdir() if f.is_file() and path in f.read_text())
+            self.assertEqual(["_helpers.tpl"], holders, path)
+
+    def test_operator_extra_env_cannot_set_the_pins(self) -> None:
         """operator.extraEnv comes last in the operator's env, so an entry
-        there would override the chart's repositories: the render fails
-        instead, whether or not the policy ships."""
-        for policy_on in ("true", "false"):
-            with self.subTest(policy_on=policy_on):
-                out = self.render(
-                    f"operator.extraEnv[0].name={OPERATOR_REPOS_ENV}",
-                    'operator.extraEnv[0].value={"harness":"x"\\,"persona":"y"}',
-                    f"admissionPolicy.enabled={policy_on}",
-                )
-                self.assertNotEqual(0, out.returncode)
-                self.assertIn(f"operator.extraEnv sets {OPERATOR_REPOS_ENV}", out.stderr)
+        there would override the chart's pins: the render fails instead,
+        whether or not the policy ships, for the variable and the one it
+        replaced."""
+        for name in (OPERATOR_PINS_ENV, OLD_OPERATOR_REPOS_ENV):
+            for policy_on in ("true", "false"):
+                with self.subTest(name=name, policy_on=policy_on):
+                    out = self.render(
+                        f"operator.extraEnv[0].name={name}",
+                        'operator.extraEnv[0].value={"harness":"x"\\,"persona":"y"}',
+                        f"admissionPolicy.enabled={policy_on}",
+                    )
+                    self.assertNotEqual(0, out.returncode)
+                    self.assertIn(f"operator.extraEnv sets {name}", out.stderr)
         # Another extraEnv entry still renders, with the chart's value.
-        out = self.render("operator.extraEnv[0].name=SOMETHING_ELSE", "operator.extraEnv[0].value=1")
+        out = self.render("operator.extraEnv[0].name=SOMETHING_ELSE", "operator.extraEnv[0].value=1", "profiles.helpers.enabled=true")
         self.assertEqual(0, out.returncode, out.stderr)
         docs = [d for d in yaml.safe_load_all(out.stdout) if isinstance(d, dict)]
-        self.assertEqual(
-            {"harness": DEFAULT_WORKER, "persona": DEFAULT_PERSONA}, json.loads(self.operator_env(docs)[0]["value"])
-        )
+        self.assertEqual({"harness": DEFAULT_WORKER, "persona": DEFAULT_PERSONA}, self.operator_pins(docs)["helpers"]["images"])
 
     def test_deployment_env_cannot_set_the_switch(self) -> None:
         for name in SWITCHES:
@@ -275,7 +327,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         callers = sorted(
             f.name for f in templates.iterdir() if f.is_file() and 'include "kube-agents.helpersScriptPinShips"' in f.read_text()
         )
-        self.assertEqual(["helpers-script-paths-admission-policy.yaml", "operator-deployment.yaml", "platform-agent-cr.yaml"], callers)
+        self.assertEqual(["_helpers.tpl", "helpers-script-paths-admission-policy.yaml", "platform-agent-cr.yaml"], callers)
         for name in SWITCHES:
             setters = sorted(f.name for f in templates.iterdir() if f.is_file() and f'"{name}"' in f.read_text())
             self.assertEqual(["platform-agent-cr.yaml"], setters, name)

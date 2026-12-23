@@ -41,7 +41,7 @@ the profile the chart renders to the policy: the envtest builds its own.
 
 Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 */}}
-{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+{{- if include "kube-agents.fleetAuditProjectPolicyShips" . }}
 {{- $images := include "kube-agents.fleetAuditProjectProfileImageRepositories" . | fromJson }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy

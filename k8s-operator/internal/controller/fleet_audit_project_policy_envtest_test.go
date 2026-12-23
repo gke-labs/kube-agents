@@ -347,10 +347,10 @@ func fapRefusedShapes(harnessRepo, personaRepo string) []fapRefusedShape {
 		}},
 	}
 	for _, image := range []string{harnessRepo, harnessRepo + "-evil:1", "registry.example/elsewhere:1", harnessRepo + ":1/x"} {
-		out = append(out, fapRefusedShape{"harness image " + image, fapHarnessRefusal, "harness image:", func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Image = image }})
+		out = append(out, fapRefusedShape{"harness image " + image, fapHarnessRefusal, "images.harness:", func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Image = image }})
 	}
 	for _, image := range []string{personaRepo, personaRepo + "-evil:1", "registry.example/elsewhere:1"} {
-		out = append(out, fapRefusedShape{"persona image " + image, fapPersonaRefusal, "persona image:", func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = image }})
+		out = append(out, fapRefusedShape{"persona image " + image, fapPersonaRefusal, "images.persona:", func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = image }})
 	}
 	return out
 }

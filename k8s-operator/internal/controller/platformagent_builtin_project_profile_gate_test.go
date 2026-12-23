@@ -19,11 +19,12 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/go-logr/logr/funcr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,14 +33,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
 // The chart's default fleet-audit-project repositories (charts/kube-agents/templates/profiles.yaml,
-// kube-agents.fleetAuditProjectProfileDefaults), as FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES
-// carries them.
+// kube-agents.fleetAuditProjectProfileDefaults), as the fleet-audit-project entry of the pin
+// document carries them.
 const (
 	fapTestWorkerRepo  = "ghcr.io/gke-labs/kube-agents/a2a-worker"
 	fapTestPersonaRepo = "ghcr.io/gke-labs/kube-agents/persona-fleet-audit-project"
@@ -47,7 +47,13 @@ const (
 
 func withFleetAuditProjectImageRepositories(t *testing.T) {
 	t.Helper()
-	t.Setenv(fleetAuditProjectImageRepositoriesEnv, `{"harness":"`+fapTestWorkerRepo+`","persona":"`+fapTestPersonaRepo+`"}`)
+	t.Setenv(profilePinsEnv, `{"helpers":`+testHelpersPins(true)+`,"fleet-audit-project":`+testFleetAuditProjectPins(true, true)+`}`)
+}
+
+// testFleetAuditProjectPins is the fleet-audit-project entry of the pin document, as the chart
+// writes it, with the policy and the profile shipping or not.
+func testFleetAuditProjectPins(admissionPolicy, profileShips bool) string {
+	return fmt.Sprintf(`{"admissionPolicy":%t,"profileShips":%t,"images":{"harness":%q,"persona":%q}}`, admissionPolicy, profileShips, fapTestWorkerRepo, fapTestPersonaRepo)
 }
 
 // passingFleetAuditProjectProfile is the profile as the chart renders it, which passes every pin.
@@ -89,20 +95,24 @@ func ownedGCECanarySchedule(t *testing.T, agent *agentv1alpha1.PlatformAgent) *a
 	return sched
 }
 
-// The row carries the gate, and it is the only row on the profile and the only one that does.
+// The row carries the pin gate, as every row on the profile must; the profile has its pin
+// check and the row its project requirement; and the row is on the retired list, so a later
+// release that drops it still withdraws it.
 func TestTheGCECanaryIsTheGatedProjectRow(t *testing.T) {
 	agent := saRoleWatchTestAgent()
 	for _, row := range builtinSchedules(agent) {
-		onProfile := row.Spec.ProfileRef.Name == fleetAuditProjectProfileName
-		if row.ProjectProfileGate != onProfile {
-			t.Errorf("%s: ProjectProfileGate %v, on the fleet-audit-project profile %v; every row there, and none elsewhere, is gated", row.Name, row.ProjectProfileGate, onProfile)
-		}
-		if row.ProjectProfileGate != (row.Name == gceComputeFleetAuditCanaryName) {
-			t.Errorf("%s: ProjectProfileGate %v", row.Name, row.ProjectProfileGate)
+		if row.Spec.ProfileRef.Name == fleetAuditProjectProfileName && !row.PinGate {
+			t.Errorf("%s runs the fleet-audit-project profile without the pin gate", row.Name)
 		}
 	}
-	if len(fleetAuditProjectGatedRows) != 1 || fleetAuditProjectGatedRows[0] != gceComputeFleetAuditCanaryName {
-		t.Fatalf("fleetAuditProjectGatedRows %v", fleetAuditProjectGatedRows)
+	if _, ok := profilePinChecks[fleetAuditProjectProfileName]; !ok {
+		t.Fatal("no pin check for the fleet-audit-project profile")
+	}
+	if _, ok := pinRowRequirements[gceComputeFleetAuditCanaryName]; !ok {
+		t.Fatal("no project requirement for the gce canary")
+	}
+	if !slices.Contains(pinGateRetiredRows, gceComputeFleetAuditCanaryName) {
+		t.Fatal("the gce canary isn't on pinGateRetiredRows")
 	}
 }
 
@@ -148,8 +158,8 @@ func TestTheGCECanaryIsWithheldOnEachFailedPin(t *testing.T) {
 				t.Fatal("the row was rendered on a profile that fails a pin")
 			}
 			if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, c.pin) ||
-				!strings.Contains(cond.Message, gceComputeFleetAuditCanaryName) || !strings.Contains(cond.Message, fleetAuditProjectPolicyName) {
-				t.Fatalf("condition %+v, want %s naming the row, the policy and %s", cond, builtinSchedulesReasonWithheld, c.pin)
+				!strings.Contains(cond.Message, gceComputeFleetAuditCanaryName) || !strings.Contains(cond.Message, fleetAuditProjectProfileName) {
+				t.Fatalf("condition %+v, want %s naming the row, the profile and %s", cond, builtinSchedulesReasonWithheld, c.pin)
 			}
 		})
 	}
@@ -169,73 +179,44 @@ func TestTheGCECanaryIsWithheldOnEachFailedPin(t *testing.T) {
 	}
 }
 
-// Without the repositories the row is withheld; unset, as on an install without the policy,
-// silently, and a value the chart wouldn't write is named.
-func TestTheGCECanaryIsWithheldWithoutImageRepositories(t *testing.T) {
-	for name, value := range map[string]string{
-		"unset":      "",
-		"not json":   fapTestWorkerRepo,
-		"no persona": `{"harness":"` + fapTestWorkerRepo + `"}`,
+// The pin document decides too: unset (an operator ahead of its chart) withholds the row
+// silently; a document without the profile's entry, an entry the chart wouldn't write, or one
+// saying the chart ships no policy or no profile withholds it with the reason.
+func TestTheGCECanaryIsWithheldWithoutAUsablePinEntry(t *testing.T) {
+	for _, c := range []struct {
+		name, doc, want string
+	}{
+		{name: "document unset"},
+		{name: "no entry", doc: `{"helpers":` + testHelpersPins(true) + `}`, want: "no pins configured for profile fleet-audit-project"},
+		{name: "no persona", doc: `{"fleet-audit-project":{"admissionPolicy":true,"profileShips":true,"images":{"harness":"` + fapTestWorkerRepo + `"}}}`, want: "malformed"},
+		{name: "not an object", doc: `{"fleet-audit-project":"` + fapTestWorkerRepo + `"}`, want: "malformed"},
+		{name: "no policy", doc: `{"fleet-audit-project":` + testFleetAuditProjectPins(false, true) + `}`, want: "no-admission-policy"},
+		{name: "profile not shipped", doc: `{"fleet-audit-project":` + testFleetAuditProjectPins(true, false) + `}`, want: "profile-not-shipped"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(fleetAuditProjectImageRepositoriesEnv, value)
-			if value == "" {
-				os.Unsetenv(fleetAuditProjectImageRepositoriesEnv)
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv(profilePinsEnv, c.doc)
+			if c.doc == "" {
+				os.Unsetenv(profilePinsEnv)
 			}
-			// The helpers variable doesn't stand in for this one.
-			withHelpersImageRepositories(t)
 			agent := saRoleWatchTestAgent()
-			c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingFleetAuditProjectProfile(agent.Namespace)).Build()
-			cond, _, err := saRoleWatchReconciler(c, gceCanaryOnly).reconcileBuiltinSchedules(context.Background(), agent)
+			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingFleetAuditProjectProfile(agent.Namespace)).Build()
+			cond, _, err := saRoleWatchReconciler(cl, gceCanaryOnly).reconcileBuiltinSchedules(context.Background(), agent)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if scheduleIn(t, c, agent.Namespace, gceComputeFleetAuditCanaryName) != nil {
-				t.Fatal("the row was rendered with no repositories to check against")
+			if scheduleIn(t, cl, agent.Namespace, gceComputeFleetAuditCanaryName) != nil {
+				t.Fatal("the row was rendered without a usable pin entry")
 			}
-			if value == "" {
+			if c.want == "" {
 				if cond != nil {
-					t.Fatalf("condition %+v with the variable unset, want none", cond)
+					t.Fatalf("condition %+v with the document unset, want none", cond)
 				}
 				return
 			}
-			if cond == nil || !strings.Contains(cond.Message, fleetAuditProjectImageRepositoriesEnv) {
-				t.Fatalf("condition %+v, want one naming %s", cond, fleetAuditProjectImageRepositoriesEnv)
+			if cond == nil || !strings.Contains(cond.Message, c.want) {
+				t.Fatalf("condition %+v, want one naming %q", cond, c.want)
 			}
 		})
-	}
-}
-
-// Without the policy, the operator says so in its log once per process, and only where the
-// profile is installed.
-func TestTheProjectRowWithoutThePolicyIsLoggedOnce(t *testing.T) {
-	os.Unsetenv(fleetAuditProjectImageRepositoriesEnv)
-	t.Setenv(fleetAuditProjectImageRepositoriesEnv, "")
-	for _, installed := range []bool{true, false} {
-		agent := saRoleWatchTestAgent()
-		objs := []client.Object{agent}
-		if installed {
-			objs = append(objs, passingFleetAuditProjectProfile(agent.Namespace))
-		}
-		c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
-		r := saRoleWatchReconciler(c, gceCanaryOnly)
-		var lines []string
-		ctx := logf.IntoContext(context.Background(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
-		for i := 0; i < 3; i++ {
-			r.withdrawGatedBuiltinRows(ctx, agent, gatedBuiltinRowNames()...)
-			if _, _, err := r.reconcileBuiltinSchedules(ctx, agent); err != nil {
-				t.Fatal(err)
-			}
-		}
-		n := 0
-		for _, l := range lines {
-			if strings.Contains(l, fleetAuditProjectNoPolicyLogMsg) {
-				n++
-			}
-		}
-		if want := map[bool]int{true: 1, false: 0}[installed]; n != want {
-			t.Errorf("installed %v: logged %d times, want %d", installed, n, want)
-		}
 	}
 }
 
@@ -287,7 +268,7 @@ func TestTheGCECanaryIsWithheldWhenTheProfileCannotBeRead(t *testing.T) {
 			return cl.Get(ctx, key, obj, opts...)
 		}}).Build()
 	r := saRoleWatchReconciler(c, gceCanaryOnly)
-	reason, render := r.fleetAuditProjectVerdict(context.Background(), agent, gceCanaryOnly(agent)[0])
+	reason, render := r.pinGateVerdict(context.Background(), agent, gceCanaryOnly(agent)[0])
 	if render || !strings.Contains(reason, "could not be read") {
 		t.Fatalf("verdict %v %q, want withheld naming the read", render, reason)
 	}
@@ -321,31 +302,10 @@ func TestTheGCECanaryIsWithheldWithNoReadableProfile(t *testing.T) {
 				}}).Build()
 			r := saRoleWatchReconciler(cl, gceCanaryOnly)
 			r.agentProfilesUnreadable = c.unread
-			if _, render := r.fleetAuditProjectVerdict(context.Background(), agent, gceCanaryOnly(agent)[0]); render {
+			if _, render := r.pinGateVerdict(context.Background(), agent, gceCanaryOnly(agent)[0]); render {
 				t.Fatalf("%s: the gate rendered the row", c.name)
 			}
 		})
-	}
-}
-
-// A row that sets the gate but isn't one of the profile's own is withheld with the reason, not
-// checked against this profile's pins.
-func TestAnotherRowSettingTheProjectGateIsWithheld(t *testing.T) {
-	withFleetAuditProjectImageRepositories(t)
-	agent := saRoleWatchTestAgent()
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingFleetAuditProjectProfile(agent.Namespace)).Build()
-	r := saRoleWatchReconciler(c, gceCanaryOnly)
-	row := gceCanaryOnly(agent)[0]
-	for name, mutate := range map[string]func(*builtinSchedule){
-		"another name":    func(b *builtinSchedule) { b.Name = "other-canary" },
-		"another profile": func(b *builtinSchedule) { b.Spec.ProfileRef.Name = "fleet-audit" },
-	} {
-		b := row
-		b.Spec.ProfileRef = row.Spec.ProfileRef
-		mutate(&b)
-		if reason, render := r.gatedRowVerdict(context.Background(), agent, b); render || !strings.Contains(reason, "pin gate") {
-			t.Errorf("%s: verdict %v %q, want withheld with the reason", name, render, reason)
-		}
 	}
 }
 
@@ -356,10 +316,11 @@ func TestARenderedGCECanaryIsDeletedWhenAPinFails(t *testing.T) {
 	agent := saRoleWatchTestAgent()
 	profile := passingFleetAuditProjectProfile(agent.Namespace)
 	profile.Spec.Delegates = true
+	// sa-role-watch on a passing helpers profile, which the same withdrawal judges and keeps.
 	other := ownedSARoleWatchSchedule(t, agent)
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile, ownedGCECanarySchedule(t, agent), other).Build()
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile, passingHelpersProfile(agent.Namespace), ownedGCECanarySchedule(t, agent), other).Build()
 	r := saRoleWatchReconciler(c, builtinSchedules)
-	if d := r.withdrawGatedBuiltinRows(context.Background(), agent, fleetAuditProjectGatedRows...); d != 0 {
+	if d := r.withdrawPinGateRows(context.Background(), agent); d != 0 {
 		t.Fatalf("requeue %s, want none", d)
 	}
 	if scheduleIn(t, c, agent.Namespace, gceComputeFleetAuditCanaryName) != nil {
@@ -367,49 +328,5 @@ func TestARenderedGCECanaryIsDeletedWhenAPinFails(t *testing.T) {
 	}
 	if scheduleIn(t, c, agent.Namespace, saRoleWatchCanaryName) == nil {
 		t.Fatal("withdrawing the project row deleted another schedule")
-	}
-}
-
-// Two gated rows that can't be withdrawn in one pass write one condition naming both, and the
-// next pass, failing the same way, writes nothing: no status write loop between them.
-func TestTwoFailedWithdrawalsWriteOneCondition(t *testing.T) {
-	withFleetAuditProjectImageRepositories(t)
-	withHelpersImageRepositories(t)
-	agent := saRoleWatchTestAgent()
-	writes := 0
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).
-		WithObjects(agent, failingHelpersProfile(agent.Namespace), func() *agentv1alpha1.AgentProfile {
-			p := passingFleetAuditProjectProfile(agent.Namespace)
-			p.Spec.Delegates = true
-			return p
-		}(), ownedSARoleWatchSchedule(t, agent), ownedGCECanarySchedule(t, agent)).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				return apierrors.NewInternalError(errors.New("delete refused"))
-			},
-			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-				writes++
-				return cl.SubResource(sub).Update(ctx, obj, opts...)
-			},
-		}).Build()
-	r := saRoleWatchReconciler(c, builtinSchedules)
-	for pass := 1; pass <= 2; pass++ {
-		var stored agentv1alpha1.PlatformAgent
-		if err := c.Get(context.Background(), client.ObjectKeyFromObject(agent), &stored); err != nil {
-			t.Fatal(err)
-		}
-		if d := r.withdrawGatedBuiltinRows(context.Background(), &stored, gatedBuiltinRowNames()...); d != saRoleWatchWithdrawRequeue {
-			t.Fatalf("pass %d: requeue %s, want %s", pass, d, saRoleWatchWithdrawRequeue)
-		}
-		if pass == 1 {
-			cond := meta.FindStatusCondition(stored.Status.Conditions, builtinSchedulesConditionType)
-			if cond == nil || !strings.Contains(cond.Message, saRoleWatchCanaryName) || !strings.Contains(cond.Message, gceComputeFleetAuditCanaryName) {
-				t.Fatalf("condition %+v, want one naming both rows", cond)
-			}
-		}
-	}
-	if writes != 1 {
-		t.Fatalf("%d status writes over two passes, want 1", writes)
 	}
 }

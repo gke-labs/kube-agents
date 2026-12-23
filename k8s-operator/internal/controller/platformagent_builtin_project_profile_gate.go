@@ -17,60 +17,80 @@ limitations under the License.
 package controller
 
 import (
-	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
-
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The pin gate on the fleet-audit-project profile's rows (#10241), the sa-role-watch gate's
-// pattern (platformagent_builtin_sa_role_watch.go) for a project-shaped profile.
+// The fleet-audit-project profile's pins (#10241), checked by the generic pin gate
+// (platformagent_builtin_pin_gate.go) for each row that sets PinGate and runs the profile.
 //
 // A built-in schedule's run of fleet-audit-project gets a project target, a credential that
 // reaches one Google Cloud project, read-only (#10275). The mint checks the profile's name and
 // shape and that the run is a built-in's, not who wrote the profile or which images it runs. The
 // chart's kube-agents-fleet-audit-project-shape admission policy pins the profile to the chart's
-// shape and images, but only on a create or update, and only where it ships: a profile written
-// before the policy existed, or on an install without admission policies (off, Kubernetes before
-// 1.30, a kustomize install), is never checked. So a row on the profile renders only while the
-// live profile matches the same pins (fleetAuditProjectPinFailures), read on every pass, and only
-// in the release's own namespace, the one the policy matches. A row withheld is deleted, first in
-// every pass (withdrawGatedBuiltinRows), as sa-role-watch-canary is.
+// shape and images, but only on a create or update, and only where it ships. So the gate re-checks
+// the live profile against the same pins on every pass: the chart's pin document carries the
+// profile's entry (kube-agents.profilePins: whether the policy renders, whether the chart ships
+// the profile, and the two image repositories the policy pins), and the shape pins below are the
+// policy's rules, which take no value from the chart.
 
 const (
-	// fleetAuditProjectImageRepositoriesEnv is the fleet-audit-project profile's harness and
-	// persona image repositories, as the admission policy pins them: JSON {"harness": ...,
-	// "persona": ...}. The chart sets it on the operator from
-	// kube-agents.fleetAuditProjectProfileImageRepositories, the helper the policy renders its
-	// repositories from, and under the guard the policy ships under. Unset, no row on the
-	// profile renders: there is no compiled default, so the operator can't pin repositories the
-	// policy doesn't.
-	fleetAuditProjectImageRepositoriesEnv = "FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES"
-	// fleetAuditProjectPolicyName is the admission policy whose pins the gate mirrors.
+	// fleetAuditProjectPolicyName is the admission policy whose pins the check mirrors.
 	fleetAuditProjectPolicyName = "kube-agents-fleet-audit-project-shape"
 	// fleetAuditProjectDryRunParameter is the profile's one optional parameter.
 	fleetAuditProjectDryRunParameter = "dry_run"
 )
 
-// fleetAuditProjectGatedRows are the rows that set ProjectProfileGate, by name: the ones
-// withdrawGatedBuiltinRows looks for at the top of every pass, whether or not the table still
-// holds them.
-var fleetAuditProjectGatedRows = []string{gceComputeFleetAuditCanaryName}
-
 // fleetAuditProjectTiers are the tiers the policy admits on the profile (the design's row 10).
 var fleetAuditProjectTiers = []string{"read", "unattended"}
 
-// fleetAuditProjectImageRepositories reads fleetAuditProjectImageRepositoriesEnv, as
-// helpersImageRepositories reads its own.
-func fleetAuditProjectImageRepositories() (harness, persona string, set, ok bool) {
-	return imageRepositoriesFromEnv(fleetAuditProjectImageRepositoriesEnv)
+func init() {
+	profilePinChecks[fleetAuditProjectProfileName] = fleetAuditProjectPinCheck
+	pinRowRequirements[gceComputeFleetAuditCanaryName] = func(row builtinSchedule) string {
+		if row.Spec.Parameters[builtinProjectParameter] == "" {
+			return "the PlatformAgent sets no management project (spec.harness.projectId), which a scheduled run's project target needs"
+		}
+		return ""
+	}
+}
+
+// fleetAuditProjectPins is the fleet-audit-project profile's entry in the pin document, as the
+// chart writes it.
+type fleetAuditProjectPins struct {
+	// AdmissionPolicy is whether the chart renders kube-agents-fleet-audit-project-shape.
+	AdmissionPolicy *bool `json:"admissionPolicy"`
+	// ProfileShips is whether the chart ships the profile.
+	ProfileShips *bool `json:"profileShips"`
+	Images       struct {
+		Harness string `json:"harness"`
+		Persona string `json:"persona"`
+	} `json:"images"`
+}
+
+// fleetAuditProjectPinCheck is the profile's entry in profilePinChecks: each pin the profile
+// fails for row, named. A row renders only where the chart ships both the profile and its
+// admission policy, so the policy holds the profile between passes too, and the profile passes
+// every one of the policy's pins (fleetAuditProjectPinFailures).
+func fleetAuditProjectPinCheck(entry json.RawMessage, profile *agentv1alpha1.AgentProfile, _ builtinSchedule) ([]string, error) {
+	var pins fleetAuditProjectPins
+	if err := json.Unmarshal(entry, &pins); err != nil {
+		return nil, err
+	}
+	if pins.AdmissionPolicy == nil || pins.ProfileShips == nil || pins.Images.Harness == "" || pins.Images.Persona == "" {
+		return nil, fmt.Errorf("not the {admissionPolicy, profileShips, images: {harness, persona}} the chart writes")
+	}
+	var failed []string
+	if !*pins.ProfileShips {
+		failed = append(failed, "profile-not-shipped: the chart doesn't ship the "+fleetAuditProjectProfileName+" profile, so this one isn't the chart's")
+	}
+	if !*pins.AdmissionPolicy {
+		failed = append(failed, "no-admission-policy: the "+fleetAuditProjectPolicyName+" admission policy doesn't render on this install")
+	}
+	return append(failed, fleetAuditProjectPinFailures(profile, pins.Images.Harness, pins.Images.Persona)...), nil
 }
 
 // fleetAuditProjectPinFailures is each of the admission policy's pins the profile fails, named,
@@ -83,7 +103,7 @@ func fleetAuditProjectPinFailures(profile *agentv1alpha1.AgentProfile, harnessRe
 	if !fleetAuditProjectParametersPinned(spec.Parameters) {
 		names := make([]string, 0, len(spec.Parameters))
 		for _, p := range spec.Parameters {
-			n := truncateForCondition(p.Name, saRoleWatchValueCap)
+			n := truncateForCondition(p.Name, pinValueCap)
 			if p.Required {
 				n += " (required)"
 			}
@@ -95,7 +115,7 @@ func fleetAuditProjectPinFailures(profile *agentv1alpha1.AgentProfile, harnessRe
 		failed = append(failed, "clusterRef: the profile is pinned to a cluster")
 	}
 	if spec.TargetShape != "" {
-		failed = append(failed, fmt.Sprintf("targetShape: %q is set", truncateForCondition(spec.TargetShape, saRoleWatchValueCap)))
+		failed = append(failed, fmt.Sprintf("targetShape: %q is set", truncateForCondition(spec.TargetShape, pinValueCap)))
 	}
 	if spec.YieldToPinned {
 		failed = append(failed, "yieldToPinned: spec.yieldToPinned is true")
@@ -119,18 +139,18 @@ func fleetAuditProjectPinFailures(profile *agentv1alpha1.AgentProfile, harnessRe
 		failed = append(failed, fmt.Sprintf("bus: spec.bus names %d topics, and must name none", n))
 	}
 	if spec.Identity.ServiceAccountName != "" {
-		failed = append(failed, fmt.Sprintf("identity: spec.identity.serviceAccountName is %q, and must be empty", truncateForCondition(spec.Identity.ServiceAccountName, saRoleWatchValueCap)))
+		failed = append(failed, fmt.Sprintf("identity: spec.identity.serviceAccountName is %q, and must be empty", truncateForCondition(spec.Identity.ServiceAccountName, pinValueCap)))
 	}
 	for _, tier := range spec.AllowedTiers {
 		if !slices.Contains(fleetAuditProjectTiers, tier) {
-			failed = append(failed, fmt.Sprintf("allowedTiers: %q isn't read or unattended", truncateForCondition(tier, saRoleWatchValueCap)))
+			failed = append(failed, fmt.Sprintf("allowedTiers: %q isn't read or unattended", truncateForCondition(tier, pinValueCap)))
 		}
 	}
 	if !helpersImageInRepository(spec.Harness.Image, harnessRepo) {
-		failed = append(failed, fmt.Sprintf("harness image: %q isn't in the repository %q", truncateForCondition(spec.Harness.Image, saRoleWatchValueCap), harnessRepo))
+		failed = append(failed, fmt.Sprintf("images.harness: %q isn't in the repository %q", truncateForCondition(spec.Harness.Image, pinValueCap), harnessRepo))
 	}
 	if !helpersImageInRepository(spec.Persona.Image, personaRepo) {
-		failed = append(failed, fmt.Sprintf("persona image: %q isn't in the repository %q", truncateForCondition(spec.Persona.Image, saRoleWatchValueCap), personaRepo))
+		failed = append(failed, fmt.Sprintf("images.persona: %q isn't in the repository %q", truncateForCondition(spec.Persona.Image, pinValueCap), personaRepo))
 	}
 	return failed
 }
@@ -154,79 +174,4 @@ func fleetAuditProjectParametersPinned(params []agentv1alpha1.AgentProfileParame
 		}
 	}
 	return project && dryRun
-}
-
-// fleetAuditProjectNoPolicyLogMsg is the line logged once per operator process while
-// fleetAuditProjectImageRepositoriesEnv is unset: the chart renders it only where it ships the
-// admission policy.
-const fleetAuditProjectNoPolicyLogMsg = "the " + fleetAuditProjectProfileName + " profile's built-in rows withheld: no admission policy (" + fleetAuditProjectImageRepositoriesEnv + " unset)"
-
-// fleetAuditProjectNoPolicyNoted logs fleetAuditProjectNoPolicyLogMsg once per operator process,
-// and only where the profile is installed, as saRoleWatchNoPolicyNoted does.
-func (r *PlatformAgentReconciler) fleetAuditProjectNoPolicyNoted(ctx context.Context, namespace string) {
-	if r.fleetAuditProjectNoPolicyLogged.Load() || r.agentProfilesUnreadable {
-		return
-	}
-	var profile agentv1alpha1.AgentProfile
-	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: fleetAuditProjectProfileName}, &profile); err != nil || profile.DeletionTimestamp != nil {
-		return
-	}
-	if r.fleetAuditProjectNoPolicyLogged.CompareAndSwap(false, true) {
-		logf.FromContext(ctx).Info(fleetAuditProjectNoPolicyLogMsg)
-	}
-}
-
-// fleetAuditProjectVerdict decides whether a row on the fleet-audit-project profile renders:
-// render, or the reason not to (empty to withhold it silently). It renders only when all hold,
-// each as saRoleWatchVerdict has it:
-//   - the row is one of fleetAuditProjectGatedRows, sets ProjectProfileGate, and runs the
-//     fleet-audit-project profile. Anything else is withheld with the reason, rather than
-//     checked against pins that are not its profile's;
-//   - the agent is in the release's own namespace (r.OperatorNamespace), the one namespace where
-//     the policy holds a profile of that name. Withheld silently anywhere else;
-//   - the operator has the image repositories (fleetAuditProjectImageRepositoriesEnv). Unset, as
-//     on an install without the admission policy, withholds it with no condition and one log
-//     line per operator process where the profile is installed; set to something the chart
-//     wouldn't write withholds it with the reason;
-//   - its profile is installed (absent, being deleted, or no CRD: silent), and reads (any other
-//     error: the reason). A role that cannot read AgentProfiles withholds it silently;
-//   - the row names a project: the PlatformAgent's management project, which a scheduled run's
-//     project target is admitted for. Without one the run would be refused every time; withheld
-//     with the reason, so the condition says what to set;
-//   - the profile passes every pin (fleetAuditProjectPinFailures).
-func (r *PlatformAgentReconciler) fleetAuditProjectVerdict(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule) (reason string, render bool) {
-	if !slices.Contains(fleetAuditProjectGatedRows, row.Name) || !row.ProjectProfileGate || row.Spec.ProfileRef.Name != fleetAuditProjectProfileName {
-		return "it sets the " + fleetAuditProjectProfileName + " pin gate but is not one of that profile's built-in rows", false
-	}
-	if r.OperatorNamespace == "" || agent.Namespace != r.OperatorNamespace {
-		return "", false
-	}
-	harnessRepo, personaRepo, set, ok := fleetAuditProjectImageRepositories()
-	if !set {
-		r.fleetAuditProjectNoPolicyNoted(ctx, agent.Namespace)
-		return "", false
-	}
-	if r.agentProfilesUnreadable {
-		return "", false
-	}
-	var profile agentv1alpha1.AgentProfile
-	err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: fleetAuditProjectProfileName}, &profile)
-	switch {
-	case apierrors.IsNotFound(err), meta.IsNoMatchError(err):
-		return "", false
-	case err != nil:
-		return fmt.Sprintf("the %s AgentProfile could not be read (%v)", fleetAuditProjectProfileName, err), false
-	case profile.DeletionTimestamp != nil:
-		return "", false
-	}
-	if !ok {
-		return fmt.Sprintf("%s is not the {\"harness\": ..., \"persona\": ...} the chart writes, so there is nothing to check the %s profile's images against", fleetAuditProjectImageRepositoriesEnv, fleetAuditProjectProfileName), false
-	}
-	if row.Spec.Parameters[builtinProjectParameter] == "" {
-		return "the PlatformAgent sets no management project (spec.harness.projectId), which the row runs for", false
-	}
-	if failed := fleetAuditProjectPinFailures(&profile, harnessRepo, personaRepo); len(failed) > 0 {
-		return fmt.Sprintf("the %s AgentProfile fails the %s pins: %s", fleetAuditProjectProfileName, fleetAuditProjectPolicyName, strings.Join(failed, "; ")), false
-	}
-	return "", true
 }

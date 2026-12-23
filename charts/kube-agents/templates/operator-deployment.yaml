@@ -241,42 +241,27 @@ spec:
             - name: IMAGE_PULL_SECRETS
               value: {{ . | quote }}
             {{- end }}
-            {{- /* The helpers profile's harness and persona image repositories,
-                   from kube-agents.helpersProfileImageRepositories, the helper
-                   the kube-agents-helpers-script-paths admission policy renders
-                   its repositories from, and under the same guard, so the
-                   operator checks the live profile against exactly what the
-                   policy pins before it renders sa-role-watch-canary (#9905).
-                   Unset, that row never renders. operator.extraEnv may not name
-                   it: an entry there comes last and would win, so the render
-                   fails rather than let a value set what the operator checks. */}}
+            {{- /* The pins of the profiles gated built-in rows run on, one JSON
+                   document keyed by profile name (kube-agents.profilePins). The
+                   helpers entry is there always, profileShips saying whether
+                   the chart ships the helpers profile, with its images and script paths rendered from the
+                   same defines the kube-agents-helpers-script-paths admission
+                   policy renders its pins from, and admissionPolicy true only
+                   where that policy ships; the operator checks the live profile
+                   against it before it renders sa-role-watch-canary (#9905).
+                   Rendered always: an operator that finds it unset withholds
+                   gated rows. operator.extraEnv may not name it, nor the
+                   variable it replaced (HELPERS_PROFILE_IMAGE_REPOSITORIES): an
+                   entry there comes last and would win, so the render fails
+                   rather than let a value set what the operator checks. */}}
             {{- range $e := (.Values.operator.extraEnv | default list) }}
-            {{- if eq (toString (index ($e | default dict) "name")) "HELPERS_PROFILE_IMAGE_REPOSITORIES" }}
-            {{- fail "operator.extraEnv sets HELPERS_PROFILE_IMAGE_REPOSITORIES. The chart sets it itself, from the helpers profile's image values, where the kube-agents-helpers-script-paths admission policy ships. Remove the entry." }}
+            {{- $n := toString (index ($e | default dict) "name") }}
+            {{- if has $n (list "KUBE_AGENTS_PROFILE_PINS" "HELPERS_PROFILE_IMAGE_REPOSITORIES") }}
+            {{- fail (printf "operator.extraEnv sets %s. The chart sets the operator's profile pins itself, in KUBE_AGENTS_PROFILE_PINS, from the chart's profile values. Remove the entry." $n) }}
             {{- end }}
             {{- end }}
-            {{- if include "kube-agents.helpersScriptPinShips" . }}
-            - name: HELPERS_PROFILE_IMAGE_REPOSITORIES
-              value: {{ include "kube-agents.helpersProfileImageRepositories" . | quote }}
-            {{- end }}
-            {{- /* The same for the fleet-audit-project profile: its harness and
-                   persona image repositories, from
-                   kube-agents.fleetAuditProjectProfileImageRepositories, the
-                   helper the kube-agents-fleet-audit-project-shape admission
-                   policy renders its repositories from, and under the guard
-                   that policy ships under, so the operator checks the live
-                   profile against exactly what the policy pins before it
-                   renders a built-in row on it (#10241). Unset, no row on the
-                   profile renders. operator.extraEnv may not name it either. */}}
-            {{- range $e := (.Values.operator.extraEnv | default list) }}
-            {{- if eq (toString (index ($e | default dict) "name")) "FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES" }}
-            {{- fail "operator.extraEnv sets FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES. The chart sets it itself, from the fleet-audit-project profile's image values, where the kube-agents-fleet-audit-project-shape admission policy ships. Remove the entry." }}
-            {{- end }}
-            {{- end }}
-            {{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
-            - name: FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES
-              value: {{ include "kube-agents.fleetAuditProjectProfileImageRepositories" . | quote }}
-            {{- end }}
+            - name: KUBE_AGENTS_PROFILE_PINS
+              value: {{ include "kube-agents.profilePins" . | quote }}
             {{- /* Operator flags set by first-class values (operator.mcpServer.enabled,
                    operator.profileDispatcher.enabled, operator.agentSchedules.enabled,
                    operator.slackTestUsers). */}}
