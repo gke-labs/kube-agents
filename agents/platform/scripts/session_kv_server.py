@@ -253,6 +253,9 @@ LEDGER_MAX_ROWS = int(os.getenv("SESSION_KV_LEDGER_MAX_ROWS", "200000"))
 LEDGER_MESSAGE_MAX_CHARS = int(os.getenv("SESSION_KV_LEDGER_MESSAGE_MAX_CHARS", "512"))
 # The GitOpsDrift daily alert ceiling when ALERT_DAILY_LIMIT_DRIFT is not set.
 DEFAULT_ALERT_DAILY_LIMIT_DRIFT = 20
+# The ComputeClass stockout daily alert ceiling when ALERT_DAILY_LIMIT_CCC_STOCKOUT
+# is not set.
+DEFAULT_ALERT_DAILY_LIMIT_CCC_STOCKOUT = 5
 
 # The read-only activity feed: `GET /v1/intercepted-events`, `GET /v1/tasks`,
 # `GET /v1/tasks/{id}` and `GET /v1/sessions/{id}/tasks`. It exists for an
@@ -1148,6 +1151,13 @@ def _alert_daily_limit(env_var: str, default: int) -> int:
 # fan-out itself -- six cards for one `apply` is still six cards -- which needs
 # coalescing in the detector and is a design change rather than a constant.
 DRIFT_QUOTA_KEY = "GitOpsDrift"
+# The bucket ComputeClass stockout alerts (`ccc-stockout`) are billed to:
+# separate from Critical/Warning Pod events and GitOpsDrift so neither a Pod
+# storm nor a drift apply can starve ComputeClass stockout alerts, and vice
+# versa. Default 5 per UTC day; reads ALERT_DAILY_LIMIT_CCC_STOCKOUT from the
+# container environment (not yet on safeSandboxEnvOverrides or install-time
+# surfaces).
+CCC_STOCKOUT_QUOTA_KEY = "CCCStockout"
 
 ALERT_DAILY_LIMITS = {
     "Critical": _alert_daily_limit("ALERT_DAILY_LIMIT_CRITICAL", 10),
@@ -1176,6 +1186,12 @@ ALERT_DAILY_LIMITS = {
     # detector also reads the audit logs of each scoped project, so a wider
     # scope sends more records. These are the reasons not to go higher.
     DRIFT_QUOTA_KEY: _alert_daily_limit("ALERT_DAILY_LIMIT_DRIFT", DEFAULT_ALERT_DAILY_LIMIT_DRIFT),
+    # ComputeClass stockout's own bucket (5/day default, fleet-wide). Declared
+    # explicitly rather than left to a `.get` miss for the same fail-open
+    # reason as GitOpsDrift.
+    CCC_STOCKOUT_QUOTA_KEY: _alert_daily_limit(
+        "ALERT_DAILY_LIMIT_CCC_STOCKOUT", DEFAULT_ALERT_DAILY_LIMIT_CCC_STOCKOUT
+    ),
 }
 
 # How long an admitted event holds its workload's incident open: within this
@@ -1437,6 +1453,10 @@ STALL_UPDATE_EMOJI = "↳"
 INJECT_KIND_FOLLOWUP = "k8s-event-followup"
 # The watcher's incident kind, which POST /v1/excluded-events also takes.
 INJECT_KIND_EVENT = "k8s-event"
+# The Event Watcher's ComputeClass stockout alert kind, served only on
+# POST /v1/triage-gate (never on `/sessions/{id}/inject` and never handed to
+# legacy triage). Deliberately NOT in INJECT_KINDS_SUPPORTED.
+INJECT_KIND_CCC_STOCKOUT = "ccc-stockout"
 INJECT_KINDS_SUPPORTED = [INJECT_KIND_EVENT, INJECT_KIND_FOLLOWUP, INJECT_KIND_DRIFT, INJECT_KIND_STALL, INJECT_KIND_STALL_UPDATE]
 # What this daemon does with an event's session beyond posting the alert,
 # advertised twice: on the event path's `injected` answer, which the watcher
@@ -1453,6 +1473,8 @@ INJECT_RESPONSE_FEATURES = [INJECT_FEATURE_FOLLOWUP]
 FOLLOWUP_EMOJI = "💤"
 WATCHDOG_EMOJI = "⏱️"
 SECONDS_PER_MINUTE = 60
+MINUTES_PER_HOUR = 60
+MINUTES_PER_DAY = 24 * MINUTES_PER_HOUR
 # How long after an alert posts the watchdog looks for a triage card on its
 # session and, finding none and no report in the thread, says so there. The
 # front door files the card inside a minute when its turn runs; an hour is
@@ -1673,9 +1695,14 @@ TRIAGE_GATE_FEATURE = "triage-gate"
 # route and answers 404 without a ledger row in its detail, so a watcher that
 # does not find the feature never sends it. `triage-gate` keeps its meaning.
 TRIAGE_GATE_CLOSE_FEATURE = "triage-gate-close"
+# Advertised beside them once `POST /v1/triage-gate` serves `ccc-stockout`
+# (with its own 5/day bucket, no `/legacy` fallback, and abort-on-expiry).
+# Event Watcher checks this feature before asking the gate for a ComputeClass
+# stockout alert; an older store answers 400 for the unknown kind.
+TRIAGE_GATE_CCC_STOCKOUT_FEATURE = "triage-gate-ccc-stockout"
 DAEMON_FEATURES = [
     DRIFT_BACKLOG_FEATURE, INJECT_FEATURE_FOLLOWUP, ALERT_EXCLUDED_FEATURE, DRIFT_OWN_RELEASE_FEATURE, TRIAGE_GATE_FEATURE,
-    TRIAGE_GATE_CLOSE_FEATURE,
+    TRIAGE_GATE_CLOSE_FEATURE, TRIAGE_GATE_CCC_STOCKOUT_FEATURE,
 ]
 # How far back POST /v1/excluded-events looks for the object's row to add to.
 # An hour, not a day: the daily recap selects rows by `created_at`, so a row
@@ -9098,15 +9125,18 @@ def _inject_stall_update(
 # The triage gate: the inject path's gates, answered, for a watcher that
 # submits the triage itself.
 #
-# `POST /v1/triage-gate` runs the same gates as `/inject`, for the two kinds a
-# watcher submits (`k8s-event`, `gitops-drift`), and on an admitted event posts
-# the alert before it answers. It starts no triage: the watcher submits the
-# task under its own bus principal and reports the task id to
-# `/v1/triage-gate/<row>/started`, or hands the row back to this store's own
-# start with `/v1/triage-gate/<row>/legacy`, or, when its run could not start
-# and this store's start is not the fallback either, closes the row with
-# `/v1/triage-gate/<row>/closed`. A row none of the three reaches within
-# TRIAGE_GATE_EXPIRY_SECONDS is handed back by the store's one sweep, once.
+# `POST /v1/triage-gate` runs the same gates as `/inject` for `k8s-event` and
+# `gitops-drift`, plus a dedicated admit path for `ccc-stockout` (ComputeClass
+# stockout alerts, which have no legacy triage fallback), and on an admitted
+# event posts the alert before it answers. It starts no triage: the watcher
+# submits the task under its own bus principal and reports the task id to
+# `/v1/triage-gate/<row>/started`, hands `k8s-event` / `gitops-drift` back to
+# this store's own start with `/v1/triage-gate/<row>/legacy` (refused 409 for
+# `ccc-stockout`), or, when its run could not start and this store's start is
+# not the fallback either, closes the row with `/v1/triage-gate/<row>/closed`.
+# A row none of the three reaches within TRIAGE_GATE_EXPIRY_SECONDS is handled
+# by the store's one sweep, once: handed to legacy for `k8s-event` and
+# `gitops-drift`, or closed/aborted without starting legacy for `ccc-stockout`.
 #
 # The answer is the decision and where the alert went, and nothing the task is
 # built from: no prompt, profile, parameters or idempotency key. The bearer is
@@ -9236,29 +9266,124 @@ class _GateInFlight(Exception):
 TRIAGE_GATE_TEXT_FIELDS = {
     INJECT_KIND_EVENT: ("cluster", "namespace", "name", "kind_of_object", "kindOfObject", "type", "reason", "uid"),
     INJECT_KIND_DRIFT: ("cluster", "insert_id"),
+    INJECT_KIND_CCC_STOCKOUT: ("project", "location", "cluster", "entity_name", "compute_class", "idempotency_token", "context"),
 }
+# Kinds served by `POST /v1/triage-gate`.
+TRIAGE_GATE_KINDS = (INJECT_KIND_EVENT, INJECT_KIND_DRIFT, INJECT_KIND_CCC_STOCKOUT)
+# Kinds that must NEVER fall back to this store's legacy triage (`/legacy` or
+# the 15-minute expiry). Checked before claiming in `_hand_gate_row_to_legacy`
+# and branched on in `_expire_gate_row`.
+TRIAGE_GATE_NO_LEGACY_KINDS = frozenset({INJECT_KIND_CCC_STOCKOUT})
+# ComputeClass stockout gate constants: label bound matches Kubernetes DNS-1123
+# subdomain ceiling (253 chars); optional fields and ledger metadata.
+CCC_STOCKOUT_LABEL_MAX_CHARS = 253
+CCC_STOCKOUT_CONTEXT_MAX_CHARS = 200
+CCC_STOCKOUT_INT_MAX = SQLITE_INT64_MAX
+CCC_STOCKOUT_OBJECT_KIND = "ComputeClass"
+CCC_STOCKOUT_LEDGER_REASON = "CCCStockout"
+CCC_STOCKOUT_SEVERITY_LABEL = "Warning"
+CCC_STOCKOUT_ALERT_EMOJI = "⚠️"
+CCC_STOCKOUT_EXPIRED_REASON = f"Nothing picked it up within {TRIAGE_GATE_EXPIRY_SECONDS // SECONDS_PER_MINUTE} minutes."
+CCC_STOCKOUT_EXPIRED_BEFORE_POST_ERROR = "gate-expired-before-post"
+CCC_STOCKOUT_INT_FIELDS = ("pending_count", "streak_minutes", "failed_attempts")
+
+
+def _ccc_stockout_clean_label(raw: str) -> str:
+    """Scrub a ComputeClass identity field (project, location, cluster, entity_name) to one safe line.
+
+    Applies the same Unicode category C, prompt-token, Markdown delimiter, and
+    bare-broadcast scrubbing as `_gate_close_reason` (without the 200-char
+    close-reason cut; identity fields are enforced <= CCC_STOCKOUT_LABEL_MAX_CHARS
+    before scrubbing and checked again after).
+    """
+    return _scrub_chat_inline_text(raw)
+
+
+def _ccc_stockout_clean_token(raw: str) -> str:
+    """Scrub an `idempotency_token` stored only in `object_uid` (never rendered in chat).
+
+    Strips Unicode category C controls and collapses whitespace while preserving
+    identifier punctuation such as `_` so distinct tokens do not collide.
+    """
+    if not isinstance(raw, str):
+        return ""
+    kept = "".join(" " if unicodedata.category(ch).startswith(_UNICODE_CONTROL_CATEGORY_PREFIX) else ch for ch in raw)
+    return _GATE_CLOSE_REASON_SPACES_RE.sub(" ", kept).strip()
+
+
+def _ccc_stockout_entity_name(payload: Dict[str, Any]) -> str:
+    """The ComputeClass name from `entity_name` (canonical) or fallback `compute_class`."""
+    raw = payload.get("entity_name")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raw = payload.get("compute_class")
+    return raw.strip() if isinstance(raw, str) else ""
 
 
 def _gate_field_refusal(payload: Dict[str, Any]) -> Optional[str]:
     """Why the gate does not serve this payload's fields, or None.
 
     A field its fingerprint or ledger row reads that is not text, or an event's
-    `count` that is not a whole number: refused before the quota is claimed, so
-    a retry of the same payload claims nothing.
+    `count` (or a `ccc-stockout` non-negative integer field) that is not a
+    whole number: refused before the quota is claimed, so a retry of the same
+    payload claims nothing.
     """
-    for field in TRIAGE_GATE_TEXT_FIELDS.get(payload.get("kind"), ()):
+    kind = payload.get("kind")
+    for field in TRIAGE_GATE_TEXT_FIELDS.get(kind, ()):
         value = payload.get(field)
         if value is not None and not isinstance(value, str):
             return f"{field} must be a string"
     count = payload.get("count")
-    if payload.get("kind") == INJECT_KIND_EVENT and count is not None:
+    if kind == INJECT_KIND_EVENT and count is not None:
         try:
             int(count)
         except (TypeError, ValueError):
             return "count must be a whole number"
         if isinstance(count, (bool, float)):
             return "count must be a whole number"
+    if kind == INJECT_KIND_CCC_STOCKOUT:
+        for req_field, raw_val in (
+            ("project", payload.get("project")),
+            ("location", payload.get("location")),
+            ("cluster", payload.get("cluster")),
+            ("entity_name", _ccc_stockout_entity_name(payload)),
+        ):
+            if not raw_val or not raw_val.strip():
+                return f"{req_field} is required"
+            if len(raw_val.strip()) > CCC_STOCKOUT_LABEL_MAX_CHARS:
+                return f"{req_field} must be at most {CCC_STOCKOUT_LABEL_MAX_CHARS} characters"
+            if not _ccc_stockout_clean_label(raw_val):
+                return f"{req_field} is required"
+        raw_token = payload.get("idempotency_token")
+        if raw_token is not None and len(raw_token.strip()) > CCC_STOCKOUT_LABEL_MAX_CHARS:
+            return f"idempotency_token must be at most {CCC_STOCKOUT_LABEL_MAX_CHARS} characters"
+        for int_field in CCC_STOCKOUT_INT_FIELDS:
+            val = payload.get(int_field)
+            if val is None:
+                continue
+            if isinstance(val, (bool, float)):
+                return f"{int_field} must be a non-negative whole number"
+            try:
+                parsed = int(val)
+            except (TypeError, ValueError):
+                return f"{int_field} must be a non-negative whole number"
+            if parsed < 0 or parsed > CCC_STOCKOUT_INT_MAX:
+                return f"{int_field} must be a whole number between 0 and {CCC_STOCKOUT_INT_MAX}"
     return None
+
+
+def _ccc_stockout_identity(payload: Dict[str, Any]) -> tuple[str, str, str, str]:
+    """Cleaned ``(project, location, cluster, entity_name)`` identity tuple for a `ccc-stockout` payload."""
+    return (
+        _ccc_stockout_clean_label(str(payload.get("project") or "")),
+        _ccc_stockout_clean_label(str(payload.get("location") or "")),
+        _ccc_stockout_clean_label(str(payload.get("cluster") or "")),
+        _ccc_stockout_clean_label(_ccc_stockout_entity_name(payload)),
+    )
+
+
+def _ccc_stockout_fold_key(project: str, location: str, cluster: str, entity_name: str) -> str:
+    """Per-class fold key including `(project, location, cluster, entity_name)` to avoid cross-project cluster collisions."""
+    return json.dumps([INJECT_KIND_CCC_STOCKOUT, project, location, cluster, entity_name])
 
 
 def _gate_fingerprint(payload: Dict[str, Any]) -> str:
@@ -9267,11 +9392,19 @@ def _gate_fingerprint(payload: Dict[str, Any]) -> str:
     An event's is its workload as the fold names it, or the object's own name
     for one that does not fold, with its cluster, namespace, kind and severity:
     the fold holds an event only under an anchor of its own severity, and so
-    does the replay. A drift record's is its audit entry's `insert_id`. The
+    does the replay. A drift record's is its audit entry's `insert_id`. A
+    `ccc-stockout` record's is `(project, location, cluster, entity_name)`, so
+    same-named clusters in different projects or locations stay distinct. The
     values are the ones the inject paths write, defaults included.
     """
+    kind = payload.get("kind")
+    if kind == INJECT_KIND_CCC_STOCKOUT:
+        project, location, cluster, entity_name = _ccc_stockout_identity(payload)
+        if not (project and location and cluster and entity_name):
+            return ""
+        return _ccc_stockout_fold_key(project, location, cluster, entity_name)
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
-    if payload.get("kind") == INJECT_KIND_DRIFT:
+    if kind == INJECT_KIND_DRIFT:
         insert_id = payload.get("insert_id") or ""
         return json.dumps(["drift", cluster, insert_id]) if insert_id else ""
     object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
@@ -9281,6 +9414,170 @@ def _gate_fingerprint(payload: Dict[str, Any]) -> str:
         return ""
     _emoji, severity = get_severity_details(payload.get("type") or "Warning", payload.get("reason") or "Unknown")
     return json.dumps(["event", cluster, payload.get("namespace") or "default", object_kind, workload, severity])
+
+
+def _ccc_stockout_format_wait(minutes: int) -> str:
+    """Format a stockout wait duration in minutes using compact m/h/d units."""
+    if minutes <= 0:
+        return ""
+    if minutes < MINUTES_PER_HOUR:
+        return f"{minutes}m"
+    if minutes < MINUTES_PER_DAY:
+        hours, rem = divmod(minutes, MINUTES_PER_HOUR)
+        return f"{hours}h" if rem == 0 else f"{hours}h {rem}m"
+    days, rem = divmod(minutes, MINUTES_PER_DAY)
+    hours, mins = divmod(rem, MINUTES_PER_HOUR)
+    if hours > 0:
+        return f"{days}d {hours}h"
+    if mins > 0:
+        return f"{days}d {mins}m"
+    return f"{days}d"
+
+
+def _ccc_stockout_alert_message(
+    entity_name: str,
+    cluster: str,
+    pending_count: Optional[int],
+    streak_minutes: int,
+    failed_attempts: int,
+    context: str,
+    *,
+    location: str = "",
+) -> str:
+    """Plain-language chat alert for a stuck ComputeClass, following `.agents/rules/chat_ux.md`.
+
+    Standard Markdown (`**...**` for bold, `_..._` for italic) matching
+    `_event_alert_fields` and `_drift_alert_message`: no raw JSON, no internal
+    ids or slugs, and every caller-supplied field already scrubbed.
+    """
+    wait_str = _ccc_stockout_format_wait(streak_minutes)
+    if pending_count is not None and pending_count > 0:
+        pod_word = "pod" if pending_count == 1 else "pods"
+        if wait_str:
+            verb = "has" if pending_count == 1 else "have"
+            lead = f"{pending_count} {pod_word} {verb} waited {wait_str} for a node"
+        else:
+            lead = f"{pending_count} {pod_word} waiting for a node"
+    elif pending_count == 0:
+        lead = f"No new nodes could be created in the last {wait_str}" if wait_str else "New nodes can't be created"
+    else:
+        lead = f"Pending pods have waited {wait_str} for a node" if wait_str else "Pending pods waiting for a node"
+    detail_parts = [lead]
+    if failed_attempts > 0:
+        detail_parts.append(f"{failed_attempts} failed scale-up {'attempt' if failed_attempts == 1 else 'attempts'}")
+    if context:
+        detail_parts.append(context)
+    summary = "; ".join(detail_parts)
+    summary = summary if summary.endswith(_SENTENCE_END) else f"{summary}."
+    target = _ccc_stockout_target(cluster, location)
+    return (
+        f"{CCC_STOCKOUT_ALERT_EMOJI} **ComputeClass {entity_name} is stuck on {target}.** {summary}\n"
+        "🌱 _Checking capacity and quota options..._"
+    )
+
+
+def _ccc_stockout_target(cluster: str, location: str = "") -> str:
+    """Cluster target string shared by the alert card and Slack thread title."""
+    return f"{cluster} ({location})" if location else cluster
+
+
+def _ccc_stockout_session_title(entity_name: str, cluster: str, *, location: str = "") -> str | None:
+    """Thread title for a stuck ComputeClass alert when KAGE_SLACK_UX is on, else None."""
+    if not (slack_presenter.enabled() and entity_name and cluster):
+        return None
+    return f"{entity_name} stuck on {_ccc_stockout_target(cluster, location)}"
+
+
+def _admit_ccc_stockout(
+    session_id: str,
+    payload: Dict[str, Any],
+    on_admit: Callable[["_AlertArgs"], Dict[str, Any]],
+    gate: "_GateAdmission",
+) -> Dict[str, Any]:
+    """Dedicated triage-gate admit path for `ccc-stockout` (ComputeClass stockout alerts).
+
+    Cluster-scoped: skips Pod/namespace severity grading, Info filtering, and
+    open-fix-PR lookups. Folds concurrent/repeat alerts for the same
+    `(project, location, cluster, entity_name)` within
+    `INCIDENT_WORKLOAD_DEDUP_SECONDS` under `_WORKLOAD_FOLD_LOCK`, then claims
+    from `CCC_STOCKOUT_QUOTA_KEY` (default 5/day), writes the ledger row, and
+    hands admitted alerts to `on_admit`.
+    """
+    project, location, cluster, entity_name = _ccc_stockout_identity(payload)
+    pending_count: Optional[int] = int(payload["pending_count"]) if payload.get("pending_count") is not None else None
+    streak_minutes = int(payload["streak_minutes"]) if payload.get("streak_minutes") is not None else 0
+    failed_attempts = int(payload["failed_attempts"]) if payload.get("failed_attempts") is not None else 0
+    raw_context = payload.get("context")
+    context = _scrub_chat_inline_text(raw_context, max_chars=CCC_STOCKOUT_CONTEXT_MAX_CHARS) if raw_context else ""
+    idempotency_token = _ccc_stockout_clean_token(str(payload.get("idempotency_token") or ""))
+    fold_key = _ccc_stockout_fold_key(project, location, cluster, entity_name)
+
+    ledger_parts = [f"ComputeClass {entity_name} stuck on {cluster} ({project}/{location})"]
+    if pending_count is not None and pending_count > 0:
+        ledger_parts.append(f"{pending_count} pending {'pod' if pending_count == 1 else 'pods'}")
+    if streak_minutes > 0:
+        ledger_parts.append(f"for {_ccc_stockout_format_wait(streak_minutes)}")
+    if failed_attempts > 0:
+        ledger_parts.append(f"{failed_attempts} failed scale-up {'attempt' if failed_attempts == 1 else 'attempts'}")
+    if context:
+        ledger_parts.append(context)
+    ledger_msg = "; ".join(ledger_parts)
+    alert_fields = (
+        _ccc_stockout_alert_message(
+            entity_name, cluster, pending_count, streak_minutes, failed_attempts, context, location=location,
+        ),
+        None,
+        _ccc_stockout_session_title(entity_name, cluster, location=location),
+        "",
+    )
+
+    anchor_id: Optional[int] = None
+    allowed = False
+    suppressed_today = 0
+    with _WORKLOAD_FOLD_LOCK:
+        if INCIDENT_WORKLOAD_DEDUP_SECONDS > 0:
+            anchor_id = _workload_incident_anchor(
+                cluster, "", CCC_STOCKOUT_OBJECT_KIND, fold_key, CCC_STOCKOUT_SEVERITY_LABEL,
+            )
+        if anchor_id is None:
+            allowed, suppressed_today = _claim_alert_quota(CCC_STOCKOUT_QUOTA_KEY)
+        event_row_id = record_intercepted_event(
+            cluster=cluster,
+            namespace="",
+            workload=entity_name,
+            object_uid=idempotency_token or fold_key,
+            object_kind=CCC_STOCKOUT_OBJECT_KIND,
+            reason=CCC_STOCKOUT_LEDGER_REASON,
+            message=ledger_msg,
+            severity=CCC_STOCKOUT_SEVERITY_LABEL,
+            occurrences=1,
+            notified=anchor_id is None and allowed,
+            session_id=session_id,
+            duplicate_of=anchor_id,
+            fold_key=fold_key if anchor_id is None and allowed else "",
+            gate=gate.columns(alert_fields) if anchor_id is None and allowed else None,
+        )
+
+    if anchor_id is not None:
+        logger.info(
+            f"Folded ComputeClass stockout alert for {entity_name} on {cluster} ({project}/{location}) "
+            f"into open incident row {anchor_id}"
+        )
+        return {"status": FEED_STATUS_FOLDED, "duplicate_of": str(anchor_id)}
+
+    if not allowed:
+        logger.warning(
+            f"Suppressed ComputeClass stockout alert for {entity_name} on {cluster} ({project}/{location}): "
+            f"daily limit of {ALERT_DAILY_LIMITS[CCC_STOCKOUT_QUOTA_KEY]} ComputeClass stockout alerts reached, "
+            f"{suppressed_today} suppressed today."
+        )
+        return {
+            "status": "suppressed",
+            "severity": CCC_STOCKOUT_SEVERITY_LABEL,
+            "suppressed_today": str(suppressed_today),
+        }
+
+    return on_admit(_AlertArgs(*alert_fields, event_row_id))
 
 
 def _gate_replay(fingerprint: str) -> Optional[Dict[str, Any]]:
@@ -9574,16 +9871,92 @@ def _record_gate_allow(
             conn.execute("UPDATE intercepted_events SET gate_record = ? WHERE id = ?", (json.dumps(record), int(row_id)))
 
 
-def _expire_gate_row(row_id: int) -> None:
-    """Hand an allowed row to this store's triage start, unless the watcher already took it."""
+def _gate_row_kind(row_id: int) -> Optional[str]:
+    """The payload ``kind`` recorded on a gate row's `gate_record`, or None when absent/unknown."""
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        row = conn.execute("SELECT gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)).fetchone()
+    if not row or not row[0]:
+        return None
     try:
+        payload = json.loads(row[0]).get("payload")
+    except Exception:
+        return None
+    kind = payload.get("kind") if isinstance(payload, dict) else None
+    return kind if isinstance(kind, str) else None
+
+
+# Expiry abort for gate kinds with no legacy fallback (`TRIAGE_GATE_NO_LEGACY_KINDS`),
+# a literal for check_sqlite_query_plans.py: unlike `_GATE_CLOSE_SQL`, does NOT
+# require `$.answer IS NOT NULL`, so an unanswered row whose gate call died
+# before answering also expires cleanly without starting legacy triage or
+# leaving a fold anchor behind.
+_GATE_EXPIRE_ABORT_SQL = (
+    "UPDATE intercepted_events SET triage_state = ?, fold_key = '', "
+    "gate_record = json_set(gate_record, '$.closed', ?) "
+    "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL"
+)
+
+
+def _expire_no_legacy_gate_row(row_id: int) -> None:
+    """Abort an expired gate row whose kind has no legacy fallback, without starting legacy or refunding quota."""
+    # Check before reading `state_row`: if a queued post finishes between the
+    # read and the check, `state_row` would still lack GATE_POSTED_ALERT_KEY
+    # while `_queued_gate_post_present` is already False, falsely marking a
+    # delivered alert failed.
+    post_pending = _queued_gate_post_present(row_id)
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        with conn:
+            cur = conn.execute(
+                _GATE_EXPIRE_ABORT_SQL,
+                (
+                    TRIAGE_STATE_ABORTED, CCC_STOCKOUT_EXPIRED_REASON, int(row_id),
+                    TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED,
+                ),
+            )
+            state_row = (
+                conn.execute(
+                    "SELECT notified, delivery_error, gate_record FROM intercepted_events WHERE id = ?",
+                    (int(row_id),),
+                ).fetchone()
+                if cur.rowcount == 1
+                else None
+            )
+    if cur.rowcount == 1:
+        logger.warning(
+            f"Gate-allowed ledger row {row_id} (no legacy fallback) saw no /started or /closed in "
+            f"{TRIAGE_GATE_EXPIRY_SECONDS}s; aborted it without starting legacy triage"
+        )
+        if state_row and state_row[0] == 1 and not state_row[1] and state_row[2]:
+            try:
+                rec = json.loads(state_row[2])
+            except Exception:
+                rec = None
+            if isinstance(rec, dict):
+                answer = rec.get("answer")
+                alert_status = (answer.get("alert") or {}).get("status") if isinstance(answer, dict) else None
+                if answer is None or (
+                    alert_status == ALERT_STATUS_QUEUED
+                    and rec.get(GATE_POSTED_ALERT_KEY) is None
+                    and not post_pending
+                ):
+                    mark_delivery_failed(row_id, CCC_STOCKOUT_EXPIRED_BEFORE_POST_ERROR)
+        if not _queued_gate_post_present(row_id):
+            _note_closed_gate_row(row_id)
+
+
+def _expire_gate_row(row_id: int) -> None:
+    """Handle an expired gate-allowed row: hand to legacy for legacy-capable kinds, or abort without legacy otherwise."""
+    try:
+        if _gate_row_kind(row_id) in TRIAGE_GATE_NO_LEGACY_KINDS:
+            _expire_no_legacy_gate_row(row_id)
+            return
         if _hand_gate_row_to_legacy(row_id) == "ok":
             logger.warning(
                 f"Gate-allowed ledger row {row_id} saw no /started, /legacy or /closed in "
                 f"{TRIAGE_GATE_EXPIRY_SECONDS}s; handed it to its triage start here"
             )
     except Exception as exc:
-        logger.error(f"Could not hand gate-allowed ledger row {row_id} to its triage start: {exc}")
+        logger.error(f"Could not expire gate-allowed ledger row {row_id}: {exc}")
 
 
 # The sweep's lookup, a literal for check_sqlite_query_plans.py, with
@@ -9632,36 +10005,60 @@ _GATE_CLAIM_STARTED_SQL = (
     "UPDATE intercepted_events SET triage_state = ?, triage_task_id = ? "
     "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL"
 )
+# Both SQL statements below bind a single `!= ?` parameter for the sole
+# no-legacy kind; fail at import time if a second kind is ever added to
+# TRIAGE_GATE_NO_LEGACY_KINDS without widening the SQL predicate.
+if TRIAGE_GATE_NO_LEGACY_KINDS != frozenset({INJECT_KIND_CCC_STOCKOUT}):
+    raise RuntimeError("update _GATE_CLAIM_LEGACY_SQL and _GATE_CLAIM_WAIT_SQL for multiple no-legacy kinds")
 _GATE_CLAIM_LEGACY_SQL = (
     "UPDATE intercepted_events SET triage_route = ?, triage_state = ? WHERE id = ? AND triage_route = ? AND triage_state = ? "
-    "AND json_extract(gate_record, '$.handed_back') IS NULL"
+    "AND json_extract(gate_record, '$.handed_back') IS NULL "
+    "AND COALESCE(json_extract(gate_record, '$.payload.kind'), '') != ?"
 )
 # /legacy on a row whose queued post is still running: marked handed back, left
 # gate-allowed (GATE_HANDED_BACK_KEY).
 _GATE_CLAIM_WAIT_SQL = (
     "UPDATE intercepted_events SET gate_record = json_set(gate_record, '$.handed_back', json('true')) "
-    "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL"
+    "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL "
+    "AND COALESCE(json_extract(gate_record, '$.payload.kind'), '') != ?"
 )
 
 
 def _claim_gate_row(row_id: int, task_id: Optional[str], *, wait: bool = False) -> str:
     """Move an allowed row on, once: to started with ``task_id``, to legacy when it is None, or, with ``wait``, into the wait for its post.
 
-    "ok", "missing" (no such row) or "conflict" (not an allowed row waiting to start).
+    "ok", "missing" (no such row), "no_legacy" (row's kind has no legacy
+    fallback) or "conflict" (not an allowed row waiting to start).
     """
     waiting = (int(row_id), TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED)
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
         with conn:
             if wait:
-                cur = conn.execute(_GATE_CLAIM_WAIT_SQL, waiting)
+                cur = conn.execute(_GATE_CLAIM_WAIT_SQL, (*waiting, INJECT_KIND_CCC_STOCKOUT))
             elif task_id is None:
-                cur = conn.execute(_GATE_CLAIM_LEGACY_SQL, (TRIAGE_ROUTE_LEGACY, TRIAGE_STATE_PENDING, *waiting))
+                cur = conn.execute(
+                    _GATE_CLAIM_LEGACY_SQL,
+                    (TRIAGE_ROUTE_LEGACY, TRIAGE_STATE_PENDING, *waiting, INJECT_KIND_CCC_STOCKOUT),
+                )
             else:
                 cur = conn.execute(_GATE_CLAIM_STARTED_SQL, (TRIAGE_STATE_STARTED, task_id, *waiting))
             if cur.rowcount == 1:
                 return "ok"
-            exists = conn.execute("SELECT 1 FROM intercepted_events WHERE id = ?", (int(row_id),)).fetchone()
-    return "conflict" if exists else "missing"
+            row = conn.execute(
+                "SELECT triage_route, triage_state, gate_record FROM intercepted_events WHERE id = ?",
+                (int(row_id),),
+            ).fetchone()
+    if row is None:
+        return "missing"
+    route, state, raw_record = row
+    if (wait or task_id is None) and route == TRIAGE_ROUTE_WATCHER and state == TRIAGE_STATE_GATE_ALLOWED and raw_record:
+        try:
+            payload = json.loads(raw_record).get("payload")
+        except Exception:
+            payload = None
+        if isinstance(payload, dict) and payload.get("kind") in TRIAGE_GATE_NO_LEGACY_KINDS:
+            return "no_legacy"
+    return "conflict"
 
 
 def _hand_gate_row_to_legacy(row_id: int) -> str:
@@ -9743,6 +10140,11 @@ def _gate_reason(gated: Dict[str, Any]) -> str:
 def _row_route_answer(claimed: str, row_id: int) -> Dict[str, str]:
     if claimed == "missing":
         raise HTTPException(status_code=404, detail=f"no ledger row {row_id}")
+    if claimed == "no_legacy":
+        raise HTTPException(
+            status_code=409,
+            detail=f"ledger row {row_id} is a ComputeClass stockout alert and has no legacy triage fallback; use /closed",
+        )
     if claimed == "conflict":
         raise HTTPException(status_code=409, detail=f"ledger row {row_id} is not a gate-allowed row waiting to start")
     return {"status": "ok"}
@@ -9808,7 +10210,7 @@ def triage_gate(
     if _gate_message_bytes(payload) > GATE_MESSAGE_MAX_BYTES:
         raise HTTPException(status_code=413, detail=f"the event is over {GATE_MESSAGE_MAX_BYTES} bytes")
     kind = payload.get("kind")
-    if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):
+    if kind not in TRIAGE_GATE_KINDS:
         raise HTTPException(status_code=400, detail=f"kind {kind!r} is not one the gate serves")
     refusal = _gate_field_refusal(payload)
     if refusal is not None:
@@ -9841,6 +10243,8 @@ def triage_gate(
     try:
         if kind == INJECT_KIND_DRIFT:
             gated = _inject_drift(session_id, payload, background_tasks, on_admit=on_admit, gate=admission)
+        elif kind == INJECT_KIND_CCC_STOCKOUT:
+            gated = _admit_ccc_stockout(session_id, payload, on_admit=on_admit, gate=admission)
         else:
             # The gate's caller reads "filtered" (TRIAGE_GATE_DECISIONS), so the
             # event path answers it as it would a watcher that claimed it.
@@ -9967,8 +10371,8 @@ TRIAGE_GATE_CLOSED_NOTE_TAIL_DRIFT = "Ask about it here to have it reviewed now.
 _SENTENCE_END = (".", "!", "?", TRIAGE_GATE_CLOSE_REASON_CUT)
 
 
-def _gate_close_reason(raw: Any) -> str:
-    """A watcher's close reason made safe to store and post: one bounded line, or "" when nothing is left."""
+def _scrub_chat_inline_text(raw: Any, *, max_chars: Optional[int] = None) -> str:
+    """Scrub untrusted caller text to one plain chat-safe line, optionally bounded by `max_chars`."""
     if not isinstance(raw, str):
         return ""
     # Category C is control (Cc: newlines, tabs, escapes), format (Cf:
@@ -9993,14 +10397,19 @@ def _gate_close_reason(raw: Any) -> str:
             kept = updated
     kept = _GATE_CLOSE_BROADCAST_RE.sub(r"\1\2", kept)
     kept = _GATE_CLOSE_REASON_SPACES_RE.sub(" ", kept).strip()
-    if len(kept) > TRIAGE_GATE_CLOSE_REASON_MAX_CHARS:
-        cut = TRIAGE_GATE_CLOSE_REASON_MAX_CHARS - len(TRIAGE_GATE_CLOSE_REASON_CUT)
+    if max_chars is not None and len(kept) > max_chars:
+        cut = max_chars - len(TRIAGE_GATE_CLOSE_REASON_CUT)
         kept = kept[:cut].rstrip() + TRIAGE_GATE_CLOSE_REASON_CUT
         # Re-strip after cutting so a compound identifier sliced right after
         # `@here`/`@channel`/`@everyone` (e.g. `@here-ops` -> `@here…`)
         # cannot leave a bare broadcast word before the ellipsis.
         kept = _GATE_CLOSE_BROADCAST_RE.sub(r"\1\2", kept)
     return kept
+
+
+def _gate_close_reason(raw: Any) -> str:
+    """A watcher's close reason made safe to store and post: one bounded line, or "" when nothing is left."""
+    return _scrub_chat_inline_text(raw, max_chars=TRIAGE_GATE_CLOSE_REASON_MAX_CHARS)
 
 
 def _gate_closed_note(reason: str, *, source: str = TRIAGE_SOURCE_EVENT) -> str:
@@ -10280,6 +10689,11 @@ def _dispatch_inject(
     post and triage start. Every other answer is the same either way. ``gate``
     is the gate's too: an admitted event's row is written allowed by it.
     """
+    if payload.get("kind") == INJECT_KIND_CCC_STOCKOUT:
+        raise HTTPException(
+            status_code=400,
+            detail="ccc-stockout alerts are served only on POST /v1/triage-gate",
+        )
     if payload.get("kind") == INJECT_KIND_DRIFT:
         return _inject_drift(session_id, payload, background_tasks)
     if payload.get("kind") == INJECT_KIND_STALL:
