@@ -138,7 +138,7 @@ const (
 	profilePinNamespaceCondition   = `object.metadata.namespace == '%s'`
 	profilePinFinalizerCondition   = `request.operation != 'UPDATE' || !has(object.metadata.deletionTimestamp) || has(object.spec) != has(oldObject.spec) || (has(object.spec) && object.spec != oldObject.spec)`
 
-	profilePinHelpersPinnedVariable  = `{'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py', 'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}`
+	profilePinHelpersPinnedVariable  = `{'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py', 'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py', 'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}`
 	profilePinHelpersScriptsRule     = `!has(object.spec.scripts) || object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])`
 	profilePinHelpersScriptsOnlyRule = `has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true`
 	profilePinHelpersToolsRule       = `!has(object.spec.tools) || size(object.spec.tools) == 0`

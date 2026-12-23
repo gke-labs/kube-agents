@@ -224,11 +224,49 @@ func TestTwoFailingWithdrawalsWriteTheConditionOnce(t *testing.T) {
 	if writes != 1 || cond == nil || !strings.HasPrefix(cond.Message, pinGateWithdrawPrefix(other.Name, pinGateWithdrawDelete, apierrors.NewInternalError(errors.New("etcd")))) {
 		t.Fatalf("writes %d, condition %+v, want one write naming the first row by name order", writes, cond)
 	}
-	// A second pass with the same failures writes nothing: the stored condition covers the
-	// first row, and the second is never reported.
-	r.withdrawPinGateRows(context.Background(), agent)
-	if again, _ := agentRV(t, cl, agent); again != after {
-		t.Fatal("a second pass with the same failures wrote the condition again")
+	// Later passes with the same failures write nothing: the stored condition covers the
+	// first row, and the second is never reported, so the condition never flips between them.
+	for pass := 2; pass <= 5; pass++ {
+		r.withdrawPinGateRows(context.Background(), agent)
+		if again, _ := agentRV(t, cl, agent); again != after {
+			t.Fatalf("pass %d with the same failures wrote the condition again", pass)
+		}
+	}
+}
+
+// Two gated rows withheld in the same pass go in one BuiltinWithheld condition, every one
+// named, in row-name order whatever the table's order, so the message is the same on every
+// pass and no pass rewrites it.
+func TestTwoWithheldRowsGiveTheSameConditionEveryPass(t *testing.T) {
+	doc, _ := json.Marshal(map[string]json.RawMessage{helpersProfileName: pinDoc(t, true, map[string]string{saRoleWatchScript: testSARoleWatchPath, "other-watch": "/opt/kube-agents/scripts/helpers/other_watch.py"})[helpersProfileName]})
+	t.Setenv(profilePinsEnv, string(doc))
+	agent := saRoleWatchTestAgent()
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, failingHelpersProfile(agent.Namespace)).Build()
+	other := gatedRow("other-watch-canary", helpersProfileName, "other-watch")
+	table := func(a *agentv1alpha1.PlatformAgent) []builtinSchedule {
+		return []builtinSchedule{saRoleWatchRow(a), other}
+	}
+	first := ""
+	for pass := 1; pass <= 4; pass++ {
+		r := saRoleWatchReconciler(c, table)
+		r.withdrawPinGateRows(context.Background(), agent)
+		cond, _, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cond == nil {
+			t.Fatalf("pass %d: no condition, want both rows withheld", pass)
+		}
+		o := strings.Index(cond.Message, other.Name+" is not rendered")
+		s := strings.Index(cond.Message, saRoleWatchCanaryName+" is not rendered")
+		if o < 0 || s < 0 || o > s {
+			t.Fatalf("pass %d: condition %q, want both rows named, %s first", pass, cond.Message, other.Name)
+		}
+		if pass == 1 {
+			first = cond.Message
+		} else if cond.Message != first {
+			t.Fatalf("pass %d: condition %q, want the first pass's %q", pass, cond.Message, first)
+		}
 	}
 }
 

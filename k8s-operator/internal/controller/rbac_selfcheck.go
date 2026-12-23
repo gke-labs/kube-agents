@@ -132,7 +132,7 @@ const (
 )
 
 // requiredPermission is one rule the controller needs, in the shape the
-// +kubebuilder:rbac markers above Reconcile declare it.
+// +kubebuilder:rbac markers in this package declare it.
 type requiredPermission struct {
 	Group     string
 	Resources []string
@@ -173,7 +173,7 @@ var (
 	rbacSecretsWatchLabel = describePermission("watch", "", "secrets")
 )
 
-// requiredPermissions mirrors the +kubebuilder:rbac markers above Reconcile,
+// requiredPermissions mirrors the +kubebuilder:rbac markers in this package,
 // which controller-gen turns into config/rbac/role.yaml. The markers are
 // comments and role.yaml is not in the binary, so this is a second copy by
 // necessity; TestRequiredPermissionsMatchTheGeneratedRole parses role.yaml and
@@ -236,6 +236,10 @@ var requiredPermissions = []requiredPermission{
 	{Group: "", Resources: []string{"serviceaccounts", "persistentvolumeclaims", "configmaps", "services", "pods"}, Verbs: rbacReadVerbs},
 	{Group: "", Resources: []string{"serviceaccounts", "persistentvolumeclaims", "configmaps", "services", "pods"}, Verbs: rbacNamespacedWriteVerbs, Namespaced: true},
 	{Group: "", Resources: []string{"namespaces", "nodes", "persistentvolumes", "limitranges", "endpoints", "pods/log"}, Verbs: rbacReadVerbs},
+	// pods/eviction create: restartProxyProfileMapStraggler evicts a proxy
+	// replica still on an older profile map, so the proxy's
+	// PodDisruptionBudget applies. Namespaced, like the other pod writes.
+	{Group: "", Resources: []string{"pods/eviction"}, Verbs: []string{"create"}, Namespaced: true},
 	// events: read with the rest, plus create and patch for the Recorder's
 	// Events on the PlatformAgent, in its namespace. On an install whose
 	// RBAC predates the recorder this is the shortfall the self-check names.
