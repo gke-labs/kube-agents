@@ -57,7 +57,7 @@
 # (agentschedule_creator_policy.go), on each reconcile, and admits no user schedule
 # (Accepted=False, CreatorPolicyMissing) while either is missing, loosened, or exempts anyone but
 # the operator's own username, or while its Deployment lacks A2A_AGENTSCHEDULE_CREATOR_POLICY=true:
-# Kubernetes 1.29 and admissionPolicy.enabled=false, where the chart renders neither, and the
+# admissionPolicy.enabled=false, where the chart renders neither, and the
 # kustomize path, whose config/manager doesn't set the variable (add it by hand there).
 #
 # PROVENANCE (decided on #5624, 2026-12-01): the creator's writer also stamps

@@ -36,7 +36,7 @@ another release's. So does an UPDATE that leaves spec as it was on an object bei
 operator's finalizer removal must not be refused for a profile that does not match, which
 nothing can run once it is deleted. It renders whether or not profiles.fleetAudit.enabled, so a
 hand-made profile of that name is held to the same shape. Where it can't ship
-(admissionPolicy.enabled=false, or Kubernetes before 1.30) the profile still renders unpinned:
+(admissionPolicy.enabled=false) the profile still renders unpinned:
 built-in schedules run on it there.
 
 fleet_audit_policy_envtest_test.go runs rendered copies of this template

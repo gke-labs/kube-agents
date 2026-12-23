@@ -1334,7 +1334,7 @@ both live replicas on one node until the next rollout, which the constraint
 exists to prevent. Every image pin, config checksum or resource change is a
 rollout, so this is ordinary use. pod-template-hash is the label the
 Deployment controller stamps per revision; the field is on by default from
-Kubernetes 1.27, inside the chart's 1.29 floor.
+Kubernetes 1.27, inside the chart's 1.30 floor.
 ```
 
 ## kube-agents.podScheduling

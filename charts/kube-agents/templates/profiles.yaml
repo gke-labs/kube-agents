@@ -245,7 +245,7 @@ keys someone set (enabled, say), never the chart's defaults.
 tests/test_optional_profiles.py holds the defaults here equal to values.yaml's.
 The kube-agents-fleet-audit-shape admission policy pins the rendered profile's
 parameters, tiers, images and the fields it leaves unset. Where that policy
-doesn't ship (admissionPolicy.enabled=false, Kubernetes before 1.30) the
+doesn't ship (admissionPolicy.enabled=false) the
 profile still renders, unpinned: built-in schedules run on it there. */}}
 {{- $fa := mergeOverwrite (include "kube-agents.fleetAuditProfileDefaults" . | fromYaml) (deepCopy .Values.profiles.fleetAudit) -}}
 {{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $fa.persona.image.repository "tag" $fa.persona.image.tag "name" "persona-fleet-audit") | fromJson -}}

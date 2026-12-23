@@ -920,6 +920,12 @@ type EventWatcherSpec struct {
 	AlertExclude []EventWatcherAlertExcludeRule `json:"alertExclude,omitempty"`
 }
 
+// Note on the alertExclude XValidation rule below: `namespace` is a CEL reserved
+// keyword, so Kubernetes registers the property as `__namespace__` in the CRD
+// OpenAPI-to-CEL schema. Unescaped `self.namespace` is only recognized from
+// Kubernetes 1.32 onward, whereas `self.__namespace__` compiles and evaluates
+// on all supported Kubernetes versions.
+
 // EventWatcherAlertExcludeRule is one alertExclude entry. Every part is
 // optional, and the rule matches an event when every part it sets matches.
 // Each string part has a length bound and a pattern of characters that JSON
@@ -927,7 +933,7 @@ type EventWatcherSpec struct {
 // environment value, stays well under the kernel's 128 KiB limit on one.
 // There is no label selector: an event carries its own labels, not the
 // labels of the object it is about.
-// +kubebuilder:validation:XValidation:rule="has(self.cluster) || has(self.namespace) || has(self.reason) || has(self.kind) || (has(self.name) && self.name != '*')",message="an alertExclude rule sets at least one of cluster, namespace, reason, kind or name (a bare * is not enough): a rule with none would silence every alert, and enabled: false is the emergency stop"
+// +kubebuilder:validation:XValidation:rule="has(self.cluster) || has(self.__namespace__) || has(self.reason) || has(self.kind) || (has(self.name) && self.name != '*')",message="an alertExclude rule sets at least one of cluster, namespace, reason, kind or name (a bare * is not enough): a rule with none would silence every alert, and enabled: false is the emergency stop"
 type EventWatcherAlertExcludeRule struct {
 	// Cluster limits the rule to one cluster.
 	// +optional

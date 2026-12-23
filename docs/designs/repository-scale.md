@@ -2592,9 +2592,10 @@ hand stops on a conflict with the patch's field manager unless it is forced too:
   reconciled. On Kubernetes 1.30 or later, status writes, the operator's finalizer and annotation
   writes, and edits elsewhere in the spec are accepted, because the API server holds a write to
   `maxItems` only when the write changes the list (CRD validation ratcheting; observed on envtest
-  1.36.0 only). The chart allows Kubernetes 1.29, where ratcheting is off by default: that was not
-  tested, and there a write that carries the over-long list, changed or not, can be refused until
-  the list is 2,000 or fewer. The list can be saved again only at 2,000 or fewer. Re-applying the hand patch after the upgrade keeps the higher number,
+  1.36.0 only). The chart requires Kubernetes 1.30 or later, where ratcheting is on by default; an
+  unguarded manual apply on Kubernetes 1.29, where ratcheting is off by default, was not tested and
+  can refuse a write that carries the over-long list, changed or not, until the list is 2,000 or
+  fewer. The list can be saved again only at 2,000 or fewer. Re-applying the hand patch after the upgrade keeps the higher number,
   and stays unsupported.
 
 ### Other things that grow with the list

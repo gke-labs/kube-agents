@@ -214,7 +214,7 @@ install without the interview.
 - Terraform `~> 1.5`.
 - With `create_cluster = false`, a cluster that meets the
   [cluster requirements](../../../docs/site/src/content/docs/install/prerequisites.md#cluster-requirements):
-  GKE 1.29+, Workload Identity with `GKE_METADATA` on every node pool,
+  GKE 1.30+, Workload Identity with `GKE_METADATA` on every node pool,
   NetworkPolicy enforcement, a control plane reachable from here (not with
   `install_helm_releases = false`), and cert-manager
   either present (`enable_cert_manager = false`) or absent. The module refuses the

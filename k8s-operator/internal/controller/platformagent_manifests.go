@@ -4010,9 +4010,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// is an agent nothing can reach.
 	//
 	// Requires Kubernetes 1.29+. SidecarContainers is beta and on by default there;
-	// it went GA in 1.33 and was alpha (off) in 1.28. 1.29 is the floor because that
-	// is where restartPolicy on an init container starts being honoured without a
-	// feature gate.
+	// it went GA in 1.33 and was alpha (off) in 1.28, so restartPolicy on an init
+	// container is honoured without a feature gate well inside the chart's 1.30 floor.
 	//
 	// On 1.28 the install fails fast rather than degrading: dropDisabledFields
 	// strips restartPolicy, which leaves an ordinary init container still
@@ -4021,8 +4020,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// Always. So the API server rejects the pod template and the operator's
 	// apply fails -- nothing is created, nothing hangs, and there is no window
 	// where the listener is running without sidecar semantics.
-	// charts/kube-agents/Chart.yaml pins the same floor, so Helm refuses the
-	// install before it gets that far.
+	// charts/kube-agents/Chart.yaml sets kubeVersion: ">=1.30.0-0", so Helm refuses
+	// older clusters before it gets that far.
 	//
 	// None of that applies once the credential runtime leaves this Pod, which
 	// two independent switches can do. There is then no shared network namespace

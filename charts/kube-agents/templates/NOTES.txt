@@ -132,8 +132,8 @@ away BEFORE `helm uninstall {{ .Release.Name }}`, otherwise the CR strands:
 
 {{ if and .Values.operator.enabled (not (and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version))) -}}
 WARNING: the operator RBAC admission policy (kube-agents-operator-rbac) is not
-installed: it needs admissionPolicy.enabled=true and Kubernetes 1.30 or later,
-where ValidatingAdmissionPolicy is v1. Without it, the API server's escalation
+installed: it needs admissionPolicy.enabled=true (on Kubernetes 1.30+, where
+ValidatingAdmissionPolicy is v1). Without it, the API server's escalation
 check is all that bounds the operator's RBAC writes.
 {{ end -}}
 

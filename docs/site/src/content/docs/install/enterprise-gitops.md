@@ -9,7 +9,7 @@ This path installs the full operator, inference gateway, A2A stack, and `Platfor
 
 ## Cluster and project prerequisites
 
-Your target GKE cluster must meet the [Cluster requirements](/install/prerequisites/#cluster-requirements): GKE 1.29 or newer, Workload Identity (`<PROJECT_ID>.svc.id.goog`) with `GKE_METADATA` on every node pool, NetworkPolicy enforcement via Dataplane V2 or Calico, and [cert-manager](/install/prerequisites/#cert-manager-on-the-target-cluster) v1.13.0+ for the operator's admission webhook certificates.
+Your target GKE cluster must meet the [Cluster requirements](/install/prerequisites/#cluster-requirements): GKE 1.30 or newer, Workload Identity (`<PROJECT_ID>.svc.id.goog`) with `GKE_METADATA` on every node pool, NetworkPolicy enforcement via Dataplane V2 or Calico, and [cert-manager](/install/prerequisites/#cert-manager-on-the-target-cluster) v1.13.0+ for the operator's admission webhook certificates.
 
 The chart runs model-executing workloads (`<agent>-shell`, `AgentProfile` workers, and A2A session pods) under the `gvisor` RuntimeClass by default on GKE Autopilot or a GKE Standard sandboxed node pool, while `<agent>-gateway` stays on the standard runtime. To run those workloads on the standard container runtime instead, set `platformAgent.harness.experimental.shellSandbox.runtimeClassName: ""` in your Helm values. Deploy into the `kubeagents-system` namespace so the release matches the default Terraform Workload Identity bindings and the image's baked fallback gateway address.
 

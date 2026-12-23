@@ -5,7 +5,7 @@ Canonical GKE-oriented Helm chart for deploying the Kube-Agents Kubernetes Opera
 ## Prerequisites
 
 - NetworkPolicy enforcement on the cluster (Dataplane V2 or Calico): the chart's NetworkPolicies need it. On a cluster without it, set `platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement": absent-accepted` to record that the install proceeded without it
-- Kubernetes 1.29+ (GKE Autopilot or Standard) — the credential proxy is a native sidecar, and `SidecarContainers` is beta and on by default from 1.29 (alpha and off in 1.28, GA in 1.33)
+- Kubernetes 1.30+ (GKE Autopilot or Standard) — `AgentProfile` CRD CEL ratcheting (`optionalOldSelf`) requires `CRDValidationRatcheting` (beta and on by default from 1.30), the chart's `ValidatingAdmissionPolicy` resources require `admissionregistration.k8s.io/v1` (GA in 1.30), and the gateway pod's `agent-api-auth` container is a native sidecar (`SidecarContainers`, on by default from 1.29)
 - A Google Service Account (GSA) with a Workload Identity binding to the credential
   broker's Kubernetes ServiceAccount — `kubeagents-platform-agent` in the release
   namespace by default (`platformAgent.security.serviceAccountName`). The agent
@@ -1662,8 +1662,8 @@ when it names the live policy's uid). Anyone else's change to a schedule's spec 
 must remove them. Where it is rendered, the chart also sets
 `A2A_AGENTSCHEDULE_CREATOR_POLICY=true` on the operator. The operator reads the
 policy and its binding each time it reconciles a user schedule, and admits none
-while either is missing, loosened or exempts anyone but the operator itself, so with `admissionPolicy.enabled=false` or on
-Kubernetes 1.29 every user schedule reads `Accepted=False`
+while either is missing, loosened or exempts anyone but the operator itself, so with `admissionPolicy.enabled=false`
+every user schedule reads `Accepted=False`
 (`CreatorPolicyMissing`).
 
 Another, `kube-agents-agentschedule-provenance`, is generated from
@@ -1695,8 +1695,7 @@ already had with the same value also passes, unless it's an `aggregate-to-`
 label. Everything it writes has a
 name it renders: `kubeagents:` for cluster-scoped objects, and for a Role or
 RoleBinding that or the agent's name with an A2A component suffix. The operator holds no
-write access to admission policies, so it can't change this one. On Kubernetes
-1.29, or with `admissionPolicy.enabled=false`, the chart renders no policy and
+write access to admission policies, so it can't change this one. With `admissionPolicy.enabled=false`, the chart renders no policy and
 its notes warn that only the API server's escalation check bounds the
 operator's RBAC writes.
 
@@ -1724,7 +1723,7 @@ The policy holds bindings in each namespace. In a cluster with a second
 release, which sets `admissionPolicy.enabled=false`, the list of the release
 that installs the policy holds both releases' bindings; the second release's
 own list has no effect, and an uninstall of the first release removes the hold
-for both. On Kubernetes 1.29, or with `admissionPolicy.enabled=false`, the chart
+for both. With `admissionPolicy.enabled=false`, the chart
 renders no policy, and each principal with a role for the kind can write a
 binding.
 
@@ -1858,10 +1857,8 @@ refuses, the console may not add, remove or reorder forges until an administrato
 holds while two forges of providers other than GitHub declare one host, and there the console
 may not change the repositories on those two either.
 
-The templates check `.Capabilities.KubeVersion` as well as this value, so on a
-cluster below Kubernetes 1.30 — where the policy API is not yet `v1` — it
-renders nothing instead of failing the install. `Chart.yaml` accepts `>=1.29.0-0`,
-so that case is inside the supported range and has to work.
+The templates also check `.Capabilities.KubeVersion` (`>=1.30.0-0`) beside this
+value, matching `Chart.yaml`'s `kubeVersion: ">=1.30.0-0"` floor.
 
 Set `admissionPolicy.enabled=false` for a second kube-agents release in a cluster
 that already has them: the objects are cluster singletons with fixed names, so

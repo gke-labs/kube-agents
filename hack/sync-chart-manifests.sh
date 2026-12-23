@@ -240,12 +240,10 @@ fi
 # rendered manifest); every policy's rationale and scope comments live in its source
 # file under k8s-operator/config/admission/.
 #
-# The semverCompare half is not the same switch as the values gate. ValidatingAdmissionPolicy
-# only reached v1 in Kubernetes 1.30, and Chart.yaml accepts >=1.29.0-0, so on a 1.29 cluster
-# a default install would fail the whole release (and, through Terraform, the whole apply) on
-# `no matches for kind`. Rendering nothing there is the only behaviour that keeps the chart
-# installable across the range it claims. It is a condition on these templates, not a second
-# delivery path.
+# The semverCompare half guards against Kubernetes versions before 1.30, where
+# ValidatingAdmissionPolicy had not reached v1 (matching Chart.yaml's
+# kubeVersion: ">=1.30.0-0" floor). It is a condition on these templates, not a
+# second delivery path.
 [[ -f "$VAP_SRC" ]] || fail "admission policy source missing: $VAP_SRC"
 stripped=$(mktemp)
 strip_policy_to_file "$VAP_SRC" "$stripped"

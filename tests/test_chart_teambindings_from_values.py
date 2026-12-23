@@ -235,7 +235,6 @@ class TheChartRendersTheInstallsTeamBindings(unittest.TestCase):
             "an empty list": _values(bindings=[PAYMENTS], principals=[]),
             # The check reads the install's list alone, also where the policy does not render.
             "admission policies off": _values(bindings=[PAYMENTS]) + ["--set", "admissionPolicy.enabled=false"],
-            "below the version of the policy": _values(bindings=[PAYMENTS]) + ["--kube-version", "1.29.0"],
         }
         for case, args in cases.items():
             with self.subTest(case=case):
@@ -246,7 +245,6 @@ class TheChartRendersTheInstallsTeamBindings(unittest.TestCase):
         for case, extra in {
             "the policy renders": ["--kube-version", "1.31.0"],
             "admission policies off": ["--set", "admissionPolicy.enabled=false"],
-            "below the version of the policy": ["--kube-version", "1.29.0"],
         }.items():
             with self.subTest(case=case):
                 self.assertEqual([d["metadata"]["name"] for d in _bindings(*values, *extra)], [PAYMENTS["name"]])

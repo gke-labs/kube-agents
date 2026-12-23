@@ -556,8 +556,8 @@ func TestAFailedReadWithAnUnsettledRecordAndNoEntryLooksAgain(t *testing.T) {
 	}
 }
 
-// An API server that does not serve the kind of the policy (Kubernetes 1.29,
-// where the chart installs no policy) is a policy that is not in the
+// An API server that does not serve the kind of the policy (e.g.,
+// ValidatingAdmissionPolicy v1 unavailable) is a policy that is not in the
 // cluster, not a failed read: the entry is unchecked, and the condition says
 // that the object is not in the cluster.
 func TestAKindThatTheAPIServerDoesNotServeIsAPolicyThatIsNotInTheCluster(t *testing.T) {
