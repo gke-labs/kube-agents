@@ -84,8 +84,8 @@ produces, both gates say yes** — plus negatives, so a gate that accepts
 everything fails here rather than passing quietly.
 
 The template is read as TEXT rather than imported: ``session_kv_server`` pulls in
-fastapi, ``agent_common_server`` and mcp, none of which the bench environment
-installs. deploy/docker/patches/test_kanban_notifier.py reads
+fastapi, which the environment of `make test-bench` does not install.
+deploy/docker/patches/test_kanban_notifier.py reads
 ``verify_kanban_notifier.py`` the same way and for the same kind of reason. The
 read goes through ``ast`` rather than a regex over the source, so f-string
 quoting and escapes are Python's problem and not ours.

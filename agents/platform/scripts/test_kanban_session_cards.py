@@ -5,7 +5,7 @@ own tests (`a2a/hermes-bridge/kanban_test.go`) read fixture boards through this
 module too. These cover what the module answers on each schema the script
 tolerated, and what the endpoint says when the board is absent or unreadable.
 
-Imports the sibling module's harness (temp database, API key, the mcp stub) so
+Imports the sibling module's harness (temp database, API key) so
 this file needs none of its own.
 """
 
@@ -17,7 +17,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-import test_session_kv_server as harness  # noqa: F401  (database path, mcp stub)
+import test_session_kv_server as harness  # noqa: F401  (database path)
 
 import kanban_session_cards
 import session_kv_server

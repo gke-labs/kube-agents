@@ -37,7 +37,7 @@ from pathlib import Path
 import logging
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
-from agent_common_server import _run_env, CONFIG_PATH, DOTENV_PATH
+from agent_common_env import _run_env, CONFIG_PATH, DOTENV_PATH
 import board_health_card
 import board_snapshot
 import chat_notify
