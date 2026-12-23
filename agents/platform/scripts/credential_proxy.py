@@ -5054,6 +5054,12 @@ _REPORT_REPORT = rf"{REPORT_REPORT_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?
 # `report-seed`): the state and report a live stream starts from, exported
 # once from the file store before it retires.
 REPORT_SEED_RUN = "seed"
+# The one stream the shell may seed (#10820): the upgrade retrospective's,
+# named exactly (upgrade_retrospective.AUDIT_ID; its canary stream is never
+# seeded). Every other stream starts from its own first run. The allowance
+# goes no later than the release that removes Hermes cron: a test in
+# test_audit_report_routes.py fails once hermesCronRemovalSince is set.
+REPORT_SEED_STREAM = "upgrade-retrospective"
 _REPORT_STREAM = f"{AUDIT_REPORTS_PREFIX}/{_REPORT_AUDIT_ID}/{_REPORT_STORE_KEY}"
 # How deep a store key is unescaped before it is refused: it is escaped at most
 # twice (a non-GitHub path inside the key), so a fixed point past this is hostile.
@@ -6137,6 +6143,7 @@ RULE_REPORT_RUN_START_TASK = "audit-report.run-start-task"
 # A state or report record (#5619) that is not the caller's to write: a profile
 # task's own run's alone, the shell's the seed's alone (report_run_record_permitted).
 RULE_REPORT_RUN_RECORD = "audit-report.run-record"
+RULE_REPORT_SEED_STREAM = "audit-report.seed-stream"
 # A PUT of a declared-intent record (#7950) by a role that runs no scheduled
 # run, or naming another run than the caller's own.
 RULE_REPORT_DECLARED_ROLE = "audit-report.declared-role"
@@ -6673,7 +6680,7 @@ def report_run_start_permitted(role: Any, task: Any, run_name: Any) -> str | Non
     return None
 
 
-def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any) -> str | None:
+def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any, audit_id: Any) -> str | None:
     """The rule a permitted write of a state or report record (#5619) still breaks, or None.
 
     Asked after report_write_permitted, for a PUT whose route is
@@ -6683,14 +6690,19 @@ def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any)
     ``run_name`` (the path's last segment) must be `<prefix><task id>`, the
     task id the verified task credential's `task` claim. The shell writes only
     the one-time seed's, `<prefix>seed` (REPORT_SEED_RUN): it runs no
-    scheduled run, so no run's record is its to write. Every other role was
-    refused by report_write_permitted already, and is refused here too.
+    scheduled run, so no run's record is its to write. And only on the one
+    stream that is seeded, REPORT_SEED_STREAM, compared exactly: any other
+    `audit_id` (the path's audit segment) is refused with
+    RULE_REPORT_SEED_STREAM. Every other role was refused by
+    report_write_permitted already, and is refused here too.
     """
     prefix = REPORT_RUN_RECORD_PREFIXES.get(route)
     if prefix is None:
         return RULE_REPORT_RUN_RECORD
     if role == CALLER_ROLE_SHELL:
-        return None if run_name == f"{prefix}{REPORT_SEED_RUN}" else RULE_REPORT_RUN_RECORD
+        if run_name != f"{prefix}{REPORT_SEED_RUN}":
+            return RULE_REPORT_RUN_RECORD
+        return None if audit_id == REPORT_SEED_STREAM else RULE_REPORT_SEED_STREAM
     task_id = getattr(task, "task", None) if role == CALLER_ROLE_PROFILE else None
     # A task id is `task-<hex>` (the gateway mints it), so none is the seed's;
     # refused by name anyway, so the seed stays the shell's alone.
@@ -24182,7 +24194,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # A state or report record (#5619) is relayed unstamped too: the
             # run's own task writes its own, and the shell the seed's.
             if rule is None and method == "PUT" and report_route_kind(path) in REPORT_RUN_RECORD_PREFIXES:
-                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1])
+                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1], segments[3])
             if rule is None and method == "PUT" and report_route_kind(path) == REPORT_ROUTE_RUN:
                 writer = report_writer_for(role, task, segments[3])
                 if writer is None:
