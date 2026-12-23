@@ -83,6 +83,21 @@ type ScanOptions struct {
 // Discover returns configs rather than clients. Its error is the skip's
 // reason, logged as given.
 func DiscoverAndBuild[T any](ctx context.Context, d Discoverer, dir string, opts ScanOptions, build func(Cluster) (T, error)) (Scan[T], error) {
+	return discoverAndBuild(ctx, d, opts, func(d Discoverer) ([]Cluster, error) {
+		return d.Discover(ctx, dir)
+	}, build)
+}
+
+// DiscoverIdentitiesAndBuild is DiscoverAndBuild for a caller that already has
+// a list of ProfileIdentity candidates (such as ScopeSnapshot.Clusters read
+// from the scope ConfigMaps) instead of scanning a profiles directory.
+func DiscoverIdentitiesAndBuild[T any](ctx context.Context, d Discoverer, candidates []ProfileIdentity, opts ScanOptions, build func(Cluster) (T, error)) (Scan[T], error) {
+	return discoverAndBuild(ctx, d, opts, func(d Discoverer) ([]Cluster, error) {
+		return d.DiscoverIdentities(ctx, candidates)
+	}, build)
+}
+
+func discoverAndBuild[T any](ctx context.Context, d Discoverer, opts ScanOptions, discover func(Discoverer) ([]Cluster, error), build func(Cluster) (T, error)) (Scan[T], error) {
 	scan := Scan[T]{}
 	skip := func(profile string, err error) {
 		if profile == NoProfile {
@@ -107,7 +122,7 @@ func DiscoverAndBuild[T any](ctx context.Context, d Discoverer, dir string, opts
 		}
 		d.Broker = broker
 	}
-	discovered, err := d.Discover(ctx, dir)
+	discovered, err := discover(d)
 	if err != nil {
 		return scan, err
 	}

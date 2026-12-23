@@ -118,7 +118,14 @@ const (
 // complianceAuditCanaryPrompt is the task's request; the fleet-audit persona delegates one
 // cluster task per cluster the delegate tool lists in scope (scopeClusters, #6789).
 var complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope.\n\n" +
-	collectorChildRecordSteps("compliance-audit")
+	collectorChildRecordSteps("compliance-audit", complianceAuditCanaryClones)
+
+// complianceAuditCanaryClones turns on the parent's checkout for the compliance canary (#10462).
+// Off: the broker's scheduled reads table (credential_proxy.REPORT_VCS_READ_SCHEDULES) lists the
+// compliance-audit schedule and not this canary, so each canary run's clone would be refused and
+// logged as a blocked request. The flip that moves the audit to its profile schedule turns it on,
+// with a live run that shows the clone and the location notes reaching `assemble`.
+const complianceAuditCanaryClones = false
 
 // fleetAuditScripts is where the worker image carries the fleet-audit scripts (a2a/Dockerfile.worker).
 const fleetAuditScripts = "/opt/kube-agents/scripts/fleet-audit/"
@@ -166,16 +173,29 @@ func collectorChildSealCommand(audit string) string {
 // and the model never retypes it. The parent merges the records by the saved paths, each bound
 // to the cluster it delegated. It has no collector manifest of its own, so it finishes with the
 // waiver, as a parent without one always has.
-func collectorChildRecordSteps(audit string) string {
+//
+// With workspace, the parent first clones the GitOps repository (`workspace`, #10462) and hands
+// the checkout to `assemble --workspace`, which writes where each manual fix belongs, as the
+// Hermes job's collector does from its own workspace. Only an audit whose schedule the broker's
+// scheduled reads table lists (credential_proxy.REPORT_VCS_READ_SCHEDULES) can clone; on any
+// other run `workspace` prints one gap line, and `assemble` runs without the flag.
+func collectorChildRecordSteps(audit string, workspace bool) string {
+	source := "--record-file <project>/<location>/<cluster>=<that child's saved path> ..."
+	before := ""
+	if workspace {
+		source += " --workspace <the checkout path>"
+		before = "Before `assemble`, run the skill's `audit_report.py workspace --audit " + audit + "` once, as its own command. " +
+			"If it prints a path, that is the checkout path; if it prints a `no candidate will carry a declaration` line, or anything else, leave `--workspace` out of `assemble`. " +
+			"A `no candidate will carry a declaration` line from `assemble` itself only means some findings get no location note: never run `assemble` again for it. "
+	}
 	return "Each cluster task's text: run `python3 " + fleetAuditScripts + "collect.py " + audit +
 		" --project <project> --cluster <location>/<cluster> --scope-projects <project> --out " + collectorChildManifestFile + "`, " +
 		"then, as its own command, exactly `" + collectorChildSealCommand(audit) + "`, " +
 		"and end with a one-line reply; the worker returns the record that command prints, so never copy it into your reply.\n\n" +
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
 		"Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. " +
-		fleetAuditFinishSteps(audit,
-			"--record-file <project>/<location>/<cluster>=<that child's saved path> ...",
-			collectorRecordWaiver) +
+		before +
+		fleetAuditFinishSteps(audit, source, collectorRecordWaiver) +
 		" If `assemble` refuses a record, that cluster is not inspected: never edit a saved file or run `assemble` again."
 }
 
@@ -218,7 +238,7 @@ const (
 // obtainabilityAuditCanaryPrompt is the task's request: each child records its cluster on the
 // collector's record route, as the compliance canary's do (collectorChildRecordSteps).
 var obtainabilityAuditCanaryPrompt = "Run the obtainability-audit fleet audit (audit id obtainability-audit) on every cluster the delegate tool lists as in scope.\n\n" +
-	collectorChildRecordSteps("obtainability-audit")
+	collectorChildRecordSteps("obtainability-audit", false)
 
 // The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
 // fleet-audit profile, on the compliance canary's terms above. Each child runs the stream's
@@ -232,7 +252,7 @@ const (
 
 // aiSecurityAuditCanaryPrompt: the compliance canary's record route, on its own collector stream.
 var aiSecurityAuditCanaryPrompt = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope.\n\n" +
-	collectorChildRecordSteps("ai-security-audit")
+	collectorChildRecordSteps("ai-security-audit", false)
 
 // The upgrade-retrospective canary (#5620): the weekly upgrade retrospective in shadow on the
 // fleet-audit profile, beside the Hermes job. The collector keeps state (a ledger and guards) in the
@@ -321,8 +341,9 @@ var securityPatchCanaryPrompt = "Run the security-patch-orchestrator fleet audit
 	patchReadinessChildSteps()
 
 // builtinSchedules is the install's built-in table.
+// The weekday recap's row is in it only where its findings listener renders (eodReportRows).
 func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
-	return []builtinSchedule{{
+	return append([]builtinSchedule{{
 		Name:         complianceAuditCanaryName,
 		Canary:       true,
 		StoredReport: true,
@@ -382,7 +403,7 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                securityPatchCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent), onboardingRow()}
+	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent), onboardingRow()}, eodReportRows(agent)...)
 }
 
 func ptrInt64(v int64) *int64 { return &v }
