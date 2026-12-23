@@ -317,7 +317,7 @@ the digest with the tag, so a new tag beside the old digest passes it. The weekl
 of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
 value, and the owners change it to the number that fits their work. A refresh looks at each such
 pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
-digest, and leaves a pin that is current. Upstream builds the tags of the `python`,
+digest, and leaves a pin that is current. Upstream builds the tags of the `ubuntu`, `python`,
 `distroless-static`, `golang` and `debian` entries again when their operating system packages get
 fixes, and the tag does not change: the new digest is the only signal, and the digest pin holds
 each image build to the old packages until the refresh moves it. Move such a pin with
@@ -417,13 +417,15 @@ uv (`UV_VERSION` in `deploy/docker/Dockerfile`), gcloud (`GCLOUD_VERSION` in
 `deploy/docker/Dockerfile`) and kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`), and the
 patch never holds them. A newer release on the line of such a pin shows with the words `by hand`,
 and the cooldown applies to Node, npm, uv and kubectl. The line of Node and of npm is its major
-(`26`, `11`); the line of uv and of kubectl is its minor (`0.13`, `1.36`), and a newer minor shows
+(`26`, `11`); the line of uv and of kubectl is its minor (`0.13`, `1.38`), and a newer minor shows
 as a newer line. npm and uv are a bump by hand because each pin is a floor: the image build
 installs the pin only when the tool of the base image is older, so a person decides the move. The
 row of gcloud reads the package index of the apt source that the image build installs
 `google-cloud-cli` from. That index has no publish time, so the cooldown does not apply to this
 row, and its line holds no number, because the first number moves with each release. kubectl
 has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
+The image builds fail for a kubectl with a global flag that the tables of `command_policy.py` do not
+have (`deploy/sandbox/check_kubectl_global_flags.py`); add the flag to the table that fits it.
 The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
 the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release.
 A uv bump moves `UV_VERSION` and the two `UV_SHA256_*` lines below it; an npm bump moves
@@ -533,7 +535,7 @@ new. The header of `image-scan.yml` says what a run reports and where.
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
 `terraform/modules/` and `terraform/examples/` that has a `tftests/`, against mocked providers, so it
-needs no credentials and makes no cloud call (without a committed `.terraform.lock.hcl`, `terraform init` still queries `registry.terraform.io` on every run and fetches the providers on a cold plugin cache, retrying up to `TERRAFORM_TEST_INIT_ATTEMPTS` times from `TERRAFORM_TEST_RETRY_DELAY_SECONDS`); it needs Terraform 1.15 or newer (the Makefile's `TERRAFORM_TEST_MIN_VERSION` says
+needs no credentials and makes no cloud call (without a committed `.terraform.lock.hcl`, `terraform init` still queries `registry.terraform.io` on every run and downloads providers unless `TF_PLUGIN_CACHE_DIR` is populated and `TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true` is set, as the `validate` job does, retrying up to `TERRAFORM_TEST_INIT_ATTEMPTS` times from `TERRAFORM_TEST_RETRY_DELAY_SECONDS`); it needs Terraform 1.15 or newer (the Makefile's `TERRAFORM_TEST_MIN_VERSION` says
 why), above the 1.5 floor the modules and the installer declare, and the `validate` job runs it on
 the version it pins. Suites go in `tftests/`, for the reason
 [`testing-map.md`](testing-map.md#the-trap-that-spans-every-tier) gives. `make verify` below includes it.
@@ -548,8 +550,10 @@ exception (`make gosec`, below). The per-area targets, for a faster loop while y
   live under `agents/*/defaults/skills/` instead of `agents/*/skills/`.
 - `make -C k8s-operator test` — manifests, generate, fmt, vet, the Python suite under
   `k8s-operator/internal/controller` (the gateway's leader-election wrapper; `make test-python`
-  runs it too), then the envtest download and `go test`; what the `Operator Tests` job runs
-  after its gosec step, which the target does not include (`make gosec`, below, does).
+  runs it too), then the envtest download and `go test`. The `Operator Tests` job runs it after
+  its gosec step (which the target does not include; `make gosec`, below, does) with
+  `--assume-old=manifests --assume-old=generate --assume-old=fmt` because earlier steps in that
+  job already run `gofmt`, `make manifests`, and `make generate`.
 - `make test-integration` — the seam tier only, for a component another one talks to across a
   process or protocol boundary. Install a Go toolchain first: the injector seam compiles the real
   Go event-watcher client, and without `go` on `PATH` its tests skip and the run still prints

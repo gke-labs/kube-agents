@@ -273,6 +273,35 @@ FEED_EVENTS_DEFAULT_LIMIT = 50
 FEED_EVENTS_MAX_LIMIT = 500
 # `since` on the feed: the ledger's own `created_at` form, UTC, no zone.
 FEED_EVENTS_SINCE_FORMAT = "%Y-%m-%d %H:%M:%S"
+# `GET /v1/events`: the ledger read the weekday recap makes through the
+# findings listener, with the events key (findings_key.derive_events) alone.
+# `since` is required and no older than the recap's longest window, Monday's
+# (eod_report_generator.WEEKEND_WINDOW_HOURS), so one request reads the last
+# three days of the ledger and no more; a holder of the key that asks again
+# every few days reads more over time. The skew is allowed at both ends: the recap
+# computes its `since` on another pod's clock, a moment before this server
+# reads its own.
+EVENTS_READ_MAX_AGE_HOURS = 72
+EVENTS_READ_CLOCK_SKEW_SECONDS = 300
+EVENTS_READ_MAX_LIMIT = FEED_EVENTS_MAX_LIMIT
+# The 503 of a ledger the read cannot open or query (no file, no table, no
+# index, a column the statement names). The SQLite message goes to the log.
+EVENTS_READ_UNREADABLE_DETAIL = "the events ledger cannot be read"
+# What a row of `GET /v1/events` carries when an older ledger lacks the column:
+# the recap's own readings (eod_report_generator.load_intercepted_events).
+# `delivery_error` was never migrated, and a table without it records no
+# failure; a ledger without `duplicate_of` or `excluded` folded and excluded
+# nothing.
+EVENTS_READ_TOLERATED_COLUMNS = (("delivery_error", ""), ("duplicate_of", None), ("excluded", 0))
+# The columns the recap reads with no fallback. A ledger without `cluster` or
+# `object_uid` is one record_intercepted_event cannot write to, so it stays
+# empty; it is refused with 503 rather than answered as a quiet day, as the
+# recap reports it as a failure. Without `id`, `created_at` or `reason`, which
+# the statement names, the read itself fails, and that is a 503 too.
+EVENTS_READ_REQUIRED_COLUMNS = (
+    "id", "cluster", "namespace", "workload", "object_uid", "object_kind", "reason", "message",
+    "severity", "occurrences", "notified", "created_at",
+)
 FEED_TASKS_DEFAULT_LIMIT = 50
 FEED_TASKS_MAX_LIMIT = 200
 # Per-task child rows `GET /v1/tasks/{id}` returns, the same ceilings the admin
@@ -953,6 +982,31 @@ def verify_findings_key(
     except HTTPException as refused:
         if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_findings_key(authorization, x_api_key):
             raise
+
+
+def verify_events_key(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+) -> None:
+    """Admit the events key alone, on `GET /v1/events`.
+
+    The events key (``findings_key.derive_events``) is the second key the
+    findings listener forwards with, and this route is the only one that takes
+    it. Neither the session-KV key nor the findings key passes here: the
+    listener holds no session-KV key, and the findings key opens the findings
+    routes alone. Fails closed as :func:`verify_api_key` does: with the
+    session-KV key unset there is no events key, and every request is refused.
+    """
+    expected = _expected_api_key()
+    if not expected:
+        logger.error(
+            "%s is not set — refusing every authenticated request. "
+            "Re-run provisioning so the pod secret carries a session KV key.",
+            SESSION_KV_AUTH_ENV,
+        )
+        raise HTTPException(status_code=503, detail="session KV authentication is not configured")
+    if not findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected):
+        raise HTTPException(status_code=401, detail="invalid or missing API key")
 
 
 # Identity fields that predate pseudonymisation. `user_id` is only plaintext on
@@ -6391,7 +6445,9 @@ def _store_incident_report(chat_id: str, thread_id: str, report: str) -> None:
     here, it prepends the stored text to the user's words before the agent sees
     them. Written in-process rather than over `POST /v1/incidents` because this
     is that endpoint's own server — a loopback HTTP call to ourselves inside a
-    background task would only add a way to fail.
+    background task would only add a way to fail. The row names
+    INCIDENT_RELAY_SOURCE, so the kanban notifier's write does not take it
+    over (store_incident).
     """
     if not (chat_id and thread_id):
         return
@@ -6399,8 +6455,8 @@ def _store_incident_report(chat_id: str, thread_id: str, report: str) -> None:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
             with conn:
                 conn.execute(
-                    "INSERT OR REPLACE INTO incidents (chat_id, thread_id, report) VALUES (?, ?, ?)",
-                    (chat_id, thread_id, report),
+                    "INSERT OR REPLACE INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?)",
+                    (chat_id, thread_id, report, INCIDENT_RELAY_SOURCE),
                 )
     except Exception as exc:
         logger.error(f"Failed to store relayed report for thread {thread_id}: {exc}")
@@ -9083,7 +9139,9 @@ def _refuse_unshaped_session_id(session_id: str) -> None:
 
 # The largest event payload the gate takes, in UTF-8 bytes of its JSON as the
 # row's gate record keeps it. The record also keeps the alert built from the
-# payload, which repeats its message, so a record stays within about twice this.
+# payload, which repeats its message, and an alert delivered without a thread
+# stores that text once more in its notice, so a record stays within about
+# three times this.
 # The store's chat-report bound, named here so the two can part later.
 GATE_MESSAGE_MAX_BYTES = CHAT_REPORT_MAX_BYTES
 # The deepest nesting of objects and lists the gate takes in an event's payload,
@@ -9651,23 +9709,28 @@ def _row_route_answer(claimed: str, row_id: int) -> Dict[str, str]:
 
 
 # The platforms whose alert threads the gateway records and takes a thread
-# delivery into (a2a/gateway/notify_threads.go, notifyThreadPlatform). Teams
-# has no thread form there, so a Teams alert names no thread target.
-GATEWAY_THREAD_PLATFORMS = frozenset({"slack", "google_chat"})
+# delivery into (a2a/gateway/notify_threads.go, notifyThreadPlatform). A
+# Teams thread is the channel id with ";messageid=" and the root post's id,
+# as the gateway answers it. A Teams group or personal chat home has no
+# threads: its alert answers the chat itself as thread_id, which the gateway
+# refuses as a thread, so _gate_alert_answer names no target for it.
+GATEWAY_THREAD_PLATFORMS = frozenset({"slack", "google_chat", "teams"})
 
 
 def _gate_alert_answer(outcome: _AlertOutcome) -> Dict[str, Any]:
     """The triage gate's ``alert``: status, gateway_held and thread_id always;
     platform and chat_id together, and only when the gateway holds the thread,
-    all three name something, and the platform is one whose threads the gateway
-    records (GATEWAY_THREAD_PLATFORMS), since a thread delivery needs all three
-    and the gateway refuses one on any other platform."""
+    all three name something, the thread is not the chat itself (a Teams chat
+    home, which has no threads), and the platform is one whose threads the
+    gateway records (GATEWAY_THREAD_PLATFORMS), since a thread delivery needs
+    all three and the gateway refuses one on any other platform."""
     alert: Dict[str, Any] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
     if (
         outcome.gateway_held
         and outcome.thread_id
         and outcome.platform in GATEWAY_THREAD_PLATFORMS
         and outcome.chat_id
+        and outcome.thread_id != outcome.chat_id
     ):
         alert["platform"] = outcome.platform
         alert["chat_id"] = outcome.chat_id
@@ -9688,7 +9751,8 @@ def triage_gate(
     its ``platform`` and ``chat_id`` too when the gateway holds the thread and
     named its chat (`_gate_alert_answer`): what a thread delivery into it names.
     A 200 is a decision. Anything else means the gate could not decide: 400 for
-    a request it does not serve, 503 for a gate that failed or ran out of time.
+    a request it does not serve, 413 for an event over the byte cap
+    (``GATE_MESSAGE_MAX_BYTES``), 503 for a gate that failed or ran out of time.
     """
     deadline = time.monotonic() + TRIAGE_GATE_BUDGET_S
     features = _watcher_features(x_watcher_features)
@@ -11061,6 +11125,47 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
 # A writer's name on the incidents it stores (POST /v1/incidents `source`).
 _INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
 
+# The incident sources whose reports an `apply` acts on (POST
+# /v1/incidents/apply): the kanban notifier's rows (kanban_notifier.INCIDENT_SOURCE).
+# A source is added here, in incident_context.APPLY_SOURCES and in the A2A
+# gateway's incidentApplySources (a2a/lib/incidentoffers.go) together;
+# TestIncidentApplySourcesMatchThePythonCopies holds the three in step.
+INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage"})
+
+# The source the cron relay's in-process write names its rows with
+# (_store_incident_report). Not on INCIDENT_APPLY_SOURCES.
+INCIDENT_RELAY_SOURCE = "cron-relay"
+
+# kanban_notifier.actionable_report's patterns, copied because the notifier is
+# a gateway patch this server cannot import. One shared test table holds both
+# to the same answers.
+_APPLY_WHAT_TO_DO_RE = re.compile(r"^ {0,3}#{1,6} +what to do\b", re.IGNORECASE | re.MULTILINE)
+_APPLY_OPTION_RE = re.compile(r"\bOption [A-Z]\b")
+_APPLY_AUTHORIZE_RE = re.compile(r"(?<![0-9A-Za-z])To authorize[*_]*:")
+
+
+def _report_offers_options(report: object) -> bool:
+    """Whether *report* offers options (kanban_notifier.actionable_report).
+
+    A ``What to do`` heading and, after it, a lettered option or the
+    ``To authorize:`` call to action.
+    """
+    body = str(report or "").strip()
+    heading = _APPLY_WHAT_TO_DO_RE.search(body)
+    if not heading:
+        return False
+    return bool(
+        _APPLY_OPTION_RE.search(body, heading.end()) or _APPLY_AUTHORIZE_RE.search(body, heading.end())
+    )
+
+
+def incident_offers_fix(source: str, report: object) -> bool:
+    """Whether an `apply` acts on *report*, stored under *source*.
+
+    The source is on INCIDENT_APPLY_SOURCES and the report offers options.
+    """
+    return source in INCIDENT_APPLY_SOURCES and _report_offers_options(report)
+
 
 @app.post("/v1/incidents", dependencies=[Depends(verify_api_key)])
 def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
@@ -11071,15 +11176,25 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     ``replace: true`` and a ``source`` the write replaces the thread's report,
     and restarts its ``created_at`` so the cleanup TTL counts from the newest,
     but only on a row the same source wrote: a row any other writer stored
-    (a relayed cron report, a triage card's, any row from before the column,
-    whose source is '') stays first-write-wins, and the answer says it was
-    kept. That is the A2A gateway's posted reports, each under the source of
+    (the cron relay's, under INCIDENT_RELAY_SOURCE; a triage card's; a
+    ``send_notification`` post or any row from before the column, whose
+    source is '') stays first-write-wins, and the answer says it was kept. That is the A2A gateway's posted reports, each under the source of
     its kind (a2a/hermes-bridge/report_incident.go): a scheduled report under
     ``a2a-schedule``, which posts into one thread per schedule per UTC day and
     whose replies are answered with the newest; the report of an alert
     route's run under ``a2a-alert``; a thread delivery's result under its own
     source. Replace without a source is refused, so it can never reach the ''
     rows.
+
+    One exception to first-write-wins: a write under a source on
+    INCIDENT_APPLY_SOURCES (the kanban notifier's ``kanban-triage``) takes
+    over a row whose source is '' (a row from before the column or from
+    before the notifier and the relay named their rows, or a
+    ``send_notification`` post that landed first), replacing its
+    report and source and restarting its ``created_at``, so an `apply` under
+    the notifier's report is acted on. A row with any other source stays as
+    it was, and the answer is ``stored`` either way, as for any write
+    without ``replace``.
     """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
@@ -11092,6 +11207,9 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=400, detail="source must be 1-32 of a-z, 0-9 and -")
     if replace and not source:
         raise HTTPException(status_code=400, detail="replace needs a source")
+    if source == INCIDENT_RELAY_SOURCE:
+        # The cron relay writes its rows in-process (_store_incident_report).
+        raise HTTPException(status_code=400, detail=f"source {INCIDENT_RELAY_SOURCE} is the cron relay's own")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
             if replace:
@@ -11102,6 +11220,16 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
                     (chat_id, thread_id, report, source),
                 )
                 stored = cur.rowcount > 0
+            elif source in INCIDENT_APPLY_SOURCES:
+                # An apply source's write also takes over a row that names no
+                # source; a row any other writer named stays as it was.
+                conn.execute(
+                    "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "
+                    "source = excluded.source, created_at = CURRENT_TIMESTAMP WHERE incidents.source = ''",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = True
             else:
                 # keep the FIRST report per thread (the one carrying the options)
                 conn.execute(
@@ -11121,7 +11249,10 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
     """Records a human's `apply` in an incident's thread (INCIDENT_APPLY_CARD_WINDOW_S).
 
     404 when the thread has no incident: an `apply` anywhere else asks for
-    nothing the recurrence hold could count.
+    nothing the recurrence hold could count. 409, and nothing recorded, when
+    the thread's report offers nothing to apply (incident_offers_fix): an
+    `apply` acts only on a report whose source is on INCIDENT_APPLY_SOURCES
+    and that offers options.
     """
     chat_id, thread_id = body.get("chat_id"), body.get("thread_id")
     if not (chat_id and thread_id):
@@ -11133,10 +11264,11 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=400, detail="card_chat_id and card_thread_id go together")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
         with conn:
-            if not conn.execute(
-                "SELECT 1 FROM incidents WHERE chat_id = ? AND thread_id = ?", (chat_id, thread_id)
-            ).fetchone():
+            row = conn.execute(INCIDENT_REPORT_SOURCE_QUERY, (chat_id, thread_id)).fetchone()
+            if not row:
                 raise HTTPException(status_code=404, detail="no incident for thread")
+            if not incident_offers_fix(row[1], row[0]):
+                raise HTTPException(status_code=409, detail="report has nothing to apply")
             conn.execute(
                 "INSERT INTO incident_applies (chat_id, thread_id, applied_at, card_chat_id, card_thread_id) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -11149,9 +11281,10 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
 def get_incident(chat_id: str, thread_id: str) -> Dict[str, str]:
     """The report stored for a thread, with the writer's name on its row.
 
-    ``source`` is the row's source, the name its writer gave: '' for a row
-    whose writer named none (the relay's in-process write among them) and for
-    any row from before the column.
+    ``source`` is the row's source, the name its writer gave:
+    INCIDENT_RELAY_SOURCE for the cron relay's in-process write, '' for a row
+    whose writer named none (``send_notification``'s) and for any row from
+    before the column.
     """
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         row = conn.execute(INCIDENT_REPORT_SOURCE_QUERY, (chat_id, thread_id)).fetchone()
@@ -11437,6 +11570,100 @@ def list_intercepted_events(
         "events": events,
         "truncated": len(rows) > limit,
         "next_since_id": max([cursor_floor] + [event["id"] for event in events]),
+    }
+
+
+# The window read of `GET /v1/events`. `SELECT *` so that a column an older
+# ledger lacks is a missing key of the row, read as the recap reads it
+# (EVENTS_READ_TOLERATED_COLUMNS), with one statement; the route returns the
+# columns it names and no other. The drift and stall rows are left out here,
+# as the recap leaves them out (eod_report_generator.load_intercepted_events):
+# it never reads them, and a drift row's message names the person whose
+# change it records. INDEXED BY: with `id > ?` beside the window,
+# the planner would otherwise walk the rowid from the cursor, which with
+# `since_id=0` is the whole ledger; the index bounds the read to the window's
+# rows, which the 72-hour floor on `since` bounds in turn.
+_EVENTS_READ_SQL = (
+    "SELECT * FROM intercepted_events INDEXED BY idx_intercepted_events_created_at "
+    "WHERE created_at >= ? AND id > ? AND reason NOT IN (?, ?) ORDER BY id ASC LIMIT ?"
+)
+
+
+def _events_read_since(since: Optional[str], now: datetime) -> str:
+    """`since` re-rendered in the ledger's form, or HTTPException(400).
+
+    Missing, malformed, more than the skew ahead of `now`, or older than
+    EVENTS_READ_MAX_AGE_HOURS (and the skew) before it: each is refused.
+    `now` is naive UTC, as `created_at` is.
+    """
+    if since is None:
+        raise HTTPException(status_code=400, detail="since is required")
+    try:
+        parsed = datetime.strptime(since, FEED_EVENTS_SINCE_FORMAT)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="since must be a UTC time of the form YYYY-MM-DD HH:MM:SS",
+        )
+    skew = timedelta(seconds=EVENTS_READ_CLOCK_SKEW_SECONDS)
+    if parsed > now + skew:
+        raise HTTPException(status_code=400, detail="since is in the future")
+    if parsed < now - timedelta(hours=EVENTS_READ_MAX_AGE_HOURS) - skew:
+        raise HTTPException(
+            status_code=400,
+            detail=f"since must be no more than {EVENTS_READ_MAX_AGE_HOURS} hours ago",
+        )
+    # Re-rendered, so an unpadded field cannot reach the string compare.
+    return parsed.strftime(FEED_EVENTS_SINCE_FORMAT)
+
+
+@app.get("/v1/events", dependencies=[Depends(verify_events_key)])
+def list_events(
+    since: Optional[str] = None,
+    since_id: int = 0,
+    limit: int = EVENTS_READ_MAX_LIMIT,
+) -> Dict[str, Any]:
+    """The event ledger from `since` on, oldest first, for the weekday recap.
+
+    Every row but the drift and stall rows, which the recap leaves out and
+    never reads. `since` (required, the ledger's `created_at` form, UTC, at most
+    EVENTS_READ_MAX_AGE_HOURS old) bounds the window; `since_id` pages it,
+    so a reader passes back `next_since_id` while `truncated` is true and sees
+    each row once. Read-only, like `GET /v1/intercepted-events`.
+    """
+    since = _events_read_since(since, datetime.now(timezone.utc).replace(tzinfo=None))
+    since_id = _validate_non_negative_int64(since_id, "since_id")
+    limit = _clamp_limit(limit, EVENTS_READ_MAX_LIMIT)
+    try:
+        with closing(_read_only(SESSION_KV_DB_PATH)) as conn:
+            cursor = conn.execute(
+                _EVENTS_READ_SQL, (since, since_id, DRIFT_LEDGER_REASON, STALL_LEDGER_REASON, limit + 1)
+            )
+            present = {column[0] for column in cursor.description}
+            rows = cursor.fetchall()
+    except sqlite3.OperationalError as exc:
+        logger.warning("GET /v1/events could not read the ledger: %s", exc)
+        raise HTTPException(status_code=503, detail=EVENTS_READ_UNREADABLE_DETAIL)
+    missing = [column for column in EVENTS_READ_REQUIRED_COLUMNS if column not in present]
+    if missing:
+        raise HTTPException(
+            status_code=503,
+            detail=f"intercepted_events is missing {', '.join(missing)}, so nothing can write to it",
+        )
+    events = [
+        {
+            **{column: row[column] for column in EVENTS_READ_REQUIRED_COLUMNS},
+            **{
+                column: row[column] if column in present else absent
+                for column, absent in EVENTS_READ_TOLERATED_COLUMNS
+            },
+        }
+        for row in rows[:limit]
+    ]
+    return {
+        "events": events,
+        "truncated": len(rows) > limit,
+        "next_since_id": max([since_id] + [event["id"] for event in events]),
     }
 
 

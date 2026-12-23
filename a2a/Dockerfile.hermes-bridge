@@ -45,7 +45,7 @@ RUN GOBIN=/usr/local/bin go install github.com/google/go-licenses/v2@${GO_LICENS
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -o /out/hermes-bridge ./cmd/hermes-bridge
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/hermes-bridge ./cmd/hermes-bridge
 # The build fails on a dependency whose license is not allowed; then the
 # license and NOTICE of each Go module in the image's binaries, Go's own, and
 # this repository's LICENSE (a2a/LICENSE, a copy of the root one that

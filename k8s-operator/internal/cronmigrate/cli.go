@@ -193,8 +193,9 @@ type Result struct {
 	// SuspendedNonUTCOmitted is how many names did not fit.
 	SuspendedNonUTCOmitted int `json:"suspendedNonUTCOmitted,omitempty"`
 	// StoreOnly are the schedules created store-only, as profile/job id:
-	// each keeps its runs' reports and posts nothing until a later release
-	// carries its target over, so the operator names them for an admin.
+	// one that runs keeps its runs' reports and posts nothing until a later
+	// release carries its target over, and a kept-only record never runs
+	// (#10783); the operator names both for an admin.
 	StoreOnly []string `json:"storeOnly,omitempty"`
 	// Unlisted is how many profile directories the Job couldn't list: a
 	// name that can't be a profile, or past its listing bound.
@@ -376,7 +377,8 @@ func apply(ctx context.Context, files []File, timezones map[string]string, in In
 	room := controller.MaxUserSchedules - in.LiveUserSchedules
 	// Kept-only records take no place under the cap, but each is an object
 	// made from the agent's own volume, so they have a bound of their own:
-	// past it a job is skipped, and the log says why (#10783).
+	// past it a job goes in the one record past the bound (overBound), and
+	// the log says why (#10783).
 	keptRoom := MaxKeptRecords
 	// keep stores o's original record before its schedule is made, so a
 	// schedule never names a record that isn't there, and names it only
@@ -420,7 +422,7 @@ func apply(ctx context.Context, files []File, timezones map[string]string, in In
 	makeKept = func(k Outcome, where string) {
 		differing(k)
 		if keptRoom <= 0 {
-			overBound.add(k.Profile, k.raw, nil)
+			overBound.add(k.Profile, k.raw)
 			res.OverBound++
 			fmt.Fprintf(w, "kept %s with the jobs past the bound: %q\n", where, KeptCapReason)
 			return
@@ -454,7 +456,7 @@ func apply(ctx context.Context, files []File, timezones map[string]string, in In
 				res.Skipped++
 				fmt.Fprintf(w, "skipped %s: %q\n", where, "its kept record's name "+k.Schedule.Name+" is held too")
 			default:
-				makeKept(k.takenElsewhere(have), where)
+				makeKept(k.takenElsewhere(), where)
 			}
 			return
 		} else if !apierrors.IsNotFound(gerr) {
@@ -496,7 +498,7 @@ func apply(ctx context.Context, files []File, timezones map[string]string, in In
 	foundExisting := func(o Outcome, have *agentv1alpha1.AgentSchedule, where string) {
 		switch {
 		case !sameImport(have, o.Schedule):
-			makeKept(o.takenElsewhere(have), where)
+			makeKept(o.takenElsewhere(), where)
 		case keptOnlyCode(have) != "":
 			differing(o)
 			keptRoom--
@@ -523,7 +525,7 @@ func apply(ctx context.Context, files []File, timezones map[string]string, in In
 			}
 			fmt.Fprintf(w, "skipped %s: %q\n", where, o.Skipped)
 			if o.Original != nil && keptRoom <= 0 {
-				overBound.add(o.Profile, nil, o.Original.Record)
+				overBound.addFile(o.Profile, o.Original)
 				res.OverBound++
 				fmt.Fprintf(w, "  note %s: %q\n", where, "what was read of its jobs.json is kept with the jobs past the bound: "+KeptCapReason)
 			} else if o.Original != nil {
@@ -725,7 +727,8 @@ func keptOnlyCode(s *agentv1alpha1.AgentSchedule) string {
 // real store, small beside the API server's object counts.
 const MaxKeptRecords = 4 * controller.MaxUserSchedules
 
-// KeptCapReason is the skip for a job past MaxKeptRecords.
+// KeptCapReason is why a job past MaxKeptRecords goes in the one record
+// past the bound rather than a record of its own.
 var KeptCapReason = fmt.Sprintf("the import keeps at most %d jobs it can't run, and this run has kept that many", MaxKeptRecords)
 
 // ProfilesDirFix is what to do when the profiles directory can't be read.
@@ -762,21 +765,38 @@ type overBoundJob struct {
 	Job     json.RawMessage `json:"job"`
 }
 
+// overBoundFile is an unreadable file's first OverBoundFileBytes, with its
+// whole length and sha256: base64 in the JSON makes bytes a third larger,
+// so a whole 64 KiB file record would never fit the record past the bound.
 type overBoundFile struct {
 	Profile string `json:"profile"`
 	Bytes   []byte `json:"bytes"`
+	Size    int    `json:"size"`
+	SHA256  string `json:"sha256"`
 }
 
-func (r *overBoundRecord) add(profile string, job json.RawMessage, file []byte) {
+// OverBoundFileBytes is how much of each unreadable file the record past the
+// bound keeps: base64 makes it about 43 KiB, inside OriginalMaxBytes.
+const OverBoundFileBytes = 32 << 10
+
+func (r *overBoundRecord) add(profile string, job json.RawMessage) {
+	r.note(profile)
+	r.jobs = append(r.jobs, overBoundJob{Profile: profile, Job: job})
+}
+
+// addFile keeps an unreadable file's first OverBoundFileBytes, with the
+// whole file's length and sha256 from fileOriginal: f.Record is already
+// cut to OriginalMaxBytes, so neither can be taken from it.
+func (r *overBoundRecord) addFile(profile string, f *Original) {
+	r.note(profile)
+	r.files = append(r.files, overBoundFile{Profile: profile, Bytes: f.Record[:min(len(f.Record), OverBoundFileBytes)], Size: f.FileSize, SHA256: f.FileSHA256})
+}
+
+func (r *overBoundRecord) note(profile string) {
 	if r.count == 0 {
 		r.first = profile
 	}
 	r.count++
-	if job != nil {
-		r.jobs = append(r.jobs, overBoundJob{Profile: profile, Job: job})
-	} else {
-		r.files = append(r.files, overBoundFile{Profile: profile, Bytes: file})
-	}
 }
 
 // bytes is the record to keep, the whole record's sha256 and length, and

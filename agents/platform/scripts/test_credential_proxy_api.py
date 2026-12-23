@@ -54,6 +54,8 @@ from credential_proxy_test_support import (
     _drip,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 # A drain deadline short enough to expire inside a test. The handler reads this
 # from the module at call time, so patching it reaches the same timeout branch a
 # stalled client hits in production without waiting out the shipped ten seconds.
@@ -157,7 +159,7 @@ class AgentAPIProxyTest(unittest.TestCase):
         AgentAPIProxyHandler.workspace_root = self.workspace_dir.name
         self.proxy = ThreadingHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler)
         for server in (self.upstream, self.proxy):
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def tearDown(self):
         self.proxy.shutdown()
@@ -175,7 +177,7 @@ class AgentAPIProxyTest(unittest.TestCase):
         # and must do so while the silent one is still inside its window.
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _DOOR_IDLE_SECONDS):
             door = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler, max_threads=1)
-            threading.Thread(target=door.serve_forever, daemon=True).start()
+            threading.Thread(target=door.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
             self.addCleanup(door.server_close)
             self.addCleanup(door.shutdown)
             silent = socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS)
@@ -202,7 +204,7 @@ class AgentAPIProxyTest(unittest.TestCase):
         # door for every other pod in the namespace.
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _DOOR_IDLE_SECONDS):
             door = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler, max_threads=1)
-            threading.Thread(target=door.serve_forever, daemon=True).start()
+            threading.Thread(target=door.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
             self.addCleanup(door.server_close)
             self.addCleanup(door.shutdown)
             # The close is waited for, not timed: the bound only has to tell the
@@ -1178,7 +1180,7 @@ class AgentAPIProxyTest(unittest.TestCase):
                 return
 
         metrics_srv = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=metrics_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=metrics_srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(metrics_srv.server_close)
         self.addCleanup(metrics_srv.shutdown)
 
@@ -1412,7 +1414,7 @@ class AgentAPIProxyTest(unittest.TestCase):
                 return
 
         metrics_srv = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=metrics_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=metrics_srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(metrics_srv.server_close)
         self.addCleanup(metrics_srv.shutdown)
 
@@ -1651,7 +1653,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
                 return
 
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.upstream.server_close)
         self.addCleanup(self.upstream.shutdown)
 
@@ -1717,7 +1719,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         CredentialProxyHandler.authenticator = authenticator
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -2481,9 +2483,10 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual("application/jsonX-Injected: 1Set-Cookie: a=b", headers["Content-Type"])
 
     def test_the_tls_context_is_built_once_per_relay(self):
-        relay = credential_proxy.GoogleApiRelay()
-        first = relay.connection("monitoring.googleapis.com")
-        second = relay.connection("monitoring.googleapis.com")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            first = relay.connection("monitoring.googleapis.com")
+            second = relay.connection("monitoring.googleapis.com")
         self.assertIs(first._context, second._context)
 
     def test_a_credential_the_broker_cannot_obtain_is_503_and_names_only_the_type(self):
@@ -3296,7 +3299,8 @@ class GoogleApiRelayCredentialTest(unittest.TestCase):
                 relay.authorization_header()
 
     def test_the_upstream_connection_is_tls_on_443_with_a_bounded_connect(self):
-        connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
         self.assertIsInstance(connection, http.client.HTTPSConnection)
         self.assertEqual("monitoring.googleapis.com", connection.host)
         self.assertEqual(credential_proxy.API_RELAY_UPSTREAM_PORT, connection.port)

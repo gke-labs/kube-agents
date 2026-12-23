@@ -181,7 +181,8 @@ type Inputs struct {
 	// Namespace is where the schedules are created (the PlatformAgent's).
 	Namespace string
 	// Profiles are the AgentProfiles a user schedule may name: existing,
-	// not scriptsOnly. A job whose profile is not here is skipped.
+	// not scriptsOnly. A job whose profile is not here is kept, never run,
+	// under its own profile name (#10783).
 	Profiles []string
 	// LiveUserSchedules is how many user schedules the install already has;
 	// the import creates at most MaxUserSchedules minus this many.
@@ -230,10 +231,13 @@ type Outcome struct {
 // Original is a Hermes record kept in its profile's originals Secret
 // (OriginalsSecretName) under Key, the schedule's name. Record is nil when
 // the record is over OriginalMaxBytes, so only its sha256 is kept, on the
-// schedule.
+// schedule. For an unreadable file (fileOriginal), Record is its first
+// OriginalMaxBytes, and FileSize and FileSHA256 describe the whole file.
 type Original struct {
-	Key    string
-	Record []byte
+	Key        string
+	Record     []byte
+	FileSize   int
+	FileSHA256 string
 }
 
 // StoreOnlyReason is why a migrated job is kept store-only: a code that
@@ -289,7 +293,10 @@ const (
 const keptOnlySchedule = "0 0 1 1 *"
 
 func keptOnlyPrompt(secret, key, profile string) string {
-	p := "This job was kept from Hermes cron and is not run. Its original Hermes record is kept in the Secret " + secret + " under the key " + key + "."
+	// Whether the record was stored is known only after Run tries: the
+	// prompt says where it goes, and the migrated-original annotation, set
+	// only once stored, says whether it is there.
+	p := "This job was kept from Hermes cron and is not run. Its original Hermes record goes in the Secret " + secret + " under the key " + key + " when it can be kept: the annotation " + OriginalAnnotation + " is set only once it is, and " + OriginalSHA256Annotation + " always names it."
 	if keptProfileRef(profile) != profile {
 		p += " Its profile was " + strconv.Quote(profile) + ", which a profileRef can't hold."
 	}
@@ -328,7 +335,7 @@ func keptOnly(profile, id, key string, raw json.RawMessage, in Inputs, reason St
 			Prompt:     keptOnlyPrompt(OriginalsSecretName(in.PlatformAgent, profile), name, profile),
 		},
 	}
-	o := Outcome{Profile: profile, JobID: id, Schedule: s, Notes: []string{why + ", so it is kept, not run: its original Hermes record is kept in its profile's originals Secret"}}
+	o := Outcome{Profile: profile, JobID: id, Schedule: s, Notes: []string{why + ", so it is kept, not run: its original Hermes record goes in its profile's originals Secret where it can be kept (later notes say if not)"}}
 	if ref := keptProfileRef(profile); ref != profile {
 		o.Notes = append(o.Notes, "its profile "+strconv.Quote(profile)+" is longer than a profileRef holds, so the record names "+ref)
 	}
@@ -400,8 +407,7 @@ func (o *Outcome) storeOnly(raw []byte, reason StoreOnlyReason, runs bool) {
 // records for PlatformAgent agent: one per profile, named from a hash so any
 // profile name fits.
 func OriginalsSecretName(agent, profile string) string {
-	sum := sha256.Sum256([]byte(profile))
-	return agent + "-hermes-cron-originals-" + hex.EncodeToString(sum[:])[:nameHashLen]
+	return agentv1alpha1.HermesCronOriginalsSecretName(agent, profile)
 }
 
 // File is one profile's cron/jobs.json, read whole.
@@ -437,9 +443,8 @@ func Plan(files []File, in Inputs) []Outcome {
 				// Read but not a jobs file: what was read is kept (#10783),
 				// so no job in it is lost unseen; nothing in it runs.
 				o.Original = fileOriginal(f.Data)
-				sum := sha256.Sum256(f.Data)
 				o.Notes = append(o.Notes, fmt.Sprintf("its first %d of %d bytes are kept under the key %s in its profile's originals Secret (the whole file's sha256 is %s)",
-					len(o.Original.Record), len(f.Data), FileOriginalKey, hex.EncodeToString(sum[:])))
+					len(o.Original.Record), o.Original.FileSize, FileOriginalKey, o.Original.FileSHA256))
 			}
 			out = append(out, o)
 			continue
@@ -722,7 +727,8 @@ func checkExpr(expr string) (string, string) {
 }
 
 // deliveryMode maps Hermes's deliver (a string or list, comma-separated) to
-// the CRD's two modes: local when every target is local, chat otherwise.
+// the CRD's two modes: local when every target is local or none can be
+// posted to yet (store-only), chat when the home channel is among them.
 // note is "" when the mapping loses nothing; original is what the job said.
 //
 // It loses nothing when every target is one the CRD can say: `local`, `chat`
@@ -785,6 +791,26 @@ func deliverTargets(raw json.RawMessage) []string {
 	return []string{"(unreadable)"}
 }
 
+// laneTargets is a delivery's targets as the lane they reach: no target is
+// local, as Hermes reads it; local alongside anything else adds nothing (the
+// run's report is kept either way); order and repeats don't matter.
+func laneTargets(targets []string) []string {
+	if len(targets) == 0 {
+		return []string{deliverLocal}
+	}
+	var out []string
+	for _, t := range targets {
+		if t != deliverLocal && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return []string{deliverLocal}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // failureLane is a note for a job whose failure notices went somewhere its
 // reports didn't, or "". Hermes sends a failed run's notices to
 // failure_deliver when it names any target, else to deliver. A schedule has
@@ -793,10 +819,10 @@ func deliverTargets(raw json.RawMessage) []string {
 // carries it from the job's kept record.
 func failureLane(failure, deliver json.RawMessage) string {
 	f := deliverTargets(failure)
-	if len(f) == 0 || slices.Equal(f, deliverTargets(deliver)) {
+	if len(f) == 0 || slices.Equal(laneTargets(f), laneTargets(deliverTargets(deliver))) {
 		return ""
 	}
-	return "its failure notices went to " + strings.Join(f, ",") + ", which a schedule can't route yet, so a failed run's report goes where its other reports go"
+	return "its failure notices went to " + clip(strings.Join(f, ",")) + ", which a schedule can't route yet, so a failed run's report goes where its other reports go"
 }
 
 // originOn is whether the job's origin may be on platform: Hermes posts a
@@ -902,17 +928,22 @@ func (o Outcome) kept(reason StoreOnlyReason, why string) (Outcome, bool) {
 const FileOriginalKey = "jobs.json"
 
 // fileOriginal is a jobs.json that was read but isn't a jobs file, kept as a
-// free-standing record with no schedule: its first OriginalMaxBytes.
+// free-standing record with no schedule: its first OriginalMaxBytes, with
+// the whole file's length and sha256.
 func fileOriginal(data []byte) *Original {
-	return &Original{Key: FileOriginalKey, Record: slices.Clone(data[:min(len(data), OriginalMaxBytes)])}
+	sum := sha256.Sum256(data)
+	return &Original{Key: FileOriginalKey, Record: slices.Clone(data[:min(len(data), OriginalMaxBytes)]), FileSize: len(data), FileSHA256: hex.EncodeToString(sum[:])}
 }
 
-// takenElsewhere is o kept, never run, under a name of its own, since have
-// holds o's name: named from the job alone, so a run again finds the same
-// whatever happened to the holder.
-func (o Outcome) takenElsewhere(have *agentv1alpha1.AgentSchedule) Outcome {
-	key := "\x00taken:" + o.JobID
+// takenElsewhere is o kept, never run, under a name of its own, since
+// another object holds o's name: named from o's own name, which is already
+// one per job (an id, or for a job with none usable its bytes), so a run
+// again finds the same whatever happened to the holder, and two jobs never
+// share one. It keeps o's job-id annotation, which is likewise its own.
+func (o Outcome) takenElsewhere() Outcome {
+	key := "\x00taken:" + o.Schedule.Name
 	k := keptOnly(o.Profile, o.JobID, key, o.raw, o.in, ReasonNameTaken, "its name "+o.Schedule.Name+" is held by another schedule")
+	k.Schedule.Annotations[JobIDAnnotation] = o.Schedule.Annotations[JobIDAnnotation]
 	k.raw, k.in = o.raw, o.in
 	return k
 }

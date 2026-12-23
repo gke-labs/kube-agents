@@ -26,8 +26,8 @@ import (
 const (
 	// DefaultCacheMaxBytes is the default capacity of the built-in memory cache (64 MiB).
 	DefaultCacheMaxBytes int64 = 64 << 20
-	// DefaultCacheMaxEntryBytes is the default maximum size of a single cached response body (2 MiB).
-	DefaultCacheMaxEntryBytes int64 = 2 << 20
+	// DefaultCacheMaxEntryBytes is the default maximum size of a single cached response body (4 MiB).
+	DefaultCacheMaxEntryBytes int64 = 4 << 20
 	// DefaultResourceCacheTTL is the default TTL for cached resource get and list responses.
 	// It defaults to 0 so per-pod MemoryCacheStore replicas never return non-monotonic state across consecutive kubectl get calls.
 	// The proxy still coalesces concurrent in-flight GET and LIST requests when the TTL is 0.
@@ -73,7 +73,7 @@ const (
 	// readSlabSize is the pooled slab size used to bound-read chunked response bodies
 	// without io.ReadAll geometric slice doubling.
 	readSlabSize = 256 << 10
-	// inlineReadSlabCap fits the slabs needed to hold DefaultCacheMaxEntryBytes (2 MiB / 256 KiB)
+	// inlineReadSlabCap fits the slabs needed to hold DefaultCacheMaxEntryBytes (4 MiB / 256 KiB)
 	// without a separate slice heap allocation.
 	inlineReadSlabCap = int(DefaultCacheMaxEntryBytes / readSlabSize)
 	// maxConsecutiveEmptyReads bounds zero-byte, nil-error reads before returning io.ErrNoProgress,

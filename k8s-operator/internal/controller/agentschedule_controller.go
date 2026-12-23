@@ -121,6 +121,11 @@ const (
 	// that: a confirm that brings the job back makes a new schedule from the
 	// kept record.
 	agentScheduleReasonKeptOnly = "KeptOnly"
+	// keptOnlyStoredNote and keptOnlySHA256OnlyNote end a KeptOnly message:
+	// the first only where the import stored the original record
+	// (MigratedOriginalAnnotation set), the second otherwise.
+	keptOnlyStoredNote     = "; its original Hermes record is kept in its profile's originals Secret"
+	keptOnlySHA256OnlyNote = "; only its original Hermes record's sha256 is kept"
 	// agentScheduleReasonUserLimitExceeded: a user schedule beyond the
 	// install's maxUserSchedules oldest, or firing more often than every
 	// userScheduleMinInterval (design section 6; the reconciler is the
@@ -291,6 +296,7 @@ type ScheduleTaskStopper interface {
 // The skip reasons and run outcomes the metrics carry.
 const (
 	agentScheduleSkipSuspended           = "suspended"
+	agentScheduleSkipIdleHeld            = "idle_held"
 	agentScheduleSkipAlreadyRunning      = "already_running"
 	agentScheduleSkipMissedWindow        = "missed_window"
 	agentScheduleSkipGatewayUnavailable  = "gateway_unavailable"
@@ -382,6 +388,10 @@ type AgentScheduleReconciler struct {
 	// (creatorPolicyInPlace): the operator may get it by name and nothing
 	// more, so a cached read, which lists and watches, would be refused.
 	APIReader client.Reader
+	// TiersUnreadable is the operator's role refusing to read Tiers: the
+	// schedule's profile is then narrowed against the built-in tiers alone,
+	// as the AgentProfile controller's is (renderedUnattendedTier).
+	TiersUnreadable bool
 	// CreatorPolicySignalled, when set, replaces the chart's signal that it
 	// rendered the creator admission policy (A2A_AGENTSCHEDULE_CREATOR_POLICY).
 	// Tests set it.
@@ -635,7 +645,7 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	if agent == nil {
 		r.forgetNamespace(sched.Namespace)
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonNoPlatformAgent
-		cond.Message = "no PlatformAgent in this namespace: schedules run only in an install's namespace"
+		cond.Message = "no active PlatformAgent in this namespace: there is none, or the one there is parked behind the cluster's active agent; schedules run only in the active install's namespace"
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
 	}
@@ -670,15 +680,30 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	var profile agentv1alpha1.AgentProfile
 	err = r.Get(ctx, types.NamespacedName{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile)
+	var tier string
+	if err == nil {
+		if tier, err = r.renderedUnattendedTier(ctx, agent, &profile); err != nil {
+			return nil, nil, false, err
+		}
+	}
 	switch {
 	case apierrors.IsNotFound(err):
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileNotFound
 		cond.Message = fmt.Sprintf("AgentProfile %q does not exist in this namespace", sched.Spec.ProfileRef.Name)
 	case err != nil:
 		return nil, nil, false, err
-	case !slices.Contains(profile.AllowedTierList(), agentv1alpha1.AgentProfileTierUnattended):
+	// By mode (#9769): the built-in unattended, or a Tier resource of that
+	// mode the profile lists and the operator renders (renderedUnattendedTier).
+	case tier == "":
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileDisallowed
-		cond.Message = fmt.Sprintf("AgentProfile %q does not allow the unattended tier", profile.Name)
+		cond.Message = fmt.Sprintf("AgentProfile %q does not allow an unattended-mode tier", profile.Name)
+	// A run at a Tier resource of the unattended mode names a cluster, or
+	// the gateway refuses it: the report credential a run with none needs is
+	// granted at the built-in tier alone (#9769). The target is the
+	// profile's pin, or the schedule's cluster parameter.
+	case tier != agentv1alpha1.AgentProfileTierUnattended && profile.Spec.ClusterRef == nil && sched.Spec.Parameters["cluster"] == "":
+		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileDisallowed
+		cond.Message = fmt.Sprintf("AgentProfile %q runs scheduled work at tier %q, a Tier resource, which needs a cluster target; the profile is pinned to none and the schedule names no cluster", profile.Name, tier)
 	case sched.Spec.Script != "" && !slices.ContainsFunc(profile.Spec.Scripts, func(s agentv1alpha1.AgentProfileScript) bool {
 		return s.Name == sched.Spec.Script
 	}):
@@ -871,6 +896,13 @@ func (r *AgentScheduleReconciler) fire(ctx context.Context, sched *agentv1alpha1
 			st.NextScheduleTime = ptrTime(cronSched.Next(now))
 		case st.ActiveTaskID != "" || st.PendingSlot != nil:
 			r.skip(pass, sched, agentScheduleSkipAlreadyRunning, &st.SkipCounts.AlreadyRunning)
+			st.NextScheduleTime = ptrTime(cronSched.Next(now))
+		case idleHold(sched, agent, now) != "":
+			// Nobody has written to the install for a while: the slot doesn't
+			// run, as profile-cron-tick's idle policy held it on Hermes
+			// (agentschedule_idle_hold.go). Checked at each slot, so a person
+			// writing releases the next.
+			r.skip(pass, sched, agentScheduleSkipIdleHeld, &st.SkipCounts.IdleHeld)
 			st.NextScheduleTime = ptrTime(cronSched.Next(now))
 		default:
 			slot := next
@@ -1419,16 +1451,27 @@ func (r *AgentScheduleReconciler) schedulesForProfile(ctx context.Context, obj c
 	return reqs
 }
 
-// schedulesInNamespace maps a PlatformAgent event to every schedule beside
-// it, so a schedule created before its install is accepted once it exists.
+// schedulesInNamespace maps a PlatformAgent or Tier event to every schedule
+// beside it: a schedule created before its install is accepted once it
+// exists, and a built-in schedule follows a change to its profile's Tier. A
+// PlatformAgent event also maps to every schedule in each other namespace
+// holding a PlatformAgent: any agent's create or delete can move the
+// cluster's active agent (activeAgent), so a promoted agent's schedules fire
+// without waiting for a resync. A Tier event stays in its own namespace.
 func (r *AgentScheduleReconciler) schedulesInNamespace(ctx context.Context, obj client.Object) []reconcile.Request {
-	var list agentv1alpha1.AgentScheduleList
-	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
-		return nil
+	namespaces := []string{obj.GetNamespace()}
+	if _, ok := obj.(*agentv1alpha1.PlatformAgent); ok {
+		namespaces = platformAgentNamespaces(ctx, r, obj.GetNamespace())
 	}
-	reqs := make([]reconcile.Request, 0, len(list.Items))
-	for _, s := range list.Items {
-		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: s.Namespace, Name: s.Name}})
+	var reqs []reconcile.Request
+	for _, ns := range namespaces {
+		var list agentv1alpha1.AgentScheduleList
+		if err := r.List(ctx, &list, client.InNamespace(ns)); err != nil {
+			continue
+		}
+		for _, s := range list.Items {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: s.Namespace, Name: s.Name}})
+		}
 	}
 	return reqs
 }
@@ -1449,7 +1492,7 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.Stopper = bus
 		}
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	bld := ctrl.NewControllerManagedBy(mgr).
 		For(&agentv1alpha1.AgentSchedule{}).
 		// Only spec changes matter here (a profile's tiers, an install
 		// appearing): status writes, which the operator makes often, don't
@@ -1462,9 +1505,20 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// one created, deleted, adopted (annotated) or re-timed re-queues the
 		// others. Status writes change none of these, so they don't fan out.
 		Watches(&agentv1alpha1.AgentSchedule{}, handler.EnqueueRequestsFromMapFunc(r.userSchedulesInNamespace),
-			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.LabelChangedPredicate{}))).
-		Named("agentschedule").
-		Complete(r)
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.LabelChangedPredicate{})))
+	// A built-in schedule is accepted by its profile's unattended-mode tier,
+	// read from the Tiers (renderedUnattendedTier, #9769): a Tier created,
+	// edited or deleted re-queues the schedules in its namespace, as it
+	// re-reconciles the profiles there. Registered under the AgentProfile
+	// controller's conditions: the role can read Tiers and the CRD is served.
+	tierGVK := agentv1alpha1.GroupVersion.WithKind("Tier")
+	if !r.TiersUnreadable && mgr.GetRESTMapper() != nil {
+		if _, err := mgr.GetRESTMapper().RESTMapping(tierGVK.GroupKind(), tierGVK.Version); err == nil {
+			bld = bld.Watches(&agentv1alpha1.Tier{}, handler.EnqueueRequestsFromMapFunc(r.schedulesInNamespace),
+				builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+		}
+	}
+	return bld.Named("agentschedule").Complete(r)
 }
 
 // maxUserSchedules and userScheduleMinInterval are design section 6's limits
@@ -1489,6 +1543,19 @@ var (
 	userScheduleIntervalSpan = (366 + 365 + 1) * 24 * time.Hour
 	shortestIntervalCache    sync.Map // expression -> time.Duration
 )
+
+// renderedUnattendedTier is the unattended-mode tier the operator renders for
+// p, "" for none. A profile as stored carries no tier modes: p is narrowed as
+// its renderers narrow it (renderableAgentProfiles), against the Tier
+// resources, so a Tier resource counts only at the mode the operator renders
+// it at, and the built-in unattended by name.
+func (r *AgentScheduleReconciler) renderedUnattendedTier(ctx context.Context, agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile) (string, error) {
+	narrowed, _, err := renderableAgentProfiles(ctx, r.Client, agent, []agentv1alpha1.AgentProfile{*p}, r.TiersUnreadable)
+	if err != nil || len(narrowed) == 0 {
+		return "", err
+	}
+	return unattendedTierOf(&narrowed[0]), nil
+}
 
 // userScheduleProblem is a user schedule's Accepted reason and message:
 // NeedsAdoption with no creator in the gateway's form, UserLimitExceeded past the floor,
@@ -1529,7 +1596,14 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	// place, or a write in a window with no provenance policy) must not let
 	// it run. Default deny on the store-only code (MigratedStoreOnlyRuns).
 	if code, ok := sched.Annotations[MigratedStoreOnlyAnnotation]; ok && !MigratedStoreOnlyRuns(code) {
-		return agentScheduleReasonKeptOnly, migratedWaitsForAdoption(sched) + "; its original Hermes record is kept in its profile's originals Secret", nil
+		// The import sets the migrated-original mark only once the record is
+		// stored: past the size cap, a full or foreign Secret, or a key that
+		// holds another record, only its sha256 is kept.
+		note := keptOnlySHA256OnlyNote
+		if sched.Annotations[MigratedOriginalAnnotation] != "" {
+			note = keptOnlyStoredNote
+		}
+		return agentScheduleReasonKeptOnly, migratedWaitsForAdoption(sched) + note, nil
 	}
 	migrated := migratedSchedule(sched)
 	if migrated {

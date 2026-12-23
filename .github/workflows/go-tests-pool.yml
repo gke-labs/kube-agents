@@ -74,6 +74,7 @@ jobs:
               - "agents/platform/scripts/testdata/operator-tier-permissions.json"
               - "a2a/cmd/verifier/capbucket.go"
               - "kube-proxy/testdata/**"
+              - "tests/data/served_forge_keys.json"
               - "tests/scale/kwok/profiles/**"
               - "scripts/gen_crd_docs.go"
               - "scripts/generate_docs.py"
@@ -153,7 +154,7 @@ jobs:
 
       - name: Run Tests
         if: steps.filter.outputs.operator == 'true'
-        run: make -C k8s-operator test
+        run: make -C k8s-operator --assume-old=manifests --assume-old=generate --assume-old=fmt test
 
       - name: Save envtest binaries to the cache
         if: >-
@@ -190,6 +191,7 @@ jobs:
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
               - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+              - "k8s-operator/api/v1alpha1/platformagent_park_reasons.go"
               - "k8s-operator/internal/controller/agentprofile_pool.go"
               - "agents/platform/scripts/delegate_client.py"
               - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"
@@ -219,6 +221,9 @@ jobs:
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"
+              - "tests/data/served_forge_keys.json"
+              - "tests/data/managed_repo_keys.json"
+              - "tests/data/github_registration_slugs.json"
               - "docs/samples/teams-manifest.json"
               - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
 
@@ -295,7 +300,11 @@ jobs:
           "$RUNNER_TEMP/gosec" ./...
 
       - name: Compile the test binaries
-        if: steps.filter.outputs.a2a == 'true'
+        if: >-
+          steps.filter.outputs.a2a == 'true'
+          && github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
+          && steps.go-cache.outputs.cache-hit != 'true'
         working-directory: a2a
         run: |
           go vet ./...
