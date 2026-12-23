@@ -6918,6 +6918,10 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # phase, so a shared default (28098) would put its siblings on one
   # listener. A thousand above the inject range, clear of both others.
   export AGENT_A2A_DOOR_LOCAL_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + 1000 + seq))
+  # The web console's tunnel, the same way: a console ask ([bench:console],
+  # #10581) also runs in the parallel phase. Two thousand above the inject
+  # range, clear of the others.
+  export AGENT_CONSOLE_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + 2000 + seq))
   # Which case and which repetition this unit is, for any transport that can
   # carry an id into the agent's own records. The inject transport sends the
   # pair as the backend message id, which the gateway's ingress log joins to
