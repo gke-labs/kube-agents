@@ -906,13 +906,14 @@ func (r *AgentScheduleReconciler) ignoreRunNowWhilePinNotInForce(sched *agentv1a
 }
 
 // profilePinChecker is the reconciler's reading of the profile pins: the
-// policies uncached through APIReader, the profile through the client.
+// policies uncached through APIReader, the profile through the client, and
+// again through APIReader where a dry-run met a conflict.
 func (r *AgentScheduleReconciler) profilePinChecker() profilePinChecker {
 	policies := r.APIReader
 	if policies == nil {
 		policies = r.Client
 	}
-	return profilePinChecker{policies: policies, profiles: r.Client}
+	return profilePinChecker{policies: policies, profiles: r.Client, fresh: policies}
 }
 
 // positivelyBuiltin is whether a schedule is known to be built-in: its origin

@@ -144,8 +144,8 @@ func TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest(t *testing.T) {
 			if err := pinDryRunPatch(ctx, admin, key, profilePinDryRunPatch(stale.ResourceVersion)); !apierrors.IsConflict(err) {
 				t.Errorf("the dry-run patch at the resourceVersion read before the change: %v, want a conflict", err)
 			}
-			if why := checker.dryRunRefused(ctx, stale); why != fmt.Sprintf(profilePinDryRunStale, c.pin.profile) {
-				t.Errorf("the pin check's dry-run of the profile as read before the change: %q, want %q", why, fmt.Sprintf(profilePinDryRunStale, c.pin.profile))
+			if why, stale := checker.dryRunRefused(ctx, stale); why != fmt.Sprintf(profilePinDryRunStale, c.pin.profile) || !stale {
+				t.Errorf("the pin check's dry-run of the profile as read before the change: %q (stale %v), want %q, stale", why, stale, fmt.Sprintf(profilePinDryRunStale, c.pin.profile))
 			}
 			if read := checker.read(ctx, pinTestNS, c.pin); !read.inForce() {
 				t.Errorf("the pin check of the pinned profile: %+v, want in force", read)
