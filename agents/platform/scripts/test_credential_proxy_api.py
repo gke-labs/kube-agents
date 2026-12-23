@@ -1929,6 +1929,30 @@ class AgentAPIProxyTest(unittest.TestCase):
                 cfg.write_text(doc, encoding="utf-8")
                 self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml))
 
+        # Benign '*' globs in string values and quoted "<<" keys remain accepted.
+        benign_cfg = root / "benign-star-and-quoted-merge.yaml"
+        benign_cfg.write_text(
+            'allow: ["ns-*/*"]\nquoted:\n  "<<": "literal"\n'
+            "cluster_identity:\n  project: p1\n  cluster: c1\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            {"project": "p1", "cluster": "c1", "location": "us-central1"},
+            AgentAPIProxyHandler._parse_cluster_identity(benign_cfg, yaml),
+        )
+
+        # Pure-Python SafeLoader fallback (when CSafeLoader is absent) rejects bombs identically.
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+        with mock.patch.object(yaml, "CSafeLoader", None):
+            for label in ("alias-bomb-in-project", "merge-key-bomb", "plain-merge-key"):
+                with self.subTest(fallback=label):
+                    self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(root / f"{label}.yaml", yaml))
+            self.assertEqual(
+                {"project": "p1", "cluster": "c1", "location": "us-central1"},
+                AgentAPIProxyHandler._parse_cluster_identity(benign_cfg, yaml),
+            )
+
     def test_scope_route_rejects_overlong_identity_fields_and_caps_profile_entries(self):
         import yaml
 
