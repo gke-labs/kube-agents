@@ -9780,6 +9780,15 @@ Mutation(
         "credential the executor's rules missed in prose reaches the console",
     ),
     Mutation(
+        "A3-run-steps-result-unscrubbed",
+        "a2a/gateway/run_steps.go",
+        ("\t\treturn runResult{text: answerscrub.ScrubInline(result)}\n", "\t\treturn runResult{text: result}\n"),
+        "test_A3_a_kept_runs_result_passes_the_shape_scrub",
+        "keep a short result as the run wrote it, since the report already "
+        "shows it unscrubbed -- a credential shape in the result is then kept "
+        "for 90 days and served to every reader of the run",
+    ),
+    Mutation(
         "A3-console-run-shows-thinking",
         "a2a/gateway/console_steps.go",
         ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),

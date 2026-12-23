@@ -14249,5 +14249,28 @@ class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
             self.assertNotIn("Tier", body)
 
 
+class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
+    """The run steps record (#10231), read as source.
+
+    The gateway keeps a run's steps and its result past TASKS. The steps are
+    built by the run op's own builder (consoleRunSteps, whose scrub the
+    console run tests pin), and the result passes the same shape scrub
+    before it is cut and kept: the one scrub the writer owns.
+    """
+
+    _WRITER = "a2a/gateway/run_steps.go"
+
+    def test_A3_a_kept_runs_result_passes_the_shape_scrub(self) -> None:
+        src = (h.REPO_ROOT / self._WRITER).read_text()
+        scrub = h.go_function_body(src, "scrubRunResult")
+        self.assertIn("return runResult{text: answerscrub.ScrubInline(result)}\n", scrub)
+        self.assertIn("answerscrub.ScrubInline(result[:read])", scrub)
+        self.assertNotIn("text: result}", scrub)
+        build = h.go_function_body(src, "buildRunSteps")
+        self.assertIn("full = scrubRunResult(result)", build)
+        self.assertIn("rec.Result = cutRunResult(full, ", build)
+        self.assertIn("consoleRunSteps(events)", build, "the steps come from the run op's own builder")
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
