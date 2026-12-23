@@ -4227,8 +4227,8 @@ class GcloudRegionQuotaHintTest(unittest.TestCase):
                 self.assertEqual("", result.stderr)
 
     def test_a_profile_callers_confined_describe_is_unchanged(self):
-        # Task confinement admits no `alpha services quota` read, so a profile
-        # worker is never pointed at one.
+        # The confined run (_execute_confined) adds no hint line, so the broker
+        # never points a profile worker at the quota read.
         import task_confinement
 
         target = credential_proxy_client.ClusterTarget(
