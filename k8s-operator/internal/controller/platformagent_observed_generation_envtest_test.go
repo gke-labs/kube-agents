@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/envtestguard"
 )
 
 const (
@@ -82,6 +83,7 @@ func startEnvtestConfigWithCRDs(t *testing.T, crdDirs ...string) (*rest.Config, 
 		CRDDirectoryPaths:     crdDirs,
 		ErrorIfCRDPathMissing: true,
 	}
+	envtestguard.Wrap(env)
 	cfg, err := env.Start()
 	if err != nil {
 		t.Fatalf("envtest start: %v", err)

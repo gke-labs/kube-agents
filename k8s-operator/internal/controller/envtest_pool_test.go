@@ -25,6 +25,8 @@ import (
 
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/envtestguard"
 )
 
 // The envtest pool starts API servers ahead of the tests that will use them and
@@ -86,10 +88,12 @@ type envtestPoolState struct {
 var envtestPool = &envtestPoolState{quit: make(chan struct{})}
 
 func newDefaultEnvtest() *envtest.Environment {
-	return &envtest.Environment{
+	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{envtestCRDDir},
 		ErrorIfCRDPathMissing: true,
 	}
+	envtestguard.Wrap(env)
+	return env
 }
 
 // start launches one starter on the first call and the others on the second.
