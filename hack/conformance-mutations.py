@@ -3716,6 +3716,81 @@ MUTATIONS: list[Mutation] = [
         "too -- the carry then reads it as no carry and writes over the one "
         "it can't reach",
     ),
+    # A seed lands only with the operator's grant for its bytes (#11097).
+    Mutation(
+        "A3-seed-written-without-a-grant",
+        "agents/platform/scripts/audit_report_store.py",
+        ("                if run_id in kind.kept_runs and not _seed_granted(grant_dir, audit_id, _kept_record_name(kind, run_id), data):\n",
+         "                if False:\n"),
+        "test_A3_a_seed_lands_only_with_the_operators_grant_for_its_bytes",
+        "take the shell's seed as before, since it writes once anyway -- the "
+        "first write then sets a stream's baseline from files the model can "
+        "write",
+    ),
+    Mutation(
+        "A3-seed-grant-never-expires",
+        "agents/platform/scripts/audit_report_store.py",
+        ("    if now >= not_after or not_after - now > SEED_GRANT_MAX_SECONDS:\n",
+         "    if not_after - now > SEED_GRANT_MAX_SECONDS:\n"),
+        "test_A3_a_seed_lands_only_with_the_operators_grant_for_its_bytes",
+        "trust a grant until the Secret is deleted, since the operator cleans "
+        "it up -- a grant the cleanup missed then lets the shell seed any "
+        "later day",
+    ),
+    Mutation(
+        "A3-seed-grant-any-lifetime",
+        "agents/platform/scripts/audit_report_store.py",
+        ("    if now >= not_after or not_after - now > SEED_GRANT_MAX_SECONDS:\n",
+         "    if now >= not_after:\n"),
+        "test_A3_a_seed_lands_only_with_the_operators_grant_for_its_bytes",
+        "take any expiry the grant names, since the operator writes an hour -- "
+        "a grant written by another hand then never lapses",
+    ),
+    Mutation(
+        "A3-seed-grant-any-nonce",
+        "agents/platform/scripts/audit_report_store.py",
+        ("    if not isinstance(nonce, str) or not SEED_GRANT_NONCE_RE.match(nonce):\n",
+         "    if False:\n"),
+        "test_A3_a_seed_lands_only_with_the_operators_grant_for_its_bytes",
+        "skip the nonce, since only the operator reads it -- a grant with no "
+        "request behind it then lands a seed",
+    ),
+    Mutation(
+        "A3-seed-grant-for-any-stream",
+        "agents/platform/scripts/audit_report_store.py",
+        ("    if not isinstance(grant, dict) or grant.get(\"stream\") != audit_id:\n",
+         "    if not isinstance(grant, dict):\n"),
+        "test_A3_a_seed_lands_only_with_the_operators_grant_for_its_bytes",
+        "skip the stream field, since the file is named for the stream -- a "
+        "grant copied under another stream's name then seeds that stream",
+    ),
+    Mutation(
+        "A3-seed-grant-for-any-record",
+        "agents/platform/scripts/audit_report_store.py",
+        ("    want = records.get(record)\n",
+         "    want = next(iter(records.values()), None)\n"),
+        "test_A3_a_seed_lands_only_with_the_operators_grant_for_its_bytes",
+        "read the grant's first digest, since it names only seeds -- the "
+        "report digest then lands as the state seed",
+    ),
+    Mutation(
+        "A3-seed-grant-any-bytes",
+        "agents/platform/scripts/audit_report_store.py",
+        ("    return secrets.compare_digest(want, hashlib.sha256(data).hexdigest())\n",
+         "    return True\n"),
+        "test_A3_a_seed_lands_only_with_the_operators_grant_for_its_bytes",
+        "accept any bytes once a grant exists, since the operator minted it -- "
+        "the shell then writes whatever it holds when the grant lands",
+    ),
+    Mutation(
+        "A3-reader-misses-the-ungranted-refusal",
+        "agents/platform/skills/fleet-audit/scripts/report_status.py",
+        ("        if status == 409 and answer == LISTENER_SEED_UNGRANTED:\n",
+         "        if False:\n"),
+        "test_A3_a_seed_lands_only_with_the_operators_grant_for_its_bytes",
+        "leave the ungranted refusal to the generic store error -- the export "
+        "then prints a bare HTTP 409 and no way to a grant",
+    ),
     # The findings read (docs/designs/platform-as-profile-state-homes.md, "How
     # the broker holds a read").
     Mutation(

@@ -973,6 +973,14 @@ stream's `had-builtin-run` file from its store directory, and nothing else. The 
 records stay where they are. That lets one run read the seed (or start as a first run, if there is
 no seed), and that run's completion leaves the file again.
 
+The store takes the seed only with an operator grant for its exact bytes (#11097; the grant, its trigger and the operator's pod are in [`fleet-audit-report-store.md`](fleet-audit-report-store.md#seed-grant)). The steps:
+1. Ask for a grant: set `kubeagents.x-k8s.io/report-seed-request: upgrade-retrospective@<nonce>` on the PlatformAgent, with a new nonce.
+2. The operator digests the shell's files from a read-only pod. Its `ReportSeedGranted` condition then carries both digests and the size@mtime of the ledger, guards and newest full report.
+3. Before exporting, check the files are the ones you mean to seed from. Run `upgrade_retrospective.py --export-digests` in the shell and compare its line with the condition's. Then compare the ledger's last run time with what you expect.
+4. Run `--export-state` within the hour.
+
+A seed no grant names is refused with 409 `seed-ungranted`; the export says so, writes nothing the grant doesn't cover, and names `--export-digests`. A run that moves the files on between the digest and the export changes the bytes, so the store refuses the seed; ask again. The files the digests cover are the ones this audit's scheduled shell run writes today, under Hermes cron. So the grant ties the seed to the files the person checked, not to how they came to be. A seed stored before this change stays, since a seed is written once.
+
 On the fleet-audit profile's canary (`upgrade-retrospective-canary`, #5620) the run is split, because
 the parent holds the state and reaches no cluster, and a child reaches its one cluster and holds no
 state. The parent prints each cluster's slice of the state (`--slices`). On a worker

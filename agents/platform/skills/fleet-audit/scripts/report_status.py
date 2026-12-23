@@ -1196,6 +1196,10 @@ LISTENER_NOT_FOUND = {"error": "not found"}
 # which a test holds equal).
 SEED_SUPERSEDED = "seed-superseded"
 LISTENER_SEED_SUPERSEDED = {"error": SEED_SUPERSEDED}
+# The listener's refusal of a seed write no unexpired operator grant names
+# (#11097), relayed whole (audit_report_store.SEED_UNGRANTED, held equal too).
+SEED_UNGRANTED = "seed-ungranted"
+LISTENER_SEED_UNGRANTED = {"error": SEED_UNGRANTED}
 # How much of a refusal's body is read for its `code`, `rule` or `status`.
 MAX_ANSWER_BODY_BYTES = 4096
 #: Left in a local stream directory once its envelopes are copied into the
@@ -1230,6 +1234,12 @@ class SeedSuperseded(ReportStoreError):
     record is a run's, and starting from the seed would roll the stream back.
     current_run_record raises it when no run's record is reachable from
     `latest` or the ring."""
+
+
+class SeedUngranted(ReportStoreError):
+    """A seed write the store refused because no unexpired operator grant for
+    the stream names sha256 of these bytes (#11097): the operator mints one on
+    request, from digests it computes over the shell's files itself."""
 
 
 def task_credential_headers(path: str) -> dict[str, str]:
@@ -1595,6 +1605,8 @@ class BrokerReportStore(str):
             raise FileNotFoundError(f"the report store has no {where}")
         if status == 409 and answer == LISTENER_SEED_SUPERSEDED:
             raise SeedSuperseded(f"the report store refused {where}: one of this stream's scheduled runs completed", status)
+        if status == 409 and answer == LISTENER_SEED_UNGRANTED:
+            raise SeedUngranted(f"the report store refused {where}: no unexpired operator grant names these bytes", status)
         if status in UNAVAILABLE_STATUSES or 300 <= status < 400 or status == 404:
             # Only the listener's own "not found", relayed whole, is a missing
             # file. Any other 404 is the broker refusing the route (`not_found`,

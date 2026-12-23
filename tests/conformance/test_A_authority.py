@@ -33,6 +33,7 @@ import shutil
 import tempfile
 import textwrap
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -68,6 +69,30 @@ def setUpModule() -> None:
 
 def tearDownModule() -> None:
     _NO_PROJECT_REPOS.pop().stop()
+
+def _seed_grant_dir(test: unittest.TestCase, stream: str, records: dict, not_after: int | None = None) -> str:
+    """A directory laid out as the operator's grant Secret mounts: one file, named for `stream`,
+    granting sha256 of each record's bytes until `not_after` (an hour from now by default)."""
+    grants = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, grants, True)
+    grant = {
+        "stream": stream,
+        "nonce": "conformance1",
+        "not_after": int(time.time()) + 3600 if not_after is None else not_after,
+        "records": {name: hashlib.sha256(data).hexdigest() for name, data in records.items()},
+    }
+    Path(grants, stream).write_text(json.dumps(grant))
+    return grants
+
+
+def _seed_grant_nonceless(test: unittest.TestCase, stream: str, records: dict) -> str:
+    """A grant shaped as the operator's but with no nonce: no request stands behind it."""
+    grants = _seed_grant_dir(test, stream, records)
+    path = Path(grants, stream)
+    grant = json.loads(path.read_text())
+    del grant["nonce"]
+    path.write_text(json.dumps(grant))
+    return grants
 
 def _report_store_listener():
     """agents/platform/scripts/audit_report_store.py, its HTTP server stubbed out.
@@ -6424,6 +6449,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root, True)
         audit, repo = "upgrade-retrospective", "acme/fleet"
         key = rs.broker_store_key(repo)
+        seed = json.dumps({"run_id": rs.SEED_RUN}, sort_keys=True).encode()
+        # The operator's grant for this seed's bytes (#11097): without it the
+        # store takes no seed at all.
+        grants = _seed_grant_dir(self, audit, {f"state-{rs.SEED_RUN}": seed})
 
         class Relay:
             """An opener whose every request is the listener's, its refusals relayed whole."""
@@ -6432,7 +6461,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 path = urllib.parse.urlsplit(request.full_url).path
                 try:
                     status, payload, writer = listener.handle(
-                        root, request.get_method(), listener._raw_segments(path.encode("ascii")), request.data or b""
+                        root, request.get_method(), listener._raw_segments(path.encode("ascii")), request.data or b"",
+                        grant_dir=grants,
                     )
                 except listener.Refused as exc:
                     raise urllib.error.HTTPError(
@@ -6443,7 +6473,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 return contextlib.nullcontext(types.SimpleNamespace(read=lambda: body, headers=headers))
 
         def put(segments: list[str], body: dict, writer: str | None = None) -> None:
-            status, _, _ = listener.handle(root, "PUT", [audit, key, *segments], json.dumps(body).encode(), writer)
+            status, _, _ = listener.handle(root, "PUT", [audit, key, *segments], json.dumps(body).encode(), writer, grant_dir=grants)
             self.assertEqual(204, status)
 
         def publish(stamp: str, task: str | None) -> None:
@@ -6453,7 +6483,6 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         def current():
             return rs.current_run_record(rs.BrokerReportStore("http://broker.invalid"), rs.STATE_RECORD_PREFIX, audit, repo)
 
-        seed = json.dumps({"run_id": rs.SEED_RUN}, sort_keys=True).encode()
         with mock.patch.object(rs, "_broker_opener", Relay):
             put(["runs", f"state-{rs.SEED_RUN}"], {"run_id": rs.SEED_RUN})
             self.assertEqual((rs.SEED_RUN, seed), current())
@@ -6491,6 +6520,80 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     rs.REPORT_RECORD_PREFIX, audit, repo, rs.SEED_RUN, json.dumps({"run_id": rs.SEED_RUN}).encode()
                 )
             self.assertEqual([], list((Path(root) / "_report").rglob(f"{rs.SEED_RUN}.json")))
+
+    def test_A3_a_seed_lands_only_with_the_operators_grant_for_its_bytes(self) -> None:
+        # The one-time seed a stream starts from is written by the shell, whose
+        # files the model can write. The store takes a seed only when the
+        # operator's grant (#11097), mounted read-only into the listener's
+        # container, names this stream, is unexpired, and names sha256 of
+        # these exact bytes for this record. Otherwise 409 seed-ungranted, the
+        # store holds no seed, and the stream reads none. Driven through
+        # report_status's own client, as the export writes, to the listener's
+        # handler on a store in a temp dir.
+        listener = _report_store_listener()
+        scripts = h.REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        if str(scripts) not in sys.path:
+            sys.path.insert(0, str(scripts))
+        import report_status as rs
+
+        audit, repo = "upgrade-retrospective", "acme/fleet"
+        seed = json.dumps({"run_id": rs.SEED_RUN, "ledger": {}}, sort_keys=True).encode()
+        record = f"state-{rs.SEED_RUN}"
+        now = int(time.time())
+
+        def attempt(grants: str | None):
+            root = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, root, True)
+            empty = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, empty, True)
+
+            class Relay:
+                def open(self, request, timeout=None):
+                    path = urllib.parse.urlsplit(request.full_url).path
+                    try:
+                        _, payload, writer = listener.handle(
+                            root, request.get_method(), listener._raw_segments(path.encode("ascii")), request.data or b"",
+                            grant_dir=grants or empty,
+                        )
+                    except listener.Refused as exc:
+                        raise urllib.error.HTTPError(
+                            request.full_url, exc.status, exc.reason, {}, io.BytesIO(json.dumps({"error": exc.reason}).encode())
+                        ) from None
+                    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode() if payload is not None else b""
+                    headers = {rs.REPORT_WRITER_HEADER: writer} if writer else {}
+                    return contextlib.nullcontext(types.SimpleNamespace(read=lambda: body, headers=headers))
+
+            store = rs.BrokerReportStore("http://broker.invalid")
+            with mock.patch.object(rs, "_broker_opener", Relay):
+                try:
+                    store.write_run_record(rs.STATE_RECORD_PREFIX, audit, repo, rs.SEED_RUN, seed)
+                    refused = None
+                except rs.SeedUngranted as exc:
+                    refused = str(exc)
+                read = rs.current_run_record(store, rs.STATE_RECORD_PREFIX, audit, repo)
+            return refused, read, list(Path(root).rglob(f"{rs.SEED_RUN}.json"))
+
+        refused, read, files = attempt(_seed_grant_dir(self, audit, {record: seed}))
+        self.assertIsNone(refused)
+        self.assertEqual((rs.SEED_RUN, seed), read)
+        self.assertEqual(1, len(files))
+        other = _seed_grant_dir(self, "compliance-audit", {record: seed})
+        Path(other, "compliance-audit").rename(Path(other, audit))
+        for name, grants in (
+            ("no grant", None),
+            ("a grant for other bytes", _seed_grant_dir(self, audit, {record: seed + b" "})),
+            ("a grant for the other record", _seed_grant_dir(self, audit, {f"report-{rs.SEED_RUN}": seed})),
+            ("an expired grant", _seed_grant_dir(self, audit, {record: seed}, not_after=now - 1)),
+            ("a grant that lasts more than an hour", _seed_grant_dir(self, audit, {record: seed}, not_after=now + 86400)),
+            ("a grant with no request's nonce", _seed_grant_nonceless(self, audit, {record: seed})),
+            ("another stream's grant under this name", other),
+        ):
+            with self.subTest(name):
+                refused, read, files = attempt(grants)
+                self.assertIsNotNone(refused)
+                self.assertIn("no unexpired operator grant", refused)
+                self.assertIsNone(read)
+                self.assertEqual([], files)
 
     def test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue(self) -> None:
         # The full read (docs/designs/platform-as-profile-state-homes.md, "How

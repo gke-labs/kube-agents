@@ -319,6 +319,24 @@ next run into it. The residual is a store a root run wrote before this handover 
 under a root-owned ancestor; the next run's warning names the path and both uids, and only an
 operator restoring ownership clears it.
 
+
+### Seed grant
+
+The listener takes a seed only with the operator's grant for its exact bytes (#11097). A seed `PUT` that would write (no record stored yet under `state-seed` or `report-seed`) needs a grant for that stream. The grant must be unexpired and must name sha256 of the body for that record. Otherwise the listener answers 409 `seed-ungranted` and writes nothing, on every stream. A retry of bytes already stored is answered as before, 204 with nothing written, and needs no grant. A run's own records need none either. Once one of the stream's scheduled runs has completed, the 409 `seed-superseded` above comes first.
+
+The grant is the Secret `<agent>-report-seed-grant`, which the operator writes. Its key is the stream and its value is one JSON object:
+`{"stream": "<stream>", "nonce": "<8 to 32 lowercase letters and digits>", "not_after": <unix seconds>, "records": {"state-seed": "<sha256>", "report-seed": "<sha256>"}}`.
+It's mounted read-only, and optional, into the gateway's `agent-api-auth` container alone, at the fixed path `/var/run/secrets/kubeagents/report-seed-grant`. No environment variable moves that path, since the PlatformAgent's `spec.deployment.env` reaches that container. The listener reads at most 4 KiB of the grant and allows nothing for a grant that is absent, malformed, for another stream, past `not_after`, or with a `not_after` more than an hour and five minutes off. Single use comes from write-once and the one-hour expiry; no consumed marker is kept.
+
+A person asks for a grant by setting `kubeagents.x-k8s.io/report-seed-request: upgrade-retrospective@<nonce>` on the PlatformAgent, with a new nonce for each request. The operator records the nonce it handled in `status.reportSeedHandledNonce` and ignores a request that repeats it. It then runs a one-shot pod on the shell sandbox's node. The pod:
+- mounts only the volume's `upgrade-retrospective` directory, read-only;
+- runs the sandbox's own image, pinned by digest, and the script inside it, `upgrade_retrospective.py --export-digests`;
+- has no service account token, a deny-all NetworkPolicy, a non-root user, a read-only root, no capabilities, resource limits and a two-minute deadline.
+
+The script prints one line: the sha256 of the two records `--export-state` would write from those files, and the size@mtime of the ledger, guards and newest full report. The operator accepts only that exact line. It writes the digests into the grant, valid for one hour, and puts the digests, sizes and mtimes on the `ReportSeedGranted` condition. That's what the person checks before running the export (`upgrade-retrospective.md`, §3.6). A ReadWriteOncePod volume, or no running sandbox pod, is refused on the condition with no grant. The operator needs no RBAC beyond what it has: pods, Secrets and NetworkPolicies in its namespaces.
+
+The annotation is the person's. The agent's Kubernetes service account only reads the PlatformAgent. On an install that grants the agent's Google service account a Kubernetes write role (the installer's warned `custom` roles: `roles/container.developer`, `admin` or `clusterAdmin`), the agent can set it too, as it can already write the namespace's other objects.
+
 ## 4. `finish`'s own memory
 
 A scheduled `finish` with a collector manifest also leaves a second, smaller memory outside the

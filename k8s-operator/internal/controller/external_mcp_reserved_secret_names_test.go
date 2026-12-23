@@ -62,6 +62,7 @@ var operatorSecretWriters = map[string][]string{
 	"ensureProfileIdentitiesSecret":      {"<name>-profile-identities"},
 	"ensureBusRunSecret":                 {"<name>-bus-run-<run>"},
 	"cleanupBusMigration":                {"<name>-bus-run-<run>"},
+	"writeReportSeedGrant":               {"<name>-report-seed-grant"},
 }
 
 // operatorSecretWritersElsewhere are name forms of the list whose Secret the
@@ -101,6 +102,7 @@ func TestTheCredentialsRefRuleRefusesTheSecretNamesTheOperatorBuilds(t *testing.
 			"<name>-kube-proxy-tls":                      kubeProxyTLSSecretName(agent),
 			"<name>-credential-proxy-control":            credentialProxyControlSecretName(agent),
 			"<name>-profile-identities":                  profileIdentitiesSecretName(agent),
+			"<name>-report-seed-grant":                   reportSeedGrantName(agent),
 			"<name>-bus-run-<run>":                       busMigrationRunSecret(agent, "20261207t0101"),
 			"<name>-hermes-cron-originals-<profilehash>": agentv1alpha1.HermesCronOriginalsSecretName(agentName, "ops"),
 		}

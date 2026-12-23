@@ -85,6 +85,9 @@ var (
 		// spec.harness.tuning.triage.watcherSubmit on, and reserved either
 		// way, so turning the field on can't wedge a CR that took the name.
 		triageWatchersBusTokenVolume,
+		// The audit-report store's seed grant, agent-api-auth's alone
+		// (report_seed_grant.go).
+		reportSeedGrantVolume,
 	}
 	gatewayExecutorVolumeNames = []string{
 		agentCredentialProxyTokenVolume,

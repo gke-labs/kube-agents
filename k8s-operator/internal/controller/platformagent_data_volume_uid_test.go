@@ -126,6 +126,10 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	busRestore := buildBusStreamPod(agent, busRun, "restore", time.Now())
 	busHash := buildBusHashPod(agent, busRun)
 	scopePublisher := buildScopePublisherJob(agent, time.Time{}, scopeMemberHash(agent))
+	// The report seed hash pod mounts the shell sandbox's claim, not the
+	// agent's.
+	sandboxPod := &corev1.Pod{Spec: corev1.PodSpec{NodeName: "n"}}
+	reportSeedHash := buildReportSeedHashPod(agent, sandboxPod, "img@sha256:"+strings.Repeat("0", 64), shellSandboxDataClaimName(agent), "abcdefgh")
 
 	pods := []renderedPodTemplate{
 		{"buildDeployment", gatewayDeployment.Name, gatewayDeployment.Spec.Template.Spec},
@@ -151,6 +155,7 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 		{"buildBusStreamPod", busRestore.Name, busRestore.Spec},
 		{"buildBusHashPod", busHash.Name, busHash.Spec},
 		{"buildScopePublisherJob", scopePublisher.Name, scopePublisher.Spec.Template.Spec},
+		{"buildReportSeedHashPod", reportSeedHash.Name, reportSeedHash.Spec},
 	}
 	for builder, statefulSet := range map[string]*appsv1.StatefulSet{
 		"buildStatefulSet":                gatewayStatefulSet,

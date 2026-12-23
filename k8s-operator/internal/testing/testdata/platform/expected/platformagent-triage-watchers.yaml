@@ -2788,6 +2788,9 @@ spec:
             - mountPath: /etc/kube-agents/event-watcher
               name: event-watcher-alert-exclude
               readOnly: true
+            - mountPath: /var/run/secrets/kubeagents/report-seed-grant
+              name: report-seed-grant
+              readOnly: true
             - mountPath: /var/run/secrets/a2a-bus-agent-api-auth
               name: a2a-bus-agent-api-auth-token
               readOnly: true
@@ -2890,6 +2893,10 @@ spec:
         - configMap:
             name: platformagent-event-watcher-alert-exclude
           name: event-watcher-alert-exclude
+        - name: report-seed-grant
+          secret:
+            optional: true
+            secretName: platformagent-report-seed-grant
         - name: agent-credential-proxy-token
           projected:
             defaultMode: 256

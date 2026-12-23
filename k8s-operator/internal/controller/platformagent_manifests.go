@@ -5046,6 +5046,11 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 			// The alert-exclude rules. No subPath: a subPath mount never sees
 			// a change to the ConfigMap.
 			{Name: eventWatcherAlertExcludeVolume, MountPath: eventWatcherAlertExcludeMountPath, ReadOnly: true},
+			// The audit-report store listener's seed grant, at the fixed path
+			// it reads. Here and in no other container, and no subPath, so a
+			// new grant or its removal arrives without a restart
+			// (report_seed_grant.go).
+			reportSeedGrantMount(),
 		}, triageWatchersAgentAPIAuthMounts(agent)...),
 		SecurityContext: securityContext,
 	}

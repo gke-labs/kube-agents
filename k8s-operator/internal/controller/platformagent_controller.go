@@ -701,6 +701,15 @@ type PlatformAgentReconciler struct {
 	// Job under a compact name the agent does not control, so it is said
 	// once rather than every pass. One entry per agent, replaced each time.
 	a2aKVCompactForeignLogged sync.Map
+	// reportSeedHandledPruned holds, per CR, the report seed nonce this
+	// process handled while the served CRD dropped
+	// status.reportSeedHandledNonce, so a request is not handled again on
+	// every pass (report_seed_grant.go). Keyed by UID, value the nonce.
+	reportSeedHandledPruned sync.Map
+	// reportSeedHashPods is, per CR UID, the hash pod this process created
+	// for a report seed request (reportSeedHashRecord): only that pod's
+	// output is read.
+	reportSeedHashPods sync.Map
 	// busReshapeRefused records, per CR, the bus-reshape request and the
 	// reason this process last reported for not starting it, so the Event
 	// goes once per request and kind of reason, not once per pass. Keyed by
@@ -1472,6 +1481,20 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// gateway, or kept one whose agent is gone.
 	if err := r.syncScheduleRunners(ctx, instance); err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// 2b. The audit-report store's seed grant (report_seed_grant.go), before
+	// any step that can fail or park the pass: a requested grant and an
+	// expiring one do not wait on an unrelated fault. It never stops the pass.
+	if d := r.reconcileReportSeedGrantStep(ctx, instance); d > 0 {
+		defer func() {
+			if retErr != nil || result.Requeue {
+				return
+			}
+			if result.RequeueAfter == 0 || result.RequeueAfter > d {
+				result.RequeueAfter = d
+			}
+		}()
 	}
 
 	// 2c. Say on the status when the ClusterRole is behind this image, before

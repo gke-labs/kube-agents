@@ -324,7 +324,7 @@ class FakeFleet:
 def args(**overrides):
     """The scheduled run's arguments: `--full` unless the test narrows the run
     with --cluster or --since, or says otherwise."""
-    base = {"project": None, "scope_projects": PROJECT, "scope_unread": None, "scope_exclude_clusters": None, "cluster": None, "since": None, "ledger": None, "guards": None, "output": None, "report": None, "no_report": False, "dry_run": False, "reset_ledger": False, "probe_lock": False, "export_state": False, "latest_report": False, "manifest_file": None, "after_upgrade": False}
+    base = {"project": None, "scope_projects": PROJECT, "scope_unread": None, "scope_exclude_clusters": None, "cluster": None, "since": None, "ledger": None, "guards": None, "output": None, "report": None, "no_report": False, "dry_run": False, "reset_ledger": False, "probe_lock": False, "export_state": False, "export_digests": None, "latest_report": False, "manifest_file": None, "after_upgrade": False}
     base.update(overrides)
     base.setdefault("full", base["cluster"] is None and base["since"] is None and bool(base["scope_projects"]))
     if "full" in overrides:
@@ -2751,6 +2751,108 @@ class BrokerStateTest(unittest.TestCase):
         self.assertEqual(0, rc)
         self.assertIn("already has its state and report seed", line)
         self.assertEqual(before, self.store.records)
+
+    DIGESTS_LINE = re.compile(
+        r"^state-seed=([0-9a-f]{64}) report-seed=([0-9a-f]{64}) ledger=(\d+)@(\d+) guards=(\d+)@(\d+) report=(\d+)@(\d+)$"
+    )
+
+    def digests(self):
+        with mock.patch.object(ur, "_sibling_scripts"), mock.patch.object(ur, "acquire_lock", side_effect=AssertionError("took the lock")):
+            return ur.export_digests(self.home)
+
+    def stamp(self, path):
+        info = os.lstat(path)
+        return f"{info.st_size}@{int(info.st_mtime)}"
+
+    def test_the_digests_are_the_records_the_export_writes(self):
+        # The grant names these digests, and the store takes only a seed whose
+        # bytes match: they must be the export's own bytes, from the same files.
+        self.seed_files()
+        before = sorted(p.relative_to(self.home) for p in self.home.rglob("*"))
+        rc, line = self.digests()
+        self.assertEqual(0, rc, line)
+        m = self.DIGESTS_LINE.match(line)
+        self.assertIsNotNone(m, line)
+        self.assertEqual(before, sorted(p.relative_to(self.home) for p in self.home.rglob("*")))
+        self.assertEqual(0, self.export()[0])
+        state = self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")]
+        report = self.store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")]
+        self.assertEqual((hashlib.sha256(state).hexdigest(), hashlib.sha256(report).hexdigest()), m.group(1, 2))
+        reports = self.home / ur.REPORTS_SUBDIR
+        self.assertEqual(
+            f"ledger={self.stamp(self.home / ur.LEDGER_FILENAME)} guards={self.stamp(self.home / ur.GUARDS_FILENAME)} "
+            f"report={self.stamp(reports / '20261122T180159Z.md')}",
+            line.split(" ", 2)[2],
+        )
+
+    def test_a_store_with_no_full_report_yet_has_its_report_stamped_zero(self):
+        self.seed_files()
+        (self.home / ur.REPORTS_SUBDIR / ur.LATEST_REPORT_LINK).unlink()
+        rc, line = self.digests()
+        self.assertEqual(0, rc, line)
+        self.assertTrue(line.endswith(" report=0@0"), line)
+        self.assertEqual(0, self.export()[0])
+        report = self.store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")]
+        self.assertEqual(hashlib.sha256(report).hexdigest(), self.DIGESTS_LINE.match(line).group(2))
+
+    def test_the_digests_change_when_the_files_move_on(self):
+        self.seed_files()
+        first = self.digests()[1]
+        ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, {**ur.empty_ledger(), "clusters": {GEMMA: {"control_plane": "1.36"}}})
+        second = self.digests()[1]
+        self.assertNotEqual(self.DIGESTS_LINE.match(first).group(1), self.DIGESTS_LINE.match(second).group(1))
+        self.assertEqual(self.DIGESTS_LINE.match(first).group(2), self.DIGESTS_LINE.match(second).group(2))
+
+    def test_the_digests_are_refused_where_the_export_is_refused(self):
+        # Never exit 0 without a line the operator can mint from: no ledger
+        # (which the export calls nothing to do) is a refusal here.
+        cases = {
+            "no ledger": lambda: (self.home / ur.LEDGER_FILENAME).unlink(),
+            "guards absent": lambda: (self.home / ur.GUARDS_FILENAME).unlink(),
+            "reset pending": lambda: (self.home / ur.RESET_MARKER_FILENAME).write_text("{}"),
+            "symlinked ledger": lambda: (
+                (self.home / "elsewhere.json").write_text((self.home / ur.LEDGER_FILENAME).read_text()),
+                (self.home / ur.LEDGER_FILENAME).unlink(),
+                (self.home / ur.LEDGER_FILENAME).symlink_to(self.home / "elsewhere.json"),
+            ),
+            "not JSON": lambda: (self.home / ur.GUARDS_FILENAME).write_text("{"),
+            "nested too deep": lambda: (self.home / ur.GUARDS_FILENAME).write_text("[" * 200000 + "]" * 200000),
+        }
+        for name, break_it in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.home)
+                self.home.mkdir()
+                self.seed_files()
+                break_it()
+                rc, line = self.digests()
+                self.assertEqual(ur.EXIT_USAGE, rc, line)
+                self.assertIsNone(self.DIGESTS_LINE.match(line), line)
+
+    def test_main_prints_the_digests_alone_and_takes_no_other_mode(self):
+        self.seed_files()
+        with mock.patch.object(ur, "acquire_lock", side_effect=AssertionError("took the lock")), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            self.assertEqual(0, ur.main(["--export-digests"]))
+        self.assertIsNotNone(self.DIGESTS_LINE.match(out.getvalue().rstrip("\n")), out.getvalue())
+        log = self.home / "termination-log"
+        with redirect_stdout(io.StringIO()) as again, redirect_stderr(io.StringIO()):
+            self.assertEqual(0, ur.main(["--export-digests", str(log)]))
+        self.assertEqual(out.getvalue(), log.read_text())
+        self.assertEqual(out.getvalue(), again.getvalue())
+        for other in (["--export-state"], ["--latest-report"], ["--probe-lock"], ["--full"]):
+            with self.subTest(other=other), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(ur.EXIT_USAGE, ur.main(["--export-digests", *other]))
+            self.assertEqual("", out.getvalue())
+            self.assertIn(ur.EXPORT_DIGESTS_WITH_OTHERS_TEXT if other != ["--export-state"] else "takes no other mode flag", err.getvalue())
+
+    def test_a_seed_the_store_has_no_grant_for_says_how_to_get_one(self):
+        self.seed_files()
+        self.store.refuse_writes = report_status.SeedUngranted("the report store refused PUT x: no grant", 409)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertEqual(ur.EXPORT_UNGRANTED_TEXT.format(stream=ur.AUDIT_ID), line)
+        self.assertIn("--export-digests", line)
+        self.assertEqual({}, self.store.records)
 
     def test_a_half_finished_seed_is_completed_on_retry(self):
         self.seed_files()

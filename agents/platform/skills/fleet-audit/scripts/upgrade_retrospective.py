@@ -312,6 +312,7 @@ EXPORT_ALREADY_TEXT = "{stream} already has its {kind} seed in the audit-report 
 EXPORT_RESET_PENDING_TEXT = "a reset is pending ({path}): run the baseline the reset asks for before seeding, so the seed is not an archived state"
 LATEST_REPORT_WITH_OTHERS_TEXT = "--latest-report takes no other mode, path or scope flag: it prints the newest full report and does nothing else"
 EXPORT_WITH_OTHERS_TEXT = "--export-state takes no other mode flag: it seeds the audit-report store and does nothing else"
+EXPORT_DIGESTS_WITH_OTHERS_TEXT = "--export-digests takes no other mode flag: it prints the seed's digests and does nothing else"
 EXPORT_NOTHING_TEXT = "no ledger at {path}: nothing to seed"
 EXPORT_UNAVAILABLE_TEXT = "the audit-report store could not take the seed: {error}"
 EXPORT_DIFFERS_TEXT = (
@@ -319,6 +320,11 @@ EXPORT_DIFFERS_TEXT = (
     "nothing written; export from the file store the stored seed came from, or leave it"
 )
 EXPORT_DIFFERS_RECORD_TEXT = "{run} sha256 {stored} stored, {local} here"
+EXPORT_UNGRANTED_TEXT = (
+    "the audit-report store takes {stream}'s seed only with an unexpired operator grant for these exact bytes, "
+    "and none names them, so a record without one was not written. Request a grant, compare its digests with --export-digests, then "
+    "run --export-state again (docs/designs/fleet-audit-report-store.md, \"Seed grant\")"
+)
 EXPORT_SUPERSEDED_TEXT = "{stream} has had a completed scheduled run, so the audit-report store no longer takes or serves its seed; nothing written"
 REPORT_IS_LINK_TEXT = "--report must not be named {name}: that is the link a full run points at the newest report"
 LOCK_HELD_TEXT = "another retrospective run holds {path} since {since}; waited {minutes} min for it; nothing written"
@@ -2011,6 +2017,8 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
                 written.append(prefix)
     except report_status.SeedSuperseded:
         return EXIT_USAGE, EXPORT_SUPERSEDED_TEXT.format(stream=stream)
+    except report_status.SeedUngranted:
+        return EXIT_USAGE, EXPORT_UNGRANTED_TEXT.format(stream=stream)
     except (StateUnreadable, PermissionError, OSError, ValueError, report_status.ReportStoreError) as exc:
         return EXIT_USAGE, EXPORT_UNAVAILABLE_TEXT.format(error=exc)
     except Exception as exc:  # noqa: BLE001 -- the install's key unreadable: one line, never a traceback
@@ -2020,6 +2028,54 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
     if not written:
         return 0, EXPORT_ALREADY_TEXT.format(stream=stream, kind="state and report", run=report_status.SEED_RUN)
     return 0, EXPORT_DONE_TEXT.format(stream=stream, run=report_status.SEED_RUN)
+
+
+def export_digests(store_dir: Path) -> tuple[int, str]:
+    """`--export-digests`: the sha256 of each record `--export-state` would write from this file store. (exit code, line).
+
+    One line, `state-seed=<sha256> report-seed=<sha256> ledger=<size>@<mtime>
+    guards=<size>@<mtime> report=<size>@<mtime>`: the digests come from the
+    export's own record builder over the same files, read the same way (no
+    symlink followed, refused where the export refuses), and each source
+    file's size and mtime let a person check the files are the ones they
+    expect. `report=0@0` when no full report has been saved yet.
+
+    The operator runs this in a pod with the store's volume mounted read-only
+    and writes the digests into the grant the store's listener checks a
+    seed against, so it takes no lock and writes nothing: a run that moves the
+    files on before the export makes the seed's digest differ from the
+    grant's, and the store refuses it.
+    """
+    _sibling_scripts()
+    import report_status  # noqa: PLC0415
+
+    ledger_path, guards_path = store_dir / LEDGER_FILENAME, store_dir / GUARDS_FILENAME
+    reports_dir = store_dir / REPORTS_SUBDIR
+    try:
+        refusal = _export_refusal(store_dir, ledger_path, guards_path)
+        if refusal is not None:
+            rc, line = refusal
+            return rc or EXIT_USAGE, line
+        _refuse_symlinked_store_path(store_dir)
+        ledger = _load_state_no_follow(ledger_path, LEDGER_VERSION)
+        guards = _load_state_no_follow(guards_path, GUARDS_VERSION)
+        target, markdown, twin = _latest_full_files(reports_dir)
+        records = dict(run_records(report_status.SEED_RUN, ledger, guards, markdown, report_index(twin or {})))
+        sources = [("ledger", ledger_path), ("guards", guards_path), ("report", reports_dir / target if target else None)]
+        stamps = []
+        for name, path in sources:
+            try:
+                info = os.lstat(path) if path is not None else None
+            except FileNotFoundError:
+                info = None
+            stamps.append(f"{name}={info.st_size}@{int(info.st_mtime)}" if info is not None else f"{name}=0@0")
+    except (StateUnreadable, PermissionError, OSError, ValueError, RecursionError) as exc:
+        return EXIT_USAGE, EXPORT_UNAVAILABLE_TEXT.format(error=exc)
+    digests = [
+        f"{prefix}{report_status.SEED_RUN}={hashlib.sha256(records[prefix]).hexdigest()}"
+        for prefix in (report_status.STATE_RECORD_PREFIX, report_status.REPORT_RECORD_PREFIX)
+    ]
+    return 0, " ".join(digests + stamps)
 
 
 def _read_no_follow(path: Path) -> str | None:
@@ -6682,6 +6738,11 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
 
     if getattr(args, "export_state", False) and (getattr(args, "probe_lock", False) or any(given(f) for f in EXPORT_EXCLUSIVE)):
         raise argparse.ArgumentTypeError(EXPORT_WITH_OTHERS_TEXT)
+    if getattr(args, "export_digests", False) and (
+        getattr(args, "probe_lock", False) or getattr(args, "export_state", False)
+        or getattr(args, "latest_report", False) or any(given(f) for f in EXPORT_EXCLUSIVE)
+    ):
+        raise argparse.ArgumentTypeError(EXPORT_DIGESTS_WITH_OTHERS_TEXT)
     if getattr(args, "latest_report", False) and (
         getattr(args, "probe_lock", False) or getattr(args, "export_state", False) or any(given(f) for f in EXPORT_EXCLUSIVE)
     ):
@@ -6695,10 +6756,11 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
     # readable, or the sandbox's scope guard with no flags is refused here.
     declared_scope.set(getattr(args, "scope_projects", None), getattr(args, "scope_unread", None), getattr(args, "scope_exclude_clusters", None))
     project = project_override(args)
-    # None of these four sweeps the fleet, so none needs the declared scope.
+    # None of these five sweeps the fleet, so none needs the declared scope.
     if not (
         getattr(args, "probe_lock", False) or getattr(args, "reset_ledger", False)
         or getattr(args, "export_state", False) or getattr(args, "latest_report", False)
+        or getattr(args, "export_digests", False)
     ):
         if project is not None and not project:
             raise argparse.ArgumentTypeError(fleet_scope_args.empty_project_override_error())
@@ -7610,6 +7672,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--slice-file", help="with --cluster-review: the file holding the parent's slice line (- reads stdin)")
     parser.add_argument("--latest-report", action="store_true", help="print the newest full report as JSON (source, generated_at, markdown, index, guards): the records in the audit-report store on profile work, the files under the store directory in the shell. Read-only. With no other mode flag")
     parser.add_argument("--export-state", action="store_true", help="seed the audit-report store, once, with this file store's ledger, guards and newest full report as state-seed and report-seed, for profile runs to start from; safe to retry, and leaves a seed already there as it is. With no other mode flag")
+    parser.add_argument("--export-digests", nargs="?", const="-", default=None, metavar="FILE", help="print one line: the sha256 of the state-seed and report-seed records --export-state would write from this file store, and the size@mtime of the ledger, guards and newest full report they come from. Takes no lock and writes nothing; the operator runs it to mint the grant the store checks a seed against, with FILE its pod's termination log, which gets the same line. With no other mode flag")
     parser.add_argument("--probe-lock", action="store_true", help="test the lock without taking it: a non-blocking flock attempt on .lock, held for no time, reading and writing nothing; exit 0 when free, 1 with the holder line when another run holds it. With no other mode flag")
     parser.add_argument("--full", action="store_true", help=f"the fleet-wide run: records and may change the ledger's fleet set, prunes departed projects and clusters (no project when handed the fleet_scope tool's {fleet_scope_args.UNRESOLVED_SCOPE_ROW} row, or when an undeclared install's projects listing failed or did not name the active project: the swept set is then not the fleet), writes {REPORTS_SUBDIR}/<finish-UTC>.md and moves {LATEST_REPORT_LINK}; without it a run is scoped whatever its --project set")
     parser.add_argument("--after-upgrade", action="store_true", help=f"the after-upgrade route: review the clusters with an UPGRADE_MASTER or UPGRADE_NODES that reached DONE at least {int(AFTER_UPGRADE_SETTLE.total_seconds() // SECONDS_PER_MINUTE)} min ago and that the ledger does not list as reviewed, as a scoped run (a cluster with a fresher unreviewed operation waits whole for the next wake); with nothing to review it prints nothing and writes nothing. Not with --full, --cluster or --since")
@@ -8051,7 +8114,7 @@ def cluster_review(target: str, slice_text: str, *, run: RunFn | None = None, no
     review_args = argparse.Namespace(
         project=None, scope_projects=project, scope_unread=None, scope_exclude_clusters=None, cluster=None,
         since=flags["since"], ledger=None, guards=None, output=None, report=None, no_report=True, dry_run=True,
-        reset_ledger=False, probe_lock=False, export_state=False, latest_report=False, manifest_file=None,
+        reset_ledger=False, probe_lock=False, export_state=False, export_digests=False, latest_report=False, manifest_file=None,
         after_upgrade=False, full=flags["full"], broker_state=None,
     )
     calls: dict = {}
@@ -8634,6 +8697,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.export_state:
         rc, line = export_state(data_dir())
+        print(line, file=sys.stderr if rc else sys.stdout)
+        return rc
+    if args.export_digests:
+        rc, line = export_digests(data_dir())
+        if not rc and args.export_digests != "-":
+            # The operator's pod reads its result from the termination log and
+            # runs no shell to redirect stdout there.
+            try:
+                Path(args.export_digests).write_text(line + "\n")
+            except OSError as exc:
+                rc, line = EXIT_USAGE, EXPORT_UNAVAILABLE_TEXT.format(error=exc)
         print(line, file=sys.stderr if rc else sys.stdout)
         return rc
     if args.probe_lock:

@@ -49,6 +49,7 @@ func TestOperatorSecretNameFormsIsTheListOfTheForms(t *testing.T) {
 		{"<name>-kube-proxy-tls", false},
 		{"<name>-credential-proxy-control", false},
 		{"<name>-profile-identities", false},
+		{"<name>-report-seed-grant", false},
 		{"<name>-bus-run-<run>", false},
 		{"<name>-hermes-cron-originals-<profilehash>", false},
 	}
@@ -76,6 +77,7 @@ func TestEachOperatorSecretNameHasOneFormOfTheList(t *testing.T) {
 			KubeProxyTLSSecretName(agent):                         "<name>-kube-proxy-tls",
 			CredentialProxyControlSecretName(agent):               "<name>-credential-proxy-control",
 			ProfileIdentitiesSecretName(agent):                    "<name>-profile-identities",
+			ReportSeedGrantSecretName(agent):                      "<name>-report-seed-grant",
 			agent + BusRunSecretInfix + "20261207t0101":           "<name>-bus-run-<run>",
 			agent + HermesCronOriginalsSecretInfix + "a92c36e66a": "<name>-hermes-cron-originals-<profilehash>",
 		}
