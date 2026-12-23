@@ -39,6 +39,7 @@ hand-run), it reads the database file as before.
 
 import argparse
 import datetime
+import http.client
 import json
 import os
 import re
@@ -394,7 +395,7 @@ def _broker_detail(exc: urllib.error.HTTPError) -> str:
     """The plain text of a refused read's answer, on one short line, or ""."""
     try:
         answer = json.loads(exc.read(BROKER_ANSWER_MAX_BYTES).decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+    except (http.client.HTTPException, OSError, UnicodeDecodeError, ValueError, RecursionError):
         return ""
     finally:
         exc.close()
@@ -418,7 +419,7 @@ def _broker_page(url: str, path: str) -> Dict[str, Any]:
     except urllib.error.HTTPError as exc:
         detail = _broker_detail(exc)
         raise BrokerReadFailed(f"the broker answered HTTP {exc.code}" + (f": {detail}" if detail else "")) from None
-    except (urllib.error.URLError, OSError, UnicodeDecodeError, ValueError, RecursionError, client.TokenUnavailable) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, UnicodeDecodeError, ValueError, RecursionError, client.TokenUnavailable) as exc:
         raise BrokerReadFailed(f"the broker could not be read ({type(exc).__name__})") from None
     events = page.get("events") if isinstance(page, dict) else None
     if (

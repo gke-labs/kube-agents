@@ -2373,6 +2373,43 @@ class TestScriptMode(unittest.TestCase):
         self.assertEqual([], events)
         self.assertIn("more than 2 pages", problems[0])
 
+    def test_a_connection_cut_mid_answer_is_the_read_failure_card(self):
+        # http.client raises these out of the response, outside urllib's
+        # URLError wrapping and not as an OSError.
+        import http.client
+        import urllib.error
+
+        class Cut:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, *args):
+                raise self.exc
+
+        def refused(body_exc):
+            err = urllib.error.HTTPError("http://broker/x", 503, "busy", {}, None)
+            err.read = lambda *a: (_ for _ in ()).throw(body_exc)
+            err.close = lambda: None
+            return err
+
+        cases = (
+            ("a body cut short", lambda req: Cut(http.client.IncompleteRead(b"{", 10))),
+            ("a malformed status line", lambda req: (_ for _ in ()).throw(http.client.BadStatusLine("x"))),
+            ("a refusal whose body is cut short", lambda req: (_ for _ in ()).throw(refused(http.client.IncompleteRead(b"{", 10)))),
+        )
+        import credential_proxy_client
+        for name, opener in cases:
+            with self.subTest(name), mock.patch.object(credential_proxy_client, "open_broker_request", opener):
+                events, problems = self.through_broker(self.broker())
+                self.assertEqual([], events)
+                self.assertEqual(1, len(problems))
+
     def test_no_broker_is_the_read_failure_card(self):
         broker = self.broker()
         url = broker.url
