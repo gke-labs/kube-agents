@@ -4404,17 +4404,18 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
         # it. The table lists the compliance audit, the AI security audit, the
-        # fleet-wide cost analysis, the security-patch audit and the stockout
-        # audit, each on the fleet-audit profile, and nothing else. Driven
+        # fleet-wide cost analysis, the obtainability audit, the security-patch
+        # audit and the stockout audit, each on the fleet-audit profile, and
+        # nothing else. Driven
         # through _admit_task with a gate that admits a stand-in: first the
         # table as shipped, then one schedule listed for the test.
         cp = h.credential_proxy
         self.assertEqual(
             {"compliance-audit": "fleet-audit", "ai-security-audit": "fleet-audit",
-             "fleet-wide-cost-analysis": "fleet-audit", "security-patch-orchestrator": "fleet-audit",
-             "stockout-prevention": "fleet-audit"},
+             "fleet-wide-cost-analysis": "fleet-audit", "obtainability-audit": "fleet-audit",
+             "security-patch-orchestrator": "fleet-audit", "stockout-prevention": "fleet-audit"},
             dict(cp.REPORT_VCS_READ_SCHEDULES),
-            "the table names the compliance, AI security, cost, security-patch and stockout audits, "
+            "the table names the compliance, AI security, cost, obtainability, security-patch and stockout audits, "
             "each on the fleet-audit profile, and nothing else",
         )
         # Each fleet-audit entry is a fleet audit's flip, keyed on its Hermes
@@ -4480,14 +4481,14 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
         self.assertIn(("POST", "/v1/vcs/publish"), refused)
         # As shipped: each listed audit's built-in run (the compliance audit,
-        # the AI security audit, the fleet-wide cost analysis and the
-        # security-patch audit, each keyed on its Hermes job's name, which its
-        # built-in row will carry, and the stockout audit, stockout-prevention,
-        # whose row a later release adds) reaches the reads on the
-        # fleet-audit profile, and no write, exec or relay. Its canary,
-        # another schedule, and the audit on another profile get no
+        # the AI security audit, the fleet-wide cost analysis, the obtainability
+        # audit and the security-patch audit, each keyed on its Hermes job's
+        # name, which its built-in row carries or will carry, and the stockout
+        # audit, stockout-prevention, whose row a later release adds) reaches
+        # the reads on the fleet-audit profile, and no write, exec or relay. Its
+        # canary, another schedule, and the audit on another profile get no
         # version-control read verb.
-        for stream in ("compliance-audit", "ai-security-audit", "fleet-wide-cost-analysis",
+        for stream in ("compliance-audit", "ai-security-audit", "fleet-wide-cost-analysis", "obtainability-audit",
                        "security-patch-orchestrator", "stockout-prevention"):
             audit = dict(name=f"schedule/{stream}", origin="builtin", stream=stream)
             listed = tick(trigger=audit, profile="fleet-audit")
@@ -8584,6 +8585,160 @@ class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
         self.assertIn("IsControlledBy(&dep, agent)", rendered, "the list names a gateway the agent doesn't control")
 
 
+class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
+    """The gateway's schedule writer (cron epic #4685, piece 4).
+
+    The broker relays a person's schedule tool call to the gateway with the
+    caller's credential, and the gateway decides: it verifies the credential
+    itself and acts as its own ServiceAccount. Each row holds one check it
+    makes, so a refactor that drops it fails here, not on a person's schedule.
+    """
+
+    def body(self, name: str) -> str:
+        return re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_gateway_schedule_writer"), name))
+
+    def test_A3_the_writer_refuses_all_but_a_persons_own_claims_only_credential(self) -> None:
+        """Claims-only (interactive and a requester), bound to the pod the ask's subject names."""
+        body = self.body("scheduleCallerRefusal")
+        for check in ("!c.ClaimsOnly(nil)", "!c.Interactive", "c.Requester == nil", "c.Pod != pod"):
+            self.assertIn(check, body, f"the writer no longer refuses on {check}")
+        handle = self.body("handleScheduleAsk")
+        caller = handle.index("scheduleCallerRefusal(")
+        task = handle.index("scheduleTaskRefusal(")
+        action = handle.index("scheduleAction(")
+        self.assertLess(caller, action, "the writer acts before checking the caller")
+        self.assertLess(task, action, "the writer acts before checking the caller's task is live")
+        self.assertIn("verifyScheduleCredential(", handle[:caller], "the writer checks claims it didn't verify")
+
+    def test_A3_the_writer_holds_the_task_live_and_the_credential_unrevoked(self) -> None:
+        """A copied credential is useful only while its own task runs; a revoked one not at all."""
+        body = self.body("scheduleTaskRefusal")
+        for check in (
+            "TerminalObserved", "Canceled", "r.Subject != c.Requester.Subject",
+            "rec.ActiveTask.Detached", "cred.ID != c.ID", "sessionTurnCredentialPod(rec, pod) != pod",
+        ):
+            self.assertIn(check, body, f"the writer no longer checks {check}")
+
+    def test_A3_a_task_credential_is_verified_and_held_to_its_live_task(self) -> None:
+        """A dispatcher's claims-only credential gets the same liveness checks as a session's, and only once it verifies."""
+        body = self.body("scheduleTaskRefusal")
+        gate = body.index("if session {")
+        before = body[:gate]
+        for check in ("TerminalObserved", "Canceled", "r.Subject != c.Requester.Subject"):
+            self.assertIn(check, before, f"{check} is checked for session credentials alone")
+        self.assertNotRegex(before, r"if\s+!session\s*\{", "a task credential skips the liveness checks")
+        verify = re.sub(r"\s+", " ", self.body("verifyScheduleCredential"))
+        self.assertIn("c, err := taskcred.Verify(token, g.cfg.TaskSigningPublicKeys, taskcred.AudienceCredentialProxy,", verify)
+        self.assertIn("if err == nil { return c, false, nil }", verify,
+                      "a verified task credential is read as a session's, or returned unverified")
+        self.assertEqual(1, verify.count("return c, false, nil"), "a task credential is returned from more than one place")
+
+    def test_A3_the_writer_answers_only_a_schedule_reply_subject(self) -> None:
+        """NATS doesn't check reply-to against grants: any other subject could aim the answer elsewhere."""
+        body = self.body("startScheduleAsks")
+        drop = body.index("lib.ValidScheduleReplySubject(m.Reply)")
+        self.assertLess(drop, body.index("handleScheduleAsk("), "the reply subject is checked after the ask is handled")
+        self.assertIn("|| !lib.ValidScheduleReplySubject(m.Reply)", re.sub(r"\s+", " ", body),
+                      "an invalid reply subject no longer drops the ask")
+
+    def confirm_body(self, name: str) -> str:
+        return re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_gateway_schedule_confirm"), name))
+
+    def test_A3_create_and_update_write_nothing_on_the_call(self) -> None:
+        """The call only proposes the exact schedule (I-453 A); nothing is written until the person confirms."""
+        ask = self.body("handleScheduleAsk")
+        self.assertIn("g.proposeScheduleWrite(ctx, call, ask.Action, ask.Arguments)", ask,
+                      "create or update no longer goes to the proposal path")
+        propose = self.confirm_body("proposeScheduleWrite")
+        for write in ("g.scheduleStore.Create(", "g.scheduleStore.Update(", "g.scheduleStore.Delete("):
+            self.assertNotIn(write, propose, f"the call writes ({write})")
+        self.assertIn("g.Propose(ctx, ProposalSchedule, call.requester, call.taskID, call.conversation, canonical)", propose)
+        self.assertLess(propose.index("if !g.scheduleConfirmReady()"), propose.index("g.scheduleStore."),
+                        "the store is read before the confirm path is known to be there")
+
+    def test_A3_the_confirmed_commit_stamps_the_records_requester_alone(self) -> None:
+        """The creator is the proposal record's requester, whom the press matched, never the call's arguments."""
+        commit = self.confirm_body("commitScheduleProposal")
+        self.assertIn("newUserSchedule(c, p.Requester, g.cfg.CreatorPolicyUID)", commit,
+                      "the commit stamps a creator other than the record's requester")
+        self.assertIn("parseScheduleCanonical(p.Canonical)", commit, "the commit reads its change from somewhere but the record")
+        self.assertNotIn("Arguments", commit, "the commit reads a tool call's arguments")
+        new = self.confirm_body("newUserSchedule")
+        self.assertIn("agentScheduleCreatedByBackendAnnotation:   requester.Backend", new)
+        self.assertIn("agentScheduleCreatedBySubjectAnnotation:   requester.Subject", new)
+        self.assertIn("agentScheduleCreatedUnderPolicyAnnotation: policyUID", new)
+        args = re.search(r"type scheduleWriteArguments struct \{(.*?)\n\}", h.text("a2a_gateway_schedule_confirm"), re.DOTALL)
+        self.assertIsNotNone(args)
+        self.assertNotRegex(args.group(1), r"(?i)creat(ed|or)|subject|backend|annotation",
+                            "the tool call can name a creator")
+
+    def test_A3_the_confirmed_create_only_creates_and_the_update_holds_its_version(self) -> None:
+        """Create never overwrites a name; update writes only over the version the proposal was read at, keeping the creator."""
+        commit = self.confirm_body("commitScheduleProposal")
+        create = commit[commit.index("case scheduleActionCreate:"):commit.index("default:")]
+        self.assertIn("g.scheduleStore.Create(ctx, u)", create)
+        self.assertNotIn("g.scheduleStore.Update(", create, "the confirmed create can overwrite an existing schedule")
+        update = commit[commit.index("default:"):]
+        self.assertIn("u.GetGeneration() != form.Metadata.Generation", update,
+                      "the confirmed update writes over a schedule whose spec changed since the proposal")
+        self.assertIn("!scheduleOwnedBy(u, p.Requester)", update)
+        self.assertIn("scheduleAdoptionRefusal(u, g.cfg.CreatorPolicyUID)", update,
+                      "the confirmed update can re-stamp a schedule under an earlier policy")
+        self.assertNotIn("SetAnnotations(", update, "the confirmed update changes the creator")
+
+    def test_A3_the_writer_acts_on_the_requesters_own_user_schedules_alone(self) -> None:
+        """Never a built-in, never another person's: one answer for each, so a name says nothing."""
+        owned = self.body("scheduleOwnedBy")
+        self.assertIn("scheduleIsBuiltin(u)", owned)
+        self.assertIn("a[agentScheduleCreatedByBackendAnnotation] == requester.Backend", owned)
+        self.assertIn("a[agentScheduleCreatedBySubjectAnnotation] == requester.Subject", owned)
+        builtin = self.body("scheduleIsBuiltin")
+        self.assertIn("||", builtin, "a schedule half-marked as built-in is treated as a user schedule")
+        action = self.body("scheduleAction")
+        self.assertIn("!scheduleOwnedBy(u, requester)", action)
+        self.assertIn("scheduleOwnedBy(&items[i], requester)", action, "list shows schedules that aren't the requester's")
+
+    def test_A3_the_creator_is_never_taken_from_the_call(self) -> None:
+        """The writer reads a name from the call, nothing else, and writes no creator annotation."""
+        args = re.search(r"type scheduleArguments struct \{(.*?)\}", h.text("a2a_gateway_schedule_writer"), re.DOTALL)
+        self.assertIsNotNone(args)
+        self.assertEqual(["Name"], re.findall(r"^\s*(\w+)\s", args.group(1), re.MULTILINE),
+                         "the writer reads more than the schedule's name from the call")
+        action = self.body("scheduleAction")
+        for key in ("agentScheduleCreatedByBackendAnnotation", "agentScheduleCreatedBySubjectAnnotation", "created-under-policy"):
+            self.assertNotIn(key, action, f"the writer writes {key}")
+
+    def test_A3_the_broker_relays_only_a_persons_own_turn(self) -> None:
+        """The broker forwards nothing the gateway would refuse; the gateway checks again anyway."""
+        source = h.text("credential_proxy")
+        start = source.index("    def _relay_schedule_call(")
+        body = source[start:source.index("\n    def ", start + 1)]
+        self.assertIn("claims.interactive is not True", body)
+        self.assertIn("claims.requester is None", body)
+        self.assertIn("principal.pod", body)
+        self.assertIn("schedule_tool.not_available(", body, "no answer from the relay no longer fails closed")
+
+    def test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer(self) -> None:
+        """Update and delete only where run claims are on and a broker can relay; create only with the creator policy's uid besides."""
+        body = h.go_function_body(h.text("a2a_gateway_role"), "buildA2AGatewayRole")
+        rules = re.findall(r'Resources:\s*\[\]string\{"agentschedules"\},\s*Verbs:\s*\[\]string\{([^}]*)\}', body)
+        verbs = sorted({v.strip().strip('"') for r in rules for v in r.split(",") if v.strip()})
+        self.assertEqual(["delete", "get", "list", "update", "watch"], verbs, "the gateway Role's AgentSchedule verbs")
+        write = body.index('Verbs:     []string{"update", "delete"}')
+        self.assertIn("scheduleWriterRendered(agent)", body[max(0, write - 400):write],
+                      "the gateway's schedule writes are granted without the schedule writer's condition")
+        create = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "withA2AGatewayScheduleCreate"))
+        self.assertIn('if creatorPolicyUID == "" || !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) { return role }', create,
+                      "create on AgentSchedules is granted without the creator policy's uid")
+        self.assertIn('Verbs: []string{"create"}', create)
+        uid = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "agentScheduleCreatorPolicyUID"))
+        self.assertIn("!creatorPolicyTakesRunners(&policy)", uid,
+                      "the uid, and with it create, is handed out under a policy that lets no gateway stamp a creator")
+        cond = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleWriterRendered"))
+        self.assertIn("return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)", cond,
+                      "the schedule writer's condition no longer needs both run claims and a broker that relays")
+
+
 class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase):
     """A3: a kubectl read the broker runs of a Config Connector kind that
     carries VM metadata returns no metadata value, for every caller.
@@ -8828,13 +8983,15 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
 
 
 class A3TheScheduleToolFailsClosed(unittest.TestCase):
-    """The schedule tool's route (scheduling-on-profiles.md §6) grants nothing yet.
+    """The schedule tool's route on the broker (scheduling-on-profiles.md §6) fails closed.
 
-    `POST /v1/mcp/schedule` answers every verb with SCHEDULE_NOT_AVAILABLE and
-    calls nothing behind it; the verified requester and interactive claims ride
-    that route alone; and the worker clients send a claims-only credential
-    there and on the audit-report routes, nowhere else. The gateway as the
-    schedule writer (#4685) replaces SCHEDULE_NOT_AVAILABLE verb by verb.
+    `POST /v1/mcp/schedule` reads no AgentSchedule itself and calls no
+    Kubernetes API or executor: a call it can't relay to the gateway is
+    SCHEDULE_NOT_AVAILABLE. The verified requester and interactive claims ride
+    that route alone, and the worker clients send a claims-only credential
+    there and on the audit-report routes, nowhere else. The gateway's side,
+    which serves the person's own schedules, is
+    A3TheScheduleWriterChecksTheCallerItself.
     """
 
     REQUESTER = types.SimpleNamespace(backend="slack", subject="hmac:0123456789abcdef0123456789abcdef")
@@ -8881,7 +9038,7 @@ class A3TheScheduleToolFailsClosed(unittest.TestCase):
                 for tool in st.TOOL_NAMES:
                     with self.subTest(verb=verb, tool=tool):
                         message = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
-                                   "params": {"name": tool, "arguments": {"verb": verb, "name": "x"}}}
+                                   "params": {"name": tool, "arguments": {"action": verb, "name": "x"}}}
                         handler, replies = self._handler(True, message)
                         handler._handle_schedule_tool()
                         self.assertEqual([(cp.HTTPStatus.OK, st.not_available(7))], replies)
@@ -8917,6 +9074,12 @@ class A3TheScheduleToolFailsClosed(unittest.TestCase):
                     raise Refused("does not verify")
                 return claims
 
+            # STUB: binding is stubbed out here (bind always passes), so this
+            # row says nothing about binding. That the claims are returned only
+            # after the credential is bound to the caller's pod, UID, profile
+            # and tier is covered by agents/platform/scripts/test_schedule_tool.py
+            # (ProfileBindingRefusalTest, SessionBindingRefusalTest). Moving the
+            # claims ahead of bind(), or skipping bind_session(), fails them.
             gate = cp.ProfileTaskGate.__new__(cp.ProfileTaskGate)
             gate._verifier = types.SimpleNamespace(verify=verify, bind=lambda *a, **k: None, TaskCredentialError=Refused)
             gate.trusted, gate.identities, gate.clock = (), {}, lambda: 0.0
