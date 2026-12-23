@@ -1332,6 +1332,7 @@ func TestTheSwitchToTheSessionRouteWaitsForAWideTasks(t *testing.T) {
 		if len(events) != 1 || !strings.Contains(events[0], corev1.EventTypeWarning) ||
 			!strings.Contains(events[0], fmt.Sprintf("max_consumers=%d", width)) || !strings.Contains(events[0], "needs 150") ||
 			!strings.Contains(events[0], "it fits "+wantFits) || !strings.Contains(events[0], "is refused") ||
+			!strings.Contains(events[0], "stay with platform; the switch waits") ||
 			!strings.Contains(events[0], "busReplicas to 3") || !strings.Contains(events[0], a2aBusReshapeAnnotation) {
 			t.Errorf("width %d: events %q, want one Warning with the figures, the refusal and both remedies", width, events)
 		}

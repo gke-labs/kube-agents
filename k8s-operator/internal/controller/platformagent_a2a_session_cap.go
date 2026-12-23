@@ -181,7 +181,7 @@ const (
 	// sessionCapRefusedEventFormat is the Warning recorded when the switch
 	// is refused (sessionCapRefusedReason), with the same figures.
 	sessionCapRefusedEventFormat = "TASKS holds max_consumers=%d; spec.harness.tuning.maxSessions=%d needs %d on the session route " +
-		"(%d per session, %d reserved), and it fits %d. The switch to the session route is refused, so plain conversations stay with platform. "
+		"(%d per session, %d reserved), and it fits %d. The switch to the session route is refused, so plain conversations stay with platform; "
 )
 
 // a2aBusStreamStateDefault, when set, answers a2aBusStreamState for a
