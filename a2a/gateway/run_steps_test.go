@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,7 +169,7 @@ func TestASlowStepsReadNeverDelaysTheTerminal(t *testing.T) {
 	taskID := runWithSteps(t, tr, "schedule", goodScheduleSubmit(), "Two findings.")
 	select {
 	case <-reading:
-	case <-time.After(10 * time.Second):
+	case <-time.After(runStepsHangGuard):
 		t.Fatal("the steps write never started")
 	}
 	waitForScheduledReport(t, tr.rig, "compliance-audit", taskID, "the report while the steps read hangs", func(*ScheduledReport) bool { return true })
@@ -485,36 +486,77 @@ func TestAHugeResultIsCutBeforeTheScrub(t *testing.T) {
 	}
 }
 
+// runStepsHangGuard ends a run-steps test that hangs. No verdict here rests
+// on it: each test decides by which of two things happened first.
+const runStepsHangGuard = 30 * time.Second
+
+// runStop runs stop and says, when it returns, whether the write it may
+// wait on had been ended by then.
+func runStop(ended *atomic.Bool, stop func()) <-chan bool {
+	stopped := make(chan bool, 1)
+	go func() {
+		stop()
+		stopped <- ended.Load()
+	}()
+	return stopped
+}
+
+// waitsForTheWrite checks that a stop holds until its write ends: it has
+// not returned when the write is ended, and returns once it is. The short
+// look first lets a stop that doesn't wait show it; a stop that waits never
+// returns there, so the look can't fail a right one.
+func waitsForTheWrite(t *testing.T, done func(), stop func()) {
+	t.Helper()
+	var ended atomic.Bool
+	stopped := runStop(&ended, stop)
+	select {
+	case <-stopped:
+		t.Fatal("the stop did not wait for the write")
+	case <-time.After(50 * time.Millisecond):
+	}
+	ended.Store(true)
+	done()
+	select {
+	case afterEnd := <-stopped:
+		if !afterEnd {
+			t.Fatal("the stop returned before the write ended")
+		}
+	case <-time.After(runStepsHangGuard):
+		t.Fatal("the stop did not end with the write")
+	}
+}
+
+// returnsWithTheWriteOpen checks that a stop returns while its write is
+// still open; the write is ended only after. Its drain is long enough that
+// a stop that waited would be caught by the hang guard instead.
+func returnsWithTheWriteOpen(t *testing.T, done func(), stop func()) {
+	t.Helper()
+	var ended atomic.Bool
+	defer done()
+	select {
+	case afterEnd := <-runStop(&ended, stop):
+		if afterEnd {
+			t.Fatal("the write was ended before the stop returned")
+		}
+	case <-time.After(runStepsHangGuard):
+		t.Fatal("the stop waited for the write")
+	}
+}
+
 // A stop waits for the writes started and no longer than its bound; a write
 // that starts once the stop has begun is not counted.
 func TestAStopWaitsForTheRunStepsWritesItCounted(t *testing.T) {
 	t.Parallel()
 	var w runStepsWrites
 	done := w.start()
-	stopped := make(chan struct{})
-	go func() {
-		w.stop(time.Minute)
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-		t.Fatal("the stop did not wait for the write")
-	case <-time.After(50 * time.Millisecond):
-	}
-	done()
-	select {
-	case <-stopped:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the stop did not end with the write")
-	}
+	// A write counted holds the stop until it ends.
+	waitsForTheWrite(t, done, func() { w.stop(time.Hour) })
 	w.start()() // uncounted
-	start := time.Now()
+
+	// A write that never ends holds the stop only for its bound: the stop
+	// returns with the write still open.
 	var hung runStepsWrites
-	_ = hung.start()
-	hung.stop(50 * time.Millisecond)
-	if time.Since(start) > 5*time.Second {
-		t.Fatal("the stop's bound was not kept")
-	}
+	returnsWithTheWriteOpen(t, hung.start(), func() { hung.stop(time.Millisecond) })
 }
 
 // A normal stop waits for a write in flight, up to its bound; a lost lease's
@@ -531,31 +573,21 @@ func TestALostLeaseStopDoesNotWaitForRunStepsWrites(t *testing.T) {
 		{"lost lease", ErrLeadershipLost, false},
 		{"bus lost", ErrTermBusLost, false},
 	} {
-		g := &Gateway{}
-		done := g.runSteps.start()
-		stopped := make(chan struct{})
-		go func() {
-			g.stopRunSteps(c.cause, time.Minute)
-			close(stopped)
-		}()
-		select {
-		case <-stopped:
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			g := &Gateway{}
+			done := g.runSteps.start()
+			// The drain is an hour: a stop that waits holds until the
+			// write ends, one that doesn't returns with it still open.
+			stop := func() { g.stopRunSteps(c.cause, time.Hour) }
 			if c.waits {
-				t.Fatalf("%s: the stop did not wait for the write", c.name)
+				waitsForTheWrite(t, done, stop)
+			} else {
+				returnsWithTheWriteOpen(t, done, stop)
 			}
-		case <-time.After(200 * time.Millisecond):
-			if !c.waits {
-				t.Fatalf("%s: the stop waited for the write", c.name)
-			}
-		}
-		done()
-		select {
-		case <-stopped:
-		case <-time.After(10 * time.Second):
-			t.Fatalf("%s: the stop never ended", c.name)
-		}
-		// Nothing is counted after the stop, whichever it was.
-		g.runSteps.start()()
+			// Nothing is counted after the stop, whichever it was.
+			g.runSteps.start()()
+		})
 	}
 }
 
@@ -687,7 +719,7 @@ func TestARunStepsWriteStartedAfterTheStopIsNotCounted(t *testing.T) {
 		}()
 		select {
 		case <-waited:
-		case <-time.After(5 * time.Second):
+		case <-time.After(runStepsHangGuard):
 			t.Fatal("a write started after the stop was counted")
 		}
 	}
@@ -695,7 +727,8 @@ func TestARunStepsWriteStartedAfterTheStopIsNotCounted(t *testing.T) {
 
 // A bus whose nats.conf lacks the gateway's grant on the bucket refuses the
 // write asynchronously: it is counted refused, at once, not as a timeout
-// after the whole budget.
+// after the whole budget. The count decides it, not a clock: a write that
+// waited out its budget is counted a timeout.
 func TestARefusedRunStepsGrantIsCountedRefusedAtOnce(t *testing.T) {
 	for _, denied := range []string{
 		"$KV." + lib.ScheduledRunStepsBucket + ".>",
@@ -732,12 +765,8 @@ func TestARefusedRunStepsGrantIsCountedRefusedAtOnce(t *testing.T) {
 			g.runStepsEvents = func(_ context.Context, _, taskID string) (*lib.Task, []*lib.Envelope, error) {
 				return nil, runEvents(t, taskID, runItem{artifact: lib.ArtifactProgress, text: "looking"}), nil
 			}
-			start := time.Now()
 			g.writeRunSteps(ctx, runStepsJob{bucket: lib.ScheduledRunStepsBucket, key: scheduledReportKey("compliance-audit", "t-1"),
 				addressee: "fleet-audit", taskID: "t-1", state: lib.StateCompleted})
-			if took := time.Since(start); took > runStepsBudget/2 {
-				t.Errorf("the refused write took %v", took)
-			}
 			if v := counterValue(t, g.metrics.runStepsFailures.WithLabelValues(runStepsFailRefused)); v != 1 {
 				t.Fatalf("refused = %v, timeout = %v", v, counterValue(t, g.metrics.runStepsFailures.WithLabelValues(runStepsFailTimeout)))
 			}
