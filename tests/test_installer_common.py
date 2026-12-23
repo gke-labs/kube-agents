@@ -64,6 +64,7 @@ _WORKER_TERM_GRACE_SECONDS = 2.0
 _WORKER_READ_CHUNK_BYTES = 4096
 _WORKER_DONE_FIELDS = 2
 _WORKER_INLINE_STATE_MAX_BYTES = 32768
+_ENV_STUB_USAGE_EXIT = 125
 _WORKER_DEFAULT_PREFIX = "DEFAULT_"
 _WORKER_PATH_VAR = "PATH"
 _WORKER_FN_STUB_BINS = frozenset({"gcloud", "kubectl", "helm"})
@@ -86,6 +87,14 @@ _BASH_SPECIAL_VARS = frozenset(
         "RANDOM",
         "SECONDS",
         "LINENO",
+        "IFS",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "__ka_common",
+        "__ka_dir",
+        "__ka_seq",
+        "__ka_req",
         "KUBE_AGENTS_INSTALL_DEFAULTS",
     }
 )
@@ -110,7 +119,10 @@ _WORKER_SCRIPT = (
     # Every python3 invocation in installer_common.sh uses stdlib modules only;
     # skipping user/site-packages startup via -sS trims per-call interpreter cost
     # while `command python3` still honours PATH stubs (e.g. python_noise tests).
-    'python3() { command python3 -sS "$@"; }\n'
+    # Uses ${1+"$@"} for bash 3.2 `set -u` safety when called with zero args.
+    # A test asserting that `python3` is absent from PATH must `unset -f python3`
+    # or run via fresh subprocess.run.
+    'python3() { command python3 -sS ${1+"$@"}; }\n'
     f"printf '{_WORKER_READY_LINE}\\n'\n"
     "while IFS= read -r __ka_seq; do\n"
     "  (\n"
@@ -158,18 +170,97 @@ def _bash_stub_function(name, script_body):
     )
 
 
-def _terminate_proc_group(proc, grace_seconds):
-    """Terminate and reap a session-leader child process and its descendants."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=grace_seconds)
+def _env_stub_function(log_argv=False):
+    """Build a POSIX/BSD-faithful `env` shell-function stub.
+
+    Parses options (`-u VAR`, `--`) strictly before any `NAME=VALUE` operand,
+    then valid identifier `NAME=VALUE` assignments, then dispatches to `"$@"`,
+    exiting `_ENV_STUB_USAGE_EXIT` (125) on malformed usage, unknown flags,
+    options after assignments, invalid assignment names, or missing command.
+    """
+    rc = _ENV_STUB_USAGE_EXIT
+    log_line = 'echo "ENV-ARGV:$*" >>"$SCOPE_PROBE_LOG"\n' if log_argv else ""
+    body = (
+        f"{log_line}"
+        "while [ $# -gt 0 ]; do\n"
+        '  case "$1" in\n'
+        "    -u)\n"
+        f"      [ $# -ge 2 ] || exit {rc}\n"
+        f'      case "$2" in "" | [0-9]* | *[!A-Za-z0-9_]*) exit {rc} ;; esac\n'
+        f'      unset "$2" || exit {rc}\n'
+        "      shift 2\n"
+        "      ;;\n"
+        "    --)\n"
+        "      shift\n"
+        "      break\n"
+        "      ;;\n"
+        f"    -*) exit {rc} ;;\n"
+        "    *) break ;;\n"
+        "  esac\n"
+        "done\n"
+        "while [ $# -gt 0 ]; do\n"
+        '  case "$1" in\n'
+        "    *=*)\n"
+        '      __k="${1%%=*}"\n'
+        f'      case "$__k" in "" | [0-9]* | *[!A-Za-z0-9_]*) exit {rc} ;; esac\n'
+        f'      export "${{__k}}=${{1#*=}}" || exit {rc}\n'
+        "      shift\n"
+        "      ;;\n"
+        "    *) break ;;\n"
+        "  esac\n"
+        "done\n"
+        f"[ $# -gt 0 ] || exit {rc}\n"
+        f'case "$1" in -*) exit {rc} ;; esac\n'
+        '"$@"\n'
+    )
+    return _bash_stub_function("env", body)
+
+
+def _drain_stdout_eof(proc, timeout_seconds):
+    """Wait up to `timeout_seconds` for `proc.stdout` to hit EOF without reaping `proc`."""
+    if proc.stdout is None or proc.stdout.closed:
+        return
+    fd = proc.stdout.fileno()
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return
-        except subprocess.TimeoutExpired:
-            pass
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError):
+            return
+        if not ready:
+            return
+        try:
+            chunk = os.read(fd, _WORKER_READ_CHUNK_BYTES)
+        except OSError:
+            return
+        if not chunk:
+            return
+
+
+def _terminate_proc_group(proc, grace_seconds):
+    """Terminate and reap a session-leader child process and all its descendants.
+
+    Always sends SIGKILL to the process group before reaping `proc` so `proc.pid`
+    pins the PGID until every SIGTERM-ignoring or detached descendant is gone.
+    """
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    _drain_stdout_eof(proc, grace_seconds)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 class _InstallerCommonBashWorker:
@@ -192,38 +283,49 @@ class _InstallerCommonBashWorker:
             self._kill_and_reset()
         worker_dir = pathlib.Path(tempfile.mkdtemp(prefix=_WORKER_DIR_PREFIX))
         base_env = get_isolated_test_env()
-        proc = subprocess.Popen(
-            ["bash", "-c", _WORKER_SCRIPT, "bash", str(_INSTALLER_COMMON), str(worker_dir)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=base_env,
-            cwd=str(_REPO_ROOT),
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                ["bash", "-c", _WORKER_SCRIPT, "bash", str(_INSTALLER_COMMON), str(worker_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=base_env,
+                cwd=str(_REPO_ROOT),
+                start_new_session=True,
+            )
+        except Exception:
+            shutil.rmtree(worker_dir, ignore_errors=True)
+            raise
         self._proc = proc
         self._dir = worker_dir
         self._base_env = base_env
         self._buf.clear()
         ready = self._read_line(_WORKER_START_TIMEOUT_SECONDS)
         if ready != _WORKER_READY_LINE:
-            if self._proc.poll() is None:
+            try:
                 _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
-            else:
-                self._proc.wait()
-            startup_err_path = worker_dir / _WORKER_STARTUP_ERR_FILENAME
-            startup_err = startup_err_path.read_text() if startup_err_path.exists() else ""
-            self._cleanup_after_exit()
+                startup_err_path = worker_dir / _WORKER_STARTUP_ERR_FILENAME
+                startup_err = (
+                    startup_err_path.read_text(encoding="utf-8", errors="replace")
+                    if startup_err_path.exists()
+                    else ""
+                )
+            finally:
+                self._cleanup_after_exit()
             raise RuntimeError(
                 f"installer_common.sh bash worker failed to start (ready={ready!r}): {startup_err}"
             )
-        before = set((worker_dir / _WORKER_VARS_BEFORE_FILENAME).read_text().splitlines())
-        after = set((worker_dir / _WORKER_VARS_AFTER_FILENAME).read_text().splitlines())
-        ro_vars = {
-            m.group(1)
-            for line in (worker_dir / _WORKER_VARS_RO_FILENAME).read_text().splitlines()
-            if (m := _READONLY_VAR_RE.match(line))
-        }
+        try:
+            before = set((worker_dir / _WORKER_VARS_BEFORE_FILENAME).read_text().splitlines())
+            after = set((worker_dir / _WORKER_VARS_AFTER_FILENAME).read_text().splitlines())
+            ro_vars = {
+                m.group(1)
+                for line in (worker_dir / _WORKER_VARS_RO_FILENAME).read_text().splitlines()
+                if (m := _READONLY_VAR_RE.match(line))
+            }
+        except Exception:
+            self._kill_and_reset()
+            raise
         self._reserved_vars = frozenset((after - before) | ro_vars | _BASH_SPECIAL_VARS)
 
     def _read_line(self, timeout):
@@ -292,7 +394,7 @@ class _InstallerCommonBashWorker:
             if _WORKER_PATH_VAR in changed:
                 preamble.append("hash -r")
             if target_cwd != str(_REPO_ROOT):
-                preamble.append(f"cd {shlex.quote(target_cwd)} || exit 1")
+                preamble.append(f"CDPATH= cd -- {shlex.quote(target_cwd)} || exit 1")
             if args:
                 preamble.append("set -- " + " ".join(shlex.quote(a) for a in args))
             preamble.append(body)
@@ -313,10 +415,20 @@ class _InstallerCommonBashWorker:
                 raise
             line = self._read_line(timeout)
             if line is None:
-                _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
-                out_text = out_path.read_text() if out_path.exists() else ""
-                err_text = err_path.read_text() if err_path.exists() else ""
-                self._cleanup_after_exit()
+                try:
+                    _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
+                    out_text = (
+                        out_path.read_text(encoding="utf-8", errors="replace")
+                        if out_path.exists()
+                        else ""
+                    )
+                    err_text = (
+                        err_path.read_text(encoding="utf-8", errors="replace")
+                        if err_path.exists()
+                        else ""
+                    )
+                finally:
+                    self._cleanup_after_exit()
                 raise subprocess.TimeoutExpired(
                     cmd=["bash", "-c", body], timeout=timeout, output=out_text, stderr=err_text
                 )
@@ -355,10 +467,7 @@ class _InstallerCommonBashWorker:
 
     def _kill_and_reset(self):
         if self._proc is not None:
-            if self._proc.poll() is None:
-                _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
-            else:
-                self._proc.wait()
+            _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
         self._cleanup_after_exit()
 
     def close(self):
@@ -369,10 +478,19 @@ class _InstallerCommonBashWorker:
                         self._proc.stdin.close()
                     except OSError:
                         pass
-                try:
-                    self._proc.wait(timeout=_WORKER_CLOSE_GRACE_SECONDS)
-                except subprocess.TimeoutExpired:
-                    _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
+                # Wait for the worker to exit on stdin EOF without reaping yet,
+                # then SIGKILL its PGID before proc.wait() frees the PID so any
+                # detached or SIGTERM-ignoring descendants cannot outlive close().
+                _drain_stdout_eof(self._proc, _WORKER_CLOSE_GRACE_SECONDS)
+                if self._proc.returncode is None:
+                    try:
+                        os.killpg(self._proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        self._proc.wait(timeout=_WORKER_TERM_GRACE_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        pass
             self._cleanup_after_exit()
 
 
@@ -546,10 +664,13 @@ class InstallerCommonTest(unittest.TestCase):
     ):
         """Source installer_common.sh with print stubs and run `script`.
 
-        A stub `gcloud` on PATH prints `gcloud_stdout` (when given) and exits
-        `gcloud_exit` for `storage cat` calls on the state object;
-        `clusters describe` runs `describe_stub` (default: exit 1, meaning
-        the cluster does not exist).
+        Stubs `gcloud` and `kubectl` as subshell-bodied bash functions in the
+        fast path, falling back to executables on PATH when `env` overrides
+        `PATH`, `kubectl_script` uses a non-`#!/usr/bin/env bash` shebang, or
+        `gcloud_stdout` exceeds `_WORKER_INLINE_STATE_MAX_BYTES`. The `gcloud`
+        stub prints `gcloud_stdout` (when given) and exits `gcloud_exit` for
+        `storage cat` calls on the state object; `clusters describe` runs
+        `describe_stub` (default: exit 1, meaning the cluster does not exist).
 
         `gcloud_extra_cases` is spliced in ahead of those arms, for a caller
         that needs to answer a subcommand none of them match — `get-credentials`
@@ -577,13 +698,13 @@ class InstallerCommonTest(unittest.TestCase):
             "MEMORY": "",
             "MEMORY_PROVIDER": "",
             # Same reasoning, and the same ${VAR:-} read in
-            # write_tfvars_from_state. get_isolated_test_env filters
-            # the CI names and nothing else, so without this a shell
-            # exporting ENABLE_DRIFT_DETECTOR=false reaches every case
-            # that does not set it -- including the arm below that
-            # asserts the drift keys are written when nobody asks.
-            # Blanking it is "unset", which that arm wants: `:-` takes
-            # the default for an empty value as well as an absent one.
+            # write_tfvars_from_state. get_isolated_test_env already strips CI
+            # variables and SEEDED_INSTALLER_ENV_KEYS, and these blanks also
+            # insulate non-seeded keys (MEMORY, SCOPED_SA_POOL_MAX_ACCOUNTS,
+            # PLATFORM_AGENT_STORAGE_SIZE, PLATFORM_AGENT_SIZING_PROFILE) and
+            # guard the seeded ones defensively so a shell export never steers
+            # a case. Blanking is "unset" here: `:-` takes the default for an
+            # empty value as well as an absent one.
             "ENABLE_DRIFT_DETECTOR": "",
             # Same again for the scoped pool's two keys, read as
             # ${VAR:-} and refused (rc=1, no tfvars) on a malformed
@@ -5907,10 +6028,11 @@ class ScopeContainerPreflightTest(unittest.TestCase):
                 # token on argv, before answering.
                 curl_body = (
                     'case "$*" in *"Bearer "*) echo "TOKEN-ON-ARGV" >>"$SCOPE_PROBE_LOG"; exit 99 ;; esac\n'
+                    '__open=\'["\'; __close=\'"]\'\n'
                     'for a in "$@"; do case "$a" in\n'
                     '  @-) __b=""; while IFS= read -r __l || [ -n "$__l" ]; do case "$__l" in "Authorization: Bearer "*) __b="${__b:+${__b}$\'\n\'}${__l#Authorization: Bearer }" ;; esac; done; echo "BEARER:$__b" >>"$SCOPE_PROBE_LOG" ;;\n'
                     '  @*) echo "BEARER-FROM-FILE" >>"$SCOPE_PROBE_LOG" ;;\n'
-                    '  \'{"permissions"\'*) __p="${a#*[\\"}"; echo "PROBED:${__p%%\\"*}" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    '  \'{"permissions"\'*) __p="${a#*"$__open"}"; __q="${__p%"$__close"*}"; [ "$__p" != "$a" ] && [ "$__q" != "$__p" ] && __p="$__q" || __p="$a"; echo "PROBED:${__p}" >>"$SCOPE_PROBE_LOG" ;;\n'
                     'esac; done\n'
                     "case \"$*\" in\n" + "\n".join(cases) + "\nesac\nexit 22\n"
                 )
@@ -5918,18 +6040,7 @@ class ScopeContainerPreflightTest(unittest.TestCase):
             # env is an external binary whose argv any local user can read: the
             # stub records what it was handed, applies -u/VAR=VAL inside its
             # subshell, and dispatches directly to the gcloud stub function.
-            env_body = (
-                'echo "ENV-ARGV:$*" >>"$SCOPE_PROBE_LOG"\n'
-                'while [ $# -gt 0 ]; do\n'
-                '  case "$1" in\n'
-                '    -u) unset "$2"; shift 2 ;;\n'
-                '    --) shift; break ;;\n'
-                '    *=*) export "$1"; shift ;;\n'
-                '    *) break ;;\n'
-                '  esac\n'
-                'done\n'
-                '"$@"\n'
-            )
+            env_fn = _env_stub_function(log_argv=True)
             # The library discards the stubs' stderr, so what they saw is
             # recorded in a file the test reads back into proc.stderr.
             probe_log = pathlib.Path(tmp) / "probe.log"
@@ -5952,7 +6063,7 @@ class ScopeContainerPreflightTest(unittest.TestCase):
                 'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
                 'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
                 + _bash_stub_function("gcloud", gcloud_body)
-                + _bash_stub_function("env", env_body)
+                + env_fn
                 + curl_fn
                 + call
             )
@@ -6357,25 +6468,16 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
                         cases.append(f"  *\"/projects/{project}:testIamPermissions\"*) printf '%s\\n%s' '{body}' '{status}'; exit 0 ;;")
                 curl_body = (
                     'case "$*" in *"Bearer "*) echo "TOKEN-ON-ARGV" >>"$SCOPE_PROBE_LOG"; exit 99 ;; esac\n'
+                    '__open=\'["\'; __close=\'"]\'\n'
                     'for a in "$@"; do case "$a" in\n'
                     '  @-) __b=""; while IFS= read -r __l || [ -n "$__l" ]; do case "$__l" in "Authorization: Bearer "*) __b="${__b:+${__b}$\'\n\'}${__l#Authorization: Bearer }" ;; esac; done; echo "BEARER:$__b" >>"$SCOPE_PROBE_LOG" ;;\n'
-                    '  \'{"permissions"\'*) __p="${a#*[\\"}"; echo "PROBED:${__p%%\\"*}" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    '  \'{"permissions"\'*) __p="${a#*"$__open"}"; __q="${__p%"$__close"*}"; [ "$__p" != "$a" ] && [ "$__q" != "$__p" ] && __p="$__q" || __p="$a"; echo "PROBED:${__p}" >>"$SCOPE_PROBE_LOG" ;;\n'
                     '  https://*:testIamPermissions) echo "RESOURCE:${a#*/v3/}" >>"$SCOPE_PROBE_LOG" ;;\n'
                     'esac; done\n'
                     "case \"$*\" in\n" + "\n".join(cases) + "\nesac\nexit 22\n"
                 )
                 curl_fn = _bash_stub_function("curl", curl_body)
-            env_body = (
-                'while [ $# -gt 0 ]; do\n'
-                '  case "$1" in\n'
-                '    -u) unset "$2"; shift 2 ;;\n'
-                '    --) shift; break ;;\n'
-                '    *=*) export "$1"; shift ;;\n'
-                '    *) break ;;\n'
-                '  esac\n'
-                'done\n'
-                '"$@"\n'
-            )
+            env_fn = _env_stub_function(log_argv=False)
             probe_log = pathlib.Path(tmp) / "probe.log"
             probe_log.write_text("")
             env = {"PROJECT_ID": "test-project", "CLUSTER_NAME": "test-cluster", "REGION": "us-central1",
@@ -6394,7 +6496,7 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
                 'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
                 'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
                 + _bash_stub_function("gcloud", gcloud_body)
-                + _bash_stub_function("env", env_body)
+                + env_fn
                 + curl_fn
                 + call
             )
@@ -7425,8 +7527,9 @@ class FootprintSummaryTest(unittest.TestCase):
     def _run(self, script, helm_script=None, tfvars=_FOOTPRINT_TFVARS, without_helm=False):
         """Source installer_common.sh and run `script` with a tfvars file at $TFVARS.
 
-        `helm_script` puts a stub helm first on PATH; `without_helm` runs on a PATH
-        of the essential tools only, where no helm exists. Otherwise the real helm
+        `helm_script` stubs `helm` (as a bash function for `#!/usr/bin/env bash`
+        stubs, or first on PATH otherwise); `without_helm` runs on a PATH of the
+        essential tools only, where no helm exists. Otherwise the real helm
         answers.
         """
         with tempfile.TemporaryDirectory() as tmp:
