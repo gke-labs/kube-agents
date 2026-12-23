@@ -2585,6 +2585,148 @@ MUTATIONS: list[Mutation] = [
         "which the Python client withholds",
     ),
     Mutation(
+        "A3-schedule-writer-takes-any-credential",
+        "a2a/gateway/schedule_writer.go",
+        ("\tcase !c.ClaimsOnly(nil):\n", "\tcase false:\n"),
+        "test_A3_the_writer_refuses_all_but_a_persons_own_claims_only_credential",
+        "take a targeted, report or child's credential as a person's own turn "
+        "-- an agent below the turn, or an unattended run, writes schedules",
+    ),
+    Mutation(
+        "A3-schedule-writer-ignores-the-pod",
+        "a2a/gateway/schedule_writer.go",
+        ("\tcase c.Pod == \"\" || c.Pod != pod:\n", "\tcase c.Pod == \"\":\n"),
+        "test_A3_the_writer_refuses_all_but_a_persons_own_claims_only_credential",
+        "answer an ask whose subject names another pod than the credential's "
+        "-- a credential lifted from one pod is used from another",
+    ),
+    Mutation(
+        "A3-schedule-writer-skips-the-live-task-check",
+        "a2a/gateway/schedule_writer.go",
+        ("\tif i < 0 || rec.Tasks[i].TerminalObserved || rec.Tasks[i].Canceled {\n",
+         "\tif i < 0 {\n"),
+        "test_A3_the_writer_holds_the_task_live_and_the_credential_unrevoked",
+        "accept a credential whose task has ended -- a copied credential "
+        "writes schedules long after its turn",
+    ),
+    Mutation(
+        "A3-schedule-writer-skips-liveness-for-a-task-credential",
+        "a2a/gateway/schedule_writer.go",
+        ("\tconst notLive = \"the credential's turn isn't live\"\n",
+         "\tconst notLive = \"the credential's turn isn't live\"\n\tif !session {\n\t\treturn \"\"\n\t}\n"),
+        "test_A3_a_task_credential_is_verified_and_held_to_its_live_task",
+        "serve a dispatcher's claims-only credential without checking its task "
+        "is live -- a copied profile-worker credential writes after its task ends",
+    ),
+    Mutation(
+        "A3-schedule-writer-reads-a-task-credential-as-a-sessions",
+        "a2a/gateway/schedule_writer.go",
+        ("\t\tif err == nil {\n\t\t\treturn c, false, nil\n\t\t}\n",
+         "\t\tif err == nil {\n\t\t\treturn c, true, nil\n\t\t}\n"),
+        "test_A3_a_task_credential_is_verified_and_held_to_its_live_task",
+        "treat a task credential as a session turn credential -- the checks "
+        "that fit one credential are applied to the other",
+    ),
+    Mutation(
+        "A3-schedule-confirm-stamps-someone-else",
+        "a2a/gateway/schedule_confirm.go",
+        ("newUserSchedule(c, p.Requester, g.cfg.CreatorPolicyUID)",
+         "newUserSchedule(c, TaskRequester{Backend: p.Requester.Backend}, g.cfg.CreatorPolicyUID)"),
+        "test_A3_the_confirmed_commit_stamps_the_records_requester_alone",
+        "stamp a creator other than the proposal record's requester -- a "
+        "schedule would run at another person's tier",
+    ),
+    Mutation(
+        "A3-schedule-confirm-create-overwrites",
+        "a2a/gateway/schedule_confirm.go",
+        ("\t\tif err := g.scheduleStore.Create(ctx, u); err != nil {\n",
+         "\t\tif err := g.scheduleStore.Update(ctx, u); err != nil {\n"),
+        "test_A3_the_confirmed_create_only_creates_and_the_update_holds_its_version",
+        "write the confirmed create over whatever has the name -- another "
+        "person's schedule could be replaced and re-stamped",
+    ),
+    Mutation(
+        "A3-schedule-confirm-update-ignores-its-version",
+        "a2a/gateway/schedule_confirm.go",
+        ("\t\tif u.GetGeneration() != form.Metadata.Generation {\n", "\t\tif false {\n"),
+        "test_A3_the_confirmed_create_only_creates_and_the_update_holds_its_version",
+        "apply a confirmed update over a schedule that changed since the "
+        "person saw it -- they confirm one schedule and another is written",
+    ),
+    Mutation(
+        "A3-schedule-confirm-writes-on-the-call",
+        "a2a/gateway/schedule_confirm.go",
+        ("\tif _, err := g.Propose(ctx, ProposalSchedule,",
+         "\t_ = g.scheduleStore.Create(ctx, newUserSchedule(c, call.requester, g.cfg.CreatorPolicyUID))\n"
+         "\tif _, err := g.Propose(ctx, ProposalSchedule,"),
+        "test_A3_create_and_update_write_nothing_on_the_call",
+        "write the schedule when it is proposed -- nothing waits for the "
+        "person's confirm",
+    ),
+    Mutation(
+        "A3-schedule-gateway-create-without-the-uid",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\tif creatorPolicyUID == \"\" || !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) {\n",
+         "\tif !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) {\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "grant the gateway create on AgentSchedules with no creator policy in "
+        "place -- a create whose stamp counts for nothing, or one admission "
+        "would refuse",
+    ),
+    Mutation(
+        "A3-schedule-writer-ignores-revocation",
+        "a2a/gateway/schedule_writer.go",
+        ("\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil || cred.ID != c.ID {\n",
+         "\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil {\n"),
+        "test_A3_the_writer_holds_the_task_live_and_the_credential_unrevoked",
+        "accept a session credential the turn no longer holds -- a revoked "
+        "credential still writes",
+    ),
+    Mutation(
+        "A3-schedule-writer-answers-any-reply-subject",
+        "a2a/gateway/schedule_writer.go",
+        ("\t\t\t\tif err != nil || !lib.ValidScheduleReplySubject(m.Reply) {\n",
+         "\t\t\t\tif err != nil {\n"),
+        "test_A3_the_writer_answers_only_a_schedule_reply_subject",
+        "answer on whatever reply subject the ask names -- the broker steers "
+        "the gateway's answer onto a subject its wider grants reach",
+    ),
+    Mutation(
+        "A3-schedule-writer-touches-another-persons-schedule",
+        "a2a/gateway/schedule_writer.go",
+        ("\ta := u.GetAnnotations()\n\treturn requester.Backend != \"\" && requester.Subject != \"\" &&\n\t\ta[agentScheduleCreatedByBackendAnnotation] == requester.Backend &&\n\t\ta[agentScheduleCreatedBySubjectAnnotation] == requester.Subject\n",
+         "\treturn true\n"),
+        "test_A3_the_writer_acts_on_the_requesters_own_user_schedules_alone",
+        "treat every user schedule as the requester's -- one person pauses, "
+        "runs or deletes another's",
+    ),
+    Mutation(
+        "A3-schedule-writer-reads-a-creator-from-the-call",
+        "a2a/gateway/schedule_writer.go",
+        ("type scheduleArguments struct {\n\tName string `json:\"name\"`\n}\n",
+         "type scheduleArguments struct {\n\tName    string `json:\"name\"`\n\tCreator string `json:\"creator\"`\n}\n"),
+        "test_A3_the_creator_is_never_taken_from_the_call",
+        "read a creator from the call -- the agent names whose tier a run goes at",
+    ),
+    Mutation(
+        "A3-schedule-broker-relays-a-non-interactive-call",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims is None or claims.interactive is not True or claims.requester is None or not principal.pod:\n",
+         "        if claims is None or not principal.pod:\n"),
+        "test_A3_the_broker_relays_only_a_persons_own_turn",
+        "relay a call whose credential isn't a person's own turn -- the gateway "
+        "is left as the only check",
+    ),
+    Mutation(
+        "A3-schedule-gateway-may-patch-schedules",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\t\t\t\tVerbs:     []string{\"update\", \"delete\"},\n",
+         "\t\t\t\tVerbs:     []string{\"update\", \"delete\", \"patch\"},\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "let the gateway patch AgentSchedules -- a write the schedule tool's "
+        "code paths don't take, and that no test holds to the creator rules",
+    ),
+    Mutation(
         "A3-other-targetless-credential-admitted",
         "agents/platform/scripts/credential_proxy.py",
         ("        if claims.target is None:\n            # The verifier admits no other targetless shape;",
