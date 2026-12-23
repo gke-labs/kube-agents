@@ -1453,5 +1453,112 @@ class HermesCliPatchesShipWorldReadableTest(unittest.TestCase):
             )
 
 
+# Specialist templates baked into the platform-agent image: the Hermes template
+# items each profile scaffolds from, and the sibling AgentProfile persona trees
+# that ship in their own persona-* images instead.
+SPECIALIST_TEMPLATE_SPECS = (
+    (
+        "agents/cluster",
+        "/opt/cluster-template",
+        ("SOUL.md", "AGENTS.md", "CAPABILITIES.md", "config.yaml"),
+        "skills",
+        "agents/cluster/persona",
+    ),
+    (
+        "agents/tse",
+        "/opt/tse-template",
+        ("SOUL.md", "AGENTS.md", "CAPABILITIES.md", "config.yaml"),
+        "skills",
+        "agents/tse/persona",
+    ),
+)
+
+
+def copy_sources_and_destination(argument: str):
+    """(sources, destination) for a build-context COPY, or ([], None).
+
+    Skips heredoc COPYs and multi-stage ``--from=...`` COPYs, which do not read
+    the repository build context.
+    """
+    if "<<" in argument:
+        return [], None
+    try:
+        tokens = shlex.split(argument)
+    except ValueError:
+        return [], None
+    while tokens and tokens[0].startswith("--"):
+        flag = tokens.pop(0)
+        if flag.startswith("--from="):
+            return [], None
+    if len(tokens) < 2:
+        return [], None
+    return tokens[:-1], tokens[-1]
+
+
+class SpecialistTemplateCopyScopeTest(unittest.TestCase):
+    """The platform-agent image copies only Hermes template items, not persona/.
+
+    agents/cluster/persona/ and agents/tse/persona/ ship in their own
+    persona-cluster and persona-tse images. Copying agents/cluster/ or
+    agents/tse/ whole into /opt/{cluster,tse}-template bakes ~344 KB of unused
+    files into platform-agent, lets persona-only edits bust the platform-agent
+    layer cache and cluster boot stamp, and dumps persona/ onto a freshly
+    scaffolded tse profile home.
+    """
+
+    def setUp(self):
+        self.copies = [
+            copy_sources_and_destination(argument)
+            for keyword, argument in keyed_instructions(
+                platform_stage(DOCKERFILE.read_text())
+            )
+            if keyword == "COPY"
+        ]
+        self.copies = [(srcs, dst) for srcs, dst in self.copies if dst is not None]
+        self.assertTrue(self.copies, "the platform stage has no build-context COPY")
+
+    def test_hermes_template_files_and_skills_are_copied(self):
+        for source_dir, template_dir, files, skills_dir, _ in SPECIALIST_TEMPLATE_SPECS:
+            copied_files: set[str] = set()
+            skills_copied = False
+            for sources, destination in self.copies:
+                norm_dest = destination.rstrip("/")
+                if norm_dest == template_dir:
+                    copied_files.update(s.rstrip("/") for s in sources)
+                elif norm_dest == f"{template_dir}/{skills_dir}":
+                    if f"{source_dir}/{skills_dir}" in {s.rstrip("/") for s in sources}:
+                        skills_copied = True
+            with self.subTest(template=template_dir):
+                for filename in files:
+                    self.assertIn(
+                        f"{source_dir}/{filename}",
+                        copied_files,
+                        f"{template_dir} is missing {source_dir}/{filename}",
+                    )
+                self.assertTrue(
+                    skills_copied,
+                    f"{template_dir}/{skills_dir} is not copied from {source_dir}/{skills_dir}/",
+                )
+
+    def test_unused_persona_trees_are_not_copied_into_platform_image(self):
+        for source_dir, _, _, _, persona_dir in SPECIALIST_TEMPLATE_SPECS:
+            with self.subTest(persona=persona_dir):
+                for sources, destination in self.copies:
+                    for src in sources:
+                        norm_src = src.rstrip("/")
+                        self.assertNotEqual(
+                            norm_src,
+                            source_dir,
+                            f"whole-directory COPY of {source_dir}/ into {destination} "
+                            f"brings unused {persona_dir}/ into the platform-agent image",
+                        )
+                        self.assertFalse(
+                            norm_src == persona_dir
+                            or norm_src.startswith(f"{persona_dir}/"),
+                            f"COPY of {src} into {destination} brings unused "
+                            f"{persona_dir}/ into the platform-agent image",
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()

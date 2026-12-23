@@ -3332,15 +3332,29 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/generate_sop_geography.py --fill \
 # reason in step 2a.
 COPY --chown=hermes:hermes agents/platform/hindsight/ /opt/platform-template/hindsight/
 
-# Copy the Cluster Agent profile TEMPLATE (SOUL, config, skills), scaffolded
-# into per-cluster Hermes profiles at runtime by scripts/cluster_agent_profile.py,
-# plus persona/, copied but not scaffolded.
-COPY --chown=hermes:hermes agents/cluster/ /opt/cluster-template/
+# Copy the Cluster Agent profile TEMPLATE (SOUL, AGENTS, CAPABILITIES, config,
+# skills), scaffolded into per-cluster Hermes profiles at runtime by
+# scripts/cluster_agent_profile.py. Kept to the Hermes template items so
+# agents/cluster/persona/ (shipped in its own persona-cluster image by
+# a2a/Dockerfile.persona-cluster) stays out of this image and its build cache.
+COPY --chown=hermes:hermes agents/cluster/SOUL.md \
+     agents/cluster/AGENTS.md \
+     agents/cluster/CAPABILITIES.md \
+     agents/cluster/config.yaml \
+     /opt/cluster-template/
+COPY --chown=hermes:hermes agents/cluster/skills/ /opt/cluster-template/skills/
 
-# Copy the GKE Support Agent (tse) profile TEMPLATE (SOUL, config, skills),
-# scaffolded into the optional `tse` Hermes profile at runtime when enabled,
-# plus persona/, copied but not scaffolded.
-COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/
+# Copy the GKE Support Agent (tse) profile TEMPLATE (SOUL, AGENTS,
+# CAPABILITIES, config, skills), scaffolded into the optional `tse` Hermes
+# profile at runtime when enabled. Kept to the Hermes template items so
+# agents/tse/persona/ (shipped in its own persona-tse image by
+# a2a/Dockerfile.persona-tse) stays out of this image and its build cache.
+COPY --chown=hermes:hermes agents/tse/SOUL.md \
+     agents/tse/AGENTS.md \
+     agents/tse/CAPABILITIES.md \
+     agents/tse/config.yaml \
+     /opt/tse-template/
+COPY --chown=hermes:hermes agents/tse/skills/ /opt/tse-template/skills/
 
 # Platform config is self-contained (scaffold does not merge again): build it by
 # merging the shared defaults base with the platform overrides and bake it into

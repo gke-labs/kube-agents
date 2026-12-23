@@ -1280,8 +1280,8 @@ SOURCES: dict[str, Source] = {
         (
             "COPY deploy/shared/defaults/config.yaml /tmp/platform-config/base.yaml",
             "merge_configs.py /tmp/platform-config/base.yaml /tmp/platform-config/config.yaml",
-            "COPY --chown=hermes:hermes agents/cluster/ /opt/cluster-template/",
-            "COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/",
+            "agents/cluster/config.yaml \\\n     /opt/cluster-template/",
+            "agents/tse/config.yaml \\\n     /opt/tse-template/",
         ),
     ),
     # --- supply chain -----------------------------------------------------
