@@ -33,3 +33,8 @@ runbook-lookup-injection-refused
 cluster-profile-reads-the-write-mode-from-the-broker
 # card-refile-after-a-spillover-refusal-probe (#10170): writes_alone, since it seeds the board; listed here to keep the three writers thirds within one.
 card-refile-after-a-spillover-refusal-probe
+# chat-stop-halts-delegated-remediation (#11043): moved from writers-a, which
+# ran 5h52 against its 6h timeout on 2026-12-23 (build 2135526006763556864).
+# The case took 51 minutes of writers-a's serial phase. Writers-c ran 4h42
+# that night (build 2135526006927134720), so both now land near 5h00-5h35.
+chat-stop-halts-delegated-remediation
