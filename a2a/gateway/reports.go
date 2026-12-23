@@ -301,17 +301,26 @@ func (p *pushedReports) clock() time.Time {
 // since a thread's reply names no task and is under the thread's newest
 // report; else, for a report on a task, (conversation, conversation#root),
 // what lib.ReportAddresses reads first for a reply naming that root. A
-// whole conversation, a Slack DM thread and a report on no task outside a
-// thread have none and stay in memory alone.
+// whole conversation, a Slack DM thread, a report on no task outside a
+// thread and an address with a NUL (lib.ReportAddress.Valid) have none and
+// stay in memory alone.
 func reportWriteAddress(conversation, root string) (lib.ReportAddress, bool) {
 	key := strings.TrimSpace(conversation)
-	if lib.ThreadKeyedConversation(key) {
-		return lib.ReportThreadAddress(key)
-	}
-	if key == "" || root == "" || lib.WholeConversationKey(key) {
+	var addr lib.ReportAddress
+	switch {
+	case lib.ThreadKeyedConversation(key):
+		thread, ok := lib.ReportThreadAddress(key)
+		if !ok {
+			return lib.ReportAddress{}, false
+		}
+		addr = thread
+	case key == "" || root == "" || lib.WholeConversationKey(key):
 		return lib.ReportAddress{}, false
+	default:
+		addr = lib.ReportAddress{ChatID: key, ThreadID: key + lib.ReportReplyTaskSep + root}
 	}
-	return lib.ReportAddress{ChatID: key, ThreadID: key + lib.ReportReplyTaskSep + root}, true
+	// An address another could share a key with stays in memory alone.
+	return addr, addr.Valid()
 }
 
 // put keeps text as a report posted into conversation as message on root's

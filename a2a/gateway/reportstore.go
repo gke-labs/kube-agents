@@ -54,14 +54,22 @@ const (
 // stored by another source: a writer replaces only its own rows.
 var errReportForeign = errors.New("the report row at this address belongs to another source")
 
+// errReportAddress is a row write naming an address that is not
+// lib.ReportAddress.Valid: one whose key another address could share.
+var errReportAddress = errors.New("the report address carries a NUL")
+
 // reportLabel names a row in an error.
 func reportLabel(key string) string {
 	return "report " + key
 }
 
-// GetReport reads the row at addr: nil when there is none, or when the row
-// there names another address (a hash collision, read as none).
+// GetReport reads the row at addr: nil when there is none, when the row
+// there names another address (a hash collision, read as none), or when
+// addr is not lib.ReportAddress.Valid.
 func (r *Registry) GetReport(ctx context.Context, addr lib.ReportAddress) (*lib.ReportRecord, error) {
+	if !addr.Valid() {
+		return nil, nil
+	}
 	kv, err := r.kv(ctx)
 	if err != nil {
 		return nil, err
@@ -99,15 +107,26 @@ func (r *Registry) GetReport(ctx context.Context, addr lib.ReportAddress) (*lib.
 // the same revision, so of two writers racing on one thread exactly one
 // apply report stands. rec's own ApplyReport and ApplyRecord are ignored.
 // A report the row does not take (an older one) is not kept there, and so
-// is never the apply report.
+// is never the apply report. A stored row naming another address is read
+// as no row, and an address that is not lib.ReportAddress.Valid is refused
+// (errReportAddress), so no thread's apply state reaches another's.
 //
 // Fenced as Put is: above term 0 the term counter and the stored row's
 // epoch are checked first (fencedKey), and a newer term's refusal is
 // ErrFenced, after the step-down hook (SetOnFenced) has run.
 func (r *Registry) PutReport(ctx context.Context, rec *lib.ReportRecord) error {
-	key := lib.ReportKey(rec.ChatID, rec.ThreadID)
+	addr := lib.ReportAddress{ChatID: rec.ChatID, ThreadID: rec.ThreadID}
+	key := addr.Key()
+	if !addr.Valid() {
+		return fmt.Errorf("%s: %w", reportLabel(key), errReportAddress)
+	}
 	horizon := rec.PostedAt.Add(-reportRetention)
 	return r.updateReportRow(ctx, key, func(stored *lib.ReportRecord) (*lib.ReportRecord, error) {
+		if stored != nil && (stored.ChatID != rec.ChatID || stored.ThreadID != rec.ThreadID) {
+			// Another thread's row at this key (a hash collision): none of
+			// it is this thread's, its apply report least of all.
+			stored = nil
+		}
 		if stored != nil {
 			if stored.Source != rec.Source {
 				return nil, fmt.Errorf("%s holds a %q row, not %q: %w", reportLabel(key), stored.Source, rec.Source, errReportForeign)
@@ -230,6 +249,9 @@ func (r *Registry) GetApplyRecord(ctx context.Context, addr lib.ReportAddress, n
 // with the row and with the apply report.
 func (r *Registry) PutApplyRecord(ctx context.Context, addr lib.ReportAddress, apply lib.ApplyRecord) error {
 	key := addr.Key()
+	if !addr.Valid() {
+		return fmt.Errorf("%s: %w", reportLabel(key), errReportAddress)
+	}
 	horizon := apply.At.Add(-reportRetention)
 	return r.updateReportRow(ctx, key, func(stored *lib.ReportRecord) (*lib.ReportRecord, error) {
 		if stored == nil || stored.ChatID != addr.ChatID || stored.ThreadID != addr.ThreadID {

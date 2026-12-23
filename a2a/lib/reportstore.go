@@ -197,6 +197,12 @@ type ReportAddress struct {
 	ChatID, ThreadID string
 }
 
+// Valid reports whether a may be stored or read: neither part carries a
+// NUL, which ReportKey uses as its separator.
+func (a ReportAddress) Valid() bool {
+	return !strings.ContainsRune(a.ChatID, 0) && !strings.ContainsRune(a.ThreadID, 0)
+}
+
 // Key is the row key the address is stored under (ReportKey).
 func (a ReportAddress) Key() string {
 	return ReportKey(a.ChatID, a.ThreadID)
@@ -204,7 +210,8 @@ func (a ReportAddress) Key() string {
 
 // ReportKey is the session-state key of the report row stored under
 // (chatID, threadID): ReportKeyPrefix and the hex SHA-256 of the two joined
-// by a NUL, which neither carries. A KV key allows only [-/_=.a-zA-Z0-9]
+// by a NUL, which neither may carry (ReportAddress.Valid; the registry
+// refuses an address with one). A KV key allows only [-/_=.a-zA-Z0-9]
 // with no empty token, and a conversation key carries ':' and may carry
 // '.', so the address is hashed rather than spelled.
 func ReportKey(chatID, threadID string) string {

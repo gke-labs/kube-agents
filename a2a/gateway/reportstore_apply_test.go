@@ -2,11 +2,14 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -234,5 +237,80 @@ func TestRacingWritersLeaveExactlyOneApplyReport(t *testing.T) {
 	}
 	if got, _ := r.g.reg.ApplyReport(ctx, addr, at); got == nil || got.Text != first {
 		t.Fatalf("apply report after the race = %+v, want %q", got, first)
+	}
+}
+
+// A row at a thread's key that names another address (a hash collision) is
+// read as no row by a write there: its apply report and apply record are
+// not carried to the thread, and an apply there is refused.
+func TestAnotherThreadsRowAtTheKeyCarriesNoApplyState(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	reg := r.g.reg
+	kv := reportKV(t, r)
+	listed := lib.IncidentApplySources()[0]
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	addr := lib.ReportAddress{ChatID: "C8", ThreadID: "8.8"}
+	other := applyRelayRow(lib.ReportAddress{ChatID: "elsewhere", ThreadID: "y"}, "foreign triage", listed, at)
+	other.ApplyReport = &lib.ApplyReport{Text: "foreign triage", PostedAt: at, CardSource: listed}
+	other.ApplyRecord = &lib.ApplyRecord{Option: "A", At: at}
+	raw, err := json.Marshal(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Put(ctx, addr.Key(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutApplyRecord(ctx, addr, lib.ApplyRecord{Option: "B", At: at}); !errors.Is(err, errNoApplyReport) {
+		t.Fatalf("an apply over another thread's row = %v, want errNoApplyReport", err)
+	}
+	if err := reg.PutReport(ctx, applyRelayRow(addr, "plain", "", at.Add(time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	row, ok := readReportRow(t, kv, addr.Key())
+	if !ok || row.ChatID != "C8" || row.Text != "plain" {
+		t.Fatalf("row = %+v, want this thread's report", row)
+	}
+	if row.ApplyReport != nil || row.ApplyRecord != nil {
+		t.Fatalf("another thread's apply state was carried over: %+v %+v", row.ApplyReport, row.ApplyRecord)
+	}
+}
+
+// Addresses that join to the same bytes around a NUL share a row key, so
+// the registry refuses to write or read one, and the relay keeps such a
+// report in memory alone.
+func TestAReportAddressWithANULIsRefused(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	reg := r.g.reg
+	listed := lib.IncidentApplySources()[0]
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := lib.ReportAddress{ChatID: "a\x00b", ThreadID: "c"}
+	b := lib.ReportAddress{ChatID: "a", ThreadID: "b\x00c"}
+	if a.Key() != b.Key() {
+		t.Fatal("the premise: NUL-joined addresses share a key")
+	}
+	if a.Valid() || b.Valid() || !(lib.ReportAddress{ChatID: "C", ThreadID: "1.1"}).Valid() {
+		t.Fatal("Valid")
+	}
+	if err := reg.PutReport(ctx, applyRelayRow(a, "triage", listed, at)); !errors.Is(err, errReportAddress) {
+		t.Fatalf("a write at a NUL address = %v, want errReportAddress", err)
+	}
+	if row, err := reg.GetReport(ctx, b); err != nil || row != nil {
+		t.Fatalf("a read at a NUL address = %+v %v, want none", row, err)
+	}
+	if _, err := reportKV(t, r).Get(ctx, a.Key()); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Fatalf("the shared key was written: %v", err)
+	}
+	if err := reg.PutApplyRecord(ctx, b, lib.ApplyRecord{Option: "A", At: at}); !errors.Is(err, errReportAddress) {
+		t.Fatalf("an apply at a NUL address = %v, want errReportAddress", err)
+	}
+	if _, ok := reportWriteAddress("console:a\x00b", "task-1"); ok {
+		t.Fatal("the relay would store a report at a NUL address")
+	}
+	if _, ok := reportWriteAddress("console:ab", "task-1"); !ok {
+		t.Fatal("a console report has no write address")
 	}
 }
