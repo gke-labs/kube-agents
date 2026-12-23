@@ -280,6 +280,7 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/skills/fleet-audit/scripts/fleet_drift.py \
      agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
      agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
+     agents/platform/skills/fleet-audit/scripts/patch_readiness.py \
      agents/platform/scripts/upgrade_readiness_brief_queue.py \
      agents/platform/scripts/findings_queue.py \
      agents/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py \
@@ -333,6 +334,14 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.js
 # reviews its one cluster over the parent's slice of the state
 # (--cluster-review), and the parent runs over the state with every read
 # answered from the children's records (--merge-reviews), reading no cluster.
+# The security-patch audit's collector (patch_readiness.py, #10244) needs
+# nothing beyond collect.py's closure and the readiness modules below, which
+# it imports at load: each cluster child prints its cluster's record
+# (--cluster-record), and the parent orders the clusters (--delegation-order)
+# and merges the records (--merge-records), reading no cluster. Its 3.11
+# (upgrade-blocked) runs the fleet-upgrade-verification reporter, which this
+# image does not carry, so on a worker a behind cluster's 3.11 is recorded
+# unevaluated.
 # fleet_waste.py splits the same way for the waste audit: each cluster child
 # prints its cluster's record (--cluster-record), and the parent merges them
 # into the sweep's manifest (--merge-records), reading nothing.
@@ -355,6 +364,7 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 collect.py --help | grep -q -- compliance-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
     && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
+    && PYTHONDONTWRITEBYTECODE=1 python3 patch_readiness.py --help | grep -q -- --merge-records \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_waste.py --help | grep -q -- --merge-records \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
 # The findings nudge (agents/platform/scripts/findings_nudge.py, #5622) and

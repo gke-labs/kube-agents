@@ -2419,7 +2419,8 @@ A2A_OPERATOR_ENV_ARGS=(
 # children are offered only profiles that list it and run at read. The
 # canaries' built-in schedules (compliance-audit-canary,
 # obtainability-audit-canary and ai-security-audit-canary daily, and
-# fleet-consistency-drift-canary and upgrade-retrospective-canary weekly,
+# fleet-consistency-drift-canary, upgrade-retrospective-canary and
+# security-patch-orchestrator-canary weekly,
 # all rendered with the fleet-audit profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. So is onboarding-canary, which has no cron (it is
@@ -2459,8 +2460,10 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[4].suspend=true"
       --set-string "platformAgent.schedules.overrides[5].name=onboarding-canary"
       --set "platformAgent.schedules.overrides[5].suspend=true"
+      --set-string "platformAgent.schedules.overrides[6].name=security-patch-orchestrator-canary"
+      --set "platformAgent.schedules.overrides[6].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit and upgrade-retrospective canaries' crons and the onboarding canary's first-boot run (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit, upgrade-retrospective and security-patch canaries' crons and the onboarding canary's first-boot run (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
