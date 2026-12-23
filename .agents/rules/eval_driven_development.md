@@ -50,10 +50,14 @@ validation**. The pull request that flips that row to replace the Hermes job clo
 follow-up: it carries the case, red against `main` with the row not yet flipped and three
 greens against its own branch with the row flipped, as "What the pull request records" lists.
 A row that acts only once Hermes yields its job reads and stays quiet beside the running Hermes
-job, so its live half can't be graded before the flip. For such a row the flip pull request
-carries the canary half instead: red, then three greens on the canary's dry run doing the real
-read. The live half is graded right after the flip, and a red there hands the job back to Hermes
-cron, which runs it again once the row no longer replaces it.
+job, and an install turns its Hermes cron off (`spec.schedules.hermesCron: Disabled`) only once
+the release replaces every job on the roster, so its live half can't be graded at the flip. Going
+live also removes the canary row. For such a row the canary half is graded before the flip, on
+`main`'s canary row doing its real read: red against a build without the deferred change, three
+greens against `main`. The flip pull request records those runs, and it is the one change live on
+merge that doesn't carry its live case. The live half is graded on the first install that sets
+`hermesCron` to `Disabled`; a red there sets it back to `Enabled`, which returns every job to
+Hermes cron.
 Any other change that is live when it merges, wording a live agent reads among them, still
 carries its case in its own pull request. The deferral ends when Hermes is removed.
 
