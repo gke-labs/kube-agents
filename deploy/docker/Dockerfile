@@ -3276,13 +3276,14 @@ COPY agents/chat/scripts/ agents/platform/scripts/ bench/kube_agents_bench/shell
 #                              side — see tests/test_sandbox_mirror.py.
 #   sqlite_journal_migrate.py  converts the databases Hermes opens through
 #                              apply_wal_with_fallback (state.db, kanban.db, the cron,
-#                              project, evidence, response, memory and Discord stores)
-#                              out of WAL once the operator pins database.journal_mode:
-#                              delete (entrypoint step 1.7 in the owner, --check in the
-#                              non-owner's wait). Hermes never downgrades a database that
-#                              is already WAL, so without this the pin reaches only
-#                              databases created after it — see
-#                              tests/test_sqlite_journal_migrate.py.
+#                              project, evidence, response, memory and Discord stores),
+#                              and the Session KV store the entrypoint names with
+#                              --database, out of WAL once the operator pins
+#                              database.journal_mode: delete (entrypoint step 1.7 in the
+#                              owner, --check in the non-owner's wait). Hermes never
+#                              downgrades a database that is already WAL, so without
+#                              this the pin reaches only databases created after it —
+#                              see tests/test_sqlite_journal_migrate.py.
 #   terminal_env_pin.py        copies the managed terminal settings into every profile's
 #                              .env and checks with Hermes that scheduled runs resolve the
 #                              ssh backend (entrypoint step 4b, fatal; cluster_agent_profile.py

@@ -819,9 +819,9 @@ type ShellSandboxSpec struct {
 	// agent pod, because the two pods do not want the same answer. The agent pod
 	// holds SQLite databases whose WAL mode gVisor corrupts on the gofer-backed
 	// mount (#610). Setting the agent pod's field pins Hermes' own databases
-	// (state.db, kanban.db and the stores Hermes opens the same way) to the
-	// DELETE journal mode; the session KV store this repository runs beside
-	// Hermes stays in WAL and is not covered. The sandbox pod holds none.
+	// (state.db, kanban.db and the stores Hermes opens the same way) and the
+	// session KV store this repository runs beside Hermes to the DELETE
+	// journal mode. The sandbox pod holds none.
 	// Splitting the field is what lets an install sandbox the untrusted pod
 	// without sandboxing, or slowing, the trusted one.
 	//
@@ -2196,10 +2196,11 @@ type AvailabilitySpec struct {
 	// RuntimeClassName refers to a RuntimeClass object in the cluster. When set,
 	// the operator also pins `database.journal_mode: delete` in the agent pod's
 	// managed config and the entrypoint converts Hermes' existing databases
-	// (state.db, kanban.db and the stores Hermes opens the same way) out of WAL
-	// once, because a sandboxed runtime such as gVisor serves the data volume
-	// over a gofer mount that corrupts SQLite's WAL mode (#610). The session KV
-	// store this repository runs beside Hermes is not covered by the pin.
+	// (state.db, kanban.db and the stores Hermes opens the same way) and the
+	// session KV store this repository runs beside Hermes out of WAL once,
+	// because a sandboxed runtime such as gVisor serves the pod's volumes over a
+	// gofer mount that corrupts SQLite's WAL mode (#610). The session KV server
+	// and its gateway plugin read the same pin.
 	// +optional
 	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
 
