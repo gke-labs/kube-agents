@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/yaml"
 
@@ -26,7 +27,7 @@ import (
 //
 //   - <agent>-a2a-tier-permissions, key tier-permissions.json: each tier that
 //     sets permissions, with its rules in a fixed order and their hash.
-//     kube-proxy and the broker will read it (#9440). It's never part of tiers.json:
+//     kube-proxy and the broker read it (#9367). It's never part of tiers.json:
 //     capability.ParseTierFile reads that with unknown fields refused, so a
 //     verifier, gateway or callout that hasn't rolled yet would drop the whole
 //     file. It isn't in tiers.json's ConfigMap either, so a large set can't
@@ -44,8 +45,8 @@ import (
 // Size: a ConfigMap holds 1 MiB, and one Tier at the CRD's limits renders to
 // more than that. Tiers are taken in name order until tierPermissionsBudget
 // is spent; each one after that renders deny-all (no rules, and an error),
-// which the readers will refuse every request (#9440), and its ClusterRole in
-// the bundle has no rules. The TierPermissionsRendered condition names them.
+// which kube-proxy refuses every request, and its ClusterRole in the bundle
+// has no rules. The TierPermissionsRendered condition names them.
 const (
 	a2aTierPermissionsKey = "tier-permissions.json"
 	// tierPermissionsHashAnnotation is on each rendered ClusterRole: the
@@ -87,6 +88,42 @@ func a2aTierPermissionsName(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 func tierRBACName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-tier-rbac" }
+
+// The tier permissions file's mount in kube-proxy, whose task credential gate
+// holds a profile worker's requests to its tier's rules (#9367), and in the
+// credential broker, which refuses a narrowed tier's kubectl when it can't
+// go through kube-proxy. The volume is optional: the ConfigMap exists only
+// while some tier sets permissions, and a missing file narrows no tier. It's
+// mounted as a whole directory (no subPath), so an edit reaches the file
+// without a restart.
+const (
+	tierPermissionsVolume    = "a2a-tier-permissions"
+	tierPermissionsMountPath = "/etc/a2a-tier-permissions"
+	// kubeProxyTierPermissionsFileEnv is taskgate.TierPermissionsFileEnv.
+	kubeProxyTierPermissionsFileEnv = "KUBE_PROXY_TIER_PERMISSIONS_FILE"
+	// brokerTierPermissionsFileEnv is credential_proxy.py's
+	// TIER_PERMISSIONS_FILE_ENV.
+	brokerTierPermissionsFileEnv = "CREDENTIAL_PROXY_TIER_PERMISSIONS_FILE"
+)
+
+// tierPermissionsFilePath is where the file is read in either container.
+func tierPermissionsFilePath() string {
+	return tierPermissionsMountPath + "/" + a2aTierPermissionsKey
+}
+
+func tierPermissionsVolumeSource(agent *agentv1alpha1.PlatformAgent) corev1.Volume {
+	return corev1.Volume{
+		Name: tierPermissionsVolume,
+		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: a2aTierPermissionsName(agent)},
+			Optional:             ptr.To(true),
+		}},
+	}
+}
+
+func tierPermissionsMount() corev1.VolumeMount {
+	return corev1.VolumeMount{Name: tierPermissionsVolume, MountPath: tierPermissionsMountPath, ReadOnly: true}
+}
 
 // a2aTierPermissionsFile is tier-permissions.json: each tier that sets
 // permissions, sorted by name.
@@ -182,7 +219,7 @@ func tierClusterRole(namespace string, e a2aTierPermissionsEntry) *rbacv1.Cluste
 // the names of the tiers rendered deny-all.
 //
 // A tier deleted while a profile drains it has no entry: its narrowing ends
-// with it, and the readers (#9440) will apply the default policy to the tasks still
+// with it, and kube-proxy applies the default policy to the tasks still
 // draining at it. Deleting a tier that has permissions takes the same
 // escalate check as removing them (the kube-agents-tier-permissions policy).
 func tierPermissionsEntries(namespace string, tiers []agentv1alpha1.Tier) ([]a2aTierPermissionsEntry, []string) {

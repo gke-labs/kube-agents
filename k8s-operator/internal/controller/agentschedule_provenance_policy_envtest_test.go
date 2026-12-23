@@ -39,9 +39,14 @@ const (
 	agentScheduleMigratedPausedAnno   = "kubeagents.x-k8s.io/migrated-paused"
 	agentScheduleMigratedTimezoneAnno = "kubeagents.x-k8s.io/migrated-timezone"
 	agentScheduleMigratedDeliverAnno  = "kubeagents.x-k8s.io/migrated-deliver"
-	provenanceImportSA                = "kube-agents-cron-migrate"
-	provenanceCreateRefuse            = "only the operator may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from"
-	provenanceUpdateRefuse            = "are fixed when it is created"
+	// The store-only marks (#10780): the reason's code, the original Hermes
+	// record's sha256, and where that record is kept.
+	agentScheduleMigratedStoreOnlyAnno = "kubeagents.x-k8s.io/migrated-store-only"
+	agentScheduleMigratedOriginalAnno  = "kubeagents.x-k8s.io/migrated-original"
+	agentScheduleMigratedOriginalSHA   = "kubeagents.x-k8s.io/migrated-original-sha256"
+	provenanceImportSA                 = "kube-agents-cron-migrate"
+	provenanceCreateRefuse             = "only the operator may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from"
+	provenanceUpdateRefuse             = "are fixed when it is created"
 )
 
 // TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed runs the shipped
@@ -246,12 +251,19 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	s = get(writer, "j-ok")
 	s.Spec.Suspend = !s.Spec.Suspend
 	allowed(writer.Update(ctx, s), "another writer pausing a migrated schedule that keeps its run-now as it is")
-	// The wait annotations (a job paused in Hermes, or read in another time
-	// zone): only the operator sets them, on create, and no update, the
-	// operator's included, adds, removes or changes them. A migrated schedule
-	// carrying one runs only once adopted, so stripping it must be refused.
-	const waitRefuse = "migrated-paused, migrated-timezone and migrated-deliver are set only by the operator"
-	for _, k := range []string{agentScheduleMigratedPausedAnno, agentScheduleMigratedTimezoneAnno, agentScheduleMigratedDeliverAnno} {
+	// The import's annotations (a job paused in Hermes, or read in another
+	// time zone; a delivery not carried yet; a store-only job's reason, and
+	// its original record's hash and place): only the operator sets them, on
+	// create, and no update, the operator's included, adds, removes or
+	// changes them. A paused or other-zone job runs only once adopted, so
+	// stripping that must be refused; repointing a store-only job's record
+	// would move where a later release delivers it.
+	const waitRefuse = "migrated-paused, migrated-timezone, migrated-deliver, migrated-store-only, migrated-original and migrated-original-sha256 are set only by the operator"
+	importAnnos := map[string]string{
+		"o-wait-paused": agentScheduleMigratedPausedAnno, "o-wait-timezone": agentScheduleMigratedTimezoneAnno, "o-wait-deliver": agentScheduleMigratedDeliverAnno,
+		"o-wait-store-only": agentScheduleMigratedStoreOnlyAnno, "o-wait-original": agentScheduleMigratedOriginalAnno, "o-wait-original-sha256": agentScheduleMigratedOriginalSHA,
+	}
+	for _, k := range importAnnos {
 		refused(writer.Create(ctx, schedule("w-wait", nil, map[string]string{k: "x"}, true)), waitRefuse, "another writer's create with "+k)
 		refused(importJob.Create(ctx, schedule("j-wait", nil, map[string]string{k: "x"}, true)), waitRefuse, "a ServiceAccount named like the import's creating with "+k)
 		l, a := both()
@@ -262,8 +274,7 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 		who    string
 		client client.Client
 	}{{"the operator", operator}, {"the import-named SA", importJob}, {"another writer", writer}, {"an admin", admin}} {
-		for _, name := range []string{"o-wait-paused", "o-wait-timezone", "o-wait-deliver"} {
-			k := map[string]string{"o-wait-paused": agentScheduleMigratedPausedAnno, "o-wait-timezone": agentScheduleMigratedTimezoneAnno, "o-wait-deliver": agentScheduleMigratedDeliverAnno}[name]
+		for name, k := range importAnnos {
 			s := get(c.client, name)
 			delete(s.Annotations, k)
 			refused(c.client.Update(ctx, s), waitRefuse, c.who+" removing "+k)

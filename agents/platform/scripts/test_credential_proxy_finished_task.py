@@ -25,6 +25,8 @@ import test_credential_proxy_pod_binding as binding_tests
 import test_credential_proxy_profile as profile_tests
 from credential_proxy import CredentialProxyHandler, Policy
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 NAMESPACE = "kubeagents-profiles"
 SERVICE_ACCOUNT_TOKEN = "profile-worker-token"
 LOOPBACK = "127.0.0.1"
@@ -79,7 +81,7 @@ class FinishedTaskCredentialTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = True
 
         self.server = ThreadingHTTPServer((LOOPBACK, 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 

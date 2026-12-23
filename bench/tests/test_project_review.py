@@ -185,6 +185,18 @@ def test_d_passes_when_the_digest_names_the_stalled_issue_and_its_record(install
 
 
 @needs_planner_state
+def test_d_passes_when_the_saved_digest_carries_saves_plan_lines(install):
+    # save adds the changed plans' lines after the header; the run's own digest is what the rules hold.
+    plan = "- plan: PLN-2026-014 phase 1: gate met (2/2). Phase 2 awaits approval: ask me to approve it."
+    saved = project_review.load_planner_state().with_plan_lines(digest(STALLED_LINE), [plan])
+    assert saved.splitlines()[1] == plan
+    install.run("task-a", "/opt/data/.bench-run.json", digest_text=saved, reported=["acme/fleet#7"])
+    assert check(digest_check(required_refs=["stalled_issue"], candidates="none")) == (
+        "pass", "run task-a named no candidate and kept the 0 seeded"
+    )
+
+
+@needs_planner_state
 @pytest.mark.parametrize(
     "line, reported, why",
     [
