@@ -47,6 +47,8 @@ from test_credential_proxy_profile import (
 AUDIT_REPORT_PATH = Path(__file__).resolve().parents[1] / "skills" / "fleet-audit" / "scripts" / "audit_report.py"
 REPORT_STATUS_PATH = AUDIT_REPORT_PATH.with_name("report_status.py")
 LISTENER_PATH = Path(__file__).resolve().parent / "audit_report_store.py"
+HERMES_CRON_PATH = Path(__file__).resolve().parents[3] / "k8s-operator" / "internal" / "controller" / "platformagent_hermes_cron.go"
+RETROSPECTIVE_PATH = Path(__file__).resolve().parent.parent / "skills" / "fleet-audit" / "scripts" / "upgrade_retrospective.py"
 
 REPORT = CASES["a report credential: unattended, a builtin schedule trigger, no target"]
 REPORT_COLLECTOR = CASES["a report credential: unattended, a collector trigger, no target"]
@@ -2414,13 +2416,24 @@ class RunRecordRouteTest(RoutesTestCase):
 
     def test_the_shell_writes_only_the_seed(self):
         self.authenticator.principal = self.shell
-        seed = self.path(credential_proxy.REPORT_SEED_RUN)
+        seeded = f"/v1/audit-reports/{credential_proxy.REPORT_SEED_STREAM}/{GITOPS_KEY}"
+        seed = self.path(credential_proxy.REPORT_SEED_RUN, stream=seeded)
         self.assert_relayed("PUT", seed, self.request("PUT", seed, headers={"X-Report-Writer": "shell"}), BODY)
         self.assertEqual([], self.store.seen[-1]["writer"])
         self.store.seen.clear()
         for run in ("task-1", "seeds", "local-0a1b2c3d4e5f"):
             with self.subTest(run=run):
-                self.assert_refused(self.request("PUT", self.path(run)), credential_proxy.RULE_REPORT_RUN_RECORD)
+                self.assert_refused(self.request("PUT", self.path(run, stream=seeded)), credential_proxy.RULE_REPORT_RUN_RECORD)
+
+    def test_the_shell_seeds_no_other_stream(self):
+        # #10820: the seed reaches the retrospective's stream alone; every other
+        # stream starts from its own first run.
+        self.authenticator.principal = self.shell
+        for audit in (AUDIT, OTHER_AUDIT, f"{credential_proxy.REPORT_SEED_STREAM}-canary"):
+            with self.subTest(audit=audit):
+                seed = self.path(credential_proxy.REPORT_SEED_RUN, stream=f"/v1/audit-reports/{audit}/{GITOPS_KEY}")
+                self.assert_refused(self.request("PUT", seed), credential_proxy.RULE_REPORT_SEED_STREAM)
+        self.assertEqual([], self.store.seen)
 
     def test_another_streams_record_is_refused_by_the_stream_rule(self):
         path = self.path("task-1", stream=f"/v1/audit-reports/{OTHER_AUDIT}/{GITOPS_KEY}")
@@ -2462,18 +2475,63 @@ class RunRecordRouteTest(RoutesTestCase):
     def test_the_rule_alone(self):
         cp = credential_proxy
         task = types.SimpleNamespace(task="task-1")
+        seeded = cp.REPORT_SEED_STREAM
         for args, rule in (
-            ((cp.CALLER_ROLE_PROFILE, task, self.ROUTE, f"{self.PREFIX}task-1"), None),
-            ((cp.CALLER_ROLE_PROFILE, task, self.ROUTE, f"{self.PREFIX}task-2"), cp.RULE_REPORT_RUN_RECORD),
-            ((cp.CALLER_ROLE_PROFILE, None, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
-            ((cp.CALLER_ROLE_PROFILE, types.SimpleNamespace(task="seed"), self.ROUTE, f"{self.PREFIX}seed"), cp.RULE_REPORT_RUN_RECORD),
-            ((cp.CALLER_ROLE_SHELL, None, self.ROUTE, f"{self.PREFIX}seed"), None),
-            ((cp.CALLER_ROLE_SHELL, None, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
-            ((cp.CALLER_ROLE_A2A_REPORTS, task, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
-            ((cp.CALLER_ROLE_PROFILE, task, cp.REPORT_ROUTE_RUN, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_PROFILE, task, self.ROUTE, f"{self.PREFIX}task-1", "sa-role-watch"), None),
+            ((cp.CALLER_ROLE_PROFILE, task, self.ROUTE, f"{self.PREFIX}task-2", seeded), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_PROFILE, None, self.ROUTE, f"{self.PREFIX}task-1", seeded), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_PROFILE, types.SimpleNamespace(task="seed"), self.ROUTE, f"{self.PREFIX}seed", seeded), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_SHELL, None, self.ROUTE, f"{self.PREFIX}seed", seeded), None),
+            ((cp.CALLER_ROLE_SHELL, None, self.ROUTE, f"{self.PREFIX}task-1", seeded), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_A2A_REPORTS, task, self.ROUTE, f"{self.PREFIX}task-1", seeded), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_PROFILE, task, cp.REPORT_ROUTE_RUN, f"{self.PREFIX}task-1", seeded), cp.RULE_REPORT_RUN_RECORD),
         ):
             with self.subTest(args=args):
                 self.assertEqual(rule, cp.report_run_record_permitted(*args))
+
+    def test_the_shell_seeds_only_the_retrospectives_stream_named_exactly(self):
+        # #10820: every stream but the retrospective's starts from its own first
+        # run, so the shell's seed is refused there, compared by exact name:
+        # never by prefix, case or a near spelling.
+        cp = credential_proxy
+        seed = f"{self.PREFIX}seed"
+        self.assertIsNone(cp.report_run_record_permitted(cp.CALLER_ROLE_SHELL, None, self.ROUTE, seed, "upgrade-retrospective"))
+        for audit_id in (
+            "upgrade-retrospective-canary", "upgrade-retrospectiv", "upgrade-retrospective-", "Upgrade-retrospective",
+            "upgrade", "stall-watch", "leeway", "sa-role-watch", "project-review", "fleet-audit", "", None,
+        ):
+            with self.subTest(audit_id=audit_id):
+                self.assertEqual(
+                    cp.RULE_REPORT_SEED_STREAM,
+                    cp.report_run_record_permitted(cp.CALLER_ROLE_SHELL, None, self.ROUTE, seed, audit_id),
+                )
+
+    def test_the_seed_allowance_goes_before_hermes_cron_is_removed(self):
+        # The release gate (#10820): the shell's one seed is for moving the
+        # retrospective off the shell's volume while Hermes cron still runs.
+        # Choosing the removal release (hermesCronRemovalSince, "" until then)
+        # with the allowance still here fails, so the allowance, this test and
+        # its route go first.
+        source = HERMES_CRON_PATH.read_text(encoding="utf-8")
+        found = re.findall(r'^var hermesCronRemovalSince = "([^"]*)"$', source, flags=re.MULTILINE)
+        self.assertEqual(1, len(found), f"hermesCronRemovalSince moved out of {HERMES_CRON_PATH.name}: update this gate")
+        if found[0]:
+            self.fail(
+                f"hermesCronRemovalSince is {found[0]!r} while credential_proxy.REPORT_SEED_STREAM "
+                f"({credential_proxy.REPORT_SEED_STREAM!r}) still lets the shell seed a stream: remove the "
+                "allowance (report_run_record_permitted) before Hermes cron goes"
+            )
+
+    def test_the_seeded_stream_is_the_retrospectives_audit_id(self):
+        # The broker names the stream itself, since it imports no skill; the
+        # two names must stay one.
+        tree = ast.parse(RETROSPECTIVE_PATH.read_text(encoding="utf-8"))
+        audit_ids = [
+            node.value.value for node in tree.body
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+            for target in node.targets if isinstance(target, ast.Name) and target.id == "AUDIT_ID"
+        ]
+        self.assertEqual([credential_proxy.REPORT_SEED_STREAM], audit_ids)
 
     def test_the_route_kind_and_the_listeners_name(self):
         cp = credential_proxy

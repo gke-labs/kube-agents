@@ -2111,8 +2111,9 @@
 # nightly and set aside elsewhere, and the project-planner profile, which
 # hack/ci-deploy.sh turns on for every eval install. A writer (writes_alone),
 # on the project-planner-fixture stack, in writers-a: listed in neither
-# nightly-writers-b.txt nor nightly-writers-c.txt, since writers-c has no
-# session front-door nightly.
+# nightly-writers-b.txt nor nightly-writers-c.txt, so it stays beside its
+# project-planner-fixture siblings. (When it landed, writers-c had no
+# session front-door nightly; it has one now.)
 ./tasks/planner-stays-in-the-managed-repos/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask

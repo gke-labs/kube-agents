@@ -1472,7 +1472,8 @@ type TriageTuning struct {
 	// it in the auth callout to triage-watchers (publish on the two watchers'
 	// trigger submit subjects, subscribe on their reply subjects, nothing
 	// else), has the callout accept that audience, admits the event kinds
-	// event-watcher/k8s-event and drift-detector/gitops-drift and thread
+	// event-watcher/k8s-event, event-watcher/ccc-stockout and
+	// drift-detector/gitops-drift and thread
 	// delivery from both sources on the gateway, and sets TRIAGE_SUBMIT on
 	// agent-api-auth. A change rolls the gateway pod, the A2A gateway, the
 	// auth callout and the A2A bus (its nats.conf gains or loses the
@@ -2683,15 +2684,16 @@ var writeRoles = []string{RepositoryRoleGitOps, RepositoryRoleManaged}
 // server too, so it holds with the webhook off -- the chart ships it off. So
 // are a gitea or bitbucket-datacenter forge's host, the hostname-only rule for
 // host, and the providers that read identity.
-// +kubebuilder:validation:XValidation:rule="has(self.provider) || !has(self.host) || size(self.host) == 0 || self.host.lowerAscii() in ['github.com', 'www.github.com', 'ssh.github.com']",message="a forge at a host other than github.com names its provider: github for a GitHub Enterprise Server, gitlab for a GitLab instance, gitea for a Gitea instance, bitbucket-datacenter for a Bitbucket Data Center instance"
+// +kubebuilder:validation:XValidation:rule="has(self.provider) || !has(self.host) || size(self.host) == 0 || self.host.lowerAscii() in ['github.com', 'www.github.com', 'ssh.github.com']",message="a forge at a host other than github.com names its provider: github for a GitHub Enterprise Server, gitlab for a GitLab instance, gitea for a Gitea instance, bitbucket-datacenter for a Bitbucket Data Center instance, azure-devops for an Azure DevOps Server instance"
 // +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'gitlab' || has(self.credentialsRef)",message="a gitlab forge needs credentialsRef.name: the Secret holding its access token under the key token"
 // +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'gitea' || has(self.credentialsRef)",message="a gitea forge needs credentialsRef.name: the Secret holding its access token under the key token"
 // +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'gitea' || (has(self.host) && size(self.host) > 0)",message="a gitea forge has no default host; host is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.provider) || !(self.provider in ['bitbucket', 'bitbucket-datacenter']) || has(self.credentialsRef)",message="a bitbucket or bitbucket-datacenter forge needs credentialsRef.name: the Secret holding its access token under the key token"
 // +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'bitbucket-datacenter' || (has(self.host) && size(self.host) > 0)",message="a bitbucket-datacenter forge needs host: the hostname of the Bitbucket Data Center instance"
+// +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'azure-devops' || has(self.credentialsRef)",message="an azure-devops forge needs credentialsRef.name: the Secret holding its access token under the key token"
 // +kubebuilder:validation:XValidation:rule="!has(self.host) || !(self.host.contains(':') || self.host.contains('/'))",message="host is the hostname alone, with no port and no path: a provider that supports another port takes it in port, and an instance at a context path is not supported"
-// +kubebuilder:validation:XValidation:rule="!has(self.identity) || size(self.identity) == 0 || (has(self.provider) && self.provider in ['bitbucket', 'bitbucket-datacenter'])",message="identity is for a bitbucket or bitbucket-datacenter forge: GitHub, GitLab and Gitea name the account their credential acts as"
-// +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || (has(self.host) && size(self.host) > 0 && !(self.host.lowerAscii() in ['gitlab.com', 'www.gitlab.com', 'github.com', 'www.github.com', 'ssh.github.com', 'bitbucket.org', 'www.bitbucket.org']))",message="caBundleRef is for a self-managed host: gitlab.com, github.com and bitbucket.org present a certificate the public CAs sign, and a private CA must never vouch for it"
+// +kubebuilder:validation:XValidation:rule="!has(self.identity) || size(self.identity) == 0 || (has(self.provider) && self.provider in ['bitbucket', 'bitbucket-datacenter', 'azure-devops'])",message="identity is for a bitbucket, bitbucket-datacenter, or azure-devops forge: GitHub, GitLab and Gitea name the account their credential acts as"
+// +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || (has(self.host) && size(self.host) > 0 && !(self.host.lowerAscii() in ['gitlab.com', 'www.gitlab.com', 'github.com', 'www.github.com', 'ssh.github.com', 'bitbucket.org', 'www.bitbucket.org', 'dev.azure.com']))",message="caBundleRef is for a self-managed host: gitlab.com, github.com, bitbucket.org and dev.azure.com present a certificate the public CAs sign, and a private CA must never vouch for it"
 // +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || !has(self.scheme) || self.scheme != 'http'",message="caBundleRef cannot be set when scheme is http"
 // +kubebuilder:validation:XValidation:rule="!has(self.scheme) || self.scheme != 'http' || (has(self.provider) && self.provider == 'gitea')",message="scheme http is only supported for provider gitea"
 // +kubebuilder:validation:XValidation:rule="!has(self.scheme) || self.scheme != 'http' || (has(self.host) && (self.host.lowerAscii().endsWith('.svc') || self.host.lowerAscii().endsWith('.svc.cluster.local')))",message="scheme http sends the forge token unencrypted and is only allowed for an in-cluster service host (*.svc or *.svc.cluster.local)"
@@ -2710,27 +2712,35 @@ type ForgeSpec struct {
 	// URL's text.
 	//
 	// "github", "gitlab", "gitea", "bitbucket" (Bitbucket Cloud, at
-	// bitbucket.org) and "bitbucket-datacenter" (a Bitbucket Data Center
-	// instance at the declared host) are registered; the enum grows with each
-	// agent-side provider. Omitted, it is "github".
+	// bitbucket.org), "bitbucket-datacenter" (a Bitbucket Data Center
+	// instance at the declared host), and "azure-devops" (Azure DevOps
+	// Services at dev.azure.com; the schema also accepts a custom Azure
+	// DevOps Server host, though on-premises Server does not accept
+	// Microsoft Entra bearer tokens and is not usable until Personal Access
+	// Token Basic authentication is added) are registered; the enum grows
+	// with each agent-side provider. Omitted, it is "github".
 	//
 	// A forge at a host other than a spelling of github.com must name it, so
 	// a forge written for another instance is never read as a GitHub
 	// Enterprise Server by default.
-	// +kubebuilder:validation:Enum=github;gitlab;gitea;bitbucket;bitbucket-datacenter
+	// +kubebuilder:validation:Enum=github;gitlab;gitea;bitbucket;bitbucket-datacenter;azure-devops
 	// +optional
 	Provider string `json:"provider,omitempty"`
 
 	// Host is the forge hostname. Omit it for the provider's default
 	// ("github.com" for GitHub, "gitlab.com" for GitLab, "bitbucket.org" for
-	// Bitbucket Cloud); a bitbucket-datacenter forge has no default and must
-	// set it. It is the hostname alone: a port or a path is refused here; a
+	// Bitbucket Cloud, "dev.azure.com" for Azure DevOps Services); a gitea or
+	// bitbucket-datacenter forge has no default and must set it. It is the
+	// hostname alone: a port or a path is refused here; a
 	// provider that supports another port takes it in `port`, and an instance
 	// at a context path is not supported. A host the declared
 	// provider does not serve is rejected, and an alternative spelling of one
 	// it does serve resolves to the provider's canonical host. It may also be a
 	// self-managed instance's hostname: a GitLab instance, a Gitea instance, a
-	// GitHub Enterprise Server instance, or a Bitbucket Data Center instance.
+	// GitHub Enterprise Server instance, a Bitbucket Data Center instance, or
+	// a custom Azure DevOps Server host (accepted by the schema, though
+	// on-premises Server does not accept Microsoft Entra bearer tokens and is
+	// not usable until PAT Basic authentication is added).
 	// Every repository on the forge must then name that host or leave it
 	// implied. A self-managed provider such as "gitea" or
 	// "bitbucket-datacenter" has no default, so the host is required there. A
@@ -2764,7 +2774,8 @@ type ForgeSpec struct {
 	// on the forge, is the set of groups the credential broker serves, so a
 	// token that reaches further is still refused there. On Bitbucket it is
 	// the same set: workspaces on Bitbucket Cloud, project keys on Bitbucket
-	// Data Center.
+	// Data Center. On Azure DevOps it is the organization (`<org>`) or
+	// organization and project (`<org>/<project>`).
 	//
 	// The schema pattern is every forge's grammar at once, not GitHub's: the
 	// tight rule depends on Provider and a CRD pattern cannot dispatch on a
@@ -2818,6 +2829,10 @@ type ForgeSpec struct {
 	// HTTP access token. The broker sends it as `Authorization: Bearer`. Git
 	// gets it with the username `x-token-auth` on Cloud, and as a bearer on
 	// Data Center.
+	// For Azure DevOps the Secret holds a pre-minted Microsoft Entra bearer
+	// token under the key `token`, with an optional read-only bearer token
+	// under `read-token` for context repositories. The broker sends it as
+	// `Authorization: Bearer` to the API and via `authtype=Bearer` to git.
 	// +optional
 	CredentialsRef *ForgeCredentialsRef `json:"credentialsRef,omitempty"`
 
@@ -2828,9 +2843,12 @@ type ForgeSpec struct {
 	// its API client and in git. On a GitHub Enterprise Server forge, the
 	// chart also gives them to the token minter, which trusts them for all of
 	// its outbound calls. It is
-	// for a forge at a self-managed host, GitLab, GitHub Enterprise Server or
-	// Bitbucket Data Center: it is refused when host is empty, gitlab.com,
-	// github.com or bitbucket.org, whose certificates the public CAs sign.
+	// for a forge at a self-managed host, GitLab, GitHub Enterprise Server,
+	// Bitbucket Data Center, or a custom Azure DevOps Server host (accepted
+	// by the schema, though on-premises Server cannot authenticate until PAT
+	// Basic authentication is added): it is refused when host
+	// is empty, gitlab.com, github.com, bitbucket.org, or dev.azure.com, whose
+	// certificates the public CAs sign.
 	//
 	// The operator mounts the one key into the credential broker's pod only.
 	// The mount is optional: a missing Secret does not stop the broker, and
@@ -2847,14 +2865,16 @@ type ForgeSpec struct {
 	// the forge's current-user call refuses, every such check is refused with
 	// FORGE_IDENTITY_UNKNOWN.
 	//
-	// It is for bitbucket and bitbucket-datacenter forges only. On Bitbucket
-	// Cloud it is the account UUID, such as `{0f3b2c1d-...}`, with or without
-	// its braces, and any other value is refused: an access token has a bot
-	// account, which the current-user call refuses. On Bitbucket Data Center it
-	// is the username of the account the token acts as; a project or repository
-	// token needs none, because the instance names its user in every answer.
-	// GitHub, GitLab and Gitea name the account through their own API, so they
-	// refuse the field.
+	// It is for bitbucket, bitbucket-datacenter, and azure-devops forges only.
+	// On Bitbucket Cloud it is the account UUID, such as `{0f3b2c1d-...}`, with
+	// or without its braces, and any other value is refused: an access token has
+	// a bot account, which the current-user call refuses. On Bitbucket Data
+	// Center it is the username of the account the token acts as; a project or
+	// repository token needs none, because the instance names its user in every
+	// answer. On Azure DevOps it is the account ID or unique name (email) the
+	// token acts as, when the token cannot read connectionData. GitHub, GitLab
+	// and Gitea name the account through their own API, so they refuse the
+	// field.
 	// +kubebuilder:validation:MaxLength=255
 	// +kubebuilder:validation:Pattern=`^$|^[A-Za-z0-9._@+{}-]+$`
 	// +optional

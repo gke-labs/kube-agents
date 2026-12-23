@@ -134,10 +134,59 @@ guard for all three: the policy template renders under it,
 platform-agent-cr.yaml sets CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES=1,
 CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES=1 and
 CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES=1 on the broker under it, and
-operator-deployment.yaml sets HELPERS_PROFILE_IMAGE_REPOSITORIES on the operator
-under it. The broker serves its sa-role-watch, upgrade-readiness watch and listing-none watch routes
-only with those variables, and the operator renders sa-role-watch-canary only
-with its own, so none of them is on where the profile they trust isn't pinned.
+kube-agents.profilePins sets the helpers entry's admissionPolicy from it. The
+broker serves its sa-role-watch, upgrade-readiness watch and listing-none watch
+routes only with those variables, and the operator renders sa-role-watch-canary only where that
+admissionPolicy is true, so none of them is on where the profile they trust
+isn't pinned.
+```
+
+## kube-agents.helpersScriptPaths
+
+_before the define, above:_ `{{- define "kube-agents.helpersScriptPaths" -}}`
+
+```text
+The helpers profile's pinned scripts, as a JSON object of script name to path in
+the worker image (a2a/Dockerfile.worker puts them there). The chart's one source
+of these paths: the kube-agents-helpers-script-paths admission policy renders its
+CEL `pinned` map from it, the helpers profile's sa-role-watch entry takes its path
+from it, and kube-agents.profilePins hands it to the operator as the helpers
+entry's scriptPaths. upgrade-readiness-watch and listing-none-watch are pinned
+ahead of the profile listing them, so no entry by those names can point elsewhere. A path or name may not
+hold a single quote: the policy's CEL quotes them with it, and the render fails.
+```
+
+## kube-agents.helpersProfileShips
+
+_before the define, above:_ `{{- define "kube-agents.helpersProfileShips" -}}`
+
+```text
+"true" when profiles.yaml renders the helpers AgentProfile (platformAgent.enabled
+and profiles.helpers.enabled), else "". profiles.yaml and kube-agents.profilePins
+both read it: the operator's pins carry its value as the helpers entry's
+profileShips, true exactly where the chart ships the profile.
+```
+
+## kube-agents.profilePins
+
+_before the define, above:_ `{{- define "kube-agents.profilePins" -}}`
+
+```text
+The pins of the profiles gated built-in rows run on, as one compact JSON object
+keyed by profile name: operator-deployment.yaml sets it, always, as the
+operator's KUBE_AGENTS_PROFILE_PINS (it replaced HELPERS_PROFILE_IMAGE_REPOSITORIES).
+Today only "helpers", present always: the admission policy can pin a hand-made
+helpers profile even where the chart ships none. The helpers entry:
+  admissionPolicy  true where kube-agents.helpersScriptPinShips holds, else false
+  profileShips     true where kube-agents.helpersProfileShips holds, else false
+  images           {harness, persona}: kube-agents.helpersProfileImageRepositories,
+                   the repositories the admission policy pins
+  scriptsOnly      true
+  tools            "none"
+  scriptPaths      kube-agents.helpersScriptPaths
+The operator withholds a gated row whose profile has no entry, or whose entry's
+admissionPolicy or profileShips is false, or whose live profile doesn't match the
+entry.
 ```
 
 ## kube-agents.thirdPartyImage
@@ -1336,8 +1385,10 @@ credentialsRef, a host that is a hostname and not GitHub's, and a namespace that
 is a GitLab group path, a self-managed forge (gitea) must
 name its host and credentialsRef, a bitbucket forge is at bitbucket.org with a credentialsRef and a
 workspace ID as its namespace, a bitbucket-datacenter forge names its host and credentialsRef and a
-project key as its namespace, only the Bitbucket providers accept an identity (an account UUID on
-bitbucket), only a self-managed forge may declare a port or plain http, and a repository must name a
+project key as its namespace, an azure-devops forge defaults to dev.azure.com (or names a self-hosted
+Azure DevOps Server host with optional caBundleRef, refusing caBundleRef on dev.azure.com) with a
+credentialsRef and an `<org>` or `<org>/<project>` namespace, only `bitbucket`, `bitbucket-datacenter`
+and `azure-devops` accept an identity (an account UUID on bitbucket; a bare GUID without braces or unique name on azure-devops), only a self-managed forge may declare a port or plain http, and a repository must name a
 declared forge, be neither empty nor the alias's `None`, and be qualified by a
 namespace if it is a bare name; and at most one repository has role gitops. The namespace checks matter beyond the error
 text: a single-forge declaration renders as the alias, so without them the
@@ -1356,11 +1407,11 @@ declares nothing -- reading it as a declaration would make it collide with the
 make.
 
 The provider list mirrors the CRD's enum on ForgeSpec.Provider. The self-managed list mirrors the
-providers with AcceptsPort set (gitea), the host list mirrors githubHosts, the Bitbucket reserved
-domains mirror the bitbucket provider's ReservedDomains, and the GitLab, Gitea and Bitbucket
-namespace and identity patterns mirror gitlabNamespaceRegex, giteaNamespaceRegex,
-bitbucketWorkspaceRegex, bitbucketProjectKeyRegex and bitbucketAccountUUIDRegex, all in
-k8s-operator/api/v1alpha1.
+providers with AcceptsPort set (gitea), the host list mirrors githubHosts, the Bitbucket and Azure
+DevOps reserved domains (`$bitbucketReserved`, `$azureDevOpsReserved`) mirror their providers'
+ReservedDomains, and the GitLab, Gitea, Bitbucket and Azure DevOps namespace and identity patterns
+mirror gitlabNamespaceRegex, giteaNamespaceRegex, bitbucketWorkspaceRegex, bitbucketProjectKeyRegex,
+azureDevOpsNamespaceRegex, bitbucketAccountUUIDRegex and azureDevOpsIdentityRegex, all in k8s-operator/api/v1alpha1.
 ```
 
 _inside the define, above:_ `{{- $bitbucketReserved := "(^|\\.)(bitbucket\\.org|bitbucket\\.io|atlassian\\.com|atlassian\\.net)$" -}}`
