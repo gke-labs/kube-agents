@@ -21620,15 +21620,53 @@ def _shown_reconciler(candidate: dict) -> str:
     return RECONCILER_UNNAMED
 
 
-def route_evidence(manifest: dict | None) -> dict[str, RouteEvidence]:
+def take_assembled_locations(findings: list[dict], *, assembled: bool) -> dict[str, dict]:
+    """Remove LOCATION_KEY from every finding, and return it by finding id
+    when the document is one `--assembled` vouches for; `{}` otherwise.
+
+    Removed in both cases: the key is not part of the published finding, and
+    a document `assemble` did not write could carry one its worker wrote.
+    """
+    taken: dict[str, dict] = {}
+    for finding in findings:
+        location = finding.pop(LOCATION_KEY, None) if isinstance(finding, dict) else None
+        if assembled and isinstance(location, dict):
+            taken[derive_finding_id(finding)] = location
+    return taken
+
+
+def route_evidence(manifest: dict | None, locations: dict[str, dict] | None = None) -> dict[str, RouteEvidence]:
     """Finding id to the location fields of the candidate with that identity.
 
     The same join `adopt_collector_evidence` makes: a candidate keyed as the
     finding it vouches for. Only candidates that carry one of the fields are
     included.
+
+    `locations` is the second source, on the records route: what `assemble
+    --workspace` wrote from the parent's own checkout, by finding id
+    (`take_assembled_locations`). It carries only `declaration` and
+    `namespace_directory`. Not a partial manifest: nothing here feeds the
+    coverage or findings checks. Where a manifest candidate and an assembled
+    location name one finding, the candidate wins: the collector saw the
+    cluster as well as the repository, and adds the release and reconciler.
     """
     evidence: dict[str, RouteEvidence] = {}
+    for fid, location in (locations or {}).items():
+        directory = location.get("namespace_directory")
+        found = RouteEvidence(
+            declaration=_field_path(location, "declaration"),
+            release="",
+            renderer="",
+            namespace_directory=_field_path(location, "namespace_directory"),
+            namespace_source=str(directory.get("source") or "") if isinstance(directory, dict) else "",
+            reconciler="",
+        )
+        if found.declaration or found.namespace_directory:
+            evidence[fid] = found
     for entry, candidate in _candidates(manifest):
+        # The candidate wins even where it carries no field: the collector
+        # then resolved nothing, and that is its answer for this finding.
+        evidence.pop(_candidate_identity(entry, candidate), None)
         release = candidate.get("release_declaration")
         directory = candidate.get("namespace_directory")
         found = RouteEvidence(
@@ -21851,7 +21889,10 @@ def _cut_worker_note(body: str, tail: str, added: str, head: str = "") -> str | 
 
 
 def disclose_manual_remediation_routes(
-    findings: list[dict], manifest: dict | None, skip: set[str] | frozenset[str] = frozenset()
+    findings: list[dict],
+    manifest: dict | None,
+    skip: set[str] | frozenset[str] = frozenset(),
+    locations: dict[str, dict] | None = None,
 ) -> list[str]:
     """Add to each `manual` remediation where its fix belongs, as the collector
     found it. Returns the ids changed.
@@ -21880,6 +21921,11 @@ def disclose_manual_remediation_routes(
     `declaration` is not a claim that no file declares the object, so a note
     that says "not declared" would publish a claim that nobody measured.
 
+    On the records route there is no manifest; `locations` (what this
+    `finish` took off its assembled document, `take_assembled_locations`)
+    gives `declaration` and `namespace_directory` from the parent's own
+    checkout (`route_evidence`).
+
     A finding in `skip` gets no route note (`route_note_skip`): a fix that
     `finish` wrote, that the worker declined with a published reason, or that
     an open pull request carries. Only the route notes that its text copied
@@ -21898,7 +21944,7 @@ def disclose_manual_remediation_routes(
     The pass does not edit the worker's own words. A worker clause that
     contradicts a note stays, and the note beside it is the correction.
     """
-    evidence = route_evidence(manifest)
+    evidence = route_evidence(manifest, locations)
     disclosed: list[str] = []
     for finding in findings:
         fid = str(finding.get("id", ""))
@@ -21934,15 +21980,20 @@ def disclose_manual_remediation_routes(
 
 
 def disclose_manual_routes_and_log(
-    findings: list[dict], manifest: dict | None, skip: set[str] | frozenset[str], prefix: str = ""
+    findings: list[dict],
+    manifest: dict | None,
+    skip: set[str] | frozenset[str],
+    prefix: str = "",
+    locations: dict[str, dict] | None = None,
 ) -> None:
     """Add the route notes, and log each finding that changed.
 
-    A run with no manifest writes no route note, but it still removes the
-    route notes that a worker copied from an earlier ledger.
+    A run with no manifest and no assembled location writes no route note,
+    but it still removes the route notes that a worker copied from an
+    earlier ledger.
     """
     by_id = {str(finding.get("id", "")): finding for finding in findings}
-    for fid in disclose_manual_remediation_routes(findings, manifest, skip):
+    for fid in disclose_manual_remediation_routes(findings, manifest, skip, locations):
         note = str((by_id[fid].get("remediation") or {}).get("note") or "")
         if ROUTE_NOTE_PATTERN.search(note):
             log(f"{prefix}{fid}: its manual remediation now names where the fix belongs, from the collector.")
@@ -24330,16 +24381,16 @@ def _draft_refusal(path: Path, fresh: str) -> str | None:
 # document they did not produce. This generalises the upgrade retrospective's
 # sealed reviews (`upgrade_retrospective.py --cluster-review`,
 # `--merge-reviews`) to the findings document itself. The fleet-audit persona
-# and the compliance, ai-security, drift and upgrade canaries use them.
+# and the compliance, ai-security, obtainability, drift and upgrade canaries use them.
 RECORD_KIND = "fleet-audit-findings-record"
 RECORD_VERSION = 1
 RECORD_PREFIX = "FLEET_AUDIT_RECORD "
 # One item per call: past this the call is the shape the commands exist to
 # end, so it is refused with how to split it, never cut.
 RECORD_ITEM_MAX_BYTES = 8 * 1024
-# A sealed record travels in the child's result, which the worker returns
-# from the seal command's stdout (verbatim-results.json) and the parent's
-# worker cuts at lib.ChildResultTextCap (64 KiB). Held
+# A sealed record travels in the child's result, where the worker puts it
+# from the seal command's stdout, and the worker cuts that result at
+# lib.ChildResultTextCap (64 KiB). Held
 # under it with room for the reply's other lines. A real CI cluster (30-39
 # candidates, about 550 bytes a finding after compaction, an 8 KiB scope
 # entry) needs about 27 KiB; a busier one fills by severity and counts the
@@ -24349,6 +24400,16 @@ RECORD_MAX_BYTES = 48 * 1024
 # The document parts a record carries, in the order the document lists them.
 RECORD_PARTS = ("clusters", "skipped", "findings", "declared", "resolved_because", "declared_intent_searched")
 RECORD_KEYS = frozenset({"kind", "version", "audit", *RECORD_PARTS})
+# A record `record --collect --seal` drafted from its own collection carries
+# these two, sealed with the rest: who collected it and when the collection
+# began (#10252). Only that command writes them; `assemble --manifest-out`
+# counts a cluster as collected only from a record carrying them, and refuses
+# one collected before the run started. A record without them still
+# assembles, as every record did before.
+RECORD_COLLECTED_BY_KEY = "collected_by"
+RECORD_COLLECTED_AT_KEY = "collected_at"
+RECORD_COLLECTED_BY = "record --collect"
+RECORD_PROVENANCE_KEYS = frozenset({RECORD_COLLECTED_BY_KEY, RECORD_COLLECTED_AT_KEY})
 # `record`'s item flags, each naming the part its item goes to.
 RECORD_ITEM_PARTS = {
     "scope": "clusters",
@@ -24384,7 +24445,9 @@ RECORD_CONTESTED_TEXT = "--record-file names {cluster!r} more than once, so neit
 # of its clusters was delegated. `assemble --listing-unavailable` gives it a
 # `project/<id>` scope entry with this as its limitation, which `finish`
 # publishes as a coverage gap, so the report names why rather than carrying a
-# generic limitation.
+# generic limitation. A project the document already names (the manifest
+# gate-failed it, or the parent's own record skipped it) keeps that entry and
+# its own reason instead.
 CLUSTER_LISTING_UNAVAILABLE = (
     "cluster listing unavailable: the delegate tool listed none of this project's clusters, "
     "so none was delegated or audited"
@@ -24414,6 +24477,56 @@ RECORD_SPLIT_HINT = (
     "Split it: give a long scope entry's checks_run over more `record --scope` calls for the same "
     "cluster (each extends the last), and keep each finding's excerpt to what shows the problem."
 )
+# `workspace` (#10462): the parent's own read-only checkout of the run's GitOps
+# repository, which `assemble --workspace` indexes for where each finding's
+# object is declared. The cluster children cannot read repositories, so on the
+# records route this checkout is the only source of those locations.
+#
+# Every failure is one line on stdout in this form, exit 0: the run goes on
+# without the locations, as a collector run without `--workspace` does.
+WORKSPACE_GAP = "no candidate will carry a declaration: {why}"
+# The vcs client's session key for the checkout, apart from any branch the
+# remediation path clones, so the two never take each other's copy, and per
+# run (`this_run_id`, else this process), so a concurrent run of the same
+# audit never replaces a checkout another run is indexing.
+WORKSPACE_CLONE_KEY_PREFIX = "fleet-audit-declarations-{audit}-"
+WORKSPACE_CLONE_KEY = WORKSPACE_CLONE_KEY_PREFIX + "{run}"
+WORKSPACE_PID_RUN = "pid{pid}"
+# A run id goes into a directory name: anything but these characters becomes
+# `-`, and it is cut to this length.
+WORKSPACE_RUN_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+WORKSPACE_RUN_MAX_CHARS = 64
+# The most the checkout may hold on disk, history included. `vcs_client.clone`
+# takes no size argument, so the checkout is measured after it lands and
+# discarded when over. Twice the collector's mirror bound (collect.py's
+# MIRROR_MAX_BYTES) because a clone carries its history beside the tree; a
+# literal because collect.py is imported only on first use, and a test holds
+# it to that bound. The broker's refusal code for a clone over its own ceiling
+# and the knob that raises it are collect.py's (CLONE_TOO_LARGE_CODE,
+# BROKER_MAX_CLONE_BYTES_ENV), named in the gap line as `broker_mirror` names it.
+WORKSPACE_MAX_BYTES = 128 << 20
+# The key `assemble --workspace` writes on a finding of the assembled document:
+# where the parent's own checkout declares the finding's object
+# (`declaration`) and where a new object for its namespace belongs
+# (`namespace_directory`), each as the collector's candidate carries it. Only
+# `assemble` writes it, before the digest: a child's record that carries it
+# has it dropped, and `finish` reads it only from a document `--assembled`
+# vouches for.
+LOCATION_KEY = "gitops_location"
+LOCATION_DROPPED_TEXT = (
+    "dropped `{key}` from {count} finding(s): only the parent's own checkout "
+    "(`assemble --workspace`) writes it"
+)
+WORKSPACE_NOT_A_CHECKOUT_WHY = "--workspace {path} is not a git checkout"
+WORKSPACE_OUTSIDE_ROOT_WHY = "--workspace {path} is not under {root}, where `workspace` clones; pass the path it printed"
+# Why `_checkout_view` left an entry of the checkout out of the index.
+WORKSPACE_LINK_REASON = "a link out of the tree, into .git, or through another link"
+WORKSPACE_SPECIAL_REASON = "not a regular file"
+WORKSPACE_DANGLING_REASON = "a link to a file the index dropped"
+WORKSPACE_OVERSIZED_WHY = (
+    "the checkout of {repo} is {size} bytes, over WORKSPACE_MAX_BYTES ({limit} bytes); it was removed "
+    "(the broker's own limit is {knob})"
+)
 
 
 def _record_canonical(value: object) -> str:
@@ -24429,8 +24542,12 @@ def empty_record(audit_id: str) -> dict:
 
 
 def _record_shape_problem(body: object, audit_id: str) -> str:
-    if not isinstance(body, dict) or set(body) != RECORD_KEYS:
+    if not isinstance(body, dict) or set(body) not in (RECORD_KEYS, RECORD_KEYS | RECORD_PROVENANCE_KEYS):
         return "its keys are not a findings record's"
+    if RECORD_COLLECTED_BY_KEY in body and (
+        body[RECORD_COLLECTED_BY_KEY] != RECORD_COLLECTED_BY or parse_gh_timestamp(body[RECORD_COLLECTED_AT_KEY]) is None
+    ):
+        return "its collection stamp is not one `record --collect` writes"
     if body["kind"] != RECORD_KIND or body["version"] != RECORD_VERSION:
         return f"it is not a version-{RECORD_VERSION} findings record"
     if body["audit"] != audit_id:
@@ -24452,6 +24569,8 @@ def load_record_file(path: str, audit_id: str) -> dict:
     except ValueError as exc:
         raise ValidationError(f"--file: {path} is not a findings record ({exc}); remove it and record again") from exc
     problem = _record_shape_problem(body, audit_id)
+    if not problem and RECORD_PROVENANCE_KEYS & set(body):
+        problem = f"it carries a collection stamp, which only `{RECORD_COLLECTED_BY} --seal` writes, and only into a record it creates"
     if problem:
         raise ValidationError(f"--file: {path}: {problem}; remove it and record again")
     return body
@@ -24681,7 +24800,7 @@ def parse_record_file_pairs(pairs: list[str]) -> list[tuple[str, str]]:
 
 
 def assemble_document(
-    results: list[tuple[str, str, str]], own: dict | None, audit_id: str
+    results: list[tuple[str, str, str]], own: dict | None, audit_id: str, collected: set[str] | None = None
 ) -> tuple[dict, list[str]]:
     """The findings document merged from the children's saved results
     (`(cluster, path, text)`, one per delegated cluster) and the parent's own
@@ -24691,7 +24810,10 @@ def assemble_document(
     must cover exactly that cluster, so a child can't stand in for a sibling.
     A cluster named twice is taken from neither result. A refused record adds
     nothing, and every delegated cluster no record covers goes to
-    `scope.skipped` with the reason."""
+    `scope.skipped` with the reason. A record stamped as collected before
+    the run started is refused; `collected`, when given, gets the name of
+    each cluster whose accepted record carries the stamp."""
+    run_started = _run_started_stamp(audit_id)
     merged = empty_record(audit_id)
     refused: list[str] = []
     accepted: list[tuple[str, str, dict]] = []
@@ -24724,10 +24846,20 @@ def assemble_document(
                 record, reason = None, "the record skips its cluster but carries findings, declared or resolved entries"
             elif names[0] != target:
                 record, reason = None, f"the record names {names[0][:80]!r}, not {target!r}, the cluster this result was delegated"
+            elif run_started is not None and RECORD_COLLECTED_AT_KEY in record and (
+                parse_gh_timestamp(record[RECORD_COLLECTED_AT_KEY]) < run_started
+            ):
+                record, reason = None, "the record was collected before this run started; it is an earlier run's"
         if record is None:
             refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
             continue
+        # Not a refusal: the record and its cluster stand, without the key.
+        carried = sum(1 for f in record["findings"] if isinstance(f, dict) and f.pop(LOCATION_KEY, None) is not None)
+        if carried:
+            log(f"assemble: {path}: {LOCATION_DROPPED_TEXT.format(count=carried, key=LOCATION_KEY)}")
         accepted.append((path, names[0], record))
+        if collected is not None and RECORD_COLLECTED_BY_KEY in record and record["clusters"]:
+            collected.add(names[0])
     for _, _, record in accepted:
         for part in RECORD_PARTS:
             merged[part].extend(record[part])
@@ -24747,27 +24879,243 @@ def assemble_document(
     return document, refused
 
 
+def _run_started_stamp(audit_id: str) -> datetime | None:
+    """When this run's `start` opened it, or None when that can't be told."""
+    record = read_run_record(audit_id)
+    return parse_gh_timestamp(record.get(RUN_RECORD_STARTED_KEY)) if isinstance(record, dict) else None
+
+
+# `assemble --record-file ... --manifest-out` (#10252): the collector
+# manifest of the records `assemble` accepted, so a record-route run can run
+# `precheck` and `finish --manifest-file` as a collector route does. A check
+# in a record's `checks_run` is one its child's collector ran at rc 0
+# (`record_from_manifest` keeps no other), and every record a parent reads
+# was lifted by the worker from that collector command's stdout, never typed
+# by the model (a2a/worker-adapter verbatimCapture.compose), so the
+# manifest's rc 0 is the collector's own.
+ASSEMBLED_MANIFEST_GATE_FAILED = "gate-failed"
+ASSEMBLED_MANIFEST_UNEVALUATED = "its child's record shows no read for these checks"
+ASSEMBLED_MANIFEST_COLLECTOR = "assemble --record-file"
+# The outcome of a cluster whose record no `record --collect` stamped: the
+# record is the child's word, not its collector's, so the manifest vouches
+# for none of it. Not `collected`, so `finish` holds the document's claims
+# there to the manual-fallback rule, which the limitation below meets and
+# `coverage_gaps` reports as a gap. Its identity fields go under their own
+# key, which the digest counts and `finish` never reads as candidates.
+ASSEMBLED_MANIFEST_UNCOLLECTED = "record-not-collected"
+ASSEMBLED_MANIFEST_ATTESTED_KEY = "attested"
+ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION = (
+    "its record was not drafted by `record --collect` from its own collection, "
+    "so no collector manifest vouches for the checks it lists"
+)
+
+
+def _unevaluated_checks(cluster: dict, roster: Iterable[str]) -> list[str]:
+    """The roster checks a scope entry neither ran nor found inapplicable."""
+    ran = {str(e.get("check")) for e in cluster.get("checks_run") or [] if isinstance(e, dict)}
+    na = {str(e.get("check")) for e in cluster.get("checks_not_applicable") or [] if isinstance(e, dict)}
+    return [c for c in roster if c not in ran and c not in na]
+
+
+def _add_limitation(cluster: dict, text: str) -> None:
+    existing = str(cluster.get("limitations") or "").strip()
+    if text not in existing:
+        cluster["limitations"] = "; ".join(p for p in (existing, text) if p)
+
+
+def mark_uncollected_records(document: dict, collected: set[str], audit_id: str) -> None:
+    """Give the document's record-covered clusters the limitations the
+    manifest will hold them to, in place: one whose record `collected`
+    doesn't name, and one whose record shows no read for a roster check.
+    Each is a gap `coverage_gaps` reports, and without it `finish`'s
+    cross-check would refuse the run."""
+    roster = audit_checks(audit_id)
+    for cluster in (document.get("scope") or {}).get("clusters") or []:
+        name = str(cluster.get("name") or "")
+        if not name or name.startswith("project/"):
+            continue
+        if name not in collected:
+            _add_limitation(cluster, ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION)
+            continue
+        unevaluated = _unevaluated_checks(cluster, roster)
+        if unevaluated and not str(cluster.get("limitations") or "").strip():
+            _add_limitation(cluster, f"{ASSEMBLED_MANIFEST_UNEVALUATED}: {', '.join(unevaluated)}")
+
+
+def _collector_checks_revision() -> str | None:
+    """collect.CHECKS_REVISION, read without importing the collector: the
+    collector the children ran ships beside this file in the same image."""
+    try:
+        return hashlib.sha256((Path(__file__).resolve().parent / "collect.py").read_bytes()).hexdigest()[:12]
+    except OSError:
+        return None
+
+
+def assembled_manifest(document: dict, audit_id: str, started_at: str, collected: set[str] | None = None) -> dict:
+    """The collector manifest of an assembled document: one `collected`
+    entry per cluster a record covered, one `gate-failed` entry per
+    delegated cluster none did, with the reason the document gives it."""
+    roster = audit_checks(audit_id)
+    scope = document.get("scope") or {}
+    by_cluster: dict[str, list[dict]] = {}
+    for finding in document.get("findings") or []:
+        by_cluster.setdefault(str(finding.get("cluster") or ""), []).append(finding)
+    entries: list[dict] = []
+    for cluster in scope.get("clusters") or []:
+        name = str(cluster.get("name") or "")
+        if not name:
+            continue
+        if name.startswith("project/"):
+            # A project whose clusters were never listed, so never delegated:
+            # no child read it, and the digest must count the gap.
+            entries.append({"name": name, "outcome": ASSEMBLED_MANIFEST_GATE_FAILED, "error": str(cluster.get("limitations") or "")})
+            continue
+        ran = {str(e.get("check")): str(e.get("command") or "") for e in cluster.get("checks_run") or []}
+        not_applicable = [dict(e) for e in cluster.get("checks_not_applicable") or []]
+        na = {str(e.get("check")) for e in not_applicable}
+        limitations = str(cluster.get("limitations") or "").strip()
+        entry: dict = {
+            "name": name,
+            "outcome": MANIFEST_OUTCOME_COLLECTED,
+            "commands": [{"check": check, "command": command, "rc": 0} for check, command in sorted(ran.items())],
+        }
+        if not_applicable:
+            entry["checks_not_applicable"] = not_applicable
+        unevaluated = [c for c in roster if c not in ran and c not in na]
+        if unevaluated:
+            entry["checks_unevaluated"] = [
+                {"check": c, "reason": limitations or ASSEMBLED_MANIFEST_UNEVALUATED} for c in unevaluated
+            ]
+        if limitations:
+            entry["limitations"] = limitations
+        if cluster.get(CLUSTERS_LISTED_KEY) is not None:
+            entry[CLUSTERS_LISTED_KEY] = cluster[CLUSTERS_LISTED_KEY]
+        candidates = []
+        for finding in by_cluster.get(name, []):
+            evidence = finding.get("evidence") or {}
+            candidate = {
+                "check": str(finding.get("check") or ""),
+                "cluster": name,
+                "namespace": str(finding.get("namespace") or ""),
+                "object": str(finding.get("object") or ""),
+                "severity": str(finding.get("severity") or ""),
+                "command": str(evidence.get("command") or ""),
+                "excerpt": str(evidence.get("excerpt") or ""),
+                "impact": str(finding.get("impact") or ""),
+                # A record keeps no collector's mark of which impact names the
+                # check's arm, so every impact counts in the digest: a change
+                # of arm drafts the run in full rather than closing it as
+                # unchanged under the previous arm's text.
+                "impact_authoritative": True,
+            }
+            if evidence.get(CORROBORATION_KEY) is not None:
+                candidate[CORROBORATION_KEY] = evidence[CORROBORATION_KEY]
+            candidates.append(candidate)
+        if collected is not None and name not in collected:
+            # The child's word, not its collector's: nothing here vouches.
+            entry = {
+                "name": name,
+                "outcome": ASSEMBLED_MANIFEST_UNCOLLECTED,
+                "error": ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION,
+                ASSEMBLED_MANIFEST_ATTESTED_KEY: {
+                    "checks_run": sorted(ran),
+                    "checks_not_applicable": sorted(na),
+                    "findings": sorted(
+                        ({k: v for k, v in c.items() if k not in ("excerpt", CORROBORATION_KEY)} for c in candidates),
+                        key=lambda c: json.dumps(c, sort_keys=True),
+                    ),
+                },
+            }
+            if limitations:
+                entry["limitations"] = limitations
+        else:
+            entry["candidates"] = candidates
+        entries.append(entry)
+    for skipped in scope.get("skipped") or []:
+        name = str(skipped.get("cluster") or "")
+        if name:
+            entries.append({"name": name, "outcome": ASSEMBLED_MANIFEST_GATE_FAILED, "error": str(skipped.get("reason") or "")})
+    manifest: dict = {
+        "audit": audit_id,
+        "collector": ASSEMBLED_MANIFEST_COLLECTOR,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "clusters": sorted(entries, key=lambda e: e["name"]),
+    }
+    revision = _collector_checks_revision()
+    if revision:
+        manifest["checks_revision"] = revision
+    return manifest
+
+
+def _create_manifest_out(path: str, manifest: dict) -> None:
+    """Create `--manifest-out` exclusively, as `record --file` is created:
+    an existing path, a symlink included, is refused rather than replaced."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--manifest-out: {path} already exists; assemble creates the run's manifest itself, once") from exc
+    except OSError as exc:
+        raise ValidationError(f"--manifest-out: {path} could not be created: {exc.strerror or exc}") from exc
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    except OSError as exc:
+        # A cut manifest left behind would refuse the retry as "already exists".
+        Path(path).unlink(missing_ok=True)
+        raise ValidationError(f"--manifest-out: {path} could not be written: {exc.strerror or exc}") from exc
+
+
 def add_listing_unavailable(document: dict, projects: list[str], more: str | None = None) -> None:
     """Give each project the delegate tool's page didn't list its clusters for
     a `project/<id>` scope entry carrying CLUSTER_LISTING_UNAVAILABLE, in place.
+    A project the document already names, in scope.clusters or scope.skipped,
+    keeps its entry and gets no second one.
     `more` is the count the page folded into ", and N more" (or "unknown"),
-    named once, on the first entry, so those projects' gap isn't silent."""
+    named once, on the first entry added; when none is added, on the first
+    named project's existing entry, so those projects' gap isn't silent."""
     first = True
     scope = document.setdefault("scope", {})
     clusters = scope.setdefault("clusters", [])
     named = {str(e.get("name")) for e in clusters if isinstance(e, dict)}
+    # A project the manifest gate-failed, or the parent's own record skipped,
+    # already names its gap in scope.skipped; a second entry would put it in
+    # both lists, which the document's validation refuses.
+    skipped_by_name = {str(e.get("cluster")): e for e in scope.get("skipped") or [] if isinstance(e, dict)}
+    named |= set(skipped_by_name)
+    folded = ""
+    if more is not None:
+        count = "an unknown number of" if more == "unknown" else more
+        folded = f"plus {count} more projects not listed by name, whose clusters were not delegated either"
     for project in projects:
         name = f"project/{project}"
         if name in named:
             continue
         limitation = CLUSTER_LISTING_UNAVAILABLE
-        if first and more is not None:
-            count = "an unknown number of" if more == "unknown" else more
-            limitation += f"; plus {count} more projects not listed by name, whose clusters were not delegated either"
+        if first and folded:
+            limitation += f"; {folded}"
         first = False
         clusters.append({"name": name, "project": project, "location": "global", "checks_run": [],
                          "limitations": limitation})
         named.add(name)
+    if first and folded:
+        # Every project named already had an entry, so none was added to carry
+        # the folded count: it goes on the first of those entries instead, a
+        # skipped one's reason or a scope entry's limitations, never dropped
+        # (#10826).
+        listed_by_name = {str(e.get("name")): e for e in clusters if isinstance(e, dict)}
+        for project in projects:
+            name = f"project/{project}"
+            entry, key = (skipped_by_name[name], "reason") if name in skipped_by_name else (listed_by_name.get(name), "limitations")
+            if entry is None:
+                continue
+            had = entry.get(key)
+            if had is None and key == "limitations":
+                entry[key] = folded
+                break
+            if isinstance(had, str) and had:
+                entry[key] = f"{had}; {folded}"
+                break
 
 
 def merge_own_record(document: dict, own: dict) -> list[str]:
@@ -25045,6 +25393,11 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
 def handle_record(args: argparse.Namespace) -> None:
     """Add one item to a working findings record, or print it sealed."""
     audit_id = validate_audit_id(args.audit)
+    if args.collect:
+        if not (args.cluster and args.seal):
+            raise ValidationError("--collect goes with --cluster and --seal: it collects the cluster you were delegated and prints its record sealed")
+        _record_and_seal_collected(args, audit_id)
+        return
     if bool(args.from_manifest) != bool(args.cluster):
         raise ValidationError("--from-manifest and --cluster go together: the manifest, and the cluster you were delegated")
     items = [flag for flag in RECORD_ITEM_PARTS if getattr(args, flag)]
@@ -25087,13 +25440,30 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     sealed. The file is created exclusively (O_CREAT|O_EXCL|O_NOFOLLOW): a
     path that already exists, a symlink included, is refused, so no earlier
     call can place the record or point it elsewhere."""
-    manifest = load_manifest(args.from_manifest, audit_id, command="record")
-    record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id)
-    validate_record(record, audit_id)
+    _seal_from_manifest(args, audit_id, load_manifest(args.from_manifest, audit_id, command="record"))
+
+
+def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict, collected_at: str | None = None) -> None:
+    """Draft the record of `args.cluster` from `manifest`, create `--file`
+    exclusively, and print the record sealed; stamped as collected by
+    `record --collect` when `collected_at` is given."""
+    base = empty_record(audit_id)
+    if collected_at is not None:
+        # In the base, so the packer counts the stamp against the cap: added
+        # after, it could push a record packed to the cap over it.
+        base[RECORD_COLLECTED_BY_KEY] = RECORD_COLLECTED_BY
+        base[RECORD_COLLECTED_AT_KEY] = collected_at
+    record = record_from_manifest(base, manifest, args.cluster, audit_id)
+    validate_record({k: v for k, v in record.items() if k not in RECORD_PROVENANCE_KEYS}, audit_id)
     line = seal_record(record)
     body = json.dumps(record, indent=2) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    if collected_at is not None:
+        _replace_collected_record_file(args.file, flags, body)
+        sys.stdout.write(line + "\n")
+        return
     try:
-        fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = os.open(args.file, flags, 0o600)
     except FileExistsError as exc:
         # The same command run again (a model re-running it to see its
         # output) finds the file it wrote, holding the record this call drafts
@@ -25107,6 +25477,372 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(body)
     sys.stdout.write(line + "\n")
+
+
+def _replace_collected_record_file(path: str, flags: int, body: str) -> None:
+    """Create `path` holding `body` for `record --collect --seal`, replacing
+    what an earlier seal left there: last seal wins. A re-run collects again,
+    so its stamp is new and its record never the one on disk; that file is
+    removed unread (unlink removes a symlink itself, never its target) and
+    the path created again exclusively. Something that appears at the path
+    between the two is refused, with nothing printed; there is no retry."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ValidationError(f"--file: {path} could not be replaced ({exc.strerror}); no record is sealed") from exc
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--file: {path} appeared again while this seal replaced it; no record is sealed") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+
+
+COLLECTOR_SCRIPT = "collect.py"
+COLLECTED_MANIFEST_NAME = "manifest.json"
+COLLECTOR_OUTPUT_EXCERPT = 2000
+
+
+def _collector_argv(audit_id: str, cluster: str, out: Path) -> list[str]:
+    """The collector command for one delegated cluster, as the record route's
+    prompt named it: the cluster's project alone in scope."""
+    project, location, name = _split_cluster(cluster)
+    return [
+        sys.executable,
+        str(Path(__file__).resolve().parent / COLLECTOR_SCRIPT),
+        audit_id,
+        "--project", project,
+        "--cluster", f"{location}/{name}",
+        "--scope-projects", project,
+        "--out", str(out),
+    ]
+
+
+def _split_cluster(cluster: str) -> tuple[str, str, str]:
+    parts = cluster.split("/")
+    if len(parts) != 3 or not all(parts) or not _PROJECT_ID.match(parts[0]):
+        raise ValidationError(f"--cluster takes <project>/<location>/<cluster>, not {cluster[:100]!r}")
+    return parts[0], parts[1], parts[2]
+
+
+def _record_and_seal_collected(args: argparse.Namespace, audit_id: str) -> None:
+    """`record --collect --cluster ... --seal`: collect the delegated cluster
+    and seal its record in one process (#10252). The collector writes into a
+    directory this process creates (mkdtemp, 0700) and removes, so the record
+    is drafted only from what this call collected, never from a file the
+    agent placed. The collector's stdout goes to stderr, so this command's
+    stdout is the one record line the worker returns."""
+    cluster = str(args.cluster)
+    _split_cluster(cluster)
+    collected_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    scratch = Path(tempfile.mkdtemp(prefix="fleet-audit-collect-"))
+    try:
+        out = scratch / COLLECTED_MANIFEST_NAME
+        result = subprocess.run(_collector_argv(audit_id, cluster, out), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=None, check=False)
+        shown = (result.stdout or b"").decode("utf-8", "replace").strip()
+        if shown:
+            log(publishable_text(shown)[:COLLECTOR_OUTPUT_EXCERPT])
+        if not out.is_file():
+            raise ValidationError(
+                f"--collect: the collector wrote no manifest for {cluster} (exit {result.returncode}); no record is sealed"
+            )
+        # A failed run still writes its manifest, whose entry for the cluster
+        # says why it was not read; the record then lists the cluster skipped.
+        manifest = load_manifest(str(out), audit_id, command="record")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    _seal_from_manifest(args, audit_id, manifest, collected_at)
+
+
+def _collect_module():
+    """collect.py beside this file, imported on first use, as `_manifest_delta` is."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import collect
+
+    return collect
+
+
+class _CheckoutView(NamedTuple):
+    """What `_checkout_view` copied: the directory to index (None when the
+    checkout can't be indexed at all) and one line per gap."""
+
+    tree: Path | None
+    gaps: list[str]
+
+
+def _link_target(vcs_client, root: Path, link: Path, links: set[str]) -> str | None:
+    """The checkout-relative path a link names, or None when the snapshot
+    would not follow it: an absolute or empty target, one out of the tree,
+    one into `.git` (folded, as `vcs_client._is_dotgit` folds it), or one
+    whose walk passes through another link (`links`, every link in the
+    checkout). Walked one component at a time with the snapshot's own
+    `vcs_client._resolve_link`, so `alias/..` through a link is refused
+    where a lexical normpath would drop it. Read with `readlink` only;
+    nothing is opened."""
+    target = os.readlink(link)
+    if not target or target.startswith("/"):
+        return None
+    start = list(link.parent.relative_to(root).parts)
+    resolved, _reason = vcs_client._resolve_link(start, target, links)
+    # An empty path is the checkout's root (`self -> .`, `docs/top -> ..`),
+    # which the snapshot keeps: only None is a refusal.
+    if resolved is None or any(vcs_client._is_dotgit(part) for part in resolved):
+        return None
+    return "/".join(resolved)
+
+
+def _checkout_view(collect, vcs_client, root: Path, dest: Path) -> _CheckoutView:
+    """Copy the YAML the indexes read from the checkout at `root` into `dest`,
+    as collect.py's `broker_mirror` lays out a snapshot, so a clone is read
+    as the broker's snapshot would be.
+
+    A clone keeps what the snapshot leaves out: a link the snapshot will not
+    follow (`_link_target`), a directory laid out as a bare repository (the
+    snapshot's own test, BARE_LAYOUT_SKIPPED), and a special file (a FIFO, a
+    device). Each is skipped without being opened. Its region follows
+    `broker_mirror`'s rule: a YAML-named entry or a bare layout under
+    `clusters/<c>/` drops that cluster's YAML, a
+    link into a dropped file drops its own region too, and any entry left
+    out withholds every release and namespace answer
+    (MIRROR_RELEASES_WITHHELD_MARKER). A link inside the tree, or a chain of
+    them, is copied as the file at its end. More YAML than MIRROR_MAX_FILES,
+    or more bytes than WORKSPACE_MAX_BYTES, indexes nothing.
+    """
+    left_out: dict[str, str] = {}
+    files: dict[str, str] = {}
+    # Every link in the checkout, as the snapshot collects them before it
+    # resolves any: whether a walk passes through one does not depend on order.
+    every_link: list[Path] = []
+    # Links inside a bare-repository layout: never written, but still links
+    # another link's walk can pass through, as in the snapshot.
+    bare_links: list[Path] = []
+    bare: list[Path] = []
+    for directory, subdirs, names in os.walk(root):
+        here = Path(directory)
+        for name in [name for name in subdirs if vcs_client._is_dotgit(name)]:
+            # Packed objects, not manifests; workload_declarations skips them too.
+            subdirs.remove(name)
+        # The snapshot's test for a directory git would discover as a bare
+        # repository (`_check_snapshot_members`): it skips every entry in it.
+        held = {vcs_client._fold(name) for name in (*subdirs, *names)}
+        in_bare = any(here == layout or layout in here.parents for layout in bare)
+        if not in_bare and vcs_client.GIT_DIR_HEAD in held and (
+            {vcs_client.GIT_DIR_OBJECTS, vcs_client.GIT_DIR_REFS} <= held or vcs_client.GIT_DIR_COMMONDIR in held
+        ):
+            bare.append(here)
+            left_out[here.relative_to(root).as_posix()] = vcs_client.BARE_LAYOUT_SKIPPED
+            in_bare = True
+        for name in list(subdirs):
+            if (here / name).is_symlink():
+                # os.walk does not enter it.
+                subdirs.remove(name)
+                (bare_links if in_bare else every_link).append(here / name)
+        for name in names:
+            path = here / name
+            relative = path.relative_to(root).as_posix()
+            mode = path.lstat().st_mode
+            if in_bare:
+                if stat.S_ISLNK(mode):
+                    bare_links.append(path)
+            elif stat.S_ISLNK(mode):
+                every_link.append(path)
+            elif collect._mirrored(name):
+                if stat.S_ISREG(mode):
+                    files[relative] = relative
+                else:
+                    left_out[relative] = WORKSPACE_SPECIAL_REASON
+    link_names = {path.relative_to(root).as_posix() for path in (*every_link, *bare_links)}
+    targets: dict[str, str] = {}
+    for path in every_link:
+        relative = path.relative_to(root).as_posix()
+        target = _link_target(vcs_client, root, path, link_names)
+        if target is None:
+            left_out[relative] = WORKSPACE_LINK_REASON
+        else:
+            targets[relative] = target
+
+    def under_left_out(path: str) -> bool:
+        return any(path == entry or path.startswith(entry + "/") for entry in left_out)
+
+    # Each YAML-named link the snapshot keeps, with the paths its chain of
+    # links passes on the way to the file at its end (the last).
+    links: dict[str, list[str]] = {}
+    for relative, target in targets.items():
+        if not collect._mirrored(relative):
+            continue
+        chain = [target]
+        while chain[-1] in targets and chain[-1] not in chain[:-1] and chain[-1] != relative:
+            chain.append(targets[chain[-1]])
+        end = chain[-1]
+        if under_left_out(end) or any(under_left_out(hop) for hop in chain):
+            # Charged below, as a link into a dropped entry.
+            links[relative] = chain
+        elif end in targets or end == relative or end in link_names or not (root / end).exists():
+            # A cycle, or no target in the repository: a clone reads it the
+            # same way, so it costs nothing.
+            continue
+        elif not stat.S_ISREG((root / end).lstat().st_mode):
+            left_out[relative] = WORKSPACE_SPECIAL_REASON
+        else:
+            links[relative] = chain
+    # A YAML-named entry or a bare layout could each have held a declaration (`broker_mirror`).
+    withheld = {
+        relative
+        for relative, reason in left_out.items()
+        if collect._mirrored(relative) or reason == vcs_client.BARE_LAYOUT_SKIPPED
+    }
+    clusters = {collect._cluster_tree(f"{relative}/-") for relative in withheld} - {None}
+    while True:
+        # A hop the mirror drops: one left out, or a YAML-named one in a dropped cluster.
+        dangling = {
+            relative
+            for relative, chain in links.items()
+            if relative not in left_out
+            and any(under_left_out(hop) or (collect._mirrored(hop) and collect._cluster_tree(hop) in clusters) for hop in chain)
+        }
+        for relative in dangling:
+            left_out[relative] = WORKSPACE_DANGLING_REASON
+            links.pop(relative)
+        added = {collect._cluster_tree(relative) for relative in dangling} - {None} - clusters
+        if not added:
+            break
+        clusters |= added
+    links = {relative: chain[-1] for relative, chain in links.items()}
+    kept = {**files, **links}
+    kept = {relative: source for relative, source in kept.items() if collect._cluster_tree(relative) not in clusters}
+    gaps = []
+    for relative in sorted(left_out):
+        # A YAML-named entry (a dropped link into a dropped file is one) or a
+        # bare layout costs its cluster's tree.
+        region = collect._cluster_tree(f"{relative}/-") if collect._mirrored(relative) or relative in withheld else None
+        # Repository names go out quoted (JSON): a file name can hold a newline,
+        # which unquoted would forge a line of stdout, such as a checkout path.
+        costs = [f"no candidate on cluster {json.dumps(region)} will carry a declaration"] if region else []
+        costs.append("no candidate will carry a namespace_directory")
+        gaps.append(f"{json.dumps(relative)} was left out of the index ({left_out[relative]}); " + ", and ".join(costs))
+    if len(kept) > collect.MIRROR_MAX_FILES:
+        return _CheckoutView(None, [f"the checkout holds more YAML than the collector indexes ({collect.MIRROR_MAX_FILES} files)"])
+    copied = 0
+    for relative, source in sorted(kept.items()):
+        copied += (root / source).lstat().st_size
+        if copied > WORKSPACE_MAX_BYTES:
+            return _CheckoutView(None, [f"the checkout's YAML is over WORKSPACE_MAX_BYTES ({WORKSPACE_MAX_BYTES} bytes)"])
+        (dest / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / source, dest / relative, follow_symlinks=False)
+    if left_out:
+        marker = dest / collect.MIRROR_RELEASES_WITHHELD_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    if clusters:
+        marker = dest / collect.MIRROR_CLUSTERS_WITHHELD_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("".join(f"{c}\n" for c in sorted(clusters)), encoding="utf-8")
+    return _CheckoutView(dest, gaps)
+
+
+def annotate_locations(document: dict, workspace: str) -> tuple[int, list[str]]:
+    """Write LOCATION_KEY on each finding of `document` whose object the
+    checkout at `workspace` declares, in place, with the collector's own
+    indexes. The count annotated, and one line per gap: why nothing was
+    annotated, or which region of the checkout was left out.
+
+    Only a checkout under the vcs client's scratch root (`vcs_client.ROOT`,
+    where `workspace` clones) is read; any other path annotates nothing.
+
+    The indexes read a copy of the checkout's YAML (`_checkout_view`), never
+    the checkout itself. Any failure while building them (a file nested past
+    the recursion limit, say) annotates nothing: the locations are optional.
+
+    `declaration` and `namespace_directory` are computed as collect.py's
+    `emit()` computes them, keyed by the cluster's GKE name (the last segment
+    of `<project>/<location>/<cluster>`), which is what the repository's
+    `clusters/<name>/` tree is named for. `namespace_directory` is looked up
+    under the finding's namespace and, when that has none, under the cluster's
+    own entry (NAMESPACE_KEY_ANY), as `emit()` does: a namespaced finding can
+    fall back to it, and a cluster-scoped one (no namespace) reaches it on the
+    first lookup. `release_declaration` and
+    `reconciler` are left out: each needs a fact only the cluster shows (the
+    release that installed the workload, the controller holding its spec),
+    and a finding in a record carries neither.
+    """
+    try:
+        import vcs_client
+    except ImportError as exc:
+        return 0, [f"the vcs client is not importable here ({exc})"]
+    # Only where `workspace` clones: a path anywhere else is not the run's
+    # checkout of its GitOps repository, and is not read. Resolved first, so
+    # a link under the root that names a tree elsewhere is refused too.
+    root = Path(workspace).resolve()
+    scratch = Path(vcs_client.ROOT).resolve()
+    if scratch not in root.parents:
+        return 0, [WORKSPACE_OUTSIDE_ROOT_WHY.format(path=workspace, root=vcs_client.ROOT)]
+    if not (root / GIT_DIR_NAME).exists():
+        return 0, [WORKSPACE_NOT_A_CHECKOUT_WHY.format(path=workspace)]
+    try:
+        collect = _collect_module()
+    except Exception as exc:  # noqa: BLE001 -- the locations are optional; the document is not
+        return 0, [f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"]
+    try:
+        with tempfile.TemporaryDirectory(prefix=collect.MIRROR_DIR_PREFIX) as holder:
+            view = _checkout_view(collect, vcs_client, root, Path(holder) / collect.MIRROR_TREE_NAME)
+            if view.tree is None:
+                return 0, view.gaps
+            declarations = collect.workload_declarations(view.tree)
+            releases = collect.release_declarations(view.tree)
+            namespaces = collect.namespace_directories(declarations, releases, view.tree)
+    except Exception as exc:  # noqa: BLE001 -- the locations are optional; the document is not
+        return 0, [f"the checkout's indexes could not be built ({type(exc).__name__})"]
+    annotated = 0
+    for finding in document.get("findings") or []:
+        if not isinstance(finding, dict):
+            continue
+        cluster, namespace, obj = (finding.get(field) for field in ("cluster", "namespace", "object"))
+        namespace = namespace if namespace is not None else ""
+        if not (isinstance(cluster, str) and cluster and isinstance(obj, str) and obj and isinstance(namespace, str)):
+            continue
+        name = cluster.rsplit(QUALIFIED_TARGET_SEPARATOR, 1)[-1]
+        location = {}
+        declaration = collect.declaration_for(declarations, name, namespace, obj)
+        if declaration:
+            location["declaration"] = declaration
+        directory = namespaces.get((name, namespace)) or namespaces.get((name, collect.NAMESPACE_KEY_ANY))
+        if directory:
+            location["namespace_directory"] = directory
+        if location:
+            finding[LOCATION_KEY] = location
+            annotated += 1
+    return annotated, view.gaps
+
+
+def discard_workspace(workspace: str, audit_id: str) -> None:
+    """Remove the checkout `workspace` cloned for this audit, once `assemble`
+    has indexed it, rather than leave it to the vcs client's TTL reaper.
+
+    Only a copy the vcs client recorded at `workspace`'s path, under this
+    audit's `workspace` key (WORKSPACE_CLONE_KEY_PREFIX), is discarded:
+    never a remediation branch's copy, and never a directory the client did
+    not make. A failure is logged; the document stands.
+    """
+    try:
+        import vcs_client
+
+        root = Path(workspace).resolve()
+        prefix = WORKSPACE_CLONE_KEY_PREFIX.format(audit=audit_id)
+        sessions = [
+            session
+            for session in vcs_client.all_sessions()
+            if vcs_client.key_of(session).startswith(prefix) and Path(str(session.get("path") or "")).resolve() == root
+        ]
+        for session in sessions:
+            vcs_client.discard(str(session.get("spec") or session["repo"]), key=vcs_client.key_of(session))
+            log(f"assemble: discarded {workspace}, the checkout `workspace` cloned; run `workspace` again to assemble again.")
+    except Exception as exc:  # noqa: BLE001 -- the document is written; the TTL reaper still removes the copy
+        log(f"WARNING: assemble: could not discard {workspace} ({type(exc).__name__}: {exc}); the vcs client's TTL reaper removes it later.")
 
 
 def _existing_record_file(path: str) -> str | None:
@@ -25149,6 +25885,12 @@ def handle_assemble(args: argparse.Namespace) -> None:
             "and no project listed elsewhere there is no document to build: an audit that enumerated no clusters is a "
             "failure, not a clean run, so end the run saying no cluster was in scope, and write no document by hand."
         )
+    if args.manifest_out is not None and not args.manifest_out.strip():
+        raise ValidationError("--manifest-out: give the path to create")
+    if args.manifest_out and args.manifest_file:
+        raise ValidationError("--manifest-out: only with --record-file; a --manifest-file run already has its collector's manifest")
+    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    collected: set[str] = set()
     out = Path(args.out or findings_path_for(audit_id))
     if not args.overwrite and _assembled_has_fills(out):
         raise SystemExit(
@@ -25168,12 +25910,35 @@ def handle_assemble(args: argparse.Namespace) -> None:
                 results.append((target, path, Path(path).read_text(encoding="utf-8")))
             except (OSError, UnicodeDecodeError) as exc:
                 results.append((target, path, f"(unreadable: {exc})"))
-        document, refused = assemble_document(results, own, audit_id)
+        document, refused = assemble_document(results, own, audit_id, collected)
     add_listing_unavailable(document, unlisted, more)
+    # Before the digest is written, so `finish --assembled` vouches for the
+    # locations as for the rest of the document.
+    if args.workspace:
+        annotated, gaps = annotate_locations(document, args.workspace)
+        for why in gaps:
+            line = WORKSPACE_GAP.format(why=why)
+            log(f"assemble: {line}")
+            sys.stdout.write(line + "\n")
+        log(f"assemble: {annotated} finding(s) carry where {args.workspace} declares them.")
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
-    _write_assembled(out, document)
+    if args.manifest_out:
+        # Before the document, so a refused manifest leaves no document that
+        # a `finish` could publish without it.
+        mark_uncollected_records(document, collected, audit_id)
+        validate_findings(_with_pending_recommendations(document), audit_id)
+        _create_manifest_out(args.manifest_out, assembled_manifest(document, audit_id, started_at, collected))
+    try:
+        _write_assembled(out, document)
+    except BaseException:
+        if args.manifest_out:
+            Path(args.manifest_out).unlink(missing_ok=True)
+        raise
+    # After the write, so an assemble that fails can be run again on the same checkout.
+    if args.workspace:
+        discard_workspace(args.workspace, audit_id)
     pending = _pending_fills(document)
     log(
         f"assemble: wrote {out}: {len(document['scope']['clusters'])} clusters, "
@@ -25214,6 +25979,131 @@ def handle_fill(args: argparse.Namespace) -> None:
     _write_assembled(Path(path), document)
     pending = _pending_fills(document)
     log(f"fill: {args.finding} filled. " + (f"Still to fill: {', '.join(pending)}" if pending else "Every finding is filled; run `finish --assembled`."))
+
+
+def _tree_bytes(root: Path) -> int:
+    """The bytes the regular files under `root` hold, links not followed."""
+    total = 0
+    for directory, _subdirs, names in os.walk(root):
+        for name in names:
+            path = Path(directory, name)
+            if not path.is_symlink():
+                total += path.stat().st_size
+    return total
+
+
+def _workspace_run(audit_id: str) -> str:
+    """This run's part of the checkout's key: its run id, made safe for a
+    directory name, or this process's id when the run can't be told."""
+    try:
+        run = this_run_id(audit_id)
+    except Exception:  # noqa: BLE001 -- an unknown run falls back to this process
+        run = None
+    return _workspace_run_part(run) or WORKSPACE_PID_RUN.format(pid=os.getpid())
+
+
+def _workspace_run_part(run: object) -> str:
+    """A run id made safe for the checkout's key; empty for no run id."""
+    return WORKSPACE_RUN_UNSAFE.sub("-", str(run or ""))[:WORKSPACE_RUN_MAX_CHARS]
+
+
+def discard_run_workspace(audit_id: str, run_id: object, step: str) -> None:
+    """Remove the checkout `workspace` cloned for this run, once the run has
+    ended: a `finish` that stored, or a `precheck` that closed the run as
+    unchanged. These are the ends of every route, including the ones that
+    never call `assemble` (a collector manifest's precheck and finish).
+
+    Only a copy the vcs client recorded under this run's exact `workspace`
+    key is discarded. A checkout keyed by process id (the run could not be
+    told) is left to the vcs client's TTL reaper. A failure is logged and
+    the run's outcome stands.
+    """
+    run = _workspace_run_part(run_id)
+    if not run:
+        return
+    try:
+        import vcs_client
+
+        key = WORKSPACE_CLONE_KEY.format(audit=audit_id, run=run)
+        for session in vcs_client.all_sessions():
+            if vcs_client.key_of(session) == key:
+                vcs_client.discard(str(session.get("spec") or session["repo"]), key=key)
+                log(f"{step}: discarded the checkout `workspace` cloned for this run.")
+    except Exception as exc:  # noqa: BLE001 -- the run has ended; the TTL reaper still removes the copy
+        log(f"WARNING: {step}: could not discard this run's `workspace` checkout ({type(exc).__name__}: {exc}); the vcs client's TTL reaper removes it later.")
+
+
+def declarations_workspace(audit_id: str) -> tuple[str, str]:
+    """The parent's checkout of the run's GitOps repository, as `(path, "")`,
+    or `("", why)` when there is none to give.
+
+    The repository is the one `start` recorded for this run. The broker
+    decides whether this run's credential may clone it: a refusal is a gap,
+    never something to work around. The checkout lands under the vcs client's
+    scratch root, never in the remediation workspace, whose every file
+    `finish` would publish as a fix.
+    """
+    record = read_run_record(audit_id)
+    if record is None:
+        return "", "this run has no run record to read its GitOps repository from; run `start` first"
+    repo = str(record.get("repo") or "")
+    if repo == NO_FORGE_REPO:
+        return "", "no GitOps repository is connected to this run"
+    try:
+        import vcs_client
+    except ImportError as exc:
+        return "", f"the vcs client is not importable here ({exc})"
+    try:
+        collect = _collect_module()
+    except Exception as exc:  # noqa: BLE001 -- without its indexes a checkout is of no use
+        return "", f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"
+    if not proxy_endpoint():
+        return "", f"CREDENTIAL_PROXY_URL is unset, so {repo} cannot be cloned"
+    key = WORKSPACE_CLONE_KEY.format(audit=audit_id, run=_workspace_run(audit_id))
+    try:
+        # `force`: the copy under this key is only ever this command's, and it
+        # never holds a commit.
+        cloned = vcs_client.clone(repo, force=True, key=key)
+    except vcs_client.VcsError as exc:
+        if exc.code == collect.CLONE_TOO_LARGE_CODE:
+            return "", f"the broker refused to clone {repo} as too large; raise {collect.BROKER_MAX_CLONE_BYTES_ENV} on the broker"
+        code = f" [{exc.code}]" if exc.code else ""
+        return "", f"the broker did not clone {repo}{code}: {exc}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        # The client runs the sandbox's git with check=True and a timeout:
+        # CalledProcessError and TimeoutExpired are SubprocessErrors.
+        return "", f"cloning {repo} failed: {exc}"
+    path = Path(str(cloned.get("path") or ""))
+    try:
+        size = _tree_bytes(path)
+    except OSError as exc:
+        return "", f"the checkout of {repo} could not be measured: {exc}"
+    if size > WORKSPACE_MAX_BYTES:
+        try:
+            vcs_client.discard(repo, key=key)
+        except (vcs_client.VcsError, OSError):
+            shutil.rmtree(path, ignore_errors=True)
+        return "", WORKSPACE_OVERSIZED_WHY.format(
+            repo=repo, size=size, limit=WORKSPACE_MAX_BYTES, knob=collect.BROKER_MAX_CLONE_BYTES_ENV
+        )
+    return str(path), ""
+
+
+def handle_workspace(args: argparse.Namespace) -> None:
+    """Print the parent's checkout of the GitOps repository, or one gap line.
+
+    Exit 0 either way: the locations it feeds are optional, and the run must
+    not stop for want of them.
+    """
+    audit_id = validate_audit_id(args.audit)
+    path, why = declarations_workspace(audit_id)
+    if path:
+        log(f"workspace: cloned the GitOps repository to {path}; pass it to `assemble --workspace`.")
+        sys.stdout.write(path + "\n")
+        return
+    line = WORKSPACE_GAP.format(why=why)
+    log(f"workspace: {line}")
+    sys.stdout.write(line + "\n")
 
 
 def handle_grep(args: argparse.Namespace) -> None:
@@ -25277,6 +26167,7 @@ def _handle_finish_dry_run(
     manifest: dict | None = None,
     waiver: str = "",
     record: dict | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> None:
     noun = _proposal_noun(_dry_run_repo(audit_id, repo))
     findings = list(data["findings"])
@@ -25347,6 +26238,7 @@ def _handle_finish_dry_run(
         if findings and manifest is not None
         else set(),
         prefix="DRY RUN: ",
+        locations=locations,
     )
     disclose_stalled_kcc_and_log(
         findings,
@@ -27046,6 +27938,7 @@ def _plan_remediation_files(
     listing_may_refuse: bool = False,
     kcc_index: dict[KccKey, KccDeclaration] | None = None,
     requested_at: dict[str, str] | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> _FixPlan:
     """`finish`'s last step before it publishes: refuse an unwritten fix, then write the fixes it derives.
 
@@ -27170,6 +28063,7 @@ def _plan_remediation_files(
         findings,
         manifest,
         route_note_skip(unwritten, declines, planned, pr_carried_fixes(promised, degraded, audit_id, remediation_prs)),
+        locations=locations,
     )
     # The same place, for the same reason: a `manifest` fix whose file
     # declares an object Config Connector does not apply says so on both
@@ -27205,6 +28099,7 @@ def _finish_store_ledger(
     timers: Callable[[], dict],
     scheduled: bool = False,
     kcc_index: dict[KccKey, KccDeclaration] | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> dict | None:
     """Keep the ledger in the report store and chat, and open the fixes on the forge.
 
@@ -27248,7 +28143,7 @@ def _finish_store_ledger(
         audit_id, repo, args, data, findings,
         manifest=manifest, record=record, root=root, probe=probe,
         promised=promised, degraded=degraded, unlisted=unlisted,
-        listing_may_refuse=True, kcc_index=kcc_index,
+        listing_may_refuse=True, kcc_index=kcc_index, locations=locations,
     )
     remediation_prs, sweep_on = fix_plan.remediation_prs, fix_plan.sweep_on
     # A refused listing leaves the fixes unknown: this run opens, syncs and
@@ -27847,6 +28742,7 @@ def handle_finish(args: argparse.Namespace) -> None:
     # record unfinished, and readers say the last run did not finish.
     _mark_finished(audit_id, run_id, stored)
     release_in_flight(audit_id)
+    discard_run_workspace(audit_id, run_id, "finish")
     if getattr(args, "store_only", False):
         # The gate's record is the live stream's; a shadow run leaves it alone.
         return
@@ -27957,6 +28853,11 @@ def _restore_carry(audit_id: str) -> None:
     status = _report_status()
     try:
         current_run, carry = status.read_carry_record(client, stream, repo)
+    except status.SeedSuperseded as exc:
+        # A carry an earlier run saved and none reachable (#10820): a full
+        # run, which suppresses nothing; the save below writes none over it.
+        log(f"WARNING: {stream}'s carry could not be read ({exc}); this run starts as a first run, and saves none.")
+        return
     except status.ReportStoreUnavailable as exc:
         log(f"NOTE: {stream}'s carry could not be read ({exc}); this run starts as a first run.")
         return
@@ -28003,7 +28904,7 @@ def _save_carry(audit_id: str, stored: dict | None) -> None:
     else:
         try:
             current_run, carry = status.read_carry_record(client, stream, repo)
-        except status.ReportStoreUnavailable as exc:
+        except (status.ReportStoreUnavailable, status.SeedSuperseded) as exc:
             # An outage is not an empty carry: writing now would drop every
             # project this run didn't serve. The record before stays current.
             log(f"WARNING: {stream}'s carry could not be read ({exc}); this run saves none, and the next starts from the one before.")
@@ -28392,6 +29293,7 @@ def _close_from_stored_document(
         _mark_finished(audit_id, run_id, stored)
         release_in_flight(audit_id)
         _record_scheduled_digest(close, audit_id, stored)
+        discard_run_workspace(audit_id, run_id, "precheck")
     finally:
         set_precheck_verdict(None)
     return None
@@ -28527,9 +29429,13 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     # Read before the checks below tie this run to its `start`: a later
     # `start` can rewrite the run record while this run publishes.
     run_started = run_started_iso(audit_id, datetime.now(timezone.utc))
-    if getattr(args, "assembled", False):
+    assembled = bool(getattr(args, "assembled", False))
+    if assembled:
         check_assembled(args.findings_file)
     data = load_findings(args.findings_file, audit_id, command="finish", expiry_day=run_start_day(audit_id))
+    # The route notes' second source (`route_evidence`), only from a document
+    # the check above vouches for, and off every published finding.
+    locations = take_assembled_locations(data["findings"], assembled=assembled)
     stale_since = findings_predate_run(args.findings_file, audit_id)
     if stale_since:
         raise ValidationError(
@@ -28726,7 +29632,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
 
     if args.dry_run:
         _handle_finish_dry_run(
-            audit_id, data, now, repo=opt_repo, manifest=manifest, waiver=waiver, record=record
+            audit_id, data, now, repo=opt_repo, manifest=manifest, waiver=waiver, record=record, locations=locations
         )
         return
 
@@ -28960,6 +29866,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
             timers=timer_payload,
             scheduled=scheduled,
             kcc_index=kcc_index,
+            locations=locations,
         )
     existing_issue, existing_url, existing_body, existing_title = find_existing_issue(
         repo, audit_id
@@ -29319,6 +30226,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
         manifest=manifest, record=record, root=root, probe=probe,
         promised=promised, degraded=degraded, unlisted=unlisted, kcc_index=kcc_index,
         requested_at=remediate_request_times(early_comments or []),
+        locations=locations,
     )
     remediation_prs, sweep_on = fix_plan.remediation_prs, fix_plan.sweep_on
     unlinked_paths, file_url, file_ref = fix_plan.unlinked_paths, fix_plan.file_url, fix_plan.file_ref
@@ -30830,13 +31738,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add what the collector found on --cluster, from the manifest it wrote: the scope entry and one finding "
         "per candidate, drafted as `draft` does, each recommendation left for the parent's `fill`.",
     )
-    record_parser.add_argument("--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest: the cluster you were delegated.")
+    record_item.add_argument(
+        "--collect",
+        action="store_true",
+        help="With --cluster and --seal, a cluster child's one command: run the collector on --cluster into a "
+        "private file this process creates, then draft, create --file and print the record sealed, so the record "
+        "is drafted only from what its own process collected (#10252).",
+    )
+    record_parser.add_argument(
+        "--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest or --collect: the cluster you were delegated."
+    )
 
     assemble_parser = subparsers.add_parser(
         "assemble",
         help="The profile parent's findings document (#9572): merge the children's sealed records from "
         "the files the worker saved their results to, or draft it from a collector manifest, and write "
-        "it with its digest beside it for `fill` and `finish --assembled`.",
+        "it with its digest beside it for `fill` and `finish --assembled`; with --record-file, "
+        "--manifest-out also writes the collector manifest of the records it took.",
     )
     assemble_parser.add_argument("--audit", required=True, help="Audit id.")
     assemble_source = assemble_parser.add_mutually_exclusive_group()
@@ -30847,7 +31765,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="PROJECT",
         help="A project in scope whose clusters the delegate tool's page didn't list: one it names among the projects "
-        "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`. Repeat per project; with "
+        "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`, unless the document "
+        "already names that project (skipped or gate-failed), whose entry stands. Repeat per project; with "
         "--record-file or --manifest-file, or alone when no cluster was listed.",
     )
     assemble_parser.add_argument(
@@ -30857,7 +31776,22 @@ def build_parser() -> argparse.ArgumentParser:
         "named in the gap beside the --listing-unavailable projects.",
     )
     assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
+    assemble_parser.add_argument(
+        "--workspace",
+        metavar="PATH",
+        help="The checkout `workspace` printed: each finding whose object it declares gets "
+        f"`{LOCATION_KEY}`, which `finish` turns into the manual remediation's location note. Pass "
+        "nothing when `workspace` printed a gap line. Once the document is written the checkout is "
+        "removed; run `workspace` again to assemble again.",
+    )
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
+    assemble_parser.add_argument(
+        "--manifest-out",
+        default=None,
+        metavar="PATH",
+        help="With --record-file: also create this collector manifest of the accepted records (refused if it exists), "
+        "for `precheck --manifest-file` and `finish --manifest-file`.",
+    )
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")
 
     fill_parser = subparsers.add_parser(
@@ -30873,6 +31807,13 @@ def build_parser() -> argparse.ArgumentParser:
     fill_parser.add_argument("--remediation-path", default=None)
     fill_parser.add_argument("--remediation-note", default=None)
     fill_parser.add_argument("--findings-file", default=None, help="The assembled document, if not at the run's findings path.")
+
+    workspace_parser = subparsers.add_parser(
+        "workspace",
+        help="Clone the run's GitOps repository for `assemble --workspace` and print its path, "
+        "or one `no candidate will carry a declaration: <why>` line; exit 0 either way.",
+    )
+    workspace_parser.add_argument("--audit", required=True, help="Audit id.")
 
     list_parser = subparsers.add_parser(
         "list",
@@ -30994,6 +31935,8 @@ def main(argv: list[str] | None = None) -> int:
             handle_assemble(args)
         elif args.subcommand == "fill":
             handle_fill(args)
+        elif args.subcommand == "workspace":
+            handle_workspace(args)
         elif args.subcommand == "precheck":
             handle_precheck(args)
         elif args.subcommand == "remediate":

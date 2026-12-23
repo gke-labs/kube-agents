@@ -157,19 +157,30 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	switch {
 	case errors.Is(err, identitytoken.ErrUnchecked):
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnchecked, Message: "your login could not be checked; try again"}
-	case err != nil || subject == "":
+	case err != nil || !consoleSubjectUsable(subject):
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused, Message: "your login was refused; reload the page to sign in again"}
 	}
-	person := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(ps, consoleBackend, consolePersonPrefix+subject)}
+	person := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(ps, consoleBackend, consolePersonPrefix+consolePersonID(identity.Issuer(), subject))}
 	notFound := lib.ConsoleReadAnswer{Code: lib.ConsoleReadNotFound, Message: "no such conversation of yours"}
 	unavailable := lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway could not read its conversations; try again"}
 
 	owned := func(rec *SessionRecord) bool {
 		return rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)
 	}
+	var before uint64
+	if ask.Before != "" {
+		// A cursor pages a report op alone, and a bad one is refused, never
+		// read as the first page (#10223).
+		if op != lib.ConsoleReadScheduled && op != lib.ConsoleReadAlerts {
+			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "before pages the scheduled and alerts asks alone"}
+		}
+		if before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {
+			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: err.Error()}
+		}
+	}
 	switch op {
 	case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
-		return consoleReports(ctx, r, person, op, ask.Limit)
+		return consoleReports(ctx, r, person, op, ask.Limit, before)
 	case lib.ConsoleReadConversations:
 		recs, err := r.Sessions(ctx)
 		if err != nil {

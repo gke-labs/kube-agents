@@ -55,7 +55,6 @@ NO_CHANNEL_LABEL = "no channel"
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-gke\.(\d+))?$")
 # What separates the patch from the build: a target without it names every build of the patch.
 BUILD_SEPARATOR = "-gke."
-VERSION_PARTS = 4
 MINOR_PARTS = 2
 KIND_TARGET = "target"
 KIND_CONTROL_PLANE = "control-plane"

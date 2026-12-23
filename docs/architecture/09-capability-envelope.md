@@ -269,8 +269,8 @@ optional `trigger` (the one the submission claims) and the run claims the submis
 `authority.runClaims` names (`requester`, `interactive`, `scheduledRun`, #4685 Track 7; the gateway
 mints `requester` and `interactive` into the root grant and the block together, behind its
 default-off `A2A_MINT_RUN_CLAIMS`, and never `interactive` on a profile task's child root), and a
-target scope (`project/P/location/L/cluster/C`, or the install's `namespace/N` for a task with no
-target, never empty). The verifier allows it only when the verb is in the grant's tier set, the
+target scope (`project/P/location/L/cluster/C`, or `project/P` for a project-shaped profile's
+built-in schedule run, or the install's `namespace/N` for a task with no target, never empty). The verifier allows it only when the verb is in the grant's tier set, the
 target is inside the grant's scope (and is that scope exactly when the grant's is a project's,
 `project/<id>`, #6667), `tier` is the grant's own tier and `profile` is the grant's
 profile, and `trigger` and each run claim equal the grant's in both directions (a claimed trigger

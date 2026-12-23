@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 from kube_agents_bench import a2a_door, harness
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 TOKEN = "door-token-must-not-leak-0123456789"
 D = a2a_door.DIRECTIVE
 
@@ -40,7 +42,7 @@ class _Door(http.server.BaseHTTPRequestHandler):
 def door():
     _Door.callers = []
     srv = http.server.HTTPServer(("127.0.0.1", 0), _Door)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
     yield a2a_door.Door(f"http://127.0.0.1:{srv.server_port}", TOKEN, timeout=5)
     srv.shutdown()
 

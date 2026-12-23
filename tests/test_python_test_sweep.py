@@ -15,9 +15,9 @@ through the same macro and only the concurrent one is new.
 
 Most of this drives `sweep_python_test_files` directly through a wrapper
 makefile rather than through `make test-python`, which is worth the indirection
-purely for time: the target's missing-import preflight starts twenty Python
-interpreters, and paying that six times would add half a minute to the suite
-this sweep exists to shorten. One case does go through the real target, since
+purely for time: the target's missing-import preflight imports every third-party
+package in `PYTHON_TEST_IMPORTS` (in a single Python process), and paying that
+on every case adds needless overhead. One case does go through the real target, since
 what the macro leaves in `$failed` matters only if the caller turns it into a
 non-zero exit.
 
@@ -538,8 +538,8 @@ class CoverageStrictTest(unittest.TestCase):
     seconds for nothing.
     """
 
-    #: Emptying it skips the target's missing-import preflight, which starts one
-    #: interpreter per entry -- pure cost here, since the sweep runs no tests.
+    #: Emptying it skips the target's missing-import preflight, which runs a
+    #: Python process to import every listed package -- pure cost here.
     NO_PREFLIGHT = "PYTHON_TEST_IMPORTS="
 
     def _coverage(self, strict):
@@ -1009,10 +1009,12 @@ class GcloudStandInTest(unittest.TestCase):
 #: make hands each recipe line to `sh -c` as one argument, so a line longer
 #: than this never starts.
 EXEC_ARGUMENT_LIMIT = 32 * 4096
-#: How close to that limit a recipe line may come. The sweep writes the file
-#: list out more than once and grows with every test file, so the margin is a
-#: few hundred files' warning rather than none.
-RECIPE_LINE_BUDGET = 120_000
+#: Ceiling on any default sweep recipe line. Default runs expand
+#: PYTHON_TEST_GLOBS in the shell rather than interpolating PYTHON_TEST_FILES,
+#: so recipe lines stay constant-size (~5 KiB); 16 KiB leaves headroom for the
+#: shell wrapper while catching any regression that puts the expanded file list
+#: back into `sh -c`.
+RECIPE_LINE_BUDGET = 16_384
 
 
 def _logical_recipe_lines(target):
@@ -1044,15 +1046,156 @@ class RecipeLengthTest(unittest.TestCase):
 
     def test_every_sweep_recipe_line_stays_under_the_budget(self):
         self.assertLess(RECIPE_LINE_BUDGET, EXEC_ARGUMENT_LIMIT)
-        for target in ("test-python", "coverage"):
+        for target in ("test-python", "coverage", "python-test-durations-compare"):
             longest = max(len(line.encode()) for line in _logical_recipe_lines(target))
             with self.subTest(target=target):
                 self.assertLess(
                     longest,
                     RECIPE_LINE_BUDGET,
                     f"a `make {target}` recipe line is {longest} bytes; Linux refuses one argument over "
-                    f"{EXEC_ARGUMENT_LIMIT}, so write the file list out fewer times in sweep_python_test_files",
+                    f"{EXEC_ARGUMENT_LIMIT}, so keep the expanded file list out of the recipe line",
                 )
+
+    def test_sweep_invokes_the_shard_script_once_and_dry_run_invokes_it_never(self):
+        with tempfile.TemporaryDirectory() as out, fixture_files() as (green, _):
+            calls_log = pathlib.Path(out, "calls")
+            stub = pathlib.Path(out, "shards.py")
+            real = REPO_ROOT / "scripts" / "python_test_shards.py"
+            stub.write_text(
+                "import os, sys\n"
+                f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                f"os.execv(sys.executable, [sys.executable, {str(real)!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            for target in ("test-python", "coverage"):
+                dry = _run_make(["-n", target, f"PYTHON_TEST_SHARDS_SCRIPT={stub}"])
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                self.assertFalse(calls_log.exists(), f"{target}: {calls_log.read_text() if calls_log.exists() else ''}")
+            live = _with_wrapper(
+                PROBE_MAKEFILE,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1", f"PYTHON_TEST_SHARDS_SCRIPT={stub}"],
+            )
+            self.assertEqual(live.returncode, 0, live.stdout + live.stderr)
+            self.assertEqual(_failed(live.stdout), "")
+            self.assertEqual(len(calls_log.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_shard_script_failure_falls_back_to_bad_word_and_discards_partial_output(self):
+        with tempfile.TemporaryDirectory() as out, fixture_files() as (green, _):
+            stub = pathlib.Path(out, "shards_fail.py")
+            stub.write_text(f"import sys\nprint({green!r}, flush=True)\nsys.exit(2)\n", encoding="utf-8")
+            done = _with_wrapper(
+                ORDER_PROBE_MAKEFILE,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1", f"PYTHON_TEST_SHARDS_SCRIPT={stub}"],
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(_failed(done.stdout), SHARD_BAD)
+            self.assertNotIn(f"==> {green}", done.stdout)
+
+    def test_shard_script_empty_stdout_fails_the_sweep(self):
+        with tempfile.TemporaryDirectory() as out, fixture_files() as (green, _):
+            stub = pathlib.Path(out, "shards_empty.py")
+            stub.write_text("pass\n", encoding="utf-8")
+            done = _with_wrapper(
+                PROBE_MAKEFILE,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1", f"PYTHON_TEST_SHARDS_SCRIPT={stub}"],
+            )
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("could not write the shard's file list", done.stdout)
+
+    def test_report_list_rejects_unlisted_shard_entry_even_with_duplicates(self):
+        with tempfile.TemporaryDirectory() as out, fixture_files() as (green, red):
+            # `all.list` has two copies of `green`; `shard.list` returns `green` and
+            # unlisted `red` (same line count, 2 == 2), so only true set inclusion fails.
+            stub = pathlib.Path(out, "shards_extra.py")
+            stub.write_text(f"print({green!r})\nprint({red!r})\n", encoding="utf-8")
+            done = _with_wrapper(
+                PROBE_MAKEFILE,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green} {green}", "PYTHON_TEST_JOBS=1", f"PYTHON_TEST_SHARDS_SCRIPT={stub}"],
+            )
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("could not build the shard's report list", done.stdout)
+
+    def test_default_glob_emission_matches_python_test_files(self):
+        emit = (
+            "include Makefile\n"
+            "emit:\n"
+            "\t@{ $(python_test_emit_files); }\n"
+        )
+        emitted = _with_wrapper(emit, "emit", [])
+        self.assertEqual(emitted.returncode, 0, emitted.stderr)
+        listed, _ = _order_lists()
+        self.assertEqual(emitted.stdout.splitlines(), listed)
+
+    def test_wrapper_reassignment_of_python_test_files_is_honored(self):
+        with fixture_files() as (green, red):
+            # Reverse order (`red green`) so unsorted list order is also exercised.
+            wrapper = (
+                "include Makefile\n"
+                f"PYTHON_TEST_FILES := {red} {green}\n"
+                "sweep-probe:\n"
+                f'\t@$(call sweep_python_test_files,true); echo "{FAILED_MARKER}[$$failed]"\n'
+            )
+            done = _with_wrapper(wrapper, "sweep-probe", ["PYTHON_TEST_JOBS=1"])
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(_failed(done.stdout), "")
+            headers = [ln[len("==> ") :] for ln in done.stdout.splitlines() if ln.startswith("==> ")]
+            self.assertEqual(headers, [red, green])
+
+
+class ImportPreflightTest(unittest.TestCase):
+    """`python_test_probe_imports` checks PYTHON_TEST_IMPORTS in one process."""
+
+    def test_missing_noisy_and_system_exit_imports(self):
+        with tempfile.TemporaryDirectory() as mods, fixture_files() as (green, _):
+            pathlib.Path(mods, "probe_noisy.py").write_text(
+                "import sys\nprint('PROBE_NOISE_OUT')\nprint('PROBE_NOISE_ERR', file=sys.stderr)\n",
+                encoding="utf-8",
+            )
+            pathlib.Path(mods, "probe_exit0.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            pathlib.Path(mods, "probe_exit_none.py").write_text("import sys\nsys.exit()\n", encoding="utf-8")
+            pathlib.Path(mods, "probe_exit1.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+            done = run_make(
+                [
+                    "test-python",
+                    f"PYTHON_TEST_FILES={green} {MISSING_FILE}",
+                    "PYTHON_TEST_IMPORTS=sys probe_noisy probe_exit0 probe_exit_none probe_exit1 probe_absent_mod",
+                    "PYTHON_TEST_JOBS=1",
+                ],
+                timeout=SWEEP_TIMEOUT_SECONDS,
+                extra_env={"PYTHONPATH": mods},
+            )
+            self.assertNotEqual(done.returncode, 0)
+            self.assertNotIn("PROBE_NOISE", done.stdout + done.stderr)
+            self.assertIn(
+                "Warning: missing third-party imports: probe_exit1 probe_absent_mod\n",
+                done.stdout,
+            )
+            self.assertIn(
+                "Missing third-party imports: probe_exit1 probe_absent_mod -- run: make test-python-deps",
+                done.stdout,
+            )
+
+    def test_abnormal_probe_exit_warns_instead_of_silent_empty(self):
+        with tempfile.TemporaryDirectory() as mods, fixture_files() as (green, _):
+            pathlib.Path(mods, "probe_crash.py").write_text("import os\nos._exit(1)\n", encoding="utf-8")
+            done = run_make(
+                [
+                    "test-python",
+                    f"PYTHON_TEST_FILES={green} {MISSING_FILE}",
+                    "PYTHON_TEST_IMPORTS=probe_crash",
+                    "PYTHON_TEST_JOBS=1",
+                ],
+                timeout=SWEEP_TIMEOUT_SECONDS,
+                extra_env={"PYTHONPATH": mods},
+            )
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("Warning: import preflight exited abnormally (status 1)", done.stdout)
+            self.assertIn("Import preflight exited abnormally (status 1) -- run: make test-python-deps", done.stdout)
 
 
 if __name__ == "__main__":
