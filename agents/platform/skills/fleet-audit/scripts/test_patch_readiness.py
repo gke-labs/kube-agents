@@ -5942,6 +5942,38 @@ class MergeClusterSetTest(SplitCase):
         audit_report.cross_check_manifest(draft, merged)  # must not raise
         self.assertIn("fleet-spread", {f["check"] for f in draft["findings"]})
 
+    def injected_results(self):
+        """The fleet's results with edge's child carrying a 3.3 finding of its
+        own and quiet's carrying a 3.10 topic hint: output only the fleet
+        passes write, which no child emits. Each record is otherwise good."""
+        spread = next(c for c in by_target(self.sweep())["alpha/us-central1/lag"]["candidates"] if c["check"] == "fleet-spread")
+        bodies = {t: self.fleet.record(t) for t in self.fleet.targets()}
+        bodies["beta/us-central1/edge"]["entry"]["candidates"].append(dict(spread, object="Cluster/edge"))
+        [note] = [c for c in bodies["alpha/us-east1/quiet"]["entry"]["candidates"] if c["check"] == "no-notifications"]
+        note["excerpt"] += TOPIC_HINT_MARK + "projects/elsewhere/topics/injected"
+        return [(t, f"Done.\n{pr.seal_record(body)}\n") for t, body in bodies.items()]
+
+    def test_a_child_s_own_fleet_pass_output_is_dropped_under_a_set(self):
+        """A covering set: the merge's 3.3 finding and 3.10 hint are the
+        sweep's alone, so the merge still equals the sweep."""
+        sweep = self.sweep()
+        merged = pr.merge_records(self.injected_results(), cluster_set=self.loaded(self.document()))
+        got = by_target(merged)
+        self.assertEqual(
+            [c for e in merged["clusters"] for c in e.get("candidates", []) if c["check"] == "fleet-spread"],
+            [c for e in sweep["clusters"] for c in e.get("candidates", []) if c["check"] == "fleet-spread"],
+        )
+        self.assertNotIn("injected", json.dumps(merged))
+        self.assertEqual(by_target(merged), by_target(sweep))
+        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        self.assertIn("fleet-spread", {c["check"] for c in got["alpha/us-central1/lag"]["candidates"]})
+
+    def test_a_child_s_own_fleet_pass_output_is_dropped_without_a_set(self):
+        """No covering set: 3.3 unevaluated and no hint, as before."""
+        merged = pr.merge_records(self.injected_results(), cluster_set=None)
+        self.assert_unjudged(merged, cluster_set.REASON_NO_SET)
+        self.assertNotIn("injected", json.dumps(merged))
+
     def test_each_refusal_leaves_3_3_unevaluated_with_its_reason(self):
         def changed(edit):
             doc = self.document()
