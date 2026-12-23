@@ -37,7 +37,7 @@ const (
 	kubeProxyTLSSecretSuffix           = "-kube-proxy-tls"           // #nosec G101 -- Secret name suffix, not a credential
 	credentialProxyControlSecretSuffix = "-credential-proxy-control" // #nosec G101 -- Secret name suffix, not a credential
 	profileIdentitiesSecretSuffix      = "-profile-identities"
-	reportSeedGrantSecretSuffix        = "-report-seed-grant"
+	reportSeedGrantSecretSuffix        = "-report-seed-grant" // #nosec G101 -- Secret name suffix, not a credential
 
 	// BusRunSecretInfix is between the agent's name and the run in the name
 	// of the Secret that the operator writes for a bus migration run:
