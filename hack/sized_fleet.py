@@ -433,10 +433,14 @@ def shielded() -> None:
 
 def cmd_run(args: argparse.Namespace) -> int:
     # A transport that is neither door is refused before the host is touched, not at the soak window.
-    operations.agent_transport()
+    transport = operations.agent_transport()
     kube.gcloud("container", "clusters", "get-credentials", args.host_cluster, f"--location={args.host_location}",
                 project=args.project)
     check_host(args)
+    if args.eval_cases:
+        # Nor is an install without the inject door's token: its eval cases would all fail at the soak window.
+        operations.preflight_transport(kube.context_name(args.project, args.host_location, args.host_cluster),
+                                       args.namespace, transport)
     with host_lease(args):
         if not args.down:
             interruptible()
@@ -538,8 +542,8 @@ def run_evals(args: argparse.Namespace, host_context: str, out: Path) -> dict:
         relay.start()
     try:
         env = {**os.environ,
-               **operations.worker_env(operations.agent_env(host_context, args.namespace,
-                                                            relay.port if relay else 0, transport)),
+               **operations.worker_envs(operations.agent_env(host_context, args.namespace,
+                                                             relay.port if relay else 0, transport), 1)[0],
                "PROJECT_ID": args.project, "GCP_PROJECT_ID": args.project, "CLUSTER_NAME": args.host_cluster,
                "AGENT_SERVICE_NAME": AGENT_SERVICE, "BENCH_TF_ROOT": "./tf",
                "JUDGE_PROVIDER": os.environ.get("JUDGE_PROVIDER", JUDGE_PROVIDER),

@@ -314,14 +314,31 @@ def test_a_transport_that_is_neither_door_is_refused():
 
 
 def test_each_inject_prompt_process_gets_a_port_of_its_own(monkeypatch):
-    ports = iter([40001, 40002])
+    # Back-to-back probes can return a port twice; the repeat is skipped, not handed out again.
+    ports = iter([40001, 40001, 40002, 40001, 40003])
     monkeypatch.setattr(operations, "free_port", lambda: next(ports))
     env = {"AGENT_TRANSPORT": "inject", "AGENT_INJECT_TOKEN": "t"}
-    first, second = operations.worker_env(env), operations.worker_env(env)
-    assert (first["AGENT_INJECT_LOCAL_PORT"], second["AGENT_INJECT_LOCAL_PORT"]) == ("40001", "40002")
+    workers = operations.worker_envs(env, 3)
+    assert [worker["AGENT_INJECT_LOCAL_PORT"] for worker in workers] == ["40001", "40002", "40003"]
     assert "AGENT_INJECT_LOCAL_PORT" not in env
     api = {"AGENT_TRANSPORT": "api", "AGENT_URL": "http://127.0.0.1:1"}
-    assert operations.worker_env(api) is api
+    assert all(worker is api for worker in operations.worker_envs(api, 2))
+
+
+def test_too_few_distinct_ports_is_an_error_not_a_shared_port(monkeypatch):
+    monkeypatch.setattr(operations, "free_port", lambda: 40001)
+    with pytest.raises(kube.CommandError, match="distinct free local ports"):
+        operations.worker_envs({"AGENT_TRANSPORT": "inject"}, 2)
+
+
+def test_the_preflight_reads_the_inject_token_once_and_skips_the_api_door(monkeypatch):
+    reads = []
+    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "")
+    with pytest.raises(kube.CommandError, match="A2A_INJECT_BACKEND=true"):
+        operations.preflight_transport("ctx", "ns", "inject")
+    assert len(reads) == 1
+    operations.preflight_transport("ctx", "ns", "api")
+    assert len(reads) == 1
 
 
 def test_an_inject_record_keeps_its_own_key_and_an_api_one_the_old_key():
@@ -379,9 +396,9 @@ def test_pending_keys_follow_the_install_build(monkeypatch, tmp_path):
     specs = [s for s in plan.matrix() if s.factor == "base" and s.operation.name == "fan_out"]
     assert [s.run for s in run.pending(specs)] == [2, 3]
     # The same build on the other door is a measurement of its own (#10235).
-    run.transport = "api"
+    run._transport = "api"
     assert [s.run for s in run.pending(specs)] == [1, 2, 3]
-    run.transport = "inject"
+    run._transport = "inject"
     run.install.image = lambda: "ghcr.io/x/platform-agent:fffffffffffffffffffffffffffffffffffffff0"
     assert [s.run for s in run.pending(specs)] == [1, 2, 3]
 
@@ -1048,6 +1065,7 @@ def test_a_level_that_cannot_be_applied_stops_the_run(monkeypatch, tmp_path):
     monkeypatch.setattr(run, "pending", lambda specs: specs)
     monkeypatch.setattr(runner.operations.Relay, "start", lambda self: None)
     monkeypatch.setattr(runner.operations.Relay, "stop", lambda self: None)
+    monkeypatch.setattr(runner.operations, "preflight_transport", lambda *a: None)
     assert run.run([s for s in plan.matrix() if s.factor == "clusters"], force=False) is False
     # The 8-cluster level, which would delete the clusters the 16-cluster level holds, never starts.
     assert applied == [16]
@@ -1076,6 +1094,7 @@ def test_the_relay_runs_only_for_the_api_door(monkeypatch, tmp_path, transport, 
         def stop(self):
             seen.append("stop")
     monkeypatch.setattr(runner.operations, "Relay", FakeRelay)
+    monkeypatch.setattr(runner.operations, "preflight_transport", lambda *a: None)
     monkeypatch.setattr(run, "apply_level", lambda factor, level: (_ for _ in ()).throw(kube.CommandError("stop")))
     monkeypatch.setattr(run, "backfill_peaks", lambda *a, **k: None)
     monkeypatch.setattr(run, "pending", lambda specs: specs)
@@ -1083,10 +1102,33 @@ def test_the_relay_runs_only_for_the_api_door(monkeypatch, tmp_path, transport, 
     assert seen == (["made", "start", "stop"] if relayed else [])
 
 
-def test_a_bad_transport_stops_the_runner_before_it_starts(monkeypatch, tmp_path):
+def test_a_bad_transport_stops_a_run_but_not_a_teardown_or_reclassify(monkeypatch, tmp_path):
     monkeypatch.setenv("SCALE_AGENT_TRANSPORT", "console")
+    plan = load_plan(PHASE3, environ=ENV)
+    run = runner.Runner(plan, tmp_path / "data.json")
+    assert run.reclassify() == 0
+    applied = []
+    monkeypatch.setattr(run, "apply_level", lambda factor, level: applied.append(level))
+    monkeypatch.setattr(run, "backfill_peaks", lambda *a, **k: None)
+    monkeypatch.setattr(run, "pending", lambda specs: specs)
     with pytest.raises(ValueError, match="SCALE_AGENT_TRANSPORT"):
-        runner.Runner(load_plan(PHASE3, environ=ENV), tmp_path / "data.json")
+        run.run(plan.matrix(), force=False)
+    assert applied == []
+
+
+def test_a_run_without_the_inject_token_stops_before_any_level(monkeypatch, tmp_path):
+    monkeypatch.delenv("SCALE_AGENT_TRANSPORT", raising=False)
+    plan = load_plan(PHASE3, environ=ENV)
+    run = runner.Runner(plan, tmp_path / "data.json")
+    reads, applied = [], []
+    monkeypatch.setattr(runner.operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "")
+    monkeypatch.setattr(run, "apply_level", lambda factor, level: applied.append(level))
+    monkeypatch.setattr(run, "backfill_peaks", lambda *a, **k: None)
+    monkeypatch.setattr(run, "pending", lambda specs: specs)
+    assert any(spec.operation.kind == "prompt" for spec in plan.matrix())
+    with pytest.raises(kube.CommandError, match="A2A_INJECT_BACKEND=true"):
+        run.run(plan.matrix(), force=False)
+    assert len(reads) == 1 and applied == []
 
 
 def test_remonitor_replaces_only_the_monitoring_metrics(monkeypatch, tmp_path):

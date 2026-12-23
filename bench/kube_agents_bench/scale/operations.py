@@ -57,6 +57,8 @@ INFRA_FAILURE_MARKER = "KUBE_AGENTS_INFRA_FAILURE"
 # them cleared on the `api` transport.
 INJECT_ENV = ("AGENT_INJECT_TOKEN", "AGENT_INJECT_URL", "AGENT_INJECT_SERVICE")
 INJECT_PORT_ENV = "AGENT_INJECT_LOCAL_PORT"
+# How many probes per prompt process worker_envs makes before giving up on distinct ports.
+MAX_PORT_PROBES_PER_WORKER = 20
 # The agent API door's switches, cleared on the inject transport.
 API_ENV = ("AGENT_URL", "PLATFORM_AGENT_TOKEN")
 TRANSPORT_ENV = "AGENT_TRANSPORT"
@@ -203,6 +205,16 @@ def free_port() -> int:
     with socket.socket() as probe:
         probe.bind((LOCALHOST, 0))
         return int(probe.getsockname()[1])
+
+
+def preflight_transport(context: str, namespace: str, transport: str) -> None:
+    """Fail now, with :func:`agent_env`'s reason, when the inject door's token cannot be read.
+
+    The same run-time read every prompt makes; a run calls it once at its start so a missing
+    token stops it before hours of runs that would each fail. The api door needs no check here.
+    """
+    if transport == INJECT_TRANSPORT:
+        agent_env(context, namespace, transport=transport)
 
 
 def agent_env(context: str, namespace: str, local_port: int = 0, transport: str = INJECT_TRANSPORT) -> dict[str, str]:
@@ -368,12 +380,25 @@ def fold_answer(outcome: OperationResult, answer: dict[str, Any]) -> None:
         outcome.errors.extend(errors)
 
 
-def worker_env(env: dict[str, str]) -> dict[str, str]:
-    """One prompt process's environment: on the inject door, a local port of its own for its
-    port-forward, since the harness refuses a listener on its port that it did not spawn."""
+def worker_envs(env: dict[str, str], count: int) -> list[dict[str, str]]:
+    """Each prompt process's environment: on the inject door, a local port of its own for its
+    port-forward, since the harness refuses a listener on its port that it did not spawn.
+
+    Probes run back to back can hand the same free port out twice, so probing continues until
+    ``count`` distinct ports are in hand.
+    """
     if env.get(TRANSPORT_ENV) != INJECT_TRANSPORT:
-        return env
-    return {**env, INJECT_PORT_ENV: str(free_port())}
+        return [env] * count
+    ports: list[int] = []
+    for _ in range(count * MAX_PORT_PROBES_PER_WORKER):
+        if len(ports) == count:
+            break
+        port = free_port()
+        if port not in ports:
+            ports.append(port)
+    if len(ports) < count:
+        raise kube.CommandError(f"found {len(ports)} distinct free local ports for {count} prompt processes")
+    return [{**env, INJECT_PORT_ENV: str(port)} for port in ports]
 
 
 def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, first_cluster: str) -> OperationResult:
@@ -391,7 +416,8 @@ def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, firs
     deadline = time.monotonic() + (operation.timeout_seconds or NO_DEADLINE_SECONDS)
     pool = multiprocessing.get_context(SPAWN).Pool(processes=len(prompts))
     try:
-        pending = [pool.apply_async(_prompt_worker, (text, worker_env(env))) for text in prompts]
+        pending = [pool.apply_async(_prompt_worker, (text, worker))
+                   for text, worker in zip(prompts, worker_envs(env, len(prompts)))]
         for job in pending:
             remaining = max(0.0, deadline - time.monotonic())
             try:

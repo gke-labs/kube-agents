@@ -430,6 +430,39 @@ class DefaultCommitTest(unittest.TestCase):
         self.assertEqual(available[hl.default_commit_index(records, available)], "a" * 40)
 
 
+class TransportSelectionTest(unittest.TestCase):
+    """One build measured on both doors (#10235): the api and inject points are never fitted together."""
+
+    def both_doors(self) -> tuple[hl.Record, ...]:
+        api = clusters_line(base=100.0, at_eight=160.0)
+        inject = parse(
+            record(metrics=((RUN_METRIC, None, 300.0),), transport="inject"),
+            record("clusters", 8, metrics=((RUN_METRIC, None, 900.0),),
+                   totals={"clusters": 8, "nodes": 16}, transport="inject"),
+        )
+        return api + inject
+
+    def test_each_door_is_its_own_choice_and_its_own_fit(self):
+        records = self.both_doors()
+        commit = "a" * 40
+
+        self.assertEqual(hl.modes(records, commit), ["next", "next|inject"])
+        api = hl.select(records, commit, "next")
+        inject = hl.select(records, commit, "next|inject")
+        self.assertEqual({item.transport for item in api}, {"api"})
+        self.assertEqual({item.transport for item in inject}, {"inject"})
+        self.assertEqual(len(api) + len(inject), len(records))
+        self.assertAlmostEqual(hl.predict(api, RUN_METRIC, None, hl.base_fleet(api)).value, 100.0)
+        self.assertAlmostEqual(hl.predict(inject, RUN_METRIC, None, hl.base_fleet(inject)).value, 300.0)
+
+    def test_a_record_without_a_transport_is_api_and_inject_is_the_default_choice(self):
+        records = self.both_doors()
+        self.assertEqual(parse(record())[0].transport, "api")
+        available = hl.modes(records, "a" * 40)
+        self.assertEqual(available[hl.default_mode_index(available)], "next|inject")
+        self.assertEqual(hl.default_mode_index(["fast", "next"]), 1)
+
+
 class PredictionTest(unittest.TestCase):
     def fleet(self, records, **inputs: float) -> dict[str, float]:
         return {**hl.base_fleet(records), **inputs}

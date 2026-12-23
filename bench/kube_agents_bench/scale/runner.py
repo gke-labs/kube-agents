@@ -221,14 +221,22 @@ class Runner:
         self.churner: fixtures.Churner | None = None
         # What the latest watcher check found; replaced at each check, so a record carries only its own.
         self.watch_errors: list[str] = []
-        # The door the prompts take (SCALE_AGENT_TRANSPORT, inject unset), read once so every record
-        # of a run names the same one; the relay serves the legacy api door alone.
-        self.transport = operations.agent_transport()
+        # The door the prompts take: see the transport property. The relay serves the legacy api door alone.
+        self._transport: str | None = None
         self.relay_port = 0
         # The fleet values of the level applied last, so a level that keeps them skips the settle.
         self.applied_fleet: dict[str, float] | None = None
         # The latest trigger_soak's operation and start, until every job it started has finished.
         self.triggered: tuple[Operation, str] | None = None
+
+    @property
+    def transport(self) -> str:
+        """The door the prompts take (SCALE_AGENT_TRANSPORT, inject unset), read once so every record
+        of a run names the same one. Read on first use, so a bad value stops only the commands that
+        run prompts, not a teardown or a reclassify."""
+        if self._transport is None:
+            self._transport = operations.agent_transport()
+        return self._transport
 
     # --- the fleet ----------------------------------------------------------------------------
 
@@ -657,7 +665,8 @@ class Runner:
             metrics.append(records.Metric(name, value))
         # tokens_* (from LiteLLM) count every model call in the window, background jobs included, and
         # their input counts the whole prompt; run_tokens_* (from the harness) count the sessions this
-        # run's prompts opened, and their input is the non-cached part alone.
+        # run's prompts opened: on the api door their input is the non-cached part alone; on the inject
+        # door it includes the cached reads, and no cached split comes back.
         for name, value in outcome.tokens.items():
             metrics.append(records.Metric(f"run_{name}", value))
         errors += outcome.errors + before.errors + after.errors
@@ -719,6 +728,10 @@ class Runner:
         pending = specs if force else self.pending(specs)
         todo = pending[:limit] if limit else pending
         LOG.info("%s runs to do (%s pending of %s)", len(todo), len(pending), len(specs))
+        if any(spec.operation.kind == "prompt" for spec in todo):
+            # Once, before any level is applied: without the door's token every prompt run would fail
+            # on its own, hours apart.
+            operations.preflight_transport(self.install.context, self.install.namespace, self.transport)
         awaiting: list[tuple[float, records.Record]] = []
         stopped = False
         relay = operations.Relay(self.install.context, self.install.namespace) \

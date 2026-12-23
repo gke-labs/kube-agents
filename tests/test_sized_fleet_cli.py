@@ -407,6 +407,28 @@ class EvalTransportTest(unittest.TestCase):
                 cli.cmd_run(args(host_cluster="h", host_location="z", namespace="ns", down=False))
         gcloud.assert_not_called()
 
+    def test_a_run_with_eval_cases_stops_before_the_lease_without_the_inject_token(self):
+        reads = []
+        with mock.patch.dict(cli.os.environ, {"SCALE_AGENT_TRANSPORT": "inject"}), \
+                mock.patch.object(cli.kube, "gcloud"), mock.patch.object(cli, "check_host"), \
+                mock.patch.object(cli.operations.kube, "kubectl", side_effect=lambda *a, **k: reads.append(a) or ""), \
+                mock.patch.object(cli, "host_lease") as lease:
+            with self.assertRaisesRegex(cli.kube.CommandError, "A2A_INJECT_BACKEND=true"):
+                cli.cmd_run(args(host_cluster="h", host_location="z", namespace="ns", down=False,
+                                 eval_cases="cases.txt"))
+        self.assertEqual(len(reads), 1)
+        lease.assert_not_called()
+
+    def test_a_run_without_eval_cases_does_not_read_the_token(self):
+        with mock.patch.dict(cli.os.environ, {"SCALE_AGENT_TRANSPORT": "inject"}), \
+                mock.patch.object(cli.kube, "gcloud"), mock.patch.object(cli, "check_host"), \
+                mock.patch.object(cli.operations, "preflight_transport") as preflight, \
+                mock.patch.object(cli, "host_lease"), mock.patch.object(cli, "run_once", return_value=(0, None)), \
+                mock.patch.object(cli, "interruptible"), mock.patch.object(cli, "shielded"):
+            self.assertEqual(cli.cmd_run(args(host_cluster="h", host_location="z", namespace="ns", down=False,
+                                              eval_cases=None)), 0)
+        preflight.assert_not_called()
+
 
 class NightlyTransportTest(unittest.TestCase):
     """hack/ci-scale-nightly.sh: inject by default, api on the comparison night, nothing else."""
