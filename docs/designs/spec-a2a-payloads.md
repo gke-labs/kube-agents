@@ -1018,7 +1018,9 @@ unchanged, and a worker that predates the part ignores it.
   `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
   absent means one. A gateway offers at most 16 (`lib.DelegateRoundsCeiling`), and a reader takes up
   to 64 (`lib.DelegateRoundsReadCeiling`). The gateway holds the setting to
-  one until a later change lifts it (the worker already takes later rounds), so no list carries it yet.
+  one until a later change lifts it (the worker already takes later rounds), so only a script run's
+  list carries it: the rounds its scope sweep needs at the script width, recorded when the run is
+  published ("Scope clusters sweep", below).
 - `scriptChildren` says the gateway takes a script child from this task (#8282). Only a script
   run's list carries it, set true. There each target lists `scripts`, the names from its card's
   `scripts` that a script child to it passes the delegation's checks with, so a profile whose
@@ -1138,20 +1140,6 @@ at 32 KiB, `args` a JSON object when set) and receives `lib.SessionToolResponse`
 authorize against gateway session state without adding an MCP server process or JSON-RPC layer;
 use MCP only when integrating an external MCP server.
 
-**Scope clusters sweep.** A script run's parent, the only one that may take more than one
-delegation round, can carry the clusters it sweeps beside its page:
-`{"scopeClustersSweep": {"count", "offset", "clusters": [{"project", "location", "cluster"}, …], "truncated", "notListed", "unknown"?}}`.
-`clusters` is a window of at most 1,024 of the clusters its scope accepts, by the page's own checks
-and in the page's order, starting at `offset` and wrapping, so the page is its first entries when
-`offset` is 0. `count` is every accepted cluster (a lower bound when `unknown`), and `notListed` is
-how many the window leaves out (at least `count` less the window when `unknown`), with `truncated`
-set whenever any is left out, so a reader reports them rather than dropping them. The part is
-capped at 256 KiB, which fits a full window of the longest cluster targets the wire admits
-(231 bytes each), so the window keeps a constant width as it moves from run to run. The
-`delegateTargets` part's `leftOut` counts the clusters a run won't reach (`{"count", "clusters"?}`,
-at most 32 named). A reader that predates either skips the part and ignores the field, and its run
-sweeps the page in one round.
-
 **Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
 gate: a card that says it delegates, no `via`, a route set) carries
 `{"scopeClusters": {"count", "clusters": [{"project", "location", "cluster"}, …], "truncated", "cursor", "unknown"?, "unlistedProjects"?, "unlistedCount"?, "oldestListing"?, "parentScoped"?, "unbounded"?}}`:
@@ -1213,8 +1201,9 @@ can't be read, gets an empty page with a known `count` of 0.
   (`lib.ScopeClustersOf`), and a worker that predates the part ignores it too: it reads text parts
   and its own data keys only.
 
-**Scope clusters sweep.** A script run's parent, which a later change lets take enough delegation rounds
-to cover its scope, can carry the clusters it sweeps beside its page:
+**Scope clusters sweep.** A script run's parent, the one parent the gateway lets take more than one
+delegation round (enough rounds of the script width to cover its scope, under
+`A2A_SCRIPT_DELEGATION_ROUNDS_MAX`), carries the clusters it sweeps beside its page:
 `{"scopeClustersSweep": {"count", "offset", "clusters": [{"project", "location", "cluster"}, …], "truncated", "notListed", "unknown"?}}`.
 `clusters` is a window of at most 1,024 of the clusters its scope accepts, by the page's own checks
 and in the page's order, starting at `offset` and wrapping, so the page is its first entries when
