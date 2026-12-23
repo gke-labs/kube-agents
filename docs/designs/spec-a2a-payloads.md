@@ -948,7 +948,7 @@ Every request the gateway handles for a task uses a round, minted or refused, ex
 has used its rounds (`roundsMax`, one by default) is refused with the next round, which is `2` today: the
 earlier request's children, if it minted any, are still the task's to wait for, and a waiting parent keeps
 waiting on them. The gateway mints nothing for that request, records nothing, and posts nothing to the room.
-With rounds left (`roundsMax` above one, which this gateway doesn't take yet), a task's next request waits
+With rounds left (`roundsMax` above one, which only a script run's parent takes), a task's next request waits
 for its current round to settle: every child ended and no child still running (a batch child that asked is
 cancelled, and counts until that lands), every end sent to the task, and for a single child, the task
 holding the conversation again. A request before that is refused as busy (`delegation.busy`, #7547): a refusal
@@ -1014,8 +1014,8 @@ unchanged, and a worker that predates the part ignores it.
   more once the release before it reads more; each entry's text has the single shape's 16 KiB cap.
   The `scopeClusters` page's reader still stops at 16 (`lib.ScopeClustersPageMax`), so a release
   that offers more widens that reader first.
-- `roundsMax` is how many `delegate` requests a profile task may make, the gateway's
-  `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
+- `roundsMax` is how many `delegate` requests a profile task may make: a script run's recorded rounds,
+  and for every other profile task the gateway's `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
   absent means one. A gateway offers at most 16 (`lib.DelegateRoundsCeiling`), and a reader takes up
   to 64 (`lib.DelegateRoundsReadCeiling`). The gateway holds the setting to
   one until a later change lifts it (the worker already takes later rounds), so only a script run's

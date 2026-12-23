@@ -256,7 +256,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		return
 	}
 	// refuseRounds refuses a profile parent's request made once the task
-	// has used its delegation rounds (DelegationRoundsMax): every request
+	// has used its delegation rounds (roundsFor(parent)): every request
 	// the gateway handled for it used one, minted or refused. The parent
 	// waits open, so it is told, tagged with the round the request would
 	// have been (lib.DelegationRefusal.Round), which is past the round it
@@ -2003,8 +2003,8 @@ func (g *Gateway) roundSettled(ctx context.Context, rec *SessionRecord, parent T
 }
 
 // mintRound is the round a profile parent's child is minted in, as the child
-// records it (TaskRef.BatchRound): 0 for round one, so a record is what it
-// was before rounds while DelegationRoundsMax is one.
+// records it (TaskRef.BatchRound): 0 for round one, so a round-one record is
+// what it was before rounds.
 func mintRound(parent TaskRef, profileParent bool) int {
 	if !profileParent || parent.DelegationRound <= 1 {
 		return 0

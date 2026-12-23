@@ -794,8 +794,8 @@ type TaskRef struct {
 	Target     string    `json:"target,omitempty"`
 	BatchEnd   *BatchEnd `json:"batchEnd,omitempty"`
 	// BatchRound is, on a profile parent's child (single or batch), the
-	// delegation round whose request minted it, from 1; 0 is read as 1 and
-	// is all a record holds while DelegationRoundsMax is one. Its ends carry
+	// delegation round whose request minted it, from 1; 0 is read as 1, and
+	// is all a record holds outside a script run's later rounds. Its ends carry
 	// it (lib.ChildResult.Round), and batchChildren reads a parent's current
 	// round's children by it.
 	BatchRound int `json:"batchRound,omitempty"`
@@ -811,10 +811,12 @@ type TaskRef struct {
 	// current round; a new round moves Children to EarlierChildren and
 	// clears the rest (startDelegationRound), so every batch path reads one
 	// round. EarlierChildren holds the finished rounds' children, at most
-	// DelegationRoundsMax x widthFor(parent) ids, for the stop walks
-	// (taskChildren). While the cap is one, no record gets either field
-	// past its first request, so a rollback to a gateway before rounds
-	// loses nothing.
+	// roundsFor(parent) x widthFor(parent) ids, for the stop walks
+	// (taskChildren). Only a script run's parent (ScriptRounds) takes more
+	// than one round, so only its record carries either field past its
+	// first request. A gateway before rounds drops both on a rewrite: the
+	// run falls back to one round, and that gateway's stop walk no longer
+	// reaches the earlier rounds' children.
 	DelegationRound int      `json:"delegationRound,omitempty"`
 	EarlierChildren []string `json:"earlierChildren,omitempty"`
 	// WaitClosedRound is, on a profile parent, the latest delegation round
