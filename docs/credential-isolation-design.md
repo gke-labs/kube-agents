@@ -999,7 +999,7 @@ Consequences:
   with the region and project from the argv when they are plain IDs and
   placeholders otherwise. It says how to read the value (`-1` is unlimited, an
   empty value is unconfirmed) and that the read carries no usage. A profile
-  caller's confined call never gets it: task confinement admits no such read.
+  caller's confined call never gets it: the confined run does not add the line.
 - Proxied `kubectl` reads get `--request-timeout=30s` and a 60-second deadline,
   so an unreachable control plane fails in seconds rather than holding a broker
   worker for `kubectl`'s 300-second client default. Commands that are meant to

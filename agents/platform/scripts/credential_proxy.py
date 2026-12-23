@@ -239,7 +239,7 @@ KUBECTL_HOST_HINT_UNNAMED = (
 # the command passing command_policy). The read is the one
 # capacity-obtainability's "A. Quota Verification" and the stockout SOP's
 # Remediation Feasibility Gate give; keep the three in step. Profile callers
-# never get the line: task confinement admits no `alpha services quota` read.
+# never get the line: their confined run (_execute_confined) does not add it.
 GCLOUD_REGION_QUOTA_HINT_WORDS = ("compute", "regions", "describe")
 # The field the describe's output must carry as a list, in `-o json` or the
 # default YAML. Collectors read an exit-0 describe without one as a failed read
@@ -5091,7 +5091,7 @@ REPORT_STORE_KEY_SEGMENT = 4
 # version-control read verbs (report_vcs_read_permits), the sa-role-watch reads
 # (report_sa_role_watch_permits), the upgrade-readiness watch's
 # (report_upgrade_readiness_watch_permits) and the listing-none watch's
-# (report_listing_none_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
+# (report_listing_none_watch_permits): a default-deny allowlist. A report credential (task_credential.TaskClaims.report_only) names no
 # target, so it confines nothing, and on any route that confines by target
 # (/v1/exec, the relays) it would read as a task with no cluster. So it is
 # refused on every route not listed here, by ``report_credential_permits``,
