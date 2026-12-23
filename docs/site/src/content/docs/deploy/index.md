@@ -21,5 +21,6 @@ Pages in this section:
 - [**Fleet and host-cluster sizing**](/deploy/fleet-sizing/) — when the default pod sizes are outgrown, what a fleet-scale install asks of the host GKE cluster on Autopilot and on Standard, and the example values file for the largest tier.
 - [**Autonomy pilot runbook**](/deploy/autonomy-pilot/) — enabling Earned Autonomy and the Autonomy dial for a phased pilot, from `practice` mode to unattended merges in dev and test environments.
 - [**Event watcher tuning and cost**](/deploy/event-watcher-tuning/) — which settings decide how many cluster events become alerts and triage runs, what each one does to noise and to token spend, and a low-cost starter configuration.
+- [**Pre-merge pull request verification**](/deploy/pr-verification/) — running deterministic Decision Memory guards and four-axis risk checks on developer and coding-agent pull requests via CLI, GitHub Action, or MCP.
 
 The forward move lives with the installer: [Upgrading an install](/install/upgrade/) takes an install to a newer release, and the pages here cover what surrounds it.

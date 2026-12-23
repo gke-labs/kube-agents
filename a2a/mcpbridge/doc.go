@@ -55,6 +55,10 @@
 //	GH_TOKEN / GITHUB_TOKEN        GitHub token for inspect_pr; when neither is
 //	                               set the bridge falls back to the github.com
 //	                               entry in ~/.git-credentials, if present
+//	KUBE_AGENTS_VERIFY_SCRIPT      optional path to scripts/kube_agents_verify.py;
+//	                               when set (or when kube-agents-verify is on PATH),
+//	                               enables the offline verify_pr tool without any
+//	                               cluster connection
 //
 // RunCLI is the entry point: it accepts --version, --config and --stream-steps, and otherwise
 // serves MCP over stdio. Callers pass the ClusterAccess implementation

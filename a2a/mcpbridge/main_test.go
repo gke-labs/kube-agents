@@ -30,6 +30,7 @@ func TestMain(m *testing.M) {
 		EnvMCPTokenDeployment,
 		envGHToken,
 		envGitHubToken,
+		envVerifyScript,
 	} {
 		os.Unsetenv(name)
 	}
