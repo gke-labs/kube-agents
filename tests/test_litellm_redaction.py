@@ -918,64 +918,133 @@ class TestCallback(unittest.TestCase):
         self.assertTrue("-" in enc and "_" in enc)
         return sig
 
-    def _extra_call(self, value) -> dict:
-        return {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"},
-                "extra_content": {"google": {"thought_signature": value}}}
+    class _Router:
+        """A LiteLLM router double: each alias names its deployments' models."""
 
-    def test_a_tool_calls_extra_content_thought_signature_is_kept_on_an_assistant_turn(self) -> None:
-        sig = self._signature()
-        data = {"messages": [{"role": "assistant", "content": "", "tool_calls": [self._extra_call(sig)]}]}
-        out = self._run(data)
-        self.assertEqual(out["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"], sig)
+        def __init__(self, aliases):
+            self.aliases = aliases
 
-    def test_the_same_field_on_any_other_role_is_still_redacted(self) -> None:
-        sig = self._signature()
+        def get_model_list(self, model_name=None):
+            return [{"litellm_params": {"model": m}} for m in self.aliases.get(model_name, [])]
+
+    def _route(self, aliases):
+        saved = self.module._router
+        self.module._router = lambda: self._Router(aliases)
+        self.addCleanup(setattr, self.module, "_router", saved)
+
+    def _id_call(self, call_id) -> dict:
+        return {"id": call_id, "type": "function", "function": {"name": "f", "arguments": "{}"}}
+
+    def _id_request(self, call_id, role="assistant", model="gemini-alias") -> dict:
+        message = {"role": role, "content": "" if role == "assistant" else "hi", "tool_calls": [self._id_call(call_id)]}
+        if role == "tool":
+            message["tool_call_id"] = "c1"
+        return {"model": model, "messages": [message]}
+
+    def test_a_signature_carrying_call_id_is_kept_on_an_assistant_turn_bound_for_gemini(self) -> None:
+        self._route({"gemini-alias": ["vertex_ai/gemini-3.5-flash"]})
+        call_id = "call_1041894868008897415__thought__" + self._signature()
+        out = self._run(self._id_request(call_id))
+        self.assertEqual(out["messages"][0]["tool_calls"][0]["id"], call_id)
+
+    def test_the_same_id_on_any_other_role_is_still_redacted(self) -> None:
+        self._route({"gemini-alias": ["vertex_ai/gemini-3.5-flash"]})
         for role in ("user", "tool", "system"):
             with self.subTest(role=role):
-                message = {"role": role, "content": "hi", "tool_calls": [self._extra_call(sig)]}
-                if role == "tool":
-                    message["tool_call_id"] = "c1"
-                out = self._run({"messages": [message]})
-                got = out["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+                out = self._run(self._id_request("call_1__thought__" + self._signature(), role=role))
+                self.assertNotIn(self._KEY_RUN, out["messages"][0]["tool_calls"][0]["id"])
+
+    def test_the_id_is_kept_only_when_every_deployment_of_the_alias_is_gemini(self) -> None:
+        self._route({
+            "gemini-alias": ["vertex_ai/gemini-3.5-flash", "gemini/gemini-3.5-pro"],
+            "claude-alias": ["vertex_ai/claude-sonnet-5"],
+            "mixed-alias": ["vertex_ai/gemini-3.5-flash", "anthropic/claude-sonnet-5"],
+            "garden-alias": ["vertex_ai/publishers/google/models/gemini-3.5-flash"],
+        })
+        call_id = "call_1__thought__" + self._signature()
+        for model, kept in (("gemini-alias", True), ("garden-alias", True), ("claude-alias", False),
+                            ("mixed-alias", False), ("no-such-alias", False), ("", False)):
+            with self.subTest(model=model):
+                got = self._run(self._id_request(call_id, model=model))["messages"][0]["tool_calls"][0]["id"]
+                self.assertEqual(got == call_id, kept)
+                if not kept:
+                    self.assertNotIn(self._KEY_RUN, got)
+
+    def test_without_a_router_the_id_is_redacted(self) -> None:
+        saved = self.module._router
+        self.module._router = lambda: None
+        self.addCleanup(setattr, self.module, "_router", saved)
+        out = self._run(self._id_request("call_1__thought__" + self._signature()))
+        self.assertNotIn(self._KEY_RUN, out["messages"][0]["tool_calls"][0]["id"])
+
+    def test_the_alias_is_resolved_only_for_a_request_carrying_such_an_id(self) -> None:
+        asked = []
+
+        class Router:
+            def get_model_list(self, model_name=None):
+                asked.append(model_name)
+                return [{"litellm_params": {"model": "vertex_ai/gemini-3.5-flash"}}]
+
+        saved = self.module._router
+        self.module._router = lambda: Router()
+        self.addCleanup(setattr, self.module, "_router", saved)
+        self._run({"model": "gemini-alias", "messages": [{"role": "assistant", "content": "", "tool_calls": [self._id_call("call_1")]}]})
+        self.assertEqual(asked, [])
+        self._run(self._id_request("call_1__thought__" + self._signature()))
+        self.assertEqual(asked, ["gemini-alias"])
+
+    def test_an_id_that_isnt_a_plain_call_id_and_a_signature_is_still_redacted(self) -> None:
+        self._route({"gemini-alias": ["vertex_ai/gemini-3.5-flash"]})
+        sig = self._signature()
+        for name, call_id in (
+            ("no separator", "call_1" + sig),
+            ("two separators", "call_1__thought__" + sig[:120] + "__thought__" + sig[120:]),
+            ("a call id with a space", "call 1__thought__" + sig),
+            ("a call id with a colon", "token:" + self._KEY_RUN + "__thought__" + sig),
+            ("a call id over 64 characters", "c" * 65 + "__thought__" + sig),
+            ("an empty call id", "__thought__" + sig),
+            ("a rest that doesn't decode", "call_1__thought__" + sig + "A"),
+            ("a rest under the floor", "call_1__thought__" + self._KEY_RUN),
+            ("a rest in both alphabets", "call_1__thought__" + sig[:40] + "+" + sig[41:]),
+        ):
+            with self.subTest(name=name):
+                got = self._run(self._id_request(call_id))["messages"][0]["tool_calls"][0]["id"]
                 self.assertNotIn(self._KEY_RUN, got)
 
     def test_other_places_in_the_same_assistant_message_are_still_masked(self) -> None:
+        self._route({"gemini-alias": ["vertex_ai/gemini-3.5-flash"]})
         sig = self._signature()
-        call = self._extra_call(sig)
-        call["extra_content"]["google"]["note"] = sig
-        # Ahead of google, so a carve that took the first object under
-        # extra_content would keep it.
-        call["extra_content"] = {"other": {"thought_signature": sig}, **call["extra_content"]}
+        call = self._id_call("call_1__thought__" + sig)
         call["function"]["arguments"] = json.dumps({"k": sig})
-        data = {"messages": [{"role": "assistant", "content": sig, "tool_calls": [call],
-                              "extra_content": {"google": {"thought_signature": sig}}}]}
+        call["extra_content"] = {"google": {"thought_signature": sig}}
+        data = {"model": "gemini-alias", "messages": [
+            {"role": "assistant", "content": sig, "id": "call_2__thought__" + sig, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1__thought__" + sig, "content": "ok"},
+        ]}
         out = self._run(data)
-        message = out["messages"][0]
+        message, tool = out["messages"]
         got = message["tool_calls"][0]
-        self.assertEqual(got["extra_content"]["google"]["thought_signature"], sig)
+        self.assertEqual(got["id"], "call_1__thought__" + sig)
         for where, value in (
             ("content", message["content"]),
-            ("another key under google", got["extra_content"]["google"]["note"]),
-            ("another key under extra_content", got["extra_content"]["other"]["thought_signature"]),
             ("the arguments", got["function"]["arguments"]),
-            ("extra_content on the message itself", message["extra_content"]["google"]["thought_signature"]),
+            ("extra_content, which LiteLLM doesn't read", got["extra_content"]["google"]["thought_signature"]),
+            ("an id on the message itself", message["id"]),
+            ("the tool result's tool_call_id", tool["tool_call_id"]),
         ):
             with self.subTest(where=where):
                 self.assertNotIn(self._KEY_RUN, value)
 
-    def test_a_value_at_that_path_not_shaped_as_a_signature_is_still_redacted(self) -> None:
-        for name, value, secret in (
-            ("free text", f"token {_OAUTH_TOKEN} on prod-eu-1", _OAUTH_TOKEN),
-            ("a JSON document", json.dumps({"k": self._KEY_RUN, "where": "prod-eu-1"}), self._KEY_RUN),
-            ("base64 with a space in it", self._signature()[:60] + " " + self._signature()[60:], self._KEY_RUN),
-            ("base64 that doesn't decode", self._signature() + "A", self._KEY_RUN),
-            ("padding before the end", self._signature()[:40] + "==" + self._signature()[40:], self._KEY_RUN),
-            ("an object", {"sig": self._KEY_RUN}, self._KEY_RUN),
-        ):
-            with self.subTest(name=name):
-                out = self._run({"messages": [{"role": "assistant", "content": "", "tool_calls": [self._extra_call(value)]}]})
-                got = out["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
-                self.assertNotIn(secret, json.dumps(got))
+    def test_the_gemini_gate_matches_the_thinking_replay_callbacks(self) -> None:
+        spec = importlib.util.spec_from_file_location("kube_agents_thinking_replay_parity", _CHART_FILES / "litellm_thinking_replay_callback.py")
+        replay = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(replay)
+        self.assertEqual(self.module.GEMINI_PROVIDERS, replay.GEMINI_PROVIDERS)
+        self.assertEqual(self.module.GEMINI_MODEL_PREFIX, replay.GEMINI_MODEL_PREFIX)
+        for model in ("vertex_ai/gemini-3.5-flash", "gemini/gemini-3.5-pro", "vertex_ai/claude-sonnet-5",
+                      "vertex_ai/publishers/google/models/gemini-3.5-flash", "openai/gemini-lookalike", "", "gemini-3.5-flash"):
+            with self.subTest(model=model):
+                self.assertEqual(self.module.is_gemini_model(model), replay.is_gemini_model(model))
 
     def test_signature_shape_bounds(self) -> None:
         shaped = self.module._signature_shaped
@@ -1376,6 +1445,32 @@ class TestCallback(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+class TestLiteLLMSignatureSources(unittest.TestCase):
+    """Where the pinned LiteLLM reads a Gemini thought signature back from an
+    OpenAI-shaped request (litellm_core_utils/prompt_templates/factory.py
+    get_thought_signature_from_tool, in v1.108.33): a tool call's
+    provider_specific_fields, then its function's, then the part of its id
+    after `__thought__`. The redaction hook keeps the first (with the message's)
+    and, bound for a Gemini model, the id. A LiteLLM bump fails here until
+    someone re-reads that function and updates the hook's kept paths and this
+    pin together."""
+
+    PINNED = "v1.108.33@sha256:3cb4df70b7ef8029c6b8cbf7421b11b96e4eee9636bb8e49bdf47f4737eef35c"
+
+    def test_the_pin_is_the_release_whose_sources_the_hook_follows(self) -> None:
+        images = json.loads((_REPO_ROOT / "images.json").read_text())
+        entries = [i for i in images.get("images", images) if isinstance(i, dict) and i.get("name") == "litellm"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(
+            entries[0]["tag"], self.PINNED,
+            "LiteLLM moved: re-read get_thought_signature_from_tool in the new release, update "
+            "litellm_redaction_callback.py's kept paths (_carve_assistant_opaque) to match, then this pin",
+        )
+
+    def test_the_hook_names_the_separator_litellm_uses(self) -> None:
+        source = _CALLBACK.read_text()
+        self.assertIn('CALL_ID_SIGNATURE_SEPARATOR = "__thought__"', source)
+
 class TestChartRender(unittest.TestCase):
     @staticmethod
     def _render(values: dict | None = None, extra_args: list[str] | None = None):
