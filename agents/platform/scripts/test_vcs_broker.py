@@ -1382,6 +1382,56 @@ class RepositoryVerbTest(unittest.TestCase):
         )
         self.assertEqual(self.remote_tip("topic"), second)
 
+    def test_publish_reads_the_remote_branch_from_the_ref_with_its_exact_name(self):
+        # `ls-remote` matches on the tail; only the exact ref is the branch.
+        branch = "topic/replicas"
+        git(self.seed, "checkout", "--quiet", "-B", "scratch", "main")
+        self.commit_in(self.seed, "other.txt", "x\n", "another ref")
+        git(self.seed, "push", "--quiet", "origin", f"scratch:refs/heads/foo/refs/heads/{branch}")
+        git(self.seed, "checkout", "--quiet", "main")
+        work, answer = self.clone_locally()
+        git(work, "checkout", "--quiet", "-b", branch)
+        request = {"repository": "local.test/acme/infra", "branch": branch, "target": "main"}
+        # The remote does not hold the branch: a first publish.
+        first = self.commit_in(work, "a.txt", "a\n", "a change")
+        self.broker.publish(
+            {**request, "baseRevision": answer["revision"], "bundleBase64": self.bundle_of(work, branch, answer["revision"])}
+        )
+        self.assertEqual(self.remote_tip(branch), first)
+        # The remote holds the branch: the next publish builds on its head.
+        second = self.commit_in(work, "b.txt", "b\n", "another round")
+        self.broker.publish({**request, "baseRevision": first, "bundleBase64": self.bundle_of(work, branch, first)})
+        self.assertEqual(self.remote_tip(branch), second)
+
+    def test_publish_runs_the_label_step_when_the_branch_read_answers(self):
+        # The second publish runs the label step of `publish` for the branch.
+        branch = "topic/replicas"
+        git(self.seed, "checkout", "--quiet", "-B", "scratch", "main")
+        self.commit_in(self.seed, "other.txt", "x\n", "another ref")
+        git(self.seed, "push", "--quiet", "origin", f"scratch:refs/heads/foo/refs/heads/{branch}")
+        git(self.seed, "checkout", "--quiet", "main")
+        cut = {"on": False}
+
+        def runner(argv, cwd, check=True, config=(), **more):
+            done = git_runner(argv, cwd, check=check, config=config, **more)
+            if cut["on"] and "ls-remote" in argv and argv[-1] == f"refs/heads/{branch}":
+                done.stdout, done.truncated = done.stdout.split("\n", 1)[0] + "\n", True
+            return done
+
+        broker = VcsBroker(self.scratch, git_runner=runner)
+        broker.registry.hosts["local.test"] = self.forge
+        work, answer = self.clone_locally()
+        git(work, "checkout", "--quiet", "-b", branch)
+        request = {"repository": "local.test/acme/infra", "branch": branch, "target": "main", "baseRevision": answer["revision"]}
+        self.commit_in(work, "a.txt", "a\n", "a change")
+        broker.publish({**request, "bundleBase64": self.bundle_of(work, branch, answer["revision"])})
+        second = self.commit_in(work, "b.txt", "b\n", "another round")
+        cut["on"] = True
+        with mock.patch.object(broker, "_drop_practice_label", return_value=[]) as taken_off:
+            broker.publish({**request, "bundleBase64": self.bundle_of(work, branch, answer["revision"])})
+        self.assertEqual(self.remote_tip(branch), second)
+        self.assertEqual([branch], [call.args[1] for call in taken_off.call_args_list])
+
     def test_advance_is_refused_on_a_branch_carrying_no_open_proposal(self):
         """The waiver is for a proposal branch, and the forge is asked whether it is one.
 
