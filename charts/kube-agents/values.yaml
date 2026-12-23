@@ -1683,7 +1683,9 @@ platformAgent:
       # message: platform to the Platform Agent, session to a session pod of the
       # conversation's own. Unset means platform, today's behaviour. session
       # opts in, with the session cap fitted to the bus's TASKS stream
-      # (status.effectiveSessionCap). The Platform Agent stays reachable by
+      # (status.effectiveSessionCap); while TASKS is narrower than maxSessions
+      # needs, the switch waits and the install stays on platform
+      # (SessionCapFitted: SessionRouteRefused). The Platform Agent stays reachable by
       # handle either way. A change rolls the gateway and the Platform Agent
       # pod. Against a PlatformAgent CRD that predates the field the chart
       # fails; apply crds/ first (upgrade.sh does).

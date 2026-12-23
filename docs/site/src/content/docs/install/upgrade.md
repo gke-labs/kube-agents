@@ -1170,6 +1170,27 @@ for the same reasons as above. The bus volume and its credentials Secret stay;
 [Uninstall](/install/uninstall/#what-the-a2a-stack-leaves-behind) says how to remove
 them.
 
+## Before switching to the session route
+
+`spec.harness.tuning.defaultRoute: session` sends a plain conversation to a session pod of its own. Each session needs more consumers on the bus's `TASKS` stream than the platform route does, and a stream created for the platform route can be too narrow for `maxSessions`. The operator doesn't switch such an install: it stays on `platform` until `TASKS` is wide enough. An install already on the session route keeps running at the cap its stream fits.
+
+1. Set `defaultRoute: session` and read the condition:
+
+   ```sh
+   kubectl get platformagent <name> -n <namespace> \
+     -o jsonpath='{.status.conditions[?(@.type=="SessionCapFitted")].reason}'
+   ```
+
+   Nothing printed and `status.effectiveSessionCap` equal to `maxSessions`: the switch is done. `WaitingOnBusWidth`: the operator hasn't read the stream yet, and the install stays on `platform` until it has. `SessionRouteRefused`: `TASKS` is too narrow. The PlatformAgent's Warning event `SessionCapFitted` gives the stream's `max_consumers`, what `maxSessions` needs and the sessions it would fit (`kubectl get events -n <namespace> --field-selector reason=SessionCapFitted`).
+
+2. Widen `TASKS` one of two ways:
+   - On a one-server bus, set `spec.harness.tuning.busReplicas: 3`. The move to three servers recreates `TASKS` at the wider width and keeps its history ([After an upgrade that rolls the bus](#after-an-upgrade-that-rolls-the-bus)).
+   - On any bus, put a new value on the `kubeagents.x-k8s.io/bus-reshape` annotation ([Recreating TASKS wider](/operator/platformagent-crd/#recreating-tasks-wider)). A reshape freezes the bus's writes while it snapshots and restores `TASKS`, so conversations pause for the run. Schedule it for a quiet time; the operator never starts one on its own.
+
+3. Within five minutes of the wider stream, the next reading engages the session route: the condition goes and `status.effectiveSessionCap` reads `maxSessions`.
+
+To stay on `platform`, set `defaultRoute: platform` or remove it; the condition is cleared.
+
 ## The gateway's own ServiceAccount
 
 From the release in which the gateway Pod runs as its own ServiceAccount, an upgrade moves the
