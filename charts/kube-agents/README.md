@@ -2212,7 +2212,11 @@ the install's deterministic helper scripts that read one target cluster, as
 script-run tasks. It is meant for a helper that reads every cluster in scope, as
 one task per cluster, each confined to the cluster it names; nothing sends it
 those tasks yet. Its parameters are that
-target, `project`, `cluster` and `location`, all required. Its tiers are
+target, `project`, `cluster` and `location`, all required, and an optional
+`start_namespace`: the namespace a script's split read of the cluster starts
+from. The gateway bounds its value by the generic task-parameter grammar, and a
+script that takes it must check that it is a DNS-1123 label, which the grammar
+alone doesn't ensure. Its tiers are
 `read` and `unattended`, and `spec.scriptsOnly` is always set; none is a value.
 So the gateway refuses a prompt task sent to it, and no chat session sees it as
 a delegate target. `unattended` is what lets a scheduled run hand it a child,

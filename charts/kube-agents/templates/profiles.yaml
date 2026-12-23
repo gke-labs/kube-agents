@@ -405,6 +405,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       required: true
     - name: location
       required: true
+    - name: start_namespace
+      required: false
   {{- include "kube-agents.helpersProfileTail" $hc }}
 {{- end }}
 {{- /*
