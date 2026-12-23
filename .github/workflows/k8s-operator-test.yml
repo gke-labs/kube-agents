@@ -188,7 +188,12 @@ jobs:
         with:
           go-version-file: "k8s-operator/go.mod"
           cache: true
-          # Both modules: the gosec step below builds from hack/gosec.
+          # Both modules: the gosec step below builds from hack/gosec. The two
+          # paths also give this job a key of its own. The Python shards run
+          # on the same pool image and key their Go cache on k8s-operator/go.sum
+          # alone; with that key this job would restore their small entry, and
+          # the action saves nothing on a hit, so this job's build would never
+          # be cached.
           cache-dependency-path: |
             k8s-operator/go.sum
             hack/gosec/go.sum

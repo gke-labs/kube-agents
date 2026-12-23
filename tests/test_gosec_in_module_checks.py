@@ -19,7 +19,7 @@ the step leaving a module's workflow, a gate or `continue-on-error` of its own
 a Go module `make gosec` does not reach, an operator `-exclude=` list that
 differs between the Makefile and the workflow that scans the operator, and a
 gosec step in any other workflow, which is the shape that misled the reader of
-#5228's checks. A pool copy of a module check is the one exception.
+#5228's checks.
 """
 
 import re

@@ -205,8 +205,9 @@ header that names the differences from the hosted job: `bench-tests-pool.yml` (`
 `bus-nats-server-versions.yml`, with no `sudo` and no cache save) and `codeql-pool.yml` (the Go and
 Python legs of `codeql.yml`, with `upload: never` and no write scope, so code scanning keeps one
 analysis for each commit and language). A change to a copied job goes into its copy in the same
-pull request. A copy writes no cache that a required check restores, so it turns the `setup-go`
-cache off. `tests/_pool_copy.py` holds the helpers that the copies' tests share. To remove one of
+pull request. A copy writes no cache that a required check restores: it turns the `setup-go` cache
+off where it has one, and it restores without a save. `tests/_pool_copy.py` holds helpers for a
+copy's test; the bus copy's test uses them. To remove one of
 these, delete the workflow, its test and its name in `WATCHED_WORKFLOWS`
 (`scripts/notify_flaky_check.py`).
 To take any other job on the roster off the pool for good, remove its entry from the roster and
@@ -220,7 +221,10 @@ Go modules do not depend on the runner image. The Go build cache does, for the o
 `-race` builds with the C compiler, and Go keys each of those on the compiler's identity, so
 an entry from another compiler is a miss and not a wrong object. The A2A job's own Go cache key
 carries no OS release and relies on that. The envtest entry, which the A2A and operator jobs
-share, holds downloaded binaries that do not depend on the image. The one entry that needs more, the
+share, holds downloaded binaries that do not depend on the image. Two jobs on the pool that
+give `setup-go` the same Go version and the same `cache-dependency-path` get one key, and the
+action saves nothing on a hit, so the job that runs second never caches its own build: the
+operator job adds `go.mod` to its path to keep a key apart from the shards'. The one entry that needs more, the
 shards' Python toolcache (#10568), is written only from the pool, and its key carries the image's
 OS release and the month, so a hosted run never writes it and a new image or Python patch release
 gets an entry of its own. A pull request's entry is scoped
