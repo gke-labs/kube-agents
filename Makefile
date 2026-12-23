@@ -644,8 +644,9 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 # gosec over every Go module: the scan CI runs on each module, in one local
 # target. hack/gosec/go.mod is the one pin (a tool-only module with no Go
 # source), so the binary is built there once and run from each module's own
-# directory: `go -C <module> run` would scan hack/gosec, since -C is also
-# the directory the program starts in. The operator excludes G703 and G706:
+# directory: `go -C hack/gosec run` would run in `hack/gosec` (which has no
+# Go source) instead of the target module, since `-C` is also the directory
+# the program starts in. The operator excludes G703 and G706:
 # both take os.Args and os.Getenv as taint sources, and every flag the
 # operator and k8s-event-watcher read is rendered by the operator into their
 # own Deployments, inside the trust boundary (the workflow that scans the

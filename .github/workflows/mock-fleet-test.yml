@@ -8,15 +8,17 @@ name: Mock Fleet Tests
 # Not a required check, so the `paths:` filters on the triggers decide whether
 # it runs: a change that does not touch the mock starts no run. The module
 # imports k8s-operator/pkg/fakeapiserver through a `replace`, so that package
-# is an input. The gosec step builds the scanner from hack/gosec/go.mod's
-# pin (the module declares none), so that module's go.mod and go.sum are
-# inputs too.
+# and k8s-operator/go.{mod,sum} are inputs. The gosec step builds the scanner
+# from hack/gosec/go.mod's pin (the module declares none), so that module's
+# go.mod and go.sum are inputs too.
 on:
   pull_request:
     branches: [main, "release/**"]
     paths:
       - "mocks/fleet/**"
       - "k8s-operator/pkg/fakeapiserver/**"
+      - "k8s-operator/go.mod"
+      - "k8s-operator/go.sum"
       - ".github/workflows/mock-fleet-test.yml"
       - "hack/gosec/go.mod"
       - "hack/gosec/go.sum"
@@ -25,6 +27,8 @@ on:
     paths:
       - "mocks/fleet/**"
       - "k8s-operator/pkg/fakeapiserver/**"
+      - "k8s-operator/go.mod"
+      - "k8s-operator/go.sum"
       - ".github/workflows/mock-fleet-test.yml"
       - "hack/gosec/go.mod"
       - "hack/gosec/go.sum"
