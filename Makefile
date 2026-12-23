@@ -642,9 +642,9 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 	@python3 -m pip install -r tests/e2e/requirements.txt
 
 # gosec over every Go module: the scan CI runs on each module, in one local
-# target. k8s-operator/go.mod is the one pin (its tools.go imports the
-# command), so the binary is built there once and run from each module's own
-# directory: `go -C <module> run` would scan k8s-operator, since -C is also
+# target. hack/gosec/go.mod is the one pin (a tool-only module with no Go
+# source), so the binary is built there once and run from each module's own
+# directory: `go -C <module> run` would scan hack/gosec, since -C is also
 # the directory the program starts in. The operator excludes G703 and G706:
 # both take os.Args and os.Getenv as taint sources, and every flag the
 # operator and k8s-event-watcher read is rendered by the operator into their
@@ -653,24 +653,26 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 # tests/test_gosec_in_module_checks.py holds the two lists equal). The other
 # modules exclude nothing. Not part of `verify`: a cold build and scan take
 # minutes.
-# Tool-pin-only Go modules hold no Go code of their own (hack/licenses pins
-# go-licenses for notice generation; deploy/github-token-minter pins upstream
-# minty modules), so gosec and verify skip them along with foreign directories.
-GO_TOOL_PIN_MODULES := hack/licenses deploy/github-token-minter
+# Tool-pin-only Go modules hold no Go code of their own (hack/gosec pins
+# gosec; hack/licenses pins go-licenses for notice generation;
+# deploy/github-token-minter pins upstream minty modules), so gosec and verify
+# skip them along with foreign directories.
+GO_TOOL_PIN_MODULES := hack/gosec hack/licenses deploy/github-token-minter
 GO_FOREIGN_MODULE_DIRS := node_modules .claude testdata
-GOSEC_PIN_MODULE := k8s-operator
+GOSEC_PIN_MODULE := hack/gosec
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
+GOSEC_OPERATOR_MODULE := k8s-operator
 GOSEC_OPERATOR_EXCLUDE := G703,G706
 # Discovered lazily from git so adding a Go module needs no list update here
 # and targets that do not touch Go modules never shell out to git at parse time.
 GO_MODULES = $(sort $(filter-out $(GO_TOOL_PIN_MODULES),$(patsubst %/,%,$(dir $(shell git ls-files -- 'go.mod' '*/go.mod' $(foreach d,$(GO_FOREIGN_MODULE_DIRS),':!$(d)/*' ':!*/$(d)/*'))))))
-GOSEC_UNEXCLUDED_MODULES = $(filter-out $(GOSEC_PIN_MODULE),$(GO_MODULES))
+GOSEC_UNEXCLUDED_MODULES = $(filter-out $(GOSEC_OPERATOR_MODULE),$(GO_MODULES))
 
-gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
+gosec: ## Run gosec from hack/gosec/go.mod's pin over every Go module, the scan CI runs on each.
 	@modules="$(GOSEC_UNEXCLUDED_MODULES)"; \
 	if [ -z "$$modules" ]; then echo "ERROR: no Go modules discovered (is this a git checkout?)" >&2; exit 1; fi; \
 	echo "==> build gosec"; (cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec) || exit 1; \
-	echo "==> gosec ($(GOSEC_PIN_MODULE))"; (cd "$(GOSEC_PIN_MODULE)" && "$(GOSEC_BIN)" -exclude=$(GOSEC_OPERATOR_EXCLUDE) ./...) || exit 1; \
+	echo "==> gosec ($(GOSEC_OPERATOR_MODULE))"; (cd "$(GOSEC_OPERATOR_MODULE)" && "$(GOSEC_BIN)" -exclude=$(GOSEC_OPERATOR_EXCLUDE) ./...) || exit 1; \
 	for m in $$modules; do \
 		echo "==> gosec ($$m)"; (cd "$$m" && "$(GOSEC_BIN)" ./...) || exit 1; \
 	done
@@ -688,7 +690,7 @@ gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the sca
 verify: ## Run everything a PR must pass offline: go build, go vet, go test, python tests, the conformance suite, the Terraform module tests. gosec is separate (`make gosec`); the bench suite needs network; run `make test-bench` separately.
 	@modules="$(GOSEC_UNEXCLUDED_MODULES)"; \
 	if [ -z "$$modules" ]; then echo "ERROR: no Go modules discovered (is this a git checkout?)" >&2; exit 1; fi; \
-	for m in $(GOSEC_PIN_MODULE) $$modules; do \
+	for m in $(GOSEC_OPERATOR_MODULE) $$modules; do \
 		echo "==> go build ($$m)"; (cd "$$m" && go build -o /dev/null ./...) || exit 1; \
 		echo "==> go vet ($$m)";   (cd "$$m" && go vet ./...)   || exit 1; \
 		echo "==> go test ($$m)";  (cd "$$m" && go test ./...)  || exit 1; \
