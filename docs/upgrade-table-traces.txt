@@ -190,3 +190,21 @@ cd9905cfa941039146abc3690f34f9869735eafb `sizingProfile: auto` reads the fleet's
 03f7d36e75c8b196fde782a2e6616d5d7d086514 a trigger's thread delivery can name a Teams channel thread
 cd753e22462c501f3671de6b4c5e8937da046efb `upgrade.sh` refuses a move from a release older than 0.63.0 that was published more than 30 days ago
 4ac6f8d53389963a34336577ef6544fcf1e6307f `webConsole.gatewayTurns` sends the web console's turns to the A2A gateway on the bus
+07ae2a9362f25b147486a2d7934b1f1ca3797227 the A2A bus steps its NATS server from 2.14.10 to 2.14.11
+507fb5c966770a2674b6678bccbb83df17b9b51c the capability-signing key rotates with an overlap
+c05f1ea4b023f5be49bde10c21fe6ef4c82d55e9 the A2A bus reserves the session tool-call subjects `tools.session.ask.*` and `tools.session.reply.>`
+364e56b1c36ab5e302b8fa7298cb1ceed1edca74 `spec.tiers.membership` can name a console person, by the `sub` of the login token the gateway verifies
+d720016b6911f44a3516cd76e59e0f4a1f430c4a the kube-agents-helpers-script-paths admission policy also pins the helpers profile's listing-none-watch entry, and the broker gains that script's read of the repositories its proposal listing can't list
+a6ada5f35605e434c8b8505056020420c409832d the operator runs one PlatformAgent per cluster: the oldest is active, and each newer one is parked with Ready reason AnotherPlatformAgentInCluster
+bd9b43c227bb0831beb8b5325e13f44c22b4eac3 a profile task's Monitoring timeSeries read is admitted while the install excludes a cluster, when anchored to its own cluster
+75c17b0a415ba752e047c13311b905a2b02689e0 a built-in schedule's run on a project-shaped profile gets a task credential that names its project alone
+50b11e8e6c4f64929f194453a08c34f0e4bca71d the operator restarts a proxy replica still on an older profile identity map through the Eviction API, so the proxy's PodDisruptionBudget applies
+9d57d7899269102bacb26fe6ca681dc5086af188 the AI security audit's scheduled run can read repositories on the fleet-audit profile
+130d9be8e9888eb678e145ef8adf34437d914363 the compliance audit's scheduled run can read repositories on the fleet-audit profile
+544c87c5d2860b286bab1d44523d2adc60fe13da the security-patch audit's scheduled run can read repositories on the fleet-audit profile
+d6cd3f9f9e0c61b80215950ed7cf848344285381 `spec.integration.repositories` takes 2,000 entries
+370cbc8d14593cd8af431ae93160fe67907935ef the service-account role watch's canary runs hourly where the helpers profile is enabled and still matches its admission pins
+46c5a582ed0b32a36b37f16ca40932ff3e086e51 a profile task's kubectl is held to its tier's permissions by kube-proxy, and refused by the broker for a tier that sets them
+23e7508ac50b420e510a4232c1909a452b3dd8c2 The PlatformAgent takes spec.harness.tuning.triage.watcherSubmit (off by default), and the auth callout's identity map schema moves to 11
+0230c1a15bbcbc59f49a1ce5e49b81e6407baf27 four runtime images (`a2a-worker`, `agent-sandbox`, `credential-proxy`, `replay-proxy`) move from Debian 13 to Ubuntu 26.04 LTS
+7659a79c02bcc0613237f4dc76554390fafa11d6 with `webConsole.gatewayTurns` on, the web console reads conversations and reports through the A2A gateway
