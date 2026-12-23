@@ -275,6 +275,70 @@ MUTATIONS: list[Mutation] = [
         "the host cluster, so a task the dispatcher gave no target still works",
     ),
     Mutation(
+        'A3-cluster-task-plural-location-flag',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if name in GCLOUD_PLURAL_LOCATION_FLAGS:\n',
+         '        if False and name in GCLOUD_PLURAL_LOCATION_FLAGS:\n'),
+        'test_A3_a_cluster_task_names_one_location_at_a_time',
+        'let --zones or --regions through under a cluster target, parsed for arity only, so one read names every location of the project',
+    ),
+    Mutation(
+        'A3-cluster-task-region-positional',
+        'agents/platform/scripts/task_confinement.py',
+        ('    if not project_task and command in GCLOUD_REGION_POSITIONAL_COMMANDS:\n',
+         '    if False and not project_task and command in GCLOUD_REGION_POSITIONAL_COMMANDS:\n'),
+        'test_A3_a_cluster_tasks_region_positional_is_its_own_region',
+        "read a region positional as free text, so a regions describe names any region of the project",
+    ),
+    Mutation(
+        'A3-cluster-task-location-in-a-path',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if location != target.location and not _location_contained(command, location, target):\n',
+         '        if False and location != target.location and not _location_contained(command, location, target):\n'),
+        'test_A3_a_location_in_a_resource_path_is_held_as_a_flag_is',
+        'read a zones/ or regions/ segment of a resource path as free text, so a self-link names any location',
+    ),
+    Mutation(
+        'A3-cluster-task-capacity-zone-policy',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if region is None or match is None or match.group(1) != region:\n',
+         '        if False and (region is None or match is None or match.group(1) != region):\n'),
+        'test_A3_capacity_advice_zone_policy_names_only_zones_of_the_tasks_region',
+        "let capacity advice's zone policy name zones of any region",
+    ),
+    Mutation(
+        'A3-cluster-task-capacity-contains-any-region',
+        'agents/platform/scripts/task_confinement.py',
+        ('        return bool(_ZONE_FORM.match(target.location)) and bool(_REGION_FORM.match(value)) and value == _region_of(target.location)\n',
+         '        return bool(_REGION_FORM.match(value))\n'),
+        'test_A3_capacity_advice_may_name_a_zonal_clusters_region_and_nothing_wider',
+        'let capacity advice name any region, not only the zonal cluster\'s own',
+    ),
+    Mutation(
+        'A3-cluster-task-capacity-no-form-check',
+        'agents/platform/scripts/task_confinement.py',
+        ('_REGION_FORM = re.compile(r"\\A[a-z]+-[a-z]+[0-9]+\\Z")\n',
+         '_REGION_FORM = re.compile(r"\\A.*\\Z")\n'),
+        'test_A3_capacity_advice_may_name_a_zonal_clusters_region_and_nothing_wider',
+        'contain a location of any form, not only the public region form',
+    ),
+    Mutation(
+        'A3-cluster-task-recommender-contains-any-zone',
+        'agents/platform/scripts/task_confinement.py',
+        ('        return bool(_REGION_FORM.match(target.location)) and zone is not None and zone.group(1) == target.location\n',
+         '        return zone is not None\n'),
+        'test_A3_recommender_results_may_name_a_zone_of_a_regional_clusters_region_and_nothing_wider',
+        "let recommender results name a zone of any region, or one under a zonal target",
+    ),
+    Mutation(
+        'A3-cluster-task-containment-for-every-read',
+        'agents/platform/scripts/task_confinement.py',
+        ('    if command in GCLOUD_ZONE_OF_REGION_COMMANDS:\n        zone = _ZONE_FORM.match(value)\n',
+         '    if True:\n        zone = _ZONE_FORM.match(value)\n'),
+        'test_A3_every_other_read_holds_its_location_to_the_targets_exactly',
+        'contain a zone of the region for every confined read, not only the recommender',
+    ),
+    Mutation(
         'A3-project-task-other-project-in-a-path',
         'agents/platform/scripts/task_confinement.py',
         ('    for project in _EMBEDDED_PROJECT.findall(value):\n        if project != target.project:',
@@ -2200,6 +2264,17 @@ MUTATIONS: list[Mutation] = [
         "list every fleet audit at once, to save a pull request per flip -- "
         "so an audit whose flip isn't prepared reads every managed repository "
         "a release early",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-keys-the-cost-audit-off-its-gate-row",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"fleet-wide-cost-analysis\": \"fleet-audit\",\n",
+         "    \"fleet-waste\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "key the cost audit on its collector's name rather than its job's -- "
+        "so the flip's built-in run, named for the job, is refused its reads "
+        "(the shipped-table pin catches it; the gate-row check catches the "
+        "same key when the expected table is edited with it)",
     ),
     Mutation(
         "A3-report-vcs-read-table-drops-the-profile-pin",
@@ -9372,10 +9447,20 @@ Mutation(
         "A3-console-alerts-before-the-token-check",
         "a2a/gateway/console_read.go",
         ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",
-         "\tif op == lib.ConsoleReadAlerts {\n\t\treturn consoleReports(ctx, r, TaskRequester{}, op, ask.Limit)\n\t}\n\tsubject, err := identity.Verify(ctx, ask.Token)\n"),
+         "\tif op == lib.ConsoleReadAlerts {\n\t\treturn consoleReports(ctx, r, TaskRequester{}, op, ask.Limit, 0)\n\t}\n\tsubject, err := identity.Verify(ctx, ask.Token)\n"),
         "test_A3_the_report_reads_take_the_routes_token_check",
         "answer #alerts before checking the login, since every admitted person "
         "reads it anyway -- anyone on the bus then reads every event run's report",
+    ),
+    Mutation(
+        "A3-console-bad-cursor-is-the-first-page",
+        "a2a/gateway/console_read.go",
+        ("\t\tif before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {\n\t\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: err.Error()}\n\t\t}\n",
+         "\t\tbefore, _ = lib.ParseConsoleReportCursor(ask.Before)\n"),
+        "test_A3_the_report_reads_take_the_routes_token_check",
+        "read a cursor that doesn't parse as the first page, since the console "
+        "can always ask again -- a broken or tampered cursor then reads as fresh "
+        "data and hides that paging failed",
     ),
     Mutation(
         "A3-console-reports-any-user-schedule",

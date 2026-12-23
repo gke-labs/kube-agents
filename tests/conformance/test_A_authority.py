@@ -4373,19 +4373,33 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # I-145: a report credential also reaches the seven read verbs a
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
-        # it. The table lists the compliance audit, the AI security audit and
-        # the security-patch audit, each on the fleet-audit profile, and
-        # nothing else. Driven
+        # it. The table lists the compliance audit, the AI security audit, the
+        # fleet-wide cost analysis and the security-patch audit, each on the
+        # fleet-audit profile, and nothing else. Driven
         # through _admit_task with a gate that admits a stand-in: first the
         # table as shipped, then one schedule listed for the test.
         cp = h.credential_proxy
         self.assertEqual(
             {"compliance-audit": "fleet-audit", "ai-security-audit": "fleet-audit",
-             "security-patch-orchestrator": "fleet-audit"},
+             "fleet-wide-cost-analysis": "fleet-audit", "security-patch-orchestrator": "fleet-audit"},
             dict(cp.REPORT_VCS_READ_SCHEDULES),
-            "the table names the compliance, AI security and security-patch audits, "
+            "the table names the compliance, AI security, cost and security-patch audits, "
             "each on the fleet-audit profile, and nothing else",
         )
+        # Each fleet-audit entry is a fleet audit's flip, keyed on its Hermes
+        # job's name, which the operator's gate row (hermesCronGates) and the
+        # built-in row that replaces the job carry: a key the flip's row
+        # doesn't carry would leave that run's reads refused, and one that
+        # names another job would admit that job. Other profiles' entries
+        # aren't Hermes jobs and are held by their own tests.
+        gates = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_hermes_cron.go").read_text()
+        replaced = set(re.findall(r'^\t"([a-z0-9-]+)":\s*\{[^}\n]*\breplaced: true\b[^}\n]*\},', gates, re.MULTILINE))
+        self.assertIn("compliance-audit", replaced, "the gate table's shape changed; re-read it")
+        for stream, profile in cp.REPORT_VCS_READ_SCHEDULES.items():
+            if profile != "fleet-audit":
+                continue
+            with self.subTest(gate=stream):
+                self.assertIn(stream, replaced)
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
         def tick(**over):
@@ -4441,7 +4455,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # fleet-audit profile, and no write, exec or relay. Its canary,
         # another schedule, and the audit on another profile get no
         # version-control read verb.
-        for stream in ("compliance-audit", "ai-security-audit", "security-patch-orchestrator"):
+        for stream in ("compliance-audit", "ai-security-audit", "fleet-wide-cost-analysis", "security-patch-orchestrator"):
             audit = dict(name=f"schedule/{stream}", origin="builtin", stream=stream)
             listed = tick(trigger=audit, profile="fleet-audit")
             for method, path in reads + [("GET", f"/v1/audit-reports/{stream}/no_forge%2Flocal/latest")]:
@@ -13480,6 +13494,103 @@ def _temporary_state_dir():
 
 
 
+class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
+    """A3: a cluster task's gcloud reads name its own location, or one level out where the read needs it.
+
+    Under a cluster target the broker holds each location a gcloud call names
+    to the target's: a location flag, a region positional, a zone or region
+    segment of a resource path, and capacity advice's zone policy. A flag that
+    names several locations at once is refused. Two read families may name
+    one level out by containment: capacity advice the region of a zonal
+    cluster, and recommender results a zone of a regional cluster's region.
+    Containment needs the public region and zone forms; any other form is
+    held to exact equality.
+    """
+
+    ZONAL = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+    REGIONAL = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-r")
+
+    def refused(self, argv: list[str], target: object) -> str:
+        with self.assertRaises(h.task_confinement.ConfinementRefusal) as caught:
+            h.task_confinement.confine(argv, None, target)
+        return str(caught.exception)
+
+    def admitted(self, argv: list[str], target: object) -> None:
+        h.task_confinement.confine(argv, None, target)
+
+    def test_A3_a_cluster_task_names_one_location_at_a_time(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            for argv in (
+                ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],
+                ["gcloud", "compute", "instances", "list", "--zones=us-east1-b"],
+                ["gcloud", "compute", "addresses", "list", "--regions=us-central1"],
+            ):
+                with self.subTest(target=target.location, argv=argv):
+                    self.refused(argv, target)
+
+    def test_A3_a_cluster_tasks_region_positional_is_its_own_region(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.refused(["gcloud", "compute", "regions", "describe", "us-east1"], target)
+                self.admitted(["gcloud", "compute", "regions", "describe", "us-central1"], target)
+
+    def test_A3_a_location_in_a_resource_path_is_held_as_a_flag_is(self) -> None:
+        other = "projects/proj-a/zones/us-east1-b/instances/vm-1"
+        own = "projects/proj-a/zones/us-central1-a/instances/vm-1"
+        self.refused(["gcloud", "compute", "instances", "describe", other], self.ZONAL)
+        self.refused(["gcloud", "compute", "instances", "describe", f"https://www.googleapis.com/compute/v1/{other}"], self.ZONAL)
+        self.admitted(["gcloud", "compute", "instances", "describe", own], self.ZONAL)
+
+    def test_A3_capacity_advice_zone_policy_names_only_zones_of_the_tasks_region(self) -> None:
+        base = ["gcloud", "beta", "compute", "advice", "capacity", "--region=us-central1",
+                "--machine-type=n2-standard-4", "--size=1"]
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.refused([*base, "--location-policy=us-east1-b=ALLOW"], target)
+                self.refused([*base, "--location-policy=us-central1-a=ALLOW,us-east1-b=DENY"], target)
+                self.admitted([*base, "--location-policy=us-central1-a=ALLOW,us-central1-b=DENY"], target)
+
+    def test_A3_capacity_advice_may_name_a_zonal_clusters_region_and_nothing_wider(self) -> None:
+        history = ["gcloud", "beta", "compute", "advice", "capacity-history",
+                   "--machine-type=n2-standard-4", "--provisioning-model=SPOT"]
+        self.admitted([*history, "--region=us-central1"], self.ZONAL)
+        self.admitted([*history, "--region=us-central1"], self.REGIONAL)
+        for argv, target in (
+            ([*history, "--region=us-east1"], self.ZONAL),
+            ([*history, "--region=us-central1-b"], self.REGIONAL),
+            ([*history, "--region=US"], self.ZONAL),
+            ([*history, "--region=us-central1-"], self.ZONAL),
+        ):
+            with self.subTest(argv=argv[-1], target=target.location):
+                self.refused(argv, target)
+
+    def test_A3_recommender_results_may_name_a_zone_of_a_regional_clusters_region_and_nothing_wider(self) -> None:
+        rec = ["gcloud", "recommender", "recommendations", "list",
+               "--recommender=google.compute.instance.IdleResourceRecommender"]
+        self.admitted([*rec, "--location=us-central1-b"], self.REGIONAL)
+        self.admitted([*rec, "--location=us-central1"], self.REGIONAL)
+        self.admitted([*rec, "--location=us-central1-a"], self.ZONAL)
+        for argv, target in (
+            ([*rec, "--location=us-east1-b"], self.REGIONAL),
+            ([*rec, "--location=us-central1"], self.ZONAL),
+            ([*rec, "--location=us-central1-b"], self.ZONAL),
+            ([*rec, "--location=global"], self.REGIONAL),
+        ):
+            with self.subTest(argv=argv[-1], target=target.location):
+                self.refused(argv, target)
+
+    def test_A3_every_other_read_holds_its_location_to_the_targets_exactly(self) -> None:
+        for argv in (
+            ["gcloud", "compute", "instances", "list", "--zone=us-central1-b"],
+            ["gcloud", "compute", "disks", "list", "--zone=us-central1-a"],
+            ["gcloud", "container", "operations", "list", "--location=us-central1-c"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv, self.REGIONAL)
+        self.refused(["gcloud", "compute", "instances", "list", "--zone=us-central1-b"], self.ZONAL)
+        self.refused(["gcloud", "compute", "addresses", "list", "--region=us-central1"], self.ZONAL)
+
+
 class A3AProjectTaskReadsOnlyItsProject(unittest.TestCase):
     """A3: a profile task whose target is a project reads that project and no cluster.
 
@@ -13832,8 +13943,12 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
     def test_A3_the_report_reads_take_the_routes_token_check(self) -> None:
         body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
         verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
-        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit)")
+        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit, before)")
         self.assertLess(verify, reports, "the report reads must come after the token check")
+        # A page cursor (#10223) is read only after the token check too, and a
+        # bad one is malformed, never the first page.
+        cursor = body.index("if before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {\n\t\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed")
+        self.assertLess(verify, cursor, "the cursor must be read after the token check")
         self.assertEqual(body.count("consoleReports("), 1, "one report read, after the token check")
 
     def test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier(self) -> None:

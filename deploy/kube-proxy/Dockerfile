@@ -45,7 +45,7 @@ COPY kube-proxy/ ./
 # inside it, which would ship the directory as the entrypoint. The test fails the build if
 # the output is ever not a regular file.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
-    go build -a -ldflags="-s -w -X main.version=${KUBE_AGENTS_VERSION:-dev}" -o /out/k8s-api-proxy ./cmd/kube-proxy/ \
+    go build -trimpath -ldflags="-s -w -X main.version=${KUBE_AGENTS_VERSION:-dev}" -o /out/k8s-api-proxy ./cmd/kube-proxy/ \
     && test -f /out/k8s-api-proxy
 
 # The license of each Go module in the binary, with the other license and

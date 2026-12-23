@@ -365,6 +365,10 @@ KNOWN_UNREGISTERED = {
     "ai-security-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
+    # The obtainability-audit canary's case (#5620), on the same terms.
+    "obtainability-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
+    ),
     # The stall watch canary's case (#11016). It needs the helpers and
     # helpers-cluster profiles, the schedule reconciler and the canary row
     # (#5622 S6), which no lane installs yet; its red and green come from a
