@@ -2674,8 +2674,6 @@ func TestBuildConfigMapSlackRichBlocks(t *testing.T) {
 }
 
 func TestBuildDeploymentTeamsIntegration(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-agent",
@@ -2715,26 +2713,12 @@ func TestBuildDeploymentTeamsIntegration(t *testing.T) {
 	if _, ok := envMap["TEAMS_APP_PASSWORD"]; ok {
 		t.Error("expected TEAMS_APP_PASSWORD to be absent from sandbox")
 	}
-	// Same as the Slack case above: the relay runs in the broker's process, which
-	// is a Pod of its own, so the URL names its Service rather than loopback.
-	wantTeamsRelay := credentialProxyBaseURL(agent)
-	if envMap["TEAMS_RELAY_URL"].Value != wantTeamsRelay {
-		t.Errorf("expected Teams relay URL %q, got %v", wantTeamsRelay, envMap["TEAMS_RELAY_URL"])
-	}
-	if envMap["TEAMS_ALLOWED_USERS"].Value != "user-aad-123,admin-aad-456" {
-		t.Errorf("expected TEAMS_ALLOWED_USERS user-aad-123,admin-aad-456, got %s", envMap["TEAMS_ALLOWED_USERS"].Value)
-	}
-	if envMap["TEAMS_ALLOW_ALL_USERS"].Value != "false" {
-		t.Errorf("expected TEAMS_ALLOW_ALL_USERS false by default, got %s", envMap["TEAMS_ALLOW_ALL_USERS"].Value)
-	}
-	if envMap["TEAMS_TENANT_ID"].Value != "teams-tenant-guid" {
-		t.Errorf("expected TEAMS_TENANT_ID teams-tenant-guid, got %s", envMap["TEAMS_TENANT_ID"].Value)
-	}
-	if envMap["TEAMS_HOME_CHANNEL"].Value != "19:channel-id@thread.tacv2" {
-		t.Errorf("expected TEAMS_HOME_CHANNEL 19:channel-id@thread.tacv2, got %s", envMap["TEAMS_HOME_CHANNEL"].Value)
-	}
-	if envMap["TEAMS_HOME_CHANNELName"].Value != "operations" && envMap["TEAMS_HOME_CHANNEL_NAME"].Value != "operations" {
-		t.Errorf("expected TEAMS_HOME_CHANNEL_NAME operations, got %s", envMap["TEAMS_HOME_CHANNEL_NAME"].Value)
+	// Same as the Slack case above: the gateway holds Teams, so none of the
+	// Hermes teams platform's env renders on the agent container.
+	for _, name := range []string{"TEAMS_RELAY_URL", "TEAMS_ALLOWED_USERS", "TEAMS_ALLOW_ALL_USERS", "TEAMS_TENANT_ID", "TEAMS_HOME_CHANNEL", "TEAMS_HOME_CHANNEL_NAME"} {
+		if got, ok := envMap[name]; ok {
+			t.Errorf("expected no %s on the agent container (the gateway consumes Teams), got %#v", name, got)
+		}
 	}
 
 	proxyEnv := make(map[string]corev1.EnvVar)
@@ -2752,68 +2736,9 @@ func TestBuildDeploymentTeamsIntegration(t *testing.T) {
 	}
 }
 
-func TestBuildDeploymentTeamsAllowAllUsers(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
-	agent := &agentv1alpha1.PlatformAgent{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-agent",
-			Namespace: "my-ns",
-		},
-		Spec: agentv1alpha1.PlatformAgentSpec{
-			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
-				Teams: &agentv1alpha1.TeamsSpec{
-					Enabled:       ptr.To(true),
-					AllowAllUsers: ptr.To(true),
-				},
-			},
-		},
-	}
-
-	dep := buildDeployment(agent, "abcd1234", "efgh5678", "ijkl9012", "policy3456", nil, renderOptions{imageVolumeSupported: true})
-	container := dep.Spec.Template.Spec.Containers[0]
-	envMap := make(map[string]corev1.EnvVar)
-	for _, env := range container.Env {
-		envMap[env.Name] = env
-	}
-
-	if envMap["TEAMS_ALLOW_ALL_USERS"].Value != "true" {
-		t.Errorf("expected TEAMS_ALLOW_ALL_USERS true, got %s", envMap["TEAMS_ALLOW_ALL_USERS"].Value)
-	}
-}
-
-func TestBuildDeploymentTeamsDefaultDisallowAllUsers(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
-	agent := &agentv1alpha1.PlatformAgent{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-agent",
-			Namespace: "my-ns",
-		},
-		Spec: agentv1alpha1.PlatformAgentSpec{
-			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
-				Teams: &agentv1alpha1.TeamsSpec{
-					Enabled: ptr.To(true),
-				},
-			},
-		},
-	}
-
-	dep := buildDeployment(agent, "abcd1234", "efgh5678", "ijkl9012", "policy3456", nil, renderOptions{imageVolumeSupported: true})
-	container := dep.Spec.Template.Spec.Containers[0]
-	envMap := make(map[string]corev1.EnvVar)
-	for _, env := range container.Env {
-		envMap[env.Name] = env
-	}
-
-	if envMap["TEAMS_ALLOW_ALL_USERS"].Value != "false" {
-		t.Errorf("expected TEAMS_ALLOW_ALL_USERS false by default, got %s", envMap["TEAMS_ALLOW_ALL_USERS"].Value)
-	}
-}
-
-func TestBuildConfigMapTeamsEnabled(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
+// The Hermes teams platform stays off in config.yaml with Teams enabled: the
+// A2A gateway is the one consumer of the broker's Teams queue.
+func TestBuildConfigMapKeepsTheHermesTeamsPlatformOff(t *testing.T) {
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-agent",
@@ -2830,11 +2755,22 @@ func TestBuildConfigMapTeamsEnabled(t *testing.T) {
 
 	cm := buildConfigMap(agent, nil)
 	yamlContent := defaultProfileYAML(t, cm)
-	if !strings.Contains(yamlContent, "teams:") || !strings.Contains(yamlContent, "enabled: true") {
-		t.Errorf("expected config.yaml to enable teams platform, got:\n%s", yamlContent)
+	var cfg struct {
+		Platforms struct {
+			Teams struct {
+				Enabled          *bool  `json:"enabled"`
+				TypingStatusText string `json:"typing_status_text"`
+			} `json:"teams"`
+		} `json:"platforms"`
 	}
-	if !strings.Contains(yamlContent, "typing_status_text: Kage is thinking…") {
-		t.Errorf("expected config.yaml to set teams typing status text, got:\n%s", yamlContent)
+	if err := k8syaml.Unmarshal([]byte(yamlContent), &cfg); err != nil {
+		t.Fatalf("the default profile overlay is not parseable: %v\n%s", err, yamlContent)
+	}
+	if cfg.Platforms.Teams.Enabled == nil || *cfg.Platforms.Teams.Enabled {
+		t.Errorf("expected config.yaml to keep the Hermes teams platform off, got:\n%s", yamlContent)
+	}
+	if cfg.Platforms.Teams.TypingStatusText != "" {
+		t.Errorf("expected config.yaml to set no teams typing status text, got:\n%s", yamlContent)
 	}
 }
 
@@ -4252,34 +4188,28 @@ func TestManagedConfigPinsModelAndPlatformsButNotHomeChannel(t *testing.T) {
 // the PVC .env (also override=True) beats, so the CR value seeds the home channel and
 // `/sethome` wins from then on.
 //
-// The Chat and Slack keys are not among the pins: the A2A gateway consumes
-// both and the Hermes google_chat and slack platforms render nothing for
-// them (TestTheLegacyChatConsumerIsNotRendered,
-// TestTheLegacySlackConsumerIsNeverRendered). Teams is the one platform
-// Hermes still serves, so its keys and the gateway-wide pair are pinned.
+// The Chat, Slack and Teams keys are not among the pins, but for the Teams
+// relay URL, pinned empty: the A2A gateway
+// consumes all three and the Hermes google_chat, slack and teams platforms
+// render nothing for them (TestTheLegacyChatConsumerIsNotRendered,
+// TestTheLegacySlackConsumerIsNeverRendered, TestNoHermesTeamsPathIsRendered),
+// so the gateway-wide pair, which went with a pinned platform, is not pinned
+// either.
 func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
-	env := renderManagedEnv(chatAgent())
+	teams := chatAgent()
+	teams.Spec.Integration.Teams = &agentv1alpha1.TeamsSpec{Enabled: ptr.To(true), AllowedUsers: []string{"alice@example.com"}}
+	env := renderManagedEnv(teams)
 	for _, key := range []string{
 		"SLACK_RELAY_URL", "SLACK_ALLOWED_USERS", "SLACK_ALLOW_ALL_USERS",
+		"TEAMS_ALLOWED_USERS", "TEAMS_ALLOW_ALL_USERS", "TEAMS_TENANT_ID",
 		"GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS",
 	} {
 		if strings.Contains(env, key+"=") {
-			t.Errorf("%s is pinned for a platform Hermes does not run:\n%s", key, env)
+			t.Errorf("%s is pinned in the managed .env:\n%s", key, env)
 		}
 	}
-	teams := chatAgent()
-	teams.Spec.Integration.Teams = &agentv1alpha1.TeamsSpec{Enabled: ptr.To(true), AllowedUsers: []string{"alice@example.com"}}
-	env = renderManagedEnv(teams)
-	for _, key := range []string{
-		"TEAMS_RELAY_URL", "TEAMS_ALLOWED_USERS", "TEAMS_ALLOW_ALL_USERS",
-		"GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS",
-	} {
-		if !strings.Contains(env, key+"=") {
-			t.Errorf("%s is not pinned, so the agent can write it to its own .env and take the "+
-				"front door off the air:\n%s", key, env)
-		}
+	if got, ok := managedEnvValue(env, teamsRelayURLEnvVar); !ok || got != "" {
+		t.Errorf("%s = %q (pinned: %v) with Teams enabled, want it pinned empty:\n%s", teamsRelayURLEnvVar, got, ok, env)
 	}
 	for _, key := range []string{"GOOGLE_CHAT_HOME_CHANNEL", "SLACK_HOME_CHANNEL", "SLACK_HOME_CHANNEL_NAME"} {
 		if strings.Contains(env, key+"=") {
@@ -4288,15 +4218,14 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		}
 	}
 
-	// A deployment with no chat integration pins no PLATFORM key — an agent with no chat
-	// integration has no platform credential worth freezing, and a pin invented for one
-	// would only be a key the agent is refused permission to set. What survives is the
+	// A deployment with no chat integration pins no other PLATFORM key. What survives is the
 	// fifteen unconditional pins, none of which is about chat: the loopback bearer (see
 	// the next test), the PVC's directory mode, the mode pin (always next), the three
 	// earned-autonomy switches, the scope path, the resolved scope's path, the empty
 	// management-project override, the dial's admin list, empty, the stall watch's three
 	// knobs, empty, the incident count's two settings, empty, the
 	// Pub/Sub platform relay URL, empty, and the project that qualifies its routes.
+	// The one chat key follows them: the Teams relay URL, empty, on every render.
 	bare := renderManagedEnv(newTestPlatformAgent())
 	want := "API_SERVER_KEY=" + loopbackAgentAPIKey + "\n" +
 		"HERMES_HOME_MODE=" + hermesHomeMode + "\n" +
@@ -4315,7 +4244,8 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		envIncidentTriageOpenPullRequest + "=\n" +
 		envIncidentTriageMaxOpenPullRequests + "=\n" +
 		pubsubRelayURLEnvVar + "=\n" +
-		pubsubRelayProjectEnvVar + "=" + pubsubRelayProject(newTestPlatformAgent()) + "\n"
+		pubsubRelayProjectEnvVar + "=" + pubsubRelayProject(newTestPlatformAgent()) + "\n" +
+		teamsRelayURLEnvVar + "=\n"
 	if bare != want {
 		t.Errorf("renderManagedEnv with no integration = %q, want %q", bare, want)
 	}
@@ -4355,32 +4285,17 @@ func TestManagedEnvPinsTheLoopbackKeyUnconditionally(t *testing.T) {
 // but by different code, and the managed one is applied LAST with override=True — so a
 // disagreement is not a warning, it is the container env silently losing.
 func TestManagedEnvAgreesWithContainerEnv(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
-	// Both answers to the access question, on Teams, the one platform Hermes still
-	// serves (the gateway holds Chat and Slack, so their keys are not pinned). With an
-	// allowlist the allow-all key renders `false`, with allowAllUsers it renders `true`
-	// and the allowlist renders empty — and it is the second shape that never appears in
-	// the goldens, so nothing else compares its two renders to each other.
-	teamsAgent := func(allowAll bool) *agentv1alpha1.PlatformAgent {
+	// All three chat platforms on: the gateway holds them, so none of their
+	// keys is pinned but the Teams relay URL, and the pins left are compared
+	// with the container env.
+	teamsAgent := func() *agentv1alpha1.PlatformAgent {
 		agent := chatAgent()
 		agent.Spec.Integration.Teams = &agentv1alpha1.TeamsSpec{Enabled: ptr.To(true), AllowedUsers: []string{"alice@example.com"}}
-		if allowAll {
-			agent.Spec.Integration.Teams.AllowedUsers = nil
-			agent.Spec.Integration.Teams.AllowAllUsers = ptr.To(true)
-		}
 		return agent
 	}
-	t.Run("allowlisted", func(t *testing.T) { assertManagedEnvAgrees(t, teamsAgent(false)) })
-	t.Run("allow all", func(t *testing.T) {
-		agent := teamsAgent(true)
-		if !strings.Contains(renderManagedEnv(agent), "TEAMS_ALLOW_ALL_USERS=true") {
-			t.Fatalf("allowAllUsers must pin allow-all as true, got:\n%s", renderManagedEnv(agent))
-		}
-		assertManagedEnvAgrees(t, agent)
-	})
+	t.Run("all chat platforms", func(t *testing.T) { assertManagedEnvAgrees(t, teamsAgent()) })
 	t.Run("incident count set", func(t *testing.T) {
-		agent := teamsAgent(false)
+		agent := teamsAgent()
 		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
 			{Name: envIncidentTriageOpenPullRequest, Value: "true"},
 			{Name: envIncidentTriageMaxOpenPullRequests, Value: "2"},
@@ -4394,19 +4309,15 @@ func assertManagedEnvAgrees(t *testing.T, agent *agentv1alpha1.PlatformAgent) {
 	dep := buildDeployment(agent, "h1", "h2", "h3", "h4", nil, renderOptions{imageVolumeSupported: true})
 	gateway := containerNamed(t, dep, "platform-agent")
 
-	// The gateway-wide pair is pinned but never set as container env: an allowlist the
-	// operator does not configure has no value to place there, and the pin exists purely
-	// to occupy the key name so save_env_value refuses the agent's write. Absent from the
-	// container env is not a disagreement — only a different answer is.
 	// The mode key is pinned-only by design: the managed .env is the one path the
 	// mode takes into the runtime (spec-mode-switch.md), so a container-env copy
 	// would be a second answer to a question that must have exactly one. The stall
 	// watch's knobs take the same single path to stall_watch.py, the
 	// earned-autonomy switches theirs to kubeagents_switches.py, and the dial's
-	// admin list its own to session-kv's dial actions.
+	// admin list its own to session-kv's dial actions. The Teams relay URL is
+	// pinned empty, and the container env has no entry for it.
 	pinnedOnly := map[string]bool{
-		"GATEWAY_ALLOWED_USERS":           true,
-		"GATEWAY_ALLOW_ALL_USERS":         true,
+		teamsRelayURLEnvVar:               true,
 		kubeagentsModeEnvKey:              true,
 		stallWatchExcludeNamespacesEnvKey: true,
 		stallWatchMinAgeEnvKey:            true,
@@ -8113,24 +8024,21 @@ func TestManagedEnvPinsTheMode(t *testing.T) {
 }
 
 func TestManagedEnvValuesCannotSmuggleALine(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
-	// The Teams allowlist is a CR value the managed .env pins; Google Chat and
-	// Slack pin nothing, so they cannot reach the strip.
+	// The stall watch's namespace list is a CR value the managed .env pins;
+	// Google Chat, Slack and Teams pin nothing, so they cannot reach the strip.
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
 		Spec: agentv1alpha1.PlatformAgentSpec{
-			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
-				Teams: &agentv1alpha1.TeamsSpec{
-					Enabled:      ptr.To(true),
-					AllowedUsers: []string{"someone\nKUBEAGENTS_MODE=today"},
+			Harness: &agentv1alpha1.HarnessSpec{
+				StallWatch: &agentv1alpha1.StallWatchSpec{
+					ExcludeNamespaces: []string{"payments\nKUBEAGENTS_MODE=today"},
 				},
 			},
 		},
 	}
 	rendered := renderManagedEnv(agent)
-	if !strings.Contains(rendered, "TEAMS_ALLOWED_USERS=someoneKUBEAGENTS_MODE=today\n") {
-		t.Fatalf("the Teams allowlist must render with its newline stripped:\n%s", rendered)
+	if !strings.Contains(rendered, stallWatchExcludeNamespacesEnvKey+"=paymentsKUBEAGENTS_MODE=today\n") {
+		t.Fatalf("the stall watch's namespace list must render with its newline stripped:\n%s", rendered)
 	}
 	// The property is about LINES, which is how every reader of this file
 	// parses it: the smuggled text surviving inside another key's value is

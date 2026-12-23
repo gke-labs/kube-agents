@@ -122,7 +122,7 @@ flowchart TB
 
 </details>
 
-The gateway holds each chat interface you enable: Google Chat, Slack and Microsoft Teams. Teams moves off the gateway if you set `spec.integration.teams.backend` to `hermes`. [Deployment topology](#deployment-topology) lists the pods.
+The gateway holds each chat interface you enable: Google Chat, Slack and Microsoft Teams. [Deployment topology](#deployment-topology) lists the pods.
 
 ## The request flows
 
@@ -131,7 +131,7 @@ The gateway holds each chat interface you enable: Google Chat, Slack and Microso
 <Aside type="note">
   Google Chat is fully wired and end-to-end tested. Slack is opt-in via the
   installer's chat menu; see [ChatOps](/concepts/chatops/).
-  Microsoft Teams follows this flow while the A2A gateway serves it; see
+  Microsoft Teams follows this flow; see
   [ChatOps → Microsoft Teams](/concepts/chatops/#microsoft-teams). A
   message typed in Teams arrives only with
   `spec.integration.teams.inbound.enabled`; see [Microsoft Teams app

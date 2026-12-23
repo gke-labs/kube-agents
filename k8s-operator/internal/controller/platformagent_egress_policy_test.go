@@ -387,7 +387,7 @@ func TestTheAllowlistCoversWhatTheAgentCannotRunWithout(t *testing.T) {
 		{
 			name: "the credential broker", ns: agent.Namespace,
 			labels: map[string]string{"app": credentialBrokerName(agent)}, port: credentialProxyPort,
-			why: "CREDENTIAL_PROXY_URL and, with Teams on, TEAMS_RELAY_URL address it (credentialProxyBaseURL)",
+			why: "KUBE_AGENTS_MCP_RELAY_URL addresses it (credentialProxyBaseURL)",
 		},
 		{
 			name: "the shell sandbox's sshd", ns: agent.Namespace,

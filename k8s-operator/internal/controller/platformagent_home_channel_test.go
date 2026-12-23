@@ -48,12 +48,11 @@ import (
 // holds both, and each empty home is reported, Chat first. A platform
 // without a home has its posts sent to the other's home channel when that
 // one has a home, and kept for the digest when neither has. With no record,
-// Slack's message says a mention sets the channel. Teams, armed by the
-// operator switch, is a third backend of the same condition: its sentence
+// Slack's message says a mention sets the channel. Teams, which the gateway
+// serves too, is a third backend of the same condition: its sentence
 // names no install.env key (the installer has none), and its home takes the
 // others' posts meanwhile as theirs take its.
 func TestHomeChannelUnsetMessageFollowsTheGatewaysBackend(t *testing.T) {
-	t.Setenv(a2aTeamsBackendEnvVar, "true")
 	teamsHome := func(home string) func() string {
 		return func() string {
 			a := teamsTestAgent(true)

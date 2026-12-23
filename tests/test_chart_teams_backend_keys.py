@@ -1,8 +1,9 @@
 """The chart renders `spec.integration.teams.backend` and `.answerFeedback` from the values.
 
-The chart defaults render neither: an absent backend leaves the choice to the
-operator, and the CRD defaults answerFeedback to true. A named backend renders
-quoted, and only a false answerFeedback renders. `lookup` is empty under
+The chart defaults render neither: an absent backend is the gateway, and the
+CRD defaults answerFeedback to true. The one backend value, gateway, renders
+quoted, the values schema refuses hermes as it refuses any other value, and
+only a false answerFeedback renders. `lookup` is empty under
 `helm template`, so the CRD guard passes; the tests need a helm binary.
 
 Run: python3 -m unittest discover -s tests -p 'test_chart_teams_backend_keys.py' -v
@@ -47,10 +48,11 @@ class TeamsBackendKeysRenderTest(unittest.TestCase):
         self.assertNotIn("backend", teams)
         self.assertNotIn("answerFeedback", teams)
 
-    def test_hermes_renders_the_backend_quoted(self):
+    def test_the_schema_refuses_hermes(self):
         proc = self._render("--set", "platformAgent.integration.teams.backend=hermes")
-        self.assertEqual(self._teams_of(proc)["backend"], "hermes")
-        self.assertIn('\n      backend: "hermes"\n', proc.stdout)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("backend", proc.stderr)
+        self.assertNotIn("kind: PlatformAgent", proc.stdout)
 
     def test_gateway_renders_the_backend_quoted(self):
         proc = self._render("--set", "platformAgent.integration.teams.backend=gateway")

@@ -23,6 +23,8 @@ import yaml
 
 from tests.testing.common import (
     NOTES_PROBE_TEMPLATE,
+    TEAMS_BACKEND_RECORDED_REFUSAL,
+    TEAMS_BACKEND_TERRAFORM_REFUSAL,
     chart_with_notes_probe,
     create_minimal_tools_bin,
     get_isolated_test_env,
@@ -6498,6 +6500,278 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
                 for said in ("SLACK_ALLOWED_USERS holds entries that look like emails",
                              "SLACK_HOME_CHANNEL is 'D0DM'", "SLACK_BOT_TOKEN holds 2 tokens"):
                     self.assertIn(said, proc.stdout)
+
+
+_FULL_INSTALL = _REPO_ROOT / "terraform" / "examples" / "full-install"
+# A precondition block of outputs.tf: its condition, then its error message.
+_PRECONDITION_RE = re.compile(
+    r'^  precondition \{\n\s*condition\s*=\s*(?P<condition>.*)\n\s*error_message\s*=\s*"(?P<message>.*)"\n  \}$',
+    re.MULTILINE,
+)
+
+
+def _teams_backend_precondition_message():
+    """The error message of the one precondition of the output
+    kube_agents_helm_values that reads the Teams backend of extra_helm_values."""
+    text = (_FULL_INSTALL / "outputs.tf").read_text()
+    block = text[text.index('output "kube_agents_helm_values" {'):]
+    block = block[:block.index("\n}\n")]
+    messages = [
+        match.group("message")
+        for match in _PRECONDITION_RE.finditer(block)
+        if "extra_helm_values.platformAgent.integration.teams.backend" in match.group("condition")
+    ]
+    assert len(messages) == 1, messages
+    return messages[0]
+
+
+class TeamsBackendHermesRefusalTest(unittest.TestCase):
+    """The chart refuses platformAgent.integration.teams.backend: hermes, and
+    upgrade.sh would meet that refusal after it applied the new CRDs. Two
+    checks refuse first, each with its own two lines: one reads the values the
+    operator and harness modes send back to the chart, the other asks Terraform
+    for the variable extra_helm_values, the one way the key reaches the release
+    in the full mode. Any other value passes, and so does no key."""
+
+    _PRINTERS = (
+        'print_info() { echo "INFO: $*"; }\nprint_success() { :; }\n'
+        'print_warning() { echo "WARN: $*"; }\nprint_error() { echo "ERROR: $*"; }\n'
+    )
+    _HERMES = {"platformAgent": {"integration": {"teams": {"backend": "hermes"}}}}
+    # What lifecycle.sh's tf_expr adds below a Terraform error.
+    _TF_EXPR_WARNING = (
+        ' warn could not evaluate try(var.extra_helm_values.platformAgent.integration.teams.backend, "") '
+        "(see the terraform error above)\n"
+    )
+
+    def _recorded(self, values):
+        script = (
+            f'{self._PRINTERS}source "{_INSTALLER_COMMON}"\n'
+            f"rc=0; refuse_teams_backend_hermes_in_recorded_values kube-agents {shlex.quote(values)} || rc=$?\n"
+            'echo "rc=$rc"\n'
+        )
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                              env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+
+    # What the stand-in records for a TF_CLI_ARGS_console that is not set.
+    _NOT_SET = "<not set>"
+
+    def _terraform(self, stdout="", stderr="", rc=0, apply_args=None, console_args=None):
+        """The check with a stand-in for upgrade.sh's run_lifecycle that prints
+        `stdout` and `stderr` and returns `rc`, under TF_CLI_ARGS_apply set to
+        `apply_args` and TF_CLI_ARGS_console to `console_args` (unset for
+        None). Returns the process and the stand-in's calls, each one the list
+        of its arguments. self.console_args_seen then holds, for each call,
+        the TF_CLI_ARGS_console in its environment, or _NOT_SET."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "stdout").write_text(stdout)
+            (root / "stderr").write_text(stderr)
+            script = (
+                f'{self._PRINTERS}source "{_INSTALLER_COMMON}"\n'
+                "runner() {\n"
+                f'  {{ printf "%s\\x1f" "$@"; printf "\\x1e%s\\n" "${{TF_CLI_ARGS_console-{self._NOT_SET}}}"; }} '
+                f'>>"{root}/calls"\n'
+                f'  cat "{root}/stderr" >&2; cat "{root}/stdout"; return {rc}\n'
+                "}\n"
+                "rc=0; refuse_teams_backend_hermes_in_terraform_values runner /composition || rc=$?\n"
+                f'echo "after=${{TF_CLI_ARGS_console-{self._NOT_SET}}}"\n'
+                'echo "rc=$rc"\n'
+            )
+            overrides = {
+                name: value
+                for name, value in (("TF_CLI_ARGS_apply", apply_args), ("TF_CLI_ARGS_console", console_args))
+                if value is not None
+            }
+            env = get_isolated_test_env(overrides=overrides, absent=("TF_CLI_ARGS_apply", "TF_CLI_ARGS_console"))
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, cwd=str(_REPO_ROOT))
+            # Not splitlines(): it also splits at the separator \x1e.
+            calls = (root / "calls").read_text().split("\n")[:-1] if (root / "calls").exists() else []
+        # The check leaves the caller's own TF_CLI_ARGS_console as it was.
+        after = [line for line in proc.stdout.splitlines() if line.startswith("after=")]
+        self.assertEqual(after, [f"after={self._NOT_SET if console_args is None else console_args}"], proc.stdout)
+        proc.stdout = "".join(line for line in proc.stdout.splitlines(keepends=True) if not line.startswith("after="))
+        self.console_args_seen = [call.split("\x1e")[1] for call in calls]
+        return proc, [call.split("\x1e")[0].split("\x1f")[:-1] for call in calls]
+
+    def _assert_refused_with(self, proc, lines):
+        self.assertEqual(
+            proc.stdout.splitlines()[-3:],
+            [f"ERROR: {lines[0]}", f"INFO: {lines[1]}", "rc=1"],
+            proc.stdout + proc.stderr,
+        )
+        self.assertEqual(proc.stdout.count("ERROR: "), 1, proc.stdout)
+
+    # ── the operator and harness modes: the values the release recorded ──
+
+    def test_recorded_values_that_hold_hermes_are_refused_with_the_two_lines(self):
+        proc = self._recorded(json.dumps(self._HERMES))
+        self._assert_refused_with(proc, TEAMS_BACKEND_RECORDED_REFUSAL)
+        self.assertEqual(len(proc.stdout.splitlines()), 3, proc.stdout)
+
+    def test_recorded_values_with_gateway_no_key_or_another_shape_pass(self):
+        for values in (
+            {"platformAgent": {"integration": {"teams": {"backend": "gateway"}}}},
+            {"platformAgent": {"integration": {"teams": {"backend": ""}}}},
+            {"platformAgent": {"integration": {"teams": {"enabled": True}}}},
+            {"platformAgent": {"integration": "hermes"}},
+            {"platformAgent": {"integration": {"teams": {"backend": ["hermes"]}}}},
+            {"integration": {"teams": {"backend": "hermes"}}},
+            {},
+        ):
+            with self.subTest(values=values):
+                proc = self._recorded(json.dumps(values))
+                self.assertEqual(proc.stdout, "rc=0\n", proc.stderr)
+
+    # ── the full mode: the Terraform variable extra_helm_values ──
+
+    def test_a_terraform_that_answers_hermes_is_refused_with_the_two_lines(self):
+        # Terraform prints the value with status 0, also when a precondition
+        # of the composition refuses it.
+        proc, calls = self._terraform(stdout="hermes\n")
+        self._assert_refused_with(proc, TEAMS_BACKEND_TERRAFORM_REFUSAL)
+        self.assertEqual(calls, [["/composition", "teams-backend"]])
+
+    def test_the_precondition_message_starts_with_the_line_the_check_prints(self):
+        """A plan and an apply of the composition refuse the same value by a
+        precondition, and they say first what upgrade.sh says first. The
+        message then gives the way on, and stops there: a first install
+        shows it too, where no upgrade ran."""
+        proc = subprocess.run(
+            ["bash", "-c", f'{self._PRINTERS}source "{_INSTALLER_COMMON}"\nprintf "%s" "$TEAMS_BACKEND_TERRAFORM_REFUSAL"'],
+            capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+        )
+        self.assertEqual(proc.stdout, TEAMS_BACKEND_TERRAFORM_REFUSAL[0], proc.stderr)
+        way_on = TEAMS_BACKEND_TERRAFORM_REFUSAL[1]
+        first_sentence = way_on[:way_on.index(" Then run again.")]
+        self.assertEqual(_teams_backend_precondition_message(), f"{proc.stdout} {first_sentence}")
+
+    def test_the_variable_itself_has_no_validation(self):
+        # A validation of the variable would stop a destroy too, in the middle
+        # of an uninstall. The refusal is a precondition of the output.
+        text = (_FULL_INSTALL / "variables.tf").read_text()
+        block = text[text.index('variable "extra_helm_values" {'):]
+        self.assertNotIn("validation", block[:block.index("\n}\n")])
+
+    def test_the_var_words_of_tf_cli_args_apply_reach_the_read_in_its_environment_and_no_other_word(self):
+        """`terraform console` does not read TF_CLI_ARGS_apply, which the apply
+        does. The check hands its -var and -var-file words to the read in
+        TF_CLI_ARGS_console, each in single quotes and in their order, and no
+        other word: console refuses a flag it does not know. Not one of them
+        is an argument of the call: a command line shows in the process list,
+        and a -var value can hold a credential."""
+        hcl = 'extra_helm_values={platformAgent = {integration = {teams = {backend = "hermes"}}}}'
+        as_json = 'extra_helm_values={"platformAgent":{"integration":{"teams":{"backend":"hermes"}}}}'
+        for label, apply_args, console_text in (
+            ("the variable is not set", None, self._NOT_SET),
+            ("the variable is empty", "", self._NOT_SET),
+            ("-auto-approve alone", "-auto-approve", self._NOT_SET),
+            ("-var and its value, with spaces and quotes inside", f"-var '{hcl}' -auto-approve", f"'-var' '{hcl}'"),
+            ("-var=, the JSON form", f"-auto-approve '-var={as_json}'", f"'-var={as_json}'"),
+            ("-var-file= beside -parallelism=5", "-parallelism=5 -var-file=/srv/extra.tfvars",
+             "'-var-file=/srv/extra.tfvars'"),
+            ("-var-file and its path, with a space in the path", '-var-file "/srv/my vars/extra.tfvars" -input=false',
+             "'-var-file' '/srv/my vars/extra.tfvars'"),
+            ("two dashes, and the order of several", "--var-file=/a.tfvars -target module.x --var b=1 -var=c=2",
+             "'--var-file=/a.tfvars' '--var' 'b=1' '-var=c=2'"),
+            ("a flag that only starts like one", "-variable=1 -var-files=2 -refresh=false", self._NOT_SET),
+            # Close the quote, an escaped quote, open the quote again.
+            ("a single quote inside a word", '-var "extra_helm_values={note = \\"it\'s\\"}"',
+             "'-var' 'extra_helm_values={note = \"it'\\''s\"}'"),
+        ):
+            with self.subTest(case=label):
+                proc, calls = self._terraform(stdout="gateway\n", apply_args=apply_args)
+                self.assertEqual(proc.stdout.splitlines()[-1], "rc=0", proc.stdout + proc.stderr)
+                self.assertEqual(calls, [["/composition", "teams-backend"]])
+                self.assertEqual(self.console_args_seen, [console_text])
+
+    def test_a_tf_cli_args_console_that_is_set_already_stays_in_front(self):
+        # Console reads the variable from left to right, so a later -var in it
+        # wins over an earlier one.
+        proc, calls = self._terraform(stdout="gateway\n", apply_args="-var b=2", console_args="-var a=1")
+        self.assertEqual(proc.stdout.splitlines()[-1], "rc=0", proc.stdout + proc.stderr)
+        self.assertEqual(calls, [["/composition", "teams-backend"]])
+        self.assertEqual(self.console_args_seen, ["-var a=1 '-var' 'b=2'"])
+        # With no word to add, the read sees the variable as the person set it.
+        self._terraform(stdout="gateway\n", apply_args="-auto-approve", console_args="-var a=1")
+        self.assertEqual(self.console_args_seen, ["-var a=1"])
+
+    def test_a_tf_cli_args_apply_that_does_not_split_is_a_failed_read(self):
+        # An open quote: the Terraform apply refuses the same text. The value
+        # is not printed.
+        proc, calls = self._terraform(stdout="gateway\n", apply_args="-var 'extra_helm_values={platformAgent")
+        out = proc.stdout + proc.stderr
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                "ERROR: Could not read the Terraform variable extra_helm_values, so no CRD was applied: "
+                "TF_CLI_ARGS_apply does not split into shell words (No closing quotation).",
+                "INFO: Fix the quotes or the last backslash in TF_CLI_ARGS_apply and run again.",
+                "rc=1",
+            ],
+            out,
+        )
+        self.assertEqual(calls, [])
+        self.assertNotIn("platformAgent", out)
+        self.assertNotIn("which this release refuses", out)
+
+    def test_the_subcommand_the_check_asks_for_is_one_lifecycle_sh_has(self):
+        self.assertIn("\n  teams-backend)\n", (_FULL_INSTALL / "lifecycle.sh").read_text())
+
+    def test_the_checks_go_with_the_chart_that_refuses_the_value(self):
+        # Both lines say "which this release refuses", and upgrade.sh runs the
+        # checks of the tree it applies. So the chart of this tree must refuse
+        # the value for as long as the checks are here.
+        schema = json.loads((_REPO_ROOT / "charts" / "kube-agents" / "values.schema.json").read_text())
+        backend = schema
+        for key in ("platformAgent", "integration", "teams", "backend"):
+            backend = backend["properties"][key]
+        self.assertIn("enum", backend)
+        self.assertNotIn(
+            "hermes", backend["enum"],
+            "the chart accepts platformAgent.integration.teams.backend: hermes again: remove the two "
+            "refuse_teams_backend_hermes_* checks (installer_common.sh, upgrade.sh), lifecycle.sh's "
+            "teams-backend subcommand, the Teams precondition of outputs.tf and this test class",
+        )
+
+    def test_terraform_values_with_gateway_or_no_key_pass(self):
+        said = " warn the state backend answered a transient error reading var.x; asking again (attempt 2 of 4)\n"
+        for value in ("gateway\n", "\n", ""):
+            with self.subTest(value=value):
+                proc, calls = self._terraform(stdout=value, stderr=said)
+                self.assertEqual(proc.stdout.splitlines()[-1], "rc=0", proc.stdout + proc.stderr)
+                self.assertNotIn("ERROR", proc.stdout)
+                self.assertEqual(calls, [["/composition", "teams-backend"]])
+                # What lifecycle.sh said on the way is shown, not swallowed.
+                self.assertEqual(proc.stderr, said)
+
+    def test_a_read_that_fails_is_refused_with_the_terraform_error_and_not_the_hermes_lines(self):
+        for label, error, printed in (
+            ("a state lock", "Error: Error acquiring the state lock\n\nLock Info:\n  ID: 1700000000000000\n", ""),
+            ("the init", " warn terraform init -backend=false failed; run it by hand to see why\n", ""),
+            ("a text Terraform cannot parse",
+             "Error: Missing expression\n\n  on <value for var.extra_helm_values> line 1:\n", ""),
+            # A failed read gives no answer, whatever it printed first.
+            ("a failure behind a printed value", "Error: Backend initialization required\n", "hermes\n"),
+        ):
+            with self.subTest(failed=label):
+                proc, _ = self._terraform(stdout=printed, stderr=error + self._TF_EXPR_WARNING, rc=1)
+                out = proc.stdout + proc.stderr
+                self.assertEqual(proc.stderr, error + self._TF_EXPR_WARNING)
+                self.assertEqual(
+                    proc.stdout.splitlines()[-3:],
+                    [
+                        "ERROR: Could not read the Terraform variable extra_helm_values, so no CRD was applied: "
+                        "see the Terraform error above.",
+                        "INFO: Fix what Terraform names (its init, its credentials, a state lock, the text of the "
+                        "variable) and run again.",
+                        "rc=1",
+                    ],
+                    out,
+                )
+                for line in TEAMS_BACKEND_TERRAFORM_REFUSAL:
+                    self.assertNotIn(line, out)
+                self.assertNotIn("which this release refuses", out)
 
 
 class SlackHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):

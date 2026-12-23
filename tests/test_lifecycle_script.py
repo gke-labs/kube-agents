@@ -4047,6 +4047,111 @@ class LifecycleSubcommandFilterTest(unittest.TestCase):
         self.assertNotIn("set -euo pipefail", proc.stdout)
 
 
+class TeamsBackendSubcommandTest(unittest.TestCase):
+    """`lifecycle.sh teams-backend`: the value the resolved extra_helm_values
+    gives the chart's platformAgent.integration.teams.backend, alone on stdout,
+    for upgrade.sh to read before a full upgrade applies the new CRDs. It only
+    reads: an init without a backend and `terraform console`, with no
+    argument. It makes no state bucket and asks for none. Each run uses a copy
+    of the script in a scratch tree and a PATH of basic tools plus stubs.
+    """
+
+    _EXPRESSION = 'try(var.extra_helm_values.platformAgent.integration.teams.backend, "")'
+    _INIT = "terraform [init] [-backend=false] [-input=false]"
+
+    def _run(self, console, extra_env=None, init_fails=False):
+        """Run the subcommand with a terraform whose `console` runs the bash
+        lines in `console`. Returns the process and every stub call, one per
+        line, each argument in brackets."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            comp = _scratch_composition(root)
+            bin_dir = create_minimal_tools_bin(root)
+            calls = root / "calls"
+            bash = shutil.which("bash")
+            (bin_dir / "terraform").write_text(
+                f"#!{bash}\n"
+                f'{{ printf "terraform"; printf " [%s]" "$@"; printf "\\n"; }} >> "{calls}"\n'
+                + ('[ "$1" != init ] || { echo "Error: Failed to query available provider packages" >&2; exit 1; }\n'
+                   if init_fails else "")
+                + '[ "$1" = console ] || exit 0\n'
+                "read -r expr\n"
+                f'echo "expression $expr" >> "{calls}"\n'
+                f"{console}\n"
+            )
+            (bin_dir / "gcloud").write_text(f'#!{bash}\necho "gcloud $*" >> "{calls}"\nexit 1\n')
+            for stub in ("terraform", "gcloud"):
+                (bin_dir / stub).chmod(0o755)
+            proc = subprocess.run(
+                [bash, str(comp / "lifecycle.sh"), "teams-backend"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env={"PATH": str(bin_dir), "HOME": str(root), **(extra_env or {})},
+                cwd=str(comp),
+                timeout=60,
+            )
+            return proc, (calls.read_text().splitlines() if calls.exists() else [])
+
+    def test_the_value_is_alone_on_stdout_and_nothing_but_an_init_and_a_console_runs(self):
+        for answer, printed in (('"gateway"', "gateway\n"), ('""', "\n"), ('"hermes"', "hermes\n")):
+            with self.subTest(answer=answer):
+                proc, calls = self._run(f"echo '{answer}'")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stdout, printed)
+                self.assertEqual(proc.stderr, "")
+                self.assertEqual(calls, [self._INIT, "terraform [console]", f"expression {self._EXPRESSION}"])
+
+    def test_the_console_call_gets_no_argument_and_reads_its_own_variable(self):
+        # upgrade.sh hands the -var and -var-file words of TF_CLI_ARGS_apply
+        # over in TF_CLI_ARGS_console, which `terraform console` reads on its
+        # own. The stand-in answers with what it sees there.
+        handed = "'-var-file=/srv/my vars/extra.tfvars'"
+        proc, calls = self._run(
+            'printf "%s\\n" "$TF_CLI_ARGS_console"', extra_env={"TF_CLI_ARGS_console": handed}
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, handed + "\n")
+        self.assertEqual(calls, [self._INIT, "terraform [console]", f"expression {self._EXPRESSION}"])
+
+    def test_a_terraform_that_reports_a_refused_value_and_still_evaluates_gives_the_value(self):
+        # Terraform 1.16: the diagnostic on stderr, a warning on stdout, then
+        # the value, and exit 0.
+        proc, _ = self._run(
+            "echo 'Error: Module output value precondition failed' >&2\n"
+            "echo 'Warning: Due to the problems above, some expressions may produce unexpected results.'\n"
+            "echo\n"
+            "echo '\"hermes\"'"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "hermes\n")
+
+    def test_a_terraform_that_cannot_evaluate_fails_with_its_error_shown(self):
+        proc, _ = self._run("echo 'Error: Error acquiring the state lock' >&2; exit 1")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("Error: Error acquiring the state lock", proc.stderr)
+        self.assertIn(f"could not evaluate {self._EXPRESSION}", proc.stderr)
+
+    def test_an_init_that_fails_stops_before_the_console(self):
+        proc, calls = self._run("echo '\"gateway\"'", init_fails=True)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("Error: Failed to query available provider packages", proc.stderr)
+        self.assertIn("terraform init -backend=false failed; run it by hand to see why", proc.stderr)
+        self.assertEqual(calls, [self._INIT])
+
+    def test_no_state_bucket_is_created(self):
+        # With a state bucket named and none there, an apply makes it and a
+        # plan stops. This subcommand reads the variable from the
+        # configuration: it gives the value and asks gcloud nothing.
+        proc, calls = self._run("echo '\"gateway\"'", extra_env={"KUBE_AGENTS_STATE_BUCKET": "auto"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "gateway\n")
+        self.assertEqual([call for call in calls if call.startswith("gcloud ")], [])
+        self.assertEqual(calls, [self._INIT, "terraform [console]", f"expression {self._EXPRESSION}"])
+
+
 class ImportOverrideTest(unittest.TestCase):
     """What adopt_kms and adopt_pubsub write around each `terraform import`.
 

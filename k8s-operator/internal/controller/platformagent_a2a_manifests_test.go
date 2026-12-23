@@ -7334,52 +7334,6 @@ func TestProvisionedJetStreamCapsFitTheStore(t *testing.T) {
 	}
 }
 
-// The people reading is read while no chat platform the install enables is
-// served through Hermes: Chat or Slack on its legacy consumer, or Teams, which
-// only Hermes serves. The Slack and Teams rows test the Hermes reason by
-// itself; spec.mode no longer gates it.
-func TestPeopleReadingEnabled_TruthTable(t *testing.T) {
-	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
-	t.Setenv(a2aTeamsBackendEnvVar, "false")
-	on := ptr.To(true)
-	agent := func(chat, slack, teams bool) *agentv1alpha1.PlatformAgent {
-		a := a2aTestAgent()
-		integration := &agentv1alpha1.PlatformAgentIntegrationSpec{}
-		if chat {
-			integration.GoogleChat = &agentv1alpha1.GoogleChatSpec{Enabled: on}
-		}
-		if slack {
-			integration.Slack = &agentv1alpha1.SlackSpec{Enabled: on}
-		}
-		if teams {
-			integration.Teams = &agentv1alpha1.TeamsSpec{Enabled: on}
-		}
-		a.Spec.Integration = integration
-		return a
-	}
-	for _, tc := range []struct {
-		name  string
-		agent *agentv1alpha1.PlatformAgent
-		want  bool
-	}{
-		{"Chat only", agent(true, false, false), true},
-		{"Slack only", agent(false, true, false), true},
-		{"Chat and Slack: both on the gateway", agent(true, true, false), true},
-		{"Teams", agent(false, false, true), false},
-		{"no platform", agent(false, false, false), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := peopleReadingEnabled(tc.agent); got != tc.want {
-				t.Fatalf("peopleReadingEnabled = %v, want %v", got, tc.want)
-			}
-		})
-	}
-	noIntegration := a2aTestAgent()
-	if teamsEnabled(noIntegration) || !peopleReadingEnabled(noIntegration) {
-		t.Fatal("a CR with no spec.integration: want Teams off and the reading enabled")
-	}
-}
-
 // Each workload the operator renders only on a condition is counted when it
 // runs, in agent.Namespace: the credential proxy's exec tier (a CR field), the
 // MCP door and the dispatcher (operator flags). The golden tie cannot see

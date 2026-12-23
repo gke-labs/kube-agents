@@ -3166,8 +3166,9 @@ DEFAULT_CREDENTIAL_PROXY_AUDIENCE = "kubeagents-credential-proxy"
 #
 # The split is real rather than notional because the two callers already need
 # disjoint routes and the operator already gives each only what its side needs:
-# the gateway has a relay URL (TEAMS_RELAY_URL with Teams on; the operator no
-# longer renders GOOGLE_CHAT_RELAY_URL or SLACK_RELAY_URL) and an empty
+# the gateway has a relay URL (KUBE_AGENTS_MCP_RELAY_URL, and PUBSUB_RELAY_URL
+# with a Pub/Sub platform; the operator no longer renders GOOGLE_CHAT_RELAY_URL
+# or SLACK_RELAY_URL, and pins TEAMS_RELAY_URL empty) and an empty
 # CREDENTIAL_PROXY_URL, and the sandbox has the reverse. What was missing was
 # anything on this side that refused when a caller reached across.
 #
@@ -3270,8 +3271,8 @@ DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE = "kubeagents-credential-proxy-sess
 CALLER_ROLE_SHELL = "shell"
 CALLER_ROLE_CHAT = "chat"
 CALLER_ROLE_A2A_CHAT = "a2a-chat"
-# The operator sets this to "true" on the broker when the A2A gateway's teams
-# backend is the Teams queue's consumer (spec.integration.teams.backend); only
+# The operator sets this to "true" on the broker when Teams is enabled: the
+# A2A gateway's teams backend is then the Teams queue's consumer. Only
 # then does the a2a-chat role reach the Teams routes (see _teams_route_roles).
 TEAMS_A2A_CALLER_ENV = "CREDENTIAL_PROXY_TEAMS_A2A_CALLER"
 # The session pod the A2A gateway spawns, under the session pods' cluster
@@ -4686,8 +4687,8 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # The Teams relay serves whichever gateway the install arms on it: the
     # Hermes consumer (chat role), or the A2A gateway's teams backend
     # (a2a-chat role) when the operator makes it the consumer
-    # (spec.integration.teams.backend, or none named and no
-    # A2A_TEAMS_BACKEND=false on the operator)
+    # (this release's operator does wherever Teams is enabled; an older
+    # operator can still keep Teams on the Hermes consumer)
     # and says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
     # queue, one consumer per install; the prefix sits before the bare chat
     # prefix so it is reachable.

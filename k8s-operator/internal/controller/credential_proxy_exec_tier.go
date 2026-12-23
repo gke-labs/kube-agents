@@ -195,8 +195,8 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	// binding stays, holding the gateway's account to its own audiences.
 	credentialProxyA2AReportsAudienceEnvVar: true,
 	// The Teams caller word gates the Teams relay routes, which an exec pod
-	// refuses anyway; moving Teams between the gateway and Hermes must not roll
-	// every exec replica.
+	// refuses anyway; turning Teams on or off must not roll every exec
+	// replica.
 	credentialProxyTeamsA2ACallerEnvVar: true,
 	// The broker's revocation process (credential_proxy_session_revocations.go):
 	// start-services.sh runs it in the broker role only, and an exec pod

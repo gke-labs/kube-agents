@@ -22,6 +22,8 @@ import yaml
 
 from tests.testing.common import (
     INVALID_IMMUTABLE_REFS,
+    TEAMS_BACKEND_RECORDED_REFUSAL,
+    TEAMS_BACKEND_TERRAFORM_REFUSAL,
     UPGRADER_HELP_BANNER,
     VALID_IMMUTABLE_REFS,
     create_minimal_tools_bin,
@@ -771,14 +773,22 @@ class UpgradeRunContractTest(unittest.TestCase):
 
         # Inside its declare -F guard, one level further in.
         pin = "  pin_unset_platform_agent_mode || exit 1"
+        # The Teams backend checks, each inside its declare -F guard too.
+        teams_recorded = (
+            '  refuse_teams_backend_hermes_in_recorded_values "$KUBE_AGENTS_HELM_RELEASE" "$RETAG_VALUES_JSON" || exit 1'
+        )
+        teams_terraform = (
+            "  if ! refuse_teams_backend_hermes_in_terraform_values run_lifecycle "
+            '"${repo_dir}/${KUBE_AGENTS_COMPOSITION_DIR}"; then'
+        )
         for mode, refusals, first_write in (
-            ("operator", ('retag_values "$KUBE_AGENTS_HELM_RELEASE"', pin), "apply_crd_upgrades"),
+            ("operator", ('retag_values "$KUBE_AGENTS_HELM_RELEASE"', teams_recorded, pin), "apply_crd_upgrades"),
             (
                 "harness",
-                ('harness_retag_keys "$RETAG_VALUES_JSON"',),
+                (teams_recorded, 'harness_retag_keys "$RETAG_VALUES_JSON"'),
                 'helm_retag "${HARNESS_RETAG_KEYS[@]}"',
             ),
-            ("full", ("check_service_account_ownership || exit 1", pin), "apply_crd_upgrades"),
+            ("full", ("check_service_account_ownership || exit 1", teams_terraform, pin), "apply_crd_upgrades"),
         ):
             with self.subTest(mode=mode):
                 opener = f"\n    {mode})\n"
@@ -811,6 +821,15 @@ class UpgradeRunContractTest(unittest.TestCase):
                         f"{mode} raises the gate before {refusal.strip()!r}, so refusing there "
                         "would leave the adopted checkout detached",
                     )
+                # In the order listed: the Teams backend check reads only, and
+                # the pin behind it patches each PlatformAgent with no spec.mode.
+                positions = [arm.index(command(refusal)) for refusal in refusals]
+                self.assertEqual(
+                    positions,
+                    sorted(positions),
+                    f"{mode}'s refusals are not in the order listed, so a refused Teams backend "
+                    "could come after the spec.mode patch",
+                )
 
     def test_tfvars_generation_is_snapshotted_before_writing(self):
         """write_tfvars_from_state runs before full's and harness's refusals, so main() must snapshot first while still regenerating tfvars across all modes so the next full apply agrees with the release."""
@@ -4288,6 +4307,216 @@ class CrdModePinRunsBeforeTheApplyGateTest(unittest.TestCase):
                     self.assertIn("GATE=true", proc.stdout)
                     if pin == "passes":
                         self.assertLess(proc.stdout.index("PIN"), proc.stdout.index("APPLIED crds"))
+
+
+_ANSI_COLOUR_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class TeamsBackendHermesIsRefusedBeforeTheApplyGateTest(unittest.TestCase):
+    """The target's chart refuses platformAgent.integration.teams.backend:
+    hermes. Each arm refuses a run whose chart values hold it before the arm's
+    first write of the new release and before the spec.mode pin: operator and
+    harness read the values retag_values kept, and full asks Terraform for the
+    variable extra_helm_values through lifecycle.sh. Each arm runs from the
+    source with installer_common.sh's own checks, its other guards and its
+    writes stubbed; an EXIT trap reports the gate."""
+
+    _HERMES = '{"platformAgent":{"integration":{"teams":{"backend":"hermes"}}}}'
+    _GATEWAY = '{"platformAgent":{"integration":{"teams":{"backend":"gateway"}}}}'
+    _NO_KEY = '{"platformAgent":{"integration":{"teams":{"enabled":true}}}}'
+    _STUBS = (
+        "print_step() { :; }\n"
+        # The values the chart step sends back, as retag_values leaves them.
+        'retag_values() { RETAG_VALUES_JSON="$TEST_RECORDED_VALUES"; }\n'
+        "crd_supports_platform_agent_sizing_profile() { return 0; }\n"
+        'helm_retag() { echo "APPLIED chart"; }\n'
+        "refuse_apply_over_undeclared_scope() { :; }\nrefuse_apply_dropping_live_gitops() { :; }\n"
+        "refuse_slack_gateway_settings_from_env() { :; }\nwarn_gateway_home_channel_unset_from_env() { :; }\n"
+        "check_scope_container_access() { :; }\ncheck_scope_export_sink_access() { :; }\n"
+        "check_service_account_ownership() { :; }\n"
+        'pin_unset_platform_agent_mode() { echo "PATCHED spec.mode"; }\n'
+        'apply_crd_upgrades() { echo "APPLIED crds"; }\n'
+        # lifecycle.sh: its teams-backend subcommand answers as the test says,
+        # and any other subcommand is the Terraform apply.
+        "run_lifecycle() {\n"
+        # Each call with its arguments, and with the TF_CLI_ARGS_console in its
+        # environment when one is set.
+        '  echo "${*:2}${TF_CLI_ARGS_console:+ TF_CLI_ARGS_console=$TF_CLI_ARGS_console}" >>"$TEST_LIFECYCLE_CALLS"\n'
+        '  if [ "$2" != "teams-backend" ]; then echo "APPLIED terraform"; return 0; fi\n'
+        '  printf "%s" "$TEST_TERRAFORM_ERROR" >&2\n'
+        '  printf "%s\\n" "$TEST_TERRAFORM_VALUE"\n'
+        '  return "$TEST_TERRAFORM_RC"\n'
+        "}\n"
+    )
+    _APPLY = "apply -auto-approve -input=false"
+    # A target tree from before the chart refused the value: its
+    # installer_common.sh has neither check.
+    _OLDER_TARGET = (
+        "unset -f refuse_teams_backend_hermes_in_recorded_values refuse_teams_backend_hermes_in_terraform_values\n"
+    )
+
+    def _arm(self, mode):
+        source = _UPGRADE_SH.read_text()
+        dispatch = source.index('case "$PARAM_UPGRADE_MODE" in\n    operator)')
+        opener = f"\n    {mode})\n"
+        start = source.index(opener, dispatch) + len(opener)
+        return source[start:source.index("\n      ;;\n", start)]
+
+    def _run(self, mode, recorded="{}", terraform_value="", terraform_error="", terraform_rc=0, older_target=False,
+             apply_args=""):
+        """Returns the process with its colours removed from stdout, the
+        lifecycle.sh subcommands the arm ran, and whether the generated tfvars
+        are still there."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tfvars = pathlib.Path(tmp) / "terraform.tfvars"
+            tfvars.write_text("# generated\n")
+            calls = pathlib.Path(tmp) / "lifecycle-calls"
+            script = (
+                f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
+                f'source "{_REPO_ROOT}/scripts/installer/installer_common.sh"\n'
+                f"{self._STUBS}{self._OLDER_TARGET if older_target else ''}"
+                "trap 'echo \"GATE=$UPGRADE_APPLY_STARTED\"' EXIT\n"
+                f'repo_dir="{_REPO_ROOT}"; tfvars_file={shlex.quote(str(tfvars))}; target_namespace=kube-agents\n'
+                "sizing_profile_explicit=false\n"
+                f"_arm() {{\n{self._arm(mode)}\n}}\n_arm\n"
+            )
+            env = {
+                "TEST_RECORDED_VALUES": recorded,
+                "TEST_TERRAFORM_VALUE": terraform_value,
+                "TEST_TERRAFORM_ERROR": terraform_error,
+                "TEST_TERRAFORM_RC": str(terraform_rc),
+                "TEST_LIFECYCLE_CALLS": str(calls),
+                "PLATFORM_AGENT_SIZING_PROFILE": "",
+                "TF_CLI_ARGS_apply": apply_args,
+            }
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env=get_isolated_test_env(overrides=env, absent=("TF_CLI_ARGS_console",)),
+                                  cwd=str(_REPO_ROOT))
+            proc.stdout = _ANSI_COLOUR_RE.sub("", proc.stdout)
+            return proc, (calls.read_text().splitlines() if calls.exists() else []), tfvars.exists()
+
+    def _assert_refused_with(self, proc, lines):
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn(f"  ✗ {lines[0]}\n  ℹ {lines[1]}\n", proc.stdout, out)
+        self.assertIn("GATE=false", proc.stdout, out)
+        self.assertNotIn("APPLIED", out)
+        self.assertNotIn("PATCHED", out)
+
+    def _assert_applied(self, proc, mode):
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("GATE=true", proc.stdout, out)
+        self.assertNotIn("✗", out)
+        for step in {"operator": ("PATCHED spec.mode", "APPLIED crds", "APPLIED chart"),
+                     "harness": ("APPLIED chart",),
+                     "full": ("PATCHED spec.mode", "APPLIED crds", "APPLIED terraform")}[mode]:
+            self.assertIn(step, proc.stdout, out)
+
+    def test_recorded_values_with_hermes_stop_the_operator_and_harness_arms(self):
+        for mode in ("operator", "harness"):
+            with self.subTest(mode=mode):
+                proc, calls, _ = self._run(mode, recorded=self._HERMES)
+                self._assert_refused_with(proc, TEAMS_BACKEND_RECORDED_REFUSAL)
+                self.assertEqual(calls, [])
+
+    def test_a_terraform_variable_with_hermes_stops_the_full_arm(self):
+        proc, calls, tfvars_left = self._run("full", terraform_value="hermes")
+        self._assert_refused_with(proc, TEAMS_BACKEND_TERRAFORM_REFUSAL)
+        # Terraform was asked for the variable and nothing more.
+        self.assertEqual(calls, ["teams-backend"])
+        self.assertFalse(tfvars_left, "the tfvars of the refused run were left for a hand-run apply")
+
+    def test_gateway_and_no_key_pass_the_check_in_each_mode(self):
+        for mode in ("operator", "harness"):
+            for recorded in (self._GATEWAY, self._NO_KEY, "{}"):
+                with self.subTest(mode=mode, recorded=recorded):
+                    proc, _, _ = self._run(mode, recorded=recorded)
+                    self._assert_applied(proc, mode)
+        for value in ("gateway", ""):
+            with self.subTest(mode="full", value=value):
+                proc, calls, tfvars_left = self._run("full", terraform_value=value)
+                self._assert_applied(proc, "full")
+                self.assertEqual(calls, ["teams-backend", self._APPLY])
+                self.assertTrue(tfvars_left)
+
+    def test_the_full_arm_reads_with_the_var_words_its_apply_will_get(self):
+        # `terraform console` does not read TF_CLI_ARGS_apply, so the check
+        # hands its -var and -var-file words to the read in
+        # TF_CLI_ARGS_console, and no other word. Not one is an argument.
+        apply_args = "-parallelism=5 -var-file=/srv/extra.tfvars"
+        read = "teams-backend TF_CLI_ARGS_console='-var-file=/srv/extra.tfvars'"
+        proc, calls, _ = self._run("full", terraform_value="hermes", apply_args=apply_args)
+        self._assert_refused_with(proc, TEAMS_BACKEND_TERRAFORM_REFUSAL)
+        self.assertEqual(calls, [read])
+        # The variable is set for the read alone: the apply does not see it.
+        proc, calls, _ = self._run("full", terraform_value="gateway", apply_args=apply_args)
+        self._assert_applied(proc, "full")
+        self.assertEqual(calls, [read, self._APPLY])
+
+    def test_another_terraform_error_stops_the_full_arm_without_the_hermes_lines(self):
+        error = "Error: Error acquiring the state lock\n"
+        proc, calls, tfvars_left = self._run("full", terraform_error=error, terraform_rc=1)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn(error, proc.stderr)
+        self.assertIn("  ✗ Could not read the Terraform variable extra_helm_values, so no CRD was applied", proc.stdout)
+        for line in TEAMS_BACKEND_TERRAFORM_REFUSAL:
+            self.assertNotIn(line, out)
+        self.assertIn("GATE=false", proc.stdout, out)
+        self.assertNotIn("APPLIED", out)
+        self.assertNotIn("PATCHED", out)
+        self.assertEqual(calls, ["teams-backend"])
+        self.assertFalse(tfvars_left)
+
+    def test_a_target_whose_tree_has_no_check_is_not_refused(self):
+        """installer_common.sh, the chart and the composition are the target
+        tree's. A target from before the chart refused the value has neither
+        check, and this script must not refuse what that chart accepts."""
+        for mode in ("operator", "harness"):
+            with self.subTest(mode=mode):
+                proc, _, _ = self._run(mode, recorded=self._HERMES, older_target=True)
+                self._assert_applied(proc, mode)
+        proc, calls, _ = self._run("full", terraform_value="hermes", older_target=True)
+        self._assert_applied(proc, "full")
+        self.assertEqual(calls, [self._APPLY], "an older lifecycle.sh has no teams-backend subcommand to ask")
+
+    def test_each_check_is_guarded_and_sits_before_the_pin_and_the_gate(self):
+        recorded = (
+            "if declare -F refuse_teams_backend_hermes_in_recorded_values >/dev/null; then\n"
+            '        refuse_teams_backend_hermes_in_recorded_values "$KUBE_AGENTS_HELM_RELEASE" "$RETAG_VALUES_JSON" || exit 1\n'
+        )
+        terraform = (
+            "if declare -F refuse_teams_backend_hermes_in_terraform_values >/dev/null; then\n"
+            "        if ! refuse_teams_backend_hermes_in_terraform_values run_lifecycle "
+            '"${repo_dir}/${KUBE_AGENTS_COMPOSITION_DIR}"; then\n'
+            '          rm -f "$tfvars_file"\n'
+            "          exit 1\n"
+        )
+        for mode, check, behind in (
+            ("operator", recorded, 'retag_values "$KUBE_AGENTS_HELM_RELEASE"'),
+            ("harness", recorded, 'retag_values "$KUBE_AGENTS_HELM_RELEASE"'),
+            ("full", terraform, "check_service_account_ownership || exit 1"),
+        ):
+            with self.subTest(mode=mode):
+                arm = self._arm(mode)
+                self.assertEqual(arm.count(check), 1)
+                self.assertEqual(arm.count("refuse_teams_backend_hermes_in_"), 2, "the guard and its call, and no other check")
+                self.assertLess(arm.index(behind), arm.index(check))
+                self.assertLess(arm.index(check), arm.index('UPGRADE_APPLY_STARTED="true"'))
+                if mode != "harness":
+                    self.assertLess(arm.index(check), arm.index("pin_unset_platform_agent_mode || exit 1"))
+
+    def test_a_plan_makes_neither_check(self):
+        """A plan reads no recorded values, and the values of a full upgrade
+        are Terraform's: with hermes in extra_helm_values the plan itself fails
+        on a precondition of the composition. So the plan block adds no read
+        for it."""
+        source = _UPGRADE_SH.read_text()
+        start = source.index('if [ "$PARAM_PLAN" = "true" ]; then\n    print_step "4. Planning (read-only)"\n')
+        plan = source[start:source.index('    exit "$plan_status"\n  fi\n', start)]
+        self.assertNotIn("refuse_teams_backend_hermes", plan)
+        self.assertNotIn("retag_values", plan)
 
 
 class FullUpgradeEndsOnTheChatChecklistTest(unittest.TestCase):

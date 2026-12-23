@@ -761,21 +761,9 @@ const (
 	a2aGchatAllowedUsersEnvVar  = "A2A_GCHAT_ALLOWED_USERS"
 	a2aGchatAllowAllUsersEnvVar = "A2A_GCHAT_ALLOW_ALL_USERS"
 	// The Microsoft Teams backend the operator renders under mode: next when
-	// spec.integration.teams is enabled and the gateway is its backend
-	// (a2aTeamsArmed). Names are the
+	// spec.integration.teams is enabled (a2aTeamsArmed). Names are the
 	// gateway's (a2a/gateway/config.go, FromEnv); the relay is the broker's
-	// Teams queue and passthrough (credential_proxy.py, TeamsRelay), which
-	// the Hermes consumer reads as TEAMS_RELAY_URL when Teams stays on Hermes.
-	// a2aTeamsBackendEnvVar is the operator's own word on the gateway's
-	// Teams backend (a2aTeamsArmed) for a PlatformAgent that names none in
-	// spec.integration.teams.backend: "false" on the controller-manager
-	// Deployment keeps such an agent's Teams on the Hermes consumer; unset,
-	// or any other value, the gateway serves it. The field on the CR wins
-	// either way.
-	a2aTeamsBackendEnvVar = "A2A_TEAMS_BACKEND"
-	// The two values of spec.integration.teams.backend.
-	teamsBackendGateway = "gateway"
-	teamsBackendHermes  = "hermes"
+	// Teams queue and passthrough (credential_proxy.py, TeamsRelay).
 	// a2aNotifyPlatformTeams is Teams' name in A2A_NOTIFY_PLATFORM and
 	// A2A_NOTIFY_CONVERSATIONS, as Hermes spells it (`hermes send --to teams`).
 	a2aNotifyPlatformTeams = "teams"
@@ -2218,24 +2206,15 @@ func teamsEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 }
 
 // a2aTeamsArmed reports whether this install's Teams is consumed by the A2A
-// stack: the gateway's teams backend, on the broker's Teams relay. The CR
-// decides when it names a backend (spec.integration.teams.backend); a CR
-// that names none gets the gateway, unless the operator runs with
-// A2A_TEAMS_BACKEND=false, which keeps it on the Hermes consumer. One
-// consumer per install either way: the broker's queue is one, and two
-// pullers would split its activities, so the Hermes env (TEAMS_RELAY_URL)
-// renders only while this is false (teamsOnHermes).
+// stack: the gateway's teams backend, on the broker's Teams relay. True for
+// every agent with Teams enabled: the gateway is the one consumer of the
+// broker's queue. spec.integration.teams.backend is not read. The CRD refuses
+// the value "hermes" on a write, but the API server keeps a stored object
+// that holds it from before the enum narrowed, and that object gets the
+// gateway too: no special case and no condition. The reconciler moves the
+// stored value to "gateway" (teams_backend_migration.go).
 func a2aTeamsArmed(agent *agentv1alpha1.PlatformAgent) bool {
-	if !teamsEnabled(agent) {
-		return false
-	}
-	switch agent.Spec.Integration.Teams.Backend {
-	case teamsBackendGateway:
-		return true
-	case teamsBackendHermes:
-		return false
-	}
-	return os.Getenv(a2aTeamsBackendEnvVar) != strconv.FormatBool(false)
+	return teamsEnabled(agent)
 }
 
 // teamsAnswerFeedbackOff reports whether answer feedback is turned off for
@@ -2246,23 +2225,6 @@ func teamsAnswerFeedbackOff(teams *agentv1alpha1.TeamsSpec) bool {
 		return true
 	}
 	return os.Getenv(a2aTeamsAnswerFeedbackEnvVar) == strconv.FormatBool(false)
-}
-
-// teamsOnHermes reports a Teams integration served by the Hermes consumer:
-// enabled, and not armed on the A2A gateway.
-func teamsOnHermes(agent *agentv1alpha1.PlatformAgent) bool {
-	return teamsEnabled(agent) && !a2aTeamsArmed(agent)
-}
-
-// peopleReadingEnabled reports whether the usage poller reads the A2A
-// gateway's people reading for the install: only while no chat platform it
-// enables is served through Hermes, since the gateway counts only the
-// people who write through it, and a count beside a Hermes-served platform
-// would say nobody wrote while that platform's users were writing. Google
-// Chat and Slack are always on the A2A gateway, so only a Teams on Hermes
-// counts.
-func peopleReadingEnabled(agent *agentv1alpha1.PlatformAgent) bool {
-	return !teamsOnHermes(agent)
 }
 
 // a2aChatRelayToken is the projected ServiceAccount token the gateway
@@ -8311,9 +8273,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 			// mount are one fact here rather than two defaults agreeing.
 			corev1.EnvVar{Name: a2aTeamsTokenPathEnvVar, Value: a2aGchatTokenPath},
 			corev1.EnvVar{Name: a2aTeamsAllowedUsersEnvVar, Value: strings.Join(a2aAllowlist(teams.AllowedUsers), ",")},
-			// The explicit switch, as the Hermes render reads it: an empty
-			// list with the switch off (the default) admits nobody, which is
-			// the CRD's documented meaning, unlike Chat's raw-list rule.
+			// The explicit switch: an empty list with the switch off (the
+			// default) admits nobody, which is the CRD's documented meaning,
+			// unlike Chat's raw-list rule.
 			corev1.EnvVar{Name: a2aTeamsAllowAllUsersEnvVar, Value: strconv.FormatBool(teams.AllowAllUsers != nil && *teams.AllowAllUsers)},
 		)
 		if teams.TenantId != "" {

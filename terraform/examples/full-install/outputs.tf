@@ -395,6 +395,15 @@ output "kube_agents_helm_values" {
     error_message = "enable_drift_detector is true, but extra_helm_values sets platformAgent.harness.driftDetector.enabled to something other than true, and Helm merges that document over the one this composition computes -- so the CR decides against the flag: a null leaf deletes the field and the CRD's default false applies, a false leaf arrives as false. The sink, topic and subscription are provisioned and bill either way, and no detector reads them. Remove the enabled leaf from extra_helm_values -- enable_drift_detector already writes it, and the rest of your driftDetector block is still merged in -- or set it to true."
   }
 
+  # The chart's values schema refuses this value of extra_helm_values, at the
+  # release. A precondition, not a validation of the variable, which would
+  # stop a destroy too. upgrade.sh prints the first sentence before its CRD
+  # step (TEAMS_BACKEND_TERRAFORM_REFUSAL in installer_common.sh).
+  precondition {
+    condition     = try(var.extra_helm_values.platformAgent.integration.teams.backend != "hermes", true)
+    error_message = "The Terraform variable extra_helm_values sets platformAgent.integration.teams.backend to hermes, which this release refuses. Remove the key, or set it to gateway, where you set the variable: install.env, the shell, a -var or -var-file argument, or a tfvars file beside the generated one."
+  }
+
   # The web console needs NetworkPolicy enforced (see the local); the release
   # checks it too, for the case where it is only known at apply.
   precondition {

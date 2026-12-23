@@ -102,6 +102,27 @@ MOCK_GOOGLE_CHAT_MODE = "debug"
 INSTALLER_HELP_BANNER = "kube-agents Zero-Friction Installer"
 UPGRADER_HELP_BANNER = "Lifecycle Upgrade Engine"
 
+# What upgrade.sh prints when it refuses a Teams backend of hermes, word for
+# word: the error line, then the line that says how to go on. The first pair is
+# for the operator and harness modes, which re-apply the values the release
+# `kube-agents` recorded; the second is for the full mode, which renders the
+# values from Terraform.
+TEAMS_BACKEND_RECORDED_REFUSAL = (
+    "The recorded values of Helm release 'kube-agents' set platformAgent.integration.teams.backend to hermes, "
+    "which this release refuses.",
+    "The recorded values change in two ways: your own helm upgrade of the installed chart version that sets "
+    "the key to gateway or removes it; or a run with --upgrade-mode=full, which applies the Terraform values "
+    "in the place of the record (if the Terraform variable extra_helm_values sets the key, remove it there "
+    "first). Then run this upgrade again. No CRD and no chart value of the new release was applied.",
+)
+TEAMS_BACKEND_TERRAFORM_REFUSAL = (
+    "The Terraform variable extra_helm_values sets platformAgent.integration.teams.backend to hermes, "
+    "which this release refuses.",
+    "Remove the key, or set it to gateway, where you set the variable: install.env, the shell, a -var or "
+    "-var-file argument, or a tfvars file beside the generated one. Then run again. No CRD and no chart "
+    "value of the new release was applied.",
+)
+
 
 # Installer configuration keys that install.sh and installer_common.sh read from
 # the environment when seeding PARAM_* defaults. Stripped by default in

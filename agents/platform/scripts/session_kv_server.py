@@ -3371,11 +3371,11 @@ CHAT_PLATFORMS = ("google_chat", "slack", "teams")
 
 # The platforms this resolver names only when the A2A gateway routes them
 # (`chat_notify.routes`); no config file or environment signal enables them
-# here. Teams on the Hermes path has its own cron delivery (`deliver: teams`)
+# here. Teams on the Hermes path had its own cron delivery (`deliver: teams`)
 # and was never a destination of these callers; the gateway's Teams backend
-# is, through its chat.notify route. The gateway serves Teams unless
-# spec.integration.teams.backend is "hermes", or the CR names no backend and
-# the operator runs with A2A_TEAMS_BACKEND=false.
+# is, through its chat.notify route. This release's operator has the gateway
+# serve Teams wherever spec.integration.teams is enabled; an older operator
+# can still keep Teams on the Hermes path.
 # The twin in chat_platforms.py carries the same tuple.
 ROUTE_ONLY_PLATFORMS = ("teams",)
 

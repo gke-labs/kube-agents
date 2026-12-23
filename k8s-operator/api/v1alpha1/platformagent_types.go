@@ -990,16 +990,14 @@ type TeamsSpec struct {
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// Backend names what serves Teams: "gateway", the A2A chat gateway's
-	// Teams backend (cards with buttons, the Stop button, answer feedback,
-	// the typing indicator and marks on a person's message), or "hermes",
-	// the Hermes gateway's Teams adapter (text and Adaptive Card replies).
-	// One of the two reads the install's Teams queue. No schema default: the
-	// API server would write one into every stored object it reads, so the
-	// operator reads absent as "gateway", unless it runs with
-	// A2A_TEAMS_BACKEND=false, which keeps every agent that names no backend
-	// on "hermes".
-	// +kubebuilder:validation:Enum=gateway;hermes
+	// Backend names what serves Teams. The A2A chat gateway's Teams backend
+	// serves it on every install (cards with buttons, the Stop button, answer
+	// feedback, the typing indicator and marks on a person's message), and
+	// "gateway" is the one value: the field stays for an install that names
+	// it. The value "hermes", the Hermes gateway's Teams adapter, is refused.
+	// No schema default: the API server would write one into every stored
+	// object it reads, so the operator reads absent as "gateway".
+	// +kubebuilder:validation:Enum=gateway
 	// +optional
 	Backend string `json:"backend,omitempty"`
 
@@ -1032,7 +1030,7 @@ type TeamsSpec struct {
 	AllowedUsers []string `json:"allowedUsers,omitempty"`
 
 	// AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
-	// Where tenantId is set, on either backend, each sender's member record is read in a channel
+	// Where tenantId is set, each sender's member record is read in a channel
 	// or a group chat, and a sender whose record names another tenant is refused.
 	// A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a
 	// group chat, with an older credential broker, every sender whose Entra object ID is not in
@@ -1044,9 +1042,7 @@ type TeamsSpec struct {
 	AllowAllUsers *bool `json:"allowAllUsers,omitempty"`
 
 	// HomeChannel is the Teams conversation the agent's proactive posts go
-	// to: on the Hermes path the default conversation for scheduled
-	// messages; with the gateway serving Teams (backend "gateway"), the
-	// home its chat.notify route posts alerts
+	// to: the home the A2A gateway's chat.notify route posts alerts
 	// and reports into. A conversation id: "19:..." (a channel ends in
 	// @thread.tacv2, a group or meeting chat in @thread.v2) or "a:..." (a
 	// personal chat), never a thread (no ";messageid="); the gateway refuses
@@ -1054,7 +1050,8 @@ type TeamsSpec struct {
 	// +optional
 	HomeChannel string `json:"homeChannel,omitempty"`
 
-	// HomeChannelName is the human-readable name for the home channel.
+	// HomeChannelName is the human-readable name for the home channel. It
+	// has no effect: the operator does not read it.
 	// +optional
 	HomeChannelName string `json:"homeChannelName,omitempty"`
 

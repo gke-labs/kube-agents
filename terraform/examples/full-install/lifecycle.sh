@@ -86,10 +86,18 @@
 #   ./lifecycle.sh plan     [extra terraform args...]
 #   ./lifecycle.sh destroy  [extra terraform args...]
 #   ./lifecycle.sh adopt-kms
+#   ./lifecycle.sh teams-backend
 #
 # `plan` reports what an apply would change and touches nothing — no state lock,
 # no state bucket creation, no adoption imports. Pass -detailed-exitcode to get
 # 0 for "in sync" and 2 for "there are changes".
+#
+# `teams-backend` prints one line: the value the resolved extra_helm_values
+# gives the chart's platformAgent.integration.teams.backend, empty when it
+# gives none. It reads the configuration and the variables, makes no state
+# bucket and changes no resource. upgrade.sh asks it before a full upgrade
+# applies the new CRDs, with the -var and -var-file words of
+# TF_CLI_ARGS_apply in TF_CLI_ARGS_console.
 #
 # `plan`, `apply` and `destroy` hide helm_release's `metadata` block, and the
 # release values in the helm provider's error diagnostics, which may contain
@@ -330,6 +338,10 @@ readonly STOCKOUT_ADOPTION_TARGETS=(
 # subscriptions, sinks -- so the array needs no fourth spelling of it.
 readonly DRIFT_IMPORT_ID_FORMAT='projects/%s/%s/%s'
 readonly K8S_LABEL_VALUE_MAX_LENGTH=63
+# What the `teams-backend` subcommand evaluates: the value extra_helm_values
+# gives the chart's platformAgent.integration.teams.backend, or "" when the
+# variable is not an object or has no such key.
+readonly TEAMS_BACKEND_EXPR='try(var.extra_helm_values.platformAgent.integration.teams.backend, "")'
 
 #
 # One argument, "readonly", suppresses the bucket creation for `plan`. A plan
@@ -2203,6 +2215,23 @@ case "${1:-}" in
     log "terraform plan"
     run_redacted terraform plan -lock=false -input=false "$@"
     ;;
+  teams-backend)
+    shift
+    # The value alone on stdout, for the caller to read
+    # (refuse_teams_backend_hermes_in_terraform_values in
+    # scripts/installer/installer_common.sh). The init is the one
+    # ensure_backend makes before a backend is described: a variable is read
+    # from the configuration, so no state bucket must exist and none is made,
+    # and an install that has none yet is still served by the apply. Console
+    # does not read TF_CLI_ARGS_apply: the caller hands its -var and -var-file
+    # words over in TF_CLI_ARGS_console, which console reads on its own, so
+    # no value is on a command line.
+    terraform init -backend=false -input=false >/dev/null || {
+      warn "terraform init -backend=false failed; run it by hand to see why"
+      exit 1
+    }
+    tf_expr "$TEAMS_BACKEND_EXPR"
+    ;;
   apply)
     shift
     ensure_init
@@ -2279,7 +2308,7 @@ case "${1:-}" in
     # The line range is the header comment above, so it moves whenever that
     # comment grows. It ends at the blank comment line before `set -euo
     # pipefail`.
-    sed -n '2,108p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,116p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 1
     ;;
 esac

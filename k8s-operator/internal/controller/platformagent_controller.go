@@ -1430,6 +1430,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
 		r.forgetA2ABusWalk(instance)
 		r.forgetParked(instance.UID)
+		// Move a stored spec.integration.teams.backend "hermes" to "gateway"
+		// (teams_backend_migration.go) in front of handleDeletion: on
+		// Kubernetes 1.29 the API server refuses each write of the object's
+		// spec or metadata, the finalizer removal included, while the object
+		// holds the retired value.
+		if migrated, err := r.migrateRetiredTeamsBackend(ctx, instance); err != nil || migrated {
+			return ctrl.Result{}, err
+		}
 		return r.handleDeletion(ctx, instance)
 	}
 
@@ -1445,7 +1453,17 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	// 1b. Move a stored spec.mode "today" to "next" (mode_migration.go). The
+	// 1b. Move a stored spec.integration.teams.backend "hermes" to "gateway"
+	// (teams_backend_migration.go), for a live object. Behind the hold step,
+	// which stays first: this step can fail. In front of every write of the
+	// object's spec or metadata in the pass (1a writes a ConfigMap): on
+	// Kubernetes 1.29 the API server refuses each such write while the
+	// object holds the retired value.
+	if migrated, err := r.migrateRetiredTeamsBackend(ctx, instance); err != nil || migrated {
+		return ctrl.Result{}, err
+	}
+
+	// 1c. Move a stored spec.mode "today" to "next" (mode_migration.go). The
 	// render below does not read the field; this keeps the object truthful.
 	if migrated, err := r.migrateRetiredMode(ctx, instance); err != nil || migrated {
 		return ctrl.Result{}, err
@@ -7243,9 +7261,8 @@ func slackHomeChannelUnsetMessage(agent *agentv1alpha1.PlatformAgent, rec homeCh
 // noChatPlatformMsg is the NoChatPlatform condition's message for this spec,
 // or "" when the condition is to be absent: the install has a chat platform
 // the agent's proactive posts reach (HomeChannelUnset then says what a
-// missing home channel costs). Teams counts with the gateway backend armed,
-// which is when the delivery resolver names it; on the Hermes path it never
-// did, and that is unchanged here.
+// missing home channel costs). Teams counts whenever it is enabled: the
+// gateway serves it, and the delivery resolver names it.
 func noChatPlatformMsg(agent *agentv1alpha1.PlatformAgent) string {
 	if googleChatEnabled(agent) || slackEnabled(agent) || a2aTeamsArmed(agent) {
 		return ""
