@@ -2357,7 +2357,9 @@ func TestReadBoundedBodyWithHintEdgeCases(t *testing.T) {
 			{"chunked exact at max multi-slab", (2 * readSlabSize) + 123, -1, (2 * readSlabSize) + 123, false},
 			{"chunked exact at max slab-aligned", 2 * readSlabSize, -1, 2 * readSlabSize, false},
 			{"chunked exceeds by 1 multi-slab", (2 * readSlabSize) + 1, -1, 2 * readSlabSize, true},
-			{"chunked 4MiB with default 2MiB max", 4 << 20, -1, DefaultCacheMaxEntryBytes, true},
+			{"chunked 3MiB with default 4MiB max", 3 << 20, -1, DefaultCacheMaxEntryBytes, false},
+			{"chunked 4MiB exact with default 4MiB max", 4 << 20, -1, DefaultCacheMaxEntryBytes, false},
+			{"chunked 5MiB with default 4MiB max", 5 << 20, -1, DefaultCacheMaxEntryBytes, true},
 			{"chunked exceeds beyond inlineReadSlabCap", (inlineReadSlabCap + 3) * readSlabSize, -1, int64((inlineReadSlabCap + 2) * readSlabSize), true},
 		}
 
@@ -2926,6 +2928,93 @@ func TestHandlerCacheMultiSlabChunkedStreamingAndSecretRedaction(t *testing.T) {
 		}
 		if !strings.Contains(body, `"name":"s1"`) || !strings.Contains(body, redactedValue) || !strings.Contains(body, redactedAnnotation) {
 			t.Fatalf("redacted SecretList missing expected metadata or redaction markers")
+		}
+	})
+}
+
+func TestResponseCacheDefaultMaxEntryBytes(t *testing.T) {
+	if DefaultCacheMaxEntryBytes != 4<<20 {
+		t.Fatalf("DefaultCacheMaxEntryBytes = %d, want %d (4 MiB)", DefaultCacheMaxEntryBytes, 4<<20)
+	}
+
+	t.Run("3MiB page caches under default 4MiB limit", func(t *testing.T) {
+		payload := makePatternBytes(3 << 20)
+		var calls atomic.Int32
+		h, _ := newTestHandler(t, Config{
+			Upstream: &recordingTransport{
+				response: func(req *http.Request) *http.Response {
+					calls.Add(1)
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+						Body:          io.NopCloser(bytes.NewReader(payload)),
+						ContentLength: int64(len(payload)),
+						Request:       req,
+					}
+				},
+			},
+			Cache: &CacheConfig{DefaultResourceTTL: 30 * time.Second},
+		})
+
+		first := serve(h, newClusterRequest(http.MethodGet, "/api/v1/pods?limit=500", nil))
+		if first.Code != http.StatusOK {
+			t.Fatalf("first code = %d, want 200", first.Code)
+		}
+		if got := first.Header().Get(headerCacheStatus); got != cacheStatusMiss {
+			t.Fatalf("first Cache-Status = %q, want %q", got, cacheStatusMiss)
+		}
+		if !bytes.Equal(first.Body.Bytes(), payload) {
+			t.Fatalf("first body len = %d, want %d", first.Body.Len(), len(payload))
+		}
+
+		second := serve(h, newClusterRequest(http.MethodGet, "/api/v1/pods?limit=500", nil))
+		if second.Code != http.StatusOK {
+			t.Fatalf("second code = %d, want 200", second.Code)
+		}
+		if got := second.Header().Get(headerCacheStatus); got != cacheStatusHit {
+			t.Fatalf("second Cache-Status = %q, want %q", got, cacheStatusHit)
+		}
+		if !bytes.Equal(second.Body.Bytes(), payload) {
+			t.Fatalf("second body len = %d, want %d", second.Body.Len(), len(payload))
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("upstream calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("over 4MiB response bypasses cache under default limit", func(t *testing.T) {
+		payload := makePatternBytes(int(DefaultCacheMaxEntryBytes) + 1)
+		var calls atomic.Int32
+		h, _ := newTestHandler(t, Config{
+			Upstream: &recordingTransport{
+				response: func(req *http.Request) *http.Response {
+					calls.Add(1)
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+						Body:          io.NopCloser(bytes.NewReader(payload)),
+						ContentLength: int64(len(payload)),
+						Request:       req,
+					}
+				},
+			},
+			Cache: &CacheConfig{DefaultResourceTTL: 30 * time.Second},
+		})
+
+		for attempt := 1; attempt <= 2; attempt++ {
+			rec := serve(h, newClusterRequest(http.MethodGet, "/api/v1/nodes?limit=500", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("attempt %d code = %d, want 200", attempt, rec.Code)
+			}
+			if got := rec.Header().Get(headerCacheStatus); got != cacheStatusBypass {
+				t.Fatalf("attempt %d Cache-Status = %q, want %q", attempt, got, cacheStatusBypass)
+			}
+			if !bytes.Equal(rec.Body.Bytes(), payload) {
+				t.Fatalf("attempt %d body len = %d, want %d", attempt, rec.Body.Len(), len(payload))
+			}
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("upstream calls = %d, want 2", got)
 		}
 	})
 }
