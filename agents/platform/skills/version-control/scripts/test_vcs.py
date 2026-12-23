@@ -360,7 +360,19 @@ class CloneTest(VcsTestCase):
         first = self.clone()
         second = self.clone()
         self.assertEqual(first["path"], second["path"])
+        self.assertTrue(second["reused"])
         self.assertEqual(len(vcs_client.all_sessions()), 1)
+
+    def test_clone_followed_by_clone_force_leaves_one_copy_that_discard_removes(self):
+        first = self.clone()
+        second = self.clone("--force")
+        self.assertEqual(first["path"], second["path"])
+        self.assertFalse(second["reused"])
+        self.assertEqual(len(vcs_client.all_sessions()), 1)
+        code, discarded = self.run_vcs("discard", "--repo", "local.test/acme/infra")
+        self.assertEqual(code, 0, discarded)
+        self.assertEqual(discarded["removed"], first["path"])
+        self.assertEqual(vcs_client.all_sessions(), [])
 
     def test_a_second_clone_refuses_to_discard_work(self):
         # It used to replace the tree silently, so a commit made here and never
