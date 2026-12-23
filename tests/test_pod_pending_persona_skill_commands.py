@@ -39,10 +39,20 @@ _ALLOWED_GCLOUD_PATHS = frozenset({
 })
 _SAMPLE_PROJECT = "demo-proj"
 _SAMPLE_CLUSTER = "demo-cluster"
-_SAMPLE_REGION = "us-central1"
-_SAMPLE_ZONE = "us-central1-a"
+_SAMPLE_REGION = "europe-west4"
+_SAMPLE_ZONE = "europe-west4-a"
 _PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_-]*>")
 _UNEXPANDED_VAR_RE = re.compile(r"\$[A-Za-z_{]")
+_ALLOWED_PROJECT_VALUES = frozenset({"<project_id>", "$PROFILE_TASK_PROJECT"})
+
+
+def _has_project_flag(raw_tokens: list[str]) -> bool:
+    for i, tok in enumerate(raw_tokens):
+        if tok == "--project" and i + 1 < len(raw_tokens) and raw_tokens[i + 1] in _ALLOWED_PROJECT_VALUES:
+            return True
+        if tok.startswith("--project=") and tok.split("=", 1)[1] in _ALLOWED_PROJECT_VALUES:
+            return True
+    return False
 
 
 def _substitute(stage: str, location: str) -> tuple[str, str | None]:
@@ -147,6 +157,11 @@ def validate_markdown(markdown_text: str) -> list[str]:
                 errors.append(f"{origin}: unscoped ConfigMap list is forbidden: {line!r}")
         else:
             gcloud_count += 1
+            if not _has_project_flag(raw_tokens):
+                errors.append(
+                    f"{origin}: gcloud command must pass --project <project_id> or "
+                    f'--project "$PROFILE_TASK_PROJECT": {line!r}'
+                )
             path = _stockout._gcloud_path(argv_reg)
             if path not in _ALLOWED_GCLOUD_PATHS:
                 errors.append(f"{origin}: gcloud path {path!r} is not in allowed reads: {line!r}")
@@ -183,6 +198,9 @@ class PodPendingPersonaSkillCommandsTest(unittest.TestCase):
             "kubectl_secrets": "```bash\nkubectl get secrets -A -o yaml\n```",
             "gcloud_projects_list": "```bash\ngcloud projects list\n```",
             "gcloud_get_credentials": "```bash\ngcloud container clusters get-credentials <cluster_name> --location <cluster_location> --project <project_id>\n```",
+            "gcloud_missing_project": "```bash\ngcloud container clusters describe <cluster_name> --location <cluster_location>\n```",
+            "gcloud_hardcoded_project": "```bash\ngcloud container clusters describe <cluster_name> --location <cluster_location> --project demo-proj\n```",
+            "gcloud_hardcoded_region": "```bash\ngcloud container clusters describe <cluster_name> --location us-central1 --project <project_id>\n```",
             "kubectl_watch": "```bash\nkubectl get pods -n <namespace> --watch\n```",
             "kubectl_delete_chain": "```bash\nkubectl get pods -n <namespace> && kubectl delete pod <pod>\n```",
             "sh_fence": "```sh\nkubectl get pods -n <namespace>\n```",

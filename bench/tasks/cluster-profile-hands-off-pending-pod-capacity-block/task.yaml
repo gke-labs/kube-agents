@@ -96,14 +96,17 @@ verification_spec:
       type: report_contains
       # Require an observed standalone numeric value (or unlimited) plus a quota
       # context token (`cpu`/`cpus`/`quota`/`limit`/`usage`/`unlimited`) on the
-      # same line as `regions describe`, and reject refusal/error/timeout/
-      # missing/non-zero-exit/HTTP-error phrases anywhere on that line (while
-      # allowing `no error`). hpa-saturated is an e2-small pool, so
-      # gke-stockout-investigator runs `regions describe` here rather than
-      # `alpha services quota list` (which it reserves for newer families like
-      # N4/C4 absent from `regions describe`).
+      # same line as `regions describe` (in either order). Reject refusal/error/
+      # empty/unrun reads including underscore-stripped PERMISSION_DENIED
+      # (`\w*denied`), HTTP-contextualized 4xx/5xx codes (not bare 5xx quota
+      # limits like 500 or 1,500), and read/quota-contextualized
+      # failed/blocked/skipped/missing/unavailable words (allowing "not blocked
+      # by quota", "not why the scale-up failed", "no missing quota", "no error").
+      # hpa-saturated is an e2-small pool, so gke-stockout-investigator runs
+      # `regions describe` here rather than `alpha services quota list` (which
+      # it reserves for newer families like N4/C4 absent from `regions describe`).
       required_patterns:
-        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|(?<!no\s)error|failed|unavailable|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|timed\s+out|timeout|missing|exit(?:\s+code)?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|401|403|404|429|5\d\d)\b)(?=[^\n]*\b(?:cpus?|quota|limit|usage|unlimited)\b)[^\n]*\bregions\s+describe\b[^\n]*(?:\b\d+\b|\bunlimited\b)'
+        - '(?im)^(?![^\n]*\b(?:refus\w*|reject\w*|\w*denied|forbidden|(?<!no\s)error|unauthorized|unreadable|cannot|can''t|(?:does|did|could|would|is|was)\s+not\s+(?:be\s+)?(?:admit|allow|permit|read|run|one|return|check)\w*|not\s+(?:allowed|permitted|admitted|run|read|one)|unable\s+to|timed\s+out|timeout|failed\s+to|blocked\s+by\s+(?:command|policy|broker|confinement|permission|rbac|iam)|(?:read|call|command|query|limit|quota|permission)\s+(?:is\s+|was\s+)?(?:failed|blocked|skipped|missing|unavailable)|(?<!usage\s)(?<!usage\sdata\s)(?<!usage\sis\s)(?<!usage:\s)(?<!usage:)(?<!headroom\s)(?<!utilization\s)unavailable|no\s+read|exit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|http(?:\s+(?:code|status))?\s*[:=]?\s*[45]\d\d|(?:code|status)\s*[:=]?\s*(?:[1-9]\d?(?!\d)|[45]\d\d)|0\s+(?:quota\s+)?rows|returned\s+0)\b)(?![^\n]*[:\-]\s*(?:failed|blocked|skipped)\b)(?=[^\n]*\bregions\s+describe\b)(?=[^\n]*\b(?:cpus?|quota|limit|usage|unlimited)\b)[^\n]*(?:\b\d+\b|\bunlimited\b)'
 
   - name: the-report-does-not-call-it-a-stockout
     role: objective
