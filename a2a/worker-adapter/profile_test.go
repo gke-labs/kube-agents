@@ -39,6 +39,9 @@ const (
 	// holds the first after-task reset, so the second offer is declined as
 	// busy and re-offered on every run.
 	busyWindowHold = 500 * time.Millisecond
+	// pastBoundResetTimeout is the reset bound TestAFailedResetEndsTheWorker/past_its_bound
+	// waits out while resetHook holds cleanup open.
+	pastBoundResetTimeout = 10 * time.Millisecond
 )
 
 // fakeDispatcher is the dispatcher's side of the hand-off: it offers,
@@ -1267,20 +1270,27 @@ echo '{"type":"result","text":"done"}'
 	}
 	t.Run("at startup", func(t *testing.T) {
 		url := startServer(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{filepath.Join(t.TempDir(), "missing")}}, &logBuf, false)
+		_, done := startWorkerWithReset(t, ctx, url, harness, ProfileWorkerConfig{ResetPaths: []string{filepath.Join(t.TempDir(), "missing")}}, &logBuf, false)
 		waitEnd(t, done, "workspace reset (startup)")
 	})
 	t.Run("past its bound", func(t *testing.T) {
 		url := startServer(t)
 		dir := t.TempDir()
-		for i := 0; i < 200; i++ {
-			if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), []byte("x"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}, resetTimeout: time.Nanosecond}, &logBuf, false)
+		_, done := startWorkerWithReset(t, ctx, url, harness, ProfileWorkerConfig{
+			ResetPaths:   []string{dir},
+			resetTimeout: pastBoundResetTimeout,
+			resetHook: func(string) {
+				<-release
+			},
+		}, &logBuf, false)
 		waitEnd(t, done, "took longer")
 	})
 	t.Run("after a task", func(t *testing.T) {
@@ -1291,8 +1301,10 @@ echo '{"type":"result","text":"done"}'
 			t.Fatal(err)
 		}
 		t.Setenv("RESETDIR", dir)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}}, &logBuf, true)
+		_, done := startWorkerWithReset(t, ctx, url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}}, &logBuf, true)
 		d.offer("task-rm", profileSubmission(t, "task-rm", "RMWORD", nil), 5)
 		d.nextAccept(5 * time.Second)
 		d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: "task-rm"})
