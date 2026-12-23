@@ -4374,18 +4374,33 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
         # it. The table lists the compliance audit, the AI security audit, the
-        # obtainability audit and the security-patch audit, each on the fleet-audit profile, and
-        # nothing else. Driven
+        # fleet-wide cost analysis, the obtainability audit and the security-patch
+        # audit, each on the fleet-audit profile, and nothing else. Driven
         # through _admit_task with a gate that admits a stand-in: first the
         # table as shipped, then one schedule listed for the test.
         cp = h.credential_proxy
         self.assertEqual(
             {"compliance-audit": "fleet-audit", "ai-security-audit": "fleet-audit",
-             "obtainability-audit": "fleet-audit", "security-patch-orchestrator": "fleet-audit"},
+             "fleet-wide-cost-analysis": "fleet-audit", "obtainability-audit": "fleet-audit",
+             "security-patch-orchestrator": "fleet-audit"},
             dict(cp.REPORT_VCS_READ_SCHEDULES),
-            "the table names the compliance, AI security, obtainability and security-patch audits, "
+            "the table names the compliance, AI security, cost, obtainability and security-patch audits, "
             "each on the fleet-audit profile, and nothing else",
         )
+        # Each fleet-audit entry is a fleet audit's flip, keyed on its Hermes
+        # job's name, which the operator's gate row (hermesCronGates) and the
+        # built-in row that replaces the job carry: a key the flip's row
+        # doesn't carry would leave that run's reads refused, and one that
+        # names another job would admit that job. Other profiles' entries
+        # aren't Hermes jobs and are held by their own tests.
+        gates = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_hermes_cron.go").read_text()
+        replaced = set(re.findall(r'^\t"([a-z0-9-]+)":\s*\{[^}\n]*\breplaced: true\b[^}\n]*\},', gates, re.MULTILINE))
+        self.assertIn("compliance-audit", replaced, "the gate table's shape changed; re-read it")
+        for stream, profile in cp.REPORT_VCS_READ_SCHEDULES.items():
+            if profile != "fleet-audit":
+                continue
+            with self.subTest(gate=stream):
+                self.assertIn(stream, replaced)
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
         def tick(**over):
@@ -4441,7 +4456,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # fleet-audit profile, and no write, exec or relay. Its canary,
         # another schedule, and the audit on another profile get no
         # version-control read verb.
-        for stream in ("compliance-audit", "ai-security-audit", "obtainability-audit", "security-patch-orchestrator"):
+        for stream in ("compliance-audit", "ai-security-audit", "fleet-wide-cost-analysis", "obtainability-audit",
+                       "security-patch-orchestrator"):
             audit = dict(name=f"schedule/{stream}", origin="builtin", stream=stream)
             listed = tick(trigger=audit, profile="fleet-audit")
             for method, path in reads + [("GET", f"/v1/audit-reports/{stream}/no_forge%2Flocal/latest")]:
