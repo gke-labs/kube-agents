@@ -5298,9 +5298,9 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # its built-in row will carry once a later release adds it, a release before
 # that audit's flip; the stockout audit (stockout-prevention) has no built-in
 # row yet. No canary is listed: not compliance-audit-canary, not
-# ai-security-audit-canary, and not the planned canaries of the security-patch
-# and stockout audits (security-patch-orchestrator-canary and
-# stockout-prevention-canary, not yet rows), so a canary run's report
+# ai-security-audit-canary, not the security-patch audit's canary
+# (security-patch-orchestrator-canary), and not the stockout audit's planned
+# canary (stockout-prevention-canary, not yet a row), so a canary run's report
 # credential keeps the audit-report routes alone.
 REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
