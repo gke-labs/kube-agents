@@ -827,9 +827,12 @@ CHILD_TARGET_PARAMS = ("project", "location", "cluster")
 # in a2a/lib/payload.go).
 DEFAULT_ROUND_WIDTH = 10
 DELEGATE_BATCH_MAX = 16
-# The gateway takes one delegate round a task today, so one tick reads at most
-# one round's width and the cursor carries the rest to the next tick.
-DELEGATE_ROUNDS = 1
+# How many delegate rounds a tick may ask for: the gateway's advertised
+# roundsMax (DelegateTargets.RoundsMax, at most DelegateRoundsCeiling in
+# a2a/lib/payload.go), else one, which is what an absent field means. The
+# cursor carries whatever the rounds don't reach to the next tick.
+DEFAULT_ROUNDS = 1
+DELEGATE_ROUNDS_CEILING = 16
 # The child end the delegate client reports for a child that finished, and the
 # one this parent gives a child that finished without a readable part.
 CHILD_COMPLETED = "completed"
@@ -866,6 +869,7 @@ TARGETS_LIST_FIELD = "targets"
 TARGETS_NAME_FIELD = "name"
 TARGETS_SCRIPTS_FIELD = "scripts"
 TARGETS_WIDTH_FIELD = "widthMax"
+TARGETS_ROUNDS_FIELD = "roundsMax"
 # An unlisted project's scan error (the page's unlistedProjects).
 NOT_LISTED_REASON = "in scope, but no cluster listing names it"
 # A partial window's one not-reached entry: no cluster outside today's window
@@ -2992,6 +2996,15 @@ def round_width(targets: object) -> int:
     return DEFAULT_ROUND_WIDTH
 
 
+def round_count(targets: object) -> int:
+    """How many rounds this tick may ask for: the gateway's advertised
+    roundsMax, else one. The gateway leaves the field out when it is one."""
+    rounds = _delegate_targets_part(targets).get(TARGETS_ROUNDS_FIELD)
+    if isinstance(rounds, int) and not isinstance(rounds, bool) and 0 < rounds <= DELEGATE_ROUNDS_CEILING:
+        return rounds
+    return DEFAULT_ROUNDS
+
+
 def delegated_listing(targets: object) -> DelegatedListing:
     """The sweep window's clusters and the page's unlisted projects. The
     gateway applied the scope's exclusions before cutting the window. No sweep
@@ -3405,7 +3418,7 @@ def delegated_sweep(
     # as sweep_plan's total, so a cluster's stamp outlives its days outside
     # the window.
     total = listing.count if listing.count is not None and listing.count > len(listing.clusters) else None
-    plan = delegate_client.sweep_plan(listing.clusters, DELEGATE_ROUNDS, round_width(targets), store, total=total)
+    plan = delegate_client.sweep_plan(listing.clusters, round_count(targets), round_width(targets), store, total=total)
     rows: dict[str, dict[str, Any]] = {}
     causes: dict[str, str] = {}
     ends: list[tuple[Cluster, str]] = []

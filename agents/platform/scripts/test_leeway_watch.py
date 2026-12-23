@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -4445,12 +4446,14 @@ def child_ok(cluster: str, findings: list[dict] | None = None, rank: list[dict] 
     return watch.part_to_child_text({"clusters": [row]}, cluster)
 
 
-def delegate_targets(clusters, *, unlisted=(), width=None, advertised=True, scripts=("leeway-cluster",), **sweep_fields) -> dict:
+def delegate_targets(clusters, *, unlisted=(), width=None, rounds=None, advertised=True, scripts=("leeway-cluster",), **sweep_fields) -> dict:
     """A delegate targets file as the worker writes it: delegateTargets,
     the sweep window and the page beside it."""
     part = {"scriptChildren": advertised, "targets": [{"name": "helpers-cluster", "scripts": list(scripts)}]}
     if width is not None:
         part["widthMax"] = width
+    if rounds is not None:
+        part["roundsMax"] = rounds
     sweep = {"clusters": [dict(zip(("project", "location", "cluster"), c.split("/"))) for c in clusters], **sweep_fields}
     page = {"count": 0, "clusters": [], "truncated": False, "cursor": ""}
     if unlisted:
@@ -4698,6 +4701,21 @@ class DelegatedSweepTests(unittest.TestCase):
         third = FakeDelegate(delegate_targets(clusters, width=2), children)
         self.run_tick(third, now=T0 + timedelta(days=2))
         self.assertEqual(clusters[4], third.asked()[0])
+
+    def test_the_advertised_rounds_each_take_a_round_of_the_width(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(5)]
+        children = {c: ("completed", child_ok(c)) for c in clusters}
+        fake = FakeDelegate(delegate_targets(clusters, width=2, rounds=2), children)
+        self.run_tick(fake)
+        self.assertEqual([2, 2], [len(r) for r in fake.rounds])
+        self.assertEqual(clusters[:4], fake.asked())
+        ledger = self.ledger()
+        self.assertEqual("4 of 5 clusters read — 1 not reached (left for a later run)", ledger[watch.SCAN_ERRORS_KEY]["p1"])
+        # More rounds than the window needs: only the rounds with clusters run.
+        everyone = FakeDelegate(delegate_targets(clusters, width=2, rounds=16), children)
+        self.run_tick(everyone, now=T0 + timedelta(days=1))
+        self.assertEqual([2, 2, 1], [len(r) for r in everyone.rounds])
+        self.assertEqual(set(clusters), set(everyone.asked()))
 
     def test_a_cluster_not_reached_keeps_its_findings(self) -> None:
         self.seed([C1, C2])
@@ -4959,6 +4977,24 @@ class ChildPartTests(unittest.TestCase):
         for width, want in ((4, 4), (16, 16), (17, 10), (0, 10), (True, 10), ("8", 10), (None, 10)):
             with self.subTest(width=width):
                 self.assertEqual(want, watch.round_width(delegate_targets([C1], width=width)))
+
+    def test_the_round_limits_are_the_gateways(self) -> None:
+        repo = Path(__file__).resolve().parents[3]
+        go = {
+            "DelegateBatchMax": ("a2a/lib/payload.go", watch.DELEGATE_BATCH_MAX),
+            "DelegateRoundsCeiling": ("a2a/lib/payload.go", watch.DELEGATE_ROUNDS_CEILING),
+            "defaultDelegationWidthMax": ("a2a/gateway/config.go", watch.DEFAULT_ROUND_WIDTH),
+        }
+        for name, (path, ours) in go.items():
+            with self.subTest(name=name):
+                found = re.search(rf"^const {name} = (\d+)$", (repo / path).read_text(), re.M)
+                self.assertIsNotNone(found, f"{name} not found in {path}")
+                self.assertEqual(int(found.group(1)), ours)
+
+    def test_round_count_is_the_advertised_rounds_within_the_ceiling(self) -> None:
+        for rounds, want in ((None, 1), (1, 1), (4, 4), (16, 16), (17, 1), (0, 1), (-2, 1), (True, 1), ("3", 1), (2.0, 1)):
+            with self.subTest(rounds=rounds):
+                self.assertEqual(want, watch.round_count(delegate_targets([C1], rounds=rounds)))
 
 
 # A stand-in kubectl for the observer tests. It prints FAKE_OUT to stdout and
