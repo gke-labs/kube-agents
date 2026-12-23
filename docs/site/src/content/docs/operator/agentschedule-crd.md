@@ -94,6 +94,8 @@ A slot is claimed in `status.pendingSlot` before its submission, with an idempot
 
 On a migrated schedule whose job still runs on Hermes cron, `Submitted` reads `False` (`HermesStillRunning`), and the slot is left to the Hermes copy. Its runs are submitted once the job yields, which means `spec.schedules.hermesCron: Disabled` is in effect and the job is in the yield list, or once Hermes cron is removed.
 
+If the gateway refuses two of a migrated schedule's runs in a row for a reason the operator doesn't check, it reads `Accepted=False` (`MigratedRunRefused`), with a Warning naming the job and the refusal, so its Hermes copy runs again. `status.migratedRefused` records the refusals and what they were refused under. The schedule fires again once the profile, the PlatformAgent or the operator release changes. After Hermes cron is removed, that condition and Warning are the only sign the job runs nowhere.
+
 Only the operator writes a schedule's status, and no agent ServiceAccount can write `AgentSchedule` resources.
 
 See [AgentSchedule fields](/operator/agentschedule-fields/) for every field.

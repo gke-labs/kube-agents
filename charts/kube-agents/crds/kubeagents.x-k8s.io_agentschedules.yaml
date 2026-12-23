@@ -439,6 +439,50 @@ spec:
                 lastTaskID:
                   description: LastTaskID is the most recent run's task.
                   type: string
+                migratedRefused:
+                  description: |-
+                    MigratedRefused counts a migrated schedule's consecutive runs the
+                    gateway refused. At two it stops firing (Accepted=False,
+                    MigratedRunRefused), so its Hermes cron copy runs again, until
+                    something its basis records changes. Only on migrated schedules.
+                  properties:
+                    agentGeneration:
+                      description:
+                        AgentGeneration is the PlatformAgent's generation
+                        when refused.
+                      format: int64
+                      type: integer
+                    count:
+                      description:
+                        Count is the refusals in a row, reset by a run the
+                        gateway takes.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    profileGeneration:
+                      format: int64
+                      type: integer
+                    profileUID:
+                      description:
+                        ProfileUID and ProfileGeneration are the profile's
+                        when refused.
+                      maxLength: 128
+                      type: string
+                    reason:
+                      description: Reason is the gateway's last refusal.
+                      maxLength: 1024
+                      type: string
+                    release:
+                      description: Release is the operator's release when refused.
+                      maxLength: 128
+                      type: string
+                    since:
+                      description: Since is when the first refusal in the row came.
+                      format: date-time
+                      type: string
+                  required:
+                    - count
+                  type: object
                 nextScheduleTime:
                   description: NextScheduleTime is the next slot due.
                   format: date-time
