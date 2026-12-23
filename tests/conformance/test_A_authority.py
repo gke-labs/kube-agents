@@ -13609,6 +13609,10 @@ class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
              "projects/proj-a/locations/us-east1/rolloutSequences/s"],
             self.REGIONAL,
         )
+        # A segment after any separator an argument can carry, not only `/`.
+        for value in ("x,locations/us-east1", " locations/us-east1", "(locations/us-east1)"):
+            with self.subTest(value=value):
+                self.refused(["gcloud", "artifacts", "repositories", "describe", value], self.REGIONAL)
 
     def test_A3_only_the_fleet_rollout_reads_may_name_global(self) -> None:
         for target in (self.ZONAL, self.REGIONAL):
@@ -13624,6 +13628,11 @@ class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
                 ["gcloud", "container", "fleet", "rolloutsequences", "list", "--location=us-east1"],
                 ["gcloud", "container", "operations", "list", "--location=global"],
                 ["gcloud", "compute", "instances", "list", "--zone=global"],
+                # `global` is admitted through --location alone, and never in a zones/ or regions/ segment.
+                ["gcloud", "container", "fleet", "rollouts", "list", "--zone=global"],
+                ["gcloud", "container", "fleet", "rollouts", "list", "--region=global"],
+                ["gcloud", "container", "fleet", "rollouts", "list", "-z", "global"],
+                ["gcloud", "container", "fleet", "rolloutsequences", "describe", "zones/global", "--location=global"],
             ):
                 with self.subTest(target=target.location, argv=argv):
                     self.refused(argv, target)

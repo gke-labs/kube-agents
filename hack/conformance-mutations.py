@@ -356,11 +356,27 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-cluster-task-global-for-every-read',
         'agents/platform/scripts/task_confinement.py',
-        ('    if command in GCLOUD_GLOBAL_LOCATION_COMMANDS and value == _GLOBAL_LOCATION:\n',
-         '    if value == _GLOBAL_LOCATION:\n'),
+        ('    return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION\n',
+         '    return name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION\n'),
         'test_A3_only_the_fleet_rollout_reads_may_name_global',
         'let every confined read name --location=global, not only the fleet rollout reads. NOISY by '
         'construction against the recommender containment row, which also refuses global for a recommender read',
+    ),
+    Mutation(
+        'A3-cluster-task-global-through-any-location-flag',
+        'agents/platform/scripts/task_confinement.py',
+        ('    return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION\n',
+         '    return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and value == _GLOBAL_LOCATION\n'),
+        'test_A3_only_the_fleet_rollout_reads_may_name_global',
+        'let the fleet rollout reads name global through --zone, --region or -z, not only --location',
+    ),
+    Mutation(
+        'A3-cluster-task-locations-segment-after-slash-only',
+        'agents/platform/scripts/task_confinement.py',
+        ('_EMBEDDED_LOCATIONS_SEGMENT = re.compile(r"(?:^|[^A-Za-z0-9_-])locations/',
+         '_EMBEDDED_LOCATIONS_SEGMENT = re.compile(r"(?:^|/)locations/'),
+        'test_A3_a_locations_segment_names_the_targets_location_its_region_or_global',
+        'read a locations segment only at the start of a value or after a slash',
     ),
     Mutation(
         'A3-cluster-task-capacity-zone-policy',
