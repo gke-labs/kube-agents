@@ -173,8 +173,8 @@ func TestCCCWatchAndHoldEnvNamesMatchStartServices(t *testing.T) {
 		t.Fatalf("read start-services.sh: %v", err)
 	}
 	for _, want := range []string{
-		`--ccc-watch-config-file="${` + watcherCCCWatchConfigFileEnv + `}"`,
-		`--hold-file="${` + watcherHoldFileEnvVar + `}"`,
+		`--ccc-watch-config-file="${` + watcherCCCWatchConfigFileEnv + `:-}"`,
+		`--hold-file="${` + watcherHoldFileEnvVar + `:-}"`,
 	} {
 		if !strings.Contains(string(script), want) {
 			t.Errorf("start-services.sh does not pass %s", want)

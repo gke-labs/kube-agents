@@ -1639,10 +1639,10 @@ class TheWatchersDurationAndCountFlagsCannotStopItStarting(_ScriptCase):
         self.assertIn('WATCHER_HOLD_FILE="${WATCHER_HOLD_FILE:-}"', self.text)
         watcher = self.lift("start_event_watcher")
         self.assertIn(
-            '--ccc-watch-config-file="${WATCHER_CCC_WATCH_CONFIG_FILE}"',
+            '--ccc-watch-config-file="${WATCHER_CCC_WATCH_CONFIG_FILE:-}"',
             watcher,
         )
-        self.assertIn('--hold-file="${WATCHER_HOLD_FILE}"', watcher)
+        self.assertIn('--hold-file="${WATCHER_HOLD_FILE:-}"', watcher)
 
 
 if __name__ == "__main__":

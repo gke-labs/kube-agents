@@ -804,18 +804,6 @@ func (m cccHoldMatcher) isHeld(ck cccClusterKey) bool {
 	return isAllDigits(ck.Project)
 }
 
-func isAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 // buildCCCBatches deterministically groups clusters by project and splits each
 // project into batches of at most batchSize clusters.
 func buildCCCBatches(byProject map[string][]targetCluster, batchSize int) []cccBatch {
