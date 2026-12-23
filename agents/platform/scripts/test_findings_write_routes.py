@@ -17,6 +17,7 @@ cover the forms the gate itself refuses.
 from __future__ import annotations
 
 import dataclasses
+import http.client
 import inspect
 import json
 import os
@@ -219,13 +220,20 @@ class AdmittedTest(WriteTestCase):
                 self.assert_written(EXPIRE, self.write(EXPIRE, body), forwarded=None)
 
     def test_the_answer_is_the_listeners_status_alone(self):
-        for status in (200, 404, 400):
+        # The status, with an empty body: no word of the broker's own that
+        # reads as a success on a 4xx or a 5xx, and nothing of the listener's.
+        for status in (200, 404, 400, 409, 500):
             for path in (SURFACED, EXPIRE):
                 with self.subTest(status=status, path=path):
                     self.listener.answer = (status, ANSWER)
-                    got, answer = self.write(path)
-                    self.assertEqual(status, got, answer)
-                    self.assertNotIn(ANSWER_MARKER, json.dumps(answer))
+                    connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+                    self.addCleanup(connection.close)
+                    body = json.dumps(MARK).encode() if path == SURFACED else b""
+                    connection.request("POST", path, body=body, headers={credential_proxy.TASK_CREDENTIAL_HEADER: "stand-in"})
+                    response = connection.getresponse()
+                    raw = response.read()
+                    self.assertEqual(status, response.status, raw)
+                    self.assertEqual(b"", raw)
 
     def test_any_finding_id_of_the_listeners_segment_form(self):
         for finding in ("a", "f-1.2_3", "0" * 100):
@@ -474,6 +482,29 @@ class RefusedTest(WriteTestCase):
             with self.subTest(name):
                 self.assert_not_written(self.write(SURFACED, raw), status=400, rule=credential_proxy.RULE_FINDINGS_WRITE_BODY)
 
+    def test_a_mark_with_a_lone_surrogate(self):
+        # A JSON escape spells a code point with no UTF-8 form: the mark cannot
+        # be built again, so it is refused as a body of no form, with an answer
+        # and the rule, not a fault.
+        for raw in (
+            b'{"publisher":"nudge","added_class":"new","run":"\\ud800"}',
+            b'{"publisher":"nudge","added_class":"\\udfff","run":"r"}',
+            b'{"publisher":"\\ud800"}',
+        ):
+            with self.subTest(raw=raw):
+                self.assert_not_written(self.write(SURFACED, raw), status=400, rule=credential_proxy.RULE_FINDINGS_WRITE_BODY)
+
+    def test_a_surfaced_mark_for_a_row_that_names_a_source(self):
+        # findings.write.source: the design holds a mark to the row's source
+        # through Session KV's source parameter, which the broker does not
+        # forward, so a row with a source gets no mark. The expiry names no
+        # finding and stays the row's.
+        CredentialProxyHandler.findings_write_streams = table_from_env(
+            {"version": 1, "rows": {STREAM: dict(NUDGE_ROW, source="inventory")}}
+        )
+        self.assert_not_written(self.write(SURFACED, MARK), rule=credential_proxy.RULE_FINDINGS_WRITE_SOURCE)
+        self.assert_written(EXPIRE, self.write(EXPIRE), forwarded=None)
+
     def test_a_body_over_the_cap(self):
         cap = credential_proxy.FINDINGS_WRITE_BODY_MAX_BYTES
         body = dict(MARK, run="r" * cap)
@@ -565,6 +596,7 @@ class DecisionTest(unittest.TestCase):
             ("no table", self.decide(table=None), cp.RULE_FINDINGS_WRITE_NO_ROW),
             ("the verb off the row", self.decide(table={"version": 1, "rows": {STREAM: dict(NUDGE_ROW, verbs=[VERB_SURFACED])}}, verb=VERB_EXPIRE), cp.RULE_FINDINGS_WRITE_VERB),
             ("a verb of no route", self.decide(verb="register"), cp.RULE_FINDINGS_WRITE_VERB),
+            ("a mark for a row with a source", self.decide(table={"version": 1, "rows": {STREAM: dict(NUDGE_ROW, source="s")}}), cp.RULE_FINDINGS_WRITE_SOURCE),
         ):
             with self.subTest(name):
                 self.assertEqual(rule, got)
@@ -573,6 +605,10 @@ class DecisionTest(unittest.TestCase):
         cp = credential_proxy
         canary = _claims(trigger=_trigger(stream=CANARY))
         self.assertEqual(cp.RULE_FINDINGS_WRITE_CANARY, self.decide(task=canary, pairs=frozenset(), table=None))
+
+    def test_the_source_rule_has_its_id(self):
+        self.assertEqual("findings.write.source", credential_proxy.RULE_FINDINGS_WRITE_SOURCE)
+        self.assertIsNone(self.decide(table={"version": 1, "rows": {STREAM: dict(NUDGE_ROW, source="s")}}, verb=VERB_EXPIRE))
 
     def test_the_rule_ids_are_those_of_the_plan(self):
         cp = credential_proxy

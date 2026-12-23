@@ -6474,6 +6474,11 @@ RULE_FINDINGS_WRITE_PAIR = "findings.write.pair"
 # The table of streams has no row for the stream, or the broker could not read it.
 RULE_FINDINGS_WRITE_NO_ROW = "findings.write.no-row"
 RULE_FINDINGS_WRITE_VERB = "findings.write.verb"
+# A surfaced mark for a row that names a source. The design holds a verb that
+# names a finding id to the row's source, by Session KV's ``source`` query
+# parameter, and the broker forwards none: so such a row gets no surfaced mark
+# until the broker does. Fails closed.
+RULE_FINDINGS_WRITE_SOURCE = "findings.write.source"
 # A surfaced mark that does not name the row's publisher.
 RULE_FINDINGS_WRITE_PUBLISHER = "findings.write.publisher"
 RULE_FINDINGS_WRITE_BODY = "findings.write.body"
@@ -6605,7 +6610,9 @@ def findings_write_permitted(
       (FINDINGS_READ_PAIRS_ENV);
     - ``streams`` (findings_write_streams_from_env; None is no table) has a
       row for the stream, and the row names ``verb``, one of
-      FINDINGS_WRITE_VERBS.
+      FINDINGS_WRITE_VERBS;
+    - for the surfaced mark, the row names no source: the broker cannot hold
+      a mark to a source, so a row with one gets no mark.
 
     The publisher, the body and the query are the handler's, after this. A
     claim that cannot be read is refused, never defaulted. No I/O.
@@ -6637,6 +6644,8 @@ def findings_write_permitted(
         return RULE_FINDINGS_WRITE_NO_ROW
     if verb not in FINDINGS_WRITE_VERBS or verb not in row.verbs:
         return RULE_FINDINGS_WRITE_VERB
+    if verb == FINDINGS_WRITE_VERB_SURFACED and row.source:
+        return RULE_FINDINGS_WRITE_SOURCE
     return None
 
 
@@ -6667,6 +6676,14 @@ def findings_write_body(verb: str, raw: bytes, row: FindingsWriteRow) -> tuple[b
     if not isinstance(parsed, dict) or not set(parsed) <= set(FINDINGS_SURFACED_FIELDS):
         return None, RULE_FINDINGS_WRITE_BODY
     if any(not isinstance(parsed[name], str) for name in parsed if name != FINDINGS_SURFACED_PUBLISHER_FIELD):
+        return None, RULE_FINDINGS_WRITE_BODY
+    # A JSON escape can spell a lone surrogate, which has no UTF-8 form: the
+    # mark could not be built again, so it is a body of no form.
+    try:
+        for value in parsed.values():
+            if isinstance(value, str):
+                value.encode("utf-8")
+    except UnicodeEncodeError:
         return None, RULE_FINDINGS_WRITE_BODY
     publisher = parsed.get(FINDINGS_SURFACED_PUBLISHER_FIELD)
     if not isinstance(publisher, str) or not publisher or publisher != row.publisher:
@@ -7205,9 +7222,6 @@ FINDINGS_RELAY_STATUS_END = 600
 # relay failed. Nothing of the listener's answer is in them.
 FINDINGS_READ_REFUSED_MESSAGE = "This caller may not read the findings queue."
 FINDINGS_WRITE_REFUSED_MESSAGE = "This caller may not make this write to the findings queue."
-# The body of a relayed write's answer, whatever the listener's status: the
-# answer is the status alone.
-FINDINGS_WRITE_ANSWER = b'{"status":"relayed"}'
 FINDINGS_QUERY_REFUSED_CODE = "FINDINGS_QUERY_REFUSED"
 FINDINGS_QUERY_REFUSED_MESSAGE = "a query parameter that this findings route does not take, or one twice"
 FINDINGS_LISTENER_UNCONFIGURED_CODE = "FINDINGS_LISTENER_UNCONFIGURED"
@@ -24668,7 +24682,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         its form, 403 for a publisher that is not the row's); the relay must
         be configured (else 503). Only then is anything sent to the listener:
         the body the broker built, or none. The answer is the listener's
-        status alone; nothing of its body comes back.
+        status alone, with an empty body.
         """
         verb = findings_write_verb(self.command, self.path)
         if verb is None:
@@ -24728,8 +24742,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return
         self._log_findings_write(status, FINDINGS_OUTCOME_RELAYED)
-        # The status alone: a finding row in the listener's answer is not passed on.
-        self._write_audit_report_answer(status, b"" if status == HTTPStatus.NO_CONTENT else FINDINGS_WRITE_ANSWER)
+        # The status alone, with no body: nothing of the listener's answer is passed on.
+        self._write_audit_report_answer(status, b"")
 
     def do_POST(self) -> None:  # noqa: N802
         principal = self._authenticated()
