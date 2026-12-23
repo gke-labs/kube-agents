@@ -3,6 +3,8 @@ package cronmigrate
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -49,9 +51,13 @@ const (
 // ErrOriginalDiffers when key already holds other bytes, and
 // ErrOriginalsNotOwned for a Secret the PlatformAgent doesn't own. A key
 // holding the same bytes is kept.
+//
+// Existing reads the schedule a create found already there, so a name held
+// by another object is told apart from this job's own record (#10783).
 type Creator interface {
 	Create(ctx context.Context, s *agentv1alpha1.AgentSchedule) error
 	KeepOriginal(ctx context.Context, namespace, name, key string, record []byte) (bool, error)
+	Existing(ctx context.Context, namespace, name string) (*agentv1alpha1.AgentSchedule, error)
 }
 
 // ErrOriginalDiffers is a key already holding another record: a job changed
@@ -148,11 +154,17 @@ type Result struct {
 	// SuspendedNonUTCOmitted is how many names did not fit.
 	SuspendedNonUTCOmitted int `json:"suspendedNonUTCOmitted,omitempty"`
 	// StoreOnly are the schedules created store-only, as profile/job id:
-	// each keeps its runs' reports and posts nothing until a later release
-	// carries its target over, so the operator names them for an admin.
+	// one that runs keeps its runs' reports and posts nothing until a later
+	// release carries its target over, and a kept-only record never runs
+	// (#10783); the operator names both for an admin.
 	StoreOnly []string `json:"storeOnly,omitempty"`
 	// StoreOnlyOmitted is how many names did not fit.
 	StoreOnlyOmitted int `json:"storeOnlyOmitted,omitempty"`
+	// OverBound is how many jobs (and unreadable files) past MaxKeptRecords
+	// went into one record together, rather than each as a record of its own
+	// (#10783). That record keeps whole entries up to OriginalMaxBytes; any
+	// past that are named only by its sha256, which the run's notice says.
+	OverBound int `json:"overBound,omitempty"`
 }
 
 // JSON is the Result within resultMaxBytes: names are dropped from the end
@@ -185,6 +197,14 @@ type clientCreator struct {
 
 func (cc clientCreator) Create(ctx context.Context, s *agentv1alpha1.AgentSchedule) error {
 	return cc.c.Create(ctx, s)
+}
+
+func (cc clientCreator) Existing(ctx context.Context, namespace, name string) (*agentv1alpha1.AgentSchedule, error) {
+	var s agentv1alpha1.AgentSchedule
+	if err := cc.c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &s); err != nil {
+		return nil, err
+	}
+	return &s, nil
 }
 
 // KeepOriginal adds key to the Secret, or makes the Secret, owned by the
@@ -253,7 +273,11 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	var res Result
 	files, timezones, err := ReadProfiles(dir, defaultTZ)
 	if err != nil {
+		// The one refusal (#10783, path 1): the profiles directory itself
+		// can't be read, an infrastructure fault, not anything in a store.
+		// Named with its fix, so an install sees it in a transition release.
 		fmt.Fprintln(w, "cron-migrate: reading", dir+":", err)
+		fmt.Fprintln(w, "cron-migrate: "+ProfilesDirFix)
 		return 1, res
 	}
 	in.Timezones = timezones
@@ -262,6 +286,11 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	// or before. An object the API server refuses takes no place, so the
 	// next job gets it.
 	room := controller.MaxUserSchedules - in.LiveUserSchedules
+	// Kept-only records take no place under the cap, but each is an object
+	// made from the agent's own volume, so they have a bound of their own:
+	// past it a job goes in the one record past the bound (overBound), and
+	// the log says why (#10783).
+	keptRoom := MaxKeptRecords
 	// keep stores o's original record before its schedule is made, so a
 	// schedule never names a record that isn't there, and names it only
 	// once stored. False is a failure to store it: the schedule is not made,
@@ -289,6 +318,100 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		}
 		return true
 	}
+	// overBound gathers what is past MaxKeptRecords, to keep in one record
+	// after the loop.
+	var overBound overBoundRecord
+	// differing names a differing built-in in the result, on every branch,
+	// so an edit is never lost unseen.
+	differing := func(o Outcome) {
+		if o.DifferingBuiltin {
+			res.DifferingBuiltins = append(res.DifferingBuiltins, o.Profile+"/"+o.JobID)
+		}
+	}
+	// makeKept makes kept-only record k (#10783), within the kept bound.
+	var makeKept func(k Outcome, where string)
+	makeKept = func(k Outcome, where string) {
+		differing(k)
+		if keptRoom <= 0 {
+			overBound.add(k.Profile, k.raw)
+			res.OverBound++
+			fmt.Fprintf(w, "kept %s with the jobs past the bound: %q\n", where, KeptCapReason)
+			return
+		}
+		// Its record is kept under its name, so first make sure the name is
+		// free: this job's own schedule from a run before is left as it is,
+		// and another object's name sends the record to a name of its own.
+		if have, gerr := cr.Existing(ctx, in.Namespace, k.Schedule.Name); gerr == nil {
+			switch {
+			case sameImport(have, k.Schedule):
+				state := "runs"
+				if c := keptOnlyCode(have); c != "" {
+					state = "kept, never run, as " + c
+					keptRoom--
+				} else {
+					room--
+				}
+				res.Existed++
+				fmt.Fprintf(w, "exists %s from %s (left as it is: %s)\n", have.Name, where, state)
+			case keptOnlyCode(k.Schedule) == string(ReasonNameTaken):
+				res.Skipped++
+				fmt.Fprintf(w, "skipped %s: %q\n", where, "its kept record's name "+k.Schedule.Name+" is held too")
+			default:
+				makeKept(k.takenElsewhere(), where)
+			}
+			return
+		} else if !apierrors.IsNotFound(gerr) {
+			code = 1
+			res.Failed++
+			fmt.Fprintf(w, "failed %s from %s: reading the schedule of its name: %v\n", k.Schedule.Name, where, gerr)
+			return
+		}
+		if k.Original != nil && !keep(&k, where) {
+			return
+		}
+		switch err := cr.Create(ctx, k.Schedule); {
+		case err == nil:
+			keptRoom--
+			res.Created++
+			res.StoreOnly = append(res.StoreOnly, k.Profile+"/"+k.JobID)
+			fmt.Fprintf(w, "created %s from %s (kept, never run: see its notes)\n", k.Schedule.Name, where)
+			for _, n := range k.Notes {
+				fmt.Fprintf(w, "  note %s: %q\n", k.Schedule.Name, n)
+			}
+		case apierrors.IsAlreadyExists(err):
+			keptRoom--
+			res.Existed++
+			fmt.Fprintf(w, "exists %s from %s (kept, never run; left as it is)\n", k.Schedule.Name, where)
+		case apierrors.IsInvalid(err):
+			res.Skipped++
+			fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused even its kept record: "+err.Error())
+		default:
+			code = 1
+			res.Failed++
+			fmt.Fprintf(w, "failed %s from %s: %v\n", k.Schedule.Name, where, err)
+		}
+	}
+	// foundExisting handles o, a job that would run, whose name have holds.
+	// This job's own record from a run before is left as it is: a kept one
+	// (over the cap then, say) stays kept, and the log says so. Anything else
+	// holds the name for another reason, and the job is kept, never run,
+	// under a name of its own (path 21).
+	foundExisting := func(o Outcome, have *agentv1alpha1.AgentSchedule, where string) {
+		switch {
+		case !sameImport(have, o.Schedule):
+			makeKept(o.takenElsewhere(), where)
+		case keptOnlyCode(have) != "":
+			differing(o)
+			keptRoom--
+			res.Existed++
+			fmt.Fprintf(w, "exists %s from %s (kept, never run, as %s: re-create it as your own schedule to run it)\n", have.Name, where, keptOnlyCode(have))
+		default:
+			differing(o)
+			room--
+			res.Existed++
+			fmt.Fprintf(w, "exists %s from %s (left as it is)\n", o.Schedule.Name, where)
+		}
+	}
 	for _, o := range Plan(files, in) {
 		// The profile and job id are the agent's to write: quoted, so a
 		// newline in one cannot forge a line of this log.
@@ -302,15 +425,64 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 				res.DifferingBuiltins = append(res.DifferingBuiltins, o.Profile+"/"+o.JobID)
 			}
 			fmt.Fprintf(w, "skipped %s: %q\n", where, o.Skipped)
+			if o.Original != nil && keptRoom <= 0 {
+				overBound.addFile(o.Profile, o.Original)
+				res.OverBound++
+				fmt.Fprintf(w, "  note %s: %q\n", where, "what was read of its jobs.json is kept with the jobs past the bound: "+KeptCapReason)
+			} else if o.Original != nil {
+				// A free-standing record: what was read of a file that isn't a
+				// jobs file, kept with no schedule (#10783). It counts against
+				// the kept bound once kept: each profile's Secret is an object too.
+				name := OriginalsSecretName(in.PlatformAgent, o.Profile)
+				switch kept, err := cr.KeepOriginal(ctx, in.Namespace, name, o.Original.Key, o.Original.Record); {
+				case err != nil && !errors.Is(err, ErrOriginalDiffers) && !errors.Is(err, ErrOriginalsNotOwned):
+					code = 1
+					res.Failed++
+					fmt.Fprintf(w, "failed %s: keeping its unreadable jobs.json in Secret %s: %v\n", where, name, err)
+				case err != nil || !kept:
+					fmt.Fprintf(w, "  note %s: %q\n", where, "what was read of its jobs.json is not kept in Secret "+name)
+				default:
+					keptRoom--
+					for _, n := range o.Notes {
+						fmt.Fprintf(w, "  note %s: %q\n", where, n)
+					}
+				}
+			}
+			continue
+		}
+		// A kept-only record never runs, so it takes no place under the cap
+		// (the controller counts it out too: userScheduleAdmissible).
+		if keptOnlyCode(o.Schedule) != "" {
+			makeKept(o, where)
 			continue
 		}
 		if room <= 0 {
-			res.Skipped++
-			fmt.Fprintf(w, "skipped %s: %q\n", where, CapReason)
+			// Past the cap a job that would run is kept, never run, so it
+			// isn't lost (#10783): a person re-creates it once there's room.
+			if k, ok := o.kept(ReasonOverCap, CapReason); ok {
+				makeKept(k, where)
+			} else {
+				res.Skipped++
+				fmt.Fprintf(w, "skipped %s: %q\n", where, CapReason)
+			}
 			continue
 		}
-		if o.Original != nil && !keep(&o, where) {
-			continue
+		if o.Original != nil {
+			// Its record is kept under its schedule's name, so first make sure
+			// the name isn't another object's: a record keyed to someone
+			// else's schedule would be found by name later.
+			if have, gerr := cr.Existing(ctx, in.Namespace, o.Schedule.Name); gerr == nil {
+				foundExisting(o, have, where)
+				continue
+			} else if !apierrors.IsNotFound(gerr) {
+				code = 1
+				res.Failed++
+				fmt.Fprintf(w, "failed %s from %s: reading the schedule of its name: %v\n", o.Schedule.Name, where, gerr)
+				continue
+			}
+			if !keep(&o, where) {
+				continue
+			}
 		}
 		switch err := cr.Create(ctx, o.Schedule); {
 		case err == nil:
@@ -330,29 +502,55 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 				state = "runs store-only: see its notes"
 			}
 			fmt.Fprintf(w, "created %s from %s (%s)\n", o.Schedule.Name, where, state)
+			for _, n := range o.Notes {
+				fmt.Fprintf(w, "  note %s: %q\n", o.Schedule.Name, n)
+			}
 		case apierrors.IsAlreadyExists(err):
-			room--
-			res.Existed++
-			fmt.Fprintf(w, "exists %s from %s (left as it is)\n", o.Schedule.Name, where)
-			continue
+			have, gerr := cr.Existing(ctx, in.Namespace, o.Schedule.Name)
+			if gerr != nil {
+				code = 1
+				res.Failed++
+				fmt.Fprintf(w, "failed %s from %s: reading the schedule of its name: %v\n", o.Schedule.Name, where, gerr)
+				continue
+			}
+			foundExisting(o, have, where)
 		case apierrors.IsInvalid(err):
 			// The API server refused the object itself: it would refuse it on
-			// every run, so it is a skip, not a failure to run again for.
-			res.Skipped++
-			fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused it: "+err.Error())
-			continue
+			// every run, so the job is kept instead, never run (#10783).
+			if k, ok := o.kept(ReasonRefused, "the API server refused the schedule it would make: "+err.Error()); ok {
+				makeKept(k, where)
+			} else {
+				res.Skipped++
+				fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused it: "+err.Error())
+			}
 		default:
 			code = 1
 			res.Failed++
 			fmt.Fprintf(w, "failed %s from %s: %v\n", o.Schedule.Name, where, err)
-			continue
-		}
-		for _, n := range o.Notes {
-			fmt.Fprintf(w, "  note %s: %q\n", o.Schedule.Name, n)
 		}
 	}
-	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped, %d failed, %d built-ins not migrated though they differ, %d created store-only\n",
-		res.Created, res.Existed, res.Skipped, res.Failed, len(res.DifferingBuiltins), len(res.StoreOnly))
+	if overBound.count > 0 {
+		data, sum, total, whole := overBound.bytes()
+		name := OriginalsSecretName(in.PlatformAgent, overBound.first)
+		key := overBoundKeyOf(sum)
+		kept, err := cr.KeepOriginal(ctx, in.Namespace, name, key, data)
+		switch {
+		case err != nil && !errors.Is(err, ErrOriginalDiffers) && !errors.Is(err, ErrOriginalsNotOwned):
+			code = 1
+			res.Failed++
+			fmt.Fprintf(w, "failed keeping %d jobs past the bound in Secret %s: %v\n", overBound.count, name, err)
+		case err != nil || !kept:
+			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records could not be kept in Secret %s; their sha256 is %s\n", overBound.count, MaxKeptRecords, name, sum)
+		case whole < overBound.count:
+			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records went into one record, but it was cut at %d bytes, so only %d of the %d are kept, in Secret %s under the key %s; the rest are named only by the whole record's sha256, %s (%d bytes)\n",
+				overBound.count, MaxKeptRecords, OriginalMaxBytes, whole, overBound.count, name, key, sum, total)
+		default:
+			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records are kept together in Secret %s under the key %s (%d bytes; its sha256 is %s)\n",
+				overBound.count, MaxKeptRecords, name, key, total, sum)
+		}
+	}
+	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped, %d failed, %d built-ins not migrated though they differ, %d created store-only, %d past the kept bound\n",
+		res.Created, res.Existed, res.Skipped, res.Failed, len(res.DifferingBuiltins), len(res.StoreOnly), res.OverBound)
 	return code, res
 }
 
@@ -453,4 +651,154 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+// keptOnlyCode is the store-only code of a kept-only record (one that never
+// runs, controller.MigratedStoreOnlyRuns), or "" for any other schedule.
+func keptOnlyCode(s *agentv1alpha1.AgentSchedule) string {
+	code, ok := s.Annotations[StoreOnlyAnnotation]
+	if !ok || controller.MigratedStoreOnlyRuns(code) {
+		return ""
+	}
+	return code
+}
+
+// MaxKeptRecords bounds the kept-only records one run makes, across every
+// profile: each is an AgentSchedule made from the agent's own volume, which
+// the agent can write, so a jobs.json of many small entries must not make
+// objects without limit. Four times the user-schedule cap: well past any
+// real store, small beside the API server's object counts.
+const MaxKeptRecords = 4 * controller.MaxUserSchedules
+
+// KeptCapReason is why a job past MaxKeptRecords goes in the one record
+// past the bound rather than a record of its own.
+var KeptCapReason = fmt.Sprintf("the import keeps at most %d jobs it can't run, and this run has kept that many", MaxKeptRecords)
+
+// ProfilesDirFix is what to do when the profiles directory can't be read.
+const ProfilesDirFix = "the Hermes profiles directory could not be read, so no job was imported: check that the agent's volume is mounted at this path in the import's pod and that the import can read it"
+
+// sameImport is whether have, found under want's name, is this import's
+// record of the same job: migrated, with the same job id and profile. A
+// run again finds its own; anything else holds the name for another reason.
+func sameImport(have, want *agentv1alpha1.AgentSchedule) bool {
+	return have.Labels[MigratedFromLabel] == MigratedFromHermesCron &&
+		have.Annotations[JobIDAnnotation] == want.Annotations[JobIDAnnotation] &&
+		have.Spec.ProfileRef.Name == want.Spec.ProfileRef.Name
+}
+
+// OverBoundKey is the stem of the key the jobs past MaxKeptRecords are kept
+// under, together (overBoundKeyOf adds the record's hash), in the originals Secret of the first profile that had one: one
+// record for the whole run, so a store of many small entries across many
+// profiles still makes one object, not one per profile.
+const OverBoundKey = "jobs-over-bound.json"
+
+// overBoundRecord is the jobs (and unreadable files' bytes) past the bound,
+// by profile, kept as one record: {"jobs": [{"profile", "job"}], "files":
+// [{"profile", "bytes"}]}, its first OriginalMaxBytes kept and its whole
+// sha256 noted.
+type overBoundRecord struct {
+	first string
+	count int
+	jobs  []overBoundJob
+	files []overBoundFile
+}
+
+type overBoundJob struct {
+	Profile string          `json:"profile"`
+	Job     json.RawMessage `json:"job"`
+}
+
+// overBoundFile is an unreadable file's first OverBoundFileBytes, with its
+// whole length and sha256: base64 in the JSON makes bytes a third larger,
+// so a whole 64 KiB file record would never fit the record past the bound.
+type overBoundFile struct {
+	Profile string `json:"profile"`
+	Bytes   []byte `json:"bytes"`
+	Size    int    `json:"size"`
+	SHA256  string `json:"sha256"`
+}
+
+// OverBoundFileBytes is how much of each unreadable file the record past the
+// bound keeps: base64 makes it about 43 KiB, inside OriginalMaxBytes.
+const OverBoundFileBytes = 32 << 10
+
+func (r *overBoundRecord) add(profile string, job json.RawMessage) {
+	r.note(profile)
+	r.jobs = append(r.jobs, overBoundJob{Profile: profile, Job: job})
+}
+
+// addFile keeps an unreadable file's first OverBoundFileBytes, with the
+// whole file's length and sha256 from fileOriginal: f.Record is already
+// cut to OriginalMaxBytes, so neither can be taken from it.
+func (r *overBoundRecord) addFile(profile string, f *Original) {
+	r.note(profile)
+	r.files = append(r.files, overBoundFile{Profile: profile, Bytes: f.Record[:min(len(f.Record), OverBoundFileBytes)], Size: f.FileSize, SHA256: f.FileSHA256})
+}
+
+func (r *overBoundRecord) note(profile string) {
+	if r.count == 0 {
+		r.first = profile
+	}
+	r.count++
+}
+
+// bytes is the record to keep, the whole record's sha256 and length, and
+// how many entries the kept record holds. The kept record is valid JSON of
+// whole entries, at most OriginalMaxBytes: when the cap cuts, the entries
+// past it are named only by the whole record's sha256, and fewer than count
+// are kept.
+func (r *overBoundRecord) bytes() ([]byte, string, int, int) {
+	type entry struct {
+		section string
+		json    []byte
+	}
+	var entries []entry
+	for _, j := range r.jobs {
+		b, _ := json.Marshal(j)
+		entries = append(entries, entry{"jobs", b})
+	}
+	for _, f := range r.files {
+		b, _ := json.Marshal(f)
+		entries = append(entries, entry{"files", b})
+	}
+	render := func(es []entry) []byte {
+		var b bytes.Buffer
+		b.WriteByte('{')
+		for _, sec := range []string{"jobs", "files"} {
+			first := true
+			for _, e := range es {
+				if e.section != sec {
+					continue
+				}
+				if first {
+					if b.Len() > 1 {
+						b.WriteByte(',')
+					}
+					b.WriteString(`"` + sec + `":[`)
+					first = false
+				} else {
+					b.WriteByte(',')
+				}
+				b.Write(e.json)
+			}
+			if !first {
+				b.WriteByte(']')
+			}
+		}
+		b.WriteByte('}')
+		return b.Bytes()
+	}
+	all := render(entries)
+	sum := sha256.Sum256(all)
+	// The most whole entries whose rendering fits: a binary search, so a
+	// store of many small entries costs a few renderings, not one per entry.
+	kept := sort.Search(len(entries)+1, func(n int) bool { return len(render(entries[:n])) > OriginalMaxBytes }) - 1
+	return render(entries[:kept]), hex.EncodeToString(sum[:]), len(all), kept
+}
+
+// overBoundKeyOf is the key a record past the bound is kept under: one per
+// distinct record, from its sha256, so a run again past the bound with
+// other jobs keeps its own record rather than colliding with the last.
+func overBoundKeyOf(sum string) string {
+	return strings.TrimSuffix(OverBoundKey, ".json") + "-" + sum[:nameHashLen] + ".json"
 }

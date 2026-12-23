@@ -648,7 +648,13 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 	}
 	var endSettings func() error
 	var serr error
-	sr, endSettings, serr = writeScheduleSettings(settingsRoot, origin, sr)
+	var droppedSettings []string
+	sr, droppedSettings, endSettings, serr = writeScheduleSettings(settingsRoot, origin, sr)
+	// A known section that doesn't read is left out alone, the others
+	// written; its name is logged, never its value.
+	for _, section := range droppedSettings {
+		a.log.Warn("a section of the task's schedule settings doesn't read; the script gets the others", "section", section)
+	}
 	if serr != nil && endSettings == nil {
 		endDelegate()
 		state := lib.StateFailed
