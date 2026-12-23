@@ -157,6 +157,7 @@ LINKED_IMAGE_DELIM = ")]("
 HREF_PREFIX = "href="
 AUTOLINK_PREFIX = "<http"
 REFERENCE_DEF_DELIM = "]:"
+LINK_TARGET_GROUP = "target"
 # The other ways a document links another, read for the same two rules. An
 # HTML or JSX `href` attribute: `<LinkCard href="/..."/>` is how
 # the site's hub pages link their sections, and `<a href>` reads the same; an
@@ -192,9 +193,7 @@ REPO_BLOB_URL_PREFIXES = (
 )
 
 # Fenced code blocks: links inside them are illustrative, not navigable.
-FENCE_BACKTICK = "```"
-FENCE_TILDE = "~~~"
-FENCE_RE = re.compile(rf"^\s*({re.escape(FENCE_BACKTICK)}|{re.escape(FENCE_TILDE)})")
+FENCE_RE = re.compile(r"^\s*(```|~~~)")
 
 # Inline code spans, for the same reason a fenced block is skipped: what is
 # inside one is a specimen, not a link. Backtick runs of any length, closed by
@@ -234,7 +233,7 @@ ONE_LINE_BLOCK_FIRST_CHARS = frozenset("#|-*_")
 BLOCK_OPENER_RE = re.compile(rf"^[ \t]*(?:[-*+](?:\s|$)|\d{{1,9}}[.)](?:\s|$)|>|{ONE_LINE_BLOCK})")
 # First non-indent characters that can start BLOCK_OPENER_RE (Unicode decimal
 # digits for `\d` are checked via `str.isdigit()` alongside this set).
-BLOCK_OPENER_FIRST_CHARS = frozenset("-*+>#|_")
+BLOCK_OPENER_FIRST_CHARS = ONE_LINE_BLOCK_FIRST_CHARS | frozenset("+>")
 QUOTE_MARKER_RE = re.compile(r"^[ \t]*>[ \t]?")
 
 # HTML and MDX comments, for the same reason again: a link an author commented
@@ -483,6 +482,7 @@ SLUG_REPEAT_SEPARATOR = "-"
 # are not read as one.
 HTML_TAG_OPEN = "<"
 HTML_ANCHOR_ATTRS = ("id=", "name=")
+HTML_ANCHOR_GROUP = "anchor"
 HTML_ANCHOR_RE = re.compile(
     r"""<(?:[A-Za-z][^<>]*?\sid|a\s(?:[^<>]*?\s)?name)=(?P<quote>["'])(?P<anchor>[^"'<>]*)(?P=quote)"""
 )
@@ -551,6 +551,7 @@ class PathCache:
         # to Path.resolve() so symlink semantics match stdlib exactly.
         if (
             raw.startswith(POSIX_SEPARATOR)
+            and (raw == POSIX_SEPARATOR or not raw.endswith(POSIX_SEPARATOR))
             and DOUBLE_SLASH not in raw
             and CURRENT_SEGMENT_INFIX not in raw
             and not raw.endswith(CURRENT_SEGMENT_SUFFIX)
@@ -695,21 +696,17 @@ def tracked_code(path_cache: PathCache | None = None) -> list[Path]:
 
 def strip_code_fences(text: str) -> list[tuple[int, str]]:
     """Return (line_number, line) for lines outside fenced code blocks."""
-    lines = text.splitlines()
-    if FENCE_BACKTICK not in text and FENCE_TILDE not in text:
-        return list(enumerate(lines, start=1))
     kept: list[tuple[int, str]] = []
     fence: str | None = None
-    for n, line in enumerate(lines, start=1):
-        if FENCE_BACKTICK in line or FENCE_TILDE in line:
-            m = FENCE_RE.match(line)
-            if m:
-                token = m.group(1)
-                if fence is None:
-                    fence = token
-                elif token == fence:
-                    fence = None
-                continue
+    for n, line in enumerate(text.splitlines(), start=1):
+        m = FENCE_RE.match(line)
+        if m:
+            token = m.group(1)
+            if fence is None:
+                fence = token
+            elif token == fence:
+                fence = None
+            continue
         if fence is None:
             kept.append((n, line))
     return kept
@@ -903,20 +900,20 @@ def line_links(line: str) -> Iterator[str]:
     """Every link target written on one line, in each form a document links another."""
     if LINK_DELIM in line:
         for match in LINK_RE.finditer(line):
-            yield match.group("target")
+            yield match.group(LINK_TARGET_GROUP)
         if LINKED_IMAGE_DELIM in line:
             for match in LINKED_IMAGE_RE.finditer(line):
-                yield match.group("target")
+                yield match.group(LINK_TARGET_GROUP)
     if HREF_PREFIX in line:
         for match in HREF_RE.finditer(line):
-            yield match.group("target")
+            yield match.group(LINK_TARGET_GROUP)
     if AUTOLINK_PREFIX in line:
         for match in AUTOLINK_RE.finditer(line):
-            yield match.group("target")
+            yield match.group(LINK_TARGET_GROUP)
     if REFERENCE_DEF_DELIM in line:
         definition = REFERENCE_DEFINITION_RE.match(line)
         if definition:
-            yield definition.group("target")
+            yield definition.group(LINK_TARGET_GROUP)
 
 
 def markdown_links(path: Path) -> Iterator[tuple[int, str]]:
@@ -1046,7 +1043,7 @@ def page_anchors(path: Path, cache: AnchorCache | None = None, site: bool = Fals
             slugs.append(unique_slug(heading_slug(heading.group("text") or ""), occurrences))
         if HTML_TAG_OPEN in visible and any(attr in visible for attr in HTML_ANCHOR_ATTRS):
             for match in HTML_ANCHOR_RE.finditer(visible):
-                explicit.add(match.group("anchor"))
+                explicit.add(match.group(HTML_ANCHOR_GROUP))
     found = {
         False: frozenset(slugs) | explicit,
         True: frozenset(slug.removesuffix(SITE_SLUG_TRAILING) for slug in slugs) | explicit | {SITE_TITLE_ANCHOR},
@@ -1549,15 +1546,9 @@ def reached_files(
         if rel not in UNLINKED_ALLOWLIST and reached_by_shape(rel, site_directories):
             reached.add(resolved)
     for path in code:
-        if citations is not None:
-            file_citations: Iterable[tuple[int, str]] = citations[path]
-            if not file_citations or cache.resolve(path) == SELF:
-                continue
-        else:
-            if cache.resolve(path) == SELF:
-                continue
-            file_citations = code_citations(path)
-        for _, cited in file_citations:
+        if cache.resolve(path) == SELF:
+            continue
+        for _, cited in code_citations(path) if citations is None else citations[path]:
             reached.add(cache.resolve(REPO / cited))
     queue = [p for p in reached if p in tracked and tracked[p] not in UNLINKED_ALLOWLIST]
     while queue:

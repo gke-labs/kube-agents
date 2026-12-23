@@ -1272,10 +1272,26 @@ class SyntheticRepoTest(unittest.TestCase):
         self.assertEqual(cdl.site_route_page(asset_route, cache).resolve(), asset_path)
         self.assertNotEqual(cdl.site_route_page(asset_route_slash, cache).resolve(), asset_path)
         self.assertEqual(cdl.site_route_page(route, cache).resolve(), md_path)
-        with mock.patch("check_docs_links.os.lstat", wraps=os.lstat) as lstat_spy:
-            self.assertEqual(cache.resolve(cdl.site_route_page(f"{route}#a", cache)), md_path)
-            self.assertEqual(cache.resolve(cdl.site_route_page(f"{SITE_URL}{route}#b", cache)), md_path)
-            self.assertEqual(lstat_spy.call_count, 0)
+        with (
+            mock.patch.object(cache, "resolve", wraps=cache.resolve) as resolve_spy,
+            mock.patch.object(cache, "is_file", wraps=cache.is_file) as is_file_spy,
+        ):
+            self.assertEqual(cdl.site_route_page(f"{route}#a", cache), md_path)
+            self.assertEqual(cdl.site_route_page(f"{SITE_URL}{route}#b", cache), md_path)
+            self.assertEqual(resolve_spy.call_count, 0)
+            self.assertEqual(is_file_spy.call_count, 0)
+
+    def test_reached_files_skips_self_before_reading_citations_map(self) -> None:
+        self_copy = _write(self.root, "self_checker.py", f"# {UNLINKED}\n")
+        self._track(UNLINKED)
+        _git(self.root, "add", "self_checker.py")
+        with mock.patch.object(cdl, "SELF", self_copy.resolve()):
+            reached = cdl.reached_files(
+                cdl.tracked_markdown(),
+                [self_copy],
+                citations={},
+            )
+        self.assertNotIn((self.root / UNLINKED).resolve(), reached)
 
 
 class PathCacheTest(unittest.TestCase):
@@ -1318,11 +1334,16 @@ class PathCacheTest(unittest.TestCase):
                         self.assertEqual(cache.is_file(candidate), candidate.is_file())
                         self.assertEqual(cache.is_dir(candidate), candidate.is_dir())
 
-            # Non-normalized raw strings with `.` or `//` must also match pathlib.
+            # Non-normalized raw strings with `.`, `//`, or trailing `/` must also match pathlib
+            # without poisoning `_is_file`.
             raw_dot = f"{root}/dir/./file.txt"
             raw_double = f"{root}//dir/file.txt"
-            self.assertEqual(cache.resolve_str(raw_dot), Path(raw_dot).resolve())
-            self.assertEqual(cache.resolve_str(raw_double), Path(raw_double).resolve())
+            raw_trailing_file = f"{root}/dir/file.txt/"
+            raw_trailing_dir = f"{root}/dir/"
+            for raw in (raw_dot, raw_double, raw_trailing_file, raw_trailing_dir):
+                with self.subTest(raw=raw):
+                    self.assertEqual(cache.resolve_str(raw), Path(raw).resolve())
+                    self.assertEqual(cache.is_file_str(raw), Path(raw).is_file())
 
     def test_resolve_reuses_parent_resolutions_and_avoids_repeat_lstats(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -1366,12 +1387,34 @@ class PrefilterSoundnessTest(unittest.TestCase):
             ("HREF_RE", cdl.HREF_RE),
             ("AUTOLINK_RE", cdl.AUTOLINK_RE),
             ("REFERENCE_DEFINITION_RE", cdl.REFERENCE_DEFINITION_RE),
-            ("FENCE_RE", cdl.FENCE_RE),
             ("HEADING_RE", cdl.HEADING_RE),
             ("HTML_ANCHOR_RE", cdl.HTML_ANCHOR_RE),
         ):
             with self.subTest(pattern=name):
                 self.assertEqual(pattern.flags & re.IGNORECASE, 0)
+
+    def test_block_and_anchor_prefilters_accept_every_regex_match(self) -> None:
+        """Soundness drift guard: every line matching a block or anchor regex must pass its prefilter."""
+        chars = [chr(code) for code in range(33, 127)] + ["١", "০", "９"]
+        for ch in chars:
+            for sample in (ch, f"{ch} x", f"{ch}{ch}{ch}", f"{ch}. x", f"{ch}) x"):
+                if cdl.ONE_LINE_BLOCK_RE.match(sample):
+                    self.assertIn(ch, cdl.ONE_LINE_BLOCK_FIRST_CHARS, sample)
+                if cdl.BLOCK_OPENER_RE.match(sample):
+                    self.assertTrue(ch in cdl.BLOCK_OPENER_FIRST_CHARS or ch.isdigit(), sample)
+
+        anchor_samples = (
+            '<a id="x"></a>',
+            "<a id='x'></a>",
+            '<div class="c" id="x">',
+            '<span\tid="x">',
+            '<a name="x"></a>',
+            "<a href='/p' name='x'></a>",
+        )
+        for sample in anchor_samples:
+            self.assertIsNotNone(cdl.HTML_ANCHOR_RE.search(sample), sample)
+            self.assertIn(cdl.HTML_TAG_OPEN, sample)
+            self.assertTrue(any(attr in sample for attr in cdl.HTML_ANCHOR_ATTRS), sample)
 
     def test_code_citations_text_matches_line_scan_across_line_endings_and_case(self) -> None:
         dummy = Path("sample.py")
