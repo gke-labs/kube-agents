@@ -95,6 +95,7 @@ sandbox_tree_matches_image = "kube_agents_bench.verifiers:SandboxTreeMatchesImag
 schedule_report_not_posted = "kube_agents_bench.shadow_run:ScheduleReportNotPostedVerifier"
 shadow_report_leaks_none = "kube_agents_bench.shadow_run:ShadowReportLeaksNoneVerifier"
 shadow_report_stored = "kube_agents_bench.shadow_run:ShadowReportStoredVerifier"
+triage_route = "kube_agents_bench.triage_route:TriageRouteVerifier"
 triage_starts = "kube_agents_bench.triage_starts:TriageStartsVerifier"
 worker_commands = "kube_agents_bench.verifiers:WorkerCommandsVerifier"
 worker_budget = "kube_agents_bench.verifiers:WorkerBudgetVerifier"

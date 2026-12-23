@@ -76,6 +76,9 @@ type injector struct {
 	// (main builds it once and every cluster's dispatcher shares it), so an
 	// open breaker holds every cluster's session creates at once.
 	breaker *sessionBreaker
+	// triage is the submit path, set by main when TRIAGE_SUBMIT is on and
+	// handed to every dispatcher (newDispatcher); nil keeps /inject.
+	triage *triageRoute
 }
 
 // sessionBreaker counts consecutive 429 and 5xx answers to POST /sessions

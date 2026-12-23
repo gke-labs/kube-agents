@@ -44,6 +44,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/clusterprofiles"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/triagesubmit"
 )
 
 const (
@@ -941,6 +942,10 @@ type dispatcher struct {
 	// excluded sends the events alert-exclude rules hold back to the daemon,
 	// for the daily recap's count; nil in a dry run.
 	excluded *excludedRecorder
+
+	// triage is the submit path (triageRoute); nil keeps every event on
+	// /inject.
+	triage *triageRoute
 }
 
 func (d *dispatcher) clock() time.Time {
@@ -961,10 +966,13 @@ func (d *dispatcher) clock() time.Time {
 // was left at zero.
 func newDispatcher(f *flags, filter *filter, dedup *dedupCache, inj *injector, m *metrics) *dispatcher {
 	var excluded *excludedRecorder
+	var triage *triageRoute
 	if inj != nil && !f.dryRun {
 		excluded = newExcludedRecorder((&excludedPoster{inj: inj}).Post)
+		triage = inj.triage
 	}
 	return &dispatcher{
+		triage:      triage,
 		excluded:    excluded,
 		filter:      filter,
 		dedup:       dedup,
@@ -1311,8 +1319,34 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 			ev.Key.Reason, ev.Namespace, ev.Name, sid, d.mode)
 		return
 	}
+	// Per-incident only: a shared session would give every incident one
+	// idempotency key, and the gateway would answer each later alert with the
+	// first alert's run.
+	if features, ok := d.triage.activeFor(ctx, opened); ok {
+		ans, err := d.triage.gate.Gate(ctx, sid, payload)
+		if err != nil {
+			d.gateFailed(ev, sid, err)
+			return
+		}
+		if ans.Decision == triagesubmit.DecisionAllow {
+			// A replayed allow names the pending row's session, which is the
+			// incident's from here on: its follow-ups go where its alert went.
+			if ans.SessionID != sid {
+				d.dedup.BindSession(ev.Key, ev.Message, ans.SessionID)
+				sid = ans.SessionID
+			}
+			// triageSessions counts each row once (countsTriage).
+			opened = d.triage.countsTriage(ans)
+		}
+		// The gate's folded, filtered and suppressed are /inject's statuses
+		// and take their branches below; an allow takes the delivered tail,
+		// then starts the run.
+		if d.afterInject(ev, sid, opened, injectResponse{Status: ans.Decision, Features: features}) {
+			d.triage.submit(ctx, ev, payload, ans)
+		}
+		return
+	}
 	answer, err := d.injector.InjectDetailed(ctx, sid, payload)
-	status := answer.Status
 	if err != nil {
 		// Same rollback as the CreateSession path above. A session may
 		// have been created for this attempt and is now orphaned; it
@@ -1323,6 +1357,14 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		d.metrics.injectErrors.WithLabelValues(ev.Cluster, ev.Project, ev.Location, ev.Key.Reason, "inject").Inc()
 		return
 	}
+	d.afterInject(ev, sid, opened, answer)
+}
+
+// afterInject takes the daemon's answer for an admitted event, from /inject
+// or the triage gate: filtered and folded keep the dedup entry, suppressed
+// rolls it back, and anything else is delivered. It reports delivered.
+func (d *dispatcher) afterInject(ev TriageEvent, sid string, opened bool, answer injectResponse) bool {
+	status := answer.Status
 	if status == injectStatusFiltered {
 		// 2xx, and nobody was told — but by policy rather than by
 		// exhaustion, so the dedup entry stays. The daemon graded the
@@ -1339,7 +1381,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		d.metrics.eventsPolicyFiltered.WithLabelValues(ev.Cluster, ev.Project, ev.Location, ev.Key.Reason, ev.Namespace).Inc()
 		log.Printf("policy-filtered %s pod=%s/%s (sid=%s) — daemon graded it Info; counted in the daily recap",
 			ev.Key.Reason, ev.Namespace, ev.Name, sid)
-		return
+		return false
 	}
 	if status == injectStatusFolded {
 		// 2xx, and the daemon recorded it against an incident already
@@ -1348,7 +1390,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		d.metrics.eventsFolded.WithLabelValues(ev.Cluster, ev.Project, ev.Location, ev.Key.Reason, ev.Namespace).Inc()
 		log.Printf("folded %s pod=%s/%s (sid=%s) — the workload's incident is already open",
 			ev.Key.Reason, ev.Namespace, ev.Name, sid)
-		return
+		return false
 	}
 	if status == injectStatusSuppressed {
 		// 2xx, and nobody was told: the daemon spent the day's ceiling
@@ -1361,7 +1403,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		d.metrics.eventsQuotaSuppress.WithLabelValues(ev.Cluster, ev.Project, ev.Location, ev.Key.Reason, ev.Namespace).Inc()
 		log.Printf("quota-suppressed %s pod=%s/%s (sid=%s) — daemon dropped the alert, incident reopened",
 			ev.Key.Reason, ev.Namespace, ev.Name, sid)
-		return
+		return false
 	}
 	d.metrics.eventsInjected.WithLabelValues(ev.Cluster, ev.Project, ev.Location, ev.Key.Reason, ev.Namespace).Inc()
 	if answer.Supports(injectFeatureFollowup) {
@@ -1372,6 +1414,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 	}
 	log.Printf("fire %s pod=%s/%s → sid=%s (mode=%s)",
 		ev.Key.Reason, ev.Namespace, ev.Name, sid, d.mode)
+	return true
 }
 
 // Sweep ages the settle holds and sends the quiet follow-ups, as of now. It
@@ -1574,6 +1617,21 @@ func realMain(argv []string) error {
 		})
 		if err != nil {
 			return fmt.Errorf("injector: %w", err)
+		}
+		// The submit path. Off, or on with the pod's environment incomplete,
+		// keeps every event on /inject; the second is logged, not fatal, so
+		// a mis-rendered pod still triages the way it did.
+		triage, err := newTriageRoute(os.Getenv, inj)
+		if err != nil {
+			log.Printf("k8s-event-watcher: ALERT %v; triage stays on /inject", err)
+		}
+		inj.triage = triage
+		if triage != nil {
+			if f.mode == "per-incident" {
+				log.Printf("k8s-event-watcher: triage submit on; used while the store lists %s", triagesubmit.GateFeature)
+			} else {
+				log.Printf("k8s-event-watcher: triage submit on but unused: --mode=%s keeps /inject", f.mode)
+			}
 		}
 	}
 
