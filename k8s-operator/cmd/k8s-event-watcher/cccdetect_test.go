@@ -70,6 +70,14 @@ func mustEvaluate(t *testing.T, d *cccDetector, batches []cccPollBatch) cccPollD
 	return dec
 }
 
+func mustCandidates(t *testing.T, dec cccPollDecision, want int) []cccAlertCandidate {
+	t.Helper()
+	if len(dec.Candidates) != want {
+		t.Fatalf("got %d candidates (%+v); want %d", len(dec.Candidates), dec.Candidates, want)
+	}
+	return dec.Candidates
+}
+
 func TestCCCEpisodesPersistPath(t *testing.T) {
 	tests := []struct {
 		in   string
@@ -485,14 +493,15 @@ func TestCCCDetectorOncePerIncidentOutcomesAndBackoffUnlocked(t *testing.T) {
 	if !reflect.DeepEqual(dec.SuppressedBackoff, []cccEpisodeKey{kB}) {
 		t.Errorf("SuppressedBackoff = %v; want [%v]", dec.SuppressedBackoff, kB)
 	}
-	if len(dec.Candidates) != 2 || dec.Candidates[0].Key != kC || dec.Candidates[1].Key != kD {
-		t.Errorf("Candidates = %+v; want [kC, kD]", dec.Candidates)
+	cands := mustCandidates(t, dec, 2)
+	if cands[0].Key != kC || cands[1].Key != kD {
+		t.Fatalf("Candidates = %+v; want [kC, kD]", cands)
 	}
 	if ep, _ := d.Episode(kB); !ep.LastAlertAt.IsZero() {
 		t.Errorf("backed-off kB was marked alerted: %+v", ep)
 	}
-	_ = d.RecordOutcome(kC, dec.Candidates[0].FirstUnhealthyAt, cccOutcomeAccepted)
-	_ = d.RecordOutcome(kD, dec.Candidates[1].FirstUnhealthyAt, cccOutcomeAccepted)
+	_ = d.RecordOutcome(kC, cands[0].FirstUnhealthyAt, cccOutcomeAccepted)
+	_ = d.RecordOutcome(kD, cands[1].FirstUnhealthyAt, cccOutcomeAccepted)
 
 	// Once back-off lifts, a concurrent acceptance while IsBackedOff runs
 	// unlocked causes the candidate to be skipped on re-check.
@@ -743,7 +752,8 @@ func TestCCCDetectorCooldownOnlyOnAlertedAndRestart(t *testing.T) {
 	// Unalerted episode clearing starts NO cooldown and deletes the entry.
 	kUnalerted := cccTestKey("c1", "never-alerted")
 	dec := mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kUnalerted, now)}})
-	_ = d.RecordOutcome(kUnalerted, dec.Candidates[0].FirstUnhealthyAt, cccOutcomeRetryLater)
+	cands := mustCandidates(t, dec, 1)
+	_ = d.RecordOutcome(kUnalerted, cands[0].FirstUnhealthyAt, cccOutcomeRetryLater)
 	now = now.Add(5 * time.Minute)
 	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kUnalerted, now)}})
 	now = now.Add(5 * time.Minute)
@@ -926,7 +936,8 @@ func TestCCCDetectorSelectionCapCursorFairnessAndDeferredStale(t *testing.T) {
 	singlePath := cccEpisodesPersistPath(filepath.Join(t.TempDir(), "dedup.json"))
 	dSingle := newTestCCCDetector(t, cccDetectorConfig{PersistPath: singlePath}, &now)
 	dec = mustEvaluate(t, dSingle, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}})
-	_ = dSingle.RecordOutcome(kA, dec.Candidates[0].FirstUnhealthyAt, cccOutcomeRetryLater)
+	singleCands := mustCandidates(t, dec, 1)
+	_ = dSingle.RecordOutcome(kA, singleCands[0].FirstUnhealthyAt, cccOutcomeRetryLater)
 	stat1, err := os.Stat(singlePath)
 	if err != nil {
 		t.Fatal(err)
@@ -1011,11 +1022,12 @@ func TestCCCDetectorSelectionCapCursorFairnessAndDeferredStale(t *testing.T) {
 			allPts = append(allPts, cccSustainedPoints(cccTestKey("c1", fmt.Sprintf("z-new-%d-2", pollIdx)), now)...)
 		}
 		dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: allPts}})
-		if len(dec.Candidates) != 2 || dec.Candidates[0].Key != want[0] || dec.Candidates[1].Key != want[1] {
-			t.Fatalf("poll %d: got %+v; want [%v, %v]", pollIdx, dec.Candidates, want[0], want[1])
+		cands := mustCandidates(t, dec, 2)
+		if cands[0].Key != want[0] || cands[1].Key != want[1] {
+			t.Fatalf("poll %d: got %+v; want [%v, %v]", pollIdx, cands, want[0], want[1])
 		}
-		_ = d.RecordOutcome(dec.Candidates[0].Key, tieAt, cccOutcomeRetryLater)
-		_ = d.RecordOutcome(dec.Candidates[1].Key, tieAt, cccOutcomeRetryLater)
+		_ = d.RecordOutcome(cands[0].Key, tieAt, cccOutcomeRetryLater)
+		_ = d.RecordOutcome(cands[1].Key, tieAt, cccOutcomeRetryLater)
 		now = now.Add(5 * time.Minute)
 	}
 
@@ -1025,8 +1037,9 @@ func TestCCCDetectorSelectionCapCursorFairnessAndDeferredStale(t *testing.T) {
 	allPts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
 	allPts = append(allPts, cccSustainedPoints(kC, now)...)
 	dec = mustEvaluate(t, dDef, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: allPts}})
-	_ = dDef.RecordOutcome(dec.Candidates[0].Key, dec.Candidates[0].FirstUnhealthyAt, cccOutcomeAccepted)
-	_ = dDef.RecordOutcome(dec.Candidates[1].Key, dec.Candidates[1].FirstUnhealthyAt, cccOutcomeAccepted)
+	defCands := mustCandidates(t, dec, 2)
+	_ = dDef.RecordOutcome(defCands[0].Key, defCands[0].FirstUnhealthyAt, cccOutcomeAccepted)
+	_ = dDef.RecordOutcome(defCands[1].Key, defCands[1].FirstUnhealthyAt, cccOutcomeAccepted)
 	if !reflect.DeepEqual(dec.DeferredCap, []cccEpisodeKey{kC}) {
 		t.Fatalf("DeferredCap = %v; want [c]", dec.DeferredCap)
 	}
