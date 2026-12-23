@@ -35,7 +35,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import automation_rules
 import automerge_eligibility
+import automerge_switch
 import providers
 import repo_ref
 import forge_budget
@@ -2436,6 +2438,543 @@ class BranchVerbTest(unittest.TestCase):
         answer = self.delete(f"refs/heads/{self.SPENT}", tip)
         self.assertEqual(answer["branch"]["name"], self.SPENT)
         self.assertFalse(self.exists(self.SPENT))
+
+
+SWITCH_KIND = "no-pdb"
+SWITCH_REPOSITORY = "local.test/acme/infra"
+SWITCH_STAMP = "20261111000000"
+
+
+def switch_branch(state: str, environment: str = "dev", kind: str = SWITCH_KIND, stamp: str = SWITCH_STAMP) -> str:
+    return f"platform-agent/automerge-switch-{state}-{kind}-{environment}-{stamp}"
+
+
+def switch_request(**changed) -> dict:
+    return {"repo": SWITCH_REPOSITORY, "kind": SWITCH_KIND, "environment": "dev", "state": "on", **changed}
+
+
+class SwitchForge(HistoryLocalForge):
+    """`HistoryLocalForge` that also answers every open proposal, a page at a time, and closes one.
+
+    `writes` holds each write of a switch run in its order: each close that the
+    forge was asked for, and each push of the broker's git, which the test's
+    runner adds.
+    """
+
+    verbs = ("proposal-list", "proposal-close")
+
+    def __init__(self, root, minted=None):
+        super().__init__(root, minted)
+        self.writes: list[tuple] = []
+
+    def proposal_list(self, api, repo, payload):
+        if payload.get("source") is not None or payload.get("target") is not None:
+            return super().proposal_list(api, repo, payload)
+        self.listed.append(dict(payload))
+        opened = [item for items in self.history.values() for item in items if item.get("state") == "open"]
+        limit, page = int(payload["limit"]), int(payload["page"])
+        return providers.listing(opened[(page - 1) * limit : page * limit], limit, "proposals")
+
+    def proposal_close(self, api, repo, payload):
+        self.writes.append(("proposal-close", payload.get("number")))
+        for items in self.history.values():
+            for item in items:
+                if item.get("number") == payload.get("number"):
+                    item["state"] = "closed"
+        return {"proposal": {"number": payload.get("number"), "state": "closed"}}
+
+
+class SwitchRunCase(unittest.TestCase):
+    """A switch run against a real bare repository and a forge that records each write."""
+
+    commit_in = RepositoryVerbTest.commit_in
+    push_branch = BranchVerbTest.push_branch
+    exists = BranchVerbTest.exists
+
+    def setUp(self):
+        RepositoryVerbTest.setUp(self)
+        self.forge = SwitchForge(self.forges, self.refreshed)
+        self.broker.registry.hosts["local.test"] = self.forge
+        runner = self.broker._git_runner
+
+        def recording(argv, cwd, check=True, config=(), **kwargs):
+            if "push" in argv:
+                self.forge.writes.append(("push", argv[-1]))
+            return runner(argv, cwd, check, config, **kwargs)
+
+        self.broker._git_runner = recording
+
+    def pending(self, branch: str, number: int, author: str = "kube-agents", source_repo: str = "acme/infra") -> str:
+        """Push `branch` and open a proposal from it; the revision that the listing names."""
+        tip = self.push_branch(branch, f"{number}\n")
+        self.forge.history.setdefault(branch, []).append(
+            {"number": number, "state": "open", "source": branch, "sourceRevision": tip,
+             "sourceRepo": source_repo, "author": author,
+             "url": f"https://local.test/acme/infra/pull/{number}"}
+        )
+        return tip
+
+    def run_switch(self, **changed) -> dict:
+        return self.broker.automerge_switch_run(switch_request(**changed))["switch"]
+
+    def refused(self, **changed) -> WorkspaceError:
+        with self.assertRaises(WorkspaceError) as caught:
+            self.run_switch(**changed)
+        return caught.exception
+
+
+class SwitchBranchFormTest(unittest.TestCase):
+    """The broker's form of a switch branch is the form of `automerge_switch.py`."""
+
+    def test_the_form_is_the_scripts_form(self):
+        self.assertEqual(automerge_switch.BRANCH_PREFIX, vcs_broker.SWITCH_BRANCH_PREFIX)
+        self.assertTrue(vcs_broker.SWITCH_BRANCH_PREFIX.startswith(vcs_broker.AGENT_BRANCH_PREFIX))
+        self.assertEqual(automerge_switch.BRANCH, vcs_broker.SWITCH_BRANCH_HEAD + "{stamp}")
+        self.assertEqual({automerge_switch.ON, automerge_switch.OFF}, set(vcs_broker.SWITCH_OPPOSITE_STATE))
+        made = automerge_switch._branch("on", SWITCH_KIND, "dev", 0)
+        names = (
+            made,
+            switch_branch("on"),
+            switch_branch("off"),
+            switch_branch("on", "dev-eu"),
+            switch_branch("on", kind="other"),
+            switch_branch("on", stamp="2026111100000"),
+            switch_branch("on", stamp="202611110000000"),
+            switch_branch("on", stamp="2026111100000x"),
+            switch_branch("on") + "/more",
+            "x" + switch_branch("on"),
+            switch_branch("on") + "\n",
+            "platform-agent/automerge-switch-on-no-pdb-dev-",
+            "platform-agent/automerge-switch-on-noXpdb-dev-" + SWITCH_STAMP,
+            "platform-agent/remediate-stockout-web",
+            "",
+        )
+        for name in names:
+            for state, kind, environment in (
+                ("on", SWITCH_KIND, "dev"), ("off", SWITCH_KIND, "dev"), ("on", SWITCH_KIND, "dev-eu"),
+                ("on", "other", "dev"), ("on", "no.pdb", "dev"),
+            ):
+                with self.subTest(name=name, state=state, kind=kind, environment=environment):
+                    self.assertEqual(
+                        automerge_switch._is_switch_branch(name, state, kind, environment),
+                        vcs_broker.is_switch_branch(name, state, kind, environment),
+                    )
+        self.assertTrue(vcs_broker.is_switch_branch(made, "on", SWITCH_KIND, "dev"))
+        self.assertTrue(vcs_broker.is_switch_branch(switch_branch("off"), "off", SWITCH_KIND, "dev"))
+
+    def test_no_known_kind_is_another_known_kind_with_a_hyphen_and_more_text(self):
+        # The name holds `<kind>-<environment>`. With a kind `a` and a kind `a-b`, the
+        # name for `a` and the environment `b-c` is also the name for `a-b` and `c`.
+        kinds = sorted(automation_rules.KNOWN_FIX_TYPES)
+        self.assertEqual([], [(short, long) for short in kinds for long in kinds if long.startswith(short + "-")])
+
+    def test_a_branch_of_dev_eu_is_no_branch_of_dev(self):
+        self.assertFalse(vcs_broker.is_switch_branch(switch_branch("on", "dev-eu"), "on", SWITCH_KIND, "dev"))
+        self.assertTrue(vcs_broker.is_switch_branch(switch_branch("on", "dev-eu"), "on", SWITCH_KIND, "dev-eu"))
+
+    def test_a_stamp_is_14_ascii_digits(self):
+        # The script writes its stamp with strftime, in ASCII digits. `\d` also takes other digits.
+        arabic_indic_two = "٢"
+        self.assertTrue(arabic_indic_two.isdigit())
+        stamp = arabic_indic_two * 14
+        self.assertFalse(vcs_broker.is_switch_branch(switch_branch("on", stamp=stamp), "on", SWITCH_KIND, "dev"))
+
+    def test_the_environment_form_is_the_rules_files_form(self):
+        self.assertEqual(automation_rules._ENV_RE.pattern, vcs_broker.SWITCH_ENVIRONMENT_RE.pattern)
+        self.assertEqual(automation_rules._ENV_RE.flags, vcs_broker.SWITCH_ENVIRONMENT_RE.flags)
+
+
+class SwitchRunRequestTest(SwitchRunCase):
+    """A switch run takes only repo, kind, environment and state."""
+
+    def assert_refused_with_no_call(self, payload) -> None:
+        with self.assertRaises(WorkspaceError) as caught:
+            self.broker.automerge_switch_run(payload)
+        self.assertEqual(
+            (400, vcs_broker.SWITCH_RUN_REQUEST_CODE), (caught.exception.status, caught.exception.fields.get("code"))
+        )
+        self.assertEqual(([], [], []), (self.forge.listed, self.forge.writes, self.refreshed))
+
+    def test_a_field_more_is_refused_before_a_forge_call(self):
+        self.pending(switch_branch("off"), 7)
+        for field, value in (
+            ("branch", switch_branch("off")), ("number", 7), ("revision", "a" * 40), ("source", switch_branch("off")),
+            ("repository", SWITCH_REPOSITORY),
+        ):
+            with self.subTest(field=field):
+                self.assert_refused_with_no_call(switch_request(**{field: value}))
+
+    def test_each_missing_field_is_refused(self):
+        for field in vcs_broker.SWITCH_RUN_FIELD_NAMES:
+            with self.subTest(field=field):
+                request = switch_request()
+                del request[field]
+                self.assert_refused_with_no_call(request)
+        for body in ({}, None, [], "on"):
+            with self.subTest(body=body):
+                self.assert_refused_with_no_call(body)
+
+    def test_a_value_that_is_no_text_is_refused(self):
+        for field in vcs_broker.SWITCH_RUN_FIELD_NAMES:
+            for value in (7, None, True, ["dev"], {"name": "dev"}):
+                with self.subTest(field=field, value=value):
+                    self.assert_refused_with_no_call(switch_request(**{field: value}))
+
+    def test_an_unknown_kind_state_or_environment_form_is_refused(self):
+        self.assertIn(SWITCH_KIND, automation_rules.KNOWN_FIX_TYPES)
+        for field, value in (
+            ("kind", "other"), ("kind", ""), ("kind", "*"), ("kind", "no-pdb-dev"),
+            ("state", "ON"), ("state", ""), ("state", "enabled"), ("state", "on "),
+            ("environment", "Dev"), ("environment", ""), ("environment", "dev eu"), ("environment", "dev/eu"),
+            ("environment", "dev\n"), ("environment", "x" * 64), ("environment", "*"),
+            ("repo", ""), ("repo", " "),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assert_refused_with_no_call(switch_request(**{field: value}))
+
+    def test_a_refusal_repeats_no_value_of_the_request(self):
+        for changed in (
+            {"extra": "marker"}, {"marker": "x"}, {"repo": 7, "kind": "marker"}, {"kind": "marker"},
+            {"environment": "Marker"}, {"state": "marker"},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(WorkspaceError) as caught:
+                self.broker.automerge_switch_run(switch_request(**changed))
+            self.assertNotIn("marker", str(caught.exception).lower())
+
+    def test_the_operation_is_no_verb_of_the_route_table(self):
+        self.assertNotIn(self.broker.automerge_switch_run, list(route_table(self.broker).values()))
+        for verbs in (
+            set(route_table(self.broker)), vcs_broker.VCS_VERBS, vcs_broker.WRITE_VERBS, vcs_broker.PROPOSE_VERBS,
+            set(BROKER_VERBS), set(COLLABORATION_VERBS),
+        ):
+            self.assertEqual([], sorted(verb for verb in verbs if "switch" in verb))
+
+
+class SwitchRunTest(SwitchRunCase):
+    """What a switch run closes and deletes, and what it never does."""
+
+    def test_one_pending_proposal_is_closed_and_then_its_branch_is_deleted(self):
+        branch = switch_branch("off")
+        tip = self.pending(branch, 7)
+        with mock.patch.object(self.broker, "branch_delete", wraps=self.broker.branch_delete) as delete:
+            answer = self.broker.automerge_switch_run(switch_request(state="on"))
+        self.assertEqual([("proposal-close", 7), ("push", f":refs/heads/{branch}")], self.forge.writes)
+        delete.assert_called_once_with({"repository": SWITCH_REPOSITORY, "branch": branch, "revision": tip})
+        self.assertFalse(self.exists(branch))
+        self.assertEqual(
+            {
+                "state": "on", "kind": SWITCH_KIND, "environment": "dev",
+                "closed": [
+                    {"number": 7, "url": "https://local.test/acme/infra/pull/7", "branch": branch, "branchDeleted": True}
+                ],
+                "skipped": [],
+            },
+            answer["switch"],
+        )
+        self.assertEqual(("local", "acme/infra"), (answer["forge"], answer["repo"]))
+        self.assertEqual({"state": "open", "limit": providers.MAX_PAGE_SIZE, "page": 1}, self.forge.listed[0])
+
+    def test_the_state_off_closes_the_pending_proposal_of_the_state_on(self):
+        self.pending(switch_branch("on"), 7)
+        self.assertEqual([7], [entry["number"] for entry in self.run_switch(state="off")["closed"]])
+        self.assertFalse(self.exists(switch_branch("on")))
+
+    def test_only_a_switch_branch_of_the_opposite_state_is_closed_or_deleted(self):
+        others = (
+            "platform-agent/remediate-stockout-web",
+            switch_branch("on"),
+            switch_branch("off", kind="other"),
+            switch_branch("off", "dev-eu"),
+            switch_branch("off", "de"),
+            switch_branch("off", stamp="2026111100000"),
+            switch_branch("off", stamp="202611110000000"),
+            switch_branch("off") + "-x",
+            "platform-agent/automerge-switch-off-no-pdb-dev",
+            "feature/automerge-switch-off-no-pdb-dev-" + SWITCH_STAMP,
+        )
+        for number, branch in enumerate(others, start=1):
+            self.pending(branch, number)
+        self.assertEqual({"closed": [], "skipped": []}, {key: self.run_switch(state="on")[key] for key in ("closed", "skipped")})
+        self.assertEqual([], self.forge.writes)
+        for branch in others:
+            self.assertTrue(self.exists(branch), branch)
+        # The control: with the one right branch beside them, that one alone goes.
+        self.pending(switch_branch("off"), 99)
+        self.assertEqual([99], [entry["number"] for entry in self.run_switch(state="on")["closed"]])
+        self.assertEqual(
+            [("proposal-close", 99), ("push", f":refs/heads/{switch_branch('off')}")], self.forge.writes
+        )
+        for branch in others:
+            self.assertTrue(self.exists(branch), branch)
+
+    def test_two_pending_proposals_are_closed_in_the_order_of_their_number(self):
+        later, earlier = switch_branch("off", stamp="20261111000002"), switch_branch("off", stamp="20261111000001")
+        self.pending(later, 12)
+        self.pending(earlier, 5)
+        closed = self.run_switch(state="on")["closed"]
+        self.assertEqual([(5, earlier, True), (12, later, True)], [(e["number"], e["branch"], e["branchDeleted"]) for e in closed])
+        self.assertEqual(
+            [
+                ("proposal-close", 5), ("push", f":refs/heads/{earlier}"),
+                ("proposal-close", 12), ("push", f":refs/heads/{later}"),
+            ],
+            self.forge.writes,
+        )
+
+    def test_no_pending_proposal_is_a_good_answer_and_the_run_is_safe_to_ask_again(self):
+        self.assertEqual(([], []), (self.run_switch()["closed"], self.run_switch()["skipped"]))
+        self.pending(switch_branch("off"), 7)
+        self.assertEqual([7], [entry["number"] for entry in self.run_switch()["closed"]])
+        writes = list(self.forge.writes)
+        self.assertEqual(([], []), (self.run_switch()["closed"], self.run_switch()["skipped"]))
+        self.assertEqual(writes, self.forge.writes)
+
+    def test_a_delete_that_is_refused_keeps_the_branch_and_the_run_is_still_good(self):
+        branch = switch_branch("off")
+        self.pending(branch, 7)
+        moved = self.push_branch(branch, "moved after the listing\n")
+        closed = self.run_switch()["closed"]
+        self.assertEqual(
+            [{"number": 7, "url": "https://local.test/acme/infra/pull/7", "branch": branch,
+              "branchDeleted": False, "branchKept": "BRANCH_MOVED"}],
+            closed,
+        )
+        self.assertEqual([("proposal-close", 7)], self.forge.writes)
+        self.assertEqual(moved, RepositoryVerbTest.remote_tip(self, branch))
+
+    def test_a_refusal_of_the_delete_with_no_code_is_named_by_its_status(self):
+        branch = switch_branch("off")
+        self.pending(branch, 7)
+        self.forge.history[branch][0]["sourceRevision"] = ""
+        closed = self.run_switch()["closed"]
+        self.assertEqual((False, "400"), (closed[0]["branchDeleted"], closed[0]["branchKept"]))
+        self.assertTrue(self.exists(branch))
+
+    def test_a_git_failure_of_the_delete_keeps_the_branch_and_the_run_goes_on(self):
+        first, second = switch_branch("off", stamp="20261111000001"), switch_branch("off", stamp="20261111000002")
+        self.pending(first, 5)
+        self.pending(second, 12)
+        leaked = "ghs_" + "q" * 36
+        recording = self.broker._git_runner
+
+        def failing(argv, cwd, check=True, config=(), **kwargs):
+            if "push" in argv and argv[-1].endswith(first):
+                self.forge.writes.append(("push", argv[-1]))
+                stderr = f"fatal: unable to access 'https://x-access-token:{leaked}@forge.example/acme/infra/': error 500\n"
+                return subprocess.CompletedProcess(argv, 1, "", stderr)
+            return recording(argv, cwd, check, config, **kwargs)
+
+        self.broker._git_runner = failing
+        with self.assertLogs(vcs_broker.LOGGER, level="WARNING") as logs:
+            answer = self.broker.automerge_switch_run(switch_request())
+        self.assertEqual(
+            [
+                {"number": 5, "url": "https://local.test/acme/infra/pull/5", "branch": first,
+                 "branchDeleted": False, "branchKept": vcs_broker.SWITCH_BRANCH_KEPT_GIT_FAILED},
+                {"number": 12, "url": "https://local.test/acme/infra/pull/12", "branch": second, "branchDeleted": True},
+            ],
+            answer["switch"]["closed"],
+        )
+        self.assertEqual("GIT_FAILED", vcs_broker.SWITCH_BRANCH_KEPT_GIT_FAILED)
+        self.assertEqual(
+            [
+                ("proposal-close", 5), ("push", f":refs/heads/{first}"),
+                ("proposal-close", 12), ("push", f":refs/heads/{second}"),
+            ],
+            self.forge.writes,
+        )
+        self.assertEqual((True, False), (self.exists(first), self.exists(second)))
+        self.assertEqual(
+            ["WARNING:credential-proxy.vcs:switch run kept a branch, git failed on its delete rc=1 repo=acme/infra number=5"],
+            logs.output,
+        )
+        for text in (json.dumps(answer), "\n".join(logs.output)):
+            for word in (leaked, "x-access-token", "forge.example", "unable to access"):
+                self.assertNotIn(word, text)
+
+    def test_each_close_is_logged_at_once_so_a_run_that_fails_later_leaves_its_record(self):
+        first, second = switch_branch("off", stamp="20261111000001"), switch_branch("off", stamp="20261111000002")
+        self.pending(first, 5)
+        self.pending(second, 12)
+        close = self.forge.proposal_close
+
+        def second_fails(api, repo, payload):
+            if payload.get("number") == 12:
+                raise WorkspaceError("the forge answered 502", status=502, code="FORGE_CALL_FAILED")
+            return close(api, repo, payload)
+
+        self.forge.proposal_close = second_fails
+        with self.assertLogs(vcs_broker.LOGGER, level="INFO") as logs:
+            self.assertEqual(502, self.refused().status)
+        self.assertEqual(
+            [f"INFO:credential-proxy.vcs:switch run closed repo=acme/infra number=5 branch={first} branchDeleted=True branchKept="],
+            logs.output,
+        )
+        self.assertEqual([("proposal-close", 5), ("push", f":refs/heads/{first}")], self.forge.writes)
+
+    def test_the_line_of_a_close_names_the_code_of_a_kept_branch(self):
+        branch = switch_branch("off")
+        self.pending(branch, 7)
+        self.push_branch(branch, "moved after the listing\n")
+        with self.assertLogs(vcs_broker.LOGGER, level="INFO") as logs:
+            self.run_switch()
+        self.assertEqual(
+            [f"INFO:credential-proxy.vcs:switch run closed repo=acme/infra number=7 branch={branch} branchDeleted=False branchKept=BRANCH_MOVED"],
+            logs.output,
+        )
+
+    def test_a_proposal_that_two_pages_list_is_closed_one_time(self):
+        branch = switch_branch("off")
+        self.pending(branch, 7)
+        listed = self.forge.proposal_list
+
+        def moving(api, repo, payload):
+            if payload.get("source") is not None or payload.get("target") is not None:
+                return listed(api, repo, payload)
+            item = dict(self.forge.history[branch][0])
+            self.forge.listed.append(dict(payload))
+            if item["state"] != "open":
+                return {"proposals": [], "truncated": False}
+            filler = {"number": 900, "state": "open", "source": "feature/filler", "sourceRepo": "acme/infra"}
+            # The list moved between the two pages: the second page repeats an item of the first.
+            return {"proposals": [filler, item], "truncated": payload["page"] == 1}
+
+        self.forge.proposal_list = moving
+        answer = self.run_switch()
+        self.assertEqual([1, 2], [asked["page"] for asked in self.forge.listed if "page" in asked])
+        self.assertEqual([7], [entry["number"] for entry in answer["closed"]])
+        self.assertEqual([("proposal-close", 7), ("push", f":refs/heads/{branch}")], self.forge.writes)
+
+    def test_a_close_that_fails_is_raised_and_no_branch_is_deleted(self):
+        branch = switch_branch("off")
+        self.pending(branch, 7)
+
+        def refuse(api, repo, payload):
+            raise WorkspaceError("no such proposal", status=404, code="NOT_FOUND")
+
+        self.forge.proposal_close = refuse
+        self.assertEqual(404, self.refused().status)
+        self.assertEqual([], self.forge.writes)
+        self.assertTrue(self.exists(branch))
+
+    def test_the_open_proposals_are_read_page_by_page(self):
+        for number in range(1, providers.MAX_PAGE_SIZE + 1):
+            self.forge.history.setdefault("feature/filler", []).append(
+                {"number": number, "state": "open", "source": "feature/filler", "sourceRepo": "acme/infra"}
+            )
+        self.pending(switch_branch("off"), 500)
+        self.assertEqual([500], [entry["number"] for entry in self.run_switch()["closed"]])
+        self.assertEqual([1, 2], [asked["page"] for asked in self.forge.listed if "page" in asked])
+
+    def test_a_list_longer_than_the_page_bound_is_refused_before_a_write(self):
+        self.pending(switch_branch("off"), 7)
+        whole = self.forge.proposal_list
+
+        def never_whole(api, repo, payload):
+            return {**whole(api, repo, payload), "truncated": True}
+
+        self.forge.proposal_list = never_whole
+        refusal = self.refused()
+        self.assertEqual(
+            (409, vcs_broker.SWITCH_RUN_LIST_INCOMPLETE_CODE), (refusal.status, refusal.fields.get("code"))
+        )
+        self.assertEqual(list(range(1, vcs_broker.SWITCH_RUN_MAX_PAGES + 1)), [asked["page"] for asked in self.forge.listed])
+        self.assertEqual([], self.forge.writes)
+        self.assertTrue(self.exists(switch_branch("off")))
+
+    def test_a_forge_that_cannot_list_or_close_is_refused_before_a_write(self):
+        self.pending(switch_branch("off"), 7)
+        for verbs in ((), ("proposal-list",), ("proposal-close",)):
+            with self.subTest(verbs=verbs):
+                self.forge.verbs = verbs
+                self.forge.listed.clear()
+                self.assertEqual("FORGE_UNSUPPORTED", self.refused().fields.get("code"))
+                self.assertEqual(([], []), (self.forge.listed, self.forge.writes))
+        self.assertTrue(self.exists(switch_branch("off")))
+
+
+class SwitchRunOwnershipBarTest(SwitchRunCase):
+    """The bar of a switch run: it closes only the install's own proposal (`_switch_proposal_not_ours`)."""
+
+    def assert_skipped(self, reason: str) -> None:
+        branch = switch_branch("off")
+        answer = self.run_switch()
+        self.assertEqual(
+            ([], [{"number": 7, "url": "https://local.test/acme/infra/pull/7", "branch": branch, "reason": reason}]),
+            (answer["closed"], answer["skipped"]),
+        )
+        self.assertEqual([], self.forge.writes)
+        self.assertTrue(self.exists(branch))
+
+    def test_a_proposal_from_a_fork_is_skipped_and_nothing_is_written(self):
+        self.pending(switch_branch("off"), 7, source_repo="stranger/infra")
+        self.assert_skipped(vcs_broker.SWITCH_SKIPPED_FORK)
+
+    def test_a_proposal_of_another_author_is_skipped_and_nothing_is_written(self):
+        self.pending(switch_branch("off"), 7, author="a-maintainer")
+        self.broker._transport = lambda _forge, _repo: SelfAware("kube-agents[bot]")
+        self.assert_skipped(vcs_broker.SWITCH_SKIPPED_AUTHOR)
+
+    def test_the_installs_own_proposal_passes_whatever_the_bot_marking(self):
+        self.pending(switch_branch("off"), 7, author="kube-agents")
+        self.broker._transport = lambda _forge, _repo: SelfAware("kube-agents[bot]")
+        self.assertEqual([7], [entry["number"] for entry in self.run_switch()["closed"]])
+        self.assertFalse(self.exists(switch_branch("off")))
+
+    def test_an_empty_login_leaves_the_same_repository_rule_as_the_bar(self):
+        self.pending(switch_branch("off"), 7, author="a-maintainer")
+        self.pending(switch_branch("off", stamp="20261111000001"), 8, author="a-maintainer", source_repo="stranger/infra")
+        self.broker._transport = lambda _forge, _repo: Nameless()
+        answer = self.run_switch()
+        self.assertEqual([7], [entry["number"] for entry in answer["closed"]])
+        self.assertEqual([(8, vcs_broker.SWITCH_SKIPPED_FORK)], [(e["number"], e["reason"]) for e in answer["skipped"]])
+
+    def test_a_login_lookup_that_failed_is_raised_before_a_write(self):
+        class Throttled:
+            def whoami(self) -> str:
+                raise WorkspaceError("the forge answered 503", status=503, code="FORGE_BUSY")
+
+        # A proposal of another account: read with an empty login, it would be closed.
+        self.pending(switch_branch("off"), 7, author="a-maintainer")
+        for transport in (LookupFailed(), Throttled()):
+            with self.subTest(transport=type(transport).__name__):
+                self.broker._transport = lambda _forge, _repo: transport
+                refusal = self.refused()
+                self.assertEqual((502, "FORGE_CALL_FAILED"), (refusal.status, refusal.fields.get("code")))
+                self.assertIn("nothing was closed", str(refusal))
+                self.assertEqual([], self.forge.writes)
+        self.assertTrue(self.exists(switch_branch("off")))
+
+    def test_a_run_asks_for_the_login_one_time_and_only_for_a_proposal_of_this_repository(self):
+        class Counting(SelfAware):
+            asked = 0
+
+            def whoami(self) -> str:
+                Counting.asked += 1
+                return self.login
+
+        self.broker._transport = lambda _forge, _repo: Counting("kube-agents[bot]")
+        for number in (1, 2, 3):
+            self.pending(switch_branch("off", stamp=f"2026111100000{number}"), number, source_repo="stranger/infra")
+        self.assertEqual([1, 2, 3], [entry["number"] for entry in self.run_switch()["skipped"]])
+        self.assertEqual(0, Counting.asked, "a run whose proposals are all from forks asked for the login")
+        for number in (4, 5, 6):
+            self.pending(switch_branch("off", stamp=f"2026111100000{number}"), number, author="a-maintainer")
+        # Another account's, so that the run closes nothing: a delete asks for the login itself.
+        answer = self.run_switch()
+        self.assertEqual(([], []), (answer["closed"], self.forge.writes))
+        self.assertEqual(
+            [(4, vcs_broker.SWITCH_SKIPPED_AUTHOR), (5, vcs_broker.SWITCH_SKIPPED_AUTHOR), (6, vcs_broker.SWITCH_SKIPPED_AUTHOR)],
+            [(entry["number"], entry["reason"]) for entry in answer["skipped"] if entry["number"] > 3],
+        )
+        self.assertEqual(1, Counting.asked, "three proposals of this repository made more than one login lookup")
+
+    def test_a_forge_that_must_name_itself_and_cannot_is_refused_with_its_own_code(self):
+        self.pending(switch_branch("off"), 7)
+        self.forge.identity_required = True
+        self.broker._transport = lambda _forge, _repo: Nameless()
+        self.assertEqual("FORGE_IDENTITY_UNKNOWN", self.refused().fields.get("code"))
+        self.assertEqual([], self.forge.writes)
 
 
 class CapabilitiesTest(unittest.TestCase):

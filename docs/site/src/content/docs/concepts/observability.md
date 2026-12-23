@@ -172,7 +172,7 @@ The `kind` label of `kubeagents_broker_execution_failures_total`:
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `exec_timeout`         | a command past its deadline                                                                                                          |
 | `exec_failed`          | a 500 on the exec route                                                                                                              |
-| `vcs_failed`           | a 500 or 502 on the version-control route, and its 503 for an unreadable managed-repository list                                     |
+| `vcs_failed`           | a 500 or 502 on the version-control route or the switch route, and their 503 for an unreadable managed-repository list               |
 | `forge_refresh_failed` | a 502 on the forge route                                                                                                             |
 | `api_relay_failed`     | any 5xx on the Cloud API, MCP or watcher relays, whose upstream status passes through                                                |
 | `chat_pull_failed`     | the broker's own chat event pull failing on any chat platform's route (its Pub/Sub subscription, or the in-pod Slack or Teams queue) |
@@ -527,6 +527,8 @@ A record has none of these keys when its request has no task credential, and whe
 The record's `status` is `started`, `completed`, `blocked`, `rejected`, `failed`, `abandoned` or `busy`, a different vocabulary from the metric's above: `completed` says the command ran, whatever its exit code, and `exit_code` says how it went. Those fields carry identifiers and outcomes only.
 
 On each other route, `status` has that route's meaning. On the version-control route, `completed` says that the request succeeded, and `failed` says that the forge or git failed, or that the broker could not read or serve the request. On the store, `status` follows the HTTP status of the answer: `completed` below 400, `blocked` for 403, `rejected` for each other 4xx and `failed` from 500. A store request that the broker has no slot for is `busy`.
+
+The broker's switch route, `POST /v1/automerge-switch`, also writes one record for a request. `tool` is `vcs`, `subcommand` is `automerge-switch`, and `status` has the version-control route's meaning.
 
 On the MCP relay, `completed` says that the server's answer was forwarded, with its HTTP status in `upstream_status`. On the schedule tool, `completed` is an answer to `initialize`, `ping`, `tools/list` or the `initialized` notification, and `blocked` is a refusal, with its rule in `rule`. A `blocked` record of the version-control route or of the store has no `rule`. The store's record names the rule in its `message`, and the version-control route names it in a refusal line of its own, where it writes one.
 

@@ -1165,6 +1165,8 @@ class BrokerFailureCountingTest(_BrokerFixture):
             ("/v1/vcs/proposal-create", "502", "vcs_failed"),
             ("/v1/vcs/proposal-create", "500", "vcs_failed"),
             ("/v1/vcs/proposal-create", "503", None),
+            (credential_proxy.AUTOMERGE_SWITCH_PATH, "502", "vcs_failed"),
+            (credential_proxy.AUTOMERGE_SWITCH_PATH, "503", None),
             ("/v1/forge/github/token", "502", "forge_refresh_failed"),
             ("/v1/forge/github/token", "503", None),
             ("/v1/github/refresh", "502", "forge_refresh_failed"),

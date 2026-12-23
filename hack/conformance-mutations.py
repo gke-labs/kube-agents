@@ -1901,6 +1901,128 @@ MUTATIONS: list[Mutation] = [
         "the dial's level",
     ),
     Mutation(
+        "A3-profile-asks-for-the-switch-run",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    (AUTOMERGE_SWITCH_PATH, (CALLER_ROLE_CHAT,)),\n',
+         '    (AUTOMERGE_SWITCH_PATH, (CALLER_ROLE_CHAT, CALLER_ROLE_PROFILE)),\n'),
+        "test_A3_only_the_chat_role_asks_for_the_switch_run",
+        "let a profile task ask for the switch run, so a scheduled run can "
+        "tidy a pending switch pull request -- a profile then closes a pull "
+        "request and deletes a branch",
+    ),
+    Mutation(
+        "A3-shell-asks-for-the-switch-run",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    (AUTOMERGE_SWITCH_PATH, (CALLER_ROLE_CHAT,)),\n',
+         '    (AUTOMERGE_SWITCH_PATH, (CALLER_ROLE_CHAT, CALLER_ROLE_SHELL)),\n'),
+        "test_A3_only_the_chat_role_asks_for_the_switch_run",
+        "let the shell ask for the switch run too, as the script in the "
+        "sandbox did -- a command that the model runs then starts it",
+    ),
+    Mutation(
+        "A3-switch-run-handler-asks-no-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if role != CALLER_ROLE_CHAT:\n',
+         '        if False:\n'),
+        "test_A3_only_the_chat_role_asks_for_the_switch_run",
+        "drop the switch run handler's own role check as a copy of the role "
+        "table, which admits a caller with no role on every route",
+    ),
+    Mutation(
+        "A3-switch-run-takes-a-field-more",
+        "agents/platform/scripts/vcs_broker.py",
+        ('    if not isinstance(payload, dict) or set(payload) != SWITCH_RUN_FIELDS:\n',
+         '    if not isinstance(payload, dict) or not SWITCH_RUN_FIELDS <= set(payload):\n'),
+        "test_A3_the_switch_run_takes_four_fields_and_closes_only_a_switch_branch_of_the_opposite_state",
+        "ask only that the four fields are there, so a later client can send "
+        "a field more -- the request is then no longer the fixed one",
+    ),
+    Mutation(
+        "A3-switch-run-matches-a-branch-by-its-start",
+        "agents/platform/scripts/vcs_broker.py",
+        ('    return re.fullmatch(re.escape(head) + SWITCH_BRANCH_STAMP_PATTERN, name) is not None\n',
+         '    return name.startswith(head)\n'),
+        "test_A3_the_switch_run_takes_four_fields_and_closes_only_a_switch_branch_of_the_opposite_state",
+        "match a switch branch by the start of its name, since the stamp is "
+        "not known -- the branch of dev-eu then matches for dev",
+    ),
+    Mutation(
+        "A3-switch-run-closes-the-same-state",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        opposite = SWITCH_OPPOSITE_STATE[state]\n',
+         '        opposite = state\n'),
+        "test_A3_the_switch_run_takes_four_fields_and_closes_only_a_switch_branch_of_the_opposite_state",
+        "close the pending pull request of the state that the request names "
+        "-- the run then closes the pull request that the admin asked for",
+    ),
+    Mutation(
+        "A3-switch-run-closes-a-proposal-from-a-fork",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if str(proposal.get("sourceRepo") or "").casefold() != bound.repo.casefold():\n'
+         '            return SWITCH_SKIPPED_FORK\n',
+         ''),
+        "test_A3_the_switch_run_closes_only_a_proposal_of_the_install",
+        "leave the repository of the head to the delete of the branch, which "
+        "asks it too -- a pull request from a fork is then closed",
+    ),
+    Mutation(
+        "A3-switch-run-closes-another-accounts-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if viewer and _login_key(str(proposal.get("author") or "")) != _login_key(viewer):\n'
+         '            return SWITCH_SKIPPED_AUTHOR\n',
+         ''),
+        "test_A3_the_switch_run_closes_only_a_proposal_of_the_install",
+        "take the branch name as the proof that the install opened the pull "
+        "request -- each account that can push can use that name",
+    ),
+    Mutation(
+        "A3-switch-run-ignores-the-dial-switch",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if not vcs_broker.dial_enabled():\n'
+         '            self._json(HTTPStatus.CONFLICT, AUTOMERGE_SWITCH_DIAL_OFF_REFUSAL)\n'
+         '            return TOOL_STATUS_BLOCKED\n',
+         ''),
+        "test_A3_the_switch_run_stays_behind_the_dial_the_write_mode_and_the_managed_list",
+        "leave the dial switch to Session KV, which asks it before it calls "
+        "-- the broker then runs a switch run with the dial off",
+    ),
+    Mutation(
+        "A3-switch-run-ignores-the-write-mode",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        mode, raw = vcs_broker.write_mode()\n'
+         '        if mode == vcs_broker.WRITE_MODE_NONE:\n'
+         '            LOGGER.warning(AUTOMERGE_SWITCH_WRITE_MODE_LOG, RULE_VCS_WRITE_MODE)\n',
+         '        mode, raw = vcs_broker.write_mode()\n'
+         '        if False:\n'
+         '            LOGGER.warning(AUTOMERGE_SWITCH_WRITE_MODE_LOG, RULE_VCS_WRITE_MODE)\n'),
+        "test_A3_the_switch_run_stays_behind_the_dial_the_write_mode_and_the_managed_list",
+        "skip the write mode on the switch route, since the route is no verb "
+        "of the version-control route -- an explain-only install then closes "
+        "a pull request",
+    ),
+    Mutation(
+        "A3-switch-run-ignores-the-managed-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if not self._repository_is_permitted(repository, forge):\n'
+         '            # Refused on the managed list, or the list could not be read: the\n',
+         '        if False:\n'
+         '            # Refused on the managed list, or the list could not be read: the\n'),
+        "test_A3_the_switch_run_stays_behind_the_dial_the_write_mode_and_the_managed_list",
+        "leave the managed list to the credential, which asks it on a "
+        "refresh -- a forge with a static token then serves a repository "
+        "that the install did not register",
+    ),
+    Mutation(
+        "A3-switch-run-turns-on-below-auto-merge",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if state == vcs_broker.SWITCH_STATE_ON and not vcs_broker.dial_allows_automerge():\n',
+         '        if False:\n'),
+        "test_A3_the_switch_run_turns_on_only_at_the_auto_merge_level",
+        "leave the dial level to Session KV, which asks it before it calls "
+        "-- the broker then runs a switch run for the state on with the "
+        "dial at Propose",
+    ),
+    Mutation(
         "A3-session-reaches-the-api-relay",
         "agents/platform/scripts/credential_proxy.py",
         ("    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),\n",
