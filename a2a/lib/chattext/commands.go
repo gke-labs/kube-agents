@@ -146,7 +146,24 @@ const (
 	// "/feedback summary" posts the install's identifier-free usage and
 	// feedback summary (docs/designs/chat-feedback-command.md, part 7).
 	slashFeedbackSummaryWord = "summary"
+	// The bare deterministic fast-path slash commands the gateway answers in
+	// place without starting an agent turn (a2a/gateway/fastpath.go).
+	slashVersionWord   = "version"
+	slashModelWord     = "model"
+	slashClustersWord  = "clusters"
+	slashSchedulesWord = "schedules"
+	slashOvernightWord = "overnight"
 )
+
+// fastPathSlashWords is the closed list of bare slash commands answered by the
+// gateway's deterministic fast-path.
+var fastPathSlashWords = []string{
+	slashVersionWord,
+	slashModelWord,
+	slashClustersWord,
+	slashSchedulesWord,
+	slashOvernightWord,
+}
 
 // The two places a report about kube-agents itself goes, as the gateway's
 // bare-/feedback notice hands them out. The same two links are pinned in the
@@ -266,8 +283,22 @@ func IsStop(text string) bool {
 	return stopWords[Normalize(text)]
 }
 
+// IsFastPathCommand reports whether text is one of the gateway's bare
+// deterministic fast-path slash commands (/version, /model, /clusters,
+// /schedules, /overnight), case-insensitively with no trailing arguments.
+// With text after the word, it returns ("", false) so the message falls
+// through as an ordinary turn.
+func IsFastPathCommand(text string) (string, bool) {
+	for _, word := range fastPathSlashWords {
+		if rest, ok := slashWord(text, word); ok && rest == "" {
+			return word, true
+		}
+	}
+	return "", false
+}
+
 // IsCommand reports whether the gateway would act on text as a command on
-// any route and in any task state: the superset of the five matchers, with
+// any route and in any task state: the superset of the gateway matchers, with
 // the status ask in its wide form. A chat message's choice must not be one
 // (spec-a2a-payloads.md, "Chat messages"), since a click posts its text as
 // the clicker's own message.
@@ -279,6 +310,9 @@ func IsCommand(text string) bool {
 		return true
 	}
 	if IsNewCommand(text) {
+		return true
+	}
+	if _, ok := IsFastPathCommand(text); ok {
 		return true
 	}
 	// The bare form and "/feedback summary", the two the gateway answers in

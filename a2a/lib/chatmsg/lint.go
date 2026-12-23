@@ -10,7 +10,7 @@ import (
 // Finding carries: a card id or a raw command is "No plumbing in user
 // text", a heading or a fence breaks "The answer comes first, as one bold
 // line", and an apology "A failure is one plain line". The headline's
-// length is not among them: Validate already refuses one past headlineMax,
+// length is not among them: Validate already refuses one past HeadlineMax,
 // and the emitters cut a long first sentence at a clause to stay under it.
 // Nor is "At most 5 buttons share a row", which the renderer keeps by
 // wrapping (slackChatButtonsPerRow).

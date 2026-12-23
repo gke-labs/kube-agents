@@ -1452,6 +1452,23 @@ func TestPeopleSeenOffIsReadFromItsEnv(t *testing.T) {
 	}
 }
 
+func TestFastPathOffIsReadFromItsEnv(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		off   bool
+	}{{"", false}, {"true", false}, {"false", true}, {" FALSE ", true}, {"yes", false}} {
+		setBaseEnv(t)
+		t.Setenv(envFastPath, tc.value)
+		cfg, err := FromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.FastPathOff != tc.off {
+			t.Errorf("%q: FastPathOff=%v, want %v", tc.value, cfg.FastPathOff, tc.off)
+		}
+	}
+}
+
 func TestBackendsListsEveryArmedBackendInOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name string

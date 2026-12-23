@@ -167,6 +167,12 @@ func (g *Gateway) buildScopeViewFor(decl *scopeDeclaration, doc *resolvedScope, 
 // buildScopeViewForUpTo is buildScopeViewFor with the page cut at pageMax.
 func (g *Gateway) buildScopeViewForUpTo(decl *scopeDeclaration, doc *resolvedScope, parentScope capability.Scope, now time.Time, pageMax int) scopeClustersView {
 	listing, known, listed := g.resolvedClusters(doc)
+	return g.buildScopeViewForListing(decl, doc, listing, known, listed, parentScope, now, pageMax)
+}
+
+// buildScopeViewForListing builds the scopeClustersView from a cluster listing
+// the caller already read (e.g. under a bounded context).
+func (g *Gateway) buildScopeViewForListing(decl *scopeDeclaration, doc *resolvedScope, listing map[string]resolvedClusters, known, listed bool, parentScope capability.Scope, now time.Time, pageMax int) scopeClustersView {
 	g.warnNoListing(doc, listed)
 	return buildScopeView(scopeClustersInput{
 		decl: decl, doc: doc, listing: listing, known: known, now: now,

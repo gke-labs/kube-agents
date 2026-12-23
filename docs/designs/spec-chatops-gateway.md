@@ -148,7 +148,7 @@ and Teams's status line (the adapter sections; amended 11/5), and none on the co
 
 **The deterministic interceptors (amended 8/31).** The gateway holds no model, so its
 affordances are literal: a small set of normalized phrases and prefixes, deterministic
-by construction. Three interceptors run on each turn, ahead of the routing above:
+by construction. Four interceptors run on each turn, ahead of the routing above:
 
 - **Status ask.** While a task is active, a message matching the status set ("status",
   "what is it doing", …) is answered by stream replay - a status card carrying the
@@ -263,6 +263,56 @@ by construction. Three interceptors run on each turn, ahead of the routing above
 
 - **Delegate.** A prefix, not a phrase, and recognized only when no live task
   serializes the conversation; its own section below.
+
+- **Deterministic fast-path.** Bare slash commands (`/version`, `/model`, `/clusters`,
+  `/schedules`, `/overnight`) and tightly anchored single-intent factual questions
+  (exact match after normalization, bounded length, no multi-line or compound syntax)
+  are answered directly from authoritative state the gateway already holds, without
+  starting a session pod or calling a model:
+  - `/version` and version questions read the `PlatformAgent` resource
+    (`spec.deployment.tag`, `spec.mode`, `status.conditions`, `status.inference`) and
+    Kubernetes `/version`.
+  - `/model` and default-model questions read `PlatformAgent` `status.inference`
+    (omitting placeholder `custom` provider names).
+  - `/clusters` and managed-cluster questions read `scope.json` plus the verified
+    resolved-scope and `scope-clusters` ConfigMaps under `fastPathReadTimeout`,
+    enforcing exclusions, freshness bounds, per-project `complete` flags, resolved
+    project row outcomes/freshness, and `carried` membership. Unbounded scopes,
+    unlisted or incomplete projects, unreadable/stale/unaccounted resolved rows,
+    missing locations, fleets exceeding the page cap, or stale snapshots fall through
+    to the normal agent route.
+  - `/schedules` and schedule-listing questions read the `AgentSchedule` watch cache
+    (or API list fallback), omitting internal task IDs.
+  - `/overnight`, overnight cron questions, and overnight summary questions read
+    `SCHEDULED_REPORTS` (and `EVENT_REPORTS` for non-cron-specific overnight queries)
+    over the last 24 hours, sanitizing model-written report snippets and falling
+    through when the bucket scan hits its key cap inside the 24-hour window.
+
+  Bare slash commands run in place even while a task is active; natural-language
+  fast-path queries match only when no task is actively running so they never steal a
+  steer. Messages with an explicit `Intent`, `Profile`, `ReplyTo`, `Click`,
+  `GatewayPressOn`, `Answer`, or `Quoted` context bypass the fast-path. Whenever local
+  state is missing, stale, incomplete, or unreadable, the turn falls through untouched
+  to the normal agent route.
+
+  Authorization matches the existing surfaces. `/version` and `/model` expose the same
+  non-identifying install metadata as `/feedback summary` to any verified sender (and
+  conversation owner on the console). Cluster, schedule, and overnight answers require
+  the `platform` `TargetAllowedUsers` check when configured, enforce the A2A-door
+  allowlist gate (`doorUnlisted`), and verify prior session authors; an unauthorized
+  caller receives a one-line refusal on a bare slash command (distinguishing caller
+  access from a tainted thread) and falls through without fast-path data on
+  natural-language asks. In direct messages, user schedules are visible only to their
+  creator (`scheduleOwnedBy`), while user-schedule reports match console visibility
+  (the creator or a caller in the schedule's explicit non-`read` tier); both are
+  omitted in shared group conversations and whenever the conversation kind is unknown
+  so private schedules are never exposed.
+
+  `A2A_FAST_PATH=false` on the gateway (forwarded from the operator's environment via
+  `operator.extraEnv` when set to `false`) disables the fast-path; unset or any other
+  value leaves it on. Each check increments
+  `kubeagents_a2a_gateway_fast_path_answers_total{kind,outcome}` (`answered`,
+  `fallback`, `refused`).
 
 Two routes exist, and the terms recur below: a conversation is **fixed-routed** when
 its tasks address the standing executor configured at deploy time (the platform front
@@ -4298,6 +4348,7 @@ text, so nothing a chat user or an executor sends can mint a series:
 | `kubeagents_a2a_gateway_profile_names_last_load_timestamp_seconds`   | none                                                                                                                                                                                                                                                                                                        | When the names file was last read, changed or not, in Unix seconds, 0 when never (`lib.ProfileNames.LoadedAt`). It is re-read every 30 seconds and a failed read keeps the names last read, so a value that stops moving is reads failing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `kubeagents_a2a_gateway_profile_supervisor_drops_total`              | none                                                                                                                                                                                                                                                                                                        | Each five-token supervisor message a read refused as a profile task's terminal (`lib.Client.ProfileSupervisorDrops`); one message read three times counts three. The relay counts a refusal it holds while the names are unloaded once, when it settles it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `kubeagents_a2a_gateway_cap_entries_signed`                          | none                                                                                                                                                                                                                                                                                                        | 1 when the capability-signing seed is configured, 0 when mints are unsigned; no sample before the gateway reads its config                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `kubeagents_a2a_gateway_fast_path_answers_total`                     | `kind`: `version`, `model`, `clusters`, `schedules`, `overnight`, `overnight_crons`, `other`; `outcome`: `answered`, `fallback`, `refused`, `other`                                                                                                                                                         | Each deterministic fast-path check on a turn, by intent kind and outcome: `answered` directly from gateway-local state, `fallback` to the normal agent route when local state was missing, incomplete, truncated, or stale, or `refused` when fleet authorization rejected the caller or thread.                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 The body also carries `process_start_time_seconds`, captured once at start and never
 re-derived, which the operator's usage poller reads to tell an in-place restart from a counter

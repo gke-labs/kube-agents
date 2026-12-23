@@ -272,21 +272,24 @@ func teamsWithLine(text, line string) string {
 }
 
 // noteTypedAnswer reads a typed message against the conversation's open
-// question: when one is open and the text is not a command, the message is
-// a pending answer to it, settled when the gateway says whether the sender
-// is verified. It claims nothing, so a press meanwhile is still a turn.
-func (a *TeamsAdapter) noteTypedAnswer(conversation, turn, text, name string) {
+// question: when one is open, unanswered, and the text is not a command, the
+// message is a pending answer to it, settled when the gateway says whether the
+// sender is verified. It claims nothing, so a press meanwhile is still a turn.
+// Returns true when the message answers an open question so the caller can
+// mark InboundMessage.Answer.
+func (a *TeamsAdapter) noteTypedAnswer(conversation, turn, text, name string) bool {
 	if chattext.IsCommand(text) {
-		return
+		return false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	ux := a.uxLocked()
 	id := ux.open[conversation]
-	if _, ok := ux.questions[id]; id == "" || !ok {
-		return
+	if _, ok := ux.questions[id]; id == "" || !ok || ux.answered[id] {
+		return false
 	}
 	ux.pending[turn] = teamsPendingAnswer{message: id, clicker: teamsClicker(name), label: teamsLineWords(text), asks: true}
+	return true
 }
 
 // teamsClicker is the name an answered line shows for name.
