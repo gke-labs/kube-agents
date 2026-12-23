@@ -43,7 +43,9 @@ type TriageRequest struct {
 	Since string `json:"since"`
 	// Episode groups rows the gateway folds into one triage run. It starts
 	// with the row's own cluster and namespace, then a slash, then a token of
-	// letters, digits, dots, dashes and underscores.
+	// letters, digits, dots, dashes and underscores, at most
+	// triageEpisodeTokenMax bytes; so the whole key is at most
+	// triageEpisodeMaxBytes, which fits the longest cluster and namespace.
 	Episode string `json:"episode"`
 }
 
@@ -59,7 +61,8 @@ const (
 	triageNamespaceMax     = 63
 	triageKindMax          = 63
 	triageNameMax          = 253
-	triageEpisodeMaxBytes  = 256
+	triageEpisodeTokenMax  = 128
+	triageEpisodeMaxBytes  = triageClusterMaxBytes + 1 + triageNamespaceMax + 1 + triageEpisodeTokenMax
 )
 
 const triageRequestsKey = "triageRequests"
@@ -184,8 +187,10 @@ func TriageRequestRefusal(r TriageRequest) string {
 		return "reason is not a known reason"
 	case !triageSinceUTC(r.Since):
 		return "since is not an RFC3339 UTC time"
-	case len(r.Episode) > triageEpisodeMaxBytes || !strings.HasPrefix(r.Episode, r.Cluster+"/"+r.Namespace+"/"):
+	case !strings.HasPrefix(r.Episode, r.Cluster+"/"+r.Namespace+"/"):
 		return "episode does not start with its cluster and namespace"
+	case len(r.Episode)-len(r.Cluster)-len(r.Namespace)-2 > triageEpisodeTokenMax:
+		return "episode key is longer than its bound"
 	case !triageEpisodeSuffixRE.MatchString(strings.TrimPrefix(r.Episode, r.Cluster+"/"+r.Namespace+"/")):
 		return "episode key is not a token after its cluster and namespace"
 	}
