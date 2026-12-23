@@ -4790,9 +4790,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
         pin_failures = lines("helpersPinFailures")
         for line in (
-            "ifpins.ScriptBus==nil{",
+            "iflen(pins.ScriptBus)==0{",
             "returnnil,errOlderPinDocument",
-            "failed=append(failed,helpersScriptBusFailures(profile.Spec.Scripts,*pins.ScriptBus)...)",
+            "failed=append(failed,helpersScriptBusFailures(profile.Spec.Scripts,scriptBus)...)",
         ):
             self.assertIn(line, pin_failures, "helpersPinFailures no longer checks every entry's bus, or reads an absent scriptBus as a list")
         self.assertEqual(
@@ -4801,7 +4801,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 "varfailed[]string",
                 "for_,s:=rangescripts{",
                 "ifwant:=slices.Contains(listed,s.Name);s.Bus!=want{",
-                'failed=append(failed,fmt.Sprintf("scripts.%s.bus:itsbusis%t,not%t",s.Name,s.Bus,want))',
+                "failed=append(failed,fmt.Sprintf(scriptBusFailureFmt,s.Name,s.Bus,want))",
                 "}",
                 "}",
                 "returnfailed",
@@ -4810,6 +4810,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             lines("helpersScriptBusFailures"),
         )
         self.assertIn("iferrors.Is(err,errOlderPinDocument){", lines("pinVerdict"))
+        self.assertIn("returnfalse,nil,errOlderPinDocument", lines("pinVerdict"))
 
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two

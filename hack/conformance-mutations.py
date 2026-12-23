@@ -2070,7 +2070,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-helpers-bus-operator-check-dropped",
         "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
-        ("\tfailed = append(failed, helpersScriptBusFailures(profile.Spec.Scripts, *pins.ScriptBus)...)\n", ""),
+        ("\tfailed = append(failed, helpersScriptBusFailures(profile.Spec.Scripts, scriptBus)...)\n", ""),
         "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
         "leave the bus pin to the admission policy, which already refuses a "
         "mismatch -- until a profile written before the policy, or where it "
@@ -2079,7 +2079,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-helpers-bus-absent-read-as-empty",
         "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
-        ("\t\treturn nil, errOlderPinDocument\n", "\t\tpins.ScriptBus = &[]string{}\n"),
+        ("\t\treturn nil, errOlderPinDocument\n", "\t\tpins.ScriptBus = json.RawMessage(\"[]\")\n"),
         "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
         "read an older chart's document with no scriptBus as an empty list, so "
         "the canary keeps running through an upgrade -- until a newer operator "
