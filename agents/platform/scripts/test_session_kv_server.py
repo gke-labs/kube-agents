@@ -2067,6 +2067,110 @@ class TestSessionKvServerAuth(unittest.TestCase):
                     session_kv_server.verify_findings_key(authorization=authorization, x_api_key="")
                 self.assertEqual(caught.exception.status_code, 401)
 
+    # The one route of the record insert key, which also takes the session-KV key (verify_record_insert_key).
+    RECORD_INSERT_ROUTE = ("POST", "/v1/post-merge/records")
+
+    def _record_insert_headers(self, key=API_KEY):
+        return {"Authorization": f"Bearer {session_kv_server.findings_key.derive_record_insert(key)}"}
+
+    def _record_insert_body(self):
+        (body,) = [body for method, path, body in self.PROTECTED_ROUTES if (method, path) == self.RECORD_INSERT_ROUTE]
+        return body
+
+    def test_the_record_insert_key_opens_the_record_insert(self):
+        method, path = self.RECORD_INSERT_ROUTE
+        response = self._call(method, path, self._record_insert_body(), self._record_insert_headers())
+        self.assertEqual(response.status_code, 200, response.text)
+        key = session_kv_server.findings_key.derive_record_insert(API_KEY)
+        response = self._call(method, path, self._record_insert_body(), {"X-Api-Key": key})
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_the_record_insert_key_opens_no_other_route(self):
+        """Not the read beside it under /v1/post-merge, not a findings route, not the events read, not the dial's routes."""
+        others = [route for route in self.PROTECTED_ROUTES if (route[0], route[1]) != self.RECORD_INSERT_ROUTE]
+        self.assertEqual(len(others), len(self.PROTECTED_ROUTES) - 1)
+        paths = {(method, path) for method, path, _ in others}
+        for expected in (
+            ("GET", "/v1/post-merge/clean-merges"), ("POST", "/v1/proposals/opened"), ("GET", "/v1/findings"),
+            ("GET", "/v1/board"), ("POST", "/v1/board/actions"),
+        ):
+            self.assertIn(expected, paths)
+        for method, path, body in others:
+            with self.subTest(route=f"{method} {path}"):
+                self.assertEqual(self._call(method, path, body, self._record_insert_headers()).status_code, 401)
+        response = self.client.get("/v1/events", params=self._events_since(), headers=self._record_insert_headers())
+        self.assertEqual(response.status_code, 401)
+
+    def test_the_findings_key_and_the_events_key_do_not_open_the_record_insert(self):
+        method, path = self.RECORD_INSERT_ROUTE
+        for name, headers in (
+            ("findings key", self._findings_headers()),
+            ("events key", self._events_headers()),
+            ("record insert key of another session-KV key", self._record_insert_headers(API_KEY + "-rotated")),
+            ("wrong key", {"Authorization": "Bearer not-the-key"}),
+            ("no key", {}),
+        ):
+            with self.subTest(key=name):
+                self.assertEqual(self._call(method, path, self._record_insert_body(), headers).status_code, 401)
+        # The session-KV key still opens it: the pr_opened hook presents that key.
+        for headers in (AUTH_HEADERS, {"X-Api-Key": API_KEY}):
+            self.assertEqual(self._call(method, path, self._record_insert_body(), headers).status_code, 200)
+
+    def test_an_empty_session_kv_key_gives_no_record_insert_key(self):
+        method, path = self.RECORD_INSERT_ROUTE
+        forged = session_kv_server.hmac.new(
+            b"", session_kv_server.findings_key.RECORD_INSERT_LABEL, session_kv_server.hashlib.sha256
+        ).hexdigest()
+        for unset in (None, "", "   "):
+            with self.subTest(key=unset):
+                if unset is None:
+                    os.environ.pop("SESSION_KV_API_KEY", None)
+                else:
+                    os.environ["SESSION_KV_API_KEY"] = unset
+                for headers in ({"Authorization": f"Bearer {forged}"}, {"Authorization": "Bearer "}, {}):
+                    self.assertEqual(self._call(method, path, self._record_insert_body(), headers).status_code, 503)
+                # Under the 503: the forged key is no record insert key of an unset key either.
+                self.assertFalse(session_kv_server._is_record_insert_key(f"Bearer {forged}", ""))
+                self.assertFalse(session_kv_server._is_record_insert_key("", forged))
+
+    def test_only_the_record_insert_takes_the_record_insert_key(self):
+        """Read from the app: one route has the record insert check, and it has no other."""
+        takes_record_insert_key, other_checks = set(), set()
+        for route in session_kv_server.app.routes:
+            checks = {dependency.dependency for dependency in getattr(route, "dependencies", [])}
+            for method in getattr(route, "methods", None) or ():
+                if session_kv_server.verify_record_insert_key in checks:
+                    takes_record_insert_key.add((method, route.path))
+                    other_checks |= checks - {session_kv_server.verify_record_insert_key}
+        self.assertEqual(takes_record_insert_key, {self.RECORD_INSERT_ROUTE})
+        self.assertEqual(other_checks, set())
+
+    def test_the_record_insert_key_answers_only_the_refusal_of_a_wrong_key(self):
+        """Any other refusal of the session-KV check stands, whatever key is presented."""
+        refusal = session_kv_server.HTTPException(status_code=403, detail="refused")
+        with patch.object(session_kv_server, "verify_api_key", side_effect=refusal):
+            with self.assertRaises(session_kv_server.HTTPException) as caught:
+                session_kv_server.verify_record_insert_key(
+                    authorization=self._record_insert_headers()["Authorization"], x_api_key=""
+                )
+        self.assertEqual(caught.exception.status_code, 403)
+
+    def test_the_record_insert_key_changes_with_the_session_kv_key(self):
+        method, path = self.RECORD_INSERT_ROUTE
+        before = self._record_insert_headers()
+        rotated = API_KEY + "-rotated"
+        os.environ["SESSION_KV_API_KEY"] = rotated
+        self.assertEqual(self._call(method, path, self._record_insert_body(), before).status_code, 401)
+        after = self._record_insert_headers(rotated)
+        self.assertEqual(self._call(method, path, self._record_insert_body(), after).status_code, 200)
+
+    def test_a_wrong_or_non_ascii_record_insert_key_is_rejected_rather_than_crashing(self):
+        for authorization in ("Bearer café", "Bearer not-the-key", "Bearer ", ""):
+            with self.subTest(authorization=authorization):
+                with self.assertRaises(session_kv_server.HTTPException) as caught:
+                    session_kv_server.verify_record_insert_key(authorization=authorization, x_api_key="")
+                self.assertEqual(caught.exception.status_code, 401)
+
     def test_schema_is_not_published(self):
         for path in ("/openapi.json", "/docs", "/redoc"):
             with self.subTest(path=path):

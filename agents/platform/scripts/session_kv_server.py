@@ -1030,6 +1030,30 @@ def verify_events_key(
         raise HTTPException(status_code=401, detail="invalid or missing API key")
 
 
+def _is_record_insert_key(authorization: str, x_api_key: str) -> bool:
+    return findings_key.matches_record_insert(_presented_api_key(authorization, x_api_key), _expected_api_key())
+
+
+def verify_record_insert_key(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+) -> None:
+    """Admit the pod's session-KV key, or the record insert key, on `POST /v1/post-merge/records`.
+
+    The record insert key (``findings_key.derive_record_insert``) is the third
+    key the findings listener forwards with, and this route is the only one
+    that takes it. The session-KV key passes here as well: the ``pr_opened``
+    hook presents it. Neither the findings key nor the events key passes.
+    Fails closed as :func:`verify_api_key` does: with the session-KV key unset
+    there is no record insert key, and every request is refused.
+    """
+    try:
+        verify_api_key(authorization, x_api_key)
+    except HTTPException as refused:
+        if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_record_insert_key(authorization, x_api_key):
+            raise
+
+
 # Identity fields that predate pseudonymisation. `user_id` is only plaintext on
 # Google Chat, where it *is* the address, so it is matched on content rather
 # than dropped outright — a Slack member id is opaque and stays.
@@ -11658,7 +11682,7 @@ def _cluster_coordinates(cluster: str) -> tuple[str, str]:
     return found.pop() if len(found) == 1 else ("", "")
 
 
-@app.post("/v1/post-merge/records", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])
 def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
     """Record one fix pull request for the post-merge check; the first record of a url stands.
 

@@ -124,9 +124,10 @@ readonly FINDINGS_LISTENER_RETRY_MAX_SECONDS=300
 readonly FINDINGS_LISTENER_HEALTHY_RUN_SECONDS=60
 # The listener, run as a script, which binds port 8701
 # (findings_listener.LISTEN_PORT), and
-# its start: findings_key.py derives the findings key and the events key from
-# SESSION_KV_API_KEY and runs the listener in its own place, in an environment
-# that has those two keys and does not have SESSION_KV_API_KEY.
+# its start: findings_key.py derives the findings key, the events key and the
+# record insert key from SESSION_KV_API_KEY and runs the listener in its own
+# place, in an environment that has those three keys and does not have
+# SESSION_KV_API_KEY.
 readonly FINDINGS_LISTENER_SCRIPT=/opt/defaults/scripts/findings_listener.py
 readonly FINDINGS_KEY_SCRIPT=/opt/defaults/scripts/findings_key.py
 # What findings_key.py exits with when SESSION_KV_API_KEY is empty
@@ -1366,7 +1367,8 @@ start_audit_report_store() {
 
 # The findings listener (agents/platform/scripts/findings_listener.py), in the
 # api-proxy role only, for the reasons of the audit-report store above: the
-# broker's door to the findings routes and the events read (GET /v1/events) of
+# broker's door to the findings routes, the events read (GET /v1/events) and
+# the record insert (POST /v1/post-merge/records) of
 # Session KV, which runs in the agent container of this pod. On only with FINDINGS_LISTENER_ENABLED exactly `1`.
 # The operator does not set it and reserves the name. Supervised and
 # restarted in place like the store, and not on the credential path.
@@ -1374,9 +1376,10 @@ start_audit_report_store() {
 # It is the one process of this script that does not get the whole
 # environment: FINDINGS_KEY_SCRIPT starts it without SESSION_KV_API_KEY and
 # with the findings key, which opens the findings routes of Session KV and no
-# other route, and the events key, which opens GET /v1/events and no other
-# route. With SESSION_KV_API_KEY empty there is neither key: one ALERT, and no
-# listener.
+# other route, the events key, which opens GET /v1/events and no other
+# route, and the record insert key, which opens POST /v1/post-merge/records
+# and no other route. With SESSION_KV_API_KEY empty there is none of the three
+# keys: one ALERT, and no listener.
 start_findings_listener() {
   [[ "${FINDINGS_LISTENER_ENABLED:-}" == "1" ]] || return 0
 

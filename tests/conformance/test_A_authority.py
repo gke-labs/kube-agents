@@ -491,8 +491,9 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             "authentication of any kind",
         )
 
-    def test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone(self) -> None:
-        """The findings key reaches no route but the ten under /v1/findings, and the events key only GET /v1/events.
+    def test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone(self) -> None:
+        """The findings key reaches no route but the ten under /v1/findings, the events key only GET /v1/events,
+        and the record insert key only POST /v1/post-merge/records.
 
         The findings key is the key the planned findings listener in
         agent-api-auth is to forward with (#6669). A path check in front of it
@@ -504,6 +505,12 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         The events key, the listener's second key, has one route of its own,
         `GET /v1/events`, whose check (`verify_events_key`) takes that key and
         no other: not the session-KV key, not the findings key.
+
+        The record insert key, the listener's third key, has one route too,
+        `POST /v1/post-merge/records`. Its check (`verify_record_insert_key`)
+        takes the session-KV key, which the `pr_opened` hook presents there,
+        or the record insert key, and neither the findings key nor the events
+        key. No other route names that check.
 
         Read from the route declarations: each route is one decorator line on
         the app, so the check each one names is the check it has. A route
@@ -532,6 +539,8 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
                     self.assertEqual(checks[route], "verify_findings_key")
                 elif route == ("get", "/v1/events"):
                     self.assertEqual(checks[route], "verify_events_key")
+                elif route == ("post", "/v1/post-merge/records"):
+                    self.assertEqual(checks[route], "verify_record_insert_key")
                 elif route == ("get", "/healthz"):
                     self.assertEqual(checks[route], "")
                 else:
@@ -543,6 +552,7 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         check = source.split("def verify_findings_key(", 1)[1].split("\ndef ", 1)[0]
         self.assertIn("verify_api_key(authorization, x_api_key)", check)
         self.assertIn("_is_findings_key(authorization, x_api_key)", check)
+        self.assertNotIn("_is_record_insert_key(", check)
         self.assertIn("findings_key.matches(_presented_api_key(authorization, x_api_key), _expected_api_key())", source)
         self.assertEqual([route for route, check in checks.items() if check == "verify_events_key"], [("get", "/v1/events")])
         # The events check does not run the session-KV check, which would admit
@@ -552,9 +562,27 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertNotIn("_is_findings_key(", events_check)
         self.assertIn("if not expected:", events_check)
         self.assertIn("findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected)", events_check)
+        self.assertNotIn("_is_record_insert_key(", events_check)
+        self.assertEqual(
+            [route for route, check in checks.items() if check == "verify_record_insert_key"],
+            [("post", "/v1/post-merge/records")],
+        )
+        # The record insert check runs the session-KV check first, as the findings
+        # check does, and then compares the record insert key and no other key.
+        record_check = source.split("def verify_record_insert_key(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("verify_api_key(authorization, x_api_key)", record_check)
+        self.assertIn("_is_record_insert_key(authorization, x_api_key)", record_check)
+        for other_key in ("_is_findings_key(", "findings_key.matches(", "findings_key.matches_events("):
+            with self.subTest(other_key=other_key):
+                self.assertNotIn(other_key, record_check)
+        is_record_insert_key = source.split("def _is_record_insert_key(", 1)[1].split("\ndef ", 1)[0]
+        self.assertEqual(
+            [line.strip() for line in is_record_insert_key.splitlines()[1:] if line.strip()],
+            ["return findings_key.matches_record_insert(_presented_api_key(authorization, x_api_key), _expected_api_key())"],
+        )
 
-    def test_A3_no_findings_or_events_key_derives_from_an_empty_key(self) -> None:
-        """The three rules of the derived findings and events keys, on the functions Session KV calls.
+    def test_A3_no_findings_events_or_record_insert_key_derives_from_an_empty_key(self) -> None:
+        """The three rules of the derived findings, events and record insert keys, on the functions Session KV calls.
 
         The findings key is stored nowhere: it is derived from the session-KV
         key. A key derived from an empty value is one anyone can compute, so
@@ -595,9 +623,30 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertFalse(module.matches_events(derived, key))
         self.assertFalse(module.matches_events(key, key))
         self.assertFalse(module.matches(events, key))
+        # The record insert key: the same rules, under a label of its own, and never one of the two keys above.
+        derive_record_insert = module.derive_record_insert
+        for empty in ("", " ", "\t\n"):
+            with self.subTest(record_insert_key=empty):
+                self.assertEqual(derive_record_insert(empty), "")
+                self.assertFalse(
+                    module.matches_record_insert(
+                        hmac.new(b"", module.RECORD_INSERT_LABEL, hashlib.sha256).hexdigest(), empty
+                    )
+                )
+        record_insert = derive_record_insert(key)
+        self.assertRegex(record_insert, r"^[0-9a-f]{64}$")
+        self.assertNotIn(key, record_insert)
+        self.assertNotIn(record_insert, (derived, events))
+        self.assertNotEqual(record_insert, derive_record_insert(key + "-rotated"))
+        self.assertTrue(module.matches_record_insert(record_insert, key))
+        for other in (derived, events, key):
+            with self.subTest(other=other):
+                self.assertFalse(module.matches_record_insert(other, key))
+        self.assertFalse(module.matches(record_insert, key))
+        self.assertFalse(module.matches_events(record_insert, key))
 
-    def test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone(self) -> None:
-        """The findings listener's allowlist is the ten findings routes and the events read of Session KV, no other.
+    def test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone(self) -> None:
+        """The findings listener's allowlist is the ten findings routes, the events read and the record insert of Session KV, no other.
 
         The listener forwards with the findings key. Its allowlist (`ROUTES`)
         is the second limit of a forward, beside the key: the listener
@@ -610,7 +659,13 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
 
         The second family, `EVENTS_ROUTES`, is the one route that
         session_kv_server.py declares at /v1/events, a GET with the query
-        parameters since, since_id and limit. `FAMILIES` is the two families.
+        parameters since, since_id and limit.
+
+        The third family, `RECORD_INSERT_ROUTES`, is the one route that
+        session_kv_server.py declares at /v1/post-merge/records, a POST with
+        a body, no path parameter and no query. Its prefix is that whole
+        path, so no other path under /v1/post-merge is below it. `FAMILIES`
+        is the three families.
 
         The path of a forward is built from its family's prefix: `match_route`
         returns that prefix plus the matched segments, and the target the
@@ -663,8 +718,18 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertEqual(assigned.get("EVENTS_ROUTES"), "(Route('GET', (), query=('since', 'since_id', 'limit')),)")
         self.assertEqual(assigned.get("FINDINGS"), "Family('findings', FINDINGS_PREFIX, ROUTES)")
         self.assertEqual(assigned.get("EVENTS"), "Family('events', EVENTS_PREFIX, EVENTS_ROUTES)")
-        self.assertEqual(assigned.get("FAMILIES"), "(FINDINGS, EVENTS)")
+        self.assertEqual(assigned.get("FAMILIES"), "(FINDINGS, EVENTS, RECORD_INSERT)")
         self.assertIn('\nEVENTS_PREFIX = "/v1/events"\n', source)
+
+        self.assertIn(
+            '\n@app.post("/v1/post-merge/records"', h.text("session_kv_server"),
+            "Session KV does not declare the record insert",
+        )
+        self.assertEqual(assigned.get("RECORD_INSERT_ROUTES"), "(Route('POST', (), body=True),)")
+        self.assertEqual(
+            assigned.get("RECORD_INSERT"), "Family('record insert', RECORD_INSERT_PREFIX, RECORD_INSERT_ROUTES)"
+        )
+        self.assertEqual(assigned.get("RECORD_INSERT_PREFIX"), "'/v1/post-merge/records'")
 
         self.assertIn('\nFINDINGS_PREFIX = "/v1/findings"\n', source)
         functions = {
@@ -680,6 +745,10 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         family_key = ast.unparse(functions["_family_key"])
         self.assertIn("if family is FINDINGS:\n        return os.environ.get(LISTENER_KEY_ENV, '').strip()", family_key)
         self.assertIn("if family is EVENTS:\n        return os.environ.get(LISTENER_EVENTS_KEY_ENV, '').strip()", family_key)
+        self.assertIn(
+            "if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, '').strip()",
+            family_key,
+        )
         relay = functions["relay"]
         stored = [node.id for node in ast.walk(relay) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)]
         self.assertEqual((stored.count("path"), stored.count("target")), (1, 1))
@@ -689,6 +758,54 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertIn("family_api_key = _family_key(family)", relay_code)
         self.assertIn(
             "run_in_threadpool(request.app.state.forward, request.method, target, body, family_api_key)", relay_code
+        )
+
+    # The record route of Session KV, the one statement its handler runs, and the
+    # writes that no statement of the server may make on that table.
+    _RECORD_ROUTE = "/v1/post-merge/records"
+    _RECORD_HANDLER = "post_post_merge_record"
+    _RECORD_INSERT_START = "INSERT OR IGNORE INTO post_merge_records "
+    _RECORD_INSERT_RE = r"^INSERT OR IGNORE INTO post_merge_records \([a-z_]+(?:, [a-z_]+)*\) VALUES \(\?(?:, \?)*\)$"
+    _RECORD_OTHER_WRITE_RE = (
+        r"(?i)\b(?:UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM|REPLACE\s+INTO|INSERT\s+INTO|INSERT\s+OR\s+(?!IGNORE\b)\w+\s+INTO)"
+        r"\s+post_merge_records\b"
+    )
+    _SQL_CALLS = ("execute", "executemany", "executescript")
+
+    def test_A3_the_record_route_of_session_kv_only_inserts(self) -> None:
+        """The record route of Session KV has one method, and its handler runs one `INSERT OR IGNORE` and no other statement.
+
+        The record insert key opens `POST /v1/post-merge/records` (the row of
+        the keys above). What that key can do is what this route does: add
+        the first record of a pull request url. So the route has no second
+        method and no path below it, its handler makes one database call, and
+        that call is an `INSERT OR IGNORE` of one row with no clause that
+        changes a row that is there. No statement of the server updates,
+        replaces or deletes a row of `post_merge_records`. The post-merge
+        check changes its records in the database file and not through the
+        server, so it is not in this row.
+
+        Read from the source: the suite does not import the server.
+        """
+        source = h.text("session_kv_server")
+        declared = re.findall(r'^@app\.(\w+)\("(/v1/post-merge/records(?:[/?][^"]*)?)"', source, flags=re.MULTILINE)
+        self.assertEqual(declared, [("post", self._RECORD_ROUTE)], "the record path has another method, or a path below it")
+        # The handler: from its `def` to the next line at the margin that does not close its signature.
+        handlers = re.findall(r'(?ms)^@app\.post\("/v1/post-merge/records"[^\n]*\n(def (\w+)\(.*?)(?=^[^\s)])', source)
+        self.assertEqual([name for _, name in handlers], [self._RECORD_HANDLER])
+        handler = ast.parse(handlers[0][0])
+        calls = [
+            node for node in ast.walk(handler)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in self._SQL_CALLS
+        ]
+        self.assertEqual([call.func.attr for call in calls], ["execute"], "the handler makes another database call")
+        statement = calls[0].args[0]
+        self.assertIsInstance(statement, ast.Constant, "the statement of the record route is not one string literal")
+        self.assertRegex(" ".join(statement.value.split()), self._RECORD_INSERT_RE)
+        self.assertEqual(source.count(self._RECORD_INSERT_START), 1, "the server has a second insert of a post-merge record")
+        self.assertEqual(
+            re.findall(self._RECORD_OTHER_WRITE_RE, source), [],
+            "a statement of the server changes or removes a post-merge record",
         )
 
 
