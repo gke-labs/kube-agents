@@ -437,4 +437,7 @@ def test_the_case_grades_every_audit_its_prompt_names():
     checks = [n["check"] for n in task["verification_spec"] if n["check"]["type"] == "report_store_reply"]
     assert len(checks) == 1
     assert checks[0]["audits"] == ids
-    assert set(ids) == set(AUDIT_REPORT.AUDITS)
+    # Every stream but onboarding: the onboarding report is the one whose
+    # audits note sends this request (bootstrap_delivery.AUDITS_REQUEST_FORMAT),
+    # so it never names itself.
+    assert set(ids) == set(AUDIT_REPORT.AUDITS) - {"onboarding"}

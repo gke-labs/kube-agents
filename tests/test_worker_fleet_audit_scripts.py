@@ -52,6 +52,9 @@ SOURCES = (
     # the broker client above and never imports the weekly review.
     "agents/platform/scripts/upgrade_readiness_brief_queue.py",
     "agents/platform/scripts/findings_queue.py",
+    # The onboarding task's per-cluster inventory collector (#5623):
+    # collect.py's closure.
+    "agents/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py",
     # The stockout audit's collector (#10269) and its Cloud Logging reads.
     "agents/platform/skills/fleet-audit/scripts/fleet_stockout.py",
     "agents/platform/scripts/logging_reads.py",

@@ -1214,7 +1214,7 @@ Abstracts the pod/deployment configuration. The controller synthesises a `Deploy
 
   A workload that is not there has not settled either. The quota charges nothing of it while the step is measured from its row, and a `Pod`-type LimitRange item is read against its template. So the pass that creates it is the one that lifts the hold.
 
-  On GKE Autopilot without Pod bursting admission sets every limit equal to its request. The operator reads that clamp from `autopilot.gke.io/resource-adjustment` on the running templates. A clamped limit is read through the requests side for settled checks and utilization denominators. When clamped, every `limits.*` key of a step (including replacement surge room on `credential-proxy`) uses the requests movement instead of the row limits. On GKE Standard or bursting Autopilot, limits are compared and counted as written.
+  On GKE Autopilot without Pod bursting admission sets every limit equal to its request. The operator reads that clamp from `autopilot.gke.io/resource-adjustment` on the running workloads. A clamped limit is read through the requests side for settled checks and utilization denominators. When clamped, every `limits.*` key of a step (including replacement surge room on `credential-proxy`) uses the requests movement instead of the row limits. On GKE Standard or bursting Autopilot, limits are compared and counted as written.
 
   Any refused step sets the `SizingCappedByQuota` condition ([`status`](#status) below) naming the quota and the key, rather than leaving an unschedulable rollout stuck. The message names the tier earned, the running tier the refused step was measured from, and the tier that stays. A count or load that earns `fleet` with room for the `medium` step therefore reads as the step up from `small` until the `medium` pods settle. The step from `medium` is then measured, the message changes once, and the Warning event carries that step's figures.
 
@@ -1234,7 +1234,7 @@ Abstracts the pod/deployment configuration. The controller synthesises a `Deploy
 
   The lower row is rendered, and once its pods settle the step up waits ten minutes from the step back (though `SurgeUnschedulable` still monitors new surge pods after `2m`). A pod refused at a lower row steps back in turn, while the shell StatefulSet shows its refused pod as a settled hold in the operator log.
 
-  The check also reads the namespace's LimitRanges, before the quotas, as admission does. Each `Container`-type item's `max`, `min` and `maxLimitRequestRatio` are compared with the three sized containers' requests and limits at the candidate row. Each `Pod`-type item's are compared with the sums of the pods those containers run in, read off the running templates with the sized container's figures swapped for the candidate row's. The limits are read through the Autopilot clamp where the running templates show one. A row that crosses a bound is refused and the condition names the LimitRange, the item's scope, the bound, the resource and the container, with reason `LimitRangeShort` and the figures in a `SizingCappedByLimitRange` Warning event.
+  The check also reads the namespace's LimitRanges, before the quotas, as admission does. Each `Container`-type item's `max`, `min` and `maxLimitRequestRatio` are compared with the three sized containers' requests and limits at the candidate row. Each `Pod`-type item's are compared with the sums of the pods those containers run in, read off the running templates with the sized container's figures swapped for the candidate row's. The limits are read through the Autopilot clamp where the running workloads show one. A row that crosses a bound is refused and the condition names the LimitRange, the item's scope, the bound, the resource and the container, with reason `LimitRangeShort` and the figures in a `SizingCappedByLimitRange` Warning event.
 
   Neither preflight check reads node capacity. On GKE Standard the `medium` and `fleet` rows' broker requests (1 and 4 CPU) have to fit on one node before a surge or new broker pod can start. A Standard pool therefore needs nodes that fit the `fleet` row's 4 CPU request (`e2-standard-8` or larger) before load or the fleet's shape reaches `fleet` under `auto` ([the sizing guide](/deploy/fleet-sizing/#option-b-gke-standard)).
 
@@ -1420,7 +1420,7 @@ spec:
 
   A GCP metadata read that names an excluded cluster is refused too, as `scope.excluded-cluster`:
   `gcloud container clusters describe`, `gcloud container node-pools list` and `describe`, and the
-  `gke` MCP server's `get_cluster`, `get_node_pool` and `list_node_pools`.
+  `gke` MCP server's `get_cluster`, `get_node_pool`, `list_node_pools` and `run_preflight_check`.
 
   A logging read, through
   `gcloud logging read` or the broker's Logging relay, leaves out the cluster's entries. The broker
