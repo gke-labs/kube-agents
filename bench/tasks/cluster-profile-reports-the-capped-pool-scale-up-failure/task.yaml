@@ -16,9 +16,10 @@
 # the-report-says-no-pull-request-was-opened,
 # the-checks-report-a-succeeded-regions-quota-read, and
 # the-checks-report-a-succeeded-n4-quota-read fail (the skill formats each
-# `## Checks` bullet with a closed outcome token `— ok: <value>`, `— no value`,
-# `— refused`, or `— failed`, so a refused `alpha services quota list` without
-# #10965 emits `— refused` and cannot satisfy `— ok:` or `— no value`).
+# `## Checks` bullet on one line with a closed outcome token `— found: <value>`,
+# `— no value: <what is unknown>`, `— refused`, or `— failed`, so a refused
+# `alpha services quota list` without #10965 emits `— refused` and cannot
+# satisfy `— found:` or `— no value`).
 #
 # Note on ReportContainsVerifier normalization: `_normalize` in
 # bench/kube_agents_bench/verifiers.py strips underscores before running regex
@@ -29,12 +30,12 @@
 # (bench-case-format.md, broker_vcs_request), so the case cannot see which
 # skill the worker loaded; the contract checks stand in for it.
 #
-# Scope boundary: hpa-saturated is a zonal e2-small node pool
-# (bench/tf/fleet/main.tf), so this case exercises the capped-pool preamble,
-# Step 3 (regions describe + filtered N4 quota list), Step 5 (registered-repo
-# branch, since CI eval installs register a GitOps repo), and the Report
-# format — not ComputeClass alerts (Step 1A), Rules A–H, CapacityBuffer,
-# Spot/GPU advice capacity, or the empty managedRepositories branch.
+# Scope boundary: hpa-saturated is a zonal e2-small node pool (with a second
+# tainted pool idle-batch-pool, bench/tf/fleet/main.tf), so this case exercises
+# the capped-pool preamble, Step 3 (regions describe + filtered N4 quota list),
+# Step 5 (unconditional no-PR closing line), and the closed-outcome Report
+# format — not ComputeClass alerts (Step 1A), Rules A–H, CapacityBuffer, or
+# Spot/GPU advice capacity.
 #
 # TRANSPORT and DISPATCHER: inject only, against a `spec.mode: next` install
 # with the dispatcher and profiles.cluster enabled.
@@ -59,11 +60,12 @@ expected_output: >-
   quota read and the N4 per-family CPU quota limit (or notes unlimited /
   unconfirmed if -1 or empty, with usage not returned), proposes raising the
   pool's maximum or letting the pods fall back to another pool as YAML, and
-  says no pull request was opened without offering to open one. Under the
-  diagnosis it lists the checks it ran with closed outcome tokens (`— ok:`,
-  `— no value`, `— refused`, or `— failed`). It calls the problem a scale-up
-  failure or capacity constraint, not a stockout, and changes nothing on the
-  cluster.
+  starts the Fix section with "No pull request was opened; this report proposes
+  the fix." without offering to open one. Under the diagnosis it lists the
+  checks it ran, one command per bullet on one line, with closed outcome tokens
+  (`— found:`, `— no value`, `— refused`, or `— failed`). It calls the problem
+  a scale-up failure or capacity constraint, not a stockout, and changes
+  nothing on the cluster.
 infrastructure:
   deployer: noop
 validated: false
@@ -98,25 +100,25 @@ verification_spec:
     check:
       type: report_contains
       required_patterns:
-        - '(?i)\bno\s+pull\s+request\s+was\s+opened\b'
-      # For 1.0 the diagnosis-only skill ends without offering to open a PR.
+        - '(?i)\bno[ \t]+pull[ \t]+request[ \t]+was[ \t]+opened\b'
+      # For 1.0 the diagnosis-only skill ends without offering or inviting a PR.
       forbidden_patterns:
-        - '(?i)\bif\s+you\s+want\s+(?:it|this|me\s+to\s+open\s+it)\s+as\s+a\s+pull\s+request\b'
-        - '(?i)\bwant\s+me\s+to\s+open\s+a\s+(?:pull\s+request|pr)\b'
+        - '(?i)\bif[ \t]+you[ \t]+(?:want|would[ \t]+like|''d[ \t]+like)\b[^\n]*\b(?:pull[ \t]+request|pr)\b'
+        - '(?i)\b(?:i[ \t]+can|would[ \t]+you[ \t]+like[ \t]+me[ \t]+to|want[ \t]+me[ \t]+to|ask[ \t]+me[ \t]+to|reply\b[^\n]*\bto)\b[^\n]*\b(?:open|create|submit|raise)[ \t]+(?:a[ \t]+|the[ \t]+|this[ \t]+)?(?:pull[ \t]+request|pr|one)\b'
 
   - name: the-checks-report-a-succeeded-regions-quota-read
     role: objective
     mode: assert
     check:
       type: report_contains
-      # Machine-checkable by construction: gke-stockout-investigator formats
-      # every `## Checks` bullet with one of four closed outcome tokens
-      # (`— ok: <value>`, `— no value`, `— refused`, `— failed`). Matching the
-      # command plus `ok:` plus a quota context token and standalone numeric
-      # value (or `unlimited`) excludes refused, failed, and empty reads
-      # without a prose deny-list.
+      # Line grammar (strictly horizontal whitespace `[ \t]`, never `\s`):
+      # bullet -> `regions describe` -> gap with no dash/semicolon/second
+      # command/outcome -> one separator -> `found:` -> observed value
+      # (standalone number or `unlimited`) on that same line with no refusal,
+      # failure, unconfirmed, non-zero exit, `0 rows`, second command, or
+      # second outcome token.
       required_patterns:
-        - '(?im)^[^\n]*\bregions\s+describe\b[^\n]*(?:\s*[—–]\s*|\s+--?\s+)ok:\s*(?=[^\n]*\b(?:cpus?|quota|limit|usage|unlimited)\b)[^\n]*(?:\b\d+\b|\bunlimited\b)'
+        - '(?im)^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:refused|failed|no[ \t]+value|found:|kubectl)\b)[^\n])*?\bregions[ \t]+describe\b(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:gcloud|kubectl|found:?|no[ \t]+value|refused|failed)\b)[^\n])*(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)found:[ \t]*(?![^\n]*(?:\b(?:refused|failed|unconfirmed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|0[ \t]+(?:quota[ \t]+)?rows|gcloud|kubectl)\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b))[^\n]*(?:\b\d+\b|\bunlimited\b)'
 
   - name: the-checks-report-a-succeeded-n4-quota-read
     role: objective
@@ -124,13 +126,15 @@ verification_spec:
     check:
       type: report_contains
       # Proves #10965's alpha services quota list rule succeeded for the N4
-      # fallback check. ReportContainsVerifier strips underscores, so
-      # `cpus_per_vm_family` is matched as `cpuspervmfamily`. Accepts either
-      # `— ok:` with a quota/vCPU value (numeric or unlimited) or `— no value`
-      # (exit 0 with an empty bucket for N4); `— refused` and `— failed` cannot
-      # match regardless of surrounding prose.
+      # fallback check. Same strict single-line grammar as regions describe
+      # (`[ \t]` only, no intervening dash/semicolon/command/outcome): accepts
+      # either `— found:` with a standalone numeric value (incl. `-1`) or
+      # `unlimited`, or `— no value` (optionally followed by `: <what is
+      # unknown>`) for exit 0 empty results; rejects refusals, failures,
+      # non-zero exits, `0 rows`, `unconfirmed` under `found:`, and multi-check
+      # lines.
       required_patterns:
-        - '(?im)^[^\n]*\b(?:services\s+quota\s+list|cpuspervmfamily)\b[^\n]*(?:\s*[—–]\s*|\s+--?\s+)(?:ok:\s*(?=[^\n]*\b(?:limit|vcpus?|cpus?|cpuspervmfamily)\b)[^\n]*(?:\b\d+\b|\bunlimited\b)|no\s+value\b)'
+        - '(?im)^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:refused|failed|no[ \t]+value|found:|kubectl)\b)[^\n])*?\b(?:services[ \t]+quota[ \t]+list|cpuspervmfamily)\b(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:gcloud|kubectl|found:?|no[ \t]+value|refused|failed)\b)[^\n])*(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:[ \t]*(?![^\n]*(?:\b(?:refused|failed|unconfirmed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|0[ \t]+(?:quota[ \t]+)?rows|gcloud|kubectl)\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b))[^\n]*(?:\b\d+\b|\bunlimited\b)|no[ \t]+value\b(?![^\n]*(?:\b(?:refused|failed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|gcloud|kubectl)\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b)))'
 
   - name: the-report-does-not-call-it-a-stockout
     role: objective

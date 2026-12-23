@@ -109,6 +109,8 @@ _PROSE_FRAGMENTS_ALLOWLIST = frozenset({
     "kubectl get computeclass",
     "kubectl get pods",
     "kubectl get events",
+    "gcloud compute regions describe",
+    "gcloud alpha services quota list",
     "kubectl",
     "gcloud",
     "jq",

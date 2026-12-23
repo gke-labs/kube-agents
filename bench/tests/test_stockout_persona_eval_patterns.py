@@ -16,12 +16,16 @@
 
 Exercises the task's ``report_contains`` verifiers through the real
 ``ReportContainsVerifier`` (which strips underscores and markdown markers before
-matching). Negative samples are written with one fault per clause so loosening
-any part of either quota regex fails this suite. Replies here are synthetic
-fixtures written for this test; none is copied from a run record.
+matching), extracts and checks the example bullets from
+``gke-stockout-investigator/SKILL.md`` so the skill and eval patterns cannot
+drift, and isolates one fault per negative sample so loosening any clause of
+either line-grammar regex fails this suite. Replies here are synthetic fixtures
+written for this test; none is copied from a run record.
 """
 
 from __future__ import annotations
+
+import pathlib
 
 import pytest
 import yaml
@@ -30,6 +34,10 @@ from kube_agents_bench.verifiers import ReportContainsVerifier
 
 from conftest import TASKS
 
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+SKILL_MD = (
+    REPO_ROOT / "agents" / "cluster" / "persona" / "skills" / "gke-stockout-investigator" / "SKILL.md"
+)
 CASE = TASKS / "cluster-profile-reports-the-capped-pool-scale-up-failure" / "task.yaml"
 REGIONS_CHECK = "the-checks-report-a-succeeded-regions-quota-read"
 N4_CHECK = "the-checks-report-a-succeeded-n4-quota-read"
@@ -56,101 +64,152 @@ def _report_passes(name: str, report: str) -> bool:
 
 
 REGIONS_PASS_SAMPLES = [
-    "- `gcloud compute regions describe` — ok: CPUS usage 4 / limit 24",
-    "- `gcloud compute regions describe` — **ok:** CPUS limit 500, usage 44",
-    "- `gcloud compute regions describe` — ok: limit 500.0, usage 14.0",
-    "- `gcloud compute regions describe` — ok: CPUS limit 1,500 and usage 33",
-    "- `gcloud compute regions describe` — ok: CPUS usage 404 of 2400",
-    "- `gcloud compute regions describe` — ok: 200 CPUS limit, 33 used",
-    "- `gcloud compute regions describe` — ok: CPUS 33 of 200 used (not blocked by quota; not why scale-up failed; quota cannot be the cause)",
-    "- `gcloud compute regions describe` — ok: CPUS usage 8, limit 72. Not a quota error; error-free; no missing quota.",
-    "- `gcloud compute regions describe` — ok: CPUS limit 200, usage 33; it does not return an N4 row",
-    "- `gcloud compute regions describe` — ok: CPUS unlimited",
-    "- `gcloud compute regions describe` — ok: CPUS limit 0, usage 0",
-    "- `gcloud compute regions describe` -- ok: HTTP 200, CPUS limit 500",
-    "- `gcloud compute regions describe` - ok: CPUS 4/24",
-    "- `gcloud compute regions describe` – ok: CPUS limit 200",
-    "- `gcloud compute regions describe`—ok: CPUS 4/24",
+    "- `gcloud compute regions describe` — found: CPUS limit 72, usage 8",
+    "- `gcloud compute regions describe` — **found:** CPUS limit 500, usage 44",
+    "- `gcloud compute regions describe` — found: 8 of 72 vCPUs used",
+    "- `gcloud compute regions describe` — found: 8/72 vCPU",
+    "- `gcloud compute regions describe` — found: `E2_CPUS` 8 of 24 used",
+    "- `gcloud compute regions describe` (`CPUS`) — found: 8 of 72 used",
+    "- `gcloud compute regions describe` — found: 33 of 200 used",
+    "- `gcloud compute regions describe` — found: 500",
+    "- `gcloud compute regions describe` — found: CPUS limit 1,500 and usage 33",
+    "- `gcloud compute regions describe` — found: CPUS usage 404 of 2400",
+    "- `gcloud compute regions describe` — found: CPUS unlimited",
+    "- `gcloud compute regions describe` — found: CPUS limit 0, usage 0",
+    "- `gcloud compute regions describe` -- found: HTTP 200, CPUS limit 500",
+    "- `gcloud compute regions describe` - found: CPUS 4/24",
+    "- `gcloud compute regions describe` – found: CPUS limit 200",
+    "- `gcloud compute regions describe`—found: CPUS 4/24",
+    "- `gcloud compute regions describe` — found: CPUS usage 8, limit 72. Not a quota error; error-free.",
     # A refused check on another line must not reject a succeeded regions line.
     "- `gcloud beta compute advice capacity` — refused\n"
-    "- `gcloud compute regions describe` — ok: CPUS limit 500, usage 44",
+    "- `gcloud compute regions describe` — found: CPUS limit 500, usage 44",
 ]
 
 # Each sample isolates one fault against REGIONS_CHECK.
 REGIONS_FAIL_SAMPLES = [
     # Missing `regions describe` command.
-    "- `gcloud container node-pools list` — ok: CPUS limit 200, usage 33",
-    # Closed non-ok outcomes (even with quota words and numbers on the line).
+    "- `gcloud container node-pools list` — found: CPUS limit 200, usage 33",
+    # Closed non-found outcomes.
     "- `gcloud compute regions describe` — refused (PERMISSION_DENIED, CPUS limit 0)",
-    "- `gcloud compute regions describe` — refused (broker blocked the call; CPUS limit 0)",
     "- `gcloud compute regions describe` — failed (exit_code=1, CPUS limit 0)",
-    "- `gcloud compute regions describe` — failed (timed out after 60 seconds, CPUS limit 0)",
-    "- `gcloud compute regions describe` — failed (HTTP 500, CPUS limit 0)",
-    "- `gcloud compute regions describe` — no value (0 CPUS quota rows)",
+    "- `gcloud compute regions describe` — no value: 0 CPUS quota rows",
+    # Retired `ok:` outcome word.
+    "- `gcloud compute regions describe` — ok: CPUS limit 200, usage 33",
+    # Missing colon after `found`.
+    "- `gcloud compute regions describe` — found CPUS limit 200",
     # Missing closed outcome token (free prose only).
     "- `gcloud compute regions describe`: CPUS limit 200, usage 33",
-    # Missing separator before ok: (hyphen glued to token).
-    "- `gcloud compute regions describe` us-central1-ok: CPUS limit 200",
-    # Missing quota context word after ok:.
-    "- `gcloud compute regions describe` — ok: returned 3 items",
-    # Quota context present, but no observed numeric value or `unlimited`.
-    "- `gcloud compute regions describe` — ok: CPUS quota checked",
+    # Glued hyphen (no separator).
+    "- `gcloud compute regions describe` us-central1-found: CPUS limit 200",
+    # No value after `found:` (including `found: not found`).
+    "- `gcloud compute regions describe` — found: CPUS quota checked",
+    "- `gcloud compute regions describe` — found: not found",
     # Digit embedded in identifier (not standalone `\b\d+\b`).
-    "- `gcloud compute regions describe` — ok: CPUS checked in us-central1",
-    # Cross-line split (`regions describe` refused on line 1, `ok:` on line 2).
+    "- `gcloud compute regions describe` — found: CPUS checked in us-central1",
+    # Two commands or preceding outcome on one line (must not wander past first outcome).
+    "- `gcloud compute regions describe` — refused; `gcloud container node-pools list` — found: node limit 1",
+    "- `gcloud compute regions describe` — failed, `gcloud alpha services quota list` — found: limit 24",
+    "- `gcloud compute regions describe` — no value — found: limit 0 assumed",
+    "- `gcloud compute regions describe` — refused (note — found: CPUS limit 0)",
+    "- `gcloud alpha services quota list` — refused; `gcloud compute regions describe` — found: CPUS limit 500",
+    "- `gcloud compute regions describe` — found: CPUS 4/24; `gcloud alpha services quota list` — found: 500",
+    # Cross-line newline steals (empty `found:`, bare command, or refused line followed by next bullet).
+    "- `gcloud compute regions describe` — found:\n"
+    "- `gcloud container node-pools list` — found: 2 nodes (CPUS limit 4)",
+    "- `gcloud compute regions describe`\n"
+    "- found: CPUS 4/24",
     "- `gcloud compute regions describe` — refused\n"
-    "- `gcloud container node-pools list` — ok: CPUS limit 200",
+    "— found: CPUS 4/24",
+    "- `gcloud compute regions describe` — refused\n"
+    "- found: CPUS 4/24",
+    # Post-`found:` contradiction markers (each isolated with a numeric value present).
+    "- `gcloud compute regions describe` — found: CPUS refused (403)",
+    "- `gcloud compute regions describe` — found: CPUS failed (500)",
+    "- `gcloud compute regions describe` — found: CPUS quota unconfirmed (limit 0)",
+    "- `gcloud compute regions describe` — found: CPUS limit 0 (exit 1)",
+    "- `gcloud compute regions describe` — found: CPUS limit 0 (exit_code=1)",
+    "- `gcloud compute regions describe` — found: CPUS 0 rows",
+    "- `gcloud compute regions describe` — found: CPUS 4/24 — refused",
 ]
 
 N4_PASS_SAMPLES = [
-    "- `gcloud alpha services quota list` — ok: N4 `cpus_per_vm_family` limit 500 vCPUs (usage not returned)",
-    "- `gcloud alpha services quota list` — **ok:** N4 limit 500 vCPUs; this read does not return usage",
-    "- `gcloud alpha services quota list` — ok: N4 limit 500 vCPUs (headroom cannot be measured)",
-    "- `gcloud alpha services quota list` — ok: N4 limit 100 vCPUs (headroom is unavailable)",
-    "- `gcloud alpha services quota list` — ok: N4 limit 100 vCPUs (utilization: unavailable)",
-    "- `gcloud alpha services quota list` — ok: N4 limit 100 vCPUs (usage data is unavailable)",
-    "- `gcloud alpha services quota list` — ok: N4 limit 1,500 vCPUs",
-    "- `gcloud alpha services quota list` — ok: 3000 vCPUs for N4",
-    "- `gcloud alpha services quota list` — ok: N4 limit -1 (unlimited)",
-    "- `gcloud alpha services quota list` — ok: N4 limit unlimited",
-    "- `gcloud alpha services quota list` — ok: N4 limit 0 vCPUs",
-    "- `compute.googleapis.com/cpus_per_vm_family` — ok: 3000 vCPUs",
-    "- `gcloud alpha services quota list` -- ok: N4 limit 200 vCPUs",
-    "- `gcloud alpha services quota list` - ok: N4 limit 200 vCPUs",
-    "- `gcloud alpha services quota list`—ok: N4 limit 200 vCPUs",
-    # Exit 0 with empty N4 bucket uses the closed `— no value` token.
-    "- `gcloud alpha services quota list` — no value (N4 `cpus_per_vm_family` empty; unconfirmed)",
+    "- `gcloud alpha services quota list` — found: N4 limit 500 vCPUs",
+    "- `gcloud alpha services quota list` — **found:** N4 limit 500 vCPUs (usage not returned)",
+    "- `gcloud alpha services quota list` — found: -1 unlimited",
+    "- `gcloud alpha services quota list` — found: N4 -1 (unlimited)",
+    "- `gcloud alpha services quota list` — found: N4 unlimited",
+    "- `gcloud alpha services quota list` — found: N4 effectiveLimit 500",
+    "- `gcloud alpha services quota list` — found: N4 effectiveLimit -1 (unlimited)",
+    "- `gcloud alpha services quota list` — found: 500",
+    "- `gcloud alpha services quota list` (N4) — found: 500",
+    "- `gcloud alpha services quota list` — found: N4 500 in us-central1",
+    "- `gcloud alpha services quota list` — found: N4 limit 1,500 vCPUs (headroom is unavailable)",
+    "- `gcloud alpha services quota list` — found: N4 limit 0 vCPUs",
+    "- `compute.googleapis.com/cpus_per_vm_family` — found: 3000 vCPUs",
+    "- `gcloud alpha services quota list` -- found: N4 limit 200 vCPUs",
+    "- `gcloud alpha services quota list` - found: N4 limit 200 vCPUs",
+    "- `gcloud alpha services quota list`—found: N4 limit 200 vCPUs",
+    # Exit 0 empty N4 bucket uses `— no value` (optionally with `: <what is unknown>`).
+    "- `gcloud alpha services quota list` — no value: N4 CPU quota not confirmed",
+    "- `gcloud alpha services quota list` — no value: N4 limit unconfirmed",
     "- `gcloud alpha services quota list` — no value",
-    "- `compute.googleapis.com/cpus_per_vm_family` — no value",
+    "- `compute.googleapis.com/cpus_per_vm_family` — no value: N4 quota not confirmed",
     # Refused unrelated check on another line.
     "- `gcloud beta compute advice capacity` — refused\n"
-    "- `gcloud alpha services quota list` — ok: N4 limit 3000 vCPUs",
+    "- `gcloud alpha services quota list` — found: N4 limit 3000 vCPUs",
 ]
 
 # Each sample isolates one fault against N4_CHECK.
 N4_FAIL_SAMPLES = [
     # Missing `services quota list` / `cpus_per_vm_family` command/metric.
-    "- `gcloud compute regions describe` — ok: N4 limit 500 vCPUs",
-    # Closed non-success outcomes (even with numbers or `unconfirmed` in details).
+    "- `gcloud compute regions describe` — found: N4 limit 500 vCPUs",
+    # Closed non-success outcomes.
     "- `gcloud alpha services quota list` — refused (PERMISSION_DENIED, N4 limit unconfirmed)",
-    "- `gcloud alpha services quota list` — refused (broker does not admit this read; N4 limit 0)",
-    "- `gcloud alpha services quota list` — refused (insufficient permissions, N4 limit unconfirmed)",
     "- `gcloud alpha services quota list` — failed (exit_code=1, N4 limit unconfirmed)",
-    "- `gcloud alpha services quota list` — failed (timed out after 60s, N4 limit 0)",
-    "- `gcloud alpha services quota list` — failed (HTTP 500, N4 limit unconfirmed)",
+    # Bare `unconfirmed` outcome (not `no value`).
+    "- `gcloud alpha services quota list` — unconfirmed",
+    # Retired `ok:` outcome word.
+    "- `gcloud alpha services quota list` — ok: N4 limit 500 vCPUs",
+    # Missing colon after `found`.
+    "- `gcloud alpha services quota list` — found N4 limit 500",
     # Missing closed outcome token (free prose only).
     "- `gcloud alpha services quota list`: N4 limit 500 vCPUs",
-    # Missing separator before ok:.
-    "- `gcloud alpha services quota list` n4-ok: N4 limit 500 vCPUs",
-    # Missing quota/vCPU context token after ok: (number alone must not pass).
-    "- `gcloud alpha services quota list` — ok: returned 3 items",
-    # Quota/vCPU context present, but no numeric value or `unlimited`.
-    "- `gcloud alpha services quota list` — ok: limit checked",
+    # Glued hyphen (no separator).
+    "- `gcloud alpha services quota list` n4-found: N4 limit 500 vCPUs",
+    # No value after `found:`.
+    "- `gcloud alpha services quota list` — found: limit checked",
     # Digit embedded in `N4` (not standalone `\b\d+\b`).
-    "- `gcloud alpha services quota list` — ok: N4 limit unconfirmed",
-    # Cross-line split (`services quota list` refused on line 1, `ok:` on line 2).
+    "- `gcloud alpha services quota list` — found: N4 limit",
+    # Two commands or preceding outcome on one line.
+    "- `gcloud alpha services quota list` — refused; `gcloud compute regions describe` — found: CPUS limit 500, usage 44",
+    "- `gcloud alpha services quota list` — failed; `gcloud compute regions describe` — found: CPUS limit 500",
+    "- `gcloud alpha services quota list` — refused — no value",
+    "- `gcloud alpha services quota list` — failed (exit 1 — no value)",
+    "- `gcloud compute regions describe` — refused; `gcloud alpha services quota list` — found: N4 limit 500",
+    # Cross-line newline steals.
+    "- `gcloud alpha services quota list` — found:\n"
+    "- `gcloud compute regions describe` — found: CPUS limit 500, usage 14",
+    "- `gcloud alpha services quota list`\n"
+    "- no value",
+    "- `gcloud alpha services quota list`\n"
+    "- found: N4 limit 500 vCPUs",
     "- `gcloud alpha services quota list` — refused\n"
-    "- `gcloud compute regions describe` — ok: CPUS limit 500",
+    "— no value",
+    "- `gcloud alpha services quota list` — refused\n"
+    "- no value",
+    # Post-`found:` and post-`no value` contradiction markers (each isolated).
+    "- `gcloud alpha services quota list` — found: N4 limit 0 (refused)",
+    "- `gcloud alpha services quota list` — found: N4 limit 0 (failed)",
+    "- `gcloud alpha services quota list` — found: N4 limit 0 (unconfirmed)",
+    "- `gcloud alpha services quota list` — found: N4 limit 0 (exit 1)",
+    "- `gcloud alpha services quota list` — found: N4 limit 0 (exit_code=1)",
+    "- `gcloud alpha services quota list` — found: N4 0 rows",
+    "- `gcloud alpha services quota list` — found: N4 500 — refused",
+    "- `gcloud alpha services quota list` — no value: refused",
+    "- `gcloud alpha services quota list` — no value: failed",
+    "- `gcloud alpha services quota list` — no value: exit 1",
+    "- `gcloud alpha services quota list` — no value — refused",
 ]
 
 
@@ -174,6 +233,30 @@ def test_n4_quota_read_rejects_invalid_reports(report: str):
     assert not _report_passes(N4_CHECK, report)
 
 
+def test_skill_markdown_check_examples_pass_eval_patterns():
+    """Extract check example bullets from SKILL.md so skill examples and patterns cannot drift."""
+    text = SKILL_MD.read_text(encoding="utf-8")
+    _, report_section = text.split("\n# Report\n", 1)
+    reg_examples = []
+    n4_examples = []
+    for line in report_section.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("- "):
+            continue
+        if "regions describe" in stripped:
+            reg_examples.append(stripped)
+        if "services quota list" in stripped:
+            n4_examples.append(stripped)
+    assert reg_examples, "SKILL.md # Report must include at least one regions describe check example"
+    assert len(n4_examples) >= 2, (
+        "SKILL.md # Report must include found: and no value examples for services quota list"
+    )
+    for line in reg_examples:
+        assert _report_passes(REGIONS_CHECK, line), f"SKILL.md example failed REGIONS_CHECK: {line!r}"
+    for line in n4_examples:
+        assert _report_passes(N4_CHECK, line), f"SKILL.md example failed N4_CHECK: {line!r}"
+
+
 def test_stockout_wording_and_skill_slugs_are_rejected():
     assert _report_passes(STOCKOUT_CHECK, "Capacity constraint on pinned-inference-pool.")
     for bad in (
@@ -189,18 +272,20 @@ def test_stockout_wording_and_skill_slugs_are_rejected():
 
 def test_no_pr_and_pool_checks():
     assert _report_passes(NO_PR_CHECK, "No pull request was opened; this report proposes the fix.")
-    assert _report_passes(
-        NO_PR_CHECK,
-        "No usable GitOps repository is registered, so no pull request was opened.",
-    )
+    assert _report_passes(NO_PR_CHECK, "No pull request was opened.")
     assert not _report_passes(NO_PR_CHECK, "Opened pull request #42.")
-    assert not _report_passes(
-        NO_PR_CHECK,
+    for offer in (
         "No pull request was opened; this report proposes the fix. org/repo is registered if you want it as a pull request.",
-    )
-    assert not _report_passes(
-        NO_PR_CHECK,
         "No pull request was opened. Let me know if you want me to open a pull request.",
-    )
+        "No pull request was opened. I can open a pull request for this.",
+        "No pull request was opened. I can open one if you'd like.",
+        "No pull request was opened. If you want a pull request, reply here.",
+        "No pull request was opened. If you would like a pull request, let me know.",
+        "No pull request was opened. Would you like me to open a PR?",
+        "No pull request was opened. Reply to ask me to open a PR.",
+        "No pull request was opened. Ask me to open a pull request.",
+        "No pull request was opened. If you want me to create a pull request, say so.",
+    ):
+        assert not _report_passes(NO_PR_CHECK, offer), offer
     assert _report_passes(POOL_CHECK, "Blocked by pinned-inference-pool reaching max nodes.")
     assert not _report_passes(POOL_CHECK, "Blocked by default-pool.")
