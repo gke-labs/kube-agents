@@ -311,7 +311,9 @@ type TriggerRun struct {
 	// published again exactly as minted: the creator's tier it runs at, the
 	// creator as its requester, the schedule it belongs to (<ns>/<name>),
 	// and the run claims its grant binds, which its authority must equal.
-	// Empty on a built-in schedule's run, which runs at the unattended tier.
+	// Empty on a built-in schedule's run at the built-in unattended tier; a
+	// built-in run at a Tier resource of the unattended mode (#9769) records
+	// that tier alone.
 	Tier         string              `json:"tier,omitempty"`
 	Creator      *TaskRequester      `json:"creator,omitempty"`
 	ScheduledRun string              `json:"scheduledRun,omitempty"`
@@ -799,7 +801,7 @@ type TaskRef struct {
 	// current round; a new round moves Children to EarlierChildren and
 	// clears the rest (startDelegationRound), so every batch path reads one
 	// round. EarlierChildren holds the finished rounds' children, at most
-	// DelegationRoundsMax x DelegationWidthMax ids, for the stop walks
+	// DelegationRoundsMax x widthFor(parent) ids, for the stop walks
 	// (taskChildren). While the cap is one, no record gets either field
 	// past its first request, so a rollback to a gateway before rounds
 	// loses nothing.

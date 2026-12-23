@@ -329,9 +329,9 @@ UNREADABLE_WHY_LEGACY = {
     ),
 }
 LEGACY_FORGE = "GitHub"
-# A conversation too long for one page never clears on its own; the label is
-# the way out. The forge's 403 and 404 do not clear either: the credential or
-# the repository has to change.
+# A conversation past `forge.MAX_CONVERSATION_SIZE` never clears on its own;
+# the label is the way out. The forge's 403 and 404 do not clear either: the
+# credential or the repository has to change.
 UNREADABLE_WHY = {
     forge.REASON_CONVERSATION_TRUNCATED: (
         f"The conversation is too long for Kage to read. Add the `{forge.IGNORE_LABEL}` label to stop watching it."
