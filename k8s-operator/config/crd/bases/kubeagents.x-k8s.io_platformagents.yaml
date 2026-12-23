@@ -599,10 +599,12 @@ spec:
                             RuntimeClassName refers to a RuntimeClass object in the cluster. When set,
                             the operator also pins `database.journal_mode: delete` in the agent pod's
                             managed config and the entrypoint converts Hermes' existing databases
-                            (state.db, kanban.db and the stores Hermes opens the same way) out of WAL
-                            once, because a sandboxed runtime such as gVisor serves the data volume
-                            over a gofer mount that corrupts SQLite's WAL mode (#610). The session KV
-                            store this repository runs beside Hermes is not covered by the pin.
+                            (state.db, kanban.db and the stores Hermes opens the same way) and the
+                            session KV store this repository runs beside Hermes out of WAL once,
+                            because a sandboxed runtime such as gVisor serves the pod's volumes over a
+                            gofer mount that corrupts SQLite's WAL mode (#610). The session KV server
+                            reads the same pin. The OpenTelemetry plugin's live span store sets WAL
+                            itself and is not covered.
                           type: string
                         tolerations:
                           description: Tolerations are tolerations for pod scheduling
@@ -4636,9 +4638,9 @@ spec:
                                 agent pod, because the two pods do not want the same answer. The agent pod
                                 holds SQLite databases whose WAL mode gVisor corrupts on the gofer-backed
                                 mount (#610). Setting the agent pod's field pins Hermes' own databases
-                                (state.db, kanban.db and the stores Hermes opens the same way) to the
-                                DELETE journal mode; the session KV store this repository runs beside
-                                Hermes stays in WAL and is not covered. The sandbox pod holds none.
+                                (state.db, kanban.db and the stores Hermes opens the same way) and the
+                                session KV store this repository runs beside Hermes to the DELETE
+                                journal mode. The sandbox pod holds none.
                                 Splitting the field is what lets an install sandbox the untrusted pod
                                 without sandboxing, or slowing, the trusted one.
 
@@ -5534,7 +5536,8 @@ spec:
                                 it in the auth callout to triage-watchers (publish on the two watchers'
                                 trigger submit subjects, subscribe on their reply subjects, nothing
                                 else), has the callout accept that audience, admits the event kinds
-                                event-watcher/k8s-event and drift-detector/gitops-drift and thread
+                                event-watcher/k8s-event, event-watcher/ccc-stockout and
+                                drift-detector/gitops-drift and thread
                                 delivery from both sources on the gateway, and sets TRIAGE_SUBMIT on
                                 agent-api-auth. A change rolls the gateway pod, the A2A gateway, the
                                 auth callout and the A2A bus (its nats.conf gains or loses the

@@ -1,0 +1,2 @@
+change: "the obtainability audit's scheduled run can read repositories on the fleet-audit profile"
+meets: "Nothing yet. The credential broker now lists the obtainability-audit built-in schedule, on the fleet-audit profile, in its table of schedules whose report credential may use the seven version-control read verbs. No install runs that schedule until a later release adds it. Its canary isn't listed and keeps the audit-report routes alone. Rolling back is safe: nothing relies on the entry, and an older broker refuses those reads as before."

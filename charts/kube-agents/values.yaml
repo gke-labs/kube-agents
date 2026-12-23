@@ -1,7 +1,7 @@
 # Cluster-wide ValidatingAdmissionPolicies that backstop agent RBAC at apply
 # time: read verbs only, no Secrets, and no cluster-scoped binding to a
 # namespace-tier agent ServiceAccount. Read the header of
-# templates/agent-rbac-admission-policy.yaml before relying on them — notably,
+# k8s-operator/config/admission/agent-rbac-policy.yaml before relying on them — notably,
 # they cannot check the rules of a *referenced* Role, and the content policy is
 # evadable by a manifest that carries neither the `kube-agents/tier` label nor
 # the `*-agent` naming convention.
@@ -55,7 +55,7 @@
 # operator's record of that list.
 #
 # What the policies do and do not enforce is in the header of
-# templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
+# k8s-operator/config/admission/agent-rbac-policy.yaml. Read it before relying on them:
 # on a default install with no GitOps overlay, the content policy matches
 # nothing the operator creates.
 admissionPolicy:
@@ -71,7 +71,7 @@ admissionPolicy:
   # named principal (the impersonate verb, a token of a named ServiceAccount)
   # writes under that name. A delete is not held, but a delete with foreground
   # or orphan propagation finishes only when a named principal removes the
-  # finalizer. templates/teambinding-admission-policy.yaml has the details.
+  # finalizer. k8s-operator/config/admission/teambinding-policy.yaml has the details.
   teamBindingPrincipals: []
 
 # The TeamBindings of the install: the chart renders one TeamBinding for each
@@ -312,7 +312,9 @@ operator:
   # gateway; an A2A_SLACK_TEST_USERS entry in extraEnv wins.
   slackTestUsers: []
   # How many delegate requests one AgentProfile task may make, each minted or
-  # refused using one up (the A2A gateway's delegation.rounds rule). 1, the
+  # refused using one up (the A2A gateway's delegation.rounds rule), except a
+  # scheduled script run, which gets the rounds its scope sweep needs
+  # (A2A_SCRIPT_DELEGATION_ROUNDS_MAX on the gateway, 16 by default). 1, the
   # only value supported for now (lifting it is a later change): the schema
   # and the render refuse anything else. Rendered onto the gateway as
   # A2A_DELEGATION_ROUNDS_MAX by the controller manager, which renders 1 for
@@ -1770,8 +1772,8 @@ platformAgent:
       # harness.experimental.shellSandbox.runtimeClassName, which defaults to
       # "gvisor"), while the gateway pod holds SQLite databases whose WAL mode
       # gVisor corrupts on the gofer mount. Set "gvisor" here only if you also
-      # want to isolate the gateway pod itself (which pins Hermes' SQLite
-      # databases to DELETE journal mode; the session KV store stays in WAL).
+      # want to isolate the gateway pod itself (which pins most of its SQLite
+      # databases to DELETE journal mode; the CRD reference lists which).
       runtimeClassName: ""
       # Pod placement forwarded to spec.deployment.availability on the
       # PlatformAgent CR when non-empty. The operator applies these three

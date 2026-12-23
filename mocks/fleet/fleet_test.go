@@ -813,3 +813,43 @@ func TestGitHubSearchParserLabelsAndZeroOpenIssues(t *testing.T) {
 		t.Fatalf("item #1 with openIssues=0 got comments=%v, want 1", item1["comments"])
 	}
 }
+
+func TestAHostClusterIsDescribedVerbatimAndLeftOutOfTheList(t *testing.T) {
+	cfg := defaultFleetConfig()
+	cfg.Clusters = 2
+	cfg.HostClusters = map[string]map[string]any{
+		"install-host": {"name": "install-host", "endpoint": "203.0.113.7", "status": "RUNNING"},
+	}
+	store := newConfigStore(cfg)
+	ca, err := newEphemeralCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newGCPHandler(store, ca, newClusterFarm(store))
+	base := "https://container.googleapis.com/v1/projects/p/locations/" + cfg.Location + "/clusters"
+
+	get := httptest.NewRecorder()
+	handler.ServeContainer(get, httptest.NewRequest(http.MethodGet, base+"/install-host?fields=endpoint", nil))
+	if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), "203.0.113.7") || strings.Contains(get.Body.String(), "RUNNING") {
+		t.Fatalf("host cluster get = %d %s", get.Code, get.Body.String())
+	}
+	// The real cluster has its own region or zone, which need not be the
+	// one the mock generates its fleet in.
+	for _, location := range []string{"europe-west1", "us-central1-a"} {
+		elsewhere := httptest.NewRecorder()
+		handler.ServeContainer(elsewhere, httptest.NewRequest(http.MethodGet, "https://container.googleapis.com/v1/projects/p/locations/"+location+"/clusters/install-host", nil))
+		if elsewhere.Code != http.StatusOK {
+			t.Errorf("host cluster get at %s = %d, want 200", location, elsewhere.Code)
+		}
+		generated := httptest.NewRecorder()
+		handler.ServeContainer(generated, httptest.NewRequest(http.MethodGet, "https://container.googleapis.com/v1/projects/p/locations/"+location+"/clusters/"+clusterName(1), nil))
+		if generated.Code != http.StatusNotFound {
+			t.Errorf("generated cluster get at %s = %d, want 404", location, generated.Code)
+		}
+	}
+	list := httptest.NewRecorder()
+	handler.ServeContainer(list, httptest.NewRequest(http.MethodGet, base, nil))
+	if strings.Contains(list.Body.String(), "install-host") {
+		t.Fatalf("the list names the host cluster: %s", list.Body.String())
+	}
+}

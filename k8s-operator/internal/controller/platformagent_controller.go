@@ -639,6 +639,11 @@ type PlatformAgentReconciler struct {
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
 
+	// OperatorUsername overrides how the operator learns its own username
+	// for the AgentSchedule creator policy check (creatorPolicyOperator);
+	// nil asks the API server.
+	OperatorUsername func(context.Context) (string, error)
+
 	// prunedUsageStatus records, per CR, when the served CRD was last seen to
 	// drop status.usage on a write: the operator is running ahead of its CRD.
 	// While the record is fresh the Ready writer stops gating on
@@ -5082,19 +5087,6 @@ func (r *PlatformAgentReconciler) reconcileCredentialBrokerTokenReviewRBAC(ctx c
 		return fmt.Errorf("failed to reconcile credential broker TokenReview ClusterRoleBinding: %w", err)
 	}
 	return nil
-}
-
-// deleteIfManaged removes a cluster-scoped object this controller created.
-// Cluster-scoped objects cannot carry an owner reference to a namespaced agent,
-// so the managed-by label is the only evidence of provenance there is.
-func (r *PlatformAgentReconciler) deleteIfManaged(ctx context.Context, object client.Object) error {
-	if err := r.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if object.GetLabels()[labelManagedBy] != fieldOwner {
-		return fmt.Errorf("refusing to delete unmanaged %T %s", object, object.GetName())
-	}
-	return client.IgnoreNotFound(r.Delete(ctx, object))
 }
 
 // reasonEgressAllowlistRefused refuses the contents of an egress policy: the

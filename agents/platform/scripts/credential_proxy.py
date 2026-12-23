@@ -15,6 +15,7 @@ import collections
 import contextlib
 import copy
 import ctypes
+import errno
 import hashlib
 import hmac
 import http.client
@@ -2114,7 +2115,21 @@ AUDIT_REPORT_AUDIT_SUBCOMMANDS = {"GET": "get", "PUT": "put", "DELETE": "delete"
 # (initialize, ping, tools/list, the initialized notification) is `completed`.
 SCHEDULE_AUDIT_TOOL = "schedule"
 SCHEDULE_AUDIT_REFUSAL_RULES = frozenset(
-    {schedule_tool.RULE_NOT_AVAILABLE, schedule_tool.RULE_TOOL, schedule_tool.RULE_METHOD, schedule_tool.RULE_UNREADABLE}
+    {
+        schedule_tool.RULE_NOT_AVAILABLE,
+        schedule_tool.RULE_TOOL,
+        schedule_tool.RULE_METHOD,
+        schedule_tool.RULE_UNREADABLE,
+        # Refused here without asking the gateway (a credential that names a
+        # cluster), and a call the relay could not get answered: neither is
+        # the gateway's answer, so both are refusals. schedule_tool.RULE_RELAYED,
+        # the gateway's own answer, is a completed call.
+        schedule_tool.RULE_TARGETED,
+        schedule_tool.RULE_UNANSWERED,
+        # A call whose arguments the relay refused as malformed (its 400), or
+        # the broker couldn't encode as plain JSON: the caller's input.
+        schedule_tool.RULE_MALFORMED,
+    }
 )
 # The audit vocabulary of a request that the route list of a verified task
 # credential refuses (`_admit_task`): the tool is one fixed word, and the
@@ -2241,15 +2256,59 @@ LOG_MSEC_FORMAT = "%s.%03dZ"
 # k8s-event-watcher readiness from its metrics port on loopback.
 AGENT_API_SCOPE_PATH = "/api/scope"
 AGENT_API_FLEET_SCOPE_FILE = "fleet_scope.json"
+# Match fleet_scope_targets.LISTING_MAX_JSON_BYTES so any real fleet scope
+# snapshot is accepted while an agent-written multi-GiB file on /opt/data
+# cannot OOM the agent-api-auth container.
+AGENT_API_FLEET_SCOPE_MAX_BYTES = 16 * 1024 * 1024
 AGENT_API_WORKSPACE_ROOT_ENV = "CREDENTIAL_PROXY_WORKSPACE_ROOT"
 AGENT_API_HERMES_HOME_ENV = "HERMES_HOME"
 AGENT_API_DEFAULT_WORKSPACE_ROOT = "/opt/data"
 AGENT_API_PROFILES_DIR = "profiles"
 AGENT_API_RESERVED_PROFILES = frozenset({"default", "platform", "tse"})
 AGENT_API_PROFILE_CONFIG_FILE = "config.yaml"
+# Cluster profile config.yaml files are a few KiB; 1 MiB matches the broker's
+# single-file cap (GIT_CONFIG_MAX_BYTES / AUDIT_REPORT_MAX_BYTES).
+AGENT_API_PROFILE_CONFIG_MAX_BYTES = 1 << 20
 AGENT_API_PROFILE_SCAFFOLD_FILE = "profile.yaml"
 AGENT_API_PROFILE_USER_MD_FILE = "USER.md"
 AGENT_API_CLUSTER_IDENTITY_KEY = "cluster_identity"
+# GCP project IDs (<=30), GKE cluster names (<=40), and locations (<=64) fit
+# comfortably inside 256 chars; capping each field prevents 1,024 cached
+# profiles with 1 MiB plain strings from pinning ~1 GiB in memory.
+AGENT_API_IDENTITY_FIELD_MAX_CHARS = 256
+# Cap the directory entries scanned under profiles/ (matching
+# audit_report_store.MAX_DIR_ENTRIES) so an agent creating excessive entries
+# cannot stall GET /api/scope or OOM memory.
+AGENT_API_MAX_PROFILE_ENTRIES = 4096
+AGENT_API_YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+AGENT_API_YAML_ALIAS_PREFIX = "*"
+AGENT_API_YAML_LOADER_CACHE_MAX_ENTRIES = 8
+AGENT_API_FILE_READ_CHUNK_BYTES = 64 * 1024
+# O_NOFOLLOW refuses symlinks on each component beneath workspace_root;
+# O_DIRECTORY refuses non-directory traversal steps; O_NONBLOCK keeps a FIFO
+# planted under an agent-writable name from blocking open() before fstat can
+# reject non-regular files.
+_AGENT_API_ROOT_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AGENT_API_DIR_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AGENT_API_FILE_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AGENT_API_SKIP_PROFILE_ERRNOS = frozenset({errno.ENOTDIR, errno.ENOENT, errno.ELOOP, errno.EMLINK})
+_AGENT_API_INVALID_PATH_COMPONENTS = frozenset({"", ".", ".."})
 AGENT_API_EVENT_WATCHER_ENABLED_ENV = "EVENT_WATCHER_ENABLED"
 AGENT_API_EVENT_WATCHER_ENABLED_DEFAULT = "true"
 AGENT_API_EVENT_WATCHER_METRICS_PORT_ENV = "EVENT_WATCHER_METRICS_PORT"
@@ -2278,7 +2337,7 @@ AGENT_API_FALSEY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 AGENT_API_IDENTITY_CACHE_MAX_ENTRIES = 1024
 _PROMETHEUS_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 _PROFILE_IDENTITY_CACHE_LOCK = threading.Lock()
-_PROFILE_IDENTITY_CACHE: dict[tuple[str, int, int], dict[str, str] | None] = {}
+_PROFILE_IDENTITY_CACHE: dict[tuple[int, int, int, int], dict[str, str] | None] = {}
 
 
 def probe_gce_universe_domain_answer(
@@ -5054,6 +5113,12 @@ _REPORT_REPORT = rf"{REPORT_REPORT_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?
 # `report-seed`): the state and report a live stream starts from, exported
 # once from the file store before it retires.
 REPORT_SEED_RUN = "seed"
+# The one stream the shell may seed (#10820): the upgrade retrospective's,
+# named exactly (upgrade_retrospective.AUDIT_ID; its canary stream is never
+# seeded). Every other stream starts from its own first run. The allowance
+# goes no later than the release that removes Hermes cron: a test in
+# test_audit_report_routes.py fails once hermesCronRemovalSince is set.
+REPORT_SEED_STREAM = "upgrade-retrospective"
 _REPORT_STREAM = f"{AUDIT_REPORTS_PREFIX}/{_REPORT_AUDIT_ID}/{_REPORT_STORE_KEY}"
 # How deep a store key is unescaped before it is refused: it is escaped at most
 # twice (a non-GitHub path inside the key), so a fixed point past this is hostile.
@@ -5293,12 +5358,13 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
 # its flip is prepared, in its own pull request a release before the flip.
 # Today it lists the compliance audit, the AI security audit, the fleet-wide
-# cost analysis, the security-patch audit and the stockout audit, each keyed
-# on its Hermes job's name (the operator's gate row, hermesCronGates), which
-# its built-in row will carry once a later release adds it, a release before
-# that audit's flip; the stockout audit (stockout-prevention) has no built-in
-# row yet. No canary is listed: not compliance-audit-canary, not
-# ai-security-audit-canary, not the security-patch audit's canary
+# cost analysis, the obtainability audit, the security-patch audit and the
+# stockout audit, each keyed on its Hermes job's name (the operator's gate
+# row, hermesCronGates), which its built-in row will carry once a later
+# release adds it, a release before that audit's flip; the stockout audit
+# (stockout-prevention) has no built-in row yet. No canary is listed: not
+# compliance-audit-canary, not ai-security-audit-canary, not
+# obtainability-audit-canary, not the security-patch audit's canary
 # (security-patch-orchestrator-canary), and not the stockout audit's planned
 # canary (stockout-prevention-canary, not yet a row), so a canary run's report
 # credential keeps the audit-report routes alone.
@@ -5306,6 +5372,7 @@ REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
     "ai-security-audit": "fleet-audit",
     "fleet-wide-cost-analysis": "fleet-audit",
+    "obtainability-audit": "fleet-audit",
     "security-patch-orchestrator": "fleet-audit",
     "stockout-prevention": "fleet-audit",
 })
@@ -6137,6 +6204,7 @@ RULE_REPORT_RUN_START_TASK = "audit-report.run-start-task"
 # A state or report record (#5619) that is not the caller's to write: a profile
 # task's own run's alone, the shell's the seed's alone (report_run_record_permitted).
 RULE_REPORT_RUN_RECORD = "audit-report.run-record"
+RULE_REPORT_SEED_STREAM = "audit-report.seed-stream"
 # A PUT of a declared-intent record (#7950) by a role that runs no scheduled
 # run, or naming another run than the caller's own.
 RULE_REPORT_DECLARED_ROLE = "audit-report.declared-role"
@@ -6673,7 +6741,7 @@ def report_run_start_permitted(role: Any, task: Any, run_name: Any) -> str | Non
     return None
 
 
-def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any) -> str | None:
+def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any, audit_id: Any) -> str | None:
     """The rule a permitted write of a state or report record (#5619) still breaks, or None.
 
     Asked after report_write_permitted, for a PUT whose route is
@@ -6683,14 +6751,19 @@ def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any)
     ``run_name`` (the path's last segment) must be `<prefix><task id>`, the
     task id the verified task credential's `task` claim. The shell writes only
     the one-time seed's, `<prefix>seed` (REPORT_SEED_RUN): it runs no
-    scheduled run, so no run's record is its to write. Every other role was
-    refused by report_write_permitted already, and is refused here too.
+    scheduled run, so no run's record is its to write. And only on the one
+    stream that is seeded, REPORT_SEED_STREAM, compared exactly: any other
+    `audit_id` (the path's audit segment) is refused with
+    RULE_REPORT_SEED_STREAM. Every other role was refused by
+    report_write_permitted already, and is refused here too.
     """
     prefix = REPORT_RUN_RECORD_PREFIXES.get(route)
     if prefix is None:
         return RULE_REPORT_RUN_RECORD
     if role == CALLER_ROLE_SHELL:
-        return None if run_name == f"{prefix}{REPORT_SEED_RUN}" else RULE_REPORT_RUN_RECORD
+        if run_name != f"{prefix}{REPORT_SEED_RUN}":
+            return RULE_REPORT_RUN_RECORD
+        return None if audit_id == REPORT_SEED_STREAM else RULE_REPORT_SEED_STREAM
     task_id = getattr(task, "task", None) if role == CALLER_ROLE_PROFILE else None
     # A task id is `task-<hex>` (the gateway mints it), so none is the seed's;
     # refused by name anyway, so the seed stays the shell's alone.
@@ -9221,8 +9294,9 @@ class ScheduleClaims:
     session credential that verified and bound. _admit_task and
     _admit_session fill Principal.schedule_claims with them only for a
     request to schedule_tool.SCHEDULE_ROUTE, so no other route's handler can
-    read them, and the route grants nothing with them yet: every verb fails
-    closed (schedule_tool.SCHEDULE_NOT_AVAILABLE).
+    read them. The route relays a call to the gateway only when they say a
+    person's own turn (interactive true, a requester) on a claims-only
+    credential; the gateway verifies the credential again and decides.
     """
 
     requester: Any
@@ -10828,6 +10902,68 @@ def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float
         raise TaskCredentialRefused(f"the session credential is revoked or cannot be checked{detail} (jti {jti})")
 
 
+# The schedule tool's relay (cron epic #4685, piece 4): the revocation
+# process serves POST /schedule on the same socket, and asks the gateway over
+# the bus (a2a/sessionrevoke/relay.go). Its own ask waits up to 15 seconds, so
+# the broker waits a little longer.
+SCHEDULE_RELAY_TIMEOUT_SECONDS = 20.0
+# The most of the relay's answer read.
+SCHEDULE_RELAY_MAX_ANSWER_BYTES = 256 * 1024
+
+
+class _ScheduleRelayMalformed:
+    """The type of SCHEDULE_RELAY_MALFORMED."""
+
+
+# relay_schedule_call's answer for a call that is malformed: the broker can't
+# encode its arguments as plain JSON, or the relay answered 400.
+SCHEDULE_RELAY_MALFORMED = _ScheduleRelayMalformed()
+
+
+def relay_schedule_call(
+    path: str, pod: str, credential: str, action: str, arguments: dict[str, Any], timeout: float
+) -> dict[str, Any] | _ScheduleRelayMalformed | None:
+    """The gateway's answer to one relayed schedule tool call, SCHEDULE_RELAY_MALFORMED, or None.
+
+    SCHEDULE_RELAY_MALFORMED for a call that is the caller's malformed input:
+    arguments that aren't plain JSON (NaN or Infinity, which the relay's
+    decoder refuses), never sent, and a 400 from the relay (too large, or an
+    ask it can't parse). None for every way there is no answer: no socket, a
+    timeout, any other status than 200, or a body that isn't an answer (an
+    object with a string code and text). The caller answers None as the tool
+    not being available.
+    """
+    try:
+        body = json.dumps(
+            {"pod": pod, "ask": {"credential": credential, "action": action, "arguments": arguments}},
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except ValueError:
+        return SCHEDULE_RELAY_MALFORMED
+    connection = _UnixHTTPConnection(path, timeout)
+    try:
+        connection.request("POST", "/schedule", body=body, headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        status = response.status
+        data = response.read(SCHEDULE_RELAY_MAX_ANSWER_BYTES + 1)
+    except Exception:  # noqa: BLE001 - any failure is no answer
+        return None
+    finally:
+        connection.close()
+    if status == HTTPStatus.BAD_REQUEST:
+        return SCHEDULE_RELAY_MALFORMED
+    if status != HTTPStatus.OK or len(data) > SCHEDULE_RELAY_MAX_ANSWER_BYTES:
+        return None
+    try:
+        parsed = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("code"), str) or not isinstance(parsed.get("text"), str):
+        return None
+    return parsed
+
+
 class SessionTurnGate:
     """Verify a session caller's credential and bind it to the caller.
 
@@ -11512,6 +11648,248 @@ class _RequestReadDeadline:
             self.connection.settimeout(KEEPALIVE_IDLE_SECONDS)
 
 
+def _open_regular_at(dir_fd: int, name: str) -> tuple[int, os.stat_result] | None:
+    """Open `name` directly under `dir_fd` only if it is a non-symlink regular file.
+
+    Uses O_NOFOLLOW and O_NONBLOCK so neither a symlink nor a FIFO can escape
+    `dir_fd` or block open() before fstat verifies S_ISREG. Returns `(fd, stat)`
+    (caller owns closing `fd`), or None when absent, non-regular, or unreadable.
+    """
+    if name in _AGENT_API_INVALID_PATH_COMPONENTS or os.sep in name or (os.altsep and os.altsep in name):
+        return None
+    try:
+        fd = os.open(name, _AGENT_API_FILE_OPEN_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        LOGGER.debug("could not open %s safely: %s", name, exc)
+        return None
+    try:
+        stat_res = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        LOGGER.debug("could not stat %s: %s", name, exc)
+        return None
+    if not stat.S_ISREG(stat_res.st_mode):
+        os.close(fd)
+        LOGGER.debug("refused non-regular file %s", name)
+        return None
+    return fd, stat_res
+
+
+def _open_regular_under(base_dir: Path, parts: Sequence[str]) -> tuple[int, os.stat_result] | None:
+    """Open `base_dir / parts...` without following any symlink below `base_dir`."""
+    if not parts:
+        return None
+    for part in parts:
+        if part in _AGENT_API_INVALID_PATH_COMPONENTS or os.sep in part or (os.altsep and os.altsep in part):
+            return None
+    try:
+        dir_fd = os.open(base_dir, _AGENT_API_ROOT_OPEN_FLAGS)
+    except OSError as exc:
+        LOGGER.debug("could not open base directory %s: %s", base_dir, exc)
+        return None
+    try:
+        for component in parts[:-1]:
+            try:
+                next_fd = os.open(component, _AGENT_API_DIR_OPEN_FLAGS, dir_fd=dir_fd)
+            except OSError as exc:
+                LOGGER.debug("could not traverse %s under %s: %s", component, base_dir, exc)
+                return None
+            old_fd, dir_fd = dir_fd, next_fd
+            os.close(old_fd)
+        return _open_regular_at(dir_fd, parts[-1])
+    finally:
+        os.close(dir_fd)
+
+
+def _read_fd_bounded(fd: int, stat_res: os.stat_result, max_bytes: int) -> bytes | None:
+    """Read at most `max_bytes` from an already-opened regular file fd.
+
+    Rejects immediately when `stat_res.st_size` already exceeds `max_bytes`,
+    and still reads in bounded chunks up to `max_bytes + 1` so a concurrently
+    growing file or misleading `st_size` can never cause an unbounded read.
+    """
+    if stat_res.st_size > max_bytes:
+        return None
+    chunks: list[bytes] = []
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = os.read(fd, min(remaining, AGENT_API_FILE_READ_CHUNK_BYTES))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    if remaining <= 0:
+        return None
+    return b"".join(chunks)
+
+
+def _read_regular_file_under(
+    base_dir: Path,
+    parts: Sequence[str],
+    max_bytes: int,
+) -> bytes | None:
+    """Open and read a bounded regular file beneath `base_dir` without following symlinks."""
+    opened = _open_regular_under(base_dir, parts)
+    if opened is None:
+        return None
+    fd, stat_res = opened
+    try:
+        data = _read_fd_bounded(fd, stat_res, max_bytes)
+        if data is None:
+            LOGGER.debug("skipping %s under %s exceeding %d bytes", "/".join(parts), base_dir, max_bytes)
+        return data
+    except OSError as exc:
+        LOGGER.debug("could not read %s under %s: %s", "/".join(parts), base_dir, exc)
+        return None
+    finally:
+        os.close(fd)
+
+
+def _is_regular_file_at(dir_fd: int, name: str) -> bool:
+    """Return True when `name` directly under `dir_fd` is a non-symlink regular file."""
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+@functools.lru_cache(maxsize=AGENT_API_YAML_LOADER_CACHE_MAX_ENTRIES)
+def _build_no_merge_c_yaml_loader(base_loader: type, yaml_error: type) -> type:
+    """Build a CSafeLoader subclass that refuses YAML merge keys."""
+
+    class _NoMergeCSafeLoader(base_loader):
+        def flatten_mapping(self, node: Any) -> None:
+            for key_node, _ in node.value:
+                if key_node.tag == AGENT_API_YAML_MERGE_TAG:
+                    raise yaml_error("YAML merge keys are not allowed")
+
+    return _NoMergeCSafeLoader
+
+
+@functools.lru_cache(maxsize=AGENT_API_YAML_LOADER_CACHE_MAX_ENTRIES)
+def _build_no_alias_yaml_loader(base_loader: type, alias_event: type, yaml_error: type) -> type:
+    """Build a pure-Python SafeLoader subclass that refuses YAML aliases and merge keys."""
+
+    class _NoAliasSafeLoader(base_loader):
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            if self.check_event(alias_event):
+                raise yaml_error("YAML aliases are not allowed")
+            return super().compose_node(parent, index)
+
+        def flatten_mapping(self, node: Any) -> None:
+            for key_node, _ in node.value:
+                if key_node.tag == AGENT_API_YAML_MERGE_TAG:
+                    raise yaml_error("YAML merge keys are not allowed")
+
+    return _NoAliasSafeLoader
+
+
+def _load_yaml_no_aliases(yaml_mod: Any, text: str) -> Any:
+    """Load `text` via `yaml_mod`, rejecting YAML aliases and merge keys.
+
+    Uses CSafeLoader when available (~10-17x faster on cluster configs):
+    because CParser composes nodes in C (bypassing Python compose_node), any
+    text containing an alias indicator (`*`) is pre-scanned in C via
+    `yaml_mod.parse` for `AliasEvent` before `yaml_mod.load` constructs with a
+    `CSafeLoader` subclass whose `flatten_mapping` rejects
+    `AGENT_API_YAML_MERGE_TAG`. Falls back to a pure-Python `SafeLoader`
+    subclass when `CSafeLoader` is absent.
+    """
+    c_loader = getattr(yaml_mod, "CSafeLoader", None)
+    if c_loader is not None:
+        if AGENT_API_YAML_ALIAS_PREFIX in text:
+            alias_event = yaml_mod.AliasEvent
+            for event in yaml_mod.parse(text, Loader=c_loader):
+                if isinstance(event, alias_event):
+                    raise yaml_mod.YAMLError("YAML aliases are not allowed")
+        loader = _build_no_merge_c_yaml_loader(c_loader, yaml_mod.YAMLError)
+        return yaml_mod.load(text, Loader=loader)
+    loader = _build_no_alias_yaml_loader(yaml_mod.SafeLoader, yaml_mod.AliasEvent, yaml_mod.YAMLError)
+    return yaml_mod.load(text, Loader=loader)
+
+
+def _parse_cluster_identity_from_fd(
+    fd: int,
+    stat_res: os.stat_result,
+    config_path: Path,
+    yaml_mod: Any,
+) -> dict[str, str] | None:
+    """Read, validate, and cache `cluster_identity` from an already-opened regular file fd.
+
+    Takes ownership of `fd` and closes it on every path.
+    """
+    try:
+        if yaml_mod is None:
+            return None
+        if stat_res.st_size > AGENT_API_PROFILE_CONFIG_MAX_BYTES:
+            LOGGER.debug(
+                "skipping oversized profile config %s (%d > %d bytes)",
+                config_path,
+                stat_res.st_size,
+                AGENT_API_PROFILE_CONFIG_MAX_BYTES,
+            )
+            return None
+        cache_key = (stat_res.st_dev, stat_res.st_ino, stat_res.st_mtime_ns, stat_res.st_size)
+        with _PROFILE_IDENTITY_CACHE_LOCK:
+            if cache_key in _PROFILE_IDENTITY_CACHE:
+                cached = _PROFILE_IDENTITY_CACHE[cache_key]
+                return dict(cached) if cached is not None else None
+        raw = _read_fd_bounded(fd, stat_res, AGENT_API_PROFILE_CONFIG_MAX_BYTES)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if raw is None:
+        LOGGER.debug(
+            "skipping profile config %s exceeding %d bytes during read",
+            config_path,
+            AGENT_API_PROFILE_CONFIG_MAX_BYTES,
+        )
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    result: dict[str, str] | None = None
+    try:
+        data = _load_yaml_no_aliases(yaml_mod, text) or {}
+    except Exception:
+        data = {}
+    if isinstance(data, dict):
+        ident = data.get(AGENT_API_CLUSTER_IDENTITY_KEY)
+        if isinstance(ident, dict):
+            raw_project = ident.get(AGENT_API_METRIC_PROJECT_LABEL)
+            raw_cluster = ident.get(AGENT_API_METRIC_CLUSTER_LABEL)
+            raw_location = ident.get(AGENT_API_METRIC_LOCATION_LABEL)
+            if (
+                isinstance(raw_project, str)
+                and isinstance(raw_cluster, str)
+                and isinstance(raw_location, str)
+            ):
+                project = raw_project.strip()
+                cluster = raw_cluster.strip()
+                location = raw_location.strip()
+                if (
+                    project
+                    and cluster
+                    and location
+                    and len(project) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                    and len(cluster) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                    and len(location) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                ):
+                    result = {
+                        AGENT_API_METRIC_PROJECT_LABEL: project,
+                        AGENT_API_METRIC_CLUSTER_LABEL: cluster,
+                        AGENT_API_METRIC_LOCATION_LABEL: location,
+                    }
+    if len(raw) == stat_res.st_size:
+        with _PROFILE_IDENTITY_CACHE_LOCK:
+            if len(_PROFILE_IDENTITY_CACHE) >= AGENT_API_IDENTITY_CACHE_MAX_ENTRIES:
+                _PROFILE_IDENTITY_CACHE.clear()
+            _PROFILE_IDENTITY_CACHE[cache_key] = dict(result) if result is not None else None
+    return result
+
+
 class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     """Authenticate the external PlatformAgent API without sharing its key."""
 
@@ -11735,8 +12113,13 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         snapshot: dict[str, Any] = {}
         snapshot_path = root / AGENT_API_FLEET_SCOPE_FILE
         try:
-            if snapshot_path.is_file():
-                parsed = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            raw_snapshot = _read_regular_file_under(
+                root,
+                (AGENT_API_FLEET_SCOPE_FILE,),
+                AGENT_API_FLEET_SCOPE_MAX_BYTES,
+            )
+            if raw_snapshot is not None:
+                parsed = json.loads(raw_snapshot.decode("utf-8"))
                 if isinstance(parsed, dict) and isinstance(parsed.get("projects"), list):
                     snapshot = parsed
         except Exception as exc:
@@ -11780,57 +12163,92 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         """
         profiles_dir = root / AGENT_API_PROFILES_DIR
         try:
-            if not profiles_dir.exists():
-                return [], set(), False
-            if not profiles_dir.is_dir():
-                return [], set(), True
-            dir_entries = sorted(profiles_dir.iterdir(), key=lambda p: p.name)
+            root_fd = os.open(root, _AGENT_API_ROOT_OPEN_FLAGS)
         except FileNotFoundError:
             return [], set(), False
         except OSError as exc:
-            LOGGER.debug("could not list %s: %s", profiles_dir, exc)
+            LOGGER.debug("could not open workspace root %s: %s", root, exc)
             return [], set(), True
         try:
-            import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
-        except ImportError:
-            yaml = None
-        entries: list[dict[str, Any]] = []
-        present_profiles: set[str] = set()
-        for entry in dir_entries:
-            if entry.name.startswith(".") or entry.name in AGENT_API_RESERVED_PROFILES:
-                continue
             try:
-                if not entry.is_dir():
-                    continue
+                profiles_fd = os.open(AGENT_API_PROFILES_DIR, _AGENT_API_DIR_OPEN_FLAGS, dir_fd=root_fd)
+            except FileNotFoundError:
+                return [], set(), False
             except OSError as exc:
-                LOGGER.debug("could not inspect profile %s: %s", entry, exc)
-                present_profiles.add(entry.name)
-                continue
-            present_profiles.add(entry.name)
+                LOGGER.debug("could not open %s: %s", profiles_dir, exc)
+                return [], set(), True
+        finally:
+            os.close(root_fd)
+        try:
             try:
-                config_path = entry / AGENT_API_PROFILE_CONFIG_FILE
-                if not config_path.is_file():
+                entry_names: list[str] = []
+                with os.scandir(profiles_fd) as scan:
+                    for dent in scan:
+                        if len(entry_names) >= AGENT_API_MAX_PROFILE_ENTRIES:
+                            LOGGER.debug(
+                                "refusing %s with more than %d entries",
+                                profiles_dir,
+                                AGENT_API_MAX_PROFILE_ENTRIES,
+                            )
+                            return [], set(), True
+                        entry_names.append(dent.name)
+                entry_names.sort()
+            except OSError as exc:
+                LOGGER.debug("could not list %s: %s", profiles_dir, exc)
+                return [], set(), True
+            try:
+                import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+            except ImportError:
+                yaml = None
+            entries: list[dict[str, Any]] = []
+            present_profiles: set[str] = set()
+            for entry_name in entry_names:
+                if entry_name.startswith(".") or entry_name in AGENT_API_RESERVED_PROFILES:
                     continue
-                identity = cls._parse_cluster_identity(config_path, yaml, profiles_dir=profiles_dir)
-                if not identity:
+                try:
+                    entry_fd = os.open(entry_name, _AGENT_API_DIR_OPEN_FLAGS, dir_fd=profiles_fd)
+                except OSError as exc:
+                    if exc.errno in _AGENT_API_SKIP_PROFILE_ERRNOS:
+                        continue
+                    LOGGER.debug("could not inspect profile %s: %s", profiles_dir / entry_name, exc)
+                    present_profiles.add(entry_name)
                     continue
-                is_ready = (
-                    (entry / AGENT_API_PROFILE_SCAFFOLD_FILE).is_file()
-                    and (entry / AGENT_API_PROFILE_USER_MD_FILE).is_file()
+                try:
+                    present_profiles.add(entry_name)
+                    if yaml is None:
+                        continue
+                    opened = _open_regular_at(entry_fd, AGENT_API_PROFILE_CONFIG_FILE)
+                    if opened is None:
+                        continue
+                    identity = _parse_cluster_identity_from_fd(
+                        opened[0],
+                        opened[1],
+                        profiles_dir / entry_name / AGENT_API_PROFILE_CONFIG_FILE,
+                        yaml,
+                    )
+                    if not identity:
+                        continue
+                    is_ready = (
+                        _is_regular_file_at(entry_fd, AGENT_API_PROFILE_SCAFFOLD_FILE)
+                        and _is_regular_file_at(entry_fd, AGENT_API_PROFILE_USER_MD_FILE)
+                    )
+                except (OSError, ValueError) as exc:
+                    LOGGER.debug("could not inspect profile %s: %s", profiles_dir / entry_name, exc)
+                    continue
+                finally:
+                    os.close(entry_fd)
+                entries.append(
+                    {
+                        "profile": entry_name,
+                        "project": identity[AGENT_API_METRIC_PROJECT_LABEL],
+                        "cluster": identity[AGENT_API_METRIC_CLUSTER_LABEL],
+                        "location": identity[AGENT_API_METRIC_LOCATION_LABEL],
+                        "ready": is_ready,
+                    }
                 )
-            except (OSError, ValueError) as exc:
-                LOGGER.debug("could not inspect profile %s: %s", entry, exc)
-                continue
-            entries.append(
-                {
-                    "profile": entry.name,
-                    "project": identity[AGENT_API_METRIC_PROJECT_LABEL],
-                    "cluster": identity[AGENT_API_METRIC_CLUSTER_LABEL],
-                    "location": identity[AGENT_API_METRIC_LOCATION_LABEL],
-                    "ready": is_ready,
-                }
-            )
-        return entries, present_profiles, False
+            return entries, present_profiles, False
+        finally:
+            os.close(profiles_fd)
 
     @classmethod
     def _read_profile_identities(cls, root: Path) -> list[dict[str, Any]]:
@@ -11846,51 +12264,44 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     ) -> dict[str, str] | None:
         if yaml_mod is None:
             return None
-        base = os.path.normpath(str(profiles_dir if profiles_dir is not None else config_path.parent))
-        candidate = os.path.normpath(str(config_path))
-        if not candidate.startswith(base + os.sep):
+        # Containment check spelled with os.path.normpath / os.path.realpath
+        # and str.startswith so CodeQL's py/path-injection query recognises
+        # the sanitiser (matching _remote_head_path). Opening real_candidate
+        # after verifying no symlink indirection beneath `base` keeps
+        # O_NOFOLLOW | O_NONBLOCK + S_ISREG enforcement without passing a
+        # caller-derived directory to os.open.
+        base = os.path.normpath(os.path.abspath(str(profiles_dir if profiles_dir is not None else config_path.parent)))
+        candidate = os.path.normpath(os.path.abspath(str(config_path)))
+        base_prefix = base if base.endswith(os.sep) else base + os.sep
+        if not candidate.startswith(base_prefix):
             return None
         try:
             real_base = os.path.realpath(base)
             real_candidate = os.path.realpath(candidate)
-            if not real_candidate.startswith(real_base + os.sep):
-                return None
-            stat_res = os.stat(real_candidate)
         except OSError:
             return None
-        cache_key = (real_candidate, stat_res.st_mtime_ns, stat_res.st_size)
-        with _PROFILE_IDENTITY_CACHE_LOCK:
-            if cache_key in _PROFILE_IDENTITY_CACHE:
-                cached = _PROFILE_IDENTITY_CACHE[cache_key]
-                return dict(cached) if cached is not None else None
-        try:
-            with open(real_candidate, encoding="utf-8") as handle:
-                text = handle.read()
-        except (OSError, ValueError):
+        real_prefix = real_base if real_base.endswith(os.sep) else real_base + os.sep
+        if not real_candidate.startswith(real_prefix):
             return None
-        result: dict[str, str] | None = None
-        loader = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
+        rel = os.path.relpath(candidate, base)
+        if real_candidate != os.path.normpath(os.path.join(real_base, rel)):
+            return None
         try:
-            data = yaml_mod.load(text, Loader=loader) or {}
-        except Exception:
-            data = {}
-        if isinstance(data, dict):
-            ident = data.get(AGENT_API_CLUSTER_IDENTITY_KEY)
-            if isinstance(ident, dict):
-                project = str(ident.get(AGENT_API_METRIC_PROJECT_LABEL) or "").strip()
-                cluster = str(ident.get(AGENT_API_METRIC_CLUSTER_LABEL) or "").strip()
-                location = str(ident.get(AGENT_API_METRIC_LOCATION_LABEL) or "").strip()
-                if project and cluster and location:
-                    result = {
-                        AGENT_API_METRIC_PROJECT_LABEL: project,
-                        AGENT_API_METRIC_CLUSTER_LABEL: cluster,
-                        AGENT_API_METRIC_LOCATION_LABEL: location,
-                    }
-        with _PROFILE_IDENTITY_CACHE_LOCK:
-            if len(_PROFILE_IDENTITY_CACHE) >= AGENT_API_IDENTITY_CACHE_MAX_ENTRIES:
-                _PROFILE_IDENTITY_CACHE.clear()
-            _PROFILE_IDENTITY_CACHE[cache_key] = dict(result) if result is not None else None
-        return result
+            fd = os.open(real_candidate, _AGENT_API_FILE_OPEN_FLAGS)
+        except OSError as exc:
+            LOGGER.debug("could not open %s safely: %s", real_candidate, exc)
+            return None
+        try:
+            stat_res = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            LOGGER.debug("could not stat %s: %s", real_candidate, exc)
+            return None
+        if not stat.S_ISREG(stat_res.st_mode):
+            os.close(fd)
+            LOGGER.debug("refused non-regular file %s", real_candidate)
+            return None
+        return _parse_cluster_identity_from_fd(fd, stat_res, config_path, yaml_mod)
 
     @classmethod
     def _read_event_watcher_status(
@@ -23067,6 +23478,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # its route answers with the MCP relay's refusal for a server it doesn't
     # know (_handle_schedule_tool).
     schedule_tool_enabled: bool = False
+    # The schedule relay's socket (relay_schedule_call): the revocation
+    # process's.
+    schedule_relay_socket: str = SESSION_REVOCATIONS_SOCKET
     # The audit-report store's relay (#5619), set by serve() from
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
@@ -24182,7 +24596,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # A state or report record (#5619) is relayed unstamped too: the
             # run's own task writes its own, and the shell the seed's.
             if rule is None and method == "PUT" and report_route_kind(path) in REPORT_RUN_RECORD_PREFIXES:
-                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1])
+                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1], segments[3])
             if rule is None and method == "PUT" and report_route_kind(path) == REPORT_ROUTE_RUN:
                 writer = report_writer_for(role, task, segments[3])
                 if writer is None:
@@ -26441,20 +26855,23 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         profile worker gets what it got before the route existed
         (``caller.task-credential`` without a task, ``gcp.mcp.server`` with
         one), and a session caller, refused by its role before, gets
-        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list,
-        and every call of the tool or its alias with
-        schedule_tool.SCHEDULE_NOT_AVAILABLE. Either way it reads no
-        AgentSchedule and calls nothing: no Kubernetes API, no relay, no
-        executor. ``principal.schedule_claims`` holds the verified requester
-        and interactive when the caller's credential carried them; nothing
-        here acts on them yet, and the answer is the same without them.
+        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list
+        itself, and relays a call of the tool or its alias to the gateway
+        (_relay_schedule_call) when ``principal.schedule_claims`` says a
+        person's own turn on a claims-only credential. A call from a turn
+        whose credential names a cluster gets schedule_tool.targeted; any
+        other call, or one the relay can't answer, gets
+        schedule_tool.SCHEDULE_NOT_AVAILABLE. It reads no AgentSchedule
+        itself and calls no Kubernetes API and no executor.
 
         Each answer writes one line, and the line carries the tool-execution
         audit mapping with the caller's task keys (`_task_audit`), under
         SCHEDULE_AUDIT_TOOL and `schedule_audit_subcommand`: rejected for a
         length the route does not take, blocked with the rule for a refusal
-        (SCHEDULE_AUDIT_REFUSAL_RULES, and each answer with the tool off),
-        completed for each other answer.
+        (SCHEDULE_AUDIT_REFUSAL_RULES, and each answer with the tool off:
+        a targeted credential refused here and a call the relay left
+        unanswered among them), completed for each other answer, the
+        gateway's relayed answer included.
         """
         request_id = str(uuid.uuid4())
         principal = self.principal
@@ -26503,6 +26920,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return
         rule, reply = schedule_tool.reply(message)
+        relayed = self._relay_schedule_call(principal, message)
+        if relayed is not None:
+            rule, reply = relayed
         LOGGER.info(
             "schedule request_id=%s principal=%s rule=%s",
             request_id,
@@ -26528,6 +26948,52 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return
         self._json(HTTPStatus.OK, reply)
+
+    def _relay_schedule_call(
+        self, principal: Principal | None, message: Any
+    ) -> tuple[str, dict[str, Any]] | None:
+        """The audit rule and tool result for a call this route answers by relay, or None to answer as before.
+
+        The rule says who answered: schedule_tool.RULE_RELAYED for the
+        gateway's answer, schedule_tool.RULE_TARGETED for a targeted
+        credential refused here, schedule_tool.RULE_MALFORMED for a call
+        whose arguments the relay refused as malformed or the broker couldn't
+        encode, and schedule_tool.RULE_UNANSWERED when the relay gave no
+        answer.
+
+        A call is relayed only when it's a `tools/call` of the tool with a
+        valid action, and the caller's credential verified on this route as a
+        person's own turn on a claims-only credential: schedule claims with
+        interactive true and a requester, and no task target (a targeted
+        credential gets schedule_tool.targeted, not relayed). Then the credential, as the caller sent it, the calling
+        pod and the call go to the gateway through the relay, and the gateway
+        verifies the credential again and decides. No answer from the relay
+        (none running, a timeout, a refusal) is SCHEDULE_NOT_AVAILABLE, as
+        before: the route fails closed.
+        """
+        call = schedule_tool.call_arguments(message)
+        if call is None or principal is None:
+            return None
+        claims = principal.schedule_claims
+        if claims is None or claims.interactive is not True or claims.requester is None or not principal.pod:
+            return None
+        if principal.task is not None or principal.task_namespace is not None:
+            # A targeted credential (a turn that names a cluster): the gateway
+            # serves claims-only credentials alone, so say so here rather than
+            # send the credential over the bus to be refused.
+            return schedule_tool.RULE_TARGETED, schedule_tool.targeted(message.get("id"))
+        values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
+        if len(values) != 1:
+            return None
+        action, arguments = call
+        answer = relay_schedule_call(
+            self.schedule_relay_socket, principal.pod, values[0], action, arguments, SCHEDULE_RELAY_TIMEOUT_SECONDS
+        )
+        if answer is SCHEDULE_RELAY_MALFORMED:
+            return schedule_tool.RULE_MALFORMED, schedule_tool.malformed(message.get("id"))
+        if not isinstance(answer, dict):
+            return schedule_tool.RULE_UNANSWERED, schedule_tool.not_available(message.get("id"))
+        return schedule_tool.RULE_RELAYED, schedule_tool.answer(message.get("id"), answer)
 
     def _handle_mcp_relay(self) -> None:
         """`POST /v1/mcp/<server>`: one JSON-RPC message to a remote MCP server.
