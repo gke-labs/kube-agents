@@ -274,9 +274,7 @@ type Counts struct {
 	// Expired is every 410 served: a list below the floor, a watch opened
 	// below it, or an open watch ended by Expire.
 	Expired int64
-	// Connections is every TCP connection the server has accepted. A client
-	// built from Config opens one per request, so it tracks Requests; a
-	// client that pools connections falls behind it.
+	// Connections is every TCP connection the server has accepted.
 	Connections int64
 }
 
@@ -439,35 +437,9 @@ func Start(opts Options) *Server {
 	return s
 }
 
-// Config is a rest.Config for the fake, as a kubeconfig entry for it would
-// be, except that its transport keeps no connection alive between requests.
-// Over a pooled HTTP/1.1 connection, net/http's transport can wake the wrong
-// reader. When a body is closed while another goroutine's Read of it is
-// returning EOF, which is how client-go's StreamWatcher stops a stream the
-// API server ended with a 410, the transport drains what is left, puts the
-// connection back in the pool, and leaves that Read's end-of-body callback
-// parked on the connection's EOF channel (bodyEOFSignal and eofc in
-// net/http/transport.go's readLoop: the channel is signalled once per
-// response, and the early Close took the signal). The next response on the
-// reused connection signals the channel once more, the parked reader takes
-// it, and the reader of the new response parks in its place until the
-// connection closes, by the idle timeout at the latest; a reflector's
-// re-stream after an expiry delivers nothing for that long. This is
-// golang/go#81404, in Go 1.27.0 and 1.27.1 and fixed in Go 1.27.2. go.mod's
-// toolchain line selects a Go with the fix, but GOTOOLCHAIN=local ignores
-// that line, so the Transport stays for a test binary built that way by
-// Go 1.27.0 or 1.27.1. It can go once go.mod's go line is 1.27.2 or later,
-// since an older Go then refuses to build the module. A connection per
-// request leaves nothing to reuse, at one dial per request, which the paged
-// soaks absorb. It fixes the fake's clients only. The watcher's broker route
-// reaches profile clusters over pooled plain HTTP/1.1
-// (clusterprofiles.Broker.ClientConfig) and had the same exposure; its
-// watches now open on a non-pooled twin
-// (cmd/k8s-event-watcher/watchtransport.go). A test that sets a CA, a client
-// certificate, a certificate callback or Insecure on this config fails at
-// client construction, since client-go refuses those next to a Transport.
+// Config is a rest.Config for the fake, as a kubeconfig entry for it would be.
 func (s *Server) Config() *rest.Config {
-	return &rest.Config{Host: s.URL, Transport: &http.Transport{DisableKeepAlives: true}}
+	return &rest.Config{Host: s.URL}
 }
 
 // Generator is the generator the server serves from, for a test that wants

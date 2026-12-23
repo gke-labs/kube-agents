@@ -190,12 +190,9 @@ var errorHandlerOnce sync.Once
 // hold their own bounded entries), and a store would otherwise grow with the
 // event backlog of every watched cluster for no reader.
 type watcher struct {
-	client clusterClient
-	// watchClient opens the Events watch: cluster.WatchClient, or client when
-	// that is nil (see targetCluster.WatchClient and watchConfig).
-	watchClient coreV1Client
-	dispatcher  eventDispatcher
-	cluster     targetCluster
+	client     clusterClient
+	dispatcher eventDispatcher
+	cluster    targetCluster
 	// forbiddenHold is the wait applied by handleWatchError after a 403 and by
 	// awaitPermitted after a denied preflight; it is forbiddenRetryInterval
 	// everywhere except tests, which shorten it.
@@ -253,13 +250,8 @@ type watcher struct {
 // newWatcher constructs a watcher. There is no resync period: a resync
 // re-fires every object a store holds, and this watcher holds none.
 func newWatcher(client clusterClient, dispatcher eventDispatcher, cluster targetCluster) *watcher {
-	watchClient := cluster.WatchClient
-	if watchClient == nil {
-		watchClient = client
-	}
 	return &watcher{
 		client:        client,
-		watchClient:   watchClient,
 		dispatcher:    dispatcher,
 		cluster:       cluster,
 		forbiddenHold: forbiddenRetryInterval,
@@ -595,7 +587,7 @@ func (w *watcher) newListWatch() cache.ListerWatcher {
 					return nil, err
 				}
 			}
-			wi, err := w.watchClient.CoreV1().Events(metav1.NamespaceAll).Watch(ctx, opts)
+			wi, err := w.client.CoreV1().Events(metav1.NamespaceAll).Watch(ctx, opts)
 			if err != nil {
 				release()
 				return wi, err

@@ -133,7 +133,7 @@ func stubGKE(t *testing.T) map[string]error {
 			Endpoint: id.String() + ".example.invalid",
 			// A real certificate, even though no TLS session is established here.
 			// ClientConfigForIdentity puts these bytes in rest.Config.CAData and
-			// newClusterClients (via rest.HTTPClientFor) builds the CertPool
+			// newClusterClient (via rest.HTTPClientFor) builds the CertPool
 			// eagerly, so arbitrary base64 fails at client construction with
 			// "unable to parse bytes as PEM block" and every discovery test
 			// reports zero clusters. The clusterprofiles package's own tests
@@ -297,7 +297,7 @@ func TestDiscoverClusterProfiles_SkippedProfileIsCounted(t *testing.T) {
 
 func TestDiscoverClusterProfiles_UnusableConfigIsSkippedNotWatchedWithANilClient(t *testing.T) {
 	// The one branch in this function that is not field copying: a config the
-	// package was willing to build and newClusterClients (via
+	// package was willing to build and newClusterClient (via
 	// rest.HTTPClientFor) then rejects. Reachable because the two disagree
 	// about the cluster CA — ClientConfigForIdentity only base64-decodes it,
 	// rest.HTTPClientFor parses it as PEM — so a certificate that is valid
