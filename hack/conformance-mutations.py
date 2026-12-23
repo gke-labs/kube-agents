@@ -2328,6 +2328,26 @@ MUTATIONS: list[Mutation] = [
         "flip listed it",
     ),
     Mutation(
+        "A3-report-vcs-read-table-lists-the-obtainability-canary",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"obtainability-audit\": \"fleet-audit\",\n",
+         "    \"obtainability-audit\": \"fleet-audit\",\n    \"obtainability-audit-canary\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list the obtainability canary beside its audit, since it runs the same "
+        "checks -- so a shadow run reads every managed repository though no "
+        "flip listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-obtainability-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"obtainability-audit\": \"fleet-audit\",\n",
+         "    \"obtainability-audit\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the audit to another profile in the table and not the schedule "
+        "-- so the fleet-audit run is refused its reads and another "
+        "profile's run of that schedule gets them",
+    ),
+    Mutation(
         "A3-report-vcs-read-table-drops-the-ai-security-profile-pin",
         "agents/platform/scripts/credential_proxy.py",
         ("    \"ai-security-audit\": \"fleet-audit\",\n",
@@ -2441,6 +2461,56 @@ MUTATIONS: list[Mutation] = [
          ':\n        return (\n'),
         "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
         "read a repository-read credential as a task on the MCP relay, "
+        "since the route gate closes the relay to it anyway",
+    ),
+    Mutation(
+        "A3-audit-report-read-credential-any-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            and not audit_report_read_credential_permits(self.command, self.path)\n        ):\n",
+         "            and False\n        ):\n"),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "let an audit-report-read credential reach every route, since the "
+        "profile that holds it is read-only -- a credential with no target "
+        "then reaches /v1/exec and the relays, which confine by a target",
+    ),
+    Mutation(
+        "A3-audit-report-read-allowlist-takes-a-write",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n)\n\n\ndef audit_report_read_credential_permits',
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n'
+         '    ("PUT", re.compile(f"{_REPORT_STREAM}/latest")),\n)\n\n\ndef audit_report_read_credential_permits'),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "add the write of a stream's latest report to the read list, so that "
+        "the persona can correct a report -- a profile on the reader list "
+        "then writes each stream with a credential that has no trigger",
+    ),
+    Mutation(
+        "A3-audit-report-read-allowlist-takes-the-run-start-record",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n)\n\n\ndef audit_report_read_credential_permits',
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n'
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_START}")),\n)\n\n\ndef audit_report_read_credential_permits'),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "add one more read of the store to the list, a record that a run "
+        "keeps for itself, without the decision that fixed the list at six",
+    ),
+    Mutation(
+        "A3-audit-report-read-list-drops-the-store-key-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return False\n    return report_credential_permits(method, path)\n",
+         "        return False\n    return True\n"),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "answer from the new list alone, since each of its entries is an "
+        "entry of the report credential's list -- a store key that decodes "
+        "to a traversal then passes the gate",
+    ),
+    Mutation(
+        "A3-profile-mcp-audit-report-read-as-a-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if getattr(principal.task, "audit_report_read_only", False):\n        principal = replace(principal, task=None)\n',
+         ""),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "read an audit-report-read credential as a task on the MCP relay, "
         "since the route gate closes the relay to it anyway",
     ),
     Mutation(
@@ -2583,6 +2653,148 @@ MUTATIONS: list[Mutation] = [
         "drop the repo_read clause from the Go relay's claims-only reading -- "
         "it then sends a repository-read credential to the schedule server, "
         "which the Python client withholds",
+    ),
+    Mutation(
+        "A3-schedule-writer-takes-any-credential",
+        "a2a/gateway/schedule_writer.go",
+        ("\tcase !c.ClaimsOnly(nil):\n", "\tcase false:\n"),
+        "test_A3_the_writer_refuses_all_but_a_persons_own_claims_only_credential",
+        "take a targeted, report or child's credential as a person's own turn "
+        "-- an agent below the turn, or an unattended run, writes schedules",
+    ),
+    Mutation(
+        "A3-schedule-writer-ignores-the-pod",
+        "a2a/gateway/schedule_writer.go",
+        ("\tcase c.Pod == \"\" || c.Pod != pod:\n", "\tcase c.Pod == \"\":\n"),
+        "test_A3_the_writer_refuses_all_but_a_persons_own_claims_only_credential",
+        "answer an ask whose subject names another pod than the credential's "
+        "-- a credential lifted from one pod is used from another",
+    ),
+    Mutation(
+        "A3-schedule-writer-skips-the-live-task-check",
+        "a2a/gateway/schedule_writer.go",
+        ("\tif i < 0 || rec.Tasks[i].TerminalObserved || rec.Tasks[i].Canceled {\n",
+         "\tif i < 0 {\n"),
+        "test_A3_the_writer_holds_the_task_live_and_the_credential_unrevoked",
+        "accept a credential whose task has ended -- a copied credential "
+        "writes schedules long after its turn",
+    ),
+    Mutation(
+        "A3-schedule-writer-skips-liveness-for-a-task-credential",
+        "a2a/gateway/schedule_writer.go",
+        ("\tconst notLive = \"the credential's turn isn't live\"\n",
+         "\tconst notLive = \"the credential's turn isn't live\"\n\tif !session {\n\t\treturn \"\"\n\t}\n"),
+        "test_A3_a_task_credential_is_verified_and_held_to_its_live_task",
+        "serve a dispatcher's claims-only credential without checking its task "
+        "is live -- a copied profile-worker credential writes after its task ends",
+    ),
+    Mutation(
+        "A3-schedule-writer-reads-a-task-credential-as-a-sessions",
+        "a2a/gateway/schedule_writer.go",
+        ("\t\tif err == nil {\n\t\t\treturn c, false, nil\n\t\t}\n",
+         "\t\tif err == nil {\n\t\t\treturn c, true, nil\n\t\t}\n"),
+        "test_A3_a_task_credential_is_verified_and_held_to_its_live_task",
+        "treat a task credential as a session turn credential -- the checks "
+        "that fit one credential are applied to the other",
+    ),
+    Mutation(
+        "A3-schedule-confirm-stamps-someone-else",
+        "a2a/gateway/schedule_confirm.go",
+        ("newUserSchedule(c, p.Requester, g.cfg.CreatorPolicyUID)",
+         "newUserSchedule(c, TaskRequester{Backend: p.Requester.Backend}, g.cfg.CreatorPolicyUID)"),
+        "test_A3_the_confirmed_commit_stamps_the_records_requester_alone",
+        "stamp a creator other than the proposal record's requester -- a "
+        "schedule would run at another person's tier",
+    ),
+    Mutation(
+        "A3-schedule-confirm-create-overwrites",
+        "a2a/gateway/schedule_confirm.go",
+        ("\t\tif err := g.scheduleStore.Create(ctx, u); err != nil {\n",
+         "\t\tif err := g.scheduleStore.Update(ctx, u); err != nil {\n"),
+        "test_A3_the_confirmed_create_only_creates_and_the_update_holds_its_version",
+        "write the confirmed create over whatever has the name -- another "
+        "person's schedule could be replaced and re-stamped",
+    ),
+    Mutation(
+        "A3-schedule-confirm-update-ignores-its-version",
+        "a2a/gateway/schedule_confirm.go",
+        ("\t\tif u.GetGeneration() != form.Metadata.Generation {\n", "\t\tif false {\n"),
+        "test_A3_the_confirmed_create_only_creates_and_the_update_holds_its_version",
+        "apply a confirmed update over a schedule that changed since the "
+        "person saw it -- they confirm one schedule and another is written",
+    ),
+    Mutation(
+        "A3-schedule-confirm-writes-on-the-call",
+        "a2a/gateway/schedule_confirm.go",
+        ("\tif _, err := g.Propose(ctx, ProposalSchedule,",
+         "\t_ = g.scheduleStore.Create(ctx, newUserSchedule(c, call.requester, g.cfg.CreatorPolicyUID))\n"
+         "\tif _, err := g.Propose(ctx, ProposalSchedule,"),
+        "test_A3_create_and_update_write_nothing_on_the_call",
+        "write the schedule when it is proposed -- nothing waits for the "
+        "person's confirm",
+    ),
+    Mutation(
+        "A3-schedule-gateway-create-without-the-uid",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\tif creatorPolicyUID == \"\" || !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) {\n",
+         "\tif !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) {\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "grant the gateway create on AgentSchedules with no creator policy in "
+        "place -- a create whose stamp counts for nothing, or one admission "
+        "would refuse",
+    ),
+    Mutation(
+        "A3-schedule-writer-ignores-revocation",
+        "a2a/gateway/schedule_writer.go",
+        ("\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil || cred.ID != c.ID {\n",
+         "\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil {\n"),
+        "test_A3_the_writer_holds_the_task_live_and_the_credential_unrevoked",
+        "accept a session credential the turn no longer holds -- a revoked "
+        "credential still writes",
+    ),
+    Mutation(
+        "A3-schedule-writer-answers-any-reply-subject",
+        "a2a/gateway/schedule_writer.go",
+        ("\t\t\t\tif err != nil || !lib.ValidScheduleReplySubject(m.Reply) {\n",
+         "\t\t\t\tif err != nil {\n"),
+        "test_A3_the_writer_answers_only_a_schedule_reply_subject",
+        "answer on whatever reply subject the ask names -- the broker steers "
+        "the gateway's answer onto a subject its wider grants reach",
+    ),
+    Mutation(
+        "A3-schedule-writer-touches-another-persons-schedule",
+        "a2a/gateway/schedule_writer.go",
+        ("\ta := u.GetAnnotations()\n\treturn requester.Backend != \"\" && requester.Subject != \"\" &&\n\t\ta[agentScheduleCreatedByBackendAnnotation] == requester.Backend &&\n\t\ta[agentScheduleCreatedBySubjectAnnotation] == requester.Subject\n",
+         "\treturn true\n"),
+        "test_A3_the_writer_acts_on_the_requesters_own_user_schedules_alone",
+        "treat every user schedule as the requester's -- one person pauses, "
+        "runs or deletes another's",
+    ),
+    Mutation(
+        "A3-schedule-writer-reads-a-creator-from-the-call",
+        "a2a/gateway/schedule_writer.go",
+        ("type scheduleArguments struct {\n\tName string `json:\"name\"`\n}\n",
+         "type scheduleArguments struct {\n\tName    string `json:\"name\"`\n\tCreator string `json:\"creator\"`\n}\n"),
+        "test_A3_the_creator_is_never_taken_from_the_call",
+        "read a creator from the call -- the agent names whose tier a run goes at",
+    ),
+    Mutation(
+        "A3-schedule-broker-relays-a-non-interactive-call",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims is None or claims.interactive is not True or claims.requester is None or not principal.pod:\n",
+         "        if claims is None or not principal.pod:\n"),
+        "test_A3_the_broker_relays_only_a_persons_own_turn",
+        "relay a call whose credential isn't a person's own turn -- the gateway "
+        "is left as the only check",
+    ),
+    Mutation(
+        "A3-schedule-gateway-may-patch-schedules",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\t\t\t\tVerbs:     []string{\"update\", \"delete\"},\n",
+         "\t\t\t\tVerbs:     []string{\"update\", \"delete\", \"patch\"},\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "let the gateway patch AgentSchedules -- a write the schedule tool's "
+        "code paths don't take, and that no test holds to the creator rules",
     ),
     Mutation(
         "A3-other-targetless-credential-admitted",
@@ -9653,6 +9865,15 @@ Mutation(
         "credential the executor's rules missed in prose reaches the console",
     ),
     Mutation(
+        "A3-run-steps-result-unscrubbed",
+        "a2a/gateway/run_steps.go",
+        ("\t\treturn runResult{text: answerscrub.ScrubInline(result)}\n", "\t\treturn runResult{text: result}\n"),
+        "test_A3_a_kept_runs_result_passes_the_shape_scrub",
+        "keep a short result as the run wrote it, since the report already "
+        "shows it unscrubbed -- a credential shape in the result is then kept "
+        "for 90 days and served to every reader of the run",
+    ),
+    Mutation(
         "A3-console-run-shows-thinking",
         "a2a/gateway/console_steps.go",
         ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),
@@ -11870,6 +12091,59 @@ Mutation(
          "    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"),
         "test_A3_every_gitlab_text_write_is_covered",
         "add a verb that edits a note, posting the caller's text as written",
+    ),
+    Mutation(
+        "A3-triage-profile-renders-without-the-switch",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('{{- if and .Values.platformAgent.enabled (eq ($triageTuning.watcherSubmit | toString) "true") }}',
+         "{{- if .Values.platformAgent.enabled }}"),
+        "test_A3_the_triage_profile_renders_only_with_the_watchers_switch",
+        "ship the triage profile on every install, since nothing submits to it "
+        "until the watchers do",
+    ),
+    Mutation(
+        "A3-triage-profile-forks-the-persona",
+        "charts/kube-agents/templates/profiles.yaml",
+        # Anchored on the triage block's own required line: the image line alone also
+        # matches the cluster block above it, and the first match is the one replaced.
+        ('which these values don\'t carry" (.Values.profiles | default dict).cluster -}}\n'
+         '{{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $cluster.persona.image.repository "tag" $cluster.persona.image.tag "name" "persona-cluster"',
+         'which these values don\'t carry" (.Values.profiles | default dict).cluster -}}\n'
+         '{{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" "ghcr.io/gke-labs/kube-agents/persona-triage" "tag" $cluster.persona.image.tag "name" "persona-triage"'),
+        "test_A3_the_triage_profile_runs_the_cluster_persona_with_its_parameters",
+        "give the triage profile a persona image of its own",
+    ),
+    Mutation(
+        "A3-triage-profile-takes-the-read-tier",
+        "charts/kube-agents/templates/profiles.yaml",
+        ("  allowedTiers:\n    - unattended\n  parameters:\n",
+         "  allowedTiers:\n    - read\n    - unattended\n  parameters:\n"),
+        "test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read",
+        "let a person ask the triage profile for a triage too",
+    ),
+    Mutation(
+        "A3-unattended-tier-rules-patch",
+        "charts/kube-agents/files/builtin-tier-read-rules.yaml",
+        ("    verbs: [get, list, watch]\n", "    verbs: [get, list, watch, patch]\n"),
+        "test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read",
+        "let the built-in tiers patch the core resources a triage most often "
+        "finds wrong",
+    ),
+    Mutation(
+        "A3-triage-gate-removed",
+        "a2a/gateway/trigger_ingress.go",
+        ("\tif s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {\n",
+         "\tif false && s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {\n"),
+        "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
+        "leave the triage profile to its card's tiers, as every other profile is",
+    ),
+    Mutation(
+        "A3-triage-triggers-take-an-alert-route",
+        "a2a/gateway/trigger_ingress.go",
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
+        "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
+        "let an alert route's triage run on the triage profile as well",
     ),
 ]
 

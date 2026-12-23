@@ -653,7 +653,7 @@ SOURCES: dict[str, Source] = {
     "a2a_trigger_grant": Source(
         "a2a/gateway/trigger_ingress.go",
         ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant(", "func triggerScript(",
-         "func (g *Gateway) publishTriggerRun("),
+         "func (g *Gateway) publishTriggerRun(", "var triageProfileTriggers = ", "triageProfileName = "),
     ),
     # The fleet-audit-project profile's content pin (#6667, P6): a chart
     # ValidatingAdmissionPolicy, in #9907's shape for the helpers profile.
@@ -661,6 +661,17 @@ SOURCES: dict[str, Source] = {
         "charts/kube-agents/templates/fleet-audit-project-admission-policy.yaml",
         ("name: kube-agents-fleet-audit-project-shape", "validationActions: [\"Deny\"]"),
     ),
+    # The watchers' own trigger principal and the event kinds the operator
+    # admits for them: the triage profile takes runs from those two alone.
+    "operator_triage_watchers": Source(
+        "k8s-operator/internal/controller/platformagent_triage_watchers.go",
+        # Names only: gofmt realigns the const block whenever a longer name joins it.
+        ("\ttriageEventWatcherSource ", "\ttriageDriftDetectorSource ", "\ttriageEventWatcherKind ",
+         "\ttriageDriftDetectorKind ", "func triageWatchersGatewayEnv("),
+    ),
+    # The cluster persona, which the cluster and triage profiles both run:
+    # its parameters are the ones each profile declares.
+    "cluster_persona": Source("agents/cluster/persona/persona.yaml", ("parameters:",)),
     # A project target (#6667, P5): minted only for a built-in schedule's own
     # run (Mint), resolved only for one (resolveProfile, builtinScheduleRun).
     "a2a_taskcred_mint": Source(
@@ -936,6 +947,43 @@ SOURCES: dict[str, Source] = {
             "a2aBusUserEnv",
             "a2aAgentBusUser",
             "a2aBridgeUser",
+        ),
+    ),
+    # The schedule tool's writer on the gateway (cron epic #4685, piece 4):
+    # the checks it makes of a relayed call's credential itself, and the
+    # actions it allows.
+    "a2a_gateway_schedule_writer": Source(
+        "a2a/gateway/schedule_writer.go",
+        (
+            "func (g *Gateway) startScheduleAsks(",
+            "func (g *Gateway) handleScheduleAsk(",
+            "func scheduleCallerRefusal(",
+            "func (g *Gateway) scheduleTaskRefusal(",
+            "func scheduleOwnedBy(",
+            "func scheduleIsBuiltin(",
+            "func (g *Gateway) scheduleAction(",
+            "type scheduleArguments struct",
+        ),
+    ),
+    # The schedule tool's create and update on the gateway: proposed on the
+    # call, committed on the person's confirm from the proposal record alone.
+    "a2a_gateway_schedule_confirm": Source(
+        "a2a/gateway/schedule_confirm.go",
+        (
+            "func (g *Gateway) proposeScheduleWrite(",
+            "func (g *Gateway) commitScheduleProposal(",
+            "func newUserSchedule(",
+            "func scheduleAdoptionRefusal(",
+            "type scheduleWriteArguments struct",
+        ),
+    ),
+    # The gateway's Role, whose AgentSchedule grant the writer acts under.
+    "a2a_gateway_role": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        (
+            "func buildA2AGatewayRole(",
+            "func withA2AGatewayScheduleCreate(",
+            "func (r *PlatformAgentReconciler) agentScheduleCreatorPolicyUID(",
         ),
     ),
     # The broker's one bus identity, `broker` (#9149), is built in its own file
@@ -1286,8 +1334,20 @@ SOURCES: dict[str, Source] = {
         (
             "COPY deploy/shared/defaults/config.yaml /tmp/platform-config/base.yaml",
             "merge_configs.py /tmp/platform-config/base.yaml /tmp/platform-config/config.yaml",
-            "COPY --chown=hermes:hermes agents/cluster/ /opt/cluster-template/",
-            "COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/",
+            (
+                "COPY --chown=hermes:hermes agents/cluster/SOUL.md \\\n"
+                "     agents/cluster/AGENTS.md \\\n"
+                "     agents/cluster/CAPABILITIES.md \\\n"
+                "     agents/cluster/config.yaml \\\n"
+                "     /opt/cluster-template/"
+            ),
+            (
+                "COPY --chown=hermes:hermes agents/tse/SOUL.md \\\n"
+                "     agents/tse/AGENTS.md \\\n"
+                "     agents/tse/CAPABILITIES.md \\\n"
+                "     agents/tse/config.yaml \\\n"
+                "     /opt/tse-template/"
+            ),
         ),
     ),
     # --- supply chain -----------------------------------------------------
@@ -1499,8 +1559,11 @@ def helm_documents(name: str) -> tuple[dict, ...]:
 
 
 @functools.lru_cache(maxsize=None)
-def helm_rendered(*sets: str) -> tuple[dict, ...]:
+def helm_rendered(*sets: str, api_versions: tuple[str, ...] = ()) -> tuple[dict, ...]:
     """Every object `helm template` renders for the chart, with `sets` as extra `--set` values.
+
+    `api_versions` are passed as `--api-versions`, for a template gated on
+    the API server serving a kind (the Tiers are).
 
     The rendered form, where the text reader above cannot see: a Role rendered
     once per namespace from a `range`, or rules that come through an `include`.
@@ -1510,6 +1573,8 @@ def helm_rendered(*sets: str) -> tuple[dict, ...]:
     command = ["helm", "template", HELM_RELEASE_NAME, str(REPO_ROOT / HELM_CHART_DIR), "-n", HELM_RENDER_NAMESPACE]
     for value in (*HELM_REQUIRED_SETS, *sets):
         command += ["--set", value]
+    for version in api_versions:
+        command += ["--api-versions", version]
     proc = subprocess.run(command, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise AssertionError(f"helm template failed ({proc.returncode}): {proc.stderr.strip()}")

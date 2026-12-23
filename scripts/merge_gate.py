@@ -153,13 +153,17 @@ STICKY_LGTM_TEAM = "gke-labs/Googlers"
 #: `skip_if_only_changed` of `pull-kube-agents-smoke-test` in oss-test-infra
 #: `prow/prowjobs/gke-labs/kube-agents/kube-agents-presubmits.yaml`. Keep the two identical.
 #: It names only paths the eval never reads, so a new folder runs the eval until it is added
-#: here; past the folders, only `_test.go`, `check_*.py` and `print_instructions_*.sh` match new
-#: files. `test_smoke_skip_paths.py` fails if it covers anything the presubmit reads.
+#: here; past the folders, only `_test.go`, `scripts/test_*.py`, `agents/` test/testdata paths
+#: excluded by `.dockerignore` and `.gcloudignore`, `check_*.py`, and `print_instructions_*.sh`
+#: match new files. `test_smoke_skip_paths.py` fails if it covers anything the presubmit reads.
 SMOKE_SKIP_RE = re.compile(
     r"^(docs/|\.github/|\.agents/|\.claude/|examples/|tests/|admin_console/|terraform/"
     r"|agents/contributor/|bench/cuj/|bench/dashboard/|bench/tests/"
     r"|hack/slack-live-check/|scripts/dev/|scripts/eval_dashboard/|scripts/feedback_form/"
     r"|scripts/release/|scripts/testdata/)"
+    r"|^agents/(.+/)?(test_[^/]+\.py|conftest\.py|(tests|__tests__|testdata)/.+|[^/]+\.py\.fixture)$"
+    r"|^agents/platform/scripts/(chat_cases|credential_proxy_test_support|no_live_google_auth"
+    r"|no_live_kubectl)\.py$"
     r"|^scripts/test_[^/]+\.py$|_test\.go$|^[^/]+\.md$|^(hack|scripts)/[^/]+\.md$"
     r"|^hack/(ci-dashboard-refresh\.sh|conformance-mutations\.py|pool_pressure_cron\.sh"
     r"|slack-live-check-run\.sh)$"
