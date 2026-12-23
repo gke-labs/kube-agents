@@ -538,7 +538,7 @@ class CRDFieldBlocksTest(unittest.TestCase):
         self.assertIn("[AgentPlugin CRD](/operator/agentplugin-crd/)", intro)
         self.assertIn("`kubectl explain agentplugin.spec.<field>`", intro)
         self.assertIn("(`agentplugin.status.<field>` for a row of the Status table)", intro)
-        self.assertIn("one-sentence summary plus any deprecation notice", intro)
+        self.assertIn("length-capped one-sentence summary plus the opening sentence of any deprecation notice", intro)
         # The Constraints column leaves the CEL rules out, and the intro says so
         # and where they are listed.
         self.assertIn("`kubectl get crd agentplugins.kubeagents.x-k8s.io -o yaml`", intro)

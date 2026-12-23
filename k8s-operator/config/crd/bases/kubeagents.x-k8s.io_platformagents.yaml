@@ -7897,29 +7897,20 @@ spec:
                       format: int64
                       type: integer
                     stockoutReportsPostedTotal:
-                      description: |-
-                        StockoutReportsPostedTotal is the cumulative count of ComputeClass
-                        stockout investigation reports the A2A gateway posted to a chat thread:
-                        kubeagents_a2a_gateway_event_reports_total under trigger
-                        event-watcher/ccc-stockout and status posted. Read every five minutes
-                        and kept monotonic across pod, process and operator restarts the same
-                        way as ToolExecutionsTotal; failed or unknown-outcome posts are not
-                        counted. Moves LastActiveTime; does not move LastHumanActiveTime. Absent
-                        while the served CRD predates it.
+                      description:
+                        "StockoutReportsPostedTotal is the cumulative count
+                        of ComputeClass stockout investigation reports the A2A gateway
+                        posted to a chat thread: kubeagents_a2a_gateway_event_reports_total
+                        under trigger event-watcher/ccc-stockout and status posted."
                       format: int64
                       type: integer
                     stockoutReportsStoredNoHomeTotal:
-                      description: |-
-                        StockoutReportsStoredNoHomeTotal is the cumulative count of ComputeClass
-                        stockout investigation reports the A2A gateway stored locally without
-                        posting to chat (headless installs, threadless alerts submitted in local
-                        mode, or thread deliveries whose platform had no home channel):
-                        kubeagents_a2a_gateway_event_reports_total under trigger
-                        event-watcher/ccc-stockout summed over status local and stored_no_home.
-                        Read every five minutes and kept monotonic across restarts the same way
-                        as ToolExecutionsTotal; failed or unknown-outcome posts are not counted.
-                        Moves LastActiveTime; does not move LastHumanActiveTime. Absent while
-                        the served CRD predates it.
+                      description:
+                        StockoutReportsStoredNoHomeTotal is the cumulative
+                        count of ComputeClass stockout investigation reports the A2A
+                        gateway stored locally without posting to chat (headless installs,
+                        threadless alerts submitted in local mode, or thread deliveries
+                        whose...
                       format: int64
                       type: integer
                     toolExecutionsBlockedTotal:

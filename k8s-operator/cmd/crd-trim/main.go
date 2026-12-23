@@ -23,11 +23,12 @@ limitations under the License.
 //     pod.spec.volumes` shows, so the nested descriptions go and the field's
 //     own description stays.
 //  2. It compacts every remaining description in the schema to its opening
-//     sentence (capped at maxSummaryRunes runes on a word boundary) plus any
-//     later paragraph opening with "Deprecated:". The docs site's field pages
-//     read Go AST directly (scripts/gen_crd_docs.go), so trimming the CRD YAML
-//     keeps those pages complete while cutting multi-paragraph essays out of
-//     the stored CRD and Helm release Secret.
+//     sentence (capped at maxSummaryRunes runes on a word boundary) plus the
+//     opening sentence of any later paragraph opening with "Deprecated:" (also
+//     capped at maxSummaryRunes runes). The docs site's field pages read Go AST
+//     directly (scripts/gen_crd_docs.go), so trimming the CRD YAML keeps those
+//     pages complete while cutting multi-paragraph essays out of the stored CRD
+//     and Helm release Secret.
 //
 // Which fields hold another package's type is the field model
 // scripts/gen_crd_docs.go prints (its rows' "external" flag), read on stdin:

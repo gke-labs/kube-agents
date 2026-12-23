@@ -419,6 +419,12 @@ func TestCompactDescriptionCapsLongSingleSentenceAtWordBoundaryAndValidUTF8(t *t
 	if gotExact := compactDescription(exactWord); gotExact != strings.Repeat("a", maxSummaryRunes-len(summaryEllipsis))+summaryEllipsis {
 		t.Errorf("exact word boundary truncated too aggressively: %q", gotExact)
 	}
+	// A space before the half-budget floor must not collapse a long token to the leading word.
+	longToken := "Prefix " + strings.Repeat("x", maxSummaryRunes)
+	wantFloor := longToken[:maxSummaryRunes-len(summaryEllipsis)] + summaryEllipsis
+	if gotFloor := compactDescription(longToken); gotFloor != wantFloor {
+		t.Errorf("half-budget floor failed:\n got: %q\nwant: %q", gotFloor, wantFloor)
+	}
 }
 
 func TestCompactDescriptionCapsLongDeprecatedParagraph(t *testing.T) {
