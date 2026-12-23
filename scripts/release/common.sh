@@ -85,11 +85,12 @@ readonly CURL_HEADER_FROM_STDIN="@-"
 # The reference a registry reads into an image named with no tag and no digest.
 readonly DEFAULT_IMAGE_REFERENCE="latest"
 # Bounds on each registry HTTP probe, in seconds, so a stalled TCP connection
-# or silent registry cannot hang a release job indefinitely. Matches
-# IMAGE_CHECK_CONNECT_TIMEOUT / IMAGE_CHECK_REQUEST_TIMEOUT in
-# scripts/installer/installer_common.sh.
-readonly REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS=10
-readonly REGISTRY_PROBE_MAX_TIME_SECONDS=30
+# or silent registry cannot hang a release job indefinitely. Callers such as
+# scripts/installer/installer_common.sh's target_image_statuses may override
+# either bound through the environment before sourcing this file; the defaults
+# match IMAGE_CHECK_CONNECT_TIMEOUT / IMAGE_CHECK_REQUEST_TIMEOUT there.
+readonly REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS="${REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS:-10}"
+readonly REGISTRY_PROBE_MAX_TIME_SECONDS="${REGISTRY_PROBE_MAX_TIME_SECONDS:-30}"
 
 # Declarative registry of all required release container images
 export REQUIRED_RELEASE_IMAGES=(
