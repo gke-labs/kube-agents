@@ -69,7 +69,7 @@ When the report proposes a fix, it ends by inviting a reply — `To authorize: r
 
 ## Security posture
 
-A Cluster Agent shares the pod's identity — the same KSA and GSA, so the same enforced IAM and RBAC ceilings apply ([Security &amp; IAM](/reference/security-and-iam/)). The profile split is a scoping-down inside those ceilings: fewer MCP servers, no write skills, one pinned cluster context.
+A Cluster Agent shares the pod's identity — the same KSA and GSA, so the same enforced IAM and RBAC ceilings apply ([Security &amp; IAM](/reference/security-and-iam/)). The profile split is a scoping-down inside those ceilings: fewer MCP servers, no write skills, one pinned cluster context. Tiers don't apply to Cluster Agents; [How permissions flow](/concepts/permissions/) covers the AgentProfile workers they do apply to.
 
 ## Where to go next
 
