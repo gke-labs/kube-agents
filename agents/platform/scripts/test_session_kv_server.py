@@ -19753,6 +19753,31 @@ class TestTriageGate(unittest.TestCase):
         payload.update(extra)
         return payload
 
+    def _clean_alert_quota(self, *severities):
+        placeholders = ",".join("?" for _ in severities)
+
+        def clean():
+            with closing_db() as conn:
+                conn.execute(f"DELETE FROM alert_quota WHERE severity IN ({placeholders})", severities)
+                conn.commit()
+
+        clean()
+        self.addCleanup(clean)
+
+    def _clean_ccc_workloads(self, *workloads):
+        placeholders = ",".join("?" for _ in workloads)
+
+        def clean():
+            with closing_db() as conn:
+                conn.execute(
+                    f"DELETE FROM intercepted_events WHERE reason = ? AND workload IN ({placeholders})",
+                    (session_kv_server.CCC_STOCKOUT_LEDGER_REASON, *workloads),
+                )
+                conn.commit()
+
+        clean()
+        self.addCleanup(clean)
+
     def test_healthz_advertises_ccc_stockout_beside_existing_gate_features(self):
         health = self.client.get("/healthz").json()
         features = health["features"]
@@ -19765,6 +19790,7 @@ class TestTriageGate(unittest.TestCase):
 
     def test_ccc_stockout_admitted_posts_plain_card_and_records_cluster_scoped_row(self):
         S = session_kv_server
+        self._clean_ccc_workloads("gpu-a100")
         self.thread = S._AlertThread("spaces/G/threads/T-CCC", "spaces/G")
         payload = self._ccc(
             project="my-proj",
@@ -19894,6 +19920,7 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(S.CCC_STOCKOUT_EXPIRED_REASON, "Nothing picked it up within 15 minutes.")
 
     def test_ccc_stockout_accepts_compute_class_alias_and_normalizes_fingerprint(self):
+        self._clean_ccc_workloads("gpu-l4")
         first_payload = self._ccc(project="p-alias", location="us-west1", cluster="c1", entity_name="gpu-l4")
         first = self._gate(first_payload).json()
         # Same identity while still gate-allowed replays the first answer whether
@@ -19912,14 +19939,7 @@ class TestTriageGate(unittest.TestCase):
 
     def test_ccc_stockout_is_refused_on_legacy_inject(self):
         S = session_kv_server
-
-        def clean_quota():
-            with closing_db() as conn:
-                conn.execute("DELETE FROM alert_quota WHERE severity IN ('Warning', ?)", (S.CCC_STOCKOUT_QUOTA_KEY,))
-                conn.commit()
-
-        clean_quota()
-        self.addCleanup(clean_quota)
+        self._clean_alert_quota("Warning", S.CCC_STOCKOUT_QUOTA_KEY)
         with closing_db() as conn:
             before_rows = conn.execute("SELECT COUNT(*) FROM intercepted_events").fetchone()[0]
         with patch.object(S, "_claim_alert_quota", side_effect=self._real_claim_alert_quota):
@@ -19942,8 +19962,9 @@ class TestTriageGate(unittest.TestCase):
 
     def test_ccc_stockout_zero_and_max_int_boundaries_session_title_and_object_uid(self):
         S = session_kv_server
+        self._clean_ccc_workloads("gpu-omit", "gpu-refuse", "gpu-a100-off", "gpu-a100-title")
         # Zero values (pre-flight stockouts with failed_attempts=0, pending_count=0, streak_minutes=0)
-        # must be accepted and write occurrences = max(pending_count, 1) == 1.
+        # must be accepted and write occurrences = 1.
         zero_payload = self._ccc(pending_count=0, streak_minutes=0, failed_attempts=0, idempotency_token="tok_1")
         zero_resp = self._gate(zero_payload)
         self.assertEqual(zero_resp.status_code, 200)
@@ -20024,13 +20045,7 @@ class TestTriageGate(unittest.TestCase):
 
         # Upper integer bound: SQLITE_INT64_MAX accepted; SQLITE_INT64_MAX + 1 and 10**1000 refused 400
         # BEFORE claiming quota or writing ledger rows.
-        def clean_quota():
-            with closing_db() as conn:
-                conn.execute("DELETE FROM alert_quota WHERE severity = ?", (S.CCC_STOCKOUT_QUOTA_KEY,))
-                conn.commit()
-
-        clean_quota()
-        self.addCleanup(clean_quota)
+        self._clean_alert_quota(S.CCC_STOCKOUT_QUOTA_KEY)
         max_val = S.CCC_STOCKOUT_INT_MAX
         self.assertEqual(max_val, S.SQLITE_INT64_MAX)
         for int_field in S.CCC_STOCKOUT_INT_FIELDS:
@@ -20056,6 +20071,7 @@ class TestTriageGate(unittest.TestCase):
         self.assertIsNone(spent)
 
     def test_ccc_stockout_fingerprint_and_fold_isolate_project_and_location(self):
+        self._clean_ccc_workloads("gpu-t4")
         # Same cluster and ComputeClass name in different projects or locations must NOT collide.
         base = self._ccc(project="proj-a", location="us-central1", cluster="shared-name", entity_name="gpu-t4")
         diff_proj = self._ccc(project="proj-b", location="us-central1", cluster="shared-name", entity_name="gpu-t4")
@@ -20090,13 +20106,11 @@ class TestTriageGate(unittest.TestCase):
                     expected,
                 )
 
-        def clean_quota():
-            with closing_db() as conn:
-                conn.execute("DELETE FROM alert_quota WHERE severity = ?", (S.CCC_STOCKOUT_QUOTA_KEY,))
-                conn.commit()
-
-        clean_quota()
-        self.addCleanup(clean_quota)
+        # Clean every quota bucket this test touches (CCCStockout, Warning, GitOpsDrift)
+        # before and after so shared alert_quota state from other tests cannot interfere
+        # or leak out.
+        self._clean_alert_quota("Warning", S.DRIFT_QUOTA_KEY, S.CCC_STOCKOUT_QUOTA_KEY)
+        self._clean_ccc_workloads("class-1", "class-2", "class-3", "class-4", "class-5", "class-6", "class-uncapped")
         # Yesterday's spend must not consume today's budget (UTC rollover).
         with closing_db() as conn:
             conn.execute(
@@ -20132,6 +20146,31 @@ class TestTriageGate(unittest.TestCase):
             with patch.dict(S.ALERT_DAILY_LIMITS, {S.CCC_STOCKOUT_QUOTA_KEY: 0}):
                 self.assertEqual(self._gate(self._ccc(entity_name="class-uncapped")).json()["decision"], "allow")
                 self.assertNotIn(S.CCC_STOCKOUT_QUOTA_KEY, self.client.get("/v1/alert-quota").json()["severities"])
+
+    def test_ccc_stockout_quota_isolation_survives_prior_warning_and_drift_spend(self):
+        """Pre-seeding today's Warning and GitOpsDrift spend must not break or leak out of the CCC quota test."""
+        S = session_kv_server
+        today = S.datetime.now(S.timezone.utc).strftime("%Y-%m-%d")
+        buckets = ("Warning", S.DRIFT_QUOTA_KEY, S.CCC_STOCKOUT_QUOTA_KEY)
+        with closing_db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO alert_quota (day, severity, sent, suppressed) VALUES (?, 'Warning', 5, 0)",
+                (today,),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO alert_quota (day, severity, sent, suppressed) VALUES (?, ?, 20, 0)",
+                (today, S.DRIFT_QUOTA_KEY),
+            )
+            conn.commit()
+        self.test_ccc_stockout_daily_quota_default_boundaries_env_rollover_and_endpoint()
+        # Running the test's registered cleanups leaves every touched bucket empty for later tests.
+        self.doCleanups()
+        with closing_db() as conn:
+            leftover = conn.execute(
+                "SELECT day, severity, sent, suppressed FROM alert_quota WHERE severity IN (?, ?, ?)",
+                buckets,
+            ).fetchall()
+        self.assertEqual(leftover, [])
 
     def test_ccc_stockout_label_boundaries_and_validation(self):
         cap = session_kv_server.CCC_STOCKOUT_LABEL_MAX_CHARS
@@ -20181,7 +20220,7 @@ class TestTriageGate(unittest.TestCase):
     def test_ccc_stockout_sanitizes_untrusted_labels_and_context(self):
         S = session_kv_server
         payload = self._ccc(
-            project="proj\x00one",
+            project=f"proj\x00one-{uuid.uuid4().hex[:6]}",
             location="us-central1\u202e",
             cluster="prod\n`cluster`",
             entity_name="gpu-[IN<ST] **@here**",
@@ -20258,6 +20297,7 @@ class TestTriageGate(unittest.TestCase):
 
     def test_ccc_stockout_expiry_aborts_without_legacy_and_posts_one_thread_note(self):
         S = session_kv_server
+        self._clean_ccc_workloads("gpu-unanswered")
         notes = self._notes()
         row = int(self._gate(self._ccc()).json()["ledger_row_id"])
         self._age(row, 16)
@@ -20362,16 +20402,11 @@ class TestTriageGate(unittest.TestCase):
         self._age(started_row, 30)
         S._expire_waiting_gate_rows()
         self.assertEqual(self._row(started_row)[:2], ("watcher", "started"))
-        # /closed path uses the diagnosis tail ("Ask about it here to start a diagnosis now."),
+        # /closed path uses the default tail ("Reply here to ask the agent to look into it now."),
         # releases fold_key so a subsequent alert for the same identity is admitted fresh, and
         # does NOT refund daily quota (neither on /closed nor on 15-minute expiry).
-        def clean_quota():
-            with closing_db() as conn:
-                conn.execute("DELETE FROM alert_quota WHERE severity = ?", (S.CCC_STOCKOUT_QUOTA_KEY,))
-                conn.commit()
-
-        clean_quota()
-        self.addCleanup(clean_quota)
+        self._clean_alert_quota(S.CCC_STOCKOUT_QUOTA_KEY)
+        self._clean_ccc_workloads("gpu-close")
         notes = self._notes()
         same_identity = self._ccc(project="p-close", location="us-central1", cluster="c-close", entity_name="gpu-close")
         with patch.object(S, "_claim_alert_quota", side_effect=self._real_claim_alert_quota):
@@ -20389,7 +20424,7 @@ class TestTriageGate(unittest.TestCase):
                     (
                         "google_chat",
                         "⚠️ **Investigation did not start for this alert.** The triage profile is turned off. "
-                        "Ask about it here to start a diagnosis now.",
+                        "Reply here to ask the agent to look into it now.",
                         "spaces/G",
                         self.thread,
                     )
@@ -20490,6 +20525,7 @@ class TestTriageGate(unittest.TestCase):
             self.assertEqual(self.pool.starts, [])
 
     def test_ccc_stockout_concurrent_admission_folds_or_replays_to_one_alert(self):
+        self._clean_ccc_workloads("gpu-h100")
         payload = self._ccc(project="conc-proj", location="us-central1", cluster="conc-c1", entity_name="gpu-h100")
         barrier = threading.Barrier(4)
         results = []
@@ -20597,6 +20633,7 @@ class TestTriageGate(unittest.TestCase):
         import eod_report_generator
 
         S = session_kv_server
+        self._clean_ccc_workloads("gpu-vis", "gpu-exp", "gpu-sup")
         for slack_on in (False, True):
             with self.subTest(slack_ux=slack_on):
                 seen_titles = []
@@ -20662,6 +20699,8 @@ class TestTriageGate(unittest.TestCase):
                 visible.extend(t for t in seen_titles if t is not None)
                 self.assertTrue(seen_posts, "expected admitted alert posts")
                 self.assertEqual(len(seen_notes), 2, f"expected close + expiry notes, got {seen_notes}")
+                for note in seen_notes:
+                    self.assertIn("Reply here to ask the agent to look into it now.", note)
                 if slack_on:
                     self.assertTrue(seen_titles, "expected recorded Slack thread titles")
                 else:
