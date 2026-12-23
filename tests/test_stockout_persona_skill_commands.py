@@ -19,6 +19,7 @@ unscoped ConfigMap lists, and any cluster-autoscaler-status output flag (includi
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import pathlib
 import re
 import shlex
@@ -425,7 +426,13 @@ def _strip_single_quoted_outside_double(text: str) -> str:
     return "".join(out)
 
 
-def _substitute(stage: str, location: str) -> tuple[str, str | None]:
+def _substitute(
+    stage: str,
+    location: str,
+    *,
+    placeholder_values: dict[str, str] | None = None,
+    location_placeholders: tuple[str, ...] = (),
+) -> tuple[str, str | None]:
     # Preserve double-quote parity when substituting `"$PROFILE_TASK_*"` so an
     # escaped quote (`\"`) cannot flip quote state before checking variables.
     out = (
@@ -433,7 +440,10 @@ def _substitute(stage: str, location: str) -> tuple[str, str | None]:
         .replace('"$PROFILE_TASK_LOCATION"', f'"{location}"')
         .replace('"$PROFILE_TASK_CLUSTER"', f'"{_SAMPLE_CLUSTER}"')
     )
-    for placeholder, value in _PLACEHOLDER_VALUES.items():
+    for loc_placeholder in location_placeholders:
+        out = out.replace(loc_placeholder, location)
+    placeholders = _PLACEHOLDER_VALUES if placeholder_values is None else placeholder_values
+    for placeholder, value in placeholders.items():
         out = out.replace(placeholder, value)
     leftover = _PLACEHOLDER_RE.search(out)
     if leftover:
@@ -446,7 +456,10 @@ def _substitute(stage: str, location: str) -> tuple[str, str | None]:
     return out, None
 
 
-def _gcloud_path(argv: list[str]) -> tuple[str, ...]:
+def _gcloud_path(
+    argv: list[str],
+    allowed_gcloud_paths: frozenset[tuple[str, ...]] = _ALLOWED_GCLOUD_PATHS,
+) -> tuple[str, ...]:
     """Longest command prefix in GCLOUD_CONFINED_COMMANDS (or raw leading words)."""
     words: list[str] = []
     for tok in argv[1:]:
@@ -457,7 +470,7 @@ def _gcloud_path(argv: list[str]) -> tuple[str, ...]:
         words.append(tok)
     for k in range(len(words), 0, -1):
         cand = tuple(words[:k])
-        if cand in task_confinement.GCLOUD_CONFINED_COMMANDS or cand in _ALLOWED_GCLOUD_PATHS:
+        if cand in task_confinement.GCLOUD_CONFINED_COMMANDS or cand in allowed_gcloud_paths:
             return cand
     return tuple(words)
 
@@ -500,7 +513,17 @@ def _flag_values(raw_tokens: list[str], flag_name: str) -> list[str]:
     return [val for name, val in flags if name == flag_name and val is not None]
 
 
-def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = False) -> list[str]:
+def validate_markdown(
+    markdown_text: str,
+    *,
+    require_all_gcloud_paths: bool = False,
+    allowed_gcloud_paths: frozenset[tuple[str, ...]] = _ALLOWED_GCLOUD_PATHS,
+    allowed_project_values: frozenset[str] = frozenset({"$PROFILE_TASK_PROJECT"}),
+    allowed_cluster_values: frozenset[str] = frozenset({"$PROFILE_TASK_CLUSTER"}),
+    placeholder_values: dict[str, str] | None = None,
+    location_placeholders: tuple[str, ...] = (),
+    extra_gcloud_check: Callable[[str, str, tuple[str, ...], list[str]], list[str]] | None = None,
+) -> list[str]:
     """Validate every fenced and inline command in markdown_text. Returns error strings."""
     commands, errors = _extract_shell_lines(markdown_text)
     t_reg = task_confinement.ClusterTarget(
@@ -520,6 +543,12 @@ def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = Fa
             continue
         if len(stages) > 1:
             for tail in stages[1:]:
+                tail_var = _UNEXPANDED_VAR_RE.search(_strip_single_quoted_outside_double(tail))
+                if tail_var:
+                    errors.append(
+                        f"{origin}: unexpanded variable in pipe stage near {tail_var.group(0)!r}: {line!r}"
+                    )
+                    continue
                 try:
                     tail_tokens = shlex.split(tail, posix=True)
                 except ValueError as exc:
@@ -557,11 +586,21 @@ def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = Fa
             errors.append(f"{origin}: binary {binary!r} is forbidden (only kubectl/gcloud): {line!r}")
             continue
 
-        sub_reg, sub_err = _substitute(head, _SAMPLE_REGION)
+        sub_reg, sub_err = _substitute(
+            head,
+            _SAMPLE_REGION,
+            placeholder_values=placeholder_values,
+            location_placeholders=location_placeholders,
+        )
         if sub_err:
             errors.append(f"{origin}: {sub_err}: {line!r}")
             continue
-        sub_zon, _ = _substitute(head, _SAMPLE_ZONE)
+        sub_zon, _ = _substitute(
+            head,
+            _SAMPLE_ZONE,
+            placeholder_values=placeholder_values,
+            location_placeholders=location_placeholders,
+        )
         argv_reg = shlex.split(sub_reg, posix=True)
         argv_zon = shlex.split(sub_zon, posix=True)
 
@@ -603,11 +642,17 @@ def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = Fa
                     errors.append(f"{origin}: task_confinement ({label}) refused ({exc}): {line!r}")
         else:
             gcloud_count += 1
-            if _flag_values(raw_tokens, "--project") != ["$PROFILE_TASK_PROJECT"]:
-                errors.append(f"{origin}: gcloud call missing {_REQUIRED_PROJECT_FLAG}: {line!r}")
-            path = _gcloud_path(argv_reg)
-            if path not in _ALLOWED_GCLOUD_PATHS:
-                errors.append(f"{origin}: gcloud path {path!r} is not in allowed stockout reads: {line!r}")
+            proj_vals = _flag_values(raw_tokens, "--project")
+            if len(proj_vals) != 1 or proj_vals[0] not in allowed_project_values:
+                if allowed_project_values == frozenset({"$PROFILE_TASK_PROJECT"}):
+                    errors.append(f"{origin}: gcloud call missing {_REQUIRED_PROJECT_FLAG}: {line!r}")
+                else:
+                    errors.append(
+                        f"{origin}: gcloud call must pass --project in {sorted(allowed_project_values)}: {line!r}"
+                    )
+            path = _gcloud_path(argv_reg, allowed_gcloud_paths)
+            if path not in allowed_gcloud_paths:
+                errors.append(f"{origin}: gcloud path {path!r} is not in allowed reads: {line!r}")
             else:
                 seen_gcloud_paths.add(path)
             if path not in task_confinement.GCLOUD_CONFINED_COMMANDS:
@@ -619,15 +664,21 @@ def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = Fa
                     _, cwords = task_confinement._gcloud_walk(raw_tokens)
                 except task_confinement.ConfinementRefusal:
                     cwords = []
-                if cwords != ["container", "clusters", "describe", "$PROFILE_TASK_CLUSTER"]:
+                if (
+                    len(cwords) != 4
+                    or cwords[:3] != ["container", "clusters", "describe"]
+                    or cwords[3] not in allowed_cluster_values
+                ):
                     errors.append(
-                        f'{origin}: clusters describe must use "$PROFILE_TASK_CLUSTER" as its sole positional argument, got {cwords!r}: {line!r}'
+                        f"{origin}: clusters describe must use one of {sorted(allowed_cluster_values)} "
+                        f"as its sole positional argument, got {cwords!r}: {line!r}"
                     )
             if path == ("container", "node-pools", "list"):
                 clusters = _flag_values(raw_tokens, "--cluster")
-                if clusters != ["$PROFILE_TASK_CLUSTER"]:
+                if len(clusters) != 1 or clusters[0] not in allowed_cluster_values:
                     errors.append(
-                        f'{origin}: node-pools list must pass --cluster "$PROFILE_TASK_CLUSTER", got {clusters!r}: {line!r}'
+                        f"{origin}: node-pools list must pass --cluster in {sorted(allowed_cluster_values)}, "
+                        f"got {clusters!r}: {line!r}"
                     )
             if path in {("beta", "compute", "advice", "capacity"), ("beta", "compute", "advice", "capacity-history")}:
                 regions = _flag_values(raw_tokens, "--region")
@@ -647,6 +698,8 @@ def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = Fa
                         f"{origin}: alpha services quota list must pass one --filter with "
                         f"dimensions.region=<region> AND dimensions.vm_family=<FAMILY> (no OR): {line!r}"
                     )
+            if extra_gcloud_check is not None:
+                errors.extend(extra_gcloud_check(origin, line, path, raw_tokens))
             for label, argv, target in (("regional", argv_reg, t_reg), ("zonal", argv_zon, t_zon)):
                 try:
                     task_confinement.confine(argv, None, target)
@@ -656,7 +709,7 @@ def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = Fa
     if kubectl_count == 0 or gcloud_count == 0:
         errors.append(f"expected both kubectl and gcloud commands, saw kubectl={kubectl_count} gcloud={gcloud_count}")
     if require_all_gcloud_paths:
-        missing = sorted(_ALLOWED_GCLOUD_PATHS - seen_gcloud_paths)
+        missing = sorted(allowed_gcloud_paths - seen_gcloud_paths)
         if missing:
             errors.append(f"shipped skill is missing required gcloud read(s): {missing!r}")
     return errors
@@ -874,6 +927,7 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "positional_var_dollar_at": '```bash\nkubectl get pods -n $@\n```',
             "cas_describe_all_configmaps": '```bash\nkubectl describe configmap -n kube-system\n```',
             "cas_list_after_double_dash": '```bash\nkubectl get -n kube-system -- configmap\n```',
+            "jq_unexpanded_var": '```bash\nkubectl get pods -n <namespace> -o json | jq "$EVIL"\n```',
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):
