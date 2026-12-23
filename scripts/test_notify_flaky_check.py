@@ -338,6 +338,87 @@ class FingerprintTest(unittest.TestCase):
         ]
         self.assertEqual(reporter.keys(jobs), {"Run Python Unit Tests / step 1": []})
 
+    def test_a_join_drops_out_beside_a_failed_bench_job_with_test_ids(self):
+        """A flaky bench test fails `Run Bench Harness Tests` and the gate step
+        on `Run Python Unit Tests`; only the bench test container files."""
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {
+                "name": "Run Bench Harness Tests",
+                "steps": bench_steps,
+                "test_ids": ["bench/tests/test_inject_transport.py::test_timeout"],
+            },
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"bench/tests/test_inject_transport.py": ["bench/tests/test_inject_transport.py::test_timeout"]},
+        )
+
+    def test_a_join_drops_out_beside_a_failed_bench_job_without_test_ids(self):
+        """A bench job that died before running pytest files under its step; the join drops out."""
+        bench_steps = [{"name": "Install bench and its test runner", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {"name": "Run Bench Harness Tests", "steps": bench_steps, "test_ids": []},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Bench Harness Tests / Install bench and its test runner": []},
+        )
+
+    def test_a_join_drops_out_beside_a_failed_bench_job_past_the_container_cap(self):
+        """Past MAX_CONTAINERS_PER_ATTEMPT the bench job files by job/step and the join still drops out."""
+        many = [f"bench/tests/test_f{i:03}.py::test_x" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {"name": "Run Bench Harness Tests", "steps": bench_steps, "test_ids": many},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Bench Harness Tests / Run the bench harness tests": many},
+        )
+
+    def test_a_join_that_names_its_own_test_ids_still_files_beside_a_failed_bench_job(self):
+        """Only a test-less join is suppressed as an upstream consequence."""
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {
+                "name": "Run Bench Harness Tests",
+                "steps": bench_steps,
+                "test_ids": ["bench/tests/test_inject_transport.py::test_timeout"],
+            },
+            {
+                "name": "Run Python Unit Tests",
+                "steps": join_steps,
+                "test_ids": ["test_j (m.J.test_j)"],
+            },
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {
+                "bench/tests/test_inject_transport.py": ["bench/tests/test_inject_transport.py::test_timeout"],
+                "m.J": ["test_j (m.J.test_j)"],
+            },
+        )
+
+    def test_a_join_still_files_beside_an_unrelated_failed_job(self):
+        """An unrelated failed job is not in JOIN_INPUTS and must not suppress the join."""
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        jobs = [
+            {"name": "lint", "steps": failed, "test_ids": []},
+            {"name": "Run Python Unit Tests", "steps": failed, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Python Unit Tests / step 1": [], "lint / step 1": []},
+        )
+
     def test_a_job_of_another_name_that_names_no_test_still_files(self):
         shard_steps = job("x", "failure", ("failure",))["steps"]
         jobs = [
@@ -2681,6 +2762,44 @@ class WatchListTest(unittest.TestCase):
             names.add(document.get("name"))
         missing = sorted(set(reporter.WATCHED_WORKFLOWS) - names)
         self.assertEqual([], missing, "no workflow is named: " + ", ".join(missing))
+
+    def test_join_inputs_matches_always_join_jobs_in_watched_workflows(self):
+        """Every `if: always()` job with `needs:` in `WATCHED_WORKFLOWS` must have
+        each upstream job covered by matrix-name matching or `JOIN_INPUTS`, with
+        no stale entries left behind in `JOIN_INPUTS`."""
+        watched = set(reporter.WATCHED_WORKFLOWS)
+        expected = {}
+        for path in sorted((_HERE.parent / ".github" / "workflows").glob("*.yml")):
+            document = yaml.safe_load(path.read_text()) or {}
+            if document.get("name") not in watched:
+                continue
+            jobs = document.get("jobs") or {}
+            for job_id, job_def in jobs.items():
+                if not isinstance(job_def, dict):
+                    continue
+                condition = str(job_def.get("if") or "")
+                needs = job_def.get("needs")
+                if "always()" not in condition or not needs:
+                    continue
+                if isinstance(needs, str):
+                    needs = [needs]
+                join_name = job_def.get("name") or job_id
+                for upstream_id in needs:
+                    upstream_def = jobs[upstream_id]
+                    upstream_raw = upstream_def.get("name") or upstream_id
+                    upstream_base = reporter.MATRIX_SUFFIX.sub("", upstream_raw)
+                    has_matrix = bool((upstream_def.get("strategy") or {}).get("matrix"))
+                    matrix_matched = (
+                        has_matrix
+                        and bool(reporter.MATRIX_SUFFIX.search(upstream_raw))
+                        and upstream_base == join_name
+                    )
+                    if not matrix_matched:
+                        expected.setdefault(join_name, set()).add(upstream_base)
+        self.assertEqual(
+            reporter.JOIN_INPUTS,
+            {join_name: frozenset(upstreams) for join_name, upstreams in expected.items()},
+        )
 
 
 if __name__ == "__main__":
