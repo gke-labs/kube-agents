@@ -18,8 +18,8 @@ and name, and every other graded member of the host carries a note naming where.
 it, so an upgrade of it is the manual path. One existing sequence is one risk naming its
 stages, each with its fleet projects, selector and soak, and the remedy is the clause after
 the last `; `, which is the one action the weekly review takes from the text. An empty list
-is a note. A refused, failed, cut or unparsable read is `unknown`; since the rule cannot
-block, the unknown goes in the note and never moves the verdict. `CAN_BLOCK` is False
+is a note. A refused (but see below), failed, cut or unparsable read is `unknown`; since
+the rule cannot block, the unknown goes in the note and never moves the verdict. `CAN_BLOCK` is False
 because a fleet that uses sequencing holds exactly one sequence in steady state, so a
 blocker would stand on every report; the plan-level block is the upgrade SOP's precheck
 step, which reads this rule's output.
@@ -34,8 +34,12 @@ names no project) that is the filing member's own project is listed under that p
 A profile task's credential broker holds `--project` to the task's project id, so it refuses
 the number. The rule tells the two apart with one `gcloud projects describe <own id>
 --format=value(projectNumber)` per own project per run. The host keeps the name the record
-gives it in every line. A number that is another project is listed as named, and on profile
-work the broker refuses it, which leaves an `unknown`.
+gives it in every line. A host that is another project is listed as named. On profile work
+the broker refuses it (`caller.task-target`), and when the host is known to be another project
+(named by id, or by a number that differs from the own project's number as read) the rule
+writes the note "fleet host project
+<host> not read: outside this cluster's project" instead of an `unknown`: that loss is accepted
+at the flip (#10294). Any other failed read stays `unknown`.
 
 Sources: https://docs.cloud.google.com/kubernetes-engine/docs/concepts/rollout-sequencing-custom-stages/about-rollout-sequencing and
 https://docs.cloud.google.com/kubernetes-engine/docs/how-to/rollout-sequencing-custom-stages/manage-upgrades-with-rollout-sequencing
@@ -129,6 +133,13 @@ NOTE_NOT_A_MEMBER = "not a fleet member: no RolloutSequence can carry it; an upg
 NOTE_FILED_ON = "precheck for host project {host} filed on {cluster}"
 NOTE_NONE = "host project {host}: no RolloutSequence"
 UNKNOWN_READ = "RolloutSequences of host project {host} not read ({error})"
+# On profile work the broker holds `--project` to the task's own project, so a fleet host in
+# another project is never read there (accepted at the flip, #10294): the rule says so in a
+# note of its own rather than the generic unknown.
+NOTE_HOST_OUTSIDE = "fleet host project {host} not read: outside this cluster's project"
+# The line the credential shim prints after the broker's refusal of a read naming a project
+# other than the task's (credential_proxy_client; the broker's rule is caller.task-target).
+TASK_TARGET_REFUSAL_RE = re.compile(r"(?m)^policy rule: caller\.task-target\s*$")
 NO_RUNNER_ERROR = "no command runner in the readiness context"
 READ_FAILED_ERROR = "`{command}` failed (rc={rc}): {stderr}"
 OUTPUT_CUT_ERROR = "`{command}` output was cut at the credential proxy's output cap"
@@ -214,6 +225,23 @@ def read_project(context: dict, host: str, cluster: dict) -> str:
     return host
 
 
+def host_known_outside(context: dict, host: str, cluster: dict) -> bool:
+    """Whether the host is known to be a project other than the cluster's own: named by id and
+    not that id, or named by number and the own project's number was read and differs. A number
+    that could not be checked is not known to be outside."""
+    own = record_project(cluster)
+    if not own:
+        return False
+    if not host.isdigit() or own.isdigit():
+        return host != own
+    number = own_project_number(context, own)
+    return number is not None and number.isdigit() and number != host
+
+
+class TaskTargetRefusal(str):
+    """A read error that is the broker's refusal of a project other than the task's own."""
+
+
 def list_sequences(run_cmd, host: str, timeout=None) -> tuple[list | None, str | None]:
     """The host project's RolloutSequences through the runner: `(sequences, None)`, or
     `(None, error)` when there is no runner, the command failed, the credential proxy cut
@@ -227,7 +255,10 @@ def list_sequences(run_cmd, host: str, timeout=None) -> tuple[list | None, str |
     if PROXY_TRUNCATION_MARKER in str(stderr or ""):
         return None, OUTPUT_CUT_ERROR.format(command=command)
     if rc != 0:
-        return None, READ_FAILED_ERROR.format(command=command, rc=rc, stderr=one_line(stderr, STDERR_EXCERPT_CHARS) or NO_STDERR)
+        error = READ_FAILED_ERROR.format(command=command, rc=rc, stderr=one_line(stderr, STDERR_EXCERPT_CHARS) or NO_STDERR)
+        if TASK_TARGET_REFUSAL_RE.search(str(stderr or "")):
+            return None, TaskTargetRefusal(error)
+        return None, error
     if not str(stdout or "").strip():
         return [], None
     try:
@@ -312,6 +343,9 @@ def evaluate(cluster: dict, member: dict, read, target, context) -> dict:
         out["notes"].append(NOTE_FILED_ON.format(host=host, cluster=member_label(first)))
         return out
     sequences, error = cached_sequences(context, host, cluster)
+    if isinstance(error, TaskTargetRefusal) and host_known_outside(context, host, cluster):
+        out["notes"].append(NOTE_HOST_OUTSIDE.format(host=host))
+        return out
     if error is not None:
         out["unknown"].append(UNKNOWN_READ.format(host=host, error=error))
         return out
