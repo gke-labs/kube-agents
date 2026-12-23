@@ -51,9 +51,10 @@ var helpersScriptPathsPolicyFiles = []string{
 }
 
 // The chart's own rendered helpers profile, which the default policy must admit, and the
-// "bus" case: the policy and the profile rendered from a chart copy whose
-// kube-agents.helpersScriptBus lists memory-dream (helpersBusListed), since the chart's
-// own list starts empty. tests/test_chart_helpers_script_paths_policy.py writes both.
+// "bus" case: the policy and the profile rendered from a chart copy that allows
+// feedback-prompt and memory-dream on the bus (kube-agents.helpersScriptBusAllowed) and
+// requires memory-dream (kube-agents.helpersScriptBus), since the chart's own lists start
+// empty. tests/test_chart_helpers_script_paths_policy.py writes both.
 var (
 	helpersChartProfileFile = filepath.Join("testdata", "helpers-profile-default.yaml")
 	helpersBusPolicyFile    = filepath.Join("testdata", "helpers-script-paths-policy-bus.yaml")
@@ -79,11 +80,13 @@ const (
 // The bus pin's refusal, and the "bus" case's names.
 const (
 	// helpersBusRefusal is the part of the bus refusal no other refusal has.
-	helpersBusRefusal = "must set bus true on exactly the scripts the chart lists for it"
-	// helpersBusListed is the one name the "bus" case's chart copy lists, and
-	// helpersBusUnlisted an entry of the chart's profile it doesn't.
-	helpersBusListed   = "memory-dream"
-	helpersBusUnlisted = "feedback-prompt"
+	helpersBusRefusal = "may set bus true only on the scripts the chart allows it on"
+	// The "bus" case's chart copy: helpersBusRequired is required (and allowed),
+	// helpersBusAllowedOnly allowed alone, and helpersBusUnlisted, an entry of the chart's
+	// profile, neither.
+	helpersBusRequired    = "memory-dream"
+	helpersBusAllowedOnly = "feedback-prompt"
+	helpersBusUnlisted    = "sa-role-watch"
 )
 
 // helpersPolicyRepositories reads the two repositories a rendered policy pins.
@@ -469,23 +472,22 @@ func TestTheHelpersPolicyHoldsOnlyThisReleasesLiveProfile(t *testing.T) {
 }
 
 // TestTheHelpersPolicyHoldsEachScriptsBusToTheChartsList runs the policy rendered from a
-// chart copy whose kube-agents.helpersScriptBus lists memory-dream, against that copy's
-// helpers profile. The chart's profile is admitted; bus missing on the listed script, or set
-// on an unlisted one, is refused on create and on update, the refusal naming
-// scripts.<name>.bus; and bus false written out passes where absent does.
+// chart copy that allows feedback-prompt and memory-dream on the bus and requires
+// memory-dream, against that copy's helpers profile. The policy allows and the operator
+// requires: the chart's profile is admitted, an allowed name with bus or without it is
+// admitted, and bus on a script not allowed is refused on create and on update, the refusal
+// naming scripts.<name>.bus.
 func TestTheHelpersPolicyHoldsEachScriptsBusToTheChartsList(t *testing.T) {
 	chart := chartHelpersProfile(t, helpersBusProfileFile)
-	listedAt, unlistedAt := -1, -1
+	at := map[string]int{}
 	for i, s := range chart.Spec.Scripts {
-		switch s.Name {
-		case helpersBusListed:
-			listedAt = i
-		case helpersBusUnlisted:
-			unlistedAt = i
-		}
+		at[s.Name] = i
 	}
-	if listedAt < 0 || unlistedAt < 0 || !chart.Spec.Scripts[listedAt].Bus || chart.Spec.Scripts[unlistedAt].Bus {
-		t.Fatalf("%s doesn't set bus on %s alone: %+v", helpersBusProfileFile, helpersBusListed, chart.Spec.Scripts)
+	for _, name := range []string{helpersBusRequired, helpersBusAllowedOnly, helpersBusUnlisted} {
+		i, ok := at[name]
+		if !ok || chart.Spec.Scripts[i].Bus != (name == helpersBusRequired) {
+			t.Fatalf("%s doesn't set bus on %s alone: %+v", helpersBusProfileFile, helpersBusRequired, chart.Spec.Scripts)
+		}
 	}
 	cfg, scheme := startEnvtestConfig(t)
 	admin, err := client.New(cfg, client.Options{Scheme: scheme})
@@ -501,10 +503,12 @@ func TestTheHelpersPolicyHoldsEachScriptsBusToTheChartsList(t *testing.T) {
 		mutate(p)
 		return p
 	}
-	dropListed := func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts[listedAt].Bus = false }
+	setBus := func(name string, bus bool) func(*agentv1alpha1.AgentProfile) {
+		return func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts[at[name]].Bus = bus }
+	}
 	deadline := time.Now().Add(helpersScriptPathsActivation)
 	for {
-		p := variant(dropListed)
+		p := variant(setBus(helpersBusUnlisted, true))
 		err := admin.Create(ctx, p)
 		if err != nil && strings.Contains(err.Error(), helpersBusRefusal) {
 			break
@@ -527,24 +531,24 @@ func TestTheHelpersPolicyHoldsEachScriptsBusToTheChartsList(t *testing.T) {
 			t.Errorf("%s: %v, want the refusal %q", what, err, want)
 		}
 	}
-	refusedCreate(variant(dropListed), busRefusal(helpersBusListed), "bus missing on the listed script")
-	refusedCreate(variant(func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts[unlistedAt].Bus = true }), busRefusal(helpersBusUnlisted), "bus on an unlisted script")
-	refusedCreate(variant(func(p *agentv1alpha1.AgentProfile) {
-		dropListed(p)
-		p.Spec.Scripts[unlistedAt].Bus = true
-	}), "scripts."+helpersBusUnlisted+".bus, "+busRefusal(helpersBusListed), "both at once, each named")
+	admittedCreate := func(p *agentv1alpha1.AgentProfile, what string) {
+		t.Helper()
+		if err := admin.Create(ctx, p); err != nil {
+			t.Errorf("%s: %v", what, err)
+			return
+		}
+		if err := admin.Delete(ctx, p); err != nil {
+			t.Fatalf("%s: delete: %v", what, err)
+		}
+	}
+	refusedCreate(variant(setBus(helpersBusUnlisted, true)), busRefusal(helpersBusUnlisted), "bus on a script not allowed")
+	admittedCreate(variant(setBus(helpersBusRequired, false)), "a required script without bus (the operator requires, not the policy)")
+	admittedCreate(variant(setBus(helpersBusAllowedOnly, true)), "an allowed script with bus")
 
 	if err := admin.Create(ctx, chart.DeepCopy()); err != nil {
 		t.Fatalf("the chart's own helpers profile: %v", err)
 	}
 	key := client.ObjectKey{Namespace: helpersScriptPathsNamespace, Name: "helpers"}
-	patch := func(body string) error {
-		var stored agentv1alpha1.AgentProfile
-		if err := admin.Get(ctx, key, &stored); err != nil {
-			t.Fatal(err)
-		}
-		return admin.Patch(ctx, &stored, client.RawPatch(types.MergePatchType, []byte(body)))
-	}
 	update := func(mutate func(*agentv1alpha1.AgentProfile)) error {
 		var stored agentv1alpha1.AgentProfile
 		if err := admin.Get(ctx, key, &stored); err != nil {
@@ -554,23 +558,22 @@ func TestTheHelpersPolicyHoldsEachScriptsBusToTheChartsList(t *testing.T) {
 		mutate(changed)
 		return admin.Update(ctx, changed)
 	}
-	if err := update(dropListed); err == nil || !strings.Contains(err.Error(), busRefusal(helpersBusListed)) {
-		t.Errorf("dropping bus from the listed script: %v, want the refusal %q", err, busRefusal(helpersBusListed))
+	if err := update(setBus(helpersBusUnlisted, true)); err == nil || !strings.Contains(err.Error(), busRefusal(helpersBusUnlisted)) {
+		t.Errorf("setting bus on a script not allowed: %v, want the refusal %q", err, busRefusal(helpersBusUnlisted))
 	}
-	if err := update(func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts[unlistedAt].Bus = true }); err == nil || !strings.Contains(err.Error(), busRefusal(helpersBusUnlisted)) {
-		t.Errorf("setting bus on an unlisted script: %v, want the refusal %q", err, busRefusal(helpersBusUnlisted))
+	if err := update(setBus(helpersBusAllowedOnly, true)); err != nil {
+		t.Errorf("setting bus on an allowed script: %v", err)
 	}
-	// spec.scripts is a map list keyed by name: a merge patch replaces it whole, so
-	// write bus: false out on the unlisted entry, beside the listed one's bus: true.
-	scripts, err := json.Marshal(chart.Spec.Scripts)
-	if err != nil {
-		t.Fatal(err)
+	if err := update(func(p *agentv1alpha1.AgentProfile) {
+		setBus(helpersBusAllowedOnly, false)(p)
+		setBus(helpersBusRequired, false)(p)
+	}); err != nil {
+		t.Errorf("clearing bus on the allowed scripts: %v", err)
 	}
-	explicitFalse := strings.Replace(string(scripts), `"name":"`+helpersBusUnlisted+`",`, `"name":"`+helpersBusUnlisted+`","bus":false,`, 1)
-	if explicitFalse == string(scripts) {
-		t.Fatalf("no %s entry in %s", helpersBusUnlisted, scripts)
-	}
-	if err := patch(`{"spec":{"scripts":` + explicitFalse + `}}`); err != nil {
-		t.Errorf("bus: false written out on an unlisted script: %v", err)
+	if err := update(func(p *agentv1alpha1.AgentProfile) {
+		setBus(helpersBusUnlisted, true)(p)
+		setBus(helpersBusAllowedOnly, true)(p)
+	}); err == nil || !strings.Contains(err.Error(), busRefusal(helpersBusUnlisted)) || strings.Contains(err.Error(), "scripts."+helpersBusAllowedOnly+".bus") {
+		t.Errorf("bus on an allowed and a not-allowed script: %v, want the refusal naming %s alone", err, helpersBusUnlisted)
 	}
 }

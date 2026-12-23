@@ -1784,13 +1784,16 @@ renders for the profile (`profiles.helpers.harness.image.repository` and
 Any tag, digest, or both after the repository passes, so an upgrade or a
 rollback is admitted. The credential broker gives a run of that script reads no
 other task gets, so what runs under the name can't be changed. It also refuses
-a `spec.scripts` entry whose `bus` isn't `true` exactly when the chart lists the
-script as one that opts in to its worker's bus connection
-(`kube-agents.helpersScriptBus`, empty today), naming each such entry as
-`scripts.<name>.bus`; the chart's own profile renders each entry's `bus` from
-the same list. That one is a convenience, not a boundary: a script runs as the
-worker's user and can read the pod's bus token either way, so it keeps the
-profile to what the chart declares and contains no script. It checks the
+`bus: true` on a `spec.scripts` entry the chart doesn't allow on its worker's
+bus connection (`kube-agents.helpersScriptBusAllowed`, empty today), naming each
+such entry as `scripts.<name>.bus`. The chart's own profile sets `bus: true` on
+the scripts it requires (`kube-agents.helpersScriptBus`, also empty), which the
+operator, not the policy, requires of the live profile. A name is allowed one
+release before it is required, so neither an upgrade nor a rollback meets a
+profile the other release's policy refuses. That one is a convenience, not a
+boundary: a script runs as the worker's user and can read the pod's bus token
+either way, so it keeps the profile to what the chart declares and contains no
+script. It checks the
 content, not who writes it, since Helm applies the chart's profiles. Other
 entries and other profiles pass, and so does a `helpers` profile in another
 namespace (the broker serves only its own release's profiles). An update that

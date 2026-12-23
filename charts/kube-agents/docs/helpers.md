@@ -161,18 +161,47 @@ hold a single quote: the policy's CEL quotes them with it, and the render fails.
 _before the define, above:_ `{{- define "kube-agents.helpersScriptBus" -}}`
 
 ```text
-The helpers scripts that opt in to the bus, as a JSON list of script names: each
-one's spec.scripts entry sets bus true (AgentProfileScript.Bus, which hands the
-script its worker's bus connection settings), and every other entry leaves bus
-unset. It starts empty. The chart's one source of the list: profiles.yaml renders
-each helpers script entry's bus from it (bus: true where listed, no key
-otherwise), the kube-agents-helpers-script-paths admission policy renders its CEL
-`busScripts` from it, and kube-agents.profilePins hands it to the operator as
-the helpers entry's scriptBus. A script opts in by its name here, never by a
-bus: true written by hand. A name may not hold a single quote: the policy's CEL
-quotes it with one, and the render fails. A convenience, not a boundary: a
-script can read the pod's bus token either way, so the pin keeps the profile to
-the chart's declared intent and contains no script.
+The helpers scripts that REQUIRE the bus, as a JSON list of script names: each
+one's spec.scripts entry must set bus true (AgentProfileScript.Bus, which hands
+the script its worker's bus connection settings). It starts empty. profiles.yaml
+renders each helpers script entry's bus from it (bus: true where listed, no key
+otherwise), and kube-agents.profilePins hands it to the operator as the helpers
+entry's scriptBus, which the operator requires of the live profile. Every name
+here must also be in kube-agents.helpersScriptBusAllowed, a release earlier
+(kube-agents.helpersScriptBusRequiredAllowed fails the render otherwise). A
+script opts in by its name here, never by a bus: true written by hand. A
+convenience, not a boundary: a script can read the pod's bus token either way,
+so the pin keeps the profile to the chart's declared intent and contains no
+script.
+```
+
+## kube-agents.helpersScriptBusAllowed
+
+_before the define, above:_ `{{- define "kube-agents.helpersScriptBusAllowed" -}}`
+
+```text
+The helpers scripts ALLOWED the bus, as a JSON list of script names: a
+spec.scripts entry may set bus true only where this names it. It starts empty.
+The kube-agents-helpers-script-paths admission policy renders its CEL busAllowed
+from it, and kube-agents.profilePins hands it to the operator as the helpers
+entry's scriptBusAllowed. The policy allows and the operator requires: a name
+moves into this list one release before kube-agents.helpersScriptBus, so an
+upgrade's policy already admits the bus: true the next release renders, and a
+rollback's policy still admits the one the newer release rendered. A name may
+not hold a single quote: the policy's CEL quotes it with one, and the render
+fails.
+```
+
+## kube-agents.helpersScriptBusRequiredAllowed
+
+_before the define, above:_ `{{- define "kube-agents.helpersScriptBusRequiredAllowed" -}}`
+
+```text
+Renders nothing, and fails the render where kube-agents.helpersScriptBus names a
+script kube-agents.helpersScriptBusAllowed doesn't: the policy would refuse the
+chart's own profile. kube-agents.profilePins, the helpers profile and the
+helpers admission policy each include it, so a release that requires a name
+before allowing it can't render, whichever of them ships.
 ```
 
 ## kube-agents.helpersProfileShips
@@ -203,11 +232,13 @@ helpers profile even where the chart ships none. The helpers entry:
   scriptsOnly      true
   tools            "none"
   scriptPaths      kube-agents.helpersScriptPaths
-  scriptBus        kube-agents.helpersScriptBus
+  scriptBus        kube-agents.helpersScriptBus (required)
+  scriptBusAllowed kube-agents.helpersScriptBusAllowed
 The operator withholds a gated row whose profile has no entry, or whose entry's
 admissionPolicy or profileShips is false, or whose live profile doesn't match the
-entry. An entry with no scriptBus is an older chart's: the operator withholds the
-row with no condition until the chart catches up.
+entry. An entry with no scriptBus or scriptBusAllowed is an older chart's: once
+admissionPolicy and profileShips pass, the operator withholds the row with no
+condition until the chart catches up. A null list is malformed.
 ```
 
 ## kube-agents.thirdPartyImage
@@ -2553,7 +2584,8 @@ AgentProfile CRD has no such field, the render fails naming spec.scripts[].<fiel
 and the apply command, since helm upgrade doesn't apply crds/ and the API server
 would prune the field silently. Takes (dict "value" <what renders it> "field"
 <the field>). kube-agents.helpersScriptBusField calls it only where it renders
-bus: true, so an empty kube-agents.helpersScriptBus looks nothing up.
+bus: true (a required name), so an empty kube-agents.helpersScriptBus looks
+nothing up.
 ```
 
 ## kube-agents.credentialProxyMemoryFloorBytes

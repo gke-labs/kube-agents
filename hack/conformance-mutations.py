@@ -2059,7 +2059,7 @@ MUTATIONS: list[Mutation] = [
         "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
         ("    - expression: >-\n"
          "        !has(object.spec.scripts) ||\n"
-         "        object.spec.scripts.all(s, (has(s.bus) && s.bus) == (s.name in variables.busScripts))\n",
+         "        object.spec.scripts.all(s, !(has(s.bus) && s.bus) || s.name in variables.busAllowed)\n",
          "    - expression: >-\n"
          "        true\n"),
         "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
@@ -2068,9 +2068,29 @@ MUTATIONS: list[Mutation] = [
         "bus on a script the chart never meant to hand the pod's connection",
     ),
     Mutation(
+        "A3-helpers-bus-policy-admits-an-unlisted-script",
+        "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
+        ("object.spec.scripts.all(s, !(has(s.bus) && s.bus) || s.name in variables.busAllowed)\n",
+         "object.spec.scripts.all(s, !(has(s.bus) && s.bus) || s.name in variables.busAllowed || s.name in variables.pinned)\n"),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "let the pinned scripts take bus too, since their paths are pinned "
+        "anyway -- until a hand-made helpers profile is admitted with bus on a "
+        "script the chart never allowed on the pod's connection",
+    ),
+    Mutation(
+        "A3-helpers-bus-operator-accepts-a-required-script-without-bus",
+        "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
+        ("\t\tif !s.Bus && slices.Contains(required, s.Name) {\n",
+         "\t\tif false && !s.Bus && slices.Contains(required, s.Name) {\n"),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "leave the required half to the chart's render, which writes bus: true "
+        "on each required script -- until a hand edit drops it and the gated "
+        "rows keep running on a profile the chart doesn't declare",
+    ),
+    Mutation(
         "A3-helpers-bus-operator-check-dropped",
         "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
-        ("\tfailed = append(failed, helpersScriptBusFailures(profile.Spec.Scripts, scriptBus)...)\n", ""),
+        ("\tfailed = append(failed, helpersScriptBusFailures(profile.Spec.Scripts, allowed, required)...)\n", ""),
         "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
         "leave the bus pin to the admission policy, which already refuses a "
         "mismatch -- until a profile written before the policy, or where it "
@@ -2079,7 +2099,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-helpers-bus-absent-read-as-empty",
         "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
-        ("\t\treturn nil, errOlderPinDocument\n", "\t\tpins.ScriptBus = json.RawMessage(\"[]\")\n"),
+        ("\t\treturn nil, errOlderPinDocument\n", "\t\tpins.ScriptBus, pins.ScriptBusAllowed = json.RawMessage(\"[]\"), json.RawMessage(\"[]\")\n"),
         "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
         "read an older chart's document with no scriptBus as an empty list, so "
         "the canary keeps running through an upgrade -- until a newer operator "

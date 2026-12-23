@@ -29,7 +29,7 @@ spec:
         {'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py',
          'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py',
          'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}
-    - name: busScripts
+    - name: busAllowed
       expression: "[]"
     - name: harnessRepository
       expression: "\"example.com/team/worker\""
@@ -69,12 +69,12 @@ spec:
       reason: Forbidden
     - expression: >-
         !has(object.spec.scripts) ||
-        object.spec.scripts.all(s, (has(s.bus) && s.bus) == (s.name in variables.busScripts))
-      # Names each entry that differs, as scripts.<name>.bus; message is the fallback.
+        object.spec.scripts.all(s, !(has(s.bus) && s.bus) || s.name in variables.busAllowed)
+      # Names each entry refused, as scripts.<name>.bus; message is the fallback.
       messageExpression: >-
-        object.spec.scripts.filter(s, (has(s.bus) && s.bus) != (s.name in variables.busScripts)).map(s, 'scripts.' + s.name + '.bus').join(', ') +
-        ': the helpers AgentProfile must set bus true on exactly the scripts the chart lists for it'
-      message: "scripts[].bus: the helpers AgentProfile must set bus true on exactly the scripts the chart lists for it"
+        object.spec.scripts.filter(s, (has(s.bus) && s.bus) && !(s.name in variables.busAllowed)).map(s, 'scripts.' + s.name + '.bus').join(', ') +
+        ': the helpers AgentProfile may set bus true only on the scripts the chart allows it on'
+      message: "scripts[].bus: the helpers AgentProfile may set bus true only on the scripts the chart allows it on"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

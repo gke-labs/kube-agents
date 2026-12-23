@@ -307,9 +307,10 @@ spec:
   identity: {}
 {{- end }}
 {{- /* One helpers spec.scripts entry's bus: `bus: true` where
-kube-agents.helpersScriptBus lists the entry's name, and no key otherwise. The
-kube-agents-helpers-script-paths policy and the operator's pin document read
-the same list, so every entry renders it from there rather than by hand.
+kube-agents.helpersScriptBus (the required list) names the entry, and no key
+otherwise. The operator's pin document requires the same list, and the
+kube-agents-helpers-script-paths policy allows kube-agents.helpersScriptBusAllowed,
+a superset, so every entry renders it from there rather than by hand.
 A listed name first checks the installed AgentProfile CRD has the field
 (kube-agents.agentProfileScriptFieldGuard); an empty list looks nothing up.
 Takes (dict "root" $ "name" <the entry's name>). */}}
@@ -328,6 +329,7 @@ Takes (dict "root" $ "name" <the entry's name>). */}}
     {{- toYaml .resources | nindent 4 }}
 {{- end }}
 {{- if include "kube-agents.helpersProfileShips" . }}
+{{- include "kube-agents.helpersScriptBusRequiredAllowed" . }}
 {{- /* values.yaml's profiles.helpers block, under what the install sets: a
 `helm upgrade --reuse-values` from a release before this key carries only the
 keys someone set (enabled, say), never the chart's defaults.

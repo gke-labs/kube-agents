@@ -63,12 +63,17 @@ const (
 	// pinValueCap caps a value a namespace admin wrote, in a condition message.
 	pinValueCap = 200
 
-	// scriptBusFailureFmt is a spec.scripts entry whose bus isn't the chart's: the entry's
-	// name, the bus seen and the bus expected.
-	scriptBusFailureFmt = "scripts.%s.bus: its bus is %t, not %t"
-	// scriptBusNullMsg: a null scriptBus is malformed, never an older chart's entry, which
-	// leaves the key out.
-	scriptBusNullMsg = "scriptBus is null, not the list of script names the chart writes"
+	// scriptBusNotAllowedFmt is a spec.scripts entry, by name, that sets bus where
+	// scriptBusAllowed doesn't name it; scriptBusRequiredFmt one that leaves bus off where
+	// scriptBus (the required list) names it.
+	scriptBusNotAllowedFmt = "scripts.%s.bus: its bus is true, not false: the chart doesn't allow bus on it"
+	scriptBusRequiredFmt   = "scripts.%s.bus: its bus is false, not true: the chart requires bus on it"
+	// scriptListNullFmt: a null scriptBus or scriptBusAllowed (the key) is malformed, never
+	// an older chart's entry, which leaves the key out.
+	scriptListNullFmt = "%s is null, not the list of script names the chart writes"
+	// requiredNotAllowedFmt: the chart requires a name before it allows it, which its render
+	// refuses, so a document saying so isn't the chart's.
+	requiredNotAllowedFmt = "scriptBus names %s, which scriptBusAllowed doesn't"
 )
 
 // errOlderPinDocument is a profile entry that lacks a pin this operator checks, as an older
@@ -155,7 +160,7 @@ func pinVerdict(doc map[string]json.RawMessage, profile *agentv1alpha1.AgentProf
 
 // helpersPins is the helpers profile's entry in the pin document, as the chart writes it:
 // whether its admission policy renders, its image repositories, scriptsOnly, tools "none",
-// each script entry's pinned path, and the scripts that opt in to the bus.
+// each script entry's pinned path, and the scripts that must and may set bus.
 type helpersPins struct {
 	AdmissionPolicy *bool `json:"admissionPolicy"`
 	// ProfileShips is whether the chart ships the helpers profile. The entry renders
@@ -169,33 +174,57 @@ type helpersPins struct {
 	ScriptsOnly *bool             `json:"scriptsOnly"`
 	Tools       string            `json:"tools"`
 	ScriptPaths map[string]string `json:"scriptPaths"`
-	// ScriptBus is the script names whose spec.scripts entry sets bus
-	// (kube-agents.helpersScriptBus); every other entry leaves it false. Raw, so the key
-	// absent (empty: an older chart's entry, errOlderPinDocument, not an empty list) and
-	// null (malformed) differ.
-	ScriptBus json.RawMessage `json:"scriptBus"`
+	// ScriptBus is the script names whose spec.scripts entry must set bus (required,
+	// kube-agents.helpersScriptBus), and ScriptBusAllowed those whose entry may
+	// (kube-agents.helpersScriptBusAllowed), a superset: a name is allowed one release
+	// before it is required, so a rollback's operator never requires what the policy refuses.
+	// Raw, so a key absent (empty: an older chart's entry, errOlderPinDocument, not an
+	// empty list) and null (malformed) differ.
+	ScriptBus        json.RawMessage `json:"scriptBus"`
+	ScriptBusAllowed json.RawMessage `json:"scriptBusAllowed"`
+}
+
+// scriptNameList decodes a present script-name list of the helpers entry, key naming it:
+// null is malformed.
+func scriptNameList(raw json.RawMessage, key string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if string(raw) == "null" {
+		return nil, fmt.Errorf(scriptListNullFmt, key)
+	}
+	var names []string
+	if err := json.Unmarshal(raw, &names); err != nil {
+		return nil, fmt.Errorf("%s: %v", key, err)
+	}
+	return names, nil
 }
 
 // helpersPinFailures is each helpers pin the profile fails for row, named: the admission
 // policy rendering (every gated helpers row's script reaches broker routes that trust the
 // profile, so it renders only where the policy pins it too), the row's script entry and its
 // pinned path, every script entry's bus, scriptsOnly, tools, and the persona and harness
-// images. An entry with no scriptBus is an older chart's (errOlderPinDocument).
+// images. An entry with no scriptBus or scriptBusAllowed is an older chart's
+// (errOlderPinDocument), once admissionPolicy and profileShips pass.
 func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfile, row builtinSchedule) ([]string, error) {
 	var pins helpersPins
 	if err := json.Unmarshal(entry, &pins); err != nil {
 		return nil, err
 	}
 	if pins.AdmissionPolicy == nil || pins.ProfileShips == nil || pins.ScriptsOnly == nil || pins.Images.Harness == "" || pins.Images.Persona == "" || pins.Tools != "none" {
-		return nil, fmt.Errorf("not the {admissionPolicy, profileShips, images: {harness, persona}, scriptsOnly, tools: \"none\", scriptPaths, scriptBus} the chart writes")
+		return nil, fmt.Errorf("not the {admissionPolicy, profileShips, images: {harness, persona}, scriptsOnly, tools: \"none\", scriptPaths, scriptBus, scriptBusAllowed} the chart writes")
 	}
-	var scriptBus []string
-	if len(pins.ScriptBus) > 0 {
-		if string(pins.ScriptBus) == "null" {
-			return nil, errors.New(scriptBusNullMsg)
-		}
-		if err := json.Unmarshal(pins.ScriptBus, &scriptBus); err != nil {
-			return nil, err
+	required, err := scriptNameList(pins.ScriptBus, "scriptBus")
+	if err != nil {
+		return nil, err
+	}
+	allowed, err := scriptNameList(pins.ScriptBusAllowed, "scriptBusAllowed")
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range required {
+		if len(pins.ScriptBusAllowed) > 0 && !slices.Contains(allowed, name) {
+			return nil, fmt.Errorf(requiredNotAllowedFmt, name)
 		}
 	}
 	var failed []string
@@ -205,8 +234,9 @@ func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfi
 	if !*pins.AdmissionPolicy {
 		failed = append(failed, "no-admission-policy: the kube-agents-helpers-script-paths admission policy doesn't render on this install")
 	}
-	// An older chart's entry (no scriptBus), after the pins it does write: those stay loud.
-	if len(pins.ScriptBus) == 0 {
+	// An older chart's entry (no scriptBus or scriptBusAllowed), after the pins it does
+	// write: those stay loud.
+	if len(pins.ScriptBus) == 0 || len(pins.ScriptBusAllowed) == 0 {
 		if len(failed) > 0 {
 			return failed, nil
 		}
@@ -234,7 +264,7 @@ func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfi
 			failed = append(failed, fmt.Sprintf("scriptPaths.%s: spec.scripts has no %s entry", script, script))
 		}
 	}
-	failed = append(failed, helpersScriptBusFailures(profile.Spec.Scripts, scriptBus)...)
+	failed = append(failed, helpersScriptBusFailures(profile.Spec.Scripts, allowed, required)...)
 	if *pins.ScriptsOnly && !profile.Spec.ScriptsOnly {
 		failed = append(failed, "scriptsOnly: spec.scriptsOnly isn't true")
 	}
@@ -250,15 +280,19 @@ func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfi
 	return failed, nil
 }
 
-// helpersScriptBusFailures is each spec.scripts entry whose bus isn't the chart's: true
-// exactly where listed (scriptBus) names it. Every entry, not only the row's script: the pin
-// keeps the whole profile to the chart's declared intent. A convenience, not a boundary
+// helpersScriptBusFailures is each spec.scripts entry whose bus the chart refuses: true
+// where allowed doesn't name it, or false where required does. An allowed name that isn't
+// required passes either way. Every entry, not only the row's script: the pin keeps the
+// whole profile to the chart's declared intent. A convenience, not a boundary
 // (AgentProfileScript.Bus): a script can read the pod's bus token either way.
-func helpersScriptBusFailures(scripts []agentv1alpha1.AgentProfileScript, listed []string) []string {
+func helpersScriptBusFailures(scripts []agentv1alpha1.AgentProfileScript, allowed, required []string) []string {
 	var failed []string
 	for _, s := range scripts {
-		if want := slices.Contains(listed, s.Name); s.Bus != want {
-			failed = append(failed, fmt.Sprintf(scriptBusFailureFmt, s.Name, s.Bus, want))
+		if s.Bus && !slices.Contains(allowed, s.Name) {
+			failed = append(failed, fmt.Sprintf(scriptBusNotAllowedFmt, s.Name))
+		}
+		if !s.Bus && slices.Contains(required, s.Name) {
+			failed = append(failed, fmt.Sprintf(scriptBusRequiredFmt, s.Name))
 		}
 	}
 	return failed

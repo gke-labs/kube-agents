@@ -79,6 +79,21 @@ imagePullSecrets:
 []
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentshelpersscriptbusallowed */}}
+{{- define "kube-agents.helpersScriptBusAllowed" -}}
+[]
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentshelpersscriptbusrequiredallowed */}}
+{{- define "kube-agents.helpersScriptBusRequiredAllowed" -}}
+{{- $allowed := include "kube-agents.helpersScriptBusAllowed" . | fromJsonArray -}}
+{{- range $name := include "kube-agents.helpersScriptBus" . | fromJsonArray -}}
+{{- if not (has $name $allowed) -}}
+{{- fail (printf "kube-agents.helpersScriptBus requires %s, which kube-agents.helpersScriptBusAllowed doesn't allow: a name is allowed one release before it is required" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentshelpersprofileships */}}
 {{- define "kube-agents.helpersProfileShips" -}}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpers .Values.profiles.helpers.enabled -}}true{{- end -}}
@@ -86,6 +101,7 @@ imagePullSecrets:
 
 {{/* doc: docs/helpers.md#kube-agentsprofilepins */}}
 {{- define "kube-agents.profilePins" -}}
+{{- include "kube-agents.helpersScriptBusRequiredAllowed" . -}}
 {{- $pins := dict -}}
 {{- $_ := set $pins "helpers" (dict
   "admissionPolicy" (eq (include "kube-agents.helpersScriptPinShips" .) "true")
@@ -94,7 +110,8 @@ imagePullSecrets:
   "scriptsOnly" true
   "tools" "none"
   "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)
-  "scriptBus" (include "kube-agents.helpersScriptBus" . | fromJsonArray)) -}}
+  "scriptBus" (include "kube-agents.helpersScriptBus" . | fromJsonArray)
+  "scriptBusAllowed" (include "kube-agents.helpersScriptBusAllowed" . | fromJsonArray)) -}}
 {{- $pins | toJson -}}
 {{- end }}
 
