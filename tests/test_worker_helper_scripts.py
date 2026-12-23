@@ -37,6 +37,7 @@ MODULES = (
 )
 POLICY = REPO_ROOT / "charts" / "kube-agents" / "templates" / "helpers-script-paths-admission-policy.yaml"
 PROFILES = REPO_ROOT / "charts" / "kube-agents" / "templates" / "profiles.yaml"
+HELPERS_TPL = REPO_ROOT / "charts" / "kube-agents" / "templates" / "_helpers.tpl"
 DISPATCH_GO = REPO_ROOT / "a2a" / "lib" / "dispatch.go"
 MANAGEMENT = "mgmt-proj"
 NAMESPACE = "kubeagents-system"
@@ -189,13 +190,19 @@ class WorkerHelperScriptsTest(unittest.TestCase):
     def test_the_path_is_the_profiles_and_the_policys(self):
         m = re.search(r'^const ScriptRoot\s*=\s*"([^"]+)"', DISPATCH_GO.read_text(), re.M)
         self.assertTrue(m and SCRIPT_DEST.startswith(m.group(1)))
-        self.assertIn(f"'sa-role-watch': '{SCRIPT_DEST}'", POLICY.read_text())
-        self.assertRegex(PROFILES.read_text(), rf"- name: sa-role-watch\n\s+path: {re.escape(SCRIPT_DEST)}\n")
+        # The path is written once, in kube-agents.helpersScriptPaths; the policy's pins and
+        # the profile's entry both render from it (the render itself is checked in
+        # test_chart_helpers_script_paths_policy.py).
+        m = re.search(r'define "kube-agents\.helpersScriptPaths" -\}\}\n(\{.*\})\n', HELPERS_TPL.read_text())
+        self.assertTrue(m)
+        self.assertEqual(SCRIPT_DEST, json.loads(m.group(1))["sa-role-watch"])
+        self.assertIn('include "kube-agents.helpersScriptPaths"', POLICY.read_text())
+        self.assertRegex(PROFILES.read_text(), r'- name: sa-role-watch\n\s+path: \{\{ index \(include "kube-agents\.helpersScriptPaths" \. \| fromJson\) "sa-role-watch" \}\}\n')
         self.assertTrue((REPO_ROOT / SCRIPT).read_text().startswith(SOURCE_SHEBANG + "\n"))
 
     def test_the_image_names_the_interpreter_by_absolute_path(self):
-        """The worker execs the script with its PATH, which a profile's tools
-        images go ahead of; the image's copy doesn't look python3 up there."""
+        """The worker execs the entry with its own PATH; the image's copy names
+        /usr/bin/python3 itself, so no python3 that PATH finds first runs it."""
         joined = re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text())
         self.assertIn(f"sed -i '1s|^{SOURCE_SHEBANG}$|{IMAGE_SHEBANG}|' sa_role_watch.py", joined)
         self.assertIn(f"test \"$(head -n 1 sa_role_watch.py)\" = '{IMAGE_SHEBANG}'", joined)
@@ -205,10 +212,12 @@ class WorkerHelperScriptsTest(unittest.TestCase):
         """The control for the run below: with the source's env line, a python3
         ahead on PATH is what runs; with the image's line, it is not.
 
-        The planted directory stands in for the PATH prefix the operator renders
-        for a profile pod (agentprofile_pool.go: rendered.PathPrefix, then
-        /opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin),
-        which a script run inherits."""
+        The planted directory stands in for any python3 that the PATH a script
+        run inherits would find first. Today that PATH is the image's own
+        directories (/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:
+        /usr/sbin:/usr/bin:/sbin:/bin), with a profile's spec.tools bin/
+        directories after them (profileWorkerImagePath in agentprofile_pool.go),
+        so the image's line is what keeps the interpreter from depending on it."""
         if not HOST_SHEBANG_FITS:
             self.skipTest("this suite's interpreter path does not fit a #! line")
         for interpreter, shadowed in ((SOURCE_SHEBANG, True), (HOST_SHEBANG, False)):
@@ -266,8 +275,9 @@ class WorkerHelperScriptsTest(unittest.TestCase):
                 "GITOPS_STATE_PATH": str(state / "managed_repos"),
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
-            # A tools image's bin/ goes first on the worker's PATH: a python3
-            # there is not the one that runs the script.
+            # A python3 the inherited PATH finds first (none does today: a
+            # profile's tools bin/ directories go after the image's own) is
+            # not the one that runs the script.
             shadow = Path(tmp) / "tools-bin"
             shadow.mkdir()
             (shadow / "python3").write_text("#!/bin/sh\necho shadowed > \"$HOME/shadowed\"\nexit 3\n")

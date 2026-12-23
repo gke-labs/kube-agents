@@ -139,10 +139,9 @@ func TestScrubInlineIsAFixedPointAndScrubAgreesWithIt(t *testing.T) {
 // gateway scrubs what a child publishes with the same three steps on its way
 // to a parent (#9807).
 // Over the seeded corpus the gateway's pass leaves the executors' output as
-// it is. One class is a known exception, kept here as an expected failure so
-// the test says so the day it is fixed (#9847): a word right after a run the
-// bracket step took, which the gateway's second pass masks too (failing
-// closed, with a Warn at the gateway).
+// it is. The class that was the known exception, a word right after a run
+// the bracket step took, passes too since the bracket step settles (#9847),
+// and is kept here as a case.
 func TestTheExecutorsOutputPassesTheGatewaysScrub(t *testing.T) {
 	gateway := func(s string) string { return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(ScrubInline(s))) }
 	executor := func(s string) string { return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(Scrub(s, nil))) }
@@ -152,12 +151,12 @@ func TestTheExecutorsOutputPassesTheGatewaysScrub(t *testing.T) {
 			t.Errorf("text %d: the gateway's scrub changed the executors' output:\n executor %q\n  gateway %q", i, e, g)
 		}
 	}
-	expectedFailures := map[string]string{
+	settledCases := map[string]string{
 		"a word after a run the bracket step took": "token=v1.[REDACTED]" + "a1B2c3D4e5" + " " + "f6G7h8J9k0",
 	}
-	for class, text := range expectedFailures {
-		if e := executor(text); gateway(e) == e {
-			t.Errorf("%s: now passes the gateway unchanged; move it out of expectedFailures", class)
+	for class, text := range settledCases {
+		if e := executor(text); gateway(e) != e {
+			t.Errorf("%s: the gateway's scrub changed the executors' output:\n executor %q\n  gateway %q", class, e, gateway(e))
 		}
 	}
 }

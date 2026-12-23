@@ -264,6 +264,16 @@ type AgentScheduleSpec struct {
 	// +optional
 	Writes []AgentScheduleWriteFamily `json:"writes,omitempty"`
 
+	// Settings are the install's settings for the built-in's helper script,
+	// which the operator copies from the PlatformAgent (stallWatch from
+	// spec.harness.stallWatch, always set, empty when the PlatformAgent sets
+	// nothing). The gateway hands them to the run's script and every script
+	// child of the run as one file. Only a built-in schedule, one the
+	// PlatformAgent renders, may carry them: any other schedule that does is
+	// not accepted, and never runs.
+	// +optional
+	Settings *AgentScheduleSettings `json:"settings,omitempty"`
+
 	// Delivery is where each run's report goes. Omitted, it is the home
 	// channel (chat).
 	// +kubebuilder:default={}
@@ -542,4 +552,13 @@ type AgentScheduleList struct {
 
 func init() {
 	SchemeBuilder.Register(&AgentSchedule{}, &AgentScheduleList{})
+}
+
+// AgentScheduleSettings is a built-in schedule's helper settings, one section
+// per helper. Each section is the PlatformAgent's own field type, so its
+// limits are the PlatformAgent's.
+type AgentScheduleSettings struct {
+	// StallWatch is spec.harness.stallWatch, for the stall watch's script.
+	// +optional
+	StallWatch *StallWatchSpec `json:"stallWatch,omitempty"`
 }
