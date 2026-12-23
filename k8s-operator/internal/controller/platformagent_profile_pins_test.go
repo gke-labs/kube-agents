@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -240,17 +241,23 @@ type pinFaults struct {
 	policyGet func(obj client.Object) error
 	// profileGet fails each Get of an AgentProfile.
 	profileGet error
-	// dryRun fails each dry-run patch of an AgentProfile, as admission
-	// would.
+	// dryRun fails each empty dry-run patch of an AgentProfile, as
+	// admission would.
 	dryRun error
+	// probe, when set, is the answer to each pin probe of an AgentProfile
+	// (nil from it: admitted). Unset, the probe is refused by the pin's
+	// policy (pinProbeRefusal), as a real API server enforcing it does.
+	probe func(profile string) error
 }
 
 // pinCounts counts a pinReader's calls.
 type pinCounts struct {
 	// policyReads is the Gets of a policy or a binding.
 	policyReads int
-	// dryRuns is the dry-run patches of an AgentProfile.
+	// dryRuns is the empty dry-run patches of an AgentProfile.
 	dryRuns int
+	// probes is the pin probes of an AgentProfile.
+	probes int
 }
 
 // pinClient is a fake client holding objs that fails as faults says and
@@ -284,11 +291,20 @@ func pinClient(t *testing.T, faults pinFaults, counts *pinCounts, objs ...client
 					if !slices.Contains(po.DryRun, metav1.DryRunAll) {
 						t.Errorf("a patch of AgentProfile %s that is not a dry-run", obj.GetName())
 					}
+					pin, pinned := pinOfProfile(obj.GetName())
+					raw, _ := patch.Data(obj)
 					var stored agentv1alpha1.AgentProfile
 					if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &stored); err == nil {
-						if raw, _ := patch.Data(obj); string(raw) != string(profilePinDryRunPatch(stored.ResourceVersion)) {
-							t.Errorf("the dry-run patch is %s, want %s", raw, profilePinDryRunPatch(stored.ResourceVersion))
+						if string(raw) != string(profilePinDryRunPatch(stored.ResourceVersion)) && string(raw) != string(profilePinProbePatch(pin.probe, stored.ResourceVersion)) {
+							t.Errorf("the dry-run patch is %s, want %s or %s", raw, profilePinDryRunPatch(stored.ResourceVersion), profilePinProbePatch(pin.probe, stored.ResourceVersion))
 						}
+					}
+					if pinned && strings.Contains(string(raw), pin.probe.spec) {
+						counts.probes++
+						if faults.probe != nil {
+							return faults.probe(obj.GetName())
+						}
+						return pinProbeRefusal(obj.GetName(), pin.policy)
 					}
 					counts.dryRuns++
 					if faults.dryRun != nil {
@@ -320,6 +336,49 @@ type pinCase struct {
 	why     string
 	// notExpected: the pin reads not expected, with nothing read.
 	notExpected bool
+}
+
+// pinOfProfile is the pin of the AgentProfile named profile, and whether it
+// has one.
+func pinOfProfile(profile string) (profilePin, bool) {
+	for _, pin := range fireTimeProfilePins {
+		if pin.profile == profile {
+			return pin, true
+		}
+	}
+	return profilePin{}, false
+}
+
+// pinEnforcingClient is c, with each dry-run pin probe of a pinned
+// AgentProfile refused by the pin's policy while policies holds that policy,
+// as a real API server enforcing it refuses it; without it, the probe goes
+// to c, which admits it.
+func pinEnforcingClient(c client.WithWatch, policies client.Reader) client.WithWatch {
+	return interceptor.NewClient(c, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			pin, pinned := pinOfProfile(obj.GetName())
+			raw, _ := patch.Data(obj)
+			po := &client.PatchOptions{}
+			po.ApplyOptions(opts)
+			if _, ok := obj.(*agentv1alpha1.AgentProfile); ok && pinned && slices.Contains(po.DryRun, metav1.DryRunAll) && strings.Contains(string(raw), pin.probe.spec) {
+				if policies.Get(ctx, types.NamespacedName{Name: pin.policy}, &admissionregistrationv1.ValidatingAdmissionPolicy{}) == nil {
+					return pinProbeRefusal(obj.GetName(), pin.policy)
+				}
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+}
+
+// pinProbeRefusal is the API server's refusal of an update of the
+// AgentProfile profile by the ValidatingAdmissionPolicy policy, through its
+// binding of the same name, as its validating admission policy dispatcher
+// words it.
+func pinProbeRefusal(profile, policy string) error {
+	message := fmt.Sprintf("ValidatingAdmissionPolicy '%s' with binding '%s' denied request: the AgentProfile must have no spec.tools", policy, policy)
+	err := apierrors.NewForbidden(schema.GroupResource{Group: agentv1alpha1.GroupVersion.Group, Resource: profilePinAgentProfileResource}, profile, errors.New(message))
+	err.ErrStatus.Details.Causes = append(err.ErrStatus.Details.Causes, metav1.StatusCause{Message: message})
+	return err
 }
 
 // pinDryRunRefusal is the API server's answer to an update the pin's policy
@@ -452,6 +511,22 @@ func structuralPinCases(t *testing.T, pin profilePin, policyFile string) []pinCa
 		{name: "a dry-run update that fails otherwise", faults: pinFaults{dryRun: apierrors.NewServiceUnavailable("busy")}, why: "a server-side dry-run of an unchanged update of the AgentProfile " + pin.profile + " failed"},
 		{name: "a dry-run update at a resourceVersion since changed", faults: pinFaults{dryRun: apierrors.NewConflict(schema.GroupResource{Group: agentv1alpha1.GroupVersion.Group, Resource: profilePinAgentProfileResource}, pin.profile, errors.New("the object has been modified"))},
 			why: fmt.Sprintf(profilePinDryRunStale, pin.profile)},
+		{name: "the pin probe admitted", faults: pinFaults{probe: func(string) error { return nil }},
+			why: fmt.Sprintf(profilePinProbeAdmitted, pin.profile)},
+		{name: "the pin probe refused by another policy", faults: pinFaults{probe: func(profile string) error { return pinProbeRefusal(profile, "another-policy") }},
+			why: fmt.Sprintf(profilePinProbeRefusedAnother, pin.profile, pin.policy)},
+		{name: "the pin probe refused by a webhook", faults: pinFaults{probe: func(profile string) error {
+			return apierrors.NewForbidden(schema.GroupResource{Group: agentv1alpha1.GroupVersion.Group, Resource: profilePinAgentProfileResource}, profile,
+				fmt.Errorf("admission webhook %q denied the request: ValidatingAdmissionPolicy '%s' with binding '%s' denied request: no", "w.example", pin.policy, pin.policy))
+		}}, why: fmt.Sprintf(profilePinProbeRefusedAnother, pin.profile, pin.policy)},
+		{name: "the pin probe invalid", faults: pinFaults{probe: func(profile string) error {
+			return apierrors.NewInvalid(schema.GroupKind{Group: agentv1alpha1.GroupVersion.Group, Kind: profilePinAgentProfileKind}, profile, nil)
+		}}, why: fmt.Sprintf(profilePinProbeRefusedAnother, pin.profile, pin.policy)},
+		{name: "the pin probe failed", faults: pinFaults{probe: func(string) error { return apierrors.NewServiceUnavailable("busy") }},
+			why: fmt.Sprintf(profilePinProbeFailed, pin.profile)},
+		{name: "the pin probe at a resourceVersion since changed", faults: pinFaults{probe: func(profile string) error {
+			return apierrors.NewConflict(schema.GroupResource{Group: agentv1alpha1.GroupVersion.Group, Resource: profilePinAgentProfileResource}, profile, errors.New("the object has been modified"))
+		}}, why: fmt.Sprintf(profilePinDryRunStale, pin.profile)},
 		{name: "a repository variable declared again at the end", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
 			p.Spec.Variables = append(p.Spec.Variables, admissionregistrationv1.Variable{Name: profilePinHarnessRepositoryName, Expression: `"registry.example/elsewhere"`})
 			return true
@@ -560,8 +635,8 @@ func runPinCases(t *testing.T, pin profilePin, policyFile string, profile func(t
 				if !read.inForce() {
 					t.Fatalf("not in force (%q), want in force", read.notInForce)
 				}
-				if counts.dryRuns != 1 {
-					t.Errorf("%d dry-run updates, want 1", counts.dryRuns)
+				if counts.dryRuns != 1 || counts.probes != 1 {
+					t.Errorf("%d dry-run updates and %d probes, want 1 of each", counts.dryRuns, counts.probes)
 				}
 				return
 			}

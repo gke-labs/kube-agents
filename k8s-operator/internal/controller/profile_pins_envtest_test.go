@@ -345,7 +345,10 @@ func TestASaRoleWatchRowIsRefusedAtFireTimeWhileTheHelpersPinIsNotInForceEnvtest
 	}
 
 	// The policy and binding arrive: accepted again, and the next slot runs.
+	// The pin is in force only once the API server enforces the policy, a
+	// moment after the write: that is waited for.
 	applyAdmissionPolicyFile(ctx, t, admin, helpersPinPolicyFile)
+	awaitPinProbeOutcome(ctx, t, admin, types.NamespacedName{Namespace: pinTestNS, Name: helpersProfileName}, helpersProfilePin, helpersProfilePinPolicyName, profilePinProbeRefusedByPolicyOutcome)
 	clock = nextSlotAfter(t, stored, clock).Add(time.Minute)
 	accepted, _, stored = pinScheduleAccepted(t, scheds, pinTestNS, saRoleWatchCanaryName)
 	if accepted == nil || accepted.Status != metav1.ConditionTrue {

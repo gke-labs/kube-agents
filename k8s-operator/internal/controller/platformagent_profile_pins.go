@@ -30,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -73,9 +74,16 @@ import (
 // tests/test_chart_profile_pins.py holds equal to the render), and its
 // repository variables are the images in the profile's entry of the pin
 // document, the trusted source; the live profile, not being deleted, passes
-// its pins in that entry (profilePinVerdict); and a server-side
-// dry-run of a merge patch carrying only the resourceVersion read, on the live profile, is admitted, so the
-// stored profile is one the policy admits. The
+// its pins in that entry (profilePinVerdict); a server-side dry-run of
+// the pin probe (profilePinProbe), a fixed update the policy refuses on any
+// profile, sent on the live profile at the resourceVersion read, is refused
+// by this policy by name, so the API server enforces the policy at that
+// moment; and after it a server-side dry-run of a merge patch carrying only
+// the resourceVersion read is admitted, so the stored profile passes the
+// policies the API server then enforces. The empty dry-run alone shows
+// nothing about the pin's policy: the API server also admits it while a new
+// policy and binding are not yet in its admission cache, and wherever the
+// ValidatingAdmissionPolicy admission plugin is off. The
 // operator reads the policy and the binding by name with no cache, at each
 // pass that needs them, and the PlatformAgent pass looks again every
 // profilePinRetry while the helper routes are requested or the fleet-audit
@@ -120,6 +128,27 @@ const (
 	// refuses it with a conflict if the profile changed since, and admission
 	// still runs the pin's policy on it.
 	profilePinDryRunPatchFormat = `{"metadata":{"resourceVersion":%s}}`
+
+	// profilePinProbePatchFormat is the merge patch of the pin probe: the
+	// resourceVersion read, as in profilePinDryRunPatchFormat, and the
+	// probe's fixed spec (profilePinProbe.spec).
+	profilePinProbePatchFormat = `{"metadata":{"resourceVersion":%s},"spec":%s}`
+	// profilePinHelpersProbeSpec and profilePinFleetAuditProbeSpec are each
+	// pin's probe: one tools image. Each pin's policy refuses any spec.tools
+	// entry on its profile, whatever else the profile holds
+	// (profilePinHelpersToolsRule, and the tools clause of
+	// profilePinFleetAuditContentRule), and the CRD's schema and rules admit
+	// it on any AgentProfile, so only the policy refuses it. Fixed values:
+	// nothing of the profile goes into them.
+	profilePinHelpersProbeSpec    = `{"tools":[{"name":"pin-probe","image":"kube-agents.invalid/pin-probe:0"}]}`
+	profilePinFleetAuditProbeSpec = `{"tools":[{"name":"pin-probe","image":"kube-agents.invalid/pin-probe:0"}]}`
+	// profilePinProbeLabel is the one name the condition gives the probe.
+	profilePinProbeLabel = "the pin probe"
+	// profilePinPolicyDenialFormat is how the API server begins the message
+	// of an update a ValidatingAdmissionPolicy refuses through a binding: the
+	// resource, the object's name, then the policy and the binding
+	// (k8s.io/apiserver's validating admission policy dispatcher).
+	profilePinPolicyDenialFormat = "%s %q is forbidden: ValidatingAdmissionPolicy '%s' with binding '%s' denied request: "
 
 	// builtinSchedulesReasonProfilePinNotInForce: the admission policy that
 	// pins a profile is not in force, so the AgentSchedules on the
@@ -214,7 +243,12 @@ const (
 	profilePinDryRunRefused      = "a server-side dry-run of an unchanged update of the AgentProfile %s is refused: %v"
 	profilePinDryRunFailed       = "a server-side dry-run of an unchanged update of the AgentProfile %s failed: %v"
 	profilePinDryRunStale        = "the AgentProfile %s changed while the operator checked it"
-	profilePinNotAsRendered      = "the %s %s is not as the chart renders it: %s"
+	// The pin probe's outcomes other than a refusal by the pin's policy. They
+	// carry no error text: the API server's answer may quote the probe.
+	profilePinProbeAdmitted       = "the API server admits a server-side dry-run of " + profilePinProbeLabel + " on the AgentProfile %s, which the policy refuses, so it does not enforce the policy yet"
+	profilePinProbeRefusedAnother = "a server-side dry-run of " + profilePinProbeLabel + " on the AgentProfile %s is refused, but not by the policy %s"
+	profilePinProbeFailed         = "a server-side dry-run of " + profilePinProbeLabel + " on the AgentProfile %s failed"
+	profilePinNotAsRendered       = "the %s %s is not as the chart renders it: %s"
 	// profilePinNoDocument: the chart's pin document is not on the operator,
 	// an operator ahead of its chart. The condition says the operator waits
 	// for the chart (profilePinWaitingFormat).
@@ -278,11 +312,32 @@ type profilePin struct {
 	// notExpectedWithoutDocument: with no pin document on the operator the
 	// pin is not expected, rather than not in force (profilePinGateFor).
 	notExpectedWithoutDocument bool
+	// probe is the update the pin's policy refuses on any profile.
+	probe profilePinProbe
+}
+
+// profilePinProbe is an update a pin's policy refuses on any profile. The
+// check sends it as a server-side dry-run on the live profile: refused by
+// the policy, by name, the API server enforces the policy; admitted, it does
+// not, though the policy and binding are in the cluster.
+type profilePinProbe struct {
+	// spec is the merge patch's spec: a constant, never derived from the
+	// profile or anything a user wrote.
+	spec string
+	// refusedBy is the validation of the pin's policy copy that refuses spec
+	// whatever else the profile holds.
+	refusedBy string
 }
 
 var (
-	helpersProfilePin    = profilePin{profile: helpersProfileName, policy: helpersProfilePinPolicyName, policyCopy: helpersPinPolicyCopy}
-	fleetAuditProfilePin = profilePin{profile: fleetAuditProfileName, policy: fleetAuditProfilePinPolicyName, policyCopy: fleetAuditPinPolicyCopy, notExpectedWithoutDocument: true}
+	helpersProfilePin = profilePin{
+		profile: helpersProfileName, policy: helpersProfilePinPolicyName, policyCopy: helpersPinPolicyCopy,
+		probe: profilePinProbe{spec: profilePinHelpersProbeSpec, refusedBy: profilePinHelpersToolsRule},
+	}
+	fleetAuditProfilePin = profilePin{
+		profile: fleetAuditProfileName, policy: fleetAuditProfilePinPolicyName, policyCopy: fleetAuditPinPolicyCopy, notExpectedWithoutDocument: true,
+		probe: profilePinProbe{spec: profilePinFleetAuditProbeSpec, refusedBy: profilePinFleetAuditContentRule},
+	}
 )
 
 // scheduleProfilePins are the pins whose built-in rows render suspended
@@ -472,8 +527,8 @@ type profilePinChecker struct {
 	// policies reads the policy and the binding: uncached, since the role
 	// may get them by name and nothing more.
 	policies client.Reader
-	// profiles reads the pinned AgentProfile and sends the dry-run patch on
-	// it.
+	// profiles reads the pinned AgentProfile and sends the dry-run patches
+	// on it.
 	profiles client.Client
 	// profilesUnreadable is the role refusing to read AgentProfiles.
 	profilesUnreadable bool
@@ -514,13 +569,15 @@ func (c profilePinChecker) read(ctx context.Context, namespace string, pin profi
 // its read; both nil where the entry doesn't expect the pin or the role can't
 // read AgentProfiles), it says whether the pin is in force: the policy and
 // binding, read by name with no cache, as the chart renders them, the live
-// profile passing its pins in the pin document (profilePinVerdict), and a
-// server-side dry-run of a merge patch of the resourceVersion read on the
-// live profile admitted. The entry comes first: one that says the policy
-// doesn't ship reads not expected, with nothing read. Anything else is not
+// profile passing its pins in the pin document (profilePinVerdict), the pin
+// probe refused by the pin's policy and then a server-side dry-run of a
+// merge patch of the resourceVersion read admitted, both on the live
+// profile (liveProfileRead). The entry comes first: one that says the
+// policy doesn't ship reads not expected, with nothing read. Anything else is not
 // in force, with the reason: an object not in the cluster, a kind the API
-// server does not serve, a read the role refuses, any other failed read, and
-// a dry-run refused or failed.
+// server does not serve, a read the role refuses, any other failed read, a
+// probe admitted, refused otherwise or failed, and a dry-run refused or
+// failed.
 func (c profilePinChecker) decide(ctx context.Context, namespace string, pin profilePin, gate profilePinGate, profile *agentv1alpha1.AgentProfile, profileErr error) profilePinRead {
 	switch {
 	case !gate.expected:
@@ -556,20 +613,36 @@ func (c profilePinChecker) decide(ctx context.Context, namespace string, pin pro
 	if c.profilesUnreadable {
 		return profilePinNotInForce(profilePinProfilesUnreadable)
 	}
-	err := profileErr
 	switch {
-	case err == nil && profile != nil:
-	case err == nil:
+	case profileErr != nil:
+		return profilePinProfileReadFailed(pin, profileErr)
+	case profile == nil:
 		// No read was made, which read only skips where the entry doesn't
 		// expect the pin or the role can't read AgentProfiles.
 		return profilePinNotInForce(profilePinProfilesUnreadable)
+	}
+	return c.liveProfileRead(ctx, pin, gate, profile)
+}
+
+// profilePinProfileReadFailed is the reading of a pin whose AgentProfile read
+// failed with err.
+func profilePinProfileReadFailed(pin profilePin, err error) profilePinRead {
+	switch {
 	case apierrors.IsNotFound(err):
 		return profilePinRead{checked: true, noProfile: true, notInForce: fmt.Sprintf(profilePinNotInClusterFormat, profilePinAgentProfileKind, pin.profile)}
 	case apierrors.IsForbidden(err), apimeta.IsNoMatchError(err):
 		return profilePinNotInForce(profilePinProfilesUnreadable)
-	default:
-		return profilePinNotInForce(fmt.Sprintf(profilePinReadFailedFormat, profilePinAgentProfileKind, pin.profile, err))
 	}
+	return profilePinNotInForce(fmt.Sprintf(profilePinReadFailedFormat, profilePinAgentProfileKind, pin.profile, err))
+}
+
+// liveProfileRead is the reading of pin from the live profile, as read: not
+// being deleted, passing its pins in the pin document (profilePinVerdict),
+// the pin probe refused by the pin's policy, and then the empty dry-run
+// admitted. The probe goes first: once the API server refuses it by the
+// policy, the policy is in its admission cache, so the empty dry-run after
+// it is held to the policy.
+func (c profilePinChecker) liveProfileRead(ctx context.Context, pin profilePin, gate profilePinGate, profile *agentv1alpha1.AgentProfile) profilePinRead {
 	if profile.DeletionTimestamp != nil {
 		// Only a profile that is gone counts as absent: one held by a
 		// finalizer is still there, and not in force.
@@ -577,6 +650,9 @@ func (c profilePinChecker) decide(ctx context.Context, namespace string, pin pro
 	}
 	if pass, failed := profilePinVerdict(gate.doc, profile); !pass {
 		return profilePinNotInForce(fmt.Sprintf(profilePinFailsPinsFormat, profile.Name, strings.Join(failed, profilePinPartSeparator)))
+	}
+	if why := c.probeNotRefused(ctx, pin, profile); why != "" {
+		return profilePinNotInForce(why)
 	}
 	if why := c.dryRunRefused(ctx, profile); why != "" {
 		return profilePinNotInForce(why)
@@ -591,6 +667,20 @@ func profilePinDryRunPatch(resourceVersion string) []byte {
 	return fmt.Appendf(nil, profilePinDryRunPatchFormat, rv)
 }
 
+// profilePinProbePatch is profilePinProbePatchFormat for probe and the
+// resourceVersion read.
+func profilePinProbePatch(probe profilePinProbe, resourceVersion string) []byte {
+	rv, _ := json.Marshal(resourceVersion)
+	return fmt.Appendf(nil, profilePinProbePatchFormat, rv, probe.spec)
+}
+
+// sendDryRun sends patch, a merge patch, as a server-side dry-run on the live
+// profile.
+func (c profilePinChecker) sendDryRun(ctx context.Context, profile *agentv1alpha1.AgentProfile, patch []byte) error {
+	target := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Namespace: profile.Namespace, Name: profile.Name}}
+	return c.profiles.Patch(ctx, target, client.RawPatch(types.MergePatchType, patch), client.DryRunAll)
+}
+
 // dryRunRefused sends a server-side dry-run of profilePinDryRunPatch, at the
 // resourceVersion read, on the live profile and is why it was not admitted,
 // or "". The API server runs the profile's admission policies on it as on
@@ -600,8 +690,7 @@ func profilePinDryRunPatch(resourceVersion string) []byte {
 // since the read is refused with a conflict: what the check read is not what
 // is stored.
 func (c profilePinChecker) dryRunRefused(ctx context.Context, profile *agentv1alpha1.AgentProfile) string {
-	probe := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Namespace: profile.Namespace, Name: profile.Name}}
-	err := c.profiles.Patch(ctx, probe, client.RawPatch(types.MergePatchType, profilePinDryRunPatch(profile.ResourceVersion)), client.DryRunAll)
+	err := c.sendDryRun(ctx, profile, profilePinDryRunPatch(profile.ResourceVersion))
 	switch {
 	case err == nil:
 		return ""
@@ -611,6 +700,75 @@ func (c profilePinChecker) dryRunRefused(ctx context.Context, profile *agentv1al
 		return fmt.Sprintf(profilePinDryRunRefused, profile.Name, err)
 	}
 	return fmt.Sprintf(profilePinDryRunFailed, profile.Name, err)
+}
+
+// profilePinProbeOutcome is what the API server answered the pin probe. The
+// zero value is a failure.
+type profilePinProbeOutcome int
+
+const (
+	profilePinProbeFailedOutcome profilePinProbeOutcome = iota
+	profilePinProbeAdmittedOutcome
+	profilePinProbeRefusedElsewhereOutcome
+	profilePinProbeConflictOutcome
+	profilePinProbeRefusedByPolicyOutcome
+)
+
+// profilePinProbeOutcomeOf classifies the API server's answer err to the pin
+// probe on the AgentProfile profile, for the pin whose policy and binding
+// are both named policy. Refused by the policy only where err is Forbidden,
+// about that AgentProfile, and its message is the API server's refusal by
+// that policy through that binding (profilePinPolicyDenialFormat): a
+// refusal by another policy or by a webhook, which words its message after
+// its own name, is refused elsewhere.
+func profilePinProbeOutcomeOf(err error, profile, policy string) profilePinProbeOutcome {
+	switch {
+	case err == nil:
+		return profilePinProbeAdmittedOutcome
+	case apierrors.IsConflict(err):
+		return profilePinProbeConflictOutcome
+	case profilePinRefusedByPolicy(err, profile, policy):
+		return profilePinProbeRefusedByPolicyOutcome
+	case apierrors.IsForbidden(err), apierrors.IsInvalid(err):
+		return profilePinProbeRefusedElsewhereOutcome
+	}
+	return profilePinProbeFailedOutcome
+}
+
+// profilePinRefusedByPolicy reports whether err is the API server's refusal
+// of an update of the AgentProfile profile by the ValidatingAdmissionPolicy
+// policy through its binding of the same name, read from the error's status.
+func profilePinRefusedByPolicy(err error, profile, policy string) bool {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return false
+	}
+	s := status.Status()
+	resource := schema.GroupResource{Group: agentv1alpha1.GroupVersion.Group, Resource: profilePinAgentProfileResource}
+	if s.Reason != metav1.StatusReasonForbidden || s.Details == nil ||
+		s.Details.Group != resource.Group || s.Details.Kind != resource.Resource || s.Details.Name != profile {
+		return false
+	}
+	return strings.HasPrefix(s.Message, fmt.Sprintf(profilePinPolicyDenialFormat, resource.String(), profile, policy, policy))
+}
+
+// probeNotRefused sends pin's probe (profilePinProbePatch), as a server-side
+// dry-run at the resourceVersion read, on the live profile, and is why the
+// pin is not in force by the answer, or "" where the pin's policy refused
+// it. The reasons name the probe by profilePinProbeLabel alone.
+func (c profilePinChecker) probeNotRefused(ctx context.Context, pin profilePin, profile *agentv1alpha1.AgentProfile) string {
+	err := c.sendDryRun(ctx, profile, profilePinProbePatch(pin.probe, profile.ResourceVersion))
+	switch profilePinProbeOutcomeOf(err, profile.Name, pin.policy) {
+	case profilePinProbeRefusedByPolicyOutcome:
+		return ""
+	case profilePinProbeAdmittedOutcome:
+		return fmt.Sprintf(profilePinProbeAdmitted, profile.Name)
+	case profilePinProbeRefusedElsewhereOutcome:
+		return fmt.Sprintf(profilePinProbeRefusedAnother, profile.Name, pin.policy)
+	case profilePinProbeConflictOutcome:
+		return fmt.Sprintf(profilePinDryRunStale, profile.Name)
+	}
+	return fmt.Sprintf(profilePinProbeFailed, profile.Name)
 }
 
 // profilePinNotInForce is a reading of a pin not in force, for why.

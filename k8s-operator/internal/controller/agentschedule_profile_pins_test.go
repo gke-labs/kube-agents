@@ -81,6 +81,9 @@ func pinScheduleFixture(t *testing.T, mutate func(*agentv1alpha1.AgentSchedule),
 	if policyFile != "" {
 		pinInstallPolicy(t, f, policyFile)
 	}
+	// The reconciler's writes go to an API server that enforces each pin's
+	// policy once it is installed: the pin probe is refused by it.
+	f.r.Client = pinEnforcingClient(f.c.(client.WithWatch), f.r.APIReader)
 	rec := record.NewFakeRecorder(pinTestEventBuffer)
 	f.r.Recorder = rec
 	return f, rec
