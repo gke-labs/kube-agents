@@ -8356,6 +8356,48 @@ class TargetImageCheckTest(unittest.TestCase):
         self.assertNotIn("e", proc.stdout.splitlines()[3].split("=")[1])
         self.assertEqual(proc.stderr, "")
 
+    def test_target_image_statuses_bounds_effective_curl_timeouts_when_overridden(self):
+        """curl uses last-wins for repeated timeout flags, so a custom
+        IMAGE_CHECK_CONNECT_TIMEOUT / IMAGE_CHECK_REQUEST_TIMEOUT must win as
+        the last --connect-timeout / --max-time seen by curl (not be silently
+        overridden by common.sh's default 10/30)."""
+        curl = (
+            "#!/usr/bin/env bash\n"
+            'all_args="$*"\n'
+            'last_connect=""; last_max=""\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    --connect-timeout) last_connect="$2"; shift 2 ;;\n'
+            '    --max-time) last_max="$2"; shift 2 ;;\n'
+            '    *) shift ;;\n'
+            '  esac\n'
+            'done\n'
+            'if [ "$last_connect" != "7" ] || [ "$last_max" != "19" ]; then exit 28; fi\n'
+            'case "$all_args" in\n'
+            '  *"/token?"*) echo \'{"token":"t"}\' ;;\n'
+            "  *platform-agent/manifests/*) printf 200 ;;\n"
+            "  *) printf 500 ;;\n"
+            "esac\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = create_minimal_tools_bin(tmp)
+            (bin_dir / "curl").write_text(curl)
+            (bin_dir / "curl").chmod(0o755)
+            script = (
+                f'source "{_INSTALLER_COMMON}"\n'
+                f'target_image_statuses "{_REPO_ROOT}" ghcr.io/example/kube-agents 1.2.3 platform-agent\n'
+            )
+            env = get_isolated_test_env(
+                overrides={
+                    "PATH": str(bin_dir),
+                    "IMAGE_CHECK_CONNECT_TIMEOUT": "7",
+                    "IMAGE_CHECK_REQUEST_TIMEOUT": "19",
+                }
+            )
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, cwd=tmp)
+        self.assertEqual(proc.stdout.strip(), "platform-agent present", proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
 
 class InstallerCommonBashWorkerTest(unittest.TestCase):
     """Regression checks on `_InstallerCommonBashWorker`'s env-diff safety."""

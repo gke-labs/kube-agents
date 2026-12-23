@@ -3333,15 +3333,29 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/generate_sop_geography.py --fill \
 # reason in step 2a.
 COPY --chown=hermes:hermes agents/platform/hindsight/ /opt/platform-template/hindsight/
 
-# Copy the Cluster Agent profile TEMPLATE (SOUL, config, skills), scaffolded
-# into per-cluster Hermes profiles at runtime by scripts/cluster_agent_profile.py,
-# plus persona/, copied but not scaffolded.
-COPY --chown=hermes:hermes agents/cluster/ /opt/cluster-template/
+# Copy the Cluster Agent profile TEMPLATE (SOUL, AGENTS, CAPABILITIES, config,
+# skills), scaffolded into per-cluster Hermes profiles at runtime by
+# scripts/cluster_agent_profile.py. Kept to the Hermes template items so
+# agents/cluster/persona/ (shipped in its own persona-cluster image by
+# a2a/Dockerfile.persona-cluster) stays out of this image and its build cache.
+COPY --chown=hermes:hermes agents/cluster/SOUL.md \
+     agents/cluster/AGENTS.md \
+     agents/cluster/CAPABILITIES.md \
+     agents/cluster/config.yaml \
+     /opt/cluster-template/
+COPY --chown=hermes:hermes agents/cluster/skills/ /opt/cluster-template/skills/
 
-# Copy the GKE Support Agent (tse) profile TEMPLATE (SOUL, config, skills),
-# scaffolded into the optional `tse` Hermes profile at runtime when enabled,
-# plus persona/, copied but not scaffolded.
-COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/
+# Copy the GKE Support Agent (tse) profile TEMPLATE (SOUL, AGENTS,
+# CAPABILITIES, config, skills), scaffolded into the optional `tse` Hermes
+# profile at runtime when enabled. Kept to the Hermes template items so
+# agents/tse/persona/ (shipped in its own persona-tse image by
+# a2a/Dockerfile.persona-tse) stays out of this image and its build cache.
+COPY --chown=hermes:hermes agents/tse/SOUL.md \
+     agents/tse/AGENTS.md \
+     agents/tse/CAPABILITIES.md \
+     agents/tse/config.yaml \
+     /opt/tse-template/
+COPY --chown=hermes:hermes agents/tse/skills/ /opt/tse-template/skills/
 
 # Platform config is self-contained (scaffold does not merge again): build it by
 # merging the shared defaults base with the platform overrides and bake it into
@@ -3932,7 +3946,17 @@ ARG ENVOY_CARGO_LOCK_SHA256=5d56bce0f6c04ebf961e2b23405b61920b778a1e1ac5413be2c7
 # the agent image takes them into this image too. The first command only
 # puts the date in the build log.
 ARG DEBIAN_SNAPSHOT
+# The Ubuntu base image carries /usr/bin/pebble, a Go binary that no package
+# owns and that nothing in this image starts. The first commands remove it and
+# its state directory, so a scan of the image's file system reports none of
+# its findings. The base layer keeps the bytes, so the image is no smaller.
+# The build fails if a later base has a package that owns the file, which
+# needs a purge and not a file removal, or if a `pebble` is still on PATH.
 RUN : "Ubuntu packages as the archive has them, layer rebuilt when DEBIAN_SNAPSHOT (${DEBIAN_SNAPSHOT}) moves" && \
+    ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 && \
+    rm -f /usr/bin/pebble && \
+    rm -rf /var/lib/pebble && \
+    ! command -v pebble && \
     sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources && \
     ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources && \
     apt-get update && \
