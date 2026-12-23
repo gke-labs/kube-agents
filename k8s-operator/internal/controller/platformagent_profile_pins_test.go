@@ -512,7 +512,7 @@ func structuralPinCases(t *testing.T, pin profilePin, policyFile string) []pinCa
 		{name: "a dry-run update at a resourceVersion since changed", faults: pinFaults{dryRun: apierrors.NewConflict(schema.GroupResource{Group: agentv1alpha1.GroupVersion.Group, Resource: profilePinAgentProfileResource}, pin.profile, errors.New("the object has been modified"))},
 			why: fmt.Sprintf(profilePinDryRunStale, pin.profile)},
 		{name: "the pin probe admitted", faults: pinFaults{probe: func(string) error { return nil }},
-			why: fmt.Sprintf(profilePinProbeAdmitted, pin.profile)},
+			why: profilePinProbeAdmitted},
 		{name: "the pin probe refused by another policy", faults: pinFaults{probe: func(profile string) error { return pinProbeRefusal(profile, "another-policy") }},
 			why: fmt.Sprintf(profilePinProbeRefusedAnother, pin.profile, pin.policy)},
 		{name: "the pin probe refused by a webhook", faults: pinFaults{probe: func(profile string) error {

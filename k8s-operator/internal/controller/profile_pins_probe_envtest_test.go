@@ -130,7 +130,7 @@ func TestThePinProbeTellsAnEnforcedPolicyEnvtest(t *testing.T) {
 			}
 			checker := profilePinChecker{policies: renderedPolicyReader(t, c.policyFile), profiles: admin}
 			read := checker.read(ctx, pinTestNS, c.pin)
-			if want := fmt.Sprintf(profilePinProbeAdmitted, key.Name); read.inForce() || read.notInForce != want {
+			if want := profilePinProbeAdmitted; read.inForce() || read.notInForce != want {
 				t.Errorf("the pin with its policy not enforced: %+v, want not in force: %q", read, want)
 			}
 		})
@@ -156,7 +156,7 @@ func TestThePinProbeTellsAnEnforcedPolicyEnvtest(t *testing.T) {
 			ctx := context.Background()
 			checker := profilePinChecker{policies: admin, profiles: admin}
 			applyAdmissionPolicyFile(ctx, t, admin, c.policyFile)
-			admitted := fmt.Sprintf(profilePinProbeAdmitted, key.Name)
+			admitted := profilePinProbeAdmitted
 			deadline := time.Now().Add(pinProbeActivation)
 			notInForce := 0
 			for {
@@ -245,4 +245,53 @@ func createNoToolsPolicy(ctx context.Context, t *testing.T, admin client.Client,
 			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
 		},
 	})
+}
+
+// TestAnUnenforcedPinPolicyTellsTheWayOutEnvtest: with both entries'
+// admissionPolicy true, the operator seeing both policies and bindings as the
+// chart renders them, and the API server enforcing neither (as with the
+// ValidatingAdmissionPolicy admission plugin off), both pins read not in
+// force, and the BuiltinSchedules condition gives, for the fleet-audit
+// schedules and for the helper routes alike, the fixed reason that says how
+// to get out of it.
+func TestAnUnenforcedPinPolicyTellsTheWayOutEnvtest(t *testing.T) {
+	pinRepositories(t)
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: pinTestNS}})
+	for _, c := range pinProbeCases() {
+		mustCreate(ctx, t, admin, c.pinned(t))
+	}
+	helpersPolicy, helpersBinding := pinPolicyObjects(t, helpersPinPolicyFile)
+	auditPolicy, auditBinding := pinPolicyObjects(t, fleetAuditPinPolicyFile)
+	policies := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(helpersPolicy, helpersBinding, auditPolicy, auditBinding).Build()
+	r := &PlatformAgentReconciler{Client: admin, APIReader: policies, Scheme: scheme}
+	agent := pinTestAgent(pinRoutes()...)
+
+	routes := r.helpersPinForBroker(ctx, agent)
+	rows, problems := r.rowsWithProfilePins(ctx, agent, pinRows())
+	problems = problems.helpersRoutes(agent, routes)
+	for _, read := range []profilePinRead{routes, r.readProfilePin(ctx, agent, fleetAuditProfilePin)} {
+		if read.inForce() || read.notInForce != profilePinProbeAdmitted {
+			t.Errorf("a pin whose policy the API server doesn't enforce: %+v, want not in force: %q", read, profilePinProbeAdmitted)
+		}
+	}
+	for _, row := range rows {
+		if row.Spec.ProfileRef.Name == fleetAuditProfileName && !row.PinNotInForce {
+			t.Errorf("the row %s on the fleet-audit profile is not held back", row.Name)
+		}
+	}
+	cond := problems.onto(agent, nil)
+	if cond == nil {
+		t.Fatal("no BuiltinSchedules condition")
+	}
+	schedules := fmt.Sprintf(profilePinConditionFormat, fleetAuditProfileName, profilePinProbeAdmitted, fmt.Sprintf(profilePinSuspendedFormat, pinRowFirst+profilePinNameSeparator+pinRowSecond))
+	helperRoutes := fmt.Sprintf(profilePinConditionFormat, helpersProfileName, profilePinProbeAdmitted, profilePinRoutesOff)
+	if cond.Reason != builtinSchedulesReasonProfilePinNotInForce || cond.Message != schedules+profilePinPartSeparator+helperRoutes {
+		t.Errorf("the condition: %s %q, want %s %q", cond.Reason, cond.Message, builtinSchedulesReasonProfilePinNotInForce, schedules+profilePinPartSeparator+helperRoutes)
+	}
 }

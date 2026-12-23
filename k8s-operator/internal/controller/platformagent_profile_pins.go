@@ -247,7 +247,10 @@ const (
 	profilePinDryRunStale        = "the AgentProfile %s changed while the operator checked it"
 	// The pin probe's outcomes other than a refusal by the pin's policy. They
 	// carry no error text: the API server's answer may quote the probe.
-	profilePinProbeAdmitted       = "the API server admits a server-side dry-run of " + profilePinProbeLabel + " on the AgentProfile %s, which the policy refuses, so it does not enforce the policy yet"
+	// profilePinProbeAdmitted is the reason where the API server admits the
+	// probe: what to do about it, which holds as well for the moment after a
+	// new policy is created, before the API server loads it.
+	profilePinProbeAdmitted       = "the API server does not enforce the pin's admission policy: if this persists, enable the ValidatingAdmissionPolicy admission plugin, or set the chart's admissionPolicy.enabled=false"
 	profilePinProbeRefusedAnother = "a server-side dry-run of " + profilePinProbeLabel + " on the AgentProfile %s is refused, but not by the policy %s"
 	profilePinProbeFailed         = "a server-side dry-run of " + profilePinProbeLabel + " on the AgentProfile %s failed"
 	profilePinNotAsRendered       = "the %s %s is not as the chart renders it: %s"
@@ -787,7 +790,7 @@ func (c profilePinChecker) probeNotRefused(ctx context.Context, pin profilePin, 
 	case profilePinProbeRefusedByPolicyOutcome:
 		return "", false
 	case profilePinProbeAdmittedOutcome:
-		return fmt.Sprintf(profilePinProbeAdmitted, profile.Name), false
+		return profilePinProbeAdmitted, false
 	case profilePinProbeRefusedElsewhereOutcome:
 		return fmt.Sprintf(profilePinProbeRefusedAnother, profile.Name, pin.policy), false
 	case profilePinProbeConflictOutcome:
