@@ -299,6 +299,10 @@ DIAGNOSTICS_UNAVAILABLE = "  diagnostics unavailable"
 # idempotent migration; 60s is generous for a board of this size and still well
 # inside a cron slot.
 DIAGNOSTICS_TIMEOUT_SECONDS = 60
+# How long the read-only board connection waits on a busy writer lock, in
+# seconds. Matches sqlite3.connect's implicit 5 s default so behaviour stays
+# unchanged while keeping the limit explicit alongside sibling kanban scripts.
+BOARD_BUSY_TIMEOUT_SECONDS = 5.0
 
 # A run row claiming to be alive that its task does not point at. claim_task
 # writes the INSERT, current_run_id and status='running' in one write_txn, and
@@ -462,9 +466,13 @@ def read_only_connection(db: Path) -> sqlite3.Connection:
     if the last writer checkpointed them away. The database file itself is
     byte-identical across an open (verified by size, sha256 and mtime).
     """
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only = ON")
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=BOARD_BUSY_TIMEOUT_SECONDS)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 

@@ -68,6 +68,7 @@ import proposal_listing
 import providers
 import repo_ref
 import schedule_tool
+import tier_permissions
 import scope_exclude
 import scope_policy
 import scoped_sa_pool
@@ -1181,6 +1182,12 @@ WATCHER_CHUNK_IDLE_TAIL = frozenset({b"", b"\r", b"\r\n"})
 WATCHER_WAIT_READY = "ready"
 WATCHER_WAIT_PEER_CLOSED = "peer_closed"
 WATCHER_WAIT_MAX_ELAPSED = "max_elapsed"
+# Linux reports POLLRDHUP on a TCP socket whose peer sent FIN (entering
+# CLOSE_WAIT) while omitting POLLHUP; platforms without POLLRDHUP use 0 and
+# fall back to POLLIN plus a non-blocking MSG_PEEK EOF check.
+WATCHER_TCP_POLLRDHUP = getattr(select, "POLLRDHUP", 0)
+WATCHER_UPSTREAM_POLL_EVENTS = select.POLLIN | select.POLLHUP | select.POLLERR
+WATCHER_UNIX_CLIENT_POLL_EVENTS = select.POLLHUP | select.POLLERR
 # Forwarded from the caller when it has this shape: client-go negotiates JSON or
 # protobuf with it.
 WATCHER_K8S_ACCEPT_SHAPE = re.compile(r"^[\x20-\x7e]{1,256}\Z")
@@ -2146,6 +2153,9 @@ PROFILE_WRITE_BRANCH_LOG_LENGTH = 256
 # so the two cannot drift apart.
 RULE_EXECUTABLE_ALLOWLIST = "executable.allowlist"
 RULE_CALLER_EXECUTABLE = "caller.executable-role"
+# A profile task's kubectl, refused because its tier has its own permissions,
+# which only kube-proxy can check request by request (tier_permissions; #9367).
+RULE_TIER_PERMISSIONS = tier_permissions.RULE_TIER_PERMISSIONS
 # Appended to the executable refusal (this rule, or executable.allowlist once
 # kubectl leaves the exec route) when the shell sends kubectl. The current sandbox
 # image runs stock kubectl against kube-proxy and never sends it here, so the
@@ -3190,8 +3200,8 @@ DEFAULT_CREDENTIAL_PROXY_CHAT_AUDIENCE = "kubeagents-credential-proxy-chat"
 # 401, "audience not known", rather than with some other role's reach.
 DEFAULT_CREDENTIAL_PROXY_MCP_AUDIENCE = "kubeagents-credential-proxy-mcp"
 
-# The scope publisher's audience (#4119). A Job with no gcloud of its
-# own: it runs five read-only lookups through /v1/exec, and scope_policy holds
+# The scope publisher's audience (#4119). A Job with no Google credential of
+# its own: it runs five read-only lookups through /v1/exec, and scope_policy holds
 # it to them. Bound to its callers both ways, and conferred to nobody when no
 # callers are named, as the mcp audience is.
 DEFAULT_CREDENTIAL_PROXY_SCOPE_AUDIENCE = "kubeagents-credential-proxy-scope"
@@ -3241,6 +3251,20 @@ TEAMS_INBOUND_ROLE_METHOD = "POST"
 # kubectl and gcloud, each call confined to the cluster its task's credential
 # names (task_confinement). Unset means the role is never conferred.
 DEFAULT_CREDENTIAL_PROXY_PROFILE_AUDIENCE = "kubeagents-credential-proxy-profile"
+# Session KV's audience (docs/designs/platform-as-profile-operator-side.md,
+# question 1). Session KV stays in the agent's pod when Hermes leaves it, and
+# sends its two reports with this audience in the place of the chat one. The
+# broker accepts it one release before an operator renders a token for it, so
+# no operator names it to this broker: it is this fixed value, conferred on
+# every serviceaccount broker (build_authenticator). No variable sets it. The
+# operator reserves each variable that names an audience against
+# spec.deployment.env (mergeCredentialProxyEnv), and one that this broker read
+# before an operator reserved it would be a CR's to set. No callers list binds
+# it either, for the same reason, and the watcher audience has none: Session
+# KV runs as the ServiceAccount that also presents the chat and the watcher
+# audiences. A caller that this audience admits is one that the chat audience
+# admits, and the chat role reaches both of this role's routes.
+DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE = "kubeagents-credential-proxy-session-kv"
 
 # The roles a caller can hold, named by which Pod holds them.
 CALLER_ROLE_SHELL = "shell"
@@ -3309,6 +3333,24 @@ LISTING_FILTERED_ROLES = frozenset({CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE})
 # (v1/projects/<project>/..., v3/projects/<project>/...).
 API_RELAY_PROJECT_SEGMENT = 2
 CALLER_ROLE_TEAMS_INBOUND = "teams-inbound"
+# Session KV. Its two reports and nothing else: POST on DIAL_PATH, the autonomy
+# dial's level, and POST on TRACK_RECORD_PATH, the post-merge counts. These are
+# the routes that Session KV calls with its own token (dial_state.report_level,
+# dial_state.report_track_record). Not the chat relays, not the MCP relay, not
+# the Pub/Sub relay, which the chat role reaches for Hermes. One more sender of
+# that token in Session KV is off this list, slack_blocks_post.post (POST on
+# /v1/chat/slack/api): the chat role has that route for the chat relays, and
+# the call runs only with SLACK_RELAY_URL set, which the operator does not
+# render.
+CALLER_ROLE_SESSION_KV = "session-kv"
+# What the session-kv role reaches: these exact paths, by this method
+# (_role_permits).
+SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH})
+SESSION_KV_ROLE_METHOD = "POST"
+# The roles that may send those two reports: the chat role, whose token Session
+# KV sends while the operator renders no token of its own audience, and the
+# session-kv role. ROUTE_ROLES and the two handlers' own checks read this.
+SESSION_KV_REPORT_ROLES = (CALLER_ROLE_CHAT, CALLER_ROLE_SESSION_KV)
 
 # The TokenReview user.extra key under which the API server names the Pod a
 # projected token is bound to.
@@ -3323,9 +3365,10 @@ TOKEN_REVIEW_POD_UID_EXTRA = "authentication.kubernetes.io/pod-uid"
 # compose. Never logged; a verified credential is logged by its jti.
 TASK_CREDENTIAL_HEADER = "X-Kube-Agents-Task-Credential"
 
-# Every role that exists, for the table check below. Note that two of them
-# nest: "chat" is a substring of "a2a-chat". Nothing here may compare roles in
-# a way that cannot tell those two apart.
+# Every role that exists, for the table check below. Note that two pairs of
+# them nest: "chat" is a substring of "a2a-chat", and "session" of
+# "session-kv". Nothing here may compare roles in a way that cannot tell the
+# two of a pair apart.
 CALLER_ROLES = (
     CALLER_ROLE_SHELL,
     CALLER_ROLE_CHAT,
@@ -3338,6 +3381,7 @@ CALLER_ROLES = (
     CALLER_ROLE_A2A_REPORTS,
     CALLER_ROLE_CURATOR,
     CALLER_ROLE_TEAMS_INBOUND,
+    CALLER_ROLE_SESSION_KV,
 )
 
 # The roles whose `/v1/exec` output the broker passes through
@@ -4741,14 +4785,16 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # _dispatch_vcs_post.
     ("/v1/vcs/", (CALLER_ROLE_SHELL, CALLER_ROLE_MCP, CALLER_ROLE_PROFILE, CALLER_ROLE_CURATOR)),
     # The autonomy dial's level (vcs_broker.dial_level), reported from the agent
-    # pod after an install admin's pick. The chat role alone: the agent pod holds
+    # pod after an install admin's pick. The chat role: the agent pod holds
     # that token and the sandbox the model drives does not, so no command the
-    # model runs can move the dial, in either direction.
-    (DIAL_PATH, (CALLER_ROLE_CHAT,)),
+    # model runs can move the dial, in either direction. And the session-kv
+    # role, Session KV's own (SESSION_KV_REPORT_ROLES); _role_permits holds
+    # that role to POST on the exact path, which this prefix cannot say.
+    (DIAL_PATH, SESSION_KV_REPORT_ROLES),
     # Post-merge clean-merge/revert counts per (repo, kind), reported from the
     # agent pod's Session KV server so the broker stamps fix PR bodies
-    # deterministically without trusting model self-report.
-    (TRACK_RECORD_PATH, (CALLER_ROLE_CHAT,)),
+    # deterministically without trusting model self-report. The same two roles.
+    (TRACK_RECORD_PATH, SESSION_KV_REPORT_ROLES),
 )
 
 # The failure kind a 5xx on a route family counts under, keyed by the family
@@ -5252,15 +5298,18 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # on a project repository the planner-only gate (project_read_refusal) still
 # decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
 # its flip is prepared, in its own pull request a release before the flip.
-# Today it lists the compliance audit and the security-patch audit, keyed
-# on its Hermes job's name (security-patch-orchestrator), which its built-in
-# row will carry once a later release adds it, a release before that audit's
-# flip. No canary is listed: neither
-# compliance-audit-canary nor the security-patch audit's planned canary
-# (security-patch-orchestrator-canary, not yet a row), so a canary run's
-# report credential keeps the audit-report routes alone.
+# Today it lists the compliance audit, the AI security audit, the fleet-wide
+# cost analysis and the security-patch audit, each keyed on its Hermes job's
+# name (the operator's gate row, hermesCronGates), which its built-in row will
+# carry once a later release adds it, a release before that audit's flip. No canary is
+# listed: not compliance-audit-canary, not ai-security-audit-canary, and not
+# the security-patch audit's planned canary (security-patch-orchestrator-canary,
+# not yet a row), so a canary run's report credential keeps the audit-report
+# routes alone.
 REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
+    "ai-security-audit": "fleet-audit",
+    "fleet-wide-cost-analysis": "fleet-audit",
     "security-patch-orchestrator": "fleet-audit",
 })
 
@@ -11263,6 +11312,19 @@ def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
                     PROFILE_AUDIENCE_ENV,
                     PROFILE_IDENTITIES_ENV,
                 )
+        # Session KV's audience: the fixed value, read from no variable (see
+        # DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE). Last, so each audience
+        # that the operator renders keeps its role on a collision, and this
+        # role is the one that is not conferred.
+        if DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE in audience_roles:
+            LOGGER.warning(
+                "the %s audience equals Session KV's audience %s; the session-kv role needs an "
+                "audience of its own, so it is not conferred",
+                audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE],
+                DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE,
+            )
+        else:
+            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV
     else:
         # No split: one audience, which would confer no role, and a principal
         # with no role reaches every route. That is NullAuthenticator's
@@ -16977,11 +17039,20 @@ def _wait_for_watch_read(
     if client_fd < 0:
         return WATCHER_WAIT_PEER_CLOSED
     poller = select.poll()
-    poller.register(upstream_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-    # Watch only hang-up / error on the downstream socket, never EOF (POLLIN):
-    # a peer that shut only its writing half (SHUT_WR) after sending GET is
-    # still reading the watch stream (see CALLER_GONE_EVENTS / _caller_has_gone).
-    poller.register(client_fd, select.POLLHUP | select.POLLERR)
+    poller.register(upstream_fd, WATCHER_UPSTREAM_POLL_EVENTS)
+    is_unix_client = getattr(client_sock, "family", None) == getattr(socket, "AF_UNIX", -1)
+    tcp_gone_events = CALLER_GONE_EVENTS | WATCHER_TCP_POLLRDHUP
+    tcp_no_read_events = WATCHER_UNIX_CLIENT_POLL_EVENTS | WATCHER_TCP_POLLRDHUP
+    if is_unix_client:
+        # On Unix domain sockets (Envoy-fronted topology), POLLHUP distinguishes
+        # close() from a half-closed (SHUT_WR) peer still reading the stream.
+        poller.register(client_fd, WATCHER_UNIX_CLIENT_POLL_EVENTS)
+    else:
+        # On TCP sockets, a peer close() sends TCP FIN (CLOSE_WAIT), which
+        # delivers POLLIN | POLLRDHUP on Linux (and POLLIN on BSD/macOS) without
+        # POLLHUP. Watch POLLRDHUP and verify POLLIN via non-blocking MSG_PEEK.
+        tcp_client_events = tcp_no_read_events | select.POLLIN
+        poller.register(client_fd, tcp_client_events)
     poll_timeout_ms = max(1, int(WATCHER_WATCH_POLL_INTERVAL_S * MILLISECONDS_PER_SECOND))
     while True:
         now = time.monotonic()
@@ -16997,8 +17068,32 @@ def _wait_for_watch_read(
         wait_ms = max(1, min(poll_timeout_ms, int(remaining_s * MILLISECONDS_PER_SECOND)))
         ready = dict(poller.poll(wait_ms))
         client_events = ready.get(client_fd, 0)
-        if client_events & CALLER_GONE_EVENTS:
-            return WATCHER_WAIT_PEER_CLOSED
+        if client_events:
+            if is_unix_client:
+                if client_events & CALLER_GONE_EVENTS:
+                    return WATCHER_WAIT_PEER_CLOSED
+            else:
+                if client_events & tcp_gone_events:
+                    return WATCHER_WAIT_PEER_CLOSED
+                if client_events & select.POLLIN:
+                    prev_timeout = client_sock.gettimeout()
+                    try:
+                        client_sock.setblocking(False)
+                        peeked = client_sock.recv(1, socket.MSG_PEEK)
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError:
+                        return WATCHER_WAIT_PEER_CLOSED
+                    else:
+                        if not peeked:
+                            return WATCHER_WAIT_PEER_CLOSED
+                        # Unexpected unread client bytes (e.g. pipelined data):
+                        # drop POLLIN so MSG_PEEK does not busy-spin, while
+                        # keeping POLLRDHUP / POLLHUP / POLLERR active.
+                        poller.modify(client_fd, tcp_no_read_events)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            client_sock.settimeout(prev_timeout)
         if ready.get(upstream_fd, 0):
             return WATCHER_WAIT_READY
 
@@ -22972,6 +23067,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # The executor's own reader in `main`, so a profile task's target and the
     # kubeconfig paths judge one copy of spec.scope.exclude.clusters.
     exclusions: scope_exclude.Exclusions = scope_exclude.Exclusions()
+    # The tier permissions file, installed by main from the environment; the
+    # default reads none and narrows no tier (tier_permissions).
+    tier_permissions: tier_permissions.TierPermissions = tier_permissions.TierPermissions("")
     # The profile role's, the same way (profile_slot_limit_from_env).
     profile_slots: "SessionSlots | None" = None
     # The resource watermark gate, installed by serve() beside the executor;
@@ -23365,6 +23463,26 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # alone" or "this path and nothing under it", so this does.
             LOGGER.warning(
                 "refused the Teams inbound receiver a route that is not its intake or its socket connect method=%s path=%s",
+                self.command,
+                _sanitize_for_logging(self.path),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "error": "this route is not available to this caller",
+                    "code": "CALLER_ROLE_FORBIDDEN",
+                },
+            )
+            return False
+        if principal.role == CALLER_ROLE_SESSION_KV and (
+            self.command != SESSION_KV_ROLE_METHOD or self.path not in SESSION_KV_ROLE_ROUTES
+        ):
+            # Session KV reaches its two report routes by one method. As for
+            # the receiver above, ROUTE_ROLES cannot say "POST alone" or "this
+            # path and nothing under it"; and a path that the table does not
+            # name is open to every role, which this role is not given.
+            LOGGER.warning(
+                "refused Session KV a route that is not one of its two reports method=%s path=%s",
                 self.command,
                 _sanitize_for_logging(self.path),
             )
@@ -24968,6 +25086,30 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        # A profile task whose tier has its own permissions runs no kubectl here:
+        # only kube-proxy can hold its requests to them (tier_permissions). The
+        # worker's routed kubectl never reaches this route.
+        if principal.role == CALLER_ROLE_PROFILE and argv[0] == "kubectl":
+            tier_decision = self.tier_permissions.decide(principal.task.tier if principal.task is not None else None)
+            if tier_decision.refused:
+                LOGGER.warning(
+                    "command blocked request_id=%s rule=%s principal=%s",
+                    request_id,
+                    RULE_TIER_PERMISSIONS,
+                    principal_label,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=RULE_TIER_PERMISSIONS),
+                )
+                count(TOOL_STATUS_BLOCKED)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": "blocked",
+                        "code": "SECURITY_POLICY_BLOCKED",
+                        "rule": RULE_TIER_PERMISSIONS,
+                        "message": tier_decision.message,
+                    },
+                )
+                return
         refused_flag = session_kubectl_flag_refusal(principal.role, argv)
         if refused_flag is not None:
             # A profile caller's write the flag rule refused is refused outright:
@@ -27541,18 +27683,22 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         `KUBEAGENTS_DIAL` not `on` the dial is no source and nothing is stored
         (409 DIAL_OFF), so a stale report cannot outlive the switch.
 
-        The chat role, named: ROUTE_ROLES admits a principal with no role
-        everywhere behind the NullAuthenticator on a private socket, and there
-        the sandbox's call would carry no role either. A dial the model could
-        move is no dial, so that caller is refused here.
+        The chat role and the session-kv role, named (SESSION_KV_REPORT_ROLES):
+        ROUTE_ROLES admits a principal with no role everywhere behind the
+        NullAuthenticator on a private socket, and there the sandbox's call
+        would carry no role either. A dial the model could move is no dial, so
+        that caller is refused here.
         """
-        if getattr(principal, "role", "") != CALLER_ROLE_CHAT:
+        if getattr(principal, "role", "") not in SESSION_KV_REPORT_ROLES:
             LOGGER.warning(
                 "refused a dial report from role=%s", _sanitize_for_logging(getattr(principal, "role", "") or "none")
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
-                {"error": "only the agent pod's chat role may report the dial", "code": "CALLER_ROLE_FORBIDDEN"},
+                {
+                    "error": "only the agent pod's chat role or Session KV's role may report the dial",
+                    "code": "CALLER_ROLE_FORBIDDEN",
+                },
             )
             return
         try:
@@ -27583,17 +27729,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _handle_track_record_post(self, principal: Principal | None) -> None:
         """`POST /v1/track-record` — the agent pod reports per-(repo, kind) clean-merge counts.
 
-        Restricted to `CALLER_ROLE_CHAT`, matching `_handle_dial_post`, so no
-        command in the sandbox can fabricate a fix PR's track record.
+        Restricted to `SESSION_KV_REPORT_ROLES`, matching `_handle_dial_post`,
+        so no command in the sandbox can fabricate a fix PR's track record.
         """
-        if getattr(principal, "role", "") != CALLER_ROLE_CHAT:
+        if getattr(principal, "role", "") not in SESSION_KV_REPORT_ROLES:
             LOGGER.warning(
                 "refused a track-record report from role=%s",
                 _sanitize_for_logging(getattr(principal, "role", "") or "none"),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
-                {"error": "only the agent pod's chat role may report the track record", "code": "CALLER_ROLE_FORBIDDEN"},
+                {
+                    "error": "only the agent pod's chat role or Session KV's role may report the track record",
+                    "code": "CALLER_ROLE_FORBIDDEN",
+                },
             )
             return
         try:
@@ -29677,6 +29826,7 @@ def serve(args: argparse.Namespace) -> None:
     executor.bootstrap(os.getenv("CREDENTIAL_PROXY_BOOTSTRAP_COMMAND", ""))
     CredentialProxyHandler.executor = executor
     CredentialProxyHandler.exclusions = executor.exclusions
+    CredentialProxyHandler.tier_permissions = tier_permissions.TierPermissions.from_env()
     CredentialProxyHandler.session_slots = SessionSlots(session_slot_limit_from_env())
     CredentialProxyHandler.profile_slots = SessionSlots(
         profile_slot_limit_from_env(executor.class_cap(CLASS_BACKGROUND)),

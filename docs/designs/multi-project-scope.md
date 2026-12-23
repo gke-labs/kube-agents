@@ -389,7 +389,7 @@ takes effect at the next pod start and the next reconcile tick, whichever is lat
 
 The A2A gateway also needs the membership, to check a delegated task's
 target cluster before it mints a grant, and it cannot read this volume. The design adds a
-separate publisher for it. `scope_publisher.py` ships in the agent image: it runs the reconcile's
+separate publisher for it. `scope_publisher.py` runs from the broker image: it runs the reconcile's
 own lookups, exclusion rules and cap with a runner that sends each gcloud command to the
 credential broker, probes each container and selector member with `container clusters list`, and
 merge-patches the result into the `<name>-resolved-scope` ConfigMap as one compact JSON document.

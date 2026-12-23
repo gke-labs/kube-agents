@@ -245,6 +245,11 @@ COPY --chmod=0644 agents/platform/scripts/vcs_client.py \
 # adds), and, from collect.py on, the compliance collector's (below); the RUN
 # below fails the build if one no longer imports from here alone,
 # and tests/test_worker_fleet_audit_scripts.py runs that finish on a document.
+# upgrade_readiness_brief_queue.py and findings_queue.py are the weekly
+# brief's queue read (#10246), for the brief's turn on fleet-audit to run
+# first once its built-in row lands; it reads through credential_proxy_client's
+# findings read routes, a read the broker decides by the run's profile and
+# built-in stream.
 # Every worker carries them; they act only with the task's own confined
 # credential, so a cluster or tse worker gains nothing it couldn't already do.
 # They're under lib.ScriptRoot (/opt/kube-agents/scripts/), the one root a
@@ -275,6 +280,8 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/skills/fleet-audit/scripts/fleet_drift.py \
      agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
      agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
+     agents/platform/scripts/upgrade_readiness_brief_queue.py \
+     agents/platform/scripts/findings_queue.py \
      /opt/kube-agents/scripts/fleet-audit/
 # The helpers profile's scripts (#5622), each a Hermes job's port that a
 # built-in schedule runs as a script-run task: exec'd by path, so the entry
@@ -289,6 +296,17 @@ COPY --chmod=0755 agents/platform/scripts/feedback_prompt_row.py /opt/kube-agent
 # fleet-audit report_status.py, audit_report.py, gitops_workspace.py and
 # repo_ref.py above, from that directory.
 COPY --chmod=0755 agents/platform/scripts/memory_dream_row.py /opt/kube-agents/scripts/helpers/
+# Each entry's copy names its interpreter by absolute path, isolated, as every
+# helper script entry in this image does (#9877, sa_role_watch.py below says
+# why); tests/test_worker_script_interpreters.py holds every executable
+# script under the script root to it.
+RUN cd /opt/kube-agents/scripts/helpers \
+    && for entry in feedback_prompt_row.py memory_dream_row.py; do \
+         sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' "$entry" \
+         && test "$(head -n 1 "$entry")" = '#!/usr/bin/python3 -sE' \
+         && test "$(stat -c '%U %a' "$entry")" = 'root 755' \
+         || exit 1; \
+       done
 # The commands (collectors, and the fleet-audit seal) whose record a delegated child's worker returns as the
 # command printed it, not as its model retyped it (#5620,
 # a2a/worker-adapter/verbatimresult.go): read once at the worker's start, under
@@ -328,7 +346,7 @@ COPY agents/platform/skills/fleet-upgrade-verification/scripts/readiness_rules/ 
 # deploy/docker/test_script_root_ownership.py can't vouch for.
 RUN chmod -R u=rwX,go=rX /opt/kube-agents/fleet-upgrade-verification
 RUN cd /opt/kube-agents/scripts/fleet-audit \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, declared_intent_search, audit_report, collect; assert collect._upgrade_readiness() is not None" \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, declared_intent_search, audit_report, collect, upgrade_readiness_brief_queue; assert collect._upgrade_readiness() is not None" \
     && PYTHONDONTWRITEBYTECODE=1 python3 audit_report.py finish --help | grep -q -- --dry-run \
     && PYTHONDONTWRITEBYTECODE=1 python3 collect.py --help | grep -q -- compliance-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
@@ -342,7 +360,9 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
 # Run as a script task it prints [SILENT] when it has nothing to say, and
 # KA_PARAM_DRY_RUN makes a run change nothing. tests/test_worker_findings_nudge_script.py holds this list to
 # the script's import closure; the RUN fails the build if one no longer
-# imports from here alone.
+# imports from here alone. The image's copy names its interpreter by absolute
+# path, as the helpers' sa_role_watch.py does below (#9877, which says why).
+# The source keeps its env line for the platform agent's Hermes job.
 RUN mkdir -p /opt/kube-agents/scripts/findings-nudge
 COPY --chmod=0755 agents/platform/scripts/findings_nudge.py /opt/kube-agents/scripts/findings-nudge/
 COPY --chmod=0644 agents/platform/scripts/findings_nudge_card.py \
@@ -355,7 +375,9 @@ COPY --chmod=0644 agents/platform/scripts/findings_nudge_card.py \
      agents/platform/scripts/slack_status.py \
      /opt/kube-agents/scripts/findings-nudge/
 RUN cd /opt/kube-agents/scripts/findings-nudge \
-    && test -x findings_nudge.py \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' findings_nudge.py \
+    && test "$(head -n 1 findings_nudge.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' findings_nudge.py)" = 'root 755' \
     && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = ['.']; import findings_nudge" \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/findings-nudge && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = [\".\"]; import findings_nudge"'
 # A helper script's client for its delegate socket
@@ -379,11 +401,15 @@ RUN su node -s /bin/sh -c 'cd / && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "impo
 # pins the helpers profile's entry to this path. Root-owned and not
 # worker-writable, as script mode requires;
 # tests/test_worker_helper_scripts.py holds the lists to their sources.
-# The image's copy names its interpreter by absolute path, not through env:
-# the worker execs the script with its own PATH, which an AgentProfile's
-# spec.tools puts tools images' bin/ directories ahead of, so `env python3`
-# would run the first python3 there. The source keeps its env line for the
-# platform agent's cron. The directory is made above, for feedback-prompt's copies.
+# The image's copy names its interpreter by absolute path, isolated (-sE), not
+# through env: the worker execs the script with its own PATH and environment,
+# and `env python3` would run whichever python3 that PATH finds first, with the
+# environment's PYTHON* settings and the user's site directory. Today the
+# profile pod's PATH is the image's own directories, with any spec.tools bin/
+# directories after them (profileWorkerImagePath in
+# k8s-operator/internal/controller/agentprofile_pool.go), so it finds
+# /usr/bin/python3; the absolute line keeps that from depending on PATH. The
+# source keeps its env line for the platform agent's cron. The directory is made above, for feedback-prompt's copies.
 COPY --chmod=0755 agents/platform/scripts/sa_role_watch.py /opt/kube-agents/scripts/helpers/sa_role_watch.py
 COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/report_status.py \
      agents/platform/scripts/credential_proxy_client.py \

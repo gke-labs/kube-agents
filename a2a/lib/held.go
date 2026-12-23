@@ -379,6 +379,9 @@ func (h *heldState) bind(ctx context.Context, js jetstream.JetStream, cfg Subscr
 // submissions, a pause, a priority pin, pull limits, or memory storage. Each
 // of these refuses the bind. MaxWaiting isn't checked: the server fills its
 // own default in, so a stored value can't tell an edit from that default.
+// Keep this declaration byte-identical to the copy in
+// k8s-operator/internal/controller/agentprofile_durables.go;
+// tests/test_held_config_tampered_parity.py enforces parity.
 func heldConfigTampered(cc jetstream.ConsumerConfig) string {
 	switch {
 	case cc.DeliverSubject != "":
