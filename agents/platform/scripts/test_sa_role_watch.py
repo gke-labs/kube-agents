@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -1177,8 +1176,9 @@ class BrokerReadsAnswerFromTheRoutes(unittest.TestCase):
 class StallingBroker:
     """A broker on 127.0.0.1 that answers the paths in ``answers`` with their
     JSON and, for any other path, accepts the request and never answers. Each
-    held connection lets go at close() or after HOLD_SECONDS, so a regression
-    fails its test on time instead of hanging the suite."""
+    held connection is closed at close() or after HOLD_SECONDS, so a read with
+    no bound ends in a closed connection, which the tests tell apart from a
+    timeout by its message, instead of hanging the suite."""
 
     HOLD_SECONDS = 10
 
@@ -1201,8 +1201,10 @@ class StallingBroker:
                 body = json.dumps(broker.answers[path]).encode()
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
 
-        socketserver.ThreadingTCPServer.daemon_threads = True
-        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -1255,19 +1257,15 @@ class ABrokerThatStopsAnsweringFailsTheRead(unittest.TestCase):
             (["gcloud", "projects", "get-iam-policy", MANAGEMENT, "--format=json"], self.client.SA_ROLE_WATCH_IAM_POLICY_ROUTE),
         ):
             with self.subTest(route=route):
-                started = time.monotonic()
                 with self.assertRaises(RuntimeError) as raised:
                     reads(argv, timeout=STALL_TIMEOUT)
-                self.assertLess(time.monotonic() - started, 3)
                 self.assertEqual(f"the broker did not answer {route} within {STALL_TIMEOUT:g}s", str(raised.exception))
                 self.assertNotIn(MANAGEMENT, str(raised.exception))
 
     def test_a_stalled_broker_is_a_failed_check_not_a_quiet_one(self):
         state = sa_role_watch.empty_state()
         with patch.multiple(sa_role_watch, KUBECTL_TIMEOUT_SECONDS=STALL_TIMEOUT, POLICY_TIMEOUT_SECONDS=STALL_TIMEOUT):
-            started = time.monotonic()
             lines = sa_role_watch.evaluate(state, read=sa_role_watch.BrokerReads(self.broker().url), management=MANAGEMENT, ns=NAMESPACE, fleet_scope=False)
-        self.assertLess(time.monotonic() - started, 3)
         self.assertEqual(1, len(lines))
         self.assertTrue(lines[0].startswith(sa_role_watch.CHECK_FAILED_PREFIX), lines)
         self.assertIn("did not answer", lines[0])
@@ -1298,7 +1296,11 @@ class AStalledBrokerInScriptMode(ScriptMode):
         for target, name, value in (
             (client, "authorization_headers", lambda: {}),
             (client, "task_credential_headers", lambda path: {}),
-            (sa_role_watch, "KUBECTL_TIMEOUT_SECONDS", STALL_TIMEOUT),
+            # The reads a test answers get a bound only a hang reaches; the
+            # policy read, which a test may stall, gets the short one. A
+            # stalled first read is bounded by the kubectl budget, so that
+            # test shortens it itself.
+            (sa_role_watch, "KUBECTL_TIMEOUT_SECONDS", 30),
             (sa_role_watch, "POLICY_TIMEOUT_SECONDS", STALL_TIMEOUT),
         ):
             patcher = patch.object(target, name, value)
@@ -1309,13 +1311,11 @@ class AStalledBrokerInScriptMode(ScriptMode):
         broker = StallingBroker(answers)
         self.addCleanup(broker.close)
         with patch.object(sa_role_watch, "BrokerReads", lambda url: REAL_BROKER_READS(broker.url)):
-            started = time.monotonic()
-            result = self.run_once()
-        self.assertLess(time.monotonic() - started, 5)
-        return result
+            return self.run_once()
 
     def test_a_stalled_first_read_is_said_and_recorded_as_failed(self):
-        code, out, _ = self.run_against({})
+        with patch.object(sa_role_watch, "KUBECTL_TIMEOUT_SECONDS", STALL_TIMEOUT):
+            code, out, _ = self.run_against({})
         self.assertEqual(0, code)
         self.assertIn(sa_role_watch.CHECK_FAILED_PREFIX, out)
         self.assertIn("did not answer", out)
@@ -1332,6 +1332,8 @@ class AStalledBrokerInScriptMode(ScriptMode):
         envelope = json.loads(self.store.latest)
         self.assertEqual("failed", envelope["outcome"])
         self.assertIn("management project", envelope["failure"]["detail"])
+        record = json.loads(self.store.records["state-" + self.task])
+        self.assertIn("did not answer", record["project_errors"][MANAGEMENT])
 
 
 if __name__ == "__main__":

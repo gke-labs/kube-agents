@@ -712,9 +712,10 @@ def open_broker_request(request: urllib.request.Request, *, read_timeout: float 
     Without `read_timeout` nothing bounds the exchange once connected
     (`BrokerConnection`), which is what the exec shim needs. With it, each
     read after the connect waits at most that many seconds, and a broker that
-    stops answering raises a timeout (`URLError` whose reason is a
-    `TimeoutError` while waiting for the status line, a bare `TimeoutError`
-    from the body). Not positive or not finite is refused before any connect.
+    stops answering raises `TimeoutError` (`socket.timeout`), whether it stops
+    before the status line or in the body; urllib wraps only a timeout while
+    sending the request, as `URLError` with the `TimeoutError` as its reason.
+    Not positive or not finite is refused before any connect.
     """
     if read_timeout is None:
         return _BROKER_OPENER.open(request)
@@ -2978,7 +2979,8 @@ class BrokerDisconnected(RuntimeError):
     Distinct from `urllib.error.URLError`, which `urllib` raises for a send
     that never landed. Only `h.request(...)` is wrapped in it; `getresponse()`
     and the body read after it are not, and `BrokerConnection.connect` clears
-    the socket timeout once connected — so a broker evicted or rolled
+    the socket timeout once connected (unless the caller passed
+    `read_timeout`, which the exec path never does) — so a broker evicted or rolled
     mid-request raises `http.client.RemoteDisconnected`, `IncompleteRead` or a
     bare `ConnectionResetError` out of the read, none of them a `URLError`.
 

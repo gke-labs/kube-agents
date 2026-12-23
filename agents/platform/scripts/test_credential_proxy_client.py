@@ -21,7 +21,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -3429,11 +3428,11 @@ class TestReadTimeout(unittest.TestCase):
         return "http://127.0.0.1:%d/x" % listener.getsockname()[1]
 
     def test_a_broker_that_never_answers_times_out_within_the_read_timeout(self):
+        # The server holds the request for 10s and then closes, so without the
+        # bound the read ends in a closed connection, not a timeout.
         url = self.serve()
-        started = time.monotonic()
         with self.assertRaises(OSError) as raised:
             credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=0.3).read()
-        self.assertLess(time.monotonic() - started, 3)
         exc = raised.exception
         self.assertTrue(
             isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError),
@@ -3441,9 +3440,12 @@ class TestReadTimeout(unittest.TestCase):
         )
 
     def test_the_timeout_bounds_each_wait_not_the_whole_exchange(self):
-        # Status line at 0.2s, body 0.2s later: 0.4s in all under a 0.3s bound.
-        url = self.serve(reply_after=0.2, body_after=0.2)
-        with credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=0.3) as response:
+        # Serial: only time can show a bound per wait rather than per exchange.
+        # Status line after 3s, body 3s later: 6s in all under a 5s bound,
+        # which a bound on the whole exchange would fail, with 2s of margin
+        # on each wait for a loaded runner.
+        url = self.serve(reply_after=3, body_after=3)
+        with credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=5) as response:
             self.assertEqual(b"{}", response.read())
 
     def test_without_a_read_timeout_the_connected_socket_has_none(self):
@@ -3459,9 +3461,9 @@ class TestReadTimeout(unittest.TestCase):
         with patch.object(credential_proxy_client.BrokerConnection, "connect", connect):
             with credential_proxy_client.open_broker_request(urllib.request.Request(url)) as response:
                 response.read()
-            with credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=0.3) as response:
+            with credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=5.0) as response:
                 response.read()
-        self.assertEqual([None, 0.3], observed)
+        self.assertEqual([None, 5.0], observed)
 
     def test_the_connect_keeps_its_own_bound_with_a_read_timeout(self):
         connection = credential_proxy_client.BrokerConnection("broker", 8765, read_timeout=0.3)
@@ -3481,6 +3483,35 @@ class TestReadTimeout(unittest.TestCase):
             (credential_proxy_client.BROKER_CONNECT_TIMEOUT_SECONDS, 0.3),
             (observed["during_connect"], observed["after_connect"]),
         )
+
+    def test_the_bounded_opener_does_not_follow_a_redirect_either(self):
+        # The per-call opener carries the same _NoRedirect as _BROKER_OPENER:
+        # a 302 would otherwise re-send the broker bearer to the Location.
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        followed = threading.Event()
+
+        def run():
+            for _ in range(2):
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    request = conn.recv(65536)
+                    if b"/elsewhere" in request:
+                        followed.set()
+                    conn.sendall(
+                        b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+
+        threading.Thread(target=run, daemon=True).start()
+        url = "http://127.0.0.1:%d/x" % listener.getsockname()[1]
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=5.0)
+        raised.exception.close()
+        self.assertEqual(302, raised.exception.code)
+        self.assertFalse(followed.is_set(), "the redirect was followed")
 
     def test_a_read_timeout_that_bounds_nothing_is_refused_before_any_connect(self):
         with patch.object(credential_proxy_client.BrokerConnection, "connect", side_effect=AssertionError("connected")):
