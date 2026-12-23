@@ -445,11 +445,12 @@ func TestScheduleCapRefusal_NamesTheLimit(t *testing.T) {
 // it answers an ask with ScheduleCodeOK. Each attempt uses a unique reply
 // subject so a delayed answer from an earlier probe cannot satisfy a later
 // attempt while that earlier probe's slot is still held.
-func waitForScheduleAskReady(t *testing.T, nc *nats.Conn, pod string, ask []byte) lib.ScheduleAnswer {
+func waitForScheduleAskReady(t *testing.T, nc *nats.Conn, pod string, ask []byte) {
 	t.Helper()
-	var ans lib.ScheduleAnswer
+	var lastAns lib.ScheduleAnswer
+	var lastErr error
 	attempt := 0
-	waitFor(t, "the gateway's schedule ask subscription", func() bool {
+	if !pollUntil(func() bool {
 		attempt++
 		reply := lib.ScheduleReplySubject(fmt.Sprintf("ready-%d", attempt))
 		sub, err := nc.SubscribeSync(reply)
@@ -458,15 +459,24 @@ func waitForScheduleAskReady(t *testing.T, nc *nats.Conn, pod string, ask []byte
 		}
 		defer func() { _ = sub.Unsubscribe() }()
 		if err := nc.PublishRequest(lib.ScheduleAskSubject(pod), reply, ask); err != nil {
+			lastErr = err
 			return false
 		}
 		m, err := sub.NextMsg(scheduleProbeTimeout)
 		if err != nil {
+			lastErr = err
 			return false
 		}
-		return json.Unmarshal(m.Data, &ans) == nil && ans.Code == lib.ScheduleCodeOK
-	})
-	return ans
+		var ans lib.ScheduleAnswer
+		if err := json.Unmarshal(m.Data, &ans); err != nil {
+			lastErr = err
+			return false
+		}
+		lastAns, lastErr = ans, nil
+		return ans.Code == lib.ScheduleCodeOK
+	}) {
+		t.Fatalf("timed out waiting for the gateway's schedule ask subscription (attempts=%d, last answer=%+v, last err=%v)", attempt, lastAns, lastErr)
+	}
 }
 
 // The gateway answers an ask only on a reply subject in the schedule reply
@@ -494,9 +504,7 @@ func TestScheduleAsk_AnsweredOnAScheduleReplySubjectAlone(t *testing.T) {
 		}
 		_ = sub.Unsubscribe()
 	}
-	if ans := waitForScheduleAskReady(t, nc, r.pod, ask); ans.Code != lib.ScheduleCodeOK {
-		t.Fatalf("own reply subject answered %+v", ans)
-	}
+	waitForScheduleAskReady(t, nc, r.pod, ask)
 }
 
 // An ask from a pod whose last ask is still being handled is answered at
@@ -555,6 +563,51 @@ func TestScheduleAsk_ASecondAskWhileTheFirstIsInHandIsAnsweredNotDropped(t *test
 	if err := json.Unmarshal(m.Data, &ans); err != nil || ans.Code != lib.ScheduleCodeOK {
 		t.Fatalf("first ask = %+v (%v), want ok", ans, err)
 	}
+}
+
+// respondScheduleAsk releases the pod's in-flight slot before invoking respond,
+// and its deferred fallback does not release a second time or steal a slot
+// re-acquired while respond is running.
+func TestScheduleAsk_SlotIsReleasedBeforeRespondPublishes(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startScheduleRig(t, "discord:g1/t-sched-release", "chat-otter-0219", schedule("mine", &mine, false))
+	ask, err := json.Marshal(lib.ScheduleAsk{Credential: r.token, Action: "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inFlight := newSessionCredentialAsks(1)
+	if !inFlight.take(r.pod) {
+		t.Fatal("initial slot acquisition failed")
+	}
+
+	responded := false
+	r.g.respondScheduleAsk(context.Background(), inFlight, r.pod, ask, func(data []byte) error {
+		responded = true
+		var ans lib.ScheduleAnswer
+		if err := json.Unmarshal(data, &ans); err != nil || ans.Code != lib.ScheduleCodeOK {
+			t.Fatalf("respond payload = %+v (%v), want ok", ans, err)
+		}
+		// Simulate a second ask arriving as soon as respond publishes: the slot
+		// must already be free here. Keep it held across return to verify defer
+		// release() does not steal it.
+		if !inFlight.take(r.pod) {
+			t.Fatal("slot was still held when respond ran")
+		}
+		return nil
+	})
+	if !responded {
+		t.Fatal("respond callback was not called")
+	}
+	if inFlight.take(r.pod) {
+		t.Fatal("defer release() stole the slot re-acquired during respond")
+	}
+	inFlight.release(r.pod)
+	if !inFlight.take(r.pod) {
+		t.Fatal("slot was not reusable after releasing the re-acquired slot")
+	}
+	inFlight.release(r.pod)
 }
 
 // Sequential asks from the same pod sent immediately after reading each reply
