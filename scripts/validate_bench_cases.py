@@ -369,6 +369,11 @@ KNOWN_UNREGISTERED = {
     "obtainability-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
+    # The report-only live finish's cases (#11071). They fire a live built-in
+    # fleet-audit row, which none ships yet: each audit's flip pull request
+    # adds its row, points `schedule` at it and gets both green first.
+    "fleet-audit-live-row-report-only-finish-posts-the-report": "no live fleet-audit row ships until a flip",
+    "fleet-audit-live-row-report-only-finish-is-quiet-when-clean": "no live fleet-audit row ships until a flip",
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
@@ -1058,6 +1063,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, schedule-status-reading: the fired run's delivery. The
+    # `expect` the verifier's model requires (`posted` or `silent`) is the
+    # assertion.
+    "schedule_report_delivered": ("expect",),
     # This repository, agent-pod-reading: the project review's checks (#8281).
     # `candidates` (required, `sourced` or `none`) is the digest check's
     # assertion. The silence check has no field: "the second run wrote no
