@@ -3752,11 +3752,11 @@ echo "${EVAL_FRONT_DOOR}" >"${DEPLOY_ARTIFACT_DIR}/front-door.txt" 2>/dev/null |
 
 # verify_front_door checks the route the install resolved against the one the
 # switch asked for (#6942), so the record says which front door the run
-# graded rather than which it asked for. Today the operator's route is the
-# spec's (resolveA2ADefaultRoute), so a mismatch means the chart or the CR
-# lost the setting; once the operator's route can fall back from an explicit
-# `session` (the session cap's guards in #6487), it also catches a run that
-# asked for session and would grade platform. It reads the
+# graded rather than which it asked for. A mismatch means the chart or the CR
+# lost the setting, or the operator held an explicit `session` on platform
+# (resolveA2ADefaultRoute: the session cap's guards, #6487, and the switch's
+# wait for a TASKS wide enough for maxSessions, #8095): a run that asked for
+# session and would grade platform. It reads the
 # A2A_DEFAULT_ADDRESSEE the operator rendered on the gateway's pod template,
 # retrying a read that fails as the bridge's template read does, rewrites
 # front-door.txt with both routes, and fails the deploy on a mismatch or a

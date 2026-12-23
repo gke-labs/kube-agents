@@ -380,6 +380,9 @@ func TestNoStoredWarmCountRendersNoneOnABusThatExists(t *testing.T) {
 	}
 	existing := warmAgent(nil)
 	setBusProvisionedCondition(existing, true, "provision-job", metav1.Now())
+	// On the session route with a cap stored before the warm pool, so the
+	// gateway renders the session route and its warm count.
+	existing.Status.EffectiveSessionCap = ptr.To(resolveA2AMaxSessions(existing))
 	if !a2aBusExisted(existing) {
 		t.Fatal("precondition: the bus does not read as provisioned")
 	}

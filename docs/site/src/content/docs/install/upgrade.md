@@ -1181,15 +1181,15 @@ them.
      -o jsonpath='{.status.conditions[?(@.type=="SessionCapFitted")].reason}'
    ```
 
-   Nothing printed and `status.effectiveSessionCap` equal to `maxSessions`: the switch is done. `WaitingOnBusWidth`: the operator hasn't read the stream yet, and the install stays on `platform` until it has. `SessionRouteRefused`: `TASKS` is too narrow. The PlatformAgent's Warning event `SessionCapFitted` gives the stream's `max_consumers`, what `maxSessions` needs and the sessions it would fit (`kubectl get events -n <namespace> --field-selector reason=SessionCapFitted`).
+   Nothing printed and `status.effectiveSessionCap` equal to `maxSessions`: the switch is done. `WaitingOnBusWidth`: the operator hasn't read the stream yet, and the install stays on `platform` until it has. `StatusFieldPruned`: the PlatformAgent CRD is older than the operator; apply the chart's `crds/` first. `SessionRouteRefused`: `TASKS` is too narrow. The PlatformAgent's Warning event `SessionCapFitted` gives the stream's `max_consumers`, what `maxSessions` needs and the sessions it would fit (`kubectl get events -n <namespace> --field-selector reason=SessionCapFitted`).
 
 2. Widen `TASKS` one of two ways:
-   - On a one-server bus, set `spec.harness.tuning.busReplicas: 3`. The move to three servers recreates `TASKS` at the wider width and keeps its history ([After an upgrade that rolls the bus](#after-an-upgrade-that-rolls-the-bus)).
+   - On a one-server bus, set `spec.harness.tuning.busReplicas: 3`. The move to three servers recreates `TASKS` at the wider width and keeps its history ([Changing the bus's server count](/operator/platformagent-crd/#changing-the-buss-server-count)).
    - On any bus, put a new value on the `kubeagents.x-k8s.io/bus-reshape` annotation ([Recreating TASKS wider](/operator/platformagent-crd/#recreating-tasks-wider)). A reshape freezes the bus's writes while it snapshots and restores `TASKS`, so conversations pause for the run. Schedule it for a quiet time; the operator never starts one on its own.
 
-3. Within five minutes of the wider stream, the next reading engages the session route: the condition goes and `status.effectiveSessionCap` reads `maxSessions`.
+3. The operator's next reading of the wider stream engages the session route: the condition goes and `status.effectiveSessionCap` reads `maxSessions`. It reuses a reading for five minutes and reconciles at least every fifteen, so allow up to about twenty minutes; any edit to the PlatformAgent brings a pass sooner.
 
-To stay on `platform`, set `defaultRoute: platform` or remove it; the condition is cleared.
+To stay on `platform`, set `defaultRoute: platform` or remove it; the condition is cleared. Leaving the session route clears its stored cap too, so coming back to it later is a new switch, held to the same check.
 
 ## The gateway's own ServiceAccount
 

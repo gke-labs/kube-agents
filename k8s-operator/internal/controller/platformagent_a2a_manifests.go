@@ -6190,9 +6190,11 @@ func resolveA2ADefaultRoute(agent *agentv1alpha1.PlatformAgent) string {
 	stored := agent.Status.EffectiveSessionCap
 	if stored == nil {
 		// The switch waits on a reading wide enough for maxSessions
-		// (gke-labs/kube-agents#8095): refused while TASKS is narrow, and
-		// while its width can't be read.
-		if a2aSessionCapWaiting(agent) || a2aSessionRouteRefused(agent) {
+		// (gke-labs/kube-agents#8095): refused while TASKS is narrow, while
+		// its width can't be read, and on a provisioned bus with no stream
+		// read yet. Only a bus never provisioned renders session with no
+		// cap stored, before its first pass stores maxSessions.
+		if a2aSessionCapWaiting(agent) || a2aSessionRouteRefused(agent) || a2aBusExisted(agent) {
 			return agentv1alpha1.DefaultRoutePlatform
 		}
 		return agentv1alpha1.DefaultRouteSession

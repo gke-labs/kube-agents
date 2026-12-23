@@ -79,17 +79,19 @@ import (
 // nothing to fit, and a fresh install renders the spec's route from its first
 // pass. Only a provisioned bus with no stored cap whose width can't be read
 // (the monitoring endpoint doesn't answer, or a migration is under way),
-// an existing install's first pass after it opts in, waits: it renders the
-// session route at the configured cap, holds the provision Job, and says so
-// in the SessionCapFitted condition; the reconcile's requeue for the held
-// Job brings the pass that reads it. A bus that answers without TASKS, a
-// stream deleted for recreation or one a restarted server hasn't recovered
-// yet, keeps a stored cap. With nothing stored it is a reading of no
-// stream, as on a bus never provisioned: the Job runs and creates TASKS at
-// maxSessions' width, and its own check refuses a stream that turns out to
-// be there and narrower.
+// an existing install's first pass after it opts in, waits: it renders
+// platform, holds the provision Job, and says so in the SessionCapFitted
+// condition; the reconcile's requeue for the held Job brings the pass that
+// reads it. A bus that answers without TASKS, a stream deleted for
+// recreation or one a restarted server hasn't recovered yet, keeps a stored
+// cap. With nothing stored it stores none either, since the stream may be
+// there and narrower: the install stays on platform (a refusal stands), the
+// Job is not held, so it runs and creates TASKS at maxSessions' width or
+// refuses a stream that turns out to be there and narrower, and the next
+// reading decides the switch.
 //
-// A stored cap's reading is reused for sessionCapReadingTTL, so a settled
+// A stored cap's or a refused switch's reading is reused for
+// sessionCapReadingTTL, so a settled
 // install does not make a blocking GET of the bus on every pass. A served CRD
 // that prunes status.effectiveSessionCap (one older than the operator) can't
 // store the cap the session route renders from, so the install falls back to
@@ -111,8 +113,9 @@ import (
 // keeps it renders a warm pod.
 const (
 	// sessionCapFittedConditionType is written only while the cap is below
-	// maxSessions, the install fell back to platform, or the cap is waiting
-	// on its first reading; absent otherwise. Like SizingCappedByQuota its
+	// maxSessions, the install fell back to platform, the switch to the
+	// session route is refused, or the cap is waiting on its first reading;
+	// absent otherwise. Like SizingCappedByQuota its
 	// message carries no quantities, so the condition is written when the
 	// state changes, not when a figure does: the figures are in
 	// status.effectiveSessionCap and in the Warning beside it.
@@ -123,7 +126,7 @@ const (
 	// conversations go to platform.
 	sessionCapNoRoomReason = "NoRoomForASession"
 	// sessionCapWaitingReason: the bus's width has not been read yet, so
-	// the provision Job waits and the session route renders at maxSessions.
+	// the provision Job waits and plain conversations stay with platform.
 	sessionCapWaitingReason = "WaitingOnBusWidth"
 	// sessionCapRefusedReason: the install isn't on the session route yet
 	// and TASKS has room for fewer sessions than maxSessions, so the switch
@@ -201,7 +204,8 @@ type a2aTasksWidthReading struct {
 // migration is reshaping the bus, or the report carried no config for TASKS.
 // present is false on a known reading of a bus that answers without TASKS,
 // provisioned or not; what that means on a provisioned bus is
-// fitA2ASessionCap's to decide. With reuse set (a cap is stored), a known
+// fitA2ASessionCap's to decide. With reuse set (a cap is stored, or the
+// switch is refused), a known
 // reading younger than sessionCapReadingTTL answers without reading the bus.
 func (r *PlatformAgentReconciler) a2aTasksLiveWidth(ctx context.Context, agent *agentv1alpha1.PlatformAgent, reuse bool) (width int, present, known bool) {
 	if busMigrationHoldsProvision(agent) {
@@ -473,9 +477,10 @@ func (r *PlatformAgentReconciler) fitA2ASessionCap(ctx context.Context, agent *a
 	width, present, known := r.a2aTasksLiveWidth(ctx, agent, stored != nil || refused)
 	// A provisioned bus that answers without TASKS keeps a stored cap: the
 	// server may not have recovered a stream that is there and narrower.
-	// With nothing stored it waits on nothing: the provision Job creates
-	// TASKS at maxSessions' width, and holding it would hold the one Job
-	// that makes the stream.
+	// With nothing stored it stores none, for the same reason, and holds
+	// nothing: the provision Job creates TASKS at maxSessions' width, and
+	// holding it would hold the one Job that makes the stream. The route
+	// stays platform (resolveA2ADefaultRoute) until a reading of the stream.
 	absentOnExisting := known && !present && a2aBusExisted(agent)
 	switch {
 	case (!known || absentOnExisting) && stored != nil:
@@ -511,6 +516,16 @@ func (r *PlatformAgentReconciler) fitA2ASessionCap(ctx context.Context, agent *a
 		return &configured, &created, nil, ""
 	case !known:
 		return nil, nil, sessionCapCondition(agent, metav1.ConditionUnknown, sessionCapWaitingReason, sessionCapWaitingMessage), ""
+	case absentOnExisting:
+		// Not on the session route, and no stream to read yet: no cap, so
+		// the route stays platform; a refusal stands until a reading.
+		var cond *metav1.Condition
+		if existing := meta.FindStatusCondition(agent.Status.Conditions, sessionCapFittedConditionType); existing != nil && existing.Reason == sessionCapRefusedReason {
+			c := *existing
+			c.ObservedGeneration = agent.Generation
+			cond = &c
+		}
+		return nil, nil, cond, ""
 	case !present:
 		return &configured, &created, nil, ""
 	}
