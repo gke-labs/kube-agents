@@ -13591,6 +13591,43 @@ class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
         self.refused(["gcloud", "compute", "instances", "describe", f"https://www.googleapis.com/compute/v1/{other}"], self.ZONAL)
         self.admitted(["gcloud", "compute", "instances", "describe", own], self.ZONAL)
 
+    def test_A3_a_locations_segment_names_the_targets_location_its_region_or_global(self) -> None:
+        def describe(location: str) -> list[str]:
+            return ["gcloud", "artifacts", "repositories", "describe", f"projects/proj-a/locations/{location}/repositories/r"]
+
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.admitted(describe(target.location), target)
+                self.admitted(describe("us-central1"), target)
+                self.admitted(describe("global"), target)
+                for location in ("us-east1", "us-east1-b", "-", "us"):
+                    self.refused(describe(location), target)
+        self.refused(describe("us-central1-b"), self.ZONAL)
+        self.refused(describe("us-central1-a"), self.REGIONAL)
+        self.refused(
+            ["gcloud", "container", "fleet", "rolloutsequences", "describe",
+             "projects/proj-a/locations/us-east1/rolloutSequences/s"],
+            self.REGIONAL,
+        )
+
+    def test_A3_only_the_fleet_rollout_reads_may_name_global(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            for argv in (
+                ["gcloud", "container", "fleet", "rollouts", "list", "--location=global"],
+                ["gcloud", "container", "fleet", "rolloutsequences", "list", "--location=global"],
+                ["gcloud", "container", "fleet", "rolloutsequences", "describe", "s", "--location=global"],
+            ):
+                with self.subTest(target=target.location, argv=argv):
+                    self.admitted(argv, target)
+                    self.refused([*argv, "--project=proj-b"], target)
+            for argv in (
+                ["gcloud", "container", "fleet", "rolloutsequences", "list", "--location=us-east1"],
+                ["gcloud", "container", "operations", "list", "--location=global"],
+                ["gcloud", "compute", "instances", "list", "--zone=global"],
+            ):
+                with self.subTest(target=target.location, argv=argv):
+                    self.refused(argv, target)
+
     def test_A3_capacity_advice_zone_policy_names_only_zones_of_the_tasks_region(self) -> None:
         base = ["gcloud", "beta", "compute", "advice", "capacity", "--region=us-central1",
                 "--machine-type=n2-standard-4", "--size=1"]
