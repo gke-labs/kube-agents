@@ -1494,6 +1494,12 @@
 # at the 200s default. Nightly from its first merge.
 ./tasks/cron-run-output-answered-from-saved-run/task.yaml
 
+# Compact no_match history on decision_memory.py why (#10843): default why
+# summarizes to 3 commits with history_count/history_omitted instead of full
+# commit bodies, and --include-history opts back into full commit history.
+# Local scratch git repo only, deployer: noop, read-only, no fixture.
+./tasks/decision-memory-why-compact-no-match/task.yaml
+
 # gke-labs#2610: a request to propose a fix, delegated to a platform card, is
 # answered in the card's result with the PodDisruptionBudget manifest, and no
 # worker runs submit_suggestion.py, during its run or after kanban_complete.
