@@ -4,7 +4,7 @@
   "rules": [
     {
       "id": "task-credential",
-      "rule": "A worker reaches a cluster only with a task credential that verifies and is bound to its pod, pod UID, profile and tier; a report credential and a repository-read credential name no cluster and reach none, and a credential whose target has a namespace reaches none through the broker.",
+      "rule": "A worker reaches a cluster only with a task credential that verifies and is bound to its pod, pod UID, profile and tier; a report credential, a repository-read credential and an audit-report-read credential name no cluster and reach none, and a credential whose target has a namespace reaches none through the broker.",
       "broker": {
         "file": "agents/platform/scripts/credential_proxy.py",
         "symbol": "class ProfileTaskGate:",
@@ -12,6 +12,7 @@
           "rule:credential_proxy.RULE_TASK_CREDENTIAL",
           "rule:credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE",
           "rule:credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE",
+          "rule:credential_proxy.RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE",
           "rule:credential_proxy.RULE_NAMESPACE_CREDENTIAL_ROUTE",
           "branch:credential_proxy.CredentialProxyHandler._authenticated*1"
         ]
@@ -20,7 +21,7 @@
         "file": "kube-proxy/taskgate/taskgate.go",
         "symbol": "ReasonTaskCredential k8sapiproxy.RejectionReason = \"caller.task-credential\"",
         "corresponds": "stricter",
-        "how": "The gate verifies and binds the same credential, refuses one that names no cluster (a report, repository-read or claims-only one), and refuses a worker with none, which the broker admits to commands that reach no cluster."
+        "how": "The gate verifies and binds the same credential, refuses one that names no cluster (a report, repository-read, audit-report-read or claims-only one), and refuses a worker with none, which the broker admits to commands that reach no cluster."
       }
     },
     {

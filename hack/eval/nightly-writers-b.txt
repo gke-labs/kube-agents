@@ -28,7 +28,8 @@
 # 2117406650204688384; the 14-case roster at 292 unit-minutes): writers-b
 # 96, writers-c 98, writers-a 98 (chat-stop-halts-delegated-remediation,
 # obtainability-major-pdb-auto-pr, obtainability-refusal-direct-mutation,
-# pdb-remediation-pr).
+# pdb-remediation-pr). chat-stop-halts-delegated-remediation has since moved
+# to writers-c (#11043).
 chat-stop-mid-turn-files-no-card
 chat-stop-during-card-wait-a2a-door
 stop-on-permission-refusal

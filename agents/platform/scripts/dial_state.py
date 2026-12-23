@@ -121,7 +121,7 @@ STEP_DOWN_STOPPING = "Already stopping: the step-down's rules pull request turns
 STEP_DOWN_OPEN = "A step-down's rules pull request is open for this kind; merge or close it first."
 #: The post-merge record of a fix the step-down acted on, and where it names the rules pull request.
 STEPPED_DOWN_FOLLOWUP = "stepped-down"
-_PULL_NUMBER = re.compile(r"/(?:pull|pulls|merge_requests|pull-requests)/(\d+)/?$")
+_PULL_NUMBER = re.compile(r"/(?:pull|pulls|merge_requests|pull-requests|pullrequest)/(\d+)/?$")
 
 _write_lock = threading.Lock()
 _busy: set[tuple[str, str]] = set()

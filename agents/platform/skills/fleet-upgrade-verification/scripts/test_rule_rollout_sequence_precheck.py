@@ -234,6 +234,110 @@ class SequenceTest(unittest.TestCase):
         self.assertEqual(len(rule.evaluate(record, member, read(items=[]), TARGET, context)["risks"][0]["stages"]), 2)
 
 
+OWN_NUMBER = "123456789012"
+OTHER_NUMBER = "210987654321"
+DESCRIBE_COMMAND = ["gcloud", "projects", "describe", PROJECT, "--format=value(projectNumber)"]
+TASK_PROJECT_REFUSAL = (126, "", f"policy rule: caller.task-target: --project must be this task's project, {PROJECT}")
+
+
+class ConfinedRunner(FakeRunner):
+    """A profile task's runner under a cluster target in PROJECT: `projects describe` answers
+    from `numbers` (by positional), and a list under any `--project` but PROJECT is refused
+    as the broker refuses it; PROJECT's list answers with `answer`."""
+
+    def __init__(self, answer, numbers=None):
+        super().__init__({PROJECT: answer})
+        self.numbers = numbers if numbers is not None else {PROJECT: (0, OWN_NUMBER + "\n", "")}
+
+    def __call__(self, cmd, timeout=None, env=None):
+        if cmd[1:3] == ["projects", "describe"]:
+            self.calls.append((list(cmd), timeout))
+            return self.numbers.get(cmd[3], (1, "", "ERROR: not found"))
+        host = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--project="))
+        if host != PROJECT:
+            self.calls.append((list(cmd), timeout))
+            return TASK_PROJECT_REFUSAL
+        return super().__call__(cmd, timeout, env)
+
+
+class HostByNumberTest(unittest.TestCase):
+    """A fleet hosted in the cluster's own project but named by number (`fleet.project` as a
+    number, or no project and the membership's number) is read under the project's id: a
+    profile task's broker holds `--project` to that id and refuses the number."""
+
+    def own_list_command(self):
+        return ["gcloud", "container", "fleet", "rolloutsequences", "list", f"--project={PROJECT}", "--format=json"]
+
+    def test_the_own_project_named_by_number_is_read_under_its_id(self):
+        runner = ConfinedRunner((0, recorded_list(), ""))
+        record = member_record("prod-a", host=OWN_NUMBER)
+        result, _ = evaluate(record, [record], runner)
+        self.assertEqual([call for call, _ in runner.calls], [DESCRIBE_COMMAND, self.own_list_command()])
+        self.assertEqual(result["unknown"], [])
+        (risk,) = result["risks"]
+        # The host keeps the name the record gives it; only the read's --project changes.
+        self.assertEqual(risk["host_project"], OWN_NUMBER)
+        self.assertEqual(risk["name"], "prod-train")
+
+    def test_a_membership_only_record_is_the_same_case(self):
+        runner = ConfinedRunner((0, recorded_list(), ""))
+        record = member_record("prod-a", host=None)
+        record["fleet"] = {"membership": MEMBERSHIP_FORMAT.format(name="prod-a")}
+        result, _ = evaluate(record, [record], runner)
+        self.assertEqual(rule.host_project(record), OWN_NUMBER)
+        self.assertEqual(runner.calls[-1][0], self.own_list_command())
+        self.assertEqual(len(result["risks"]), 1)
+
+    def test_another_projects_number_is_read_as_named_and_refused_on_profile_work(self):
+        runner = ConfinedRunner((0, recorded_list(), ""))
+        record = member_record("prod-a", host=OTHER_NUMBER)
+        result, _ = evaluate(record, [record], runner)
+        self.assertEqual(runner.calls[-1][0], ["gcloud", "container", "fleet", "rolloutsequences", "list", f"--project={OTHER_NUMBER}", "--format=json"])
+        self.assertEqual(result["risks"], [])
+        (unknown,) = result["unknown"]
+        self.assertTrue(unknown.startswith(f"RolloutSequences of host project {OTHER_NUMBER} not read ("), unknown)
+
+    def test_a_host_named_by_id_makes_no_number_read(self):
+        runner = FakeRunner({HOST: (0, recorded_list(), "")})
+        record = member_record("prod-a")
+        evaluate(record, [record], runner)
+        self.assertEqual([call for call, _ in runner.calls], [EXPECTED_COMMAND])
+
+    def test_a_failed_or_odd_number_read_leaves_the_host_as_named(self):
+        cases = {
+            "refused": (126, "", "policy rule: refused"),
+            "not a number": (0, "acme-prod\n", ""),
+            "empty": (0, "", ""),
+            "cut": (0, OWN_NUMBER, f"{shared.PROXY_TRUNCATION_MARKER} at 8 bytes"),
+        }
+        for label, answer in cases.items():
+            with self.subTest(label=label):
+                runner = ConfinedRunner((0, recorded_list(), ""), numbers={PROJECT: answer})
+                record = member_record("prod-a", host=OWN_NUMBER)
+                result, _ = evaluate(record, [record], runner)
+                self.assertIn(f"--project={OWN_NUMBER}", runner.calls[-1][0])
+                self.assertEqual(len(result["unknown"]), 1)
+
+    def test_a_record_without_a_self_link_makes_no_number_read(self):
+        runner = ConfinedRunner((0, recorded_list(), ""))
+        record = member_record("prod-a", host=OWN_NUMBER)
+        del record["selfLink"]
+        evaluate(record, [record], runner)
+        self.assertNotIn(DESCRIBE_COMMAND, [call for call, _ in runner.calls])
+
+    def test_the_number_is_read_once_per_shared_context(self):
+        runner = ConfinedRunner((0, recorded_list(), ""))
+        record = member_record("prod-a", host=OWN_NUMBER)
+        other = member_record("prod-b", host=OTHER_NUMBER)
+        member, context = context_for(record, [record, other], runner)
+        rule.evaluate(record, member, read(items=[]), TARGET, context)
+        rule.evaluate(record, member, read(items=[]), TARGET, context)
+        other_member, _ = context_for(other, [record, other], runner)
+        rule.evaluate(other, other_member, read(items=[]), TARGET, context)
+        self.assertEqual([call for call, _ in runner.calls].count(DESCRIBE_COMMAND), 1)
+        self.assertEqual(context[shared.CONTEXT_CACHE][rule.NUMBER_CACHE_KEY], {PROJECT: OWN_NUMBER})
+
+
 class HelpersTest(unittest.TestCase):
     def test_soak_and_names(self):
         self.assertEqual(rule.format_soak("604800s"), "604800s (7d)")

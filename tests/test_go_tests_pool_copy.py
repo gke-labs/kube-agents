@@ -1,6 +1,6 @@
 """Each pool copy of a Go test job runs its hosted job's steps.
 
-`go-tests-pool.yml` copies the `test` job of three workflows onto the
+`go-tests-pool.yml` copies the `test` job of one workflow onto the
 self-hosted runner pool, to load the pool and to find what fails only there
 before a job behind a required check moves. A copy that drifts measures a
 different job: this holds every key of each copy's job to the hosted job's,
@@ -24,8 +24,6 @@ _HOSTED_JOB = "test"
 #: The copy's job for each hosted workflow.
 _COPIES = {
     "operator-pool": "k8s-operator-test.yml",
-    "a2a-pool": "a2a-test.yml",
-    "k8sapiproxy-pool": "k8sapiproxy-test.yml",
 }
 _POOL_LABEL = "kube-agents-ubuntu-latest"
 _HOSTED_LABELS = ("ubuntu-latest", "ubuntu-24.04")
