@@ -3018,3 +3018,721 @@ func TestResponseCacheDefaultMaxEntryBytes(t *testing.T) {
 		}
 	})
 }
+
+func TestMemoryCacheStoreMutationIsolationAndEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	store := NewMemoryCacheStore(128 << 10)
+	store.now = func() time.Time { return now }
+
+	// 1. Multi-KiB payload mutation isolation on Set and Get.
+	orig := makePatternBytes(32 << 10)
+	input := bytes.Clone(orig)
+	if err := store.Set(ctx, "large", input, time.Minute); err != nil {
+		t.Fatalf("Set large: %v", err)
+	}
+	// Poison caller's input slice after Set returns.
+	for i := range input {
+		input[i] ^= 0xff
+	}
+
+	got1, ok, err := store.Get(ctx, "large")
+	if err != nil || !ok || !bytes.Equal(got1, orig) {
+		t.Fatalf("Get large after input mutation: ok=%v err=%v len=%d equal=%v", ok, err, len(got1), bytes.Equal(got1, orig))
+	}
+	// Poison caller's returned slice from Get.
+	for i := range got1 {
+		got1[i] = 0
+	}
+
+	got2, ok, err := store.Get(ctx, "large")
+	if err != nil || !ok || !bytes.Equal(got2, orig) {
+		t.Fatalf("Get large after output mutation: ok=%v err=%v len=%d equal=%v", ok, err, len(got2), bytes.Equal(got2, orig))
+	}
+
+	// Overwriting or deleting the key does not affect an already-returned slice.
+	savedBeforeOverwrite := bytes.Clone(got2)
+	if err := store.Set(ctx, "large", []byte("replacement"), time.Minute); err != nil {
+		t.Fatalf("Set replacement: %v", err)
+	}
+	if !bytes.Equal(got2, savedBeforeOverwrite) {
+		t.Fatalf("previously returned slice changed after overwrite")
+	}
+
+	// 2. Empty non-nil and nil slices preserve their distinction through clone outside mu.
+	if err := store.Set(ctx, "empty", []byte{}, time.Minute); err != nil {
+		t.Fatalf("Set empty: %v", err)
+	}
+	if got, ok, err := store.Get(ctx, "empty"); err != nil || !ok || got == nil || len(got) != 0 {
+		t.Fatalf("Get empty = (%#v, %v, %v), want non-nil empty slice", got, ok, err)
+	}
+	if err := store.Set(ctx, "nilval", nil, time.Minute); err != nil {
+		t.Fatalf("Set nilval: %v", err)
+	}
+	if got, ok, err := store.Get(ctx, "nilval"); err != nil || !ok || got != nil {
+		t.Fatalf("Get nilval = (%#v, %v, %v), want nil slice", got, ok, err)
+	}
+
+	// 3. Oversized Set removes existing entry, updates occupancy once, and ignores missing key.
+	var occCalls int
+	store.onOccupancy = func(int64, int) { occCalls++ }
+	oversized := make([]byte, (128<<10)+1)
+	if err := store.Set(ctx, "missing", oversized, time.Minute); err != nil {
+		t.Fatalf("Set oversized missing: %v", err)
+	}
+	if occCalls != 0 {
+		t.Fatalf("oversized Set on missing key fired onOccupancy %d times, want 0", occCalls)
+	}
+	if err := store.Set(ctx, "large", oversized, time.Minute); err != nil {
+		t.Fatalf("Set oversized existing: %v", err)
+	}
+	if occCalls != 1 {
+		t.Fatalf("oversized Set on existing key fired onOccupancy %d times, want 1", occCalls)
+	}
+	if _, ok, _ := store.Get(ctx, "large"); ok {
+		t.Fatalf("existing key was not removed when overwritten by oversized value")
+	}
+
+	// 4. Zero/negative TTL removes existing entry without storing.
+	if err := store.Set(ctx, "empty", []byte("x"), 0); err != nil {
+		t.Fatalf("Set ttl=0: %v", err)
+	}
+	if _, ok, _ := store.Get(ctx, "empty"); ok {
+		t.Fatalf("existing key was not removed by ttl=0 Set")
+	}
+
+	// 5. Canceled context returns ctx.Err() without mutating stored entries.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := store.Set(canceled, "nilval", []byte("should-not-write"), time.Minute); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Set canceled err = %v, want context.Canceled", err)
+	}
+	if _, ok, err := store.Get(canceled, "nilval"); !errors.Is(err, context.Canceled) || ok {
+		t.Fatalf("Get canceled = (%v, %v), want (false, context.Canceled)", ok, err)
+	}
+	if deleted, err := store.deleteReporting(canceled, "nilval"); !errors.Is(err, context.Canceled) || deleted {
+		t.Fatalf("deleteReporting canceled = (%v, %v), want (false, context.Canceled)", deleted, err)
+	}
+	if _, ok, err := store.Get(ctx, "nilval"); err != nil || !ok {
+		t.Fatalf("nilval should still exist after canceled operations: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestMemoryCacheStoreOccupancyCallbackOncePerSet(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	store := NewMemoryCacheStore(50)
+	store.now = func() time.Time { return now }
+
+	ten := []byte("0123456789")
+	for i := range 5 {
+		ttl := 5 * time.Second
+		if i >= 3 {
+			ttl = 30 * time.Second
+		}
+		if err := store.Set(ctx, fmt.Sprintf("k%d", i), ten, ttl); err != nil {
+			t.Fatalf("Set k%d: %v", i, err)
+		}
+	}
+
+	// Advance past the 3 short-lived entries; inserting a 40-byte entry must evict all 3 expired
+	// entries and 1 cold live entry, yet publish occupancy exactly once with the final state.
+	now = now.Add(10 * time.Second)
+	var occCalls int
+	var lastBytes int64
+	var lastEntries int
+	store.onOccupancy = func(b int64, n int) {
+		occCalls++
+		lastBytes = b
+		lastEntries = n
+	}
+
+	forty := bytes.Repeat([]byte("a"), 40)
+	if err := store.Set(ctx, "big", forty, 30*time.Second); err != nil {
+		t.Fatalf("Set big: %v", err)
+	}
+	if occCalls != 1 {
+		t.Fatalf("onOccupancy called %d times during evicting Set, want 1", occCalls)
+	}
+	st := store.Stats()
+	if st.ExpiredEvicted != 3 || st.CapacityEvicted != 1 || st.Entries != 2 || st.Bytes != 50 {
+		t.Fatalf("Stats() = %+v, want ExpiredEvicted=3 CapacityEvicted=1 Entries=2 Bytes=50", st)
+	}
+	if lastBytes != st.Bytes || lastEntries != st.Entries {
+		t.Fatalf("last occupancy = (%d, %d), want (%d, %d)", lastBytes, lastEntries, st.Bytes, st.Entries)
+	}
+}
+
+func TestMemoryCacheStoreConcurrentRaceAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		numKeys     = 8
+		payloadSize = 16 << 10
+		writers     = 4
+		readers     = 6
+		evictors    = 2
+		iterations  = 80
+	)
+	ctx := context.Background()
+	store := NewMemoryCacheStore(int64(numKeys/2) * payloadSize)
+
+	// Each payload is filled with one non-zero marker byte so any torn write or
+	// post-return mutation by another goroutine is detected immediately.
+	keys := make([]string, numKeys)
+	for i := range numKeys {
+		keys[i] = fmt.Sprintf("concurrent-key-%d", i)
+	}
+	checkUniform := func(buf []byte) bool {
+		if len(buf) != payloadSize || buf[0] == 0 {
+			return false
+		}
+		mark := buf[0]
+		for i := 1; i < len(buf); i++ {
+			if buf[i] != mark {
+				return false
+			}
+		}
+		return true
+	}
+
+	start := make(chan struct{})
+	errCh := make(chan error, writers+readers+evictors)
+	var wg sync.WaitGroup
+
+	for w := range writers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := range iterations {
+				mark := byte(1 + ((id*iterations + i) % 250))
+				buf := bytes.Repeat([]byte{mark}, payloadSize)
+				key := keys[(id+i)%numKeys]
+				if err := store.Set(ctx, key, buf, time.Minute); err != nil {
+					errCh <- fmt.Errorf("Set(%s): %w", key, err)
+					return
+				}
+				// Immediately poison caller buffer after Set returns to prove isolation.
+				clear(buf)
+			}
+		}(w)
+	}
+
+	for r := range readers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := range iterations {
+				key := keys[(id+i)%numKeys]
+				if id%2 == 0 {
+					got, ok, err := store.Get(ctx, key)
+					if err != nil {
+						errCh <- fmt.Errorf("Get(%s): %w", key, err)
+						return
+					}
+					if ok {
+						if !checkUniform(got) {
+							errCh <- fmt.Errorf("Get(%s) returned corrupted slice", key)
+							return
+						}
+						// Mutate returned slice to prove it is isolated from store internals.
+						clear(got)
+					}
+				} else {
+					got, ok, err := store.getReadOnly(ctx, key)
+					if err != nil {
+						errCh <- fmt.Errorf("getReadOnly(%s): %w", key, err)
+						return
+					}
+					if ok && !checkUniform(got) {
+						errCh <- fmt.Errorf("getReadOnly(%s) returned corrupted slice", key)
+						return
+					}
+				}
+			}
+		}(r)
+	}
+
+	for e := range evictors {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := range iterations {
+				key := keys[(id+i)%numKeys]
+				if i%2 == 0 {
+					if _, err := store.deleteReporting(ctx, key); err != nil {
+						errCh <- fmt.Errorf("deleteReporting(%s): %w", key, err)
+						return
+					}
+				} else {
+					if err := store.Delete(ctx, key); err != nil {
+						errCh <- fmt.Errorf("Delete(%s): %w", key, err)
+						return
+					}
+				}
+				_ = store.Stats()
+			}
+		}(e)
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestResponseCacheConcurrentHitsAndEvictScopeRace(t *testing.T) {
+	t.Parallel()
+
+	const (
+		payloadSize = 32 << 10
+		readers     = 4
+		invalidator = 2
+		iterations  = 60
+	)
+	payloadA := `{"kind":"PodList","apiVersion":"v1","pad":"` + strings.Repeat("a", payloadSize) + `"}`
+	payloadB := `{"kind":"PodList","apiVersion":"v1","pad":"` + strings.Repeat("b", payloadSize) + `"}`
+	var flip atomic.Int32
+
+	h, _ := newTestHandler(t, Config{
+		Policy: Policy{Mode: ModeReadWrite, RedactSecrets: true},
+		Upstream: &fakeUpstream{
+			handler: func(_ string, req *http.Request) (*http.Response, error) {
+				body := payloadA
+				if flip.Add(1)%2 == 0 {
+					body = payloadB
+				}
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+					Body:          io.NopCloser(strings.NewReader(body)),
+					ContentLength: int64(len(body)),
+					Request:       req,
+				}, nil
+			},
+		},
+		Cache: &CacheConfig{DefaultResourceTTL: time.Minute},
+	})
+
+	start := make(chan struct{})
+	errCh := make(chan error, readers+invalidator)
+	var wg sync.WaitGroup
+
+	for range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range iterations {
+				rec := serve(h, newClusterRequest(http.MethodGet, "/api/v1/namespaces/default/pods", nil))
+				if rec.Code != http.StatusOK {
+					errCh <- fmt.Errorf("GET code = %d, want 200", rec.Code)
+					return
+				}
+				got := rec.Body.String()
+				if got != payloadA && got != payloadB {
+					errCh <- fmt.Errorf("GET returned corrupted body of len %d", len(got))
+					return
+				}
+			}
+		}()
+	}
+
+	for range invalidator {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range iterations {
+				rec := serve(h, newClusterRequest(http.MethodDelete, "/api/v1/namespaces/default/pods/p1", nil))
+				if rec.Code != http.StatusOK {
+					errCh <- fmt.Errorf("DELETE code = %d, want 200", rec.Code)
+					return
+				}
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestResponseCacheEvictScopeMemoryStoreExpiredAndMissingAccounting(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storeNow := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	scopeNow := storeNow
+	store := NewMemoryCacheStore(DefaultCacheMaxBytes)
+	store.now = func() time.Time { return storeNow }
+	metrics := NewMetrics()
+	cache := newResponseCache(&CacheConfig{
+		Store:              store,
+		DefaultResourceTTL: time.Minute,
+		Now:                func() time.Time { return scopeNow },
+	}, metrics)
+
+	info := &request.RequestInfo{
+		IsResourceRequest: true,
+		Resource:          "pods",
+		Namespace:         "default",
+	}
+	const (
+		liveKey    = "k8s:in-cluster:live"
+		expiredKey = "k8s:in-cluster:expired"
+		missingKey = "k8s:in-cluster:missing"
+	)
+
+	// liveKey stays live; expiredKey expires in MemoryCacheStore while still indexed in scopeKeys;
+	// missingKey is indexed in scopeKeys but not present in MemoryCacheStore.
+	if err := store.Set(ctx, liveKey, []byte("live-bytes"), time.Minute); err != nil {
+		t.Fatalf("Set liveKey: %v", err)
+	}
+	if err := store.Set(ctx, expiredKey, []byte("expired-bytes"), 5*time.Second); err != nil {
+		t.Fatalf("Set expiredKey: %v", err)
+	}
+	cache.recordScopeKey(InClusterID, "", info, liveKey, scopeNow, time.Minute)
+	cache.recordScopeKey(InClusterID, "", info, expiredKey, scopeNow, time.Minute)
+	cache.recordScopeKey(InClusterID, "", info, missingKey, scopeNow, time.Minute)
+
+	// Advance only the store's clock past expiredKey's 5s TTL so scopeKeys does not prune it
+	// before deleteReporting inspects the store entry.
+	storeNow = storeNow.Add(10 * time.Second)
+	cache.evictScope(ctx, InClusterID, info, func(string) bool { return true })
+
+	st := store.Stats()
+	if st.Entries != 0 || st.Bytes != 0 || st.ExpiredEvicted != 1 {
+		t.Fatalf("Stats() = %+v, want Entries=0 Bytes=0 ExpiredEvicted=1", st)
+	}
+	exposition := scrapeMetricsText(t, metrics)
+	for _, want := range []string{
+		`kubeagents_kube_proxy_cache_evictions_total{reason="invalidated"} 1`,
+		`kubeagents_kube_proxy_cache_evictions_total{reason="expired"} 1`,
+		`kubeagents_kube_proxy_cache_bytes 0`,
+		`kubeagents_kube_proxy_cache_entries 0`,
+	} {
+		if !strings.Contains(exposition, want) {
+			t.Errorf("metrics missing %q\nFull exposition:\n%s", want, exposition)
+		}
+	}
+}
+
+func TestResponseCacheStaleKeySkipsStoreGetBeforeMiss(t *testing.T) {
+	t.Parallel()
+
+	custom := &faultyCacheStore{inner: NewMemoryCacheStore(DefaultCacheMaxBytes)}
+	h, _ := newTestHandler(t, Config{
+		Policy: Policy{Mode: ModeReadWrite, RedactSecrets: true},
+		Cache:  &CacheConfig{Store: custom, DefaultResourceTTL: time.Minute},
+	})
+	const target = "/api/v1/namespaces/default/pods"
+
+	// Populate the key, then refuse Delete during invalidation so the key is marked stale.
+	if rec := serve(h, newClusterRequest(http.MethodGet, target, nil)); rec.Header().Get(headerCacheStatus) != cacheStatusMiss {
+		t.Fatalf("warm-up status = %q, want miss", rec.Header().Get(headerCacheStatus))
+	}
+	custom.mu.Lock()
+	custom.deleteErr = errors.New("delete refused")
+	custom.mu.Unlock()
+	if rec := serve(h, newClusterRequest(http.MethodDelete, target+"/p1", nil)); rec.Code != http.StatusOK {
+		t.Fatalf("DELETE code = %d, want 200", rec.Code)
+	}
+
+	// Heal Delete and count Get calls on the next GET: the pre-Get stale check must skip Get.
+	custom.mu.Lock()
+	custom.deleteErr = nil
+	getsBefore := custom.getCalls
+	custom.mu.Unlock()
+
+	rec := serve(h, newClusterRequest(http.MethodGet, target, nil))
+	if rec.Header().Get(headerCacheStatus) != cacheStatusMiss {
+		t.Fatalf("GET on stale key status = %q, want miss", rec.Header().Get(headerCacheStatus))
+	}
+	custom.mu.Lock()
+	getsAfter := custom.getCalls
+	custom.mu.Unlock()
+	if getsAfter != getsBefore {
+		t.Errorf("stale key called store.Get %d times, want 0", getsAfter-getsBefore)
+	}
+}
+
+func TestResponseCacheSharedMemoryStoreUpdatesSecondCacheMetrics(t *testing.T) {
+	t.Parallel()
+
+	store := NewMemoryCacheStore(DefaultCacheMaxBytes)
+	m1 := NewMetrics()
+	m2 := NewMetrics()
+
+	// First cache claims store.onOccupancy; second cache shares the same store and must still
+	// keep its own occupancy gauges synced via CacheStatsProvider.
+	_ = newResponseCache(&CacheConfig{Store: store, DefaultResourceTTL: time.Minute}, m1)
+	h2, _ := newTestHandler(t, Config{
+		Policy:  Policy{Mode: ModeReadWrite, RedactSecrets: true},
+		Metrics: m2,
+		Cache:   &CacheConfig{Store: store, DefaultResourceTTL: time.Minute},
+	})
+
+	if rec := serve(h2, newClusterRequest(http.MethodGet, "/api/v1/namespaces/default/pods", nil)); rec.Header().Get(headerCacheStatus) != cacheStatusMiss {
+		t.Fatalf("GET status = %q, want miss", rec.Header().Get(headerCacheStatus))
+	}
+	st := store.Stats()
+	exp := scrapeMetricsText(t, m2)
+	if !strings.Contains(exp, `kubeagents_kube_proxy_cache_entries 1`) ||
+		!strings.Contains(exp, `kubeagents_kube_proxy_cache_bytes `+strconv.FormatInt(st.Bytes, 10)) {
+		t.Fatalf("second cache metrics did not reflect Set occupancy:\n%s", exp)
+	}
+
+	if rec := serve(h2, newClusterRequest(http.MethodDelete, "/api/v1/namespaces/default/pods/p1", nil)); rec.Code != http.StatusOK {
+		t.Fatalf("DELETE code = %d, want 200", rec.Code)
+	}
+	expAfter := scrapeMetricsText(t, m2)
+	if !strings.Contains(expAfter, `kubeagents_kube_proxy_cache_entries 0`) ||
+		!strings.Contains(expAfter, `kubeagents_kube_proxy_cache_bytes 0`) {
+		t.Fatalf("second cache metrics did not reflect evictScope occupancy:\n%s", expAfter)
+	}
+}
+
+func TestBuildResponseFromCacheNilHeader(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/pods", nil)
+	entry := &cachedResponse{
+		meta: cachedResponseMeta{
+			StatusCode: http.StatusOK,
+			Header:     nil,
+			StoredAt:   now.UnixNano(),
+			FreshTTL:   int64(time.Minute),
+		},
+		body: []byte(`{"items":[]}`),
+	}
+	resp := buildResponseFromCache(req, entry, now)
+	if resp.Header.Get(headerCacheStatus) != cacheStatusHit {
+		t.Fatalf("Cache-Status = %q, want %q", resp.Header.Get(headerCacheStatus), cacheStatusHit)
+	}
+	if resp.Header.Get(headerContentLength) != strconv.Itoa(len(entry.body)) {
+		t.Fatalf("Content-Length = %q, want %d", resp.Header.Get(headerContentLength), len(entry.body))
+	}
+}
+
+func BenchmarkResponseCacheEvictScope(b *testing.B) {
+	const (
+		entries      = 16
+		payloadBytes = 1 << 20
+		ttl          = time.Minute
+	)
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	store := NewMemoryCacheStore(DefaultCacheMaxBytes)
+	store.now = func() time.Time { return now }
+	cache := newResponseCache(&CacheConfig{
+		Store:              store,
+		DefaultResourceTTL: ttl,
+		Now:                func() time.Time { return now },
+	}, NewMetrics())
+
+	info := &request.RequestInfo{
+		IsResourceRequest: true,
+		APIGroup:          "",
+		Resource:          "pods",
+		Namespace:         "default",
+	}
+	encoded, err := encodeCachedResponse(cachedResponseMeta{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{headerContentType: []string{contentTypeJSON}},
+		StoredAt:   now.UnixNano(),
+		FreshTTL:   int64(ttl),
+	}, makePatternBytes(payloadBytes))
+	if err != nil {
+		b.Fatalf("encodeCachedResponse: %v", err)
+	}
+	keys := make([]string, entries)
+	for i := range entries {
+		keys[i] = fmt.Sprintf("k8s:%s:bench-evict-%d", InClusterID, i)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		for _, k := range keys {
+			if err := store.setOwned(ctx, k, encoded, ttl); err != nil {
+				b.Fatalf("setOwned: %v", err)
+			}
+			cache.recordScopeKey(InClusterID, "", info, k, now, ttl)
+		}
+		b.StartTimer()
+		cache.evictScope(ctx, InClusterID, info, func(string) bool { return true })
+	}
+}
+
+func BenchmarkResponseCacheHit(b *testing.B) {
+	const (
+		payloadBytes = 1 << 20
+		ttl          = time.Minute
+	)
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	store := NewMemoryCacheStore(DefaultCacheMaxBytes)
+	store.now = func() time.Time { return now }
+	cache := newResponseCache(&CacheConfig{
+		Store:              store,
+		DefaultResourceTTL: ttl,
+		Now:                func() time.Time { return now },
+	}, NewMetrics())
+
+	payload := makePatternBytes(payloadBytes)
+	info := &request.RequestInfo{
+		IsResourceRequest: true,
+		Verb:              verbList,
+		Resource:          "pods",
+		Namespace:         "default",
+	}
+	makeReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/namespaces/default/pods", nil)
+		ctx := context.WithValue(req.Context(), auditEventKey{}, &AuditEvent{ClusterID: InClusterID})
+		ctx = context.WithValue(ctx, cacheRequestMetaKey{}, cacheRequestMeta{info: info, callerAccept: contentTypeJSON})
+		return req.WithContext(ctx)
+	}
+	next := func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+			Body:          io.NopCloser(bytes.NewReader(payload)),
+			ContentLength: int64(len(payload)),
+			Request:       r,
+		}, nil
+	}
+
+	// Warm the cache once.
+	warmResp, err := cache.roundTrip(makeReq(), next)
+	if err != nil {
+		b.Fatalf("warm roundTrip: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, warmResp.Body)
+	_ = warmResp.Body.Close()
+
+	req := makeReq()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		resp, err := cache.roundTrip(req, next)
+		if err != nil {
+			b.Fatalf("roundTrip: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+}
+
+func BenchmarkResponseCacheMissStore(b *testing.B) {
+	const (
+		payloadBytes = 1 << 20
+		ttl          = time.Minute
+	)
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	store := NewMemoryCacheStore(DefaultCacheMaxBytes)
+	store.now = func() time.Time { return now }
+	cache := newResponseCache(&CacheConfig{
+		Store:              store,
+		DefaultResourceTTL: ttl,
+		Now:                func() time.Time { return now },
+	}, NewMetrics())
+
+	payload := makePatternBytes(payloadBytes)
+	info := &request.RequestInfo{
+		IsResourceRequest: true,
+		Verb:              verbList,
+		Resource:          "pods",
+		Namespace:         "default",
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/namespaces/default/pods", nil)
+	req.Header.Set(headerCacheControl, "no-cache")
+	ctx := context.WithValue(req.Context(), auditEventKey{}, &AuditEvent{ClusterID: InClusterID})
+	ctx = context.WithValue(ctx, cacheRequestMetaKey{}, cacheRequestMeta{info: info, callerAccept: contentTypeJSON})
+	req = req.WithContext(ctx)
+
+	next := func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+			Body:          io.NopCloser(bytes.NewReader(payload)),
+			ContentLength: int64(len(payload)),
+			Request:       r,
+		}, nil
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		resp, err := cache.roundTrip(req, next)
+		if err != nil {
+			b.Fatalf("roundTrip: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+}
+
+func BenchmarkMemoryCacheStoreGetParallel(b *testing.B) {
+	const (
+		payloadBytes = 1 << 20
+		ttl          = time.Minute
+		key          = "bench-get-parallel"
+	)
+	ctx := context.Background()
+	store := NewMemoryCacheStore(DefaultCacheMaxBytes)
+	if err := store.Set(ctx, key, makePatternBytes(payloadBytes), ttl); err != nil {
+		b.Fatalf("Set: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			got, ok, err := store.Get(ctx, key)
+			if err != nil || !ok || len(got) != payloadBytes {
+				b.Fatalf("Get = (len=%d, ok=%v, err=%v)", len(got), ok, err)
+			}
+		}
+	})
+}
+
+func BenchmarkMemoryCacheStoreSetParallel(b *testing.B) {
+	const (
+		keyCount     = 16
+		payloadBytes = 1 << 20
+		ttl          = time.Minute
+	)
+	ctx := context.Background()
+	store := NewMemoryCacheStore(DefaultCacheMaxBytes)
+	payload := makePatternBytes(payloadBytes)
+	keys := make([]string, keyCount)
+	for i := range keyCount {
+		keys[i] = fmt.Sprintf("bench-set-parallel-%d", i)
+	}
+	var seq atomic.Uint64
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			k := keys[seq.Add(1)%keyCount]
+			if err := store.Set(ctx, k, payload, ttl); err != nil {
+				b.Fatalf("Set: %v", err)
+			}
+		}
+	})
+}

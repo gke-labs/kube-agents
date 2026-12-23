@@ -186,8 +186,9 @@ func NewMemoryCacheStore(maxBytes int64) *MemoryCacheStore {
 	}
 }
 
-// Get returns a copy of the cached value for key when present and not expired.
-func (s *MemoryCacheStore) Get(ctx context.Context, key string) ([]byte, bool, error) {
+// getReadOnly returns the immutable stored slice for key without cloning it.
+// Callers must not modify the returned slice.
+func (s *MemoryCacheStore) getReadOnly(ctx context.Context, key string) ([]byte, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -213,11 +214,47 @@ func (s *MemoryCacheStore) Get(ctx context.Context, key string) ([]byte, bool, e
 		ent.hits++
 	}
 	s.order.MoveToFront(ent.element)
-	return bytes.Clone(ent.value), true, nil
+	return ent.value, true, nil
+}
+
+// Get returns a copy of the cached value for key when present and not expired.
+func (s *MemoryCacheStore) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	val, ok, err := s.getReadOnly(ctx, key)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	// Stored slices are never mutated after insertion, so cloning after s.mu.Unlock is race-free.
+	return bytes.Clone(val), true, nil
 }
 
 // Set stores value under key for ttl, evicting expired and cold entries to stay within maxBytes.
 func (s *MemoryCacheStore) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ttl <= 0 {
+		return s.setOwned(ctx, key, nil, ttl)
+	}
+	// Check capacity under mu so an oversized value is never cloned before rejection.
+	s.mu.Lock()
+	if int64(len(value)) > s.maxBytes {
+		if existing, ok := s.items[key]; ok {
+			s.removeEntryLocked(existing)
+			if s.onOccupancy != nil {
+				s.onOccupancy(s.usedBytes, len(s.items))
+			}
+		}
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
+	return s.setOwned(ctx, key, bytes.Clone(value), ttl)
+}
+
+// setOwned stores an already-owned, immutable value slice under key for ttl.
+// Callers must not modify value after calling setOwned.
+func (s *MemoryCacheStore) setOwned(ctx context.Context, key string, value []byte, ttl time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -226,11 +263,13 @@ func (s *MemoryCacheStore) Set(ctx context.Context, key string, value []byte, tt
 
 	if existing, ok := s.items[key]; ok {
 		s.removeEntryLocked(existing)
-		if s.onOccupancy != nil {
-			s.onOccupancy(s.usedBytes, len(s.items))
+		if ttl <= 0 || int64(len(value)) > s.maxBytes {
+			if s.onOccupancy != nil {
+				s.onOccupancy(s.usedBytes, len(s.items))
+			}
+			return nil
 		}
-	}
-	if ttl <= 0 || int64(len(value)) > s.maxBytes {
+	} else if ttl <= 0 || int64(len(value)) > s.maxBytes {
 		return nil
 	}
 
@@ -243,10 +282,9 @@ func (s *MemoryCacheStore) Set(ctx context.Context, key string, value []byte, tt
 		s.evictOneLocked()
 	}
 
-	copied := bytes.Clone(value)
 	ent := &memoryCacheEntry{
 		key:       key,
-		value:     copied,
+		value:     value,
 		expiresAt: now.Add(ttl),
 	}
 	ent.element = s.order.PushFront(ent)
@@ -275,6 +313,34 @@ func (s *MemoryCacheStore) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+// deleteReporting removes key from the store and reports whether a live (non-expired)
+// entry was removed. An already-expired entry is counted under expiredEvicted rather
+// than reported as a live invalidation.
+func (s *MemoryCacheStore) deleteReporting(ctx context.Context, key string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ent, ok := s.items[key]
+	if !ok {
+		return false, nil
+	}
+	expired := !s.now().Before(ent.expiresAt)
+	s.removeEntryLocked(ent)
+	if expired {
+		s.expiredEvicted++
+		if s.onEvict != nil {
+			s.onEvict(ent.key, CacheEvictionExpired)
+		}
+	}
+	if s.onOccupancy != nil {
+		s.onOccupancy(s.usedBytes, len(s.items))
+	}
+	return !expired, nil
+}
+
 // Stats returns point-in-time occupancy and eviction counters for the store.
 func (s *MemoryCacheStore) Stats() CacheStats {
 	s.mu.Lock()
@@ -301,6 +367,8 @@ func (s *MemoryCacheStore) Len() int {
 	return len(s.items)
 }
 
+// evictExpiredLocked removes all expired entries under s.mu; the caller (setOwned)
+// publishes the resulting occupancy once after inserting the incoming entry.
 func (s *MemoryCacheStore) evictExpiredLocked(now time.Time) {
 	for el := s.order.Back(); el != nil; {
 		prev := el.Prev()
@@ -311,9 +379,6 @@ func (s *MemoryCacheStore) evictExpiredLocked(now time.Time) {
 			if s.onEvict != nil {
 				s.onEvict(ent.key, CacheEvictionExpired)
 			}
-			if s.onOccupancy != nil {
-				s.onOccupancy(s.usedBytes, len(s.items))
-			}
 		}
 		el = prev
 	}
@@ -321,6 +386,7 @@ func (s *MemoryCacheStore) evictExpiredLocked(now time.Time) {
 
 // evictOneLocked evicts one entry using second-chance frequency decay so frequently accessed
 // entries survive one-time list scans while equal-frequency entries follow strict LRU order.
+// The caller (setOwned) publishes the resulting occupancy once after inserting the incoming entry.
 func (s *MemoryCacheStore) evictOneLocked() {
 	maxSteps := s.order.Len()
 	for i := 0; i < maxSteps; i++ {
@@ -335,9 +401,6 @@ func (s *MemoryCacheStore) evictOneLocked() {
 			if s.onEvict != nil {
 				s.onEvict(ent.key, CacheEvictionCapacity)
 			}
-			if s.onOccupancy != nil {
-				s.onOccupancy(s.usedBytes, len(s.items))
-			}
 			return
 		}
 		ent.hits >>= 1
@@ -349,9 +412,6 @@ func (s *MemoryCacheStore) evictOneLocked() {
 		s.capacityEvicted++
 		if s.onEvict != nil {
 			s.onEvict(ent.key, CacheEvictionCapacity)
-		}
-		if s.onOccupancy != nil {
-			s.onOccupancy(s.usedBytes, len(s.items))
 		}
 	}
 }
@@ -386,6 +446,8 @@ type inflightCall struct {
 
 type responseCache struct {
 	store               CacheStore
+	memStore            *MemoryCacheStore
+	memOccupancyWired   bool
 	maxEntryBytes       int64
 	defaultResourceTTL  time.Duration
 	defaultDiscoveryTTL time.Duration
@@ -415,8 +477,10 @@ type responseCache struct {
 	// keyPartition is the partition each indexed key was stored for.
 	keyPartition map[string]string
 	// staleKeys holds keys whose eviction the store refused. A read treats them as a miss
-	// until a later store or delete of the key succeeds.
-	staleKeys map[string]struct{}
+	// until a later store or delete of the key succeeds. staleCount mirrors len(staleKeys)
+	// under scopeMu so the common empty case avoids locking scopeMu on reads and clears.
+	staleKeys  map[string]struct{}
+	staleCount atomic.Int64
 }
 
 func newResponseCache(cfg *CacheConfig, metrics *Metrics) *responseCache {
@@ -439,7 +503,9 @@ func newResponseCache(cfg *CacheConfig, metrics *Metrics) *responseCache {
 	}
 	// A body the envelope or the memory store cannot hold would be buffered and never stored.
 	maxEntry = min(maxEntry, maxCacheBodyBytes)
+	var memStore *MemoryCacheStore
 	if mem, ok := store.(*MemoryCacheStore); ok {
+		memStore = mem
 		maxEntry = min(maxEntry, mem.maxBytes)
 	}
 	resTTL := cfg.DefaultResourceTTL
@@ -452,6 +518,7 @@ func newResponseCache(cfg *CacheConfig, metrics *Metrics) *responseCache {
 	}
 	c := &responseCache{
 		store:               store,
+		memStore:            memStore,
 		maxEntryBytes:       maxEntry,
 		defaultResourceTTL:  resTTL,
 		defaultDiscoveryTTL: discTTL,
@@ -466,26 +533,60 @@ func newResponseCache(cfg *CacheConfig, metrics *Metrics) *responseCache {
 		partitionEpochs:     make(map[string]uint64),
 		staleKeys:           make(map[string]struct{}),
 	}
-	if mem, ok := store.(*MemoryCacheStore); ok {
-		mem.mu.Lock()
-		if mem.onEvict == nil {
-			mem.onEvict = func(key, reason string) {
+	if memStore != nil {
+		memStore.mu.Lock()
+		if memStore.onEvict == nil {
+			memStore.onEvict = func(key, reason string) {
 				c.removeScopeKey(key)
 				metrics.recordCacheEviction(reason)
 			}
 		}
-		if mem.onOccupancy == nil {
-			mem.onOccupancy = func(bytes int64, entries int) {
+		if memStore.onOccupancy == nil {
+			memStore.onOccupancy = func(bytes int64, entries int) {
 				metrics.setCacheOccupancy(bytes, entries)
 			}
+			c.memOccupancyWired = true
 		}
-		mem.mu.Unlock()
+		memStore.mu.Unlock()
 	}
 	if sp, ok := store.(CacheStatsProvider); ok {
 		st := sp.Stats()
 		metrics.setCacheOccupancy(st.Bytes, st.Entries)
 	}
 	return c
+}
+
+func (c *responseCache) getFromStore(ctx context.Context, key string) ([]byte, bool, error) {
+	if c.memStore != nil {
+		return c.memStore.getReadOnly(ctx, key)
+	}
+	return c.store.Get(ctx, key)
+}
+
+func (c *responseCache) setInStore(ctx context.Context, key string, encoded []byte, ttl time.Duration) error {
+	if c.memStore != nil {
+		return c.memStore.setOwned(ctx, key, encoded, ttl)
+	}
+	return c.store.Set(ctx, key, encoded, ttl)
+}
+
+func (c *responseCache) deleteFromStore(ctx context.Context, key string) (bool, error) {
+	if c.memStore != nil {
+		return c.memStore.deleteReporting(ctx, key)
+	}
+	_, ok, getErr := c.store.Get(ctx, key)
+	err := c.store.Delete(ctx, key)
+	return getErr == nil && ok, err
+}
+
+func (c *responseCache) syncOccupancy() {
+	if c.memOccupancyWired {
+		return
+	}
+	if sp, ok := c.store.(CacheStatsProvider); ok {
+		st := sp.Stats()
+		c.metrics.setCacheOccupancy(st.Bytes, st.Entries)
+	}
 }
 
 type sfResult struct {
@@ -562,8 +663,8 @@ func (c *responseCache) roundTrip(req *http.Request, next func(*http.Request) (*
 	key := buildCacheKey(clusterID, partition, req, meta.callerAccept)
 	now := c.now()
 
-	if !reqCC.noCache && !reqCC.zeroMaxAge {
-		if raw, ok, err := c.store.Get(req.Context(), key); err == nil && ok && !c.isStale(key) {
+	if !reqCC.noCache && !reqCC.zeroMaxAge && !c.isStale(key) {
+		if raw, ok, err := c.getFromStore(req.Context(), key); err == nil && ok && !c.isStale(key) {
 			if entry, err := decodeCachedResponse(raw); err == nil && isEntryFreshForRequest(entry, reqCC, now) {
 				recordResult(CacheResultHit)
 				return buildResponseFromCache(req, entry, now), nil
@@ -819,12 +920,9 @@ func (c *responseCache) fetchAndPopulate(
 			FreshTTL:   int64(freshTTL),
 		}, rawBody)
 		if err == nil {
-			if setErr := c.store.Set(req.Context(), key, encoded, storeTTL); setErr == nil {
+			if setErr := c.setInStore(req.Context(), key, encoded, storeTTL); setErr == nil {
 				c.setStale(key, false)
-				if sp, ok := c.store.(CacheStatsProvider); ok {
-					st := sp.Stats()
-					c.metrics.setCacheOccupancy(st.Bytes, st.Entries)
-				}
+				c.syncOccupancy()
 				if info != nil && info.IsResourceRequest {
 					c.recordScopeKey(clusterID, partition, info, key, now, storeTTL)
 				}
@@ -865,10 +963,7 @@ func (c *responseCache) evictKey(ctx context.Context, key string) {
 		c.setStale(key, false)
 		c.removeScopeKey(key)
 	}
-	if sp, ok := c.store.(CacheStatsProvider); ok {
-		st := sp.Stats()
-		c.metrics.setCacheOccupancy(st.Bytes, st.Entries)
-	}
+	c.syncOccupancy()
 }
 
 func prepareCacheableUpstreamRequest(req *http.Request) *http.Request {
@@ -975,20 +1070,27 @@ func (c *responseCache) removeScopeKey(key string) {
 }
 
 func (c *responseCache) isStale(key string) bool {
+	if c.staleCount.Load() == 0 {
+		return false
+	}
 	c.scopeMu.Lock()
-	defer c.scopeMu.Unlock()
 	_, ok := c.staleKeys[key]
+	c.scopeMu.Unlock()
 	return ok
 }
 
 func (c *responseCache) setStale(key string, stale bool) {
+	if !stale && c.staleCount.Load() == 0 {
+		return
+	}
 	c.scopeMu.Lock()
-	defer c.scopeMu.Unlock()
 	if stale {
 		c.staleKeys[key] = struct{}{}
 	} else {
 		delete(c.staleKeys, key)
 	}
+	c.staleCount.Store(int64(len(c.staleKeys)))
+	c.scopeMu.Unlock()
 }
 
 // indexedKey is a scope index entry taken out for invalidation.
@@ -1107,24 +1209,20 @@ func (c *responseCache) evictScope(ctx context.Context, clusterID string, info *
 	c.scopeMu.Unlock()
 
 	for _, k := range toDelete {
-		_, ok, getErr := c.store.Get(ctx, k.key)
-		err := c.store.Delete(ctx, k.key)
+		existed, err := c.deleteFromStore(ctx, k.key)
 		switch {
 		case err != nil:
 			c.setStale(k.key, true)
 			c.restoreScopeKey(k)
 		default:
 			c.setStale(k.key, false)
-			if getErr == nil && ok {
+			if existed {
 				c.metrics.recordCacheEviction(CacheEvictionInvalidated)
 			}
 		}
 	}
 	if len(toDelete) > 0 {
-		if sp, ok := c.store.(CacheStatsProvider); ok {
-			st := sp.Stats()
-			c.metrics.setCacheOccupancy(st.Bytes, st.Entries)
-		}
+		c.syncOccupancy()
 	}
 }
 
@@ -1316,7 +1414,11 @@ func buildResponseFromCache(req *http.Request, entry *cachedResponse, now time.T
 	if ageSec < 0 {
 		ageSec = 0
 	}
-	hdr := cloneHeader(entry.meta.Header)
+	// entry.meta.Header is freshly unmarshaled per cache hit and owned by this response.
+	hdr := entry.meta.Header
+	if hdr == nil {
+		hdr = make(http.Header)
+	}
 	hdr.Set(headerCacheStatus, cacheStatusHit)
 	hdr.Set(headerAge, strconv.Itoa(ageSec))
 	hdr.Set(headerContentLength, strconv.Itoa(len(entry.body)))
