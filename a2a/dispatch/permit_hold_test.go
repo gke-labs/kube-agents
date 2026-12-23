@@ -108,7 +108,7 @@ func TestPermitHeld(t *testing.T) {
 	if d.permitHeld(true, now) {
 		t.Fatal("held with no signing key")
 	}
-	d.mint = func(taskcred.Claims) (string, error) { return "", nil }
+	d.mint = func(taskcred.Claims, taskcred.UnattendedMode) (string, error) { return "", nil }
 	if d.permitHeld(false, now) {
 		t.Fatal("a task with no permit was held")
 	}

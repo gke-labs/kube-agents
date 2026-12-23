@@ -129,7 +129,7 @@ func TestTheDispatcherGapsWheneverTheRevocationProcessWould(t *testing.T) {
 
 		// The dispatcher, its beats noted as their confirms come in, probed
 		// every 50ms.
-		d := &Dispatcher{mint: func(taskcred.Claims) (string, error) { return "", nil }}
+		d := &Dispatcher{mint: func(taskcred.Claims, taskcred.UnattendedMode) (string, error) { return "", nil }}
 		confirmed := slices.DeleteFunc(slices.Clone(beats), func(b gapBeat) bool { return b.confirmed.IsZero() })
 		end := beats[len(beats)-1].sent.Add(time.Minute)
 		i := 0

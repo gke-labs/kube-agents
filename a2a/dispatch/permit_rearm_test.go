@@ -25,7 +25,7 @@ import (
 // silence anchors it again.
 func TestAHeartbeatAfterASilenceReanchorsTheHold(t *testing.T) {
 	t.Parallel()
-	d := &Dispatcher{mint: func(taskcred.Claims) (string, error) { return "", nil }}
+	d := &Dispatcher{mint: func(taskcred.Claims, taskcred.UnattendedMode) (string, error) { return "", nil }}
 	t0 := time.Unix(1_800_000_000, 0)
 	d.noteBeat(t0, t0)
 	if got := d.firstBeat.Load(); got != t0.UnixNano() {
@@ -72,7 +72,7 @@ func beatUntil(d *Dispatcher, from, to time.Time) {
 // nothing.
 func TestAPermitTaskIsHeldWhileTheHeartbeatIsSilent(t *testing.T) {
 	t.Parallel()
-	d := &Dispatcher{mint: func(taskcred.Claims) (string, error) { return "", nil }}
+	d := &Dispatcher{mint: func(taskcred.Claims, taskcred.UnattendedMode) (string, error) { return "", nil }}
 	t0 := time.Unix(1_800_000_000, 0)
 	d.noteBeat(t0, t0)
 	past := t0.Add(permitHoldAfterFirstBeat)
@@ -244,7 +244,7 @@ func TestAPermitTaskIsHeldAsAHeartbeatEndsASilence(t *testing.T) {
 	quiet := t0.Add(time.Hour)
 	back := quiet.Add(lib.SessionTurnEndHeartbeatStale + time.Minute)
 	for i := 0; i < 2000; i++ {
-		d := &Dispatcher{mint: func(taskcred.Claims) (string, error) { return "", nil }}
+		d := &Dispatcher{mint: func(taskcred.Claims, taskcred.UnattendedMode) (string, error) { return "", nil }}
 		d.firstBeat.Store(t0.UnixNano())
 		d.lastBeat = quiet
 		start := make(chan struct{})
