@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -215,5 +216,42 @@ func TestMemoryDreamStaysACanaryUnderAnOlderAgentImage(t *testing.T) {
 		if r := memoryDreamRow(agent); r.Name != memoryDreamCanaryName || !r.Canary {
 			t.Fatalf("agent image %s:%s: row = %q (canary %v), want the canary", img[0], img[1], r.Name, r.Canary)
 		}
+	}
+}
+
+// entrypointRetires is whether the agent entrypoint's --cron-retire lists job.
+func entrypointRetires(t *testing.T, job string) bool {
+	t.Helper()
+	raw, err := os.ReadFile("../../../deploy/shared/docker-entrypoint.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if i := strings.Index(line, "--cron-retire"); i >= 0 {
+			if slices.Contains(strings.Fields(strings.Trim(line[i+len("--cron-retire"):], ` "\`)), job) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TestTheWatcherLeavesTheVolumeWhenItLeavesTheRoster: an upgraded agent volume
+// keeps its own copy of the cron roster, which the entrypoint's sync never
+// prunes. So the release whose roster drops github-repo-watcher, where the
+// live rows render, must also retire it on the volume with --cron-retire, or
+// the volume's watcher keeps sweeping beside them.
+func TestTheWatcherLeavesTheVolumeWhenItLeavesTheRoster(t *testing.T) {
+	if !entrypointRetires(t, "github-issue-resolver") {
+		t.Fatal("the reader finds no retired id: the entrypoint's --cron-retire changed shape")
+	}
+	if imageCronJob(repoWatcherJob) {
+		if entrypointRetires(t, repoWatcherJob) {
+			t.Fatalf("%s is retired on the volume while the roster still ships it", repoWatcherJob)
+		}
+		return // the canaries render; nothing to retire yet
+	}
+	if !entrypointRetires(t, repoWatcherJob) {
+		t.Fatalf("the roster no longer ships %s but the entrypoint's --cron-retire doesn't retire it: an upgraded volume would keep running it beside the live rows", repoWatcherJob)
 	}
 }

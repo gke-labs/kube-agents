@@ -4,8 +4,8 @@
 A built-in schedule on the helpers profile (#5622) runs this as a script-run
 task, with no model turn. It replaces `github_scan_gate.py`'s `memory_dream`
 sweep on the Hermes `github-repo-watcher` job: the live row `memory-dream`
-runs it live, and while that row is live the operator names the sweep in the
-yield list's `sweeps` entry, so the Hermes job stands it down. The canary,
+runs it live, and the operator renders that row only in the release whose
+roster no longer ships the watcher (there is no per-sweep stand-down). The canary,
 `memory-dream-canary`, runs it with `dry_run`: a shadow run that records which
 repositories a live run would dream for and posts nothing.
 
@@ -25,7 +25,11 @@ result in the home channel, and a quiet run prints exactly `[SILENT]`, which
 isn't posted. The diary's hash is committed when it is printed: a post that
 then fails shows on the schedule's status and isn't repeated until the report
 changes. No curator answering stops the run and backs off for an hour, as the
-sweep does; without the bus settings or the client, a live run does nothing.
+sweep does. A run starts no dream it can't finish inside RUN_BUDGET_S, under
+the entry's 300-second limit: the repositories left stay due for the next
+run, and what the run did is saved. Without the bus settings or the client, a
+live run fails and says why, so a live row that can't reach the curator shows
+on the schedule's status rather than passing as quiet.
 A managed list that comes back empty while the state holds repositories (a
 pod started before the first gitops copy) leaves the state as it was.
 
@@ -51,6 +55,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -99,6 +104,10 @@ CURATOR = "/usr/local/bin/curator"
 CURATOR_DREAM_TIMEOUT_S = 120
 CURATOR_NO_RESPONDERS_EXIT_CODE = 2
 NO_RESPONDERS_BACKOFF_SECONDS = 3600
+# A run's own budget, under the helpers entry's timeoutSeconds (300, which the
+# worker enforces): a run starts no dream that could outlast it, so a run that
+# meets slow dreams saves what it did instead of being killed before its save.
+RUN_BUDGET_S = 240
 STATE_NO_RESPONDERS_AT = "no_responders_at"
 STATE_LAST_REVISION = "last_revision"
 STATE_LAST_REPORT_HASH = "last_report_hash"
@@ -164,6 +173,8 @@ def decide(previous: dict | None, repos: list[str], now: float, interval: int) -
 
 GITOPS_STATE_DIR = "/etc/gitops"
 UNAVAILABLE = "repo list unavailable"
+# A live run without the bus settings or the client: the entry has no bus opt-in.
+NO_BUS = "no curator bus settings for a live run"
 
 
 class ReposUnavailable(Exception):
@@ -361,7 +372,8 @@ def run_dream(repo: str, runner=subprocess.run) -> dict | None:
     return report
 
 
-def live_run(previous: dict | None, repos: list[str], now: float, interval: int, runner=subprocess.run) -> tuple[list[str], dict]:
+def live_run(previous: dict | None, repos: list[str], now: float, interval: int, runner=subprocess.run,
+             monotonic: Callable[[], float] = time.monotonic) -> tuple[list[str], dict]:
     """A live run: the diaries to print, and the state it leaves.
 
     For each due repository, the curator's dream; a repository whose dream
@@ -385,7 +397,12 @@ def live_run(previous: dict | None, repos: list[str], now: float, interval: int,
         state[STATE_NO_RESPONDERS_AT] = int(backoff)
         return [], state
     diaries: list[str] = []
+    started = monotonic()
     for repo in due_repos(previous, repos, now, interval):
+        if monotonic() - started + CURATOR_DREAM_TIMEOUT_S > RUN_BUDGET_S:
+            # Left due for the next run; what this one did is saved.
+            _log(f"run budget reached; {repo} and the rest wait for the next run")
+            break
         try:
             report = run_dream(repo, runner)
         except NoResponders:
@@ -422,9 +439,9 @@ def main(store_factory: Callable[[], Store] = open_store, repos_source: Callable
         # Without the bus settings (the entry's bus opt-in) or the client, a
         # live run is a no-op, as the sweep is with the curator off.
         _log("no curator on the bus for this run; nothing dreamed")
-        out.write(SILENT + "\n")
+        out.write(NO_BUS + "\n")
         out.flush()
-        return 0
+        return 1
     when = clock() if clock is not None else datetime.now(timezone.utc)
     try:
         repos = repos_source()

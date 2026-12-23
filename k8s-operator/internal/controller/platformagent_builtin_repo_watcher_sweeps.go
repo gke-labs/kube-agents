@@ -35,6 +35,15 @@ const repoWatcherJob = "github-repo-watcher"
 // live row must never run beside one. A rollback to a release that ships the
 // watcher renders the canary again, and the unknown live row is removed.
 // Every such row calls this one predicate, so they go live together.
+//
+// Two things this can't see, for the release that drops the watcher:
+//   - an upgraded agent volume keeps its own copy of the roster, which the
+//     entrypoint's sync never prunes, so that release must also retire the
+//     watcher there (--cron-retire); TestTheWatcherLeavesTheVolumeWhenItLeavesTheRoster
+//     fails until it does;
+//   - while the agent Deployment rolls from the previous image, its old pod can
+//     still run the watcher for one tick beside the live row (one possible
+//     double dream; each keeps its own state, so neither moves the other's cursor).
 func repoWatcherSweepRowLive(agent *agentv1alpha1.PlatformAgent) bool {
 	if imageCronJob(repoWatcherJob) {
 		return false

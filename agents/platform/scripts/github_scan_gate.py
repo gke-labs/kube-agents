@@ -85,7 +85,6 @@ from urllib.parse import urlsplit
 # therefore already `sys.path[0]` when the scheduler runs it.
 import chat_notify
 import chat_platforms
-import dream_diary
 from dream_diary import (  # noqa: F401 - the sweep's names, shared with the helpers row
     DREAM_DIARY_MAX_ITEMS_PER_SECTION,
     DREAM_HEADLINE_MAX_CHARS,

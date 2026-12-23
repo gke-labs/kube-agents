@@ -285,10 +285,12 @@ class MainTest(unittest.TestCase):
         self.assertEqual((code, out), (0, "[SILENT]\n"))
         self.assertEqual([w[0] for w in client.writes], ["ring", "state", "latest"])
 
-    def test_a_live_run_without_the_bus_settings_does_nothing(self):
+    def test_a_live_run_without_the_bus_settings_fails_and_says_why(self):
+        # A live row whose entry has no bus opt-in shows on the schedule's
+        # status instead of passing as a quiet run; it reads and writes nothing.
         store = FakeStore()
         code, out, _ = self._run({}, repos=lambda: self.fail("read the repos"), store=store)
-        self.assertEqual((code, out), (0, "[SILENT]\n"))
+        self.assertEqual((code, out), (1, row.NO_BUS + "\n"))
         self.assertEqual(store.saved, [])
 
     def test_an_unavailable_list_says_so_and_writes_no_state(self):
@@ -305,9 +307,6 @@ class MainTest(unittest.TestCase):
         code, out, _ = self._run({"KA_PARAM_DRY_RUN": "true"}, store=Failing())
         self.assertEqual((code, out), (1, ""))
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 FINDINGS = {"revision": "r1", "silent": True, "obsolete": [{"id": "DEC-1"}], "conflicts": [],
@@ -392,3 +391,29 @@ class LiveRunTest(unittest.TestCase):
         import github_scan_gate
         for name in ("_format_dream_diary", "_dream_report_has_findings", "_dream_report_hash"):
             self.assertIs(getattr(github_scan_gate, name), getattr(dream_diary, name), name)
+
+    def test_no_responders_stops_the_run_before_the_next_repository(self):
+        run = curator(code=2)
+        code, out, store = self._run(run, repos=lambda: ["acme/a", "acme/b"])
+        self.assertEqual(len(run.calls), 1, "no second dream once no curator answered")
+        self.assertEqual(store.saved[0]["no_responders_at"], int(NOW.timestamp()))
+
+    def test_a_no_responders_message_backs_off_whatever_the_exit_code(self):
+        _, _, store = self._run(curator(code=1, stderr="nats: no responders available for request"))
+        self.assertEqual(store.saved[0]["no_responders_at"], int(NOW.timestamp()))
+
+    def test_a_run_starts_no_dream_past_its_budget(self):
+        # Each dream takes 100 s: two fit under the budget with a dream's
+        # timeout to spare, the third would not; what the run did is kept.
+        clock = iter([0.0, 0.0, 100.0, 200.0, 300.0])
+        run = curator(QUIET)
+        diaries, state = row.live_run(None, ["acme/a", "acme/b", "acme/c"], NOW.timestamp(), 24 * 3600,
+                                      runner=run, monotonic=lambda: next(clock))
+        self.assertEqual(len(run.calls), 1 + int(100.0 + row.CURATOR_DREAM_TIMEOUT_S <= row.RUN_BUDGET_S))
+        self.assertEqual(len(state["selected"]), len(run.calls))
+        self.assertTrue(set(state["selected"]) < {"acme/a", "acme/b", "acme/c"})
+
+
+
+if __name__ == "__main__":
+    unittest.main()
