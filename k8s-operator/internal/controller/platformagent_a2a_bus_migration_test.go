@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -3218,5 +3219,103 @@ func TestTheMigrationWalksTheSubmitsAfterTheirIndexes(t *testing.T) {
 		if i := slices.Index(order, index); i < 0 || i > submits {
 			t.Errorf("migration order %v: %s at %d, PROFILE_SUBMITS at %d; the index must come first", order, index, i, submits)
 		}
+	}
+}
+
+// Converting completes on three servers Ready and in one JetStream meta
+// group, not on Ready alone: a cluster member is Ready once JetStream is
+// enabled, before it has joined, and a restore started then has its raise to
+// three replicas refused (no suitable peers, peer offline) until its retries
+// run out. A server outside the group or not running holds the phase; a
+// verdict the operator can't read does not, as for the provision Job.
+func TestAConversionWaitsForEveryServerInTheMetaGroup(t *testing.T) {
+	formed := []a2aBusServerView{
+		{Pod: "n-0", Leader: "n-0", ClusterSize: 3, Replicas: []a2aBusMetaPeer{{Name: "n-1", Current: true}, {Name: "n-2", Current: true}}},
+		{Pod: "n-1", Leader: "n-0", ClusterSize: 3},
+		{Pod: "n-2", Leader: "n-0", ClusterSize: 3},
+	}
+	outside := slices.Clone(formed)
+	outside[0].Replicas = []a2aBusMetaPeer{{Name: "n-1", Current: true}, {Name: "n-2", Offline: true}}
+	notLed := slices.Clone(formed)
+	notLed[2].Leader = ""
+	down := slices.Clone(formed)
+	down[2] = a2aBusServerView{Pod: "n-2", Down: true}
+	unreadable := slices.Clone(formed)
+	unreadable[1] = a2aBusServerView{Pod: "n-1", Err: errors.New("connection refused")}
+
+	for _, c := range []struct {
+		name  string
+		views []a2aBusServerView
+		want  busMigrationPhase
+	}{
+		{"the leader lists a server offline", outside, busMigrationConverting},
+		{"a server names no leader", notLed, busMigrationConverting},
+		{"a server is not running", down, busMigrationConverting},
+		{"a server's view can't be read", unreadable, busMigrationRestoring},
+		{"every server is current under one leader", formed, busMigrationRestoring},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := newMigrationRig(t, busMigrationGrow, busMigrationClearing, 1, time.Now().Add(time.Hour))
+			m.snapshotKept()
+			m.clearedAll()
+			m.pass(busMigrationConverting, 3)
+			m.rollOut(3)
+			read := 0
+			m.r.busServerViews = func(context.Context, *agentv1alpha1.PlatformAgent, *appsv1.StatefulSet) ([]a2aBusServerView, error) {
+				read++
+				return c.views, nil
+			}
+			m.pass(c.want, 3)
+			if read == 0 {
+				t.Fatal("Converting completed without reading the meta group")
+			}
+		})
+	}
+
+	// A held conversion goes on once the group forms, within the phase's time.
+	m := newMigrationRig(t, busMigrationGrow, busMigrationClearing, 1, time.Now().Add(time.Hour))
+	m.snapshotKept()
+	m.clearedAll()
+	m.pass(busMigrationConverting, 3)
+	m.rollOut(3)
+	views := outside
+	m.r.busServerViews = func(context.Context, *agentv1alpha1.PlatformAgent, *appsv1.StatefulSet) ([]a2aBusServerView, error) {
+		return views, nil
+	}
+	m.pass(busMigrationConverting, 3)
+	views = formed
+	m.pass(busMigrationRestoring, 3)
+
+	// A group that never forms turns the run back at the phase's own
+	// deadline, from Converting: no restore ran, so nothing is cleared.
+	m = newMigrationRig(t, busMigrationGrow, busMigrationClearing, 1, time.Now().Add(time.Hour))
+	m.snapshotKept()
+	m.clearedAll()
+	m.pass(busMigrationConverting, 3)
+	m.rollOut(3)
+	m.r.busServerViews = func(context.Context, *agentv1alpha1.PlatformAgent, *appsv1.StatefulSet) ([]a2aBusServerView, error) {
+		return outside, nil
+	}
+	m.pass(busMigrationConverting, 3)
+	m.agent.Status.BusMigration.PhaseDeadline = ptr.To(metav1.NewTime(time.Now().Add(-time.Second)))
+	m.pass(busMigrationRollingBack, 1)
+	if run := m.agent.Status.BusMigration; !run.Abandoning {
+		t.Error("a conversion held past its deadline did not turn back")
+	}
+
+	// A listing error is retried, not read as either verdict.
+	m = newMigrationRig(t, busMigrationGrow, busMigrationClearing, 1, time.Now().Add(time.Hour))
+	m.snapshotKept()
+	m.clearedAll()
+	m.pass(busMigrationConverting, 3)
+	m.rollOut(3)
+	m.r.busServerViews = func(context.Context, *agentv1alpha1.PlatformAgent, *appsv1.StatefulSet) ([]a2aBusServerView, error) {
+		return nil, errors.New("listing pods: boom")
+	}
+	if err := m.r.resolveA2ABusReplicas(context.Background(), m.agent); err == nil {
+		t.Error("a failed pod listing was not returned")
+	}
+	if got := busMigrationPhase(m.agent.Status.BusMigration.Phase); got != busMigrationConverting {
+		t.Errorf("phase %s after a failed pod listing, want Converting", got)
 	}
 }

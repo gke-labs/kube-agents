@@ -3827,9 +3827,10 @@ type BusMigrationStatus struct {
 
 	// PhaseDeadline is a deadline the current phase has of its own, shorter
 	// than Deadline, which applies as well: the one to three leg's
-	// Converting phase has 15 minutes to get three servers Ready, since the
-	// bus is write-frozen and its only copy is on the staging claim while it
-	// waits. Unset in every other phase.
+	// Converting phase has 15 minutes to get three servers Ready and into
+	// one JetStream meta group, since the bus is write-frozen and its only
+	// copy is on the staging claim while it waits. Unset in every other
+	// phase.
 	// +optional
 	PhaseDeadline *metav1.Time `json:"phaseDeadline,omitempty"`
 

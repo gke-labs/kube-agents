@@ -369,14 +369,7 @@ func TestARestoreRunAgainKeepsAStreamItAlreadyRaised(t *testing.T) {
 	}
 	defer nc.Close()
 	ctx := context.Background()
-	js, _ := nc.JetStream()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		if _, err := js.AccountInfo(); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("the cluster's JetStream never came up: %v", err)
-		}
-	}
+	waitMetaFormed(t, s0, s1, s2)
 	var logged bytes.Buffer
 	oldLog := restoreLog
 	restoreLog = &logged
@@ -428,14 +421,7 @@ func TestARestoreThatDoesNotSettleFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer nc.Close()
-	js, _ := nc.JetStream()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		if _, err := js.AccountInfo(); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("the cluster's JetStream never came up: %v", err)
-		}
-	}
+	waitMetaFormed(t, s0, s1, s2)
 	old := restoreSettleTimeout
 	restoreSettleTimeout = time.Nanosecond
 	t.Cleanup(func() { restoreSettleTimeout = old })
@@ -463,13 +449,7 @@ func TestARestoreWaitsForItsConsumersAssignmentsBeforeTheRaise(t *testing.T) {
 	}
 	defer nc.Close()
 	js, _ := nc.JetStream()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		if _, err := js.AccountInfo(); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("the cluster's JetStream never came up: %v", err)
-		}
-	}
+	waitMetaFormed(t, s0, s1, s2)
 	const lagging = 8
 	reads := 0
 	defer func(l func(context.Context, *nats.Conn, string) ([]string, error)) { listAssigned = l }(listAssigned)
@@ -533,14 +513,7 @@ func TestARestoreWhoseConsumersAreNeverAssignedFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer nc.Close()
-	js, _ := nc.JetStream()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		if _, err := js.AccountInfo(); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("the cluster's JetStream never came up: %v", err)
-		}
-	}
+	waitMetaFormed(t, s0, s1, s2)
 	defer func(d time.Duration) { restoreAssignTimeout = d }(restoreAssignTimeout)
 	restoreAssignTimeout = 2 * time.Second
 	defer func(l func(context.Context, *nats.Conn, string) ([]string, error)) { listAssigned = l }(listAssigned)

@@ -103,14 +103,7 @@ func TestARestoreRunAgainKeepsAStreamItRestoredWithAWiderMaxAge(t *testing.T) {
 	}
 	defer nc.Close()
 	ctx := context.Background()
-	js, _ := nc.JetStream()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		if _, err := js.AccountInfo(); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("the cluster's JetStream never came up: %v", err)
-		}
-	}
+	waitMetaFormed(t, s0, s1, s2)
 	if _, _, err := restoreAll(ctx, nc, []string{"TASKS"}, dir, run, 3); err != nil {
 		t.Fatalf("first run: %v", err)
 	}

@@ -40,9 +40,10 @@ import (
 
 // busMigrationConvertDeadline is the Converting phase's own deadline, from
 // when it begins (status.busMigration.phaseDeadline). The phase only waits
-// for three servers to be Ready, which takes minutes where they can be
-// scheduled and never happens where they cannot (a node short of the
-// hostname spread). It waits write-frozen with the bus's only copy on the
+// for three servers to be Ready and in one JetStream meta group
+// (busMigrationMetaHolds), which takes minutes where they can be scheduled
+// and never happens where they cannot (a node short of the hostname
+// spread). It waits write-frozen with the bus's only copy on the
 // staging claim, so a conversion that cannot finish turns back in this
 // time rather than at the run's two-hour deadline.
 const busMigrationConvertDeadline = 15 * time.Minute
@@ -443,6 +444,36 @@ func busNATSRolledOutAt(sts *appsv1.StatefulSet, replicas int32) bool {
 		sts.Status.ReadyReplicas == replicas && sts.Status.UpdatedReplicas == replicas
 }
 
+// busMigrationMetaHolds reports whether Converting must wait for the JetStream
+// meta group before Restoring starts. Ready is not enough: a cluster member's
+// readiness probe passes once JetStream is enabled (a2aNATSReadinessPath), so
+// the third server can be Ready before it has joined the meta group, and the
+// restore's raise to three replicas is then refused (no suitable peers,
+// peer offline) until its retries run out and the run rolls back from
+// Restoring. Holding here keeps that wait inside Converting's own deadline,
+// where turning back needs no clear. As for the provision Job
+// (checkA2ABusMeta), a server not running holds and a verdict that can't be
+// read does not: a monitor the operator can't reach must not turn back every
+// migration. Nothing is restarted here; the migration owns the bus's pods.
+func (r *PlatformAgentReconciler) busMigrationMetaHolds(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, replicas int) (bool, error) {
+	views, err := r.readA2ABusServerViews(ctx, agent, sts)
+	if err != nil {
+		return false, err
+	}
+	v := judgeA2ABusMeta(views, replicas)
+	switch {
+	case !v.Known:
+		ctrl.LoggerFrom(ctx).Info("bus migration: the meta group verdict is unknown; Converting is not held on it", "unreadable", v.Unreadable)
+		return false, nil
+	case len(v.Down) > 0:
+		return true, nil
+	case !v.Formed:
+		ctrl.LoggerFrom(ctx).Info("bus migration: Converting waits for every server to join the JetStream meta group", "leader", v.Leader, "outside", v.Outside)
+		return true, nil
+	}
+	return false, nil
+}
+
 // observeBusMigration reads the current phase's outcome from what runs:
 // the phase's Job or pod, or the StatefulSet's rollout at the count the
 // phase renders. late reports a Job or pod stopped at its deadline.
@@ -553,6 +584,12 @@ func (r *PlatformAgentReconciler) observeBusMigration(ctx context.Context, agent
 			}
 			if busNATSFrozenFor(sts) != want || (phase == busMigrationFreezing && !run.FreezeConfirmed) {
 				return busMigrationPending, false, nil
+			}
+		}
+		if phase == busMigrationConverting && want > 1 {
+			hold, err := r.busMigrationMetaHolds(ctx, agent, sts, int(want))
+			if err != nil || hold {
+				return busMigrationPending, false, err
 			}
 		}
 		return busMigrationSucceeded, false, nil
