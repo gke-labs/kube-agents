@@ -546,7 +546,10 @@ _MID_TURN_POLL_SECONDS = 1.0
 _CHAIN_STOP_POLL_SECONDS = 5.0
 # A pushed-report reply the door absorbed as a steer (the relay's record
 # still held the opening task) is sent again, under a fresh message id, this
-# many times in all, this long apart.
+# many times in all, this long apart. An option click is never a steer: the
+# gateway refuses it with no task, and a click that it refused with its
+# notice of a running task (option_click.REFUSED_NOTICE) is sent again by the
+# same count and pause.
 _PUSHED_REPLY_ATTEMPTS = 3
 _PUSHED_REPLY_RETRY_SECONDS = 10.0
 # The not-accepted follow-up's keys: what the door's answer showed the
@@ -560,6 +563,7 @@ _DEDUPLICATED_KEY = "deduplicated_answer"
 # the turn whose record the relay holds while it absorbs the message.
 _MESSAGE_REPLY = "reply"
 _MESSAGE_CONFIRM = "confirm"
+_MESSAGE_CLICK = "click"
 _TURN_OPENING = "opening"
 _TURN_REPLY = "reply"
 _TURN_CLICK = "click"
@@ -5729,6 +5733,23 @@ class KubeAgentsHarness(AgentHarness):
         it sends that message after the click turn (:meth:`_send_confirm_turn`),
         waits for the cards after it, and the case grades that last turn.
 
+        With ``opening:`` the harness sends that text as the first turn and
+        stores the report as the row of the conversation
+        (:meth:`_open_for_stored_row`), before the plant. After the plant it
+        plants :data:`option_click.FILLER_PLANTS` more reports, so the gateway
+        keeps no copy of the first one and the click turn carries no report.
+        The click is then a later message on the conversation
+        (:meth:`_send_follow_up_turn`): a click that the gateway refuses with
+        its notice of a running task is sent again under a new message id,
+        and after :data:`_PUSHED_REPLY_ATTEMPTS` such answers the run is
+        infrastructure. A click that it refuses with another answer is the
+        run's own error. The harness waits for the cards of the session after
+        the click turn, and the case grades that turn. The trajectory is the
+        opening turn's, ``pushed_report.PLANT_ENTRY``, the entry of the
+        plant, then the click turn's. An opening turn for which the door
+        reported the ``session`` route ends the run: it is that turn alone,
+        with no row, no plant and no click.
+
         With ``running:`` the harness sends that ask first and reads the door
         until its task is at work. Then it sends the click, follows the first
         task to its end, and reads the transcript. It records
@@ -5773,14 +5794,25 @@ class KubeAgentsHarness(AgentHarness):
         run_id, case_id, repetition = _inject_identity()
         _write_eval_run(_eval_run_record(run_id, case_id, repetition))
         conversation = inject.conversation_key(run_id, case_id, repetition)
-        try:
-            root = _InjectPlantTransport(self, run_id, case_id, repetition).plant_report(
-                conversation, click.report, alert_run=click.alert_run
+        opening: AgentResult | None = None
+        if click.opening:
+            opening, session_id, stored, ended = self._open_for_stored_row(
+                click, conversation, run_id, case_id, repetition
             )
+            if ended is not None:
+                return ended
+        try:
+            plants = _InjectPlantTransport(self, run_id, case_id, repetition)
+            root = plants.plant_report(conversation, click.report, alert_run=click.alert_run)
             base_url, token, respawn = _inject_door_access()
             clicked = option_click.planted_message_id(
                 _read_conversation(base_url, token, conversation, respawn).get("entries"), root
             )
+            if opening is not None:
+                # The door's record keeps the first plant for the click. The
+                # gateway's kept copy of it goes with these plants.
+                for filler in option_click.filler_reports():
+                    plants.plant_report(conversation, filler)
         except (planted_report.PlantUnavailable, inject.InjectUnavailable) as exc:
             return _infra_failure(f"{directive}: the plant, or the read of its entry, failed: {exc}")
         if not clicked:
@@ -5788,6 +5820,25 @@ class KubeAgentsHarness(AgentHarness):
                 f"{directive}: the transcript of {conversation} has no entry of the report planted under {root}"
             )
         planted = option_click.planted_entry(TRANSPORT_INJECT, conversation, root, clicked, click.incident_source)
+
+        if opening is not None:
+            turn, failure = self._send_follow_up_turn(
+                opening, conversation, click.click, directive, _OPTION_CLICK_SUFFIX, _PUSHED_REPLY_RETRY_SECONDS,
+                what=_MESSAGE_CLICK, clicked=clicked,
+            )
+            if failure is not None:
+                return failure
+            covered_session = False
+            if delegation_timeout > _NO_DELEGATION_WAIT:
+                try:
+                    covered_session = self._await_delegated_cards(
+                        turn, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
+                    )
+                except _DelegationTransportExhausted as exc:
+                    return _infra_failure(str(exc))
+            return pushed_report.fold_turns(
+                opening, turn, [stored, planted], last_wait_covered_session=covered_session
+            )
 
         if not click.running:
             result = self._execute_inject(
@@ -5972,6 +6023,113 @@ class KubeAgentsHarness(AgentHarness):
         result = _graded_inject_result(first, exchange, identity, timeout, timed_out, stop_pending)
         result.trajectory[:0] = [planted, refused, option_click.no_task_entry(entries, first_id)]
         return result
+
+    def _open_for_stored_row(
+        self, click: option_click.Click, conversation: str, run_id: str, case_id: str, repetition: str
+    ) -> tuple[AgentResult | None, str, dict[str, Any] | None, AgentResult | None]:
+        """The first two steps of a click that the stored row answers
+        (:mod:`option_click`, ``opening:``): send ``click.opening`` as the
+        first turn of ``conversation``, then store ``click.report`` as the row
+        of the conversation with the source :data:`option_click.ROW_SOURCE`.
+
+        The door gives a conversation no contextId before its first turn, and
+        the row is keyed to the Hermes session of that contextId, so the turn
+        comes first. The contextId is the one that the reads of the turn
+        reported, as for a reply under a pushed report
+        (:meth:`_reply_under_pushed_report`), and the gates on the turn are
+        the gates of that reply.
+
+        Returns ``(opening, session_id, stored, None)``: the opening turn,
+        the session that the row is keyed to, and
+        ``pushed_report.PLANT_ENTRY`` for the row. When the run ends here, it
+        returns ``(None, "", None, run)``. ``run`` is infrastructure for an
+        opening turn that the transport or the door failed, for a completed
+        opening turn that the harness read only off the stream or at its
+        budget, for a door that reported no usable contextId, and for a plant
+        script that never ran. It is the run's own error for a turn that was
+        refused before anything was sent, and for a row that the pod did not
+        store. It is the opening turn, with an error that says so, when an
+        executor ended that turn other than ``completed``.
+
+        ``run`` is the opening turn as it is, with no error added, when the
+        door reported the ``session`` route for it (``metadata["route"]``,
+        which is also the turn's ``inject.ROUTE_ENTRY``). The use holds on
+        the ``platform`` route alone, so no row is stored, no report is
+        planted and no click is sent. The record then holds one turn and its
+        route, and the scorer sets the objectives of a case with
+        ``requires_route: platform`` aside (``scoring._route_unmet``): not
+        graded on this door. A turn for which the door reported the
+        ``platform`` route, or no route, goes on.
+        """
+        directive = option_click.DIRECTIVE
+        # Its own message id, as each opening that is sent as a follow-up: the
+        # click cannot share it.
+        opening = self._execute_inject(
+            click.opening,
+            follow_up=_InjectFollowUp(
+                conversation=conversation,
+                run_id=run_id,
+                case_id=case_id,
+                repetition=repetition,
+                suffix=_OPENING_SUFFIX,
+                opening=True,
+            ),
+        )
+        if opening.metadata.get("infra_failure") is not None:
+            return None, "", None, _infra_failure(
+                f"{directive}: the opening turn failed, so no report was stored and no click sent: "
+                f"{opening.metadata['infra_failure']}"
+            )
+        if not opening.metadata.get("task_id"):
+            # Refused before anything was sent: the run's own error.
+            return None, "", None, opening
+        if opening.metadata.get("route") == inject.ROUTE_SESSION:
+            # A session pod reads no stored row, and the gateway refuses an
+            # option click that carries no report on this route. The turn is
+            # returned as it is: its record holds the route
+            # (inject.ROUTE_ENTRY), and the scorer reads a case that requires
+            # the platform route as not graded on this door. An error or the
+            # infrastructure marker is not added: the scorer ends a
+            # repetition with that marker as infrastructure before it reads
+            # the route.
+            _log.info(
+                "%s: the opening turn on %s ran on the %s route, so no report was stored and no click sent",
+                directive,
+                conversation,
+                inject.ROUTE_SESSION,
+            )
+            return None, "", None, opening
+        terminal = opening.metadata.get("terminal_state")
+        if terminal != inject.STATE_COMPLETED:
+            opening.errors.append(
+                f"{directive}: the opening turn ended {terminal or opening.metadata.get('outcome')}, "
+                "so no report was stored and no click sent"
+            )
+            return None, "", None, opening
+        if opening.metadata.get("outcome") != inject.OUTCOME_TERMINAL:
+            return None, "", None, _infra_failure(
+                f"{directive}: the opening turn on {conversation} completed but its exchange ended "
+                f"{opening.metadata.get('outcome')}, so the click could not be sent on its record"
+            )
+        context_id = str(opening.metadata.get("context_id") or "")
+        session_id = board.api_session_id(context_id) if context_id else ""
+        if not session_id:
+            return None, "", None, _infra_failure(
+                f"{directive}: the door reported no usable contextId for {conversation}, "
+                "so the report cannot be keyed to the conversation's session"
+            )
+        # The key as the door handed it back, which the row of a reply under a pushed report has too.
+        door_conversation = str(opening.metadata["conversation"])
+        try:
+            payload = pushed_report.plant(
+                _agent_shell, session_id, door_conversation, click.report, _EXEC_TIMEOUT, option_click.ROW_SOURCE
+            )
+        except pushed_report.PlantUnavailable as exc:
+            return None, "", None, _infra_failure(str(exc))
+        except pushed_report.PlantBroken as exc:
+            return None, "", None, AgentResult.errored(str(exc))
+        stored = pushed_report.plant_entry(session_id, door_conversation, payload, option_click.ROW_SOURCE)
+        return opening, session_id, stored, None
 
     def _clean_session_cards(self, context_id: str) -> None:
         """Archive the cards ``context_id``'s board session filed that have
@@ -7289,6 +7447,7 @@ class KubeAgentsHarness(AgentHarness):
         what: str = _MESSAGE_REPLY,
         holder: str = _TURN_OPENING,
         confirm_offer: tuple[profile_hook.ProfileAsk, str] | None = None,
+        clicked: str = "",
     ) -> tuple[AgentResult | None, AgentResult | None]:
         """Send one more message on ``conversation``, after a turn of this run that ended there.
 
@@ -7299,7 +7458,17 @@ class KubeAgentsHarness(AgentHarness):
         record the relay holds; the defaults give a reply's texts.
         ``confirm_offer``, the directive of the turn that made an offer and
         the offer's id, sends the message as a confirm of it, to that turn's
-        profile with its parameters.
+        profile with its parameters. ``clicked``, the ``messageId`` of a
+        planted report, sends the message as a click on that report
+        (:attr:`_InjectFollowUp.clicked`), each time it is sent.
+
+        A click (``what`` is :data:`_MESSAGE_CLICK`) is sent again only when
+        the door's ``no-task`` answer holds the gateway's notice of a running
+        task (:data:`option_click.REFUSED_NOTICE`); after the attempts that
+        is infrastructure. Each other ``no-task`` answer to a click is
+        returned as the run's own error at once, with the answer's texts: the
+        gateway refused the click for a cause that a second click does not
+        change. A reply and a confirm keep the rule above.
         """
         address: dict[str, Any] = {}
         if confirm_offer is not None:
@@ -7320,6 +7489,7 @@ class KubeAgentsHarness(AgentHarness):
                     case_id=str(earlier.metadata.get("case_id") or ""),
                     repetition=str(earlier.metadata.get("repetition") or ""),
                     suffix=suffix,
+                    clicked=clicked,
                     **address,
                 ),
             )
@@ -7344,17 +7514,44 @@ class KubeAgentsHarness(AgentHarness):
             absorbed = no_task
             if not absorbed:
                 break
-            _log.warning(
-                "%s: the %s on %s was absorbed as a steer (attempt %d/%d)",
-                directive,
-                what,
-                conversation,
-                attempt,
-                _PUSHED_REPLY_ATTEMPTS,
-            )
+            if what == _MESSAGE_CLICK:
+                # The gateway never takes an option click as a steer: it
+                # refuses it with no task and posts why. Only its notice of a
+                # running task says that a later click can open a turn. Each
+                # other answer is a cause that a second click does not
+                # change, so it is the run's own error, at the first answer.
+                answer = "; ".join(repr(t) for t in texts) or "no text"
+                if not any(option_click.REFUSED_NOTICE in t for t in texts):
+                    return None, AgentResult.errored(
+                        f"{directive}: the click on {conversation} was refused with no task, and not with the "
+                        f"notice of a running task, so it was not sent again; the door answered: {answer}"
+                    )
+                _log.warning(
+                    "%s: the click on %s was refused with no task (attempt %d/%d); the door answered: %s",
+                    directive,
+                    conversation,
+                    attempt,
+                    _PUSHED_REPLY_ATTEMPTS,
+                    answer,
+                )
+            else:
+                _log.warning(
+                    "%s: the %s on %s was absorbed as a steer (attempt %d/%d)",
+                    directive,
+                    what,
+                    conversation,
+                    attempt,
+                    _PUSHED_REPLY_ATTEMPTS,
+                )
             if attempt < _PUSHED_REPLY_ATTEMPTS:
                 time.sleep(retry_seconds)
         else:
+            if what == _MESSAGE_CLICK:
+                return None, _infra_failure(
+                    f"{directive}: the click on {conversation} was refused with no task "
+                    f"{_PUSHED_REPLY_ATTEMPTS} times, each time with the notice of a running task "
+                    f"({option_click.REFUSED_NOTICE!r}); the gateway never released the {holder} task's record"
+                )
             return None, _infra_failure(
                 f"{directive}: the {what} on {conversation} was absorbed as a "
                 f"steer {_PUSHED_REPLY_ATTEMPTS} times; the relay never released the {holder} task's record"
