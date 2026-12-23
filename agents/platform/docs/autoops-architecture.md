@@ -197,7 +197,7 @@ posted into the alert's thread) to the same: the gateway keeps it only for a com
 options, and the bridge and `POST /v1/incidents` refuse one that offers none.
 
 The remote writers go through `POST /v1/incidents`, which keeps the first report per thread by default: later chatter in the
-thread cannot overwrite the decision record. The one exception is the kanban notifier's write (`kanban-triage`, a source an `apply` acts on), which takes over a row whose source is '' (a `send_notification` post, or a row from before the sources); its own rows and every other named row stay first-write-wins. The A2A gateway's `a2a-triage`, the other source an `apply` acts on, takes over no row, not even a '' one. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
+thread cannot overwrite the decision record. The one exception is the kanban notifier's write (source `kanban-triage`, the only source an `apply` acts on), which takes over a row whose source is '' (a `send_notification` post, or a row from before the sources); its own rows and every other named row stay first-write-wins. The A2A gateway's `a2a-triage` is stored and relayed but takes over no row, not even a '' one, and an `apply` under it is refused until the source is added to the apply list. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
 every report of its UTC day into one thread and a reply there is answered with the newest; `a2a-alert` for the report of an alert route's run; and a thread delivery's own source (`a2a-trigger` when it names none). The exception is `a2a-triage`, a triage run's report in an alert's thread, which the bridge writes without `replace` (first one kept) and only for a report that offers options. A replaced row's age
 restarts. A replace updates only a row the same source wrote, so a report another writer stored in that thread
 (the relay, the notifier, a triage card, every row from before the `source` column) stays first-write-wins, and
@@ -420,9 +420,11 @@ The GKE-events path is live end to end:
   [README](../../../k8s-operator/cmd/k8s-event-watcher/README.md) rule 1 is canonical for the
   list). The same list admits two more, cluster-autoscaler's
   `TriggeredScaleUp` and `NotTriggerScaleUp`, which the watcher records against the pod and never
-  forwards: a `FailedScheduling` is held while a scale-up for its pod is in progress, passed at any
-  count once the autoscaler has declined to help, and otherwise held until its fifth repeat and
-  two minutes between its first and last sighting. A pod waiting for a node the cluster is
+  forwards: a `FailedScheduling` is held for up to `--scaleup-hold` (15 minutes by default) from the
+  pod's first `TriggeredScaleUp` while a scale-up is in progress, forwarded at any count and span
+  once that hold has elapsed or once the autoscaler has declined to help (on a sighting after the
+  decline), and otherwise held until its fifth repeat and two minutes between its first and last
+  sighting. A pod waiting for a node the cluster is
   already adding opens no card, nor does the replacement for a pod a node scale-down evicted,
   placed seconds later; a pod nothing will place opens one. On an Autopilot cluster the event is also held, at any count, when the message is
   `no nodes available to schedule pods` and the autoscaler has recorded no verdict on the pod — an

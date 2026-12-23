@@ -367,8 +367,9 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
 			return g.triggerRefused(s.Trigger.Name, reason, detail)
 		}
-		// The triage source is one an apply acts on, so only a triage
-		// trigger may name it (triageIncidentRefusal checks it again where
+		// The triage source is held to the standard of one an apply acts
+		// on (lib.IncidentApplySources, once it is added), so only a
+		// triage trigger may name it (triageIncidentRefusal checks it again where
 		// the row is written).
 		if s.Delivery.IncidentSource == lib.IncidentSourceTriage && !lib.TriageIncidentTrigger(s.Trigger.Name) {
 			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+s.Trigger.Name+" may not name incident source "+lib.IncidentSourceTriage)
@@ -464,13 +465,15 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	if route.Profile != s.Profile {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the submission's target routes to profile "+route.Profile+", not "+s.Profile)
 	}
-	// A run naming no cluster gets a report credential, which the
-	// dispatcher, taskcred and the broker grant at the built-in unattended
-	// tier alone. A run at a Tier resource of that mode (#9769) names a
-	// cluster, or it is refused here rather than started with no credential.
-	if !user && tier != capability.TierUnattended {
+	// A run naming no cluster gets a report credential. The dispatcher mints
+	// it at any unattended-mode tier and the broker checks that mode from its
+	// tiers file, so a run at a Tier resource of that mode may name none. A
+	// script run is the exception: the worker re-verifies its credential with
+	// no tier table, so it takes one at the built-in tier alone, and a script
+	// run at a Tier resource names a cluster or is refused here.
+	if !user && tier != capability.TierUnattended && script != "" {
 		if _, ok := scopeCluster(route.Scope); !ok {
-			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a run at tier "+string(tier)+" must name a cluster; a run that names none runs only at the built-in unattended tier")
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a script run at tier "+string(tier)+" must name a cluster; a script run that names none runs only at the built-in unattended tier")
 		}
 	}
 	// A migrated run (#9880) gets no report credential, so with no cluster
@@ -696,10 +699,14 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// worker to apply below its own (#8121).
 	taskRoute := *route
 	taskRoute.MaxTurns = s.MaxTurns
+	// A script run's sweep first: it records the rounds the run is held to
+	// and what it leaves out, which the targets part then advertises.
+	sweepParts := g.scriptSweepParts(&entry, taskID)
 	extra, page := g.profileTargetsPartsWithPage(rec, entry, taskID)
 	// What the run's own page said of its listing, kept for the cause of a
 	// run that stores no report: that page, not one built later.
 	entry.ScopeListingUnavailable = page != nil && scopeListingUnavailable(*page)
+	extra = append(extra, sweepParts...)
 	// A run of the project planner (its tick) carries the project records
 	// its prompt recalls, as a turn's task does (project_recall.go). The run
 	// is its chain's root; a planner child delegated below it gets none.

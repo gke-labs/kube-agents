@@ -105,8 +105,7 @@ func newIncidentStore(t *testing.T, reports map[[2]string]string) *incidentStore
 }
 
 // newTriageStore is newIncidentStore with every row under the kanban
-// notifier's source, one of the sources an apply acts on
-// (lib.IncidentApplySources).
+// notifier's source, the one an apply acts on (lib.IncidentApplySources).
 func newTriageStore(t *testing.T, reports map[[2]string]string) *incidentStore {
 	t.Helper()
 	s := newIncidentStore(t, reports)
@@ -946,34 +945,19 @@ func TestAPI_AQuestionGetsTheFirstStoredRow(t *testing.T) {
 	}
 }
 
-// An apply under a triage report the gateway relays under a2a-triage acts on
-// the a2a-triage row the store kept at the home thread, not on the relayed
-// text or another row in the thread: the store keeps a thread's first triage
-// report and the gateway relays each one, so a later report relayed under
-// the source is never the one acted on. With no such row that offers a fix
-// the apply is refused.
-func TestAPI_AnApplyUnderARelayedTriageReportActsOnTheStoredRow(t *testing.T) {
+// An apply under a triage report the gateway relays under a2a-triage is
+// refused, even with the thread's a2a-triage row stored at the home thread
+// and offering the option named: the source is stored and relayed but is not
+// on the apply list (lib.TestA2ATriageIsNotOnTheApplyList), so nothing is
+// recorded and the store is not read for the apply. A question under the
+// same relay still gets the relayed report.
+func TestAPI_AnApplyUnderARelayedTriageReportIsRefusedOffTheApplyList(t *testing.T) {
 	key := [2]string{"C0HOME", "1712.0001"}
-	session := [2]string{"a2a-ctx-rtr", "slack:C0HOME/1712.0001"}
-	for name, tc := range map[string]struct {
-		stored  map[[2]string]string
-		sources map[[2]string]string
-		acted   bool
-	}{
-		"the first report stored":     {map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceTriage}, true},
-		"no row":                      {nil, nil, false},
-		"another writer's row":        {map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: "a2a-watch"}, false},
-		"a stored row with no option": {map[[2]string]string{key: "## What to do\n- Wait.\n"}, map[[2]string]string{key: lib.IncidentSourceTriage}, false},
-		// The kanban notifier's card, stored first in the thread, is on the
-		// apply list but is not the report the gateway relayed.
-		"the notifier's card in the thread":  {map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceKanbanTriage}, false},
-		"the notifier's card in the session": {map[[2]string]string{session: incidentApplyReport}, map[[2]string]string{session: lib.IncidentSourceKanbanTriage}, false},
-		"a triage row off the home thread":   {map[[2]string]string{session: incidentApplyReport}, map[[2]string]string{session: lib.IncidentSourceTriage}, false},
-	} {
-		t.Run(name, func(t *testing.T) {
+	for _, reply := range []string{"yes, apply Option B", "what does Option B change?"} {
+		t.Run(reply, func(t *testing.T) {
 			_, url := startServer(t)
-			store := newIncidentStore(t, tc.stored)
-			store.sources = tc.sources
+			store := newIncidentStore(t, map[[2]string]string{key: incidentApplyReport})
+			store.sources = map[[2]string]string{key: lib.IncidentSourceTriage}
 			stub := newAPIStub(t, nil)
 			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
 			c := gatewayClient(t, url)
@@ -982,25 +966,23 @@ func TestAPI_AnApplyUnderARelayedTriageReportActsOnTheStoredRow(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			submitParts(t, c, "task-rtr", "ctx-rtr", "slack:C0HOME/1712.0001", "yes, apply Option B", relayed)
+			submitParts(t, c, "task-rtr", "ctx-rtr", "slack:C0HOME/1712.0001", reply, relayed)
 			if task := waitTerminal(t, c, "task-rtr"); task.State != lib.StateCompleted {
 				t.Fatalf("state = %s, want completed", task.State)
 			}
 			calls := stub.seen()
-			if !tc.acted {
-				if got := store.applied(); len(got) != 0 {
-					t.Fatalf("applies = %+v, want none", got)
-				}
-				if want := lib.IncidentApplyRefusedReply("yes, apply Option B"); len(calls) != 1 || calls[0].prompt != want {
-					t.Fatalf("prompt = %+v, want %q", calls, want)
-				}
-				return
+			if got := store.applied(); len(got) != 0 {
+				t.Fatalf("applies = %+v, want none", got)
 			}
-			if got := store.applied(); len(got) != 1 || got[0]["chat_id"] != "C0HOME" || got[0]["thread_id"] != "1712.0001" {
-				t.Fatalf("applies = %+v, want one at the home thread", got)
+			if got := store.seen(); len(got) != 0 {
+				t.Fatalf("store reads = %+v, want none: the relay answers the turn", got)
 			}
-			if len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "yes, apply Option B") {
-				t.Fatalf("prompt = %+v, want the stored row framed ahead of the reply, not the relayed text", calls)
+			want := incidentReply(relayedCardReport, reply)
+			if lib.IsIncidentApply(reply, relayedCardReport) {
+				want = lib.IncidentApplyRefusedReply(reply)
+			}
+			if len(calls) != 1 || calls[0].prompt != want {
+				t.Fatalf("prompt = %+v, want %q", calls, want)
 			}
 		})
 	}

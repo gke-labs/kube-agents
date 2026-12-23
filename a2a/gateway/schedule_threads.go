@@ -343,9 +343,10 @@ func incidentKeptOn(platform string) bool {
 }
 
 // triageIncidentRefusal is why report may not be kept or relayed under
-// lib.IncidentSourceTriage, or "" when it may. An apply acts on a report
-// under that source (lib.IncidentApplySources), so it is held as the kanban
-// notifier holds its own: the run is a triage trigger's
+// lib.IncidentSourceTriage, or "" when it may. The source is held to the
+// standard of one an apply acts on, as the kanban notifier holds its own,
+// ahead of its place on lib.IncidentApplySources (an apply under it is
+// refused until it is added there): the run is a triage trigger's
 // (lib.TriageIncidentTrigger) from a source the install takes a thread
 // delivery from (Config.TriggerThreadSources), read again here since the
 // list can change between the submission and the post; the run completed;

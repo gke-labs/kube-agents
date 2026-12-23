@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -32,8 +33,14 @@ const (
 	// #scheduled channel, and an event trigger's runs, for #alerts.
 	ConsoleReadScheduled = "scheduled"
 	ConsoleReadAlerts    = "alerts"
+	// ConsoleReadRun answers one unattended run's steps (#10222): the run a
+	// report page listed, named by its channel, job key and task id, read
+	// back from TASKS under the same rule the page used for its report.
+	ConsoleReadRun = "run"
 
-	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
+	// ConsoleReadMaxBytes bounds an ask: a login token and either a
+	// conversation key, a report cursor, or a run's channel, job key, task id
+	// and page cursor.
 	ConsoleReadMaxBytes = 32 << 10
 	// ConsoleTurnReplyTokenLen is the length of a console turn's reply
 	// token: 32 lowercase hex digits, 128 random bits the web console mints
@@ -48,10 +55,23 @@ const (
 	// even at JSON escaping's worst, stays under the bus's 1MiB message.
 	ConsoleReadReportMax     = 20
 	ConsoleReadReportTextMax = 6 << 10
+
+	// ConsoleReadRunStepMax bounds the steps in one page of a run, and
+	// ConsoleReadRunStepTextMax each step's text; ConsoleReadRunPageBytes
+	// bounds a page's step text in all. JSON escaping can write a byte as
+	// six (\u003c), so 128KiB of text is at most 768KiB encoded, and a full
+	// page of steps' other fields stays well inside the bus's 1MiB message.
+	ConsoleReadRunStepMax     = 200
+	ConsoleReadRunStepTextMax = 4 << 10
+	ConsoleReadRunPageBytes   = 128 << 10
+	// ConsoleRunCursorPrefix versions a run page's cursor: "s1." and the
+	// index of the next step. The console only echoes back a next it was
+	// given.
+	ConsoleRunCursorPrefix = "s1."
 )
 
 // ConsoleReadOps are the asks the route answers.
-var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts}
+var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts, ConsoleReadRun}
 
 // ParseConsoleReadSubject returns the op an ask's subject names.
 func ParseConsoleReadSubject(subject string) (string, error) {
@@ -116,6 +136,23 @@ type ConsoleReadAsk struct {
 	// ConsoleReadListMax is ConsoleReadListMax. For the scheduled and
 	// alerts ops the bound is ConsoleReadReportMax.
 	Limit int `json:"limit,omitempty"`
+	// Channel, JobKey and TaskID name one run for the run op: the report
+	// channel it was listed in (scheduled or alerts) and the jobKey and
+	// taskId its page entry carried. The asker never names where the run's
+	// events are; the gateway reads that off the run's own report record.
+	Channel string `json:"channel,omitempty"`
+	JobKey  string `json:"jobKey,omitempty"`
+	TaskID  string `json:"taskId,omitempty"`
+	// Before asks for the page after an earlier one: the Next that page's
+	// answer carried, echoed back unread (#10223). The scheduled and alerts
+	// ops take a report cursor, and the run op a run's step cursor; each op
+	// reads only its own, and any other op with it, or a value its op didn't
+	// write, is malformed, never the first page. A console sends it only after
+	// an answer that carried Next, so a gateway that predates it is never sent
+	// one. A gateway rolled back between the two asks answers malformed, which
+	// the console reads as "older reports can't be loaded now" and falls back
+	// to the head.
+	Before string `json:"before,omitempty"`
 }
 
 // ConsoleReadCode classifies a refusal, so the console can say what to do.
@@ -146,9 +183,64 @@ type ConsoleReadAnswer struct {
 	Reports       []ConsoleReport          `json:"reports,omitempty"`
 	// More says a report page stopped with records left unread: at its
 	// limit, or at the gateway's scan bound, so older reports may exist.
-	// There is no next-page cursor yet; the console's paging (#9347) adds
-	// one.
 	More bool `json:"more,omitempty"`
+	// Next is the cursor for the page after this one, set exactly when More
+	// is: the ask's Before for it (#10223). It's opaque to the console.
+	//
+	// Pages follow the order records were last written, newest first, not
+	// the reports' finishedAt. A record rewritten while someone pages (its
+	// post settling, a late terminal) moves to the head: a later page never
+	// repeats it, and doesn't show it either. So a console asking for an
+	// older page also reads the head again (an ask with no Before) and
+	// merges the two by taskId, and nothing drops out of view. A page can be
+	// empty with a Next, when the scan bound passed only records the asker
+	// may not read.
+	//
+	// A cursor is a bucket-wide revision: one past records the asker may not
+	// read shows that writes happened there, as More already does, and
+	// roughly how many. It names no key, schedule or creator. A bucket
+	// recreated since restarts its revisions, so an old cursor then reads
+	// as the head, which the console's merge by taskId absorbs.
+	//
+	// For the run op, More says the run has steps past this page, and Next
+	// is where they start: a step cursor, sent back as Before the same way.
+	Next string `json:"next,omitempty"`
+	// Run is the run op's answer.
+	Run *ConsoleRun `json:"run,omitempty"`
+}
+
+// ConsoleRun is one unattended run's steps, oldest first, as its executor
+// published them on TASKS: the model's progress prose, and each tool call by
+// its tool and title. Never its thinking. The gateway takes nothing else from an
+// activity entry: an executor that also publishes a call's input shape or a
+// result or error preview (hermes-bridge does) has them left out. Expired
+// says TASKS no longer holds the run (it keeps a task's events for a bounded
+// time); the run's report, on its page entry, is what remains.
+type ConsoleRun struct {
+	TaskID  string        `json:"taskId"`
+	State   string        `json:"state,omitempty"`
+	Steps   []ConsoleStep `json:"steps,omitempty"`
+	Expired bool          `json:"expired,omitempty"`
+}
+
+// ConsoleStep kinds.
+const (
+	// ConsoleStepThinking is a kind the run op no longer sends (the model's
+	// thinking is not shown); kept so a reader built against it still compiles.
+	ConsoleStepThinking = "thinking"
+	ConsoleStepProgress = "progress"
+	ConsoleStepTool     = "tool"
+)
+
+// ConsoleStep is one step of a run. Tool is the tool's name for a tool
+// step; Text is the prose or the tool call's title.
+// Truncated says Text was cut at ConsoleReadRunStepTextMax.
+type ConsoleStep struct {
+	Kind      string    `json:"kind"`
+	At        time.Time `json:"at,omitzero"`
+	Tool      string    `json:"tool,omitempty"`
+	Text      string    `json:"text,omitempty"`
+	Truncated bool      `json:"truncated,omitempty"`
 }
 
 // ConsoleReport is one unattended run's report, newest first in a page. It
@@ -185,6 +277,36 @@ type ConsoleTranscriptEntry struct {
 	Answer  string    `json:"answer,omitempty"`
 	State   string    `json:"state,omitempty"`
 	Expired bool      `json:"expired,omitempty"`
+}
+
+// consoleReportCursorPrefix starts a report cursor: its encoding's version,
+// then the KV revision of the last record the page read.
+const consoleReportCursorPrefix = "r1."
+
+// FormatConsoleReportCursor is the cursor for the page after the record at
+// revision.
+func FormatConsoleReportCursor(revision uint64) string {
+	return consoleReportCursorPrefix + strconv.FormatUint(revision, 10)
+}
+
+// ParseConsoleReportCursor is the revision a cursor names. Anything but the
+// prefix and a decimal revision above zero, with no sign or leading zero, is
+// an error.
+func ParseConsoleReportCursor(cursor string) (uint64, error) {
+	digits, ok := strings.CutPrefix(cursor, consoleReportCursorPrefix)
+	if !ok || digits == "" || digits[0] == '0' || len(digits) > 20 {
+		return 0, errors.New("before is not a report cursor")
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, errors.New("before is not a report cursor")
+		}
+	}
+	revision, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil {
+		return 0, errors.New("before is not a report cursor")
+	}
+	return revision, nil
 }
 
 // DecodeConsoleReadAsk decodes an ask strictly.

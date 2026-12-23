@@ -24,7 +24,7 @@ import (
 // endpoint the kanban notifier writes, under the address getIncident reads,
 // replacing the thread's earlier report (replace: true) so a reply reads
 // the day's newest. A report under lib.IncidentSourceTriage is written
-// without replace, so the thread keeps its first: an apply acts on it.
+// without replace, so the thread keeps its first.
 // A reply in that thread is then answered with the report as
 // <untrusted_report>, so the bridge writes only into a thread of a channel
 // this install's chat backend serves, its home channel or a channel the
@@ -156,9 +156,10 @@ func (b *Bridge) keepIncident(data []byte) error {
 		}
 		source = keep.Source
 	}
-	// A triage report is acted on by an apply (lib.IncidentApplySources), so
-	// it is checked here as the gateway checks it before asking: a gateway
-	// from before that check can't store a report that offers nothing.
+	// A triage report is held to the standard of a source an apply acts on
+	// (lib.IncidentApplySources, which it is not on yet), so it is checked
+	// here as the gateway checks it before asking: a gateway from before
+	// that check can't store a report that offers nothing.
 	if source == lib.IncidentSourceTriage && !lib.ActionableReport(keep.Report) {
 		return fmt.Errorf("a report kept under %s must offer options; this one offers none", source)
 	}
@@ -258,8 +259,8 @@ func readHomeFile(path string) string {
 // there is answered with the newest, aged from when it was stored.
 // session-kv replaces only a row this source wrote. A triage report is
 // written without it, so the thread keeps its first, as the kanban
-// notifier's do: the report an apply under the alert acts on can't be
-// swapped for a later one.
+// notifier's do: the report an apply under the alert would act on, once
+// the source is on the apply list, can't be swapped for a later one.
 type incidentStoreBody struct {
 	ChatID   string `json:"chat_id"`
 	ThreadID string `json:"thread_id"`

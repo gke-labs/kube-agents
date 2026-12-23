@@ -1093,6 +1093,22 @@ A2A_OPERATOR_ENV_ARGS=()
 # and the operator's allowlist entry; before it the name is dropped and each
 # step reads up to its default of 20.
 
+# webConsole.gatewayTurns (#10581): on the nightly tier the web console sends
+# its turns through the A2A gateway on the bus, so the console-door eval case
+# (bench/tasks/console-card-synthesis) grades the path every console user takes
+# once that is the default. Every job with EVAL_TIER=nightly gets it: the
+# nightly lanes, and the forge (gitlab-next, ghes-next, gitlab-ce-next) and
+# model-rotation lanes that run as nightly. No presubmit or
+# validated-capabilities job sets that tier, so they keep the agent API door
+# (hack/ci-eval-pr.sh reads the same variable).
+web_console_gateway_turns_helm_args() {
+  if [ "${EVAL_TIER:-}" = "nightly" ]; then
+    echo "--set webConsole.gatewayTurns=true"
+  fi
+}
+WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS=()
+read -r -a WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS <<<"$(web_console_gateway_turns_helm_args)"
+
 # The shadow-mode replay proxy (on by default; resolved above): the
 # image step 4 builds (cloudbuild-ci.yaml's replay-shadow-proxy step) and the
 # chart values step 5 installs it with. Both empty when it is off, so the build
@@ -1102,6 +1118,7 @@ A2A_OPERATOR_ENV_ARGS=()
 # both of which build from main's checkout: the lane refuses any pull-request
 # ref. A presubmit stays in shadow mode unless EVAL_REPLAY_PRESUBMIT replays
 # the cases its base lists, with the proxy built from that base.
+
 REPLAY_SHADOW_PROXY_URI=""
 REPLAY_SHADOW_HELM_ARGS=()
 if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
@@ -2417,13 +2434,17 @@ A2A_OPERATOR_ENV_ARGS=(
 # (A2A_AGENT_SCHEDULES; the chart turns it on, and this sets it outright) and
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
-# canaries' built-in schedules (compliance-audit-canary and
-# ai-security-audit-canary daily, and fleet-consistency-drift-canary and
-# upgrade-retrospective-canary weekly, all rendered with the fleet-audit
-# profile) are suspended: their crons would otherwise fire real runs in the
+# canaries' built-in schedules (compliance-audit-canary,
+# obtainability-audit-canary and ai-security-audit-canary daily, and
+# fleet-consistency-drift-canary, upgrade-retrospective-canary and
+# security-patch-orchestrator-canary weekly,
+# all rendered with the fleet-audit profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
-# suspended schedule. This is a CI opt-in for this install, not a
-# change to the chart's defaults.
+# suspended schedule. So is onboarding-canary, which has no cron (it is
+# run-now-only) but whose first-boot run-now the operator sets on a new
+# session-route install (EVAL_FRONT_DOOR=session); the override stops only
+# that, and its case still fires it by run-now. This is a CI opt-in for this
+# install, not a change to the chart's defaults.
 EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
 FLEET_AUDIT_LANE_HELM_SETS=()
 case "${EVAL_FLEET_AUDIT_LANE}" in
@@ -2452,8 +2473,14 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[2].suspend=true"
       --set-string "platformAgent.schedules.overrides[3].name=upgrade-retrospective-canary"
       --set "platformAgent.schedules.overrides[3].suspend=true"
+      --set-string "platformAgent.schedules.overrides[4].name=obtainability-audit-canary"
+      --set "platformAgent.schedules.overrides[4].suspend=true"
+      --set-string "platformAgent.schedules.overrides[5].name=onboarding-canary"
+      --set "platformAgent.schedules.overrides[5].suspend=true"
+      --set-string "platformAgent.schedules.overrides[6].name=security-patch-orchestrator-canary"
+      --set "platformAgent.schedules.overrides[6].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, drift, ai-security-audit and upgrade-retrospective canaries' crons (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit, upgrade-retrospective and security-patch canaries' crons and the onboarding canary's first-boot run (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -2973,6 +3000,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set "plugins.stockoutInvestigator.enabled=true" \
     --set "plugins.stockoutInvestigator.applyTuning=false" \
     --set "webConsole.enabled=true" \
+    ${WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS[@]+"${WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS[@]}"} \
     ${A2A_OPERATOR_ENV_ARGS[@]+"${A2A_OPERATOR_ENV_ARGS[@]}"} \
     ${REPLAY_SHADOW_HELM_ARGS[@]+"${REPLAY_SHADOW_HELM_ARGS[@]}"} \
     ${EVAL_RUN_TAGS_HELM_ARGS[@]+"${EVAL_RUN_TAGS_HELM_ARGS[@]}"} \
@@ -3166,10 +3194,14 @@ echo "✓ Rollout verification finished in $((SECONDS - STEP_START))s"
 # route answer (200 and a JSON object, the two metadata routes with the keys
 # the page reads), one chat turn through it reaches the agent and gets a
 # reply, the session's messages show the user's row and the assistant's, and
-# the CR is not Degraded afterwards. This section defines the gate; 6b runs
+# the CR is not Degraded afterwards. With webConsole.gatewayTurns on (the
+# nightly tier), the history reads (the channel routes and the messages)
+# answer 403 history_needs_login to the tokenless gate, which passes, and the
+# turn's reply must carry text instead. This section defines the gate; 6b runs
 # it last, once the bridge is consuming: the console reaches the agent on
-# the Hermes API, and running it after every A2A gate keeps its turn off a
-# pod the operator is still rolling (one roll on a fresh install, #5971).
+# the Hermes API, or the gateway on the bus with gatewayTurns on, and running
+# it after every A2A gate keeps its turn off a pod the operator is still
+# rolling (one roll on a fresh install, #5971).
 # The console holds the agent's key itself, so the
 # gate carries none: it sends what a browser sends, the loopback Host the
 # tunnel gives it and the console's own header on the POST.

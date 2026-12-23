@@ -36,11 +36,6 @@ _spec.loader.exec_module(ic)
 APPLY_CASES = json.loads((_HERE / "testdata" / "apply_cases.json").read_text(encoding="utf-8"))
 # The reports kanban_notifier.actionable_report and every copy of it are tested on.
 ACTIONABLE_REPORTS = json.loads((_HERE / "testdata" / "actionable_reports.json").read_text(encoding="utf-8"))
-# The reports in the triage persona's formats, which the A2A gateway keeps
-# under a2a-triage: the corpus the Go gate and the bench contract test read too.
-TRIAGE_REPORTS = json.loads(
-    (_HERE.parents[3] / "agents" / "triage" / "testdata" / "triage_reports.json").read_text(encoding="utf-8")
-)
 # A What to do section that offers a fix, appended to a report so an apply
 # under it is acted on; the kanban notifier's source, the one an apply acts on.
 OFFER = "\n## What to do\n- **To authorize:** reply 'apply' to open a pull request.\n"
@@ -527,15 +522,12 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
         self.assertIn(self.MARK, result["text"])
         self.assertIn("<untrusted_report>", result["text"])
 
-    def test_an_apply_under_a_gateway_triage_report_with_options_is_recorded_and_spliced(self):
-        result, post = self.reply("apply Option A", self.OFFERS, "a2a-triage", platform="slack")
-        post.assert_called_once_with(ic.APPLY_PATH, {"chat_id": "C1", "thread_id": "T1"})
-        self.assertIn(self.MARK, result["text"])
-
-    def test_a_hook_from_before_a2a_triage_acts_on_no_such_report(self):
-        # Rolled back to a release whose list is the notifier's alone.
-        with patch.object(ic, "APPLY_SOURCES", frozenset({TRIAGE})):
-            self.assert_refused(*self.reply("apply", self.OFFERS, "a2a-triage", platform="slack"))
+    def test_an_apply_under_a_gateway_triage_report_with_options_is_refused_off_the_apply_list(self):
+        # a2a-triage is stored and relayed but not on APPLY_SOURCES yet
+        # (a2a/lib TestA2ATriageIsNotOnTheApplyList), so even a report that
+        # offers the option named is not recorded or spliced.
+        self.assertNotIn("a2a-triage", ic.APPLY_SOURCES)
+        self.assert_refused(*self.reply("apply Option A", self.OFFERS, "a2a-triage", platform="slack"), text="apply Option A")
 
     def test_an_apply_under_a_kanban_triage_report_with_no_options_is_refused(self):
         report = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- Wait for the rollout.\n"
@@ -580,17 +572,6 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
                 self.assertEqual(ic._offers_options(case["report"]), case["actionable"])
                 self.assertEqual(ic._offers_fix(TRIAGE, case["report"]), case["actionable"])
                 self.assertFalse(ic._offers_fix("", case["report"]))
-
-    def test_the_triage_report_corpus(self):
-        # Kept under a2a-triage exactly when labelled actionable, as
-        # lib.ActionableReport and kanban_notifier.actionable_report answer,
-        # and acted on under a source on the apply list exactly then
-        # (a2a-triage is not on it yet).
-        self.assertTrue(TRIAGE_REPORTS["cases"])
-        for case in TRIAGE_REPORTS["cases"]:
-            with self.subTest(case["name"]):
-                self.assertEqual(ic._offers_options(case["text"]), case["actionable"])
-                self.assertEqual(ic._offers_fix(TRIAGE, case["text"]), case["actionable"])
 
 
 class FailOpenTest(unittest.TestCase):

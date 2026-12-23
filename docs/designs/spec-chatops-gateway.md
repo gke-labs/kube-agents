@@ -1027,7 +1027,10 @@ for a profile task uses one of its delegation rounds, minted or refused, except 
 request before the current round settles is refused (`delegation.busy`) with `busy: true` and uses no round. A request once the task has used
 them is refused (`delegation.rounds`), with a notice that says how many it used, on its `.in` with `round` set
 to the round it would have been. It mints nothing, records nothing, and ends none of the wait on the earlier
-request's children. The rounds are `A2A_DELEGATION_ROUNDS_MAX`, 1 by default and 1 at most for now: the
+request's children. A scheduled script run's parent (`TaskRef.TriggerScript`) gets the rounds its scope sweep
+needs at the script width, recorded when the run is published: enough to cover the day's sweep window, at least 1,
+held to `A2A_SCRIPT_DELEGATION_ROUNDS_MAX` (16 by default and at most). Every other parent's rounds are
+`A2A_DELEGATION_ROUNDS_MAX`, 1 by default and 1 at most for now: the
 gateway clamps anything above 1 to 1 at startup and logs a warning naming the variable, saying rounds above 1
 are not supported yet. The worker takes later rounds; lifting the clamp is a later change. The operator renders it onto the gateway
 explicitly at 1, and refuses any other value it carries, in its startup log; the chart's
@@ -1047,7 +1050,7 @@ cards, for the delegate tool the worker adapter serves to name in its addressee 
 does a delegating profile's own task (#6789): a submission to a profile whose card says it
 delegates, that is neither a child nor a wake, carries the profiles the delegation would accept from
 it and the width (`widthFor`: `A2A_DELEGATION_WIDTH_MAX`, or 16 for a script run's parent, what a wider batch is refused under), and the rounds
-(`roundsMax`, from `A2A_DELEGATION_ROUNDS_MAX`) when they are over one. The list
+(`roundsMax`: a script run's parent's recorded rounds, else `A2A_DELEGATION_ROUNDS_MAX`) when they are over one. The list
 runs the delegation's own checks on each profile, so it doesn't offer one the delegation refuses
 whatever cluster it is given: not `platform`, not a profile outside a cluster-scoped parent's
 cluster, only profiles that run at `read` and list `unattended` for a parent below a scheduled run,

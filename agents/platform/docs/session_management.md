@@ -17,7 +17,7 @@ It binds loopback rather than `0.0.0.0` because every one of its callers shares 
 1. **Deduplication:** Maps repeat events to the same troubleshooting session, preventing alert flooding and saving LLM token costs.
 2. **Dynamic Thread Resolution:** Captures the Chat API message ID returned from the first alert, saving it as the persistent thread key.
 3. **Incident Triage Context Preservation:** Persists completed triage reports inside the local SQLite database.
-4. **Gateway Message Rewriting Hook:** Integrates the `incident_context` plugin to intercept user replies on active incident threads and automatically prepend the triage report, allowing the fixer agent session to run with full context. An `apply` among them is also recorded for the recurrence hold ([below](#holding-a-recurrence-while-its-fix-waits-for-review)). An `apply` acts only on a report that offers a fix: the row's `source` is on `INCIDENT_APPLY_SOURCES` (the kanban notifier's `kanban-triage`, and the A2A gateway's `a2a-triage`, a triage run's report that the gateway keeps only when the run completed and the report offers options) and the report carries a "What to do" heading followed by a lettered option or the `To authorize:` call to action (`kanban_notifier.actionable_report`). Under any other report (the cron relay's rows, under `cron-relay`; `send_notification`'s, which name no source; and the A2A gateway's other `a2a-*` rows) the `apply` is not recorded and the agent gets the user's words with a line saying the report offers nothing to apply, not the report; `POST /v1/incidents/apply` answers 409 for such a row. Any other reply gets the report as before. The thread keeps its first report, except that the notifier's `kanban-triage` write takes over a row that names no source (one from before the notifier and the relay named their rows, or a `send_notification` post that landed first); an `a2a-triage` write takes over no row, and the relay's `cron-relay` rows stay as they are.
+4. **Gateway Message Rewriting Hook:** Integrates the `incident_context` plugin to intercept user replies on active incident threads and automatically prepend the triage report, allowing the fixer agent session to run with full context. An `apply` among them is also recorded for the recurrence hold ([below](#holding-a-recurrence-while-its-fix-waits-for-review)). An `apply` acts only on a report that offers a fix: the row's `source` is on `INCIDENT_APPLY_SOURCES` (today only the kanban notifier's `kanban-triage`) and the report carries a "What to do" heading followed by a lettered option or the `To authorize:` call to action (`kanban_notifier.actionable_report`). Under any other report (the cron relay's rows, under `cron-relay`; `send_notification`'s, which name no source; and the A2A gateway's `a2a-*` rows, among them `a2a-triage`, a triage run's report that the gateway keeps only when the run completed and the report offers options, stored and relayed but refused for an `apply` until the source is added to the list) the `apply` is not recorded and the agent gets the user's words with a line saying the report offers nothing to apply, not the report; `POST /v1/incidents/apply` answers 409 for such a row. Any other reply gets the report as before. The thread keeps its first report, except that the notifier's `kanban-triage` write takes over a row that names no source (one from before the notifier and the relay named their rows, or a `send_notification` post that landed first); an `a2a-triage` write takes over no row, and the relay's `cron-relay` rows stay as they are.
 5. **Severity Gate & Event Ledger:** Records every forwarded event in `intercepted_events`, then alerts on the warning ones only. The drift detector and the stall watch write to the same table under `reason`s of their own; see [the second producer](#the-second-producer-gitops-drift) and [the third](#the-third-producer-controller-stall). Informational events are held back from chat and reported as a count by the daily recap. Events an alert-exclude rule held back in the watcher arrive on `POST /v1/excluded-events` with no session, as rows marked `excluded = 1` (one per object and reason per hour, with later records added to its `occurrences`), and the recap counts them on a line of their own that names the five noisiest workloads. `GET /v1/intercepted-events` lists them with the status `excluded`. They count toward `LEDGER_MAX_ROWS` like every other row.
 6. **Daily Alert Ceiling:** Caps how many alerts of each severity reach chat in one UTC day, bounding the volume that survives deduplication.
 7. **Scheduled-Report Relay:** Accepts a finished report from a specialist's cron job on `POST /v1/cron-reports`, posts it as written (for the scheduled delivery of a fleet-audit job the image ships, it posts the report `finish` rendered for each repository, with a line naming any it did not finish, or a notice that the run did not finish, and on Slack a one-repository report is replaced by a headline linking its ledger issue), and stores the full report against the thread it lands in, so a reply there reaches the Chat Agent with the report attached. Its caller is the scheduler, not the model: `deliver: "chat"` resolves to a delivery-only platform plugin whose sender POSTs here, and `report_to_chat` remains for a job that needs to report mid-run. Deliberately not a mode of `/sessions/{id}/inject`: a scheduled report has no severity and must not spend the alert ceiling above. See [the design](../../../docs/designs/cron-report-relay.md).
@@ -285,7 +285,7 @@ then gets one of two answers:
 The match is on the event's workload as the fold names it, or the object's own name, with its
 cluster, namespace, kind and severity. For drift it is the `insert_id`.
 
-The watcher then reports one of two things:
+The watcher then reports one of three things:
 
 - `POST /v1/triage-gate/{row}/started` with its `task_id`, once the task is submitted;
 - `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for the row without
@@ -298,8 +298,44 @@ The watcher then reports one of two things:
   timeout, after the route retries, plus one sweep). A release without the flag reads the row as
   `gate-allowed`, so its expiry starts it. A second `/legacy` or a `/started` on a handed-back row
   answers `409`.
+- `POST /v1/triage-gate/{row}/closed` with a `reason`, when its run could not start and this
+  store's own triage is not the fallback either. Nothing calls it yet. A watcher sends it only when
+  `/healthz` lists `triage-gate-close` under `features`: an older store has no such route and
+  answers `404` with `Not Found` rather than a ledger row in its detail. The close starts nothing,
+  gives none of the day's quota back (the alert was posted), and writes `triage_state = aborted`
+  with the reason under `"closed"` in the row's `gate_record`, so the feed reads it as
+  `triage_aborted` (or `undelivered` when the alert's own delivery failed or is unconfirmed) and no
+  claim, replay or expiry takes it, an older release's included. It also releases the row's fold
+  anchor, as every row whose triage never started does, so the workload's next event is gated again
+  rather than folded. It leaves one note in the alert's own thread:
+  `"⚠️ **Investigation did not start for this alert.** <reason sentence> Reply here to ask the agent
+to look into it now."` (for `gitops-drift`, `"Ask about it here to have it reviewed now."`), adding a
+  trailing period only when the reason does not already end in `.`, `!`, `?`, or `…`. The store
+  uses that row's own alert destination (`chat_id` included, checked with
+  `chat_notify.names_thread`) and never falls back to session-level routing. An alert with no
+  thread of its own (a headless install, a post that named none, a failed or `kept_for_digest`
+  alert, a Teams personal or group chat home, a Slack post whose channel id is empty, or a queued
+  post that failed or never recorded a thread) gets no note anywhere else: the reason stays in the
+  row's `gate_record` (`"closed"`) and the server log (it is not exposed via
+  `GET /v1/intercepted-events`). On a queued row whose post is still registered, the post records
+  its destination under `"posted_alert"` and leaves the note when it ends; a close arriving after
+  the post ends reads `"posted_alert"` from `gate_record`. The reason is what a reader sees, so a
+  watcher writes a plain sentence with no ids. The store replaces every Unicode category C character
+  (controls, format, surrogate, private use, unassigned) with a space, neutralises the tokens a
+  report label has neutralised to a fixed point while stripping `<`, `>`, backtick, `*`, `_`, `~`,
+  `[` and `]` (so split tokens cannot re-form and mention, fence, link and emphasis markers are
+  removed), strips `@` from bare `@here`, `@channel` and `@everyone` broadcast words using ASCII
+  word boundaries matching the gateway's mention check, collapses spaces, and cuts the result to
+  200 characters (`TRIAGE_GATE_CLOSE_REASON_MAX_CHARS`), ending in `…` when cut and re-stripping
+  `@` if the cut exposes a bare broadcast word. A reason with nothing left is answered `400`. The
+  close answers `200` again for a row already closed, keeping the first reason and sending no
+  second note; a note a restart dropped before it was taken (`"close_noted"` still unset) is sent
+  on retry or by the next expiry sweep (at-most-once: a crash after `"close_noted"` is taken does
+  not resend). It answers `409` for a row started, handed to the store's own triage by `/legacy` or
+  the expiry (whichever reaches the row first wins), handed back while its post runs, abandoned, or
+  whose gate call never answered; a `/started` or `/legacy` on a closed row answers `409`.
 
-Each answers `404` for an unknown row and `409` for a row not waiting to start. A row neither
+Each answers `404` for an unknown row and `409` for a row not waiting to start. A row none of them
 reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
 every 30 seconds and reads the ledger, so rows a restart left are handed on too. The sweep posts the
 alert first when the call that allowed the row died before answering. The ledger keeps the route in
@@ -770,7 +806,7 @@ CREATE TABLE intercepted_events(
   backlog     INTEGER NOT NULL DEFAULT 0,  -- drift backlog: 1 owed a digest, 2 digested, 3 filed as a board card (no chat platform), 4 carded
   principal   TEXT NOT NULL DEFAULT '',    -- written on drift backlog rows only, for the digest's count
   payload     TEXT NOT NULL DEFAULT '',    -- drift backlog rows only: the record, to decide its digest and to card it from
-  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start or its hand-off, and while a handed-back row waits for its queued alert post; '' when no start was queued (filtered, suppressed, or written before this column)
+  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start, its hand-off or its close, and while a handed-back row waits for its queued alert post; aborted once its watcher closed it; '' when no start was queued (filtered, suppressed, or written before this column)
   duplicate_of INTEGER,                    -- the admitted row this event was folded into; NULL otherwise
   fold_key    TEXT NOT NULL DEFAULT '',    -- what the row folds on: a pod's owning workload (context.controller_ref; a Deployment's as its bare name, others as <Kind>/<name>) or, without one, the workload of a pod named like a Deployment's; a non-Pod object's name; '' when it cannot fold or anchor, was released, or predates the last server start
   workload_key TEXT NOT NULL DEFAULT '',   -- the workload an incident's fix belongs to (_incident_branch_workload); never cleared
@@ -778,7 +814,7 @@ CREATE TABLE intercepted_events(
   excluded    INTEGER NOT NULL DEFAULT 0,  -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
   triage_route TEXT NOT NULL DEFAULT '',   -- who starts the row's triage: '' (the inject path), watcher (the triage gate allowed it) or legacy (started by the store's own start; a row handed back while its alert post runs keeps watcher until then)
   triage_task_id TEXT NOT NULL DEFAULT '', -- the watcher's task id, once POST /v1/triage-gate/{row}/started reports it
-  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and the store's start reads; "handed_back": true once /legacy handed the row back while its alert post ran
+  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and the store's start reads; "handed_back": true once /legacy handed the row back while its alert post ran; "posted_alert" ({platform, chat_id, thread_id} or {}) once a queued post finishes; "closed" (the reason) once /closed closed it, and "close_noted": true once its thread note was taken
   gate_fingerprint TEXT NOT NULL DEFAULT '' -- what a retry of the gate's event matches on; never cleared at start-up, unlike fold_key
 );
 CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id

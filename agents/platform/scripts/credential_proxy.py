@@ -239,7 +239,7 @@ KUBECTL_HOST_HINT_UNNAMED = (
 # the command passing command_policy). The read is the one
 # capacity-obtainability's "A. Quota Verification" and the stockout SOP's
 # Remediation Feasibility Gate give; keep the three in step. Profile callers
-# never get the line: task confinement admits no `alpha services quota` read.
+# never get the line: their confined run (_execute_confined) does not add it.
 GCLOUD_REGION_QUOTA_HINT_WORDS = ("compute", "regions", "describe")
 # The field the describe's output must carry as a list, in `-o json` or the
 # default YAML. Collectors read an exit-0 describe without one as a failed read
@@ -1182,6 +1182,12 @@ WATCHER_CHUNK_IDLE_TAIL = frozenset({b"", b"\r", b"\r\n"})
 WATCHER_WAIT_READY = "ready"
 WATCHER_WAIT_PEER_CLOSED = "peer_closed"
 WATCHER_WAIT_MAX_ELAPSED = "max_elapsed"
+# Linux reports POLLRDHUP on a TCP socket whose peer sent FIN (entering
+# CLOSE_WAIT) while omitting POLLHUP; platforms without POLLRDHUP use 0 and
+# fall back to POLLIN plus a non-blocking MSG_PEEK EOF check.
+WATCHER_TCP_POLLRDHUP = getattr(select, "POLLRDHUP", 0)
+WATCHER_UPSTREAM_POLL_EVENTS = select.POLLIN | select.POLLHUP | select.POLLERR
+WATCHER_UNIX_CLIENT_POLL_EVENTS = select.POLLHUP | select.POLLERR
 # Forwarded from the caller when it has this shape: client-go negotiates JSON or
 # protobuf with it.
 WATCHER_K8S_ACCEPT_SHAPE = re.compile(r"^[\x20-\x7e]{1,256}\Z")
@@ -2108,7 +2114,21 @@ AUDIT_REPORT_AUDIT_SUBCOMMANDS = {"GET": "get", "PUT": "put", "DELETE": "delete"
 # (initialize, ping, tools/list, the initialized notification) is `completed`.
 SCHEDULE_AUDIT_TOOL = "schedule"
 SCHEDULE_AUDIT_REFUSAL_RULES = frozenset(
-    {schedule_tool.RULE_NOT_AVAILABLE, schedule_tool.RULE_TOOL, schedule_tool.RULE_METHOD, schedule_tool.RULE_UNREADABLE}
+    {
+        schedule_tool.RULE_NOT_AVAILABLE,
+        schedule_tool.RULE_TOOL,
+        schedule_tool.RULE_METHOD,
+        schedule_tool.RULE_UNREADABLE,
+        # Refused here without asking the gateway (a credential that names a
+        # cluster), and a call the relay could not get answered: neither is
+        # the gateway's answer, so both are refusals. schedule_tool.RULE_RELAYED,
+        # the gateway's own answer, is a completed call.
+        schedule_tool.RULE_TARGETED,
+        schedule_tool.RULE_UNANSWERED,
+        # A call whose arguments the relay refused as malformed (its 400), or
+        # the broker couldn't encode as plain JSON: the caller's input.
+        schedule_tool.RULE_MALFORMED,
+    }
 )
 # The audit vocabulary of a request that the route list of a verified task
 # credential refuses (`_admit_task`): the tool is one fixed word, and the
@@ -5048,6 +5068,12 @@ _REPORT_REPORT = rf"{REPORT_REPORT_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?
 # `report-seed`): the state and report a live stream starts from, exported
 # once from the file store before it retires.
 REPORT_SEED_RUN = "seed"
+# The one stream the shell may seed (#10820): the upgrade retrospective's,
+# named exactly (upgrade_retrospective.AUDIT_ID; its canary stream is never
+# seeded). Every other stream starts from its own first run. The allowance
+# goes no later than the release that removes Hermes cron: a test in
+# test_audit_report_routes.py fails once hermesCronRemovalSince is set.
+REPORT_SEED_STREAM = "upgrade-retrospective"
 _REPORT_STREAM = f"{AUDIT_REPORTS_PREFIX}/{_REPORT_AUDIT_ID}/{_REPORT_STORE_KEY}"
 # How deep a store key is unescaped before it is refused: it is escaped at most
 # twice (a non-GitHub path inside the key), so a fixed point past this is hostile.
@@ -5065,7 +5091,7 @@ REPORT_STORE_KEY_SEGMENT = 4
 # version-control read verbs (report_vcs_read_permits), the sa-role-watch reads
 # (report_sa_role_watch_permits), the upgrade-readiness watch's
 # (report_upgrade_readiness_watch_permits) and the listing-none watch's
-# (report_listing_none_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
+# (report_listing_none_watch_permits): a default-deny allowlist. A report credential (task_credential.TaskClaims.report_only) names no
 # target, so it confines nothing, and on any route that confines by target
 # (/v1/exec, the relays) it would read as a task with no cluster. So it is
 # refused on every route not listed here, by ``report_credential_permits``,
@@ -5286,18 +5312,24 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # on a project repository the planner-only gate (project_read_refusal) still
 # decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
 # its flip is prepared, in its own pull request a release before the flip.
-# Today it lists the compliance audit, the AI security audit and the
-# security-patch audit, the last keyed on its Hermes job's name
-# (security-patch-orchestrator), which its built-in row will carry once a
-# later release adds it, a release before that audit's flip. No canary is
-# listed: not compliance-audit-canary, not ai-security-audit-canary, and not
-# the security-patch audit's planned canary (security-patch-orchestrator-canary,
-# not yet a row), so a canary run's report credential keeps the audit-report
-# routes alone.
+# Today it lists the compliance audit, the AI security audit, the fleet-wide
+# cost analysis, the obtainability audit, the security-patch audit and the
+# stockout audit, each keyed on its Hermes job's name (the operator's gate
+# row, hermesCronGates), which its built-in row will carry once a later
+# release adds it, a release before that audit's flip; the stockout audit
+# (stockout-prevention) has no built-in row yet. No canary is listed: not
+# compliance-audit-canary, not ai-security-audit-canary, not
+# obtainability-audit-canary, not the security-patch audit's canary
+# (security-patch-orchestrator-canary), and not the stockout audit's planned
+# canary (stockout-prevention-canary, not yet a row), so a canary run's report
+# credential keeps the audit-report routes alone.
 REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
     "ai-security-audit": "fleet-audit",
+    "fleet-wide-cost-analysis": "fleet-audit",
+    "obtainability-audit": "fleet-audit",
     "security-patch-orchestrator": "fleet-audit",
+    "stockout-prevention": "fleet-audit",
 })
 
 
@@ -6127,6 +6159,7 @@ RULE_REPORT_RUN_START_TASK = "audit-report.run-start-task"
 # A state or report record (#5619) that is not the caller's to write: a profile
 # task's own run's alone, the shell's the seed's alone (report_run_record_permitted).
 RULE_REPORT_RUN_RECORD = "audit-report.run-record"
+RULE_REPORT_SEED_STREAM = "audit-report.seed-stream"
 # A PUT of a declared-intent record (#7950) by a role that runs no scheduled
 # run, or naming another run than the caller's own.
 RULE_REPORT_DECLARED_ROLE = "audit-report.declared-role"
@@ -6663,7 +6696,7 @@ def report_run_start_permitted(role: Any, task: Any, run_name: Any) -> str | Non
     return None
 
 
-def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any) -> str | None:
+def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any, audit_id: Any) -> str | None:
     """The rule a permitted write of a state or report record (#5619) still breaks, or None.
 
     Asked after report_write_permitted, for a PUT whose route is
@@ -6673,14 +6706,19 @@ def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any)
     ``run_name`` (the path's last segment) must be `<prefix><task id>`, the
     task id the verified task credential's `task` claim. The shell writes only
     the one-time seed's, `<prefix>seed` (REPORT_SEED_RUN): it runs no
-    scheduled run, so no run's record is its to write. Every other role was
-    refused by report_write_permitted already, and is refused here too.
+    scheduled run, so no run's record is its to write. And only on the one
+    stream that is seeded, REPORT_SEED_STREAM, compared exactly: any other
+    `audit_id` (the path's audit segment) is refused with
+    RULE_REPORT_SEED_STREAM. Every other role was refused by
+    report_write_permitted already, and is refused here too.
     """
     prefix = REPORT_RUN_RECORD_PREFIXES.get(route)
     if prefix is None:
         return RULE_REPORT_RUN_RECORD
     if role == CALLER_ROLE_SHELL:
-        return None if run_name == f"{prefix}{REPORT_SEED_RUN}" else RULE_REPORT_RUN_RECORD
+        if run_name != f"{prefix}{REPORT_SEED_RUN}":
+            return RULE_REPORT_RUN_RECORD
+        return None if audit_id == REPORT_SEED_STREAM else RULE_REPORT_SEED_STREAM
     task_id = getattr(task, "task", None) if role == CALLER_ROLE_PROFILE else None
     # A task id is `task-<hex>` (the gateway mints it), so none is the seed's;
     # refused by name anyway, so the seed stays the shell's alone.
@@ -9211,8 +9249,9 @@ class ScheduleClaims:
     session credential that verified and bound. _admit_task and
     _admit_session fill Principal.schedule_claims with them only for a
     request to schedule_tool.SCHEDULE_ROUTE, so no other route's handler can
-    read them, and the route grants nothing with them yet: every verb fails
-    closed (schedule_tool.SCHEDULE_NOT_AVAILABLE).
+    read them. The route relays a call to the gateway only when they say a
+    person's own turn (interactive true, a requester) on a claims-only
+    credential; the gateway verifies the credential again and decides.
     """
 
     requester: Any
@@ -10816,6 +10855,68 @@ def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float
     if status != HTTPStatus.OK or not isinstance(answer, dict) or answer.get("ok") is not True:
         detail = f": {reason}" if reason else f" (status {status})"
         raise TaskCredentialRefused(f"the session credential is revoked or cannot be checked{detail} (jti {jti})")
+
+
+# The schedule tool's relay (cron epic #4685, piece 4): the revocation
+# process serves POST /schedule on the same socket, and asks the gateway over
+# the bus (a2a/sessionrevoke/relay.go). Its own ask waits up to 15 seconds, so
+# the broker waits a little longer.
+SCHEDULE_RELAY_TIMEOUT_SECONDS = 20.0
+# The most of the relay's answer read.
+SCHEDULE_RELAY_MAX_ANSWER_BYTES = 256 * 1024
+
+
+class _ScheduleRelayMalformed:
+    """The type of SCHEDULE_RELAY_MALFORMED."""
+
+
+# relay_schedule_call's answer for a call that is malformed: the broker can't
+# encode its arguments as plain JSON, or the relay answered 400.
+SCHEDULE_RELAY_MALFORMED = _ScheduleRelayMalformed()
+
+
+def relay_schedule_call(
+    path: str, pod: str, credential: str, action: str, arguments: dict[str, Any], timeout: float
+) -> dict[str, Any] | _ScheduleRelayMalformed | None:
+    """The gateway's answer to one relayed schedule tool call, SCHEDULE_RELAY_MALFORMED, or None.
+
+    SCHEDULE_RELAY_MALFORMED for a call that is the caller's malformed input:
+    arguments that aren't plain JSON (NaN or Infinity, which the relay's
+    decoder refuses), never sent, and a 400 from the relay (too large, or an
+    ask it can't parse). None for every way there is no answer: no socket, a
+    timeout, any other status than 200, or a body that isn't an answer (an
+    object with a string code and text). The caller answers None as the tool
+    not being available.
+    """
+    try:
+        body = json.dumps(
+            {"pod": pod, "ask": {"credential": credential, "action": action, "arguments": arguments}},
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except ValueError:
+        return SCHEDULE_RELAY_MALFORMED
+    connection = _UnixHTTPConnection(path, timeout)
+    try:
+        connection.request("POST", "/schedule", body=body, headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        status = response.status
+        data = response.read(SCHEDULE_RELAY_MAX_ANSWER_BYTES + 1)
+    except Exception:  # noqa: BLE001 - any failure is no answer
+        return None
+    finally:
+        connection.close()
+    if status == HTTPStatus.BAD_REQUEST:
+        return SCHEDULE_RELAY_MALFORMED
+    if status != HTTPStatus.OK or len(data) > SCHEDULE_RELAY_MAX_ANSWER_BYTES:
+        return None
+    try:
+        parsed = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("code"), str) or not isinstance(parsed.get("text"), str):
+        return None
+    return parsed
 
 
 class SessionTurnGate:
@@ -16929,11 +17030,20 @@ def _wait_for_watch_read(
     if client_fd < 0:
         return WATCHER_WAIT_PEER_CLOSED
     poller = select.poll()
-    poller.register(upstream_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-    # Watch only hang-up / error on the downstream socket, never EOF (POLLIN):
-    # a peer that shut only its writing half (SHUT_WR) after sending GET is
-    # still reading the watch stream (see CALLER_GONE_EVENTS / _caller_has_gone).
-    poller.register(client_fd, select.POLLHUP | select.POLLERR)
+    poller.register(upstream_fd, WATCHER_UPSTREAM_POLL_EVENTS)
+    is_unix_client = getattr(client_sock, "family", None) == getattr(socket, "AF_UNIX", -1)
+    tcp_gone_events = CALLER_GONE_EVENTS | WATCHER_TCP_POLLRDHUP
+    tcp_no_read_events = WATCHER_UNIX_CLIENT_POLL_EVENTS | WATCHER_TCP_POLLRDHUP
+    if is_unix_client:
+        # On Unix domain sockets (Envoy-fronted topology), POLLHUP distinguishes
+        # close() from a half-closed (SHUT_WR) peer still reading the stream.
+        poller.register(client_fd, WATCHER_UNIX_CLIENT_POLL_EVENTS)
+    else:
+        # On TCP sockets, a peer close() sends TCP FIN (CLOSE_WAIT), which
+        # delivers POLLIN | POLLRDHUP on Linux (and POLLIN on BSD/macOS) without
+        # POLLHUP. Watch POLLRDHUP and verify POLLIN via non-blocking MSG_PEEK.
+        tcp_client_events = tcp_no_read_events | select.POLLIN
+        poller.register(client_fd, tcp_client_events)
     poll_timeout_ms = max(1, int(WATCHER_WATCH_POLL_INTERVAL_S * MILLISECONDS_PER_SECOND))
     while True:
         now = time.monotonic()
@@ -16949,8 +17059,32 @@ def _wait_for_watch_read(
         wait_ms = max(1, min(poll_timeout_ms, int(remaining_s * MILLISECONDS_PER_SECOND)))
         ready = dict(poller.poll(wait_ms))
         client_events = ready.get(client_fd, 0)
-        if client_events & CALLER_GONE_EVENTS:
-            return WATCHER_WAIT_PEER_CLOSED
+        if client_events:
+            if is_unix_client:
+                if client_events & CALLER_GONE_EVENTS:
+                    return WATCHER_WAIT_PEER_CLOSED
+            else:
+                if client_events & tcp_gone_events:
+                    return WATCHER_WAIT_PEER_CLOSED
+                if client_events & select.POLLIN:
+                    prev_timeout = client_sock.gettimeout()
+                    try:
+                        client_sock.setblocking(False)
+                        peeked = client_sock.recv(1, socket.MSG_PEEK)
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError:
+                        return WATCHER_WAIT_PEER_CLOSED
+                    else:
+                        if not peeked:
+                            return WATCHER_WAIT_PEER_CLOSED
+                        # Unexpected unread client bytes (e.g. pipelined data):
+                        # drop POLLIN so MSG_PEEK does not busy-spin, while
+                        # keeping POLLRDHUP / POLLHUP / POLLERR active.
+                        poller.modify(client_fd, tcp_no_read_events)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            client_sock.settimeout(prev_timeout)
         if ready.get(upstream_fd, 0):
             return WATCHER_WAIT_READY
 
@@ -23024,6 +23158,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # its route answers with the MCP relay's refusal for a server it doesn't
     # know (_handle_schedule_tool).
     schedule_tool_enabled: bool = False
+    # The schedule relay's socket (relay_schedule_call): the revocation
+    # process's.
+    schedule_relay_socket: str = SESSION_REVOCATIONS_SOCKET
     # The audit-report store's relay (#5619), set by serve() from
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
@@ -24139,7 +24276,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # A state or report record (#5619) is relayed unstamped too: the
             # run's own task writes its own, and the shell the seed's.
             if rule is None and method == "PUT" and report_route_kind(path) in REPORT_RUN_RECORD_PREFIXES:
-                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1])
+                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1], segments[3])
             if rule is None and method == "PUT" and report_route_kind(path) == REPORT_ROUTE_RUN:
                 writer = report_writer_for(role, task, segments[3])
                 if writer is None:
@@ -26398,20 +26535,23 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         profile worker gets what it got before the route existed
         (``caller.task-credential`` without a task, ``gcp.mcp.server`` with
         one), and a session caller, refused by its role before, gets
-        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list,
-        and every call of the tool or its alias with
-        schedule_tool.SCHEDULE_NOT_AVAILABLE. Either way it reads no
-        AgentSchedule and calls nothing: no Kubernetes API, no relay, no
-        executor. ``principal.schedule_claims`` holds the verified requester
-        and interactive when the caller's credential carried them; nothing
-        here acts on them yet, and the answer is the same without them.
+        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list
+        itself, and relays a call of the tool or its alias to the gateway
+        (_relay_schedule_call) when ``principal.schedule_claims`` says a
+        person's own turn on a claims-only credential. A call from a turn
+        whose credential names a cluster gets schedule_tool.targeted; any
+        other call, or one the relay can't answer, gets
+        schedule_tool.SCHEDULE_NOT_AVAILABLE. It reads no AgentSchedule
+        itself and calls no Kubernetes API and no executor.
 
         Each answer writes one line, and the line carries the tool-execution
         audit mapping with the caller's task keys (`_task_audit`), under
         SCHEDULE_AUDIT_TOOL and `schedule_audit_subcommand`: rejected for a
         length the route does not take, blocked with the rule for a refusal
-        (SCHEDULE_AUDIT_REFUSAL_RULES, and each answer with the tool off),
-        completed for each other answer.
+        (SCHEDULE_AUDIT_REFUSAL_RULES, and each answer with the tool off:
+        a targeted credential refused here and a call the relay left
+        unanswered among them), completed for each other answer, the
+        gateway's relayed answer included.
         """
         request_id = str(uuid.uuid4())
         principal = self.principal
@@ -26460,6 +26600,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return
         rule, reply = schedule_tool.reply(message)
+        relayed = self._relay_schedule_call(principal, message)
+        if relayed is not None:
+            rule, reply = relayed
         LOGGER.info(
             "schedule request_id=%s principal=%s rule=%s",
             request_id,
@@ -26485,6 +26628,52 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return
         self._json(HTTPStatus.OK, reply)
+
+    def _relay_schedule_call(
+        self, principal: Principal | None, message: Any
+    ) -> tuple[str, dict[str, Any]] | None:
+        """The audit rule and tool result for a call this route answers by relay, or None to answer as before.
+
+        The rule says who answered: schedule_tool.RULE_RELAYED for the
+        gateway's answer, schedule_tool.RULE_TARGETED for a targeted
+        credential refused here, schedule_tool.RULE_MALFORMED for a call
+        whose arguments the relay refused as malformed or the broker couldn't
+        encode, and schedule_tool.RULE_UNANSWERED when the relay gave no
+        answer.
+
+        A call is relayed only when it's a `tools/call` of the tool with a
+        valid action, and the caller's credential verified on this route as a
+        person's own turn on a claims-only credential: schedule claims with
+        interactive true and a requester, and no task target (a targeted
+        credential gets schedule_tool.targeted, not relayed). Then the credential, as the caller sent it, the calling
+        pod and the call go to the gateway through the relay, and the gateway
+        verifies the credential again and decides. No answer from the relay
+        (none running, a timeout, a refusal) is SCHEDULE_NOT_AVAILABLE, as
+        before: the route fails closed.
+        """
+        call = schedule_tool.call_arguments(message)
+        if call is None or principal is None:
+            return None
+        claims = principal.schedule_claims
+        if claims is None or claims.interactive is not True or claims.requester is None or not principal.pod:
+            return None
+        if principal.task is not None or principal.task_namespace is not None:
+            # A targeted credential (a turn that names a cluster): the gateway
+            # serves claims-only credentials alone, so say so here rather than
+            # send the credential over the bus to be refused.
+            return schedule_tool.RULE_TARGETED, schedule_tool.targeted(message.get("id"))
+        values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
+        if len(values) != 1:
+            return None
+        action, arguments = call
+        answer = relay_schedule_call(
+            self.schedule_relay_socket, principal.pod, values[0], action, arguments, SCHEDULE_RELAY_TIMEOUT_SECONDS
+        )
+        if answer is SCHEDULE_RELAY_MALFORMED:
+            return schedule_tool.RULE_MALFORMED, schedule_tool.malformed(message.get("id"))
+        if not isinstance(answer, dict):
+            return schedule_tool.RULE_UNANSWERED, schedule_tool.not_available(message.get("id"))
+        return schedule_tool.RULE_RELAYED, schedule_tool.answer(message.get("id"), answer)
 
     def _handle_mcp_relay(self) -> None:
         """`POST /v1/mcp/<server>`: one JSON-RPC message to a remote MCP server.
