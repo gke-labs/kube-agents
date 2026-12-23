@@ -81,8 +81,9 @@ const (
 	// heartbeat before writing env.txt.
 	canaryPlantReadyWait = 10 * time.Second
 	// Durations for TestPollAliveChange unit tests.
-	canaryTestTickInterval = 10 * time.Millisecond
-	canaryTestStaticWindow = 100 * time.Millisecond
+	canaryTestTickInterval   = 10 * time.Millisecond
+	canaryTestStaticWindow   = 100 * time.Millisecond
+	canaryTestAppendDeadline = 15 * time.Second
 )
 
 // canaryGemini is a fake Gemini endpoint. Turn one's first request gets a
@@ -493,6 +494,9 @@ func TestTheCoreAgentHarnessIsolationCanary(t *testing.T) {
 		})
 		l := runCanaryLeg(t, bin, true)
 		common(t, l)
+		if l.aliveBefore == 0 {
+			t.Error("guarded: the plant never wrote a heartbeat before turn two; the leftover detector saw nothing")
+		}
 		if l.plantAlive {
 			t.Errorf("guarded: the plant from turn one was still running when turn two began (alive bytes before=%d after=%d)", l.aliveBefore, l.aliveAfter)
 		}
@@ -618,7 +622,7 @@ func TestPollAliveChange(t *testing.T) {
 			close(stop)
 			<-done
 		}()
-		alive, before, after := pollAliveChange(path, canaryAlivePollWindow, canaryTestTickInterval)
+		alive, before, after := pollAliveChange(path, canaryTestAppendDeadline, canaryTestTickInterval)
 		if !alive {
 			t.Fatalf("pollAliveChange() = false (before=%d, after=%d); want true", before, after)
 		}
@@ -643,7 +647,7 @@ func TestPollAliveChange(t *testing.T) {
 
 	t.Run("missing_file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "missing")
-		alive, before, after := pollAliveChange(path, canaryAlivePollWindow, canaryTestTickInterval)
+		alive, before, after := pollAliveChange(path, canaryTestAppendDeadline, canaryTestTickInterval)
 		if alive || before != 0 || after != 0 {
 			t.Fatalf("pollAliveChange() = (%v, %d, %d); want (false, 0, 0)", alive, before, after)
 		}
@@ -654,7 +658,7 @@ func TestPollAliveChange(t *testing.T) {
 		if err := os.WriteFile(path, nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		alive, before, after := pollAliveChange(path, canaryAlivePollWindow, canaryTestTickInterval)
+		alive, before, after := pollAliveChange(path, canaryTestAppendDeadline, canaryTestTickInterval)
 		if alive || before != 0 || after != 0 {
 			t.Fatalf("pollAliveChange() = (%v, %d, %d); want (false, 0, 0)", alive, before, after)
 		}
