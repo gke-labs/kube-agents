@@ -95,6 +95,10 @@ HERMES_TICK_SECONDS = 600
 DUE_GRACE_SECONDS = HERMES_TICK_SECONDS
 
 SILENT = "[SILENT]"
+# A live run without the bus settings or the client: the entry has no bus opt-in.
+NO_BUS = "no curator bus settings for a live run"
+# The bus URL the worker hands a script whose entry opts in to the bus.
+BUS_URL_ENV = "NATS_URL"
 # The live run's curator call, as the Hermes sweep makes it (github_scan_gate:
 # CURATOR_DREAM_TIMEOUT_S, CURATOR_NO_RESPONDERS_EXIT_CODE,
 # DREAM_NO_RESPONDERS_BACKOFF_SECONDS), by the worker image's client at its
@@ -173,8 +177,6 @@ def decide(previous: dict | None, repos: list[str], now: float, interval: int) -
 
 GITOPS_STATE_DIR = "/etc/gitops"
 UNAVAILABLE = "repo list unavailable"
-# A live run without the bus settings or the client: the entry has no bus opt-in.
-NO_BUS = "no curator bus settings for a live run"
 
 
 class ReposUnavailable(Exception):
@@ -382,7 +384,8 @@ def live_run(previous: dict | None, repos: list[str], now: float, interval: int,
     cursor. A changed report with findings prints the sweep's diary and
     commits its hash when printed: a post that then fails is recorded on the
     schedule and not repeated until the report changes. No curator answering
-    stops the run and backs off for NO_RESPONDERS_BACKOFF_SECONDS. A managed
+    stops the run and backs off for NO_RESPONDERS_BACKOFF_SECONDS, less the start-time
+    slack the due check allows (DUE_GRACE_SECONDS). A managed
     list that came back empty while the state held repositories keeps the
     state as it was: an empty list before the first gitops copy is not the
     install dropping every repository.
@@ -393,7 +396,7 @@ def live_run(previous: dict | None, repos: list[str], now: float, interval: int,
         return [], prev
     state = {"v": STATE_VERSION, STATE_REPOS: _entries(previous, repos), STATE_SELECTED: []}
     backoff = prev.get(STATE_NO_RESPONDERS_AT)
-    if isinstance(backoff, (int, float)) and not isinstance(backoff, bool) and 0 <= now - backoff < NO_RESPONDERS_BACKOFF_SECONDS:
+    if isinstance(backoff, (int, float)) and not isinstance(backoff, bool) and 0 <= now - backoff < NO_RESPONDERS_BACKOFF_SECONDS - DUE_GRACE_SECONDS:
         state[STATE_NO_RESPONDERS_AT] = int(backoff)
         return [], state
     diaries: list[str] = []
@@ -435,9 +438,10 @@ def main(store_factory: Callable[[], Store] = open_store, repos_source: Callable
         out.write(SILENT + "\n")
         out.flush()
         return 0
-    if not dry_run() and not (os.environ.get("NATS_URL", "").strip() and os.path.exists(CURATOR)):
+    if not dry_run() and not (os.environ.get(BUS_URL_ENV, "").strip() and os.path.exists(CURATOR)):
         # Without the bus settings (the entry's bus opt-in) or the client, a
-        # live run is a no-op, as the sweep is with the curator off.
+        # live run fails and says why, so a live row that can't reach the
+        # curator shows on the schedule's status; it reads and writes nothing.
         _log("no curator on the bus for this run; nothing dreamed")
         out.write(NO_BUS + "\n")
         out.flush()
