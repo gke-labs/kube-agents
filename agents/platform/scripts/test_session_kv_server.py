@@ -4725,6 +4725,25 @@ class TestTheTokenViewTable(unittest.TestCase):
         ]
         self.assertEqual(missing, [], "Unicode added a member: regenerate the table")
 
+    # The table's members this runtime assigns to none of the seven
+    # categories (the Default_Ignorable_Code_Point letters and the braille
+    # blank), as "%04X\n" lines, pinned the way the table is.
+    ASSIGNED_OUTSIDE_COUNT = 5
+    ASSIGNED_OUTSIDE_SHA256 = "4f47db608f47e07abb49788dfe2d4aaad115e3deec5a27536600ba2e3c709ce3"
+
+    def test_the_table_holds_no_code_point_this_runtime_assigns_outside_it(self):
+        # At every Unicode version, not just the table's: the table holds
+        # unassigned code points, so an update that assigns one shows here.
+        outside = [
+            cp
+            for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS
+            for cp in range(lo, hi + 1)
+            if unicodedata.category(chr(cp)) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Co", "Cn")
+        ]
+        lines = "".join(f"{cp:04X}\n" for cp in outside)
+        self.assertEqual(len(outside), self.ASSIGNED_OUTSIDE_COUNT, "Unicode assigned a table member: regenerate the table")
+        self.assertEqual(hashlib.sha256(lines.encode()).hexdigest(), self.ASSIGNED_OUTSIDE_SHA256, "Unicode assigned a table member: regenerate the table")
+
 
 class TestTheDriftFieldReadsABoundedWindow(unittest.TestCase):
     """The drift field defang cuts a value to a bounded window before its
