@@ -319,13 +319,25 @@ func (g *Gateway) startScheduleAsks(ctx context.Context) {
 					return
 				}
 				go func(m *nats.Msg) {
-					defer inFlight.release(pod)
+					released := false
+					release := func() {
+						if !released {
+							released = true
+							inFlight.release(pod)
+						}
+					}
+					defer release()
 					ans := g.handleScheduleAsk(ctx, pod, m.Data)
 					data, err := json.Marshal(ans)
 					if err != nil {
 						g.log.Warn("schedule answer not encodable", "pod", pod, "err", err)
 						return
 					}
+					// Release the pod's slot before publishing the reply so a
+					// caller that sends its next ask as soon as it reads the
+					// reply does not race with defer release() and get turned
+					// away as busy.
+					release()
 					if err := m.Respond(data); err != nil {
 						g.log.Warn("schedule answer failed", "pod", pod, "err", err)
 					}

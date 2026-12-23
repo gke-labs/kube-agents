@@ -28,6 +28,18 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
 
+const (
+	// scheduleProbeTimeout bounds one readiness probe attempt in tests waiting
+	// for startScheduleAsks to subscribe.
+	scheduleProbeTimeout = time.Second
+	// scheduleReplyTimeout bounds waiting for an expected schedule reply over
+	// local NATS.
+	scheduleReplyTimeout = 10 * time.Second
+	// scheduleSequentialAsks is the number of back-to-back asks sent in
+	// TestScheduleAsk_SequentialAsksAfterReplyAreNotRejectedAsBusy.
+	scheduleSequentialAsks = 50
+)
+
 // fakeScheduleStore is scheduleStore in memory, recording every write.
 type fakeScheduleStore struct {
 	mu        sync.Mutex
@@ -429,6 +441,34 @@ func TestScheduleCapRefusal_NamesTheLimit(t *testing.T) {
 	}
 }
 
+// waitForScheduleAskReady probes the gateway's schedule ask subscription until
+// it answers an ask with ScheduleCodeOK. Each attempt uses a unique reply
+// subject so a delayed answer from an earlier probe cannot satisfy a later
+// attempt while that earlier probe's slot is still held.
+func waitForScheduleAskReady(t *testing.T, nc *nats.Conn, pod string, ask []byte) lib.ScheduleAnswer {
+	t.Helper()
+	var ans lib.ScheduleAnswer
+	attempt := 0
+	waitFor(t, "the gateway's schedule ask subscription", func() bool {
+		attempt++
+		reply := lib.ScheduleReplySubject(fmt.Sprintf("ready-%d", attempt))
+		sub, err := nc.SubscribeSync(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sub.Unsubscribe() }()
+		if err := nc.PublishRequest(lib.ScheduleAskSubject(pod), reply, ask); err != nil {
+			return false
+		}
+		m, err := sub.NextMsg(scheduleProbeTimeout)
+		if err != nil {
+			return false
+		}
+		return json.Unmarshal(m.Data, &ans) == nil && ans.Code == lib.ScheduleCodeOK
+	})
+	return ans
+}
+
 // The gateway answers an ask only on a reply subject in the schedule reply
 // namespace: one naming any other subject is dropped unanswered.
 func TestScheduleAsk_AnsweredOnAScheduleReplySubjectAlone(t *testing.T) {
@@ -454,23 +494,7 @@ func TestScheduleAsk_AnsweredOnAScheduleReplySubjectAlone(t *testing.T) {
 		}
 		_ = sub.Unsubscribe()
 	}
-	reply := lib.ScheduleReplySubject("r2")
-	sub, err := nc.SubscribeSync(reply)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ans lib.ScheduleAnswer
-	waitFor(t, "the gateway's answer", func() bool {
-		if err := nc.PublishRequest(lib.ScheduleAskSubject(r.pod), reply, ask); err != nil {
-			return false
-		}
-		m, err := sub.NextMsg(time.Second)
-		if err != nil {
-			return false
-		}
-		return json.Unmarshal(m.Data, &ans) == nil
-	})
-	if ans.Code != lib.ScheduleCodeOK {
+	if ans := waitForScheduleAskReady(t, nc, r.pod, ask); ans.Code != lib.ScheduleCodeOK {
 		t.Fatalf("own reply subject answered %+v", ans)
 	}
 }
@@ -496,14 +520,7 @@ func TestScheduleAsk_ASecondAskWhileTheFirstIsInHandIsAnsweredNotDropped(t *test
 		}
 		return sub
 	}
-	ready := answerOn(lib.ScheduleReplySubject("ready"))
-	waitFor(t, "the gateway's subscription", func() bool {
-		if err := nc.PublishRequest(lib.ScheduleAskSubject(r.pod), lib.ScheduleReplySubject("ready"), ask); err != nil {
-			return false
-		}
-		_, err := ready.NextMsg(time.Second)
-		return err == nil
-	})
+	waitForScheduleAskReady(t, nc, r.pod, ask)
 
 	gate := make(chan struct{})
 	r.store.mu.Lock()
@@ -537,6 +554,45 @@ func TestScheduleAsk_ASecondAskWhileTheFirstIsInHandIsAnsweredNotDropped(t *test
 	}
 	if err := json.Unmarshal(m.Data, &ans); err != nil || ans.Code != lib.ScheduleCodeOK {
 		t.Fatalf("first ask = %+v (%v), want ok", ans, err)
+	}
+}
+
+// Sequential asks from the same pod sent immediately after reading each reply
+// are never turned away as busy: the gateway releases the pod's in-flight slot
+// before publishing the reply.
+func TestScheduleAsk_SequentialAsksAfterReplyAreNotRejectedAsBusy(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startScheduleRig(t, "discord:g1/t-sched-seq", "chat-otter-0218", schedule("mine", &mine, false))
+	nc, err := nats.Connect(r.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	ask, err := json.Marshal(lib.ScheduleAsk{Credential: r.token, Action: "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForScheduleAskReady(t, nc, r.pod, ask)
+
+	reply := lib.ScheduleReplySubject("seq")
+	sub, err := nc.SubscribeSync(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	for i := range scheduleSequentialAsks {
+		if err := nc.PublishRequest(lib.ScheduleAskSubject(r.pod), reply, ask); err != nil {
+			t.Fatal(err)
+		}
+		m, err := sub.NextMsg(scheduleReplyTimeout)
+		if err != nil {
+			t.Fatalf("sequential ask %d got no answer: %v", i, err)
+		}
+		var ans lib.ScheduleAnswer
+		if err := json.Unmarshal(m.Data, &ans); err != nil || ans.Code != lib.ScheduleCodeOK {
+			t.Fatalf("sequential ask %d = %+v (%v), want ok", i, ans, err)
+		}
 	}
 }
 
