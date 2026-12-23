@@ -48,6 +48,11 @@ may land its eval case as a linked follow-up issue, named in its body under **Li
 validation**. The pull request that flips that row to replace the Hermes job closes the
 follow-up: it carries the case, red against `main` with the row not yet flipped and three
 greens against its own branch with the row flipped, as "What the pull request records" lists.
+A row that acts only once Hermes yields its job reads and stays quiet beside the running Hermes
+job, so its live half can't be graded before the flip. For such a row the flip pull request
+carries the canary half instead: red, then three greens on the canary's dry run doing the real
+read. The live half is graded right after the flip, and a red there hands the job back to Hermes
+cron, which runs it again once the row no longer replaces it.
 A change that is live when it merges, wording the model reads among them, still carries its case
 in its own pull request. The deferral ends when Hermes is removed.
 
