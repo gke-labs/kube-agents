@@ -656,7 +656,7 @@ func Scrub(text string, seen *Seen) string {
 			given = append(given, after...)
 			glued = glued || gluedAfter
 		}
-		return scrubGluedAuthorizationLast(out, lastStepTexts{creds: given, gluedAuth: glued})
+		return readWhole(scrubGluedAuthorizationLast(out, lastStepTexts{creds: given, gluedAuth: glued}), func(o string) string { return Scrub(o, seen) })
 	}
 	// A line or control escape inside a JSON string: the seen pass reads the
 	// whole text, the rest a piece between such escapes at a time

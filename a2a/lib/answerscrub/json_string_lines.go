@@ -147,7 +147,7 @@ func stringLinePieces(s string, lits []jsonStringLit) (pieces, escapes []string)
 // stringLineRounds times: a second scrub then changes nothing.
 func scrubStringLines(s string, core, whole func(string) string) string {
 	if !hasStringLineEscape(s) {
-		return core(s)
+		return readWhole(core(s), func(out string) string { return scrubStringLines(out, core, whole) })
 	}
 	out := scrubStringLinesOnce(s, core, whole)
 	for range stringLineRounds {
@@ -366,18 +366,7 @@ func coreFramed(core func(string) string, p string, lead, trail bool) string {
 	if trail {
 		p += `"`
 	}
-	out := core(p)
-	if want := bareQuotes(p); bareQuotes(out) != want {
-		// A mask took the backslash of an escaped quote and left the quote
-		// bare, or took a quote that closes a literal. A backslash taken
-		// goes back after the marker; where the quotes are still not as
-		// they were, the text core changed is masked with its quotes kept.
-		if r := restoreEscapedQuotes(p, out, want); bareQuotes(r) == want {
-			out = r
-		} else {
-			out = maskKeepingQuotes(p, out)
-		}
-	}
+	out := keepQuotes(p, core(p))
 	if lead && strings.HasPrefix(out, `"`) {
 		out = out[1:]
 	}
@@ -385,6 +374,36 @@ func coreFramed(core func(string) string, p string, lead, trail bool) string {
 		out = out[:len(out)-1]
 	}
 	return out
+}
+
+// readWhole is out, a scrub's result over a text read whole (no escape of it
+// stands inside a literal). Where a mask left a quote bare and out's quotes
+// pair differently, so that an escape of out stands inside a literal, out is
+// scrubbed again by again, which reads it split as the next read would: the
+// text a mask brought inside a literal is read as the lines of a string now,
+// not on the next pass.
+func readWhole(out string, again func(string) string) string {
+	if hasStringLineEscape(out) {
+		return again(out)
+	}
+	return out
+}
+
+// keepQuotes is out, core's result over p, with p's bare quotes kept. A mask
+// that took the backslash of an escaped quote and left the quote bare, or took
+// a quote that closes a literal, would pair the text's quotes differently. A
+// backslash taken goes back after the marker (restoreEscapedQuotes); where the
+// quotes are still not as they were, the text core changed is masked with its
+// quotes kept (maskKeepingQuotes).
+func keepQuotes(p, out string) string {
+	want := bareQuotes(p)
+	if bareQuotes(out) == want {
+		return out
+	}
+	if r := restoreEscapedQuotes(p, out, want); bareQuotes(r) == want {
+		return r
+	}
+	return maskKeepingQuotes(p, out)
 }
 
 // maskKeepingQuotes masks the text of p that out, core's result over p,

@@ -1604,7 +1604,7 @@ func ScrubInline(s string) string {
 		return s
 	}
 	if !hasStringLineEscape(s) {
-		return scrubInlineCore(s)
+		return readWhole(scrubInlineCore(s), ScrubInline)
 	}
 	t := newSharedLastStep(lastStepTextsOfPieces(s, lastStepParts))
 	core := func(p string) string { return scrubInlineCoreWith(p, t) }

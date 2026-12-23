@@ -333,6 +333,55 @@ func TestTheChainSettlesEscapedQuotesBeforeALineEscape(t *testing.T) {
 	}
 }
 
+// A text whose escapes stand outside any literal is read whole, and a mask
+// that takes an escaped quote's backslash can pair its quotes differently,
+// putting an escape inside a literal. The step reads that output split in
+// the same pass, so a second pass changes nothing.
+func TestTheChainSettlesATextReadWhole(t *testing.T) {
+	for _, in := range []string{
+		`"-password Authorization: Bearer abcdefgh123\""-password y\nghp_SYNTHabcdefgh1234\`,
+		`"note Bearer abcdefgh123\"" key=v\tnext`,
+	} {
+		for chain, scrub := range map[string]func(string) string{"inline": gatewayScrub, "scrub": executorScrub} {
+			out := scrub(in)
+			if strings.Contains(out, "abcdefgh123") {
+				t.Errorf("%s chain(%q) = %q, leaves the value", chain, in, out)
+			}
+			if again := gatewayScrub(out); again != out {
+				t.Errorf("%s chain(%q): not a fixed point:\n once %q\nagain %q", chain, in, out, again)
+			}
+		}
+	}
+}
+
+// The re-read of a text read whole stays linear: a text whose mask leaves a
+// quote bare, so that every one of its many escapes then stands inside a
+// literal and the step re-reads it split. Eight times the lines may take at
+// most sixteen times as long (the best of three tries each).
+func TestTheChainReReadsATextReadWholeInLinearTime(t *testing.T) {
+	largeInput(t)
+	text := func(n int) string {
+		return `"-password Authorization: Bearer abcdefgh123\""` + strings.Repeat(`-password y\n`, n) + `\`
+	}
+	best := func(s string) time.Duration {
+		d := time.Duration(1 << 62)
+		for range 3 {
+			start := time.Now()
+			_ = executorScrub(s)
+			d = min(d, time.Since(start))
+		}
+		return d
+	}
+	small, large := best(text(250)), best(text(2000))
+	t.Logf("250 lines %v, 2000 lines %v", small, large)
+	if large > 16*small+50*time.Millisecond {
+		t.Errorf("2000 lines took %v, more than sixteen times 250 lines' %v", large, small)
+	}
+	if out := executorScrub(text(2000)); strings.Contains(out, "abcdefgh123") || gatewayScrub(out) != out {
+		t.Errorf("2000 lines: value left %v, fixed point %v", strings.Contains(out, "abcdefgh123"), gatewayScrub(out) == out)
+	}
+}
+
 // The chain stays linear in the lines of a JSON string whose every line
 // gives the last step a credential: four times the lines may take at most
 // eight times as long (the best of three tries each).
