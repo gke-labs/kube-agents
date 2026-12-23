@@ -2931,10 +2931,10 @@ class CommitStatusForgeTests(unittest.TestCase):
             by_name[cls.name] = insts[0]
 
         self.assertTrue(
-            {"github", "gitlab", "gitea", "bitbucket", "bitbucket-datacenter"}.issubset(set(by_name.keys()))
+            {"github", "gitlab", "gitea", "bitbucket", "bitbucket-datacenter", "azure-devops"}.issubset(set(by_name.keys()))
         )
         sha = "a" * 40
-        for name in ("github", "gitlab", "gitea", "bitbucket", "bitbucket-datacenter"):
+        for name in ("github", "gitlab", "gitea", "bitbucket", "bitbucket-datacenter", "azure-devops"):
             inst = by_name[name]
             self.assertTrue(inst.commit_statuses)
             calls: list[tuple] = []
@@ -2966,6 +2966,9 @@ class CommitStatusForgeTests(unittest.TestCase):
                 self.assertEqual(body["state"], "FAILED")
                 self.assertEqual(body["key"], "kube-agents/auto-merge")
                 self.assertEqual(body["name"], "kube-agents/auto-merge")
+            elif name == "azure-devops":
+                self.assertEqual(body["state"], "failed")
+                self.assertEqual(body["context"]["name"], "kube-agents/auto-merge")
             else:
                 self.assertEqual(body["state"], "failure")
                 self.assertEqual(body["context"], "kube-agents/auto-merge")

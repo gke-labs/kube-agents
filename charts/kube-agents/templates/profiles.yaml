@@ -265,7 +265,7 @@ resources:
 the defaults above, as the profile below merges them. The admission policy
 on the profile (helpers-script-paths-admission-policy.yaml) reads them through
 kube-agents.helpersProfileImageRepositories, as does the operator's
-HELPERS_PROFILE_IMAGE_REPOSITORIES, so all three follow one set of values. */}}
+KUBE_AGENTS_PROFILE_PINS (kube-agents.profilePins), so all three follow one set of values. */}}
 {{- define "kube-agents.helpersProfileValues" -}}
 {{- $set := (.Values.profiles | default dict).helpers | default dict -}}
 {{- mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (deepCopy $set) | toJson -}}
@@ -314,7 +314,7 @@ spec:
   resources:
     {{- toYaml .resources | nindent 4 }}
 {{- end }}
-{{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpers .Values.profiles.helpers.enabled }}
+{{- if include "kube-agents.helpersProfileShips" . }}
 {{- /* values.yaml's profiles.helpers block, under what the install sets: a
 `helm upgrade --reuse-values` from a release before this key carries only the
 keys someone set (enabled, say), never the chart's defaults.
@@ -386,7 +386,7 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       path: /opt/kube-agents/scripts/helpers/memory_dream_row.py
       timeoutSeconds: 300
     - name: sa-role-watch
-      path: /opt/kube-agents/scripts/helpers/sa_role_watch.py
+      path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "sa-role-watch" }}
       timeoutSeconds: 600
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}
@@ -394,7 +394,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
 {{- $hc := mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (dict
   "description" "Deterministic helper-script runner for one target cluster: each task runs one script from the profile's allowlist against the cluster it names, with no model turn."
   "persona" (dict "image" (dict "repository" "ghcr.io/gke-labs/kube-agents/persona-helpers-cluster"))
-  "lifecycle" (dict "activeDeadlineSeconds" 600) "concurrency" 10) (deepCopy .Values.profiles.helpersCluster) }}
+  "lifecycle" (dict "activeDeadlineSeconds" 600) "concurrency" 10
+  "resources" (dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "500m" "memory" "1Gi"))) (deepCopy .Values.profiles.helpersCluster) }}
 {{ include "kube-agents.helpersProfileHead" (dict "root" . "name" "helpers-cluster" "p" $hc) }}
   allowedTiers:
     - read
@@ -408,6 +409,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       required: true
     - name: location
       required: true
+    - name: start_namespace
+      required: false
   {{- include "kube-agents.helpersProfileTail" $hc }}
 {{- end }}
 {{- /*

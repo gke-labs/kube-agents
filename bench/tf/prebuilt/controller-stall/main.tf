@@ -76,6 +76,7 @@ resource "null_resource" "stall" {
       var.readiness_gate,
       tostring(var.progress_deadline_seconds),
       var.host_cluster_name,
+      tostring(var.post_record),
     ]))
   }
 
@@ -209,6 +210,14 @@ resource "null_resource" "stall" {
         elapsed=$((elapsed + 30))
       done
       echo "stall_report.py reports the Deployment after $${elapsed}s: $(cat "$rows_file")"
+
+      # With post_record false the stack stops here: the stall is planted and
+      # the image's own scan reports it, and the stall watch's own run is what
+      # finds it (prebuilt/stall-watch-run-now, #11016).
+      if [ "${var.post_record}" != "true" ]; then
+        echo "post_record is false: no record posted; the stall watch's own run finds the stall."
+        exit 0
+      fi
 
       # --- 3. Hand the daemon the record the stall watch would send ----------
       # Warn rather than stop when the kind is not advertised: on such a daemon

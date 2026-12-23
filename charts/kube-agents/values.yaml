@@ -198,8 +198,9 @@ operator:
   # A2A bus images from global.thirdPartyImageRegistry) and the image values
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
-  # appended afterwards and therefore still wins. The one exception is
-  # HELPERS_PROFILE_IMAGE_REPOSITORIES: an entry of that name fails the render.
+  # appended afterwards and therefore still wins. The exceptions are
+  # KUBE_AGENTS_PROFILE_PINS and the HELPERS_PROFILE_IMAGE_REPOSITORIES it
+  # replaced: an entry of either name fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator
@@ -287,8 +288,8 @@ operator:
     enabled: true
   # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
   # runs, submitting them to the A2A gateway as unattended tasks, and renders
-  # the built-in schedules (today only the compliance-audit canary, where
-  # profiles.fleetAudit is enabled). false sets
+  # the built-in schedules (shadow canaries, each where its profile is
+  # enabled: profiles.fleetAudit or profiles.helpers). false sets
   # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
   # stored and nothing fires, and the operator holds no trigger grant on the
   # bus. An A2A_AGENT_SCHEDULES entry in extraEnv wins.
@@ -311,7 +312,9 @@ operator:
   # gateway; an A2A_SLACK_TEST_USERS entry in extraEnv wins.
   slackTestUsers: []
   # How many delegate requests one AgentProfile task may make, each minted or
-  # refused using one up (the A2A gateway's delegation.rounds rule). 1, the
+  # refused using one up (the A2A gateway's delegation.rounds rule), except a
+  # scheduled script run, which gets the rounds its scope sweep needs
+  # (A2A_SCRIPT_DELEGATION_ROUNDS_MAX on the gateway, 16 by default). 1, the
   # only value supported for now (lifting it is a later change): the schema
   # and the render refuse anything else. Rendered onto the gateway as
   # A2A_DELEGATION_ROUNDS_MAX by the controller manager, which renders 1 for
@@ -2488,8 +2491,8 @@ platformAgent:
     #
     # forges:
     #   - name: github            # what repositories[].forge refers to
-    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud) or
-    #                             # bitbucket-datacenter; required when host is not github.com
+    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud),
+    #                             # bitbucket-datacenter or azure-devops; required when host is not github.com
     #     host: ""                # empty is the provider's default (github.com), or a GitHub Enterprise
     #                             # Server hostname; required for gitea, which has none
     #     scheme: https           # https (default); http only for gitea on an
@@ -2525,6 +2528,11 @@ platformAgent:
     #       name: bitbucket-dc-token
     #     caBundleRef:            # optional: the private CA that signed the instance's certificate
     #       name: bitbucket-dc-ca
+    #   - name: azure-devops
+    #     provider: azure-devops  # Azure DevOps Services (dev.azure.com); Server is not usable until PAT Basic auth is added
+    #     namespace: my-org/my-project # organization or organization/project
+    #     credentialsRef:         # required: a Secret with a Microsoft Entra bearer token under `token`
+    #       name: azure-devops-token
     forges: []
     # repositories:
     #   - forge: github
@@ -3050,9 +3058,11 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary, ai-security-audit-canary,
-  # fleet-consistency-drift-canary and upgrade-retrospective-canary built-ins
-  # (shadow runs) on it.
+  # operator runs the compliance-audit-canary, obtainability-audit-canary,
+  # ai-security-audit-canary, fleet-consistency-drift-canary,
+  # upgrade-retrospective-canary and security-patch-orchestrator-canary
+  # built-ins (shadow runs) on it. It also renders
+  # onboarding-canary, which doesn't run yet: its first-boot run-now ships off.
   fleetAudit:
     enabled: false
     description: >-
@@ -3149,7 +3159,8 @@ profiles:
   # helpers, for helper scripts that read one target cluster: meant for a
   # helper that reads every cluster in scope, as one task per cluster, each
   # confined to the cluster it names (project, cluster and location, all
-  # required). Nothing sends it those tasks yet.
+  # required). An optional start_namespace lets a split read of one cluster
+  # name the namespace it starts from. Nothing sends it those tasks yet.
   # Its tiers are read and unattended and it is always scriptsOnly, none a
   # value: the gateway refuses a prompt task on it, and no chat session sees
   # it as a delegate target. Unattended is what lets a scheduled run hand it
@@ -3187,13 +3198,21 @@ profiles:
     # childReserve set that). Lower this to cap the helpers-cluster pods a
     # sweep starts.
     concurrency: 10
+    # The limit, not the request, is 1Gi: the worker's kubectl admission
+    # (deploy/sandbox/kubectl-admit.py) lets one cluster-wide read take the
+    # memory guard's watermark less a 256 MiB floor, less 3 MiB a process on
+    # gVisor. At 512Mi that is 128 MiB (about 38 MiB on gVisor at 30
+    # processes), under the 256 MiB the cost table charges a kind it doesn't
+    # list (a CRD), so such a read is refused there. At 1Gi it is 512 MiB
+    # (about 422 MiB on gVisor at 30 processes). The request, which
+    # scheduling reserves, is unchanged.
     resources:
       requests:
         cpu: 100m
         memory: 256Mi
       limits:
         cpu: 500m
-        memory: 512Mi
+        memory: 1Gi
   # Project planner (`agents/project-planner/persona`): reads the managed
   # repositories' issues, PRs, and reviewed decision/lesson records (owners,
   # active work, decisions). Read-only; not for clusters, alert history,

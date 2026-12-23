@@ -896,6 +896,42 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         self.assertEqual(_helpers_cluster_profiles(self._render().stdout), [])
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_the_limit_lets_the_kubectl_admission_take_an_unlisted_cluster_read(self):
+        # A helpers-cluster script reads its target through the worker's kubectl
+        # admission (deploy/sandbox/kubectl-admit.py, run by session-kubectl.sh),
+        # which refuses at once (exit 3) a cluster-wide read whose charge is over
+        # the memory guard's watermark less SHELL_FLOOR_BYTES. A kind the cost
+        # table doesn't list (any CRD) is charged the tier's `other` figure. The
+        # rendered limit must leave room for that charge on every tier, on gVisor
+        # with a working set of processes, or a script's CRD read is refused
+        # before it reaches the API server. The request is not what the guard
+        # reads, so it stays the shared helpers default.
+        import importlib.util
+        import json
+
+        def load(name, path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        sandbox = _REPO_ROOT / "deploy" / "sandbox"
+        guard = load("shell_memory_guard_for_limit", sandbox / "shell-memory-guard.py")
+        admit = load("kubectl_admit_for_limit", sandbox / "kubectl-admit.py")
+        table = json.loads((sandbox / "kubectl-costs.json").read_text(encoding="utf-8"))
+        found = _helpers_cluster_profiles(self._render("--set", "profiles.helpersCluster.enabled=true").stdout)
+        resources = found[0]["spec"]["resources"]
+        self.assertEqual(resources["requests"], {"cpu": "100m", "memory": "256Mi"})
+        limit = resources["limits"]["memory"]
+        self.assertRegex(limit, r"\A[0-9]+(Mi|Gi)\Z")
+        limit_bytes = int(limit[:-2]) * (1024 if limit.endswith("Gi") else 1) * admit.MIB
+        processes = 30  # a worker's adapter, the script, leeway or kubectl, and their children
+        cap = guard.effective_watermark(limit_bytes, True, processes) - admit.SHELL_FLOOR_BYTES
+        for tier, column in table["tiers"].items():
+            other = int(column["other"]["peak_mib"]) * admit.MIB
+            self.assertGreaterEqual(cap, other, f"tier {tier}: an unlisted cluster read is refused at {limit}")
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_enabled_renders_a_scripts_only_read_profile_on_the_cluster_target(self):
         proc = self._render(
             "--set", "profiles.helpersCluster.enabled=true",
@@ -915,11 +951,20 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         self.assertIs(spec["scriptsOnly"], True)
         # It ships with an empty allowlist.
         self.assertNotIn("scripts", spec)
-        # The cluster target, all required, in the persona's order: nothing at
-        # run time compares the profile's parameters with its persona's.
+        # The cluster target, all required, then the optional start_namespace,
+        # in the persona's order and with its required flags: nothing at run
+        # time compares the profile's parameters with its persona's.
         persona = yaml.safe_load(_HELPERS_CLUSTER_PERSONA.read_text(encoding="utf-8"))
-        self.assertEqual(spec["parameters"], [{"name": p["name"], "required": True} for p in persona["parameters"]])
-        self.assertEqual([p["name"] for p in spec["parameters"]], ["project", "cluster", "location"])
+        self.assertEqual(spec["parameters"], [{"name": p["name"], "required": p["required"]} for p in persona["parameters"]])
+        self.assertEqual(
+            spec["parameters"],
+            [
+                {"name": "project", "required": True},
+                {"name": "cluster", "required": True},
+                {"name": "location", "required": True},
+                {"name": "start_namespace", "required": False},
+            ],
+        )
         # It doesn't delegate, so a helper's child can't hand on again.
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
