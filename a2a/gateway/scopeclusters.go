@@ -67,8 +67,8 @@ func (g *Gateway) profileScopeView(parent TaskRef, taskID string) scopeClustersV
 
 // profileScopeClustersUpTo is profileScopeClusters with the page cut at
 // pageMax instead of the width: a script run's sweep (scriptScopeSweep) asks
-// for every accepted cluster through the same verdict and order, so the page
-// is always its first entries.
+// for every accepted cluster through the same verdict and order, so the page,
+// built from the same resolved scope, is its first entries.
 func (g *Gateway) profileScopeClustersUpTo(parent TaskRef, taskID string, pageMax int) lib.ScopeClusters {
 	return g.profileScopeViewUpTo(parent, taskID, pageMax).page
 }

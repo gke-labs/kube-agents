@@ -145,3 +145,41 @@ func TestAnUnknownCountSweepCountsWhatItKnowsIsLeftOut(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Over the window cap, leftOut counts the clusters the window doesn't list
+// as well as the listed ones past rounds × width, and the unlisted ones
+// alone when the rounds reach every listed cluster.
+func TestLeftOutCountsTheClustersTheWindowDoesNotList(t *testing.T) {
+	t.Parallel()
+	const n = 2000
+	s := scopeSweepWindow(sweepClusters(n), n, false, dayAt(5))
+	notListed := n - lib.ScopeClustersSweepMaxNames
+	if s.NotListed != notListed {
+		t.Fatalf("window leaves out %d, want %d", s.NotListed, notListed)
+	}
+	if got := sweepLeftOut(s, 16, scriptDelegationWidth); got == nil || got.Count != notListed+lib.ScopeClustersSweepMaxNames-16*scriptDelegationWidth {
+		t.Fatalf("left out past 16 rounds = %+v, want %d", got, notListed+lib.ScopeClustersSweepMaxNames-16*scriptDelegationWidth)
+	}
+	if got := sweepLeftOut(s, lib.ScopeClustersSweepMaxNames, 1); got == nil || got.Count != notListed {
+		t.Fatalf("left out with every listed cluster reached = %+v, want the %d unlisted", got, notListed)
+	}
+}
+
+// Under an unknown count leftOut is always set, its count the lower bound,
+// even when nothing known is left out, and a delegateTargets part carries it;
+// under a known count with nothing left out there is none.
+func TestAnUnknownCountSweepAlwaysSetsLeftOut(t *testing.T) {
+	t.Parallel()
+	s := scopeSweepWindow(sweepClusters(40), 40, true, dayAt(3))
+	got := sweepLeftOut(s, 3, scriptDelegationWidth)
+	if got == nil || got.Count != 0 {
+		t.Fatalf("left out under an unknown count = %+v, want a count of 0", got)
+	}
+	if _, err := lib.DelegateTargetsPart(lib.DelegateTargets{Targets: []lib.DelegateTarget{}, RoundsMax: 3, LeftOut: got}); err != nil {
+		t.Fatalf("targets part with that leftOut: %v", err)
+	}
+	known := scopeSweepWindow(sweepClusters(40), 40, false, dayAt(3))
+	if got := sweepLeftOut(known, 3, scriptDelegationWidth); got != nil {
+		t.Fatalf("left out under a known count with every cluster reached = %+v, want none", got)
+	}
+}

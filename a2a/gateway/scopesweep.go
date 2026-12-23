@@ -71,12 +71,14 @@ func (g *Gateway) roundsFor(parent TaskRef) int {
 // scriptScopeSweep is a script run's sweep and the rounds it may take, from
 // one build of its scope: the accepted clusters through the page's own
 // verdict and order (profileScopeClustersUpTo), windowed by the run's start
-// (scopeSweepWindow). ok is false for any parent that isn't a script run,
-// which gets no sweep and keeps DelegationRoundsMax. leftOut counts what this
-// run won't reach: the window's NotListed plus the listed clusters beyond
-// rounds × width. It names none: which listed clusters a run checks is the
-// script's choice (least recently checked first), so the gateway can't say
-// which are left, only how many.
+// (scopeSweepWindow). The page is built from a second read of the resolved
+// scope within the same publish (profileTargetsPartsWithPage), by the same
+// verdict and order, so it is the sweep's first entries unless the resolved
+// scope changed between the two reads. ok is false for any parent that isn't
+// a script run, which gets no sweep and keeps DelegationRoundsMax. leftOut
+// counts what this run won't reach (sweepLeftOut). It names none: which
+// listed clusters a run checks is the script's choice (least recently checked
+// first), so the gateway can't say which are left, only how many.
 func (g *Gateway) scriptScopeSweep(parent TaskRef, taskID string, at time.Time) (sweep lib.ScopeClustersSweep, rounds int, leftOut *lib.DelegateLeftOut, ok bool) {
 	if parent.TriggerScript == "" {
 		return lib.ScopeClustersSweep{}, 0, nil, false
@@ -84,11 +86,21 @@ func (g *Gateway) scriptScopeSweep(parent TaskRef, taskID string, at time.Time) 
 	all := g.profileScopeClustersUpTo(parent, taskID, scopeSweepAllMax)
 	sweep = scopeSweepWindow(all.Clusters, all.Count, all.Unknown, at)
 	rounds = g.scriptRoundsFor(parent, len(sweep.Clusters))
-	reach := min(len(sweep.Clusters), rounds*max(1, g.widthFor(parent)))
-	if beyond := len(sweep.Clusters) - reach; sweep.NotListed > 0 || beyond > 0 {
-		leftOut = &lib.DelegateLeftOut{Count: sweep.NotListed + beyond}
+	return sweep, rounds, sweepLeftOut(sweep, rounds, g.widthFor(parent)), true
+}
+
+// sweepLeftOut counts what a run of rounds rounds of width won't reach of
+// sweep: its NotListed plus the listed clusters beyond rounds × width. It is
+// nil when that is none and the sweep's count is known; under an unknown
+// count it is always set, the count a lower bound (possibly 0), so the
+// targets part never says nothing is left out when the sweep can't know.
+func sweepLeftOut(sweep lib.ScopeClustersSweep, rounds, width int) *lib.DelegateLeftOut {
+	reach := min(len(sweep.Clusters), rounds*max(1, width))
+	beyond := len(sweep.Clusters) - reach
+	if !sweep.Unknown && sweep.NotListed == 0 && beyond == 0 {
+		return nil
 	}
-	return sweep, rounds, leftOut, true
+	return &lib.DelegateLeftOut{Count: sweep.NotListed + beyond}
 }
 
 // scriptSweepParts is the scopeClustersSweep part a script run's submission

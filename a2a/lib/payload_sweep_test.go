@@ -215,3 +215,18 @@ func TestTheSweepWindowCoversAFullRunAtTheWidestFanOut(t *testing.T) {
 			ScopeClustersSweepMaxNames, run, DelegateRoundsCeiling, DelegateBatchMax)
 	}
 }
+
+// A leftOut of count 0 is a valid part: under an unknown sweep count the
+// gateway sends the lower bound, which can be 0, rather than no leftOut.
+func TestALeftOutOfCountZeroRoundTrips(t *testing.T) {
+	t.Parallel()
+	in := DelegateTargets{Targets: []DelegateTarget{}, LeftOut: &DelegateLeftOut{Count: 0}}
+	p, err := DelegateTargetsPart(in)
+	if err != nil {
+		t.Fatalf("left out of count 0: %v", err)
+	}
+	got, ok, err := DelegateTargetsOf([]Part{p})
+	if err != nil || !ok || got.LeftOut == nil || got.LeftOut.Count != 0 {
+		t.Fatalf("read back = %+v (%t, %v), want a leftOut of count 0", got.LeftOut, ok, err)
+	}
+}
