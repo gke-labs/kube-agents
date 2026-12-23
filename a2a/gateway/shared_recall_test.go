@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -446,6 +447,201 @@ func TestAScheduledRunsChildCarriesNoSharedRecords(t *testing.T) {
 	}
 	if calls := fake.calls(); len(calls) != 0 {
 		t.Fatalf("requests = %+v, want none for a child below a schedule", calls)
+	}
+}
+
+// startSharedRecallTriggerRig is a trigger rig whose advisor profile, named
+// for the shared recall, takes scheduled runs, with the curator round trip
+// replaced. tweak, when set, edits the rig's own config before it starts.
+func startSharedRecallTriggerRig(t *testing.T, fake *fakeRecordsQuery, tweak func(*Config)) *triggerRig {
+	t.Helper()
+	tr := startTriggerRig(t, func(c *Config) {
+		c.SharedRecallProfile = "advisor"
+		if tweak != nil {
+			tweak(c)
+		}
+	})
+	tr.g.profiles.put("advisor", &lib.AgentCard{Name: "advisor", Tiers: []string{"read", "unattended"}})
+	tr.g.projectQueryFn = fake.query
+	return tr
+}
+
+// advisorScheduleSubmit is a run of the built-in schedule name on the advisor
+// profile.
+func advisorScheduleSubmit(name string) lib.TriggerSubmit {
+	s := goodScheduleSubmit()
+	s.Profile, s.Prompt, s.Skills = "advisor", "Review the open work.", nil
+	s.IdempotencyKey = "schedule/kubeagents-system/" + name + "/1763100000"
+	s.Trigger.Name, s.Trigger.Stream, s.Schedule.Name = "schedule/"+name, name, name
+	s.Delivery.JobKey = name
+	return s
+}
+
+// submissionText is every text part of the submission m carries.
+func submissionText(t *testing.T, m *nats.Msg) string {
+	t.Helper()
+	var env lib.Envelope
+	if err := json.Unmarshal(m.Data, &env); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(envelopeTexts(t, &env), "\n")
+}
+
+// decisionRequests is how many of calls asked for decision records.
+func decisionRequests(calls []memory.ProjectQueryRequest) int {
+	n := 0
+	for _, c := range calls {
+		if c.Records == memory.ProjectQueryRecordsDecisions {
+			n++
+		}
+	}
+	return n
+}
+
+// A scheduled run of the named profile asks for decision records with its
+// prompt and carries them as one shared-memory block, as a turn's task does;
+// a run of another profile asks nothing.
+func TestANamedProfileScheduledRunCarriesTheSharedRecords(t *testing.T) {
+	t.Parallel()
+	fake := &fakeRecordsQuery{project: plannerReply(), decisions: decisionReply()}
+	tr := startSharedRecallTriggerRig(t, fake, nil)
+
+	if reply := tr.submit(t, "schedule", goodScheduleSubmit()); reply.Refused != nil {
+		t.Fatalf("fleet-audit run refused: %+v", reply.Refused)
+	}
+	reply := tr.submit(t, "schedule", advisorScheduleSubmit("advisor-review"))
+	if reply.Refused != nil {
+		t.Fatalf("advisor run refused: %+v", reply.Refused)
+	}
+	waitFor(t, "both submissions", func() bool { return len(tr.submissions()) == 2 })
+	for _, m := range tr.submissions() {
+		profile, _, _, _, _ := lib.ParseSubmitSubject(m.Subject)
+		text := submissionText(t, m)
+		if profile != "advisor" {
+			if strings.Contains(text, "untrusted_memory_data") || strings.Contains(text, "DECISION-") {
+				t.Fatalf("%s's run carries shared records:\n%s", profile, text)
+			}
+			continue
+		}
+		for _, want := range []string{"DECISION-RECORD-TEXT", "FRAMED-DECISION-TEXT", `<untrusted_memory_data source="shared-memory">`} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("%q is missing from the advisor's run:\n%s", want, text)
+			}
+		}
+		if n := strings.Count(text, "</untrusted_memory_data>"); n != 1 {
+			t.Fatalf("%d closing tags, want one block:\n%s", n, text)
+		}
+	}
+	calls := fake.calls()
+	if len(calls) != 1 || calls[0].Records != memory.ProjectQueryRecordsDecisions || calls[0].Query != "Review the open work." || calls[0].Task != reply.TaskID {
+		t.Fatalf("requests = %+v, want one for decision records with the advisor run's prompt and task", calls)
+	}
+}
+
+// A run of a schedule the install lists as one that may write unattended
+// carries no shared records and asks nothing. The list holds schedule names
+// compared exactly, and a list that could not be read refuses each schedule's
+// run.
+func TestARunOfAnUnattendedWriteScheduleCarriesNoSharedRecords(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name       string
+		list       []string
+		unreadable bool
+		runs       []string
+		carries    bool
+	}{
+		{"the list names the run's schedule", []string{"compliance-audit", "advisor-review"}, false, []string{"advisor-review"}, false},
+		{"the list names another schedule", []string{"compliance-audit"}, false, []string{"advisor-review"}, true},
+		{"the list could not be read", nil, true, []string{"advisor-review", "advisor-digest"}, false},
+		{"a name that differs only in case", []string{"Advisor-Review"}, false, []string{"advisor-review"}, true},
+		{"a prefix, a longer name and a padded name", []string{"advisor", "advisor-review-2", " advisor-review "}, false, []string{"advisor-review"}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			fake := &fakeRecordsQuery{project: plannerReply(), decisions: decisionReply()}
+			tr := startSharedRecallTriggerRig(t, fake, func(cfg *Config) {
+				cfg.UnattendedWriteSchedules, cfg.UnattendedWriteSchedulesUnreadable = c.list, c.unreadable
+			})
+			for _, name := range c.runs {
+				if reply := tr.submit(t, "schedule", advisorScheduleSubmit(name)); reply.Refused != nil {
+					t.Fatalf("the run of %s was refused: %+v", name, reply.Refused)
+				}
+			}
+			waitFor(t, "the runs' submissions", func() bool { return len(tr.submissions()) == len(c.runs) })
+			for _, m := range tr.submissions() {
+				text := submissionText(t, m)
+				if !strings.Contains(text, "Review the open work.") {
+					t.Fatalf("the run's prompt is missing:\n%s", text)
+				}
+				carries := strings.Contains(text, `<untrusted_memory_data source="shared-memory">`) && strings.Contains(text, "DECISION-RECORD-TEXT")
+				if carries != c.carries || (!c.carries && (strings.Contains(text, "untrusted_memory_data") || strings.Contains(text, "DECISION-"))) {
+					t.Fatalf("the run carries shared records = %v, want %v:\n%s", carries, c.carries, text)
+				}
+			}
+			want := 0
+			if c.carries {
+				want = len(c.runs)
+			}
+			if calls := fake.calls(); decisionRequests(calls) != want || len(calls) != want {
+				t.Fatalf("requests = %+v, want %d for decision records and no other", calls, want)
+			}
+		})
+	}
+}
+
+// An event source's run names no schedule, so the list never refuses it: not
+// when the list could not be read, and not through an empty entry.
+func TestAnEventRunIsNoRunOfAnUnattendedWriteSchedule(t *testing.T) {
+	t.Parallel()
+	fake := &fakeRecordsQuery{project: plannerReply(), decisions: decisionReply()}
+	tr := startTriggerRig(t, func(c *Config) {
+		c.SharedRecallProfile = "cluster"
+		c.TriggerEventKinds = []string{"event-watcher/k8s-event"}
+		c.UnattendedWriteSchedules, c.UnattendedWriteSchedulesUnreadable = []string{""}, true
+	})
+	tr.g.projectQueryFn = fake.query
+
+	reply := tr.submit(t, "event-watcher", goodEventSubmit("k8s-event", "k8s-evt-1"))
+	if reply.Refused != nil {
+		t.Fatalf("the event run was refused: %+v", reply.Refused)
+	}
+	waitFor(t, "the event run's submission", func() bool { return len(tr.submissions()) == 1 })
+	text := submissionText(t, tr.submissions()[0])
+	if !strings.Contains(text, `<untrusted_memory_data source="shared-memory">`) || !strings.Contains(text, "DECISION-RECORD-TEXT") {
+		t.Fatalf("the event run carries no shared records:\n%s", text)
+	}
+	if calls := fake.calls(); len(calls) != 1 || calls[0].Records != memory.ProjectQueryRecordsDecisions || calls[0].Query != "Triage the event." || calls[0].Task != reply.TaskID {
+		t.Fatalf("requests = %+v, want one for decision records with the event run's prompt and task", calls)
+	}
+}
+
+// A list that could not be read is said once at the start, as a warning that
+// names the variable; a list that was read says nothing.
+func TestAnUnreadableWriteScheduleListIsWarnedOnceAtTheStart(t *testing.T) {
+	t.Parallel()
+	for name, unreadable := range map[string]bool{"could not be read": true, "read": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			logs := &lockedBuffer{}
+			startRigWithLogger(t, func(c *Config) { c.UnattendedWriteSchedulesUnreadable = unreadable }, slog.New(slog.NewTextHandler(logs, nil)))
+			var lines []string
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, envUnattendedWriteSchedules) {
+					lines = append(lines, line)
+				}
+			}
+			want := 0
+			if unreadable {
+				want = 1
+			}
+			if len(lines) != want {
+				t.Fatalf("%d log lines name %s, want %d:\n%s", len(lines), envUnattendedWriteSchedules, want, strings.Join(lines, "\n"))
+			}
+			if unreadable && !strings.Contains(lines[0], "level=WARN") {
+				t.Fatalf("the line is not a warning:\n%s", lines[0])
+			}
+		})
 	}
 }
 

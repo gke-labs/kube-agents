@@ -3,6 +3,7 @@ package gateway
 import (
 	"crypto/hkdf"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -220,6 +221,11 @@ const envGoogleCloudUniverseDomain = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
 // (Config.SharedRecallProfile, shared_recall.go). Nothing renders it yet: it
 // is set by hand on the gateway.
 const envSharedRecallProfile = "A2A_SHARED_RECALL_PROFILE"
+
+// envUnattendedWriteSchedules lists the schedules that may write unattended,
+// as a JSON array of AgentSchedule names (Config.UnattendedWriteSchedules):
+// a run of one gets no shared memory recall. Nothing renders it yet.
+const envUnattendedWriteSchedules = "A2A_UNATTENDED_WRITE_SCHEDULES"
 
 // envKubectlCostTier is the variable the kubectl admission
 // (deploy/sandbox/kubectl-admit.py) reads its sizing tier from when no tier
@@ -1123,6 +1129,18 @@ type Config struct {
 	// recalls. Empty serves none.
 	SharedRecallProfile string
 
+	// UnattendedWriteSchedules are the names of the AgentSchedules that may
+	// write unattended (A2A_UNATTENDED_WRITE_SCHEDULES, a JSON array of
+	// names, each kept as written): a run of exactly one of these schedules
+	// gets no shared memory recall (Gateway.unattendedWriteSchedule). Empty
+	// refuses none.
+	UnattendedWriteSchedules []string
+	// UnattendedWriteSchedulesUnreadable says A2A_UNATTENDED_WRITE_SCHEDULES
+	// was set and was not a JSON array of names. The gateway starts all the
+	// same, with no name from it, and no run of a schedule gets the shared
+	// memory recall.
+	UnattendedWriteSchedulesUnreadable bool
+
 	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
 	// operator sets with the Role's AgentSchedules read): the trigger
 	// ingress holds each schedule submission to the AgentSchedule it names,
@@ -1285,6 +1303,31 @@ const (
 	envGatewayBusAuth = "A2A_GATEWAY_BUS_AUTH"
 )
 
+// parseUnattendedWriteSchedules reads A2A_UNATTENDED_WRITE_SCHEDULES: a JSON
+// array of AgentSchedule names, each kept as written. An absent or blank
+// value is an empty list. Any other value that is not such an array (null,
+// an object, an element that is not a string, text after the array) could
+// not be read: unreadable is true and names is empty, so no part of the
+// value is kept.
+func parseUnattendedWriteSchedules(value string) (names []string, unreadable bool) {
+	if strings.TrimSpace(value) == "" {
+		return nil, false
+	}
+	// A pointer per element, and a nil slice for null: Unmarshal reads a
+	// JSON null into a string as "" with no error.
+	var entries []*string
+	if err := json.Unmarshal([]byte(value), &entries); err != nil || entries == nil {
+		return nil, true
+	}
+	for _, entry := range entries {
+		if entry == nil {
+			return nil, true
+		}
+		names = append(names, *entry)
+	}
+	return names, false
+}
+
 // FromEnv loads the config from the environment.
 func FromEnv() (*Config, error) {
 	cfg := &Config{
@@ -1329,6 +1372,7 @@ func FromEnv() (*Config, error) {
 	}
 	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
 	cfg.SharedRecallProfile = strings.TrimSpace(os.Getenv(envSharedRecallProfile))
+	cfg.UnattendedWriteSchedules, cfg.UnattendedWriteSchedulesUnreadable = parseUnattendedWriteSchedules(os.Getenv(envUnattendedWriteSchedules))
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)
 	for _, u := range strings.Split(os.Getenv("A2A_GCHAT_ALLOWED_USERS"), ",") {

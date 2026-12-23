@@ -1018,6 +1018,12 @@ func New(o Options) (*Gateway, error) {
 	if o.Config.GchatRelayURL != "" && len(gchatAllowed) == 0 && !o.Config.GchatAllowAllUsers {
 		log.Warn("gchat allowlist is empty and allow-all is off; every inbound message will be dropped at verification")
 	}
+	// Said once, by the variable's name and never its value: the list of
+	// unattended-write schedules could not be read, so the shared recall
+	// treats each schedule's run as one of them (unattendedWriteSchedule).
+	if o.Config.UnattendedWriteSchedulesUnreadable {
+		log.Warn(envUnattendedWriteSchedules + " is not a JSON array of schedule names; no run of a schedule gets the shared memory recall")
+	}
 	ps := NewPseudonymizer(o.Config.AttributionSalt)
 	peopleKeys, err := newPeopleKeyer(o.Config.AttributionSalt)
 	if err != nil {

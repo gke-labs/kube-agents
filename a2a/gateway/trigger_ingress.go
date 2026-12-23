@@ -734,6 +734,12 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// its prompt recalls, as a turn's task does (project_recall.go). The run
 	// is its chain's root; a planner child delegated below it gets none.
 	extra = append(extra, g.projectRecallParts(ctx, taskID, run.CorrelationID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)...)
+	// A run of the profile the shared recall names carries the shared
+	// decision records its prompt recalls (shared_recall.go), as a turn's
+	// task does, and never a run of a schedule that may write unattended. A
+	// run has no requested change.
+	writeSchedule := g.unattendedWriteSchedule(s)
+	extra = append(extra, g.sharedRecallParts(ctx, taskID, run.CorrelationID, route.Profile, s.Prompt, run.Capability != nil, false, false, writeSchedule)...)
 	// A script run carries its built-in row's install settings (#10787),
 	// which its script and every script child read from one file.
 	if entry.TriggerScript != "" {

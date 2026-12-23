@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -84,6 +85,20 @@ func sharedRecallRefusal(named, profile string, credential, scheduledChild, chan
 		return sharedRecallWriteSchedule
 	}
 	return ""
+}
+
+// unattendedWriteSchedule reports that s is a run of a schedule that may
+// write unattended, the last input of the identity rule
+// (sharedRecallRefusal). The install lists those schedules by name
+// (A2A_UNATTENDED_WRITE_SCHEDULES), and a run's schedule is compared to the
+// list exactly. When the list could not be read, each run of a schedule
+// counts as one: the gateway can't tell which schedules it named. An event
+// source's run names no schedule, and is never one.
+func (g *Gateway) unattendedWriteSchedule(s lib.TriggerSubmit) bool {
+	if s.Schedule.Name == "" {
+		return false
+	}
+	return g.cfg.UnattendedWriteSchedulesUnreadable || slices.Contains(g.cfg.UnattendedWriteSchedules, s.Schedule.Name)
 }
 
 // sharedRecallParts is the shared memory part for a task submitted to
