@@ -26,9 +26,9 @@ spec:
   variables:
     - name: pinned
       expression: >-
-        {'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py',
-         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py',
-         'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'}
+        {'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py',
+         'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py',
+         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}
     - name: harnessRepository
       expression: "\"registry.example.com:5000/mirror/a2a-worker\""
     - name: personaRepository
