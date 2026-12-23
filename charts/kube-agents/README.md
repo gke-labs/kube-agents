@@ -2165,7 +2165,7 @@ managed repository a live run would dream for, and runs no curator command.
 `kube-agents-helpers-script-paths` admission policy pins it), run by the
 `sa-role-watch-canary` built-in at 25 minutes past each hour, a shadow run that
 posts nothing. `listing-none-watch` is at its pinned path too, run by the
-`listing-none-watch-canary` built-in every ten minutes, a shadow run of the
+`listing-none-watch-canary` built-in at 40 minutes past each hour, a shadow run of the
 repo watcher's notice about repositories the broker can't list, which posts
 nothing; it renders only where the incident count reads the proposal listing
 (`INCIDENT_TRIAGE_OPEN_PULL_REQUEST` true and

@@ -83,8 +83,8 @@ func TestListingNoneWatchCanaryRow(t *testing.T) {
 		t.Fatalf("row %s canary=%v pinGate=%v storedReport=%v runNowOnly=%v replacesHermes=%v, want listing-none-watch-canary, a gated canary",
 			row.Name, row.Canary, row.PinGate, row.StoredReport, row.RunNowOnly, row.ReplacesHermes)
 	}
-	if row.Spec.ProfileRef.Name != "helpers" || row.Spec.Script != "listing-none-watch" || row.Spec.Prompt != "" || row.Spec.Schedule != "*/10 * * * *" {
-		t.Fatalf("row spec %+v, want the helpers profile's listing-none-watch script every ten minutes with no prompt", row.Spec)
+	if row.Spec.ProfileRef.Name != "helpers" || row.Spec.Script != "listing-none-watch" || row.Spec.Prompt != "" || row.Spec.Schedule != "40 * * * *" {
+		t.Fatalf("row spec %+v, want the helpers profile's listing-none-watch script hourly with no prompt", row.Spec)
 	}
 	if !row.Spec.Delivery.SilentWhenClean {
 		t.Fatal("the row doesn't set silentWhenClean: a clean run would post")
@@ -97,26 +97,9 @@ func TestListingNoneWatchCanaryRow(t *testing.T) {
 		spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || !spec.Delivery.SilentWhenClean {
 		t.Fatalf("rendered parameters %v, delivery %+v: a canary runs dry and delivers locally, and this one keeps silentWhenClean", spec.Parameters, spec.Delivery)
 	}
-	// The schedule is the Hermes job's.
-	raw, err := os.ReadFile("../../../agents/platform/cron/jobs.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	type cronJob struct {
-		ID       string `json:"id"`
-		Schedule struct {
-			Expr string `json:"expr"`
-		} `json:"schedule"`
-	}
-	var roster struct {
-		Jobs []cronJob `json:"jobs"`
-	}
-	if err := json.Unmarshal(raw, &roster); err != nil {
-		t.Fatal(err)
-	}
-	i := slices.IndexFunc(roster.Jobs, func(j cronJob) bool { return j.ID == "github-repo-watcher" })
-	if i < 0 || roster.Jobs[i].Schedule.Expr != listingNoneWatchSchedule {
-		t.Fatalf("the canary runs at %q; the github-repo-watcher job's time is not that (job index %d)", listingNoneWatchSchedule, i)
+	// Hourly, never at the same minute as sa-role-watch-canary, the other helpers row.
+	if listingNoneWatchSchedule == saRoleWatchSchedule {
+		t.Fatalf("the canary shares sa-role-watch's time %q", saRoleWatchSchedule)
 	}
 }
 

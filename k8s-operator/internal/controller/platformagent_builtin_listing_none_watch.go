@@ -37,9 +37,11 @@ import (
 // pin document's.
 const (
 	listingNoneWatchCanaryName = "listing-none-watch" + builtinCanarySuffix
-	// The Hermes job's time (agents/platform/cron/jobs.json: github-repo-watcher, every ten
-	// minutes), so the canary reads the listing on the sweep's own ticks.
-	listingNoneWatchSchedule = "*/10 * * * *"
+	// Hourly, at a minute no other helpers row takes (sa-role-watch runs at :25). The Hermes
+	// job ticks every ten minutes for all six of its sweeps, but a listing-none notice waits a
+	// day (LISTING_NONE_NOTICE_AFTER), so an hourly read loses nothing a person would notice and
+	// runs a sixth of the worker tasks.
+	listingNoneWatchSchedule = "40 * * * *"
 	// The helpers profile's spec.scripts name for listing_none_watch.py.
 	listingNoneWatchScript = "listing-none-watch"
 	// The incident count's switch reads on when it is this, trimmed and in any case
