@@ -18,20 +18,28 @@ from typing import Any
 SCHEMA_VERSION = 1
 KEY_SEPARATOR = "|"
 COMMIT_KEY_LENGTH = 8
+# The door every record written before the transport field took; its records keep the key without one.
+LEGACY_TRANSPORT = "api"
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 # Compact: the file holds every run and is read by programs, so pretty-printing only adds size.
 JSON_INDENT = None
 
 
-def record_key(commit: str, mode: str, factor: str, level: float, operation: str, run: int) -> str:
+def record_key(commit: str, mode: str, factor: str, level: float, operation: str, run: int,
+               transport: str = "") -> str:
     """The identity of one run: replaced on re-run, distinct across builds.
 
     A commit SHA is shortened; any other build name (a release tag such as
     ``rc_2610220514_eeb8a95``) is kept whole, because its prefix is shared by
-    other builds.
+    other builds. A run on any door but the agent API's ends in that door's
+    name, so the same build measured on both doors (#10235) keeps both records,
+    and every record written before the field keeps its key.
     """
     build = commit[:COMMIT_KEY_LENGTH] if FULL_SHA_RE.match(commit) else commit
-    return KEY_SEPARATOR.join([build, mode, factor, _level_text(level), operation, str(run)])
+    parts = [build, mode, factor, _level_text(level), operation, str(run)]
+    if transport and transport != LEGACY_TRANSPORT:
+        parts.append(transport)
+    return KEY_SEPARATOR.join(parts)
 
 
 def _level_text(level: float) -> str:
@@ -65,6 +73,10 @@ class Record:
     image: str = ""
     # The measurement runner's own commit, so a change in how a metric is read is visible.
     runner: str = ""
+    # The door the run's prompts took (inject or api, operations.agent_transport); empty on a record
+    # written before the field, all of which took the agent API door. In the key when it is not the
+    # agent API's (record_key), so the same build measured on both doors keeps both records.
+    transport: str = ""
     # Every factor's planned value at this point; totals hold what the clusters really had.
     values: dict[str, float] = field(default_factory=dict)
     totals: dict[str, int] = field(default_factory=dict)
@@ -83,7 +95,7 @@ class Record:
 
     @property
     def key(self) -> str:
-        return record_key(self.commit, self.mode, self.factor, self.level, self.operation, self.run)
+        return record_key(self.commit, self.mode, self.factor, self.level, self.operation, self.run, self.transport)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Record:

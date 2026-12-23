@@ -402,12 +402,23 @@ func PopulateDeploymentCredentials(ctx context.Context, prof *mcpbridge.Deployme
 	return nil
 }
 
+// parkedReasons is every Ready reason that marks a parked PlatformAgent: a
+// copy of the operator's agentv1alpha1.PlatformAgentParkedReasons()
+// (k8s-operator/api/v1alpha1/platformagent_park_reasons.go), which this module
+// cannot import. TestParkedReasonsMatchTheOperators fails when the two differ,
+// so a park reason added to the operator alone fails CI instead of listing
+// the parked agent here as a deployment.
+var parkedReasons = map[string]bool{
+	k8sReasonParked:          true,
+	k8sReasonParkedInCluster: true,
+}
+
 // platformAgentParked reports whether item's Ready condition says the
-// operator parked it (k8sReasonParked or k8sReasonParkedInCluster).
+// operator parked it (any of parkedReasons).
 func platformAgentParked(item k8sPlatformAgentItem) bool {
 	for _, cond := range item.Status.Conditions {
 		if cond.Type == k8sConditionReady {
-			return cond.Reason == k8sReasonParked || cond.Reason == k8sReasonParkedInCluster
+			return parkedReasons[cond.Reason]
 		}
 	}
 	return false

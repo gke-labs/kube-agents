@@ -60,6 +60,16 @@ func TestRepositoryURLHandlesEveryRemoteSpelling(t *testing.T) {
 		{repositoryInfo{Provider: "gitea", Host: "Gitea.Example.com", Repository: "ops/app"}, "https://gitea.example.com/ops/app"},
 		{repositoryInfo{Provider: "gitea", Host: "Gitea.Example.com", Repository: "gitea.example.com/ops/app"}, "https://gitea.example.com/ops/app"},
 		{repositoryInfo{Provider: "bitbucket-datacenter", Host: "Bitbucket.Corp.Example", Repository: "OPS/infra"}, "https://bitbucket.corp.example/projects/OPS/repos/infra"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "myorg/myproj/infra"}, "https://dev.azure.com/myorg/myproj/_git/infra"},
+		{repositoryInfo{Provider: "azure-devops", Host: "ado.example.com", Repository: "DefaultCollection/myproj/infra"}, "https://ado.example.com/DefaultCollection/myproj/_git/infra"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "https://dev.azure.com/myorg/myproj/_git/infra"}, "https://dev.azure.com/myorg/myproj/_git/infra"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "https://myorg@dev.azure.com/myorg/myproj/_git/infra"}, "https://dev.azure.com/myorg/myproj/_git/infra"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "https://dev.azure.com/myorg/myproj/infra"}, "https://dev.azure.com/myorg/myproj/_git/infra"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "https://dev.azure.com/myorg/_git/myproj"}, "https://dev.azure.com/myorg/myproj/_git/myproj"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "myorg/_git/myproj"}, "https://dev.azure.com/myorg/myproj/_git/myproj"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "dev.azure.com/myorg/myproj/infra"}, "https://dev.azure.com/myorg/myproj/_git/infra"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "acme.corp/myproj/infra"}, "https://dev.azure.com/acme.corp/myproj/_git/infra"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "acme.corp/myproj/_git/infra"}, "https://dev.azure.com/acme.corp/myproj/_git/infra"},
 	}
 	for _, c := range cases {
 		if got := repositoryURL(c.in); got != c.want {

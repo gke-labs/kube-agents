@@ -1727,6 +1727,8 @@ spec:
               value: /etc/kube-agents/scope/scope.json
             - name: CREDENTIAL_PROXY_HOLD_FILE
               value: /etc/kube-agents/hold/hold.json
+            - name: CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT
+              value: example-project
             - name: CREDENTIAL_PROXY_TIER_PERMISSIONS_FILE
               value: /etc/a2a-tier-permissions/tier-permissions.json
             - name: CREDENTIAL_PROXY_A2A_REPORTS_AUDIENCE
@@ -1795,6 +1797,7 @@ spec:
               memory: 2Gi
             requests:
               cpu: 500m
+              ephemeral-storage: 8Gi
               memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
@@ -2250,6 +2253,8 @@ spec:
               value: /etc/kube-agents/scope/scope.json
             - name: CREDENTIAL_PROXY_HOLD_FILE
               value: /etc/kube-agents/hold/hold.json
+            - name: CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT
+              value: example-project
             - name: CREDENTIAL_PROXY_TIER_PERMISSIONS_FILE
               value: /etc/a2a-tier-permissions/tier-permissions.json
             - name: CREDENTIAL_PROXY_A2A_REPORTS_CALLERS
@@ -2308,6 +2313,7 @@ spec:
               memory: 2Gi
             requests:
               cpu: "2"
+              ephemeral-storage: 2Gi
               memory: 2Gi
           securityContext:
             allowPrivilegeEscalation: false
@@ -5340,7 +5346,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-          image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
+          image: nats:2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055
           lifecycle:
             preStop:
               exec:
