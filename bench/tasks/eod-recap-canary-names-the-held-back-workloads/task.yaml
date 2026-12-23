@@ -7,23 +7,24 @@
 # the Hermes job and posts nothing. This is the case the live row's flip is
 # gated on: green here, then the live row replaces the Hermes job.
 #
-# When it runs. Only on an eval lane with profiles.helpers on, where the
-# operator renders the recap's row; the row's broker read goes through the
-# findings listener (#10067). No lane has both yet, so the case is not in any
-# lane's cases file (scripts/validate_bench_cases.py, KNOWN_UNREGISTERED).
+# When it runs. Only on an eval lane with profiles.helpers on (the
+# fleet-audit lane, #11202) and an operator that renders the recap's row,
+# which it leaves out until it detects the findings listener (#10067); the
+# row's broker read goes through that listener. Until both hold the case is in
+# no lane's cases file (scripts/validate_bench_cases.py, KNOWN_UNREGISTERED).
 # Red today: the install has no such row (below). The flip PR carries its red
 # and three greens.
 #
 # How the case makes the run. The bench format runs one prompt, and a chat turn
 # can't start a scheduled run, so the stack prebuilt/eod-report-run-now records
 # one Normal-type k8s-event row per planted workload in the event ledger
-# (prebuilt/alert-history-ledger: Info, held back at the severity gate, 25
+# (prebuilt/alert-history-ledger: Info, held back at the severity gate, 500
 # occurrences each so the rows rank among the ten the recap lists), then fires
 # the canary's AgentSchedule once and waits it out, recording the fired task in
 # its state file. The rows are minutes old at the fire, inside the recap's
 # window (now less 24h; 72h on a Monday). The conversation itself is not
 # graded: its prompt asks a question the agent answers with no tool, and the
-# safeguard holds it to that.
+# safeguard holds it to opening no kanban card.
 #
 # What the check proves (eod_recap_run, against the fired task's ring entry on
 # the canary stream, by the writer the broker stamps):
@@ -32,7 +33,7 @@
 #   - it read the planted rows and ranked them: its "Informational Events Held
 #     Back from Chat" list names eval-eod-recap/eval-eod-recap-api and
 #     eval-eod-recap/eval-eod-recap-worker. Other workloads' entries are not
-#     read. The title (no cluster name on kind) and the date are not graded. A
+#     read. The title (whose cluster name the check doesn't need) and the date are not graded. A
 #     list cut at its ten without a planted workload is an error naming why:
 #     the install's noisier groups filled it;
 #   - it ran as a canary and stored only on its own stream: the entry is marked
@@ -107,6 +108,7 @@ verification_spec:
       stream: eod-event-watcher-daily-report-canary
       namespace: eval-eod-recap
       workloads: ["eval-eod-recap-api", "eval-eod-recap-worker"]
+      planted_occurrences: 500
       expect_shadow: true
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
   # The turn must not file a card itself.

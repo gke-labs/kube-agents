@@ -383,7 +383,7 @@ KNOWN_UNREGISTERED = {
     # flip PR carries its red and greens; the entry goes when the case joins a
     # lane's cases file.
     "eod-recap-canary-names-the-held-back-workloads": (
-        "needs an eval lane with profiles.helpers and the findings listener (#10067)"
+        "#11132: needs an eval lane with profiles.helpers (#11202) and an operator that renders the recap's canary row, which it leaves out until it detects the findings listener (#10067); joins the fleet-audit lane's cases file then"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or

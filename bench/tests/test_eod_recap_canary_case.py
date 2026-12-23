@@ -101,14 +101,14 @@ def test_the_red_before_the_row_is_a_case_fail():
 
 
 def test_the_planted_rows_rank_on_a_busy_install():
-    """The plant's count is passed through, and set above the ledger case's 3 (the recap lists the ten
-    noisiest groups) but not so far above that its groups crowd that case's rows, which share main-c's
-    install, out of get_alert_history's answer."""
+    """The plant's count is passed through, set well above the ledger case's 3 (the recap lists the ten
+    noisiest groups), and the check grades a cut list against that same count."""
     assert "event_count" in _variables(PLANT)
     assert re.search(r"default\s*=\s*3\b", _variables(PLANT)["event_count"])
     assert "${var.event_count}" in (PLANT / "main.tf").read_text() or "var.event_count" in (PLANT / "main.tf").read_text()
     assert re.search(r"event_count\s+=\s+var\.event_count", _module("plant"))
-    assert 10 <= int(_default(STACK, "event_count")) <= 50
+    assert int(_default(STACK, "event_count")) >= 100
+    assert _objective()["planted_occurrences"] == int(_default(STACK, "event_count"))
     assert re.search(r"^_ENTRY_LIMIT = 10$", EOD.read_text(), re.M)
 
 

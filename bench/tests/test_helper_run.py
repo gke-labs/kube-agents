@@ -687,6 +687,36 @@ def test_a_cut_list_holding_one_planted_workload_is_still_an_error(store, eod_ga
     assert _eod().status == "error"
 
 
+def test_a_cut_list_whose_groups_rank_below_the_plant_fails(store, eod_gateway):
+    # Each entry prints its count: a list cut at its ten whose smallest group has
+    # fewer events than each planted row should have ranked the plant. Missing it
+    # is the recap's fault, not a crowded install's.
+    entries = [_listed(n, f"seeded-{n}", ns="seeded", count=3) for n in range(1, 11)]
+    _ring(store, EOD_CANARY, TASK, _eod_body(_recap(entries, tail=["_…and 2 further groups not listed._"])))
+    result = _eod(planted_occurrences=500)
+    assert result.status == "fail"
+    assert "should have ranked" in result.reason
+
+
+def test_a_cut_list_outranking_the_plant_is_an_error_with_its_count(store, eod_gateway):
+    entries = [_listed(n, f"seeded-{n}", ns="seeded", count=500 + n) for n in range(1, 11)]
+    _ring(store, EOD_CANARY, TASK, _eod_body(_recap(entries, tail=["_…and 2 further groups not listed._"])))
+    assert _eod(planted_occurrences=500).status == "error"
+
+
+def test_a_cut_list_with_a_one_event_group_reads_its_count(store, eod_gateway):
+    entries = [_listed(n, f"seeded-{n}", ns="seeded", count=9000) for n in range(1, 10)]
+    entries.append([f"10. 🔹 *`seeded/one`* (`BackOff` • 1 event)"])
+    _ring(store, EOD_CANARY, TASK, _eod_body(_recap(entries, tail=["_…and 2 further groups not listed._"])))
+    assert _eod(planted_occurrences=500).status == "fail"
+
+
+def test_the_planted_count_must_be_positive():
+    with pytest.raises(ValueError):
+        EodRecapRunVerifier(type="eod_recap_run", stream=EOD_CANARY, namespace=EOD_NS, workloads=EOD_WORKLOADS,
+                            since_state_file=STATE_FILE, planted_occurrences=0)
+
+
 def test_a_cut_list_that_still_names_the_plant_passes(store, eod_gateway):
     entries = [_listed(1, EOD_WORKLOADS[0]), _listed(2, EOD_WORKLOADS[1])]
     _ring(store, EOD_CANARY, TASK, _eod_body(_recap(entries, tail=["_…and 2 further groups not listed._"])))
@@ -766,13 +796,47 @@ def test_the_recap_names_are_the_scripts():
     assert re.search(r'^EOD_REPORT_EVENTS_ROUTE = EOD_REPORT_ROUTE_PREFIX \+ "events"$', PROXY_CLIENT.read_text(), re.M)
     text = EOD.read_text()
     assert f'"*⚠️ {helper_run.EOD_READ_FAILURE} — it does not describe the fleet.*"' in text
-    assert 'lines.append(f"*{_SECTION_HEADING}*")' in text
-    assert 'f"{idx}. {_LISTED_EMOJI} "\n                f"*`{_workload_label(e, cluster_name)}`* "' in text
-    assert 'label = f"{entry[\'namespace\']}/{entry[\'workload\']}"' in text
-    assert 'return f"{cluster}:{label}"' in text
-    assert 'lines.append(f"_…and {_plural(remaining, \'further group\')} not listed._")' in text
+    # The held-back section's lines are read against a recap the script renders
+    # (test_the_check_reads_the_recap_the_script_renders), not against its source.
     assert helper_run.EOD_OVERFLOW_PREFIX == "_…and " and helper_run.EOD_OVERFLOW_MARK == " not listed._"
     assert _constant(EOD, "LISTED_SEVERITIES") is None and 'LISTED_SEVERITIES = frozenset({"Info"})' in text
+
+
+def _rendered_recap(groups: list[tuple[str, str, int]], cluster_name: str) -> list[str]:
+    """The recap's printed lines, rendered by the script itself, for held-back Info rows
+    (cluster gke-host), split as its record splits them."""
+    spec = importlib.util.spec_from_file_location("eod_report_generator_for_check", EOD)
+    eod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(eod)
+    rows = [
+        {"cluster": "gke-host", "namespace": ns, "workload": workload, "object_uid": f"uid-{ns}-{workload}",
+         "object_kind": "Pod", "reason": "BackOff", "message": "Back-off pulling image", "severity": "Info",
+         "occurrences": count, "notified": 0, "created_at": "2026-12-22 20:00:00"}
+        for ns, workload, count in groups
+    ]
+    summary = eod.filter_and_aggregate_events([eod.event_from_ledger_row(row) for row in rows])
+    return eod.generate_markdown_report(summary, cluster_name=cluster_name, window_hours=24).split("\n")
+
+
+@pytest.mark.parametrize("cluster_name", ["gke-host", "kubernetes-cluster"], ids=["gke-title", "kind-title"])
+def test_the_check_reads_the_recap_the_script_renders(cluster_name):
+    groups = [(EOD_NS, EOD_WORKLOADS[0], 500), (EOD_NS, EOD_WORKLOADS[1], 500), ("eval-alert-history", "eval-alert-history-api", 3)]
+    entries, cut = helper_run.held_back_section(_rendered_recap(groups, cluster_name))
+    assert not cut
+    for workload in EOD_WORKLOADS:
+        entry = helper_run.listed_entry(entries, EOD_NS, workload)
+        assert entry is not None, entries
+        assert helper_run.listed_count(entry) == 500
+    assert helper_run.listed_entry(entries, EOD_NS, "eval-eod-recap") is None
+
+
+def test_the_check_reads_a_rendered_cut_list():
+    groups = [("seeded", f"noisy-{n}", 900 + n) for n in range(12)] + [(EOD_NS, EOD_WORKLOADS[0], 500)]
+    entries, cut = helper_run.held_back_section(_rendered_recap(groups, "gke-host"))
+    assert cut
+    assert len(entries) == 10
+    assert helper_run.listed_entry(entries, EOD_NS, EOD_WORKLOADS[0]) is None
+    assert min(map(helper_run.listed_count, entries)) > 500
 
 
 def test_the_recap_check_is_registered():

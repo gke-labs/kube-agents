@@ -526,7 +526,6 @@ class StallWatchEpisodeRaisedVerifier(_HelperRunVerifier):
         return "pass", f"the run {tasks[0]} raised one alert for {scope}, and the run {tasks[1]} held it", raw
 
 
-
 def held_back_section(lines: list[str]) -> tuple[list[str], bool]:
     """The recap's held-back entry lines, and whether the list was cut at its limit.
 
@@ -545,6 +544,12 @@ def held_back_section(lines: list[str]) -> tuple[list[str], bool]:
     entry = re.compile(rf"^\d+\. {re.escape(EOD_LISTED_EMOJI)} ")
     cut = any(line.startswith(EOD_OVERFLOW_PREFIX) and line.endswith(EOD_OVERFLOW_MARK) for line in section)
     return [line for line in section if entry.match(line)], cut
+
+
+def listed_count(entry: str) -> int | None:
+    """The event count a held-back entry prints, ``(`<reason>` • N event[s])``, or None."""
+    match = re.search(r" • (\d+) events?\)$", entry)
+    return int(match.group(1)) if match else None
 
 
 def listed_entry(entries: list[str], namespace: str, workload: str) -> str | None:
@@ -582,6 +587,9 @@ class EodRecapRunVerifier(_HelperRunVerifier):
     since_state_file: str = Field(min_length=1)
     workloads: list[str] = Field(min_length=1)
     expect_shadow: bool = True
+    # Each planted row's occurrences (the stack's event_count): a list cut at its
+    # limit whose smallest group has fewer should have ranked the plant.
+    planted_occurrences: int | None = Field(default=None, ge=1)
 
     @field_validator("stream")
     @classmethod
@@ -642,6 +650,9 @@ class EodRecapRunVerifier(_HelperRunVerifier):
         raw["listed"] = [line for line in found.values() if line is not None]
         missing = [workload for workload, line in found.items() if line is None]
         if missing:
+            counts = [count for count in map(listed_count, entries) if count is not None]
+            if cut and self.planted_occurrences and counts and min(counts) < self.planted_occurrences:
+                return "fail", f"the fired run {task}'s held-back list was cut at its limit without {', '.join(f'{self.namespace}/{w}' for w in missing)}, though its smallest group has {min(counts)} events, fewer than the {self.planted_occurrences} each planted row has: the plant should have ranked", raw
             if cut:
                 return "error", f"the recap's held-back list was cut at its limit without {', '.join(f'{self.namespace}/{w}' for w in missing)}: noisier groups on the install filled it, and the case cannot grade this run", raw
             return "fail", f"the fired run {task}'s held-back list does not list {', '.join(f'{self.namespace}/{w}' for w in missing)} (of {len(entries)} entr{'y' if len(entries) == 1 else 'ies'})", raw
