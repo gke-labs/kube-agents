@@ -57,6 +57,14 @@ agents/**/testdata
 # mark, which only test_hermes_cron_yield_mark.py (itself not shipped) loads
 # (under testdata/ too, so the line above already leaves them out).
 agents/**/*.py.fixture
+# Shared test-only support modules under agents/platform/scripts/ whose names
+# do not begin with test_. Nothing shipped imports them;
+# tests/test_images_ship_no_tests_or_lockfiles.py guards both exclusions and
+# runtime imports.
+agents/platform/scripts/chat_cases.py
+agents/platform/scripts/credential_proxy_test_support.py
+agents/platform/scripts/no_live_google_auth.py
+agents/platform/scripts/no_live_kubectl.py
 
 node_modules/
 **/node_modules/

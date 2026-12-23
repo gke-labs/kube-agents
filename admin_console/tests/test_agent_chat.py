@@ -5,6 +5,7 @@ import unittest
 from collections.abc import Callable
 
 from admin_console.agent_chat import (
+    _RUN_SCRIPT,
     AgentChatError,
     AgentChatProvider,
     ChatCommandResult,
@@ -101,6 +102,11 @@ class AgentChatProviderTest(unittest.TestCase):
         self.assertEqual(payload["prompt"], "Deploy the game")
         self.assertEqual(payload["profile"], "default")
         self.assertEqual(payload["user_email"], "admin@example.com")
+
+    def test_in_pod_client_sets_no_session_store_journal_mode(self):
+        """The Session KV server owns it: WAL set here would undo the DELETE pin under gVisor."""
+        self.assertIn("session_kv.db", _RUN_SCRIPT)
+        self.assertNotIn("journal_mode", _RUN_SCRIPT)
 
     def test_direct_chat_fails_with_all_discovered_noncanonical_names(self):
         class MissingCanonicalRunner(ChatRunner):

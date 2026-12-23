@@ -23,6 +23,8 @@ readonly WIF_STATE_DELETED="DELETED"
 readonly GCLOUD_NOT_FOUND_MARKER="NOT_FOUND"
 readonly GCLOUD_SERVICE_DISABLED_MARKER="SERVICE_DISABLED"
 readonly GCLOUD_API_UNUSED_MARKER="API has not been used in project"
+readonly USAGE_LINE="Usage: ./tests/e2e/scripts/provision_ci_iam.sh --gcp_project <GCP_PROJECT_ID> --git_project <GITHUB_OWNER/REPO>"
+readonly EXAMPLE_LINE="Example: ./tests/e2e/scripts/provision_ci_iam.sh --gcp_project kube-agents-autopush --git_project gke-labs/kube-agents"
 
 is_valid_github_repo() {
   # Evaluate ASCII ranges under the C locale so non-ASCII letters (e.g. 'é' under en_US.UTF-8) do not match [A-Za-z].
@@ -121,7 +123,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "[ERROR] Unknown argument: $1" >&2
-      echo "Usage: ./tests/e2e/provision_ci_iam.sh --gcp_project <GCP_PROJECT_ID> --git_project <GITHUB_OWNER/REPO>" >&2
+      echo "${USAGE_LINE}" >&2
       exit 1
       ;;
   esac
@@ -129,8 +131,8 @@ done
 
 if [ -z "$PROJECT_ID" ] || [ -z "$GITHUB_REPO" ]; then
   echo "[ERROR] Both mandatory flags --gcp_project and --git_project are required." >&2
-  echo "Usage: ./tests/e2e/provision_ci_iam.sh --gcp_project <GCP_PROJECT_ID> --git_project <GITHUB_OWNER/REPO>" >&2
-  echo "Example: ./tests/e2e/provision_ci_iam.sh --gcp_project kube-agents-autopush --git_project gke-labs/kube-agents" >&2
+  echo "${USAGE_LINE}" >&2
+  echo "${EXAMPLE_LINE}" >&2
   exit 1
 fi
 

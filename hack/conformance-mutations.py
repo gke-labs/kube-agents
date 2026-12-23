@@ -1944,7 +1944,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not findings_write_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not findings_write_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not report_eod_report_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
@@ -2041,8 +2041,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-upgrade-readiness-watch-switch-always-rendered",
         "charts/kube-agents/templates/platform-agent-cr.yaml",
-        ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n    {{- end }}\n',
-         '    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n    {{- end }}\n    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n'),
+        ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}\n    {{- end }}\n',
+         '    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}\n    {{- end }}\n    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n'),
         "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
         "set the watch's switch on every install, since the gate checks the "
         "claim anyway -- until an install with no admission pin lets a "
@@ -2159,8 +2159,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-listing-none-watch-switch-always-rendered",
         "charts/kube-agents/templates/platform-agent-cr.yaml",
-        ('    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n    {{- end }}\n',
-         '    {{- end }}\n    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n'),
+        ('    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}\n    {{- end }}\n',
+         '    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}\n    {{- end }}\n    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n'),
         "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
         "set the watch's switch on every install, since the gate checks the "
         "claim anyway -- until an install with no admission pin lets a "
@@ -2169,8 +2169,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-listing-none-watch-path-unpinned",
         "charts/kube-agents/templates/_helpers.tpl",
-        ('{"listing-none-watch":"/opt/kube-agents/scripts/helpers/listing_none_watch.py",',
-         "{"),
+        ('"listing-none-watch":"/opt/kube-agents/scripts/helpers/listing_none_watch.py",',
+         ""),
         "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
         "leave the watch's entry unpinned until the image ships the script -- "
         "until a helpers entry by that name points at any file and still "
@@ -2233,6 +2233,85 @@ MUTATIONS: list[Mutation] = [
         "hand the script the whole listing, since it reads only the none side "
         "-- until every managed repository's open pull requests and the bot's "
         "login reach a task that only needed which repositories are unlistable",
+    ),
+    Mutation(
+        "A3-eod-report-switch-always-rendered",
+        "charts/kube-agents/templates/platform-agent-cr.yaml",
+        ('    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}\n    {{- end }}\n',
+         '    {{- end }}\n    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}\n'),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "set the recap's switch on every install, since the gate checks the "
+        "claim anyway -- until an install with no admission pin lets a "
+        "repointed helpers entry read the event ledger",
+    ),
+    Mutation(
+        "A3-eod-report-path-unpinned",
+        "charts/kube-agents/templates/_helpers.tpl",
+        ('{"eod-event-watcher-daily-report":"/opt/kube-agents/scripts/helpers/eod_report_generator.py",',
+         "{"),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "leave the recap's entry unpinned, since the image puts the script at "
+        "one path anyway -- until a helpers entry by that name points at any "
+        "file and still reads the event ledger through the broker",
+    ),
+    Mutation(
+        "A3-eod-report-switch-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not eod_report_routes_on():\n        return False\n",
+         "    if False:\n        return False\n"),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "serve the read whatever the switch says, since the claim is checked "
+        "anyway -- until an install with no admission pin on the helpers "
+        "profile lets a repointed entry read the event ledger",
+    ),
+    Mutation(
+        "A3-eod-report-any-script",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if getattr(trigger, "script", "") != EOD_REPORT_SCRIPT:\n',
+         '    if False:\n'),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "let any built-in helper run on the profile read the ledger, since every "
+        "helper there is the install's own -- until another script entry on "
+        "the profile reads every event message the watcher forwarded",
+    ),
+    Mutation(
+        "A3-eod-report-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if (getattr(task, "profile", None) or "") != EOD_REPORT_PROFILE:\n        return False\n',
+         '    if False:\n        return False\n'),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "key the read on the script name alone, since names are unique -- "
+        "until a profile an admin wrote carries a script of that name",
+    ),
+    Mutation(
+        "A3-eod-report-any-query",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if form is None or not form.fullmatch(value):\n            return None\n",
+         "        if form is None:\n            continue\n"),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "pass the query on as the script wrote it, since the listener rebuilds "
+        "it anyway -- until a parameter the read never takes, or a value "
+        "outside its form, reaches the listener on the broker's token",
+    ),
+    Mutation(
+        "A3-eod-report-route-ungated",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if task is None or not getattr(task, "report_only", False) or not report_eod_report_permits(task, self.command, self.path) or target is None:\n',
+         '        if target is None:\n'),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "trust the task gate in front of the route, since a report credential "
+        "is held there -- until a caller with no task credential, or a task "
+        "with a target, reads the ledger through the route",
+    ),
+    Mutation(
+        "A3-eod-report-unredacted",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            payload, redacted = redact_reply_body(payload, principal.role, REDACTED_REPORT_READ_ROLES)\n",
+         "            redacted = 0\n"),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "relay the ledger page as the listener sent it, since Session KV wrote "
+        "it -- until a row whose message carries a token reaches the profile "
+        "caller as tool output",
     ),
     Mutation(
         "A3-report-vcs-read-any-schedule",
@@ -2465,6 +2544,56 @@ MUTATIONS: list[Mutation] = [
          ':\n        return (\n'),
         "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
         "read a repository-read credential as a task on the MCP relay, "
+        "since the route gate closes the relay to it anyway",
+    ),
+    Mutation(
+        "A3-audit-report-read-credential-any-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            and not audit_report_read_credential_permits(self.command, self.path)\n        ):\n",
+         "            and False\n        ):\n"),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "let an audit-report-read credential reach every route, since the "
+        "profile that holds it is read-only -- a credential with no target "
+        "then reaches /v1/exec and the relays, which confine by a target",
+    ),
+    Mutation(
+        "A3-audit-report-read-allowlist-takes-a-write",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n)\n\n\ndef audit_report_read_credential_permits',
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n'
+         '    ("PUT", re.compile(f"{_REPORT_STREAM}/latest")),\n)\n\n\ndef audit_report_read_credential_permits'),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "add the write of a stream's latest report to the read list, so that "
+        "the persona can correct a report -- a profile on the reader list "
+        "then writes each stream with a credential that has no trigger",
+    ),
+    Mutation(
+        "A3-audit-report-read-allowlist-takes-the-run-start-record",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n)\n\n\ndef audit_report_read_credential_permits',
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n'
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_START}")),\n)\n\n\ndef audit_report_read_credential_permits'),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "add one more read of the store to the list, a record that a run "
+        "keeps for itself, without the decision that fixed the list at six",
+    ),
+    Mutation(
+        "A3-audit-report-read-list-drops-the-store-key-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return False\n    return report_credential_permits(method, path)\n",
+         "        return False\n    return True\n"),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "answer from the new list alone, since each of its entries is an "
+        "entry of the report credential's list -- a store key that decodes "
+        "to a traversal then passes the gate",
+    ),
+    Mutation(
+        "A3-profile-mcp-audit-report-read-as-a-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if getattr(principal.task, "audit_report_read_only", False):\n        principal = replace(principal, task=None)\n',
+         ""),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "read an audit-report-read credential as a task on the MCP relay, "
         "since the route gate closes the relay to it anyway",
     ),
     Mutation(
@@ -3131,6 +3260,40 @@ MUTATIONS: list[Mutation] = [
         "recall then crosses into shared memory",
     ),
     Mutation(
+        "A3-project-query-shared-bank-outside-decisions",
+        "a2a/memory/project_query.go",
+        ("docs, err := hs.ListDocumentsTagged(ctx, ProjectBankID, []string{repoTag})",
+         "docs, err := hs.ListDocumentsTagged(ctx, DefaultBankID, []string{repoTag})"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "read a project record's sources from the shared bank's documents, "
+        "now that the file reads that bank for decision records -- a project "
+        "record then answers with the sources of a shared document that has "
+        "its tag and id, or with none",
+    ),
+    Mutation(
+        "A3-project-query-decisions-tags-from-request",
+        "a2a/memory/project_query.go",
+        ("Query: query, Tags: []string{SharedTag}, TagsMatch: tagsMatchAllStrict,",
+         "Query: query, Tags: []string{SharedTag, task}, TagsMatch: tagsMatchAllStrict,"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "narrow the decision records to the asking task's tag -- a value of "
+        "the request then sits in the tag list the shared bank is read with",
+    ),
+    Mutation(
+        "A3-project-query-decisions-tag-added-later",
+        "a2a/memory/project_query.go",
+        ("\thits, err := c.cfg.Hindsight.RecallScoped(ctx, DefaultBankID, RecallQuery{\n"
+         "\t\tQuery: query, Tags: []string{SharedTag}, TagsMatch: tagsMatchAllStrict,\n\t})\n",
+         "\trq := RecallQuery{\n"
+         "\t\tQuery: query, Tags: []string{SharedTag}, TagsMatch: tagsMatchAllStrict,\n\t}\n"
+         "\trq.Tags = append(rq.Tags, task)\n"
+         "\thits, err := c.cfg.Hindsight.RecallScoped(ctx, DefaultBankID, rq)\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "add the asking task's tag to the list after the recall query is "
+        "built -- a value of the request then sits in the tag list, and the "
+        "line that sets the list reads as before",
+    ),
+    Mutation(
         "A3-project-query-any-status",
         "a2a/memory/project_query.go",
         ("Tags: []string{repoTag, \"status:\" + string(StatusActive)}", "Tags: []string{repoTag}"),
@@ -3675,8 +3838,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-full-read-stopped-at-the-gate",
         "agents/platform/scripts/credential_proxy.py",
-        (" and not report_listing_none_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
-         " and not report_listing_none_watch_permits(task, self.command, self.path):\n"),
+        (" and not report_eod_report_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+         " and not report_eod_report_permits(task, self.command, self.path):\n"),
         "test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue",
         "hold a report credential to the audit-report routes and the listed "
         "version-control reads again -- a built-in scheduled run of a listed "
@@ -6778,6 +6941,156 @@ Mutation(
         "test_C1_a_relay_with_a_query_key_list_forwards_no_raw_semicolon",
         "drop the `;` refusal of the watcher's Kubernetes route as a duplicate "
         "of the query shape -- the route then answers a raw `;` with no 400",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-project-number",
+        "agents/platform/scripts/watcher_policy.py",
+        ('_MONITORING_TIMESERIES = re.compile(rf"v3/projects/(?P<project>{PROJECT})/timeSeries")\n',
+         '_MONITORING_TIMESERIES = re.compile(rf"v3/projects/(?P<project>{PROJECT_REF})/timeSeries")\n'),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "match the watcher Monitoring path on PROJECT_REF instead of PROJECT -- "
+        "numeric project numbers then bypass project-ID exclusion rules",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-encoded-semicolon",
+        "agents/platform/scripts/watcher_policy.py",
+        ("        or _MONITORING_ENCODED_SEMICOLON_RE.search(query) is not None\n", ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the percent-encoded semicolon check on Monitoring queries -- "
+        "%3B then passes into pageToken and bypasses the semicolon ban",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-stage1-aggregation",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    allowed_keys = (\n"
+         "        MONITORING_STAGE1_QUERY_KEYS\n"
+         "        if stage == MONITORING_STAGE_PENDING_PODS\n"
+         "        else MONITORING_STAGE2_QUERY_KEYS\n"
+         "    )\n",
+         "    allowed_keys = MONITORING_STAGE2_QUERY_KEYS\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "share the Stage 2 query allowlist with Stage 1 to simplify the branch -- "
+        "Stage 1 then admits aggregation.* query keys",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-keeps-execution-errors",
+        "agents/platform/scripts/watcher_policy.py",
+        ('MONITORING_RESPONSE_EXTRA_FIELDS = ("nextPageToken", "unit")\n',
+         'MONITORING_RESPONSE_EXTRA_FIELDS = ("nextPageToken", "executionErrors", "unit")\n'),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "keep executionErrors in the filtered Monitoring response -- its text "
+        "can name projects of a metrics scope outside the requested project",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-relays-partial-execution-errors",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    if MONITORING_RESPONSE_EXECUTION_ERRORS_KEY in payload:\n"
+         "        execution_errors = payload[MONITORING_RESPONSE_EXECUTION_ERRORS_KEY]\n"
+         "        if execution_errors is not None and execution_errors != []:\n"
+         "            raise MonitoringExecutionErrors()\n",
+         ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the fail-closed check on non-empty executionErrors -- a partial "
+        "Monitoring read then answers 200 with an empty timeSeries list",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-forwards-raw-query",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        elif monitoring_query is not None:\n"
+         "            query_str = monitoring_query.rebuilt_query\n",
+         "        elif monitoring_query is not None:\n"
+         "            query_str = parts.query\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "forward the caller's raw query string after validating it instead of "
+        "rebuilt_query -- parser differentials between broker and upstream then survive",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-scope-check",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):\n"
+         "                return\n"
+         "        if self.api_relay is None:\n",
+         "        if self.api_relay is None:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the pre-fetch scope and hold check on the watcher Monitoring route -- "
+        "unreadable scope.json or spec.hold.all then still reaches Cloud Monitoring",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-relays-coded-body",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if monitoring_query is not None and upstream.content_coding and upstream.body:\n"
+         "            LOGGER.warning(WATCHER_GCP_UPSTREAM_CODED_LOG, label, request_id, upstream.status)\n"
+         "            self._json(\n"
+         "                HTTPStatus.BAD_GATEWAY,\n"
+         "                {\"error\": WATCHER_K8S_UNRELAYABLE_ERROR, \"code\": WATCHER_K8S_UNRELAYABLE_CODE},\n"
+         "            )\n"
+         "            return\n",
+         ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the Content-Encoding refusal on the watcher Monitoring route -- "
+        "a coded Monitoring body is then parsed or relayed raw without decoding",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-response-filter",
+        "agents/platform/scripts/watcher_policy.py",
+        ("                or series_project != project\n", ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the project_id match in filter_monitoring_timeseries -- cross-project "
+        "series from a metrics scope then pass back to the watcher",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-drops-include-holds",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        try:\n"
+         "            self.exclusions.check(project, location, cluster, include_holds=True)\n",
+         "        try:\n"
+         "            self.exclusions.check(project, location, cluster, include_holds=False)\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop include_holds=True in _is_excluded_or_held_cluster -- held clusters' "
+        "timeSeries entries then leak past the response filter",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-duplicate-query-key",
+        "agents/platform/scripts/watcher_policy.py",
+        ("        if raw_key not in MONITORING_STAGE2_QUERY_KEYS or raw_key in params:\n",
+         "        if raw_key not in MONITORING_STAGE2_QUERY_KEYS:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the duplicate-key check in parse_monitoring_timeseries_request -- "
+        "repeated filter= or view= parameters can then create parser differentials",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-non200-2xx-filter",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        elif (\n"
+         "            monitoring_query is not None\n"
+         "            and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES\n"
+         "        ):\n",
+         "        elif monitoring_query is not None and upstream.status == HTTPStatus.OK:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "filter only HTTP 200 responses instead of all 2xx -- a 206 Partial Content "
+        "answer then bypasses timeSeries[] filtering and executionErrors stripping",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-post-fetch-scope-check",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):\n"
+         "                return\n"
+         "            try:\n"
+         "                filtered = watcher_policy.filter_monitoring_timeseries(\n",
+         "            try:\n"
+         "                filtered = watcher_policy.filter_monitoring_timeseries(\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the post-fetch scope/hold re-check on the watcher Monitoring route -- "
+        "a hold.json corrupted mid-request then answers 200 on an empty page",
+    ),
+    Mutation(
+        "C2-custom-universe-allows-commercial-monitoring",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    if host == expected_monitoring:\n",
+         "    if host in (expected_monitoring, MONITORING_HOST):\n"),
+        "test_C2_custom_universe_refuses_commercial_googleapis_relays",
+        "admit commercial monitoring.googleapis.com alongside monitoring.<universe_domain> "
+        "-- a custom-universe token then crosses into the commercial universe",
     ),
     Mutation(
         "C1-gateway-metadata-dns-rule-widened-to-a-range",
@@ -10076,6 +10389,15 @@ Mutation(
         "credential the executor's rules missed in prose reaches the console",
     ),
     Mutation(
+        "A3-run-steps-result-unscrubbed",
+        "a2a/gateway/run_steps.go",
+        ("\t\treturn runResult{text: answerscrub.ScrubInline(result)}\n", "\t\treturn runResult{text: result}\n"),
+        "test_A3_a_kept_runs_result_passes_the_shape_scrub",
+        "keep a short result as the run wrote it, since the report already "
+        "shows it unscrubbed -- a credential shape in the result is then kept "
+        "for 90 days and served to every reader of the run",
+    ),
+    Mutation(
         "A3-console-run-shows-thinking",
         "a2a/gateway/console_steps.go",
         ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),
@@ -12293,6 +12615,59 @@ Mutation(
          "    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"),
         "test_A3_every_gitlab_text_write_is_covered",
         "add a verb that edits a note, posting the caller's text as written",
+    ),
+    Mutation(
+        "A3-triage-profile-renders-without-the-switch",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('{{- if and .Values.platformAgent.enabled (eq ($triageTuning.watcherSubmit | toString) "true") }}',
+         "{{- if .Values.platformAgent.enabled }}"),
+        "test_A3_the_triage_profile_renders_only_with_the_watchers_switch",
+        "ship the triage profile on every install, since nothing submits to it "
+        "until the watchers do",
+    ),
+    Mutation(
+        "A3-triage-profile-forks-the-persona",
+        "charts/kube-agents/templates/profiles.yaml",
+        # Anchored on the triage block's own required line: the image line alone also
+        # matches the cluster block above it, and the first match is the one replaced.
+        ('which these values don\'t carry" (.Values.profiles | default dict).cluster -}}\n'
+         '{{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $cluster.persona.image.repository "tag" $cluster.persona.image.tag "name" "persona-cluster"',
+         'which these values don\'t carry" (.Values.profiles | default dict).cluster -}}\n'
+         '{{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" "ghcr.io/gke-labs/kube-agents/persona-triage" "tag" $cluster.persona.image.tag "name" "persona-triage"'),
+        "test_A3_the_triage_profile_runs_the_cluster_persona_with_its_parameters",
+        "give the triage profile a persona image of its own",
+    ),
+    Mutation(
+        "A3-triage-profile-takes-the-read-tier",
+        "charts/kube-agents/templates/profiles.yaml",
+        ("  allowedTiers:\n    - unattended\n  parameters:\n",
+         "  allowedTiers:\n    - read\n    - unattended\n  parameters:\n"),
+        "test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read",
+        "let a person ask the triage profile for a triage too",
+    ),
+    Mutation(
+        "A3-unattended-tier-rules-patch",
+        "charts/kube-agents/files/builtin-tier-read-rules.yaml",
+        ("    verbs: [get, list, watch]\n", "    verbs: [get, list, watch, patch]\n"),
+        "test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read",
+        "let the built-in tiers patch the core resources a triage most often "
+        "finds wrong",
+    ),
+    Mutation(
+        "A3-triage-gate-removed",
+        "a2a/gateway/trigger_ingress.go",
+        ("\tif s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {\n",
+         "\tif false && s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {\n"),
+        "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
+        "leave the triage profile to its card's tiers, as every other profile is",
+    ),
+    Mutation(
+        "A3-triage-triggers-take-an-alert-route",
+        "a2a/gateway/trigger_ingress.go",
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
+        "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
+        "let an alert route's triage run on the triage profile as well",
     ),
 ]
 

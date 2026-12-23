@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import http.client
 import json
@@ -569,7 +570,17 @@ class BrokerConnection(http.client.HTTPConnection):
     what hangs is a SYN that is dropped rather than rejected, which is exactly
     what a default-deny egress policy does. So: a timeout while connecting, and
     none once connected.
+
+    ``read_timeout`` is the exception a caller opts into (``open_broker_request``):
+    a helper read whose answer is small and whose script runs under a deadline
+    of its own, where a broker that accepts and then never answers must fail
+    the read rather than hold the run until that deadline kills it silently.
+    It bounds each socket operation after the connect, not the exchange.
     """
+
+    def __init__(self, *args, read_timeout: float | None = None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._read_timeout = read_timeout
 
     def connect(self) -> None:
         self.timeout = BROKER_CONNECT_TIMEOUT_SECONDS
@@ -581,7 +592,7 @@ class BrokerConnection(http.client.HTTPConnection):
             # sees no change. UnicodeError is the resolver's IDNA step refusing
             # the host (an empty or over-long label), before any lookup.
             raise BrokerUnreachable(str(exc)) from exc
-        self.sock.settimeout(None)
+        self.sock.settimeout(self._read_timeout)
 
 
 class BrokerUnreachable(OSError):
@@ -660,8 +671,14 @@ def _exec_url_fault(url: str) -> str | None:
 
 
 class _BrokerHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, read_timeout: float | None = None) -> None:
+        super().__init__()
+        self._read_timeout = read_timeout
+
     def http_open(self, req):
-        return self.do_open(BrokerConnection, req)
+        if self._read_timeout is None:
+            return self.do_open(BrokerConnection, req)
+        return self.do_open(functools.partial(BrokerConnection, read_timeout=self._read_timeout), req)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -689,9 +706,25 @@ _BROKER_OPENER = urllib.request.build_opener(
 )
 
 
-def open_broker_request(request: urllib.request.Request):
-    """Send `request` to the broker with a bounded connect."""
-    return _BROKER_OPENER.open(request)
+def open_broker_request(request: urllib.request.Request, *, read_timeout: float | None = None):
+    """Send `request` to the broker with a bounded connect.
+
+    Without `read_timeout` nothing bounds the exchange once connected
+    (`BrokerConnection`), which is what the exec shim needs. With it, each
+    read after the connect waits at most that many seconds, and a broker that
+    stops answering raises `TimeoutError` (`socket.timeout`), whether it stops
+    before the status line or in the body; urllib wraps only a timeout while
+    sending the request, as `URLError` with the `TimeoutError` as its reason.
+    Not positive or not finite is refused before any connect.
+    """
+    if read_timeout is None:
+        return _BROKER_OPENER.open(request)
+    if isinstance(read_timeout, bool) or not isinstance(read_timeout, (int, float)) or not math.isfinite(read_timeout) or read_timeout <= 0:
+        raise ValueError(f"read_timeout must be a positive number of seconds, not {read_timeout!r}")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _BrokerHTTPHandler(float(read_timeout)), _NoRedirect()
+    )
+    return opener.open(request)
 
 
 class TokenUnavailable(Exception):
@@ -775,9 +808,11 @@ def task_mode() -> bool:
 # trigger: task_credential.TaskClaims.report_only) is admitted on, and refused
 # on every other, /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES),
 # except the version-control read verbs (report_vcs_read_permits), the
-# sa-role-watch reads (report_sa_role_watch_permits, SA_ROLE_WATCH_ROUTES) and
-# the upgrade-readiness watch's (report_upgrade_readiness_watch_permits,
-# UPGRADE_READINESS_WATCH_ROUTES). A claims-only
+# sa-role-watch reads (report_sa_role_watch_permits, SA_ROLE_WATCH_ROUTES), the
+# upgrade-readiness watch's (report_upgrade_readiness_watch_permits,
+# UPGRADE_READINESS_WATCH_ROUTES), the listing-none watch's
+# (report_listing_none_watch_permits) and the weekday recap's events read
+# (report_eod_report_permits, EOD_REPORT_EVENTS_ROUTE). A claims-only
 # credential (#5624) names no target either, and is withheld the same way,
 # except on the schedule tool's route: the broker treats it as no task
 # everywhere, so withholding it changes no answer, and on that route alone it
@@ -918,6 +953,20 @@ LISTING_NONE_WATCH_ROUTE_PREFIX = "/v1/helpers/listing-none-watch/"
 LISTING_NONE_WATCH_LISTING_ROUTE = LISTING_NONE_WATCH_ROUTE_PREFIX + "listing"
 LISTING_NONE_WATCH_ROUTES = frozenset({LISTING_NONE_WATCH_LISTING_ROUTE})
 
+# The one read the helpers profile's weekday recap script
+# (eod_report_generator.py) makes in script mode (#10605): a GET of the events
+# ledger, which the broker relays to the findings listener and so to Session
+# KV's GET /v1/events. Its query is `since` (required), `since_id` and
+# `limit`, and nothing else. A report credential is sent on this path,
+# matched on the path before any query; the broker admits it only for a
+# built-in run of that script on that profile
+# (credential_proxy.report_eod_report_permits).
+EOD_REPORT_ROUTE_PREFIX = "/v1/helpers/eod-event-watcher-daily-report/"
+EOD_REPORT_EVENTS_ROUTE = EOD_REPORT_ROUTE_PREFIX + "events"
+EOD_REPORT_SINCE_QUERY = "since"
+EOD_REPORT_SINCE_ID_QUERY = "since_id"
+EOD_REPORT_LIMIT_QUERY = "limit"
+
 
 def _targetless_nats(token: str) -> dict | None:
     """A task credential's nats claims when it names no target cluster, read unverified, else None.
@@ -996,6 +1045,11 @@ def _listing_none_watch_path(path: str) -> bool:
     return path in LISTING_NONE_WATCH_ROUTES
 
 
+def _eod_report_path(path: str) -> bool:
+    # As _sa_role_watch_path: the path before any query, matched whole.
+    return path.partition("?")[0] == EOD_REPORT_EVENTS_ROUTE
+
+
 def _is_report_credential(nats: dict) -> bool:
     # taskcred's ReportOnly, read unverified and without the tier: a trigger
     # and no repository read. A claims-only credential carries no trigger, so
@@ -1025,8 +1079,9 @@ def task_credential_headers(path: str) -> dict[str, str]:
     (FINDINGS_READ_ROUTES), its two write routes (FINDINGS_WRITE_ROUTES), the
     sa-role-watch reads
     (SA_ROLE_WATCH_ROUTES), the upgrade-readiness watch's reads
-    (UPGRADE_READINESS_WATCH_ROUTES) and the listing-none watch's read
-    (LISTING_NONE_WATCH_ROUTES), the only ones the broker may admit it on
+    (UPGRADE_READINESS_WATCH_ROUTES), the listing-none watch's read
+    (LISTING_NONE_WATCH_ROUTES) and the weekday recap's events read
+    (EOD_REPORT_EVENTS_ROUTE), the only ones the broker may admit it on
     (the read verbs only for a schedule its table lists; the three write
     verbs not at all today; a findings read, by its design, only for a
     profile on the broker's read allowlist, and a findings write only for a
@@ -1077,6 +1132,7 @@ def task_credential_headers(path: str) -> dict[str, str]:
                     or _sa_role_watch_path(path)
                     or _upgrade_readiness_watch_path(path)
                     or _listing_none_watch_path(path)
+                    or _eod_report_path(path)
                 )
             )
         if not allowed:
@@ -2974,7 +3030,8 @@ class BrokerDisconnected(RuntimeError):
     Distinct from `urllib.error.URLError`, which `urllib` raises for a send
     that never landed. Only `h.request(...)` is wrapped in it; `getresponse()`
     and the body read after it are not, and `BrokerConnection.connect` clears
-    the socket timeout once connected — so a broker evicted or rolled
+    the socket timeout once connected (unless the caller passed
+    `read_timeout`, which the exec path never does) — so a broker evicted or rolled
     mid-request raises `http.client.RemoteDisconnected`, `IncompleteRead` or a
     bare `ConnectionResetError` out of the read, none of them a `URLError`.
 

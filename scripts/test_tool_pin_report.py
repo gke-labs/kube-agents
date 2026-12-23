@@ -133,8 +133,8 @@ GO_OLD_PIN_TEXT = f"{GO_PIN}{GO_SUFFIX}@{GO_OLD_DIGEST}"
 # The day on which the Go of the pin came out, long before NOW.
 GO_OLD_DAY = "2026-11-10"
 # The files of the tree of the test that hold Go: two go.mod files, and three files with the
-# pin text (the inventory, one Dockerfile, the page of the images). The lists of the script
-# are longer; `RealTreeTest` holds them to the tree.
+# pin text (the inventory, one Dockerfile, the page of the images). `RealTreeTest` exercises
+# automatic discovery against the real repository tree.
 GO_MODS = ("a2a/go.mod", "k8s-operator/go.mod")
 GO_INVENTORY = "images.json"
 GO_BUILDER_DOCKERFILE = "a2a/Dockerfile.gateway"
@@ -1055,15 +1055,15 @@ class FetchTest(unittest.TestCase):
 
 class ReportCase(unittest.TestCase):
     """A test with the two Dockerfiles, the files of Go and a folder of release lists in a
-    temporary folder. The script reads the short lists of Go files of the test (GO_MODS,
-    GO_PIN_FILES) in the place of its own."""
+    temporary folder. Discovery is stubbed to return the short lists of Go files of the test
+    (GO_MODS, GO_PIN_FILES) without requiring a git repository."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "root"
-        for name, files in (("GO_MOD_FILES", GO_MODS), ("GO_PIN_FILES", GO_PIN_FILES)):
-            patcher = mock.patch.object(report, name, files)
+        for name, files in (("discover_go_mod_files", GO_MODS), ("discover_go_pin_files", GO_PIN_FILES)):
+            patcher = mock.patch.object(report, name, return_value=files)
             patcher.start()
             self.addCleanup(patcher.stop)
         for path, text in ((SANDBOX, SANDBOX_TEXT), (DOCKER, DOCKER_TEXT), *go_files().items()):
@@ -1896,7 +1896,7 @@ class GoRowTest(ReportCase):
         (self.root / SANDBOX).write_text(sandbox, encoding="utf-8")
         helm = self.add_release("helm", "3.22.2")
         new_pin_text = self.add_go_release("1.27.5", "2026-11-20")
-        with mock.patch.object(report, "GO_PIN_FILES", (*GO_PIN_FILES, SANDBOX)):
+        with mock.patch.object(report, "discover_go_pin_files", return_value=(*GO_PIN_FILES, SANDBOX)):
             code, text = self.run_report()
         self.assertEqual(code, 0)
         self.assertIn("In the patch: `helm`, `go`.", text)
@@ -2101,13 +2101,15 @@ class RealTreeTest(unittest.TestCase):
         return sorted(done.stdout.splitlines())
 
     def test_the_lists_of_go_files_of_the_script_are_the_go_files_of_the_tree(self):
-        # A go.mod that the list does not hold would keep its `toolchain` line in a bump, and
-        # a file with the pin text that the list does not hold would keep the old tag.
-        self.assertEqual(sorted(report.GO_MOD_FILES), self.tracked("ls-files", "--", GO_MOD_PATHSPEC))
-        texts = {path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in (*report.GO_MOD_FILES, *report.GO_PIN_FILES)}
+        # Structural discovery must agree with git's view of every tracked go.mod and
+        # every tracked file holding the Go builder pin text in the real tree.
+        go_mod_files = report.discover_go_mod_files(REPO_ROOT)
+        go_pin_files = report.discover_go_pin_files(REPO_ROOT)
+        self.assertEqual(list(go_mod_files), self.tracked("ls-files", "--", GO_MOD_PATHSPEC))
+        texts = {path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in (*go_mod_files, *go_pin_files)}
         pin = report.load_go_pin(texts)
         pin_text = report.GO_PIN_TEXT.format(**pin)
-        self.assertEqual(sorted(report.GO_PIN_FILES), self.tracked("grep", "-l", "-F", "-e", pin_text))
+        self.assertEqual(list(go_pin_files), self.tracked("grep", "-l", "-F", "-e", pin_text))
         # The addresses of the script are of the repository of that entry of the inventory.
         entry = next(e for e in json.loads(texts[report.GO_INVENTORY])["images"] if e["name"] == report.GO_BUILDER_IMAGE)
         self.assertEqual(entry["repository"], "docker.io/library/golang")
@@ -2115,7 +2117,9 @@ class RealTreeTest(unittest.TestCase):
         self.assertIn("/library/golang/manifests/", report.GO_MIRROR_URL)
 
     def test_a_bump_of_go_in_the_real_tree_changes_one_line_of_each_file_of_the_two_lists(self):
-        paths = (*report.GO_MOD_FILES, *report.GO_PIN_FILES)
+        go_mod_files = report.discover_go_mod_files(REPO_ROOT)
+        go_pin_files = report.discover_go_pin_files(REPO_ROOT)
+        paths = (*go_mod_files, *go_pin_files)
         texts = {path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in paths}
         pin = report.load_go_pin(texts)
         numbers = pin["version"].split(".")
@@ -2136,8 +2140,8 @@ class RealTreeTest(unittest.TestCase):
         self.assertEqual(len(removed), len(paths))
         self.assertEqual(len(added), len(paths))
         self.assertEqual(sorted(line.removeprefix("+++ b/") for line in patch.splitlines() if line.startswith("+++ b/")), sorted(paths))
-        self.assertEqual(sum(line == f"+toolchain go{newer}" for line in added), len(report.GO_MOD_FILES))
-        self.assertEqual(sum(f"{tag}@{GO_NEW_DIGEST}" in line for line in added), len(report.GO_PIN_FILES))
+        self.assertEqual(sum(line == f"+toolchain go{newer}" for line in added), len(go_mod_files))
+        self.assertEqual(sum(f"{tag}@{GO_NEW_DIGEST}" in line for line in added), len(go_pin_files))
         # The floors stay: no line of the patch names a floor.
         self.assertNotIn("_MIN_GO_VERSION", "".join(removed + added))
 

@@ -348,8 +348,9 @@ var securityPatchCanaryPrompt = "Run the security-patch-orchestrator fleet audit
 	patchReadinessChildSteps()
 
 // builtinSchedules is the install's built-in table.
+// The weekday recap's row is in it only where its findings listener renders (eodReportRows).
 func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
-	return []builtinSchedule{{
+	return append([]builtinSchedule{{
 		Name:         complianceAuditCanaryName,
 		Canary:       true,
 		StoredReport: true,
@@ -409,7 +410,7 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                securityPatchCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent), onboardingRow()}
+	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent), onboardingRow()}, eodReportRows(agent)...)
 }
 
 func ptrInt64(v int64) *int64 { return &v }
