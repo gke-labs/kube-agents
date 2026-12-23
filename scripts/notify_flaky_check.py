@@ -632,7 +632,7 @@ def keys(failed_jobs):
         if not MATRIX_SUFFIX.search(job["name"])
         and (
             job["name"] in failed_legs
-            or bool(JOIN_INPUTS.get(job["name"], frozenset()) & failed_names)
+            or bool(JOIN_INPUTS.get(job["name"], frozenset()) & (failed_names - {job["name"]}))
         )
     ]
     if len(containers) > MAX_CONTAINERS_PER_ATTEMPT:
@@ -1492,17 +1492,54 @@ class GitHubAPI(BaseGitHubAPI):
 # --------------------------------------------------------------------------- #
 
 
+def _timed_out_join_inputs(listed, failing):
+    """Upstream jobs of a failing join that concluded outside `JOB_FALLBACK_EXCLUDED`
+    (such as `cancelled` on `timeout-minutes`).
+
+    When an upstream job times out, GitHub reports it as `cancelled` while an
+    `if: always()` join over it concludes `failure`. That leaves `failing`
+    non-empty, so the attempt-wide fallback does not run and the timed-out
+    upstream job would otherwise disappear behind the join's gate step.
+    Matrix legs are recovered only when no leg of that matrix is already in
+    `failing`, so a sibling cancelled by `fail-fast` is not pulled in.
+    """
+    failing_ids = {job["id"] for job in failing}
+    failing_legs = {MATRIX_SUFFIX.sub("", job["name"]) for job in failing if MATRIX_SUFFIX.search(job["name"])}
+    join_names = {job["name"] for job in failing if not MATRIX_SUFFIX.search(job["name"])}
+    upstream_names = set()
+    for join_name in join_names:
+        upstream_names.update(JOIN_INPUTS.get(join_name, frozenset()))
+    extra = []
+    for job in listed:
+        if job["id"] in failing_ids or job.get("conclusion") in JOB_FALLBACK_EXCLUDED:
+            continue
+        base_name = MATRIX_SUFFIX.sub("", job["name"])
+        is_cancelled_leg = (
+            bool(MATRIX_SUFFIX.search(job["name"]))
+            and base_name in join_names
+            and base_name not in failing_legs
+        )
+        is_cancelled_input = base_name in upstream_names
+        if is_cancelled_leg or is_cancelled_input:
+            extra.append(job)
+    return extra
+
+
 def failed_jobs_with_ids(api, run_id, attempt_number):
     """The failing jobs of one attempt, each with the test ids its log names.
 
     The attempt is known to have failed, so when no job says so in as many
     words -- a job stopped by its timeout reads `cancelled` -- whichever jobs
-    did not pass or skip are the failing ones.
+    did not pass or skip are the failing ones. When a join job concludes
+    `failure` because an upstream job timed out (`cancelled`), that upstream
+    job is recovered too so it files and suppresses the join.
     """
     listed = api.attempt_jobs(run_id, attempt_number)
     failing = [job for job in listed if job.get("conclusion") in FAILING_CONCLUSIONS]
     if not failing:
         failing = [job for job in listed if job.get("conclusion") not in JOB_FALLBACK_EXCLUDED]
+    else:
+        failing.extend(_timed_out_join_inputs(listed, failing))
     jobs = []
     for job in failing:
         jobs.append(

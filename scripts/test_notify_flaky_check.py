@@ -419,6 +419,13 @@ class FingerprintTest(unittest.TestCase):
             {"Run Python Unit Tests / step 1": [], "lint / step 1": []},
         )
 
+    def test_a_join_cannot_suppress_itself_via_join_inputs(self):
+        """A solo join failure still files even if JOIN_INPUTS listed its own name."""
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        jobs = [{"name": "Foo", "steps": failed, "test_ids": []}]
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Foo": frozenset({"Foo"})}):
+            self.assertEqual(reporter.keys(jobs), {"Foo / step 1": []})
+
     def test_a_job_of_another_name_that_names_no_test_still_files(self):
         shard_steps = job("x", "failure", ("failure",))["steps"]
         jobs = [
@@ -1990,6 +1997,109 @@ class FailedJobsTest(unittest.TestCase):
         self.assertEqual([j["name"] for j in jobs], ["hung"])
         self.assertEqual(reporter.signature(jobs), ["hung / step 2"])
 
+    def test_a_timed_out_bench_job_is_recovered_beside_the_failing_join(self):
+        """A bench job hitting timeout-minutes reads `cancelled` while the
+        `if: always()` join concludes `failure`. Recovering the cancelled
+        upstream job lets `keys()` file the bench timeout and drop the join."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Run Bench Harness Tests",
+                        "conclusion": "cancelled",
+                        "steps": [
+                            {"name": "Checkout code", "conclusion": "success"},
+                            {"name": "Run the bench harness tests", "conclusion": "cancelled"},
+                        ],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Run Python Unit Tests",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"name": "Every shard and the bench job succeeded", "conclusion": "failure"},
+                        ],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return "2026-12-23T01:04:59Z ##[error]The operation was canceled.\n"
+
+        api = API()
+        jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+        self.assertEqual(set(api.read), {2, 3})
+        self.assertEqual(
+            reporter.signature(jobs),
+            ["Run Bench Harness Tests / Run the bench harness tests"],
+        )
+
+    def test_a_timed_out_shard_is_recovered_beside_the_failing_join(self):
+        """A shard hitting timeout-minutes reads `cancelled` while the join
+        concludes `failure`; the shard is recovered and the join drops out."""
+
+        class API:
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Run Python Unit Tests (shard 2/5)",
+                        "conclusion": "cancelled",
+                        "steps": [
+                            {"name": "Run Python unit tests under coverage", "conclusion": "cancelled"},
+                        ],
+                    },
+                    job("Run Bench Harness Tests", "success", job_id=3),
+                    {
+                        "id": 4,
+                        "name": "Run Python Unit Tests",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"name": "Every shard and the bench job succeeded", "conclusion": "failure"},
+                        ],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                return "2026-12-23T01:04:59Z ##[error]The operation was canceled.\n"
+
+        jobs = reporter.failed_jobs_with_ids(API(), 1, 1)
+        self.assertEqual(
+            reporter.signature(jobs),
+            ["Run Python Unit Tests / Run Python unit tests under coverage"],
+        )
+
+    def test_a_fail_fast_cancelled_shard_is_not_recovered_when_another_shard_failed(self):
+        """When another leg of the same matrix already concluded `failure`, a
+        `cancelled` sibling is a fail-fast victim and its log is not read."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "failure", ("failure",), job_id=1),
+                    job("Run Python Unit Tests (shard 2/5)", "cancelled", ("cancelled",), job_id=2),
+                    job("Run Python Unit Tests", "failure", ("failure",), job_id=3),
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+        self.assertEqual(api.read, [1, 3])
+        self.assertEqual(reporter.signature(jobs), ["Run Python Unit Tests / step 1"])
+
 
 class MainTest(unittest.TestCase):
     """The entry point's own decisions, with the API replaced wholesale."""
@@ -2789,9 +2899,12 @@ class WatchListTest(unittest.TestCase):
                     upstream_raw = upstream_def.get("name") or upstream_id
                     upstream_base = reporter.MATRIX_SUFFIX.sub("", upstream_raw)
                     has_matrix = bool((upstream_def.get("strategy") or {}).get("matrix"))
+                    # GitHub Actions appends ` (<matrix values>)` automatically when a matrix
+                    # job's `name:` has no `${{ ... }}` expression; when it does include one,
+                    # `MATRIX_SUFFIX` matches only if the static name ends in `(...)`.
                     matrix_matched = (
                         has_matrix
-                        and bool(reporter.MATRIX_SUFFIX.search(upstream_raw))
+                        and (bool(reporter.MATRIX_SUFFIX.search(upstream_raw)) or "${{" not in upstream_raw)
                         and upstream_base == join_name
                     )
                     if not matrix_matched:
