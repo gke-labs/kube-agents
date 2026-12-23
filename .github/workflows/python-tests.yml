@@ -95,7 +95,7 @@ jobs:
     # let more than the cap through and bash names a piped script's frame
     # "bash" rather than install.sh, so the four tests that hold those
     # behaviours fail (#3952).
-    runs-on: ${{ github.repository == 'gke-labs/kube-agents' && 'kube-agents-ubuntu-latest' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       # Every shard runs to the end: a red file in one shard must not cancel
