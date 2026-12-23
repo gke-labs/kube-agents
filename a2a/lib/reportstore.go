@@ -116,10 +116,6 @@ type ReportRecord struct {
 	// no apply report and takes none, and the mark is carried from row to
 	// row.
 	ApplyClosed bool `json:"apply_closed,omitempty"`
-	// NoReport marks a row kept for the thread's apply state alone (Slim):
-	// the store's bounds dropped its report and its apply report's text. It
-	// has no report to relay, as no row has, and is read as none.
-	NoReport bool `json:"no_report,omitempty"`
 }
 
 // ReportSource is the incident source of the run that posted r's report:
@@ -137,8 +133,7 @@ func (r *ReportRecord) ReportSource() string {
 // writer, which the row it rides on carries. Text is "" as stored when the
 // apply report is the row's own report (it names the row's MessageID and
 // PostedAt, and the texts match): it is read from the row then
-// (ReportRecord.LiveApply), so the row holds one copy. It is "" too on a
-// row kept for its apply state alone (ReportRecord.NoReport).
+// (ReportRecord.LiveApply), so the row holds one copy.
 type ApplyReport struct {
 	Text           string    `json:"text,omitempty"`
 	PostedAt       time.Time `json:"posted_at"`
@@ -188,10 +183,10 @@ func applyReportOf(r *ReportRecord) *ApplyReport {
 	}
 }
 
-// namesOwnReport reports whether a names r's own report (its MessageID and
-// PostedAt) and r still holds that report's text.
+// namesOwnReport reports whether a names r's own report: its MessageID and
+// PostedAt.
 func (r *ReportRecord) namesOwnReport(a *ApplyReport) bool {
-	return !r.NoReport && a.MessageID == r.MessageID && a.PostedAt.Equal(r.PostedAt)
+	return a.MessageID == r.MessageID && a.PostedAt.Equal(r.PostedAt)
 }
 
 // Names reports whether rec was made against a: it names a's MessageID
@@ -224,43 +219,6 @@ func (r *ReportRecord) LiveApply(horizon time.Time) (*ApplyReport, *ApplyRecord)
 	return &report, r.ApplyRecord
 }
 
-// HoldsApplyState reports whether r is at its conversation's thread
-// address and carries apply state a later write there reads as of horizon:
-// it is closed for apply, or holds a live apply report (LiveApply).
-func (r *ReportRecord) HoldsApplyState(horizon time.Time) bool {
-	if r == nil || r.ApplyV == 0 || !r.threadRow() {
-		return false
-	}
-	if r.ApplyClosed {
-		return true
-	}
-	report, _ := r.LiveApply(horizon)
-	return report != nil
-}
-
-// Slim is r kept for its apply state alone (NoReport): its address, writer,
-// conversation, root, posting time and term, ApplyV and ApplyClosed, its
-// apply report less the text, and its apply record. The report's text, its
-// message id and its sources are dropped, so the row is small and has no
-// report to relay, and it expires by its PostedAt as before.
-func (r ReportRecord) Slim() ReportRecord {
-	out := ReportRecord{
-		Source: r.Source, PostedAt: r.PostedAt, Conversation: r.Conversation, Root: r.Root,
-		ChatID: r.ChatID, ThreadID: r.ThreadID, Epoch: r.Epoch,
-		ApplyV: r.ApplyV, ApplyClosed: r.ApplyClosed, NoReport: true,
-	}
-	if r.ApplyReport != nil {
-		mark := *r.ApplyReport
-		mark.Text = ""
-		out.ApplyReport = &mark
-	}
-	if r.ApplyRecord != nil {
-		applied := *r.ApplyRecord
-		out.ApplyRecord = &applied
-	}
-	return out
-}
-
 // KeepLiveApply drops r's apply report and apply record unless they are
 // live as of horizon (LiveApply), so a reader sees no expired apply state.
 func (r *ReportRecord) KeepLiveApply(horizon time.Time) {
@@ -284,10 +242,10 @@ func (r *ReportRecord) KeepLiveApply(horizon time.Time) {
 //     on IncidentApplySources, with no record; else none.
 //
 // The apply report of r's own report is stored without its text, which r
-// carries (ApplyReport.Text). r's own apply fields and NoReport are
-// ignored, and r is not changed.
+// carries (ApplyReport.Text). r's own apply fields are ignored, and r is
+// not changed.
 func (r ReportRecord) WithApply(stored *ReportRecord, horizon time.Time) ReportRecord {
-	r.ApplyReport, r.ApplyRecord, r.ApplyClosed, r.NoReport = nil, nil, false, false
+	r.ApplyReport, r.ApplyRecord, r.ApplyClosed = nil, nil, false
 	r.ApplyV = ReportApplyVersion
 	if stored != nil && (stored.ApplyV == 0 || stored.ApplyClosed) {
 		r.ApplyClosed = true
