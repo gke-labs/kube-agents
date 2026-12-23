@@ -188,8 +188,8 @@ func incidentThread(key string) (incidentAddress, bool) {
 // the report, as the hook's does: a reply the agent has to find its way
 // back from beats one it never answers.
 //
-// Whether a reply is an `apply` and whether it is acted on is lib's one
-// judgement (lib.JudgeIncidentApply): an `apply` (lib.IsIncidentApply) acts
+// The verdict on each report is lib's (lib.JudgeIncidentApply): an `apply`
+// (lib.IsIncidentApply) acts
 // only on a report that offers a fix (lib.IncidentOffersFix):
 //   - A relayed report is acted on only when its own incident source and
 //     text offer a fix; under any other the apply is refused, with no read
