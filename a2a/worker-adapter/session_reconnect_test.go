@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,9 +28,9 @@ type restartableBus struct {
 	opts server.Options
 	s    *server.Server
 	url  string
-	// hold keeps the port while the server is down, so nothing else can
-	// take it before start (see stop).
-	hold net.Listener
+	// releaseHold closes the port-holding listener and waits for its accept
+	// goroutine to exit so the port is free before start binds it (see stop).
+	releaseHold func()
 }
 
 // freePort is a client port the system says is free, rather than one from
@@ -63,9 +64,9 @@ func startRestartableBus(t *testing.T) *restartableBus {
 
 func (b *restartableBus) start() {
 	b.t.Helper()
-	if b.hold != nil {
-		_ = b.hold.Close()
-		b.hold = nil
+	if b.releaseHold != nil {
+		b.releaseHold()
+		b.releaseHold = nil
 	}
 	o := b.opts
 	s, err := server.NewServer(&o)
@@ -92,9 +93,9 @@ func (b *restartableBus) stop() {
 	if err != nil {
 		b.t.Fatalf("hold port %d while the bus is down: %v", b.opts.Port, err)
 	}
-	b.hold = l
-	b.t.Cleanup(func() { _ = l.Close() })
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for {
 			c, err := l.Accept()
 			if err != nil {
@@ -103,6 +104,15 @@ func (b *restartableBus) stop() {
 			_ = c.Close()
 		}
 	}()
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = l.Close()
+			<-done
+		})
+	}
+	b.releaseHold = release
+	b.t.Cleanup(release)
 }
 
 // fastRawReconnects makes the raw connection retry every few milliseconds,

@@ -3,14 +3,26 @@ package lib
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+)
+
+const (
+	// holdPortReleaseIterations is the number of hold/release/rebind cycles run
+	// by TestHoldPortReleasesSocketBeforeReturn to exercise listener-close
+	// synchronization with the accept goroutine.
+	holdPortReleaseIterations = 200
+	holdPortDialTimeout       = 5 * time.Second
+	loopbackNetwork           = "tcp"
+	loopbackAddrFmt           = "127.0.0.1:%d"
 )
 
 // runJetStreamServer starts a real nats-server with JetStream on a random port.
@@ -159,17 +171,21 @@ func testCtx(t *testing.T) context.Context {
 // (#8931). The same hold as the worker adapter's restartableBus.stop.
 //
 // Call release right before starting the replacement server on the port; it
-// is also registered as a cleanup and is safe to call twice. Call holdPort
-// right after the server's WaitForShutdown: the port is free for the
-// microseconds between them, and a server that takes it in that gap fails
-// this bind with a clear message rather than leaving the test to time out.
+// waits for the accept goroutine to exit so the socket is closed and the port
+// is free on return. It is also registered as a cleanup and is safe to call
+// twice. Call holdPort right after the server's WaitForShutdown: the port is
+// free for the microseconds between them, and a server that takes it in that
+// gap fails this bind with a clear message rather than leaving the test to
+// time out.
 func holdPort(t *testing.T, port int) (release func()) {
 	t.Helper()
-	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	l, err := net.Listen(loopbackNetwork, fmt.Sprintf(loopbackAddrFmt, port))
 	if err != nil {
 		t.Fatalf("hold port %d while the server is down: %v", port, err)
 	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for {
 			c, err := l.Accept()
 			if err != nil {
@@ -179,9 +195,45 @@ func holdPort(t *testing.T, port int) (release func()) {
 		}
 	}()
 	var once sync.Once
-	release = func() { once.Do(func() { _ = l.Close() }) }
+	release = func() {
+		once.Do(func() {
+			_ = l.Close()
+			<-done
+		})
+	}
 	t.Cleanup(release)
 	return release
+}
+
+// Serial: frees and immediately rebinds a loopback port on every iteration.
+func TestHoldPortReleasesSocketBeforeReturn(t *testing.T) {
+	port := bustest.FreePorts(t, 1)[0]
+	addr := fmt.Sprintf(loopbackAddrFmt, port)
+	for i := range holdPortReleaseIterations {
+		release := holdPort(t, port)
+		// Dial once and wait for the held listener to close the connection so
+		// the accept goroutine is running and re-entering Accept when release
+		// closes the listener.
+		c, err := net.DialTimeout(loopbackNetwork, addr, holdPortDialTimeout)
+		if err != nil {
+			t.Fatalf("iteration %d: dial held port %s: %v", i, addr, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(holdPortDialTimeout))
+		if _, err := io.Copy(io.Discard, c); err != nil {
+			_ = c.Close()
+			t.Fatalf("iteration %d: read held port %s: %v", i, addr, err)
+		}
+		_ = c.Close()
+
+		release()
+		l, err := net.Listen(loopbackNetwork, addr)
+		if err != nil {
+			t.Fatalf("iteration %d: listen %s immediately after release: %v", i, addr, err)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatalf("iteration %d: close %s: %v", i, addr, err)
+		}
+	}
 }
 
 func serverPort(s *natsserver.Server) int {
