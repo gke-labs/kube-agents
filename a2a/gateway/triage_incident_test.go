@@ -40,7 +40,7 @@ func deliverTriage(t *testing.T, r *rig, taskID, trigger string, state lib.TaskS
 }
 
 // TestATriageReportIsKeptOnlyWhenTheRunCompletedAndOffersOptions: under
-// a2a-triage, which an apply acts on, a completed run's report that offers
+// a2a-triage, held to an apply source's standard, a completed run's report that offers
 // options is kept and relayed under it. A report that offers nothing and a
 // run that did not complete are posted as before, but keep no row and are
 // relayed as any other report, so a failure notice is never one to apply.

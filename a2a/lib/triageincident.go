@@ -2,9 +2,11 @@ package lib
 
 // IncidentSourceTriage is the incident source of a triage run's report that
 // the gateway posted into the alert's thread (a thread delivery naming it).
-// It is on IncidentApplySources, so the gateway stores and relays a report
-// under it only for a completed run whose report offers options
-// (ActionableReport), and only for a trigger on TriageIncidentTriggers.
+// The gateway stores and relays a report under it only for a completed run
+// whose report offers options (ActionableReport), and only for a trigger on
+// TriageIncidentTriggers, the standard of a source an apply acts on. It is
+// not on IncidentApplySources yet, so an apply under it is refused until it
+// is added there with its eval case and a producer.
 const IncidentSourceTriage = "a2a-triage"
 
 // The triage report kinds (the triage persona's `report` parameter): one per

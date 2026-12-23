@@ -522,15 +522,12 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
         self.assertIn(self.MARK, result["text"])
         self.assertIn("<untrusted_report>", result["text"])
 
-    def test_an_apply_under_a_gateway_triage_report_with_options_is_recorded_and_spliced(self):
-        result, post = self.reply("apply Option A", self.OFFERS, "a2a-triage", platform="slack")
-        post.assert_called_once_with(ic.APPLY_PATH, {"chat_id": "C1", "thread_id": "T1"})
-        self.assertIn(self.MARK, result["text"])
-
-    def test_a_hook_from_before_a2a_triage_acts_on_no_such_report(self):
-        # Rolled back to a release whose list is the notifier's alone.
-        with patch.object(ic, "APPLY_SOURCES", frozenset({TRIAGE})):
-            self.assert_refused(*self.reply("apply", self.OFFERS, "a2a-triage", platform="slack"))
+    def test_an_apply_under_a_gateway_triage_report_with_options_is_refused_off_the_apply_list(self):
+        # a2a-triage is stored and relayed but not on APPLY_SOURCES yet
+        # (a2a/lib TestA2ATriageIsNotOnTheApplyList), so even a report that
+        # offers the option named is not recorded or spliced.
+        self.assertNotIn("a2a-triage", ic.APPLY_SOURCES)
+        self.assert_refused(*self.reply("apply Option A", self.OFFERS, "a2a-triage", platform="slack"), text="apply Option A")
 
     def test_an_apply_under_a_kanban_triage_report_with_no_options_is_refused(self):
         report = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- Wait for the rollout.\n"

@@ -36,19 +36,3 @@ func TestTriageIncidentTriggers(t *testing.T) {
 		}
 	}
 }
-
-// TestAnOlderListActsOnNoTriageRow: a bridge from before a2a-triage, whose
-// apply list is the kanban notifier's alone, acts on no a2a-triage report,
-// whatever it offers. So a rollback past this change fails closed.
-func TestAnOlderListActsOnNoTriageRow(t *testing.T) {
-	const offers = "## What to do\n- **Option A (Raise the limit):** edit it.\n"
-	if !IncidentOffersFix(IncidentSourceTriage, offers) {
-		t.Fatal("the current list does not act on an a2a-triage report that offers options")
-	}
-	saved := incidentApplySources
-	t.Cleanup(func() { incidentApplySources = saved })
-	incidentApplySources = []string{IncidentSourceKanbanTriage}
-	if IncidentOffersFix(IncidentSourceTriage, offers) {
-		t.Fatal("a list without a2a-triage acted on an a2a-triage report")
-	}
-}

@@ -17658,14 +17658,21 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self._store("## What to do\n- **Option A (Other):** other.\n", "kanban-triage")
         self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
 
-    def test_the_apply_sources_are_the_notifiers_and_the_gateways_triage(self):
-        self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({"kanban-triage", "a2a-triage"}))
+    def test_the_apply_sources_are_the_notifiers_today(self):
+        self.assertEqual(
+            session_kv_server.INCIDENT_APPLY_SOURCES,
+            frozenset({"kanban-triage"}),
+            "a2a-triage may be added to the apply list only together with the eval case "
+            "remediation-triage-a2a-triage-option-reply-opens-that-option and a producer",
+        )
 
-    def test_a_gateway_triage_report_offering_options_is_recorded(self):
+    def test_a_stored_gateway_triage_report_offering_options_is_not_applied(self):
+        # Stored (the write passes the store gate) but off the apply list,
+        # so an apply under it answers 409 and records nothing.
         self._store(APPLY_OFFERS_REPORT, "a2a-triage")
-        response = self._apply()
-        self.assertEqual((response.status_code, response.json()), (200, {"status": "recorded"}))
-        self.assertEqual(self._applies(), 1)
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "a2a-triage"))
+        self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
 
     def test_a_gateway_triage_failure_notice_is_refused(self):
         # The store refuses to keep it, so an apply under the thread finds no
@@ -17705,13 +17712,6 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self.assertEqual(self._apply().status_code, 409)
         self.assertEqual(self._applies(), 0)
 
-    def test_a_store_from_before_a2a_triage_acts_on_no_such_row(self):
-        # Rolled back to a release whose list is the notifier's alone, an
-        # a2a-triage row is any other writer's: 409, nothing recorded.
-        self._store(APPLY_OFFERS_REPORT, "a2a-triage")
-        with patch.object(session_kv_server, "INCIDENT_APPLY_SOURCES", frozenset({"kanban-triage"})):
-            self.assertEqual(self._apply().status_code, 409)
-        self.assertEqual(self._applies(), 0)
 
 
 class TestIncidentAppliesMigration(unittest.TestCase):

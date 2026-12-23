@@ -82,6 +82,25 @@ func TestIncidentApplySourcesMatchThePythonCopies(t *testing.T) {
 	}
 }
 
+// TestA2ATriageIsNotOnTheApplyList: the gateway stores and relays a triage
+// report under a2a-triage, but no install has a producer of it yet, so an
+// apply under it is refused. TestIncidentApplySourcesMatchThePythonCopies
+// holds the two Python copies to this list.
+func TestA2ATriageIsNotOnTheApplyList(t *testing.T) {
+	t.Parallel()
+	for _, s := range IncidentApplySources() {
+		if s == IncidentSourceTriage {
+			t.Fatalf("%s is on the apply list (incidentApplySources). It may be re-added only together with "+
+				"the eval case remediation-triage-a2a-triage-option-reply-opens-that-option and a producer "+
+				"that switches it on", IncidentSourceTriage)
+		}
+	}
+	if IncidentOffersFix(IncidentSourceTriage, "## What to do\n- **Option A (Raise the limit):** edit it.\n") {
+		t.Fatalf("an apply acts on an %s report that offers options; it may be acted on only together with "+
+			"the eval case remediation-triage-a2a-triage-option-reply-opens-that-option and a producer", IncidentSourceTriage)
+	}
+}
+
 func TestTheKanbanTriageSourceIsTheNotifiers(t *testing.T) {
 	t.Parallel()
 	raw, err := os.ReadFile(kanbanNotifierPath)
@@ -118,7 +137,9 @@ func TestIncidentOffersFix(t *testing.T) {
 	}{
 		{IncidentSourceKanbanTriage, offers, true},
 		{IncidentSourceKanbanTriage, none, false},
-		{IncidentSourceTriage, offers, true},
+		// Stored and relayed, not acted on: off the apply list
+		// (TestA2ATriageIsNotOnTheApplyList).
+		{IncidentSourceTriage, offers, false},
 		{IncidentSourceTriage, none, false},
 		{"", offers, false},
 		{IncidentSourceSchedule, offers, false},

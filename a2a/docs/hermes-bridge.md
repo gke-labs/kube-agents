@@ -576,7 +576,7 @@ writes it as `source` on the log line of the attach. Under any reply but an `app
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
-When the opening reply under a report on the apply list (below) is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
+When the opening reply under the kanban notifier's report of a triage card is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
 `_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option led by its label,
 `<label> — apply Option B` whose label is the title of the option it names, or `<label> — apply` whose label is the
 report's single proposed fix, both read from the report's "What to do" bullets as the buttons are made; a title the
@@ -590,15 +590,13 @@ ask the gateway composes around the quoted message (`InboundMessage.Quoted`), th
 so nothing in it reads as an `apply`. That fails closed: no fix is recorded and the recurrence is announced.
 
 An `apply` acts only on a report that offers a fix (`lib.IncidentOffersFix`): the row's source, or the relayed
-report's source, is on the apply list (`lib.IncidentApplySources`: the kanban notifier's
-`kanban-triage`, and `a2a-triage`, the gateway's triage report in an alert's thread, which the gateway keeps and
-relays under that source only for a completed triage run whose report offers options, and which this bridge stores
-without `replace`, first one kept, after checking `lib.ActionableReport` itself), and the report carries a "What to do" heading followed by a lettered option or the
+report's source, is on the apply list (`lib.IncidentApplySources`, today only the kanban notifier's
+`kanban-triage`), and the report carries a "What to do" heading followed by a lettered option or the
 `To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). Under any other
 report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
 turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
-before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. A relayed report
-other than `a2a-triage` is acted on under its own source, and the store is not read for an `apply` under one that is not on the list. Under a relayed `a2a-triage` report the `apply` acts instead on the stored `a2a-triage` row at the home thread, where the gateway keeps it, when that row offers a fix, and is refused otherwise: the gateway relays each triage report that passes its gate, while the store keeps the thread's first. Another row in the thread, the kanban notifier's card included, is not acted on under it. The
+before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. A relayed report is
+acted on only under its own source, and the store is not read for an `apply` under one that is not on the list. `a2a-triage`, the gateway's triage report in an alert's thread, is not on it: the gateway keeps and relays a report under that source only for a completed triage run whose report offers options, and this bridge stores it without `replace`, first one kept, after checking `lib.ActionableReport` itself, but an `apply` under it is refused until the source is added to the apply list. The
 relayed report's source is the one the gateway kept with the post (`lib.PushedReport.Source`): a kanban card's
 report carries the card relay's `kanban-triage`, so an `apply` under a triage card's relayed report on the A2A path
 is acted on. Under a
