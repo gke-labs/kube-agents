@@ -11,6 +11,7 @@ import (
 
 // The raise refuses an age the operator never renders before it connects.
 func TestCapRaiseRefusesAnAgeOutsideTheOperatorsBounds(t *testing.T) {
+	t.Parallel()
 	for _, v := range []string{"", "x", "1.5", "+604800", "604799", "31561201", "9223372037", "18447348874"} {
 		var errOut bytes.Buffer
 		if code := CapRaiseMain(context.Background(), []string{"--server", "nats://127.0.0.1:1", "--max-age-seconds", v}, &errOut); code != 2 {
@@ -29,6 +30,7 @@ func TestCapRaiseRefusesAnAgeOutsideTheOperatorsBounds(t *testing.T) {
 // client's StreamConfig doesn't know, apart from the max age and what a
 // server fills in on its own.
 func TestTheCapRaiseReadBackComparesEveryField(t *testing.T) {
+	t.Parallel()
 	cfg := func(extra string) capRaiseConfig {
 		var c capRaiseConfig
 		if err := json.Unmarshal([]byte(`{"name":"KV_cap","max_age":0,"allow_msg_counter":false`+extra+`}`), &c); err != nil {

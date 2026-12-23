@@ -26,6 +26,8 @@ on:
       - "a2a/taskcred/**"
       - "k8s-operator/go.mod"
       - "k8s-operator/go.sum"
+      # The tier-permissions fixtures taskgate's tests share with the broker's.
+      - "agents/platform/scripts/testdata/*tier-permissions*.json"
       - ".github/workflows/kube-proxy-test.yml"
   push:
     branches: [main]
@@ -38,6 +40,8 @@ on:
       - "a2a/taskcred/**"
       - "k8s-operator/go.mod"
       - "k8s-operator/go.sum"
+      # The tier-permissions fixtures taskgate's tests share with the broker's.
+      - "agents/platform/scripts/testdata/*tier-permissions*.json"
       - ".github/workflows/kube-proxy-test.yml"
   workflow_dispatch:
 

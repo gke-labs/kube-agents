@@ -44,11 +44,14 @@ SWITCH = "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES"
 OPERATOR_REPOS_ENV = "HELPERS_PROFILE_IMAGE_REPOSITORIES"
 # The upgrade-readiness watch's switch (#5622), set under the same guard.
 UR_SWITCH = "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES"
-SWITCHES = (SWITCH, UR_SWITCH)
+# The listing-none watch's switch (#5622, I-1030), set under the same guard.
+LN_SWITCH = "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES"
+SWITCHES = (SWITCH, UR_SWITCH, LN_SWITCH)
 TEMPLATE = "templates/helpers-script-paths-admission-policy.yaml"
 TESTDATA = REPO_ROOT / "k8s-operator" / "internal" / "controller" / "testdata"
 SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
 UR_SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
+LN_SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/listing_none_watch.py"
 DEFAULT_WORKER = "ghcr.io/gke-labs/kube-agents/a2a-worker"
 DEFAULT_PERSONA = "ghcr.io/gke-labs/kube-agents/persona-helpers"
 # Each case: its values, and the repositories the policy and the profile must both name.
@@ -111,7 +114,10 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 self.assertEqual(1, len(named(docs, "ValidatingAdmissionPolicyBinding", POLICY)))
                 found = variables(policies[0])
                 pinned = dict(re.findall(r"'([^']+)':\s*'([^']+)'", found["pinned"]))
-                self.assertEqual({"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH}, pinned)
+                self.assertEqual(
+                    {"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH, "listing-none-watch": LN_SCRIPT_PATH},
+                    pinned,
+                )
                 self.assertEqual((worker, persona), (json.loads(found["harnessRepository"]), json.loads(found["personaRepository"])))
                 profile = named(docs, "AgentProfile", "helpers")
                 self.assertEqual(1, len(profile))
@@ -121,6 +127,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 # Pinned before the profile carries it: an entry by that name
                 # must have that path, whoever adds it.
                 self.assertEqual(UR_SCRIPT_PATH, scripts.get("upgrade-readiness-watch", UR_SCRIPT_PATH))
+                self.assertEqual(LN_SCRIPT_PATH, scripts.get("listing-none-watch", LN_SCRIPT_PATH))
                 self.assertIs(True, spec["scriptsOnly"])
                 self.assertNotIn("tools", spec)
                 self.assertTrue(in_repository(spec["harness"]["image"], worker), spec["harness"]["image"])

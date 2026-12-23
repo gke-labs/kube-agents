@@ -718,6 +718,11 @@ type PlatformAgentReconciler struct {
 	// Cleared by an echo that carries the field, and when the CR is deleted;
 	// a restart of the operator after the CRD is applied clears it too.
 	prunedBusMigrationStatus sync.Map
+	// prunedOnboardingStatus records, per CR, when a status write carrying
+	// status.onboarding came back without it: the served CRD predates the
+	// field. Reprobed on the status.usage cadence, as prunedBusReplicasStatus
+	// is, so a CRD applied later takes the record.
+	prunedOnboardingStatus sync.Map
 	// singleServerBusWarned holds, per CR, the UID of the one-server bus pod
 	// the A2ABusSingleServer Event last named (noteA2ABusSingleServer), so
 	// the Event is written once per pod, not on every pass. Cleared when the
@@ -941,6 +946,9 @@ type PlatformAgentReconciler struct {
 	// reconciler renders (builtinSchedules), whatever A2A_AGENT_SCHEDULES
 	// says. Tests set it.
 	BuiltinSchedules func(*agentv1alpha1.PlatformAgent) []builtinSchedule
+	// builtinClock is the clock the built-in renderer reads (the onboarding first-boot
+	// window); nil is time.Now. Tests only.
+	builtinClock func() time.Time
 
 	// BrokerControlClient overrides the HTTP client used to query
 	// credential-proxy /control/* and /metrics listeners in tests.
@@ -1525,8 +1533,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(dispatcherJobModeCondition, r.syncDispatcherJobMode(ctx, instance, dispatcherJobMode))
 	}()
 
-	// 2y. One PlatformAgent per namespace (platformagent_park.go): a newer
-	// agent in a namespace that holds an older one is parked. It renders
+	// 2y. One active PlatformAgent (platformagent_park.go,
+	// platformagent_park_cluster.go): a newer agent in a namespace that holds
+	// an older one is parked, and so is one with an older agent in another
+	// namespace. It renders
 	// nothing below, winds down what it already runs, and acts on nothing
 	// of the active agent's. After 2a (the namespace's ScheduleRunners lists
 	// only the active agent's gateway) and the status steps above, before
@@ -2336,7 +2346,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
+	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.onboardingStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -2794,70 +2804,14 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 	}
 
 	// For each list the CR seeds, ensure its repositories are recorded without
-	// overwriting other dynamically added repositories. A list that cannot be
-	// parsed, on either side, is left as it is: the ConfigMap is
-	// administrator-writable, and rewriting a value the operator does not
-	// understand would lose it.
+	// overwriting other dynamically added repositories (mergeSeededRepoLists).
 	updated := false
-	gitops := seededGitOpsEntry(agent)
-	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
-		seeded := cm.Data[key]
-		if seeded == "" {
-			continue
-		}
+	for key, merged := range mergeSeededRepoLists(logger, agent, cm.Data, found.Data, found.Name) {
 		if found.Data == nil {
 			found.Data = map[string]string{}
 		}
-		existing := strings.TrimSpace(found.Data[key])
-		if existing == "" {
-			found.Data[key] = seeded
-			updated = true
-			continue
-		}
-		specEntries, err := parseManagedRepoEntries(seeded)
-		if err != nil {
-			logger.Error(err, "skipping gitops state reconcile due to unparseable spec repository JSON", "list", key)
-			continue
-		}
-		existingEntries, err := parseManagedRepoEntries(existing)
-		if err != nil {
-			logger.Error(err, "skipping gitops state reconcile due to unparseable existing list in ConfigMap",
-				"configMap", found.Name, "list", key)
-			continue
-		}
-		// A GitOps repository the list lacks goes first rather than last. The
-		// entries carry no role, and the agent's token refresh mints for the
-		// first managed entry when no repository is named, so appending would
-		// leave whichever repository was first before -- the previous GitOps
-		// repository, typically -- the one the token is scoped to. An entry
-		// already in the list is never moved.
-		var front, missing []agentv1alpha1.ManagedRepoEntry
-		for _, se := range specEntries {
-			present := false
-			for _, ee := range existingEntries {
-				if sameManagedRepo(ee, se) {
-					present = true
-					break
-				}
-			}
-			if !present {
-				if key == gitopsStateManagedReposKey && gitops != nil && sameManagedRepo(se, *gitops) {
-					front = append(front, se)
-				} else {
-					missing = append(missing, se)
-				}
-				existingEntries = append(existingEntries, se)
-			}
-		}
-		if len(front)+len(missing) > 0 {
-			merged, err := mergeRepoEntries(existing, front, missing)
-			if err != nil {
-				logger.Error(err, "skipping gitops state reconcile; could not append to the list", "list", key)
-				continue
-			}
-			found.Data[key] = merged
-			updated = true
-		}
+		found.Data[key] = merged
+		updated = true
 	}
 	// The GitHub host key is the operator's alone: written from the
 	// declaration, and removed when the declaration names github.com. A
@@ -2932,6 +2886,97 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 	}
 
 	return r.syncGithubTokenMinterConfigMap(ctx, agent, found.Data[gitopsStateManagedReposKey], found.Data[gitopsStateContextReposKey], found.Data[gitopsStateProjectReposKey])
+}
+
+// mergeSeededRepoLists works out what reconcileGitopsStateConfigMap writes to
+// the repository lists: for each list the CR seeds (seed, the data of
+// buildGitopsStateConfigMap), the stored value with the declared repositories
+// it lacks added. It returns only the lists that change, and modifies nothing.
+// A list that cannot be parsed, on either side, is left as it is: the
+// ConfigMap is administrator-writable, and rewriting a value the operator
+// does not understand would lose it.
+func mergeSeededRepoLists(logger logr.Logger, agent *agentv1alpha1.PlatformAgent, seed, stored map[string]string, configMapName string) map[string]string {
+	changed := map[string]string{}
+	gitops := seededGitOpsEntry(agent)
+	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
+		seeded := seed[key]
+		if seeded == "" {
+			continue
+		}
+		existing := strings.TrimSpace(stored[key])
+		if existing == "" {
+			changed[key] = seeded
+			continue
+		}
+		specEntries, err := parseManagedRepoEntries(seeded)
+		if err != nil {
+			logger.Error(err, "skipping gitops state reconcile due to unparseable spec repository JSON", "list", key)
+			continue
+		}
+		existingEntries, err := parseManagedRepoEntries(existing)
+		if err != nil {
+			logger.Error(err, "skipping gitops state reconcile due to unparseable existing list in ConfigMap",
+				"configMap", configMapName, "list", key)
+			continue
+		}
+		// A GitOps repository the list lacks goes first rather than last. The
+		// entries carry no role, and the agent's token refresh mints for the
+		// first managed entry when no repository is named, so appending would
+		// leave whichever repository was first before -- the previous GitOps
+		// repository, typically -- the one the token is scoped to. An entry
+		// already in the list is never moved.
+		// Both lookups stand for sameManagedRepo(stored, declared) over every
+		// stored entry, which parses both sides: at 2,000 entries that took a
+		// reconcile from milliseconds to tens of seconds. An entry spelt
+		// exactly as seeded, which is every
+		// entry of a list the operator wrote, is found in exact. Any other is
+		// found by what it resolves to, in resolved, which is built at the
+		// first declared repository with no exact match.
+		exact := make(map[agentv1alpha1.ManagedRepoEntry]struct{}, len(existingEntries))
+		for _, ee := range existingEntries {
+			exact[agentv1alpha1.ManagedRepoEntry{Type: ee.Type, URL: ee.URL}] = struct{}{}
+		}
+		var resolved map[managedRepoIdentity]struct{}
+		var front, missing []agentv1alpha1.ManagedRepoEntry
+		for _, se := range specEntries {
+			_, present := exact[agentv1alpha1.ManagedRepoEntry{Type: se.Type, URL: se.URL}]
+			if !present {
+				if resolved == nil {
+					resolved = make(map[managedRepoIdentity]struct{}, len(existingEntries))
+					for _, ee := range existingEntries {
+						if id, ok := storedRepoIdentity(ee); ok {
+							resolved[id] = struct{}{}
+						}
+					}
+				}
+				if id, ok := seededRepoIdentity(se); ok {
+					_, present = resolved[id]
+				}
+			}
+			if !present {
+				if key == gitopsStateManagedReposKey && gitops != nil && sameManagedRepo(se, *gitops) {
+					front = append(front, se)
+				} else {
+					missing = append(missing, se)
+				}
+				// The added entry is a stored one to the declared repositories
+				// after it.
+				exact[agentv1alpha1.ManagedRepoEntry{Type: se.Type, URL: se.URL}] = struct{}{}
+				if id, ok := storedRepoIdentity(se); ok {
+					resolved[id] = struct{}{}
+				}
+			}
+		}
+		if len(front)+len(missing) > 0 {
+			merged, err := mergeRepoEntries(existing, front, missing)
+			if err != nil {
+				logger.Error(err, "skipping gitops state reconcile; could not append to the list", "list", key)
+				continue
+			}
+			changed[key] = merged
+		}
+	}
+	return changed
 }
 
 // twoGitOpsLogged holds the PlatformAgents, as namespace/name, for which
@@ -3081,20 +3126,43 @@ func sameManagedRepo(existing, seeded agentv1alpha1.ManagedRepoEntry) bool {
 	if existing.URL == seeded.URL {
 		return true
 	}
+	stored, ok := storedRepoIdentity(existing)
+	if !ok {
+		return false
+	}
+	declared, ok := seededRepoIdentity(seeded)
+	return ok && stored == declared
+}
+
+// managedRepoIdentity is what sameManagedRepo compares once the spellings
+// differ: the entry's type as written, the host the entry is resolved on, and
+// the host and path it resolves to there. A stored entry and a seeded one
+// name one repository when their identities are equal, so
+// mergeSeededRepoLists looks a declared repository up among the stored
+// entries without comparing it with each.
+type managedRepoIdentity struct {
+	entryType, resolvedOn, host, path string
+}
+
+// storedRepoIdentity is the identity of an entry as it is stored in a
+// repository list, and false for an entry the agent skips or the provider
+// cannot resolve: such an entry is the same repository as a seeded one only
+// when the two are spelt alike.
+func storedRepoIdentity(existing agentv1alpha1.ManagedRepoEntry) (managedRepoIdentity, bool) {
 	// repo_ref.py reads a host after a remote's first `@` where git and this
 	// parser read it after the last, so the agent skips an entry with two.
 	if strings.Count(existing.URL, "@") > 1 {
-		return false
+		return managedRepoIdentity{}, false
 	}
 	// The agent refuses a value over its bound before it reads the syntax;
 	// this parser's bound is MaxGitRepoURLLength, so userinfo can push an
 	// entry past the agent's and still resolve here.
 	if utf8.RuneCountInString(strings.TrimSpace(existing.URL)) > agentRepoRefMaxLength {
-		return false
+		return managedRepoIdentity{}, false
 	}
-	provider, err := agentv1alpha1.LookupGitProvider(seeded.Type)
+	provider, err := agentv1alpha1.LookupGitProvider(existing.Type)
 	if err != nil {
-		return false
+		return managedRepoIdentity{}, false
 	}
 	// The provider lifts every spelling of its host out of a schemeless path,
 	// dropping a `user@` before it; the agent lifts only the canonical one,
@@ -3102,42 +3170,57 @@ func sameManagedRepo(existing, seeded agentv1alpha1.ManagedRepoEntry) bool {
 	// mistyped) is one it skips, like any other host.
 	if url := strings.TrimLeft(strings.TrimSpace(existing.URL), "/"); !strings.Contains(url, "://") {
 		if first, _, _ := strings.Cut(url, "/"); strings.Contains(first, "@") && !strings.Contains(first, ":") {
-			return false
+			return managedRepoIdentity{}, false
 		}
-	}
-	host := provider.DefaultHost
-	if provider.SelfManaged {
-		seededParsed, err := provider.ParseRepoRef(seeded.URL)
-		if err != nil || seededParsed.Host == "" {
-			return false
-		}
-		host = seededParsed.Host
 	}
 	parsed, err := provider.ParseRepoRef(existing.URL)
 	if err != nil {
-		return false
+		return managedRepoIdentity{}, false
 	}
+	// The entry is resolved on the host it names, and is the seeded
+	// repository only where that is the host the seeded one is resolved on.
 	// A bare owner/name names no host. The agent reads it for GitHub only on
 	// github.com; on a GitHub Enterprise Server install it skips it.
-	if parsed.Host == "" && (provider.Name != agentv1alpha1.GitProviderGitHub || host != provider.DefaultHost) {
-		return false
+	host := parsed.Host
+	if host == "" {
+		if provider.Name != agentv1alpha1.GitProviderGitHub {
+			return managedRepoIdentity{}, false
+		}
+		host = provider.DefaultHost
 	}
-	if parsed.Host != "" && parsed.Host != host {
-		return false
-	}
-	existingRef, err := provider.Resolve(host, existing.URL, "")
+	ref, err := provider.Resolve(host, existing.URL, "")
 	if err != nil {
-		return false
-	}
-	seededRef, err := provider.Resolve(host, seeded.URL, "")
-	if err != nil {
-		return false
+		return managedRepoIdentity{}, false
 	}
 	// The path compares exactly. GitHub folds case, but the agent's readers of
 	// managed_repos do not: the `--repo` allowlists and the token scope match
 	// the spelling, so an entry in another case is not the declared one to
 	// them, and counting it present would refuse `--repo` spelt as declared.
-	return existingRef.Host == seededRef.Host && existingRef.Path == seededRef.Path
+	return managedRepoIdentity{entryType: existing.Type, resolvedOn: host, host: ref.Host, path: ref.Path}, true
+}
+
+// seededRepoIdentity is the identity of an entry the operator seeds from the
+// declaration: resolved on its provider's default host, or, for a provider
+// with self-managed instances, on the host the entry names. It is false for
+// an entry that does not resolve there.
+func seededRepoIdentity(seeded agentv1alpha1.ManagedRepoEntry) (managedRepoIdentity, bool) {
+	provider, err := agentv1alpha1.LookupGitProvider(seeded.Type)
+	if err != nil {
+		return managedRepoIdentity{}, false
+	}
+	host := provider.DefaultHost
+	if provider.SelfManaged {
+		parsed, err := provider.ParseRepoRef(seeded.URL)
+		if err != nil || parsed.Host == "" {
+			return managedRepoIdentity{}, false
+		}
+		host = parsed.Host
+	}
+	ref, err := provider.Resolve(host, seeded.URL, "")
+	if err != nil {
+		return managedRepoIdentity{}, false
+	}
+	return managedRepoIdentity{entryType: seeded.Type, resolvedOn: host, host: ref.Host, path: ref.Path}, true
 }
 
 func parseManagedKeysAnnotation(ann string) map[string]struct{} {
@@ -6034,53 +6117,47 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	noChatMsg := noChatPlatformMsg(agent)
 	// So does the sandbox pin: an old sandbox is a likely cause of the park.
 	sandboxPinnedMsg := shellSandboxImagePinnedMsg(agent)
-	if a2aGatewayConditionCurrent(agent, gatewayMsg) && busProvisionedConditionCurrent(agent, want) &&
-		profileSupervisorFormConditionCurrent(agent, a2a.profileSupervisorFormLatch, a2a.profileSupervisorFormHeldBy) &&
-		a2aVerifierConditionCurrent(agent, verifierNotReady, verifierKnown) &&
-		homeChannelUnsetConditionCurrent(agent, homeMsg) &&
-		noChatPlatformConditionCurrent(agent, noChatMsg) &&
-		shellSandboxImagePinnedConditionCurrent(agent, sandboxPinnedMsg) &&
-		a2aMCPIdentityConditionCurrent(agent, a2a.mcpNotRendered) &&
-		retiredConversionRefusedAbsent(agent) &&
-		busMigratingConditionCurrent(agent) && busMigrationStatusCurrent(agent, a2a) &&
-		a2aCalloutStalledConditionCurrent(agent, a2a.calloutStalled) &&
-		a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld) &&
-		a2aBusVersionConditionCurrent(agent, a2a.busVersion) &&
-		a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying) &&
-		a2aKeyRotatingConditionCurrent(agent, a2a.keyRotation) &&
-		a2aBusMetaConditionCurrent(agent, a2a.busMeta) &&
-		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
-		scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
-		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition) &&
-		tierPermissionsConditionCurrent(agent, a2a.tierPermissions) &&
-		builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
-		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
-		gatewayElectedConditionCurrent(agent, gatewayElectedImage(agent, a2a.gatewayElected)) {
+	// Shared across the cached check and the liveAgentSatisfies re-read so a
+	// condition cannot be checked in one and omitted from the other.
+	// BusMigration and BusReplicas are mutated in place on agent during
+	// reconcileA2A, so they compare against a2a.*Persisted on agent and
+	// against agent on live.
+	conditionsCurrent := func(a *agentv1alpha1.PlatformAgent, wantProvisioned bool, home, noChat, sandboxPinned string) bool {
+		return a2aGatewayConditionCurrent(a, gatewayMsg) && busProvisionedConditionCurrent(a, wantProvisioned) &&
+			profileSupervisorFormConditionCurrent(a, a2a.profileSupervisorFormLatch, a2a.profileSupervisorFormHeldBy) &&
+			a2aVerifierConditionCurrent(a, verifierNotReady, verifierKnown) &&
+			homeChannelUnsetConditionCurrent(a, home) &&
+			noChatPlatformConditionCurrent(a, noChat) &&
+			shellSandboxImagePinnedConditionCurrent(a, sandboxPinned) &&
+			a2aMCPIdentityConditionCurrent(a, a2a.mcpNotRendered) &&
+			retiredConversionRefusedAbsent(a) &&
+			busMigratingConditionCurrent(a) &&
+			a2aCalloutStalledConditionCurrent(a, a2a.calloutStalled) &&
+			a2aBusImageHeldConditionCurrent(a, a2a.busImageHeld) &&
+			a2aBusVersionConditionCurrent(a, a2a.busVersion) &&
+			a2aProvisionRetryingConditionCurrent(a, a2a.provisionRetrying) &&
+			a2aKeyRotatingConditionCurrent(a, a2a.keyRotation) &&
+			a2aBusMetaConditionCurrent(a, a2a.busMeta) &&
+			a2aIdentityMapAppliedConditionCurrent(a, a2a.calloutMap) &&
+			scopeResolvedConditionCurrent(a, a2a.scopeCondition) &&
+			scopeClustersListedConditionCurrent(a, a2a.scopeClustersCondition) &&
+			tierPermissionsConditionCurrent(a, a2a.tierPermissions) &&
+			builtinSchedulesConditionCurrent(a, a2a.builtinSchedulesCondition) &&
+			r.onboardingStatusCurrent(a, a2a.onboarding) &&
+			gatewayElectedConditionCurrent(a, gatewayElectedImage(a, a2a.gatewayElected))
+	}
+	if conditionsCurrent(agent, want, homeMsg, noChatMsg, sandboxPinnedMsg) &&
+		busMigrationStatusCurrent(agent, a2a) &&
+		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) {
 		return nil
 	}
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
-		wantLive := wantBusProvisioned(live, a2a)
-		return a2aGatewayConditionCurrent(live, gatewayMsg) && busProvisionedConditionCurrent(live, wantLive) &&
-			profileSupervisorFormConditionCurrent(live, a2a.profileSupervisorFormLatch, a2a.profileSupervisorFormHeldBy) &&
-			homeChannelUnsetConditionCurrent(live, homeChannelUnsetMessage(live, a2a.homeRecord)) &&
-			noChatPlatformConditionCurrent(live, noChatPlatformMsg(live)) &&
-			shellSandboxImagePinnedConditionCurrent(live, shellSandboxImagePinnedMsg(live)) &&
-			a2aMCPIdentityConditionCurrent(live, a2a.mcpNotRendered) &&
-			retiredConversionRefusedAbsent(live) &&
-			reflect.DeepEqual(live.Status.BusMigration, agent.Status.BusMigration) && busMigratingConditionCurrent(live) &&
-			a2aCalloutStalledConditionCurrent(live, a2a.calloutStalled) &&
-			a2aBusImageHeldConditionCurrent(live, a2a.busImageHeld) &&
-			a2aBusVersionConditionCurrent(live, a2a.busVersion) &&
-			a2aProvisionRetryingConditionCurrent(live, a2a.provisionRetrying) &&
-			a2aKeyRotatingConditionCurrent(live, a2a.keyRotation) &&
-			a2aBusMetaConditionCurrent(live, a2a.busMeta) &&
-			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
-			scopeResolvedConditionCurrent(live, a2a.scopeCondition) &&
-			scopeClustersListedConditionCurrent(live, a2a.scopeClustersCondition) &&
-			tierPermissionsConditionCurrent(live, a2a.tierPermissions) &&
-			builtinSchedulesConditionCurrent(live, a2a.builtinSchedulesCondition) &&
-			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas) &&
-			gatewayElectedConditionCurrent(live, gatewayElectedImage(live, a2a.gatewayElected))
+		return conditionsCurrent(live, wantBusProvisioned(live, a2a),
+			homeChannelUnsetMessage(live, a2a.homeRecord),
+			noChatPlatformMsg(live),
+			shellSandboxImagePinnedMsg(live)) &&
+			reflect.DeepEqual(live.Status.BusMigration, agent.Status.BusMigration) &&
+			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas)
 	}) {
 		return nil
 	}
@@ -6106,6 +6183,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
 	if err := r.Status().Update(ctx, agent); err != nil {
@@ -6114,6 +6192,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	r.noteProvisionRetrying(agent, retryingRose, a2a.provisionRetrying)
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
+	r.noteOnboardingEcho(agent, wroteOnboarding)
 	return nil
 }
 
@@ -6676,7 +6755,8 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
 	tierPermissionsUnchanged := tierPermissionsConditionCurrent(agent, a2a.tierPermissions)
-	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition)
+	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
+		r.onboardingStatusCurrent(agent, a2a.onboarding)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
 
@@ -6881,6 +6961,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setExternalModelEgressCondition(agent, externalEgressMsg, now)
@@ -6898,6 +6979,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	r.noteUsageStatusEcho(ctx, agent, newActiveInterfaces)
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
+	r.noteOnboardingEcho(agent, wroteOnboarding)
 	r.noteInferenceEcho(ctx, agent, wroteInference)
 	r.noteUniverseDomainEcho(ctx, agent, resolvedUniverseDomain, universeDomainSource)
 	r.noteObservedVersionEcho(ctx, agent, newObservedVersion)
@@ -7029,6 +7111,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.prunedUsageStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedBusReplicasStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedBusMigrationStatus.Delete(client.ObjectKeyFromObject(agent))
+	r.prunedOnboardingStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.singleServerBusWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedObservedVersion.Delete(client.ObjectKeyFromObject(agent))
 	r.driftDetectorNotHonouredRecorded.Delete(client.ObjectKeyFromObject(agent))
@@ -8569,9 +8652,11 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	// The built-in AgentSchedules (reconcileBuiltinSchedules), so an edit to
-	// one, or its deletion, is put back. Spec and deletion only: a schedule's
-	// status moves at every slot, and the PlatformAgent pass needn't follow
-	// it. Registered only when the CRD is installed and the role reads
+	// one, or its deletion, is put back. Spec and deletion, and for the
+	// onboarding canary alone its run-now and run status too
+	// (onboardingScheduleStatusChanged): status.onboarding follows that run.
+	// Any other schedule's status moves at every slot, and the PlatformAgent
+	// pass needn't follow it. Registered only when the CRD is installed and the role reads
 	// schedules: an operator image ahead of its CRD or ClusterRole would
 	// otherwise never sync the informer, and the manager would stop. Without
 	// it the renderer reads and writes no schedule (schedulesUnreadable).
@@ -8583,7 +8668,7 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			"denied", denied)
 	} else if mgr != nil && mgr.GetRESTMapper() != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(scheduleGVK.GroupKind(), scheduleGVK.Version); err == nil {
-			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, onboardingScheduleStatusChanged())))
 			// A migrated schedule (the Hermes cron import's, owned by no
 			// PlatformAgent) that stops firing must drop its job from the
 			// yield list at once, or the job runs nowhere until the next

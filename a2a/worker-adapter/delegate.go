@@ -25,6 +25,12 @@ const (
 	delegateHandoffWait    = 10 * time.Second
 	delegatePublishTimeout = 3 * time.Second
 	delegateConnDeadline   = delegateHandoffWait + delegatePublishTimeout + time.Second
+
+	// taskSocketSuffixBytes is the random part of a per-turn socket name, in
+	// bytes (twice as many hex characters).
+	taskSocketSuffixBytes = 8
+	delegateSocketLabel   = "delegate"
+	taskSocketNameSep     = "-"
 )
 
 // delegateAsk is one request handed from the listener to supervise, which
@@ -181,9 +187,17 @@ func delegatedTo(req lib.DelegateRequest) string {
 	return req.HandOffLine()
 }
 
-// taskSocketSuffixBytes is the random part of a reused pod's per-turn
-// delegate socket name, in bytes (twice as many hex characters).
-const taskSocketSuffixBytes = 8
+// taskRandomSocket is a fresh per-turn socket path: base's name with a random
+// hex suffix, in the same directory.
+func taskRandomSocket(base, label string) (string, error) {
+	suffix := make([]byte, taskSocketSuffixBytes)
+	if _, err := rand.Read(suffix); err != nil {
+		return "", fmt.Errorf("%s socket name: %w", label, err)
+	}
+	ext := filepath.Ext(base)
+	name := strings.TrimSuffix(filepath.Base(base), ext) + taskSocketNameSep + hex.EncodeToString(suffix) + ext
+	return filepath.Join(filepath.Dir(base), name), nil
+}
 
 // taskDelegateSocket is a fresh delegate socket path for one turn of a reused
 // pod: the configured socket's name with a random suffix, in the same
@@ -192,13 +206,7 @@ const taskSocketSuffixBytes = 8
 // reaching this turn, but not one running as the pod's user that lists the
 // directory.
 func taskDelegateSocket(base string) (string, error) {
-	suffix := make([]byte, taskSocketSuffixBytes)
-	if _, err := rand.Read(suffix); err != nil {
-		return "", fmt.Errorf("delegate socket name: %w", err)
-	}
-	ext := filepath.Ext(base)
-	name := strings.TrimSuffix(filepath.Base(base), ext) + "-" + hex.EncodeToString(suffix) + ext
-	return filepath.Join(filepath.Dir(base), name), nil
+	return taskRandomSocket(base, delegateSocketLabel)
 }
 
 // withDelegateSocketEnv is env with this turn's delegate socket added, for

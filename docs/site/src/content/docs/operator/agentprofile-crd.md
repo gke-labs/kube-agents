@@ -198,9 +198,11 @@ Once both hold, the Kubernetes API proxy (`kube-proxy`) admits the namespace on 
 
 Changing the set of profiles or their tiers restarts no replica: the proxy reloads the identity map in place (see below). A change to the gate itself, such as a rotated signing key or the gate turning on or off, restarts the proxy one replica at a time, which ends the watches and log follows open on the restarting replica.
 
-Once those are applied and the proxy has finished restarting, the operator points profile workers' `kubectl` at the proxy, and the worker pools restart once more. The namespace's NetworkPolicy then also lets pods reach the proxy's port. The proxy holds each request to the cluster named in the task's credential, under its read-only policy. `gcloud` still goes through the broker. While the proxy is restarting, or after a failed write in the namespace, existing pods, Job templates and the policy keep what they have. A `KubeProxyProfileRouteWaiting` event on the PlatformAgent says when the operator is waiting for the proxy. A pool or Job template first created in that window starts on the broker and changes when the route turns on.
+Once those are applied and the proxy has finished restarting, the operator points profile workers' `kubectl` at the proxy, and the worker pools restart once more. The namespace's NetworkPolicy then also lets pods reach the proxy's port. The proxy holds each request to the cluster named in the task's credential, under its read-only policy and its tier's permissions.
 
-Setting `A2A_PROFILE_KUBE_PROXY` on the operator (`operator.extraEnv` in the chart) to any value but `true` keeps workers' `kubectl` on the broker. Unset or empty leaves the route on. The policy still lets pods reach the proxy's port while the proxy admits profile workers, so a running task finishes. The proxy's own credential check remains the control.
+`gcloud` still goes through the broker. While the proxy is restarting, or after a failed write in the namespace, existing pods, Job templates and the policy keep what they have. A `KubeProxyProfileRouteWaiting` event on the PlatformAgent says when the operator is waiting for the proxy. A pool or Job template first created in that window starts on the broker and changes when the route turns on.
+
+Setting `A2A_PROFILE_KUBE_PROXY` on the operator (`operator.extraEnv` in the chart) to any value but `true` keeps workers' `kubectl` on the broker. A task whose tier sets `permissions` then has every `kubectl` refused (`caller.tier-permissions`). Unset or empty leaves the route on. The policy still lets pods reach the proxy's port while the proxy admits profile workers, so a running task finishes. The proxy's own credential check remains the control.
 
 The profile's ServiceAccounts live there too. While the namespace is missing, or doesn't carry the chart's markers, a profile renders no identity and withdraws its card, and `IdentityReady` says `ProfileNamespaceAbsent`.
 
@@ -214,9 +216,13 @@ If a server's reload can't be confirmed within three minutes, the operator resta
 
 It also waits for the credential proxy, and for `<agent>-kube-proxy` where it runs the task credential gate. Both check a worker's ServiceAccount against the profile identity map. Every replica of each, and of the broker's exec tier where it runs, reports the map it has loaded on its metrics port, and the operator reads it there. A newly bound profile is dispatched and its card published only once every replica reports the new map, so no replica still on the older one refuses its worker. A profile already serving keeps serving, through a tier change too.
 
-Binding or removing a profile, or changing its tiers, restarts neither proxy. Each replica reloads the map from a mounted Secret, usually within a minute, and its open requests carry on. The PlatformAgent's `ProxyProfileMapLoaded` condition names a replica still on the older map.
+Binding or removing a profile, or changing its tiers, restarts neither proxy. Each replica reloads the map from a mounted Secret, usually within a minute, and its open requests carry on. The PlatformAgent's [`ProxyProfileMapLoaded`](/operator/platformagent-crd/#status) condition names a replica still on the older map.
 
-If a replica still reports the older map three minutes after the change, the operator restarts that pod and records a `ProxyReplicaRestarted` Warning on the PlatformAgent. It restarts one pod at a time, only once the proxy has finished any roll and its other replicas have been Ready for 30 seconds. A request in flight on that pod fails, as on any restart. The credential broker runs one pod, so restarting it takes its routes down for that time, as a roll did.
+If a replica still reports the older map three minutes after the change, the operator restarts that pod through the Eviction API and records a `ProxyReplicaRestarted` Warning on the PlatformAgent. It restarts one pod at a time, only once the proxy has finished any roll and its other replicas have been Ready for 30 seconds. A request in flight on that pod fails, as on any restart. The credential broker runs one pod, so restarting it takes its routes down for that time, as a roll did.
+
+The proxy's PodDisruptionBudget applies to that eviction. While the budget refuses it, no `ProxyReplicaRestarted` Warning is recorded, the operator tries again at its next check, within 15 seconds, and `ProxyProfileMapLoaded`, when it names that replica, says why the eviction did not go through.
+
+A pod that no ReplicaSet of the proxy's Deployment controls is not restarted.
 
 Some proxies can't report the map: one on an older image, or one the operator can't reach on its metrics port. Such a proxy falls back to rolling on each change, as before, and the operator waits for its Deployment to roll onto the map instead.
 

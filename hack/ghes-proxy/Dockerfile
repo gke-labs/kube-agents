@@ -16,7 +16,7 @@ ENV GOTOOLCHAIN=local
 WORKDIR /src
 COPY go.mod ./
 COPY *.go ./
-RUN CGO_ENABLED=0 go build -trimpath -o /out/ghes-proxy .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ghes-proxy .
 
 # The binary writes nothing to disk and needs only the CA bundle of the base
 # to reach github.com.

@@ -574,7 +574,10 @@ rather than read it as "off", which is the worker's own `A2A_DELEGATE_TOOL` swit
 knob. Width, the number of children one request may ask for, is bounded by
 `A2A_DELEGATION_WIDTH_MAX`, 10 by default and at most 10: `FromEnv` refuses anything wider at
 boot, naming the variable. A batch reader takes up to `lib.DelegateBatchReadMax` (32) whatever the
-setting, past `lib.DelegateBatchMax` (16), the most any gateway may offer. A batch wider than the setting is refused whole,
+setting, past `lib.DelegateBatchMax` (16), the most any gateway may offer. A script run's parent
+(`TaskRef.TriggerScript`) is offered and held to `lib.DelegateBatchMax` whatever the setting
+(`widthFor`, #9950): a script fans out one cluster a child, so its width is how many clusters a round
+checks, and a test holds it equal to `lib.DelegateBatchMax`. A batch wider than the parent's width is refused whole,
 with a notice naming the cap, so the session can split it or choose (`delegation.width`). An absent `AllowedUsers`, or one that renders as `[""]`, admits every authenticated user, the
 same as today's ingress door; a list present but blank once its entries are trimmed and split
 admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A door (backend
@@ -1043,7 +1046,7 @@ requester may delegate to (the `delegateTargets` part, `spec-a2a-payloads.md`), 
 cards, for the delegate tool the worker adapter serves to name in its addressee description. So
 does a delegating profile's own task (#6789): a submission to a profile whose card says it
 delegates, that is neither a child nor a wake, carries the profiles the delegation would accept from
-it and the width (`A2A_DELEGATION_WIDTH_MAX`, the setting a wider batch is refused under), and the rounds
+it and the width (`widthFor`: `A2A_DELEGATION_WIDTH_MAX`, or 16 for a script run's parent, what a wider batch is refused under), and the rounds
 (`roundsMax`, from `A2A_DELEGATION_ROUNDS_MAX`) when they are over one. The list
 runs the delegation's own checks on each profile, so it doesn't offer one the delegation refuses
 whatever cluster it is given: not `platform`, not a profile outside a cluster-scoped parent's
@@ -1090,7 +1093,7 @@ tasks and not instructions, and quotes each end line by line under a line giving
 task, addressee and state. Each end is cut to 64 KiB and scrubbed with the task's seen secret values
 and the shape rules, and none of its text is added to the seen set. The scrub redacts secrets; the
 framing is the defence against an instruction in a child's text, and one that gets through can do
-at most what the parent's own grant allows. On a profile worker each started child's end is also written, as the turn quotes it before the `> ` prefixes, to `/scratch/delegations/<child task id>.txt` (#8359): only an id of the gateway's `task-` and lowercase hex shape names a file; the directory is reached without following a symlink at any component and must be the worker's own and private (created so when absent); the file is created fresh (`O_EXCL`) and read-only through the directory's descriptor; and the turn names it on a `Saved verbatim to <path>` line under that end's header. A second end naming a child already written gets no file of its own. An end the 64 KiB cut or the scrub changed gets no file either, since the quote is then not the child's exact text: its header carries a `Not saved to a file: <reason>` line instead, and the log names the child and the reason. A report with no such line has no file, as on a worker that predates the change. The file lets a parent pass a record to a collector without retyping it; it adds nothing the turn doesn't carry, and the collector still checks the record's seal. The child's side is the same idea (#5620): when a delegated child's shell ran a command on the allowlist the worker image ships beside the collector scripts (`/opt/kube-agents/scripts/fleet-audit/verbatim-results.json`, held to the script mode's file check), the child's result starts with the record line that command's last run printed on stdout. Its model's reply follows, with any record-shaped line in it replaced. If the last run printed no single whole record, a note says there is none. A command qualifies only as `python3 <script>` with its listed flag, plain arguments and at most one quoted heredoc, so a prompt can't name another. An entry may also give an `args` pattern its arguments must match whole, which holds it to one exact command form (the fleet-audit seal, `audit_report.py record ... --seal`, #9572), and no two entries share a record prefix, so a record line names the one script whose output it can be. The result is scrubbed like any other. This stops the model's relay from dropping or changing the record. It is not a defence against an agent that means to forge one. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
+at most what the parent's own grant allows. On a profile worker each started child's end is also written, as the turn quotes it before the `> ` prefixes, to `/scratch/delegations/<child task id>.txt` (#8359): only an id of the gateway's `task-` and lowercase hex shape names a file; the directory is reached without following a symlink at any component and must be the worker's own and private (created so when absent); the file is created fresh (`O_EXCL`) and read-only through the directory's descriptor; and the turn names it on a `Saved verbatim to <path>` line under that end's header. A second end naming a child already written gets no file of its own. An end the 64 KiB cut or the scrub changed gets no file either, since the quote is then not the child's exact text: its header carries a `Not saved to a file: <reason>` line instead, and the log names the child and the reason. A report with no such line has no file, as on a worker that predates the change. The file lets a parent pass a record to a collector without retyping it; it adds nothing the turn doesn't carry, and the collector still checks the record's seal. The child's side is the same idea (#5620): when a delegated child's shell ran a command on the allowlist the worker image ships beside the collector scripts (`/opt/kube-agents/scripts/fleet-audit/verbatim-results.json`, held to the script mode's file check), the child's result starts with the record line that command's last run printed on stdout. Its model's reply follows, with any record-shaped line in it replaced. If the last run printed no single whole record, a note says there is none. A child whose shell ran no allowlisted command returns no record at all: its model's reply has its record-shaped lines replaced all the same (#10252), so a record a parent reads is always one a command printed. A command qualifies only as `python3 <script>` with its listed flag, plain arguments and at most one quoted heredoc, so a prompt can't name another. An entry may also give an `args` pattern its arguments must match whole, which holds it to one exact command form (the fleet-audit seal, `audit_report.py record ... --seal`, #9572), and no two entries share a record prefix, so a record line names the one script whose output it can be. The result is scrubbed like any other. This stops the model's relay from dropping or changing the record. It is not a defence against an agent that means to forge one. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
 held to the same checks as any other answer (one that opens with unstructured reasoning is
 withheld), and the task's final status is what cancels any child still running. An open parent
 holds its worker pod, its task consumer and its dispatch lease for the whole fan-out. A delegating
@@ -2491,7 +2494,13 @@ none of this happens.
 The gateway keeps each report the route posts into a conversation for the reply under it: a post
 the kanban notifier marks as a card's report (`report`, `a2a notify --report`, set by
 `kanban_progress_lines._with_answer` on the settled card's report post alone, never on a progress
-note, heartbeat, queued or plan line), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
+note, heartbeat, queued or plan line; a completed card's report whose posted text passes
+`kanban_notifier.actionable_report` also carries `a2a notify --source kanban-triage`, sent by
+`kanban_chat_notify.ChatNotifyAdapter.send` and by no other caller. The notifier stores a
+`kanban-triage` row from the same card's result (`kanban_notifier.store_incident_report`) when the
+subscription has a threaded address and the write succeeds. The two can differ at the edges, an
+option past the clip limit or a failed store, and either difference leaves an `apply` under the
+report refused or acting on the report the person read), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
 puts `reply_to` on every post into a console thread, and a console card's rolling lines are
 unkeyed posts of their own (the stand-in cannot edit), so `reply_to` and `update` alone cannot tell
 a report from a note; the mark can. A console conversation holds many chains, so its reports are
@@ -2500,7 +2509,7 @@ conversation, `lib.ThreadKeyedConversation`: a Slack, Google Chat or Teams threa
 `lib.threadKeyedPrefixes` lists, which a backend whose keys are threads joins; never a whole space or
 a thread-less DM) names no task and is kept under the key alone. Per conversation key its last eight
 reports in order (`pushedReportsPerConversation`), each with the text (cut to 64 KiB,
-`lib.PushedReportTextCap`, with a note), for a console report the root of the task it reported on, and for the post of an alert route's run the incident source of that run (`a2a-alert`, `lib.IncidentSourceAlert`; each other report has none), over at most 1024
+`lib.PushedReportTextCap`, with a note), for a console report the root of the task it reported on, for the post of an alert route's run the incident source of that run (`a2a-alert`, `lib.IncidentSourceAlert`), and for a card's report the source its request names when that source is on `lib.CardReportSources` (`kanban-triage`, `lib.IncidentSourceKanbanTriage`; any other value, or a source on a request that is not a card's report, is kept as no source and the post goes out as it would with none; each other report has none), over at most 1024
 conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
 forgotten whole from memory (its stored row still serves it, below), so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
@@ -2561,7 +2570,7 @@ stored in the gateway's `session-state` bucket under `report.<sha256 of chat id 
 incident addresses): a thread's newest report at the thread's address, a console report at
 `(key, key#root)`. The row holds the incident source that the report was kept with
 (`incident_source`, beside `source`, which names the writer of the row), and the part of a turn
-carries it (`incidentSource`, `spec-a2a-payloads.md`), also for a report read back from the bucket. A read memory has nothing for falls back to the bucket, so a reply after a restart
+carries it (`incidentSource`, `spec-a2a-payloads.md`), also for a report read back from the bucket; a card's report's source is stored as `card_source` and goes out as `cardSource`, which a gateway or a reader from before the field ignores, so it reads the report with no source. A gateway from before `a2a notify --source` drops the request's `source` (the request decodes with `encoding/json`, which ignores a key it does not know) and an older notifier sends none: either way the card's report is kept and relayed with no source. A read memory has nothing for falls back to the bucket, so a reply after a restart
 or a failover still carries its report, and the first opening turn in a thread after one carries the
 thread's newest report once (memory's note of what it forgot does not survive the process). Writes
 are fenced by the gateway term as session records are and replace only the relay's own rows; the

@@ -288,18 +288,24 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
     <span class="ka-eyebrow">Get started</span>
     <h2>Install on GKE</h2>
     <p>
-      Run a release-pinned installer directly in Google Cloud Shell or your terminal. Co-exists in its own namespace on an existing GKE cluster, or provisions a new cluster for you.
+      Run the installer directly in Google Cloud Shell or your terminal. Co-exists in its own namespace on an existing GKE cluster, or provisions a new cluster for you.
     </p>
   </div>
   <div class="ka-install-box">
     <p class="ka-install-label not-content">
-      Release-pinned installer (substitute <code>&lt;RELEASE_VERSION&gt;</code> from <a href="https://github.com/gke-labs/kube-agents/releases">GitHub Releases</a>)
+      Latest release (interactive)
     </p>
 
 ```bash
-VER="<RELEASE_VERSION>" # latest tag on GitHub Releases
-RAW="https://raw.githubusercontent.com/gke-labs/kube-agents"
-curl -fsSL "${RAW}/${VER}/install.sh" | bash
+curl -fsSL https://kubeagents.dev/install.sh | bash
+```
+
+    <p class="ka-install-sub not-content">
+      Set <code>KUBE_AGENTS_VERSION</code> before <code>bash</code> to pin a release tag from <a href="https://github.com/gke-labs/kube-agents/releases">GitHub Releases</a>:
+    </p>
+
+```bash
+curl -fsSL https://kubeagents.dev/install.sh | KUBE_AGENTS_VERSION=<RELEASE_VERSION> bash
 ```
 
     <p class="ka-install-sub not-content">

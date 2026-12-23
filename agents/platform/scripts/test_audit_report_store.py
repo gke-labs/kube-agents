@@ -1556,6 +1556,224 @@ class ReportRecordTests(DeclaredRecordTests):
             self.assertTrue((self.root / kind.dir / "compliance-audit" / "acme" / "gitops" / f"{self.RUN}.json").exists())
         self.assertEqual([], self.call("GET", "/v1/audit-reports").json())
 
+class SeedSupersededTests(StoreTestCase):
+    """A stream's seed is refused once one of its scheduled runs completed (#10820)."""
+
+    KINDS = ((store.STATE_RECORD, store.STATE_PREFIX), (store.REPORT_RECORD, store.REPORT_RECORD_PREFIX))
+    OTHER = "/v1/audit-reports/drift-audit/acme%2Fgitops"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.store_dir = self.root / "compliance-audit" / "acme" / "gitops"
+        self.mark = self.store_dir / store.HAD_BUILTIN_RUN_NAME
+
+    @staticmethod
+    def stamp(i: int) -> str:
+        return f"20261101T01{i // 60:02d}{i % 60:02d}.000001Z"
+
+    def put_record(self, prefix: str, run: str, stream: str = STREAM):
+        return self.call("PUT", f"{stream}/runs/{prefix}{run}", json.dumps({"run_id": run}).encode())
+
+    def publish(self, i: int, task: str | None, stream: str = STREAM, audit: str = "compliance-audit"):
+        """A ring entry and latest, stamped as the broker stamps task's run (None: the shell's)."""
+        writer = f"builtin-schedule:{audit}:{task}" if task else store.REPORT_WRITER_SHELL
+        body = json.dumps({"finished_at": self.stamp(i)}).encode()
+        self.assertEqual(204, self.call("PUT", f"{stream}/runs/{self.stamp(i)}", body, writer=writer).status_code)
+        self.assertEqual(204, self.call("PUT", f"{stream}/latest", body).status_code)
+
+    def complete(self, i: int, task: str, record_first: bool = True, prefix: str = store.STATE_PREFIX) -> None:
+        if record_first:
+            self.assertEqual(204, self.put_record(prefix, task).status_code)
+            self.publish(i, task)
+        else:
+            self.publish(i, task)
+            self.assertEqual(204, self.put_record(prefix, task).status_code)
+
+    def seed_get(self, prefix: str, stream: str = STREAM):
+        return self.call("GET", f"{stream}/runs/{prefix}{store.SEED_RUN}")
+
+    def assert_seed_served(self, stream: str = STREAM) -> None:
+        for _, prefix in self.KINDS:
+            with self.subTest(seed=prefix):
+                got = self.seed_get(prefix, stream)
+                self.assertEqual(200, got.status_code, got.text)
+                self.assertEqual(store.SEED_RUN, got.json()["run_id"])
+
+    def assert_seed_refused(self, stream: str = STREAM) -> None:
+        for _, prefix in self.KINDS:
+            with self.subTest(seed=prefix):
+                got = self.seed_get(prefix, stream)
+                self.assertEqual(409, got.status_code, got.text)
+                self.assertEqual({"error": store.SEED_SUPERSEDED}, got.json())
+
+    def seed_both(self, stream: str = STREAM) -> None:
+        for _, prefix in self.KINDS:
+            self.assertEqual(204, self.put_record(prefix, store.SEED_RUN, stream).status_code)
+
+    def fresh(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_a_seed_is_served_while_no_run_completed(self) -> None:
+        self.seed_both()
+        self.assert_seed_served()
+        self.assertFalse(self.mark.exists())
+
+    def test_a_completed_run_retires_both_seeds_in_either_order_with_either_record(self) -> None:
+        for record_first in (True, False):
+            for _, prefix in self.KINDS:
+                with self.subTest(record_first=record_first, record=prefix):
+                    self.fresh()
+                    self.seed_both()
+                    self.complete(1, "task-1", record_first, prefix)
+                    self.assertTrue(self.mark.is_file())
+                    self.assert_seed_refused()
+
+    def test_the_seed_is_refused_even_when_none_is_stored(self) -> None:
+        # So a completed stream never reads as a first run either.
+        self.complete(1, "task-1")
+        self.assert_seed_refused()
+
+    def test_a_run_that_published_and_saved_nothing_leaves_the_seed(self) -> None:
+        self.seed_both()
+        self.publish(1, "task-1")
+        self.assert_seed_served()
+        # The next run completes: from then the seed is refused.
+        self.complete(2, "task-2", record_first=False)
+        self.assert_seed_refused()
+
+    def test_a_run_that_saved_and_never_published_leaves_the_seed(self) -> None:
+        # Its record and no ring entry (it died before publishing): the next run still reads the seed.
+        self.seed_both()
+        self.assertEqual(204, self.put_record(store.STATE_PREFIX, "task-1").status_code)
+        self.assert_seed_served()
+        self.assertFalse(self.mark.exists())
+        self.complete(2, "task-2")
+        self.assert_seed_refused()
+
+    def test_a_seed_and_shell_runs_complete_nothing(self) -> None:
+        self.seed_both()
+        self.seed_both()  # the same bytes again: a retry
+        self.publish(1, None)
+        self.assert_seed_served()
+
+    def test_a_record_beside_a_shell_entry_of_its_name_completes_nothing(self) -> None:
+        self.seed_both()
+        self.assertEqual(204, self.put_record(store.STATE_PREFIX, "task-1").status_code)
+        self.publish(1, None)
+        self.assert_seed_served()
+
+    def test_an_entry_and_a_record_of_different_runs_complete_nothing(self) -> None:
+        self.seed_both()
+        self.publish(1, "task-1")
+        self.assertEqual(204, self.put_record(store.STATE_PREFIX, "task-2").status_code)
+        self.assert_seed_served()
+
+    def test_a_declared_intent_record_completes_nothing(self) -> None:
+        self.seed_both()
+        self.publish(1, "task-1")
+        self.assertEqual(204, self.put_record(store.DECLARED_PREFIX, "task-1").status_code)
+        self.assert_seed_served()
+
+    def test_another_streams_run_retires_no_seed(self) -> None:
+        self.seed_both()
+        self.seed_both(self.OTHER)
+        self.assertEqual(204, self.put_record(store.STATE_PREFIX, "task-1", self.OTHER).status_code)
+        self.publish(1, "task-1", self.OTHER, audit="drift-audit")
+        self.assert_seed_served()
+        self.assert_seed_refused(self.OTHER)
+
+    def test_rewriting_the_ring_and_latest_brings_no_seed_back(self) -> None:
+        self.seed_both()
+        self.complete(1, "task-1")
+        # The shell overwrites the run's entry, pushes the ring past its bound and drops latest.
+        self.assertEqual(204, self.call("PUT", f"{STREAM}/runs/{self.stamp(1)}", b'{"finished_at": "x"}').status_code)
+        for i in range(2, store.REPORT_HISTORY + 4):
+            self.publish(i, None)
+        self.assertEqual(204, self.call("DELETE", f"{STREAM}/latest").status_code)
+        self.assertTrue(self.mark.is_file())
+        self.assert_seed_refused()
+
+    def test_the_ring_and_record_prunes_leave_the_mark(self) -> None:
+        self.complete(1, "task-1")
+        for i in range(2, store.REPORT_HISTORY + 6):
+            self.publish(i, f"task-{i}")
+            for _, prefix in self.KINDS:
+                self.assertEqual(204, self.put_record(prefix, f"task-x{i}").status_code)
+        self.assertTrue(self.mark.is_file())
+        self.assertFalse((self.store_dir / "runs" / f"{self.stamp(1)}.json").exists(), "the ring prune ran")
+        self.assert_seed_refused()
+
+    def test_a_stream_with_history_from_before_is_marked_on_its_first_seed_read(self) -> None:
+        # A completed run with no mark (a listener from before #10820 took it):
+        # the first seed read finds the pair and leaves the mark.
+        self.seed_both()
+        self.complete(1, "task-1")
+        self.mark.unlink()
+        self.assert_seed_refused()
+        self.assertTrue(self.mark.is_file())
+
+    def test_the_first_read_never_marks_from_a_seed_or_a_shell_entry(self) -> None:
+        self.seed_both()
+        self.publish(1, None)
+        self.assertEqual(204, self.put_record(store.STATE_PREFIX, "task-1").status_code)
+        self.assert_seed_served()
+        self.assertFalse(self.mark.exists())
+
+    def test_a_retried_record_write_marks(self) -> None:
+        # The write landed and the mark did not (a crash between): its retry marks.
+        self.complete(1, "task-1", record_first=False)
+        self.mark.unlink()
+        self.assertEqual(204, self.put_record(store.STATE_PREFIX, "task-1").status_code)
+        self.assertTrue(self.mark.is_file())
+
+    def test_the_mark_is_written_whole_and_no_route_reaches_it(self) -> None:
+        self.complete(1, "task-1")
+        self.assertEqual(b"", self.mark.read_bytes())
+        self.assertEqual([], [p.name for p in self.store_dir.iterdir() if p.name.endswith(".tmp")])
+        for method in ("GET", "PUT", "DELETE"):
+            for path in (f"{STREAM}/{store.HAD_BUILTIN_RUN_NAME}", f"{STREAM}/runs/{store.HAD_BUILTIN_RUN_NAME}"):
+                with self.subTest(method=method, path=path):
+                    self.assertIn(self.call(method, path, b"{}").status_code, (400, 404, 405))
+        self.assertTrue(self.mark.is_file())
+        # The stream list reads it as no stream and no run.
+        self.assertEqual(["compliance-audit"], [row["audit_id"] for row in self.call("GET", "/v1/audit-reports").json()])
+
+    def test_anything_at_the_marks_name_fails_closed(self) -> None:
+        self.seed_both()
+        self.publish(1, "task-1")
+        self.mark.symlink_to(self.store_dir / "latest.json")
+        self.assert_seed_refused()
+
+    def test_a_symlinked_store_directory_serves_no_seed(self) -> None:
+        self.seed_both()
+        self.store_dir.parent.mkdir(parents=True)
+        real = self.tmp / "elsewhere"
+        real.mkdir()
+        self.store_dir.symlink_to(real)
+        for _, prefix in self.KINDS:
+            with self.subTest(seed=prefix):
+                self.assertNotEqual(200, self.seed_get(prefix).status_code)
+
+    def test_moving_the_store_directory_aside_serves_the_seed(self) -> None:
+        # What the project review's bench fixture does before it seeds: the mark goes with the directory.
+        self.seed_both()
+        self.complete(1, "task-1")
+        self.assert_seed_refused()
+        self.store_dir.rename(self.tmp / "aside")
+        self.assert_seed_served()
+
+    def test_removing_the_mark_after_a_rewritten_ring_lets_one_run_read_the_seed(self) -> None:
+        # The operator's recovery: the mark alone, never the seed or a record.
+        self.seed_both()
+        self.complete(1, "task-1")
+        self.assertEqual(204, self.call("PUT", f"{STREAM}/runs/{self.stamp(1)}", b'{"finished_at": "x"}').status_code)
+        self.assertEqual(204, self.call("DELETE", f"{STREAM}/latest").status_code)
+        self.mark.unlink()
+        self.assert_seed_served()
+        self.complete(2, "task-2")
+        self.assert_seed_refused()
+
+
 class RunStartTests(StoreTestCase):
     """The run-start record (#6812): `runs/started-<run>` on the run routes alone, kept beside the ring."""
 

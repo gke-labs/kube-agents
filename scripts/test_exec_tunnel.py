@@ -29,6 +29,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import exec_tunnel  # noqa: E402
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 # Big enough that the relay's pipe writes come back short, which is finding 2
 # in exec_tunnel's docstring. 1.9MB is the size that actually truncated the
 # dashboard's entrypoint.
@@ -123,7 +125,7 @@ class ExecTunnelTest(unittest.TestCase):
 
         cls.upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
         cls.upstream_port = cls.upstream.server_address[1]
-        threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=cls.upstream.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     @classmethod
     def tearDownClass(cls):

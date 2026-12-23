@@ -49,15 +49,17 @@ spec:
                 ScheduleRunnersSpec names who, beside the operator, may run a creator's
                 AgentSchedule now, stamp a creator on create, or change a creator's
                 schedule's spec with its creator unchanged, in this namespace (#9233): the
-                A2A gateway of the namespace's active PlatformAgent (the oldest), the
-                schedule tool's writer, which acts for a person whose credential it verified.
+                A2A gateway of the cluster's active PlatformAgent (the oldest), when it is
+                in this namespace, the schedule tool's writer, which acts for a person whose
+                credential it verified.
               properties:
                 usernames:
                   description: |-
                     Usernames are A2A gateway ServiceAccount usernames as the API server
                     reports them, system:serviceaccount:<namespace>:<agent>-a2a-gateway: the
-                    active (oldest) PlatformAgent's here, while its A2A gateway Deployment and
-                    ServiceAccount are the agent's own and it isn't being deleted, else none.
+                    cluster's active (oldest) PlatformAgent's, when it is here, while its A2A
+                    gateway Deployment and ServiceAccount are the agent's own and it isn't
+                    being deleted, else none.
                     The operator writes them; nothing else writes this object (no aggregated
                     role grants it).
                   items:

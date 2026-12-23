@@ -60,7 +60,8 @@ func (r *PlatformAgentReconciler) migrateRetiredMode(ctx context.Context, agent 
 		// The patch goes through the validating webhook, which validates the
 		// whole object. It sets only what the defaulter sets, so the webhook
 		// takes it as an unchanged spec and admits it when every refusal is on
-		// an entry the render leaves out (RenderLeavesOut). A stored object it
+		// an entry the render leaves out (RenderLeavesOut) or is the one for
+		// another PlatformAgent in the cluster. A stored object it
 		// refuses otherwise stays as it is and reconciles as it stands (the
 		// controller warns about such an object elsewhere); the migration is
 		// not a reason to stop rendering it.

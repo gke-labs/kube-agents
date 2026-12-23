@@ -5,7 +5,7 @@
 # whether a project is inside it; the gateway refuses such a target until something it can
 # trust has resolved the membership. This program is that resolver. The operator starts it
 # as a Job (every 15 minutes, when the membership fields change, and at creation),
-# from the agent image, with a ServiceAccount whose one Kubernetes
+# from the broker image, with a ServiceAccount whose one Kubernetes
 # grant is `get` and `patch` on the `<name>-resolved-scope` ConfigMap. Nothing an agent turn
 # runs can write that ConfigMap.
 #
@@ -14,7 +14,7 @@
 #     the gateway can tell a document resolved for an older declaration;
 #   • runs the reconcile's own lookups (cluster_agent_reconcile.py) through the credential
 #     broker as the `scope` caller, with `broker_run` as the reconcile's COMMAND_RUNNER:
-#     the agent image has no gcloud, and the broker admits this caller exactly the five
+#     the Job holds no Google credential, and the broker admits this caller exactly the five
 #     argv shapes those lookups send;
 #   • probes each member with `container clusters list`, so a project the broker's
 #     identity cannot read is reported as such rather than admitted, and probes the

@@ -9,7 +9,7 @@
 // It loads nothing on its own: no AGENTS.md, .agents/ config, skills or MCP
 // discovery from the workspace or HOME. Everything the turn sees comes from
 // its flags (the persona, read from a directory the harness can't write)
-// and its Envelope (the tool policy and MCP servers).
+// and its Envelope (the tool policy, MCP servers, and remote tools).
 package main
 
 import (
@@ -132,7 +132,7 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 	if err != nil {
 		return fmt.Errorf("workspace: %w", err)
 	}
-	builtins, permOpts, plugins, err := policySetup(env.Policy, env.MCP, workdir)
+	builtins, permOpts, plugins, err := policySetup(env.Policy, env.MCP, workdir, env.RemoteTools...)
 	if err != nil {
 		return fmt.Errorf("tool policy: %w", err)
 	}
@@ -168,6 +168,10 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 		return fmt.Errorf("mcp: %w", err)
 	}
 	defer closeMCP()
+	remotesets, err := buildRemoteTools(env.RemoteTools, env.RemoteToolSocket)
+	if err != nil {
+		return fmt.Errorf("remote tools: %w", err)
+	}
 
 	sessions, session, seeded, err := seedSession(ctx, env)
 	if err != nil {
@@ -180,12 +184,16 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 	}
 	compactor := newHistoryCompactor(historyBytes, o.compactOverBytes)
 
+	toolsets := make([]adktool.Toolset, 0, len(skillsets)+len(mcpsets)+len(remotesets))
+	toolsets = append(toolsets, skillsets...)
+	toolsets = append(toolsets, mcpsets...)
+	toolsets = append(toolsets, remotesets...)
 	opts := []agent.Option{
 		agent.WithMode(agent.ModeAutonomous),
 		agent.WithCompactor(compactor),
 		agent.WithGate(gate),
 		agent.WithTools(reg.Tools),
-		agent.WithToolsets(append(append([]adktool.Toolset{}, skillsets...), mcpsets...)),
+		agent.WithToolsets(toolsets),
 		agent.WithPlugins(plugins...),
 		agent.WithSessionService(sessions),
 		agent.WithSession(userID, session),

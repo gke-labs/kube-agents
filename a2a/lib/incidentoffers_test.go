@@ -1,0 +1,150 @@
+package lib
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// actionableReportsPath is the table of reports kanban_notifier.actionable_report
+// and its copies are all tested on.
+var actionableReportsPath = filepath.Join("..", "..", "agents", "platform", "plugins", "incident_context", "testdata", "actionable_reports.json")
+
+// The Python files holding the other copies of the apply sources, and the
+// notifier's source.
+var (
+	sessionKVServerPath = filepath.Join("..", "..", "agents", "platform", "scripts", "session_kv_server.py")
+	incidentContextPath = filepath.Join("..", "..", "agents", "platform", "plugins", "incident_context", "__init__.py")
+	kanbanNotifierPath  = filepath.Join("..", "..", "deploy", "docker", "patches", "kanban_notifier.py")
+)
+
+func TestActionableReport(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(actionableReportsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table struct {
+		Cases []struct {
+			Name       string `json:"name"`
+			Report     string `json:"report"`
+			Actionable bool   `json:"actionable"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &table); err != nil {
+		t.Fatal(err)
+	}
+	if len(table.Cases) == 0 {
+		t.Fatalf("%s: no cases; the reader is not reading it", actionableReportsPath)
+	}
+	for _, c := range table.Cases {
+		if got := ActionableReport(c.Report); got != c.Actionable {
+			t.Errorf("%s: ActionableReport = %v, want %v", c.Name, got, c.Actionable)
+		}
+	}
+}
+
+// pySourceSet reads `<name> = frozenset({"a", "b"})` from a Python file.
+func pySourceSet(t *testing.T, path, name string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + ` = frozenset\(\{([^}]*)\}\)$`).FindSubmatch(raw)
+	if line == nil {
+		t.Fatalf("%s: no `%s = frozenset({...})` line; update this reader", path, name)
+	}
+	var out []string
+	for _, m := range regexp.MustCompile(`"([a-z0-9-]+)"`).FindAllSubmatch(line[1], -1) {
+		out = append(out, string(m[1]))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestIncidentApplySourcesMatchThePythonCopies(t *testing.T) {
+	t.Parallel()
+	want := IncidentApplySources()
+	sort.Strings(want)
+	for path, name := range map[string]string{
+		sessionKVServerPath: "INCIDENT_APPLY_SOURCES",
+		incidentContextPath: "APPLY_SOURCES",
+	} {
+		if got := pySourceSet(t, path, name); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s %s = %v, want %v (IncidentApplySources)", path, name, got, want)
+		}
+	}
+}
+
+func TestTheKanbanTriageSourceIsTheNotifiers(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(kanbanNotifierPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `INCIDENT_SOURCE = "`+IncidentSourceKanbanTriage+`"`) {
+		t.Fatalf("%s does not name its rows %q", kanbanNotifierPath, IncidentSourceKanbanTriage)
+	}
+}
+
+func TestTheNothingToApplyLineMatchesTheHook(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(incidentContextPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^NOTHING_TO_APPLY = "([^"]*)"$`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatalf("%s: no `NOTHING_TO_APPLY = \"...\"` line; update this reader", incidentContextPath)
+	}
+	if string(m[1]) != IncidentReportNothingToApply {
+		t.Errorf("incident_context.NOTHING_TO_APPLY = %q, want %q", m[1], IncidentReportNothingToApply)
+	}
+}
+
+func TestIncidentOffersFix(t *testing.T) {
+	t.Parallel()
+	const offers = "## What to do\n- **Option A (Raise the limit):** edit it.\n"
+	const none = "## What to do\n- Wait for the rollout.\n"
+	cases := []struct {
+		source, report string
+		want           bool
+	}{
+		{IncidentSourceKanbanTriage, offers, true},
+		{IncidentSourceKanbanTriage, none, false},
+		{"", offers, false},
+		{IncidentSourceSchedule, offers, false},
+		{IncidentSourceAlert, offers, false},
+		{ScheduleDeliveryThreadSource, offers, false},
+	}
+	for _, c := range cases {
+		if got := IncidentOffersFix(c.source, c.report); got != c.want {
+			t.Errorf("IncidentOffersFix(%q, %q) = %v, want %v", c.source, c.report, got, c.want)
+		}
+	}
+}
+
+func TestIncidentApplyRefusedReplyCarriesTheUsersWordsAlone(t *testing.T) {
+	t.Parallel()
+	got := IncidentApplyRefusedReply("apply")
+	if want := IncidentReportNothingToApply + "\n\n" + ReportFrameUser + "apply"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// The line tells the agent what to do with the apply: act on no earlier
+// report, and say there is nothing to apply.
+func TestTheNothingToApplyLineIsADirective(t *testing.T) {
+	t.Parallel()
+	for _, want := range []string{"nothing to apply", "Do not act on any earlier report", "tell the user there is nothing to apply"} {
+		if !strings.Contains(IncidentReportNothingToApply, want) {
+			t.Errorf("IncidentReportNothingToApply = %q, lacks %q", IncidentReportNothingToApply, want)
+		}
+	}
+}

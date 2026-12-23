@@ -30,7 +30,8 @@ type InboundMessage struct {
 	Kind string
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
-	// ConsolePerson is the subject of the ingress login token a console
+	// ConsolePerson is the issuer and subject (consolePersonID) of the
+	// ingress login token a console
 	// frame carried, as the gateway verified it (#9208); empty when the frame
 	// carried none or the gateway checks none. AuthorID is then
 	// consolePersonPrefix plus it, so the turn's requester is that person.

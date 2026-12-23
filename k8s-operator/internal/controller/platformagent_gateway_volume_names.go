@@ -80,6 +80,11 @@ var (
 		kubeAPITokenVolumeName,
 		eventWatcherKubeconfigVolumeName,
 		shellSandboxClientKeySecretVolume,
+		// The watchers' bus token, agent-api-auth's alone
+		// (platformagent_triage_watchers.go). Rendered only with
+		// spec.harness.tuning.triage.watcherSubmit on, and reserved either
+		// way, so turning the field on can't wedge a CR that took the name.
+		triageWatchersBusTokenVolume,
 	}
 	gatewayExecutorVolumeNames = []string{
 		agentCredentialProxyTokenVolume,

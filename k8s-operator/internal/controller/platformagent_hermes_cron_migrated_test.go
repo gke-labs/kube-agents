@@ -100,8 +100,11 @@ func TestOnlyATrustedFiringMigratedScheduleYields(t *testing.T) {
 		{name: "a non-UTC time zone waits and is named", scheds: []*agentv1alpha1.AgentSchedule{
 			migratedSched("s1", "alice", "j1", annotated(MigratedTimezoneAnnotation, "Europe/Paris"))}, policyTrue: true, policy: inForce,
 			running: 1, nonUTC: []string{"s1"}},
-		{name: "a delivery the import couldn't carry over waits", scheds: []*agentv1alpha1.AgentSchedule{
-			migratedSched("s1", "alice", "j1", annotated(MigratedDeliverAnnotation, "telegram:123"))}, policyTrue: true, policy: inForce, running: 1},
+		{name: "a delivery the import couldn't carry over runs store-only and yields", scheds: []*agentv1alpha1.AgentSchedule{
+			migratedSched("s1", "alice", "j1", func(s *agentv1alpha1.AgentSchedule) {
+				s.Annotations[MigratedDeliverAnnotation] = "telegram:123"
+				s.Annotations[MigratedStoreOnlyAnnotation] = "uncarried-delivery"
+			})}, policyTrue: true, policy: inForce, yield: map[string][]string{"alice": {"j1"}}},
 		{name: "a non-UTC schedule isn't named while untrusted", scheds: []*agentv1alpha1.AgentSchedule{
 			migratedSched("s1", "alice", "j1", annotated(MigratedTimezoneAnnotation, "Europe/Paris"))}, policy: inForce,
 			running: 1, untrusted: true},

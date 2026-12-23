@@ -16,6 +16,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 	"github.com/go-steer/core-agent/v3/pkg/tools"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/toolgrant"
 )
@@ -40,8 +41,10 @@ const toolPolicyPluginName = "kube-agents-tool-policy"
 //     its result).
 //
 // mcp carries each server's granted tools; core-agent names them
-// <server>_<tool>.
-func policySetup(p coreagentwire.Policy, mcp []coreagentwire.MCPServer, workdir string) (tools.BuiltinTools, permissions.Options, []*plugin.Plugin, error) {
+// <server>_<tool>. remote carries gateway-backed session tools declared in the
+// envelope; each is validated and refused on collision with any built-in, MCP,
+// or skill tool.
+func policySetup(p coreagentwire.Policy, mcp []coreagentwire.MCPServer, workdir string, remote ...lib.SessionToolDecl) (tools.BuiltinTools, permissions.Options, []*plugin.Plugin, error) {
 	var b tools.BuiltinTools
 	permitted := map[string]bool{}
 	for _, name := range p.Tools {
@@ -69,6 +72,21 @@ func policySetup(p coreagentwire.Policy, mcp []coreagentwire.MCPServer, workdir 
 	}
 	for _, t := range toolgrant.CoreAgentSkillTools {
 		permitted[t] = true
+	}
+	if len(remote) > 0 {
+		reserved := make(map[string]bool, len(permitted)+len(toolgrant.CoreAgentReservedToolNames()))
+		for _, name := range toolgrant.CoreAgentReservedToolNames() {
+			reserved[name] = true
+		}
+		for name := range permitted {
+			reserved[name] = true
+		}
+		if err := validateRemoteTools(remote, reserved); err != nil {
+			return tools.BuiltinTools{}, permissions.Options{}, nil, err
+		}
+		for _, t := range remote {
+			permitted[t.Name] = true
+		}
 	}
 	policy, err := permissions.NewPolicy(p.Allow, p.Deny)
 	if err != nil {

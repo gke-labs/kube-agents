@@ -54,12 +54,46 @@ const (
 	VersionEnv = "A2A_BUS_NATS_SERVER_VERSION"
 
 	logTail = 4096
+
+	// ephemeralPortRangePath is Linux's sysctl file listing the kernel's
+	// local ephemeral port range as "<low> <high>".
+	ephemeralPortRangePath = "/proc/sys/net/ipv4/ip_local_port_range"
+	// ipLocalPortRangeFields is the expected number of whitespace-separated
+	// fields in ephemeralPortRangePath.
+	ipLocalPortRangeFields = 2
+	// maxTCPPort is the highest valid TCP port number.
+	maxTCPPort = 65535
+	// defaultFreePortLow and defaultFreePortHigh are the fallback [low, high)
+	// range FreePorts picks from: above well-known and most registered service
+	// ports, below Linux's default ephemeral range.
+	defaultFreePortLow  = 20000
+	defaultFreePortHigh = 32768
+	// minFreePortLow is the lowest port FreePorts will use when the host's
+	// ephemeral range starts below defaultFreePortHigh.
+	minFreePortLow = 10000
+	// minFreePortSpan is the smallest sub-ephemeral span accepted before
+	// falling back to [defaultFreePortLow, defaultFreePortHigh).
+	minFreePortSpan = 1024
+	// maxFreePortTries is the retry cap per FreePorts call.
+	maxFreePortTries = 1000
+	// tcpNetwork and loopbackHost are the network and address FreePorts probes.
+	tcpNetwork   = "tcp"
+	loopbackHost = "127.0.0.1"
 )
 
 // stopGrace is how long a child gets to exit on SIGINT (its graceful
 // shutdown, as the embedded Shutdown is) before its group is killed. A
 // variable so the package's own test can shorten it.
 var stopGrace = 10 * time.Second
+
+var (
+	freePortRangeOnce sync.Once
+	freePortRangeLow  int
+	freePortRangeHigh int
+
+	leasedPortsMu sync.Mutex
+	leasedPorts   = map[int]struct{}{}
+)
 
 // Server is one running nats-server. The embedded and the child-process
 // kinds answer the same questions; a child answers through its monitoring
@@ -146,38 +180,93 @@ func binaryVersion(bin string) (string, error) {
 	return m[1], nil
 }
 
+// parseFreePortRange parses the contents of /proc/sys/net/ipv4/ip_local_port_range
+// (two whitespace-separated integers: low high) and returns the [low, high) port
+// range FreePorts should pick from. When the kernel's ephemeral range starts
+// below defaultFreePortHigh and leaves at least minFreePortSpan ports above
+// minFreePortLow, it returns [minFreePortLow, ephemeralLow); otherwise it falls
+// back to [defaultFreePortLow, defaultFreePortHigh).
+func parseFreePortRange(raw string) (int, int) {
+	fields := strings.Fields(raw)
+	if len(fields) != ipLocalPortRangeFields {
+		return defaultFreePortLow, defaultFreePortHigh
+	}
+	ephemeralLow, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return defaultFreePortLow, defaultFreePortHigh
+	}
+	ephemeralHigh, err := strconv.Atoi(fields[1])
+	if err != nil || ephemeralLow <= 0 || ephemeralHigh < ephemeralLow || ephemeralHigh > maxTCPPort {
+		return defaultFreePortLow, defaultFreePortHigh
+	}
+	if ephemeralLow < defaultFreePortHigh && ephemeralLow-minFreePortLow >= minFreePortSpan {
+		return minFreePortLow, ephemeralLow
+	}
+	return defaultFreePortLow, defaultFreePortHigh
+}
+
+func freePortRange() (int, int) {
+	freePortRangeOnce.Do(func() {
+		raw, err := os.ReadFile(ephemeralPortRangePath)
+		if err != nil {
+			freePortRangeLow, freePortRangeHigh = defaultFreePortLow, defaultFreePortHigh
+			return
+		}
+		freePortRangeLow, freePortRangeHigh = parseFreePortRange(string(raw))
+	})
+	return freePortRangeLow, freePortRangeHigh
+}
+
 // FreePorts reserves n distinct loopback ports and releases them for servers
-// to bind. They are picked below Linux's ephemeral range (32768 and up), as
-// the fixed ports the bus tests used were, so an outgoing connection can't
-// take one as its source port in between; another listener still can, as
-// with any free-port pick, but two test runs no longer meet on fixed ports.
+// to bind. They are picked below the host's ephemeral range (read once from
+// /proc/sys/net/ipv4/ip_local_port_range, falling back to [20000, 32768)), so
+// an outgoing connection can't take one as its source port in between. Leased
+// ports are tracked in-process until t ends so parallel tests in the same
+// binary do not pick the same port while one server is stopped for a restart.
 func FreePorts(t testing.TB, n int) []int {
 	t.Helper()
+	low, high := freePortRange()
 	ports := make([]int, 0, n)
+	leased := make([]int, 0, n)
 	held := make([]net.Listener, 0, n)
+	t.Cleanup(func() {
+		leasedPortsMu.Lock()
+		for _, p := range leased {
+			delete(leasedPorts, p)
+		}
+		leasedPortsMu.Unlock()
+	})
 	defer func() {
 		for _, l := range held {
 			_ = l.Close()
 		}
 	}()
 	for tries := 0; len(ports) < n; tries++ {
-		if tries > 1000 {
-			t.Fatalf("no free loopback port in [%d, %d) after %d tries", freePortLow, freePortHigh, tries)
+		if tries > maxFreePortTries {
+			t.Fatalf("no free loopback port in [%d, %d) after %d tries", low, high, tries)
 		}
-		port := freePortLow + rand.IntN(freePortHigh-freePortLow) // #nosec G404 -- a test port pick, not a secret
-		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		port := low + rand.IntN(high-low) // #nosec G404 -- a test port pick, not a secret
+		leasedPortsMu.Lock()
+		if _, taken := leasedPorts[port]; taken {
+			leasedPortsMu.Unlock()
+			continue
+		}
+		leasedPorts[port] = struct{}{}
+		leasedPortsMu.Unlock()
+
+		l, err := net.Listen(tcpNetwork, net.JoinHostPort(loopbackHost, strconv.Itoa(port)))
 		if err != nil {
+			leasedPortsMu.Lock()
+			delete(leasedPorts, port)
+			leasedPortsMu.Unlock()
 			continue
 		}
 		held = append(held, l)
 		ports = append(ports, port)
+		leased = append(leased, port)
 	}
 	return ports
 }
-
-// The range FreePorts picks from: above the well-known and most registered
-// service ports, below the ephemeral range.
-const freePortLow, freePortHigh = 20000, 32768
 
 // Options is the part of a server's configuration the bus tests set. A test
 // that needs anything else uses the embedded server directly.

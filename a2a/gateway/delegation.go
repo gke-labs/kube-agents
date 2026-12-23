@@ -43,6 +43,9 @@ const (
 	// ruleDelegationParentScopeUnknown refuses when the profile parent's
 	// scope and chain aren't on its record: failing closed, not open.
 	ruleDelegationParentScopeUnknown = "delegation.parent-scope-unknown"
+	// ruleDelegationProjectParent refuses every child of a project task
+	// (#6667, row 10).
+	ruleDelegationProjectParent = "delegation.project-parent"
 	// ruleDelegationParentChainMismatch refuses when an ancestor the record
 	// still holds contradicts the parent's carried chain.
 	ruleDelegationParentChainMismatch = "delegation.parent-chain-mismatch"
@@ -395,12 +398,14 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		noChild(notStartedEnd(whyTurnStopped))
 		return
 	}
-	// A batch wider than this gateway's setting is refused whole, naming
-	// the cap, so the session can split it or choose. The adapter holds the
-	// width it was told, so this is a setting changed under a running turn,
-	// or a request from elsewhere.
-	if parsed && req.IsBatch() && len(req.Tasks) > g.cfg.DelegationWidthMax {
-		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), g.cfg.DelegationWidthMax), "tasks", len(req.Tasks))
+	// A batch wider than the parent's width (widthFor: the setting, or
+	// scriptDelegationWidth for a script run's parent) is refused whole,
+	// naming the cap, so the session can split it or choose. The adapter
+	// holds the width it was told, so this is a setting changed under a
+	// running turn, a rollback under a script run told the wider width, or a
+	// request from elsewhere.
+	if width := g.widthFor(parent); parsed && req.IsBatch() && len(req.Tasks) > width {
+		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), width), "tasks", len(req.Tasks))
 		return
 	}
 	// The adapter holds the same shape and cap and refuses blank text; a

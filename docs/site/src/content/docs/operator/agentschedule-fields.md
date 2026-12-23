@@ -62,6 +62,7 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 | `skipCounts.alreadyRunning` | `integer` | yes |  |  | AlreadyRunning: the last run was still going (Forbid). |
 | `skipCounts.missedWindow` | `integer` | yes |  |  | MissedWindow: the slot was more than the starting deadline late. |
 | `skipCounts.suspended` | `integer` | yes |  |  | Suspended: the schedule was suspended. |
+| `skipCounts.idleHeld` | `integer` | no |  |  | IdleHeld: nobody had written to the install for long enough that the idle hold kept a built-in, migrated or chat-made schedule's slot from running (the CRON_IDLE_THROTTLE_DAYS and CRON_IDLE_HIBERNATE_DAYS stages). |
 | `skipCounts.gatewayUnavailable` | `integer` | yes |  |  | GatewayUnavailable: the gateway did not accept the run within the starting deadline. |
 | `skipCounts.rateLimited` | `integer` | yes |  |  | RateLimited: the gateway refused the run under the trigger's cap. |
 | `skipCounts.creatorUnauthorized` | `integer` | no |  |  | CreatorUnauthorized: the gateway refused a user schedule's run because its creator isn't accepted: the install no longer has an identity for them, or the target profile's allowlist excludes them. |

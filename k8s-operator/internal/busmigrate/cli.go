@@ -403,7 +403,7 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 			}
 			lostState := errors.Is(err, ErrLostRestoredState)
 			if !lostState || wctxErr != nil || s.attempts >= restoreRetries {
-				if derr := deleteTerminalWipedStream(ctx, nc, s.name, replicas, s.meta.State.LastSeq, lostState); derr != nil {
+				if derr := deleteTerminalWipedStream(ctx, nc, s.name, replicas, s.meta.State.LastSeq, s.durables, lostState); derr != nil {
 					return warnings, 0, fmt.Errorf(streamErrAndDeleteWipedFmt, s.name, err, derr)
 				}
 				return warnings, 0, fmt.Errorf(streamErrWrapFmt, s.name, err)
@@ -458,30 +458,52 @@ func deleteWipedStreamUntil(ctx, dctx context.Context, nc *nats.Conn, name strin
 }
 
 // deleteTerminalWipedStream deletes name when restoreAllDirected gives up on a
-// raised stream whose elected leader is known or observed to have settled
-// below lastSeq. When WaitRestored timed out before observing a leader (for
-// example, after earlier streams exhausted restoreSettleTimeout), it polls
-// STREAM.INFO up to restoreDeleteTimeout until a raised leader is reported so
-// a wiped leader is still deleted while an intact stream is left in place.
-func deleteTerminalWipedStream(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, knownWiped bool) error {
+// raised stream whose elected leader, or any durable consumer with expected
+// pre-raise progress, is known or observed to have settled below its pre-raise
+// state. When WaitRestored timed out before observing a leader (for example,
+// after earlier streams exhausted restoreSettleTimeout), it polls STREAM.INFO
+// and then CONSUMER.INFO up to restoreDeleteTimeout until a raised leader is
+// reported so a wiped stream or consumer is still deleted while an intact
+// stream is left in place.
+func deleteTerminalWipedStream(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec, knownWiped bool) error {
 	if knownWiped {
 		return deleteWipedStream(ctx, nc, name)
 	}
-	if lastSeq == 0 || ctx.Err() != nil {
+	pending := durablesWithProgress(durables)
+	if (lastSeq == 0 && len(pending) == 0) || ctx.Err() != nil {
 		return nil
 	}
 	dctx, cancel := context.WithTimeout(ctx, restoreDeleteTimeout)
 	defer cancel()
+	streamIntact := false
 	for {
-		info, err := streamInfo(dctx, nc, name)
-		if isStreamNotFound(err) {
-			return nil
-		}
-		if err == nil && info.Config.Replicas == replicas && info.Cluster != nil && info.Cluster.Leader != "" {
-			if info.State.LastSeq >= lastSeq {
+		if !streamIntact {
+			info, err := streamInfo(dctx, nc, name)
+			if isStreamNotFound(err) {
 				return nil
 			}
-			return deleteWipedStreamUntil(ctx, dctx, nc, name)
+			if err == nil && info.Config.Replicas == replicas && info.Cluster != nil && info.Cluster.Leader != "" {
+				if info.State.LastSeq < lastSeq {
+					return deleteWipedStreamUntil(ctx, dctx, nc, name)
+				}
+				streamIntact = true
+			}
+		}
+		if streamIntact {
+			if len(pending) == 0 {
+				return nil
+			}
+			left, _, streamGone, cerr := probeConsumers(dctx, nc, name, pending, consumerProbeOptions{listMissing: true})
+			if streamGone {
+				return nil
+			}
+			if errors.Is(cerr, ErrLostRestoredState) {
+				return deleteWipedStreamUntil(ctx, dctx, nc, name)
+			}
+			pending = left
+			if len(pending) == 0 {
+				return nil
+			}
 		}
 		t := time.NewTimer(restoreSettlePoll)
 		select {

@@ -121,15 +121,13 @@ The Kustomize manifests under `deploy/mock-fleet/` use locally built images (`mo
 
 ## What ships
 
-The mock fleet, the mock LLM, the profiles, the manifests and the runner exist and have unit tests. These parts of a scale run do not exist yet:
+The mock fleet, the mock LLM, the profiles, the manifests, the runner (`hack/mock_fleet.py`), the collector (`hack/mock_fleet_collect.py`), and the nightly workflow (`.github/workflows/mock-fleet-nightly.yml`, gating Tier 1 on `l3-enterprise`) exist and have unit tests. These parts of an in-cluster scale run do not exist yet:
 
-- Nothing collects the measurements. A run has to produce the JSON file the runner grades.
-- No continuous integration lane and no `make` target runs a profile.
-- Nothing configures a kube-agents install to use the mocks.
-- No profile has been run against an install, so the limits in the profiles are starting values, not measured ones.
+- Nothing configures a full kube-agents Helm install to use the mocks (`deploy/mock-fleet/`).
+- The profile limits remain starting ceilings to calibrate across larger profiles (`medium-250`, `large-2500`).
 
 ## Limitations
 
 - `github_repos` in a profile is accepted but the GitHub stub does not read it: it answers for any owner and repository name.
 - The twin measures control-plane, proxy, watcher, and forge-client behavior, not real GKE control-plane scheduling latency or real kubelet throughput.
-- The Google API relays of `credential_proxy.py` and its fleet-Kubernetes relay read `HTTPS_PROXY` and ask the proxy for a `CONNECT` tunnel. They verify a Google host and a DNS endpoint against the public roots only, so against `mock-egress-proxy`, which terminates TLS with its own CA, they need `spec.proxy.caBundleRef` with `spec.proxy.trustCABundleForCloudAPIRelay: true`. No run has put those relays through the mock.
+- The Google API relays of `credential_proxy.py` and its fleet-Kubernetes relay read `HTTPS_PROXY` and ask the proxy for a `CONNECT` tunnel. They verify a Google host and a DNS endpoint against the public roots only, so against `mock-egress-proxy`, which terminates TLS with its own CA, they need `spec.proxy.caBundleRef` with `spec.proxy.trustCABundleForCloudAPIRelay: true` (exercised locally and in CI by `hack/mock_fleet_collect.py` via `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE`, not yet in a full Helm install).

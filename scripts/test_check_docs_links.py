@@ -1279,6 +1279,21 @@ class RealRepoTest(unittest.TestCase):
         self.assertIn(cdl.SITE_TITLE_ANCHOR, cdl.page_anchors(chatops, site=True))
         self.assertIn("what-the-gateway-changes-on-slack", cdl.page_anchors(chatops))
 
+    def test_staged_site_files_allow_install_sh_only(self) -> None:
+        base = cdl.SITE_PUBLISHED_URL
+        self.assertTrue(cdl.is_staged_site_file(f"{base}/install.sh"))
+        for rejected in (
+            "/install.sh",
+            f"{base}///install.sh",
+            f"{base}/install.sh/",
+            f"{base}/install.sh#top",
+            f"{base}/install.sh?x=1",
+            f"{base}/upgrade.sh",
+            f"{base}/uninstall.sh",
+        ):
+            with self.subTest(route=rejected):
+                self.assertFalse(cdl.is_staged_site_file(rejected))
+
     def test_this_module_contains_no_literal_citation(self) -> None:
         """The guard behind the module docstring: a literal here would fail docs-check."""
         problems = cdl.check_code_file(Path(__file__).resolve(), cdl.tracked_paths())

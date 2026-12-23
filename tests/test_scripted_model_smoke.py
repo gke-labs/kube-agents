@@ -4,6 +4,8 @@ from __future__ import annotations
 import http.server, importlib.util, json, os, pathlib, re, socket, stat, subprocess, tempfile, threading, unittest, urllib.error, urllib.request
 from typing import Any
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 CI_DEPLOY, CI_SMOKE = REPO_ROOT / "hack" / "ci-deploy.sh", REPO_ROOT / "hack" / "ci-install-smoke.sh"
 CHART_HELPERS = REPO_ROOT / "charts" / "kube-agents" / "templates" / "_helpers.tpl"
@@ -33,7 +35,7 @@ class ScriptedModelServerTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.server = _MOD.ScriptedModelServer(("127.0.0.1", 0), model_name="scripted-smoke")
         cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -142,7 +144,7 @@ class CiDeployOpenAICompatibleTest(unittest.TestCase):
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InjectHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 pf_targets = pathlib.Path(tmp) / "pf_targets.log"

@@ -47,6 +47,7 @@ const (
 type fakeDispatcher struct {
 	t       *testing.T
 	nc      *nats.Conn
+	profile string
 	accepts chan lib.DispatchAccept
 	leases  chan lib.LeaseRenewal
 	// finals records the state each task's final renewal named.
@@ -64,13 +65,20 @@ func (d *fakeDispatcher) finalState(task string) (lib.TaskState, bool) {
 
 func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 	t.Helper()
+	return newFakeDispatcherFor(t, url, pwProfile)
+}
+
+// newFakeDispatcherFor is newFakeDispatcher for a pod of profile, on
+// pwTier and pwPod.
+func newFakeDispatcherFor(t *testing.T, url, profile string) *fakeDispatcher {
+	t.Helper()
 	nc, err := nats.Connect(url)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := &fakeDispatcher{t: t, nc: nc, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256), finals: map[string]lib.TaskState{}}
-	if _, err := nc.Subscribe(lib.DispatchAcceptSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
+	d := &fakeDispatcher{t: t, nc: nc, profile: profile, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256), finals: map[string]lib.TaskState{}}
+	if _, err := nc.Subscribe(lib.DispatchAcceptSubject(profile, pwTier, pwPod), func(m *nats.Msg) {
 		var a lib.DispatchAccept
 		if json.Unmarshal(m.Data, &a) == nil {
 			d.accepts <- a
@@ -78,7 +86,7 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nc.Subscribe(lib.DispatchLeaseSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
+	if _, err := nc.Subscribe(lib.DispatchLeaseSubject(profile, pwTier, pwPod), func(m *nats.Msg) {
 		var r lib.LeaseRenewal
 		if json.Unmarshal(m.Data, &r) == nil {
 			if r.Final {
@@ -112,7 +120,7 @@ func (d *fakeDispatcher) send(m lib.DispatchMessage) {
 	if err != nil {
 		d.t.Fatal(err)
 	}
-	if err := d.nc.Publish(lib.DispatchSubject(pwProfile, pwTier, pwPod), data); err != nil {
+	if err := d.nc.Publish(lib.DispatchSubject(d.profile, pwTier, pwPod), data); err != nil {
 		d.t.Fatal(err)
 	}
 }

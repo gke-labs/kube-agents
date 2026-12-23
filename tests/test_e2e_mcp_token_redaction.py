@@ -35,6 +35,8 @@ except ImportError:  # pragma: no cover - depends on the runner
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "e2e"))
 import test_agent_api_health as health  # noqa: E402
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 SENTINEL = "TOKEN-redaction-sentinel-0123456789"
 
 
@@ -78,7 +80,7 @@ class TokenRedactionTest(unittest.TestCase):
 
     def test_a_refused_request_fails_with_no_frame_holding_the_token(self):
         srv = http.server.HTTPServer(("127.0.0.1", 0), _Refuse)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(srv.shutdown)
         with self.assertRaises(pytest.fail.Exception) as ctx:
             health._rpc(f"http://127.0.0.1:{srv.server_address[1]}", _Token(), "initialize", {}, timeout=5)

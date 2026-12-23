@@ -7,6 +7,7 @@ port-forward records the target and sleeps until killed.
 """
 
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -16,7 +17,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "hack" / "gateway-port-forward.sh"
-# The helper reads the Lease every five seconds while a forward runs.
+DOOR_PORT = "8099"
+LOCAL_PORT = "28099"
+EXEC_MODE = 0o755
+# Defaults in hack/gateway-port-forward.sh are 5s (poll) and 2s (respawn);
+# override both so tests do not sleep through production intervals.
+TEST_HOLDER_POLL_SECONDS = "0.05"
+TEST_RESPAWN_DELAY_SECONDS = "0.05"
+DEFAULT_HOLDER_POLL_SECONDS = "5"
+DEFAULT_RESPAWN_DELAY_SECONDS = "2"
+SLOW_RESPAWN_DELAY_SECONDS = "5"
+PROMPT_EXIT_TIMEOUT_SECONDS = 2
+EXIT_WAIT_SECONDS = 10
+FAILING_SLEEP_EXIT_CODE = 42
+COLLATED_UTF8_LOCALE = "en_US.UTF-8"
+POLL_STEP_SECONDS = 0.02
 MOVE_WAIT_SECONDS = 15
 START_WAIT_SECONDS = 5
 
@@ -43,8 +58,11 @@ case "$1 $2" in
     fi
     cat "${FAKE_DIR}/pods" ;;
   port-forward*)
-    echo "$2" >>"${FAKE_DIR}/forwards"
     echo "$$" >>"${FAKE_DIR}/pids"
+    echo "$2" >>"${FAKE_DIR}/forwards"
+    if [ -e "${FAKE_DIR}/pf_exit" ]; then
+      exit 1
+    fi
     exec sleep 300 ;;
   *) echo "fake kubectl: unsupported $*" >&2; exit 1 ;;
 esac
@@ -66,6 +84,8 @@ class GatewayPortForwardTest(unittest.TestCase):
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "FAKE_DIR": str(self.dir),
             "KUBE_CONTEXT": "",
+            "HOLDER_POLL_SECONDS": TEST_HOLDER_POLL_SECONDS,
+            "RESPAWN_DELAY_SECONDS": TEST_RESPAWN_DELAY_SECONDS,
         }
         self.proc: subprocess.Popen[bytes] | None = None
 
@@ -89,12 +109,34 @@ class GatewayPortForwardTest(unittest.TestCase):
     def forwards(self) -> list[str]:
         return (self.dir / "forwards").read_text().split()
 
+    def install_sleep_spy(self) -> None:
+        real_sleep = shutil.which("sleep", path=os.environ["PATH"])
+        assert real_sleep is not None
+        spy = self.dir / "bin" / "sleep"
+        spy.write_text(
+            f'#!/usr/bin/env bash\nprintf \'%s %s\\n\' "$$" "$*" >>"${{FAKE_DIR}}/sleeps"\nexec "{real_sleep}" "$@"\n'
+        )
+        spy.chmod(EXEC_MODE)
+
+    def wait_for_sleep_pid(self, want_seconds: str, within: float) -> int:
+        path = self.dir / "sleeps"
+        deadline = time.monotonic() + within
+        while time.monotonic() < deadline:
+            if path.exists():
+                for line in path.read_text().splitlines():
+                    parts = line.split(maxsplit=1)
+                    if len(parts) == 2 and parts[1] == want_seconds:
+                        return int(parts[0])
+            time.sleep(POLL_STEP_SECONDS)
+        seen = path.read_text().splitlines() if path.exists() else []
+        self.fail(f"sleeps {seen}, want argument {want_seconds!r}")
+
     def wait_for(self, want: list[str], within: float) -> None:
         deadline = time.monotonic() + within
         while time.monotonic() < deadline:
             if self.forwards() == want:
                 return
-            time.sleep(0.2)
+            time.sleep(POLL_STEP_SECONDS)
         self.fail(f"forwards {self.forwards()}, want {want}")
 
     def test_the_forward_follows_the_lease(self) -> None:
@@ -103,7 +145,9 @@ class GatewayPortForwardTest(unittest.TestCase):
         self.wait_for(["pod/gw-a"], START_WAIT_SECONDS)
         # A handover where gw-a's pod survives: the forward stays up, and
         # only the helper's read of the Lease notices.
-        (self.dir / "holder").write_text("gw-b")
+        holder_tmp = self.dir / "holder.tmp"
+        holder_tmp.write_text("gw-b")
+        holder_tmp.replace(self.dir / "holder")
         self.wait_for(["pod/gw-a", "pod/gw-b"], MOVE_WAIT_SECONDS)
 
     def test_a_failed_lease_read_keeps_the_forward_that_is_up(self) -> None:
@@ -116,7 +160,7 @@ class GatewayPortForwardTest(unittest.TestCase):
         polls = self.calls("get lease")
         deadline = time.monotonic() + MOVE_WAIT_SECONDS
         while time.monotonic() < deadline and self.calls("get lease") < polls + 2:
-            time.sleep(0.2)
+            time.sleep(POLL_STEP_SECONDS)
         self.assertGreaterEqual(self.calls("get lease"), polls + 2, "the helper stopped polling")
         self.assertEqual(self.forwards(), ["pod/gw-a"])
         (self.dir / "lease_fails").unlink()
@@ -134,7 +178,7 @@ class GatewayPortForwardTest(unittest.TestCase):
         polls = self.calls("get lease")
         deadline = time.monotonic() + MOVE_WAIT_SECONDS
         while time.monotonic() < deadline and self.calls("get lease") < polls + 2:
-            time.sleep(0.2)
+            time.sleep(POLL_STEP_SECONDS)
         self.assertGreaterEqual(self.calls("get lease"), polls + 2)
         self.assertEqual((self.calls("get svc"), self.calls("get pods")), (1, 1))
 
@@ -158,7 +202,7 @@ class GatewayPortForwardTest(unittest.TestCase):
         polls = self.calls("get lease")
         deadline = time.monotonic() + MOVE_WAIT_SECONDS
         while time.monotonic() < deadline and self.calls("get lease") < polls + 2:
-            time.sleep(0.2)
+            time.sleep(POLL_STEP_SECONDS)
         assert self.proc is not None
         self.proc.send_signal(signal.SIGTERM)
         _, stderr = self.proc.communicate(timeout=10)
@@ -192,10 +236,158 @@ class GatewayPortForwardTest(unittest.TestCase):
         # The forward it ran (the fake's sleep, under the pid it recorded) is
         # gone with it.
         for pid in (self.dir / "pids").read_text().split():
-            deadline = time.monotonic() + START_WAIT_SECONDS
-            while time.monotonic() < deadline and _alive(int(pid)):
-                time.sleep(0.1)
-            self.assertFalse(_alive(int(pid)), f"forward {pid} outlived the helper")
+            self.assert_pid_gone(int(pid), "forward", START_WAIT_SECONDS)
+
+    def assert_pid_gone(self, pid: int, label: str, within: float) -> None:
+        deadline = time.monotonic() + within
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(POLL_STEP_SECONDS)
+        self.assertFalse(_alive(pid), f"{label} {pid} outlived the helper")
+
+    def test_sigterm_wakes_default_poll_sleep_promptly(self) -> None:
+        self.install_sleep_spy()
+        self.env.pop("HOLDER_POLL_SECONDS")
+        (self.dir / "holder").write_text("gw-a")
+        self.start()
+        self.wait_for(["pod/gw-a"], START_WAIT_SECONDS)
+        sleep_pid = self.wait_for_sleep_pid(DEFAULT_HOLDER_POLL_SECONDS, START_WAIT_SECONDS)
+        assert self.proc is not None
+        started = time.monotonic()
+        self.proc.send_signal(signal.SIGTERM)
+        _, stderr = self.proc.communicate(timeout=EXIT_WAIT_SECONDS)
+        elapsed = time.monotonic() - started
+        self.assertEqual(self.proc.returncode, 0, stderr)
+        self.assertLess(elapsed, PROMPT_EXIT_TIMEOUT_SECONDS)
+        self.assertNotIn(b"Terminated", stderr)
+        self.assert_pid_gone(sleep_pid, "sleep", PROMPT_EXIT_TIMEOUT_SECONDS)
+        for pid in (self.dir / "pids").read_text().split():
+            self.assert_pid_gone(int(pid), "forward", START_WAIT_SECONDS)
+
+    def test_sigterm_wakes_respawn_sleep_promptly(self) -> None:
+        self.install_sleep_spy()
+        self.env["RESPAWN_DELAY_SECONDS"] = SLOW_RESPAWN_DELAY_SECONDS
+        (self.dir / "holder").write_text("gw-a")
+        (self.dir / "pf_exit").write_text("")
+        self.start()
+        sleep_pid = self.wait_for_sleep_pid(SLOW_RESPAWN_DELAY_SECONDS, START_WAIT_SECONDS)
+        assert self.proc is not None
+        started = time.monotonic()
+        self.proc.send_signal(signal.SIGTERM)
+        _, stderr = self.proc.communicate(timeout=EXIT_WAIT_SECONDS)
+        elapsed = time.monotonic() - started
+        self.assertEqual(self.proc.returncode, 0, stderr)
+        self.assertLess(elapsed, PROMPT_EXIT_TIMEOUT_SECONDS)
+        self.assertNotIn(b"Terminated", stderr)
+        self.assert_pid_gone(sleep_pid, "sleep", PROMPT_EXIT_TIMEOUT_SECONDS)
+
+    def test_unset_and_empty_interval_env_use_defaults(self) -> None:
+        self.install_sleep_spy()
+        (self.dir / "holder").write_text("gw-a")
+        base_env = dict(self.env)
+        cases = (
+            ("respawn_unset", {"RESPAWN_DELAY_SECONDS": None}, True, DEFAULT_RESPAWN_DELAY_SECONDS),
+            ("respawn_empty", {"RESPAWN_DELAY_SECONDS": ""}, True, DEFAULT_RESPAWN_DELAY_SECONDS),
+            ("poll_empty", {"HOLDER_POLL_SECONDS": ""}, False, DEFAULT_HOLDER_POLL_SECONDS),
+        )
+        for label, overrides, exit_forward, want_seconds in cases:
+            with self.subTest(case=label):
+                for name in ("sleeps", "pids", "pf_exit"):
+                    (self.dir / name).unlink(missing_ok=True)
+                (self.dir / "forwards").write_text("")
+                self.env = dict(base_env)
+                for key, value in overrides.items():
+                    if value is None:
+                        self.env.pop(key, None)
+                    else:
+                        self.env[key] = value
+                if exit_forward:
+                    (self.dir / "pf_exit").write_text("")
+                try:
+                    self.start()
+                    if not exit_forward:
+                        self.wait_for(["pod/gw-a"], START_WAIT_SECONDS)
+                    sleep_pid = self.wait_for_sleep_pid(want_seconds, START_WAIT_SECONDS)
+                    assert self.proc is not None
+                    started = time.monotonic()
+                    self.proc.send_signal(signal.SIGTERM)
+                    _, stderr = self.proc.communicate(timeout=EXIT_WAIT_SECONDS)
+                    elapsed = time.monotonic() - started
+                    self.assertEqual(self.proc.returncode, 0, stderr)
+                    if float(want_seconds) > PROMPT_EXIT_TIMEOUT_SECONDS:
+                        self.assertLess(elapsed, PROMPT_EXIT_TIMEOUT_SECONDS)
+                    self.assertNotIn(b"Terminated", stderr)
+                    self.assert_pid_gone(sleep_pid, "sleep", PROMPT_EXIT_TIMEOUT_SECONDS)
+                    for pid in (self.dir / "pids").read_text().split():
+                        self.assert_pid_gone(int(pid), "forward", START_WAIT_SECONDS)
+                finally:
+                    self.tearDown()
+                    self.proc = None
+
+    def test_failing_sleep_exits_and_stops_the_forward(self) -> None:
+        real_sleep = shutil.which("sleep", path=os.environ["PATH"])
+        assert real_sleep is not None
+        fake_sleep = self.dir / "bin" / "sleep"
+        fake_sleep.write_text(
+            "#!/usr/bin/env bash\n"
+            f'if [ "$1" = "{TEST_HOLDER_POLL_SECONDS}" ] && [ -e "${{FAKE_DIR}}/fail_sleep" ]; then\n'
+            '  printf \'%s\\n\' "$*" >>"${FAKE_DIR}/fail_sleeps"\n'
+            "  echo 'sleep: forced failure' >&2\n"
+            f"  exit {FAILING_SLEEP_EXIT_CODE}\n"
+            "fi\n"
+            f'exec "{real_sleep}" "$@"\n'
+        )
+        fake_sleep.chmod(EXEC_MODE)
+        (self.dir / "holder").write_text("gw-a")
+        self.start()
+        self.wait_for(["pod/gw-a"], START_WAIT_SECONDS)
+        (self.dir / "fail_sleep").write_text("")
+        assert self.proc is not None
+        _, stderr = self.proc.communicate(timeout=EXIT_WAIT_SECONDS)
+        self.assertEqual(self.proc.returncode, FAILING_SLEEP_EXIT_CODE, stderr)
+        self.assertIn(b"sleep: forced failure", stderr)
+        self.assertEqual((self.dir / "fail_sleeps").read_text().splitlines(), [TEST_HOLDER_POLL_SECONDS])
+        self.assertEqual(self.forwards(), ["pod/gw-a"])
+        pids = (self.dir / "pids").read_text().split()
+        self.assertEqual(len(pids), 1)
+        self.assert_pid_gone(int(pids[0]), "forward", START_WAIT_SECONDS)
+
+    def test_invalid_interval_env_is_rejected(self) -> None:
+        bad_values = (
+            "0",
+            "0.0",
+            "0.00",
+            "-1",
+            "+1",
+            ".5",
+            "5.",
+            "5s",
+            "1e2",
+            "5 5",
+            "5;id",
+            "5\n0",
+            "\u0665",
+            "\uff15",
+        )
+        for var in ("HOLDER_POLL_SECONDS", "RESPAWN_DELAY_SECONDS"):
+            for bad in bad_values:
+                with self.subTest(var=var, value=bad):
+                    env = {
+                        **self.env,
+                        "LC_ALL": COLLATED_UTF8_LOCALE,
+                        "LANG": COLLATED_UTF8_LOCALE,
+                        var: bad,
+                    }
+                    res = subprocess.run(
+                        ["bash", str(SCRIPT), DOOR_PORT, LOCAL_PORT],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=START_WAIT_SECONDS,
+                        check=False,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(var.encode(), res.stderr)
+        self.assertFalse((self.dir / "calls").exists())
 
 
 def _alive(pid: int) -> bool:

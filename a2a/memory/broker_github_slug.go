@@ -123,8 +123,9 @@ func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 }
 
 // brokerRepoKey is the key the broker's managed-repository gate gives one
-// list entry (gitops_workspace._repository_keys), lower-cased:
-// "<type>:<host>/<path>", or "" when the gateway doesn't count the entry.
+// list entry (gitops_workspace._repository_keys): "<type>:<host>/<path>",
+// with the host and path lower-cased and the type as written, or "" when the
+// gateway doesn't count the entry.
 //
 //   - A github entry on github.com is keyed "github:github.com/owner/name", only
 //     on an install whose GitHub host is github.com.
@@ -133,9 +134,10 @@ func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 //   - Any other type is keyed under the host its url states, less any port,
 //     with at least two path segments (a group alone is skipped).
 //
-// Two entries the broker keys are left out, since no forge ever asks for
-// their key, so the planner can't read them: a type that is github in
-// another case, and another forge's type on a spelling of github.com.
+// Entries the broker keys are left out when no forge ever asks for their
+// key, so the planner can't read them. They include a type that is github in
+// another case, another forge's type on a spelling of github.com, and a type
+// that holds a colon.
 //
 // The type must be written exactly, with no padding the broker would strip,
 // and is kept as written, as the broker keeps it. A spelling brokerRepoRef

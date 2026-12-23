@@ -313,6 +313,9 @@ func (e Entry) Validate() error {
 		return refuse("entry is interactive at the unattended tier")
 	case e.ScheduledRun != nil && e.Trigger != nil:
 		return refuse("entry names both a scheduled run and a trigger")
+	// A migrated schedule's run carries no run claims at all (#9880).
+	case e.Requester != nil && e.Trigger != nil && e.Trigger.Origin == lib.TriggerOriginMigrated:
+		return refuse("entry names a requester beside a migrated trigger")
 	case e.ScheduledRun != nil && !t.verbs[e.Tier].has(VerbTaskExecute):
 		return refuse("entry names a scheduled run at the unattended tier")
 	case e.Requester != nil && e.Requester.validate() != nil:
@@ -323,6 +326,11 @@ func (e Entry) Validate() error {
 	// profile lists, the built-in unattended or a Tier resource of that mode.
 	case e.Trigger != nil && !t.unattendedProfile(e.Tier):
 		return refuse("entry names a trigger at a tier that is not of the unattended mode")
+	// A migrated schedule's run (#9880) is held to the built-in unattended
+	// tier, the only tier its credential is carried at (taskcred), not to a
+	// Tier resource of that mode.
+	case e.Trigger != nil && e.Trigger.Origin == lib.TriggerOriginMigrated && e.Tier != TierUnattended:
+		return refuse("entry names a migrated trigger at a tier other than the built-in unattended")
 	case e.Trigger != nil && e.Trigger.validate() != nil:
 		return refuse("entry carries a trigger whose shape is not valid")
 	// The child-script claim (#8282): read tier only, on a profile grant,

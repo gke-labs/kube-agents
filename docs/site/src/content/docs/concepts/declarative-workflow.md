@@ -25,7 +25,7 @@ Each entry in [`spec.integration.repositories`](/operator/platformagent-crd/#spe
 | Fleet audit                     | By default, a run puts its ledger issue and its fix pull requests here                | Only when a run names it, or when it is the only `managed` repository and none is `gitops` | Never the target. An audit reads a GitHub one for declared intent. | Never the target                        |
 | A pull request that you ask for | When it is the only writable repository, or when the request or the resource names it | When it is the only writable repository, or when the request or the resource names it      | Never                                                              | Never                                   |
 
-The list holds up to 64 entries across the four roles.
+The list holds up to 2,000 entries across the four roles.
 
 A `project` repository holds project records. Of the profiles, only the one that [`spec.projectPlanner`](/operator/platformagent-crd/#specprojectplanner) names reads it, through the credential broker; every other profile is answered as if the repository were not registered, and nothing writes there.
 

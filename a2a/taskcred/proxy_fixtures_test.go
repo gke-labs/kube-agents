@@ -270,6 +270,31 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 		report("nightly", `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit"}`)))
 	add(refused("no target, unattended, no trigger", report("unattended", "")))
 
+	// A migrated schedule's run (#9880): a schedule/<name> trigger with no
+	// stream and no script, at the unattended tier only, beside a target. It is
+	// no report credential and never carries the unattended write permit.
+	const migratedTrigger = `{"name":"schedule/nightly-digest","origin":"migrated"}`
+	migrated := Trigger{Name: "schedule/nightly-digest", Origin: TriggerOriginMigrated}
+	migratedClaims := *wantClaims
+	migratedClaims.Tier = "unattended"
+	migratedClaims.Trigger = &migrated
+	unattendedWith := func(trigger string) string {
+		return edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,"trigger":`+trigger)
+	}
+	add(proxyFixture{Name: "a migrated schedule trigger, unattended, a target", Token: unattendedWith(migratedTrigger),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &migratedClaims})
+	add(refused("a migrated schedule trigger at the read tier", withTrigger(migratedTrigger)))
+	add(refused("a migrated schedule trigger with a stream",
+		unattendedWith(`{"name":"schedule/nightly-digest","origin":"migrated","stream":"nightly-digest"}`)))
+	add(refused("a migrated schedule trigger with a script",
+		unattendedWith(`{"name":"schedule/nightly-digest","origin":"migrated","script":"feedback-prompt"}`)))
+	add(refused("a migrated trigger on a bare source", unattendedWith(`{"name":"stall-watch","origin":"migrated"}`)))
+	add(refused("no target, unattended, a migrated schedule trigger", report("unattended", migratedTrigger)))
+	add(refused("a requester beside a migrated schedule trigger",
+		edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,"trigger":`+migratedTrigger+`,"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`)))
+	add(refused("the unattended permit, a migrated schedule trigger",
+		edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,"permits":["vcs:unattended-write"],"trigger":`+migratedTrigger)))
+
 	// Go accepts, the proxy refuses: stricter by design.
 	add(proxyFixture{Name: "a null target, unattended, a trigger",
 		Token: edited(`"tier":"read"`, `"tier":"unattended"`, trig, `,"target":null,"trigger":{"name":"stall-watch","origin":"builtin"}`), Now: fixtureNow, GoOK: true})
@@ -850,7 +875,7 @@ func TestCredentialProxyFixtures(t *testing.T) {
 				got.ChildScript != w.ChildScript ||
 				!slices.Equal(got.Permits, w.Permits) ||
 				got.RepoRead != w.RepoRead ||
-				got.ReportOnly() != w.ReportOnly || got.ClaimsOnly() != w.ClaimsOnly || got.RepoReadOnly() != w.RepoReadOnly {
+				got.ReportOnly(nil) != w.ReportOnly || got.ClaimsOnly(nil) != w.ClaimsOnly || got.RepoReadOnly(nil) != w.RepoReadOnly {
 				t.Errorf("%s: claims = %+v (target %+v), fixture says %+v", c.Name, got, got.Target, w)
 			}
 		}

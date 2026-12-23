@@ -36,7 +36,7 @@ type a2aBusHop struct {
 var defaultA2ANATSHopImages = []a2aBusHop{
 	{Version: a2aBusServerVersion{Major: 2, Minor: 11, Patch: 17}, Image: "nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"},
 	{Version: a2aBusServerVersion{Major: 2, Minor: 12, Patch: 15}, Image: "nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"},
-	{Version: a2aBusServerVersion{Major: 2, Minor: 14, Patch: 10}, Image: "nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"},
+	{Version: a2aBusServerVersion{Major: 2, Minor: 14, Patch: 11}, Image: "nats:2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"},
 }
 
 // a2aBusSupportedFloor is the oldest NATS server line upstream supports. An

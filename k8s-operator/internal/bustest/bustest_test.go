@@ -3,6 +3,8 @@ package bustest
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +16,13 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+)
+
+const (
+	// leaseExclusionChecks is how many sibling subtests TestFreePortsLeaseExclusion
+	// runs while a port is leased, dropping the false-pass probability without lease
+	// tracking from 1/4 to 2^-20.
+	leaseExclusionChecks = 20
 )
 
 // Three servers form a JetStream cluster through Start, in whichever mode
@@ -386,4 +395,96 @@ func TestAConfigSettingTheMonitoringPortIsRefused(t *testing.T) {
 			t.Errorf("%q: %v, want it refused", key, err)
 		}
 	}
+}
+
+func TestParseFreePortRange(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		wantLow  int
+		wantHigh int
+	}{
+		{name: "standard Linux", raw: "32768\t60999\n", wantLow: 20000, wantHigh: 32768},
+		{name: "lowered ephemeral start", raw: "16000 65535\n", wantLow: 10000, wantHigh: 16000},
+		{name: "exact minimum span", raw: "11024 65535\n", wantLow: 10000, wantHigh: 11024},
+		{name: "below minimum span", raw: "11023 65535\n", wantLow: 20000, wantHigh: 32768},
+		{name: "too low", raw: "1024 65535\n", wantLow: 20000, wantHigh: 32768},
+		{name: "above default", raw: "49152 65535\n", wantLow: 20000, wantHigh: 32768},
+		{name: "empty", raw: "", wantLow: 20000, wantHigh: 32768},
+		{name: "malformed", raw: "not a range", wantLow: 20000, wantHigh: 32768},
+		{name: "single field", raw: "16000\n", wantLow: 20000, wantHigh: 32768},
+		{name: "extra field", raw: "16000 65535 99999\n", wantLow: 20000, wantHigh: 32768},
+		{name: "inverted", raw: "65535 16000\n", wantLow: 20000, wantHigh: 32768},
+		{name: "out of range high", raw: "16000 70000\n", wantLow: 20000, wantHigh: 32768},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotLow, gotHigh := parseFreePortRange(tc.raw)
+			if gotLow != tc.wantLow || gotHigh != tc.wantHigh {
+				t.Errorf("parseFreePortRange(%q) = [%d, %d), want [%d, %d)", tc.raw, gotLow, gotHigh, tc.wantLow, tc.wantHigh)
+			}
+		})
+	}
+}
+
+func TestFreePortsLeaseExclusion(t *testing.T) {
+	origLow, origHigh := freePortRange()
+	span := origHigh - origLow - 1
+	if span <= 0 {
+		t.Fatalf("free port range [%d, %d) too small for a contiguous pair", origLow, origHigh)
+	}
+	start := rand.IntN(span) // #nosec G404 -- a test port scan offset, not a secret
+	base := 0
+	for i := range span {
+		p := origLow + (start+i)%span
+		l1, err := net.Listen(tcpNetwork, net.JoinHostPort(loopbackHost, strconv.Itoa(p)))
+		if err != nil {
+			continue
+		}
+		l2, err := net.Listen(tcpNetwork, net.JoinHostPort(loopbackHost, strconv.Itoa(p+1)))
+		if err != nil {
+			_ = l1.Close()
+			continue
+		}
+		_ = l1.Close()
+		_ = l2.Close()
+		base = p
+		break
+	}
+	if base == 0 {
+		t.Fatalf("no contiguous pair of free ports in [%d, %d)", origLow, origHigh)
+	}
+
+	freePortRangeLow, freePortRangeHigh = base, base+2
+	t.Cleanup(func() {
+		freePortRangeLow, freePortRangeHigh = origLow, origHigh
+	})
+
+	t.Run("holder", func(t *testing.T) {
+		first := FreePorts(t, 1)[0]
+		wantOther := base
+		if first == base {
+			wantOther = base + 1
+		}
+		// Repeat while holder still leases first: without lease tracking, each
+		// pick over [base, base+2) is uniform, so leaseExclusionChecks runs
+		// drop the false-pass chance to 2^-20 while also verifying each sibling
+		// releases wantOther on cleanup.
+		for i := range leaseExclusionChecks {
+			t.Run(fmt.Sprintf("sibling_%d", i), func(t *testing.T) {
+				got := FreePorts(t, 1)[0]
+				if got != wantOther {
+					t.Fatalf("FreePorts handed out port %d while %d was leased (want %d)", got, first, wantOther)
+				}
+			})
+		}
+	})
+
+	// After holder's cleanup ran, both ports are free again.
+	t.Run("after_holder_cleanup", func(t *testing.T) {
+		both := FreePorts(t, 2)
+		if (both[0] != base || both[1] != base+1) && (both[0] != base+1 || both[1] != base) {
+			t.Fatalf("FreePorts(2) = %v after holder cleanup, want {%d, %d}", both, base, base+1)
+		}
+	})
 }

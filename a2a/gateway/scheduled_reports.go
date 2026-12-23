@@ -208,7 +208,8 @@ type ScheduledReport struct {
 	PostStartedAt time.Time `json:"postStartedAt,omitzero"`
 	// Origin, Creator and Tier say whose run it was, for the readers that
 	// decide who may see it (#9345): Origin is the trigger's origin,
-	// lib.TriggerOriginBuiltin or lib.TriggerOriginUser, and a user
+	// lib.TriggerOriginBuiltin, lib.TriggerOriginMigrated or
+	// lib.TriggerOriginUser, and a user
 	// schedule's run (TaskRef.ScheduledRun) carries its creator, the
 	// pseudonymous requester its turn ran as, and the creator's tier, both
 	// as pinned on its entry at mint. Empty on a record from before the

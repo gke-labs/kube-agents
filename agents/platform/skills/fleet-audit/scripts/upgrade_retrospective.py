@@ -314,6 +314,7 @@ LATEST_REPORT_WITH_OTHERS_TEXT = "--latest-report takes no other mode, path or s
 EXPORT_WITH_OTHERS_TEXT = "--export-state takes no other mode flag: it seeds the audit-report store and does nothing else"
 EXPORT_NOTHING_TEXT = "no ledger at {path}: nothing to seed"
 EXPORT_UNAVAILABLE_TEXT = "the audit-report store could not take the seed: {error}"
+EXPORT_SUPERSEDED_TEXT = "{stream} has had a completed scheduled run, so the audit-report store no longer takes or serves its seed; nothing written"
 REPORT_IS_LINK_TEXT = "--report must not be named {name}: that is the link a full run points at the newest report"
 LOCK_HELD_TEXT = "another retrospective run holds {path} since {since}; waited {minutes} min for it; nothing written"
 # `--probe-lock`, the SOP's probe before `start`: a non-blocking flock attempt
@@ -1984,6 +1985,8 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
             if store.read_run_record(prefix, stream, repo, report_status.SEED_RUN) is None:
                 store.write_run_record(prefix, stream, repo, report_status.SEED_RUN, data)
                 written.append(prefix)
+    except report_status.SeedSuperseded:
+        return EXIT_USAGE, EXPORT_SUPERSEDED_TEXT.format(stream=stream)
     except (StateUnreadable, PermissionError, OSError, ValueError, report_status.ReportStoreError) as exc:
         return EXIT_USAGE, EXPORT_UNAVAILABLE_TEXT.format(error=exc)
     except Exception as exc:  # noqa: BLE001 -- the install's key unreadable: one line, never a traceback

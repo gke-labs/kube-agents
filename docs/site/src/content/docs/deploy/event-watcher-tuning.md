@@ -53,17 +53,17 @@ comes into scope.
 Each key below is a chart value under `platformAgent.deployment.eventWatcher`. A change restarts the
 agent pod and the credential-proxy pod.
 
-| Key                          | Default | What it holds back                                                                                                                                              |
-| ---------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backoffMinCount`            | `3`     | A crash loop, until its back-off event has repeated this many times.                                                                                            |
-| `settle`                     | `2m`    | A failure that is retried, such as a crash loop or a Config Connector resource that waits for a dependency, until it has lasted this long. `"0"` turns it off.  |
-| `imagePullTransientMinCount` | `3`     | A failed image pull that looks temporary, such as a registry rate limit or a timeout, until it has repeated this many times. A wrong image tag alerts at once.  |
-| `failedSchedulingMinCount`   | `5`     | A pod that cannot be scheduled and has no cluster autoscaler verdict, until this many attempts have failed.                                                     |
-| `failedSchedulingMinSpan`    | `2m`    | The same pod, until its failed attempts span this long. `"0"` turns it off.                                                                                     |
-| `scaleUpHold`                | `15m`   | A pod that cannot be scheduled while the cluster autoscaler adds a node for it, for at most this long.                                                          |
-| `autopilotScaleToZeroHold`   | `true`  | The system pods of an Autopilot cluster that has scaled to zero nodes.                                                                                          |
-| `dedupWindow`                | `24h`   | A repeat alert for the same object and reason. Each sighting restarts the window, so only a quiet gap longer than the window opens a new incident.              |
-| `quietAfter`                 | `15m`   | Nothing. After this long with no sighting, the watcher adds one line to the alert's thread. The line starts no model turn, so the key does not change the cost. |
+| Key                          | Default | What it holds back                                                                                                                                                   |
+| ---------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `backoffMinCount`            | `3`     | A crash loop, until its back-off event has repeated this many times.                                                                                                 |
+| `settle`                     | `2m`    | A failure that is retried, such as a crash loop or a Config Connector resource that waits for a dependency, until it has lasted this long. `"0"` turns it off.       |
+| `imagePullTransientMinCount` | `3`     | A failed image pull that looks temporary, such as a registry rate limit or a timeout, until it has repeated this many times. A wrong image tag alerts at once.       |
+| `failedSchedulingMinCount`   | `5`     | A pod that cannot be scheduled and has no cluster autoscaler verdict, until this many attempts have failed.                                                          |
+| `failedSchedulingMinSpan`    | `2m`    | The same pod, until its failed attempts span this long. `"0"` turns it off.                                                                                          |
+| `scaleUpHold`                | `15m`   | A pod that cannot be scheduled while the cluster autoscaler adds a node for it, for at most this long after the first attempt, however often the autoscaler retries. |
+| `autopilotScaleToZeroHold`   | `true`  | The system pods of an Autopilot cluster that has scaled to zero nodes.                                                                                               |
+| `dedupWindow`                | `24h`   | A repeat alert for the same object and reason. Each sighting restarts the window, so only a quiet gap longer than the window opens a new incident.                   |
+| `quietAfter`                 | `15m`   | Nothing. After this long with no sighting, the watcher adds one line to the alert's thread. The line starts no model turn, so the key does not change the cost.      |
 
 A higher count or a longer time drops more failures that clear by themselves. That means fewer
 alerts and fewer triage turns, and a later alert for a failure that is real. A lower value does the

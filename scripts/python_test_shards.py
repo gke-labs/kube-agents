@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Order the Python test sweep and split it into shards by recorded duration.
 
-The Makefile's ``python_test_shard_files`` calls ``assign`` with the sweep's
-files on stdin, and the sweep runs what it prints. It prints the files of one shard, longest first:
+The Makefile's ``sweep_python_test_files`` (and ``python_test_shard_files``)
+call ``assign`` through ``python_test_write_shard`` with the sweep's files on
+stdin; the sweep writes the result into ``shard.list`` and runs it. It prints the files of one shard, longest first:
 
     printf '%s\\n' tests/test_a.py tests/test_b.py \\
         | python3 scripts/python_test_shards.py assign scripts/python_test_durations.tsv 2/5
