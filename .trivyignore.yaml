@@ -9,7 +9,6 @@ misconfigurations:
     paths:
       - "agentplugins/**"
       - "a2a/Dockerfile.persona-*"
-      - "examples/**"
       - "k8s-operator/internal/testing/**"
       - "k8s-operator/testing/**"
       - "tests/**"

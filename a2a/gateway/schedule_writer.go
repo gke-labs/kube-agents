@@ -422,9 +422,12 @@ func (g *Gateway) handleScheduleAsk(ctx context.Context, pod string, data []byte
 // scheduleCallerRefusal is why claims may not call the tool from pod, or "".
 func scheduleCallerRefusal(c taskcred.Claims, pod string) string {
 	switch {
-	case !c.ClaimsOnly():
+	case !c.ClaimsOnly(nil):
 		// Claims-only is what a person's own turn that names no cluster
-		// gets: interactive true and a requester. Anything else (a report,
+		// gets: interactive true and a requester. nil: the gateway holds no
+		// tier table, so ReportTier is the unattended tier it knows, as in
+		// the Verify it checked the credential with; the minter already
+		// refuses interactive at any unattended tier. Anything else (a report,
 		// a repository-read or a targeted credential, a child's) is not a
 		// person asking.
 		return "only a person's own turn may use the schedule tool"
