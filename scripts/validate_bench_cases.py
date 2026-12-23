@@ -372,6 +372,14 @@ KNOWN_UNREGISTERED = {
     "obtainability-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
+    # The stall watch canary's case (#11016). It needs the helpers and
+    # helpers-cluster profiles, the schedule reconciler and the canary row
+    # (#5622 S6), which no lane installs yet; its red and green come from a
+    # held fleet-audit-lane twin. The entry goes when the case joins
+    # hack/eval/fleet-audit-lane-cases.txt with S6.
+    "stall-watch-canary-would-raise-stores-only": (
+        "#11016: needs the helpers and helpers-cluster profiles, A2A_AGENT_SCHEDULES and the stall-watch-canary row (#5622 S6); joins the fleet-audit lane's cases file with S6"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
@@ -1061,6 +1069,13 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, agent-pod-reading: the stall watch's helper-run checks
+    # (#11016). No field: "the canary's run would raise once for the namespace,
+    # kept its ledger on its own stream and raised nothing", and "the live run
+    # raised one alert and a second run held it", are the whole assertions;
+    # `stream`, `namespace` and the state files say whose run.
+    "stall_watch_canary_run": (),
+    "stall_watch_episode_raised": (),
     # This repository, agent-pod-reading: the project review's checks (#8281).
     # `candidates` (required, `sourced` or `none`) is the digest check's
     # assertion. The silence check has no field: "the second run wrote no
