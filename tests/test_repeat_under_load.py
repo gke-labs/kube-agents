@@ -130,12 +130,14 @@ PID_THEN_EXEC_SLEEP = 'echo $$ > cmd.pid; exec sleep 30'
 # A stand-in for bash, first on the PATH, that starts a busy loop with TERM ignored and
 # runs everything else unchanged: a busy loop that a TERM did not end. bash can lose a
 # TERM that lands between its fork of a loop and its exec; the stand-in makes that loop
-# on every run. {real} is the bash that the PATH finds without the stand-in.
+# on every run. {real} is the bash that the PATH finds without the stand-in. It makes
+# the file {mark} when it starts such a loop, so a test can tell that the script still
+# starts its loops in the way the stand-in looks for.
 BUSY_LOOP_START = "while kill -0"
 BASH_WHOSE_BUSY_LOOPS_IGNORE_TERM = (
     "#!/bin/sh\n"
     'case "$1:$2" in\n'
-    f'  "-c:{BUSY_LOOP_START}"*) exec {{real}} -c "trap \'\' TERM; $2" ;;\n'
+    f'  "-c:{BUSY_LOOP_START}"*) : > {{mark}}; exec {{real}} -c "trap \'\' TERM; $2" ;;\n'
     "esac\n"
     'exec {real} "$@"\n'
 )
@@ -435,12 +437,16 @@ class RepeatUnderLoadTest(unittest.TestCase):
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
             real = shlex.quote(shutil.which("bash"))
-            add_stand_in(bin_dir, "bash", BASH_WHOSE_BUSY_LOOPS_IGNORE_TERM.format(real=real))
+            mark = Path(tmp) / "loop-started-with-term-ignored"
+            stand_in = BASH_WHOSE_BUSY_LOOPS_IGNORE_TERM.format(real=real, mark=shlex.quote(str(mark)))
+            add_stand_in(bin_dir, "bash", stand_in)
             path = os.pathsep.join([str(bin_dir), os.environ["PATH"]])
             # Without an end to the loop the script waits on it until the deadline of
             # run_script, which then raises.
             result = run_script(["-n", "1", *LIGHT_LOAD, "--", "true"], cwd=tmp, env={"PATH": path})
             pids = [int(p) for p in (logs_dir(result) / LOAD_PIDS_FILE).read_text().split()]
+            ignored_term = mark.exists()
+        self.assertTrue(ignored_term, "no busy loop went through the stand-in, so none ignored TERM")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("1 of 1 passed under load", result.stdout)
         self.assertTrue(pids, "the script recorded no busy-loop pids")
