@@ -4717,6 +4717,20 @@ class DelegatedSweepTests(unittest.TestCase):
         self.assertEqual([2, 2, 1], [len(r) for r in everyone.rounds])
         self.assertEqual(set(clusters), set(everyone.asked()))
 
+    def test_rounds_the_gate_holds_back_are_not_reached_not_failed(self) -> None:
+        # The gateway grants rounds by count; a slow round uses up the run's
+        # time, and the gate starts no round whose estimate passes the reserve.
+        clusters = [f"p1/us-central1/c{i}" for i in range(4)]
+        children = {c: ("completed", child_ok(c)) for c in clusters}
+        fake = FakeDelegate(delegate_targets(clusters, width=2, rounds=2), children)
+        starts = iter((True, False))
+        fake.module.RoundGate = lambda *a, **kw: types.SimpleNamespace(may_start=lambda: next(starts), round_done=lambda *_: None)
+        out = self.run_tick(fake)
+        self.assertEqual(clusters[:2], fake.asked())
+        ledger = self.ledger()
+        self.assertEqual("2 of 4 clusters read — 2 not reached (left for a later run)", ledger[watch.SCAN_ERRORS_KEY]["p1"])
+        self.assertNotIn("couldn't read", out)
+
     def test_a_cluster_not_reached_keeps_its_findings(self) -> None:
         self.seed([C1, C2])
         fake = FakeDelegate(delegate_targets([C1, C2], width=1), {C1: ("completed", child_ok(C1)), C2: ("completed", child_ok(C2))})
