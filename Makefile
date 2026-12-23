@@ -623,7 +623,7 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # prediction is of the sweep alone, and close only in-sample: with four workers it was within 3 s under and 29 s over each
 # shard job's sweep when the job was predicted from its own log's times; from
 # the recorded medians of several runs a job can sit tens of seconds off, and
-# the job's step also joins and reports the coverage, which the prediction
+# the job's step also combines its coverage data, which the prediction
 # does not count (`shard_wall_seconds` in the script has the figures).
 PYTHON_TEST_CI_SHARDS ?= 5
 PYTHON_TEST_CI_JOBS ?= 8
@@ -777,7 +777,19 @@ test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operat
 # own shell: the sweep leaves `$$failed` set in the shell that called it, and
 # the check at the bottom of the target runs in a different one.
 COVERAGE_DIR := .coverage-data
+# Root directory passed to `.coveragerc` (`source = ${COVERAGE_ROOT-.}`). Simple
+# assignment (`:=`) ignores an exported COVERAGE_ROOT from an enclosing
+# `make coverage`, while a command-line override lets tests point a nested run
+# at a small fixture directory instead of walking the whole repository.
+COVERAGE_ROOT := $(CURDIR)
 COVERAGE_STRICT ?= 0
+# Skip `coverage xml` and `coverage report` after `coverage combine`. CI's
+# shard jobs set this in the environment: each shard uploads only its combined
+# `.coverage` and `failed-files.txt` for `coverage-merge`, which produces the
+# merged XML and total. `unexport` keeps it out of test environments (the same
+# way PYTHON_TEST_SHARD is unexported above).
+COVERAGE_SKIP_REPORT ?= 0
+unexport COVERAGE_SKIP_REPORT
 COVERAGE_FAILED_FILE := failed-files.txt
 # Named rather than written literally in the four places below so a test can
 # point one run's output somewhere else. tests/ is itself a PYTHON_TEST_DIR, so
@@ -804,6 +816,11 @@ coverage: ## Measure unit-test coverage; writes coverage.xml (and coverage-go.xm
 		*) echo "ERROR: COVERAGE_STRICT must be 0 or 1, got '$(COVERAGE_STRICT)'."; \
 		   exit 1;; \
 	esac
+	@case "$(COVERAGE_SKIP_REPORT)" in \
+		0|1) ;; \
+		*) echo "ERROR: COVERAGE_SKIP_REPORT must be 0 or 1, got '$(COVERAGE_SKIP_REPORT)'."; \
+		   exit 1;; \
+	esac
 # The same single-process preflight test-python runs (python_test_probe_imports),
 # and here for the same reason: a missing package surfaces as an ImportError
 # inside one file's discovery, where it reads like a broken test rather than a
@@ -820,19 +837,23 @@ coverage: ## Measure unit-test coverage; writes coverage.xml (and coverage-go.xm
 		echo "         Install them with:  make test-python-deps"; \
 		echo; \
 	fi
-	@export COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage; \
+	@export COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage"; \
 	export PYTHONPATH="$(PYTHON_TEST_PATH):$${PYTHONPATH:-}"; \
 	$(call sweep_python_test_files,python3 -m coverage run --rcfile=$(CURDIR)/.coveragerc -m unittest discover); \
 	if [ -n "$$failed" ]; then \
 		echo "Note: failing test files (their coverage is still recorded): $$failed"; \
 	fi; \
 	printf '%s' "$$failed" > $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE)
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
+	@COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
 		python3 -m coverage combine --rcfile=$(CURDIR)/.coveragerc
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
-		python3 -m coverage xml --rcfile=$(CURDIR)/.coveragerc -o $(COVERAGE_XML)
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
-		python3 -m coverage report --rcfile=$(CURDIR)/.coveragerc | grep '^TOTAL'
+	@if [ "$(COVERAGE_SKIP_REPORT)" = "1" ]; then \
+		echo "Skipping coverage XML and report (COVERAGE_SKIP_REPORT=1)."; \
+	else \
+		COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
+			python3 -m coverage xml --rcfile=$(CURDIR)/.coveragerc -o $(COVERAGE_XML) && \
+		COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
+			python3 -m coverage report --rcfile=$(CURDIR)/.coveragerc | grep '^TOTAL'; \
+	fi
 # The Go half is best-effort: it needs gocover-cobertura for the XML diff-cover
 # reads, and the operator's envtest binaries to run at all. CI skips it with
 # COVERAGE_SKIP_GO=1 because k8s-operator-test.yml already runs that suite.
@@ -861,9 +882,11 @@ coverage: ## Measure unit-test coverage; writes coverage.xml (and coverage-go.xm
 # failing, KUBEBUILDER_ASSETS="" exported, every suite red, all of it
 # swallowed by the || echo above -- is why both reads are guarded with test -n.
 #
-# The strict gate, last in the target on purpose: combine, xml and report have
-# all run by the time it fails, so a red run still leaves coverage.xml on disk
-# for the CI job to upload and the coverage comment to be posted from.
+# The strict gate, last in the target on purpose: combine (and, unless
+# COVERAGE_SKIP_REPORT=1, xml and report) have all run by the time it fails, so
+# a red run still leaves the combined .coverage (and coverage.xml when
+# reporting) on disk for the CI job to upload and the coverage comment to be
+# posted from.
 	@if [ "$(COVERAGE_STRICT)" = "1" ] && [ -s $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE) ]; then \
 		echo "FAIL (COVERAGE_STRICT=1) -- failing test files: $$(cat $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE))"; \
 		exit 1; \
@@ -901,11 +924,11 @@ coverage-merge: ## Join the coverage the sharded `make coverage` runs left in CO
 # strict gate below, so a red file in any shard reds the joined check.
 	@for dir in $(COVERAGE_SHARD_DIRS); do cat "$$dir/$(COVERAGE_FAILED_FILE)"; printf ' '; done \
 		| tr -s ' ' | sed 's/^ //; s/ $$//' > $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE)
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
+	@COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
 		python3 -m coverage combine --keep --rcfile=$(CURDIR)/.coveragerc $(addsuffix /.coverage,$(COVERAGE_SHARD_DIRS))
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
+	@COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
 		python3 -m coverage xml --rcfile=$(CURDIR)/.coveragerc -o $(COVERAGE_XML)
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
+	@COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
 		python3 -m coverage report --rcfile=$(CURDIR)/.coveragerc | grep '^TOTAL'
 	@if [ "$(COVERAGE_STRICT)" = "1" ] && [ -s $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE) ]; then \
 		echo "FAIL (COVERAGE_STRICT=1) -- failing test files: $$(cat $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE))"; \
@@ -922,7 +945,7 @@ coverage-check: ## Fail if total Python coverage is below COVERAGE_FLOOR. Run `m
 		echo "No coverage data. Run: make coverage"; \
 		exit 1; \
 	fi
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
+	@COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
 		python3 -m coverage report --rcfile=$(CURDIR)/.coveragerc --fail-under=$(COVERAGE_FLOOR) >/dev/null \
 		&& echo "Coverage is at or above the $(COVERAGE_FLOOR)% floor." \
 		|| { echo "Coverage fell below the $(COVERAGE_FLOOR)% floor."; exit 1; }
@@ -1140,7 +1163,7 @@ docs-check-cron-inventory: ## Fail when a cron roster job has no row in docs/des
 docs-check-terminology:
 	@./hack/check-docs-terminology.sh
 
-docs-check-audience: ## Fail when a published site page carries a maintainer identifier or cites a pull request (shapes: scripts/docs_audience_denylist.txt; pinned backlog: scripts/docs_audience_allowlist.txt).
+docs-check-audience: ## Fail when a published site page carries a maintainer identifier or cites a pull request (shapes: scripts/docs_audience_denylist.txt).
 	@python3 scripts/check_docs_audience.py
 
 docs-check-prose: ## Fail when a published site page's prose is out of step with scripts/docs_prose_ratchet.json (above a ceiling: fix the prose; below: lower the entry).

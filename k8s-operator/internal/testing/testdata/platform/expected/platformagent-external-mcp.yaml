@@ -1795,6 +1795,7 @@ spec:
               memory: 2Gi
             requests:
               cpu: 500m
+              ephemeral-storage: 8Gi
               memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
@@ -2310,6 +2311,7 @@ spec:
               memory: 2Gi
             requests:
               cpu: "2"
+              ephemeral-storage: 2Gi
               memory: 2Gi
           securityContext:
             allowPrivilegeEscalation: false

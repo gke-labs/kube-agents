@@ -1,0 +1,25 @@
+{
+  "payload": {
+    "number": 42,
+    "body": "Updated the replica count in the staging overlay."
+  },
+  "responses": [
+    {
+      "id": 103,
+      "status": "active",
+      "comments": [
+        {
+          "id": 1,
+          "commentType": "text",
+          "content": "Updated the replica count in the staging overlay.",
+          "publishedDate": "2026-10-01T12:15:00Z",
+          "author": {
+            "id": "11111111-2222-3333-4444-555555555555",
+            "uniqueName": "platform-agent@acme.example",
+            "displayName": "Platform Agent"
+          }
+        }
+      ]
+    }
+  ]
+}

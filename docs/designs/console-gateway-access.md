@@ -1151,7 +1151,38 @@ What a reviewer should weigh, stated without softening:
    reports in the console until a console login is linked to that identity (#9555). A record
    from before the origin field is shown to no one. No answer names a creator or a tier. A page
    holds at most 20 reports, each cut to 6KiB, read newest first by when the record was last
-   written, from at most 500 records; `more` says records were left unread.
+   written (its KV revision), from at most 500 records; `more` says records were left unread.
+   **Paging (#10223).** When `more` is set the answer carries `next`, an opaque cursor naming
+   the last record the page read, and an ask with `before` set to it gets the page after. A
+   cursor pages the two report asks only, and one that doesn't parse as a report cursor is `malformed`,
+   never the first page; a well-formed cursor at any revision just pages below it. A page can be empty with a `next`, when its 500 records were all ones
+   the asker may not read. A cursor grants nothing: every record is checked as before. Pages
+   follow write order, not `finishedAt`, so a record rewritten while someone pages (its post
+   settling, a late terminal) moves to the head: a later page never repeats it, and doesn't
+   show it either. A console asking for an older page therefore also reads the head again (an
+   ask with no `before`) and merges the two by `taskId`, so nothing drops out of view.
+   Rollout is readers first: a gateway that accepts `before` ships a release before any
+   console sends it, and a console sends `before` only after an answer that carried `next`,
+   so a gateway that predates it is never sent one. A rollback mid-page is a `malformed` the
+   console shows as "older reports can't be loaded right now".
+   **Amended 12/17 (#10222):** the route answers one run's steps too. The `run` ask names the
+   run as its page entry did, by channel (`scheduled` or `alerts`), job key and task id. The
+   gateway reads the run's report record, applies the rule above to it (a run the asker may
+   not read answers as one that isn't there), and reads the run's events from TASKS at the
+   addressee the record names; the ask has no field to name one. The answer is the steps the
+   run's executor published, in order: its progress prose and each tool call's tool and
+   title, never its thinking (#10231 keeps it out of the stored steps, and a run reads the same
+   while TASKS holds it). Nothing else of a call is passed on: an executor that also publishes a
+   call's input shape or a result or error preview has them left out.
+   Each step's text also passes the answer scrub's shape rules at the gateway, a second pass
+   after the executor's that the report text doesn't get. A page holds at most 200 steps and
+   128KiB of their text, each cut to 4KiB; `more` and `next` say there are more, and the next
+   ask sends `next` back as `before`: a step cursor, which the run ask alone takes, as a report cursor pages the two report asks alone. TASKS keeps a task's events for 72 hours at most, less
+   on a busy install, while reports stay 14 days (events) and 90 days (schedules): a run TASKS
+   no longer holds answers `expired`, and its report is what remains. Keeping a run's steps as
+   long as its report is a separate change. A page cursor counts steps as TASKS holds them, so
+   if TASKS drops a run's oldest events between two pages the next page starts that many steps
+   later, or, past the run's end, is empty and the run ends.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod
