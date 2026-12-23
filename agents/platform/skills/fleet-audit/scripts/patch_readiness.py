@@ -193,8 +193,11 @@ import cluster_set  # noqa: E402
 # parameter shadows the module's name there.
 CLUSTER_SET_REASON_NO_SET = cluster_set.REASON_NO_SET
 # The merge's reason when the set names a project the run doesn't (the
-# smallest such, `{project}`): covers_all judges only the projects it is
-# given, and the run's come from a scope page that can be short.
+# smallest such, `{project}`) and that may hold clusters: covers_all judges
+# only the projects it is given, and the run's come from a scope page that
+# can be short. A project the set lists complete with no clusters isn't
+# one: the gateway lists every in-scope project, but its delegate page (and
+# so the run) leaves an empty one out, and it has no rows to judge.
 CLUSTER_SET_REASON_PROJECT_NOT_RUN = "the scope's cluster set lists project {project}, which this run doesn't name"
 
 # The scope this collector was handed, set by main from the scope flags.
@@ -3853,7 +3856,7 @@ def _write_back_stamps(good: dict[str, dict], targets: list[str], run_start: dat
 # The merge's targets are the parent's scope page, which can be stale or
 # silently short, so it makes the sweep's fleet-wide claims only when the
 # scope's cluster set (`--cluster-set`, cluster_set.py) names no project the
-# run doesn't and confirms the run's good records are every cluster of the
+# run doesn't that may hold clusters and confirms the run's good records are every cluster of the
 # run's projects (`_fleet_claims_reason`). Otherwise 3.3 is marked
 # unevaluated on every collected row with this reason, `{reason}` being
 # CLUSTER_SET_REASON_PROJECT_NOT_RUN's or covers_all's (or
@@ -3876,13 +3879,23 @@ def _unjudge_fleet_spread(entry: dict, reason: str) -> None:
     )
 
 
+def _listed_empty(cs, project: str, now: datetime) -> bool:
+    """Whether the set lists `project` complete at `now` with no clusters."""
+    st = cs.status(project, now=now)
+    return st.complete and not st.clusters
+
+
 def _fleet_claims_reason(entries: list[dict], run_projects: frozenset[str], cs, now: datetime) -> str:
     """Why the merge can't make the sweep's fleet-wide claims over
     `entries`, or "" when it can, at `now` (the run's start). No set is
     cluster_set.REASON_NO_SET. A set naming a project outside `run_projects`
     is CLUSTER_SET_REASON_PROJECT_NOT_RUN for the smallest such: covers_all
     checks only the projects it is given, and `run_projects` can come from a
-    short scope page. Otherwise covers_all's answer over `run_projects` for
+    short scope page. Except a project the set lists complete (its status at
+    `now`) with no clusters: the delegate page omits such a project, and it
+    has nothing for 3.3 or the topic hint to judge, as the sweep's fleet
+    passes see no rows for it. An incomplete or notCarried one may hold
+    clusters, so it still refuses. Otherwise covers_all's answer over `run_projects` for
     the (location, name) of each row from a good record, by project: a
     collected row, or an out-of-scope one (PROVISIONING, STOPPING, ERROR),
     which the sweep's 3.3 leaves out too, so it is present, not missing. A
@@ -3890,7 +3903,7 @@ def _fleet_claims_reason(entries: list[dict], run_projects: frozenset[str], cs, 
     rows alone."""
     if cs is None:
         return CLUSTER_SET_REASON_NO_SET
-    not_run = cs.projects - run_projects
+    not_run = {p for p in cs.projects - run_projects if not _listed_empty(cs, p, now)}
     if not_run:
         return CLUSTER_SET_REASON_PROJECT_NOT_RUN.format(project=min(not_run))
     present: dict[str, list[tuple[str, str]]] = {}

@@ -851,8 +851,8 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 	}
 	for _, row := range rows {
 		// Only sa-role-watch runs a script the broker grants reads to.
-		if row.SARoleWatchGate != (row.Name == saRoleWatchCanaryName) {
-			t.Errorf("%s pinned %v", row.Name, row.SARoleWatchGate)
+		if row.PinGate != (row.Name == saRoleWatchCanaryName) {
+			t.Errorf("%s pinned %v", row.Name, row.PinGate)
 		}
 		if slices.Contains(others, row.Name) {
 			continue
