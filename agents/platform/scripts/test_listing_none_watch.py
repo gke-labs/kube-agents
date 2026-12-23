@@ -9,6 +9,7 @@ audit-report store, read back through `latest` on the next run.
 
 from __future__ import annotations
 
+import http
 import io
 import json
 import os
@@ -407,7 +408,11 @@ class ListingNoneNoticeTest(Harness):
         self.sweep()
         before, writes = self.record(), list(self.store.writes)
         self.exceed()
-        self.assertEqual([self.NOW_HELD], self.sweep(dry_run=True))
+        lines = self.sweep(dry_run=True)
+        self.assertEqual([self.NOW_HELD, watch.DRY_RUN_EMPTY_RECORD_HEADER], lines[:2])
+        # From an empty record the same answer is a fresh notice that says the hold itself.
+        (empty,) = lines[2:]
+        self.assertIn(self.HELD_TEXT, empty)
         self.assertEqual(before, self.record())
         self.assertEqual(writes, self.store.writes)
 
@@ -527,9 +532,37 @@ class ListingNoneNoticeTest(Harness):
 
     def test_a_dry_run_reports_and_writes_no_record(self):
         self.counted(self.A, self.DAY_AGO)
-        self.assertEqual(1, len(self.sweep(dry_run=True)))
+        notice, header, empty = self.sweep(dry_run=True)
+        self.assertIn("**acme/a:**", notice)
+        self.assertEqual((watch.DRY_RUN_EMPTY_RECORD_HEADER, notice), (header, empty))
         self.assertEqual([], self.store.writes)
         self.assertEqual({}, self.record())
+
+    def test_a_dry_run_says_what_a_run_from_an_empty_record_would_post(self):
+        # Parity evidence against the sweep: whatever this stream's record
+        # holds, a dry run also prints, labelled, what the sweep would post
+        # from no record at all.
+        self.with_prior_run({self.A: self.DAY_AGO})
+        self.counted(self.A, self.DAY_AGO)
+        self.counted(self.B, self.DAY_AGO, reason="failed_refreshes")
+        lines = self.sweep(dry_run=True)
+        i = lines.index(watch.DRY_RUN_EMPTY_RECORD_HEADER)
+        self.assertIn("**acme/b:**", lines[0])
+        self.assertEqual(1, i, lines)
+        empty = lines[i + 1:]
+        self.assertEqual(watch.decide(self.answer, {}, self.NOW).lines, empty)
+        self.assertTrue(empty[0].startswith("⚠️ **Kage hasn't been able to list 2 repositories for a day.**"), empty)
+        self.assertEqual([], self.store.writes)
+        # With nothing to say either way, the dry run is silent.
+        self.with_prior_run({self.A: self.DAY_AGO})
+        self.answer = {"repositories": [{"repository": self.A, "state": "none"}],
+                       "countedNone": [{"repository": self.A, "reason": "x", "since": "2026-12-11T11:00:00Z"}]}
+        self.assertEqual([], self.sweep(dry_run=True))
+        # A first run whose one repository is baselined: the empty record would post it.
+        self.store = FakeStore()
+        self.answer = {"repositories": [{"repository": self.A, "state": "none"}],
+                       "countedNone": [{"repository": self.A, "reason": "x", "since": "2026-12-01T00:00:00Z"}]}
+        self.assertEqual([watch.BASELINE_DRY_RUN_TOLD.format(count=1), watch.DRY_RUN_EMPTY_RECORD_HEADER], self.sweep(dry_run=True)[:2])
 
     def test_a_record_write_that_fails_says_nothing_and_the_next_run_says_it(self):
         self.counted(self.A, self.DAY_AGO)
@@ -569,6 +602,16 @@ class ListingNoneNoticeTest(Harness):
         for raw in ("2026-12-10", "2026-12-10T12:00:00Z", "2026-12-10T12:00:00", "2026-12-10T13:00:00+01:00", "yesterday", "", None, 7):
             with self.subTest(raw=raw):
                 self.assertEqual(gate._parse_any_timestamp(raw), watch.parse_time(raw))
+
+    def test_a_time_whose_shift_to_utc_leaves_the_calendar_is_skipped_as_unreadable(self):
+        for raw in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(watch.parse_time(raw))
+        self.counted(self.A, "0001-01-01T00:00:00+01:00")
+        self.counted(self.B, self.DAY_AGO)
+        (line,) = self.sweep()
+        self.assertIn("**acme/b:**", line)
+        self.assertEqual({self.B: self.DAY_AGO}, self.record())
 
 
 class FirstRunBaselineTest(Harness):
@@ -646,10 +689,14 @@ class FirstRunBaselineTest(Harness):
         self.counted("github:github.com/acme/new", self.NEW, state="unknown")
         self.answer["noneBoundExceeded"] = True
         lines = self.sweep(dry_run=True)
-        self.assertEqual(3, len(lines), lines)
+        self.assertEqual(7, len(lines), lines)
         self.assertIn("**acme/new:**", lines[0])
         self.assertEqual(watch.BASELINE_DRY_RUN_TOLD.format(count=1), lines[1])
         self.assertEqual(watch.BASELINE_DRY_RUN_HELD, lines[2])
+        # From an empty record both are posted, in one post that says the hold.
+        self.assertEqual(watch.DRY_RUN_EMPTY_RECORD_HEADER, lines[3])
+        self.assertIn("list 2 repositories", lines[4])
+        self.assertEqual(["• **acme/old**", "• **acme/new**"], [line.split(" on ")[0] for line in lines[5:]])
         self.assertEqual([], self.store.writes)
         self.assertIsNone(self.record())
 
@@ -880,10 +927,17 @@ class SharedWithTheSweepTest(unittest.TestCase):
         self.assertEqual(vcs_broker.PROPOSAL_LISTING_OFF_DETAIL_PREFIX, watch.LISTING_OFF_DETAIL_PREFIX)
 
     def test_the_store_constants_are_report_status_s(self):
-        self.assertEqual(report_status.SEED_RUN, "seed")
-        self.assertEqual(watch.STORE_CONFLICT_STATUS, 409)
-        self.assertEqual(watch.NO_FORGE_REPO, "no_forge/local")
-        self.assertEqual(client.LISTING_NONE_WATCH_LISTING_ROUTE.partition("?")[1], "")
+        import audit_report
+        import audit_report_store
+
+        self.assertEqual(audit_report.NO_FORGE_REPO, watch.NO_FORGE_REPO)
+        self.assertEqual(http.HTTPStatus.CONFLICT, watch.STORE_CONFLICT_STATUS)
+        # The store refuses a second, different state record with that status.
+        self.assertEqual(audit_report_store.SEED_RUN, report_status.SEED_RUN)
+        self.assertEqual(report_status.STATE_RECORD_PREFIX, "state-")
+        for key in ("audit_id", "repo", "finished_at", "partial", "coverage_gaps", "silent_ok", "run_id"):
+            with self.subTest(key=key):
+                self.assertIn(key, json.loads(watch.run_envelope("s", "r", "t", [], datetime(2026, 1, 1, tzinfo=timezone.utc))))
 
 
 if __name__ == "__main__":

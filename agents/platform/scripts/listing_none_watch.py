@@ -41,9 +41,14 @@ through the stream's ``latest`` as the fleet-audit scripts find theirs
 repository key told, with the time it was first counted, ``held`` while chat
 has been told of a hold that has not ended, and ``heldAt``, the time chat was
 last told of one; beside them its version and run. A run writes its state
-record, then its ring entry and ``latest``, and only then prints, so a retried
-run that finds its record already written posts nothing. ``KA_PARAM_DRY_RUN``
-(the canary's) writes nothing and prints what the run found.
+record, then its ring entry and ``latest``, and only then prints. Delivery is
+at most once: a run that saved its records and died before printing loses
+that run's notices. A retry of the same task writes the same state record
+again, which the store takes as the retry it is, and prints ``[SILENT]``,
+since the record it starts from already holds those notices as told; a retry
+whose record differs is refused (409) and prints ``[SILENT]`` too.
+``KA_PARAM_DRY_RUN`` (the canary's) writes nothing and prints what the run
+found, and what a run from an empty record would post (``dry_run_lines``).
 
 First run. A stream with no state record and no seed has no record of what
 the Hermes sweep told, so the run takes a baseline instead of posting: each
@@ -73,6 +78,7 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -212,6 +218,10 @@ BASELINE_DRY_RUN_TOLD = (
     "with nothing posted"
 )
 BASELINE_DRY_RUN_HELD = "dry run, first run: the crossed bound would be recorded as a hold already told, with nothing posted"
+# What a dry run prints, after the baseline, for parity with the sweep: what a
+# run whose record is empty (the watcher's own first tick) would post.
+DRY_RUN_EMPTY_RECORD_HEADER = "dry run, from an empty record (as the watcher would post on its first tick):"
+DRY_RUN_EMPTY_RECORD_NOTHING = "dry run, from an empty record (as the watcher would post on its first tick): nothing"
 BASELINE_LOG = "first run: recorded {count} repositories and {held} as already told; nothing posted for them"
 BASELINE_LOG_HELD = "the crossed bound"
 BASELINE_LOG_NOT_HELD = "no hold"
@@ -241,7 +251,14 @@ STATE_VERSION = 1
 STATE_VERSION_KEY = "version"
 STATE_RUN_KEY = "run_id"
 STATE_META_KEYS = frozenset({STATE_VERSION_KEY, STATE_RUN_KEY})
-STORE_CONFLICT_STATUS = 409
+STORE_CONFLICT_STATUS = HTTPStatus.CONFLICT
+# The run envelope's keys (report_status's ring entry and ``latest``).
+ENVELOPE_AUDIT_KEY = "audit_id"
+ENVELOPE_REPO_KEY = "repo"
+ENVELOPE_FINISHED_KEY = "finished_at"
+ENVELOPE_PARTIAL_KEY = "partial"
+ENVELOPE_GAPS_KEY = "coverage_gaps"
+ENVELOPE_SILENT_KEY = "silent_ok"
 
 
 class ListingOff(Exception):
@@ -285,11 +302,13 @@ def _parse_iso(text: str) -> datetime | None:
     """clean_merges._parse_time: an ISO-8601 time, UTC when it names no zone."""
     try:
         parsed = datetime.fromisoformat(text.replace(UTC_SUFFIX, UTC_OFFSET))
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        # A time that can't be read, or one whose shift to UTC leaves the
+        # calendar (0001-01-01T00:00:00+01:00): skipped, as unreadable.
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def listing_named(key: str, path: object) -> tuple[str, str]:
@@ -515,14 +534,14 @@ def run_envelope(stream: str, repo: str, run: str, lines: list[str], now: dateti
     import report_status
 
     envelope = {
-        "audit_id": stream,
-        "repo": repo,
-        "run_id": run,
-        "finished_at": now.isoformat(),
+        ENVELOPE_AUDIT_KEY: stream,
+        ENVELOPE_REPO_KEY: repo,
+        STATE_RUN_KEY: run,
+        ENVELOPE_FINISHED_KEY: now.isoformat(),
         report_status.OUTCOME_KEY: report_status.OK_OUTCOME,
-        "partial": False,
-        "coverage_gaps": [],
-        "silent_ok": not lines,
+        ENVELOPE_PARTIAL_KEY: False,
+        ENVELOPE_GAPS_KEY: [],
+        ENVELOPE_SILENT_KEY: not lines,
     }
     return (json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
@@ -530,7 +549,11 @@ def run_envelope(stream: str, repo: str, run: str, lines: list[str], now: dateti
 def save_run(store, stream: str, repo: str, run: str, outcome: Outcome, now: datetime) -> bool:
     """Claim the run, then publish it: the state record (written once), the
     ring entry, then ``latest``. False when an earlier attempt of this run
-    already wrote a different state record, so this one must say nothing."""
+    already wrote a different state record, so this one must say nothing.
+    Delivery is at most once: the run prints only after this returns, so an
+    attempt that dies between its save and its print loses its notices, and a
+    retry, whose identical record write succeeds, starts from that record and
+    prints ``[SILENT]``."""
     import report_status
 
     try:
@@ -553,13 +576,23 @@ def failure_text(exc: BaseException) -> str:
     return str(exc) or type(exc).__name__
 
 
-def dry_run_lines(outcome: Outcome) -> list[str]:
-    """What a dry run prints: the notices, then what a first run's baseline would record."""
+def dry_run_lines(outcome: Outcome, answer: object, now: datetime) -> list[str]:
+    """What a dry run prints: the notices, then what a first run's baseline
+    would record, then, labelled, what a run from an empty record would post
+    (``decide(answer, {}, now)``, the notice and any hold line the sweep would
+    post on its first tick), so the canary's result can be held against the
+    sweep's posts."""
     lines = list(outcome.lines)
     if outcome.baselined:
         lines.append(BASELINE_DRY_RUN_TOLD.format(count=outcome.baselined))
     if outcome.baseline_held:
         lines.append(BASELINE_DRY_RUN_HELD)
+    empty = decide(answer, {}, now).lines
+    if empty:
+        lines.append(DRY_RUN_EMPTY_RECORD_HEADER)
+        lines.extend(empty)
+    elif lines:
+        lines.append(DRY_RUN_EMPTY_RECORD_NOTHING)
     return lines
 
 
@@ -608,7 +641,7 @@ def run_script(out=None, err=None, force_dry_run: bool = False) -> int:
         print(f"{LOG_PREFIX}: the proposal listing could not be read: {exc}", file=err)
         return 1
     if dry_run:
-        lines = dry_run_lines(outcome)
+        lines = dry_run_lines(outcome, answer, now)
         print("\n".join(lines) if lines else SILENT_MARKER, file=out)
         return 0
     try:
