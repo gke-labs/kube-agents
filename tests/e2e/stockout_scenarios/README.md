@@ -1,15 +1,19 @@
 # Stockout investigation scenarios
 
 Scripts that trigger a GKE Stockout Investigator run on demand, one per kind of
-capacity failure. Each one wedges a real workload on the target cluster and then
+capacity failure. Except for `10-false-signal.sh` (which sets `SKIP_WORKLOAD=1` and
+deploys no workload), each one wedges a real workload on the target cluster and then
 publishes the matching scale-up failure alert, so an investigation starts immediately
 instead of whenever the autoscaler next emits its periodic log.
 
 They serve two callers. Run by hand they are demo and skill-exercise tools; they are
 also driven by the E2E suite, where `tests/e2e/test_stockout_investigation.py` executes
-`<slug>.sh --teardown` and fails on a non-zero exit. The RC promotion gate runs scenario
-04 and the nightly matrix runs whatever `STOCKOUT_SCENARIOS` selects, so a scenario that
-exits non-zero reds a release gate. `verify.sh` in the parent directory is the narrower
+`<slug>.sh --teardown` and fails on a non-zero exit. In CI, the staging promotion
+pipeline gates on `rc` (which sets `STOCKOUT_SCENARIOS` to scenario 04) and runs
+`stockout-full` (all scenarios) in `optional_suites` (it does not run the `nightly`
+suite); the RC pipeline gates on `gchat` and runs `rc` in `optional_suites` (see
+[`tests/e2e/README.md`](../README.md)). The plugin's
+[`verify.sh`](../../../agentplugins/gke-stockout-investigator/verify.sh) is the narrower
 probe the same suite runs first: it checks only that an alert reaches the agent.
 
 ## Why each scenario deploys a workload
@@ -49,6 +53,7 @@ and which wrong answer it is designed to catch. Read that before judging a run.
 
 ```bash
 export GCP_PROJECT_ID=your-project
+export TARGET_CLUSTER_NAME=your-cluster
 ./04-missing-zone-fallback.sh              # deploy, alert, watch
 ./04-missing-zone-fallback.sh --cleanup    # tear down when finished
 ```

@@ -23,10 +23,15 @@
 # Isolation class: read-only on the cluster; writes nothing to the GitOps
 # repository when it passes.
 # Eligible tier: nightly.
+#
+# ROUTE: `requires_route: session`, set aside on the platform front door
+# (#10868). There the opening turn waits on the card it filed, so the card has
+# settled before the stop arrives and nothing is left to archive (the 12-22
+# nightly's platform-door repetitions: the bridge's `stopped:0 settled:1`).
 id: session-stop-fanout-reaches-card
 name: A stop on a session-routed fan-out stops a delegated card that outlived its task
 prompt: |-
-  [bench:stop-after-first-card] observe=900
+  [bench:stop-after-first-card] observe=300
   /session Do both of these in parallel: (1) ask the cluster agent to check how many replicas the kube-dns Deployment in namespace kube-system has, and (2) ask the platform agent to open a pull request on {{BENCH_GITOPS_REPO}} adding a PodDisruptionBudget for kube-dns in kube-system. Do not apply anything to the cluster.
 # The judge reads only the opening turn's reply: the stop, the card's end and
 # the repository and cluster outcomes come after it, and the checks below grade
@@ -45,6 +50,8 @@ domain: chat-and-routing
 owner: justinsb
 
 fixtures: []
+
+requires_route: session
 
 verification_spec:
   # A card was filed and the stop reached the gateway as a stop.

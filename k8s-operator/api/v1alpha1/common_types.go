@@ -2632,7 +2632,7 @@ type IntegrationSpec struct {
 	// context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
 	// ConfigMap until an administrator removes it there too.
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=2000
 	// +kubebuilder:validation:XValidation:rule="self.filter(r, r.role == 'gitops').size() <= 1",message="at most one repository may have role gitops"
 	// +optional
 	Repositories []RepositorySpec `json:"repositories,omitempty"`
@@ -3517,6 +3517,15 @@ type AgentStatus struct {
 	// +optional
 	BusMigration *BusMigrationStatus `json:"busMigration,omitempty"`
 
+	// Onboarding is the onboarding built-in's first-boot run (#5623): set once
+	// the operator sets the onboarding-canary schedule's first-boot run-now,
+	// and kept after it ends, so a schedule deleted and created again on this
+	// PlatformAgent doesn't onboard it a second time. It follows that run
+	// only; a run-now someone sets by hand isn't onboarding. Unset on an
+	// install that hasn't onboarded through the operator.
+	// +optional
+	Onboarding *PlatformAgentOnboardingStatus `json:"onboarding,omitempty"`
+
 	// Note, deliberately not a doc comment — the blank line below keeps it out of the
 	// CRD description that `kubectl explain` prints. As on the three status structs
 	// above, omitempty does nothing here: encoding/json has no notion of an empty
@@ -3715,6 +3724,37 @@ type BusMigrationRetry struct {
 	// Cause is why the retried attempt failed.
 	// +optional
 	Cause string `json:"cause,omitempty"`
+}
+
+// PlatformAgentOnboardingStatus is the onboarding built-in's first-boot run.
+type PlatformAgentOnboardingStatus struct {
+	// Phase is where the run is: Requested (the run-now is set and the
+	// schedule hasn't started it), Running, Succeeded or Failed. A run that
+	// was cancelled or lost reads Failed, with Reason saying which, and so
+	// does a run-now the schedule dropped without starting a task (Reason
+	// NotStarted), which nothing tries again, and one a person's run-now
+	// replaced before this record saw its task (Reason Superseded).
+	// +kubebuilder:validation:Enum=Requested;Running;Succeeded;Failed
+	Phase string `json:"phase"`
+
+	// RequestedAt is when the operator first recorded the first-boot run-now:
+	// the pass that set it, or a later pass when the field couldn't be
+	// written then (an older CRD that pruned it).
+	RequestedAt metav1.Time `json:"requestedAt"`
+
+	// TaskID is the run's task, once the schedule has started it.
+	// +optional
+	TaskID string `json:"taskID,omitempty"`
+
+	// CompletedAt is when the run ended.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
+	// Reason is how the run ended when it didn't succeed: the schedule's
+	// lastOutcome (Cancelled, Lost) or lastReason, NotStarted or Superseded.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{0,64}$`
+	// +optional
+	Reason string `json:"reason,omitempty"`
 }
 
 // BusMigrationStatus is one migration of the A2A bus between one NATS server

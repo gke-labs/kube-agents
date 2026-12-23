@@ -20,9 +20,11 @@ Scope is deliberately narrow and offline:
 * site-absolute routes (``/...``) and published site URLs are
   resolved offline against git-tracked pages under
   ``docs/site/src/content/docs/``, git-tracked static assets under
-  ``docs/site/public/``, and redirects declared in
-  ``docs/site/astro.config.mjs`` (Astro's ``docs-build.yml`` build does not
-  validate internal routes or anchors);
+  ``docs/site/public/``, redirects declared in
+  ``docs/site/astro.config.mjs``, and the exact published URLs of root files
+  staged during deploy (``SITE_STAGED_PUBLIC_FILES``, currently
+  ``install.sh``; Astro's ``docs-build.yml`` build does not validate internal
+  routes or anchors);
 * a ``#fragment`` on a link whose target is a tracked ``.md``/``.mdx`` (a
   relative link, a same-page ``#anchor``, a site route, or a published site
   URL) must name an anchor on that page: a heading, slugged as GitHub and
@@ -45,8 +47,9 @@ Scope is deliberately narrow and offline:
   code or configuration file (the ``CODE_GLOBS`` below: Python, Go, shell,
   Dockerfiles, YAML, Terraform, TypeScript) is resolved locally: citations
   must be git-tracked from the repository root, and published site URLs must
-  resolve to a tracked site page, tracked static asset, or configured
-  redirect (with any ``#fragment`` checked against Starlight's anchors; URLs
+  resolve to a tracked site page, tracked static asset, configured redirect,
+  or deploy-staged root file (``SITE_STAGED_PUBLIC_FILES``; with any
+  ``#fragment`` checked against Starlight's anchors; URLs
   containing template/format placeholders are skipped). Comments cite design
   documents as the reasoning behind what they sit above, and a citation of a
   document that was never merged reads the same as a real one (#992). No
@@ -78,9 +81,9 @@ Scope is deliberately narrow and offline:
   document linked only from documents no reader
   reaches is as unreachable as one linked from nowhere, and is reported the
   same way. The documents that were unreachable when the rule arrived are
-  named in ``UNLINKED_ALLOWLIST``; the list only shrinks -- an entry that
-  becomes reachable, becomes exempt by shape, or is deleted fails the check
-  until it is dropped.
+  named in ``UNLINKED_ALLOWLIST`` (currently empty); the list only shrinks --
+  an entry that becomes reachable, becomes exempt by shape, or is deleted
+  fails the check until it is dropped.
 
 Standard library only, so it runs in CI and in a bare clone.
 
@@ -330,6 +333,11 @@ SITE_INDEX_STEM = "index"
 SITE_PARENT_SEGMENT = ".."
 SITE_INVALID_STEM = "__invalid_site_route__"  # guaranteed untracked sentinel for escaping routes
 SITE_CONVENTION_PAGES = frozenset({"404.md"})
+# Static root files staged into `docs/site/public/` by `.github/workflows/docs-deploy.yml`
+# rather than tracked in Git. Only `install.sh` is listed because `upgrade.sh` and
+# `uninstall.sh` stay pinned to explicit release tags (`tests/test_release_pinned_entrypoints.py`).
+SITE_STAGED_PUBLIC_FILES = frozenset({"install.sh"})
+SITE_STAGED_PUBLIC_URLS = frozenset(f"{SITE_PUBLISHED_URL_PREFIX}{name}" for name in SITE_STAGED_PUBLIC_FILES)
 # A published site URL held in code or configuration (e.g. help links in the
 # installer or Go error messages). Stops before whitespace, quotes, delimiters,
 # and backslashes (e.g. `\n` in string literals); trailing sentence punctuation
@@ -360,6 +368,7 @@ LINK_EXEMPT_FAMILY_GLOBS = (
     # Persona fixtures and adapter goldens: test inputs and outputs a test reads, named
     # as a harness names them (CLAUDE.md, SKILL.md); a reader reaches the package README.
     "a2a/lib/persona/testdata/example/**",
+    "agents/chat/*.md",
     "agents/chat/defaults/onboarding/*.md",
     "agents/cluster/*.md",
     "agents/cluster/skills/*/SKILL.md",
@@ -384,15 +393,9 @@ GLOB_DOUBLE_STAR_RE = r"(?:(?!\.)[^/]*/)*(?!\.)[^/]*"
 # Documents no reader reached when the rule arrived. Each stays here until it
 # is linked from the page that owns its topic or deleted; the check fails on
 # an entry that is either, or that a shape now exempts, so the list can only
-# shrink. Do not add to it: a new document is linked from where its readers
-# start.
-UNLINKED_ALLOWLIST = frozenset(
-    {
-        "a2a/persona/platform/skills/a2a-topics/SKILL.md",
-        "agents/chat/AGENTS.md",
-        "docs/designs/fleet-anomaly-detection-checks.md",
-    }
-)
+# shrink. The list is now empty; do not add to it: a new document is linked
+# from where its readers start.
+UNLINKED_ALLOWLIST: frozenset[str] = frozenset()
 
 # This script names the allowlist's paths as literals, which the citation scan
 # above reads as citations. They are the list, not a reader's path to the
@@ -803,6 +806,11 @@ def page_anchors(path: Path, cache: AnchorCache | None = None, site: bool = Fals
     return found[site]
 
 
+def is_staged_site_file(route: str) -> bool:
+    """Whether ``route`` is the exact published URL of a deploy-staged root file."""
+    return route in SITE_STAGED_PUBLIC_URLS
+
+
 def site_route_page(route: str) -> Path:
     """The content page or static public asset a site route denotes.
 
@@ -959,7 +967,7 @@ def check_file(
     rel = path.relative_to(REPO)
     for lineno, target in markdown_links(path) if links is None else links:
         if is_site_target(target):
-            if site_route_stem(target) in redirects:
+            if site_route_stem(target) in redirects or is_staged_site_file(target):
                 continue
             resolved = site_route_page(target).resolve()
             if resolved not in tracked:
@@ -1024,7 +1032,7 @@ def check_code_file(
         if (REPO / cited).resolve() not in tracked:
             problems.append(f"{rel}:{lineno}: broken citation -> {cited}")
     for lineno, url in code_site_urls(path) if site_urls is None else site_urls:
-        if site_route_stem(url) in redirects:
+        if site_route_stem(url) in redirects or is_staged_site_file(url):
             continue
         resolved = site_route_page(url).resolve()
         if resolved not in tracked:
