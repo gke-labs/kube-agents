@@ -3124,8 +3124,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-managed-key-another-forge-on-github",
         "a2a/memory/broker_github_slug.go",
-        ('if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {',
-         'if !ok || host == "" || len(strings.Split(path, "/")) < githubRepoPathSegment {'),
+        ('if !ok || host == "" || githubHostSpellings[host] {',
+         'if !ok || host == "" {'),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "key a github.com url typed gitlab under gitlab, as the broker does -- "
         "no forge asks for that key, so the planner can't read the repository "
