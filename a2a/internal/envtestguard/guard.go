@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -43,6 +44,9 @@ const (
 	// servers it starts.
 	EtcdEnvVar      = "KUBE_AGENTS_ENVTEST_GUARD_ETCD"
 	APIServerEnvVar = "KUBE_AGENTS_ENVTEST_GUARD_KUBE_APISERVER"
+	// ParentEnvVar holds the test process's pid, which the shim checks is
+	// still its parent once the parent-death request is in place.
+	ParentEnvVar = "KUBE_AGENTS_ENVTEST_GUARD_PARENT"
 
 	etcdName      = "etcd"
 	apiServerName = "kube-apiserver"
@@ -51,6 +55,9 @@ const (
 	assetsDefaultPath = "/usr/local/kubebuilder/bin"
 	// shimFailed is the exit status when the shim cannot start the server.
 	shimFailed = 127
+	// linksPrefix starts the name of a links directory, followed by the
+	// owning process's pid and a dash.
+	linksPrefix = "envtestguard-"
 )
 
 var (
@@ -92,15 +99,38 @@ func shim(args []string, getenv func(string) string, stderr *os.File) {
 		fmt.Fprintf(stderr, "envtestguard: %v\n", err)
 		os.Exit(shimFailed)
 	}
+	if err := parentAlive(getenv(ParentEnvVar), os.Getppid()); err != nil {
+		fmt.Fprintf(stderr, "envtestguard: %v\n", err)
+		os.Exit(shimFailed)
+	}
 	env := make([]string, 0, len(os.Environ()))
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, EtcdEnvVar+"=") && !strings.HasPrefix(kv, APIServerEnvVar+"=") {
+		if !strings.HasPrefix(kv, EtcdEnvVar+"=") && !strings.HasPrefix(kv, APIServerEnvVar+"=") && !strings.HasPrefix(kv, ParentEnvVar+"=") {
 			env = append(env, kv)
 		}
 	}
 	err := syscall.Exec(real, append([]string{real}, args[1:]...), env)
 	fmt.Fprintf(stderr, "envtestguard: exec %q: %v\n", real, err)
 	os.Exit(shimFailed)
+}
+
+// parentAlive checks, after the parent-death request is in place, that the
+// process that started this server is still its parent: want is the pid Wrap
+// recorded, got is getppid. A parent that died before the request landed has
+// left this process with another parent (pid 1, or a sub-reaper), which the
+// request will never fire for, so the server must not start.
+func parentAlive(want string, got int) error {
+	if want == "" {
+		return fmt.Errorf("%s is unset, so the parent this server is tied to is unknown", ParentEnvVar)
+	}
+	pid, err := strconv.Atoi(want)
+	if err != nil {
+		return fmt.Errorf("%s=%q is not a pid", ParentEnvVar, want)
+	}
+	if got != pid {
+		return fmt.Errorf("the test process %d that started this server is gone (parent now %d)", pid, got)
+	}
+	return nil
 }
 
 // executable reports why path is not a runnable regular file, or nil.
@@ -134,6 +164,7 @@ func Wrap(env *envtest.Environment) {
 		env.ControlPlane.Etcd = &envtest.Etcd{}
 	}
 	api := env.ControlPlane.GetAPIServer()
+	_ = os.Setenv(ParentEnvVar, strconv.Itoa(os.Getpid()))
 	redirect(&env.ControlPlane.Etcd.Path, EtcdEnvVar, etcdName, env.BinaryAssetsDirectory, dir)
 	redirect(&api.Path, APIServerEnvVar, apiServerName, env.BinaryAssetsDirectory, dir)
 }
@@ -163,9 +194,11 @@ func binPath(name, assetDir string) string {
 	return filepath.Join(assetsDefaultPath, name)
 }
 
-// links makes, once per process, a directory holding etcd and kube-apiserver
-// symlinks to this binary. It sits beside the binary when it can, so go
-// test's work directory takes it away with the binary.
+// links makes, once per process, a directory under os.TempDir holding etcd
+// and kube-apiserver symlinks to this binary. Its name carries this
+// process's pid, and each new one removes those left by processes that have
+// ended, so killed runs do not pile them up and nothing lands in the source
+// tree.
 func links() (string, error) {
 	linksOnce.Do(func() {
 		exe, err := os.Executable()
@@ -173,12 +206,11 @@ func links() (string, error) {
 			linksErr = err
 			return
 		}
-		dir, err := os.MkdirTemp(filepath.Dir(exe), "envtestguard-")
+		pruneLinks(os.TempDir())
+		dir, err := os.MkdirTemp("", linksPrefix+strconv.Itoa(os.Getpid())+"-")
 		if err != nil {
-			if dir, err = os.MkdirTemp("", "envtestguard-"); err != nil {
-				linksErr = err
-				return
-			}
+			linksErr = err
+			return
 		}
 		for _, name := range []string{etcdName, apiServerName} {
 			if err := os.Symlink(exe, filepath.Join(dir, name)); err != nil {
@@ -189,4 +221,24 @@ func links() (string, error) {
 		linksDir = dir
 	})
 	return linksDir, linksErr
+}
+
+// pruneLinks removes links directories under tmp whose process has ended.
+func pruneLinks(tmp string) {
+	entries, err := os.ReadDir(tmp)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		rest, ok := strings.CutPrefix(e.Name(), linksPrefix)
+		if !ok || !e.IsDir() {
+			continue
+		}
+		pidText, _, ok := strings.Cut(rest, "-")
+		pid, err := strconv.Atoi(pidText)
+		if !ok || err != nil || processAlive(pid) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(tmp, e.Name()))
+	}
 }

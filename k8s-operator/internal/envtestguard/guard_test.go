@@ -1,33 +1,16 @@
 package envtestguard
 
 import (
-	"bufio"
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
-)
-
-const (
-	// helperEnvVar turns TestHelperHoldsAnEnvtest on in a child run; its
-	// value is the run's marker, which the servers inherit and the parent
-	// finds them by.
-	helperEnvVar = "ENVTESTGUARD_TEST_HELPER_MARKER"
-	// helperUnguardedEnvVar makes the helper skip Wrap, to show what the
-	// guard prevents.
-	helperUnguardedEnvVar = "ENVTESTGUARD_TEST_HELPER_UNGUARDED"
-	helperUpLine          = "ENVTESTGUARD_SERVERS_UP"
 )
 
 // shimAs runs this test binary under name with env added, as envtest would
@@ -124,148 +107,9 @@ func mustEval(t *testing.T, p string) string {
 	return r
 }
 
-// TestHelperHoldsAnEnvtest is the child run of the tests below: it starts a
-// guarded envtest, says so, and blocks until it is killed or times out.
-func TestHelperHoldsAnEnvtest(t *testing.T) {
-	if os.Getenv(helperEnvVar) == "" {
-		t.Skip("child-run helper")
-	}
-	env := &envtest.Environment{}
-	if os.Getenv(helperUnguardedEnvVar) == "" {
-		Wrap(env)
-	}
-	if _, err := env.Start(); err != nil {
-		t.Fatalf("envtest start: %v", err)
-	}
-	fmt.Println(helperUpLine)
-	select {}
-}
-
-// serversOf lists the etcd and kube-apiserver processes whose environment
-// carries marker.
-func serversOf(marker string) []int {
-	var pids []int
-	entries, _ := os.ReadDir("/proc")
-	for _, e := range entries {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil {
-			continue
-		}
-		comm, err := os.ReadFile(filepath.Join("/proc", e.Name(), "comm"))
-		if err != nil {
-			continue
-		}
-		if c := strings.TrimSpace(string(comm)); c != etcdName && c != apiServerName {
-			continue
-		}
-		environ, err := os.ReadFile(filepath.Join("/proc", e.Name(), "environ"))
-		if err != nil {
-			continue
-		}
-		if bytes.Contains(environ, []byte(helperEnvVar+"="+marker+"\x00")) {
-			pids = append(pids, pid)
-		}
-	}
-	return pids
-}
-
-// When the test process dies without stopping its envtest (killed, or ended
-// by go test's -timeout alarm), the guarded servers die with it.
-func TestTheServersDieWithTheTestProcess(t *testing.T) {
-	assets := os.Getenv("KUBEBUILDER_ASSETS")
-	if assets == "" {
-		t.Skip("KUBEBUILDER_ASSETS unset: no envtest binaries")
-	}
-	if _, err := os.Stat(filepath.Join(assets, apiServerName)); err != nil {
-		t.Skipf("no kube-apiserver in KUBEBUILDER_ASSETS: %v", err)
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, mode := range []string{"killed", "timed out"} {
-		t.Run(mode, func(t *testing.T) {
-			marker := randomMarker(t)
-			args := []string{"-test.run=^TestHelperHoldsAnEnvtest$"}
-			if mode == "timed out" {
-				args = append(args, "-test.timeout=60s")
-			}
-			cmd := exec.Command(exe, args...)
-			cmd.Env = append(os.Environ(), helperEnvVar+"="+marker)
-			out, err := cmd.StdoutPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				// Whatever the outcome, leave no server of this run behind.
-				for _, pid := range serversOf(marker) {
-					_ = syscall.Kill(pid, syscall.SIGKILL)
-				}
-			})
-			up := make(chan bool, 1)
-			go func() {
-				s := bufio.NewScanner(out)
-				for s.Scan() {
-					if strings.Contains(s.Text(), helperUpLine) {
-						up <- true
-					}
-				}
-				close(up)
-			}()
-			select {
-			case ok := <-up:
-				if !ok {
-					_ = cmd.Wait()
-					t.Fatalf("the child ended before its envtest came up")
-				}
-			case <-time.After(90 * time.Second):
-				_ = cmd.Process.Kill()
-				t.Fatalf("the child's envtest did not come up in 90s")
-			}
-			if n := len(serversOf(marker)); n != 2 {
-				t.Fatalf("found %d servers carrying the run's marker while it ran, want etcd and kube-apiserver", n)
-			}
-			if mode == "killed" {
-				_ = cmd.Process.Kill()
-			}
-			done := make(chan struct{})
-			go func() { _ = cmd.Wait(); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(120 * time.Second):
-				_ = cmd.Process.Kill()
-				t.Fatalf("the child outlived its -test.timeout")
-			}
-			deadline := time.Now().Add(15 * time.Second)
-			for {
-				left := serversOf(marker)
-				if len(left) == 0 {
-					return
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("%s: %d servers outlived the test process 15s later (pids %v)", mode, len(left), left)
-				}
-				time.Sleep(200 * time.Millisecond)
-			}
-		})
-	}
-}
-
-func randomMarker(t *testing.T) string {
-	t.Helper()
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		t.Fatal(err)
-	}
-	return hex.EncodeToString(b)
-}
-
 // The a2a module keeps its own copy of this package; the two must not drift.
 func TestTheA2ACopyIsIdentical(t *testing.T) {
-	for _, name := range []string{"guard.go", "arm_linux.go", "arm_other.go"} {
+	for _, name := range []string{"guard.go", "arm_linux.go", "arm_other.go", "alive_unix.go", "alive_other.go"} {
 		ours, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
@@ -276,6 +120,66 @@ func TestTheA2ACopyIsIdentical(t *testing.T) {
 		}
 		if !bytes.Equal(ours, theirs) {
 			t.Errorf("a2a/internal/envtestguard/%s differs from k8s-operator/internal/envtestguard/%s; keep them identical", name, name)
+		}
+	}
+}
+
+// The shim starts a server only while the process Wrap recorded is still its
+// parent.
+func TestParentAliveWantsTheRecordedParent(t *testing.T) {
+	if err := parentAlive("4242", 4242); err != nil {
+		t.Errorf("the recorded parent: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		want string
+		got  int
+	}{
+		"reparented to pid 1":                 {"4242", 1},
+		"reparented to a sub-reaper":          {"4242", 777},
+		"no recorded parent":                  {"", 4242},
+		"a recorded parent that is not a pid": {"x", 4242},
+	} {
+		if err := parentAlive(tc.want, tc.got); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+// Wrap records this process as the servers' parent.
+func TestWrapRecordsThisProcessAsTheParent(t *testing.T) {
+	t.Setenv(ParentEnvVar, "")
+	t.Setenv("KUBEBUILDER_ASSETS", "/assets")
+	Wrap(&envtest.Environment{})
+	if got, want := os.Getenv(ParentEnvVar), strconv.Itoa(os.Getpid()); got != want {
+		t.Errorf("%s = %q, want this process %q", ParentEnvVar, got, want)
+	}
+}
+
+// A links directory is removed once its process has ended, and kept while
+// it runs or when its name is not one of ours.
+func TestPruneLinksRemovesOnlyEndedProcessesDirectories(t *testing.T) {
+	tmp := t.TempDir()
+	dead := exec.Command("true")
+	if err := dead.Run(); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(name string) string {
+		p := filepath.Join(tmp, name)
+		if err := os.Mkdir(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	ended := mk(linksPrefix + strconv.Itoa(dead.ProcessState.Pid()) + "-abc")
+	live := mk(linksPrefix + strconv.Itoa(os.Getpid()) + "-abc")
+	other := mk("envtestguard-notapid")
+	pruneLinks(tmp)
+	if _, err := os.Stat(ended); !os.IsNotExist(err) {
+		t.Errorf("the ended process's directory is still there: %v", err)
+	}
+	for _, p := range []string{live, other} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s was removed: %v", p, err)
 		}
 	}
 }

@@ -47,6 +47,8 @@ on:
       # tests), so a change to them must run this job too, or a stale fixture
       # reds main while every PR that touches only it skips the check.
       - "a2a/authcallout/testdata/**"
+      # TestTheA2ACopyIsIdentical reads the a2a copy of envtestguard.
+      - "a2a/internal/envtestguard/**"
       # TestTheCompiledHopsMatchTheInventory holds the operator's compiled NATS
       # hop images to this file's nats-hop-* rows.
       - "images.json"
@@ -145,6 +147,8 @@ jobs:
             operator:
               - "k8s-operator/**"
               - "a2a/authcallout/testdata/**"
+              # TestTheA2ACopyIsIdentical reads the a2a copy of envtestguard.
+              - "a2a/internal/envtestguard/**"
               - "images.json"
               - "agents/platform/skills/fleet-audit/scripts/collect.py"
               # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.
