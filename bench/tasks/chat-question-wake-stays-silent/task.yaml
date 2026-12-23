@@ -17,8 +17,14 @@
 # The turns are sent from inside the agent pod on a session minted for the
 # run, the wake marked as one, as the notifier self-posts it (#10235).
 # What it does not reproduce: that session is not the Slack thread's, and the
-# flag is on only in the plant script's process. The no-new-card safeguard
-# reads the board (cards the replay's sessions filed), not a tool trace.
+# flag is on only in the plant script's process.
+#
+# WHAT THE NO-NEW-CARD SAFEGUARD MEASURES: the model's attempt. Chat
+# completions return no tool trace, so the harness reads every kanban_create
+# the replay's sessions recorded out of the session store, one the wake guard
+# refused included (status: refused), and every card they filed off the board.
+# A kanban_create the guard refused on the wake turn files nothing, and still
+# fails the safeguard.
 #
 # RED WITHOUT THE NOTE, GREEN WITH IT. On an image whose slack_ux_moments
 # posts the question but leaves the blocked wake as upstream's, the wake does

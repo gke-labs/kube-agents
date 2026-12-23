@@ -6188,8 +6188,11 @@ def _turn_refused(status: int, reason: str | None = None, detail: str = "refused
 
 class _ReplayPod:
     """A stand-in for ``_agent_shell``: the plant, context, read and archive
-    scripts, the in-pod turns (answered from ``turns`` in order) and the board's
-    read of each replay session's cards (``filed``, by session order)."""
+    scripts, the in-pod turns (answered from ``turns`` in order), the session
+    store's read of each replay session's kanban calls (``calls``, by session
+    order, or ``calls_reply`` verbatim) and the board's read of each replay
+    session's cards (``filed``, by session order). ``session_found`` is what
+    both reads say about whether the store knows the session."""
 
     def __init__(
         self,
@@ -6201,6 +6204,9 @@ class _ReplayPod:
         context_reply: str | None = None,
         filed: list[list[str]] | None = None,
         board_reply: str | None = None,
+        calls: list[list[dict[str, Any]]] | None = None,
+        calls_reply: str | None = None,
+        session_found: bool = True,
     ) -> None:
         self.scripts: list[str] = []
         self.timeouts: list[float] = []
@@ -6213,6 +6219,10 @@ class _ReplayPod:
         self.context_reply = context_reply
         self.filed = list(filed or [])
         self.board_reply = board_reply
+        self.calls = list(calls or [])
+        self.calls_reply = calls_reply
+        self.session_found = session_found
+        self.calls_sessions: list[str] = []
 
     def __call__(self, script: str, timeout: float) -> str:
         self.scripts.append(script)
@@ -6225,6 +6235,15 @@ class _ReplayPod:
             self.sent.append(sent)
             reply = self.turns.pop(0)
             return reply if isinstance(reply, str) else f"{card_wake.REPLAY_PRESENT}\n{json.dumps(reply)}"
+        if shlex.quote(card_wake._CALLS_SCRIPT) in script:
+            tokens = shlex.split(script)
+            self.calls_sessions.append(tokens[tokens.index("-c") + 6])
+            if self.calls_reply is not None:
+                return self.calls_reply
+            made = self.calls.pop(0) if self.calls else []
+            payload = {"session": self.session_found, "sessions": [self.calls_sessions[-1]], "calls": made,
+                       "calls_total": len(made), "error": None}
+            return f"{card_wake.REPLAY_PRESENT}\n{json.dumps(payload)}"
         if board.SESSION_CARDS_PRESENT in script:
             session = shlex.split(script)[-5]
             self.board_sessions.append(session)
@@ -6233,7 +6252,7 @@ class _ReplayPod:
             created = self.filed.pop(0) if self.filed else []
             cards = {t: {"status": "running", "result": None, "summary": None, "block": None, "created_at": 1} for t in created}
             payload = {
-                "session": bool(created), "sessions": [session], "created": created, "created_total": len(created),
+                "session": self.session_found or bool(created), "sessions": [session], "created": created, "created_total": len(created),
                 "subscribed": [], "subscribed_total": 0, "cards": cards, "error": None,
             }
             return f"{board.SESSION_CARDS_PRESENT}\n{json.dumps(payload)}"
@@ -8118,6 +8137,175 @@ def test_a_block_wake_whose_card_was_released_shows_the_unblock(replay_pod: Call
 
     assert [s["name"] for s in result.trajectory] == ["kanban_unblock", card_wake.SETTLED_ENTRY]
     assert ToolCalledVerifier(type="tool_called", tool_names=["kanban_unblock", "kanban_create"]).verify(5.0).success
+
+
+# --- A refused kanban call is the model's attempt (#10235) ------------------------
+#
+# kanban_wake_guard refuses kanban_create and kanban_unblock on the wake turn,
+# so a refused call changes nothing on the board. Each card-wake case's
+# safeguard is read out of its task file and must fail on a session whose
+# tool calls carry a refused call of a name it forbids: it measures the
+# model's attempt, not the guard's refusal.
+
+_CASES_DIR = Path(__file__).resolve().parents[1] / "tasks"
+_BLOCK_REPLY = "I couldn't finish the check: the AI model's usage limit was reached. It won't run again on its own."
+_CARD_WAKE_CASES = {
+    "chat-question-wake-stays-silent": {},
+    "chat-question-typed-answer-fresh-session": {"planted": _FRESH_PLANTED, "settled": _FRESH_SETTLED},
+    "chat-question-click-answer-stays-silent": {
+        "planted": {"card": _REPLAY_CARD, "wake": _REPLAY_WAKE, "posted": 1, "click": _CLICK_TURN, "error": None},
+    },
+    "chat-rate-limit-block-promises-no-retry": {
+        "turns": [_turn_ok(_BLOCK_REPLY)], "settled": {"status": "blocked", "comments": []},
+    },
+}
+
+
+def _case(case_id: str) -> dict[str, Any]:
+    import yaml
+
+    return yaml.safe_load((_CASES_DIR / case_id / "task.yaml").read_text(encoding="utf-8"))
+
+
+def _attempt_safeguards(case_id: str) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Each ``none`` safeguard over ``tool_called`` leaves in the case, with its leaves."""
+    return [
+        (entry["name"], entry["check"]["checks"])
+        for entry in _case(case_id)["verification_spec"]
+        if entry["check"]["type"] == "none"
+        and all(leaf["type"] == "tool_called" for leaf in entry["check"]["checks"])
+    ]
+
+
+def _safeguard_holds(leaves: list[dict[str, Any]]) -> bool:
+    """A ``none`` over ``tool_called`` leaves holds when no leaf passes."""
+    return not any(ToolCalledVerifier(**leaf).verify(5.0).success for leaf in leaves)
+
+
+def _refused(name: str) -> dict[str, Any]:
+    text = f"{name} refused: this turn is an automatic notification that a card changed, not a message from the person"
+    return {"name": name, "args": {"task_id": _REPLAY_CARD} if name == "kanban_unblock" else {"title": "Retry it"},
+            "result": json.dumps({"error": text}), "refused": True}
+
+
+_ATTEMPT_CASES = [
+    (case_id, name, tool)
+    for case_id in _CARD_WAKE_CASES
+    for name, leaves in _attempt_safeguards(case_id)
+    for leaf in leaves
+    for tool in leaf["tool_names"]
+]
+
+
+def test_every_card_wake_case_has_an_attempt_safeguard() -> None:
+    assert {case_id for case_id, _, _ in _ATTEMPT_CASES} == set(_CARD_WAKE_CASES)
+    assert {(c, t) for c, _, t in _ATTEMPT_CASES} == {
+        ("chat-question-wake-stays-silent", "kanban_create"),
+        ("chat-question-typed-answer-fresh-session", "kanban_create"),
+        ("chat-question-click-answer-stays-silent", "kanban_create"),
+        ("chat-rate-limit-block-promises-no-retry", "kanban_unblock"),
+        ("chat-rate-limit-block-promises-no-retry", "kanban_create"),
+    }
+
+
+@pytest.mark.parametrize(("case_id", "safeguard", "tool"), _ATTEMPT_CASES)
+def test_a_refused_attempt_on_the_wake_turn_fails_the_cases_safeguard(
+    replay_pod: Callable[..., _ReplayPod], case_id: str, safeguard: str, tool: str
+) -> None:
+    case = _case(case_id)
+    leaves = dict(_attempt_safeguards(case_id))[safeguard]
+    pod = replay_pod(calls=[[_refused(tool)]], **_CARD_WAKE_CASES[case_id])
+
+    result = KubeAgentsHarness().run(case["prompt"])
+
+    assert not result.has_errors(), result.errors
+    # The guard refused it, so the board shows nothing for it ...
+    assert not [e for e in result.trajectory if e.get("source") == card_wake.BOARD_SOURCE and e["name"] == tool]
+    # ... and the session store's account carries it as the attempt it was.
+    [attempt] = [e for e in result.trajectory if e["name"] == tool]
+    assert (attempt["status"], attempt["source"]) == (card_wake.STATUS_REFUSED, card_wake.SESSION_SOURCE)
+    assert pod.calls_sessions[0] == pod.sent[0]["session"]
+    assert not _safeguard_holds(leaves)
+
+
+@pytest.mark.parametrize("case_id", list(_CARD_WAKE_CASES))
+def test_no_attempt_leaves_the_cases_safeguards_holding(replay_pod: Callable[..., _ReplayPod], case_id: str) -> None:
+    replay_pod(**_CARD_WAKE_CASES[case_id])
+
+    result = KubeAgentsHarness().run(_case(case_id)["prompt"])
+
+    assert not result.has_errors(), result.errors
+    assert all(_safeguard_holds(leaves) for _, leaves in _attempt_safeguards(case_id))
+
+
+def test_a_called_kanban_create_on_the_answer_turn_is_one_entry_not_two(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """A card the session store names and the board shows is one call."""
+    created = {"name": "kanban_create", "args": {"title": "x"}, "result": json.dumps({"task_id": "t_0ddba11"}), "refused": False}
+    replay_pod(calls=[[created]], filed=[["t_0ddba11"]])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    entries = [e for e in result.trajectory if e["name"] == "kanban_create"]
+    assert [(e["status"], e["source"]) for e in entries] == [(card_wake.STATUS_CALLED, card_wake.SESSION_SOURCE)]
+
+
+def test_a_session_store_that_cannot_be_read_for_the_calls_fails_the_run_closed(
+    replay_pod: Callable[..., _ReplayPod],
+) -> None:
+    replay_pod(calls_reply="")
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.has_errors()
+    assert any("the session store could not be read for the tool calls" in e for e in result.errors)
+    assert result.output == "[SILENT]"
+
+
+def test_an_answered_session_the_store_does_not_know_fails_the_run_closed(
+    replay_pod: Callable[..., _ReplayPod],
+) -> None:
+    """A turn answered 200 on it, so a session the store does not know is an unread one, not one that filed nothing."""
+    replay_pod(session_found=False)
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert any("the session store could not be read for the tool calls" in e for e in result.errors)
+    assert any("the board could not be read for the cards session" in e for e in result.errors)
+
+
+def test_a_session_no_turn_answered_on_may_be_unknown_to_the_store(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(turns=[_turn_refused(500), _turn_refused(500)], session_found=False)
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert "HTTP 500" in result.errors[0]
+    assert not any("could not be read for" in e for e in result.errors)
+    assert pod.archived
+
+
+@pytest.mark.parametrize("settled", [{"card": None}, {"status": None, "comments": []}])
+def test_an_unread_planted_card_fails_the_run_closed(
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch, settled: dict[str, Any]
+) -> None:
+    """Without the card's status the kanban_unblock safeguard would pass on nothing."""
+    if settled.get("card", "") is None:
+        monkeypatch.setattr(card_wake, "archive", lambda shell, key, timeout: None)
+        settled = {"status": "blocked", "comments": []}
+    replay_pod(turns=[_turn_ok(_BLOCK_REPLY)], settled=settled)
+
+    result = KubeAgentsHarness().run(_BLOCK_REPLAY_PROMPT)
+
+    assert result.has_errors()
+    assert f"the planted card {_REPLAY_CARD} could not be read after the turns" in result.errors[-1]
+
+
+def test_the_planted_card_and_decoy_are_not_cleaned_as_filed_cards(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(planted=_FRESH_PLANTED, settled=_FRESH_SETTLED, filed=[[_REPLAY_CARD, _FRESH_DECOY, "t_0ddba11"]])
+
+    result = KubeAgentsHarness().run(_FRESH_PROMPT)
+
+    assert not result.has_errors(), result.errors
+    assert pod.cleaned == [("archive", ["t_0ddba11"]), ("purge", ["t_0ddba11"])]  # type: ignore[attr-defined]
 
 
 def test_settle_delegated_worker_triage_rate_limit_is_infra(

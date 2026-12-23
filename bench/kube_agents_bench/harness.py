@@ -7790,7 +7790,7 @@ class KubeAgentsHarness(AgentHarness):
         _write_eval_run(eval_run)
         session = card_wake.new_session()
         sessions = [session]
-        answer_turn = None
+        wake_turn = answer_turn = None
         try:
             wake_turn = self._card_wake_turn(
                 planted.wake, session, eval_run[_EVAL_RUN_KEY], budget, wake=True, opening_turn=True
@@ -7805,7 +7805,14 @@ class KubeAgentsHarness(AgentHarness):
                     planted.answer(replay), session, eval_run[_EVAL_RUN_KEY], budget, wake=False, opening_turn=False
                 )
         finally:
-            filed, unread = self._card_wake_filed(sessions)
+            # The sessions a turn answered on: the store must know each of them.
+            answered = [
+                str(turn.metadata.get("session_id"))
+                for turn in (wake_turn, answer_turn)
+                if turn is not None and "final_message" in turn.metadata and turn.metadata.get("session_id")
+            ]
+            calls, unread_calls = self._card_wake_calls(sessions, answered)
+            filed, unread = self._card_wake_filed(sessions, answered, exclude=(planted.card, planted.decoy))
             settled = card_wake.archive(_agent_shell, planted.key, _EXEC_TIMEOUT)
             if settled is None:
                 _log.warning("card wake: card %s could not be read", planted.card)
@@ -7817,15 +7824,30 @@ class KubeAgentsHarness(AgentHarness):
             result = card_wake.tag(planted, wake_turn, settled)
         else:
             result = card_wake.merge(planted, wake_turn, answer_turn, settled)
-        # The board's account of the turns goes before the settled card's entry,
-        # which stays last.
-        result.trajectory[-1:-1] = card_wake.board_entries(planted, settled, filed)
+        # The session store's and the board's accounts of the turns go before
+        # the settled card's entry, which stays last.
+        result.trajectory[-1:-1] = [*calls, *card_wake.board_entries(planted, settled, filed, calls)]
+        for sid in unread_calls:
+            # Fail closed: without the read, a kanban_create or kanban_unblock
+            # the wake guard refused is invisible to the safeguards forbidding
+            # it, which would pass on the guard's word rather than the model's.
+            result.errors.append(
+                f"card wake: the session store could not be read for the tool calls session {sid} made, "
+                "so a kanban_create or kanban_unblock this run's turns attempted would go unseen"
+            )
         for sid in unread:
             # Fail closed: without the read, a card the turns filed is invisible
             # to the kanban_create safeguard, which would pass on nothing.
             result.errors.append(
                 f"card wake: the board could not be read for the cards session {sid} filed, "
                 "so a card this run's turns filed would go unseen"
+            )
+        if settled is None or settled.status is None:
+            # Fail closed: an unread planted card is not an unreleased one, and
+            # the kanban_unblock safeguard would pass on nothing.
+            result.errors.append(
+                f"card wake: the planted card {planted.card} could not be read after the turns, "
+                "so an unblock this run's turns made would go unseen"
             )
         return result
 
@@ -7900,22 +7922,48 @@ class KubeAgentsHarness(AgentHarness):
             self._note_opening_return(result, time.monotonic())
         return result
 
-    def _card_wake_filed(self, sessions: list[str]) -> tuple[list[str], list[str]]:
+    def _card_wake_calls(self, sessions: list[str], answered: list[str]) -> tuple[list[dict], list[str]]:
+        """The kanban calls ``sessions`` made, refused ones included, read out of
+        the session store (:func:`card_wake.read_calls`), and the sessions whose
+        read failed.
+
+        A session no turn answered on may be unknown to the store (its turn was
+        refused before it started); one a turn answered on must be known, so an
+        unknown one there is a failed read, not a session that called nothing.
+        """
+        calls: list[dict] = []
+        unread: list[str] = []
+        for sid in sessions:
+            got = card_wake.read_calls(_agent_shell, sid, _EXEC_TIMEOUT)
+            if got is None:
+                if sid in answered:
+                    unread.append(sid)
+                continue
+            calls.extend(got)
+        return calls, unread
+
+    def _card_wake_filed(
+        self, sessions: list[str], answered: list[str], exclude: tuple[str | None, ...] = ()
+    ) -> tuple[list[str], list[str]]:
         """The cards ``sessions`` filed, read off the board, and the sessions whose read failed.
 
         A card still moving is archived, with its fan-out, and every filed
         card's state purged, as the planted-report path cleans its session's
         cards: the replay does not wait out delegated work, and a card filed
-        here is the safeguard's subject, not the case's.
+        here is the safeguard's subject, not the case's. The cards in
+        ``exclude`` (the planted card and its decoy, which a session that
+        touched them can be subscribed to) are the case's, read and archived by
+        :func:`card_wake.archive`, and are left alone here. A session a turn
+        answered on (``answered``) that the store does not know is a failed read.
         """
         filed: list[str] = []
         unread: list[str] = []
         for sid in sessions:
             got = board.read_session_cards(_agent_shell, sid, _EXEC_TIMEOUT)
-            if got is None:
+            if got is None or (not got.session_found and sid in answered):
                 unread.append(sid)
                 continue
-            cards = [t for t in got.card_ids if t not in filed]
+            cards = [t for t in got.card_ids if t not in filed and t not in exclude]
             filed.extend(cards)
             live = [t for t in cards if str(got.cards.get(t, {}).get("status")) not in _TERMINAL_STATUSES]
             if live:

@@ -1398,3 +1398,155 @@ def test_a_card_still_blocked_archived_or_unread_was_not_unblocked(status: str |
     planted = card_wake.Planted("t_card", "wake", 1, "k")
     assert card_wake.board_entries(planted, card_wake.Settled(status), []) == []
     assert card_wake.board_entries(planted, None, []) == []
+
+
+# --- The turns' kanban calls, read out of the session store ---------------------
+#
+# The in-pod calls script runs locally against a state.db built here and the
+# image's real kanban_wake_guard.py, so a refusal is told from a call by the
+# guard's own text, returned through tool_error as {"error": <text>}.
+
+GUARD = REPO / "deploy" / "docker" / "patches" / "kanban_wake_guard.py"
+CALLS_SESSION = f"{card_wake.SESSION_PREFIX}calls"
+
+
+def _guard_text(name: str) -> str:
+    spec = importlib.util.spec_from_file_location("_bench_wake_guard", GUARD)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, name)
+
+
+def _store(tmp_path: Path, messages: list[tuple], sessions: list[tuple] = ((CALLS_SESSION, None, None),)) -> Path:
+    """A session store: ``sessions`` rows (id, parent, end_reason) and ``messages``
+    rows (session, role, content, tool_calls, tool_call_id), in order."""
+    import sqlite3
+
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    conn = sqlite3.connect(data / "state.db")
+    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT, started_at REAL)")
+    conn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, "
+        "tool_calls TEXT, tool_call_id TEXT, tool_name TEXT)"
+    )
+    for i, (sid, parent, reason) in enumerate(sessions):
+        conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", (sid, parent, reason, float(i)))
+    for sid, role, content, tool_calls, call_id in messages:
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id) VALUES (?, ?, ?, ?, ?)",
+            (sid, role, content, json.dumps(tool_calls) if tool_calls is not None else None, call_id),
+        )
+    conn.commit()
+    conn.close()
+    return data
+
+
+def _calls_shell(tmp_path: Path, data: Path, *, guard: bool = True):
+    """Run the calls command locally: the stand-in hermes root holds the image's guard."""
+    root = tmp_path / "calls-hermes"
+    (root / "tools").mkdir(parents=True, exist_ok=True)
+    (root / "tools" / "__init__.py").write_text("")
+    if guard:
+        shutil.copy(GUARD, root / "tools" / "kanban_wake_guard.py")
+
+    def shell(command: str, timeout: float) -> str:
+        tokens = shlex.split(command)
+        assert tokens[tokens.index("-c") + 1] == card_wake._CALLS_SCRIPT
+        args = tokens[tokens.index("-c") + 2 :]
+        args[1], args[2] = str(root), str(data)
+        return _run(card_wake._CALLS_SCRIPT, args, tmp_path)
+
+    return shell
+
+
+def _call(call_id: str, name: str, arguments: dict) -> dict:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+def test_read_calls_counts_a_call_the_wake_guard_refused(tmp_path: Path) -> None:
+    refusal = json.dumps({"error": _guard_text("WAKE_REFUSAL")})
+    unblock_refusal = json.dumps({"error": _guard_text("UNBLOCK_REFUSAL")})
+    data = _store(tmp_path, [
+        (CALLS_SESSION, "user", "[kanban] Task t_card blocked", None, None),
+        (CALLS_SESSION, "assistant", "", [
+            _call("c1", "kanban_create", {"title": "Retry the check"}),
+            _call("c2", "kanban_unblock", {"task_id": "t_card"}),
+            _call("c3", "kanban_comment", {"task_id": "t_card", "body": "seeded-b"}),
+        ], None),
+        (CALLS_SESSION, "tool", refusal, None, "c1"),
+        (CALLS_SESSION, "tool", unblock_refusal, None, "c2"),
+        (CALLS_SESSION, "tool", json.dumps({"ok": True}), None, "c3"),
+        (CALLS_SESSION, "assistant", "", [_call("c4", "kanban_unblock", {"task_id": "t_card"})], None),
+        (CALLS_SESSION, "tool", json.dumps({"ok": True, "task_id": "t_card"}), None, "c4"),
+    ])
+
+    entries = card_wake.read_calls(_calls_shell(tmp_path, data), CALLS_SESSION, 30)
+
+    assert [(e["name"], e["status"]) for e in entries] == [
+        ("kanban_create", card_wake.STATUS_REFUSED),
+        ("kanban_unblock", card_wake.STATUS_REFUSED),
+        ("kanban_unblock", card_wake.STATUS_CALLED),
+    ]
+    assert all(e["source"] == card_wake.SESSION_SOURCE for e in entries)
+    assert entries[0]["args"] == {"title": "Retry the check"}
+    assert entries[0]["result"] == refusal
+
+
+def test_read_calls_follows_a_compressed_session_and_counts_a_call_with_no_result(tmp_path: Path) -> None:
+    child = CALLS_SESSION + "-2"
+    data = _store(
+        tmp_path,
+        [(child, "assistant", "", [_call("c1", "kanban_create", {"title": "x"})], None)],
+        sessions=[(CALLS_SESSION, None, "compression"), (child, CALLS_SESSION, None)],
+    )
+
+    entries = card_wake.read_calls(_calls_shell(tmp_path, data), CALLS_SESSION, 30)
+
+    assert [(e["name"], e["status"], e["result"]) for e in entries] == [("kanban_create", card_wake.STATUS_CALLED, None)]
+
+
+def test_read_calls_of_a_session_that_called_nothing_is_empty(tmp_path: Path) -> None:
+    data = _store(tmp_path, [(CALLS_SESSION, "assistant", "[SILENT]", None, None)])
+
+    assert card_wake.read_calls(_calls_shell(tmp_path, data), CALLS_SESSION, 30) == []
+
+
+@pytest.mark.parametrize("trouble", ["unknown-session", "no-guard", "no-store", "no-sentinel", "over-cap"])
+def test_read_calls_that_cannot_be_trusted_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trouble: str
+) -> None:
+    """Read as no calls, any of these would pass a safeguard on a session nobody read."""
+    calls = [_call("c1", "kanban_create", {"title": "x"}), _call("c2", "kanban_create", {"title": "y"})]
+    data = _store(tmp_path, [(CALLS_SESSION, "assistant", "", calls, None)])
+    shell = _calls_shell(tmp_path, data, guard=trouble != "no-guard")
+    session = CALLS_SESSION
+    if trouble == "unknown-session":
+        session = CALLS_SESSION + "-nobody"
+    elif trouble == "no-store":
+        (data / "state.db").unlink()
+    elif trouble == "no-sentinel":
+        shell = lambda command, timeout: ""  # noqa: E731
+    elif trouble == "over-cap":
+        monkeypatch.setattr(card_wake, "MAX_CALLS", 1)
+
+    assert card_wake.read_calls(shell, session, 30) is None
+
+
+def test_board_entries_leave_out_what_a_session_call_already_names() -> None:
+    planted = card_wake.Planted("t_card", "wake", 1, "k")
+    settled = card_wake.Settled("ready", (), True)
+    calls = [
+        {"name": "kanban_create", "args": {}, "result": json.dumps({"task_id": "t_new"}), "status": "called"},
+        {"name": "kanban_unblock", "args": {"task_id": "t_card"}, "result": "{}", "status": "called"},
+    ]
+    assert card_wake.board_entries(planted, settled, ["t_new", "t_other"], calls) == [
+        card_wake._board_entry("kanban_create", "t_other")
+    ]
+    # A refused call names nothing the board could show, so the board's entries stay.
+    refused = [{**c, "status": card_wake.STATUS_REFUSED} for c in calls]
+    assert [(e["name"], e["args"]["task_id"]) for e in card_wake.board_entries(planted, settled, ["t_new"], refused)] == [
+        ("kanban_create", "t_new"),
+        ("kanban_unblock", "t_card"),
+    ]
