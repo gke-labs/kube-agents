@@ -2,11 +2,14 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -184,26 +187,47 @@ func TestAUserSchedulesRunNowRunsOnlyWithRunClaims(t *testing.T) {
 // keeps its own reason and submits nothing.
 func TestRunClaimsDontAdmitAUserScheduleThatIsntAdmitted(t *testing.T) {
 	for _, c := range []struct {
-		name string
-		mut  func(*agentv1alpha1.AgentSchedule)
-		want string
+		name  string
+		mut   func(*agentv1alpha1.AgentSchedule)
+		setup func(*testing.T, *scheduleFixture)
+		want  string
 	}{
-		{"no creator", userScheduleMut(false), agentScheduleReasonNeedsAdoption},
+		{"no creator", userScheduleMut(false), nil, agentScheduleReasonNeedsAdoption},
 		{"stale policy uid", func(s *agentv1alpha1.AgentSchedule) {
 			userScheduleMut(true)(s)
 			s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "an-earlier-policy"
-		}, agentScheduleReasonNeedsAdoption},
+		}, nil, agentScheduleReasonNeedsAdoption},
+		{"subject not a pseudonym", func(s *agentv1alpha1.AgentSchedule) {
+			userScheduleMut(true)(s)
+			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "U0123ABCD"
+		}, nil, agentScheduleReasonNeedsAdoption},
+		{"blank subject", func(s *agentv1alpha1.AgentSchedule) {
+			userScheduleMut(true)(s)
+			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "  "
+		}, nil, agentScheduleReasonNeedsAdoption},
+		{"no backend", func(s *agentv1alpha1.AgentSchedule) {
+			userScheduleMut(true)(s)
+			delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedByBackendAnnotation)
+		}, nil, agentScheduleReasonNeedsAdoption},
 		{"too frequent", func(s *agentv1alpha1.AgentSchedule) {
 			userScheduleMut(true)(s)
 			s.Spec.Schedule = "* * * * *"
-		}, agentScheduleReasonUserLimitExceeded},
+		}, nil, agentScheduleReasonUserLimitExceeded},
 		{"profile missing", func(s *agentv1alpha1.AgentSchedule) {
 			userScheduleMut(true)(s)
 			s.Spec.ProfileRef.Name = "no-such-profile"
-		}, agentScheduleReasonProfileNotFound},
+		}, nil, agentScheduleReasonProfileNotFound},
+		{"scriptsOnly profile", userScheduleMut(true), func(t *testing.T, f *scheduleFixture) { f.setScriptsOnly(t, true) },
+			agentScheduleReasonProfileScriptsOnly},
+		{"creator policy missing", userScheduleMut(true), func(_ *testing.T, f *scheduleFixture) {
+			f.r.CreatorPolicySignalled = func() bool { return false }
+		}, agentScheduleReasonCreatorPolicyMissing},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newScheduleFixture(t, c.mut, agentv1alpha1.AgentProfileTierRead)
+			if c.setup != nil {
+				c.setup(t, f)
+			}
 			f.setRunClaims(t, metav1.ConditionTrue)
 			f.at(t, hourAt(0, 45))
 			f.at(t, hourAt(1, 0))
@@ -250,5 +274,174 @@ func TestRunClaimsLeaveAMigratedScheduleDeferred(t *testing.T) {
 	}
 	if len(f.gw.sends) != 0 {
 		t.Fatalf("sends = %v, want none", f.gw.sends)
+	}
+}
+
+// Nor do run claims let in a user schedule beyond the install's cap.
+func TestRunClaimsDontAdmitAUserScheduleOverTheCap(t *testing.T) {
+	f, mk := capFixture(t)
+	for i := range maxUserSchedules {
+		mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
+	}
+	f.setRunClaims(t, metav1.ConditionTrue)
+	f.at(t, hourAt(1, 45))
+	f.at(t, hourAt(2, 0))
+	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonUserLimitExceeded {
+		t.Fatalf("Accepted = %+v, want False/%s", cond, agentScheduleReasonUserLimitExceeded)
+	}
+	if len(f.gw.sends) != 0 {
+		t.Fatalf("sends = %v, want none", f.gw.sends)
+	}
+}
+
+// A claim waiting on a gateway retry when run claims turn off is dropped, not
+// held: held, it would be sent the moment they turn on again, however late
+// (a slot past its starting deadline, or a run-now the user was meanwhile
+// told was ignored). The drop is counted as a run-claims refusal and a
+// Warning says so; turning run claims back on doesn't send it.
+func TestAClaimPendingWhenRunClaimsTurnOffIsDropped(t *testing.T) {
+	for _, runNow := range []bool{false, true} {
+		t.Run(map[bool]string{false: "slot", true: "run-now"}[runNow], func(t *testing.T) {
+			f := newScheduleFixture(t, userScheduleMut(true), agentv1alpha1.AgentProfileTierRead)
+			rec := record.NewFakeRecorder(8)
+			f.r.Recorder = rec
+			f.setRunClaims(t, metav1.ConditionTrue)
+			f.at(t, hourAt(0, 45))
+			f.gw.err = fmt.Errorf("dial: %w", ErrScheduleGatewayUnavailable)
+			if runNow {
+				s := f.get(t)
+				s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t1"
+				if err := f.c.Update(context.Background(), s); err != nil {
+					t.Fatal(err)
+				}
+				f.at(t, hourAt(0, 50))
+			} else {
+				f.at(t, hourAt(1, 0))
+			}
+			if f.get(t).Status.PendingSlot == nil {
+				t.Fatal("no claim held on the gateway retry")
+			}
+			tried := len(f.gw.sends)
+			dropped := f.gw.sends[tried-1]
+			f.gw.err = nil
+			f.setRunClaims(t, metav1.ConditionFalse)
+			f.at(t, hourAt(1, 1))
+			s := f.get(t)
+			if s.Status.PendingSlot != nil || s.Status.SkipCounts.RunClaimsOff != 1 || len(f.gw.sends) != tried {
+				t.Fatalf("status = %+v, sends = %v; want the claim dropped, counted, nothing sent", s.Status, f.gw.sends)
+			}
+			if runNow && s.Status.LastHandledRunNow != "t1" {
+				t.Fatalf("lastHandledRunNow = %q, want the dropped run-now handled", s.Status.LastHandledRunNow)
+			}
+			select {
+			case e := <-rec.Events:
+				if !strings.Contains(e, "Warning") || !strings.Contains(e, agentScheduleEventClaimDropped) || !strings.Contains(e, "run claims turned off") {
+					t.Fatalf("event = %q, want a ClaimDropped Warning", e)
+				}
+			default:
+				t.Fatal("no Warning for the dropped claim")
+			}
+			// Back on inside the starting deadline: the dropped claim isn't
+			// sent again (a run-now's 01:00 slot, never claimed, still runs);
+			// the 02:00 slot runs as usual.
+			f.setRunClaims(t, metav1.ConditionTrue)
+			f.at(t, hourAt(1, 5))
+			f.tracker.state = ScheduleTaskState{Found: true, Terminal: true, Outcome: agentv1alpha1.AgentScheduleOutcomeSucceeded, CompletedAt: hourAt(1, 30)}
+			f.at(t, hourAt(1, 30))
+			f.at(t, hourAt(2, 0))
+			for _, k := range f.gw.sends[tried:] {
+				if k == dropped {
+					t.Fatalf("sends = %v, want the dropped claim %q not sent again", f.gw.sends, dropped)
+				}
+			}
+			if last := f.gw.sends[len(f.gw.sends)-1]; last != slotKey(s, hourAt(2, 0)) {
+				t.Fatalf("sends = %v, want the 02:00 slot last", f.gw.sends)
+			}
+		})
+	}
+}
+
+// A run in flight when run claims turn off is still tracked and still
+// stoppable: a stop token reaches the gateway, and the run is settled when it
+// ends or goes missing, rather than its activeTaskID going stale. Nothing new
+// is submitted, and the schedule is polled while the run is in flight.
+func TestARunInFlightWhenRunClaimsTurnOffIsStillTrackedAndStoppable(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		end     ScheduleTaskState
+		outcome string
+	}{
+		{"stopped", ScheduleTaskState{Found: true, Terminal: true, Outcome: scheduleOutcomeFor(a2aStateCanceled), CompletedAt: hourAt(1, 4)}, agentv1alpha1.AgentScheduleOutcomeCancelled},
+		{"lost", ScheduleTaskState{Found: false}, agentv1alpha1.AgentScheduleOutcomeLost},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newScheduleFixture(t, userScheduleMut(true), agentv1alpha1.AgentProfileTierRead)
+			f.setRunClaims(t, metav1.ConditionTrue)
+			f.at(t, hourAt(0, 45))
+			f.at(t, hourAt(1, 0))
+			active := f.get(t).Status.ActiveTaskID
+			if active == "" {
+				t.Fatal("no run in flight")
+			}
+			f.setRunClaims(t, metav1.ConditionFalse)
+			f.annotateStop(t, "s1")
+			res := f.at(t, hourAt(1, 2))
+			s := f.get(t)
+			if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+				t.Fatalf("Accepted = %+v, want deferred once run claims are off", cond)
+			}
+			if len(f.stopper.stops) != 1 || f.stopper.stops[0] != active || s.Status.LastHandledStop != "s1" {
+				t.Fatalf("stops = %v, lastHandledStop = %q; want the run in flight stopped", f.stopper.stops, s.Status.LastHandledStop)
+			}
+			if s.Status.ActiveTaskID != active || res.RequeueAfter != agentScheduleActivePoll {
+				t.Fatalf("activeTaskID = %q, requeue %v; want the run still tracked, polled", s.Status.ActiveTaskID, res.RequeueAfter)
+			}
+			f.tracker.state = c.end
+			f.at(t, hourAt(1, 5))
+			s = f.get(t)
+			if s.Status.ActiveTaskID != "" || len(s.Status.RecentRuns) != 1 || s.Status.RecentRuns[0].Outcome != c.outcome {
+				t.Fatalf("after the run ended: %+v, want it settled %s", s.Status, c.outcome)
+			}
+			if len(f.gw.sends) != 1 {
+				t.Fatalf("sends = %v, want only the run started while run claims were on", f.gw.sends)
+			}
+		})
+	}
+}
+
+// Run claims turning off after a schedule has fired stop its later slots.
+func TestRunClaimsTurningOffAfterAFireStopTheNextSlots(t *testing.T) {
+	f := newScheduleFixture(t, userScheduleMut(true), agentv1alpha1.AgentProfileTierRead)
+	f.setRunClaims(t, metav1.ConditionTrue)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	f.tracker.state = ScheduleTaskState{Found: true, Terminal: true, Outcome: agentv1alpha1.AgentScheduleOutcomeSucceeded, CompletedAt: hourAt(1, 30)}
+	f.at(t, hourAt(1, 30))
+	f.setRunClaims(t, metav1.ConditionFalse)
+	f.at(t, hourAt(2, 0))
+	f.at(t, hourAt(3, 0))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("Accepted = %+v, want deferred", cond)
+	}
+	if len(f.gw.sends) != 1 {
+		t.Fatalf("sends = %v, want only the 01:00 slot", f.gw.sends)
+	}
+}
+
+// A True RunClaims condition from an older generation still reads on
+// (runClaimsOn documents why); False or absent reads off whatever its
+// generation.
+func TestRunClaimsOnIgnoresTheConditionsGeneration(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Generation: 3}}
+	agent.Status.Conditions = []metav1.Condition{{Type: runClaimsCondition, Status: metav1.ConditionTrue, Reason: runClaimsReasonEnabled, ObservedGeneration: 2}}
+	if !runClaimsOn(agent) {
+		t.Error("a True condition from generation 2 on generation 3 reads off")
+	}
+	agent.Status.Conditions[0].Status = metav1.ConditionFalse
+	if runClaimsOn(agent) {
+		t.Error("a False condition reads on")
+	}
+	if runClaimsOn(nil) {
+		t.Error("no agent reads on")
 	}
 }

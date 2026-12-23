@@ -315,9 +315,9 @@ func triggerSubmitFor(sub ScheduleSubmission) triggerSubmitWire {
 		Delivery:       scheduleDeliveryFor(sched),
 	}
 	// A user schedule names its creator, whose tier the gateway runs it at.
-	// The reconciler will submit a user schedule only once it is admitted
-	// (it submits none yet: UserSchedulesDeferred), which needs a creator in
-	// the gateway's form (hasUserScheduleCreator).
+	// The reconciler submits a user schedule only once it is admitted with a
+	// creator in the gateway's form (hasUserScheduleCreator) and its
+	// PlatformAgent's run claims are on (UserScheduleAdmitted).
 	if sub.Origin == agentv1alpha1.AgentScheduleOriginUser && hasUserScheduleCreator(sched) {
 		w.Creator = &triggerCreatorWire{
 			Backend: sched.Annotations[agentv1alpha1.AgentScheduleCreatedByBackendAnnotation],
