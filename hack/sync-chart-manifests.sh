@@ -9,14 +9,19 @@
 #   - k8s-operator/config/profiles/role.yaml is the Role document of config/rbac/role.yaml,
 #     copied whole for the profile namespace's kustomization (kustomize refuses a resource
 #     above its own directory). The one destination under k8s-operator/config/.
+#   - templates/*-admission-policy.yaml (the 12 operator-owned policies below) are synced from
+#     config/admission/ with YAML `#` comments stripped via hack/strip_yaml_comments.py so the
+#     Helm release Secret stays under Kubernetes's 1 MiB cap (Helm stores each template once in
+#     the chart archive and once in the rendered manifest; all rationale comments stay in the
+#     source files under k8s-operator/config/admission/).
 #   - templates/agent-rbac-admission-policy.yaml is config/admission/agent-rbac-policy.yaml
 #     wrapped in the chart's values gate. The chart is the only thing that installs those
 #     policies, so a drifted copy is a backstop nobody applies.
 #   - templates/a2a-gateway-pod-admission-policy.yaml is config/admission/a2a-gateway-pod-policy.yaml,
-#     verbatim, wrapped in the kube-agents.a2aGatewayPodPolicyEnabled helper, which the operator's
+#     wrapped in the kube-agents.a2aGatewayPodPolicyEnabled helper, which the operator's
 #     A2A_GATEWAY_POD_POLICY env is set from too.
 #   - templates/web-console-cr-admission-policy.yaml is config/admission/web-console-cr-policy.yaml,
-#     verbatim, wrapped in the kube-agents.webConsoleCRPolicyEnabled helper.
+#     wrapped in the kube-agents.webConsoleCRPolicyEnabled helper.
 #   - templates/agentschedule-provenance-admission-policy.yaml is config/admission/agentschedule-provenance-policy.yaml
 #     under the admission values gate, with the chart's operator identity substituted.
 #   - templates/agentschedule-builtin-admission-policy.yaml is config/admission/agentschedule-builtin-policy.yaml
@@ -96,6 +101,7 @@ readonly TEAMBINDING_PRINCIPALS_TPL='      expression: {{ .Values.admissionPolic
 readonly WEBHOOK_SRC_DIR=k8s-operator/config/webhook
 readonly WEBHOOK_TPL=charts/kube-agents/templates/operator-webhooks.yaml
 readonly WEBHOOK_CHECK=hack/check_chart_webhooks.py
+readonly YAML_COMMENT_STRIPPER=hack/strip_yaml_comments.py
 readonly FOOTPRINT_GEN=scripts/generate_chart_footprint.py
 readonly FOOTPRINT_SRC=k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml
 readonly FOOTPRINT_DST=charts/kube-agents/files/footprint.yaml
@@ -106,6 +112,15 @@ check=false
 fail() {
   echo "ERROR: $1 (run 'make chart-sync' and commit the result)" >&2
   exit 1
+}
+
+strip_policy_to_file() {
+  local src=$1 dst=$2 rc=0
+  python3 "$YAML_COMMENT_STRIPPER" "$src" >"$dst" || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    rm -f "$dst"
+    exit "$rc"
+  fi
 }
 
 # CRDs: verbatim copies, and no stale extras left behind in the chart.
@@ -207,21 +222,24 @@ fi
 
 # Admission policies: the whole template is generated, so there is nothing in it
 # to hand-edit and nothing to splice around — the chart adds only the values gate.
-# Everything else, including the honesty header about what the policies do not
-# cover, lives in the source file so every install that applies it carries it.
+# YAML `#` comments are stripped from each synced source (hack/strip_yaml_comments.py)
+# because Helm stores templates twice in the 1 MiB release Secret (chart archive +
+# rendered manifest); every policy's rationale and scope comments live in its source
+# file under k8s-operator/config/admission/.
+#
+# The semverCompare half is not the same switch as the values gate. ValidatingAdmissionPolicy
+# only reached v1 in Kubernetes 1.30, and Chart.yaml accepts >=1.29.0-0, so on a 1.29 cluster
+# a default install would fail the whole release (and, through Terraform, the whole apply) on
+# `no matches for kind`. Rendering nothing there is the only behaviour that keeps the chart
+# installable across the range it claims. It is a condition on these templates, not a second
+# delivery path.
 [[ -f "$VAP_SRC" ]] || fail "admission policy source missing: $VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$VAP_SRC" "$stripped"
 tmp=$(mktemp)
 {
   echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
   echo "# GENERATED from $VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# See values.yaml (admissionPolicy) for the gate and when to turn it off.'
-  echo '#'
-  echo '# The semverCompare half is not the same switch as the values gate. ValidatingAdmissionPolicy'
-  echo '# only reached v1 in Kubernetes 1.30, and Chart.yaml accepts >=1.29.0-0, so on a 1.29 cluster'
-  echo '# a default install would fail the whole release (and, through Terraform, the whole apply) on'
-  echo '# `no matches for kind`. Rendering nothing there is the only behaviour that keeps the chart'
-  echo '# installable across the range it claims. It is a condition on this one template, not a'
-  echo '# second delivery path.'
   # One substitution, and only this one: the chart runs the controller as
   # <release>-operator-sa in the release namespace, while the source file names
   # the kustomize path's kubeagents-controller. The policy's operator exemption
@@ -229,9 +247,10 @@ tmp=$(mktemp)
   # gets the rendered form. tests/test_admission_policy_shipped.py applies the
   # same substitution before comparing the two, so a second one appearing here
   # fails that comparison rather than passing unnoticed.
-  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$VAP_SRC"
+  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$stripped"
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped"
 
 if $check; then
   diff -u "$VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $VAP_SRC"; }
@@ -243,15 +262,16 @@ fi
 # The AgentSchedule builtin policy: the agent RBAC policy's gate, and its one
 # substitution, since it exempts the operator by name.
 [[ -f "$SCHEDULE_BUILTIN_VAP_SRC" ]] || fail "admission policy source missing: $SCHEDULE_BUILTIN_VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$SCHEDULE_BUILTIN_VAP_SRC" "$stripped"
 tmp=$(mktemp)
 {
   echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
   echo "# GENERATED from $SCHEDULE_BUILTIN_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
-  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable.'
-  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$SCHEDULE_BUILTIN_VAP_SRC"
+  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$stripped"
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped"
 
 if $check; then
   diff -u "$SCHEDULE_BUILTIN_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $SCHEDULE_BUILTIN_VAP_SRC"; }
@@ -261,17 +281,18 @@ else
 fi
 
 # The operator RBAC policy: the AgentSchedule builtin policy's gate and substitution, since it
-# selects the operator by name.
+# selects the operator by name. NOTES.txt says when it is skipped.
 [[ -f "$OPERATOR_RBAC_VAP_SRC" ]] || fail "admission policy source missing: $OPERATOR_RBAC_VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$OPERATOR_RBAC_VAP_SRC" "$stripped"
 tmp=$(mktemp)
 {
   echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
   echo "# GENERATED from $OPERATOR_RBAC_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
-  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable; NOTES.txt says when it is skipped.'
-  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$OPERATOR_RBAC_VAP_SRC"
+  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$stripped"
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped"
 
 if $check; then
   diff -u "$OPERATOR_RBAC_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $OPERATOR_RBAC_VAP_SRC"; }
@@ -281,16 +302,18 @@ else
 fi
 
 # The tier permissions policy: the operator RBAC policy's gate, with no substitution.
+# NOTES.txt says when it is skipped.
 [[ -f "$TIER_PERMISSIONS_VAP_SRC" ]] || fail "admission policy source missing: $TIER_PERMISSIONS_VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$TIER_PERMISSIONS_VAP_SRC" "$stripped"
 tmp=$(mktemp)
 {
   echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
   echo "# GENERATED from $TIER_PERMISSIONS_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
-  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable; NOTES.txt says when it is skipped.'
-  cat "$TIER_PERMISSIONS_VAP_SRC"
+  cat "$stripped"
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped"
 
 if $check; then
   diff -u "$TIER_PERMISSIONS_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $TIER_PERMISSIONS_VAP_SRC"; }
@@ -300,17 +323,18 @@ else
 fi
 
 # The unattended writes policy: the tier permissions policy's gate, with no substitution.
+# Where it is skipped, the operator uses no entry of spec.schedules.unattendedWrites.
 [[ -f "$UNATTENDED_WRITES_VAP_SRC" ]] || fail "admission policy source missing: $UNATTENDED_WRITES_VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$UNATTENDED_WRITES_VAP_SRC" "$stripped"
 tmp=$(mktemp)
 {
   echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
   echo "# GENERATED from $UNATTENDED_WRITES_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
-  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable. Where it is skipped, the operator'
-  echo '# uses no entry of spec.schedules.unattendedWrites.'
-  cat "$UNATTENDED_WRITES_VAP_SRC"
+  cat "$stripped"
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped"
 
 if $check; then
   diff -u "$UNATTENDED_WRITES_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $UNATTENDED_WRITES_VAP_SRC"; }
@@ -320,18 +344,19 @@ else
 fi
 
 # The policy on the unattended writes record: the AgentSchedule builtin policy's gate, and its
-# one substitution, since it leaves the operator out of its match by name.
+# one substitution, since it leaves the operator out of its match by name. Where it is skipped,
+# nothing holds status.unattendedWrites to the operator but RBAC.
 [[ -f "$UNATTENDED_WRITES_RECORD_VAP_SRC" ]] || fail "admission policy source missing: $UNATTENDED_WRITES_RECORD_VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$UNATTENDED_WRITES_RECORD_VAP_SRC" "$stripped"
 tmp=$(mktemp)
 {
   echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
   echo "# GENERATED from $UNATTENDED_WRITES_RECORD_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
-  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable. Where it is skipped, nothing'
-  echo '# holds status.unattendedWrites to the operator but RBAC.'
-  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$UNATTENDED_WRITES_RECORD_VAP_SRC"
+  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$stripped"
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped"
 
 if $check; then
   diff -u "$UNATTENDED_WRITES_RECORD_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $UNATTENDED_WRITES_RECORD_VAP_SRC"; }
@@ -344,20 +369,21 @@ fi
 # release's operator in place of the kustomize path's, the identity it lets create a migrated
 # schedule.
 [[ -f "$SCHEDULE_PROVENANCE_VAP_SRC" ]] || fail "admission policy source missing: $SCHEDULE_PROVENANCE_VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$SCHEDULE_PROVENANCE_VAP_SRC" "$stripped"
 tmp=$(mktemp)
 {
   echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
   echo "# GENERATED from $SCHEDULE_PROVENANCE_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
-  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable.'
   # Exactly one replacement, or fail: a reworded source must not leave the chart exempting the
   # kustomize path's operator, which the release's operator isn't.
   awk -v from="$SCHEDULE_PROVENANCE_OPERATOR_SRC" -v to="$SCHEDULE_PROVENANCE_OPERATOR_TPL" '
     { n = index($0, from); if (n) { $0 = substr($0, 1, n - 1) to substr($0, n + length(from)); replaced++ } print }
     END { if (replaced != 1) exit 1 }
-  ' "$SCHEDULE_PROVENANCE_VAP_SRC" || { rm -f "$tmp"; fail "the operator identity is not on exactly one line of $SCHEDULE_PROVENANCE_VAP_SRC"; }
+  ' "$stripped" || { rm -f "$tmp" "$stripped"; fail "the operator identity is not on exactly one line of $SCHEDULE_PROVENANCE_VAP_SRC"; }
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped"
 
 if $check; then
   diff -u "$SCHEDULE_PROVENANCE_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $SCHEDULE_PROVENANCE_VAP_SRC"; }
@@ -375,21 +401,22 @@ fi
 [[ -f "$SCHEDULE_CREATOR_VAP_SRC" ]] || fail "admission policy source missing: $SCHEDULE_CREATOR_VAP_SRC"
 [[ -f "$SCHEDULE_CREATOR_VAP_FALLBACK" ]] || fail "admission policy fallback missing: $SCHEDULE_CREATOR_VAP_FALLBACK"
 operator_sub="s|'system:serviceaccount:kubeagents-system:kubeagents-controller'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|"
+stripped=$(mktemp)
+strip_policy_to_file "$SCHEDULE_CREATOR_VAP_SRC" "$stripped"
+stripped_fallback=$(mktemp)
+strip_policy_to_file "$SCHEDULE_CREATOR_VAP_FALLBACK" "$stripped_fallback"
 tmp=$(mktemp)
 {
   echo '{{- if include "kube-agents.agentScheduleCreatorPolicyEnabled" . }}'
   echo "# GENERATED from $SCHEDULE_CREATOR_VAP_SRC and $SCHEDULE_CREATOR_VAP_FALLBACK — do not edit by hand; run \`make chart-sync\`."
-  echo '# Rendered where kube-agents.agentScheduleCreatorPolicyEnabled (_helpers.tpl) holds: the'
-  echo '# admissionPolicy values gate, on Kubernetes >= 1.30. The operator'"'"'s A2A_AGENTSCHEDULE_CREATOR_POLICY'
-  echo '# is set from the same helper. The ScheduleRunners param shape renders only where the API server'
-  echo '# serves that kind (its CRD applied; Helm never upgrades crds/), else the paramless fallback.'
   echo '{{- if .Capabilities.APIVersions.Has "kubeagents.x-k8s.io/v1alpha1/ScheduleRunners" }}'
-  sed "$operator_sub" "$SCHEDULE_CREATOR_VAP_SRC"
+  sed "$operator_sub" "$stripped"
   echo '{{- else }}'
-  sed "$operator_sub" "$SCHEDULE_CREATOR_VAP_FALLBACK"
+  sed "$operator_sub" "$stripped_fallback"
   echo '{{- end }}'
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped" "$stripped_fallback"
 
 if $check; then
   diff -u "$SCHEDULE_CREATOR_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $SCHEDULE_CREATOR_VAP_SRC"; }
@@ -403,24 +430,24 @@ fi
 # empty list. The awk pass fails unless it replaces exactly one line, so a reworded source can't
 # leave the chart with a list that no value reaches.
 [[ -f "$TEAMBINDING_VAP_SRC" ]] || fail "admission policy source missing: $TEAMBINDING_VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$TEAMBINDING_VAP_SRC" "$stripped"
 body=$(mktemp)
 awk -v src="$TEAMBINDING_PRINCIPALS_SRC" -v tpl="$TEAMBINDING_PRINCIPALS_TPL" '
   $0 == src { print tpl; replaced++; next }
   { print }
   END { if (replaced != 1) exit 1 }
-' "$TEAMBINDING_VAP_SRC" >"$body" || {
-  rm -f "$body"
+' "$stripped" >"$body" || {
+  rm -f "$body" "$stripped"
   echo "ERROR: the empty list of principals is not on exactly one line of $TEAMBINDING_VAP_SRC." >&2
   echo "       Keep that line as TEAMBINDING_PRINCIPALS_SRC in $0 has it, or change both." >&2
   exit 1
 }
+rm -f "$stripped"
 tmp=$(mktemp)
 {
   echo "$TEAMBINDING_VAP_GATE"
   echo "# GENERATED from $TEAMBINDING_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# See values.yaml (admissionPolicy) for the gate and for the list of principals. The'
-  echo '# semverCompare half keeps a 1.29 cluster, where ValidatingAdmissionPolicy is not v1 yet,'
-  echo '# installable.'
   cat "$body"
   echo '{{- end }}'
 } >"$tmp"
@@ -435,19 +462,19 @@ fi
 
 # The gateway's pod policy: the same shape, under the helper rather than an inline gate,
 # because the operator Deployment's A2A_GATEWAY_POD_POLICY is rendered from that helper
-# too, and one condition in one place is what keeps the two from disagreeing. Verbatim:
-# the policy names no release-scoped identity, so there is nothing to substitute.
+# too, and one condition in one place is what keeps the two from disagreeing. The policy
+# names no release-scoped identity, so there is nothing to substitute.
 [[ -f "$GATEWAY_POD_VAP_SRC" ]] || fail "admission policy source missing: $GATEWAY_POD_VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$GATEWAY_POD_VAP_SRC" "$stripped"
 tmp=$(mktemp)
 {
   echo '{{- if include "kube-agents.a2aGatewayPodPolicyEnabled" . }}'
   echo "# GENERATED from $GATEWAY_POD_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# Rendered where kube-agents.a2aGatewayPodPolicyEnabled (_helpers.tpl) holds: the'
-  echo '# admissionPolicy values gate, on Kubernetes >= 1.30. The operator'"'"'s A2A_GATEWAY_POD_POLICY'
-  echo '# is set from the same helper.'
-  cat "$GATEWAY_POD_VAP_SRC"
+  cat "$stripped"
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped"
 
 if $check; then
   diff -u "$GATEWAY_POD_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $GATEWAY_POD_VAP_SRC"; }
@@ -458,19 +485,19 @@ fi
 
 # The web console's PlatformAgent policy: the same shape, under its own helper, which
 # also holds it to the installs where the console's ServiceAccount and its Role on the
-# CR render. Verbatim: the policy selects the console by its name's suffix, so there is
-# nothing release-scoped to substitute.
+# CR render. The policy selects the console by its name's suffix, so there is nothing
+# release-scoped to substitute.
 [[ -f "$WEB_CONSOLE_CR_VAP_SRC" ]] || fail "admission policy source missing: $WEB_CONSOLE_CR_VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$WEB_CONSOLE_CR_VAP_SRC" "$stripped"
 tmp=$(mktemp)
 {
   echo '{{- if include "kube-agents.webConsoleCRPolicyEnabled" . }}'
   echo "# GENERATED from $WEB_CONSOLE_CR_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# Rendered where kube-agents.webConsoleCRPolicyEnabled (_helpers.tpl) holds: the'
-  echo '# admissionPolicy values gate, on Kubernetes >= 1.30, with the web console and its'
-  echo '# environment page on.'
-  cat "$WEB_CONSOLE_CR_VAP_SRC"
+  cat "$stripped"
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped"
 
 if $check; then
   diff -u "$WEB_CONSOLE_CR_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $WEB_CONSOLE_CR_VAP_SRC"; }
@@ -483,16 +510,16 @@ fi
 # operator's A2A_DISPATCHER_JOB_POLICY is rendered from (the operator runs Job mode only
 # under it).
 [[ -f "$DISPATCHER_JOB_VAP_SRC" ]] || fail "admission policy source missing: $DISPATCHER_JOB_VAP_SRC"
+stripped=$(mktemp)
+strip_policy_to_file "$DISPATCHER_JOB_VAP_SRC" "$stripped"
 tmp=$(mktemp)
 {
   echo '{{- if include "kube-agents.a2aDispatcherJobPolicyEnabled" . }}'
   echo "# GENERATED from $DISPATCHER_JOB_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
-  echo '# Rendered where kube-agents.a2aDispatcherJobPolicyEnabled (_helpers.tpl) holds: the'
-  echo '# admissionPolicy values gate, on Kubernetes >= 1.30. The operator'"'"'s A2A_DISPATCHER_JOB_POLICY'
-  echo '# is set from the same helper.'
-  cat "$DISPATCHER_JOB_VAP_SRC"
+  cat "$stripped"
   echo '{{- end }}'
 } >"$tmp"
+rm -f "$stripped"
 
 if $check; then
   diff -u "$DISPATCHER_JOB_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $DISPATCHER_JOB_VAP_SRC"; }
