@@ -321,7 +321,7 @@ def test_apply_does_not_upgrade_over_a_release_that_is_not_deployed(chart, statu
 
 
 @pytest.mark.parametrize(
-    "description", ["Install complete", ws.DESCRIPTION_PREFIX + "b" * 64, ""]
+    "description", ["Install complete", ws.DESCRIPTION_PREFIX + "b" * 64, ws.DESCRIPTION_PREFIX + "unavailable", ""]
 )
 def test_apply_does_not_upgrade_a_release_another_chart_made(chart, description):
     fake = FakeInstall()
@@ -590,6 +590,13 @@ def test_an_unavailable_digest_upgrades_nothing(chart):
     slept = []
     with pytest.raises(ws.WatcherSubmitError, match="digest is unavailable"):
         ws.restore(fake.install(), chart, "", sleep=slept.append, clock=lambda: 0, log=lambda _m: None)
+    assert fake.upgrades == []
+
+
+def test_an_apply_from_a_checkout_with_no_digest_upgrades_nothing(chart):
+    fake = FakeInstall()
+    with pytest.raises(ws.WatcherSubmitError, match="digest is unavailable"):
+        ws.apply(fake.install(), chart, "", sleep=lambda _s: None, clock=lambda: 0, log=lambda _m: None)
     assert fake.upgrades == []
 
 
