@@ -9465,18 +9465,23 @@ def _ccc_stockout_alert_message(
         detail_parts.append(context)
     summary = "; ".join(detail_parts)
     summary = summary if summary.endswith(_SENTENCE_END) else f"{summary}."
-    target = f"{cluster} ({location})" if location else cluster
+    target = _ccc_stockout_target(cluster, location)
     return (
         f"{CCC_STOCKOUT_ALERT_EMOJI} **ComputeClass {entity_name} is stuck on {target}.** {summary}\n"
         "🌱 _Checking capacity and quota options..._"
     )
 
 
-def _ccc_stockout_session_title(entity_name: str, cluster: str) -> str | None:
-    """Thread title for a ComputeClass stockout alert when KAGE_SLACK_UX is on, else None."""
+def _ccc_stockout_target(cluster: str, location: str = "") -> str:
+    """Cluster target string shared by the alert card and Slack thread title."""
+    return f"{cluster} ({location})" if location else cluster
+
+
+def _ccc_stockout_session_title(entity_name: str, cluster: str, *, location: str = "") -> str | None:
+    """Thread title for a stuck ComputeClass alert when KAGE_SLACK_UX is on, else None."""
     if not (slack_presenter.enabled() and entity_name and cluster):
         return None
-    return f"{entity_name} stockout in {cluster}"
+    return f"{entity_name} stuck on {_ccc_stockout_target(cluster, location)}"
 
 
 def _admit_ccc_stockout(
@@ -9518,7 +9523,7 @@ def _admit_ccc_stockout(
             entity_name, cluster, pending_count, streak_minutes, failed_attempts, context, location=location,
         ),
         None,
-        _ccc_stockout_session_title(entity_name, cluster),
+        _ccc_stockout_session_title(entity_name, cluster, location=location),
         "",
     )
 

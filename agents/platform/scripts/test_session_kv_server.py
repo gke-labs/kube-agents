@@ -20004,18 +20004,23 @@ class TestTriageGate(unittest.TestCase):
         # Session title when KAGE_SLACK_UX is enabled vs disabled, including end-to-end _record_alert_title call.
         with patch.object(S.slack_presenter, "enabled", return_value=False):
             self.assertIsNone(S._ccc_stockout_session_title("gpu-a100", "prod-1"))
+            self.assertIsNone(S._ccc_stockout_session_title("gpu-a100", "prod-1", location="us-central1"))
             with patch.object(S, "_record_alert_title") as record_off:
                 r = self._gate(self._ccc(entity_name="gpu-a100-off", cluster="prod-1"))
                 self.assertEqual(r.status_code, 200)
             record_off.assert_not_called()
         with patch.object(S.slack_presenter, "enabled", return_value=True):
-            self.assertEqual(S._ccc_stockout_session_title("gpu-a100", "prod-1"), "gpu-a100 stockout in prod-1")
+            self.assertEqual(S._ccc_stockout_session_title("gpu-a100", "prod-1"), "gpu-a100 stuck on prod-1")
+            self.assertEqual(
+                S._ccc_stockout_session_title("gpu-a100", "prod-1", location="us-central1"),
+                "gpu-a100 stuck on prod-1 (us-central1)",
+            )
             seen_titles = []
             with patch.object(S, "_record_alert_title", side_effect=lambda sid, title, kind="": seen_titles.append((sid, title, kind))):
                 title_sid = f"k8s-evt-{uuid.uuid4().hex[:8]}"
                 r = self._gate(self._ccc(entity_name="gpu-a100-title", cluster="prod-title-1"), session_id=title_sid)
                 self.assertEqual(r.status_code, 200)
-            self.assertEqual(seen_titles, [(title_sid, "gpu-a100-title stockout in prod-title-1", "")])
+            self.assertEqual(seen_titles, [(title_sid, "gpu-a100-title stuck on prod-title-1 (us-central1)", "")])
 
         # Upper integer bound: SQLITE_INT64_MAX accepted; SQLITE_INT64_MAX + 1 and 10**1000 refused 400
         # BEFORE claiming quota or writing ledger rows.
@@ -20586,6 +20591,83 @@ class TestTriageGate(unittest.TestCase):
         del payload["pending_count"]
         self._gate(payload)
         self.assertIn("Pending pods have waited 10m for a node.", self.posts[-1][1])
+
+    def test_ccc_stockout_user_visible_strings_never_contain_stockout(self):
+        """No user-visible chat string produced for `ccc-stockout` may contain 'stockout'."""
+        import eod_report_generator
+
+        S = session_kv_server
+        for slack_on in (False, True):
+            with self.subTest(slack_ux=slack_on):
+                seen_titles = []
+                seen_posts = []
+                seen_notes = []
+                with patch.object(S.slack_presenter, "enabled", return_value=slack_on), \
+                        patch.object(S, "_record_alert_title", side_effect=lambda sid, title, kind="": seen_titles.append(title)), \
+                        patch.object(S, "_send_to_chat", side_effect=lambda platform, msg, *args, **kwargs: seen_notes.append(msg) or True):
+                    # Direct card shapes: positive, zero, omitted; with/without wait, failed_attempts, location.
+                    cards = [
+                        S._ccc_stockout_alert_message("gpu-a100", "prod-1", 4, 12, 2, "zone capacity exhausted", location="us-central1"),
+                        S._ccc_stockout_alert_message("gpu-a100", "prod-1", 1, 0, 1, ""),
+                        S._ccc_stockout_alert_message("gpu-a100", "prod-1", 0, 15, 0, "", location="us-central1"),
+                        S._ccc_stockout_alert_message("gpu-a100", "prod-1", 0, 0, 0, ""),
+                        S._ccc_stockout_alert_message("gpu-a100", "prod-1", None, 65, 0, "", location="us-central1"),
+                        S._ccc_stockout_alert_message("gpu-a100", "prod-1", None, 0, 0, ""),
+                    ]
+                    title = S._ccc_stockout_session_title("gpu-a100", "prod-1", location="us-central1")
+                    if slack_on:
+                        self.assertEqual(title, "gpu-a100 stuck on prod-1 (us-central1)")
+                    else:
+                        self.assertIsNone(title)
+
+                    # End-to-end gate admit, /closed note, and 15-minute expiry note.
+                    posts_before = len(self.posts)
+                    admitted = self._gate(self._ccc(entity_name="gpu-vis", cluster="prod-vis", location="us-central1"))
+                    self.assertEqual(admitted.status_code, 200)
+                    row_close = int(admitted.json()["ledger_row_id"])
+                    closed_resp = self.client.post(
+                        f"/v1/triage-gate/{row_close}/closed",
+                        json={"reason": "The triage profile is turned off."},
+                    )
+                    self.assertEqual(closed_resp.status_code, 200)
+
+                    admitted_exp = self._gate(self._ccc(entity_name="gpu-exp", cluster="prod-exp", location="us-central1"))
+                    self.assertEqual(admitted_exp.status_code, 200)
+                    row_exp = int(admitted_exp.json()["ledger_row_id"])
+                    S._expire_gate_row(row_exp)
+
+                    seen_posts.extend(post[1] for post in self.posts[posts_before:])
+
+                # EOD recap over admitted + suppressed rows for this kind.
+                with patch.object(S, "_claim_alert_quota", return_value=(False, 1)):
+                    sup = self._gate(self._ccc(entity_name="gpu-sup", cluster="prod-vis", location="us-central1"))
+                    self.assertEqual(sup.status_code, 200)
+                loaded = eod_report_generator.load_intercepted_events(
+                    db_path=S.SESSION_KV_DB_PATH, window_hours=24,
+                )
+                ccc_rows = [e for e in loaded if e["reason"] == S.CCC_STOCKOUT_LEDGER_REASON]
+                agg = eod_report_generator.filter_and_aggregate_events(ccc_rows)
+                eod_md = eod_report_generator.generate_markdown_report(agg, "prod-vis", window_hours=24)
+
+                # Every user-visible string must avoid the internal word "stockout".
+                visible = list(cards) + seen_posts + seen_notes + [
+                    S._gate_closed_note(
+                        S.CCC_STOCKOUT_EXPIRED_REASON,
+                        source=S._triage_source({"kind": S.INJECT_KIND_CCC_STOCKOUT}),
+                    ),
+                    eod_md,
+                ]
+                if title is not None:
+                    visible.append(title)
+                visible.extend(t for t in seen_titles if t is not None)
+                self.assertTrue(seen_posts, "expected admitted alert posts")
+                self.assertEqual(len(seen_notes), 2, f"expected close + expiry notes, got {seen_notes}")
+                if slack_on:
+                    self.assertTrue(seen_titles, "expected recorded Slack thread titles")
+                else:
+                    self.assertEqual(seen_titles, [])
+                for text in visible:
+                    self.assertNotIn("stockout", text.lower(), f"user-visible text contained 'stockout': {text!r}")
 
     def test_inject_still_starts_the_triage_whatever_the_watcher_claims(self):
         for features in ("", "policy-filtered,submit-triage"):
