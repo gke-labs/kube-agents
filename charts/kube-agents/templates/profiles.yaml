@@ -310,9 +310,12 @@ spec:
 kube-agents.helpersScriptBus lists the entry's name, and no key otherwise. The
 kube-agents-helpers-script-paths policy and the operator's pin document read
 the same list, so every entry renders it from there rather than by hand.
+A listed name first checks the installed AgentProfile CRD has the field
+(kube-agents.agentProfileScriptFieldGuard); an empty list looks nothing up.
 Takes (dict "root" $ "name" <the entry's name>). */}}
 {{- define "kube-agents.helpersScriptBusField" }}
 {{- if has .name (include "kube-agents.helpersScriptBus" .root | fromJsonArray) }}
+{{- include "kube-agents.agentProfileScriptFieldGuard" (dict "value" (printf "kube-agents.helpersScriptBus (%s)" .name) "field" "bus") }}
       bus: true
 {{- end }}
 {{- end }}

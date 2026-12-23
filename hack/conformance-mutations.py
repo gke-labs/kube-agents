@@ -2106,6 +2106,15 @@ MUTATIONS: list[Mutation] = [
         "profile leaves bus off where its own policy requires it",
     ),
     Mutation(
+        "A3-helpers-bus-crd-guard-not-called",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('{{- include "kube-agents.agentProfileScriptFieldGuard" (dict "value" (printf "kube-agents.helpersScriptBus (%s)" .name) "field" "bus") }}\n', ""),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "skip the CRD lookup for bus, since the CRD has had the field since "
+        "#10538 -- until an install whose CRD predates it upgrades the chart "
+        "and the API server prunes bus from the listed script silently",
+    ),
+    Mutation(
         "A3-upgrade-readiness-watch-any-refusal-is-api-disabled",
         "agents/platform/scripts/credential_proxy.py",
         ("    return bool(number) and named == {number}\n",

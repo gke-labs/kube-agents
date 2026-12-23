@@ -2542,6 +2542,20 @@ kube-agents.crdFieldGuard's twin for a top-level AgentProfile spec field the
       yieldToPinned changes where tasks go with no error.
 ```
 
+## kube-agents.agentProfileScriptFieldGuard
+
+_before the define, above:_ `{{- define "kube-agents.agentProfileScriptFieldGuard" -}}`
+
+```text
+kube-agents.agentProfileFieldGuard's twin for a field of a spec.scripts entry
+(spec.properties.scripts.items.properties in the CRD): where the installed
+AgentProfile CRD has no such field, the render fails naming spec.scripts[].<field>
+and the apply command, since helm upgrade doesn't apply crds/ and the API server
+would prune the field silently. Takes (dict "value" <what renders it> "field"
+<the field>). kube-agents.helpersScriptBusField calls it only where it renders
+bus: true, so an empty kube-agents.helpersScriptBus looks nothing up.
+```
+
 ## kube-agents.credentialProxyMemoryFloorBytes
 
 No notes.

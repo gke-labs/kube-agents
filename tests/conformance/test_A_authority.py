@@ -4762,6 +4762,28 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 (copy / "templates" / "_helpers.tpl").write_text(text, encoding="utf-8")
                 check(h.helm_rendered("profiles.helpers.enabled=true", chart=copy), names)
 
+        # A listed script on an install whose AgentProfile CRD predates
+        # spec.scripts[].bus: the render fails (agentProfileScriptFieldGuard)
+        # rather than the API server pruning bus silently. lookup is empty
+        # under helm template, so the copy stands a CRD without bus in for it.
+        lookup = 'lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io"'
+        guard = re.compile(r'\{\{- define "kube-agents\.agentProfileScriptFieldGuard" -\}\}\n.*?\n\{\{- end \}\}', re.S)
+        old_crd = (
+            '(dict "spec" (dict "versions" (list (dict "storage" true "schema" (dict "openAPIV3Schema" (dict "properties" '
+            '(dict "spec" (dict "properties" (dict "scripts" (dict "items" (dict "properties" (dict "name" (dict) "path" (dict)))))))))))))'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "kube-agents"
+            shutil.copytree(h.REPO_ROOT / h.HELM_CHART_DIR, copy)
+            text = define.sub(lambda m: m.group(1) + json.dumps(["memory-dream"]) + m.group(3), h.text("chart_helpers_tpl"))
+            body = guard.search(text)
+            self.assertIsNotNone(body, "no kube-agents.agentProfileScriptFieldGuard define")
+            self.assertEqual(1, body.group(0).count(lookup))
+            text = text[: body.start()] + body.group(0).replace(lookup, old_crd) + text[body.end():]
+            (copy / "templates" / "_helpers.tpl").write_text(text, encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, re.escape("renders spec.scripts[].bus, but the installed AgentProfile CRD predates it")):
+                h.helm_rendered("profiles.helpers.enabled=true", chart=copy)
+
         def lines(name: str) -> list[str]:
             body = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("operator_pin_gate"), name))
             return ["".join(line.split()) for line in body.splitlines() if line.strip()]

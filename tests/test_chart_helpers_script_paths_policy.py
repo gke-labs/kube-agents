@@ -93,6 +93,13 @@ CHART_BUS_SCRIPTS: list[str] = []
 # of the chart's helpers profile, so an entry that renders its bus under another name
 # than its own is caught.
 TEST_BUS_LISTS = (["memory-dream"], ["feedback-prompt", "memory-dream", "sa-role-watch"])
+# kube-agents.agentProfileScriptFieldGuard: the define, its CRD lookup (empty under helm
+# template, so a chart copy stands a CRD in for it), and the refusal it fails with.
+SCRIPT_GUARD_DEFINE = re.compile(r'\{\{- define "kube-agents\.agentProfileScriptFieldGuard" -\}\}\n.*?\n\{\{- end \}\}', re.S)
+SCRIPT_GUARD_LOOKUP = 'lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io"'
+SCRIPT_GUARD_INCLUDE = 'include "kube-agents.agentProfileScriptFieldGuard"'
+SCRIPT_GUARD_REFUSAL = "renders spec.scripts[].bus, but the installed AgentProfile CRD predates it and helm upgrade does not update CRDs"
+SCRIPT_GUARD_APPLY = "kubectl apply --server-side -f charts/kube-agents/crds/"
 # What the policy admits after the repository: a tag, a sha256 digest, or both.
 IMAGE_SUFFIX = re.compile(r"(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?\Z")
 
@@ -141,6 +148,29 @@ def bus_chart(directory: Path, names: list[str]) -> Path:
         raise AssertionError(f"expected one kube-agents.helpersScriptBus define, replaced {count}")
     tpl.write_text(text, encoding="utf-8")
     return chart
+
+
+def stand_in_crd(script_fields: tuple[str, ...]) -> str:
+    """A Helm dict standing in for the installed AgentProfile CRD, whose storage
+    version's spec.scripts items hold script_fields."""
+    props = " ".join(f'"{f}" (dict)' for f in script_fields)
+    opened = (
+        '(dict "spec" (dict "versions" (list (dict "storage" true "schema" (dict "openAPIV3Schema" '
+        '(dict "properties" (dict "spec" (dict "properties" (dict "scripts" (dict "items" '
+        f'(dict "properties" (dict {props}'
+    )
+    return opened + ")" * (opened.count("(") - opened.count(")"))
+
+
+def with_installed_crd(chart: Path, script_fields: tuple[str, ...]) -> None:
+    """Replace the script field guard's CRD lookup in chart's copy with stand_in_crd."""
+    tpl = chart / "templates" / "_helpers.tpl"
+    text = tpl.read_text(encoding="utf-8")
+    found = SCRIPT_GUARD_DEFINE.search(text)
+    if not found or found.group(0).count(SCRIPT_GUARD_LOOKUP) != 1:
+        raise AssertionError("kube-agents.agentProfileScriptFieldGuard no longer looks the CRD up; update this test")
+    guard = found.group(0).replace(SCRIPT_GUARD_LOOKUP, stand_in_crd(script_fields))
+    tpl.write_text(text[: found.start()] + guard + text[found.end():], encoding="utf-8")
 
 
 def rendered(chart: Path, sets: tuple[str, ...], show_only: str | None = None) -> str:
@@ -257,6 +287,48 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 listed = profile_bus(profile)
                 self.assertEqual({name: name in names for name in listed}, listed)
                 self.assertEqual(set(names), {name for name, bus in listed.items() if bus})
+
+    def test_a_listed_script_needs_the_installed_crd_to_hold_bus(self) -> None:
+        """Where the chart lists a script for the bus and the installed
+        AgentProfile CRD predates spec.scripts[].bus, the render fails naming
+        the field and the apply command, rather than the API server pruning
+        it silently; a CRD that holds bus renders."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = bus_chart(Path(tmp), TEST_BUS_LISTS[0])
+            with_installed_crd(chart, ("name", "path", "timeoutSeconds"))
+            out = subprocess.run(
+                [HELM, "template", "t", str(chart), *[a for v in (*CHART_SETS, "profiles.helpers.enabled=true") for a in ("--set", v)]],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(0, out.returncode, "a CRD without spec.scripts[].bus rendered a listed script's bus")
+            self.assertIn(SCRIPT_GUARD_REFUSAL, out.stderr)
+            self.assertIn(SCRIPT_GUARD_APPLY, out.stderr)
+            self.assertIn(f"kube-agents.helpersScriptBus ({TEST_BUS_LISTS[0][0]})", out.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = bus_chart(Path(tmp), TEST_BUS_LISTS[0])
+            with_installed_crd(chart, ("name", "path", "timeoutSeconds", "bus"))
+            profile = yaml.safe_load(helpers_profile_text(chart))
+            self.assertEqual({n: n in TEST_BUS_LISTS[0] for n in profile_bus(profile)}, profile_bus(profile))
+
+    def test_an_empty_bus_list_never_calls_the_crd_guard(self) -> None:
+        """The chart's own (empty) list renders under a CRD that predates bus,
+        and the guard's one call sits inside the listed branch of
+        kube-agents.helpersScriptBusField, so an empty list looks nothing up."""
+        self.assertEqual([], chart_bus_define())
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = Path(tmp) / "kube-agents"
+            shutil.copytree(REPO_ROOT / CHART, chart)
+            with_installed_crd(chart, ("name", "path", "timeoutSeconds"))
+            self.assertEqual(helpers_profile_text(REPO_ROOT / CHART), helpers_profile_text(chart))
+        templates = REPO_ROOT / CHART / "templates"
+        callers = sorted(f.name for f in templates.iterdir() if f.is_file() and SCRIPT_GUARD_INCLUDE in f.read_text())
+        self.assertEqual(["profiles.yaml"], callers)
+        profiles = (templates / "profiles.yaml").read_text()
+        self.assertEqual(1, profiles.count(SCRIPT_GUARD_INCLUDE))
+        field = profiles.split('{{- define "kube-agents.helpersScriptBusField" }}', 1)[1].split('{{- define "', 1)[0]
+        branch = field.split('{{- if has .name (include "kube-agents.helpersScriptBus" .root | fromJsonArray) }}', 1)[1].split("{{- end }}", 1)[0]
+        self.assertIn(SCRIPT_GUARD_INCLUDE, branch)
+        self.assertIn("bus: true", branch)
 
     def test_the_bus_list_is_one_define(self) -> None:
         """The policy, the profile's entries and the pin document read
