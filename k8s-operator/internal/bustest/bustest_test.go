@@ -3,14 +3,18 @@ package bustest
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -23,6 +27,24 @@ const (
 	// runs while a port is leased, dropping the false-pass probability without lease
 	// tracking from 1/4 to 2^-20.
 	leaseExclusionChecks = 20
+	// holdPortReleaseIterations is the number of hold/release/rebind cycles run
+	// by TestHoldPortReleasesSocketBeforeReturn to exercise listener-close
+	// synchronization against concurrent child fork/exec.
+	holdPortReleaseIterations = 200
+	holdPortForkers           = 4
+	holdPortDialTimeout       = 5 * time.Second
+	trueBinaryName            = "true"
+	noTestsFlag               = "-test.run=^$"
+	// probeTransientHoldDelay is how long TestProbePortFreeRetriesTransientEADDRINUSE
+	// holds a port before releasing it so probePortFree and listenRetry observe
+	// at least one EADDRINUSE retry.
+	probeTransientHoldDelay = 25 * time.Millisecond
+	// probeRetryTestBudget is the generous deadline given to transient-retry
+	// subtests so they only fail on a genuine hang.
+	probeRetryTestBudget = 10 * time.Second
+	// probeBoundTimeout is the short timeout for verifying probePortFree returns
+	// EADDRINUSE when a port remains bound.
+	probeBoundTimeout = 25 * time.Millisecond
 )
 
 // Three servers form a JetStream cluster through Start, in whichever mode
@@ -486,5 +508,116 @@ func TestFreePortsLeaseExclusion(t *testing.T) {
 		if (both[0] != base || both[1] != base+1) && (both[0] != base+1 || both[1] != base) {
 			t.Fatalf("FreePorts(2) = %v after holder cleanup, want {%d, %d}", both, base, base+1)
 		}
+	})
+}
+
+// Serial: frees and immediately rebinds a loopback port while sibling
+// goroutines fork/exec child processes, reproducing the descriptor-inheritance
+// EADDRINUSE race seen when parallel tests start nats-server subprocesses.
+func TestHoldPortReleasesSocketBeforeReturn(t *testing.T) {
+	bin, err := exec.LookPath(trueBinaryName)
+	var args []string
+	if err != nil {
+		bin = os.Args[0]
+		args = []string{noTestsFlag}
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range holdPortForkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				cmd := exec.Command(bin, args...) // #nosec G204 -- test helper: true binary or test self-exec
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				if err := startChild(cmd); err != nil {
+					return
+				}
+				_ = cmd.Wait()
+			}
+		}()
+	}
+	defer func() {
+		stop.Store(true)
+		wg.Wait()
+	}()
+
+	port := FreePorts(t, 1)[0]
+	addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
+	for i := range holdPortReleaseIterations {
+		release := HoldPort(t, port)
+		// Dial once and wait for the held listener to close the connection so
+		// the accept goroutine is running when release closes the listener.
+		c, err := net.DialTimeout(tcpNetwork, addr, holdPortDialTimeout)
+		if err != nil {
+			t.Fatalf("iteration %d: dial held port %s: %v", i, addr, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(holdPortDialTimeout))
+		if _, err := io.Copy(io.Discard, c); err != nil {
+			_ = c.Close()
+			t.Fatalf("iteration %d: read held port %s: %v", i, addr, err)
+		}
+		_ = c.Close()
+
+		release()
+		l, err := net.Listen(tcpNetwork, addr)
+		if err != nil {
+			t.Fatalf("iteration %d: listen %s immediately after release: %v", i, addr, err)
+		}
+		closeListeners(l)
+	}
+}
+
+// Serial: probes and rebinds a loopback port while a holder closes it
+// asynchronously, verifying that probePortFree and listenRetry tolerate
+// transient EADDRINUSE and fail when a port stays bound past the budget.
+func TestProbePortFreeRetriesTransientEADDRINUSE(t *testing.T) {
+	t.Run("probe_succeeds_when_port_freed", func(t *testing.T) {
+		port := FreePorts(t, 1)[0]
+		addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
+		holder, err := net.Listen(tcpNetwork, addr)
+		if err != nil {
+			t.Fatalf("hold %s: %v", addr, err)
+		}
+		go func() {
+			time.Sleep(probeTransientHoldDelay)
+			_ = holder.Close()
+		}()
+		if err := probePortFree(addr, probeRetryTestBudget); err != nil {
+			t.Fatalf("probePortFree(%s) failed after holder closed: %v", addr, err)
+		}
+	})
+
+	t.Run("probe_fails_when_port_stays_bound", func(t *testing.T) {
+		port := FreePorts(t, 1)[0]
+		addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
+		holder, err := net.Listen(tcpNetwork, addr)
+		if err != nil {
+			t.Fatalf("hold %s: %v", addr, err)
+		}
+		defer func() { _ = holder.Close() }()
+		err = probePortFree(addr, probeBoundTimeout)
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("probePortFree(%s) while held = %v, want EADDRINUSE", addr, err)
+		}
+	})
+
+	t.Run("listenRetry_succeeds_when_port_freed", func(t *testing.T) {
+		port := FreePorts(t, 1)[0]
+		addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
+		holder, err := net.Listen(tcpNetwork, addr)
+		if err != nil {
+			t.Fatalf("hold %s: %v", addr, err)
+		}
+		go func() {
+			time.Sleep(probeTransientHoldDelay)
+			_ = holder.Close()
+		}()
+		l, err := listenRetry(addr, probeRetryTestBudget)
+		if err != nil {
+			t.Fatalf("listenRetry(%s) failed after holder closed: %v", addr, err)
+		}
+		closeListeners(l)
 	})
 }

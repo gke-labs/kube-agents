@@ -19,6 +19,7 @@ import sys
 import unicodedata
 
 import collector_run
+from untrusted_text import sub_folded
 
 KUBECTL_BIN = "kubectl"
 OUTPUT_FLAG = "-o"
@@ -113,7 +114,7 @@ def sanitize_cell(value: object, limit: int = MAX_CELL_CHARS) -> str:
     raw = unicodedata.normalize("NFKC", "" if value is None else str(value))
     stripped = "".join(ch for ch in ANSI_ESCAPE_RE.sub("", raw) if _is_printable_cell_char(ch))
     flat = " ".join(stripped.split())
-    safe = STOP_MARKER_RE.sub(REDACTED_STOP_MARKER, flat)
+    safe = sub_folded(STOP_MARKER_RE, REDACTED_STOP_MARKER, flat)
     return safe[:limit] if limit else safe
 
 

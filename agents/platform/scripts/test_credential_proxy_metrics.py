@@ -1510,8 +1510,9 @@ class VcsRequestCountingTest(_BrokerFixture):
         for cls in credential_proxy.providers.AVAILABLE:
             with self.subTest(provider=cls.name):
                 host = cls.default_hosts[0] if cls.default_hosts else f"{cls.name}.example.com"
+                repo_path = "acme/proj/_git/infra" if cls.name == "azure-devops" else "acme/infra"
                 with self.real_registry_route([{"provider": cls.name, "host": host}], "proposal-view", lambda payload: {"proposal": {}}, True):
-                    status, _ = self.post_vcs("proposal-view", {"repository": f"https://{host}/acme/infra", "number": 1})
+                    status, _ = self.post_vcs("proposal-view", {"repository": f"https://{host}/{repo_path}", "number": 1})
                 self.assertEqual(200, status)
                 self.assert_vcs_count("proposal-view", "success", provider=cls.name)
 

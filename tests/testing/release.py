@@ -276,12 +276,12 @@ def create_mock_ghcr_curl_binary(
     list would leave that header untested — deleting it from common.sh is a
     change that breaks every real probe and no fake one.
 
-    `manifest_status` is the exit code of the boolean probe's `curl -f` call
-    (1 for a missing image). `ghcr_image_status` asks with `-w '%{http_code}'`
-    instead; that call prints `manifest_http_status` (defaulting to 200 when
-    `manifest_status` is 0 and 404 otherwise) and exits 0, and `token_exit`
-    makes the token call fail, which is how a registry that cannot be asked is
-    staged.
+    Both `ghcr_image_status` and `registry_image_exists` (which delegates to
+    it) probe manifests with `-w '%{http_code}'`, so a manifest call must
+    carry that format flag and prints `manifest_http_status` (defaulting to
+    200 when `manifest_status` is 0 and 404 otherwise) while exiting 0.
+    `token_exit` makes the token call fail, which is how a registry that
+    cannot be asked is staged.
     """
     if manifest_http_status is None:
         manifest_http_status = 200 if manifest_status == 0 else 404
@@ -299,7 +299,7 @@ case "$*" in
     printf '%s' '{token_response}'; exit 0 ;;
 esac
 for required in '/v2/' '/manifests/' 'Authorization: Bearer ' \\
-  'Accept: application/vnd.oci.image.index.v1+json'; do
+  'Accept: application/vnd.oci.image.index.v1+json' '%{{http_code}}'; do
   case "$*" in
     *"$required"*) ;;
     *)
@@ -308,10 +308,8 @@ for required in '/v2/' '/manifests/' 'Authorization: Bearer ' \\
       ;;
   esac
 done
-case "$*" in
-  *'%{{http_code}}'*) printf '%s' '{manifest_http_status}'; exit 0 ;;
-esac
-exit {manifest_status}
+printf '%s' '{manifest_http_status}'
+exit 0
 """
     )
     curl_path.chmod(0o755)

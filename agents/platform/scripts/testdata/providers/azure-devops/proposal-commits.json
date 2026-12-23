@@ -1,0 +1,42 @@
+{
+  "payload": {
+    "number": 42
+  },
+  "responses": [
+    {
+      "value": [
+        {
+          "commitId": "ae20e95ac2776c278e49aa1de74cb7f3839a3291",
+          "author": {
+            "name": "Example Maintainer",
+            "email": "maintainer@acme.example",
+            "date": "2026-10-01T12:05:00Z"
+          },
+          "committer": {
+            "name": "Example Maintainer",
+            "email": "maintainer@acme.example",
+            "date": "2026-10-01T12:05:00Z"
+          },
+          "comment": "Keep one replica through an eviction",
+          "remoteUrl": "https://dev.azure.com/acme/infra/_git/infra/commit/ae20e95ac2776c278e49aa1de74cb7f3839a3291"
+        },
+        {
+          "commitId": "a2c792f9f4a487fc0ed38d3aff35d0fff0523958",
+          "author": {
+            "name": "platform-agent",
+            "email": "platform-agent@kube-agents.invalid",
+            "date": "2026-10-01T12:00:00Z"
+          },
+          "committer": {
+            "name": "platform-agent",
+            "email": "platform-agent@kube-agents.invalid",
+            "date": "2026-10-01T12:00:00Z"
+          },
+          "comment": "Raise the replica floor",
+          "remoteUrl": "https://dev.azure.com/acme/infra/_git/infra/commit/a2c792f9f4a487fc0ed38d3aff35d0fff0523958"
+        }
+      ],
+      "count": 2
+    }
+  ]
+}

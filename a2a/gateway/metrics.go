@@ -71,6 +71,9 @@ const (
 	teamsIngressLagName     = "teams_ingress_lag_seconds"
 	chatMessagesName        = "chat_messages_total"
 	notifyMarksDroppedName  = "notify_marks_dropped_total"
+	// runStepsWriteFailuresName counts the run steps records (#10231) the
+	// gateway could not write, by reason (run_steps.go).
+	runStepsWriteFailuresName = "run_steps_write_failures_total"
 	// childResultsScrubbedName counts the child results the gateway's own
 	// scrub changed on their way to a parent (#9807), by path.
 	childResultsScrubbedName = "child_results_scrubbed_total"
@@ -175,6 +178,7 @@ const (
 	labelKind     = "kind"
 	labelWindow   = "window"
 	labelMethod   = "method"
+	labelReason   = "reason"
 	// The Slack API outcomes: ok (a 2xx), rate_limited (a 429) and error
 	// (any other status, or no response at all). Slack answers most API
 	// errors 200 with ok false; those read ok here, as the call's latency
@@ -361,6 +365,7 @@ type Metrics struct {
 	chatMessages         *prometheus.CounterVec
 	notifyMarksDropped   prometheus.Counter
 	childResultsScrubbed *prometheus.CounterVec
+	runStepsFailures     *prometheus.CounterVec
 	messagesInbound      *prometheus.CounterVec
 	answerFeedback       *prometheus.CounterVec
 	postFeedback         *prometheus.CounterVec
@@ -607,6 +612,12 @@ func NewMetrics() *Metrics {
 			Name:      childResultsScrubbedName,
 			Help:      "Times the gateway's scrub changed a child's text on its way to a parent, by path: child_result (a profile parent's .in), wake (a session parent's wake), fanout (a fan-out's wake) or primer (a re-spawned parent's rehydration primer). Each scrub counts, so a resend, a heal or a replay of the same text counts again; a non-zero rate means an executor's own scrub let something through, or the two sides disagree on a rule.",
 		}, []string{"path"}),
+		runStepsFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      runStepsWriteFailuresName,
+			Help:      "Finished unattended runs whose steps record (SCHEDULED_RUN_STEPS or EVENT_RUN_STEPS) the gateway could not write, by reason: tasks_read (TASKS did not give the run's events), missing_bucket, refused (the bus's nats.conf lacks the gateway's grant on the bucket, as when the gateway rolled ahead of the operator), full (the bucket is full), timeout, too_large, other. missing_bucket and refused both mean the operator that provisions the buckets and their grants has not rolled out yet. The run's report is written either way.",
+		}, []string{labelReason}),
 		messagesInbound: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
@@ -687,12 +698,15 @@ func NewMetrics() *Metrics {
 		desc: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, capEntriesSignedName), "1 when every capability entry this gateway mints is signed (the capability signing seed is configured; a mint that can't sign fails), 0 when its mints are unsigned.", nil, nil),
 	}
 	m.registry.MustRegister(capSigned)
-	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.childResultsScrubbed, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
+	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.childResultsScrubbed, m.runStepsFailures, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
 	for _, outcome := range metricsChatOutcomes {
 		m.chatMessages.WithLabelValues(outcome)
 	}
 	for _, path := range metricsScrubPaths {
 		m.childResultsScrubbed.WithLabelValues(path)
+	}
+	for _, reason := range metricsRunStepsReasons {
+		m.runStepsFailures.WithLabelValues(reason)
 	}
 	for _, platform := range append(append([]string(nil), metricsPlatforms...), metricsLabelOther) {
 		m.messagesInbound.WithLabelValues(platform)
@@ -868,6 +882,15 @@ func (m *Metrics) notifyMarkDropped() {
 		return
 	}
 	m.notifyMarksDropped.Inc()
+}
+
+// runStepsWriteFailed counts one run steps record not written, under its
+// reason, one of metricsRunStepsReasons.
+func (m *Metrics) runStepsWriteFailed(reason string) {
+	if m == nil {
+		return
+	}
+	m.runStepsFailures.WithLabelValues(reason).Inc()
 }
 
 // childResultScrubbed counts one scrub that changed a child's text, under its

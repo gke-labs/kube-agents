@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import os
+import re
 import sys
 import tempfile
 import time
@@ -5767,6 +5768,24 @@ class MergeRecordsTest(SplitCase):
         body["config_connector_read"] = pr.kcc_health.READ_BY_FLAG
         merged = pr.merge_records([("alpha/us-central1/lag", pr.seal_record(body))])
         self.assertEqual(merged[pr.kcc_health.READ_STAMP_FIELD], pr.kcc_health.READ_BY_FLAG)
+
+
+class VerbatimResultMergeTest(SplitCase):
+    """The canary's children run on a worker that returns the record
+    verbatim (a2a/worker-adapter/verbatimresult.go: the record, the worker's
+    note, then the model's reply with its copy of the record replaced). The
+    merge reads that framing as it reads a model reply carrying the line."""
+
+    def test_the_merge_reads_a_verbatim_framed_result(self):
+        go = (Path(__file__).resolve().parents[5] / "a2a/worker-adapter/verbatimresult.go").read_text()
+        consts = {n: re.search(n + r'\s*=\s*"([^"]+)"', go).group(1) for n in ("verbatimNote", "verbatimDropped")}
+        target = "alpha/us-central1/lag"
+        record = pr.seal_record(self.fleet.record(target))
+        framed = record + "\n\n" + consts["verbatimNote"] + "\n\nDone.\n" + consts["verbatimDropped"]
+        plain = by_target(pr.merge_records([(target, f"Done.\n{record}\n")]))[target]
+        merged = by_target(pr.merge_records([(target, framed)]))[target]
+        self.assertEqual(merged["outcome"], pr.OUTCOME_COLLECTED, merged)
+        self.assertEqual(merged, plain)
 
 
 class DelegationOrderTest(SplitCase):

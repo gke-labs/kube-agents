@@ -1165,6 +1165,24 @@ What a reviewer should weigh, stated without softening:
    console sends it, and a console sends `before` only after an answer that carried `next`,
    so a gateway that predates it is never sent one. A rollback mid-page is a `malformed` the
    console shows as "older reports can't be loaded right now".
+   **Amended 12/17 (#10222):** the route answers one run's steps too. The `run` ask names the
+   run as its page entry did, by channel (`scheduled` or `alerts`), job key and task id. The
+   gateway reads the run's report record, applies the rule above to it (a run the asker may
+   not read answers as one that isn't there), and reads the run's events from TASKS at the
+   addressee the record names; the ask has no field to name one. The answer is the steps the
+   run's executor published, in order: its progress prose and each tool call's tool and
+   title, never its thinking (#10231 keeps it out of the stored steps, and a run reads the same
+   while TASKS holds it). Nothing else of a call is passed on: an executor that also publishes a
+   call's input shape or a result or error preview has them left out.
+   Each step's text also passes the answer scrub's shape rules at the gateway, a second pass
+   after the executor's that the report text doesn't get. A page holds at most 200 steps and
+   128KiB of their text, each cut to 4KiB; `more` and `next` say there are more, and the next
+   ask sends `next` back as `before`: a step cursor, which the run ask alone takes, as a report cursor pages the two report asks alone. TASKS keeps a task's events for 72 hours at most, less
+   on a busy install, while reports stay 14 days (events) and 90 days (schedules): a run TASKS
+   no longer holds answers `expired`, and its report is what remains. Keeping a run's steps as
+   long as its report is a separate change. A page cursor counts steps as TASKS holds them, so
+   if TASKS drops a run's oldest events between two pages the next page starts that many steps
+   later, or, past the run's end, is empty and the run ends.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod

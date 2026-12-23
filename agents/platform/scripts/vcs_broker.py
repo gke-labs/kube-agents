@@ -779,6 +779,12 @@ AUTOMERGE_NOT_REJUDGED_REASON = "the proposal was not judged eligible for risk-b
 # How `_risk_proposal_provenance` opens its last refusal, the only one reached
 # by this credential's own open proposal from this repository.
 OFF_BASE_BRANCH_REASON_PREFIX = "the proposal does not target the repository's base branch"
+# Why no auto-merge label is granted when the recipe check could not read the proposal's files.
+RECIPE_CHECK_NOT_READ_REASON = (
+    "the recipe check could not read the proposal's files, so no risk-based auto-merge label is given"
+)
+# How `_base_file` opens its reason when the read raised.
+BASE_FILE_NOT_READ_PREFIX = "not read ("
 # How much of a revision id a log line about the auto-merge status read carries.
 _STATUS_LOG_REV_CHARS = 12
 
@@ -4827,8 +4833,12 @@ class VcsBroker:
                 and viewer
                 and _login_key(str(proposal.get("author") or "")) == _login_key(viewer)
             ):
-                qualifies, risk_reason, risk_verdict = self._practice_risk_qualifies(
-                    bound, payload, number, proposal, switch
+                # `is_recipe_pr` is None when the recipe check could not read the
+                # proposal's files: the risk rules are asked only when it is False.
+                qualifies, risk_reason, risk_verdict = (
+                    self._practice_risk_qualifies(bound, payload, number, proposal, switch)
+                    if is_recipe_pr is False
+                    else (False, "", None)
                 )
                 if qualifies:
                     reason = None
@@ -5217,7 +5227,7 @@ class VcsBroker:
             current_body = str(
                 proposal.get("body") if proposal.get("body") is not None else (payload.get("body") or "")
             )
-            kind = self._recognized_recipe_kind(bound, payload, proposal, view.get("diff"))
+            kind, _ = self._recognized_recipe_kind(bound, payload, proposal, view.get("diff"))
             if kind is None:
                 stripped = clean_merges.strip_track_record_lines(current_body)
                 if stripped != current_body:
@@ -5260,39 +5270,43 @@ class VcsBroker:
         payload: dict[str, Any],
         proposal: dict[str, Any],
         diff: Any,
-    ) -> str | None:
-        """Return the recipe kind if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
+    ) -> tuple[str | None, bool]:
+        """Return `(kind, not_read)`: the recipe kind if `diff` matches any registered `add-manifest` or
+        `edit-manifest` fix recipe, else None; `not_read` is True when the recipe check could not read
+        the proposal's files."""
         if not isinstance(diff, str) or not diff:
-            return None
+            return None, False
         for recipe in fix_recipes_registry.recipes():
             if recipe.verify == "add-manifest":
                 if automerge_eligibility.verify_added_manifest(recipe.kind, diff, check_path=False) is not None:
-                    return recipe.kind
+                    return recipe.kind, False
         edit_recipes = [r for r in fix_recipes_registry.recipes() if r.verify == "edit-manifest"]
         mod = automerge_edit.modified_file_from_diff(diff) if edit_recipes else None
         if mod is None:
-            return None
+            return None, False
         path = mod[0]
         base = self._practice_base(bound)
         if not base:
-            return None
-        text, _, _ = self._base_file(payload, base, path)
+            return None, True
+        text, why, _ = self._base_file(payload, base, path)
         if text is None:
-            return None
+            return None, why.startswith(BASE_FILE_NOT_READ_PREFIX)
         source, revision = str(proposal.get("source") or ""), str(proposal.get("sourceRevision") or "")
         if not source or not revision:
-            return None
-        head, _, read_at = self._base_file(payload, source, path)
-        if head is None or read_at != revision:
-            return None
+            return None, False
+        head, why, read_at = self._base_file(payload, source, path)
+        if head is None:
+            return None, why.startswith(BASE_FILE_NOT_READ_PREFIX)
+        if read_at != revision:
+            return None, False
         for recipe in edit_recipes:
             try:
                 fix = fix_recipes_registry.generator(recipe.kind)
                 automerge_edit.verify_edited_manifest(recipe, fix, diff, path, text, head)
-                return recipe.kind
+                return recipe.kind, False
             except (automerge_edit.EditRefused, fix_recipes_registry.RecipeError):
                 continue
-        return None
+        return None, False
 
     def _is_recognized_recipe_proposal(
         self,
@@ -5300,9 +5314,13 @@ class VcsBroker:
         payload: dict[str, Any],
         proposal: dict[str, Any],
         diff: Any,
-    ) -> bool:
-        """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
-        return self._recognized_recipe_kind(bound, payload, proposal, diff) is not None
+    ) -> bool | None:
+        """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe, None
+        if the recipe check could not read the proposal's files, else False."""
+        kind, not_read = self._recognized_recipe_kind(bound, payload, proposal, diff)
+        if kind is not None:
+            return True
+        return None if not_read else False
 
     def _base_file(self, payload: dict[str, Any], ref: str, path: str) -> tuple[str | None, str, str]:
         """`(text, "", revision)` for `path` on `ref`, or `(None, why, "")`: one
@@ -5319,7 +5337,7 @@ class VcsBroker:
                 raw = tar.extractfile(members[0]).read(automerge_edit.MAX_FILE_BYTES + 1)
         except (WorkspaceError, subprocess.CalledProcessError, OSError, tarfile.TarError, KeyError, ValueError) as exc:
             # A clone that failed (a deleted branch, a fork's head) is a refusal too.
-            return None, f"not read ({type(exc).__name__})", ""
+            return None, f"{BASE_FILE_NOT_READ_PREFIX}{type(exc).__name__})", ""
         if len(raw) > automerge_edit.MAX_FILE_BYTES:
             return None, f"larger than {automerge_edit.MAX_FILE_BYTES} bytes", ""
         try:
@@ -6406,7 +6424,7 @@ class VcsBroker:
         try:
             if diff is None:
                 diff = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}).get("diff")
-            return self._is_recognized_recipe_proposal(bound, payload, proposal, diff)
+            return self._is_recognized_recipe_proposal(bound, payload, proposal, diff) is True
         except Exception as exc:  # noqa: BLE001 -- unread is not an answer
             LOGGER.info(
                 "auto-merge take-back: recipe check failed repo=%s number=%s type=%s: %s",
@@ -6587,9 +6605,13 @@ class VcsBroker:
                 )
                 if want_eval is not None:
                     diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
-                    if self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff")):
+                    recognized = self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff"))
+                    if recognized:
                         want_eval = None
                         am_reason = "the proposal matches a registered fix recipe and must pass its recipe safety checks"
+                    elif recognized is None:
+                        want_eval = None
+                        am_reason = RECIPE_CHECK_NOT_READ_REASON
                 outside = agent_branch_label_refusal(proposal) if want_eval is not None else None
                 if outside is not None:
                     # What `proposal_risk_label` does not grant, this read does not offer.
@@ -6678,9 +6700,13 @@ class VcsBroker:
             )
             if want_auto_eval is not None:
                 diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
-                if self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff")):
+                recognized = self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff"))
+                if recognized:
                     want_auto_eval = None
                     eval_reason = "the proposal matches a registered fix recipe and must pass its recipe safety checks"
+                elif recognized is None:
+                    want_auto_eval = None
+                    eval_reason = RECIPE_CHECK_NOT_READ_REASON
         # A grant also wants a head branch under AGENT_BRANCH_PREFIX: no
         # auto-merge label, no `success` auto-merge status and no kept label
         # outside it. Asked after the judgement, so each other answer stays.
@@ -7306,7 +7332,7 @@ def set_track_record(counts: list[dict[str, Any]]) -> dict[tuple[str, str], tupl
     return parsed
 
 
-_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/")
+_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/", "/pullrequest/")
 
 
 def _proposal_repo_url(url: Any) -> str:

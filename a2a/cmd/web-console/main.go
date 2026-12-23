@@ -136,8 +136,14 @@ const (
 	// host, on its project and repository path.
 	providerBitbucket           = "bitbucket"
 	providerBitbucketDataCenter = "bitbucket-datacenter"
+	providerAzureDevOps         = "azure-devops"
 	bitbucketCloudHost          = "bitbucket.org"
 	bitbucketDataCenterRepoPath = "/projects/%s/repos/%s"
+	azureDevOpsHost             = "dev.azure.com"
+	azureDevOpsRepoPath         = "/%s/%s/_git/%s"
+	azureDevOpsGitSegment       = "_git"
+	azureDevOpsPathSegments     = 3
+	azureDevOpsGitURLSegments   = 4
 
 	// turnTimeout matches the in-tree callers of the same endpoint
 	// (session_kv_server.py's _start_agent_turn): a diagnostic turn that
@@ -417,7 +423,7 @@ func repositoryURL(r repositoryInfo) string {
 	browseScheme := ""
 	if scheme, _, isURL := strings.Cut(repo, "://"); isURL {
 		web := browseSchemes[strings.ToLower(scheme)]
-		if web && r.Provider != providerBitbucketDataCenter {
+		if web && r.Provider != providerBitbucketDataCenter && r.Provider != providerAzureDevOps {
 			return repo
 		}
 		u, err := url.Parse(repo)
@@ -432,7 +438,9 @@ func repositoryURL(r repositoryInfo) string {
 		}
 	} else if m := scpRemotePattern.FindStringSubmatch(repo); m != nil && !portPathPattern.MatchString(m[2]) {
 		host, repo = browseHost(r.Provider, m[1]), m[2]
-	} else if first, rest, ok := strings.Cut(repo, "/"); ok && strings.Contains(first, ".") && strings.Contains(rest, "/") && (host == "" || browseHost(r.Provider, first) == host) {
+	} else if first, rest, ok := strings.Cut(repo, "/"); ok && strings.Contains(first, ".") && strings.Contains(rest, "/") &&
+		((host == "" && (r.Provider != providerAzureDevOps || browseHost(r.Provider, first) == azureDevOpsHost)) ||
+			(host != "" && browseHost(r.Provider, first) == host)) {
 		host, repo = browseHost(r.Provider, first), rest
 	}
 	scheme := "https"
@@ -444,6 +452,8 @@ func repositoryURL(r repositoryInfo) string {
 			return ""
 		case providerBitbucket:
 			host = bitbucketCloudHost
+		case providerAzureDevOps:
+			host = azureDevOpsHost
 		default:
 			host = "github.com"
 		}
@@ -463,6 +473,18 @@ func repositoryURL(r repositoryInfo) string {
 		}
 		return scheme + "://" + host + fmt.Sprintf(bitbucketDataCenterRepoPath, project, slug)
 	}
+	if r.Provider == providerAzureDevOps {
+		parts := strings.Split(strings.Trim(repo, "/"), "/")
+		if len(parts) == azureDevOpsGitURLSegments && parts[2] == azureDevOpsGitSegment {
+			parts = []string{parts[0], parts[1], parts[3]}
+		} else if len(parts) == azureDevOpsPathSegments && parts[1] == azureDevOpsGitSegment {
+			parts = []string{parts[0], parts[2], parts[2]}
+		}
+		if len(parts) != azureDevOpsPathSegments || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+			return ""
+		}
+		return scheme + "://" + host + fmt.Sprintf(azureDevOpsRepoPath, parts[0], parts[1], parts[2])
+	}
 	return scheme + "://" + host + "/" + strings.Trim(repo, "/")
 }
 
@@ -471,9 +493,10 @@ func repositoryURL(r repositoryInfo) string {
 // operator's k8s-operator/api/v1alpha1/gitprovider.go, which folds a host the
 // same way (canonicalHost): keep the two in step.
 var providerHostSpellings = map[string][]string{
-	"github":          {"github.com", "www.github.com", "ssh.github.com"},
-	"gitlab":          {"gitlab.com", "www.gitlab.com"},
-	providerBitbucket: {bitbucketCloudHost, "www.bitbucket.org"},
+	"github":            {"github.com", "www.github.com", "ssh.github.com"},
+	"gitlab":            {"gitlab.com", "www.gitlab.com"},
+	providerBitbucket:   {bitbucketCloudHost, "www.bitbucket.org"},
+	providerAzureDevOps: {azureDevOpsHost},
 }
 
 // browseHost is host as the operator reads it for provider: lowercased (a

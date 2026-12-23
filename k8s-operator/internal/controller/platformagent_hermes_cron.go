@@ -223,9 +223,13 @@ var hermesCronIdleHoldSince = ""
 // hermesCronMarkerSince is the first release whose agent image honours the
 // yield mark (#9913: the cron syncs keep a marked job off while the list marks
 // it, and #10537: they refresh a marked job's recorded enabled, so a lift
-// gives back today's value). "" until that release is known: nothing is
-// marked.
-var hermesCronMarkerSince = ""
+// gives back today's value). 0.62.0 is the first whose agent image carries
+// both (#9913 and #10662, the fix for #10537, checked against the released
+// platform-agent image, which 0.61.0's lacks). It marks nothing by itself: a
+// job is marked only once its gate row's liveSince is set too
+// (hermesCronMarked), and a live replacing row must go live at or after it
+// (hermesCronLiveRowProblems).
+var hermesCronMarkerSince = "0.62.0"
 
 // hermesCronRemovalSince is the release that removes Hermes cron from the
 // image, "" until it is known. TestTheRemovalReleaseMeetsEveryGate refuses a
@@ -235,6 +239,12 @@ var hermesCronMarkerSince = ""
 // runs only through profile-cron-tick until then; #10783 makes the import carry
 // every job.
 var hermesCronRemovalSince = ""
+
+// hermesCronScheduleSettingsSince is the first release whose operator writes a
+// built-in row's helper settings (spec.settings, #10787), "" until that release
+// is known. A row carrying settings may replace its Hermes job only from the
+// release after (hermesCronLiveRowProblems).
+var hermesCronScheduleSettingsSince = ""
 
 // hermesCronThisRelease is this operator's release: the tag of OPERATOR_IMAGE,
 // which the chart sets from its appVersion, taken only when checkOperatorImage
@@ -384,6 +394,17 @@ func hermesCronLiveRowProblems(rows []builtinSchedule) []string {
 			problems = append(problems, row.Name+": no release (X.Y.0) honours the yield mark yet (hermesCronMarkerSince), so a rollback would run it twice")
 		case hermesCronBefore(liveMajor, liveMinor, markerMajor, markerMinor):
 			problems = append(problems, row.Name+": live since "+gate.liveSince+", before "+hermesCronMarkerSince+" honours the yield mark, so a rollback would run it twice")
+		}
+		// A row that carries helper settings (spec.settings, #10787) goes live
+		// only once the release before it also wrote them: a rollback one
+		// release then lands on an operator that keeps the row's settings, so
+		// the script, which no longer has its Hermes job behind it, never runs
+		// without them.
+		if row.Spec.Settings != nil && liveOK {
+			settingsMajor, settingsMinor, settingsOK := hermesCronRowRelease(hermesCronScheduleSettingsSince)
+			if !settingsOK || !hermesCronBefore(settingsMajor, settingsMinor, liveMajor, liveMinor) {
+				problems = append(problems, row.Name+": it carries settings, but the release that first writes them (hermesCronScheduleSettingsSince "+strconv.Quote(hermesCronScheduleSettingsSince)+") isn't strictly before the one it went live in, so a rollback would run its script without them")
+			}
 		}
 	}
 	return problems

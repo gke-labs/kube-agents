@@ -72,7 +72,9 @@ type ReportRecord struct {
 	MessageID string `json:"message_id,omitempty"`
 	// IncidentSource is the incident source of the run that posted the
 	// report (PushedReport.IncidentSource): IncidentSourceAlert for the
-	// post of an alert route's run; "" for each other report, and on a row
+	// post of an alert route's run; IncidentSourceTriage for a triage
+	// thread delivery that passed the gateway's gate; "" for each other
+	// report, and on a row
 	// written before the field existed. It is not Source, which names the
 	// writer of this row. The gateway reads it back so that a report read
 	// from the bucket is relayed with the mark that it was kept with.

@@ -522,6 +522,13 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
         self.assertIn(self.MARK, result["text"])
         self.assertIn("<untrusted_report>", result["text"])
 
+    def test_an_apply_under_a_gateway_triage_report_with_options_is_refused_off_the_apply_list(self):
+        # a2a-triage is stored and relayed but not on APPLY_SOURCES yet
+        # (a2a/lib TestA2ATriageIsNotOnTheApplyList), so even a report that
+        # offers the option named is not recorded or spliced.
+        self.assertNotIn("a2a-triage", ic.APPLY_SOURCES)
+        self.assert_refused(*self.reply("apply Option A", self.OFFERS, "a2a-triage", platform="slack"), text="apply Option A")
+
     def test_an_apply_under_a_kanban_triage_report_with_no_options_is_refused(self):
         report = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- Wait for the rollout.\n"
         self.assert_refused(*self.reply("apply", report, TRIAGE, platform="slack"))

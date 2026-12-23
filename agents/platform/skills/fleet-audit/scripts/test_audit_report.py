@@ -25262,6 +25262,7 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
             "https://gitea.example.com/acme/fleet/pulls/12",
             "https://bitbucket.org/acme/fleet/pull-requests/12",
             "https://bitbucket.example.com/projects/ACME/repos/fleet/pull-requests/12/overview",
+            "https://dev.azure.com/acme/proj/_git/fleet/pullrequest/12",
         ):
             with self.subTest(url=carried):
                 self.assertTrue(audit_report.decline_names_a_pull_request(f"carried by {carried}"))
@@ -25283,6 +25284,7 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
             "gitea": "http://gitea-http.gitea.svc.cluster.local:3000/demo/fleet/pulls/12",
             "bitbucket": "https://bitbucket.org/acme/fleet/pull-requests/12/_/diff#comment-42",
             "bitbucket-datacenter": "https://bitbucket.example.com/projects/ACME/repos/fleet/pull-requests/12/overview",
+            "azure-devops": "https://dev.azure.com/acme/proj/_git/fleet/pullrequest/12",
         }
         self.assertEqual(set(shapes), {cls.name for cls in providers.AVAILABLE}, "a forge the broker serves has no url shape here")
         for provider, url in shapes.items():

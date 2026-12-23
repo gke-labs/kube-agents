@@ -500,6 +500,9 @@ What the operator renders per profile, as built (amended 10/6):
     seven version-control read verbs, `/v1/exec` and the MCP relay included, before any of this
     runs. The dispatcher mints it for a `read`-tier task naming no cluster of a profile that
     sets `spec.repositoryReads`.
+  - An audit-report-read credential (no target, `audit_report_read`; #10882) is refused on every
+    route but six reads of the audit-report store, `/v1/exec` and the MCP relay included, before
+    any of this runs. Nothing mints it yet.
   - With a credential, every call is held to its target (`task_confinement.py`). Every
     `kubectl --context`, `--kubeconfig` and `kubeconfigContext` must name the target, and a
     call naming none gets the target, not the host cluster; `--cluster`, `--server`, `--user`
