@@ -239,7 +239,7 @@ KUBECTL_HOST_HINT_UNNAMED = (
 # the command passing command_policy). The read is the one
 # capacity-obtainability's "A. Quota Verification" and the stockout SOP's
 # Remediation Feasibility Gate give; keep the three in step. Profile callers
-# never get the line: task confinement admits no `alpha services quota` read.
+# never get the line: their confined run (_execute_confined) does not add it.
 GCLOUD_REGION_QUOTA_HINT_WORDS = ("compute", "regions", "describe")
 # The field the describe's output must carry as a list, in `-o json` or the
 # default YAML. Collectors read an exit-0 describe without one as a failed read
@@ -1182,6 +1182,12 @@ WATCHER_CHUNK_IDLE_TAIL = frozenset({b"", b"\r", b"\r\n"})
 WATCHER_WAIT_READY = "ready"
 WATCHER_WAIT_PEER_CLOSED = "peer_closed"
 WATCHER_WAIT_MAX_ELAPSED = "max_elapsed"
+# Linux reports POLLRDHUP on a TCP socket whose peer sent FIN (entering
+# CLOSE_WAIT) while omitting POLLHUP; platforms without POLLRDHUP use 0 and
+# fall back to POLLIN plus a non-blocking MSG_PEEK EOF check.
+WATCHER_TCP_POLLRDHUP = getattr(select, "POLLRDHUP", 0)
+WATCHER_UPSTREAM_POLL_EVENTS = select.POLLIN | select.POLLHUP | select.POLLERR
+WATCHER_UNIX_CLIENT_POLL_EVENTS = select.POLLHUP | select.POLLERR
 # Forwarded from the caller when it has this shape: client-go negotiates JSON or
 # protobuf with it.
 WATCHER_K8S_ACCEPT_SHAPE = re.compile(r"^[\x20-\x7e]{1,256}\Z")
@@ -5077,7 +5083,7 @@ REPORT_STORE_KEY_SEGMENT = 4
 # version-control read verbs (report_vcs_read_permits), the sa-role-watch reads
 # (report_sa_role_watch_permits), the upgrade-readiness watch's
 # (report_upgrade_readiness_watch_permits) and the listing-none watch's
-# (report_listing_none_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
+# (report_listing_none_watch_permits): a default-deny allowlist. A report credential (task_credential.TaskClaims.report_only) names no
 # target, so it confines nothing, and on any route that confines by target
 # (/v1/exec, the relays) it would read as a task with no cluster. So it is
 # refused on every route not listed here, by ``report_credential_permits``,
@@ -5298,18 +5304,22 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # on a project repository the planner-only gate (project_read_refusal) still
 # decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
 # its flip is prepared, in its own pull request a release before the flip.
-# Today it lists the compliance audit, the AI security audit and the
-# security-patch audit, the last keyed on its Hermes job's name
-# (security-patch-orchestrator), which its built-in row will carry once a
-# later release adds it, a release before that audit's flip. No canary is
-# listed: not compliance-audit-canary, not ai-security-audit-canary, and not
-# the security-patch audit's planned canary (security-patch-orchestrator-canary,
-# not yet a row), so a canary run's report credential keeps the audit-report
-# routes alone.
+# Today it lists the compliance audit, the AI security audit, the fleet-wide
+# cost analysis, the security-patch audit and the stockout audit, each keyed
+# on its Hermes job's name (the operator's gate row, hermesCronGates), which
+# its built-in row will carry once a later release adds it, a release before
+# that audit's flip; the stockout audit (stockout-prevention) has no built-in
+# row yet. No canary is listed: not compliance-audit-canary, not
+# ai-security-audit-canary, and not the planned canaries of the security-patch
+# and stockout audits (security-patch-orchestrator-canary and
+# stockout-prevention-canary, not yet rows), so a canary run's report
+# credential keeps the audit-report routes alone.
 REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
     "ai-security-audit": "fleet-audit",
+    "fleet-wide-cost-analysis": "fleet-audit",
     "security-patch-orchestrator": "fleet-audit",
+    "stockout-prevention": "fleet-audit",
 })
 
 
@@ -16941,11 +16951,20 @@ def _wait_for_watch_read(
     if client_fd < 0:
         return WATCHER_WAIT_PEER_CLOSED
     poller = select.poll()
-    poller.register(upstream_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-    # Watch only hang-up / error on the downstream socket, never EOF (POLLIN):
-    # a peer that shut only its writing half (SHUT_WR) after sending GET is
-    # still reading the watch stream (see CALLER_GONE_EVENTS / _caller_has_gone).
-    poller.register(client_fd, select.POLLHUP | select.POLLERR)
+    poller.register(upstream_fd, WATCHER_UPSTREAM_POLL_EVENTS)
+    is_unix_client = getattr(client_sock, "family", None) == getattr(socket, "AF_UNIX", -1)
+    tcp_gone_events = CALLER_GONE_EVENTS | WATCHER_TCP_POLLRDHUP
+    tcp_no_read_events = WATCHER_UNIX_CLIENT_POLL_EVENTS | WATCHER_TCP_POLLRDHUP
+    if is_unix_client:
+        # On Unix domain sockets (Envoy-fronted topology), POLLHUP distinguishes
+        # close() from a half-closed (SHUT_WR) peer still reading the stream.
+        poller.register(client_fd, WATCHER_UNIX_CLIENT_POLL_EVENTS)
+    else:
+        # On TCP sockets, a peer close() sends TCP FIN (CLOSE_WAIT), which
+        # delivers POLLIN | POLLRDHUP on Linux (and POLLIN on BSD/macOS) without
+        # POLLHUP. Watch POLLRDHUP and verify POLLIN via non-blocking MSG_PEEK.
+        tcp_client_events = tcp_no_read_events | select.POLLIN
+        poller.register(client_fd, tcp_client_events)
     poll_timeout_ms = max(1, int(WATCHER_WATCH_POLL_INTERVAL_S * MILLISECONDS_PER_SECOND))
     while True:
         now = time.monotonic()
@@ -16961,8 +16980,32 @@ def _wait_for_watch_read(
         wait_ms = max(1, min(poll_timeout_ms, int(remaining_s * MILLISECONDS_PER_SECOND)))
         ready = dict(poller.poll(wait_ms))
         client_events = ready.get(client_fd, 0)
-        if client_events & CALLER_GONE_EVENTS:
-            return WATCHER_WAIT_PEER_CLOSED
+        if client_events:
+            if is_unix_client:
+                if client_events & CALLER_GONE_EVENTS:
+                    return WATCHER_WAIT_PEER_CLOSED
+            else:
+                if client_events & tcp_gone_events:
+                    return WATCHER_WAIT_PEER_CLOSED
+                if client_events & select.POLLIN:
+                    prev_timeout = client_sock.gettimeout()
+                    try:
+                        client_sock.setblocking(False)
+                        peeked = client_sock.recv(1, socket.MSG_PEEK)
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError:
+                        return WATCHER_WAIT_PEER_CLOSED
+                    else:
+                        if not peeked:
+                            return WATCHER_WAIT_PEER_CLOSED
+                        # Unexpected unread client bytes (e.g. pipelined data):
+                        # drop POLLIN so MSG_PEEK does not busy-spin, while
+                        # keeping POLLRDHUP / POLLHUP / POLLERR active.
+                        poller.modify(client_fd, tcp_no_read_events)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            client_sock.settimeout(prev_timeout)
         if ready.get(upstream_fd, 0):
             return WATCHER_WAIT_READY
 

@@ -24,6 +24,8 @@ _LOGIN_ACTION = "docker/login-action"
 _AUTH_ACTION = "google-github-actions/auth"
 _SETUP_GCLOUD_ACTION = "google-github-actions/setup-gcloud"
 _PUBLISH_JOBS = ("publish-operator", "publish-agents")
+_PUBLISH_AGENTS_JOB = "publish-agents"
+_TARGET_PLATFORM = "linux/amd64"
 _DECIDE_JOB = "decide"
 _DECIDE_SCRIPT = "./scripts/release/decide_image_publish.sh"
 _GHCR_HOST = "ghcr.io"
@@ -149,6 +151,45 @@ class PublishToCandidateRegistryTest(unittest.TestCase):
                 last_build = max(i for i, step in enumerate(steps) if _uses(step) == _BUILD_ACTION)
                 self.assertEqual(len(signing), 1, "an image is signed apart from the others of its job")
                 self.assertGreater(signing[0], last_build, "an image is built after its job's signing step")
+
+    def test_publish_agents_refreshes_the_candidate_registry_login_before_signing(self):
+        """The login before the builds holds a one-hour access token; mint a
+        fresh one and log in again after the last build so cosign does not fail
+        UNAUTHORIZED when the sequential builds run long."""
+        steps = self.jobs[_PUBLISH_AGENTS_JOB]["steps"]
+        first_build = next(i for i, step in enumerate(steps) if _uses(step) == _BUILD_ACTION)
+        last_build = max(i for i, step in enumerate(steps) if _uses(step) == _BUILD_ACTION)
+        signing = next(i for i, step in enumerate(steps) if _COSIGN_SIGN in str(step.get("run", "")))
+        (initial_auth,) = [step for step in steps[:first_build] if _uses(step) == _AUTH_ACTION]
+        (initial_login,) = [step for step in steps[:first_build] if _uses(step) == _LOGIN_ACTION]
+        between = steps[last_build + 1 : signing]
+        auths = [step for step in between if _uses(step) == _AUTH_ACTION]
+        logins = [step for step in between if _uses(step) == _LOGIN_ACTION]
+        self.assertEqual(len(auths), 1, "publish-agents must re-authenticate after its last build")
+        self.assertEqual(len(logins), 1, "publish-agents must re-log in to the candidate registry before signing")
+        self.assertLess(between.index(auths[0]), between.index(logins[0]))
+        self.assertIsNone(auths[0].get("if"), "refresh auth step must not be conditional")
+        self.assertIsNone(logins[0].get("if"), "refresh login step must not be conditional")
+        self.assertTrue(auths[0].get("id"), "refresh auth step needs an id so the login reads its token")
+        self.assertNotEqual(auths[0]["id"], initial_auth["id"], "refresh auth step must not reuse the initial step id")
+        self.assertEqual(auths[0]["uses"], initial_auth["uses"])
+        self.assertEqual(auths[0]["with"], initial_auth["with"])
+        self.assertEqual(logins[0]["uses"], initial_login["uses"])
+        self.assertEqual(
+            logins[0]["with"],
+            {
+                "registry": "${{ env.CANDIDATE_REGISTRY_HOST }}",
+                "username": "oauth2accesstoken",
+                "password": f"${{{{ steps.{auths[0]['id']}.outputs.access_token }}}}",
+            },
+        )
+
+    def test_every_publish_agents_build_targets_linux_amd64(self):
+        builds = [step for step in self.jobs[_PUBLISH_AGENTS_JOB]["steps"] if _uses(step) == _BUILD_ACTION]
+        self.assertTrue(builds)
+        for step in builds:
+            with self.subTest(step=step.get("name")):
+                self.assertEqual(step["with"].get("platforms"), _TARGET_PLATFORM)
 
     def test_the_google_credentials_file_stays_out_of_every_build_context(self):
         """The auth step writes it into the workspace, which is the context of
