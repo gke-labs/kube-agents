@@ -27,8 +27,8 @@ from get_hermes_home() and so exist at the agent home and again under each
 (kanban_db.kanban_home anchors at the root) and lives at the agent home and under each
 `kanban/boards/<slug>/`. A database outside the agent home is governed when the caller
 names it with `--database`: the entrypoint names the Session KV store
-(`$SESSION_KV_DB_PATH`, on the system-metadata volume), whose server and gateway plugin
-read the same pin and keep it out of WAL. A database whose opener sets WAL whatever the
+(`$SESSION_KV_DB_PATH`, on the system-metadata volume), whose server reads the same pin
+and keeps it out of WAL. A database whose opener sets WAL whatever the
 pin says is not this script's, because a conversion here would be undone at its next open.
 
 `--check` is the non-owner's side of the same step: exit 1 while the managed config says

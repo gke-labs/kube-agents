@@ -2200,7 +2200,8 @@ type AvailabilitySpec struct {
 	// session KV store this repository runs beside Hermes out of WAL once,
 	// because a sandboxed runtime such as gVisor serves the pod's volumes over a
 	// gofer mount that corrupts SQLite's WAL mode (#610). The session KV server
-	// and its gateway plugin read the same pin.
+	// reads the same pin. The OpenTelemetry plugin's live span store sets WAL
+	// itself and is not covered.
 	// +optional
 	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
 

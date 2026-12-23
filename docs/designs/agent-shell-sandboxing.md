@@ -1134,10 +1134,11 @@ the shell container is the one place in this system where arbitrary code is expe
 
 The field is the sandbox's own rather than a reuse of
 `deployment.availability.runtimeClassName`, because the two pods do not want the same
-answer. The agent pod holds SQLite, `session_kv.db` among it, in WAL mode unless its runtime
-class pins DELETE, and gVisor corrupts WAL on the gofer-backed mount
-([#610](https://github.com/gke-labs/kube-agents/issues/610)); the sandbox pod holds no SQLite
-at all. One field would force the WAL hazard and the node protection to
+answer. The agent pod holds SQLite in WAL mode, which gVisor corrupts on the gofer-backed
+mount ([#610](https://github.com/gke-labs/kube-agents/issues/610)). A runtime class there
+pins most of those databases to DELETE, but not every one: the OpenTelemetry plugin's live
+span store sets WAL itself. The sandbox pod holds no SQLite at all. One field would force the
+WAL hazard and the node protection to
 be taken together or not at all, and the install that wants them is the one that wants the
 untrusted pod sandboxed and the trusted one left alone. Splitting them is what makes that
 expressible.
@@ -3296,7 +3297,7 @@ which argues for doing it early regardless of where it sits in the threat model.
 
 An earlier claim that `runtimeClassName: gvisor` is "nearly free" was wrong.
 [#610](https://github.com/gke-labs/kube-agents/issues/610) records gVisor corrupting
-WAL-mode SQLite on the gofer-backed mount, and `session_kv.db` is WAL-mode SQLite.
+WAL-mode SQLite on the gofer-backed mount, and `session_kv.db` was WAL-mode SQLite.
 
 That is a fact about the agent pod, which is where the session DB lives. The sandbox
 pod holds no SQLite, so it can run under the sentry while the agent pod does not —
@@ -3306,7 +3307,7 @@ for the runtime rather than for the design.
 Since then the agent pod's `runtimeClassName` has come to pin Hermes' own databases
 (`state.db`, `kanban.db` and the stores Hermes opens the same way) to the DELETE journal
 mode and convert existing ones once at start-up, and `session_kv.db` with them, since its
-server and the gateway's session store read the same pin; the
+server reads the same pin; the
 [CRD reference](../site/src/content/docs/operator/platformagent-crd.md) is canonical for
 what that covers. The OpenTelemetry plugin's live span store still sets WAL itself, so
 the split still protects it. What it does still mean is that the

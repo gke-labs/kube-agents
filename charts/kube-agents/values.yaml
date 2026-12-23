@@ -1770,8 +1770,8 @@ platformAgent:
       # harness.experimental.shellSandbox.runtimeClassName, which defaults to
       # "gvisor"), while the gateway pod holds SQLite databases whose WAL mode
       # gVisor corrupts on the gofer mount. Set "gvisor" here only if you also
-      # want to isolate the gateway pod itself (which pins Hermes' SQLite
-      # databases and the session KV store to DELETE journal mode).
+      # want to isolate the gateway pod itself (which pins most of its SQLite
+      # databases to DELETE journal mode; the CRD reference lists which).
       runtimeClassName: ""
       # Pod placement forwarded to spec.deployment.availability on the
       # PlatformAgent CR when non-empty. The operator applies these three

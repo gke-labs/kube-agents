@@ -473,9 +473,9 @@ fi
 # other half: a sidecar holds off opening a database until this has run.
 #
 # The Session KV store lives on the system-metadata volume, not this one, so it is named
-# with --database. Its server (step 5) and the gateway's session_store plugin read the
-# same pin and leave the store out of WAL once it is set; before the pin they put it in
-# WAL themselves, so a store from then needs this conversion like Hermes' databases do.
+# with --database. Its server (step 5) reads the same pin and leaves the store out of WAL
+# once it is set; before the pin it put the store in WAL itself, so a store from then
+# needs this conversion like Hermes' databases do.
 #
 # The script checkpoints each database with TRUNCATE first and switches only when
 # SQLite reports the switch took. A database another process holds open is left as it
