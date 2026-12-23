@@ -64,9 +64,6 @@ const (
 	a2aCalloutRefusalMaxChars = 512
 )
 
-// a2aIdentityMapRemoved is the state on a pass with the A2A stack off.
-var a2aIdentityMapRemoved = calloutMapState{}
-
 // calloutStatusAnswer is the part of the callout's /status the operator
 // reads (authcallout.Status).
 type calloutStatusAnswer struct {
@@ -131,8 +128,8 @@ func (h *httpCalloutStatus) Read(ctx context.Context, addr string) (calloutStatu
 }
 
 // calloutMapState is what the callout pods said about the map this pass:
-// the condition's status, reason and message. a2aIdentityMapRemoved, the
-// zero value, says the A2A stack is off and the condition goes.
+// the condition's status, reason and message. The zero value (empty reason)
+// removes the condition.
 type calloutMapState struct {
 	status  metav1.ConditionStatus
 	reason  string
@@ -254,7 +251,7 @@ func podIsReady(pod *corev1.Pod) bool {
 
 // setA2AIdentityMapAppliedCondition writes state onto the agent. A nil state
 // (no map rendered this pass) leaves the condition as it is; an empty one
-// (the A2A stack is off, a2aIdentityMapRemoved) removes it.
+// (empty reason) removes it.
 func setA2AIdentityMapAppliedCondition(agent *agentv1alpha1.PlatformAgent, state *calloutMapState, now metav1.Time) {
 	if state == nil {
 		return
