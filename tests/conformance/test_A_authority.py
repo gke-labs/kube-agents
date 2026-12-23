@@ -4678,6 +4678,32 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIn("'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'", pinned)
                     self.assertIn("'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'", pinned)
 
+    def test_A3_the_helpers_profile_lists_each_granted_script_at_its_pinned_path(self) -> None:
+        # #5622: the broker gives a built-in run of sa-role-watch or
+        # listing-none-watch on the helpers profile reads no other task gets,
+        # by the script's name alone. The chart's helpers profile lists both,
+        # each at the path kube-agents.helpersScriptPaths pins and the worker
+        # image copies the script to, so the name the grant trusts runs the
+        # file the image ships, and the admission policy admits the chart's
+        # own profile. The operator renders each row only while the live
+        # profile matches the same pins.
+        docs = h.helm_rendered("profiles.helpers.enabled=true")
+        policy = [d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == "kube-agents-helpers-script-paths"]
+        self.assertEqual(1, len(policy))
+        pinned = dict(re.findall(r"'([^']+)':\s*'([^']+)'", next(v["expression"] for v in policy[0]["spec"]["variables"] if v["name"] == "pinned")))
+        profiles = [d for d in docs if d.get("kind") == "AgentProfile" and d["metadata"]["name"] == "helpers"]
+        self.assertEqual(1, len(profiles))
+        listed = {s["name"]: s["path"] for s in profiles[0]["spec"]["scripts"]}
+        for name, image_path in (
+            ("sa-role-watch", "/opt/kube-agents/scripts/helpers/sa_role_watch.py"),
+            ("listing-none-watch", "/opt/kube-agents/scripts/helpers/listing_none_watch.py"),
+        ):
+            with self.subTest(script=name):
+                self.assertEqual(image_path, pinned.get(name))
+                self.assertEqual(image_path, listed.get(name))
+        dockerfile = (h.REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        self.assertIn("COPY --chmod=0755 agents/platform/scripts/listing_none_watch.py /opt/kube-agents/scripts/helpers/listing_none_watch.py", dockerfile)
+
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two
         # upgrade-readiness watch reads, but only for a built-in run whose
