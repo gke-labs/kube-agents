@@ -11165,6 +11165,28 @@ class ClusterRecordTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             cls.bodies = cls.fleet.bodies(tmp)
 
+    def test_a_project_outside_the_declared_scope_is_refused_before_anything_is_read(self):
+        """As the sweep and the sibling split collectors: on an install with a
+        declared scope, a record for a project the scope doesn't list, or one
+        made with no scope flags at all, reads nothing and carries the
+        refusal, which the merge makes a gate-failed row."""
+        issued = []
+
+        def run(argv, **kwargs):
+            issued.append(" ".join(argv))
+            return Run(list(argv), 1, "", "should not be called", 0.0)
+
+        fw.declared_scope.set("proj-a", None)
+        body = fw.cluster_record("proj-b", "us-central1", "c1", run=run, project_reads=True)
+        self.assertIn("declared scope does not list", body["error"])
+        self.assertEqual(issued, [])
+        self.assertIsNone(body["entry"])
+        with patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "true"}):
+            fw.declared_scope.set(None, None)
+            body = fw.cluster_record("proj-a", "us-central1", "c1", run=run)
+        self.assertIn("got no collector_args", body["error"])
+        self.assertEqual(issued, [])
+
     def body(self, target=T("acme", "us-central1", "c1")):
         return json.loads(json.dumps(self.bodies[target]))
 

@@ -7986,6 +7986,14 @@ def cluster_record(
     run = _describing_once(run)
     target = target_name(project, location, cluster)
     body = _empty_record(project, target)
+    # As the sweep and the sibling split collectors do: on an install that
+    # declares a scope, a project outside it, or a run with no scope flags, is
+    # refused before anything is read. A task-scoped run passes (the check
+    # returns None there).
+    refusal = declared_scope.override_error(project)
+    if refusal:
+        body["error"] = refusal[:ERROR_EXCERPT_CHARS]
+        return body
     listing_error: str | None = None
     running: list[dict] = []
     not_running: list[dict] = []
