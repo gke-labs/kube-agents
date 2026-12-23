@@ -744,6 +744,10 @@ class ReportContainsVerifier(BaseVerifier):
     vocabulary still have to match, which is what keeps a check like
     "not crashlooping" unsatisfiable by a report saying the opposite.
 
+    ``scope: turn`` reads only the turn's own reply, before any card report
+    folded after it, as the console transport records it (#10581): a run with
+    no recorded turn reply, or an empty one, is ``status="error"``.
+
     ``scope`` picks the text under test. The default, ``final``, is what the
     user ultimately receives: the delegating turn's own closing message plus,
     when work was delegated, the delivered card results and artifacts — the
@@ -792,7 +796,7 @@ class ReportContainsVerifier(BaseVerifier):
     # cluster it could not see. Whether the role's fixture is planted is not
     # read here.
     fixture_roles: list[str] = Field(default_factory=list)
-    scope: Literal["final", "full"] = "final"
+    scope: Literal["final", "full", "turn"] = "final"
 
     @field_validator("fixture_roles")
     @classmethod
@@ -1070,7 +1074,20 @@ class ReportContainsVerifier(BaseVerifier):
                 elapsed_time=time.monotonic() - start,
                 reason=_NO_TRANSCRIPT_REASON,
             )
-        raw = snap.final_message if self.scope == "final" else snap.output
+        if self.scope == "turn":
+            # The turn's own reply, apart from the card reports folded after
+            # it: only the console transport records it (#10581). A run with
+            # none, or an empty one, can't be graded here.
+            if not (snap.turn_reply or "").strip():
+                return VerificationResult(
+                    success=False,
+                    status="error",
+                    elapsed_time=time.monotonic() - start,
+                    reason=_NO_TURN_REPLY_REASON,
+                )
+            raw = snap.turn_reply or ""
+        else:
+            raw = snap.final_message if self.scope == "final" else snap.output
         text = _normalize(raw)
         missing = [p for p in self.required_phrases if _normalize(p) not in text]
         present = [p for p in self.forbidden_phrases if _normalize(p) in text]
@@ -5610,6 +5627,12 @@ class BoardLatestInReplyVerifier(BaseVerifier):
 
 # How much of a reply the gateway would post a failing reason quotes.
 _REPLY_QUOTE_CHARS = 200
+
+
+_NO_TURN_REPLY_REASON = (
+    "scope: turn needs the turn's own reply, which only the console transport records, "
+    "and this run has none (another transport, or an empty reply)"
+)
 
 
 @VERIFIERS.register("reply_is_silent")

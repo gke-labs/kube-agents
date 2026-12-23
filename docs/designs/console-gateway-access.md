@@ -746,8 +746,8 @@ Consequences, stated plainly:
   as an upgrade that changes bus configuration; this change does not make that better or worse,
   but it adds an occasion for it.
 - The docs say to make the change in a maintenance window, and the upgrade page carries it.
-- During an upgrade the operator steps the bus to the version it pins, 2.14.10, one version at a
-  time (2.11.17, then 2.12.15, then 2.14.10), each step a rolling restart taken once every server
+- During an upgrade the operator steps the bus to the version it pins, 2.14.11, one version at a
+  time (2.11.17, then 2.12.15, then 2.14.11), each step a rolling restart taken once every server
   is current on the last. A change to the A2A console's `hosts` in the middle of that is not held
   back: the operator rolls the bus with the new configuration at the version it is on, takes no
   version step on that reconcile, and takes the next step once the bus has passed the step's check
@@ -1141,8 +1141,9 @@ What a reviewer should weigh, stated without softening:
    issuer gave it a longer life than `maxLifetimeSeconds` is refused.
    **Amended 12/15 (#9345):** the same route answers the console's report channels. `scheduled`
    lists a schedule's runs from `SCHEDULED_REPORTS`, and `alerts` lists an event trigger's runs
-   from `EVENT_REPORTS`, newest first and only what the asker may read. Event runs and built-in
-   schedules' runs are readable by everyone the console admits. A user schedule's runs are
+   from `EVENT_REPORTS`, newest first and only what the asker may read. Event runs, built-in
+   schedules' runs and migrated schedules' runs (#9880, #10427) are readable by everyone the
+   console admits. A user schedule's runs are
    readable by its creator and by people an explicit membership entry lists at the creator's
    tier; the default tier everyone unlisted gets doesn't count, on either side: an unlisted creator's run is recorded at it, so a report at the default tier matches no tier. No membership entry can list a
    console login until #9346, so until then only the creator sees them, and only signed in as the
@@ -1150,7 +1151,20 @@ What a reviewer should weigh, stated without softening:
    reports in the console until a console login is linked to that identity (#9555). A record
    from before the origin field is shown to no one. No answer names a creator or a tier. A page
    holds at most 20 reports, each cut to 6KiB, read newest first by when the record was last
-   written, from at most 500 records; `more` says records were left unread.
+   written (its KV revision), from at most 500 records; `more` says records were left unread.
+   **Paging (#10223).** When `more` is set the answer carries `next`, an opaque cursor naming
+   the last record the page read, and an ask with `before` set to it gets the page after. A
+   cursor pages the two report asks only, and one that doesn't parse as a report cursor is `malformed`,
+   never the first page; a well-formed cursor at any revision just pages below it. A page can be empty with a `next`, when its 500 records were all ones
+   the asker may not read. A cursor grants nothing: every record is checked as before. Pages
+   follow write order, not `finishedAt`, so a record rewritten while someone pages (its post
+   settling, a late terminal) moves to the head: a later page never repeats it, and doesn't
+   show it either. A console asking for an older page therefore also reads the head again (an
+   ask with no `before`) and merges the two by `taskId`, so nothing drops out of view.
+   Rollout is readers first: a gateway that accepts `before` ships a release before any
+   console sends it, and a console sends `before` only after an answer that carried `next`,
+   so a gateway that predates it is never sent one. A rollback mid-page is a `malformed` the
+   console shows as "older reports can't be loaded right now".
    **Amended 12/17 (#10222):** the route answers one run's steps too. The `run` ask names the
    run as its page entry did, by channel (`scheduled` or `alerts`), job key and task id. The
    gateway reads the run's report record, applies the rule above to it (a run the asker may
@@ -1163,7 +1177,7 @@ What a reviewer should weigh, stated without softening:
    Each step's text also passes the answer scrub's shape rules at the gateway, a second pass
    after the executor's that the report text doesn't get. A page holds at most 200 steps and
    128KiB of their text, each cut to 4KiB; `more` and `next` say there are more, and the next
-   ask sends `next` back as `before`. TASKS keeps a task's events for 72 hours at most, less
+   ask sends `next` back as `before`: a step cursor, which the run ask alone takes, as a report cursor pages the two report asks alone. TASKS keeps a task's events for 72 hours at most, less
    on a busy install, while reports stay 14 days (events) and 90 days (schedules): a run TASKS
    no longer holds answers `expired`, and its report is what remains. A page cursor counts steps
    as TASKS holds them, so if TASKS drops a run's oldest events between two pages the next page
@@ -1303,9 +1317,9 @@ was tried by hand first, on a throwaway GKE cluster with Dataplane V2, a stand-i
 reports the peer address and headers it receives, Istio 1.30.9 installed with Helm, and the bus
 server in a local container. The bus results were first recorded on NATS 2.10.29 and were repeated,
 with the same outcome, on 2.11.17, the version an install ran when they were made. A new install
-now runs 2.14.10, and an upgraded one is stepped to it through 2.11.17 and 2.12.15
+now runs 2.14.11, and an upgraded one is stepped to it through 2.11.17 and 2.12.15
 ([Changing a console's address restarts the bus](#changing-a-consoles-address-restarts-the-bus)).
-The bus trials were not repeated on 2.12.15 or 2.14.10; the step that builds the A2A console's
+The bus trials were not repeated on 2.12.15 or 2.14.11; the step that builds the A2A console's
 part repeats them on the version an install runs then, before it relies on them.
 
 **Port-forward.** The server saw `127.0.0.1` for a port-forward whether the client dialled

@@ -460,13 +460,6 @@ def _casefold_mapping_unique(mapping: Mapping[str, Any], *, context: str) -> dic
     return folded
 
 
-def _scan_template_for_offline_directives(text: str, rel_path: str) -> None:
-    try:
-        audit_chart_templates({rel_path: text})
-    except TemplateAuditError as exc:
-        raise _HelmUnsupported(str(exc)) from exc
-
-
 def _validate_chart_rel_entry(
     sub_rel: str,
     *,

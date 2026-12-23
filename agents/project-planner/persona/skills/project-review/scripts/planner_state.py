@@ -18,11 +18,14 @@ broker's report routes. Nothing else writes that stream.
     planner_state.py save --file state.json [--digest digest.md] [--repo <project repo clone> --rev HEAD]
         Checks the state and the digest against the rules below, prunes
         `named`, reads the plans again as `plans` does, and writes `state-<task>`, the ring entry and `latest`. With
-        --digest it writes `report-<task>` too. A silent run passes no --digest.
+        --digest it writes `report-<task>` too, with the plan lines it computed
+        after the header, and prints that digest as `digest`: the run answers
+        with it. A silent run passes no --digest.
     planner_state.py plans [--repo <project repo clone>] [--rev HEAD] [--last last.json]
         Prints each active plan's open phase and gate result (the state's
         `plans`), the plans whose result changed since the last review, and
-        each changed plan's digest line, read from the clone's revision.
+        each changed plan's line, read from the clone's revision. `save` adds
+        those lines to the digest itself; a run never copies them in.
         The managed repositories come from vcs.py identity, never an argument;
         unreadable, it exits 1.
         No project repository: no plans.
@@ -55,8 +58,10 @@ The rules `save` holds, so a run can't break them by wording:
   its ref in `closed`), or when it's older than REPORTED_MAX_AGE_DAYS.
 - `save` reads the plans itself, and the saved `plans` is what it read. A
   silent run has no plan whose phase or gate result changed from the last
-  saved state's `plans`. The digest's lines aren't checked against the plans
-  (#9937). Without --repo, `save` reads no plans.
+  saved state's `plans`. Without --repo, `save` reads no plans.
+- The digest's plan lines are `save`'s: the digest a run passes carries none,
+  and a line that reads as one, in any spelling (plan_claim), is refused.
+  `save` puts the changed plans' lines right after the header.
 
 Every subcommand prints one JSON object on stdout. Exit 0 on success, 2 on a
 refusal (the object's `error` says why), 1 on a store that can't answer.
@@ -66,6 +71,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import os
 import posixpath
@@ -226,6 +232,148 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
     return found
 
 
+# A digest's plan lines are save's own (with_plan_lines): any line the run wrote that reads as one is
+# refused, however it's spelled. The line is read as it renders:
+# - HTML entities unescaped and HTML comments and tags (quoted attributes included) dropped; a Markdown
+#   link's destination (balanced parentheses, escapes, a quoted title) and a reference link's
+#   label dropped, and a bracket that touches a word from outside read as part of it ([pl]an, p[lan]);
+# - NFKD (NFKC's compatibility folding, decomposed), with format characters, combining marks and blank
+#   fillers dropped; dash and letter look-alikes folded, then casefold;
+# - emphasis, code and escape characters (* _ ~ ` \\) dropped, since they can split a word and still
+#   render it whole.
+# Where the rendering is ambiguous, every reading is checked and any claim refuses the line: brackets
+# and parentheses as a link and as plain text (][plan] is no link); a quote inside a link destination
+# as a title's and as part of the address; and a | as a table border, and as an l inside a word with
+# a border at its edge (1|plan, p|an, |p|an). In each reading, the runs of letters, digits and dashes are read in order. Runs
+# that are numbers (1. #1 2026-12-14: ①) and lettered or roman list markers directly followed by their
+# punctuation (a) [x] B. iv: ) are passed over. The line is a plan claim when the first other run is the
+# plan keyword or a whole plan id. A plan id elsewhere in a line is a cross-reference, and a repository
+# name like acme/datapln-2 is never an id. The letter fold is a hand-picked set, not Unicode's full
+# confusables table.
+_DASH_LOOKALIKES = "‐‑‒–—―⁃−⸺⸻﹘﹣"
+# Letters that pass for those of the keyword and an id's prefix (p, l, a, n): Cyrillic, Greek, Armenian,
+# small capitals and others NFKD leaves alone. Folded before casefold, so their capitals count too. The
+# ASCII | is read both ways in plan_claim, since it is also table markup.
+_LETTER_LOOKALIKES = {
+    "p": "рРρΡ⍴ᴘ",
+    "l": "IǀІӀӏΙ׀∣ʟ",
+    "a": "аАαΑɑᴀ",
+    "n": "ηΝոпɴ",
+}
+_PLAN_FOLD = str.maketrans({**dict.fromkeys(_DASH_LOOKALIKES, "-"),
+                            **{c: latin for latin, chars in _LETTER_LOOKALIKES.items() for c in chars}})
+# Letters (Lo) that render as nothing: the Hangul fillers (NFKD folds the halfwidth one to U+3164).
+_BLANK_LETTERS = frozenset("\u115f\u1160\u3164")
+# HTML that renders as nothing: a comment (to its end, or the line's), then a tag whose quoted attribute
+# values may hold > or <, then anything else between < and >.
+_PLAN_HTML_RE = re.compile(r"<!--.*?(?:-->|\Z)|</?[A-Za-z][^\s/>\"']*(?:\s+[^\s=/>\"']+(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>\"']+))?)*\s*/?>|<[^<>]*>", re.S)
+# A bracket that a word touches from outside: if it closes or opens a link, the word renders whole.
+_PLAN_JOINING_BRACKET_RE = re.compile(r"(?<=\w)\[|\](?=\w)")
+# Characters that can split a word and still render it whole: emphasis, code and escapes.
+_PLAN_INWORD_RE = re.compile(r"[*_~`\\]")
+# A | inside a word, between two of its letters or digits; one at a word's edge reads as a table border.
+_PLAN_INNER_PIPE_RE = re.compile(r"(?<=\w)\|(?=\w)")
+_PLAN_RUN_RE = re.compile(r"[\w-]+")
+_PLAN_NUMBER_RE = re.compile(r"[0-9][0-9-]*")
+_PLAN_LIST_MARKER_RE = re.compile(r"[a-z]|[ivxl]{1,4}")
+_PLAN_MARKER_PUNCT = frozenset(".):]")
+_PLAN_CLAIM_RE = re.compile(r"plan|pln-[0-9]{4}-[0-9]+")
+# Bidirectional overrides, embeddings and isolates: they can show a line in an order other than its text's.
+# The directional marks (U+200E, U+200F, U+061C) only place neutral characters, so they can't reverse a word.
+_BIDI_CONTROLS_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
+
+
+def _link_target_end(text: str, start: int, quotes: bool) -> int | None:
+    """The index just past a link destination's closing parenthesis, from just after the opening one."""
+    depth, closer, i = 1, None, start
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if closer:
+            closer = None if c == closer else closer
+        elif quotes and c in "\"'":
+            closer = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return i + 1
+        i += 1
+    return None
+
+
+def _without_link_targets(text: str, quotes: bool) -> str:
+    """The text with each link's destination and each reference link's label dropped."""
+    out, i = [], 0
+    while i < len(text):
+        if text.startswith("](", i) and (end := _link_target_end(text, i + 2, quotes)) is not None:
+            out.append("]")
+            i = end
+        elif text.startswith("][", i) and (end := text.find("]", i + 2)) != -1:
+            out.append("]")
+            i = end + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _first_run_claims(text: str) -> bool:
+    for match in _PLAN_RUN_RE.finditer(text):
+        run = match.group().strip("-")
+        marker_punct = text[match.end():match.end() + 1] in _PLAN_MARKER_PUNCT
+        if not run or _PLAN_NUMBER_RE.fullmatch(run) or (marker_punct and _PLAN_LIST_MARKER_RE.fullmatch(run)):
+            continue  # a number, or a list marker
+        return _PLAN_CLAIM_RE.fullmatch(run) is not None
+    return False
+
+
+def plan_claim(line: str) -> bool:
+    """Whether a digest line reads as a plan line, however it's spelled."""
+    markup_free = _PLAN_HTML_RE.sub("", html.unescape(line))
+    for quotes in (None, True, False):
+        text = markup_free if quotes is None else _without_link_targets(markup_free, quotes)
+        text = "".join(c for c in unicodedata.normalize("NFKD", text)
+                       if unicodedata.category(c) not in ("Cf", "Mn", "Me") and c not in _BLANK_LETTERS)
+        text = _PLAN_INWORD_RE.sub("", text.translate(_PLAN_FOLD).casefold())
+        text = _PLAN_JOINING_BRACKET_RE.sub("", text)
+        readings = (text.replace("|", " "), _PLAN_INNER_PIPE_RE.sub("l", text).replace("|", " "))
+        if any(_first_run_claims(reading) for reading in readings):
+            return True
+    return False
+
+
+def with_plan_lines(digest: str, lines: list[str], changed: int = 0) -> str:
+    """The digest save keeps and the run answers with: the plan lines it computed, right after the header.
+    Past the digest's bound, one line counts the ``changed`` plans instead, since the run can't know how
+    long save's lines are."""
+    if not lines or not digest:
+        return digest
+    # Lines as check_digest reads them (splitlines: CR, U+2028, NEL and the rest), each keeping its own break.
+    header, *rest = digest.splitlines(keepends=True)
+    if header == header.rstrip("\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"):
+        header += "\n"
+    for plan_lines in (lines, [f"- plan: {changed} plans changed since the last review; ask me about them."]):
+        out = header + "".join(line + "\n" for line in plan_lines) + "".join(rest)
+        if len(out.encode("utf-8")) <= DIGEST_MAX_BYTES:
+            return out
+    raise Refused(f"the digest with its plan lines is over {DIGEST_MAX_BYTES} bytes; it's a chat message")
+
+
+def run_digest(saved: str) -> str:
+    """The digest the run wrote, from the one save kept: with_plan_lines undone. save refuses a plan line
+    the run wrote, so the plan lines right after a saved digest's header are save's own."""
+    if not saved:
+        return saved
+    header, *rest = saved.splitlines(keepends=True)
+    while rest and rest[0].startswith("- plan: "):
+        rest.pop(0)
+    return header + "".join(rest)
+
+
 def check_digest(digest: str) -> None:
     if digest.strip() == SILENT:
         raise Refused("a silent run passes no --digest")
@@ -239,6 +387,12 @@ def check_digest(digest: str) -> None:
         # The persona's answer contract (persona.yaml answer.opensWith) withholds any other opening,
         # and a saved digest nobody sees would still mark its items reported and its candidates named.
         raise Refused(f"the digest starts with its header line, {DIGEST_OPENING!r}: {digest.splitlines()[0][:80]!r}")
+    for line in digest.splitlines():
+        # As written and as rendered: an entity can spell one too.
+        if _BIDI_CONTROLS_RE.search(line) or _BIDI_CONTROLS_RE.search(html.unescape(line)):
+            raise Refused(f"a digest line carries a bidirectional override or isolate, which can show it reordered: {line[:120]!r}")
+        if plan_claim(line):
+            raise Refused(f"save writes the digest's plan lines itself; leave them out: {line[:120]!r}")
 
 
 # --- the state --------------------------------------------------------------------
@@ -294,8 +448,9 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
     """The state to save: ``given`` checked against ``previous`` and the digest, pruned. Refuses on a broken rule.
 
     ``plans`` is plan_results' answer for this run, computed by `save` itself
-    (none without a project repository): the saved `plans` and the digest's
-    plan lines come from it, never from what the run wrote."""
+    (none without a project repository): the saved `plans` comes from it, never from what the run wrote.
+    The digest the run passes carries no plan line (check_digest); `save` adds them from the same read
+    (with_plan_lines)."""
     given = check_state(given)
     recorded = set(given.get("recorded", []))
     previous_named = previous.get("named", {}) if isinstance(previous.get("named"), dict) else {}
@@ -319,7 +474,7 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
     for key in new:
         if parse_time(named[key]) is None or abs(parse_time(named[key]) - now) > timedelta(days=1):
             raise Refused(f"a newly named candidate is stamped with this run's time: {key[:120]!r}")
-    previous_plans = previous.get("plans") if isinstance(previous.get("plans"), dict) else {}
+    previous_plans = saved_plans(previous)
     # Without a project repository the plans weren't read: nothing about them changes, and a state that has
     # no plans key gets none, so a state saved here still loads in a script from before plans (rollback).
     report = plans_report(plans, previous_plans, plans_complete)
@@ -348,6 +503,10 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
     if len(data) > STATE_MAX_BYTES:
         raise Refused(f"the state is over {STATE_MAX_BYTES} bytes")
     return out
+
+
+def saved_plans(previous: dict) -> dict:
+    return previous.get("plans") if isinstance(previous.get("plans"), dict) else {}
 
 
 def record_bytes(doc: dict) -> bytes:
@@ -2279,7 +2438,12 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
         previous = store.current()
         found, complete = read_plans(args, forge_factory) if args.repo else (None, True)
         state = next_state(previous, given, digest, when, found, complete)
-        return 0, {"saved": store.save(state, digest, when), "named": len(state["named"])}
+        out = {}
+        if digest is not None:
+            # The run answers with this: the digest it wrote, with the plan lines save computed.
+            report = plans_report(found, saved_plans(previous), complete)
+            digest = out["digest"] = with_plan_lines(digest, report["lines"], len(report["changed"]))
+        return 0, {**out, "saved": store.save(state, digest, when), "named": len(state["named"])}
     except Refused as exc:
         return 2, {"error": str(exc)}
     except (StoreError, ManagedUnreadable) as exc:

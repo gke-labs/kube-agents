@@ -57,7 +57,7 @@ through several versions keeps the same record. Removing the annotation clears t
 minor line at a time, since upstream supports upgrading a cluster that way and an install can
 take several operator releases at once. The hops are listed in `A2A_NATS_HOP_IMAGES` (the chart
 renders it from `a2aBus.hopImages`, with the registry prefix), or in the operator's compiled
-copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.10. From the version in the
+copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.11. From the version in the
 record (or the StatefulSet's, with no record), the operator renders each listed hop above it
 and below its pin in turn, then the pin itself; a hop at the pin's version is skipped. Each hop
 is a rolling restart, recorded before it starts as the guard records any newer version. The
@@ -241,7 +241,7 @@ another `busReplicas` change while one runs.
   stream in order, checked against the operator's policy for it before and after (an attempt that fails partway is
   retried only after the server's cleanup of it has had time to run, and every restored stream
   is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes of post-raise wait across all streams) until every replica is
-  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader — immediately deleting, restoring again at one replica, and raising again any stream whose elected leader reports a last sequence below that sequence (without waiting for followers to catch up), within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
+  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader with its pre-raise ack floor and delivered sequence intact — immediately deleting, restoring again at one replica, and raising again any stream whose elected leader reports a last sequence below that sequence, or whose raised durable leader loses its pre-raise progress (without waiting for followers to catch up), within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one
   moment it can grow, and a wider stream's consumers must still fit (amended 11/18). The way

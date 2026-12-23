@@ -312,7 +312,7 @@ operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
 image rendered like the four above but under the mirror as
 `<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
 list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
-`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list set in values names the same versions as the chart's pins, so when a release moves a pin, move the list's entry to the new version. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
 
 ### LiteLLM gateway
 
@@ -1111,7 +1111,7 @@ what it renders and how a client connects.
 
 The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
 it submits each due run to the A2A gateway as an unattended task and renders the built-in
-schedules. The one built-in row is the compliance-audit canary, which renders only where the fleet-audit profile is enabled (`profiles.fleetAudit.enabled`, off by default) and runs that audit daily in shadow. A user-created schedule is admitted but doesn't fire yet. Setting
+schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. Setting
 `operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
 manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
 on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
@@ -1664,8 +1664,9 @@ only the operator's ServiceAccount create an `AgentSchedule` carrying the
 included, may add, remove or change either. On a schedule carrying them, anyone
 but the operator may change nothing in its spec but `spec.suspend`, and only the
 operator or an admin may add or change `run-now`. A schedule without them is
-held only to not gaining them or the `migrated-paused`, `migrated-timezone` and
-`migrated-deliver` annotations, which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
+held only to not gaining them or the import's annotations (`migrated-paused`,
+`migrated-timezone`, `migrated-deliver`, `migrated-store-only`, `migrated-original`
+and `migrated-original-sha256`), which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
 import that writes them hasn't shipped yet.
 
 Another, `kube-agents-operator-rbac`, is generated from
@@ -1764,7 +1765,7 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch` or `upgrade-readiness-watch` whose
+`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch` or `listing-none-watch` whose
 path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
@@ -1864,7 +1865,7 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch or upgrade-readiness watch routes, and its operator gets no
+sa-role-watch, upgrade-readiness watch or listing-none watch routes, and its operator gets no
 `HELPERS_PROFILE_IMAGE_REPOSITORIES` and renders no `sa-role-watch-canary`.
 
 ### Quota preflight
@@ -1890,8 +1891,8 @@ the operator's Autopilot requests, 2 CPU and 2Gi, with a CPU request the overrid
 held to at most one CPU per GiB of the memory request. A cpu or memory limit set alone below the default
 request lowers the counted request to that limit, as the operator does. An override setting only
 `limits.ephemeral-storage` is counted
-as a request of that size too, because the operator renders no ephemeral-storage request and
-the API server defaults it to the limit. A proxy override the operator refuses against the row
+as a request of that size too, because the operator renders the ephemeral-storage request
+equal to the limit where the override sets none. A proxy override the operator refuses against the row
 the preflight counts (a zero limit, a request above that row's limit) is counted at the row; under
 `auto` that is a request set alone between the small row's limit and the fleet row's, which the
 CR template admits and the small tier refuses. The shell sandbox is counted the same way with
@@ -2138,7 +2139,7 @@ control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
-`compliance-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
+`compliance-audit-canary`, `obtainability-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
 `fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
 weekly, shadow runs that keep their reports in the report store (and the
 retrospective its ledger and guards) and post nothing. Its children go to the `cluster` profile,
@@ -2201,7 +2202,14 @@ the dispatcher runs only a script child, in Job mode, on a cluster target
 persona is the `persona-helpers-cluster` image, built from
 `agents/helpers-cluster/persona`, which grants no tools and has no skills.
 `profiles.helpersCluster.{description,persona.image,harness,lifecycle,concurrency,resources}`
-control the rest of its spec. A tool image mounted on this profile alone assumes
+control the rest of its spec. Its memory limit defaults to `1Gi` over a `256Mi`
+request. The worker's kubectl admission (`deploy/sandbox/kubectl-admit.py`) refuses
+a cluster-wide read whose cost-table charge is over the memory guard's watermark
+less 256 MiB, and charges 256 MiB for a kind the table doesn't list, such as a CRD.
+At `512Mi` that refuses such a read (the cap is 128 MiB, less 3 MiB a process on
+gVisor). A limit much under `1Gi` brings the refusals back. On GKE Autopilot
+without Pod bursting, which clamps a container's limit to its request, the
+profile's Jobs don't get this limit either (#10823). A tool image mounted on this profile alone assumes
 every task on it is a helper script run.
 
 `profiles.projectPlanner.enabled` (default `false`) renders

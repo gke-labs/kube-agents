@@ -3,7 +3,7 @@ package workeradapter
 import (
 	"context"
 	"encoding/json"
-	"net"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
@@ -17,23 +17,15 @@ import (
 // to it through the same capability check every turn takes, and then serves
 // its conversation as a reused pod.
 
-func warmConfig(url, session string, harness []string, statusAddr string) Config {
+func warmConfig(t *testing.T, url, session string, harness []string) Config {
+	t.Helper()
+	ln, addr := readyListener(t)
+	t.Cleanup(func() { _ = ln.Close() })
 	cfg := reuseConfig(url, "", session, harness)
 	cfg.Warm = true
-	cfg.WarmStatusAddr = statusAddr
+	cfg.WarmStatusAddr = addr
+	cfg.WarmStatusListener = ln
 	return cfg
-}
-
-// freeLoopbackAddr is a loopback address nothing is listening on.
-func freeLoopbackAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
 }
 
 // warmReadyNow asks the warm status endpoint once.
@@ -68,13 +60,13 @@ func TestAWarmPodIsReadyOnceItsWatcherIsLiveAndThenServesItsConversation(t *test
 	c := testClient(t, url)
 	const session = "chat-otter-w4rm"
 	dir := t.TempDir()
-	ready := freeLoopbackAddr(t)
+	cfg := warmConfig(t, url, session, recordingStub(t, dir, ""))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	done := runAdapter(ctx, warmConfig(url, session, recordingStub(t, dir, ""), ready))
+	done := runAdapter(ctx, cfg)
 
-	waitWarmReady(t, ready)
+	waitWarmReady(t, cfg.WarmStatusAddr)
 	ictx, icancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer icancel()
 	if _, err := c.JetStream().Consumer(ictx, lib.TasksStream, lib.SessionConsumerName(session, lib.SessionConsumerOrigin)); err != nil {
@@ -97,7 +89,7 @@ func TestAWarmPodIsReadyOnceItsWatcherIsLiveAndThenServesItsConversation(t *test
 	}
 	// Claimed and serving, the pod still answers its probe: readiness is the
 	// adapter's own state, which nothing a turn writes can take away.
-	if !warmReadyNow(ready) {
+	if !warmReadyNow(cfg.WarmStatusAddr) {
 		t.Error("a claimed warm pod stopped answering its readiness probe")
 	}
 	cancel()
@@ -120,11 +112,11 @@ func TestAWarmPodRefusesATaskWithNoCapabilityMintedForIt(t *testing.T) {
 	c := testClient(t, url)
 	const session = "chat-heron-w4rn"
 	dir := t.TempDir()
-	ready := freeLoopbackAddr(t)
+	cfg := warmConfig(t, url, session, recordingStub(t, dir, ""))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	done := runAdapter(ctx, warmConfig(url, session, recordingStub(t, dir, ""), ready))
-	waitWarmReady(t, ready)
+	done := runAdapter(ctx, cfg)
+	waitWarmReady(t, cfg.WarmStatusAddr)
 
 	for _, tc := range []struct {
 		taskID    string
@@ -151,7 +143,7 @@ func TestAWarmPodRefusesATaskWithNoCapabilityMintedForIt(t *testing.T) {
 // that does not know warm pods (its sweep deletes the exited pod).
 func TestAnUnclaimedWarmPodExitsAtItsIdleBound(t *testing.T) {
 	url := startServer(t)
-	cfg := warmConfig(url, "chat-lynx-w4ro", noHarness, freeLoopbackAddr(t))
+	cfg := warmConfig(t, url, "chat-lynx-w4ro", noHarness)
 	cfg.WarmIdle = 2 * time.Second
 	out := waitOutcome(t, runAdapter(context.Background(), cfg), 30*time.Second)
 	if out.err != nil || out.res != (Result{}) {
@@ -185,14 +177,14 @@ func TestAWarmPodNeverRunsAnEarlierPodsTaskUnderItsName(t *testing.T) {
 	c := testClient(t, url)
 	const session = "chat-otter-w4rp"
 	dir := t.TempDir()
-	ready := freeLoopbackAddr(t)
 	// The earlier pod's task: submitted, never finished.
 	submit(t, c, session, "task-w-old", "the earlier pod's question")
 
+	cfg := warmConfig(t, url, session, recordingStub(t, dir, ""))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	done := runAdapter(ctx, warmConfig(url, session, recordingStub(t, dir, ""), ready))
-	waitWarmReady(t, ready)
+	done := runAdapter(ctx, cfg)
+	waitWarmReady(t, cfg.WarmStatusAddr)
 	submit(t, c, session, "task-w-new", "the claimed conversation's question")
 	waitState(t, c, session, "task-w-new", lib.StateCompleted)
 	if n := runCount(dir); n != 1 {
@@ -206,4 +198,75 @@ func TestAWarmPodNeverRunsAnEarlierPodsTaskUnderItsName(t *testing.T) {
 	}
 	cancel()
 	waitOutcome(t, done, 30*time.Second)
+}
+
+// serveWarmStatus serves /readyz on a pre-bound WarmStatusListener when set
+// (even with WarmStatusAddr empty), falls back to binding WarmStatusAddr when
+// WarmStatusListener is nil, and serves nothing when both are unset.
+func TestServeWarmStatusUsesPreBoundListenerOrBindsAddr(t *testing.T) {
+	const readyMsg = "warm pod ready: its task watcher is live"
+
+	t.Run("pre-bound listener", func(t *testing.T) {
+		ln, addr := readyListener(t)
+		t.Cleanup(func() { _ = ln.Close() })
+		var logs syncBuffer
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serveWarmStatus(ctx, Config{
+			Logger:             slog.New(slog.NewJSONHandler(&logs, nil)),
+			WarmStatusListener: ln,
+		})
+		waitWarmReady(t, addr)
+
+		lines := jsonLogLines(logs.String())
+		if len(lines) != 1 {
+			t.Fatalf("got %d log line(s), want 1:\n%s", len(lines), logs.String())
+		}
+		keys := lineKeys(t, lines[0])
+		if keys["msg"] != readyMsg || keys["addr"] != addr {
+			t.Fatalf("ready log = %v, want msg=%q addr=%q", keys, readyMsg, addr)
+		}
+
+		cancel()
+		deadline := time.Now().Add(waitDeadline)
+		for warmReadyNow(addr) {
+			if time.Now().After(deadline) {
+				t.Fatal("warm status server kept answering after context cancel")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+
+	t.Run("falls back to WarmStatusAddr when listener is nil", func(t *testing.T) {
+		var logs syncBuffer
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serveWarmStatus(ctx, Config{
+			Logger:         slog.New(slog.NewJSONHandler(&logs, nil)),
+			WarmStatusAddr: "127.0.0.1:0",
+		})
+
+		lines := jsonLogLines(logs.String())
+		if len(lines) != 1 {
+			t.Fatalf("got %d log line(s), want 1:\n%s", len(lines), logs.String())
+		}
+		keys := lineKeys(t, lines[0])
+		boundAddr, _ := keys["addr"].(string)
+		if keys["msg"] != readyMsg || boundAddr == "" || boundAddr == "127.0.0.1:0" {
+			t.Fatalf("ready log = %v, want msg=%q and a bound addr", keys, readyMsg)
+		}
+		waitWarmReady(t, boundAddr)
+	})
+
+	t.Run("serves nothing when both listener and addr are empty", func(t *testing.T) {
+		var logs syncBuffer
+		serveWarmStatus(context.Background(), Config{
+			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		})
+		if logs.String() != "" {
+			t.Fatalf("unexpected log output when status endpoint disabled: %s", logs.String())
+		}
+	})
 }
