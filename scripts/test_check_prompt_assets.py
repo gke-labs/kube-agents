@@ -1542,6 +1542,33 @@ class CheckoutPathTests(unittest.TestCase):
         )
         self.assertEqual([], self._findings())
 
+    def test_unshipped_persona_paths_under_specialist_templates_are_reported(self):
+        self.fixture.write("agents/cluster/SOUL.md", "# cluster\n")
+        self.fixture.write("agents/cluster/persona/instructions.md", "# persona\n")
+        self.fixture.write("agents/tse/persona/persona.yaml", "name: tse\n")
+        self.fixture.write(
+            "agents/tse/skills/support-escalation-bundle/SKILL.md",
+            "---\nname: support-escalation-bundle\ndescription: bundle\n---\n",
+        )
+        self.fixture.write(
+            "agents/platform/governance/sop.md",
+            (
+                "Good: `/opt/cluster-template/`, `/opt/cluster-template/SOUL.md`, "
+                "`/opt/tse-template/skills/support-escalation-bundle/SKILL.md`.\n"
+                "Bad: `/opt/cluster-template/persona/instructions.md`, "
+                "`/opt/cluster-template/SOUL.md/../persona/instructions.md`, "
+                "`/opt/tse-template/persona/persona.yaml`.\n"
+            ),
+        )
+        findings = self._findings()
+        self.assertEqual(len(findings), 3, findings)
+        messages = "\n".join(f.message for f in findings)
+        self.assertIn("/opt/cluster-template/persona/instructions.md", messages)
+        self.assertIn(
+            "/opt/cluster-template/SOUL.md/../persona/instructions.md", messages
+        )
+        self.assertIn("/opt/tse-template/persona/persona.yaml", messages)
+
     def test_the_finding_names_the_spelling_that_would_work(self):
         """The author checked that the file exists; saying only "does not
         resolve" reads as the checker being wrong. Hand them the rewrite."""

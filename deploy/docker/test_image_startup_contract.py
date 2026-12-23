@@ -20,8 +20,10 @@ exec with no image present — which makes the honest test available, and a
 regex over the file the weaker substitute.
 """
 
+import fnmatch
 import importlib.util
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -35,6 +37,9 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT = REPO_ROOT / "deploy" / "shared" / "docker-entrypoint.sh"
+CLUSTER_AGENT_PROFILE = (
+    REPO_ROOT / "agents" / "platform" / "scripts" / "cluster_agent_profile.py"
+)
 START_SERVICES = REPO_ROOT / "deploy" / "shared" / "start-services.sh"
 ENVOY_CONFIG = REPO_ROOT / "deploy" / "shared" / "envoy-credential-proxy.yaml"
 DOCKERFILE = REPO_ROOT / "deploy" / "docker" / "Dockerfile"
@@ -59,6 +64,43 @@ DEFAULT_AGENT_HOME = "/opt/data"
 # back to compiling from source on every import. Matches both separated (-o 1,
 # --optimize 1, --optimize=1) and attached (-o1, -qo1) flag forms.
 OPTIMIZE_FLAG_RE = r"\s-[a-z]*o\d*|\s--optimize\b"
+
+# Stages that build the shipped platform-agent image, and Dockerfile
+# instructions that can pull files from the repository build context.
+PLATFORM_CHAIN_STAGES = ("agent-base", "platform")
+PLATFORM_STAGE_NAME = "platform"
+BUILD_CONTEXT_COPY_KEYWORDS = frozenset({"COPY", "ADD"})
+COPY_HEREDOC_MARKER = "<<"
+COPY_OPTION_PREFIX = "--"
+COPY_FROM_PREFIX = "--from="
+COPY_CHMOD_PREFIX = "--chmod="
+PATH_SEP = "/"
+CURRENT_DIR = "."
+GLOBSTAR_SEGMENT = "**"
+
+# Specialist templates baked into platform-agent: (profile, source tree,
+# in-image template dir, sibling AgentProfile persona tree left out of the
+# platform-agent image because it ships in its own persona-* image).
+EXCLUDED_PERSONA_SUBDIR = "persona"
+SKILLS_SUBDIR = "skills"
+IGNORED_DISK_ENTRIES = frozenset({"__pycache__"})
+OVERLAY_ITEMS_RE = re.compile(r"OVERLAY_ITEMS\s*=\s*\(([^)]*)\)")
+QUOTED_ITEM_RE = re.compile(r'"([^"]+)"')
+OPTIONAL_SYNC_ITEMS_RE = re.compile(r'OPTIONAL_SYNC_ITEMS="([^"]+)"')
+SPECIALIST_TEMPLATE_SPECS = (
+    (
+        "cluster",
+        "agents/cluster",
+        "/opt/cluster-template",
+        "agents/cluster/persona",
+    ),
+    (
+        "tse",
+        "agents/tse",
+        "/opt/tse-template",
+        "agents/tse/persona",
+    ),
+)
 
 
 def stage_body(dockerfile_text: str, target: str) -> str:
@@ -1271,26 +1313,49 @@ def grants_world_read(mode: str) -> bool:
     )
 
 
-def copy_destination_and_mode(argument: str):
-    """(destination, --chmod value or None) for a COPY, or (None, None).
+def _parse_copy(argument: str):
+    """(sources, destination, --chmod value or None, --from value or None), or None.
 
-    Heredoc COPYs are skipped — the repository has none, and guessing at one
-    would be a false failure rather than a caught bug.
+    Heredoc COPY/ADD instructions are skipped — the repository has none, and
+    guessing at one would be a false failure rather than a caught bug.
     """
-    if "<<" in argument:
-        return None, None
+    if COPY_HEREDOC_MARKER in argument:
+        return None
     try:
         tokens = shlex.split(argument)
     except ValueError:
-        return None, None
+        return None
     mode = None
-    while tokens and tokens[0].startswith("--"):
+    from_stage = None
+    while tokens and tokens[0].startswith(COPY_OPTION_PREFIX):
         flag = tokens.pop(0)
-        if flag.startswith("--chmod="):
-            mode = flag.split("=", 1)[1]
+        if flag.startswith(COPY_CHMOD_PREFIX):
+            mode = flag[len(COPY_CHMOD_PREFIX) :]
+        elif flag.startswith(COPY_FROM_PREFIX):
+            from_stage = flag[len(COPY_FROM_PREFIX) :]
     if len(tokens) < 2:
+        return None
+    return tokens[:-1], tokens[-1], mode, from_stage
+
+
+def copy_destination_and_mode(argument: str):
+    """(destination, --chmod value or None) for a COPY, or (None, None)."""
+    parsed = _parse_copy(argument)
+    if parsed is None:
         return None, None
-    return tokens[-1], mode
+    _, destination, mode, _ = parsed
+    return destination, mode
+
+
+def copy_sources_and_destination(argument: str):
+    """(sources, destination) for a build-context COPY/ADD, or ([], None)."""
+    parsed = _parse_copy(argument)
+    if parsed is None:
+        return [], None
+    sources, destination, _, from_stage = parsed
+    if from_stage is not None:
+        return [], None
+    return sources, destination
 
 
 def install_mode(tokens):
@@ -1453,46 +1518,65 @@ class HermesCliPatchesShipWorldReadableTest(unittest.TestCase):
             )
 
 
-# Specialist templates baked into the platform-agent image: the Hermes template
-# items each profile scaffolds from, and the sibling AgentProfile persona trees
-# that ship in their own persona-* images instead.
-SPECIALIST_TEMPLATE_SPECS = (
-    (
-        "agents/cluster",
-        "/opt/cluster-template",
-        ("SOUL.md", "AGENTS.md", "CAPABILITIES.md", "config.yaml"),
-        "skills",
-        "agents/cluster/persona",
-    ),
-    (
-        "agents/tse",
-        "/opt/tse-template",
-        ("SOUL.md", "AGENTS.md", "CAPABILITIES.md", "config.yaml"),
-        "skills",
-        "agents/tse/persona",
-    ),
-)
-
-
-def copy_sources_and_destination(argument: str):
-    """(sources, destination) for a build-context COPY, or ([], None).
-
-    Skips heredoc COPYs and multi-stage ``--from=...`` COPYs, which do not read
-    the repository build context.
-    """
-    if "<<" in argument:
-        return [], None
+def _top_level_template_entries(source_dir: str) -> set[str]:
+    """Top-level entries under `source_dir` excluding the AgentProfile persona subdir."""
+    prefix = f"{source_dir}{PATH_SEP}"
     try:
-        tokens = shlex.split(argument)
-    except ValueError:
-        return [], None
-    while tokens and tokens[0].startswith("--"):
-        flag = tokens.pop(0)
-        if flag.startswith("--from="):
-            return [], None
-    if len(tokens) < 2:
-        return [], None
-    return tokens[:-1], tokens[-1]
+        listed = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "--", source_dir],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        listed = []
+    if listed:
+        entries = {
+            path[len(prefix) :].split(PATH_SEP, 1)[0]
+            for path in listed
+            if path.startswith(prefix)
+        }
+    else:
+        entries = {
+            child.name
+            for child in (REPO_ROOT / source_dir).iterdir()
+            if not child.name.startswith(CURRENT_DIR)
+            and child.name not in IGNORED_DISK_ENTRIES
+        }
+    return entries - {EXCLUDED_PERSONA_SUBDIR}
+
+
+def _source_reaches_path(src: str, target: str) -> bool:
+    """Whether build-context source `src` can copy any file at or under `target`."""
+    norm_src = posixpath.normpath(src).lstrip(PATH_SEP)
+    norm_target = posixpath.normpath(target).lstrip(PATH_SEP)
+    if not norm_src or norm_src == CURRENT_DIR:
+        return True
+    src_parts = norm_src.split(PATH_SEP)
+    tgt_parts = norm_target.split(PATH_SEP)
+    for tgt_part, src_part in zip(tgt_parts, src_parts):
+        if src_part == GLOBSTAR_SEGMENT:
+            return True
+        if not fnmatch.fnmatchcase(tgt_part, src_part):
+            return False
+    return True
+
+
+def _runtime_template_items(profile_name: str) -> set[str]:
+    """Derive the Hermes template item names the runtime actually scaffolds."""
+    if profile_name == "cluster":
+        text = CLUSTER_AGENT_PROFILE.read_text(encoding="utf-8")
+        match = OVERLAY_ITEMS_RE.search(text)
+        if match is None:
+            raise AssertionError("OVERLAY_ITEMS not found in cluster_agent_profile.py")
+        return set(QUOTED_ITEM_RE.findall(match.group(1)))
+    if profile_name == "tse":
+        text = ENTRYPOINT.read_text(encoding="utf-8")
+        match = OPTIONAL_SYNC_ITEMS_RE.search(text)
+        if match is None:
+            raise AssertionError("OPTIONAL_SYNC_ITEMS not found in docker-entrypoint.sh")
+        return set(match.group(1).split()) | {SKILLS_SUBDIR}
+    raise AssertionError(f"unsupported specialist profile: {profile_name!r}")
 
 
 class SpecialistTemplateCopyScopeTest(unittest.TestCase):
@@ -1507,57 +1591,101 @@ class SpecialistTemplateCopyScopeTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.copies = [
-            copy_sources_and_destination(argument)
-            for keyword, argument in keyed_instructions(
-                platform_stage(DOCKERFILE.read_text())
-            )
-            if keyword == "COPY"
-        ]
-        self.copies = [(srcs, dst) for srcs, dst in self.copies if dst is not None]
-        self.assertTrue(self.copies, "the platform stage has no build-context COPY")
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        self.stage_copies: dict[str, list[tuple[list[str], str]]] = {}
+        for stage in PLATFORM_CHAIN_STAGES:
+            entries = [
+                copy_sources_and_destination(argument)
+                for keyword, argument in keyed_instructions(stage_body(text, stage))
+                if keyword in BUILD_CONTEXT_COPY_KEYWORDS
+            ]
+            self.stage_copies[stage] = [
+                (srcs, dst) for srcs, dst in entries if dst is not None
+            ]
+        self.assertTrue(
+            self.stage_copies[PLATFORM_STAGE_NAME],
+            "the platform stage has no build-context COPY/ADD",
+        )
 
-    def test_hermes_template_files_and_skills_are_copied(self):
-        for source_dir, template_dir, files, skills_dir, _ in SPECIALIST_TEMPLATE_SPECS:
-            copied_files: set[str] = set()
-            skills_copied = False
-            for sources, destination in self.copies:
-                norm_dest = destination.rstrip("/")
-                if norm_dest == template_dir:
-                    copied_files.update(s.rstrip("/") for s in sources)
-                elif norm_dest == f"{template_dir}/{skills_dir}":
-                    if f"{source_dir}/{skills_dir}" in {s.rstrip("/") for s in sources}:
-                        skills_copied = True
+    def test_hermes_template_entries_match_disk_and_runtime_item_lists(self):
+        platform_copies = self.stage_copies[PLATFORM_STAGE_NAME]
+        for profile_name, source_dir, template_dir, _ in SPECIALIST_TEMPLATE_SPECS:
+            copied_entries: set[str] = set()
+            source_prefix = f"{source_dir}{PATH_SEP}"
+            template_prefix = f"{template_dir}{PATH_SEP}"
+            for sources, destination in platform_copies:
+                norm_dest = posixpath.normpath(destination)
+                for src in sources:
+                    norm_src = posixpath.normpath(src)
+                    if norm_dest == template_dir and norm_src.startswith(source_prefix):
+                        rel = norm_src[len(source_prefix) :]
+                        if PATH_SEP not in rel:
+                            copied_entries.add(rel)
+                    elif norm_dest.startswith(template_prefix):
+                        dest_entry = norm_dest[len(template_prefix) :]
+                        if (
+                            PATH_SEP not in dest_entry
+                            and norm_src == f"{source_prefix}{dest_entry}"
+                        ):
+                            copied_entries.add(dest_entry)
             with self.subTest(template=template_dir):
-                for filename in files:
-                    self.assertIn(
-                        f"{source_dir}/{filename}",
-                        copied_files,
-                        f"{template_dir} is missing {source_dir}/{filename}",
-                    )
-                self.assertTrue(
-                    skills_copied,
-                    f"{template_dir}/{skills_dir} is not copied from {source_dir}/{skills_dir}/",
+                expected_disk = _top_level_template_entries(source_dir)
+                self.assertTrue(expected_disk, f"no entries found under {source_dir}")
+                self.assertEqual(
+                    copied_entries,
+                    expected_disk,
+                    f"{template_dir} COPY list drifted from non-{EXCLUDED_PERSONA_SUBDIR} "
+                    f"entries in {source_dir}/",
+                )
+                self.assertEqual(
+                    copied_entries,
+                    _runtime_template_items(profile_name),
+                    f"{template_dir} COPY list drifted from runtime scaffold items for "
+                    f"{profile_name}",
                 )
 
     def test_unused_persona_trees_are_not_copied_into_platform_image(self):
-        for source_dir, _, _, _, persona_dir in SPECIALIST_TEMPLATE_SPECS:
+        for _, _, _, persona_dir in SPECIALIST_TEMPLATE_SPECS:
             with self.subTest(persona=persona_dir):
-                for sources, destination in self.copies:
-                    for src in sources:
-                        norm_src = src.rstrip("/")
-                        self.assertNotEqual(
-                            norm_src,
-                            source_dir,
-                            f"whole-directory COPY of {source_dir}/ into {destination} "
-                            f"brings unused {persona_dir}/ into the platform-agent image",
-                        )
-                        self.assertFalse(
-                            norm_src == persona_dir
-                            or norm_src.startswith(f"{persona_dir}/"),
-                            f"COPY of {src} into {destination} brings unused "
-                            f"{persona_dir}/ into the platform-agent image",
-                        )
+                for stage, copies in self.stage_copies.items():
+                    for sources, destination in copies:
+                        for src in sources:
+                            self.assertFalse(
+                                _source_reaches_path(src, persona_dir),
+                                f"{stage} stage COPY/ADD of {src} into {destination} "
+                                f"reaches unused {persona_dir}/",
+                            )
+
+    def test_source_reaches_path_catches_ancestors_prefixes_and_globs(self):
+        target = "agents/cluster/persona"
+        for reaching in (
+            ".",
+            "./",
+            "agents",
+            "agents/",
+            "agents/cluster",
+            "agents/cluster/",
+            "agents/cluster/./",
+            "agents/cluster/persona",
+            "agents/cluster/persona/",
+            "agents/cluster/persona/skills/",
+            "agents/cluster/*",
+            "agents/*/persona",
+            "agents/cluster/per*/*",
+            "agents/**/persona",
+        ):
+            with self.subTest(reaching=reaching):
+                self.assertTrue(_source_reaches_path(reaching, target))
+        for disjoint in (
+            "agents/cluster/SOUL.md",
+            "agents/cluster/skills/",
+            "agents/cluster/persona-other",
+            "agents/tse/persona",
+            "agents/platform/skills/",
+            "https://example.com/agents/cluster/persona.tar.gz",
+        ):
+            with self.subTest(disjoint=disjoint):
+                self.assertFalse(_source_reaches_path(disjoint, target))
 
 
 if __name__ == "__main__":
