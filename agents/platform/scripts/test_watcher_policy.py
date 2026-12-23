@@ -1026,6 +1026,8 @@ class WatcherMonitoringTimeSeriesTest(unittest.TestCase):
             s2.replace('cluster_name="fleet-a"', 'cluster_name=one_of("fleet-a","fleet-b")'),
             s2 + ' AND metric.labels.type="user_pod"',
             s2.replace(' AND resource.labels.entity_name="Balanced"', ""),
+            s2.replace('k8s_entity', 'k8s_pod'),
+            s2.replace('ComputeClass', 'CustomCompute'),
             s2.replace('location="us-central1"', 'location="US-CENTRAL1"'),
             s2.replace('location="us-central1"', 'location="a"'),
             s2.replace('location="us-central1"', 'location="' + "a" * 64 + '"'),
@@ -1108,13 +1110,26 @@ class WatcherMonitoringTimeSeriesTest(unittest.TestCase):
         foreign = {
             "resource": {"type": "k8s_entity", "labels": {"project_id": "other-proj", "location": "us-central1", "cluster_name": "fleet-a"}},
         }
-        missing_labels = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "cluster_name": "fleet-a"}}}
+        missing_location = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "cluster_name": "fleet-a"}}}
+        missing_cluster = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "us-central1"}}}
         empty_location = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "", "cluster_name": "fleet-a"}}}
         empty_cluster = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "us-central1", "cluster_name": ""}}}
-        non_string = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": 1, "cluster_name": "fleet-a"}}}
+        non_string_location = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": 1, "cluster_name": "fleet-a"}}}
+        non_string_cluster = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "us-central1", "cluster_name": 1}}}
         raw = json.dumps(
             {
-                "timeSeries": [keep, blocked, foreign, missing_labels, empty_location, empty_cluster, non_string, {"resource": "bad"}],
+                "timeSeries": [
+                    keep,
+                    blocked,
+                    foreign,
+                    missing_location,
+                    missing_cluster,
+                    empty_location,
+                    empty_cluster,
+                    non_string_location,
+                    non_string_cluster,
+                    {"resource": "bad"},
+                ],
                 "nextPageToken": "next-1",
                 "unit": "1",
                 "executionErrors": [{"code": 7, "message": "secret-metrics-scope-project"}],

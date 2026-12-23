@@ -2580,6 +2580,22 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
                 self.assertEqual(status, 403, body)
                 self.assertEqual(json.loads(body)["rule"], expected_rule)
 
+        # 5b. Corruption of hold.json after the post-fetch scope check, during per-series
+        #     filtering, still fails closed via the handler's ExcludedCluster catch.
+        write_files({"exclude": {"projects": [], "clusters": []}}, {"all": False, "clusters": []})
+        self.upstream_body = json.dumps({"timeSeries": [ok_series]}).encode("utf-8")
+        real_filter = watcher_policy.filter_monitoring_timeseries
+
+        def corrupt_during_filter(body_bytes, project_id, is_blocked):
+            with open(hold_file, "w", encoding="utf-8") as f:
+                f.write("not json")
+            return real_filter(body_bytes, project_id, is_blocked)
+
+        with mock.patch.object(watcher_policy, "filter_monitoring_timeseries", side_effect=corrupt_during_filter):
+            status, body = self._request("GET", self._stage1_url())
+        self.assertEqual(status, 403, body)
+        self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_HOLD_UNREADABLE)
+
         # 6. _is_excluded_or_held_cluster propagates unreadable errors fail-closed
         #    while returning True for excluded/held clusters.
         handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
@@ -2699,7 +2715,7 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
 
     def test_rebuilt_query_length_cap_and_expansion_boundary(self):
         # Raw query under 8192 bytes that expands past API_RELAY_MAX_QUERY_BYTES
-        # after percent-encoding (e.g. raw `/` -> `%2F` and `"` -> `%22`) is refused
+        # after percent-encoding (e.g. raw `/` -> `%2F`) is refused
         # with 400 API_RELAY_BAD_QUERY before calling upstream.
         fifty_long = ",".join(f'"{"c" + str(i).zfill(2) + "-" + "a" * 35}"' for i in range(50))
         filt = (
@@ -2714,7 +2730,7 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
         # Keep `/` unencoded in the raw query (admitted by API_RELAY_QUERY_SHAPE) so
         # raw len <= 8192 while rebuilt_query expands `/` -> `%2F` past 8192 bytes.
         raw_query = (
-            f"filter={urllib.parse.quote(filt, safe='/:,()\"=')}"
+            f"filter={urllib.parse.quote(filt, safe='/:,()=')}"
             f"&interval.startTime={self.START}&interval.endTime={self.END}"
             f"&view=FULL&pageToken={'/' * 2048}"
         )
@@ -2727,7 +2743,9 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
             f"/v1/watcher/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/{self.PROJECT}/timeSeries?{raw_query}",
         )
         self.assertEqual(status, 400, body)
-        self.assertEqual(json.loads(body)["code"], credential_proxy.API_RELAY_BAD_QUERY)
+        payload = json.loads(body)
+        self.assertEqual(payload["code"], credential_proxy.API_RELAY_BAD_QUERY)
+        self.assertEqual(payload["error"], credential_proxy.WATCHER_GCP_REBUILT_QUERY_TOO_LONG)
         self.assertEqual(self.google_requests, [])
 
         # Exact B / B+1 boundary on rebuilt_query length.
@@ -2747,7 +2765,9 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
         with mock.patch.object(credential_proxy, "API_RELAY_MAX_QUERY_BYTES", rebuilt_len - 1):
             status, body = self._request("GET", base_url)
             self.assertEqual(status, 400, body)
-            self.assertEqual(json.loads(body)["code"], credential_proxy.API_RELAY_BAD_QUERY)
+            payload = json.loads(body)
+            self.assertEqual(payload["code"], credential_proxy.API_RELAY_BAD_QUERY)
+            self.assertEqual(payload["error"], credential_proxy.WATCHER_GCP_REBUILT_QUERY_TOO_LONG)
         self.assertEqual(self.google_requests, [])
 
     def test_custom_universe_domain_and_caller_role_isolation(self):
