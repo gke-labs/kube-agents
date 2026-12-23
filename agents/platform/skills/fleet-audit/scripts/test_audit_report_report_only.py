@@ -283,3 +283,18 @@ class TestShadowWinsOverReportOnly(base.BaseTestCase):
         Path(path).write_text(json.dumps(base.make_doc(findings=base.THREE_SEVERITIES)), encoding="utf-8")
         self.assertNotEqual(self.run_main(["remediate", "--audit", AUDIT, "--findings-file", path, "--finding", "x"]), 0)
         self.assertIn("shadow run", self.err)
+
+    def test_the_delegated_search_is_asked_on_the_shadow_stream(self):
+        self.assertEqual(audit_report.delegated_search_stream(AUDIT), audit_report.shadow_stream(AUDIT))
+
+    def test_a_shadow_record_wins_when_the_runtime_goes_silent(self):
+        # A shadow start, then a finish whose runtime gives no shadow word but still says
+        # report-only: the stream's record says shadow, so the finish is a shadow run's.
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT, audit_report.STORE_ONLY_FLAG]), 0, self.err)
+        os.environ.pop(audit_report.SHADOW_TASK_ENV, None)
+        self.assertFalse(audit_report.run_report_only(AUDIT))
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(base.make_doc(findings=base.THREE_SEVERITIES)), encoding="utf-8")
+        self.assertNotEqual(self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--scheduled"]), 0)
+        self.assertIn(audit_report.STORE_ONLY_FLAG, self.err)
+        self.assertFalse(Path(audit_report.reports_dir_for(AUDIT, STORE_KEY)).exists())
