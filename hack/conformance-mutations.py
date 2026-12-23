@@ -533,8 +533,12 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-queue-write-unreadable-stream",
         "agents/platform/scripts/credential_proxy.py",
-        ("        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n",
-         "        or not stream\n"),
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n"
+         "        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n"
+         "        or not isinstance(bound, str)\n",
+         "        or not stream\n"
+         "        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n"
+         "        or not isinstance(bound, str)\n"),
         "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
         "pass each stream that is not empty to the suffix check, "
         "trusting the verifier to have held the name to a label",
@@ -3518,8 +3522,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-with-a-target",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n",
-         "    if getattr(task, \"report_only\", False) is not True:\n"),
+        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n",
+         "    if getattr(task, \"report_only\", False) is not True:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n"),
         "test_A3_a_project_target_reads_no_findings",
         "leave the target to the verifier, since a report credential names "
         "none today -- claims with a target that say report then keep the "
@@ -3528,8 +3534,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-without-a-report-credential",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n",
-         "    if getattr(task, \"target\", True) is not None:\n"),
+        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n",
+         "    if getattr(task, \"target\", True) is not None:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n"),
         "test_A3_a_project_target_reads_no_findings",
         "ask only for no target, since a task with no target is a scheduled "
         "run -- each other credential form with no target then gets the full "
@@ -3538,8 +3546,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-with-no-target-field",
         "agents/platform/scripts/credential_proxy.py",
-        ("getattr(task, \"target\", True) is not None:\n",
-         "getattr(task, \"target\", None) is not None:\n"),
+        ("getattr(task, \"target\", True) is not None:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n",
+         "getattr(task, \"target\", None) is not None:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n"),
         "test_A3_a_project_target_reads_no_findings",
         "read claims that have no target field as claims with no target -- a "
         "claim that the rule cannot read is then defaulted, and not refused",
@@ -3567,8 +3577,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-by-the-profile-of-the-pair",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
-         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist}:\n"),
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n"
+         "        return RULE_FINDINGS_PROFILE\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist}:\n"
+         "        return RULE_FINDINGS_PROFILE\n"),
         "test_A3_a_listed_profile_on_another_stream_reads_no_findings",
         "ask only for the profile of an entry, as the list of plain profile "
         "names did -- each other built-in schedule of a listed profile, the "
@@ -3577,8 +3589,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-by-the-stream-of-the-pair",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
-         "    if not isinstance(profile, str) or not profile or stream not in {listed for _, listed in allowlist}:\n"),
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n"
+         "        return RULE_FINDINGS_PROFILE\n",
+         "    if not isinstance(profile, str) or not profile or stream not in {listed for _, listed in allowlist}:\n"
+         "        return RULE_FINDINGS_PROFILE\n"),
         "test_A3_a_profile_off_the_findings_read_list_reads_no_findings",
         "ask only for the stream of an entry, since a stream is the name of "
         "one built-in schedule -- a run with that stream on a profile that "
@@ -3587,8 +3601,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-by-the-two-parts-apart",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
-         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist} or stream not in {listed for _, listed in allowlist}:\n"),
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n"
+         "        return RULE_FINDINGS_PROFILE\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist} or stream not in {listed for _, listed in allowlist}:\n"
+         "        return RULE_FINDINGS_PROFILE\n"),
         "test_A3_a_listed_profile_on_another_stream_reads_no_findings",
         "ask for the profile in one entry and for the stream in one entry, "
         "each alone -- a listed profile then reads on the stream that the "
@@ -4010,8 +4026,11 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-trigger-any-name",
         "agents/platform/scripts/credential_proxy.py",
-        ("        or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n",
-         ""),
+        ("        or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n"
+         "    ):\n"
+         "        return RULE_REPORT_TRIGGER_STREAM\n",
+         "    ):\n"
+         "        return RULE_REPORT_TRIGGER_STREAM\n"),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
         "trust the stream alone, since the verifier pins the name -- until a "
         "verifier change lets a collector trigger carry a stream and write an "
