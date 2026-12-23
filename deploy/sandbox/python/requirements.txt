@@ -6,9 +6,9 @@
 # (.github/dependabot.yml). This directory holds this file only: the build
 # mounts the directory, so a change of another file here would build the
 # install again.
-pyyaml==6.0.4
+pyyaml==6.0.5
 requests==2.34.2
-urllib3==2.8.0
+urllib3==2.8.1
 certifi==2026.11.20
 charset-normalizer==3.5.3
-idna==3.21
+idna==3.22

@@ -2,6 +2,7 @@ package answerscrub
 
 import (
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,15 @@ func fixedPointCorpus(seed uint64, n int) []string {
 		func() string { return "--" + key() + "=" + tok() },
 		func() string { return tok() + "]" + tok() },
 		func() string { return punct() + marker() + punct() + tok() + punct() },
+		// The two separator forms the separator step reads, alone and next to
+		// a marker with a run glued onto its "]".
+		func() string { return "`" + key() + "`: " + tok() },
+		func() string { return key() + pick(" -> ", " => ", " → ") + tok() },
+		func() string { return "`" + key() + "`: " + marker() + "]" + tok() },
+		func() string { return key() + pick(" -> ", " => ") + punct() + marker() + "]" + tok() },
+		// A pair in a separator form glued straight onto a run after a marker,
+		// which only a later round reads.
+		func() string { return key() + ": " + marker() + "]" + tok() + "`" + key() + "`: " + tok() },
 	}
 	seps := []string{" ", " ", "\n", ", ", "&", "\t", ""}
 	out := make([]string, 0, n)
@@ -62,18 +72,25 @@ func fixedPointCorpus(seed uint64, n int) []string {
 	return out
 }
 
-// gatewayScrub is the gateway's pass over a child's result (#9807).
-func gatewayScrub(s string) string { return ScrubMarkerBracketRuns(ScrubInline(s)) }
+// gatewayScrub is the whole chain after a last scrub, run again over an
+// executor's output: what the gateway's pass over a child's result
+// (a2a/gateway/child_scrub.go, #9860) runs.
+func gatewayScrub(s string) string {
+	return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(ScrubInline(s)))
+}
 
-// executorScrub is what an executor publishes, with no seen values.
-func executorScrub(s string) string { return ScrubMarkerBracketRuns(Scrub(s, nil)) }
+// executorScrub is what an executor publishes, with no seen values: the
+// same chain after Scrub.
+func executorScrub(s string) string {
+	return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(Scrub(s, nil)))
+}
 
 // bracketStepRounds counts the rounds ScrubMarkerBracketRuns takes to settle
 // out, up to limit.
 func bracketStepRounds(out string, limit int) int {
 	out = scrubMarkerBracketRunsOnce(out)
 	for n := 1; n <= limit; n++ {
-		next := scrubMarkerBracketRunsOnce(ScrubInline(out))
+		next := scrubMarkerBracketRunsOnce(ScrubKeySeparatorForms(ScrubInline(out)))
 		if next == out {
 			return n
 		}
@@ -82,10 +99,12 @@ func bracketStepRounds(out string, limit int) int {
 	return limit + 1
 }
 
-// TestTheBracketStepSettles: over a fixed-seed corpus, the gateway's pass
-// changes nothing in what an executor publishes, and is a fixed point of
-// itself, so a record sealed over the executor's output survives the
-// gateway (#9847). No text needs more than half the round bound.
+// TestTheBracketStepSettles: over a fixed-seed corpus, running the chain
+// again changes nothing in what an executor publishes, and the chain is a
+// fixed point of itself, so a record sealed over the executor's output
+// survives a later pass of the same chain (#9847). No text of this corpus needs more than half the round
+// bound; a text that needs more than the whole bound is
+// TestATextPastTheRoundBoundIsLeftUnsettled's.
 func TestTheBracketStepSettles(t *testing.T) {
 	corpus := fixedPointCorpus(9847, 6000)
 	changed, settledLate, most := 0, 0, 0
@@ -101,7 +120,7 @@ func TestTheBracketStepSettles(t *testing.T) {
 		if twice := gatewayScrub(once); twice != once {
 			t.Errorf("text %d: the gateway's pass is not a fixed point:\n  once %q\n twice %q", i, once, twice)
 		}
-		for _, in := range []string{Scrub(x, nil), ScrubInline(x)} {
+		for _, in := range []string{ScrubKeySeparatorForms(Scrub(x, nil)), ScrubKeySeparatorForms(ScrubInline(x))} {
 			n := bracketStepRounds(in, markerBracketRounds)
 			if n > 1 {
 				settledLate++
@@ -129,13 +148,20 @@ func TestTheBracketStepSettlesEachCase(t *testing.T) {
 		{"case 2", `{"token":"][redacted]]Gvepd09LpM"}`},
 		{"case 3", "JVvzBBEAiq4BsyPHJIA]6ICbH53pVbGP54HGO&Authorization: Bearer SiMvGhdlMM0&Authorization: Bearer UAfAY7lNiYQdU7Xu0eVDcF, "},
 		{"case 4", "Authorization:  [redacted]]a4CcnIERkJkt1Yv4F\tuBGEh92PqkIQd1CiQd1EYkJRo96q]2tgTdU0GclKm6VRwDhNXVnIIP qZeSW1Jj8kyjYeL8YGm9]Eoby5w8ILgg, "},
+		// The run the bracket step takes hides a pair in one of the separator
+		// forms, which only the separator step reads.
+		{"case 5", "session: [redacted]]k3Tq9ZwLm2Xp`auth`: Rv8nW2cYq5Ld7HsJ0aPe"},
+		{"case 6", "Authorization: Basic `[redacted]]Pq4Lx9Vt2KmZ8bNc`secret`: Hc6Yt1Wq9Ze3Lm5Rk"},
+		// A long chain of runs after one marker settles in one round.
+		{"case 7", "token=[redacted]" + strings.Repeat("]Ab12Cd34Ef", 12)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := executorScrub(c.in)
 			if g := gatewayScrub(e); g != e {
 				t.Errorf("the gateway's pass changed the executor's output:\n executor %q\n  gateway %q", e, g)
 			}
-			if strings.Contains(e, "Q7kd93jdk2") || strings.Contains(e, "UAfAY7lNiYQdU7Xu0eVDcF") || strings.Contains(e, "Gvepd09LpM") {
+			if strings.Contains(e, "Q7kd93jdk2") || strings.Contains(e, "UAfAY7lNiYQdU7Xu0eVDcF") || strings.Contains(e, "Gvepd09LpM") ||
+				strings.Contains(e, "Rv8nW2cYq5Ld7HsJ0aPe") || strings.Contains(e, "Hc6Yt1Wq9Ze3Lm5Rk") {
 				t.Errorf("a token survived: %q", e)
 			}
 		})
@@ -175,6 +201,50 @@ func TestTheBracketStepSettlesInLinearTime(t *testing.T) {
 		t.Logf("%s: 40 KiB %v, 160 KiB %v", name, small, large)
 		if large > 8*small+50*time.Millisecond {
 			t.Errorf("%s: 160 KiB took %v, more than eight times 40 KiB's %v", name, large, small)
+		}
+	}
+}
+
+// A text can need more rounds than the bound allows: each round reads one
+// more pair a run had hidden. The step stops at the bound, having masked no
+// less than any round before it, and the result is one the chain still
+// changes. A caller that needs a settled text checks for that and refuses
+// it.
+func TestATextPastTheRoundBoundIsLeftUnsettled(t *testing.T) {
+	keys := []string{"token", "secret", "auth", "password", "api_key"}
+	var b strings.Builder
+	b.WriteString("password: [redacted]]Zq11aaBB7x")
+	for i := range markerBracketRounds + 4 {
+		b.WriteString("`" + keys[i%len(keys)] + "`: Zq" + strconv.Itoa(10+i) + "aB7x]Zq" + strconv.Itoa(10+i) + "cD7x")
+	}
+	e := executorScrub(b.String())
+	if g := gatewayScrub(e); g == e {
+		t.Fatalf("the text settled within the bound; it no longer exercises the bound:\n %q", e)
+	}
+	for i := range markerBracketRounds + 4 {
+		if strings.Contains(e, "Zq"+strconv.Itoa(10+i)+"aB7x") && i < markerBracketRounds {
+			t.Errorf("a value a round within the bound reads stayed visible: Zq%daB7x in %q", 10+i, e)
+		}
+	}
+}
+
+// On a text the chain has already settled, and on ScrubInline's output with
+// no marker glued to a run, the exported step changes nothing: what the
+// executors rely on when they call it after their last scrub.
+func TestTheBracketStepLeavesASettledTextAlone(t *testing.T) {
+	for _, x := range fixedPointCorpus(24, 2000) {
+		settled := gatewayScrub(x)
+		if got := ScrubMarkerBracketRuns(settled); got != settled {
+			t.Fatalf("the step changed a settled text:\n in %q\nout %q", settled, got)
+		}
+	}
+	for _, x := range []string{"the pod was ready", "token=quietpasture77", "a=b, c=d", `{"name":"prod"}`} {
+		in := ScrubKeySeparatorForms(ScrubInline(x))
+		if strings.Contains(in, Redacted+"]") {
+			continue
+		}
+		if got := ScrubMarkerBracketRuns(in); got != in {
+			t.Errorf("the step changed %q to %q", in, got)
 		}
 	}
 }

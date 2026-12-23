@@ -256,7 +256,7 @@ func TestChildResultRefusesWhatIsNotAnEnd(t *testing.T) {
 		"no task id":                  {State: StateCompleted},
 		"no task id, completed entry": {Entry: 1, State: StateCompleted},
 		"a negative entry":            {ChildTaskID: "task-7", Entry: -1, State: StateCompleted},
-		"an entry past the batch cap": {Entry: DelegateBatchMax + 1, State: StateFailed},
+		"an entry past the batch cap": {Entry: DelegateBatchReadMax + 1, State: StateFailed},
 		"a task id with a dot":        {ChildTaskID: "task.7", State: StateCompleted},
 		"a working state":             {ChildTaskID: "task-7", State: StateWorking},
 		"text past the cap":           {ChildTaskID: "task-7", State: StateCompleted, Text: strings.Repeat("a", ChildResultTextCap+1)},
@@ -270,6 +270,23 @@ func TestChildResultRefusesWhatIsNotAnEnd(t *testing.T) {
 				t.Error("ChildResultOf read it")
 			}
 		})
+	}
+}
+
+// A reader takes the end of every entry of the widest batch it takes, past
+// the widest a writer sends (TestChildResultRefusesWhatIsNotAnEnd refuses the
+// entry after it).
+func TestAReaderTakesEveryEntryOfTheWidestBatchItTakes(t *testing.T) {
+	t.Parallel()
+	for _, entry := range []int{DelegateBatchMax + 1, DelegateBatchReadMax} {
+		in := ChildResult{ChildTaskID: "task-7", Entry: entry, State: StateCompleted}
+		part, err := ChildResultPart(in)
+		if err != nil {
+			t.Fatalf("entry %d: %v", entry, err)
+		}
+		if got, ok := ChildResultOf([]Part{part}); !ok || !reflect.DeepEqual(got, in) {
+			t.Fatalf("entry %d: ChildResultOf = %+v, %v; want %+v", entry, got, ok, in)
+		}
 	}
 }
 
@@ -772,7 +789,7 @@ func TestDelegateEntriesReadsEitherShape(t *testing.T) {
 func TestValidateDelegateRequest(t *testing.T) {
 	t.Parallel()
 	entry := DelegateTask{Addressee: "platform", Text: "x"}
-	many := make([]DelegateTask, DelegateBatchMax+1)
+	many := make([]DelegateTask, DelegateBatchReadMax+1)
 	for i := range many {
 		many[i] = entry
 	}
@@ -781,11 +798,12 @@ func TestValidateDelegateRequest(t *testing.T) {
 		want string
 	}{
 		"the single shape":         {req: DelegateRequest{Addressee: "platform", Text: "x"}},
-		"a batch at the ceiling":   {req: DelegateRequest{Tasks: many[:DelegateBatchMax]}},
+		"a batch no writer sends":  {req: DelegateRequest{Tasks: many[:DelegateBatchMax+1]}},
+		"a batch at the ceiling":   {req: DelegateRequest{Tasks: many[:DelegateBatchReadMax]}},
 		"both shapes set":          {req: DelegateRequest{Addressee: "platform", Text: "x", Tasks: []DelegateTask{entry}}, want: "either"},
 		"parameters beside tasks":  {req: DelegateRequest{Parameters: map[string]string{"a": "b"}, Tasks: []DelegateTask{entry}}, want: "either"},
 		"an empty batch":           {req: DelegateRequest{Tasks: []DelegateTask{}}, want: "empty"},
-		"a batch over the ceiling": {req: DelegateRequest{Tasks: many}, want: fmt.Sprintf("at most %d", DelegateBatchMax)},
+		"a batch over the ceiling": {req: DelegateRequest{Tasks: many}, want: fmt.Sprintf("at most %d", DelegateBatchReadMax)},
 		"an entry over the cap": {req: DelegateRequest{Tasks: []DelegateTask{entry, {Addressee: "platform", Text: strings.Repeat("x", DelegateTextCap+1)}}},
 			want: "task 2"},
 		"an entry with blank text": {req: DelegateRequest{Tasks: []DelegateTask{entry, {Addressee: "platform", Text: " "}}}, want: "task 2"},
@@ -848,7 +866,8 @@ func TestValidateDelegateRequestScriptEntries(t *testing.T) {
 }
 
 // The width a turn may fan out to rides the delegateTargets part, absent
-// meaning one, and is held to the batch ceiling like everything else there.
+// meaning one, and is held to the readers' batch ceiling, past the widest a
+// writer offers.
 func TestDelegateTargetsCarryTheWidth(t *testing.T) {
 	t.Parallel()
 	want := DelegateTargets{Targets: []DelegateTarget{{Name: "platform"}}, WidthMax: 4}
@@ -867,9 +886,19 @@ func TestDelegateTargetsCarryTheWidth(t *testing.T) {
 	if strings.Contains(string(plain.Data), "widthMax") {
 		t.Fatalf("an unset width is on the wire: %s", plain.Data)
 	}
-	for _, w := range []int{-1, DelegateBatchMax + 1} {
+	for _, w := range []int{DelegateBatchMax + 1, DelegateBatchReadMax} {
+		raw := []byte(fmt.Sprintf(`{"delegateTargets":{"targets":[],"widthMax":%d}}`, w))
+		if got, ok, err := DelegateTargetsOf([]Part{{Kind: "data", Data: raw}}); err != nil || !ok || got.Width() != w {
+			t.Errorf("width %d read as %+v ok=%v err=%v", w, got, ok, err)
+		}
+	}
+	for _, w := range []int{-1, DelegateBatchReadMax + 1} {
 		if _, err := DelegateTargetsPart(DelegateTargets{Targets: []DelegateTarget{}, WidthMax: w}); err == nil {
 			t.Errorf("width %d accepted", w)
+		}
+		raw := []byte(fmt.Sprintf(`{"delegateTargets":{"targets":[],"widthMax":%d}}`, w))
+		if _, _, err := DelegateTargetsOf([]Part{{Kind: "data", Data: raw}}); err == nil {
+			t.Errorf("width %d read", w)
 		}
 	}
 }
@@ -955,15 +984,21 @@ func TestDelegationRefusalRoundRoundTripsAndIsStrict(t *testing.T) {
 	if got, ok := DelegationRefusalOf([]Part{rep}); !ok || got.Round != 2 || got.Text != "again" {
 		t.Fatalf("round-two refusal read back = %+v, %v", got, ok)
 	}
-	if _, err := DelegationRefusalPart(DelegationRefusal{Text: "x", Round: DelegateRoundsCeiling}); err != nil {
-		t.Fatalf("a refusal at the ceiling round was refused: %v", err)
+	for _, round := range []int{DelegateRoundsCeiling + 1, DelegateRoundsReadCeiling} {
+		p, err := DelegationRefusalPart(DelegationRefusal{Text: "x", Round: round})
+		if err != nil {
+			t.Fatalf("a refusal at round %d was refused: %v", round, err)
+		}
+		if got, ok := DelegationRefusalOf([]Part{p}); !ok || got.Round != round {
+			t.Fatalf("a refusal at round %d read back = %+v, %v", round, got, ok)
+		}
 	}
 	for _, raw := range []string{
 		`{"delegationRefused":{"text":"x","round":"2"}}`,
 		`{"delegationRefused":{"text":"x","round":true}}`,
 		`{"delegationRefused":{"text":"x","round":{}}}`,
 		`{"delegationRefused":{"text":"x","round":-1}}`,
-		`{"delegationRefused":{"text":"x","round":17}}`,
+		fmt.Sprintf(`{"delegationRefused":{"text":"x","round":%d}}`, DelegateRoundsReadCeiling+1),
 		`{"delegationRefused":{"text":"x","round":1000000}}`,
 		`{"delegationRefused":{"text":"","round":2}}`,
 	} {
@@ -975,7 +1010,7 @@ func TestDelegationRefusalRoundRoundTripsAndIsStrict(t *testing.T) {
 		{Text: "", Round: 2},
 		{Text: strings.Repeat("a", ChildResultTextCap+1), Round: 2},
 		{Text: "x", Round: -1},
-		{Text: "x", Round: DelegateRoundsCeiling + 1},
+		{Text: "x", Round: DelegateRoundsReadCeiling + 1},
 	} {
 		if _, err := DelegationRefusalPart(r); err == nil {
 			t.Errorf("a refusal with %d bytes of text, round %d, was built", len(r.Text), r.Round)
@@ -995,7 +1030,7 @@ func TestChildResultCarriesItsRound(t *testing.T) {
 	if strings.Contains(string(one.Data), "round") {
 		t.Fatalf("a round-one end carries the round field: %s", one.Data)
 	}
-	for _, round := range []int{2, DelegateRoundsCeiling} {
+	for _, round := range []int{2, DelegateRoundsReadCeiling} {
 		in := ChildResult{ChildTaskID: "task-7", Entry: 1, State: StateCompleted, Round: round}
 		part, err := ChildResultPart(in)
 		if err != nil {
@@ -1005,7 +1040,7 @@ func TestChildResultCarriesItsRound(t *testing.T) {
 			t.Fatalf("ChildResultOf = %+v, %v; want %+v", got, ok, in)
 		}
 	}
-	for _, round := range []int{-1, DelegateRoundsCeiling + 1} {
+	for _, round := range []int{-1, DelegateRoundsReadCeiling + 1} {
 		c := ChildResult{ChildTaskID: "task-7", Entry: 1, State: StateCompleted, Round: round}
 		if _, err := ChildResultPart(c); err == nil {
 			t.Errorf("round %d built", round)
@@ -1035,15 +1070,17 @@ func TestDelegateTargetsCarryTheRounds(t *testing.T) {
 	if r := (DelegateTargets{}).Rounds(); r != 1 {
 		t.Fatalf("absent rounds = %d, want 1", r)
 	}
-	part, err := DelegateTargetsPart(DelegateTargets{Targets: []DelegateTarget{{Name: "platform"}}, RoundsMax: 3})
-	if err != nil {
-		t.Fatal(err)
+	for _, rounds := range []int{3, DelegateRoundsReadCeiling} {
+		part, err := DelegateTargetsPart(DelegateTargets{Targets: []DelegateTarget{{Name: "platform"}}, RoundsMax: rounds})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok, err := DelegateTargetsOf([]Part{part})
+		if err != nil || !ok || got.RoundsMax != rounds || got.Rounds() != rounds {
+			t.Fatalf("got %+v ok=%v err=%v", got, ok, err)
+		}
 	}
-	got, ok, err := DelegateTargetsOf([]Part{part})
-	if err != nil || !ok || got.RoundsMax != 3 || got.Rounds() != 3 {
-		t.Fatalf("got %+v ok=%v err=%v", got, ok, err)
-	}
-	for _, r := range []int{-1, DelegateRoundsCeiling + 1} {
+	for _, r := range []int{-1, DelegateRoundsReadCeiling + 1} {
 		if _, err := DelegateTargetsPart(DelegateTargets{Targets: []DelegateTarget{}, RoundsMax: r}); err == nil {
 			t.Errorf("rounds %d accepted", r)
 		}
@@ -1290,7 +1327,7 @@ func TestTheRepeatedKeyFoldMatchesTheDecoders(t *testing.T) {
 func TestTheLargestValidDelegateBatchParses(t *testing.T) {
 	t.Parallel()
 	want := DelegateRequest{}
-	for i := range DelegateBatchMax {
+	for i := range DelegateBatchReadMax {
 		want.Tasks = append(want.Tasks, DelegateTask{Addressee: fmt.Sprintf("auditor-%d", i),
 			Text:       strings.Repeat("x", DelegateTextCap),
 			Parameters: map[string]string{"project": "p1", "location": "us-east1", "cluster": fmt.Sprintf("c%d", i)}})
@@ -1301,10 +1338,41 @@ func TestTheLargestValidDelegateBatchParses(t *testing.T) {
 	}
 	got, err := ParseDelegateRequest(data)
 	if err != nil {
-		t.Fatalf("a %d-byte batch of %d entries doesn't parse: %v", len(data), DelegateBatchMax, err)
+		t.Fatalf("a %d-byte batch of %d entries doesn't parse: %v", len(data), DelegateBatchReadMax, err)
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("the largest batch decoded to another value")
+	}
+}
+
+// The widest batch a reader takes, every entry at every cap in plain text that
+// JSON writes unescaped, encodes inside one bus message, NATS's default 1 MiB
+// max_payload: the arithmetic DelegateBatchReadMax is chosen by. Text that JSON
+// escapes (six bytes for <, > and & and most control bytes, two for ", \, \n,
+// \r and \t) can pass it in fewer entries; this pins the plain-text case only.
+func TestTheWidestPlainTextBatchAtItsCapsFitsOneBusMessage(t *testing.T) {
+	t.Parallel()
+	const busMessageMax = 1 << 20
+	params := map[string]string{}
+	for i := range TaskParametersMax {
+		params[fmt.Sprintf("p%02d_%s", i, strings.Repeat("n", 59))] = strings.Repeat("v", TaskParameterValueMaxLen)
+	}
+	if err := ValidateTaskParameters(params); err != nil {
+		t.Fatalf("the parameters at their caps are not valid: %v", err)
+	}
+	req := DelegateRequest{}
+	for range DelegateBatchReadMax {
+		req.Tasks = append(req.Tasks, DelegateTask{Addressee: strings.Repeat("a", 63), Text: strings.Repeat("x", DelegateTextCap), Parameters: params})
+	}
+	if err := ValidateDelegateRequest(req); err != nil {
+		t.Fatalf("the widest batch at its caps is not valid: %v", err)
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) >= busMessageMax {
+		t.Fatalf("the widest plain-text batch at its caps encodes to %d bytes, not under one bus message of %d", len(data), busMessageMax)
 	}
 }
 

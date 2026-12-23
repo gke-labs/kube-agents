@@ -185,11 +185,29 @@ type AgentScheduleDelivery struct {
 // +kubebuilder:validation:XValidation:rule="has(self.prompt) != has(self.script)",message="exactly one of spec.prompt and spec.script must be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.script) || (!has(self.skills) && !has(self.maxTurns))",message="spec.skills and spec.maxTurns apply to a model run; a script run takes neither"
 type AgentScheduleSpec struct {
-	// Schedule is a 5-field cron expression, read in UTC.
+	// Schedule is a 5-field cron expression, read in spec.timeZone (UTC
+	// when unset).
 	// +kubebuilder:validation:XValidation:rule="self.trim().split(' ').filter(f, f != '').size() == 5",message="schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week)"
 	// +kubebuilder:validation:MaxLength=128
 	// +required
 	Schedule string `json:"schedule"`
+
+	// TimeZone is the IANA time zone spec.schedule is read in, such as
+	// Europe/Paris, as CronJob's spec.timeZone takes; unset or UTC reads it
+	// in UTC, and Local is refused. Every local time the schedule matches
+	// fires once: a time a daylight-saving change repeats fires at its first
+	// occurrence, and a time a change skips fires as far past the gap as it
+	// was into it (02:30 on a day 02:00 becomes 03:00 fires at 03:30), as
+	// Hermes' scheduler did. A name the operator's time zone database
+	// doesn't hold reads Accepted=False UnknownTimeZone and never fires. A
+	// built-in schedule is read in UTC: one that names another zone, Local
+	// included, reads Accepted=False InvalidSchedule (UTC or an alias of it
+	// is accepted, and an unknown zone reads UnknownTimeZone).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$`
+	// +optional
+	TimeZone string `json:"timeZone,omitempty"`
 
 	// Suspend skips every run while true. A slot that passes while
 	// suspended is counted, not run later.
@@ -245,6 +263,16 @@ type AgentScheduleSpec struct {
 	// +listType=set
 	// +optional
 	Writes []AgentScheduleWriteFamily `json:"writes,omitempty"`
+
+	// Settings are the install's settings for the built-in's helper script,
+	// which the operator copies from the PlatformAgent (stallWatch from
+	// spec.harness.stallWatch, always set, empty when the PlatformAgent sets
+	// nothing). The gateway hands them to the run's script and every script
+	// child of the run as one file. Only a built-in schedule, one the
+	// PlatformAgent renders, may carry them: any other schedule that does is
+	// not accepted, and never runs.
+	// +optional
+	Settings *AgentScheduleSettings `json:"settings,omitempty"`
 
 	// Delivery is where each run's report goes. Omitted, it is the home
 	// channel (chat).
@@ -321,6 +349,11 @@ type AgentScheduleSkipCounts struct {
 	MissedWindow int64 `json:"missedWindow"`
 	// Suspended: the schedule was suspended.
 	Suspended int64 `json:"suspended"`
+	// IdleHeld: nobody had written to the install for long enough that the
+	// idle hold kept a built-in, migrated or chat-made schedule's slot from
+	// running (the CRON_IDLE_THROTTLE_DAYS and CRON_IDLE_HIBERNATE_DAYS stages).
+	// +optional
+	IdleHeld int64 `json:"idleHeld,omitempty"`
 	// GatewayUnavailable: the gateway did not accept the run within the
 	// starting deadline.
 	GatewayUnavailable int64 `json:"gatewayUnavailable"`
@@ -383,8 +416,10 @@ type AgentScheduleRun struct {
 	// deadline-exceeded, script-timeout or canceled-by-request, and never
 	// its detail; or no-stored-report, a completed run whose schedule stores
 	// its report that stored none; or no-cluster-in-scope, such a run on an
-	// install whose scope holds no cluster. Empty when the run succeeded, when the
-	// task gave no token the gateway knows, and on a Lost run.
+	// install whose scope holds no cluster; or scope-listing-unavailable,
+	// such a run whose cluster listing was unavailable. Empty when the run
+	// succeeded, when the task gave no token the gateway knows, and on a Lost
+	// run.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{1,64}$`
 	// +optional
 	Reason string `json:"reason,omitempty"`
@@ -406,6 +441,11 @@ type AgentScheduleStatus struct {
 	// spec.schedule that differs moves the next slot to the new schedule's.
 	// +optional
 	Schedule string `json:"schedule,omitempty"`
+	// TimeZone is the spec.timeZone NextScheduleTime was computed in, empty
+	// for UTC and its aliases. A spec.timeZone that differs moves the next
+	// slot to the new zone's.
+	// +optional
+	TimeZone string `json:"timeZone,omitempty"`
 	// PendingSlot is a claimed run not yet accepted by the gateway.
 	// +optional
 	PendingSlot *AgentSchedulePendingSlot `json:"pendingSlot,omitempty"`
@@ -457,6 +497,19 @@ type AgentScheduleStatus struct {
 	// gateway never posts it again.
 	// +optional
 	PostUnknown int64 `json:"postUnknown,omitempty"`
+	// DeliveryFailing is true from the run whose post failed for the second
+	// time with no post between (post_failed twice in a row, silent, local
+	// and post_unknown runs being no evidence either way) until a run's
+	// report is posted again. It outlives the runs RecentRuns keeps, so a
+	// streak that silent runs push out of the list still counts: the
+	// PlatformAgent's ChatDeliveryHealthy condition reads it.
+	// +optional
+	DeliveryFailing bool `json:"deliveryFailing,omitempty"`
+	// DeliveryFailingReason is the gateway's reason token on the newest
+	// failed post while DeliveryFailing holds.
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9_]{0,63}$`
+	// +optional
+	DeliveryFailingReason string `json:"deliveryFailingReason,omitempty"`
 	// RecentRuns are the last ten runs, newest first.
 	// +kubebuilder:validation:MaxItems=10
 	// +optional
@@ -499,4 +552,13 @@ type AgentScheduleList struct {
 
 func init() {
 	SchemeBuilder.Register(&AgentSchedule{}, &AgentScheduleList{})
+}
+
+// AgentScheduleSettings is a built-in schedule's helper settings, one section
+// per helper. Each section is the PlatformAgent's own field type, so its
+// limits are the PlatformAgent's.
+type AgentScheduleSettings struct {
+	// StallWatch is spec.harness.stallWatch, for the stall watch's script.
+	// +optional
+	StallWatch *StallWatchSpec `json:"stallWatch,omitempty"`
 }

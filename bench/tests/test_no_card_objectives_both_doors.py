@@ -22,8 +22,9 @@ import yaml
 from devops_bench.verification.runner import VerifierAgent
 from devops_bench.verification.spec import VerificationEntry
 
-from kube_agents_bench import transcript
+from kube_agents_bench import board_seed, stop_hook, transcript
 from kube_agents_bench.cases import load_case
+from kube_agents_bench.stop_hook import STOP_DIRECTIVE
 
 TASKS = Path(__file__).resolve().parent.parent / "tasks"
 
@@ -191,6 +192,116 @@ def test_every_rostered_case_that_grades_filing_a_card_is_platform_only() -> Non
     )
 
 
+def test_every_session_door_stop_case_is_session_only() -> None:
+    """A ``[bench:stop-after-first-card]`` case that opens with ``/session``
+    times its observation window from a stop sent through the session door.
+    Through the platform front door the stop lands about 200s in, after the
+    card has run, so every objective reads red (#10868). Such a case declares
+    ``requires_route: session``, and the platform-door nightly sets it aside."""
+    missing = []
+    for path in sorted(TASKS.glob("*/task.yaml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        # As the harness hands it on: the ask after a seed line, if any.
+        prompt = board_seed.without_directive(str(doc.get("prompt") or ""))
+        stop = stop_hook.parse(prompt)
+        if stop is None or STOP_DIRECTIVE not in prompt:
+            continue
+        opening = stop.prompt.strip().split(None, 1)
+        if opening and opening[0] == "/session" and doc.get("requires_route") != "session":
+            missing.append(path.parent.name)
+    assert not missing, (
+        f"session-door stop-after-first-card cases that don't declare requires_route: session: {missing}"
+    )
+
+
+def _grades_board_read(node: Any, negated: bool = False) -> bool:
+    """Whether a check subtree requires the front door's own read of the
+    Kanban board: a positive router-scope ``kanban_list`` (one not under
+    ``none``)."""
+    if isinstance(node, list):
+        return any(_grades_board_read(n, negated) for n in node)
+    if not isinstance(node, dict):
+        return False
+    kind = node.get("type")
+    if (
+        kind == "tool_called"
+        and not negated
+        and "kanban_list" in (node.get("tool_names") or [])
+        and node.get("scope", "router") == "router"
+    ):
+        return True
+    inner = negated or kind == "none"
+    return any(_grades_board_read(node.get(key), inner) for key in ("checks", "check"))
+
+
+def _objectives(case: str) -> list[Any]:
+    doc = yaml.safe_load((TASKS / case / "task.yaml").read_text(encoding="utf-8"))
+    return [e.get("check") for e in doc.get("verification_spec") or [] if e.get("role") == "objective"]
+
+
+def test_every_rostered_case_that_grades_a_board_read_is_platform_only() -> None:
+    """A case whose objective needs the front door's own ``kanban_list`` can't
+    pass on the session front door, which has no Kanban tools and whose
+    delegated children's calls aren't in its trace. So it declares
+    ``requires_route: platform`` until a case grades the same duty on the
+    session door (#8138)."""
+    missing = [
+        case
+        for case in _rostered()
+        if _grades_board_read(_objectives(case))
+        and yaml.safe_load((TASKS / case / "task.yaml").read_text(encoding="utf-8")).get("requires_route") != "platform"
+    ]
+    assert not missing, f"cases that grade a board read but don't declare requires_route: platform: {missing}"
+
+
+# The cases set aside on the session door for a board read. Four are on no
+# roster yet, so the guard above doesn't read them; this pin does.
+SET_ASIDE_FOR_BOARD_READS = {
+    *(
+        f"autoops-{name}"
+        for name in (
+            "controller-stall-triage",
+            "crashloop-config-triage",
+            "missing-service-triage",
+            "quiet-followup",
+            "warning-event-no-action-triage",
+            "warning-event-triage",
+            "warning-event-triage-open-pr",
+            "warning-event-triage-state-stamp",
+        )
+    ),
+    "chat-routing-board-read",
+    *(
+        f"gitops-drift-{name}"
+        for name in (
+            "ambiguous-manager-triage",
+            "backlog-digest",
+            "client-side-apply-triage",
+            "client-side-replicas-triage",
+            "deleted-policy-triage",
+            "load-bearing-change-triage",
+            "no-repository-triage",
+            "noise-filtered-triage",
+            "out-of-band-triage",
+            "own-release-digest",
+            "unmanaged-object-triage",
+        )
+    ),
+    "workload-image-pull-refused-node-identity",
+    "workload-image-pull-refused-pull-secret",
+}
+
+
+@pytest.mark.parametrize("case", sorted(SET_ASIDE_FOR_BOARD_READS))
+def test_each_case_set_aside_for_a_board_read_grades_one(case: str) -> None:
+    """Each case set aside for a board read declares the route and has an
+    objective the walker reads as one. That also keeps the guard above from
+    passing on a walker that flags nothing."""
+    doc = yaml.safe_load((TASKS / case / "task.yaml").read_text(encoding="utf-8"))
+    assert doc.get("requires_route") == "platform"
+    assert _grades_board_read(_objectives(case))
+
+
 # The cases #8138 sets aside on the session door until their twins land, as
 # its table lists them. A case may be platform-only for other reasons too
 # (its context is planted where only the platform pod reads it), so this is
@@ -221,6 +332,7 @@ SET_ASIDE_FOR_CARDS = {
     "tse-node-notready-pleg-probe",
     "upgrades-api-deprecation-clean-repo",
     "upgrades-api-deprecation-large-repo",
+    "upgrades-api-deprecation-unreadable-repo",
 }
 
 

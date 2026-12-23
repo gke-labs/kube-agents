@@ -36,6 +36,11 @@ func TestEachRefusedCommandNamesItsReason(t *testing.T) {
 			t.Errorf("reason %q is not in verbatimMatchReasons", got)
 		}
 	}
+	// An entry with an args pattern: the seal naming an audit outside it.
+	other := strings.Replace(auditSealCmd, "--audit compliance-audit", "--audit not-an-audit", 1)
+	if _, got := shippedVerbatim(t).matchReason(other); got != verbatimArgsPattern {
+		t.Errorf("matchReason(%q) = %q, want %q", other, got, verbatimArgsPattern)
+	}
 }
 
 // The log line about a call naming an allowlisted script carries only

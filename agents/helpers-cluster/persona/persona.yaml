@@ -18,3 +18,11 @@ parameters:
   - name: location
     description: The target cluster's zone or region.
     required: true
+  # Optional, and not part of the target: a script whose read of one cluster is
+  # split across tasks takes the namespace it starts from here (KA_PARAM_START_NAMESPACE).
+  # The gateway bounds the value by its generic parameter grammar; a script that
+  # takes it must check that it is a DNS-1123 label (the grammar admits values
+  # that aren't one).
+  - name: start_namespace
+    description: The namespace a split read of the target cluster starts from.
+    required: false

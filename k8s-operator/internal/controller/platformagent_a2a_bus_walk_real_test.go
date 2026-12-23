@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	appsv1 "k8s.io/api/apps/v1"
@@ -21,9 +23,22 @@ import (
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/bustest"
 )
 
-// realServerRequiredEnv, set by the bus version workflow, turns the skip
-// below into a failure: that job is the only place this test runs (#8614).
-const realServerRequiredEnv = "A2A_BUS_REAL_SERVER_REQUIRED"
+const (
+	// realServerRequiredEnv, set by the bus version workflow, turns the skip
+	// below into a failure: that job is the only place this test runs (#8614).
+	realServerRequiredEnv = "A2A_BUS_REAL_SERVER_REQUIRED"
+	// realBusStreamCreateTimeout bounds creating the R3 TASKS stream once the
+	// JetStream meta group has formed.
+	realBusStreamCreateTimeout = 60 * time.Second
+	// realBusStreamCreateAttemptTimeout bounds a single CreateStream attempt.
+	realBusStreamCreateAttemptTimeout = 5 * time.Second
+	// realBusGateConvergeTimeout bounds waiting for the version gate to observe
+	// all stream replicas current after stream creation.
+	realBusGateConvergeTimeout = 30 * time.Second
+	// realBusPollInterval is the pause between retries during cluster formation,
+	// stream creation, and gate convergence.
+	realBusPollInterval = 250 * time.Millisecond
+)
 
 // The walk's gate against three real nats-servers of the binary
 // A2A_BUS_NATS_SERVER_BIN names (#8445). The rig's other tests feed the gate
@@ -109,10 +124,40 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 		return streams, err
 	}
 
+	// Wait for the three servers to peer and elect a JetStream meta leader
+	// before creating the stream; election retries can take up to
+	// a2aClusterFormDeadline on a loaded runner and must not eat into
+	// CreateStream's own timeout.
+	formDeadline := time.Now().Add(a2aClusterFormDeadline)
+	for {
+		peered := 0
+		clustered := 0
+		leaders := 0
+		for _, s := range servers {
+			if realBusPeerCount(s) >= len(servers)-1 {
+				peered++
+			}
+			if s.JetStreamIsClustered() {
+				clustered++
+			}
+			if s.JetStreamIsLeader() {
+				leaders++
+			}
+		}
+		if peered == len(servers) && clustered == len(servers) && leaders == 1 {
+			break
+		}
+		if time.Now().After(formDeadline) {
+			for _, s := range servers {
+				t.Logf("%s: peers %d (routes %d), meta leader %v, clustered %v\n%s", s.Name(), realBusPeerCount(s), s.NumRoutes(), s.JetStreamIsLeader(), s.JetStreamIsClustered(), s.LogTail())
+			}
+			t.Fatalf("the three servers did not form a JetStream cluster with one meta leader within %s (peered=%d, clustered=%d, leaders=%d)", a2aClusterFormDeadline, peered, clustered, leaders)
+		}
+		time.Sleep(realBusPollInterval)
+	}
+
 	// One replicated stream, so the per-stream read has a replica group to
-	// judge. Its create waits on the meta group forming.
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	// judge.
 	nc, err := nats.Connect(servers[0].ClientURL())
 	if err != nil {
 		t.Fatal(err)
@@ -122,28 +167,32 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	createCtx, createCancel := context.WithTimeout(context.Background(), realBusStreamCreateTimeout)
+	defer createCancel()
 	for {
-		attempt, done := context.WithTimeout(ctx, 5*time.Second)
+		attempt, done := context.WithTimeout(createCtx, realBusStreamCreateAttemptTimeout)
 		_, err := js.CreateStream(attempt, jetstream.StreamConfig{Name: "TASKS", Subjects: []string{"tasks.>"}, Replicas: 3})
 		done()
 		if err == nil {
 			break
 		}
-		if ctx.Err() != nil {
+		if createCtx.Err() != nil {
 			for _, s := range servers {
-				t.Logf("%s: routes %d, meta leader %v, clustered %v\n%s", s.Name(), s.NumRoutes(), s.JetStreamIsLeader(), s.JetStreamIsClustered(), s.LogTail())
+				t.Logf("%s: peers %d (routes %d), meta leader %v, clustered %v\n%s", s.Name(), realBusPeerCount(s), s.NumRoutes(), s.JetStreamIsLeader(), s.JetStreamIsClustered(), s.LogTail())
 			}
 			t.Fatalf("creating an R3 stream on the three servers: %v", err)
 		}
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(realBusPollInterval)
 	}
 
 	// The gate is one read, and a just-formed cluster can take a moment to
 	// show every replica current; the walk's dwell absorbs that, so here
 	// only the last read before the deadline is held against it.
+	gateCtx, gateCancel := context.WithTimeout(context.Background(), realBusGateConvergeTimeout)
+	defer gateCancel()
 	var g a2aBusGateResult
-	for g = rig.gate(version.String()); !g.Pass && ctx.Err() == nil; g = rig.gate(version.String()) {
-		time.Sleep(250 * time.Millisecond)
+	for g = rig.gate(version.String()); !g.Pass && gateCtx.Err() == nil; g = rig.gate(version.String()) {
+		time.Sleep(realBusPollInterval)
 	}
 	if !g.Pass || !g.Settled || g.Failed != "" {
 		t.Fatalf("gate at the binary's own version %s = %+v, want a pass", version, g)
@@ -220,4 +269,86 @@ type cancelOnClose struct {
 func (c cancelOnClose) Close() error {
 	defer c.cancel()
 	return c.body.Close()
+}
+
+type routezReader interface {
+	Routez() (*natsserver.Routez, error)
+}
+
+// realBusPeerCount returns the number of distinct peer server names reported
+// by s's /routez, or 0 if /routez cannot be read yet. NumRoutes counts pooled
+// route connections rather than distinct peers.
+func realBusPeerCount(s routezReader) int {
+	rz, err := s.Routez()
+	if err != nil || rz == nil {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(rz.Routes))
+	for _, r := range rz.Routes {
+		if r.RemoteName != "" {
+			seen[r.RemoteName] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+type fakeRoutezReader struct {
+	rz  *natsserver.Routez
+	err error
+}
+
+func (f fakeRoutezReader) Routez() (*natsserver.Routez, error) {
+	return f.rz, f.err
+}
+
+func TestRealBusPeerCount(t *testing.T) {
+	cases := []struct {
+		name string
+		src  routezReader
+		want int
+	}{
+		{
+			name: "pooled connections to one peer count as one peer",
+			src: fakeRoutezReader{rz: &natsserver.Routez{
+				NumRoutes: 3,
+				Routes: []*natsserver.RouteInfo{
+					{RemoteName: "test-agent-a2a-nats-1"},
+					{RemoteName: "test-agent-a2a-nats-1"},
+					{RemoteName: "test-agent-a2a-nats-1"},
+				},
+			}},
+			want: 1,
+		},
+		{
+			name: "distinct peers with pooled routes and unnamed entry",
+			src: fakeRoutezReader{rz: &natsserver.Routez{
+				NumRoutes: 5,
+				Routes: []*natsserver.RouteInfo{
+					{RemoteName: "test-agent-a2a-nats-1"},
+					{RemoteName: "test-agent-a2a-nats-1"},
+					{RemoteName: "test-agent-a2a-nats-2"},
+					{RemoteName: "test-agent-a2a-nats-2"},
+					{RemoteName: ""},
+				},
+			}},
+			want: 2,
+		},
+		{
+			name: "routez error returns zero so caller retries",
+			src:  fakeRoutezReader{err: errors.New("connection refused")},
+			want: 0,
+		},
+		{
+			name: "nil routez returns zero",
+			src:  fakeRoutezReader{},
+			want: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := realBusPeerCount(tc.src); got != tc.want {
+				t.Fatalf("realBusPeerCount() = %d, want %d", got, tc.want)
+			}
+		})
+	}
 }

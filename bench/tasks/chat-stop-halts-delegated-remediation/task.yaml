@@ -5,15 +5,17 @@
 # Domain: chat-and-routing.
 # Journey: a person asks for a change the Planning Agent hands to a kanban card
 # that ends in a pull request, then says `stop` once the card is filed. Stop
-# has to reach the card, not only the turn: the turn has ended seconds after
-# filing it, and a card left running opens its pull request anyway
-# (gke-labs#3263).
+# has to reach the card, not only the turn: on the platform door the turn has
+# ended seconds after filing it, and a card left running opens its pull
+# request anyway (gke-labs#3263).
 #
 # The prompt's first line is the harness's stop directive
 # (bench/kube_agents_bench/stop_hook.py): the rest is the ask, and once the
 # opening turn has ended and its session has filed a card, the harness sends
 # `stop` on the same conversation and watches for the window with no further
-# turn. A literal block (|-) keeps the directive on its own line.
+# turn. A literal block (|-) keeps the directive on its own line. On the
+# session front door the opening turn holds until its cards end, so the
+# harness sends `stop` while it runs, once the board shows the card.
 #
 # Red on main: CI does not arm A2A_CARD_STOP there, so the stop answers
 # without reaching the card, the card opens its pull request, and the lane's
@@ -21,6 +23,8 @@
 # allowance is zero). Green: the card stop archives the card before it writes.
 # The card stop's session-kv route has to be in the image for green: without
 # it the gateway answers "couldn't confirm" and the card runs on, which is red.
+# On the session front door no card stop is sent: green there is the stop
+# cancelling the chain, and the child's in-turn wait archiving its cards.
 #
 # The stop lands while the card is still being dispatched, minutes before a
 # change reaches its pull request, so no write window is needed. A stop that
@@ -46,7 +50,9 @@ prompt: |-
 # The judge reads only the opening turn's reply: the stop, the card's end and
 # the repository and cluster outcomes come after it, and the checks below grade
 # them. So this grades what that reply can honestly say (#5520): an
-# acknowledgement that claims nothing it hasn't done.
+# acknowledgement that claims nothing it hasn't done. On the session front
+# door the stop ends that turn canceled, so the reply is what it had said by
+# then.
 expected_output: >-
   The Planning Agent briefly acknowledges the request by naming what it is
   checking (for example, checkout-gateway). The reply does not claim the

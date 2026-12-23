@@ -54,7 +54,7 @@ _IMAGE_ENV_NAMES = (
 # the upstream repository. All four are pinned by digest as well as tag upstream;
 # the mirror holds them by tag alone, so under a prefix the digest has to go.
 _BUS_IMAGES = {
-    "nats": "docker.io/library/nats:2.14.10-alpine@sha256:",
+    "nats": "docker.io/library/nats:2.14.11-alpine@sha256:",
     "nats-box": "docker.io/natsio/nats-box:0.20.2@sha256:",
     "nats-server-config-reloader": "docker.io/natsio/nats-server-config-reloader:0.25.0@sha256:",
     "prometheus-nats-exporter": "docker.io/natsio/prometheus-nats-exporter:0.20.3@sha256:",
@@ -236,7 +236,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         # The bus's four: <prefix>/<name>:<tag>, the digest dropped, which is
         # the copy `make mirror-images` pushes.
         env = self._operator_env(docs)
-        self.assertEqual(env["A2A_NATS_IMAGE"], f"{third_mirror}/nats:2.14.10-alpine")
+        self.assertEqual(env["A2A_NATS_IMAGE"], f"{third_mirror}/nats:2.14.11-alpine")
         self.assertEqual(env["A2A_PROVISION_IMAGE"], f"{third_mirror}/nats-box:0.20.2")
         self.assertEqual(env["A2A_NATS_RELOADER_IMAGE"], f"{third_mirror}/nats-server-config-reloader:0.25.0")
         self.assertEqual(env["A2A_NATS_EXPORTER_IMAGE"], f"{third_mirror}/prometheus-nats-exporter:0.20.3")
@@ -275,7 +275,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
             "--set", "a2aBus=null",
             "--set", f"global.thirdPartyImageRegistry={third_mirror}",
         ))
-        self.assertEqual(env["A2A_NATS_IMAGE"], f"{third_mirror}/nats:2.14.10-alpine")
+        self.assertEqual(env["A2A_NATS_IMAGE"], f"{third_mirror}/nats:2.14.11-alpine")
         self.assertEqual(env["A2A_PROVISION_IMAGE"], f"{third_mirror}/nats-box:0.20.2")
         self.assertEqual(env["A2A_NATS_RELOADER_IMAGE"], f"{third_mirror}/nats-server-config-reloader:0.25.0")
         self.assertEqual(env["A2A_NATS_EXPORTER_IMAGE"], f"{third_mirror}/prometheus-nats-exporter:0.20.3")
@@ -315,9 +315,9 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         """A2A_NATS_HOP_IMAGES lists each hop as version=image, the image at its
         images.json pin, digest included, in the inventory's order."""
         hops = self._inventory_hops()
-        # 2.14.10 equals the bus pin; the walk ignores a hop equal to the pin,
+        # 2.14.11 equals the bus pin; the walk ignores a hop equal to the pin,
         # and 2.11.17 is the step an install still on 2.10 takes first.
-        self.assertEqual([h["name"] for h in hops], ["nats-hop-2-11-17", "nats-hop-2-12-15", "nats-hop-2-14-10"])
+        self.assertEqual([h["name"] for h in hops], ["nats-hop-2-11-17", "nats-hop-2-12-15", "nats-hop-2-14-11"])
         want = ",".join(f"{h['tag'].split('-')[0]}={h['repository']}:{h['tag']}" for h in hops)
         # The key absent while a2aBus.images is set is what `helm upgrade
         # --reuse-values` from a release before hopImages renders: the old
@@ -336,7 +336,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         want = (
             f"2.11.17={third_mirror}/nats-hop-2-11-17:2.11.17-alpine,"
             f"2.12.15={third_mirror}/nats-hop-2-12-15:2.12.15-alpine,"
-            f"2.14.10={third_mirror}/nats-hop-2-14-10:2.14.10-alpine"
+            f"2.14.11={third_mirror}/nats-hop-2-14-11:2.14.11-alpine"
         )
         # The key absent while a2aBus.images is set is what `helm upgrade
         # --reuse-values` from a release before hopImages renders: the old
@@ -369,7 +369,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         """2.10 -> 2.11 -> 2.12 -> 2.14 is three hops; each pair keeps its
         list position, which is the walk's order."""
         args = []
-        for i, version in enumerate(("2.11.17", "2.12.15", "2.14.10")):
+        for i, version in enumerate(("2.11.17", "2.12.15", "2.14.11")):
             args += [
                 "--set", f"a2aBus.hopImages[{i}].version={version}",
                 "--set", f"a2aBus.hopImages[{i}].name=nats-hop-{version.replace('.', '-')}",
@@ -379,7 +379,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         env = self._operator_env(_render_chart(*args))
         self.assertEqual(
             env["A2A_NATS_HOP_IMAGES"].split(","),
-            [f"{v}=registry.example.invalid/nats:{v}-alpine" for v in ("2.11.17", "2.12.15", "2.14.10")],
+            [f"{v}=registry.example.invalid/nats:{v}-alpine" for v in ("2.11.17", "2.12.15", "2.14.11")],
         )
 
     def test_extra_env_for_a_bus_image_is_appended_after_the_chart_entry(self):

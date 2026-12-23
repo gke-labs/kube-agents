@@ -16,8 +16,8 @@ checked in the code and what was not. Nothing here is a proposal.
   #7278 turns them on and removes `kubectl` from the profile role on `/v1/exec`; it is not
   merged. [The proxy and its gate](#the-proxy-and-its-gate) has the facts of the proxy.
 - The task credential names the target as project, location and cluster, or as a project alone
-  (#6667). Both verifiers refuse another key and any other key set, and nothing mints a project
-  target yet. `kube-proxy` and the worker's loopback refuse one; the broker confines one to its
+  (#6667). Both verifiers refuse another key and any other key set, and only a built-in
+  schedule's own run on a project-shaped profile is minted one (#10275). `kube-proxy` and the worker's loopback refuse one; the broker confines one to its
   project (rows 5 to 8 of [`profile-reads-with-no-cluster.md`](profile-reads-with-no-cluster.md)).
 - The profile role reaches five routes: `/v1/exec`, the documentation relay, the audit-report
   store, the version-control verbs, and the Cloud API relay for six reads on the project of the
@@ -265,11 +265,10 @@ checked in the code and what was not. Nothing here is a proposal.
   that a `Tier` resource defines. A person who is not listed runs at `read`; the code fixes
   that. A person cannot be listed two times, and the list holds 200 entries at most. The list
   reaches the gateway as an environment value, so a change of it rolls the gateway.
-- The backends that can carry a member are Google Chat, Slack, Discord, and the Google and
-  Entra sign-in classes of the A2A door.
-- A Teams user, the A2A console's shared principal, the inject door and the shared-token class
-  of the A2A door cannot be listed. Each runs at `read`. The A2A console cannot tell its users
-  apart.
+- The backends that can carry a member are Google Chat, Slack, Teams, Discord, and the Google
+  and Entra sign-in classes of the A2A door.
+- The A2A console's shared principal, the inject door and the shared-token class of the A2A
+  door cannot be listed. Each runs at `read`. The A2A console cannot tell its users apart.
 - The install has two consoles. The A2A console is on each install. It uses the gateway's
   console door, reads the bus, and has no login; its gate is `pods/portforward`. The web
   console of the chart is off by default. It calls the Hermes API of the platform agent, with

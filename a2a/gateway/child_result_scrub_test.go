@@ -132,9 +132,13 @@ func TestAFragmentTheWindowsEdgeCutIsNeverRelayed(t *testing.T) {
 }
 
 func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
-	// The executor's Scrub is a superset of the gateway's ScrubInline, so a
-	// result the executor scrubbed is not changed again in transit: read over
-	// the shared fixture's answer-scope texts.
+	// The executors publish
+	// ScrubMarkerBracketRuns(ScrubKeySeparatorForms(Scrub(text, seen))), and
+	// the gateway's pass is the same three steps, so a result the executor
+	// scrubbed is not changed again in transit: read over the shared
+	// fixture's texts, and over a bracket-glued spelling the bracket step
+	// exists for. (A word right after a run the bracket step took is the
+	// known exception: the gateway masks it again, failing closed.)
 	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "conformance", "fixtures", "credential-shapes.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -150,8 +154,14 @@ func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := 0
+	fixture.Cases = append(fixture.Cases,
+		struct {
+			ID    string   `json:"id"`
+			Text  string   `json:"text"`
+			Scope []string `json:"scope"`
+		}{ID: "bracket-glued-pair", Text: "token=abc&session=[REDACTED]a1B2c3D4e5"})
 	for _, c := range fixture.Cases {
-		executor := answerscrub.Scrub(c.Text, nil)
+		executor := answerscrub.ScrubMarkerBracketRuns(answerscrub.ScrubKeySeparatorForms(answerscrub.Scrub(c.Text, nil)))
 		if out, scrubbed := childResultText(executor); scrubbed || out != executor {
 			t.Errorf("%s: the gateway changed an executor-scrubbed text:\n got %q\nwant %q", c.ID, out, executor)
 		}
@@ -159,6 +169,29 @@ func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
 	}
 	if n == 0 {
 		t.Fatal("no fixture cases read")
+	}
+}
+
+// TestTheGatewaysScrubReadsTheSeparatorFormsTheExecutorsDo: a child text
+// that skipped its executor's scrub and spells a credential pair with an
+// arrow straight after the key, or backticks before its colon, is masked by
+// the gateway's scrub, as the executors' second step masks it.
+func TestTheGatewaysScrubReadsTheSeparatorFormsTheExecutorsDo(t *testing.T) {
+	const value = "SYNTHq7mX2vR9tL4wN8zB"
+	for _, text := range []string{
+		"the token-> " + value + " end",
+		"the token`: " + value + " end",
+		"password=> " + value,
+		"the token→ " + value + " end",
+		"password⇒ " + value,
+		"the token``: " + value + " end",
+	} {
+		if got := gatewayScrub(text); strings.Contains(got, value) {
+			t.Errorf("%q: the gateway's scrub left the value: %q", text, got)
+		}
+		if out, scrubbed := childResultText(text); !scrubbed || strings.Contains(out, value) {
+			t.Errorf("%q: the child result route left the value (scrubbed %v): %q", text, scrubbed, out)
+		}
 	}
 }
 
@@ -221,9 +254,10 @@ func TestAWakePieceTheWindowCutEndsInTheTruncatedNote(t *testing.T) {
 }
 
 func TestTheGatewaysScrubIsIdempotent(t *testing.T) {
-	// A second pass changes nothing (#9807; #9847's seal over ScrubInline's
-	// fixed point leans on it): over the shared fixture's texts raw, and over
-	// the masked sealed record.
+	// A second pass of the gateway's scrub changes nothing over the shared
+	// fixture's texts raw and the masked sealed record (#9807). Not every
+	// text is a fixed point yet: answerscrub's contract test names the known
+	// exception (#9847).
 	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "conformance", "fixtures", "credential-shapes.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -242,8 +276,8 @@ func TestTheGatewaysScrubIsIdempotent(t *testing.T) {
 		texts[c.ID] = c.Text
 	}
 	for id, text := range texts {
-		once := answerscrub.ScrubInline(text)
-		if twice := answerscrub.ScrubInline(once); twice != once {
+		once := gatewayScrub(text)
+		if twice := gatewayScrub(once); twice != once {
 			t.Errorf("%s: a second pass changed the text:\n once %q\ntwice %q", id, once, twice)
 		}
 	}
@@ -382,7 +416,9 @@ func TestAPrimedChildsFailureReasonIsScrubbed(t *testing.T) {
 	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	reason := strings.Repeat("x", primerTurnEndCap-10) + " " + childTestToken
 	failed := &lib.Task{State: lib.StateFailed, FinalMessage: &lib.Message{Parts: []lib.Part{{Kind: "text", Text: reason}}}}
-	got := primerTurnEndWith(failed, func(s string) string { return g.scrubPrimerText(s, primerTurnEndCap, TaskRef{ID: "c"}) })
+	got := primerTurnEndWith(failed, func(s string) string {
+		return g.scrubPrimerText(s, primerTurnEndCap, TaskRef{ID: "c"}, lib.StateFailed)
+	})
 	if strings.Contains(got, "ghp_") {
 		t.Fatalf("failure reason = %q, want no token fragment", got)
 	}
@@ -448,5 +484,211 @@ func TestTheRehydrationPrimerReplaysAFailedChildsReasonScrubbed(t *testing.T) {
 	})
 	if strings.Contains(primer, childTestToken) || !strings.Contains(primer, answerscrub.Redacted) {
 		t.Fatalf("primer = %q, want the failed child's reason masked", primer)
+	}
+}
+
+// TestABracketGluedRunIsMaskedAtTheGateway: a token-shaped run glued onto a
+// marker's "]" in a text no executor scrubbed is masked at the gateway, as
+// the executors' own bracket step masks it.
+func TestABracketGluedRunIsMaskedAtTheGateway(t *testing.T) {
+	out, scrubbed := childResultText("token=v1.[REDACTED]a1B2c3D4e5")
+	if !scrubbed || strings.Contains(out, "a1B2c3D4e5") {
+		t.Fatalf("got %q, want the glued run masked", out)
+	}
+	if piece, changed := scrubWakePiece("token=v1.[REDACTED]a1B2c3D4e5"); !changed || strings.Contains(piece, "a1B2c3D4e5") {
+		t.Fatalf("wake piece %q, want the glued run masked", piece)
+	}
+}
+
+// TestAPrimedChildsLongAnswerKeepsItsTextAndItsCutMark: a clean answer longer
+// than the primer's cap is cut there, every byte before the cut kept, and the
+// cut marked with "…".
+func TestAPrimedChildsLongAnswerKeepsItsTextAndItsCutMark(t *testing.T) {
+	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	text := strings.Repeat("all pods are healthy. ", 2000)
+	got := g.scrubPrimerText(text, primerTaskResultCap, TaskRef{ID: "c"}, lib.StateCompleted)
+	if want := text[:primerTaskResultCap-len("…")] + "…"; got != want {
+		t.Fatalf("got %d bytes ending %q, want the first %d bytes and the mark", len(got), got[max(0, len(got)-20):], primerTaskResultCap-len("…"))
+	}
+}
+
+// TestAPrimedChildsLongAnswerKeepsItsCleanOpeningPastAMaskBeyondTheCap: a
+// mask the scrub makes past the primer's cap shortens the window, but takes
+// nothing from the clean opening before the cap: the primer keeps that
+// opening and its cut mark, never just the mark.
+func TestAPrimedChildsLongAnswerKeepsItsCleanOpeningPastAMaskBeyondTheCap(t *testing.T) {
+	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	opening := strings.Repeat("all pods are healthy. ", 200)[:4000]
+	var b strings.Builder
+	b.WriteString(opening)
+	for range 40 {
+		b.WriteString("token: " + childTestJWT + "\n")
+	}
+	for b.Len() < 20<<10 {
+		b.WriteString("checkout-gateway restarted once. ")
+	}
+	for _, c := range []struct {
+		name string
+		cap  int
+	}{{"result", primerTaskResultCap}, {"reason", primerTurnEndCap}} {
+		got := g.scrubPrimerText(b.String(), c.cap, TaskRef{ID: "c"}, lib.StateCompleted)
+		if want := opening[:c.cap-len("…")] + "…"; got != want {
+			t.Errorf("%s: got %d bytes %q..., want the first %d bytes of the opening and the mark", c.name, len(got), got[:min(len(got), 40)], c.cap-len("…"))
+		}
+	}
+}
+
+// windowEdgeHead lays out a window the scrub's edge cuts inside a credential:
+// a clean opening up to maskAt, a run the fake scrub masks (maskLen bytes,
+// before or past the cap), filler, then the head of a credential the
+// edge splits, which a real scrub could not read whole and so leaves as it
+// is. The head is long enough that the mask before the cap shifts its start
+// under the cap. inside puts a mask in the middle of the head. The head is
+// spelled HEAD so a test can find any byte of it.
+func windowEdgeHead(capBytes, maskAt, maskLen int, inside bool) (text string, scrub func(string) string) {
+	margin := childResultScrubMargin
+	head := strings.Repeat("HEAD", 3000)
+	if inside {
+		head = head[:2000] + "MASKME" + head[2000:]
+	}
+	run := "MASKME" + strings.Repeat("M", maskLen-len("MASKME"))
+	var b strings.Builder
+	b.WriteString(strings.Repeat("o", maskAt))
+	b.WriteString(run)
+	for b.Len() < capBytes+margin-len(head) {
+		b.WriteString("f")
+	}
+	b.WriteString(head)
+	text = b.String() + strings.Repeat("HEAD", 50) // the credential goes on past the window
+	scrub = func(s string) string {
+		s = strings.Replace(s, run, "[REDACTED]", 1)
+		return strings.ReplaceAll(s, "MASKME", "[REDACTED]")
+	}
+	return text, scrub
+}
+
+// TestASplitCredentialsHeadNeverComesInsideTheCap: the window's edge splits a
+// credential, whose head the scrub leaves as it is. A mask before the cap
+// shortens the text by more than the head is long, and the head must still
+// not reach the cap, with or without a mask inside the head. With a mask past
+// the cap the clean opening is kept whole.
+func TestASplitCredentialsHeadNeverComesInsideTheCap(t *testing.T) {
+	const capBytes = 2000
+	for _, c := range []struct {
+		name    string
+		maskAt  int
+		maskLen int
+		inside  bool
+	}{
+		{"mask before the cap", 100, 6000, false},
+		{"mask before the cap, a mask inside the head", 100, 6000, true},
+		{"mask past the cap", 2100, 4200, false},
+		{"mask past the cap, a mask inside the head", 2100, 4200, true},
+	} {
+		text, scrub := windowEdgeHead(capBytes, c.maskAt, c.maskLen, c.inside)
+		out, _, cut := scrubWindowWith(text, capBytes, scrub)
+		got := capWithNote(out, cut, capBytes, childResultCutNote)
+		if strings.Contains(got, "HEAD") {
+			t.Errorf("%s: a split credential's head reached the cap: ...%q", c.name, got[max(0, len(got)-60):])
+		}
+		if c.maskAt > capBytes && got != strings.Repeat("o", capBytes-len(childResultCutNote))+childResultCutNote {
+			t.Errorf("%s: got %d bytes, want the clean opening up to the cap and the note", c.name, len(got))
+		}
+	}
+}
+
+// TestASmallMaskBeforeTheCapKeepsTheTextAfterIt: when the scrub changes
+// something before the cap, the window still keeps all but its last margin
+// bytes, so the text after a small mask is kept up to near the cap, not cut
+// at the mask.
+func TestASmallMaskBeforeTheCapKeepsTheTextAfterIt(t *testing.T) {
+	const capBytes = 2000
+	text := strings.Repeat("o", 100) + "MASKMEMASKME" + strings.Repeat("k", capBytes+childResultScrubMargin)
+	scrub := func(s string) string { return strings.Replace(s, "MASKMEMASKME", "[REDACTED]", 1) }
+	out, _, cut := scrubWindowWith(text, capBytes, scrub)
+	got := capWithNote(out, cut, capBytes, childResultCutNote)
+	if kept := strings.Count(got, "k"); kept < capBytes-200 {
+		t.Fatalf("kept %d bytes of the text after the mask, want nearly all of it up to the cap (%d bytes)", kept, len(got))
+	}
+}
+
+// TestAWindowCutFanOutEntryNamesTheBatchsCut: an entry the scrub's window cut
+// ends in the batch's own cut note, for a result and for a question, even when
+// the scrub shortened it below its share.
+func TestAWindowCutFanOutEntryNamesTheBatchsCut(t *testing.T) {
+	text := "-----BEGIN RSA PRIVATE KEY-----\n" + strings.Repeat("A", 64<<10)
+	for _, question := range []bool{false, true} {
+		out, _, cut := scrubWindow(text, batchShare(2))
+		if !cut {
+			t.Fatal("the window did not cut the text")
+		}
+		got := cutBatchText(out, 2, question, cut)
+		note := fmt.Sprintf(wakeBatchCutNote, 2)
+		if question {
+			note = fmt.Sprintf(wakeBatchQuestionCutNote, 2)
+		}
+		if !strings.HasSuffix(got, note) || strings.Contains(got, wakeTruncatedNote) {
+			t.Fatalf("question=%v: entry = %q, want it to end in the batch's note", question, got)
+		}
+	}
+}
+
+// TestTheScrubWarningNamesTheSameFieldsOnEveryRoute: the Warn names the child,
+// its profile, the parent, the state and the route, whichever route logs it.
+func TestTheScrubWarningNamesTheSameFieldsOnEveryRoute(t *testing.T) {
+	for _, path := range metricsScrubPaths {
+		var buf lockedBuffer
+		g := &Gateway{log: slog.New(slog.NewTextHandler(&buf, nil))}
+		g.noteChildScrubbed(path, TaskRef{ID: "kid", Addressee: "cluster"}, "mom", lib.StateCompleted)
+		line := buf.String()
+		for _, want := range []string{"child=kid", "profile=cluster", "parent=mom", "state=completed", "path=" + path} {
+			if !strings.Contains(line, want) {
+				t.Errorf("%s: warning %q lacks %q", path, line, want)
+			}
+		}
+	}
+}
+
+// TestALongJWTTheCapSplitsIsMaskedOnEveryRoute: a JWT whose first parts run
+// for kilobytes past a small cap is read whole by the window, so no head of it
+// survives the primer's caps or a full fan-out's share.
+func TestALongJWTTheCapSplitsIsMaskedOnEveryRoute(t *testing.T) {
+	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	token := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9." + strings.Repeat("mHJ10bJLom4u", 500) + "." + strings.Repeat("Sg", 171)
+	text := "failed: " + token
+	for _, limit := range []int{primerTurnEndCap, primerTaskResultCap} {
+		if got := g.scrubPrimerText(text, limit, TaskRef{ID: "c"}, lib.StateFailed); strings.Contains(got, "eyJhbGci") || strings.Contains(got, "mHJ10bJL") {
+			t.Errorf("primer cap %d: a JWT head survived: %q", limit, got[:min(len(got), 80)])
+		}
+	}
+	out, _, cut := scrubWindow(text, batchShare(lib.DelegateBatchMax))
+	if got := cutBatchText(out, lib.DelegateBatchMax, false, cut); strings.Contains(got, "eyJhbGci") || strings.Contains(got, "mHJ10bJL") {
+		t.Errorf("fan-out share: a JWT head survived: %q", got[:min(len(got), 80)])
+	}
+}
+
+// TestAFanOutEntryReadsTheWakesWindowForALongJWT: a JWT whose payload runs
+// past a fan-out entry's share by more than the margin is read whole by the
+// window a single child's wake reads, so no head of it reaches the wake.
+func TestAFanOutEntryReadsTheWakesWindowForALongJWT(t *testing.T) {
+	t.Parallel()
+	r, spawn := startBatchRig(t, 2)
+	f := fanOut(t, r, spawn, "discord:g1/t-fanout-long-jwt", platformTask("one"), platformTask("two"))
+	token := "eyJhbGciOiJSUzI1NiJ9." + strings.Repeat("Qk9EWWJvZHk", 30*1024/11) + ".SIGNATUREsignature0123"
+	completeTask(t, r.execFor(t, f.envs[0], targetPlatform), "failed: "+token)
+	completeTask(t, r.execFor(t, f.envs[1], targetPlatform), "all green")
+	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
+	got := envText(t, r.awaitTask(t, spawn.calls()[1].Session))
+	if strings.Contains(got, "eyJhbGci") || strings.Contains(got, "Qk9EWWJv") {
+		t.Fatalf("a JWT head reached the fan-out wake: %q", got[:min(len(got), 400)])
+	}
+}
+
+// TestAWakeScrubsTheChildsEarlierTurns: an earlier turn's answer a wake
+// carries is scrubbed and counted like the result.
+func TestAWakeScrubsTheChildsEarlierTurns(t *testing.T) {
+	result, _, turns, scrubbed := wakeChildTexts(lib.StateCompleted, "done", "", []string{"first answer: " + childTestToken})
+	if !scrubbed || strings.Contains(turns[0], childTestToken) || !strings.Contains(turns[0], answerscrub.Redacted) || result != "done" {
+		t.Fatalf("turns = %q scrubbed = %v, want the earlier turn masked and counted", turns, scrubbed)
 	}
 }

@@ -7,11 +7,15 @@ name = "kube-agents-bench"
 version = "0.1.0"
 description = "devops-bench agent harness for the kube-agents platform agent"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
     # No PyPI release yet -- pin a kubernetes-sigs/devops-bench git SHA.
-    # Bump the SHA deliberately; the eval harness contract is the pin.
+    # Bump the SHA deliberately, and run `uvx uv@<newest> lock` in the same
+    # change: uv.lock pins this commit and everything under it. The lock holds
+    # click below 8.4.0, because deepeval, which devops-bench requires, caps it
+    # there. The hold lifts when deepeval raises that cap, at the next
+    # `uv lock --upgrade`.
     # Carries #48 (agent entry-point discovery) and #49 (BENCH_TF_ROOT), which
     # this harness requires, plus #47's deterministic verification -- the
     # `resource_property` verifier the upstream tasks score with.
@@ -91,12 +95,15 @@ sandbox_tree_matches_image = "kube_agents_bench.verifiers:SandboxTreeMatchesImag
 schedule_report_not_posted = "kube_agents_bench.shadow_run:ScheduleReportNotPostedVerifier"
 shadow_report_leaks_none = "kube_agents_bench.shadow_run:ShadowReportLeaksNoneVerifier"
 shadow_report_stored = "kube_agents_bench.shadow_run:ShadowReportStoredVerifier"
+stall_watch_canary_run = "kube_agents_bench.helper_run:StallWatchCanaryRunVerifier"
+stall_watch_episode_raised = "kube_agents_bench.helper_run:StallWatchEpisodeRaisedVerifier"
 triage_starts = "kube_agents_bench.triage_starts:TriageStartsVerifier"
 worker_commands = "kube_agents_bench.verifiers:WorkerCommandsVerifier"
 worker_budget = "kube_agents_bench.verifiers:WorkerBudgetVerifier"
 tool_called = "kube_agents_bench.verifiers:ToolCalledVerifier"
 workload_incident_folded = "kube_agents_bench.incidents:WorkloadIncidentFoldedVerifier"
 planted_pull_cited = "kube_agents_bench.planted_pull:PlantedPullCitedVerifier"
+planted_age = "kube_agents_bench.planted_age:PlantedAgeVerifier"
 post_merge_outcome = "kube_agents_bench.post_merge:PostMergeOutcomeVerifier"
 
 # Required for the git-URL dependency pin above.
@@ -114,15 +121,22 @@ dev = [
     # imported. The roster-collision sweep in tests/test_verifiers.py and the
     # fleet catalog-drift sweep in tests/test_fleet_verifier.py both read every
     # task spec directly, so the parser rides with the test runner.
-    # `make test-bench-deps` installs the same thing for CI, which does not
-    # use this group; keep the two in step.
+    # `make test-bench-deps` installs the same thing for the CI test run, which
+    # does not use this group; keep the two in step.
     "pyyaml>=6.0",
     "uvicorn>=0.35,<1",
 ]
 
-# Pin the index explicitly so a machine-wide default (a corporate mirror, an
-# internal proxy) cannot leak into resolution -- `uv sync` on any machine
-# resolves against public PyPI regardless of host-level uv configuration.
+# `uv lock` skips a release that has no sdist and no wheel for Linux x86_64, where Prow runs.
+# It also skips a release with no sdist whose wheels are all for a Python below the
+# requires-python floor. The floor equals .python-version; tests/test_uv_lock.py says what holds it.
+[tool.uv]
+required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+# Pin the index explicitly, so that resolution uses public PyPI and not a
+# machine-wide default (a corporate mirror, an internal proxy). Some uv settings
+# outside this file can still replace or outrank it, and tests/test_uv_lock.py
+# fails a lock that records another index.
 [[tool.uv.index]]
 name = "pypi"
 url = "https://pypi.org/simple"

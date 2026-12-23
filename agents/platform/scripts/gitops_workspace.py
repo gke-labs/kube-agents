@@ -179,6 +179,7 @@ LOGGER = logging.getLogger(__name__)
 #: `platformagent_controller.go`'s repository reconcile — can put another one
 #: there.
 GITHUB_REPO_TYPE = "github"
+AZURE_DEVOPS_REPO_TYPE = "azure-devops"
 
 #: The `type` of a self-managed Gitea forge's `managed_repos` entries.
 GITEA_REPO_TYPE = "gitea"
@@ -199,6 +200,7 @@ FORGE_PROPOSAL_NOUNS = {
     GITEA_REPO_TYPE: "pull request",
     "bitbucket": "pull request",
     "bitbucket-datacenter": "pull request",
+    "azure-devops": "pull request",
 }
 
 #: How a host-qualified name's `/` is spelt in its workspace directory name.
@@ -1420,6 +1422,13 @@ def _github_slugs(
     ]
 
 
+def _repo_segments_for_kind(ref: repo_ref.RepoRef, kind: str) -> tuple[str, ...]:
+    """Path segments for `ref`, collapsing `/_git/` for `azure-devops` entries."""
+    if kind == AZURE_DEVOPS_REPO_TYPE and ref.host and ref.host != repo_ref.AZURE_DEVOPS_CANONICAL_HOST:
+        return repo_ref.normalize_azure_devops_git_path(ref.segments)
+    return ref.segments
+
+
 def _repository_keys(entries: list[dict[str, str]], key: str) -> list[str]:
     """Every typed entry in `entries` as `type:host/path`, in order.
 
@@ -1461,8 +1470,9 @@ def _repository_keys(entries: list[dict[str, str]], key: str) -> list[str]:
                 item = "/".join(enterprise)
         else:
             ref = repo_ref.try_parse(url)
-            item = f"{ref.host}/{'/'.join(ref.segments)}" if ref and ref.host else None
-            if item and len(ref.segments) < MIN_REPOSITORY_DEPTH:
+            segments = _repo_segments_for_kind(ref, kind) if ref else ()
+            item = f"{ref.host}/{'/'.join(segments)}" if ref and ref.host else None
+            if item and len(segments) < MIN_REPOSITORY_DEPTH:
                 # A group, not a project: no forge's `parse` answers with fewer
                 # than two segments, so the key could never be asked for and
                 # every project under it would be refused with nothing pointing
@@ -1626,7 +1636,8 @@ def sendable_github_slugs(entries: list[dict[str, str]]) -> dict[str, str]:
             # manual split read it as `name` and did not find the collision.
             ref = repo_ref.try_parse(url)
             if ref is not None:
-                other.add("/".join(ref.segments).lower())
+                segments = _repo_segments_for_kind(ref, str(entry.get("type") or ""))
+                other.add("/".join(segments).lower())
     return {slug: url for slug, url in github.items() if slug not in other}
 
 
@@ -1684,7 +1695,8 @@ def _forge_repo_names(
                 key, url, kind,
             )
             continue
-        if len(ref.segments) < MIN_REPOSITORY_DEPTH:
+        segments = _repo_segments_for_kind(ref, str(kind or ""))
+        if len(segments) < MIN_REPOSITORY_DEPTH:
             # As `_repository_keys` skips it on the broker side: one segment
             # below the host is a group or namespace, and `host/group` would
             # read downstream as a bare GitHub `owner/name`.
@@ -1694,7 +1706,7 @@ def _forge_repo_names(
                 key, url,
             )
             continue
-        name = f"{ref.host}/{ref.path}"
+        name = f"{ref.host}/{'/'.join(segments)}"
         if name not in others:
             others.append(name)
     # A GitHub name stays bare when the lists name other forges, but only if
@@ -1743,9 +1755,11 @@ def proposal_noun(repo: str) -> str:
             entries = []
         for entry in entries:
             ref = repo_ref.try_parse(entry.get("url", ""))
-            if ref is not None and f"{ref.host}/{ref.path}".lower() == repo.lower():
-                kind = entry.get("type")
-                break
+            if ref is not None:
+                segments = _repo_segments_for_kind(ref, str(entry.get("type") or ""))
+                if f"{ref.host}/{'/'.join(segments)}".lower() == repo.lower():
+                    kind = entry.get("type")
+                    break
     return FORGE_PROPOSAL_NOUNS.get(kind or "", DEFAULT_PROPOSAL_NOUN)
 
 
@@ -1889,7 +1903,8 @@ def get_context_repo_specs() -> list[dict[str, str | None]]:
                     kind,
                 )
                 continue
-            if len(parsed.segments) < MIN_REPOSITORY_DEPTH:
+            segments = _repo_segments_for_kind(parsed, kind)
+            if len(segments) < MIN_REPOSITORY_DEPTH:
                 LOGGER.warning(
                     "Skipping %s repository %r: it names a group or namespace, not a "
                     "repository; register each repository in it by its own URL.",
@@ -1897,7 +1912,7 @@ def get_context_repo_specs() -> list[dict[str, str | None]]:
                     url,
                 )
                 continue
-            name = f"{parsed.host}/{parsed.path}"
+            name = f"{parsed.host}/{'/'.join(segments)}"
 
         canon = _canonical_repo_id(name)
         if canon in seen:
@@ -1982,6 +1997,33 @@ def get_gitops_repo(managed: list[str] | None = None) -> str | None:
         GITOPS_REPO_KEY, wanted[0].get("url"), MANAGED_REPOS_KEY,
     )
     return None
+
+
+def report_publish_repository() -> str | None:
+    """The repository an install's report store key is made of; None for no_forge.
+
+    The broker's rule (credential_proxy.report_publish_repository_for): none
+    registered is no_forge, one is that one, several are the `gitops_repo`
+    key's repository when it names one of them, else no_forge. Raises
+    `RuntimeError` instead of answering no_forge when `managed_repos` holds a
+    value this image cannot use (`managed_repos_registered`), and when the
+    `gitops_repo` key cannot be read on an install with several, as the
+    broker's own read refuses then.
+    """
+    managed = get_managed_repos()
+    if not managed:
+        if managed_repos_registered():
+            raise RuntimeError(
+                "managed_repos in $GITOPS_STATE_CONFIGMAP holds a value this image cannot "
+                "use (it does not parse as a list of {type, url} entries, or names a forge "
+                "type this image does not serve), so the report store key is not known"
+            )
+        return None
+    if len(managed) == 1:
+        return managed[0]
+    if not gitops_repo_key_text():
+        return None
+    return get_gitops_repo(managed)
 
 
 def resolve_repo(workspace: str | Path | None = None) -> str:

@@ -25,6 +25,8 @@ import (
 // fleetAuditReferenceEdits applied.
 var fleetAuditVendored = map[string]string{
 	"references/findings-document.md": "../../../../agents/platform/skills/fleet-audit/references/findings-document.md",
+	// The onboarding stream's SOP (#5623): the parent's merge, ranking and document steps.
+	"references/onboarding-audit.md": "../../../../agents/platform/governance/onboarding_audit_sop.md",
 }
 
 // fleetAuditReferenceEdits is every way a vendored reference may differ from
@@ -36,8 +38,15 @@ var fleetAuditReferenceEdits = map[string][]tseSkillEdit{
 		{"collector stream ([finish.md](finish.md#step-3--finish))", "collector stream (one that takes a collector manifest)", 1},
 		{"(see [The clean run](clean-run.md#the-clean-run))", "(the platform skill's clean-run reference)", 1},
 		{"see the answers list under [Remediation pull requests](remediation.md#remediation-pull-requests).", "see the platform skill's remediation reference.", 1},
+		// The profile parent writes no part of the document but each finding's
+		// recommendation and remediation, through fill (#9572).
+		{"which says when to open this file.\n", "which says when to open this file.\n\n" + fleetAuditAssembledNote + "\n", 1},
 	},
 }
+
+// fleetAuditAssembledNote is the line the persona's copy of the findings
+// document reference adds: on the profile route, assemble writes the document.
+const fleetAuditAssembledNote = "`audit_report.py assemble` writes the document's scope, findings and `checks_run` from the children's records; you write only each finding's `recommendation` and `remediation`, through `fill`. The rules below say what those fields hold and what the scripts refuse, for when a refusal names one."
 
 // The persona loads and renders for core-agent, with its
 // one skill, no MCP server, and one optional parameter, dry_run, a name the
@@ -228,6 +237,32 @@ func TestTheFleetAuditPersonaBuildsItsDocumentByAssembleAndFill(t *testing.T) {
 		}
 	}
 	for _, part := range []string{"`assemble` once, `fill` once per finding it lists, then `finish --assembled`", "give its cluster to `assemble` all the same", "End the run only after `finish` succeeds (exit status 0)", "end with a reply that says the run stored no report and why"} {
+		if !strings.Contains(string(instructions), part) {
+			t.Errorf("the instructions don't say %q", part)
+		}
+	}
+}
+
+// A request that gives no cluster task's text (a direct submission, onboarding's
+// first inventory) still gets records: the persona has the parent end each
+// cluster task's text with the item route's record steps, and adds nothing when
+// the request gives that text (the canaries; the operator's
+// TestEveryFleetAuditCanaryGivesEachClusterTasksText), so a child never gets
+// two routes.
+func TestTheFleetAuditPersonaGivesChildrenTheRecordStepsOnlyWhenTheRequestDoesNot(t *testing.T) {
+	instructions, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "instructions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{
+		"If your task's request says what each cluster task's text is, send exactly that and add nothing.",
+		"Otherwise end each cluster task's text with its record steps",
+		"`python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit <audit id> --file /tmp/fleet-audit-record.json`",
+		"first `--scope`",
+		"then `--finding` once per problem",
+		"`--seal` as its only other flag",
+		"start your reply with the one line it prints",
+	} {
 		if !strings.Contains(string(instructions), part) {
 			t.Errorf("the instructions don't say %q", part)
 		}

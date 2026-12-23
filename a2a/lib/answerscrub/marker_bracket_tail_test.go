@@ -21,6 +21,7 @@ func TestScrubMarkerBracketRuns(t *testing.T) {
 		{"two markers", "a=[redacted]]quietpasture77, b=[redacted]]zz99aa88bb.", "a=[redacted], b=[redacted]."},
 		{"a run after the second marker only", "a=[redacted]] and token=[redacted]]quietpasture77", "a=[redacted]] and token=[redacted]"},
 		{"a marker after the bracket", "a=[redacted]][redacted]]quietpasture77", "a=[redacted]][redacted]"},
+		{"a chain of glued runs, in one round", "token=[redacted]]a1b2c3d4e5]f6g7h8i9j0", "token=[redacted]"},
 		{"nothing glued", "token=[redacted]]", "token=[redacted]]"},
 		{"a name that is no token", "host=[redacted]]us-central1", "host=[redacted]]us-central1"},
 		{"no bracket after the marker", "token=[redacted] quietpasture77", "token=[redacted] quietpasture77"},

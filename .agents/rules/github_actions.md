@@ -114,23 +114,21 @@ so a fork keeps the same path.
   `docker pull` of a Docker Hub image, names it as `mirror.gcr.io/<repository>` with the same tag
   and digest.
 - A tool that pulls a Docker Hub image on the runner's own daemon, under a name the workflow
-  doesn't set (kind's node image in `installer-matrix-test.yml`, #10112), runs after a step that
-  adds `https://mirror.gcr.io` to the daemon's `registry-mirrors` and restarts it. A mirror setup
-  that fails restores the daemon's config and warns rather than failing the job. The daemon falls
-  through to Docker Hub only when the mirror can't serve the manifest, not when it fails a layer,
-  so the tool's step is retried once with the mirror removed.
+  doesn't set (for example, kind's default node image; no workflow currently uses one), runs after
+  a step that adds `https://mirror.gcr.io` to the daemon's `registry-mirrors` and restarts it. A
+  mirror setup that fails restores the daemon's config and warns rather than failing the job. The
+  daemon falls through to Docker Hub only when the mirror can't serve the manifest, not when it
+  fails a layer, so the tool's step is retried once with the mirror removed.
 
 `tests/test_workflow_pins_and_fork_guards.py` checks the buildx steps, job containers, service
 images and `docker://` actions of every workflow against this rule, and that the config file holds
 the mirror.
 
 A floating tag resolves to the manifest the mirror last refreshed, which can trail Docker Hub by
-days; pin a digest where that matters. The kind node image the installer matrix starts isn't
-named on the mirror: kind pairs that image with its own release, so naming one would also pin the
-Kubernetes version the matrix tests, and that is a separate decision. The daemon's registry mirror
-(above) covers it instead. `scripts/mirror_images.sh`
-in `mirror-third-party-images.yml` is an exception to naming the image on the mirror: it reads each Docker Hub image from the mirror by
-digest, and from Docker Hub when the mirror does not serve that digest. Cloud Build has no
+days; pin a digest where that matters. `scripts/mirror_images.sh` in
+`mirror-third-party-images.yml` is an exception to naming the image on the mirror: it reads each
+Docker Hub image from the mirror by digest, and from Docker Hub when the mirror does not serve that
+digest. Cloud Build has no
 buildkitd mirror config: the smoke's `deploy/docker/cloudbuild-ci.yaml` passes each Dockerfile's
 Docker Hub base-image ARGs as `$_DOCKER_HUB_MIRROR/...` (#7033), checked by
 `tests/test_cloudbuild_ci_docker_hub_mirror.py`. The publish-side Cloud Build files and literal
@@ -179,17 +177,18 @@ A job behind a required check runs on the pool only from a roster: the merge que
 required check, so a pool that is down holds every merge behind such a job.
 `tests/test_merge_group_triggers.py` holds the roster and the exact `runs-on` of each job on it, the
 pool label in this repository and a GitHub-hosted label in a fork, which has no pool; every other
-job in a required-check workflow stays on a GitHub-hosted runner. The Python shards (`test-shard`
-in `python-tests.yml`) are the first on the roster.
+job in a required-check workflow stays on a GitHub-hosted runner. The roster holds the Python
+shards (`test-shard` in `python-tests.yml`) and the k8s-api-proxy tests (`test` in
+`k8sapiproxy-test.yml`).
 
 There is no switch: when the pool is down and does not come back soon, open a pull request that
-changes that one `runs-on` line to `ubuntu-24.04`. Its own run and its merge-queue run read the
-changed workflow, so both use the hosted runner, and a change to `.github/` alone does not wait
-for the smoke gate. The roster test accepts the hosted label, so nothing else changes. Three
+changes the `runs-on` line of each job on the roster to `ubuntu-24.04`. Its own run and its
+merge-queue run read the changed workflow, so both use the hosted runner, and a change to
+`.github/` alone does not wait for the smoke gate. The roster test accepts the hosted label, so nothing else changes. Three
 things do not follow by themselves: an entry already in the merge queue was built on the old
 workflow and waits for the pool, so remove it from the queue; an open pull request needs a new
 push to get a hosted run, because a re-run reads the old workflow; and a release line that
-requires the check needs the same edit. Change the line back when the pool is back. To take the
+requires the check needs the same edit. Change the lines back when the pool is back. To take the
 shards off the pool for good, also remove the job from the roster and set `PYTHON_TEST_CI_JOBS` in
 the `Makefile`, `RUNNER_CORES` in `tests/test_python_test_durations_refresh.py` and
 `SHARD_JOB_WORKERS` in `python-test-durations-refresh.yml` to the hosted runner's four cores.
@@ -197,12 +196,33 @@ the `Makefile`, `RUNNER_CORES` in `tests/test_python_test_durations_refresh.py` 
 A job goes onto the roster only after a copy of it ran on the pool for pull requests as a check
 that is not required: the same steps, no required context, and a watch entry in the flaky-check
 sweep, so that the pool's size is set from measured load and the tests that fail or skip only on
-the pool are found first. To take any other job off the pool, set its `runs-on` back to
-`ubuntu-latest`; nothing else names the pool.
+the pool are found first. `go-tests-pool.yml` holds such copies of the operator and A2A test jobs,
+and `tests/test_go_tests_pool_copy.py` holds each copy to its hosted job: a change to one of those
+two jobs goes into its copy in the same pull request. A copy turns the
+`setup-go` cache off, so it writes no cache that a required check restores. To remove a copy, delete
+its job and its row in that test; when the last one goes, delete the workflow, the test, its name in
+`WATCHED_WORKFLOWS` (`scripts/notify_flaky_check.py`) and in `_POOL_COPY_WORKFLOWS`
+(`tests/test_gosec_in_module_checks.py`).
+Other workflows hold copies of one hosted workflow each, with a test of their own in `tests/` and a
+header that names the differences from the hosted job: `bench-tests-pool.yml` (`bench-tests` of
+`python-tests.yml`), `bus-nats-server-versions-pool.yml` (both jobs of
+`bus-nats-server-versions.yml`, with no `sudo` and no cache save) and `codeql-pool.yml` (the Go and
+Python legs of `codeql.yml`, with `upload: never` and no write scope, so code scanning keeps one
+analysis for each commit and language). To remove one of these, delete the workflow, its test and
+its name in `WATCHED_WORKFLOWS`.
+To take any other job on the roster off the pool for good, remove its entry from the roster and
+set its `runs-on` to a GitHub-hosted label. For a job that is not on the roster, set its `runs-on`
+back to `ubuntu-latest`; nothing else names the pool.
 
 A job on the roster can run on the pool or, in a fork or after a change back, on a hosted runner,
-and both write the same Actions cache keys. That is accepted for the shards: the entries hold pip
-wheels and Go modules, which do not depend on the runner image. A pull request's entry is scoped
+and both write the same Actions cache keys: the pool's image and `ubuntu-24.04` are the same OS
+release, which the `setup-go` key carries. That is accepted for the roster's jobs. Pip wheels and
+Go modules do not depend on the runner image. The Go build cache does, for the objects that
+`-race` builds with the C compiler, and Go keys each of those on the compiler's identity, so
+an entry from another compiler is a miss and not a wrong object. The one entry that needs more, the
+shards' Python toolcache (#10568), is written only from the pool, and its key carries the image's
+OS release and the month, so a hosted run never writes it and a new image or Python patch release
+gets an entry of its own. A pull request's entry is scoped
 to that pull request. A push run on `main` writes its entries in the `main` scope from the pool, and
 every pull request restores them; those runs build merged code only.
 

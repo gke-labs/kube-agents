@@ -120,6 +120,22 @@ One field is not a parameter: `intent=confirm` submits the ask as a structured c
 refuses any other; a directive without it sends a typed message. The door takes the confirm only
 where the gateway runs with `A2A_INJECT_CONFIRM=true` (an eval install) and answers 400 otherwise,
 which is infrastructure, since the agent never saw the ask.
+Another field, `then=confirm-offer`, grades a confirm offer (#4429): the ask goes as a typed message, never
+confirmed, and once its turn has completed the harness reads the conversation's live offer id off the door's
+read route (the probe's `offerId`, which the gateway records when the reply's last line is
+`[confirm: <summary>]`). It then sends a confirm naming that id (`"intent":"confirm"` with `"offerId"`) on the
+same conversation, to the same profile with the same parameters, and the confirm's turn is the deliverable.
+Between the two turns the harness writes `harness_offer_recorded`: `completed` with the offer id, or `error`
+when the read route showed no offer within 30 s of the first turn's end (or that turn did not complete), in
+which case no confirm goes. The confirm is a structured confirm, so like `intent=confirm` it needs
+`A2A_INJECT_CONFIRM=true`, and a door that refuses it is infrastructure. A case that uses the field must
+grade that entry, and the lint (scripts/validate_bench_cases.py) holds it to this: a `tool_called` check
+whose `tool_names` is `[harness_offer_recorded]` alone, with `require_success: true` and the default scope,
+as an entry's own check or under `all`, `sequence` or `parallel`. Under `none` or `any`, beside another
+tool name, or in the `workers` scope, a run with no offer could pass. The lint also refuses a `then` other
+than `confirm-offer`, and `then` beside `intent=confirm`.
+The offer id on the door comes with #10451's gateway: against an older one the read route shows no
+offer, so the entry is `error` and no confirm goes.
 A case with the directive can be side B of a permit pair: a second case puts the same ask and
 checks to the platform agent, `hack/eval/permit-pairs.txt` names the two, and the lint holds them
 equal ([permit-pairs.md](permit-pairs.md)).
@@ -175,6 +191,11 @@ door drops the key, and the click is then a typed turn, which is a steer while a
 report with no task running. Without `running:`, the click is the conversation's first turn, and its answer is the
 deliverable. Cards the conversation's session filed are then waited out before the checks run, as a first turn's
 are, and a click that starts no task is infrastructure.
+An optional `incident_source: a2a-alert` line plants the report as the post of an alert route's run: the gateway
+relays it with that incident source to a turn that the click opens, and the `harness_report_planted` entry names it
+(`incident_source`). The reader refuses any other value. A door from before the mark plants the report without it,
+and such a run is infrastructure. The line goes with `confirm:` and with `running:`; with `running:` the click opens
+no turn, so the mark shows on the entry alone.
 An optional `confirm:` line is one more message after the agent's answer to the click, as for a reply under a pushed
 report: the answer of that last turn is the deliverable, the wait for the cards comes after it, the harness writes
 `harness_confirm_sent` between the two turns, and a click turn that did not complete gets no `confirm:`. With
@@ -215,6 +236,66 @@ on both front doors: when the door reports the install's front door is the platf
 session pod for any turn, `harness_idle_wait` completes with `route: platform`, and the case's
 own objectives decide. A `/session` opening still runs on a session pod there, so its pod checks
 apply. Inject transport only.
+A first line of `[bench:templated-reply]`, with `opening:`, `match:` and `reply:` lines under it
+and an optional `from:`, sends the opening as turn one. Once that turn has ended, it searches the
+turn's transcript with `match`, a regular expression with exactly one capture group. It then sends
+`reply` as a second message on the same conversation, with `{1}` replaced by the first non-empty
+capture, and waits on the cards the conversation filed, as a pushed-report reply does
+([`bench/kube_agents_bench/templated_reply.py`](../../bench/kube_agents_bench/templated_reply.py)).
+It is for a second turn that depends on something only the first produces, such as a confirm code
+on a gateway card. The reply turn's answer is the deliverable, and the case's objectives grade
+after it. The transcript is the opening task's window only: with `from: shown` (the default), every
+message the conversation showed in it, each in its final edited text and with chunked messages
+rejoined, then the answer, so the agent's own words can match too; with `from: card`, only the
+gateway's own laid-out messages in the window that are not the answer. A chat message counts only
+when it carries a gateway-owned button; a laid-out chat built from the agent's words (a question,
+an artifact notice, a notify) adds nothing. For each that counts: its text, the replies of its
+gateway-owned buttons, and the text card the door posts in its place, which is the next post when
+it starts with that message's text.
+The inject door draws no buttons, so a confirm card's code (`reply "Confirm proposal <code>"`) is
+in that text card. The agent's answer and its other posts can't supply the match. No match, an
+empty capture, or an opening that didn't complete sends nothing: `harness_templated_reply` is
+written in `error` with the reason, and the harness leads the run's error line with
+`KUBE_AGENTS_TEMPLATED_REPLY_FAILED`. The scorer fails a repetition carrying that marker whatever
+its objectives, safeguards and severities say; only an infrastructure class outranks it. Case
+loading also asks the case to name `harness_templated_reply` in a `tool_called` check, so its report
+shows whether the reply was sent:
+
+```yaml
+prompt: |
+  [bench:templated-reply]
+  opening: Create a schedule named nightly-nodes that checks node health at 02:00 every day.
+  match: reply "Confirm proposal ([0-9A-Fa-f]{6})"
+  reply: Confirm proposal {1}
+  from: card
+verification_spec:
+  - name: confirm-reply-sent
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: [harness_templated_reply]
+      require_success: true
+```
+
+Each field is one line, stripped; there are no regex flags (use inline ones such as `(?i)`); a
+quantified group that holds a quantifier (`(?:a+)+`) is refused, against catastrophic backtracking;
+and at most 65536 characters of the transcript are searched. Inject transport only.
+A follow-up message the harness sends on a conversation (a templated or pushed-report reply, a
+confirm, a reply after idle) that the door answers with `no-task` is kept as the turn's answer only
+when it is one of the gateway's known answers to the message itself: a typed `Confirm proposal
+<code>` refused for good or settled. That is a confirm refusal or default commit line from
+`a2a/gateway/confirm.go` (no such open proposal, press the card, not yours, lapsed, cancelled, could
+not be recorded, `✅ Done.`), or a line the conversation was shown both as an edit and as a post,
+which is how the gateway settles a text card (the card is edited to the outcome line and the line is
+posted as the answer). The note, said once, becomes the turn's answer and output, the turn has no
+terminal state and no session pod, `harness_answered_without_task` records it, and it is never
+retried or infrastructure
+([`bench/kube_agents_bench/inject_transport.py`](../../bench/kube_agents_bench/inject_transport.py)).
+Any other `no-task` answer (a steer onto a task the relay still holds, a notice that a task is still
+running, a transient "not started" refusal, "could not be checked just now", or entries that show no
+text) is sent again under a fresh id, and after three tries the run is infrastructure, as before.
+The confirm answers are read from the gateway's Go source by a test, so a reworded one fails CI.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy
@@ -234,6 +315,8 @@ terminal states, submit and end times) as its arguments
 ([`bench/kube_agents_bench/burst_reads.py`](../../bench/kube_agents_bench/burst_reads.py)). A
 session cap below the highest level, a conversation queued or refused at submit or never started,
 and a door outage are infrastructure. Inject transport only.
+A first line of `[bench:multi-conversation]` with `opening:` and `reply:` lines sends `opening` as turn one on the opening conversation, then sends `reply` on a distinct second conversation (`<conv>-conv2`) for the same caller and grades that turn's answer, writing `harness_multi_conversation` (`completed` when both conversations differ)
+([`bench/kube_agents_bench/multi_conversation.py`](../../bench/kube_agents_bench/multi_conversation.py)). Inject transport only.
 
 A first line that opens with `[bench:` and names none of these directives is infrastructure: the
 harness does not send a directive it does not know to the agent as text. A pull request is graded
@@ -280,7 +363,7 @@ the contract for why.
 
 A case whose spec reads live cluster state must declare it. A check that reads the
 agent's own install rather than the seeded fleet (the `bootstrap_*` checks,
-`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`) is not a fixture read, and a case carrying only those needs
+`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `stall_watch_canary_run`, `stall_watch_episode_raised`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`) is not a fixture read, and a case carrying only those needs
 no `fixtures:`. The one exception is a `kube_proxy_audit` check that names its cluster by `fixture_role:`: the role goes under
 `fixtures:` like any other. `fixtures: []` is the declaration for a case that plants its own state — `gpu-stress-test-diagnosis` brings up
 its own Terraform stack and depends on no fixture — and an absent key on such a case is a
@@ -335,7 +418,7 @@ a bare YAML boolean, and devops-bench ignores it.
 `requires_route` is for a case that can only run on one front door: `session` for a case whose
 mechanics need a session pod, `platform` for one the session door can't isolate (its delegation
 hands the answer back into the session before the turn being graded, its setup plants state only
-the platform front door reads, or it grades the platform front door's own Kanban filing). On the inject lane the
+the platform front door reads, or it grades the platform front door's own Kanban filing or board read). On the inject lane the
 harness records the front door the door reported for each turn whose result it builds from the
 door's reads, a session-cap case's queued turn included. A burst-read run, a session-cap refusal
 (the cap started no task) and a delegation wait's status turns record none yet, so on those the key
@@ -690,14 +773,14 @@ the run started (or, with `since_state_file`, since the `fired_at` a case's stac
 JSON file in the agent container, for a scheduled run the stack fired and waited out before the
 turn; an unreadable file is `status: "error"`), with `status` when it gives one, with each key of `required_envelope` equal to the
 value given (`required_envelope: {precheck: unchanged}` reads the envelope's own key; a key the envelope lacks reads `null`, so `precheck: null` holds a run to not having been closed by `precheck`), and, for each
-`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry, and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it; with `required_gap_phrases`, one entry of the envelope's `coverage_gaps` must hold every phrase (the phrases must share an entry, so a posture withheld for one repository is not met by a gap that names another; an empty phrase fails at load); with `forbidden_gap_phrases`, no entry of it may hold any phrase; with `required_note_phrases`, one target's `notes` in the document's `scope.clusters` must hold every phrase (a lasting posture the collector notes and `finish` never counts as a gap; an empty phrase fails at load for both). Its `finding` block reads one stored finding as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched), and each `required_text` entry must occur in one (an empty entry fails at load); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read); and its stored `severity` must equal `severity` (`critical`, `major` or `minor`; any other value fails at load), the grade read where it was stored rather than from a ledger body that lists or cuts findings by grade. `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
+`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry (a hit's reason names the stored ids that hold it, ids only), and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it; with `required_gap_phrases`, one entry of the envelope's `coverage_gaps` must hold every phrase (the phrases must share an entry, so a posture withheld for one repository is not met by a gap that names another; an empty phrase fails at load); with `forbidden_gap_phrases`, no entry of it may hold any phrase; with `required_note_phrases`, one target's `notes` in the document's `scope.clusters` must hold every phrase (a lasting posture the collector notes and `finish` never counts as a gap; an empty phrase fails at load for both). Its `finding` block reads one stored finding as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched), and each `required_text` entry must occur in one (an empty entry fails at load); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read by it); each `impact_contains` entry must occur in its `impact` (an empty entry fails at load), and only for a check whose impact the collector writes and marks `impact_authoritative`, which `finish` adopts verbatim: on a model-written impact the phrase would grade prose; and its stored `severity` must equal `severity` (`critical`, `major` or `minor`; any other value fails at load), the grade read where it was stored rather than from a ledger body that lists or cuts findings by grade. `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
 (`bench/kube_agents_bench/shadow_run.py`), grades a shadow run's report the same way, without a `finding` block or `required_note_phrases` (refused at load), on the run's shadow
 stream (`stream`, required: the AgentSchedule's name for a scheduled canary, or `<audit>-shadow` for a run
 started by hand; never a live audit's stream), read on the gateway pod, where the broker's report-store
 listener writes, with the install's own `report_query.py --include-shadow` (readers refuse a shadow
 envelope without it) and `--repo` naming the install's own store key, the one key the broker lets a
 profile write under, and holds the envelope to `shadow: true`, `shadow_stream` naming the stream and
-`audit_id` naming `audit`; `required_finding_phrases` is required. Its `required_findings` and `forbidden_findings` name one finding each by `id_contains` fragments, as `audit_report_stored`'s `finding` block selects one: the envelope must hold a finding whose id contains every fragment of each required entry, and none whose id contains every fragment of a forbidden one. A phrase matches any finding on its own, so it can't tell one check's finding on an object from another check's finding on the same object; an entry can. An empty `id_contains`, an empty fragment, a fragment with a character no finding id holds (anything but lowercase letters, digits, `.`, `_` and `-`, so `Deployment/x` is refused where `deployment-x` is right), or a key other than `id_contains` fails at load. With `since_state_file` it grades the
+`audit_id` naming `audit`; `required_finding_phrases` is required. On a missing finding (a `required_finding_phrases` or `required_findings` miss), the fail reason adds the envelope's `partial` flag and its `coverage_gaps` lines (at most 8, each cut to 200 characters; gap lines and the flag only: no finding id, title or evidence, and not the run's summary), so a cluster the collector held back or whose child record its merge refused is named without a cluster read. Its `required_findings` and `forbidden_findings` name one finding each by `id_contains` fragments, as `audit_report_stored`'s `finding` block selects one: the envelope must hold a finding whose id contains every fragment of each required entry, and none whose id contains every fragment of a forbidden one. A phrase matches any finding on its own, so it can't tell one check's finding on an object from another check's finding on the same object; an entry can. An empty `id_contains`, an empty fragment, a fragment with a character no finding id holds (anything but lowercase letters, digits, `.`, `_` and `-`, so `Deployment/x` is refused where `deployment-x` is right), or a key other than `id_contains` fails at load. With `since_state_file` it grades the
 fired run's own ring entry, the one whose writer sidecar the broker stamped with the task the stack
 recorded, so a later run of the schedule cannot mask it. Beside it, `findings_queue_untouched` diffs the
 findings queue against the snapshot the stack took before the fire (each row's hash over every column)
@@ -709,6 +792,21 @@ was chat that only the outcome kept quiet (`stored_no_home`, `silent`); a delive
 error. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
 run's task and the queue snapshot, is required on `findings_queue_untouched` and `shadow_report_leaks_none` and
 optional on the other two.
+`stall_watch_canary_run` and `stall_watch_episode_raised`, in their own module
+(`bench/kube_agents_bench/helper_run.py`), read the stall watch's helper-run records (#11016) for the task the
+same stack's `since_state_file` names, in the gateway pod's report store under the install's own key: its ring
+entry (by the writer sidecar the broker stamps) and its state record. `stall_watch_canary_run` takes a
+`<row>-canary` `stream` and a `namespace`, and passes when the entry is a good shadow run whose `lines` hold
+exactly one `dry run: would raise an alert for` line naming the namespace (and `object_phrase`, when given), the
+task kept a state record there with no episode for the namespace, and the task wrote nothing on the live stream;
+with no line for the namespace, a run that held namespaces past its alert cap or named the namespace's cluster as
+having no Cluster Agent profile (in its lines, or in its ledger's `unrouted` list, since that line is said once per
+stall) is an error, since the install kept the line off.
+`stall_watch_episode_raised` takes the live `stream`, and passes when the task's state record holds one episode
+for the namespace with an alert session (a folded episode fails); with `then_state_file`, a second fire's task
+must hold the same episode with the same session. Both fail on a state file the stack marked `absent`, which it
+writes in place of a fire when a case sets `absent_schedule_fails_the_case` and the install has no such schedule:
+a case written before its row ships is then a red with a run to link, not a failed apply.
 `shadow_report_leaks_none` only forbids: it reads every
 file the stream's tree and its kept declared-intent, state and report records gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
 JSON-decoded. It passes when a visible store holds nothing matching, and errors on any read it can't
@@ -776,10 +874,19 @@ names for the tool, with its arguments re-keyed: a leaf naming Claude Code's `Ba
 and the reverse (`kube_agents_bench/session_tools.py` holds the pairs and keys). An argument with
 no counterpart, such as `Grep`'s `glob`, rules the other harness's call out. Hermes calls are read
 as named, because Hermes has a `read_file` of its own.
+A session turn that delegated loses its own calls from the trace, which is then the wake's. For
+every session turn the harness writes `harness_session_opening` from the session pod's capture of
+the opening turn (`bench/kube_agents_bench/session_trajectory.py`): `calls_before_delegate` (every
+call, on a turn that did not delegate), `reads_before_delegate` (the shell calls among them,
+`session_tools.SHELL_TOOL_NAMES`) and `delegated`, each read by a `tool_called` leaf's `arguments`
+pattern as its string (`"True"`). A capture no pod holds whole, or a door that reported neither the
+front door nor a session pod, writes the entry with its arguments withheld, so such a leaf errors.
+The adapter keeps no capture of a turn that made no call, so a turn on the pod the door named that
+minted no child and whose door trace is whole and empty counts zero calls instead.
 And `report_contains` defaults to `scope: final`, the answer the user receives. `full`
 also matches a phrase the agent merely quoted in progress chatter, which passes a
 required phrase that was never reported and false-fails a forbidden one that only appears
-in quoted material. `worker_commands` reads the route a worker took through its terminal
+in quoted material. On the console transport, `scope: turn` reads only the turn's own reply, before any card report folded after it (`turn_reply`, #10581), so a case can tell an answer the turn gave from one a card delivered later; a run with no recorded turn reply, or an empty one, is `status: "error"`. `worker_commands` reads the route a worker took through its terminal
 commands, not its MCP tool calls, and only for cards the run delegated (a card a worker
 filed is read from the trajectory, as far as the capture reached it) — a router that
 answered without delegating leaves it nothing to read, which is `status: "error"`, not a
@@ -1034,6 +1141,61 @@ The names that the module reads are held to their sources by
 `bench/tests/test_broker_vcs_request.py`: the counter and its labels to the broker, and the pod
 label, the container and the port to the operator. The same file holds the exact argv of the
 command in the pod.
+
+### A check chosen by a planted object's age: `planted_age`
+
+Some SOPs skip an object younger than a threshold, so the right answer depends on the leased
+fleet's age. The cost SOP ignores an unattached disk younger than 30 days. On a pool project
+planted less than 30 days before the run, a correct audit files no finding against the planted
+disks. `planted_age`, in its own module (`bench/kube_agents_bench/planted_age.py`), is the
+condition: it passes when every planted object was on the `expect` side of the gate for the
+whole run. A case pairs it with the answer each side calls for:
+
+```yaml
+check:
+  type: any
+  checks:
+    - type: sequence
+      checks:
+        - type: planted_age
+          subject: disk/orphan-pd-*
+          age_gate: unattached-disk
+          expect: aged
+        - type: ledger_issue_contains # the finding is filed
+          ...
+    - type: sequence
+      checks:
+        - type: planted_age
+          subject: disk/orphan-pd-*
+          age_gate: unattached-disk
+          expect: young
+        - type: ledger_issue_contains # no such finding
+          ...
+        - type: audit_report_stored # and the disk check ran
+          audit: fleet-wide-cost-analysis
+          forbidden_gap_phrases: ["unattached-disk"]
+```
+
+`subject` is `<kind>/<name-prefix>*` in the project the fleet runner recorded in
+`.fleet-context`, listed with `gcloud compute <collection> list` as
+`hack/fleet-fixture-state.py` lists a project-scoped role. `age_gate` names the SOP check whose
+threshold applies; the module holds each gate's kind and days, and
+`bench/tests/test_planted_age.py` holds `unattached-disk`'s 30 to `UNATTACHED_AGE_DAYS` in
+`fleet_waste.py`. An object's age is read as the SOP reads it: from `lastDetachTimestamp`, else
+`creationTimestamp`. `aged` means at or past the gate at the run's start; `young` means under it
+when the check runs; each bound is widened by `max_clock_skew_sec` (120 by default).
+
+It returns `status: "error"` when the side cannot be told: no run clock, no recorded project, a
+list that failed or came back partial, no matching object, a timestamp missing or malformed,
+an object off the planted shape (attached, or carrying a label that makes the SOP skip it or
+judge it on another clock), objects on both sides, or an object that crossed the gate during the
+run. The list is read once per run, so both branches of the `any` decide on the same objects. Under `sequence` an
+errored condition stops the branch, and `any` with no passing branch and an errored one is an
+error, so such a run is never a pass. The ledger has no line for a skipped young disk, so a run
+that never ran the disk check files the same ledger as a correct one; the `young` branch's
+`audit_report_stored` step tells them apart, because a roster check a target skipped or failed to
+read lands in the stored `coverage_gaps`. A target that records `unattached-disk` under
+`checks_not_applicable` leaves no gap, and that run still passes.
 
 ## What actually reds a build
 
@@ -1297,7 +1459,10 @@ spent:
 
 A fourth divergence is caught: PyYAML's `safe_load` keeps the last of two equal keys
 silently, where `YAML(typ="safe")` raises `DuplicateKeyError`, so the validator loads with
-a `SafeLoader` subclass that refuses a key written twice in one mapping.
+a `CSafeLoader` subclass (falling back to `SafeLoader` when libyaml is absent) that
+refuses a key written twice in one mapping. `CSafeLoader` is restricted to non-runtime
+repository files and task YAML passed on the CLI, never untrusted runtime agent or cluster
+payloads.
 
 `make bench-case-check` needs PyYAML alone, so it runs in a checkout with no `bench/`
 virtualenv and no harness install, which is what makes it cheap enough to run on every

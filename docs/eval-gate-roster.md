@@ -802,7 +802,7 @@ door — the harness's `AGENT_TRANSPORT=inject`, which `hack/ci-eval-pr.sh` expo
 ([`docs/designs/eval-next-transport.md`](designs/eval-next-transport.md), "The inject door on every lane"). The
 roster above is still the roster there: nothing in the two roster files changes, and every case
 not named in the lane's exclusion list (below) runs and can red the job. Three things differ from
-a run over the agent API (a developer's, outside CI), and they are kept apart on purpose.
+a run over the agent API (`AGENT_TRANSPORT=api`, outside CI), and they are kept apart on purpose.
 
 Every lane's deploy installs the web console and gates it once, at the end of its A2A gates: its
 read routes answer and a chat turn through it gets a reply.
@@ -1014,7 +1014,7 @@ grow a lane-only seat.
 The validated-capabilities suite, the cases behind the validated-capabilities page, has no list under
 `hack/eval/`: each case is a top-level case under `bench/tasks/` whose task file carries the
 bare line `suite: validated-capabilities`, that line is its registration, and `EVAL_TIER=validated-capabilities` in
-`hack/ci-eval-pr.sh` runs those cases alone, all of them in each of six Prow periodics (`EVAL_VALIDATED_CAPABILITIES_PART=all`; a `suite_part: N` line
+`hack/ci-eval-pr.sh` runs those cases alone, all of them in each of twelve Prow periodics (`EVAL_VALIDATED_CAPABILITIES_PART=all`; a `suite_part: N` line
 still names a section the variable can select), on a Saturday cron with a Sunday backup and on Rerun from Deck. The script refuses a suite
 case that is also in `presubmit-cases.txt` or `nightly-cases.txt`, and `scripts/validate_bench_cases.py`
 refuses any other spelling of the two lines, so a case holds one record on one lane. The roster
