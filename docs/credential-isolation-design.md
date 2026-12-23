@@ -127,6 +127,7 @@ cap on the profiles one Cluster Agent reconcile run creates, the `KUBEAGENTS_ROS
 roster count, the `CRON_IDLE_THROTTLE_DAYS` and `CRON_IDLE_HIBERNATE_DAYS` thresholds of the
 idle-install hold on model-run cron jobs, the `CRON_CATCH_UP_STAGGER_MINUTES` step of the
 catch-up policy on the same jobs, the `POST_MERGE_READS_PER_TICK` cap on the post-merge check's reads,
+the `PR_AGENT_SHARED_LISTING` switch of the pull-request sweep,
 and the `KAGE_SLACK_UX` flag — but only as literal values; all `valueFrom` sources
 are rejected. Two names go to the shell Pod
 instead: `KUBEAGENTS_AUDIT_AUTO_PROMOTE`, the fleet audits' auto-promotion switch, which the
@@ -271,7 +272,7 @@ every caller that is not asking for `/healthz`: the caller presents an
 audience-bound projected ServiceAccount token (one hour; the audience is per
 caller, `kubeagents-credential-proxy` for the sandbox, `kubeagents-credential-proxy-chat` for
 the gateway, `kubeagents-credential-proxy-watcher` for the gateway's `agent-api-auth` container
-alone (the event watcher and drift detector, whose fleet and Pub/Sub calls go through the
+alone (the event watcher and drift detector, whose fleet, Cloud Monitoring, and Pub/Sub calls go through the
 broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A gateway's
 audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
@@ -808,7 +809,7 @@ Four things hold it together, and they are not equally strong:
 - **Geometry, not checked here.** The scratch root is on
   the runtime's own volume, which the sandbox container does not mount. Nothing in
   the process can verify that; it is the same argument this document already makes
-  about `$HOME/.gitconfig` and `KUBECTL_KUBERC`, and it is exactly as weak. The
+  about `$HOME/.gitconfig` and `KUBERC`, and it is exactly as weak. The
   structural form of it is the separate broker Pod, where there is no shared mount
   to name.
 
@@ -998,7 +999,7 @@ Consequences:
   with the region and project from the argv when they are plain IDs and
   placeholders otherwise. It says how to read the value (`-1` is unlimited, an
   empty value is unconfirmed) and that the read carries no usage. A profile
-  caller's confined call never gets it: task confinement admits no such read.
+  caller's confined call never gets it: the confined run does not add the line.
 - Proxied `kubectl` reads get `--request-timeout=30s` and a 60-second deadline,
   so an unreachable control plane fails in seconds rather than holding a broker
   worker for `kubectl`'s 300-second client default. Commands that are meant to
@@ -1010,7 +1011,7 @@ Consequences:
   prints no Events when a describe matches more than one object and the flag
   is absent, and the preferences file that restores the default in the shell
   and worker images cannot apply here, because the broker runs `kubectl` with
-  preferences off (`KUBECTL_KUBERC=false`). The broker adds the flag after
+  preferences off (`KUBERC=off`). The broker adds the flag after
   command policy has admitted the caller's own argv, directly after the
   executable, where a `--` or a trailing name cannot change what it means. No
   other verb gets it, a help request (`-h`, `--help`) is left as written, and

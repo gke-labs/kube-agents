@@ -42,6 +42,13 @@ from credential_proxy_test_support import (
     _SHORT_IDLE_SECONDS,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+# The command timeout of the executors that these tests share. It exists to end
+# a hang: no test here gets its result from it, and a test of a timeout sets a
+# shorter one itself. At 5 seconds a stub that a busy runner held back ran past
+# it, and the test failed on the empty output.
+EXECUTOR_HANG_DEADLINE_SECONDS = 60
+
 
 def setUpModule():
     # No test here reaches a cluster: a read of the state ConfigMap that a test
@@ -67,14 +74,14 @@ class _ExecRouteServer(unittest.TestCase):
         )
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
         )
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -273,7 +280,7 @@ class ResourcePressureRouteTest(unittest.TestCase):
         policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(root / "state"),
             scoped_pool=None,
@@ -304,7 +311,7 @@ class ResourcePressureRouteTest(unittest.TestCase):
         self.addCleanup(setattr, CredentialProxyHandler, "metrics", CredentialProxyHandler.metrics)
         CredentialProxyHandler.metrics = self.metrics
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -517,14 +524,14 @@ class ExecRouteTruncationReplyTest(unittest.TestCase):
         policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
         )
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -598,7 +605,7 @@ class ExecOutputRedactionTest(unittest.TestCase):
         policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=_REDACT_OUTPUT_CAP,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
@@ -615,8 +622,15 @@ class ExecOutputRedactionTest(unittest.TestCase):
         )
         roles.start()
         self.addCleanup(roles.stop)
+        # A profile task's stub otherwise runs at BACKGROUND_NICE, which makes
+        # it slower against the sweep's other workers and nearer the
+        # executor's timeout. What these classes test is the output;
+        # ClassAdmissionTest covers the priority.
+        priority = mock.patch.object(credential_proxy, "_lower_priority")
+        priority.start()
+        self.addCleanup(priority.stop)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -788,6 +802,7 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                     status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z", "--format=json"])
                 self.assertEqual(200, status, body)
                 self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                 self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                 self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
 
@@ -817,6 +832,7 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                     status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z", *extra])
                     self.assertEqual(200, status, body)
                     self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                     self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                     ran = args_file.read_text(encoding="utf-8").split("\n")
                     self.assertEqual([instance_metadata.FORCED_FORMAT], [arg for arg in ran if arg.startswith("--format")])
@@ -843,6 +859,7 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                 )
                 self.assertEqual(200, status, body)
                 self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                 self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                 ran = args_file.read_text(encoding="utf-8").split("\n")
                 self.assertEqual([instance_metadata.FORCED_FORMAT], [arg for arg in ran if arg.startswith("--format")])
@@ -946,6 +963,7 @@ class ExecNodeMetadataTest(unittest.TestCase):
                         )
                     self.assertEqual(200, status, body)
                     self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                     self.assertEqual(["k"], list(json.loads(body["stdout"])["nodePools"][0]["config"]["metadata"]))
                     self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
                     ran = args_file.read_text(encoding="utf-8")
@@ -1169,6 +1187,7 @@ class ExecConfigConnectorTest(unittest.TestCase):
         status, body = self.as_profile(raw)
         self.assertEqual(200, status, body)
         self.assertNotIn(self.VALUE, body["stdout"])
+        self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
         code, items, _err = kcc_fleet_audit.parse_json_kcc_page(body["stdout"])[:3]
         self.assertEqual((0, ["vm"]), (code, [item["metadata"]["name"] for item in items]))
         args = self.recorded("")
@@ -1518,7 +1537,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         )
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
@@ -1531,7 +1550,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         CredentialProxyHandler.executor.executables["kubectl"] = str(stub)
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -1729,7 +1748,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         # by design.
         executor = CredentialProxyHandler.executor
         single = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "single"),
             scoped_pool=None,
@@ -1740,7 +1759,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         unix_server = credential_proxy.ThreadingUnixHTTPServer(
             str(socket_path), CredentialProxyHandler
         )
-        threading.Thread(target=unix_server.serve_forever, daemon=True).start()
+        threading.Thread(target=unix_server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(unix_server.server_close)
         self.addCleanup(unix_server.shutdown)
         held = threading.Event()
@@ -1969,7 +1988,7 @@ class ClassAdmissionTest(unittest.TestCase):
 
     def executor(self, memory_limit_bytes=None, metrics=None):
         return CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=1024,
             state_dir=self.temp_dir.name,
             scoped_pool=None,
@@ -2252,7 +2271,7 @@ class SessionSlotCapTest(unittest.TestCase):
         CredentialProxyHandler.session_slots = credential_proxy.SessionSlots(1)
         self.addCleanup(setattr, CredentialProxyHandler, "session_slots", None)
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -28,6 +30,14 @@ const (
 	// document rather than add to it.
 	updateModeReplace = "replace"
 
+	// Hindsight bank config endpoint path and JSON payload keys used by
+	// EnsureBankConfig.
+	hindsightConfigPath                 = "/config"
+	hindsightFieldMission               = "mission"
+	hindsightFieldRetainStrategies      = "retain_strategies"
+	hindsightFieldRetainDefaultStrategy = "retain_default_strategy"
+	hindsightFieldUpdates               = "updates"
+
 	bankReflectMission = "The decision register of a Kubernetes platform team. " +
 		"Each memory is a recorded infrastructure decision or a lesson learned from a fixed incident, " +
 		"with its identifier, status (proposed, active, rejected, superseded), and pull request. " +
@@ -38,6 +48,26 @@ const (
 // defaultRecallTypes are the memory types a recall searches when the query
 // names none: the decision bank's verbatim units.
 var defaultRecallTypes = []string{"world", "experience"}
+
+// HindsightStatusError records a non-2xx HTTP status from Hindsight so callers
+// can distinguish 404 (unprovisioned bank or already-deleted document) from
+// transport or server failures while preserving the standard error message.
+type HindsightStatusError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *HindsightStatusError) Error() string {
+	return fmt.Sprintf("hindsight %s %s returned %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+}
+
+// IsHindsightNotFound reports whether err represents an HTTP 404 from Hindsight.
+func IsHindsightNotFound(err error) bool {
+	var se *HindsightStatusError
+	return errors.As(err, &se) && se.StatusCode == http.StatusNotFound
+}
 
 // HindsightClient manages the kube-agents-decisions bank over Hindsight's REST API.
 type HindsightClient struct {
@@ -59,11 +89,11 @@ type HindsightRecallResult struct {
 	Type string `json:"type,omitempty"`
 	// MentionedAt is when the memory was ingested, as Hindsight reports it.
 	MentionedAt string `json:"mentioned_at,omitempty"`
-	// Repo and Source are set on the project query's reply only
+	// Repo and Source are set on the project query's project records only
 	// (HandleProjectQuery): the record's repository, and its sources as
 	// indexed. Source is always present there, [] when the record has none;
-	// the shared path leaves both empty, and nothing Hindsight answers sets
-	// them (RecallScoped clears them).
+	// its decision records and the shared path leave both empty, and nothing
+	// Hindsight answers sets them (RecallScoped clears them).
 	Repo   string          `json:"repo,omitempty"`
 	Source *[]RecordSource `json:"source,omitempty"`
 }
@@ -155,7 +185,12 @@ func (h *HindsightClient) doBankJSON(ctx context.Context, bankID, method, path s
 		return fmt.Errorf("read hindsight response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("hindsight %s %s returned %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		return &HindsightStatusError{
+			Method:     method,
+			Path:       path,
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(rawResp)),
+		}
 	}
 	if respBody != nil && len(rawResp) > 0 {
 		if err := json.Unmarshal(rawResp, respBody); err != nil {
@@ -196,6 +231,71 @@ func (h *HindsightClient) EnsureBankID(ctx context.Context, bankID string) error
 	return h.doBankJSON(ctx, bankID, http.MethodPatch, "/config", map[string]any{
 		"updates": updates,
 	}, nil)
+}
+
+// EnsureBankConfig idempotently provisions bankID with mission, retain
+// strategies, and default retain strategy without altering existing banks that
+// already carry every required strategy and default. Non-404 errors from
+// reading the existing bank config are returned immediately rather than
+// falling through to bank creation.
+func (h *HindsightClient) EnsureBankConfig(ctx context.Context, bankID, mission string, strategies map[string]any, defaultStrategy string) error {
+	if strings.TrimSpace(bankID) == "" {
+		return errors.New("ensure bank config: no bank named")
+	}
+	var existing struct {
+		Config struct {
+			RetainStrategies      map[string]any `json:"retain_strategies"`
+			RetainDefaultStrategy string         `json:"retain_default_strategy"`
+		} `json:"config"`
+	}
+	err := h.doBankJSON(ctx, bankID, http.MethodGet, hindsightConfigPath, nil, &existing)
+	if err == nil {
+		hasAll := existing.Config.RetainDefaultStrategy == defaultStrategy
+		if hasAll {
+			for k, want := range strategies {
+				got, ok := existing.Config.RetainStrategies[k]
+				if !ok || !hindsightStrategyMatches(got, want) {
+					hasAll = false
+					break
+				}
+			}
+		}
+		if hasAll {
+			return nil
+		}
+	} else if !IsHindsightNotFound(err) {
+		return err
+	}
+	if err := h.doBankJSON(ctx, bankID, http.MethodPut, "", map[string]any{
+		hindsightFieldMission: mission,
+	}, nil); err != nil {
+		return err
+	}
+	updates := map[string]any{
+		hindsightFieldRetainStrategies:      strategies,
+		hindsightFieldRetainDefaultStrategy: defaultStrategy,
+	}
+	return h.doBankJSON(ctx, bankID, http.MethodPatch, hindsightConfigPath, map[string]any{
+		hindsightFieldUpdates: updates,
+	}, nil)
+}
+
+func hindsightStrategyMatches(got, want any) bool {
+	wantMap, ok := want.(map[string]any)
+	if !ok {
+		return reflect.DeepEqual(got, want)
+	}
+	gotMap, ok := got.(map[string]any)
+	if !ok {
+		return false
+	}
+	for k, wv := range wantMap {
+		gv, exists := gotMap[k]
+		if !exists || !hindsightStrategyMatches(gv, wv) {
+			return false
+		}
+	}
+	return true
 }
 
 // RetainRecord upserts one OKF record into Hindsight with document_id="okf:<repo>:<id>"

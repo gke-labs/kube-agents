@@ -85,6 +85,19 @@ from urllib.parse import urlsplit
 # therefore already `sys.path[0]` when the scheduler runs it.
 import chat_notify
 import chat_platforms
+from dream_diary import (  # noqa: F401 - the sweep's names, shared with the helpers row
+    DREAM_DIARY_MAX_ITEMS_PER_SECTION,
+    DREAM_HEADLINE_MAX_CHARS,
+    DREAM_TOKEN_MAX_CHARS,
+    _DREAM_CONTROL_CHARS_RE,
+    _build_dream_headline,
+    _dream_report_has_findings,
+    _dream_report_hash,
+    _format_dream_diary,
+    _format_dream_items,
+    _join_dream_summary,
+    _sanitize_dream_token,
+)
 import clean_merges
 import forge
 import gitops_workspace
@@ -175,7 +188,8 @@ RESOLVER_UNKNOWN_ARGUMENT = "unrecognized arguments"
 # repositories whose visit the last run left unfinished, and since when its
 # runs have been stopped by the forge's rate limit before any repository
 # answered, with the time of the last such run. And how many runs in a row
-# kept the place because the card for the issue they found was not filed.
+# kept the place because the card for the issue they found was not filed, and
+# what the combined request and the stuck-work check need (`STATE_COMBINED`).
 ISSUE_POLL_STATE = Path("github-repo-watcher") / "issue-poll.json"
 STATE_AFTER = "after"
 STATE_BEHIND = "behind"
@@ -197,6 +211,38 @@ STATE_PLACE_NAMES = 2
 STATE_LARGE = "large"
 STATE_LARGE_MOST = 64
 STATE_LARGE_VISITS_MOST = 5
+# The combined request and the stuck-work check (`WALK_COMBINED_FLAG`,
+# `WALK_STUCK_FLAG`, `WALK_STUCK_AFTER_FLAG`, `WALK_COMBINED_FIELD` and
+# `WALK_STUCK_FIELD` in `resolver.py`). A resolver whose walk report carries
+# `WALK_COMBINED_FIELD` takes the arguments, and from the next run it is asked
+# to put the poll's question to the forge's combined request, which answers for
+# many repositories at once and leaves a repository with nothing to pick up
+# unlisted. An issue left in progress carries a skip label, so that request
+# does not see it and such a repository is no longer swept on every visit: the
+# stuck-work check finds it, with the combined request for the in-progress
+# label.
+RESOLVER_COMBINED_FLAG = "--combined"
+RESOLVER_STUCK_FLAG = "--stuck"
+RESOLVER_STUCK_AFTER_FLAG = "--stuck-after"
+WALK_COMBINED_FIELD = "combined"
+WALK_STUCK_FIELD = "stuck"
+STUCK_AFTER_FIELD = "after"
+STUCK_DONE_FIELD = "done"
+# How often a stuck-work check begins, counted from the start of the one
+# before. One that the run's time or a rate limit stopped goes on in the next
+# run, from where it got. Three runs of the job.
+ISSUE_POLL_STUCK_CHECK_EVERY_S = 1800
+# Saved while the resolver takes the combined request: how many repositories
+# its last run left unlisted, when the last stuck-work check began, and, while
+# one is under way, the repository it got to (empty when it has not passed
+# one). Not part of the place: a run with no report forgets all three, so a
+# resolver that does not know the arguments is not handed them twice.
+STATE_COMBINED = "combined"
+STATE_STUCK_AT = "stuck_at"
+STATE_STUCK_AFTER = "stuck_after"
+# The most repositories a saved count can name: more than any managed list holds.
+STATE_COMBINED_MOST = 10**6
+STATE_COMBINED_KEYS = (STATE_COMBINED, STATE_STUCK_AT, STATE_STUCK_AFTER)
 STATE_HELD_SINCE = "held_since"
 STATE_HELD_POSTED = "held_posted"
 STATE_HELD_LAST = "held_last"
@@ -282,9 +328,9 @@ UNREADABLE_WHY_LEGACY = {
     ),
 }
 LEGACY_FORGE = "GitHub"
-# A conversation too long for one page never clears on its own; the label is
-# the way out. The forge's 403 and 404 do not clear either: the credential or
-# the repository has to change.
+# A conversation past `forge.MAX_CONVERSATION_SIZE` never clears on its own;
+# the label is the way out. The forge's 403 and 404 do not clear either: the
+# credential or the repository has to change.
 UNREADABLE_WHY = {
     forge.REASON_CONVERSATION_TRUNCATED: (
         f"The conversation is too long for Kage to read. Add the `{forge.IGNORE_LABEL}` label to stop watching it."
@@ -322,6 +368,67 @@ REPO_NAME_SEPARATOR = "/"
 # post twice: `{"owner/name#12": "GitHub didn't respond ..."}`.
 UNREADABLE_RECORD = Path("github-repo-watcher") / "unreadable-prs.json"
 WATCHER_LOG_FILE = "github_repo_watcher.log"
+# Whether the pull request sweep reads the broker's kept listing of the
+# install's open proposals (`LISTING_VERB`) before it asks a repository. With
+# the listing, a repository the broker answers as listed, no older than
+# PR_LISTING_MAX_AGE_S, with no open proposal of the install's own that is not
+# parked by the ignore label, is not asked at all. Every other repository is
+# asked itself, as without the listing: one with such a proposal, because a
+# listing row carries neither the description, where a forge with no labels
+# keeps the opt-out, nor the proposal's URL; and one the broker does not answer
+# as listed. Unset, the sweep reads the listing on an install of more than
+# PR_LISTING_AUTO_ABOVE managed repositories. `on` and `off` (and the other
+# spellings below) decide it whatever the count; any other value is read as
+# unset, with a line on stderr. A broker that keeps no listing, or does not
+# answer, leaves the sweep asking every repository.
+PR_LISTING_ENV = "PR_AGENT_SHARED_LISTING"
+PR_LISTING_ON_VALUES = frozenset({"on", "true", "1", "yes"})
+PR_LISTING_OFF_VALUES = frozenset({"off", "false", "0", "no"})
+PR_LISTING_AUTO_ABOVE = 50
+PR_LISTING_MAX_AGE_S = 3600
+PR_LISTING_MAX_AGE_FIELD = "maxAge"
+# The forge's refusal for rate limit. The first one a quota gives in a run ends
+# the sweep's reads on that quota for the run; the other quotas go on. A quota
+# is one owner on GitHub (github.com, or the install's GitHub Enterprise Server
+# host), where the broker mints a token for each owner and each has an
+# allowance of its own, and the whole host on any other forge.
+PR_RATE_LIMITED = "FORGE_RATE_LIMITED"
+PR_SCOPE_SEPARATOR = "/"
+# One line for a quota the sweep stopped on, whatever the number of
+# repositories it did not reach, posted by the first run of a row of runs that
+# stop on that quota, and PR_STOPPED_REPEAT_LINE by a run that still stops
+# PR_STOPPED_REPEAT_AFTER_S after the last line. A dry run posts one every time.
+PR_STOPPED_LINE = (
+    "⚠️ **Kage stopped reading pull request comments early {where}:** {forge}'s rate limit was reached "
+    "before Kage had read {unread}. The next run, in 10 minutes, starts with what it did not read."
+)
+PR_STOPPED_REPEAT_LINE = (
+    "⚠️ **Kage is still stopping early when it reads pull request comments {where}:** {forge}'s rate limit "
+    "has been reached in every run for at least {hours}, and this run did not read {unread}. Each run "
+    "starts with what the last one did not read."
+)
+PR_STOPPED_REPEAT_AFTER_S = 3600
+PR_STOPPED_WHERE_HOST = "on {forge}"
+PR_STOPPED_WHERE_OWNER = "on {forge} for `{owner}`"
+PR_STOPPED_UNREAD_ONLY = "the only repository there"
+PR_STOPPED_UNREAD_SOME = "{left} of the {total} repositories there"
+PR_STOPPED_ONE_HOUR = "1 hour"
+PR_STOPPED_HOURS = "{count} hours"
+SECONDS_PER_HOUR = 3600
+# Where the sweep keeps its place between runs, under the profile home. For
+# each quota it stopped on: the last repository it finished (`after`), that
+# chat was told (`told`), when it was last told (`toldAt`) and when the row of
+# stopped runs began (`since`), both in seconds since the epoch. The sweep
+# walks a quota's repositories in sorted order and starts after the saved name;
+# a quota it finished whole has no entry and starts from the first. A file
+# with `after` and `told` only loads, its times read as missing:
+# `{"after": {"github.com/acme": "acme/infra"}, "told": ["github.com/acme"],
+# "toldAt": {"github.com/acme": 1797580800}, "since": {"github.com/acme": 1797577200}}`.
+PR_SWEEP_STATE = Path("github-repo-watcher") / "pr-sweep.json"
+PR_SWEEP_AFTER = "after"
+PR_SWEEP_TOLD = "told"
+PR_SWEEP_TOLD_AT = "toldAt"
+PR_SWEEP_SINCE = "since"
 # The broker's kept listing of the install's open proposals
 # (`proposal_listing.py`, read through the `proposal-listing` verb) counts a
 # repository it cannot list at the proposals it last knew there, up to a bound;
@@ -377,6 +484,16 @@ LISTING_SINCE_FIELD = "since"
 LISTING_STATE_FIELD = "state"
 LISTING_STATE_LISTED = "listed"
 LISTING_STATE_UNKNOWN = "unknown"
+# A listed repository's answer, as the pull request sweep reads it: the login
+# the rows were compared with, the rows, and the reason a listing kept from
+# before the repository grew past what a refresh reads carries (its rows are
+# never replaced). A row's fields are `ROW_FIELDS` in proposal_listing.py.
+LISTING_LOGIN_FIELD = "login"
+LISTING_PROPOSALS_FIELD = "proposals"
+LISTING_REASON_TOO_MANY_OPEN = "too_many_open"
+LISTING_ROW_SOURCE_FIELD = "source"
+LISTING_ROW_SOURCE_REPO_FIELD = "sourceRepo"
+LISTING_ROW_LABELS_FIELD = "labels"
 LISTING_KEY_SEPARATOR = ":"
 LISTING_NONE_NOTICE_AFTER = timedelta(days=1)
 LISTING_NONE_NOTICE_MAX_NAMED = 5
@@ -452,9 +569,11 @@ LISTING_NONE_PARTS_SEPARATOR = " "
 
 # Decision Memory proposal sweep constants (declared above the first function per
 # .agents/rules/core_engineering.md).
-_PR_NUM_RE = re.compile(r"(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|#)(\d+)")
+_PR_NUM_RE = re.compile(
+    r"(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/|#)(\d+)"
+)
 _PR_URL_REPO_RE = re.compile(
-    r"^(https?://[^/\s]+/\S+?)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/)\d+"
+    r"^(https?://[^/\s]+/\S+?)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/)\d+"
 )
 DEFAULT_CURATOR_BIN = "/usr/local/bin/curator"
 # Set to "true" on the agent container by the operator only when it renders the curator
@@ -634,10 +753,6 @@ CURATOR_DREAM_TIMEOUT_S = 120
 CURATOR_NO_RESPONDERS_EXIT_CODE = 2
 DREAM_NOTIFY_SEND_TIMEOUT_SECONDS = 30
 DREAM_NO_RESPONDERS_BACKOFF_SECONDS = 3600
-DREAM_DIARY_MAX_ITEMS_PER_SECTION = 5
-DREAM_HEADLINE_MAX_CHARS = 150
-DREAM_TOKEN_MAX_CHARS = 120
-_DREAM_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
 @dataclass
@@ -821,6 +936,16 @@ def _load_issue_poll_state() -> dict:
     large = _large_of(record.get(STATE_LARGE))
     if large:
         state[STATE_LARGE] = large
+    combined = _saved_count(record.get(STATE_COMBINED))
+    if combined is not None:
+        # The other two mean nothing without it.
+        state[STATE_COMBINED] = combined
+        stuck_at = _saved_time(record.get(STATE_STUCK_AT))
+        if stuck_at is not None:
+            state[STATE_STUCK_AT] = stuck_at
+        stuck_after = record.get(STATE_STUCK_AFTER)
+        if stuck_after == "" or _saved_name(stuck_after):
+            state[STATE_STUCK_AFTER] = stuck_after
     unfiled = record.get(STATE_UNFILED)
     if isinstance(unfiled, int) and not isinstance(unfiled, bool) and 0 < unfiled <= POLL_UNFILED_RUNS_MOST:
         state[STATE_UNFILED] = unfiled
@@ -832,6 +957,13 @@ def _saved_time(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= STATE_TIME_MOST:
         return None
     return float(value)
+
+
+def _saved_count(value: object) -> int | None:
+    """`value` as a count of repositories; None for anything that is no whole number in `[0, STATE_COMBINED_MOST]`."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= STATE_COMBINED_MOST:
+        return None
+    return value
 
 
 def _saved_name(value: object) -> bool:
@@ -912,7 +1044,9 @@ def _settled_issue_poll_state(state: dict, state_now: dict, filed: bool) -> dict
     return settled
 
 
-def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, list[str]]:
+def _note_issue_poll_walk(
+    state: dict, walk: object, now: float, started: float | None = None
+) -> tuple[dict, list[str]]:
     """The state after one poll's `walk` report, and the notice to post, if one is due.
 
     The position moves to where the run's walk got, and the quotas a rate
@@ -922,14 +1056,15 @@ def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, 
     continues, a pause; a run in which a repository answered ends it; a run in
     which neither happened leaves it as it was. One notice is posted once the
     pause has lasted `POLL_HELD_NOTICE_AFTER_S`, counted over stopped runs no
-    further apart than `POLL_HELD_RUN_GAP_S`.
+    further apart than `POLL_HELD_RUN_GAP_S`. `started` is when the run began
+    (`now` when not given): a stuck-work check it began is counted from then.
     """
     if not isinstance(walk, dict):
         # No report: the poll did not walk (not configured, or a fault it
         # names). Its place and a pause under way stay as they were.
-        return {key: value for key, value in state.items() if key != STATE_LARGE}, []
+        return {key: value for key, value in state.items() if key not in (STATE_LARGE, *STATE_COMBINED_KEYS)}, []
     after = walk.get(WALK_AFTER_FIELD)
-    state = dict(state)
+    state = _note_stuck_check(dict(state), walk, now if started is None else started)
     state.pop(STATE_LARGE, None)
     large = _large_of(walk.get(WALK_LARGE_FIELD))
     if large:
@@ -976,12 +1111,64 @@ def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, 
     return state, [POLL_HELD_NOTICE.format(forge=_forge_name(str(walk.get(WALK_HELD_AT_FIELD) or "")))]
 
 
+def _note_stuck_check(state: dict, walk: dict, started: float) -> dict:
+    """`state` after what one walk report says of the combined request and the stuck-work check.
+
+    A report with no `WALK_COMBINED_FIELD` is an older resolver's: nothing is
+    kept, and the next run hands it neither argument. Any other report keeps
+    its count. A report of a check keeps `started`, the time the run began,
+    when that run began the check, and where the check got, until it reaches
+    the end of the list.
+    """
+    combined = _saved_count(walk.get(WALK_COMBINED_FIELD))
+    if combined is None:
+        for key in STATE_COMBINED_KEYS:
+            state.pop(key, None)
+        return state
+    state[STATE_COMBINED] = combined
+    stuck = walk.get(WALK_STUCK_FIELD)
+    if not isinstance(stuck, dict):
+        return state
+    if STATE_STUCK_AFTER not in state:
+        state[STATE_STUCK_AT] = started
+    if stuck.get(STUCK_DONE_FIELD) is True:
+        state.pop(STATE_STUCK_AFTER, None)
+    else:
+        got_to = stuck.get(STUCK_AFTER_FIELD)
+        state[STATE_STUCK_AFTER] = got_to if _saved_name(got_to) else ""
+    return state
+
+
+def _combined_args(state: dict, now: float) -> list[str]:
+    """The arguments of the combined request and the stuck-work check for the run that starts from `state`.
+
+    None for a resolver that has not reported that it takes them. A check
+    under way is gone on with. A new one begins only after a run in which the
+    combined request left a repository unlisted, since any other repository
+    is swept by its visit: when none has begun yet, and in the run whose limit
+    ends `ISSUE_POLL_STUCK_CHECK_EVERY_S` or more after the last one began, so
+    a tick that comes a little early is still the third. One that began at a
+    time later than now (the clock was set back) begins again.
+    """
+    if STATE_COMBINED not in state:
+        return []
+    words = [RESOLVER_COMBINED_FLAG]
+    began = state.get(STATE_STUCK_AT)
+    due = began is None or now + RESOLVER_RUN_LIMIT_S - began >= ISSUE_POLL_STUCK_CHECK_EVERY_S or began > now
+    if STATE_STUCK_AFTER in state or (state[STATE_COMBINED] > 0 and due):
+        words.append(RESOLVER_STUCK_FLAG)
+        if state.get(STATE_STUCK_AFTER):
+            words.append(f"{RESOLVER_STUCK_AFTER_FLAG}={state[STATE_STUCK_AFTER]}")
+    return words
+
+
 def run_resolver_poll(
     after: str = "",
     behind: dict | None = None,
     turn: str = "",
     unfinished: list | None = None,
     large: dict | None = None,
+    combined: list | None = None,
 ) -> dict:
     """Run ``resolver.py poll`` as a walking poll and return its JSON.
 
@@ -992,6 +1179,7 @@ def run_resolver_poll(
     since it was kept or last tested; the poll
     continues from them, stops at
     ``RESOLVER_RUN_LIMIT_S``, and says where it got under ``WALK_FIELD``.
+    ``combined`` is the words of ``_combined_args``, handed on as they are.
 
     A resolver that refuses the walk's arguments is one release older than
     this file (``RESOLVER_PLAIN_ARGS``): it is asked for its plain poll for
@@ -1020,6 +1208,7 @@ def run_resolver_poll(
         place.append(f"{RESOLVER_UNFINISHED_FLAG}={json.dumps(unfinished)}")
     if large:
         place.append(f"{RESOLVER_LARGE_FLAG}={json.dumps(large, sort_keys=True)}")
+    place.extend(combined or [])
     proc = subprocess.run(
         [sys.executable, str(script), *RESOLVER_WALK_ARGS, *place],
         capture_output=True,
@@ -1166,14 +1355,18 @@ def sweep_issues(dry_run: bool = False) -> SweepResult:
             "`resolver.py poll`, whose stale-label sweep still writes to GitHub\n"
         )
     state = _load_issue_poll_state()
+    started = time.time()
+    combined = _combined_args(state, started)
     payload = run_resolver_poll(
         state.get(STATE_AFTER, ""),
         state.get(STATE_BEHIND),
         state.get(STATE_TURN, ""),
         state.get(STATE_UNFINISHED),
         state.get(STATE_LARGE),
+        # Only when there are some, so a resolver that takes none is run as before.
+        **({"combined": combined} if combined else {}),
     )
-    state_now, held_notice = _note_issue_poll_walk(state, payload.get(WALK_FIELD), time.time())
+    state_now, held_notice = _note_issue_poll_walk(state, payload.get(WALK_FIELD), time.time(), started)
 
     def settle(filed: bool) -> None:
         # The place is saved once the run's card is filed and not before: a
@@ -1369,6 +1562,175 @@ def _pr_card(pr, triggers: list, repo: str, now: datetime | None = None) -> Card
     )
 
 
+def _pr_listing_wanted(managed: int) -> bool:
+    """Whether this run reads the shared listing: `PR_LISTING_ENV`, or by the count of managed repositories."""
+    raw = os.environ.get(PR_LISTING_ENV, "").strip().lower()
+    if raw in PR_LISTING_ON_VALUES:
+        return True
+    if raw in PR_LISTING_OFF_VALUES:
+        return False
+    if raw:
+        sys.stderr.write(f"github_scan_gate: {PR_LISTING_ENV} is neither on nor off; read as unset\n")
+    return managed > PR_LISTING_AUTO_ABOVE
+
+
+def _listing_locator(repo: str) -> str:
+    """`repo`, a name of the managed list, as a listing key spells it after its type: `host/path`, lowercase."""
+    host, _ = gitops_workspace.split_host(repo)
+    return (repo if host else f"{_repo_host(repo)}{LISTING_KEY_HOST_SEPARATOR}{repo}").lower()
+
+
+def _listed_without_proposals(entry: dict) -> bool:
+    """Whether `entry`, one repository's answer, is a current listing with no open proposal for the sweep.
+
+    A proposal is the sweep's when its branch is the agent's and in this
+    repository (`forge.is_agent_pull_request`; the broker has compared the
+    author), and it is not parked by the ignore label. An answer the sweep
+    cannot read, or that is not a current listing, is never without proposals.
+    """
+    if entry.get(LISTING_STATE_FIELD) != LISTING_STATE_LISTED:
+        return False
+    if entry.get(LISTING_REASON_FIELD) == LISTING_REASON_TOO_MANY_OPEN:
+        return False
+    login, here, rows = (entry.get(name) for name in (LISTING_LOGIN_FIELD, LISTING_PATH_FIELD, LISTING_PROPOSALS_FIELD))
+    if not isinstance(login, str) or not login or not isinstance(here, str) or not here or not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        source = row.get(LISTING_ROW_SOURCE_FIELD)
+        if source is None:
+            # The forge named no branch for it: not a branch of the agent's.
+            continue
+        labels = row.get(LISTING_ROW_LABELS_FIELD)
+        source_repo = row.get(LISTING_ROW_SOURCE_REPO_FIELD)
+        if not isinstance(source, str) or not isinstance(labels, list) or not isinstance(source_repo, (str, type(None))):
+            return False
+        proposal = forge.PullRequest(
+            number=0,
+            head_ref=source,
+            author=login,
+            labels=tuple(label for label in labels if isinstance(label, str)),
+            head_repo=source_repo or "",
+        )
+        if forge.is_agent_pull_request(proposal, here, login, hostless=True) and not proposal.is_ignored:
+            return False
+    return True
+
+
+def _repositories_without_proposals(repos: list[str]) -> set[str]:
+    """Those of `repos` the broker's kept listing shows with no open proposal for the sweep.
+
+    One read of the listing, from the broker's memory, no forge call. Empty
+    when the broker keeps no listing, does not answer, or answers in a shape
+    this reader does not know: the sweep then asks every repository. A
+    repository two listing keys could both be is left out.
+    """
+    try:
+        answer = forge.call_install(LISTING_VERB, {PR_LISTING_MAX_AGE_FIELD: PR_LISTING_MAX_AGE_S})
+    except Exception as error:  # noqa: BLE001 - without the listing the sweep asks each repository
+        why = "the broker keeps none" if _listing_is_off(error) else type(error).__name__
+        sys.stderr.write(f"github_scan_gate: shared proposal listing not read ({why}); asking each repository\n")
+        return set()
+    entries = answer.get(LISTING_REPOSITORIES_FIELD) if isinstance(answer, dict) else None
+    if not isinstance(entries, list):
+        sys.stderr.write("github_scan_gate: shared proposal listing not understood; asking each repository\n")
+        return set()
+    quiet: dict[str, bool] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        locator = str(entry.get(LISTING_REPOSITORY_FIELD) or "").partition(LISTING_KEY_SEPARATOR)[2]
+        if locator:
+            quiet[locator] = locator not in quiet and _listed_without_proposals(entry)
+    return {repo for repo in repos if quiet.get(_listing_locator(repo))}
+
+
+def _pr_sweep_scope(repo: str) -> str:
+    """The quota `repo` draws on: its owner on GitHub, the whole host on any other forge.
+
+    GitHub is github.com or the install's GitHub Enterprise Server host, as
+    the broker's GitHub adapter has it (`quota_scope`).
+    """
+    host = _repo_host(repo).lower()
+    if not gitops_workspace.is_github_host(host):
+        return host
+    parsed = repo_ref.try_parse(repo)
+    segments = [segment.lower() for segment in parsed.segments] if parsed is not None else []
+    if parsed is not None and not parsed.host and segments[:1] == [host]:
+        # A name written `host/owner/name` with no scheme parses with the host
+        # as its first segment.
+        segments = segments[1:]
+    owner = segments[0] if segments else ""
+    return f"{host}{PR_SCOPE_SEPARATOR}{owner}" if owner else host
+
+
+def _pr_scope_where(scope: str, repo: str) -> str:
+    """Where a stopped quota is, as chat reads it: the forge, and the owner when the quota is one owner's."""
+    host, _, owner = scope.partition(PR_SCOPE_SEPARATOR)
+    template = PR_STOPPED_WHERE_OWNER if owner else PR_STOPPED_WHERE_HOST
+    return template.format(forge=_forge_name(repo), owner=owner)
+
+
+def _load_pr_sweep_state() -> tuple[dict[str, str], dict[str, float | None], dict[str, float]]:
+    """The saved place of each quota, when chat was last told of each, and when its row of stopped runs began.
+
+    Empty when there is no state or it cannot be read. A quota chat was told
+    of at a time the file does not give, as in a file an older version wrote,
+    has None for its time.
+    """
+    try:
+        state = json.loads((hermes_home() / PR_SWEEP_STATE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}, {}
+    if not isinstance(state, dict):
+        return {}, {}, {}
+    after, told, told_at, since = (state.get(key) for key in (PR_SWEEP_AFTER, PR_SWEEP_TOLD, PR_SWEEP_TOLD_AT, PR_SWEEP_SINCE))
+    told_at = told_at if isinstance(told_at, dict) else {}
+    since = since if isinstance(since, dict) else {}
+    names = [scope for scope in told if _saved_name(scope)] if isinstance(told, list) else []
+    return (
+        {scope: name for scope, name in after.items() if _saved_name(scope) and _saved_name(name)}
+        if isinstance(after, dict)
+        else {},
+        {scope: _saved_time(told_at.get(scope)) for scope in names},
+        {scope: start for scope in names if (start := _saved_time(since.get(scope))) is not None},
+    )
+
+
+def _save_pr_sweep_state(after: dict[str, str], told: dict[str, float], since: dict[str, float]) -> None:
+    """Keep the state.
+
+    One that cannot be written leaves the next run starting from the first
+    repository, and posting the line for a stopped quota again.
+    """
+    path = hermes_home() / PR_SWEEP_STATE
+    state = {PR_SWEEP_AFTER: after, PR_SWEEP_TOLD: sorted(told), PR_SWEEP_TOLD_AT: told, PR_SWEEP_SINCE: since}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    except OSError as error:
+        sys.stderr.write(f"github_scan_gate: pull request sweep state not written: {error}\n")
+
+
+def _pr_sweep_order(repos: list[str], after: dict[str, str]) -> dict[str, list[str]]:
+    """Each quota's repositories in the order this run visits them.
+
+    Sorted by name, and starting after the quota's saved name where there is
+    one: the repositories the last run did not reach come first. A saved name
+    that has left the list starts at the next name in order.
+    """
+    by_scope: dict[str, list[str]] = defaultdict(list)
+    for repo in sorted(set(repos)):
+        by_scope[_pr_sweep_scope(repo)].append(repo)
+    for scope, names in by_scope.items():
+        saved = after.get(scope)
+        if saved:
+            start = sum(1 for name in names if name <= saved)
+            by_scope[scope] = names[start:] + names[:start]
+    return dict(sorted(by_scope.items()))
+
+
 def sweep_pr_comments(dry_run: bool = False) -> SweepResult:
     """Find review comments that addressed the agent and have no answer yet.
 
@@ -1395,6 +1757,19 @@ def sweep_pr_comments(dry_run: bool = False) -> SweepResult:
         return SweepResult()
 
     provider = forge.provider_for()
+    now = time.time()
+    saved_after, saved_told, saved_since = _load_pr_sweep_state()
+    order = _pr_sweep_order(repos, saved_after)
+    host_of = {name: _repo_host(name).lower() for names in order.values() for name in names}
+    # Repositories the kept listing shows with nothing for the sweep: not asked.
+    without_proposals = _repositories_without_proposals(repos) if _pr_listing_wanted(len(repos)) else set()
+    # The quotas that refused for rate limit this run, and the repositories on
+    # them the sweep did not finish: the one refused and every one after it.
+    stopped: set[str] = set()
+    unreached: set[str] = set()
+    # Pull requests the sweep listed and did not read, in a repository the stop
+    # came in.
+    unread: set[str] = set()
     prs: list[tuple[str, forge.PullRequest]] = []
     # Repositories whose credential could not name the account it authenticates
     # as. Without that identity the sweep cannot tell its own pull requests from
@@ -1406,7 +1781,27 @@ def sweep_pr_comments(dry_run: bool = False) -> SweepResult:
     # that answered and could not name itself, the other is a call that did not
     # come back.
     refused: list[tuple[str, forge.ForgeError]] = []
-    for r in repos:
+    # How many repositories the sweep asked: the kept listing can leave it
+    # asking a few of many.
+    asked = 0
+    allowed_bots = pr_triggers.bot_allowlist()
+    pending: list[_Pending] = []
+    refusals: list[_Pending] = []
+    unreadable: list[tuple[str, int, str]] = []
+    indeterminate = 0
+    # Refusals already on each pull request, so the bound is a total rather than
+    # a per-tick allowance that resets every ten minutes.
+    refused_so_far: dict[tuple[str, int], int] = {}
+    # A repository's comments are read as soon as it is listed, so a stop costs
+    # only the repository it came in and the ones after it on that quota: what
+    # the run read before it is kept, and the saved place moves.
+    for scope, r in ((scope, name) for scope, names in order.items() for name in names):
+        if r in without_proposals:
+            continue
+        if scope in stopped:
+            unreached.add(r)
+            continue
+        asked += 1
         # Per repository and not once for the sweep, because identity is a
         # property of a forge and an install serving two of them
         # authenticates as two accounts. It is not free on the second
@@ -1426,12 +1821,70 @@ def sweep_pr_comments(dry_run: bool = False) -> SweepResult:
             if not viewer:
                 nameless.append(r)
                 continue
-            for pr in provider.list_open_prs(r):
-                if forge.is_agent_pull_request(pr, r, viewer) and not pr.is_ignored:
-                    prs.append((r, pr))
+            mine = [pr for pr in provider.list_open_prs(r) if forge.is_agent_pull_request(pr, r, viewer) and not pr.is_ignored]
         except forge.ForgeError as error:
+            if error.reason == PR_RATE_LIMITED:
+                # Not tried again this run, and not asked of the quota's next
+                # repository, which would be refused too.
+                stopped.add(scope)
+                unreached.add(r)
+                continue
             refused.append((r, error))
-    if refused and len(refused) == len(repos):
+            continue
+        prs.extend((r, pr) for pr in mine)
+        for pr in mine:
+            if scope in stopped:
+                unread.add(PR_REF.format(repo=r, number=pr.number))
+                continue
+            try:
+                comments = provider.list_comments(r, pr)
+            except forge.ForgeError as refusal:
+                if refusal.reason == PR_RATE_LIMITED:
+                    stopped.add(scope)
+                    unreached.add(r)
+                    unread.add(PR_REF.format(repo=r, number=pr.number))
+                    continue
+                # One pull request that will not load must not blind the sweep for
+                # the others. Collected, and posted below one line per pull request
+                # the tick it first fails, so a standing outage is posted once.
+                #
+                # The reason travels with it because the two that land here send an
+                # operator to different places: a transport or credential fault
+                # clears itself and needs nothing, while a conversation too long to
+                # read in one page never clears and needs the thread split or the
+                # request repeated in a new comment.
+                unreadable.append((r, pr.number, refusal.reason))
+                continue
+
+            handled = pr_triggers.handled_refs(comments, viewer)
+            refused_so_far[(r, pr.number)] = len(pr_triggers.refused_refs(comments, viewer))
+
+            for comment in comments:
+                if comment.ref in handled:
+                    continue
+                if forge.normalise_login(comment.author) == viewer:
+                    continue
+                if not pr_triggers.is_addressable_bot(comment, allowed_bots):
+                    # No marker written: a bot comment is passed over, not refused.
+                    # Answering one is how two agents end up talking to each other.
+                    continue
+                trigger = pr_triggers.find_trigger(
+                    comment.body, viewer, comment.ref, comment.author
+                )
+                if trigger is None:
+                    continue
+                if not comment.can_write_known:
+                    # The permission lookup did not answer. Refusing now would post
+                    # a public comment and mark the request closed forever on the
+                    # strength of a network fault; waiting costs ten minutes.
+                    indeterminate += 1
+                    continue
+                (pending if comment.can_write else refusals).append(
+                    _Pending(pr=pr, comment=comment, trigger=trigger, repo=r)
+                )
+    # Whether the refusals are one fault: one reason, on one forge.
+    alike = len({error.reason for _, error in refused}) == 1 and len({host_of[name] for name, _ in refused}) == 1
+    if refused and len(refused) == asked and (asked == len(host_of) or (asked > 1 and alike)):
         # Nothing was swept, so there is no partial result to report and the
         # first refusal is the whole story -- the same single warning the
         # sweep returned before it read repositories one at a time.
@@ -1443,6 +1896,12 @@ def sweep_pr_comments(dry_run: bool = False) -> SweepResult:
         # and named no repository, while the branch below had the operator's
         # actual message. It also skipped `provider.truncations()` for the
         # repositories that were read.
+        #
+        # Counted against the repositories asked, which with the kept listing
+        # are the few that hold a proposal: a credential one forge refuses
+        # everywhere, for one reason, is then one line and not one for each of
+        # them. One repository refusing among many that were not asked is
+        # named, below, and so are refusals that differ in reason or forge.
         return SweepResult(warnings=[_forge_warning(refused[0][1])])
     if nameless:
         warnings.append(
@@ -1452,6 +1911,12 @@ def sweep_pr_comments(dry_run: bool = False) -> SweepResult:
             "authenticates as, so the agent cannot recognise its own pull "
             "requests."
         )
+    # The lines for the refused repositories go here.
+    refused_lines_at = len(warnings)
+    cap = _max_per_tick()
+    refusal_budget = _max_refusals_per_pr()
+
+    refused_lines = []
     for name, error in sorted(refused, key=lambda item: item[0]):
         # "The others" means the ones that were actually swept, which is not
         # every other managed repository when the block above has already taken
@@ -1463,69 +1928,15 @@ def sweep_pr_comments(dry_run: bool = False) -> SweepResult:
             if not nameless
             else "The managed repositories not named in this report were swept."
         )
-        warnings.append(
+        if stopped:
+            # A quota the sweep stopped on has repositories that were not
+            # swept and are not named: its own line says so.
+            others = ""
+        refused_lines.append(
             f"⚠️ **The PR watcher is not running on** `{name}` — "
-            f"{_forge_detail(error)}. {others}"
+            f"{_forge_detail(error)}. {others}".rstrip()
         )
-
-    cap = _max_per_tick()
-    refusal_budget = _max_refusals_per_pr()
-    allowed_bots = pr_triggers.bot_allowlist()
-    pending: list[_Pending] = []
-    refusals: list[_Pending] = []
-    unreadable: list[tuple[str, int, str]] = []
-    indeterminate = 0
-    # Refusals already on each pull request, so the bound is a total rather than
-    # a per-tick allowance that resets every ten minutes.
-    refused_so_far: dict[tuple[str, int], int] = {}
-
-    for repo, pr in prs:
-        # Cached from the pass above, where a repository whose credential could
-        # not name itself was dropped — so this is a lookup-free re-read of a
-        # login already known to be non-empty.
-        viewer = provider.viewer_login(repo)
-        try:
-            comments = provider.list_comments(repo, pr)
-        except forge.ForgeError as refusal:
-            # One pull request that will not load must not blind the sweep for
-            # the others. Collected, and posted below one line per pull request
-            # the tick it first fails, so a standing outage is posted once.
-            #
-            # The reason travels with it because the two that land here send an
-            # operator to different places: a transport or credential fault
-            # clears itself and needs nothing, while a conversation too long to
-            # read in one page never clears and needs the thread split or the
-            # request repeated in a new comment.
-            unreadable.append((repo, pr.number, refusal.reason))
-            continue
-
-        handled = pr_triggers.handled_refs(comments, viewer)
-        refused_so_far[(repo, pr.number)] = len(pr_triggers.refused_refs(comments, viewer))
-
-        for comment in comments:
-            if comment.ref in handled:
-                continue
-            if forge.normalise_login(comment.author) == viewer:
-                continue
-            if not pr_triggers.is_addressable_bot(comment, allowed_bots):
-                # No marker written: a bot comment is passed over, not refused.
-                # Answering one is how two agents end up talking to each other.
-                continue
-            trigger = pr_triggers.find_trigger(
-                comment.body, viewer, comment.ref, comment.author
-            )
-            if trigger is None:
-                continue
-            if not comment.can_write_known:
-                # The permission lookup did not answer. Refusing now would post
-                # a public comment and mark the request closed forever on the
-                # strength of a network fault; waiting costs ten minutes.
-                indeterminate += 1
-                continue
-            (pending if comment.can_write else refusals).append(
-                _Pending(pr=pr, comment=comment, trigger=trigger, repo=repo)
-            )
-
+    warnings[refused_lines_at:refused_lines_at] = refused_lines
     if indeterminate:
         # stderr: this is a transient the next tick clears, and a chat line
         # every ten minutes during a proxy wobble is noise, not signal.
@@ -1556,7 +1967,12 @@ def sweep_pr_comments(dry_run: bool = False) -> SweepResult:
     # a refusal kept the sweep out of its repository, is not "being answered
     # again"; the record keeps the second until its repository is read.
     listed = {PR_REF.format(repo=repo, number=pr.number): (repo, pr) for repo, pr in prs}
-    unswept = set(nameless) | {name for name, _ in refused}
+    # A repository the sweep did not reach was not read either. One it did not
+    # ask, because the kept listing shows no open proposal of the sweep's
+    # there, was: a recorded pull request of it has closed or been parked.
+    unswept = set(nameless) | {name for name, _ in refused} | unreached
+    for key in unread & set(previous):
+        current[key] = previous[key]
     for key in sorted(set(previous) - set(current)):
         if key in listed:
             repo, pr = listed[key]
@@ -1565,6 +1981,45 @@ def sweep_pr_comments(dry_run: bool = False) -> SweepResult:
             current[key] = previous[key]
     if not dry_run and current != previous:
         _save_unreadable(current)
+    # One line for each quota the sweep stopped on, and the place the next run
+    # starts from there: after the last repository this run finished, which is
+    # the saved one again when it finished none.
+    after = {scope: name for scope, name in saved_after.items() if scope in order}
+    told: dict[str, float] = {}
+    since: dict[str, float] = {}
+    for scope, names in order.items():
+        if scope not in stopped:
+            after.pop(scope, None)
+            continue
+        done = next((index for index, name in enumerate(names) if name in unreached), len(names))
+        if done:
+            after[scope] = names[done - 1]
+        # When chat was last told, and when this row of stopped runs began. A
+        # time that is missing, or later than the clock because the clock was
+        # set back, is read as now, so the hour starts again.
+        first = scope not in saved_told
+        told_at = saved_told.get(scope)
+        told_at = now if told_at is None or told_at > now else told_at
+        began = saved_since.get(scope)
+        began = told_at if began is None or began > told_at else began
+        again = not first and now - told_at >= PR_STOPPED_REPEAT_AFTER_S
+        if first or again:
+            told_at = now
+        told[scope], since[scope] = told_at, began
+        if dry_run or first or again:
+            hours = max(1, int((now - began) // SECONDS_PER_HOUR))
+            warnings.append(
+                (PR_STOPPED_REPEAT_LINE if again else PR_STOPPED_LINE).format(
+                    where=_pr_scope_where(scope, names[0]),
+                    forge=_forge_name(names[0]),
+                    unread=(PR_STOPPED_UNREAD_ONLY if len(names) == 1 else PR_STOPPED_UNREAD_SOME).format(
+                        left=sum(1 for name in names if name in unreached), total=len(names)
+                    ),
+                    hours=PR_STOPPED_ONE_HOUR if hours == 1 else PR_STOPPED_HOURS.format(count=hours),
+                )
+            )
+    if not dry_run and (after, told, since) != (saved_after, saved_told, saved_since):
+        _save_pr_sweep_state(after, told, since)
     # Drained here rather than warned about where it happens, because the same
     # listing fills its page on every tick and on more than one repository. A
     # listing read short is not an error the sweep can recover from — it simply
@@ -4341,206 +4796,6 @@ def _ensure_repo_dream_entry(repos_map: dict, repo: str) -> dict[str, str]:
     dream.setdefault("last_report_hash", "")
     dream.setdefault("last_notified_at", "")
     return dream
-
-
-def _sanitize_dream_token(value: object) -> str:
-    """Remove control characters, newlines, and markdown emphasis from a dream token."""
-    cleaned = _DREAM_CONTROL_CHARS_RE.sub(" ", str(value or ""))
-    cleaned = " ".join(cleaned.replace("`", "").replace("*", "").split())
-    return cleaned[:DREAM_TOKEN_MAX_CHARS]
-
-
-def _format_dream_items(items: list[str], cap: int = DREAM_DIARY_MAX_ITEMS_PER_SECTION) -> str:
-    """Format up to `cap` sanitized items with an overflow count."""
-    shown = items[:cap]
-    extra = len(items) - len(shown)
-    text = ", ".join(shown)
-    if extra > 0:
-        text += f" (+{extra} more)"
-    return text
-
-
-def _dream_report_has_findings(report: dict) -> bool:
-    """Return True when a DreamReport contains actionable findings."""
-    if not bool(report.get("silent", True)):
-        return True
-    for key in (
-        "demoted_drifted",
-        "obsolete",
-        "supersession_issues",
-        "conflicts",
-        "graduated_decisions",
-    ):
-        val = report.get(key)
-        if isinstance(val, list) and len(val) > 0:
-            return True
-    return False
-
-
-def _dream_report_hash(repo: str, report: dict) -> str:
-    """Compute a deterministic SHA-256 digest over actionable dream findings."""
-    demoted = sorted(
-        str(x).strip() for x in (report.get("demoted_drifted") or []) if str(x).strip()
-    )
-    obsolete_ids = sorted(
-        str(item.get("id") or "").strip() if isinstance(item, dict) else str(item).strip()
-        for item in (report.get("obsolete") or [])
-    )
-    supersession_pairs = sorted(
-        f"{str(item.get('id') or '').strip()}->{str(item.get('superseded_by') or '').strip()}"
-        if isinstance(item, dict)
-        else str(item).strip()
-        for item in (report.get("supersession_issues") or [])
-    )
-    conflict_keys = sorted(
-        (
-            f"{str(item.get('file') or '').strip()}:{str(item.get('path') or '').strip()}:"
-            f"{','.join(sorted(str(r).strip() for r in (item.get('record_ids') or [])))}"
-        )
-        if isinstance(item, dict)
-        else str(item).strip()
-        for item in (report.get("conflicts") or [])
-    )
-    graduated = sorted(
-        str(x).strip() for x in (report.get("graduated_decisions") or []) if str(x).strip()
-    )
-    payload = {
-        "repo": str(repo or "").strip(),
-        "demoted_drifted": demoted,
-        "obsolete_ids": obsolete_ids,
-        "supersession_pairs": supersession_pairs,
-        "conflict_keys": conflict_keys,
-        "graduated_decisions": graduated,
-    }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _join_dream_summary(parts: list[str]) -> str:
-    """Join finding counts into a plain English phrase."""
-    if len(parts) == 1:
-        return parts[0]
-    if len(parts) == 2:
-        return f"{parts[0]} and {parts[1]}"
-    return f"{', '.join(parts[:-1])}, and {parts[-1]}"
-
-
-def _build_dream_headline(safe_repo: str, category_counts: list[tuple[int, str, str]]) -> str:
-    """Build one bold summary line within `DREAM_HEADLINE_MAX_CHARS`."""
-    parts = [
-        f"{count} {singular if count == 1 else plural}"
-        for count, singular, plural in category_counts
-        if count > 0
-    ]
-    if parts:
-        candidate = f"**Nightly memory review for {safe_repo} found {_join_dream_summary(parts)}.**"
-        if len(candidate) <= DREAM_HEADLINE_MAX_CHARS:
-            return candidate
-        total = sum(count for count, _, _ in category_counts)
-        noun = "finding" if total == 1 else "findings"
-        suffix = f" found {total} {noun}.**"
-    else:
-        suffix = " reported repository updates.**"
-
-    prefix = "**Nightly memory review for "
-    candidate = f"{prefix}{safe_repo}{suffix}"
-    if len(candidate) <= DREAM_HEADLINE_MAX_CHARS:
-        return candidate
-    max_repo_chars = max(1, DREAM_HEADLINE_MAX_CHARS - len(prefix) - len(suffix) - 3)
-    return f"{prefix}{safe_repo[:max_repo_chars]}...{suffix}"
-
-
-def _format_dream_diary(repo: str, report: dict) -> str:
-    """Format a plain-English dream diary message that follows chat UX rules."""
-    safe_repo = _sanitize_dream_token(repo) or "repository"
-
-    demoted = [
-        tok
-        for tok in (_sanitize_dream_token(x) for x in (report.get("demoted_drifted") or []))
-        if tok
-    ]
-
-    obsolete: list[str] = []
-    for item in report.get("obsolete") or []:
-        raw_id = item.get("id") if isinstance(item, dict) else item
-        tok = _sanitize_dream_token(raw_id)
-        if tok:
-            obsolete.append(tok)
-
-    supersessions: list[str] = []
-    for item in report.get("supersession_issues") or []:
-        if isinstance(item, dict):
-            rec_id = _sanitize_dream_token(item.get("id"))
-            sup_by = _sanitize_dream_token(item.get("superseded_by"))
-            if rec_id and sup_by:
-                supersessions.append(f"{rec_id} (missing reverse link with {sup_by})")
-            elif rec_id:
-                supersessions.append(rec_id)
-        else:
-            tok = _sanitize_dream_token(item)
-            if tok:
-                supersessions.append(tok)
-
-    conflicts: list[str] = []
-    for item in report.get("conflicts") or []:
-        if isinstance(item, dict):
-            rec_ids = [
-                tok
-                for tok in (_sanitize_dream_token(r) for r in (item.get("record_ids") or []))
-                if tok
-            ]
-            if len(rec_ids) >= 2:
-                conflicts.append(" vs ".join(rec_ids))
-            elif len(rec_ids) == 1:
-                conflicts.append(rec_ids[0])
-            else:
-                conflicts.append("overlapping rules")
-        else:
-            tok = _sanitize_dream_token(item)
-            if tok:
-                conflicts.append(tok)
-
-    graduated = [
-        tok
-        for tok in (_sanitize_dream_token(x) for x in (report.get("graduated_decisions") or []))
-        if tok
-    ]
-
-    headline = _build_dream_headline(
-        safe_repo,
-        [
-            (len(demoted), "drifted rule", "drifted rules"),
-            (len(obsolete), "obsolete rule", "obsolete rules"),
-            (len(supersessions), "broken replacement link", "broken replacement links"),
-            (len(conflicts), "conflict", "conflicts"),
-            (len(graduated), "fleet proposal", "fleet proposals"),
-        ],
-    )
-    lines = [headline]
-
-    if demoted:
-        lines.append(
-            f"- **Drifted rules (switched to advisory):** {_format_dream_items(demoted)}"
-        )
-    if obsolete:
-        lines.append(
-            f"- **Obsolete rules (targets removed):** {_format_dream_items(obsolete)}"
-        )
-    if supersessions:
-        lines.append(
-            f"- **Broken replacement links:** {_format_dream_items(supersessions)}"
-        )
-    if conflicts:
-        lines.append(
-            f"- **Conflicting active rules:** {_format_dream_items(conflicts)}"
-        )
-    if graduated:
-        lines.append(
-            f"- **Proposed fleet-wide rules:** {_format_dream_items(graduated)}"
-        )
-
-    lines.append(f"Review these records in {safe_repo} before the next scheduled check.")
-    return "\n".join(lines)
 
 
 def _notify_dream_diary(message: str) -> bool:

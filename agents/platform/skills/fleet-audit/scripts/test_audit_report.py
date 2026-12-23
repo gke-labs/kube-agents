@@ -162,7 +162,15 @@ SOP_FILENAMES = {
     "gcp-networking-fabric-audit": "gcp_networking_fabric_sop.md",
     "gce-compute-fleet-audit": "gce_compute_fleet_sop.md",
     "upgrade-retrospective": "upgrade_retrospective_sop.md",
+    "onboarding": "onboarding_audit_sop.md",
 }
+
+# The streams the Hermes cron roster runs (`AuditSpec.hermes_cron`). The
+# catalogue tests about that roster itself (watchdogs, their names, delivery,
+# schedule display, enabled entries and the cron prompts) iterate these; every
+# other test holds every stream in AUDITS. They go with the field when Hermes
+# cron retires.
+HERMES_CRON_AUDITS = {audit_id: spec for audit_id, spec in audit_report.AUDITS.items() if spec.hermes_cron}
 
 # Rules that hold on every stream — because the harness enforces them, or
 # because a worker gets them wrong the same way whatever it is auditing — and
@@ -2211,6 +2219,124 @@ class TestValidation(unittest.TestCase):
         doc = make_doc(findings=[make_finding(cluster="project/acme-prod")])
         audit_report.validate_findings(doc, AUDIT)
 
+    def test_a_config_connector_spelling_of_the_cluster_object_is_refused(self):
+        # #10602: `ContainerCluster/<n>` where the collector writes `Cluster/<n>`
+        # derives a second id for the same control plane.
+        for check, obj, want in (
+            ("public-control-plane", "ContainerCluster/prod-us-east", "Cluster/prod-us-east"),
+            ("workload-identity-off", "ContainerCluster/prod-us-east", "Cluster/prod-us-east"),
+            ("legacy-metadata", "ContainerNodePool/default-pool", "NodePool/default-pool"),
+        ):
+            with self.subTest(check=check):
+                doc = make_doc(findings=[make_finding(check=check, namespace="", obj=obj)])
+                with self.assertRaises(audit_report.ValidationError) as exc:
+                    audit_report.validate_findings(doc, AUDIT)
+                self.assertIn("findings[0].object", str(exc.exception))
+                self.assertIn(want, str(exc.exception))
+
+    def test_the_collectors_spelling_of_the_cluster_object_passes(self):
+        for check, obj in (
+            ("public-control-plane", "Cluster/prod-us-east"),
+            ("legacy-metadata", "NodePool/default-pool"),
+            # 2.12 names a Config Connector object by its own kind.
+            ("kcc-object-wedged", "ContainerCluster/prod-us-east"),
+            ("kcc-object-wedged", "ContainerNodePool/default-pool"),
+            # 2.22 too (collect.py writes `ContainerNodePool/<name>`).
+            ("kcc-kubelet-cfs-quota-drift", "ContainerNodePool/default-pool"),
+        ):
+            with self.subTest(check=check, obj=obj):
+                audit_report.validate_findings(make_doc(findings=[make_finding(check=check, namespace="", obj=obj)]), AUDIT)
+
+    def test_a_per_workload_check_on_something_that_is_not_a_workload_is_refused(self):
+        for check in sorted(audit_report.WORKLOAD_OBJECT_CHECKS[AUDIT]):
+            for obj in ("Namespace/payments", "ServiceAccount/default"):
+                with self.subTest(check=check, obj=obj):
+                    doc = make_doc(findings=[make_finding(check=check, obj=obj)])
+                    with self.assertRaises(audit_report.ValidationError) as exc:
+                        audit_report.validate_findings(doc, AUDIT)
+                    self.assertIn("is not a workload", str(exc.exception))
+                    self.assertIn(repr(check), str(exc.exception))
+
+    def test_a_per_workload_check_on_a_workload_or_its_owner_passes(self):
+        for obj in ("Deployment/checkout", "StatefulSet/platform-agent-shell", "DaemonSet/node-agent",
+                    "CronJob/nightly", "Pod/debug", "PlatformAgent/platform-agent",
+                    # The SOP names an owned Pod's owning controller; CloudNativePG's is a `Cluster`.
+                    "Cluster/pg-main"):
+            with self.subTest(obj=obj):
+                audit_report.validate_findings(make_doc(findings=[make_finding(check="podsecurity-gaps", obj=obj)]), AUDIT)
+
+    def test_netpol_missing_still_files_the_namespace(self):
+        # 2.6 judges the namespace, so `Namespace/<ns>` is its collector's spelling.
+        audit_report.validate_findings(make_doc(findings=[make_finding(check="netpol-missing", obj="Namespace/payments")]), AUDIT)
+
+    def test_a_respelled_object_is_refused_in_any_letter_case(self):
+        # The id lowercases the kind, so `containercluster/x` is the same second id.
+        # ...and with any separator, as the id folds every one to `-`.
+        for check, obj in (("public-control-plane", "containercluster/prod-us-east"),
+                           ("public-control-plane", "ContainerCluster prod-us-east"),
+                           ("public-control-plane", "ContainerCluster:prod-us-east"),
+                           ("public-control-plane", "containercluster-prod-us-east"),
+                           ("public-control-plane", "/ContainerCluster/prod-us-east"),
+                           ("public-control-plane", "`ContainerCluster/prod-us-east`"),
+                           ("public-control-plane", "ContainerCluster"),
+                           ("public-control-plane", "ContainerClusters/prod-us-east"),
+                           ("workload-identity-off", "containerclusters/prod-us-east"),
+                           ("legacy-metadata", "ContainerNodePools/default-pool"),
+                           ("podsecurity-gaps", "ContainerCluster/prod-us-east"),
+                           ("privileged-container", "ContainerNodePools/default-pool"),
+                           ("podsecurity-gaps", " namespace/payments"),
+                           ("podsecurity-gaps", "Namespace payments"),
+                           ("podsecurity-gaps", "ns/payments"),
+                           ("podsecurity-gaps", "namespaces/payments"),
+                           ("podsecurity-gaps", "ServiceAccount:default"),
+                           ("podsecurity-gaps", "SERVICEACCOUNT/default")):
+            with self.subTest(obj=obj):
+                doc = make_doc(findings=[make_finding(check=check, namespace="" if check == "public-control-plane" else "payments", obj=obj)])
+                with self.assertRaises(audit_report.ValidationError):
+                    audit_report.validate_findings(doc, AUDIT)
+
+    def test_a_per_workload_check_on_a_node_pool_is_refused(self):
+        for obj in ("NodePool/default-pool", "nodepools/default-pool"):
+            with self.subTest(obj=obj):
+                doc = make_doc(findings=[make_finding(check="privileged-container", obj=obj)])
+                with self.assertRaisesRegex(audit_report.ValidationError, "is not a workload"):
+                    audit_report.validate_findings(doc, AUDIT)
+
+    def test_workload_identity_off_on_the_cluster_passes(self):
+        audit_report.validate_findings(make_doc(findings=[make_finding(check="workload-identity-off", namespace="", obj="Cluster/prod-us-east")]), AUDIT)
+
+    def test_a_respelled_object_under_resolved_because_is_refused(self):
+        # Same four-field identity as a finding, so the same spelling rule.
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = [resolved_entry(check="public-control-plane", object="ContainerCluster/prod-us-east")]
+        with self.assertRaises(audit_report.ValidationError) as exc:
+            audit_report.validate_findings(doc, AUDIT)
+        self.assertIn("resolved_because[0].object", str(exc.exception))
+
+    def test_a_respelled_object_under_declared_is_refused(self):
+        doc = make_doc(findings=[])
+        # 2.7 is compliance's one declarable per-workload check today, and its
+        # own declaration rule already names the workload kinds. So the shared
+        # rule is tested on a check made declarable here, where nothing else
+        # would refuse the object.
+        doc["declared"] = [make_declared(check="podsecurity-gaps", obj="Namespace/payments")]
+        declarable = audit_report.audit_declarable_checks(AUDIT) | {"podsecurity-gaps"}
+        with patch.object(audit_report, "audit_declarable_checks", return_value=declarable):
+            with self.assertRaises(audit_report.ValidationError) as exc:
+                audit_report.validate_findings(doc, AUDIT)
+        self.assertIn("declared[0].object", str(exc.exception))
+        self.assertIn("is not a workload", str(exc.exception))
+
+    def test_another_streams_document_is_not_held_to_the_compliance_spellings(self):
+        # The gate is wired through the validator, not only the helper: an
+        # obtainability document with a Namespace object passes it.
+        doc = declaring_doc(findings=[make_finding(check="no-pdb", obj="Namespace/payments")])
+        audit_report.validate_findings(doc, DECLARING_AUDIT)
+
+    def test_the_respelling_rules_are_the_compliance_streams_alone(self):
+        self.assertIsNone(audit_report.object_respelling_error("obtainability-audit", "public-control-plane", "ContainerCluster/x"))
+        self.assertIsNone(audit_report.object_respelling_error("obtainability-audit", "podsecurity-gaps", "Namespace/x"))
+
     def test_bare_name_of_a_qualified_scope_entry_is_rejected_with_the_entry(self):
         # A collector's qualified scope beside its `Cluster/<bare>` objects:
         # stripping the prefix off `object` gives the bare name, whose id no
@@ -2785,7 +2911,7 @@ class TestAuditCatalogue(unittest.TestCase):
         # unittest orders alphabetically and two callers sort ahead of it, so a
         # stream that lost its watchdog would otherwise surface as three
         # KeyError tracebacks around one real failure.
-        missing = sorted(set(audit_report.AUDITS) - set(jobs))
+        missing = sorted(set(HERMES_CRON_AUDITS) - set(jobs))
         self.assertFalse(missing, f"no cron watchdog for {', '.join(missing)}")
         return jobs
 
@@ -2929,9 +3055,9 @@ class TestAuditCatalogue(unittest.TestCase):
         # a second one stays a deliberate act.
         non_audit_prompt_jobs = {"upgrade-readiness-weekly-brief"}
         self.assertLessEqual(non_audit_prompt_jobs, prompted, "the Saturday brief is on this roster as a prompt job")
-        self.assertEqual(non_audit_prompt_jobs & set(audit_report.AUDITS), set())
+        self.assertEqual(non_audit_prompt_jobs & set(HERMES_CRON_AUDITS), set())
         self.assertEqual(
-            set(audit_report.AUDITS),
+            set(HERMES_CRON_AUDITS),
             prompted - non_audit_prompt_jobs,
             "the platform roster's enabled agent runs are not the governance "
             "set; a stream switched off here simply stops running",
@@ -3126,6 +3252,21 @@ class TestAuditCatalogue(unittest.TestCase):
                     f"scaffold them and then delete them again",
                 )
 
+    def test_hermes_cron_is_the_watchdog_roster(self):
+        """`AuditSpec.hermes_cron` says whether a stream has a jobs.json
+        watchdog, both ways: a stream marked True has one, so a Hermes stream
+        can't drop out of the cron tests by flipping the field, and a stream
+        marked False has none, enabled or switched off, so the field can't
+        hide a watchdog gap behind a profile-only stream."""
+        jobs = self.cron_jobs(include_disabled=True)
+        for audit_id, spec in audit_report.AUDITS.items():
+            with self.subTest(audit=audit_id):
+                self.assertEqual(audit_id in jobs, spec.hermes_cron)
+        self.assertEqual(
+            {a for a, s in audit_report.AUDITS.items() if not s.hermes_cron}, {"onboarding"},
+            "a new profile-only stream: name it here once its PR says why it has no watchdog",
+        )
+
     def test_every_stream_has_a_watchdog_and_every_watchdog_a_stream(self):
         """The two catalogues are one set, not two that mostly overlap.
 
@@ -3144,21 +3285,21 @@ class TestAuditCatalogue(unittest.TestCase):
             if "fleet-audit" in (job.get("skills") or [])
         }
         self.assertEqual(
-            set(audit_report.AUDITS),
+            set(HERMES_CRON_AUDITS),
             scheduled,
-            "audit_report.AUDITS and the cron jobs carrying the fleet-audit "
+            "HERMES_CRON_AUDITS and the cron jobs carrying the fleet-audit "
             "skill have diverged",
         )
 
     def test_human_names_match_the_cron_watchdogs(self):
         """The PR title must name the same audit the cron catalogue does."""
         jobs = self.cron_jobs()
-        for audit_id, spec in audit_report.AUDITS.items():
+        for audit_id, spec in HERMES_CRON_AUDITS.items():
             with self.subTest(audit=audit_id):
                 self.assertEqual(
                     spec.title,
                     jobs[audit_id]["name"],
-                    f"audit_report.AUDITS[{audit_id!r}].title is "
+                    f"HERMES_CRON_AUDITS[{audit_id!r}].title is "
                     f"{spec.title!r} but cron/jobs.json calls it "
                     f"{jobs[audit_id]['name']!r}",
                 )
@@ -3367,18 +3508,19 @@ class TestAuditCatalogue(unittest.TestCase):
                 if sop_dir.is_dir():
                     self.assertTrue((sop_dir / spec.sop).is_file())
 
-    def collector_streams(self):
+    def collector_streams(self, hermes_cron=False):
         """The audit ids whose SOP tells the worker to run a collector.
 
         Keyed on the SOP's own "Run the collector" step rather than on a list
         kept here, so a stream that gains a collector joins the two tests
         below the moment its SOP says so, and a stream without one is held to
-        nothing about a script it does not have.
+        nothing about a script it does not have. `hermes_cron` keeps only the
+        streams with a cron watchdog, for the tests about their prompts.
         """
         sop_dir = self.sop_dir()
         return [
             audit_id
-            for audit_id in sorted(audit_report.AUDITS)
+            for audit_id in sorted(HERMES_CRON_AUDITS if hermes_cron else audit_report.AUDITS)
             if "Run the collector" in (sop_dir / SOP_FILENAMES[audit_id]).read_text(encoding="utf-8")
         ]
 
@@ -3393,7 +3535,7 @@ class TestAuditCatalogue(unittest.TestCase):
         """
         jobs = self.cron_jobs()
         sop_dir = self.sop_dir()
-        for audit_id, spec in sorted(audit_report.AUDITS.items()):
+        for audit_id, spec in sorted(HERMES_CRON_AUDITS.items()):
             with self.subTest(audit=audit_id):
                 self.assertIn(audit_id, jobs, f"{audit_id} has no cron job")
                 # `start` works out "scheduled" for the run-start record by
@@ -3453,7 +3595,7 @@ class TestAuditCatalogue(unittest.TestCase):
         """
         jobs = self.cron_jobs()
         sop_dir = self.sop_dir()
-        streams = self.collector_streams()
+        streams = self.collector_streams(hermes_cron=True)
         self.assertTrue(streams, "no SOP runs a collector; this test guards nothing")
         for audit_id in streams:
             prompt = jobs[audit_id]["prompt"]
@@ -3535,7 +3677,7 @@ class TestAuditCatalogue(unittest.TestCase):
         env = dict(os.environ)
         env["PATH"] = f"{stub}{os.pathsep}{env.get('PATH', '')}"
 
-        streams = self.collector_streams()
+        streams = self.collector_streams(hermes_cron=True)
         self.assertTrue(streams, "no SOP runs a collector; this test guards nothing")
         exercised = set()
         for audit_id in streams:
@@ -3602,7 +3744,7 @@ class TestAuditCatalogue(unittest.TestCase):
         generator = importlib.util.spec_from_file_location("generate_sop_geography", SOP_GEOGRAPHY_SCRIPT)
         fill = importlib.util.module_from_spec(generator)
         generator.loader.exec_module(fill)
-        for audit_id, spec in audit_report.AUDITS.items():
+        for audit_id, spec in HERMES_CRON_AUDITS.items():
             prompt = fill.rewrite_prompt_line(jobs[audit_id]["prompt"], sop_dir, fill=True)
             name = SOP_FILENAMES[audit_id]
             lines = (sop_dir / name).read_text(encoding="utf-8").splitlines()
@@ -3770,7 +3912,7 @@ class TestAuditCatalogue(unittest.TestCase):
         worker what its answer looks like while it still decides what to check.
         """
         jobs = self.cron_jobs()
-        for audit_id in audit_report.AUDITS:
+        for audit_id in HERMES_CRON_AUDITS:
             with self.subTest(audit=audit_id):
                 self.assertNotIn(
                     "SILENT",
@@ -13564,6 +13706,23 @@ class TestOpenRemediationPr(HarnessTestCase):
         self.assertEqual(target, {"finding_id": self.group[0]["id"], "cluster": "prod-us-east",
                                   "namespace": "payments", "object": "Deployment/web"})
 
+    def test_create_forwards_snapshot_budget_on_proposal_target(self):
+        self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
+        self.group = [dict(f, check=audit_report.GENERATED_FIX_CHECK, object="Deployment/web") for f in self.group]
+        self.snapshot = {
+            self.path: (
+                b"apiVersion: policy/v1\n"
+                b"kind: PodDisruptionBudget\n"
+                b"metadata:\n"
+                b"  name: web-pdb\n"
+                b"  namespace: payments\n"
+            ),
+        }
+        self.open_it()
+        [target] = [t for verb, t in self.harness.targets if verb == "proposal-create"]
+        self.assertEqual(target, {"finding_id": self.group[0]["id"], "cluster": "prod-us-east",
+                                  "namespace": "payments", "object": "Deployment/web", "budget": "web-pdb"})
+
     def test_create_names_no_target_for_another_check(self):
         self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
         self.group = [dict(f, check="no-hpa") for f in self.group]
@@ -13573,9 +13732,103 @@ class TestOpenRemediationPr(HarnessTestCase):
     def test_remediation_target_only_for_one_no_pdb_finding(self):
         one = {"id": "no-pdb.c.ns.Deployment/x", "check": "no-pdb", "cluster": "c", "namespace": "ns", "object": "Deployment/x"}
         self.assertEqual(audit_report.remediation_target([one])["finding_id"], "no-pdb.c.ns.Deployment/x")
+        self.assertNotIn("budget", audit_report.remediation_target([one]))
         self.assertIsNone(audit_report.remediation_target([one, dict(one, id="no-pdb.c.ns.Deployment/y")]))
         self.assertIsNone(audit_report.remediation_target([dict(one, check="no-hpa")]))
         self.assertIsNone(audit_report.remediation_target([]))
+
+    def test_remediation_target_extracts_budget_from_snapshot(self):
+        one = {
+            "id": "no-pdb.c.ns.Deployment/x",
+            "check": "no-pdb",
+            "cluster": "c",
+            "namespace": "ns",
+            "object": "Deployment/x",
+            "remediation": {"kind": "manifest", "path": "apps/ns/x-pdb.yaml"},
+        }
+        pdb_yaml = (
+            b"apiVersion: policy/v1\n"
+            b"kind: PodDisruptionBudget\n"
+            b"metadata:\n"
+            b"  name: x-pdb\n"
+            b"  namespace: ns\n"
+        )
+        # Extracts matching PDB name and ignores other files in snapshot.
+        snapshot = {
+            "apps/ns/x-pdb.yaml": pdb_yaml,
+            "apps/ns/other-pdb.yaml": b"kind: PodDisruptionBudget\nmetadata:\n  name: other-pdb\n  namespace: ns\n",
+        }
+        self.assertEqual(audit_report.remediation_target([one], snapshot)["budget"], "x-pdb")
+        # Matches when PDB omits metadata.namespace (e.g. Kustomize sets namespace).
+        no_ns_pdb = b"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: kustomize-pdb\n"
+        self.assertEqual(
+            audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": no_ns_pdb})["budget"],
+            "kustomize-pdb",
+        )
+        # Ignores PDB in a different namespace.
+        other_ns_pdb = b"kind: PodDisruptionBudget\nmetadata:\n  name: wrong-ns-pdb\n  namespace: other\n"
+        self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": other_ns_pdb}))
+        # Ignores non-PDB YAML.
+        deploy_yaml = b"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n  namespace: ns\n"
+        self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": deploy_yaml}))
+        # Leaves budget unset when multiple distinct PDBs appear in the same file.
+        two_pdbs = pdb_yaml + b"---\nkind: PodDisruptionBudget\nmetadata:\n  name: second-pdb\n  namespace: ns\n"
+        self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": two_pdbs}))
+        # Rejects Helm template expressions and other invalid Kubernetes names.
+        for bad_name in (b'"{{ .Release.Name }}-pdb"', b"Invalid_Name"):
+            bad_pdb = b"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: " + bad_name + b"\n"
+            with self.subTest(bad_name=bad_name):
+                self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": bad_pdb}))
+        # Leaves budget unset when a valid PDB shares a file with an unusable PDB in the same namespace
+        # or a PDB whose metadata.namespace is templated or invalid.
+        for label, unusable in (
+            ("helm-template", b'kind: PodDisruptionBudget\nmetadata:\n  name: "{{ .Release.Name }}-pdb"\n  namespace: ns\n'),
+            ("generateName", b"kind: PodDisruptionBudget\nmetadata:\n  generateName: x-pdb-\n  namespace: ns\n"),
+            ("non-dict-metadata", b"kind: PodDisruptionBudget\nmetadata: null\n"),
+            (
+                "helm-template-namespace",
+                b'kind: PodDisruptionBudget\nmetadata:\n  name: templated-ns-pdb\n  namespace: "{{ .Release.Namespace }}"\n',
+            ),
+            (
+                "non-scalar-namespace",
+                b"kind: PodDisruptionBudget\nmetadata:\n  name: list-ns-pdb\n  namespace: [ns]\n",
+            ),
+            (
+                "null-name",
+                b"kind: PodDisruptionBudget\nmetadata:\n  name: null\n  namespace: ns\n",
+            ),
+            (
+                "invalid-namespace",
+                b"kind: PodDisruptionBudget\nmetadata:\n  name: bad-ns-pdb\n  namespace: Invalid_NS\n",
+            ),
+        ):
+            mixed = pdb_yaml + b"---\n" + unusable
+            with self.subTest(mixed=label):
+                self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": mixed}))
+        # Preserves valid Kubernetes namespaces and names that YAML 1.1 would coerce to bool/int.
+        for scalar_ns, scalar_name in (("on", "x-pdb"), ("no", "on"), ("123", "123"), ("0123", "0123")):
+            scalar_finding = {**one, "namespace": scalar_ns}
+            scalar_pdb = (
+                f"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n"
+                f"  name: {scalar_name}\n  namespace: {scalar_ns}\n"
+            ).encode()
+            with self.subTest(scalar_ns=scalar_ns, scalar_name=scalar_name):
+                self.assertEqual(
+                    audit_report.remediation_target([scalar_finding], {"apps/ns/x-pdb.yaml": scalar_pdb})["budget"],
+                    scalar_name,
+                )
+        # PDB_NAME_RE and PDB_NAMESPACE_RE both anchor with \Z (no trailing newline match).
+        self.assertIsNone(audit_report.PDB_NAME_RE.match("x-pdb\n"))
+        self.assertIsNone(audit_report.PDB_NAMESPACE_RE.match("ns\n"))
+        # An unusable PDB in a different namespace does not mask a valid PDB in the finding's namespace.
+        other_ns_bad = (
+            pdb_yaml
+            + b'---\nkind: PodDisruptionBudget\nmetadata:\n  name: "{{ .Release.Name }}-pdb"\n  namespace: other\n'
+        )
+        self.assertEqual(
+            audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": other_ns_bad})["budget"],
+            "x-pdb",
+        )
 
     def test_create_carries_all_four_labels(self):
         self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
@@ -14391,6 +14644,19 @@ class TestAutoPromotionInFinish(HarnessTestCase):
         self.assertEqual(self.run_finish(doc), 0, self.err)
         self.assertEqual(self.stdout_json()["prs_still_open"], [])
 
+    def test_a_respelled_object_is_refused_before_publishing_and_the_corrected_rerun_publishes(self):
+        # #10602: the refusal is a field rule like a duplicate identity. finish
+        # exits 2 with nothing published, and the same run finishes once the
+        # object is spelled as the collector does.
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        bad = make_doc(findings=[make_finding(check="public-control-plane", namespace="", obj="ContainerCluster/prod-us-east")])
+        self.assertEqual(self.run_finish(bad), 2, self.err)
+        self.assertIn("findings[0].object", self.err)
+        self.assertEqual(self.harness.bodies_for("issue-create"), [])
+        good = make_doc(findings=[make_finding(check="public-control-plane", namespace="", obj="Cluster/prod-us-east")])
+        self.assertEqual(self.run_finish(good), 0, self.err)
+        self.assertEqual(len(self.harness.bodies_for("issue-create")), 1)
+
     def settled_mixed_group(self, state, merged_at=None, labels=()):
         """A settled pull request that names `a`, and a new `b` on the same file.
 
@@ -14398,7 +14664,7 @@ class TestAutoPromotionInFinish(HarnessTestCase):
         """
         self.touch("clusters/prod-us-east/payments-netpol.yaml")
         a = make_finding(fid="a")
-        b = make_finding(fid="b", check="privileged-container", title="Privileged container")
+        b = make_finding(fid="b", check="privileged-container", title="Privileged container", obj="Deployment/b")
         doc = make_doc(findings=[a, b])
         a_id = audit_report.derive_finding_id(dict(a))
         b_id = audit_report.derive_finding_id(dict(b))
@@ -24996,6 +25262,7 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
             "https://gitea.example.com/acme/fleet/pulls/12",
             "https://bitbucket.org/acme/fleet/pull-requests/12",
             "https://bitbucket.example.com/projects/ACME/repos/fleet/pull-requests/12/overview",
+            "https://dev.azure.com/acme/proj/_git/fleet/pullrequest/12",
         ):
             with self.subTest(url=carried):
                 self.assertTrue(audit_report.decline_names_a_pull_request(f"carried by {carried}"))
@@ -25017,6 +25284,7 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
             "gitea": "http://gitea-http.gitea.svc.cluster.local:3000/demo/fleet/pulls/12",
             "bitbucket": "https://bitbucket.org/acme/fleet/pull-requests/12/_/diff#comment-42",
             "bitbucket-datacenter": "https://bitbucket.example.com/projects/ACME/repos/fleet/pull-requests/12/overview",
+            "azure-devops": "https://dev.azure.com/acme/proj/_git/fleet/pullrequest/12",
         }
         self.assertEqual(set(shapes), {cls.name for cls in providers.AVAILABLE}, "a forge the broker serves has no url shape here")
         for provider, url in shapes.items():
@@ -25729,7 +25997,7 @@ class TestManualRemediationRoutes(unittest.TestCase):
         return finding
 
     def disclose(self, finding, manifest, skip=frozenset()):
-        return audit_report.disclose_manual_remediation_routes([finding], manifest, skip)
+        return audit_report.disclose_manual_remediation_routes([finding], manifest, skip, getattr(self, "locations", None))
 
     def note(self, finding):
         return finding["remediation"]["note"]
@@ -25743,6 +26011,59 @@ class TestManualRemediationRoutes(unittest.TestCase):
             self.WORKER_NOTE + "\n\n_(Declared in this repository at `apps/web/a.yaml`. "
             "Make the change in the repository, not on the live object.)_",
         )
+
+    # The records route's second source (#10462): `assemble --workspace`'s locations.
+
+    def assembled(self, finding, location):
+        """`finding` as an assembled document carries it, taken off by `finish`."""
+        finding[audit_report.LOCATION_KEY] = location
+        taken = audit_report.take_assembled_locations([finding], assembled=True)
+        self.assertNotIn(audit_report.LOCATION_KEY, finding)
+        self.locations = taken
+        return taken
+
+    def test_the_logging_pass_hands_its_locations_to_the_notes(self):
+        finding = self.manual()
+        taken = self.assembled(finding, {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}})
+        with patch.object(audit_report, "log") as logged:
+            audit_report.disclose_manual_routes_and_log([finding], None, set(), locations=taken)
+        self.assertIn("_(Declared in this repository at `clusters/c1/web/a.yaml`.", self.note(finding))
+        logged.assert_called_once_with("a: its manual remediation now names where the fix belongs, from the collector.")
+        # Without them, nothing: the pass reads no state a previous command left.
+        other = self.manual()
+        audit_report.disclose_manual_routes_and_log([other], None, set())
+        self.assertEqual(self.note(other), self.WORKER_NOTE)
+
+    def test_an_assembled_location_names_the_file_with_no_manifest(self):
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}})
+        self.assertEqual(self.disclose(finding, None), ["a"])
+        self.assertIn("_(Declared in this repository at `clusters/c1/web/a.yaml`.", self.note(finding))
+
+    def test_an_assembled_namespace_directory_names_where_a_new_object_belongs(self):
+        finding = self.manual()
+        self.assembled(finding, {"namespace_directory": {"path": "clusters/c1/web", "source": "sibling"}})
+        self.assertEqual(self.disclose(finding, None), ["a"])
+        self.assertIn("_(A new object for this namespace belongs under `clusters/c1/web`.)_", self.note(finding))
+
+    def test_a_manifest_candidate_wins_over_an_assembled_location(self):
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/from-clone.yaml", "directory": "clusters/c1/web"}})
+        manifest = self.manifest(declaration={"path": "apps/web/a.yaml", "directory": "apps/web"})
+        self.disclose(finding, manifest)
+        self.assertIn("`apps/web/a.yaml`", self.note(finding))
+        self.assertNotIn("from-clone.yaml", self.note(finding))
+        # Also where the candidate resolved nothing: that is the collector's answer.
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/from-clone.yaml", "directory": "clusters/c1/web"}})
+        self.assertEqual(self.disclose(finding, self.manifest()), [])
+        self.assertEqual(self.note(finding), self.WORKER_NOTE)
+
+    def test_a_location_on_a_document_not_assembled_is_dropped_unread(self):
+        finding = self.manual()
+        finding[audit_report.LOCATION_KEY] = {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}}
+        self.assertEqual(audit_report.take_assembled_locations([finding], assembled=False), {})
+        self.assertNotIn(audit_report.LOCATION_KEY, finding)
 
     def test_a_chart_rendered_object_names_the_release_file_and_says_a_patch_can_be_reverted(self):
         finding = self.manual()
@@ -28764,6 +29085,7 @@ class TestCollectorStreamsRequireAManifest(HarnessTestCase):
         import collect
         import fleet_drift
         import fleet_stockout
+        import cluster_inventory_collect
         import fleet_waste
         import patch_readiness
         import upgrade_retrospective
@@ -28784,6 +29106,7 @@ class TestCollectorStreamsRequireAManifest(HarnessTestCase):
         expected = set(collect.CHECK_TABLES) | {
             fleet_drift.AUDIT_ID, patch_readiness.AUDIT_ID, fleet_waste.AUDIT_NAME, fleet_stockout.AUDIT_ID,
             compute_fleet_audit.AUDIT_ID, networking_audit.AUDIT_SLUG, upgrade_retrospective.AUDIT_ID,
+            cluster_inventory_collect.MANIFEST_AUDIT,
         }
         self.assertEqual(set(REAL_COLLECTOR_AUDITS), expected)
         self.assertLessEqual(set(REAL_COLLECTOR_AUDITS), set(audit_report.AUDITS))
@@ -37734,6 +38057,21 @@ class TestShadowRun(BaseTestCase):
         self.assertFalse((self.reports_dir / AUDIT).exists())
         self.assertFalse(self.shadow_store().exists())
 
+    def test_a_run_whose_cluster_listing_was_unavailable_stores_the_named_gap(self):
+        # #9649: the delegate tool's page was unknown or truncated, so the parent
+        # delegated nothing and its document scope is project entries alone. The
+        # stored report names the gap rather than a generic limitation. A code-path
+        # risk the record route closes, not a failure seen on a run.
+        self.start(audit_report.STORE_ONLY_FLAG)
+        path = audit_report.findings_path_for(AUDIT)
+        self.assertEqual(self.run_main(["assemble", "--audit", AUDIT, "--out", path, "--listing-unavailable", "acme-prod"]), 0, self.err)
+        code = self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--assembled", "--scheduled",
+                              "--no-collector-manifest", "no cluster was listed to collect", audit_report.STORE_ONLY_FLAG])
+        self.assertEqual(code, 0, self.err)
+        stored = (self.shadow_store() / "latest.json").read_text()
+        self.assertIn(audit_report.CLUSTER_LISTING_UNAVAILABLE, stored)
+        self.assertIn("project/acme-prod", stored)
+
     def test_a_dry_run_preview_passes_in_a_shadow_task(self):
         self.start(audit_report.STORE_ONLY_FLAG)
         path = audit_report.findings_path_for(AUDIT)
@@ -39172,6 +39510,16 @@ class TestPlainChatLines(unittest.TestCase):
         rostered = {check for spec in audit_report.AUDITS.values() for check in spec.checks + spec.derived}
         self.assertEqual(sorted(rostered - set(audit_report.CHECK_PHRASES)), [])
         self.assertEqual(sorted(set(audit_report.CHECK_PHRASES) - rostered), [])
+
+    def test_a_streams_own_phrases_are_for_its_own_checks(self):
+        for audit_id, phrases in audit_report.CHECK_PHRASES_BY_AUDIT.items():
+            with self.subTest(audit=audit_id):
+                self.assertLessEqual(set(phrases), set(audit_report.AUDITS[audit_id].checks))
+
+    def test_an_onboarding_row_says_the_setting_is_off_not_that_it_differs(self):
+        finding = make_finding(check="shielded-nodes", obj="seeded-c")
+        self.assertIn("Shielded Nodes are off", audit_report.summary_row(finding, "onboarding"))
+        self.assertIn("differs from its peers", audit_report.summary_row(finding, "fleet-consistency-drift"))
 
     def test_the_headline_drops_every_zero_count(self):
         findings = [make_finding(severity="major"), make_finding(severity="major")]
@@ -41321,6 +41669,33 @@ class TestPrecheck(BaseTestCase):
         self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 0, self.err)
         self.assertEqual(self.stdout_json()[audit_report.PRECHECK_KEY], "unchanged")
         self.assertFalse(self.in_flight_note().exists())
+
+    def test_a_close_that_published_discards_this_runs_workspace_checkout(self):
+        """A collector-manifest route never calls `assemble`, so the close removes the clone."""
+        self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        self.claim_for_real()
+        self.start()
+        run_id = audit_report.this_run_id(AUDIT)
+        with patch.object(audit_report, "discard_run_workspace") as discard:
+            self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 0, self.err)
+        self.assertEqual(self.stdout_json()[audit_report.PRECHECK_KEY], "unchanged")
+        discard.assert_called_once_with(AUDIT, run_id, "precheck")
+
+    def test_a_close_that_dies_discards_nothing(self):
+        """The SOP goes on to its own `finish`, which still needs the clone."""
+        self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        self.claim_for_real()
+        self.start()
+        with patch.object(audit_report, "_finish", side_effect=RuntimeError("the adapter went away")), \
+                patch.object(audit_report, "discard_run_workspace") as discard:
+            self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 1)
+        discard.assert_not_called()
+
+    def test_a_finish_that_stored_discards_this_runs_workspace_checkout(self):
+        with patch.object(audit_report, "this_run_id", return_value="task-7"), \
+                patch.object(audit_report, "discard_run_workspace") as discard:
+            self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        discard.assert_called_once_with(AUDIT, "task-7", "finish")
 
     def test_a_close_that_dies_puts_the_draft_back_keeps_the_note_and_exits_1(self):
         """The SOP continues past an exit 1, so the run is still in flight."""

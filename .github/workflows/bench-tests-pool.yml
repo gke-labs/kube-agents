@@ -1,0 +1,110 @@
+name: Bench Harness Tests on the self-hosted pool
+
+# A copy of one job on the self-hosted runner pool: `bench-tests` in
+# python-tests.yml, with the steps of the hosted job. It puts the load of that
+# job on the pool and finds what fails or skips only there, before the job
+# moves (.agents/rules/github_actions.md, "What may run on the self-hosted
+# runner pool"). Not a required check: python-tests.yml still decides, and a
+# red here holds no merge.
+#
+# The hosted job has no change filter, so the copy has none: every pull
+# request to main runs it.
+#
+# The copy differs from the hosted job in four things. Its name and its runner.
+# The repository guard, because a fork has no pool and a job there would wait
+# for a runner that never comes. And the two steps before `Set up Python`,
+# taken from the `test-shard` job of python-tests.yml: the pool's image has no
+# Python in its toolcache, and those steps restore the toolcache that
+# `test-shard` saves, which holds the Python of the root `.python-version`.
+# While `bench/.python-version` names the same version, `setup-python`
+# downloads nothing (#10568). When the two differ, it downloads bench's Python
+# on every run. The copy does not take that job's second try of
+# `setup-python`; a download that fails fails the copy.
+#
+# A pool job writes no cache that a required check restores. The restore step
+# only reads, `setup-python` has no `cache` input here as in the hosted job,
+# and the copy takes no step that saves.
+#
+# Pull requests to main only: that is where the load is. Release branches,
+# the merge queue and pushes to main do not run it, and it has no manual
+# dispatch, so main-broken-notify.yml has nothing of this to watch.
+# The flaky-check sweep watches it: a job that a lost runner fails and a re-run
+# passes is a report about the pool.
+# tests/test_bench_tests_pool_copy.py holds the copy to its hosted job. The
+# comments on the steps are in python-tests.yml.
+# When the hosted job moves to the pool, delete this file, that test and this
+# workflow's name in WATCHED_WORKFLOWS (scripts/notify_flaky_check.py).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # As in python-tests.yml: cap the wait on one cache segment.
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  bench-pool:
+    name: Bench harness tests on the pool (not required)
+    if: github.repository == 'gke-labs/kube-agents'
+    runs-on: kube-agents-ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Key the pool's Python toolcache
+        id: python-toolcache-key
+        if: runner.environment == 'self-hosted'
+        run: |
+          . /etc/os-release
+          echo "key=python-toolcache-${RUNNER_OS}-${RUNNER_ARCH}-${ID}${VERSION_ID}-$(date -u +%Y%m)-${{ hashFiles('.python-version') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the pool's Python toolcache
+        id: python-toolcache
+        if: runner.environment == 'self-hosted'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/Python
+          key: ${{ steps.python-toolcache-key.outputs.key }}
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: "bench/.python-version"
+
+      - name: Install bench and its test runner
+        run: |
+          python3 -m pip install --upgrade pip
+          make test-bench-deps
+
+      - name: Check that bench/uv.lock is current and installs
+        working-directory: bench
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/bench-lock-venv
+        run: |
+          python3 -m pip install "uv==$(sed -n 's/^ARG UV_VERSION=//p' ../deploy/docker/Dockerfile)"
+          uv lock --check
+          uv sync --locked --no-install-package devops-bench
+
+      - name: Check the fix recipes
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+        run: |
+          base=""
+          if [ "$IS_PR" = "true" ]; then
+            git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
+            base="HEAD^1"
+          fi
+          make recipe-check RECIPE_CHECK_BASE="$base"
+
+      - name: Run the bench harness tests
+        run: make test-bench

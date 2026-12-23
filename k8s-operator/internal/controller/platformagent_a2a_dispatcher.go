@@ -408,9 +408,9 @@ func a2aDispatcherResources() corev1.ResourceRequirements {
 }
 
 func buildA2ADispatcherDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deployment {
-	// The install's tier table (#6091), for the report-credential mint to key
-	// on a tier's mode rather than its name. Nothing reads it yet: the mount
-	// is inert until the dispatcher's mint reads A2A_TIERS_FILE.
+	// The install's tier table (#6091). Nothing in the dispatcher reads it:
+	// its report-credential mint takes a tier's mode from the dispatch config
+	// (unattendedFor), and the broker checks the mode again from its own mount.
 	tiersVolume, tiersMount, tiersEnv := a2aTiersVolumeAndMount(agent)
 	name := a2aDispatcherName(agent)
 	selector := a2aDispatcherPodSelector(agent)
