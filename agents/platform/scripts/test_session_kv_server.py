@@ -3165,8 +3165,11 @@ class TestWorkloadIncidentFold(unittest.TestCase):
                 "INSERT OR REPLACE INTO session_metadata (session_id, metadata) VALUES (?, ?)",
                 (session, json.dumps({"platform": "slack", "chat_id": "C1", "thread_id": thread_id})),
             )
+            # The kanban notifier's row for a triage report that offers options:
+            # an `apply` acts on no other.
             conn.execute(
-                "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES ('C1', ?, 'report')", (thread_id,)
+                "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report, source) VALUES ('C1', ?, ?, ?)",
+                (thread_id, APPLY_OFFERS_REPORT, "kanban-triage"),
             )
         body = {"chat_id": "C1", "thread_id": thread_id}
         if card:
@@ -3483,6 +3486,14 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             "https://bitbucket.example.com/projects/ACME/repos/fleet",
             7,
             "ACME/fleet",
+        ),
+        (
+            "azure-devops",
+            "dev.azure.com",
+            "https://dev.azure.com/acme/proj/_git/fleet/pullrequest/7",
+            "https://dev.azure.com/acme/proj/_git/fleet",
+            7,
+            "acme/proj/fleet",
         ),
     )
     #: What a forge entry needs beyond provider and host; the in-cluster Gitea
@@ -17510,6 +17521,156 @@ def closing_state(path):
     return closing(conn)
 
 
+# A triage report as the kanban notifier stores it, offering options.
+APPLY_OFFERS_REPORT = (
+    "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n"
+    "- **Option A (Raise the limit):** edit it.\n"
+    "- **Option B (Restore the secret):** restore it.\n"
+    "- **To authorize:** reply 'apply' to open a pull request.\n"
+)
+
+
+class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
+    """POST /v1/incidents/apply records an apply only under a report that offers a fix.
+
+    The report's source has to be on INCIDENT_APPLY_SOURCES and the report has
+    to offer options; any other row answers 409 and records nothing.
+    """
+
+    THREAD = "1700.apply"
+
+    def setUp(self):
+        import sqlite3
+        from fastapi.testclient import TestClient
+
+        os.environ["SESSION_KV_API_KEY"] = API_KEY
+        self.addCleanup(os.environ.pop, "SESSION_KV_API_KEY", None)
+        self.client = TestClient(session_kv_server.app, headers=AUTH_HEADERS)
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("DELETE FROM incidents WHERE chat_id = 'CAPPLY'")
+            conn.execute("DELETE FROM incident_applies WHERE chat_id = 'CAPPLY'")
+
+    def _store(self, report, source=None):
+        body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "report": report}
+        if source is not None:
+            body["source"] = source
+        self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 200)
+
+    def _apply(self):
+        return self.client.post("/v1/incidents/apply", json={"chat_id": "CAPPLY", "thread_id": self.THREAD})
+
+    def _applies(self):
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM incident_applies WHERE chat_id = 'CAPPLY' AND thread_id = ?", (self.THREAD,)
+            ).fetchone()[0]
+
+    def test_a_kanban_triage_report_offering_options_is_recorded(self):
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        response = self._apply()
+        self.assertEqual((response.status_code, response.json()), (200, {"status": "recorded"}))
+        self.assertEqual(self._applies(), 1)
+
+    def test_a_kanban_triage_report_offering_no_options_is_refused(self):
+        self._store("## What's wrong\nNothing broke.\n\n## What to do\n- Nothing.\n", "kanban-triage")
+        response = self._apply()
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"], "report has nothing to apply")
+        self.assertEqual(self._applies(), 0)
+
+    def test_a_report_from_any_other_source_is_refused_whatever_it_offers(self):
+        # cron-relay is the cron relay's in-process row, '' send_notification's; the
+        # a2a-* sources are the A2A gateway's posted reports.
+        for source in ("", "cron-relay", "a2a-schedule", "a2a-alert", "a2a-trigger"):
+            with self.subTest(source=source):
+                self.setUp()
+                if source == "cron-relay":
+                    # Only the relay's in-process write names its rows this way.
+                    session_kv_server._store_incident_report("CAPPLY", self.THREAD, APPLY_OFFERS_REPORT)
+                else:
+                    self._store(APPLY_OFFERS_REPORT, source)
+                self.assertEqual(self._apply().status_code, 409)
+                self.assertEqual(self._applies(), 0)
+
+    def test_a_relayed_cron_report_is_refused(self):
+        session_kv_server._store_incident_report("CAPPLY", self.THREAD, APPLY_OFFERS_REPORT)
+        self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
+
+    def test_a_scheduled_runs_failure_notice_is_refused(self):
+        self._store("Scheduled report nightly-audit did not finish: the run timed out after 600s.\n", "a2a-schedule")
+        self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
+
+    def test_no_report_is_still_404(self):
+        self.assertEqual(self._apply().status_code, 404)
+        self.assertEqual(self._applies(), 0)
+
+    def test_the_shared_table_of_reports(self):
+        # kanban_notifier.actionable_report's table: this copy answers as it does.
+        table = json.loads(
+            (Path(__file__).resolve().parents[1] / "plugins" / "incident_context" / "testdata" / "actionable_reports.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertTrue(table["cases"])
+        for case in table["cases"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(session_kv_server._report_offers_options(case["report"]), case["actionable"])
+                self.assertEqual(session_kv_server.incident_offers_fix("kanban-triage", case["report"]), case["actionable"])
+                self.assertFalse(session_kv_server.incident_offers_fix("", case["report"]))
+
+    def _row(self):
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn:
+            return conn.execute(
+                session_kv_server.INCIDENT_REPORT_SOURCE_QUERY, ("CAPPLY", self.THREAD)
+            ).fetchone()
+
+    def test_the_notifiers_write_takes_over_a_row_with_no_source(self):
+        # A row from before the notifier named its rows, or a send_notification
+        # post that landed first.
+        self._store("an earlier post with no source")
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
+        self.assertEqual(self._apply().status_code, 200)
+        self.assertEqual(self._applies(), 1)
+
+    def test_the_notifiers_write_keeps_the_cron_relays_row(self):
+        session_kv_server._store_incident_report("CAPPLY", self.THREAD, "a relayed cron report")
+        self.assertEqual(self._row(), ("a relayed cron report", "cron-relay"))
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        self.assertEqual(self._row(), ("a relayed cron report", "cron-relay"))
+        self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
+
+    def test_the_store_route_refuses_the_cron_relays_source(self):
+        session_kv_server._store_incident_report("CAPPLY", self.THREAD, "a relayed cron report")
+        for replace in (False, True):
+            body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "report": "another", "source": "cron-relay", "replace": replace}
+            self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 400)
+        self.assertEqual(self._row(), ("a relayed cron report", "cron-relay"))
+
+    def test_the_notifiers_write_keeps_a_row_another_writer_named(self):
+        self._store("a scheduled report", "a2a-schedule")
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        self.assertEqual(self._row(), ("a scheduled report", "a2a-schedule"))
+        self.assertEqual(self._apply().status_code, 409)
+
+    def test_a_write_with_no_source_keeps_the_notifiers_row(self):
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        self._store("a later post with no source")
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
+
+    def test_the_notifiers_second_write_keeps_its_first(self):
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        self._store("## What to do\n- **Option A (Other):** other.\n", "kanban-triage")
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
+
+    def test_the_apply_sources_are_the_notifiers_today(self):
+        self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({"kanban-triage"}))
+
+
 class TestIncidentAppliesMigration(unittest.TestCase):
     """#4381: incident_applies gains the fix card's subscription in place."""
 
@@ -18030,26 +18191,38 @@ class TestTriageGate(unittest.TestCase):
     def test_an_event_over_the_byte_cap_is_refused(self):
         cap = session_kv_server.GATE_MESSAGE_MAX_BYTES
         self.assertEqual(cap, session_kv_server.CHAT_REPORT_MAX_BYTES)
-        for unit in ("x", "é"):  # é is stored as six bytes (\u00e9)
-            with self.subTest(unit=unit):
-                base = self._event(message="")
-                room = cap - session_kv_server._gate_message_bytes(base)
-                width = len(json.dumps(unit)) - 2
-                fill = unit * (room // width) + "x" * (room % width)
-                at = self._event(name=base["name"], message=fill)
-                self.assertEqual(session_kv_server._gate_message_bytes(at), cap)
-                resp = self._gate(at)
-                self.assertEqual(resp.status_code, 200)
-                # The record keeps the payload and the alert that repeats its
-                # message: within about twice the cap.
-                with closing_db() as conn:
-                    record = conn.execute(
-                        "SELECT gate_record FROM intercepted_events WHERE id = ?", (int(resp.json()["ledger_row_id"]),)
-                    ).fetchone()[0]
-                self.assertLessEqual(len(record.encode("utf-8")), 2 * cap + 4096)
-                over = self._event(message=fill + "x")
-                resp = self._gate(over)
-                self.assertEqual(resp.status_code, 413)
+        threaded = self.thread
+        # The record keeps the payload and the alert that repeats its message:
+        # within about twice the cap. An alert sent without a thread stores its
+        # text once more in the notice: within about three times.
+        for delivery, thread, copies in (
+            ("threaded", threaded, 2),
+            ("unthreaded", session_kv_server.ALERT_SENT_WITHOUT_THREAD, 3),
+        ):
+            self.thread = thread
+            for unit in ("x", "é"):  # é is stored as six bytes (\u00e9)
+                with self.subTest(delivery=delivery, unit=unit):
+                    base = self._event(message="")
+                    room = cap - session_kv_server._gate_message_bytes(base)
+                    width = len(json.dumps(unit)) - 2
+                    fill = unit * (room // width) + "x" * (room % width)
+                    at = self._event(name=base["name"], message=fill)
+                    self.assertEqual(session_kv_server._gate_message_bytes(at), cap)
+                    resp = self._gate(at)
+                    self.assertEqual(resp.status_code, 200)
+                    with closing_db() as conn:
+                        record = conn.execute(
+                            "SELECT gate_record FROM intercepted_events WHERE id = ?", (int(resp.json()["ledger_row_id"]),)
+                        ).fetchone()[0]
+                    size = len(record.encode("utf-8"))
+                    self.assertLessEqual(size, copies * cap + 4096)
+                    # The bound is the tight one: each copy is really there,
+                    # so a record missing one falls a whole cap short.
+                    self.assertGreater(size, copies * cap - 4096)
+                    over = self._event(message=fill + "x")
+                    resp = self._gate(over)
+                    self.assertEqual(resp.status_code, 413)
+        self.thread = threaded
         # Measured as the record keeps it, not as sent: the same event at the cap,
         # sent indented (more bytes on the wire), is still taken.
         resp = self.client.post(

@@ -631,15 +631,14 @@ func TestAModelCallOfAWarmPodsTaskCarriesItsTaskKeys(t *testing.T) {
 	c := testClient(t, url)
 	const session, task = "chat-otter-pr0w", "task-proxy-warm"
 	dir := t.TempDir()
-	ready := freeLoopbackAddr(t)
 	var sink syncBuffer
-	cfg := warmConfig(url, session, holdingStub(t, dir), ready)
+	cfg := warmConfig(t, url, session, holdingStub(t, dir))
 	cfg.Logger = jsonPodLogger(&sink)
 	cfg.GatewayProxy = podProxyFor(t, cfg.Logger, wholeAnswer, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := runAdapter(ctx, cfg)
-	waitWarmReady(t, ready)
+	waitWarmReady(t, cfg.WarmStatusAddr)
 	if err := modelCall(cfg.GatewayProxy, "m-unclaimed"); err != nil {
 		t.Fatal(err)
 	}

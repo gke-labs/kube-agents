@@ -37,6 +37,7 @@ var (
 		"gitea":                true,
 		"bitbucket":            true,
 		"bitbucket-datacenter": true,
+		"azure-devops":         true,
 	}
 )
 
@@ -53,7 +54,7 @@ const (
 
 	// The providers the PlatformAgent CRD's forge enum registers, as the
 	// errors name them.
-	allowedForgeProvidersText = "github, gitlab, gitea, bitbucket, or bitbucket-datacenter"
+	allowedForgeProvidersText = "github, gitlab, gitea, bitbucket, bitbucket-datacenter, or azure-devops"
 	// The provider a forge with no provider reads as.
 	defaultForgeProvider = "github"
 

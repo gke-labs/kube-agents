@@ -168,10 +168,18 @@ func TestIntegrationSchemaRulesEnvtest(t *testing.T) {
 		"identity-on-gitlab": {agentv1alpha1.IntegrationSpec{
 			Forges: []agentv1alpha1.ForgeSpec{{Name: "gl", Provider: "gitlab", Namespace: "acme", Identity: "agent",
 				CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "gl-token"}}},
-		}, "identity is for a bitbucket or bitbucket-datacenter forge"},
+		}, "identity is for a bitbucket, bitbucket-datacenter, or azure-devops forge"},
 		"identity-on-github": {agentv1alpha1.IntegrationSpec{
 			Forges: []agentv1alpha1.ForgeSpec{{Name: "github", Namespace: "gke-labs", Identity: "agent"}},
-		}, "identity is for a bitbucket or bitbucket-datacenter forge"},
+		}, "identity is for a bitbucket, bitbucket-datacenter, or azure-devops forge"},
+		"azure-devops-no-secret": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "ado", Provider: "azure-devops", Namespace: "myorg/myproj"}},
+		}, "an azure-devops forge needs credentialsRef.name"},
+		"azure-devops-default-host-ca": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "ado", Provider: "azure-devops", Host: "dev.azure.com", Namespace: "myorg/myproj",
+				CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "ado-token"},
+				CABundleRef:    &agentv1alpha1.ForgeCABundleRef{Name: "ado-ca"}}},
+		}, "caBundleRef is for a self-managed host"},
 		"identity-with-space": {agentv1alpha1.IntegrationSpec{
 			Forges: []agentv1alpha1.ForgeSpec{{Name: "bb", Provider: "bitbucket", Namespace: "acme", Identity: "two words",
 				CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "bb-token"}}},
@@ -262,6 +270,13 @@ func TestIntegrationSchemaRulesEnvtest(t *testing.T) {
 			Host: "bitbucket.example.com", Namespace: "ACME", Identity: "svc-agent@example.com",
 			CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "dc-token"},
 			CABundleRef:    &agentv1alpha1.ForgeCABundleRef{Name: "dc-ca"}}}},
+		"azure-devops": {Forges: []agentv1alpha1.ForgeSpec{{Name: "ado", Provider: "azure-devops",
+			Namespace: "myorg/myproj", Identity: "agent@example.com",
+			CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "ado-token"}}}},
+		"azure-devops-server": {Forges: []agentv1alpha1.ForgeSpec{{Name: "ado-server", Provider: "azure-devops",
+			Host: "ado.example.com", Namespace: "DefaultCollection/myproj",
+			CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "ado-token"},
+			CABundleRef:    &agentv1alpha1.ForgeCABundleRef{Name: "ado-ca"}}}},
 		"alias":    {GitHub: &agentv1alpha1.GitHubSpec{GitRepo: "gke-labs/kube-agents"}},
 		"base":     {Forges: gh, Repositories: gitops("release/2026")},
 		"base-max": {Forges: gh, Repositories: gitops(strings.Repeat("a", 200))},
