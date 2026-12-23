@@ -4920,11 +4920,6 @@ def _build_agent_query(payload: Dict[str, Any], session_id: str = "", open_pull_
     that setting: False is how the open pull-request limit
     (INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS) sends a triage the default.
     """
-    if payload.get("kind") == INJECT_KIND_CCC_STOCKOUT:
-        raise HTTPException(
-            status_code=400,
-            detail="ccc-stockout alerts are served only on POST /v1/triage-gate",
-        )
     if payload.get("kind") == INJECT_KIND_DRIFT:
         return _drift_agent_query(payload)
     if payload.get("kind") == INJECT_KIND_STALL:
