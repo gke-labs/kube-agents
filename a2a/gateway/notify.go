@@ -1842,6 +1842,19 @@ func (c gatewayConversations) KeepPlantedReport(conversation, root, text string,
 	c.g.planted.putAs(conversation, root, "", text, incidentSource)
 }
 
+// KeepDurablePlantedReport is a durable plant of the inject door's plant
+// route (DurableReportKeeper): the report is stored at conversation's
+// inject thread address (pushedReports.storePlanted), then kept in the plant
+// route's cache with source, as KeepPlantedReport keeps one. A refused or
+// failed store keeps nothing.
+func (c gatewayConversations) KeepDurablePlantedReport(conversation, root, text, source string) error {
+	if err := c.g.reports.storePlanted(conversation, root, text, source); err != nil {
+		return err
+	}
+	c.g.planted.putAs(conversation, root, "", text, source)
+	return nil
+}
+
 func (c gatewayConversations) Post(conversation, text string) (string, error) {
 	return c.poster.Post(conversation, text)
 }

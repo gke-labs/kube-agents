@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -34,6 +36,18 @@ import (
 // planted root is read from the plant route's own cache alone
 // (Gateway.planted), so even a report the notify route kept under a
 // planted-shaped root is not attached as one.
+//
+// A durable plant (plantReportRequest.Durable) is the one exception to the
+// memory-only cache: it is also written to the session-state bucket, so an
+// eval reaches a chat thread's stored-report path (the next turn that opens
+// in the thread carries the thread's stored row, Gateway.relayedReport)
+// without a real thread. It goes to an inject thread conversation alone
+// (lib.InjectThreadKeyPrefix, inject:thread/<id>), whose stored address
+// keeps the door's prefix in its chat id, and the write itself refuses any
+// address or conversation without that prefix (putInjectReport). It needs
+// the gateway's keeper to store plants (DurableReportKeeper), which only
+// the gateway's own conversations do, so the door has it only where it has
+// the plant route at all.
 
 const plantReportSuffix = "/plant-report"
 
@@ -73,6 +87,21 @@ type ReportKeeper interface {
 	KeepPlantedReport(conversation, root, text string, alertRun bool)
 }
 
+// DurableReportKeeper is the half of a ReportKeeper that also stores a plant
+// in the session-state bucket at its inject thread's address, with source
+// on the row and in the cache (gatewayConversations.KeepDurablePlantedReport).
+// An error keeps nothing.
+type DurableReportKeeper interface {
+	KeepDurablePlantedReport(conversation, root, text, source string) error
+}
+
+// The 400s of a durable plant (plantReportRequest.Durable).
+const (
+	plantDurableKeyError    = "a durable plant goes to an inject thread conversation (" + lib.InjectThreadKeyPrefix + "<id>)"
+	plantDurableSourceError = "source is not one a durable plant takes: the sources an apply acts on"
+	plantDurableAlertError  = "source goes with no alertRun: an alert run's plant has the alert runs' source"
+)
+
 // plantMark is the alertRun mark of a plant body. Only the JSON value true
 // sets it. Each other value reads as no mark and is no error, as an absent
 // key does: a door from before the field ignores the key, so the route
@@ -92,9 +121,22 @@ type plantReportRequest struct {
 	// turn or a click under its root carries it with the alert runs'
 	// incident source (lib.IncidentSourceAlert), as a turn under such a
 	// post in a chat thread does. The gateway sets that one fixed word, and
-	// the door takes no source of the caller. Absent, false or any other
-	// value is a plant with no incident source (plantMark).
+	// the door takes no source of the caller but a durable plant's (Source).
+	// Absent, false or any other value is a plant with no incident source
+	// (plantMark).
 	AlertRun plantMark `json:"alertRun,omitempty"`
+	// Durable also stores the plant in the session-state bucket at its
+	// conversation's thread address, which must be an inject thread's
+	// (lib.InjectThreadKeyPrefix), so the next turn that opens in that
+	// thread carries it as a chat thread's stored report. Only the JSON
+	// value true sets it (plantMark), so a door refuses no body it took
+	// before.
+	Durable plantMark `json:"durable,omitempty"`
+	// Source is the durable plant's source, one of lib.IncidentApplySources,
+	// stored on its row and carried with it; read only with Durable, and
+	// refused beside AlertRun. A plant without Durable ignores it, as a door
+	// from before the field does.
+	Source string `json:"source,omitempty"`
 }
 
 // plantReportResponse is its reply: the root the report is kept under,
@@ -107,6 +149,11 @@ type plantReportResponse struct {
 	Root         string `json:"root"`
 	MessageID    string `json:"messageId"`
 	AlertRun     bool   `json:"alertRun,omitempty"`
+	// Durable and Source, as the door stored the plant; a door from before
+	// the fields answers without them, so a caller that asked for a durable
+	// plant and reads no Durable knows that nothing was stored.
+	Durable bool   `json:"durable,omitempty"`
+	Source  string `json:"source,omitempty"`
 }
 
 // SetReportKeeper arms the plant route with the gateway's report keeper.
@@ -158,19 +205,72 @@ func (a *InjectAdapter) handlePlantReport(w http.ResponseWriter, r *http.Request
 	}
 	root := plantRootPrefix + randHex(messageIDHexWidth)
 	alertRun := bool(req.AlertRun)
+	durable := bool(req.Durable)
+	source := ""
+	if durable {
+		var status int
+		var refusal string
+		source, status, refusal = durablePlantSource(key, req.Source, alertRun, keeper)
+		if refusal != "" {
+			injectError(w, status, refusal)
+			return
+		}
+	}
 	// Kept and recorded first, then the entry: a reader that sees the entry
 	// can send the turn under it, or the click on it, at once. notePlant
 	// runs as an argument of the post. This adapter's post returns no error
 	// today; if it did, the plant would stay kept and recorded with no
 	// transcript entry, and the record would drop it at its bound.
-	keeper.KeepPlantedReport(key, root, req.Text, alertRun)
+	if durable {
+		if err := keeper.(DurableReportKeeper).KeepDurablePlantedReport(key, root, req.Text, source); err != nil {
+			status := http.StatusInternalServerError
+			switch {
+			case errors.Is(err, errReportNotInject):
+				status = http.StatusBadRequest
+			case errors.Is(err, errReportForeign):
+				status = http.StatusConflict
+			}
+			injectError(w, status, "the durable plant was not stored: "+err.Error())
+			return
+		}
+	} else {
+		keeper.KeepPlantedReport(key, root, req.Text, alertRun)
+	}
 	messageID, err := a.PostNotifyFrame(key, a.notePlant(key, root), req.Text, root, true, false)
 	if err != nil {
 		injectError(w, http.StatusInternalServerError, "transcript entry: "+err.Error())
 		return
 	}
-	a.log.Info("inject door planted a report", "conversation", key, "root", root, "bytes", len(req.Text), plantAlertRunLogKey, alertRun)
-	writeJSON(w, http.StatusOK, plantReportResponse{Conversation: key, Root: root, MessageID: messageID, AlertRun: alertRun})
+	a.log.Info("inject door planted a report", "conversation", key, "root", root, "bytes", len(req.Text), plantAlertRunLogKey, alertRun,
+		"durable", durable, "source", source)
+	writeJSON(w, http.StatusOK, plantReportResponse{Conversation: key, Root: root, MessageID: messageID, AlertRun: alertRun,
+		Durable: durable, Source: source})
+}
+
+// durablePlantSource is the source a durable plant on key is stored with,
+// or the status and the reason the door refuses it: key must name an inject
+// thread whose stored address keeps the door's prefix, the keeper must
+// store plants, and requested must be one of lib.IncidentApplySources and
+// not beside alertRun, whose plant has the alert runs' source.
+func durablePlantSource(key, requested string, alertRun bool, keeper ReportKeeper) (string, int, string) {
+	// A key with no thread address leaves addr empty, refused with the rest.
+	addr, _ := lib.ReportThreadAddress(key)
+	if !strings.HasPrefix(addr.ChatID, injectKeyPrefix) {
+		return "", http.StatusBadRequest, plantDurableKeyError
+	}
+	if _, ok := keeper.(DurableReportKeeper); !ok {
+		return "", http.StatusNotFound, "durable plants are not armed on this inject door"
+	}
+	if alertRun {
+		if requested != "" {
+			return "", http.StatusBadRequest, plantDurableAlertError
+		}
+		return lib.IncidentSourceAlert, 0, ""
+	}
+	if requested != "" && !slices.Contains(lib.IncidentApplySources(), requested) {
+		return "", http.StatusBadRequest, plantDurableSourceError
+	}
+	return requested, 0, ""
 }
 
 // injectPlant is one plant in a conversation's record

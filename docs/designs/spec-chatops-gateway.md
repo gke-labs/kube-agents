@@ -1793,7 +1793,8 @@ not be silent about it.
   may also carry `"alertRun": true`, which plants the report as the post of an alert route's run:
   the part of a turn or a click under that root then names the incident source `a2a-alert`
   (`incidentSource`, `spec-a2a-payloads.md`), and the answer has `"alertRun": true` too. The
-  gateway sets that one word and takes no source from the body. Only the value `true` sets the
+  gateway sets that one word, and a plant that is not durable (below) takes no source from the
+  body. Only the value `true` sets the
   mark: each other value reads as no mark, as an absent key does, so the route refuses no body
   that it took before. The door reads the key with no regard to letter case, as it reads each key
   of a body. A door from before the mark drops the key and answers without it. The key
@@ -1801,6 +1802,22 @@ not be silent about it.
   answers 404 unless the gateway handed the door its report keeper, which `realMain` does
   beside the inject notify route, for an armed door alone. No other door or route can produce
   a planted report.
+- A plant may be durable: `"durable": true` (only the value `true` sets it) also stores the
+  report in the session-state bucket, through `Registry.PutReport`, so an eval reaches a chat
+  thread's stored-report path, where the next turn that opens in the thread carries the thread's
+  stored row (on the session route, every such turn). It goes only to the door's thread form,
+  `inject:thread/<id>`: the one inject key that reads as a thread (`lib.ThreadKeyedConversation`)
+  and has a stored address (`lib.ReportThreadAddress`), which is `(key, key)`, so its chat id
+  keeps the `inject:` prefix that no chat backend's chat id has. Every other inject key is one
+  conversation, as before. The row is written by `inject-plant`, with the plant's source: the
+  alert runs' for `"alertRun": true`, else the optional `"source"`, which must be one an `apply`
+  acts on (`lib.IncidentApplySources`) and is refused beside `alertRun`. The write the door calls
+  refuses a row whose chat id or conversation lacks the `inject:` prefix, whatever the door
+  checked first. The door answers 400 for any other conversation or source, and 404 when the
+  gateway's keeper stores no plants; the answer has `"durable": true` and the `"source"`, and a
+  door from before the option answers without them, having stored nothing. A turn naming the
+  durable plant's root carries it from the plant cache with the same source. The row outlives a
+  restart and is pruned as any report row is.
 
 The body of `POST /inject` may also carry `clicked`: the `messageId` of a report that the plant
 route planted on the same conversation. The door then delivers the turn as a click on that
