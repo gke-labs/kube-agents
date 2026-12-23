@@ -46,7 +46,7 @@ spec:
     - expression: >-
         !has(object.spec.scripts) ||
         object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])
-      message: "each of the helpers AgentProfile's pinned scripts (sa-role-watch, upgrade-readiness-watch, listing-none-watch) must have its reserved path in the worker image"
+      message: "each of the helpers AgentProfile's pinned scripts (listing-none-watch, memory-dream, sa-role-watch, upgrade-readiness-watch) must have its reserved path in the worker image"
       reason: Forbidden
     - expression: "has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true"
       message: "the helpers AgentProfile must keep spec.scriptsOnly true"

@@ -125,6 +125,10 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 pinned = pinned_map(policies[0])
                 self.assertEqual({"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH, "listing-none-watch": LN_SCRIPT_PATH, "memory-dream": MD_SCRIPT_PATH}, pinned)
                 self.assertEqual((worker, persona), (json.loads(found["harnessRepository"]), json.loads(found["personaRepository"])))
+                # The refusal names every pinned script, from the same define.
+                path_message = policies[0]["spec"]["validations"][0]["message"]
+                for name in pinned:
+                    self.assertIn(name, path_message)
                 profile = named(docs, "AgentProfile", "helpers")
                 self.assertEqual(1, len(profile))
                 spec = profile[0]["spec"]
