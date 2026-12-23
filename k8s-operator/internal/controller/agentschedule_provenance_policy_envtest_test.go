@@ -34,11 +34,19 @@ import (
 var agentScheduleProvenancePolicyFile = filepath.Join("..", "..", "config", "admission", "agentschedule-provenance-policy.yaml")
 
 const (
-	migratedFromLabel      = "kubeagents.x-k8s.io/migrated-from"
-	migratedJobIDAnno      = "kubeagents.x-k8s.io/migrated-job-id"
-	provenanceImportSA     = "kube-agents-cron-migrate"
-	provenanceCreateRefuse = "only the operator may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from"
-	provenanceUpdateRefuse = "are fixed when it is created"
+	migratedFromLabel                 = "kubeagents.x-k8s.io/migrated-from"
+	migratedJobIDAnno                 = "kubeagents.x-k8s.io/migrated-job-id"
+	agentScheduleMigratedPausedAnno   = "kubeagents.x-k8s.io/migrated-paused"
+	agentScheduleMigratedTimezoneAnno = "kubeagents.x-k8s.io/migrated-timezone"
+	agentScheduleMigratedDeliverAnno  = "kubeagents.x-k8s.io/migrated-deliver"
+	// The store-only marks (#10780): the reason's code, the original Hermes
+	// record's sha256, and where that record is kept.
+	agentScheduleMigratedStoreOnlyAnno = "kubeagents.x-k8s.io/migrated-store-only"
+	agentScheduleMigratedOriginalAnno  = "kubeagents.x-k8s.io/migrated-original"
+	agentScheduleMigratedOriginalSHA   = "kubeagents.x-k8s.io/migrated-original-sha256"
+	provenanceImportSA                 = "kube-agents-cron-migrate"
+	provenanceCreateRefuse             = "only the operator may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from"
+	provenanceUpdateRefuse             = "are fixed when it is created"
 )
 
 // TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed runs the shipped
@@ -243,6 +251,95 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	s = get(writer, "j-ok")
 	s.Spec.Suspend = !s.Spec.Suspend
 	allowed(writer.Update(ctx, s), "another writer pausing a migrated schedule that keeps its run-now as it is")
+	// The import's annotations (a job paused in Hermes, or read in another
+	// time zone; a delivery not carried yet; a store-only job's reason, and
+	// its original record's hash and place): only the operator sets them, on
+	// create, and no update, the operator's included, adds, removes or
+	// changes them. A paused or other-zone job runs only once adopted, so
+	// stripping that must be refused; repointing a store-only job's record
+	// would move where a later release delivers it.
+	const waitRefuse = "migrated-paused, migrated-timezone, migrated-deliver, migrated-store-only, migrated-original and migrated-original-sha256 are set only by the operator"
+	importAnnos := map[string]string{
+		"o-wait-paused": agentScheduleMigratedPausedAnno, "o-wait-timezone": agentScheduleMigratedTimezoneAnno, "o-wait-deliver": agentScheduleMigratedDeliverAnno,
+		"o-wait-store-only": agentScheduleMigratedStoreOnlyAnno, "o-wait-original": agentScheduleMigratedOriginalAnno, "o-wait-original-sha256": agentScheduleMigratedOriginalSHA,
+	}
+	for _, k := range importAnnos {
+		refused(writer.Create(ctx, schedule("w-wait", nil, map[string]string{k: "x"}, true)), waitRefuse, "another writer's create with "+k)
+		refused(importJob.Create(ctx, schedule("j-wait", nil, map[string]string{k: "x"}, true)), waitRefuse, "a ServiceAccount named like the import's creating with "+k)
+		l, a := both()
+		a[k] = "x"
+		allowed(operator.Create(ctx, schedule("o-wait-"+strings.TrimPrefix(k, "kubeagents.x-k8s.io/migrated-"), l, a, true)), "the operator's create with the marks and "+k)
+	}
+	for _, c := range []struct {
+		who    string
+		client client.Client
+	}{{"the operator", operator}, {"the import-named SA", importJob}, {"another writer", writer}, {"an admin", admin}} {
+		for name, k := range importAnnos {
+			s := get(c.client, name)
+			delete(s.Annotations, k)
+			refused(c.client.Update(ctx, s), waitRefuse, c.who+" removing "+k)
+			s = get(c.client, name)
+			s.Annotations[k] = "changed"
+			refused(c.client.Update(ctx, s), waitRefuse, c.who+" changing "+k)
+		}
+		s := get(c.client, "j-ok")
+		s.Annotations[agentScheduleMigratedPausedAnno] = "true"
+		refused(c.client.Update(ctx, s), waitRefuse, c.who+" adding a wait annotation")
+	}
+	s = get(writer, "o-wait-paused")
+	s.Spec.Suspend = false
+	allowed(writer.Update(ctx, s), "another writer resuming a migrated schedule that keeps its wait annotation")
+
+	// The creator annotations on a marked schedule: only the operator adds,
+	// removes or changes them. The creator policy owns those keys; on a
+	// marked schedule, whether one names a creator decides its tier, so an
+	// adopted schedule (marks plus its adopter) must not lose them to anyone
+	// else. On an unmarked schedule this policy leaves them alone.
+	const creatorRefuse = "only the operator may add, remove or change a migrated AgentSchedule's creator annotations"
+	creatorAnn := map[string]string{
+		agentv1alpha1.AgentScheduleCreatedByBackendAnnotation:   "slack",
+		agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation:   "hmac:0123456789abcdef0123456789abcdef",
+		agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation: "a-policy-uid",
+	}
+	l, a = both()
+	for k, v := range creatorAnn {
+		a[k] = v
+	}
+	allowed(operator.Create(ctx, schedule("o-adopted", l, a, false)), "the operator's create of a marked schedule naming a creator")
+	for _, c := range []struct {
+		who    string
+		client client.Client
+	}{{"the import-named SA", importJob}, {"another writer", writer}, {"an admin", admin}} {
+		for k := range creatorAnn {
+			s := get(c.client, "o-adopted")
+			delete(s.Annotations, k)
+			refused(c.client.Update(ctx, s), creatorRefuse, c.who+" removing "+k+" from a marked schedule")
+			s = get(c.client, "o-adopted")
+			s.Annotations[k] = "changed"
+			refused(c.client.Update(ctx, s), creatorRefuse, c.who+" changing "+k+" on a marked schedule")
+			s = get(c.client, "j-ok")
+			s.Annotations[k] = creatorAnn[k]
+			refused(c.client.Update(ctx, s), creatorRefuse, c.who+" adding "+k+" to a marked schedule")
+		}
+	}
+	s = get(operator, "o-adopted")
+	delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation)
+	allowed(operator.Update(ctx, s), "the operator removing a creator annotation from a marked schedule")
+	for k, v := range creatorAnn {
+		s = get(writer, "w-plain")
+		if s.Annotations == nil {
+			s.Annotations = map[string]string{}
+		}
+		s.Annotations[k] = v
+		allowed(writer.Update(ctx, s), "another writer adding "+k+" to an unmarked schedule")
+		s = get(writer, "w-plain")
+		s.Annotations[k] = "changed"
+		allowed(writer.Update(ctx, s), "another writer changing "+k+" on an unmarked schedule")
+		s = get(writer, "w-plain")
+		delete(s.Annotations, k)
+		allowed(writer.Update(ctx, s), "another writer removing "+k+" from an unmarked schedule")
+	}
+
 	// An update that leaves the marks alone passes: pausing a migrated
 	// schedule, or editing one without marks.
 	s = get(operator, "o-ok")

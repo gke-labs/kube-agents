@@ -1,0 +1,2 @@
+change: "with `webConsole.gatewayTurns` on, a report post in the web console shows its run's steps"
+meets: "Installs that set `webConsole.gatewayTurns: true`. A report post in `#alerts` or `#scheduled` now shows its run's steps under the report, read through the A2A gateway's console read route while the gateway keeps them. A gateway that doesn't answer the steps read, an older one included, gets a note that it didn't answer, with a Try again button; the report itself still shows. A report post still takes no reply."

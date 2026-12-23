@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -51,8 +52,19 @@ const (
 	// schedule, so it is not a user-facing knob.
 	agentScheduleStoredReportAnnotation = "kubeagents.x-k8s.io/stored-report"
 	agentScheduleStoredReportRequired   = "required"
-	agentScheduleOwnerKind              = "PlatformAgent"
-	agentScheduleOwnerAPIGroup          = "kubeagents.x-k8s.io"
+	// The provenance marks of a schedule migrated from a Hermes cron job
+	// (#5624): the job it came from. The admission policy
+	// kube-agents-agentschedule-provenance (#9910) lets only the operator
+	// set them, on create, and nobody change them after. A creatorless user
+	// schedule runs as origin migrated, at the built-in unattended tier, only
+	// with both (#9880).
+	agentScheduleMigratedFromLabel       = "kubeagents.x-k8s.io/migrated-from"
+	agentScheduleMigratedJobIDAnnotation = "kubeagents.x-k8s.io/migrated-job-id"
+	// agentScheduleAcceptedCondition is the operator's verdict on a schedule;
+	// a migrated one is True only while the provenance policy is in place.
+	agentScheduleAcceptedCondition = "Accepted"
+	agentScheduleOwnerKind         = "PlatformAgent"
+	agentScheduleOwnerAPIGroup     = "kubeagents.x-k8s.io"
 	// scheduleRunNowKeyPrefix begins a run-now's idempotency key
 	// (run-now/<ns>/<name>/<token>); a slot's begins schedule/.
 	scheduleRunNowKeyPrefix = "run-now/"
@@ -100,10 +112,29 @@ type scheduleView struct {
 	// CreatedByBackend and CreatedBySubject are the creator annotations.
 	CreatedByBackend string
 	CreatedBySubject string
+	// Migrated says the schedule carries both provenance marks: it came
+	// from a Hermes cron job by the operator's import.
+	Migrated bool
+	// Accepted says the schedule's Accepted condition is True. The gateway
+	// reads it only as a second check: the status subresource can be
+	// written by anyone allowed to, so the trust root stays the operator's
+	// bound submission (#9880).
+	Accepted bool
 	// RunNowTokens are the run-now tokens a run-now of this schedule may
 	// answer: the annotation's, and the pending slot's while one is in
 	// flight (the annotation may have moved on since it was claimed).
 	RunNowTokens []string
+	// Settings is a built-in's spec.settings, the install's settings for its
+	// helper (#10787), read section by section: nil when the row has none, a
+	// user schedule carries some, or no section the gateway knows reads.
+	// SettingsDropped names each known section that doesn't read or breaks
+	// its bounds, left out of Settings while the others are kept; a section
+	// the gateway doesn't know is ignored. SettingsUnreadable says the field
+	// itself isn't a settings object: its runs then carry none, and the
+	// script fails visibly, rather than the whole row reading as absent.
+	Settings           *lib.ScheduleSettingsSections
+	SettingsDropped    []string
+	SettingsUnreadable bool
 }
 
 // scheduleSource is the watch the check reads, behind an interface so tests
@@ -157,6 +188,13 @@ func scheduleCheck(src scheduleSource, s lib.TriggerSubmit, now time.Time) (reas
 		if sched.Builtin {
 			return lag("AgentSchedule " + name + " is a built-in, not a user schedule")
 		}
+	case lib.TriggerOriginMigrated:
+		if problem := migratedScheduleProblem(sched); problem != "" {
+			return lag("AgentSchedule " + name + " " + problem)
+		}
+	default:
+		// An origin with no provenance rule here fails closed.
+		return lib.TriggerRefusedInvalid, fmt.Sprintf("the schedule check has no rule for a %q submission", s.Trigger.Origin)
 	}
 	if problem := scheduleMismatch(sched, s); problem != "" {
 		return lag("the submission doesn't match AgentSchedule " + name + ": " + problem)
@@ -225,6 +263,27 @@ func scheduleMismatch(sched scheduleView, s lib.TriggerSubmit) string {
 	return ""
 }
 
+// migratedScheduleProblem names why sched may not take a migrated run, or ""
+// (#9880): it must be no built-in, carry both operator-only provenance marks
+// (#9910's policy holds them, and the schedule's spec, to the operator), name
+// no creator, and be Accepted, which the operator sets for a migrated schedule
+// only while the provenance policy is in place. A creator on the schedule
+// keeps it a user schedule, run at its adopter's tier. Every unknown answer is
+// a problem.
+func migratedScheduleProblem(sched scheduleView) string {
+	switch {
+	case sched.Builtin:
+		return "is a built-in, not a migrated schedule"
+	case !sched.Migrated:
+		return "doesn't carry both migration marks"
+	case sched.CreatedByBackend != "" || sched.CreatedBySubject != "":
+		return "names a creator, so it runs as its creator's schedule"
+	case !sched.Accepted:
+		return "isn't Accepted"
+	}
+	return ""
+}
+
 func sortedCopy(v []string) []string {
 	out := slices.Clone(v)
 	slices.Sort(out)
@@ -270,7 +329,7 @@ func newInformerScheduleSource(ctx context.Context, client dynamic.Interface, na
 	_ = inf.SetTransform(func(obj any) (any, error) {
 		if u, ok := obj.(*unstructured.Unstructured); ok {
 			v, readable := scheduleViewOf(u)
-			view := fmt.Sprintf("%t %#v", readable, v)
+			view := scheduleViewFingerprint(readable, v)
 			src.mu.Lock()
 			if src.views[u.GetName()] != view {
 				src.views[u.GetName()] = view
@@ -377,6 +436,10 @@ type agentScheduleObject struct {
 		PendingSlot *struct {
 			RunNow string `json:"runNow"`
 		} `json:"pendingSlot"`
+		Conditions []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"conditions"`
 	} `json:"status"`
 }
 
@@ -405,6 +468,12 @@ func scheduleViewOf(u *unstructured.Unstructured) (scheduleView, bool) {
 		CreatedBySubject: u.GetAnnotations()[agentScheduleCreatedBySubjectAnnotation],
 	}
 	v.StoredReportRequired = v.Builtin && u.GetAnnotations()[agentScheduleStoredReportAnnotation] == agentScheduleStoredReportRequired
+	v.Migrated = u.GetLabels()[agentScheduleMigratedFromLabel] != "" && u.GetAnnotations()[agentScheduleMigratedJobIDAnnotation] != ""
+	for _, c := range o.Status.Conditions {
+		if c.Type == agentScheduleAcceptedCondition {
+			v.Accepted = c.Status == string(metav1.ConditionTrue)
+		}
+	}
 	if d := o.Spec.ActiveDeadlineSeconds; d != nil {
 		v.ActiveDeadlineSeconds = *d
 	}
@@ -417,7 +486,53 @@ func scheduleViewOf(u *unstructured.Unstructured) (scheduleView, bool) {
 	if p := o.Status.PendingSlot; p != nil && p.RunNow != "" {
 		v.RunNowTokens = append(v.RunNowTokens, p.RunNow)
 	}
+	if v.Builtin {
+		v.Settings, v.SettingsDropped, v.SettingsUnreadable = scheduleSettingsOfRow(u)
+	}
 	return v, true
+}
+
+// scheduleViewFingerprint is what the watch compares to tell a change to what
+// the check reads from a write that leaves it alone (the operator's status
+// writes): the view by value. Settings is a pointer, which %#v prints as an
+// address that differs on every decode, so it is compared by its encoding.
+func scheduleViewFingerprint(readable bool, v scheduleView) string {
+	settings := v.Settings
+	v.Settings = nil
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		raw = []byte("unencodable")
+	}
+	return fmt.Sprintf("%t %#v %s", readable, v, raw)
+}
+
+// scheduleSettingsOfRow reads u's spec.settings apart from the rest of the
+// row, section by section as the worker reads the part
+// (lib.ScheduleSettingsSectionsOf): each known section strictly and within
+// its bounds, dropped alone and named when it doesn't read; a section the
+// gateway doesn't know is ignored. So a settings field that doesn't read costs
+// only the settings, and a section only itself: nil sections with none read,
+// and unreadable true only when the field isn't a settings object.
+func scheduleSettingsOfRow(u *unstructured.Unstructured) (*lib.ScheduleSettingsSections, []string, bool) {
+	raw, found, err := unstructured.NestedFieldNoCopy(u.Object, "spec", "settings")
+	if err != nil {
+		return nil, nil, true
+	}
+	if !found || raw == nil {
+		return nil, nil, false
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, nil, true
+	}
+	sections, dropped, err := lib.ScheduleSettingsSectionsOf(data)
+	if err != nil {
+		return nil, nil, true
+	}
+	if sections == (lib.ScheduleSettingsSections{}) {
+		return nil, dropped, false
+	}
+	return &sections, dropped, false
 }
 
 // controlledByAPlatformAgent says refs name a PlatformAgent as controller.

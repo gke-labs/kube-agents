@@ -46,6 +46,15 @@ rules:
   - apiGroups:
       - admissionregistration.k8s.io
     resourceNames:
+      - kube-agents-agentschedule-provenance
+    resources:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    verbs:
+      - get
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resourceNames:
       - kube-agents-unattended-writes
     resources:
       - validatingadmissionpolicies
@@ -319,6 +328,7 @@ rules:
   - apiGroups:
       - ""
     resources:
+      - pods/eviction
       - podtemplates
     verbs:
       - create

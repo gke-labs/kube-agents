@@ -50,7 +50,7 @@ _REQUIRED = [
 _CR_TEMPLATE = "templates/platform-agent-cr.yaml"
 _OPERATOR_TEMPLATE = "templates/operator-deployment.yaml"
 _OPERATOR_CONTAINER = "manager"
-_SITE_ROUTE = "/kube-agents/deploy/fleet-sizing/"
+_SITE_ROUTE = "/deploy/fleet-sizing/"
 _EXAMPLE_NAME = "values-fleet.yaml"
 
 # The operator's allowlist for spec.deployment.env onto the agent container
@@ -91,6 +91,25 @@ _PAGE_ROW_OPERATOR = "Operator"
 _PAGE_ROW_LITELLM = "LiteLLM"
 _PAGE_ROW_MINTER = "GitHub token minter"
 _PAGE_ROW_TOTAL = "**Total**"
+# The Autopilot section's table of what `auto` bills at each tier, and where its figures
+# come from: the chart's tier rows, the operator's small-tier sidecar request, and the
+# footprint's proxy and shell entries.
+_BILLED_TABLE_HEADING = "| Tier under `auto` | Declared requests"
+_CHART_HELPERS = _CHART / "templates" / "_helpers.tpl"
+_SIZING_TIERS = ("small", "medium", "fleet")
+_PROXY_DEFAULTS_DEFINE = "kube-agents.credentialProxyDefaults"
+_TIER_ROWS_DEFINE = "kube-agents.sizingTierRows"
+_AUTOPILOT_REQUESTS_RE = r'"{container}" \(dict.*?"autopilotRequests" \(dict "cpu" "([^"]+)" "memory" "([^"]+)"\)'
+# us-central1 list prices for general-purpose Autopilot Pods, per hour, and the page's month.
+# A price change moves the page's month column through these.
+_AUTOPILOT_VCPU_HOUR_USD = 0.0445
+_AUTOPILOT_GIB_HOUR_USD = 0.0049225
+_CLUSTER_FEE_HOUR_USD = 0.10
+_HOURS_A_MONTH = 730
+_MONTH_ROUNDS_TO_USD = 5
+_MILLICORES_PER_VCPU = 1000
+_MIB_PER_GIB = 1024
+_SIDECAR_SMALL_REQUEST_RE = r'agentAPIAuthCPURequest\s*=\s*"([^"]+)"\s*\n\s*agentAPIAuthMemoryRequest\s*=\s*"([^"]+)"'
 _PAGE_HINDSIGHT_BULLET = "**Hindsight memory**"
 _PAGE_FLEET_DATA_CLAIM_GI = 100
 _PAGE_LARGEST_EPHEMERAL = "proxy's {gib} GiB is the largest declared"
@@ -499,6 +518,92 @@ class ExampleRenderTest(unittest.TestCase):
         containers = operator["spec"]["template"]["spec"]["containers"]
         manager = next(c for c in containers if c["name"] == _OPERATOR_CONTAINER)
         self.assertEqual(manager["resources"], values["operator"]["resources"])
+
+
+
+def _define_body(name: str) -> str:
+    """The body of one named define in the chart's helpers."""
+    helpers = _CHART_HELPERS.read_text()
+    opening = '{{- define "%s" -}}' % name
+    if opening not in helpers:
+        raise AssertionError(f"_helpers.tpl declares no {name}")
+    return helpers.split(opening, 1)[1].split("{{- end", 1)[0]
+
+
+def _autopilot_requests(body: str, container: str):
+    """(millicores, MiB) of a container's autopilotRequests in a helpers dict, or None."""
+    match = re.search(_AUTOPILOT_REQUESTS_RE.format(container=container), body, re.DOTALL)
+    if match is None:
+        return None
+    return _millicores(match.group(1)), _mebibytes(match.group(2))
+
+
+class AutopilotBilledTableTest(unittest.TestCase):
+    """The page's per-tier billed requests are the declared total moved by the tier rows."""
+
+    def _declared_total(self):
+        declared = DeclaredColumnTest()
+        declared.footprint = _footprint()
+        declared.values = yaml.safe_load(_VALUES.read_text())
+        cpu = memory = 0.0
+        for block, replicas in declared._declared().values():
+            cpu += block[0] * replicas
+            memory += block[1] * replicas
+        return cpu, memory
+
+    def _small_requests(self):
+        """Each sized container's small-tier requests off Autopilot, which the declared total holds."""
+        footprint = _footprint()
+        sidecar = re.search(_SIDECAR_SMALL_REQUEST_RE, _AGENT_MANIFESTS.read_text())
+        self.assertIsNotNone(sidecar, "platformagent_manifests.go declares no agent-api-auth request pair")
+        return {
+            "credentialProxy": _footprint_block(footprint["credentialProxy"])[:2],
+            "agentAPIAuth": (_millicores(sidecar.group(1)), _mebibytes(sidecar.group(2))),
+            "shellSandbox": _footprint_block(footprint["shellSandbox"])[:2],
+        }
+
+    def _tier_requests(self, tier):
+        small = self._small_requests()
+        if tier == "small":
+            proxy = _autopilot_requests('"defaults" (dict' + _define_body(_PROXY_DEFAULTS_DEFINE), "defaults")
+            self.assertIsNotNone(proxy, "the proxy defaults declare no autopilotRequests")
+            return {**small, "credentialProxy": proxy}
+        row = _define_body(_TIER_ROWS_DEFINE).split('"%s" (dict' % tier, 1)[1]
+        if tier == "medium":
+            row = row.split('"fleet" (dict', 1)[0]
+        tiered = {}
+        for container in small:
+            figures = _autopilot_requests(row, container)
+            self.assertIsNotNone(figures, f"the {tier} row declares no autopilotRequests for {container}")
+            tiered[container] = figures
+        return tiered
+
+    def test_each_tier_row_is_the_declared_total_at_that_tiers_autopilot_requests(self):
+        page = _SITE_PAGE.read_text()
+        self.assertIn(_BILLED_TABLE_HEADING, page)
+        rows, months = {}, {}
+        for line in page.split(_BILLED_TABLE_HEADING, 1)[1].splitlines()[2:]:
+            if not line.startswith("|"):
+                break
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            rows[cells[0].strip("`")] = cells[1]
+            months[cells[0].strip("`")] = cells[2]
+        self.assertEqual(tuple(rows), _SIZING_TIERS)
+        cpu, memory = self._declared_total()
+        small = self._small_requests()
+        for tier in _SIZING_TIERS:
+            with self.subTest(tier=tier):
+                tiered = self._tier_requests(tier)
+                tier_cpu = cpu + sum(tiered[c][0] - small[c][0] for c in small)
+                tier_memory = memory + sum(tiered[c][1] - small[c][1] for c in small)
+                self.assertEqual(rows[tier], f"{_vcpu(tier_cpu)} / {_gib(tier_memory)}")
+                hourly = (
+                    tier_cpu / _MILLICORES_PER_VCPU * _AUTOPILOT_VCPU_HOUR_USD
+                    + tier_memory / _MIB_PER_GIB * _AUTOPILOT_GIB_HOUR_USD
+                    + _CLUSTER_FEE_HOUR_USD
+                )
+                month = round(hourly * _HOURS_A_MONTH / _MONTH_ROUNDS_TO_USD) * _MONTH_ROUNDS_TO_USD
+                self.assertEqual(months[tier], f"about ${month}")
 
 
 if __name__ == "__main__":

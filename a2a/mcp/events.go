@@ -38,6 +38,12 @@ import (
 const (
 	frameKindNotify = "notify"
 	frameKindResult = "result"
+	// frameKindRefused and frameKindNotice end a turn that gets no result
+	// frame (gateway #9982): a refusal's notice, and the end of a turn the
+	// gateway handled without a task, which carries no text. Either one's
+	// text is a notice about the turn (noticeText).
+	frameKindRefused = "refused"
+	frameKindNotice  = "notice"
 
 	// maxEventsPerConversation and maxEventBytesPerConversation bound one
 	// conversation's buffer; past either the oldest frames are dropped, and

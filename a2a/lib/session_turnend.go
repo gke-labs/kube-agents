@@ -3,8 +3,10 @@ package lib
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -47,9 +49,19 @@ const (
 	// one late or lost heartbeat does not refuse anything.
 	SessionTurnEndHeartbeatStale = 3 * SessionTurnEndHeartbeatInterval
 
-	// sessionTurnEndFlushTimeout bounds the round trip that confirms a
-	// record reached the server.
+	// sessionTurnEndFlushTimeout bounds the round trip sent behind each
+	// publish of a record.
 	sessionTurnEndFlushTimeout = 2 * time.Second
+
+	// sessionTurnEndPublishAttempts bounds how often one record is
+	// published while other errors on the connection keep its outcome
+	// unknown: at the flush timeout each, under
+	// SessionTurnEndHeartbeatStale in all.
+	sessionTurnEndPublishAttempts = 3
+
+	// sessionTurnEndRefusal is how the server's permissions violation names
+	// a refused publish on the subject.
+	sessionTurnEndRefusal = `Publish to "` + SessionTurnEndSubject + `"`
 )
 
 // SessionTurnEnd is the record: the credential's jti and its expiry in Unix
@@ -166,10 +178,13 @@ func decodeStrict(data []byte, v any) error {
 }
 
 // PublishSessionTurnEnd publishes a session turn's end on core NATS and
-// returns only once the server has it: not connected, or no answer to the
-// round trip within a short bound, is an error, so the caller keeps the
-// turn's mark and a later path tries again. A record that reached the
-// server is not lost to a later disconnect of this client.
+// returns nil once the server has taken it, within the limit
+// publishSessionTurnEndSubject states: not connected, no answer to the
+// round trip within a short bound, the server refusing the publish, or
+// other errors on the connection leaving the outcome unknown after
+// sessionTurnEndPublishAttempts publishes, is an error, so the caller keeps
+// the turn's mark and a later path tries again. A record the server took is
+// not lost to a later disconnect of this client.
 func (c *Client) PublishSessionTurnEnd(jti string, exp time.Time) error {
 	rec := SessionTurnEnd{JTI: jti, Exp: exp.Unix()}
 	if err := rec.Validate(); err != nil {
@@ -182,8 +197,8 @@ func (c *Client) PublishSessionTurnEnd(jti string, exp time.Time) error {
 }
 
 // PublishSessionTurnEndHeartbeat publishes a heartbeat from source in term
-// at now, and returns only once the server has it, as PublishSessionTurnEnd
-// does.
+// at now, and returns nil once the server has taken it, as
+// PublishSessionTurnEnd does.
 func (c *Client) PublishSessionTurnEndHeartbeat(source string, term uint64, now time.Time) error {
 	hb := SessionTurnEndHeartbeat{At: now.Unix(), Source: source, Term: term}
 	if err := hb.Validate(); err != nil {
@@ -196,8 +211,22 @@ func (c *Client) PublishSessionTurnEndHeartbeat(source string, term uint64, now 
 }
 
 // publishSessionTurnEndSubject publishes rec on SessionTurnEndSubject and
-// waits for the server to answer a round trip sent behind it, which it
-// answers only after it has processed the publish.
+// waits for the server to answer a round trip sent behind it. The server
+// answers the round trip whether it took the publish or refused it, and
+// sends a refusal first, so the connection's last error is read once the
+// answer is in.
+//
+// The connection holds one last error, and it stays set until the
+// connection reconnects. One unchanged since before the publish says
+// nothing of it: an older refusal does not outlive a grant the server has
+// since reloaded. A new one that names this subject is the refusal (each
+// is a new error value). Any other new one may have replaced a refusal of
+// this publish, so the record is published again, up to
+// sessionTurnEndPublishAttempts times; a record the subscriber hears twice
+// is taken as it took the first. An error nats.go records as one shared
+// value (a slow consumer, maximum subscriptions exceeded, a bad header on a
+// received message) reads as unchanged when it recurs, so a refusal it
+// replaced is not seen.
 func (c *Client) publishSessionTurnEndSubject(rec any) error {
 	body, err := json.Marshal(rec)
 	if err != nil {
@@ -209,11 +238,23 @@ func (c *Client) publishSessionTurnEndSubject(rec any) error {
 		// would take it for sent.
 		return fmt.Errorf("not connected to the bus")
 	}
-	if err := nc.Publish(SessionTurnEndSubject, body); err != nil {
-		return err
+	var last error
+	for attempt := 0; attempt < sessionTurnEndPublishAttempts; attempt++ {
+		before := nc.LastError()
+		if err := nc.Publish(SessionTurnEndSubject, body); err != nil {
+			return err
+		}
+		if err := nc.FlushTimeout(sessionTurnEndFlushTimeout); err != nil {
+			return fmt.Errorf("not confirmed by the server: %w", err)
+		}
+		last = nc.LastError()
+		if last == nil || last == before {
+			return nil
+		}
+		if errors.Is(last, nats.ErrPermissionViolation) && strings.Contains(last.Error(), sessionTurnEndRefusal) {
+			return fmt.Errorf("the bus refused the publish on %s: %w", SessionTurnEndSubject, last)
+		}
 	}
-	if err := nc.FlushTimeout(sessionTurnEndFlushTimeout); err != nil {
-		return fmt.Errorf("not confirmed by the server: %w", err)
-	}
-	return nil
+	return fmt.Errorf("the publish on %s could not be confirmed in %d attempts: another error reached the connection behind each, last: %v",
+		SessionTurnEndSubject, sessionTurnEndPublishAttempts, last)
 }

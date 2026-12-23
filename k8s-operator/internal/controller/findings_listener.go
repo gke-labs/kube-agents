@@ -17,14 +17,15 @@ limitations under the License.
 package controller
 
 // The findings listener: the broker's door to the findings routes of Session
-// KV (docs/designs/platform-as-profile-state-homes.md, question 2).
+// KV (docs/designs/platform-as-profile-state-homes.md, question 2), and to its
+// read of the events ledger (GET /v1/events), each with a key of its own.
 //
 // The image holds the listener (agents/platform/scripts/findings_listener.py)
 // and its start (start_findings_listener in start-services.sh), which runs it
 // in agent-api-auth only when FINDINGS_LISTENER_ENABLED is 1. The operator
-// does not set that switch, because the broker has no findings route, and it
-// renders nothing for the listener (no port, no Service, no NetworkPolicy
-// rule).
+// does not set that switch, and it renders nothing for the listener (no port,
+// no Service, no NetworkPolicy rule) and nothing for the broker's relay to it
+// (no address, no token).
 //
 // What this file holds is the other half: the listener's names are reserved,
 // so mergeCredentialProxyEnv drops them from spec.deployment.env.
@@ -41,15 +42,19 @@ const (
 	// (findings_key.py) derives the value from the Session KV key and sets it
 	// for the listener's process alone.
 	findingsListenerKeyEnv = "FINDINGS_LISTENER_API_KEY"
+	// The variable the listener reads the events key from: the key of its
+	// second family, GET /v1/events. The same start sets it, in the same way.
+	findingsListenerEventsKeyEnv = "FINDINGS_LISTENER_EVENTS_API_KEY"
 )
 
 // findingsListenerEnvNames are reserved in mergeCredentialProxyEnv:
 // spec.deployment.env reaches agent-api-auth, and the switch, the subject and
 // the pod-name prefix of the listener are not values for a CR to set. The
-// key's name is reserved too: the listener's start sets it.
+// names of the two keys are reserved too: the listener's start sets them.
 var findingsListenerEnvNames = []string{
 	findingsListenerEnabledEnv,
 	findingsListenerAllowedSubjectEnv,
 	findingsListenerAllowedPodPrefixEnv,
 	findingsListenerKeyEnv,
+	findingsListenerEventsKeyEnv,
 }

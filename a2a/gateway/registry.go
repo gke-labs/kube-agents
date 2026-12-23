@@ -311,7 +311,9 @@ type TriggerRun struct {
 	// published again exactly as minted: the creator's tier it runs at, the
 	// creator as its requester, the schedule it belongs to (<ns>/<name>),
 	// and the run claims its grant binds, which its authority must equal.
-	// Empty on a built-in schedule's run, which runs at the unattended tier.
+	// Empty on a built-in schedule's run at the built-in unattended tier; a
+	// built-in run at a Tier resource of the unattended mode (#9769) records
+	// that tier alone.
 	Tier         string              `json:"tier,omitempty"`
 	Creator      *TaskRequester      `json:"creator,omitempty"`
 	ScheduledRun string              `json:"scheduledRun,omitempty"`
@@ -492,6 +494,14 @@ type TaskRef struct {
 	// on a run recorded by a gateway from before the field, which then asks
 	// for no script child.
 	TriggerScript string `json:"triggerScript,omitempty"`
+	// ScopeListingUnavailable records, on a scheduled run, that the
+	// scopeClusters page its delegate tool was given at submit
+	// (publishTriggerRun) listed no cluster and said it couldn't list them
+	// all (scopeListingUnavailable, #9652). A run that then stores no report
+	// is failed with scheduledCauseScopeListingUnavailable. False on every
+	// other task, and on a run recorded or rewritten by a gateway from before
+	// the field, which then keeps scheduledCauseNoStoredReport.
+	ScopeListingUnavailable bool `json:"scopeListingUnavailable,omitempty"`
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with
@@ -672,6 +682,11 @@ type TaskRef struct {
 	// no line to close at 🛑, so its terminal posts its one "🛑 canceled"
 	// (relayTerminal). Entries written before it read false, as before.
 	Lineless bool `json:"lineless,omitempty"`
+	// SessionLine marks a session turn that keeps its rolling line on a
+	// backend that shows task status itself (sessionTurnKeepsLine): the
+	// line shows the turn's state alone and ends on the end's glyph
+	// (fixedStatusLine). Recorded at start, so the relay never re-derives it.
+	SessionLine bool `json:"sessionLine,omitempty"`
 	// LineNote is the task's "(delegated to <addressee>)" note, kept on
 	// the entry so a batch child, an ending parent (relayTerminal), or a
 	// profile parent restored after its child ends (deliverChildResult)
@@ -786,7 +801,7 @@ type TaskRef struct {
 	// current round; a new round moves Children to EarlierChildren and
 	// clears the rest (startDelegationRound), so every batch path reads one
 	// round. EarlierChildren holds the finished rounds' children, at most
-	// DelegationRoundsMax x DelegationWidthMax ids, for the stop walks
+	// DelegationRoundsMax x widthFor(parent) ids, for the stop walks
 	// (taskChildren). While the cap is one, no record gets either field
 	// past its first request, so a rollback to a gateway before rounds
 	// loses nothing.
@@ -1033,7 +1048,7 @@ func (rec *SessionRecord) takeCardsPending(rootID string) bool {
 // child's end and the root carries the chain's mark. Nor the active task's
 // entry, nor a stopped task not yet seen to end (CancelUnsent, or Canceled
 // with StopPending), which may still run. A history whose live nodes alone
-// pass the cap keeps them all; a batch holds at most lib.DelegateBatchMax
+// pass the cap keeps them all; a batch holds at most lib.DelegateBatchReadMax
 // children, so that is bounded. It returns the ids it dropped, whose door
 // task entries go with them (doorTaskPrefix).
 func (rec *SessionRecord) trimHistory() []string {
@@ -1134,6 +1149,19 @@ func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
 		}
 	}
 	return true
+}
+
+// refusedHandOff reports whether a completed turn ended on a request the
+// gateway refused: the turn minted no child and its entry carries the refusal
+// (refusedEnd). When its result is only the refused request's hand-off line
+// (heldRefusalLine), nothing was delegated, so the room doesn't get that line
+// as an answer; the refusal's notice is the turn's one post. A turn whose
+// request ended for any other reason keeps its post: it has no notice to post
+// in its place.
+func (rec *SessionRecord) refusedHandOff(taskID string) bool {
+	ref, ok := rec.TaskRefFor(taskID)
+	return ok && ref.Tier == "" && len(ref.Children) == 0 &&
+		strings.HasPrefix(ref.DelegationEnd, refusedEnd(""))
 }
 
 // handOffLine is the worker's hand-off text exactly (worker-adapter

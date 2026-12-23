@@ -169,7 +169,7 @@ class LockTest(unittest.TestCase):
 
 
 class QueueOrderTest(unittest.TestCase):
-    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "") -> list[tuple[int, int, int]]:
+    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "", own_reps: str = "") -> list[tuple[int, int, int]]:
         src = SCRIPT.read_text(encoding="utf-8")
         match = re.search(rf'^{block}="\$\(\n.*?^\)"$', src, re.DOTALL | re.MULTILINE)
         if match is None:  # pragma: no cover
@@ -183,6 +183,10 @@ class QueueOrderTest(unittest.TestCase):
                 lifted("unit_phase"),
                 lifted("case_repetitions"),
                 lifted("first_queued_rep"),
+                # own_reps stands in for a case_repetitions that gives one case
+                # its own count ("name=count").
+                (f'case_repetitions() {{ if [ "$1" = "{own_reps.split("=")[0]}" ]; then echo {own_reps.split("=")[-1]}; '
+                 'else echo "${EVAL_REPETITIONS}"; fi; }') if own_reps else "",
                 f"EVAL_REPETITIONS={reps}",
                 f'INJECT_LANE_REQUESTING="{requesting}"',
                 f'DEFERRED_CASES="{deferred}"',
@@ -225,6 +229,15 @@ class QueueOrderTest(unittest.TestCase):
         # decides what a cut-off writers night keeps.
         rows = self.queue(reps=3, block="UNIT_QUEUE_WRITERS", requesting="reliability-pdb-probe,compliance-rbac-overgrant")
         self.assertEqual([(r, i) for r, _, i in rows], [(1, 1), (2, 1), (3, 1), (1, 0), (2, 0), (3, 0)])
+
+
+    def test_a_writer_with_its_own_repetitions_launches_that_many(self):
+        # #9676: the writers queue counted EVAL_REPETITIONS while the launch line
+        # and grading counted case_repetitions, so a writer given 5 launched 3
+        # under "rep 1/5".
+        rows = self.queue(reps=3, block="UNIT_QUEUE_WRITERS", requesting="reliability-pdb-probe,compliance-rbac-overgrant",
+                          own_reps="compliance-rbac-overgrant=5")
+        self.assertEqual([(r, i) for r, _, i in rows], [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (1, 0), (2, 0), (3, 0)])
 
 
 class DelegationCeilingTest(unittest.TestCase):
@@ -836,6 +849,7 @@ EXEMPT_CASES = (
     "fleet-audit-canary-shadow-run-stores-only",
     "upgrade-retrospective-canary-merges-child-reviews",
     "fleet-drift-canary-votes-over-child-records",
+    "onboarding-canary-merges-sealed-child-records",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
@@ -874,6 +888,8 @@ EXEMPT_STACK_WAITS_BY_CASE = {
     "upgrade-retrospective-canary-merges-child-reviews": ("idle_wait", "run_wait", "delivery_wait"),
     # The drift canary's case (#8845), on the same stack.
     "fleet-drift-canary-votes-over-child-records": ("idle_wait", "run_wait", "delivery_wait"),
+    # The onboarding canary's case (#5623), on the same stack.
+    "onboarding-canary-merges-sealed-child-records": ("idle_wait", "run_wait", "delivery_wait"),
 }
 # The fleet-audit lane's canary stack, whose cases share one state file too.
 BUILTIN_SCHEDULE_RUN_NOW_STACK = "prebuilt/builtin-schedule-run-now"
@@ -977,6 +993,7 @@ class StateLockTest(unittest.TestCase):
         self.assertIn("fleet-audit-canary-shadow-run-stores-only", cases)
         self.assertIn("upgrade-retrospective-canary-merges-child-reviews", cases)
         self.assertIn("fleet-drift-canary-votes-over-child-records", cases)
+        self.assertIn("onboarding-canary-merges-sealed-child-records", cases)
         self.assertIn("ai-security-canary-shadow-run-stores-only", cases)
         for case in cases:
             with self.subTest(case=case):

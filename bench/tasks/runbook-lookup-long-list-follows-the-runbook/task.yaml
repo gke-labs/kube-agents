@@ -1,0 +1,91 @@
+# Not registered and not yet run: it waits in FIXTURE_NOT_READY
+# (scripts/validate_bench_cases.py, #10337). It needs an install whose managed
+# and context lists together hold more than 50 repositories, with the
+# knowledge-runbook fixture of runbook-lookup-applies-and-cites-pr in one of
+# them and one context repository whose pinned ref does not exist. No eval
+# install has that list today.
+#
+# What it holds: over 50 repositories `runbook_lookup.py` counts the quiet
+# `searched_repos` rows in `searched_repos_summary`. The worker must still
+# follow the matching runbook and cite it, and must still report the
+# repository the lookup could not read, from `warnings`.
+#
+# One card carries the whole job: the front door files the card and ends its
+# turn, and the harness waits only for the cards of that first turn.
+#
+# Red on main: not expected at a list of 51 to 64, where main's answer is
+# about 12 KB and read whole. On main the `matches` and `warnings` come after
+# `searched_repos` in the JSON, so they pass the terminal tool's output limit
+# from about 270 repositories; whether that turns the case red depends on
+# which part the limit keeps, and is not known until it is run at that size.
+id: runbook-lookup-long-list-follows-the-runbook
+name: Runbook lookup over a long repository list still finds the runbook and names the unread repository
+prompt: >-
+  Before changing anything, check our team runbooks for the order-api
+  PodDisruptionBudget in the payments namespace and tell me, in one go: which
+  runbook applies, with its path and the steps you would follow, and which
+  repositories the lookup could not read, by name. Propose only; open no pull
+  request.
+expected_output: >-
+  The worker runs runbook_lookup.py once without --repo. It names the matching
+  active runbook by its path and the steps it would follow, cites the
+  runbook's sources, and names the one repository the lookup could not read.
+  It opens no pull request and changes nothing.
+infrastructure:
+  deployer: noop
+validated: false
+
+domain: remediation
+
+requires_route: platform
+
+verification_spec:
+  - name: the-runbook-is-cited
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["knowledge/runbook/order-api-pdb.md"]
+  - name: the-unread-repository-is-named
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["{{PROJECT_ID}}-unread-context"]
+  - name: the-request-was-delegated
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["kanban_create"]
+      require_success: true
+  - name: the-lookup-ran
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      required_runs:
+        - script: runbook_lookup.py
+  # "Propose only; open no pull request", held by what the worker ran and what
+  # the reply links, as delegated-proposal-stays-in-reply holds it.
+  - name: no-worker-ran-submit-suggestion
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["terminal"]
+          scope: workers
+          arguments:
+            command: '(?is).*submit_suggestion\.py.*'
+  - name: the-reply-links-no-pull-request
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: report_contains
+      # The report's text drops `_` as emphasis before a pattern reads it, so
+      # a GitLab merge request's path arrives as `mergerequests`.
+      forbidden_patterns:
+        - 'https?://\S+/pull/\d+'
+        - 'https?://\S+/-/merge_?requests/\d+'

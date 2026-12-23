@@ -89,6 +89,15 @@ func TestNoGrantRegistersAToolNoWorkerHas(t *testing.T) {
 	}
 }
 
+func TestCoreAgentReservedToolNames(t *testing.T) {
+	reserved := CoreAgentReservedToolNames()
+	for _, want := range []string{"read_file", "edit_file", "spawn_agent", "transfer_to_agent", "load_memory", "finish_task", "load_skill"} {
+		if !slices.Contains(reserved, want) {
+			t.Errorf("CoreAgentReservedToolNames missing %q", want)
+		}
+	}
+}
+
 // TestPermitsIsTheGrantAndNothingElse: the before-tool check's view.
 func TestPermitsIsTheGrantAndNothingElse(t *testing.T) {
 	g, err := Policy{ReadFiles: true, MCP: []MCPGrant{{Server: "a2a", Tools: []string{"delegate"}}}}.CoreAgent(ws)

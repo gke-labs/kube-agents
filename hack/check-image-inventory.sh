@@ -268,15 +268,15 @@ check_base_image golang deploy/github-token-minter/Dockerfile GOLANG_IMAGE GOLAN
 check_base_image distroless-static deploy/github-token-minter/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang k8s-operator/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static k8s-operator/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image python examples/inference-replay/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
-check_base_image python deploy/sandbox/Dockerfile PYTHON_IMAGE PYTHON_VERSION
+check_base_image ubuntu examples/inference-replay/replay-proxy/Dockerfile UBUNTU_IMAGE UBUNTU_VERSION
+check_base_image ubuntu deploy/sandbox/Dockerfile UBUNTU_IMAGE UBUNTU_VERSION
 # The sandbox's yq-builder, helm-builder, leeway-builder, and tofu-builder stages
 # compile those CLIs from their upstream Go modules with the same builder. No
 # check_go_directive call follows for them: the modules are not of this
 # repository, and tests/test_sandbox_yq_from_source.py holds yq-builder's
 # GOTOOLCHAIN line and its Go floor.
 check_base_image golang deploy/sandbox/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image python deploy/docker/Dockerfile PYTHON_IMAGE PYTHON_VERSION
+check_base_image ubuntu deploy/docker/Dockerfile UBUNTU_IMAGE UBUNTU_VERSION
 # The a2a images. All parameterize their builder bases: the auth callout and
 # the gateway already did, the worker arrived with #1334, and the capability
 # verifier is added here, and the AgentProfile dispatcher and the tools image
@@ -292,7 +292,7 @@ check_base_image distroless-static a2a/Dockerfile.dispatcher DISTROLESS_IMAGE DI
 check_base_image golang a2a/Dockerfile.web-console GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.web-console DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.worker GOLANG_IMAGE GOLANG_VERSION
-check_base_image debian a2a/Dockerfile.worker DEBIAN_IMAGE DEBIAN_VERSION
+check_base_image ubuntu a2a/Dockerfile.worker UBUNTU_IMAGE UBUNTU_VERSION
 check_base_image golang a2a/Dockerfile.tools GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.tools DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.teams-inbound GOLANG_IMAGE GOLANG_VERSION
@@ -315,6 +315,9 @@ check_base_image distroless-static mocks/fleet/Dockerfile DISTROLESS_IMAGE DISTR
 # The shadow-mode replay proxy, an eval fixture (hack/replay-proxy/README.md):
 # built by hand or by an eval lane, never by an install.
 check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
+# The scripted mock LLM, a scale-test fixture (mocks/llm/README.md): built and
+# loaded by hand for a scale run, never by an install.
+check_base_image python mocks/llm/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 
 # The agent plugin images pin their base with a literal `FROM repo:tag@digest`
 # rather than an ARG pair, so the ARG check above never reaches them. This

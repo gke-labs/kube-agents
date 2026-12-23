@@ -49,6 +49,8 @@ from providers.credentials import MintedWriteCredential
 from providers.registry import FORGES_CONFIG_ENV
 from workspace_paths import WorkspaceError
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 OPENSSL = shutil.which("openssl")
 HOST = "ghe.mock.test"
 OTHER_HOST = "elsewhere.mock.test"
@@ -183,7 +185,7 @@ class MockGitHubEnterprise:
         context.load_cert_chain(str(cert), str(key))
         self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def close(self) -> None:
         self.server.shutdown()
@@ -657,7 +659,7 @@ class RefusedGitCallTest(unittest.TestCase):
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(str(cert), str(key))
         server.socket = context.wrap_socket(server.socket, server_side=True)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.host = f"localhost:{server.server_address[1]}"

@@ -327,6 +327,27 @@ LIST_KINDS: dict[str, ListKind] = {
     "roles": ListKind("/apis/rbac.authorization.k8s.io/v1/roles", "rbac.authorization.k8s.io/v1", "Role"),
     "storageclasses": ListKind("/apis/storage.k8s.io/v1/storageclasses", "storage.k8s.io/v1", "StorageClass"),
 }
+#: Cluster-scoped kinds in `LIST_KINDS` that may be paged without `-A`/`--all-namespaces`.
+CLUSTER_SCOPED_LIST_KINDS: frozenset[str] = frozenset(
+    {
+        "nodes",
+        "namespaces",
+        "persistentvolumes",
+        "storageclasses",
+        "clusterroles",
+        "clusterrolebindings",
+        "mutatingwebhookconfigurations",
+        "validatingwebhookconfigurations",
+    }
+)
+KUBECTL_GET_VERB = "get"
+MIN_GET_ARGS = 2
+ALL_NAMESPACES_FLAGS: frozenset[str] = frozenset({"-A", "--all-namespaces"})
+KUBECTL_CHUNK_SIZE_FLAG = "--chunk-size"
+KUBECTL_CHUNK_SIZE_ARG = f"{KUBECTL_CHUNK_SIZE_FLAG}={PAGE_SIZE}"
+ERROR_KEY = "error"
+KUBECTL_NO_OUTPUT_FORMAT = "kubectl exit {rc} with no output"
+PAGED_BUDGET_EXHAUSTED_FORMAT = "paged kubectl read exceeded {timeout:.0f}s deadline"
 #: The short and singular spellings the collectors' kind lists use, so a list
 #: such as `"deploy,sts,ds,cronjob,pod"` names the same collections kubectl
 #: resolves it to.
@@ -665,6 +686,82 @@ def paged_dump(
         {API_VERSION_KEY: LIST_API_VERSION, KIND_KEY: LIST_KIND, ITEMS_KEY: merged},
         Run(first.argv, 0, summary, "", elapsed),
     )
+
+
+def paged_resource(args: list[str]) -> str | None:
+    """Canonical `LIST_KINDS` name when `args` is a cluster-wide `get` eligible for `--raw` paging.
+
+    Namespaced kinds require `-A`/`--all-namespaces` so a current-namespace `kubectl get` is never
+    widened to all namespaces; cluster-scoped kinds may omit `-A`.
+    """
+    if len(args) < MIN_GET_ARGS or args[0] != KUBECTL_GET_VERB:
+        return None
+    flags = args[MIN_GET_ARGS:]
+    if any(flag not in ALL_NAMESPACES_FLAGS for flag in flags):
+        return None
+    try:
+        canonical = canonical_resource(args[1])
+    except ValueError:
+        return None
+    if not flags and canonical not in CLUSTER_SCOPED_LIST_KINDS:
+        return None
+    return canonical
+
+
+def run_paged_kubectl_json(
+    resource: str,
+    env: dict[str, str],
+    *,
+    timeout: float,
+    truncated_marker: str,
+    run_subprocess: Callable[..., subprocess.CompletedProcess] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+) -> tuple[int, dict]:
+    """Page a `LIST_KINDS` resource through `paged_list` under one shared wall-clock deadline."""
+    runner = run_subprocess or subprocess.run
+    clock = monotonic_fn or time.monotonic
+    deadline = clock() + timeout
+    budget_error = PAGED_BUDGET_EXHAUSTED_FORMAT.format(timeout=timeout)
+    last_stdout = ""
+    last_stderr = ""
+
+    def _run_page(argv: list[str]) -> Run:
+        nonlocal last_stdout, last_stderr
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return Run(argv, 1, "", budget_error, 0.0)
+        try:
+            res = runner(
+                argv,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=remaining,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return Run(argv, 1, "", f"{failed_page_text(argv)}: {budget_error}", 0.0)
+        except Exception as exc:
+            return Run(argv, 1, "", str(exc), 0.0)
+        last_stdout = res.stdout
+        last_stderr = res.stderr.strip()
+        if res.returncode == 0:
+            if truncated_marker in last_stderr.lower():
+                return Run(argv, 1, "", last_stderr, 0.0)
+            return Run(argv, 0, res.stdout, last_stderr, 0.0)
+        return Run(argv, res.returncode, "", last_stderr or KUBECTL_NO_OUTPUT_FORMAT.format(rc=res.returncode), 0.0)
+
+    items, result, _ = paged_list(resource, run=_run_page)
+    if items is not None:
+        return 0, {ITEMS_KEY: items}
+    if result.rc == 0 and PAGE_NOT_JSON_TEXT in result.stderr:
+        try:
+            json.loads(last_stdout)
+        except Exception as exc:
+            err_text = f"{last_stderr} ({exc})" if last_stderr else str(exc)
+            return 1, {ERROR_KEY: err_text}
+    return result.rc or 1, {ERROR_KEY: result.stderr or KUBECTL_NO_OUTPUT_FORMAT.format(rc=result.rc)}
 
 
 PERMISSION_DENIED_RE = re.compile(

@@ -3803,7 +3803,11 @@ export PLATFORM_AGENT_TOKEN
 # The deploy armed the inject door and declared the bridge; the matrix goes
 # through the door. The agent token above is still fetched: the transport
 # changes how a prompt reaches the agent, not what else the run reads from
-# the install. Everything about the door the harness needs beyond these two
+# the install. Its one remaining reader is the bench's card-wake replay, which
+# self-posts the wake through the agent API door on the unit's api port
+# (AGENT_LOCAL_PORT); the token and that port go once the bench re-homes the
+# wake (#10235), and with them this run's last call on the door #9209 retires
+# (#10236). Everything about the door the harness needs beyond these two
 # it derives from AGENT_SERVICE_NAME and AGENT_NAMESPACE, exported above.
 EVAL_INJECT_TOKEN_SECRET="${AGENT_SERVICE_NAME}${EVAL_INJECT_TOKEN_SECRET_SUFFIX}"
 # --ignore-not-found: an absent Secret is then a read that succeeded with no
@@ -5022,13 +5026,14 @@ infra_lock_exempt() { # <task-name>
     # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
     # likewise waits out the canary's whole scheduled run in its stack's apply
     # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold), as
-    # do upgrade-retrospective-canary-merges-child-reviews (#8996) and
-    # fleet-drift-canary-votes-over-child-records (#8845) on the same stack.
+    # do upgrade-retrospective-canary-merges-child-reviews (#8996),
+    # fleet-drift-canary-votes-over-child-records (#8845) and
+    # onboarding-canary-merges-sealed-child-records (#5623) on the same stack.
     # The stack fires one built-in AgentSchedule in the install and reads it
     # back and touches no task cluster. Its one state file is shared
     # by every case on the stack or on a stack that calls it as a module,
     # which its state lock (unit_state_lock) keeps to one unit at a time.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) return 0 ;;
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records) return 0 ;;
   esac
   return 1
 }
@@ -5044,7 +5049,9 @@ infra_lock_exempt() { # <task-name>
 # unchanged-manifest-digest's and audit-chat-report's cases each write an
 # entry of it, and run in different shards of the nightly's main part
 # instead (scripts/test_ci_eval_nightly.py), with no lock between those
-# stacks in a run of every case on one install. "builtin-schedule-run-now" is
+# stacks in a run of every case on one install. The audit-chat-report case in
+# the validated-capabilities suite runs on that lane, where it is the only
+# case that writes the roster. "builtin-schedule-run-now" is
 # that stack's state file (.bench-builtin-schedule-run-now.json), which each
 # apply removes first and whose fire time the grade reads as its clock; every
 # case on that stack, or on a stack that calls it as a module
@@ -5055,7 +5062,7 @@ unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
     fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
-    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | ai-security-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed) echo "builtin-schedule-run-now" ;;
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records | ai-security-canary-shadow-run-stores-only | obtainability-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed) echo "builtin-schedule-run-now" ;;
   esac
 }
 
@@ -5829,8 +5836,9 @@ unit_cost_hint() {
     # of #7825 and #8099. Off the infra lock, priced so it launches early on
     # main-c, as its scheduled siblings are. The retrospective (#8996) and
     # drift (#8845) canaries' cases run on the same stack and are priced
-    # alike; neither is measured on the lane yet.
-    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) echo 1200 ;;
+    # alike, as is the onboarding canary's (#5623), whose children each read
+    # one cluster's inventory; none is measured on the lane yet.
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.
@@ -5852,6 +5860,10 @@ unit_cost_hint() {
     # The obtainability audit's 3.20 case, #7905's eval; priced with orphan-service.
     obtainability-prestop-outlives-grace-period) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
+    # The obtainability audit's 3.9, 3.13 and 3.14 baselines over per-run
+    # namespaced stacks; the same full-audit shape, priced with orphan-service.
+    obtainability-readiness-probe-missing | obtainability-rollout-drops-traffic) echo 900 ;;
+    obtainability-strategy-causes-downtime) echo 900 ;;
     # The obtainability audit's 3.23 baseline over a per-run namespaced stack
     # (two budgets over one Deployment). About 8 minutes a repetition on a
     # dev install (2026-12-01); priced with the orphan-service case.
@@ -5920,10 +5932,20 @@ unit_cost_hint() {
     # four namespaces and at most one CRD on the host. Unmeasured: priced at
     # the audit band.
     security-serviceentry-host-collision) echo 900 ;;
+    # The full compliance audit with its ledger write, on a stack that creates
+    # and destroys a one-node Standard cluster of its own. A repetition of the
+    # second on a dev install took 23 to 26 minutes, the stack's apply and
+    # destroy included, over three; the first runs the same stack without the
+    # node pool of its own and is priced alike.
+    security-workload-identity-off-baseline | security-legacy-metadata-baseline) echo 1600 ;;
     # The full compliance audit with its ledger write (#6004), after a plant of
     # one Deployment in its own namespace on the host. Unmeasured: priced at
     # the audit band.
     security-image-floating-tag-baseline) echo 900 ;;
+    # The full compliance audit with its ledger write (#5759), after a plant of
+    # one zero-replica Deployment in its own namespace on the host.
+    # Unmeasured: priced at the audit band.
+    security-privileged-container-baseline) echo 900 ;;
     # The full compliance audit with its ledger write (#6004), after a plant of
     # one Role and RoleBinding in its own namespace on the host. A repetition
     # on a dev install took 10 to 14 minutes, over three.
@@ -5931,6 +5953,14 @@ unit_cost_hint() {
     # The full compliance audit after a plant of one RoleBinding, ServiceAccount
     # and Deployment in its own namespace on the host; priced like the case above.
     security-unbound-sa-broad-group-set-aside) echo 900 ;;
+    # The full compliance audit with its ledger write, after a plant of one
+    # RoleBinding in its own namespace on the host. Unmeasured: priced at the
+    # audit band.
+    security-anonymous-rbac-binding-baseline) echo 900 ;;
+    # The full compliance audit with its ledger write (#6004), after a plant of
+    # one Service in its own namespace on the host. Unmeasured: priced at the
+    # audit band.
+    security-lb-world-open-baseline) echo 900 ;;
     # Full stockout-prevention audit after provisioning a per-run one-node
     # NAP-enabled Standard cluster and three minimal Deployments (#2566).
     # Unmeasured: audit band plus per-run cluster apply/destroy.
@@ -6000,9 +6030,15 @@ unit_cost_hint() {
     # write (build 2099607409826729984); the crashloop triage takes the
     # incumbent autoops hint (same watcher and card waits) until it passes.
     ai-security-planted-model-audit | ai-security-manual-names-reconciler) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its public-endpoint plant on. Unmeasured: priced as the case above.
+    ai-security-public-model-endpoint) echo 1450 ;;
     # Not measured yet: the same stream and stack shape as the case above, so
     # it takes that case's hint until its nightly record says otherwise.
     fleet-audit-clean-close-reads-clean) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its supply-chain plant on. Unmeasured: priced as the audit above.
+    ai-security-model-supply-chain) echo 1450 ;;
     autoops-crashloop-config-triage | autoops-missing-service-triage) echo 900 ;;
     # Nightly-only since 2026-10-21 (demoted on #3598).
     consistency-authorized-networks-probe) echo 300 ;;
@@ -6029,6 +6065,10 @@ unit_cost_hint() {
     # expensive unit in the nightly, so at the 200s default it launched in the
     # last cost tier and was what the deadline truncated first.
     vcs-issue-resolver-triage) echo 1400 ;;
+    # #10030: the resolver over a card for one issue while a higher-priority
+    # issue is open; the triage case's cost plus a seeding card that files two
+    # issues, and the issue card.
+    vcs-issue-card-works-only-its-issue) echo 1800 ;;
     vcs-review-feedback-read-back) echo 700 ;;
     # Nightly-only since #1840. Median of four clean dev-install repetitions
     # (710/710/735/1325s, 2026-09-23): the platform worker fans out to every
@@ -6050,6 +6090,24 @@ unit_cost_hint() {
     # priced in that band so a deadline cut does not take it first.
     # Unmeasured until its first nights.
     chat-stop-halts-delegated-remediation) echo 1100 ;;
+    # Nightly only. The opening turn delegates in parallel and files a card,
+    # then the harness sends `stop` and waits out the prompt's observe=300
+    # window (stop_hook.py). Measured on the 12-22 nightly at observe=900:
+    # 1007s a repetition through the session door and 1177-1187s through
+    # the platform door (about 200s to the stop there, 60s through the
+    # session door); 600s less at 300s, so about 410s and 580s. Priced at
+    # the platform door's so a deadline cut does not take it first.
+    session-stop-fanout-reaches-card) echo 600 ;;
+    # Nightly only (writers-b). The harness stops the turn mid-reply and
+    # waits out the prompt's observe=600 window. Measured on the 12-22
+    # nightly: 661-688s a repetition through the platform door, 668-675s
+    # through the session door.
+    chat-stop-mid-turn-files-no-card) echo 700 ;;
+    # Nightly only (writers-b). The prompt's observe=900 window follows a
+    # stop sent during the card wait. Measured on the 12-22 nightly:
+    # 1025-1047s a repetition through the platform door, 100-119s through
+    # the session door; priced at the platform door's.
+    chat-stop-during-card-wait-a2a-door) echo 1050 ;;
     # Nightly only. The harness waits idle_seconds=480 between the opening
     # and the reply (idle_reply.py), so a repetition is never under 480s,
     # plus two turns. Priced above that so a deadline cut does not take it
@@ -6183,6 +6241,8 @@ unit_delegation_timeout() {
     obtainability-prestop-outlives-grace-period) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
+    obtainability-readiness-probe-missing | obtainability-rollout-drops-traffic) echo 3000 ;;
+    obtainability-strategy-causes-downtime) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 3000 ;;
     fleet-audit-not-published-note-gives-the-request) echo 3000 ;;
     obtainability-service-port-name-unresolved) echo 3000 ;;
@@ -6678,7 +6738,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 }
 
 # How many of a case's repetitions have written their state files. Read under
-# the task lock: the one repetition that sees it reach EVAL_REPETITIONS grades
+# the task lock: the one repetition that sees it reach case_repetitions grades
 # the case.
 finished_rep_count() { # <task-name>
   local n=0 state
@@ -7241,7 +7301,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   fi
   # Written while this unit still holds the task lock, and counted under it:
   # repetitions of one task write their state files serially, so exactly one
-  # of them -- the last to finish -- sees the count reach EVAL_REPETITIONS,
+  # of them -- the last to finish -- sees the count reach case_repetitions,
   # and that one grades the case (finish_case, once the locks are released).
   # A repetition that gave up on its lock returned above without a state
   # file, so its case never reaches the count and is graded after the
@@ -7382,10 +7442,13 @@ UNIT_QUEUE="$(
     fi
   done | sort -k2,2rn -k3,3n -k1,1n
 )"
+# The writers queue counts its repetitions as the other queues, the launch line
+# and grading do (case_repetitions), so a writer with its own count launches it
+# rather than EVAL_REPETITIONS under a log that says otherwise (#9676).
 UNIT_QUEUE_WRITERS="$(
   for i in "${!TASK_NAMES[@]}"; do
     if [ "$(unit_phase "${TASK_NAMES[i]}")" = "1" ]; then
-      for REP in $(seq 1 "${EVAL_REPETITIONS}"); do
+      for REP in $(seq "$(first_queued_rep "${TASK_NAMES[i]}")" "$(case_repetitions "${TASK_NAMES[i]}")"); do
         printf '%s %s %s\n' "${REP}" "$(unit_cost_hint "${TASK_NAMES[i]}")" "$i"
       done
     fi
