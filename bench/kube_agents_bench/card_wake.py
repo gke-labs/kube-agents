@@ -499,11 +499,14 @@ RELAY_VALUE = "hermes-bridge"
 # The API server's answer to a failed turn names its reason here
 # (deploy/docker/patches/apply_api_failure_reason_header.py).
 FAILURE_REASON_HEADER = "X-Hermes-Failure-Reason"
-# The API server's two refusals before a turn starts, retried in the pod as
-# the bridge's sendTurn and the notifier's self-post retry them: its cap on
-# concurrent runs (429) and a draining gateway (503). Seconds between tries,
-# all inside the turn's own budget.
-RETRY_STATUSES = (429, 503)
+# The refusals naming no reason that say no turn ran, retried in the pod: the
+# API server's cap on concurrent runs (429) and a draining gateway (503), as
+# the bridge's sendTurn and the notifier's self-post retry them, and the
+# gateway statuses 502 and 504, so the set is the api path's own
+# (harness._RETRYABLE_STATUSES); the harness records one the retries did not
+# clear as infrastructure, as the api path does. Seconds between tries, all
+# inside the turn's own budget.
+RETRY_STATUSES = (429, 502, 503, 504)
 RETRY_DELAYS_SECONDS = (2, 5, 10, 20)
 # The session row's token columns the script reads back, the ones
 # ``/api/sessions/<id>`` serves (harness._SESSION_TOKEN_KEYS).

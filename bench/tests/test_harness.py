@@ -6509,13 +6509,14 @@ def test_a_card_wake_turn_502_with_rate_limit_is_infra(replay_pod: Callable[...,
     assert pod.archived
 
 
-@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
 def test_a_card_wake_turn_refused_until_its_retries_ran_out_is_infra(
     replay_pod: Callable[..., _ReplayPod], status: int
 ) -> None:
-    """The cap (429) or a draining gateway (503), naming no reason, retried in the pod
-    until it gave up: no turn ran, as _post_turn's retryable statuses on the api path,
-    so infrastructure, and not the #2430 resend a non-retryable 5xx gets."""
+    """The cap (429), a draining gateway (503), or a gateway status (502, 504), naming no
+    reason, retried in the pod until it gave up: no turn ran, as _post_turn's retryable
+    statuses on the api path, so infrastructure, and not the #2430 resend a non-retryable
+    5xx gets."""
     pod = replay_pod(turns=[_turn_refused(status, detail="Too many concurrent runs")])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
@@ -6526,7 +6527,7 @@ def test_a_card_wake_turn_refused_until_its_retries_ran_out_is_infra(
     assert pod.archived
 
 
-@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
 def test_a_card_wake_answer_turn_refused_until_its_retries_ran_out_is_infra(
     replay_pod: Callable[..., _ReplayPod], status: int
 ) -> None:
@@ -6547,6 +6548,10 @@ def _turn_failed(reply: str, reason: str | None) -> dict[str, Any]:
         "hermes": {"completed": False, "partial": False, "failed": True, "error": "provider said no"},
         "failure_reason": reason,
     }
+
+
+def test_the_pod_retries_the_statuses_the_api_path_retries() -> None:
+    assert set(card_wake.RETRY_STATUSES) == harness._RETRYABLE_STATUSES
 
 
 def test_a_failed_wake_turn_naming_an_infra_reason_on_a_200_is_infra(replay_pod: Callable[..., _ReplayPod]) -> None:

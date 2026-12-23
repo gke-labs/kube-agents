@@ -1324,9 +1324,10 @@ def test_an_answer_turn_posts_on_the_same_session_as_a_persons_turn(tmp_path: Pa
     assert headers["Idempotency-Key"] == "a2a-ctx-devops-bench-s1/x/0"
 
 
-def test_the_cap_refusal_is_retried_in_the_pod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+def test_the_cap_refusal_is_retried_in_the_pod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
     monkeypatch.setattr(card_wake, "RETRY_DELAYS_SECONDS", (0.01, 0.01))
-    server = _ApiServer([(429, {}, {"error": {"message": "busy"}}), _answer("ok")])
+    server = _ApiServer([(status, {}, {"error": {"message": "busy"}}), _answer("ok")])
     try:
         turn = _send(_pod_shell(tmp_path, server.port), wake=True)
     finally:

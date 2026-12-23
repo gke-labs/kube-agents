@@ -7862,9 +7862,9 @@ class KubeAgentsHarness(AgentHarness):
         naming an infrastructure reason (rate limit, billing) is
         infrastructure on the wake turn and an error on the answer turn, whose
         wake reply stays graded; a failed 200 naming any other reason or none
-        is an error; a 429 or 503 naming no reason, refused until the pod's
-        retries ran out, is infrastructure on either turn, as _post_turn's
-        retryable statuses end on the api path; another 5xx naming no reason
+        is an error; a 429, 502, 503 or 504 naming no reason, refused until
+        the pod's retries ran out, is infrastructure on either turn, as
+        _post_turn's retryable statuses end on the api path; another 5xx naming no reason
         on the wake turn is tried once more (the .env reload race, #2430); any
         other refusal is an error.
         """
