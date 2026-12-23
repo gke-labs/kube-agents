@@ -719,7 +719,6 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	rows, schedulePins := r.rowsWithProfilePins(ctx, agent, rows)
 	pins.recheck = schedulePins.recheck
 	pins.parts = append(pins.parts, schedulePins.parts...)
-	pins.waiting = append(pins.waiting, schedulePins.waiting...)
 	requeue = minPositive(requeue, pins.requeue())
 	want := map[string]builtinSchedule{}
 	for _, row := range rows {
