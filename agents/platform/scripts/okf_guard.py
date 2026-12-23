@@ -26,10 +26,30 @@ RECORD_TYPES = (
     "escalation",
     "observation",
 )
-STATUSES = ("proposed", "active", "rejected", "superseded", "retired")
-SEVERITIES = ("block", "warn", "info")
-VALID_OPS = ("==", "!=", ">=", ">", "<=", "<", "absent", "present", "regex")
+STATUS_PROPOSED = "proposed"
+STATUS_ACTIVE = "active"
+STATUS_REJECTED = "rejected"
+STATUS_SUPERSEDED = "superseded"
+STATUS_RETIRED = "retired"
+STATUSES = (STATUS_PROPOSED, STATUS_ACTIVE, STATUS_REJECTED, STATUS_SUPERSEDED, STATUS_RETIRED)
+SEVERITY_BLOCK = "block"
+SEVERITY_WARN = "warn"
+SEVERITY_INFO = "info"
+SEVERITIES = (SEVERITY_BLOCK, SEVERITY_WARN, SEVERITY_INFO)
+SEVERITY_ORDER = {SEVERITY_BLOCK: 0, SEVERITY_WARN: 1, SEVERITY_INFO: 2}
+DEFAULT_SEVERITY_RANK = 3
+OP_ABSENT = "absent"
+OP_PRESENT = "present"
+OP_REGEX = "regex"
+VALID_OPS = ("==", "!=", ">=", ">", "<=", "<", OP_ABSENT, OP_PRESENT, OP_REGEX)
+VALUELESS_OPS = (OP_ABSENT, OP_PRESENT)
+TEXT_GUARD_PATH = "$text"
+TEXT_ACTUAL_SENTINEL = "<text>"
+EXPECT_BASE_FIELDS = ("file", "path", "op")
+EXPECT_VALUE_FIELDS = ("file", "path", "op", "value")
 SKIP_FILENAMES = frozenset({"index.md", "log.md", "readme.md", "template.md", "state_of_being.md"})
+CLUSTERS_DIR_PREFIX = "clusters/"
+YAML_DOC_SEPARATOR = "\n---\n"
 RECORD_ID_RE = re.compile(r"(DEC|LES)-\d{4}-\d{3,}")
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.S)
 QTY_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)$")
@@ -72,6 +92,10 @@ UNITS = {
     "Gi": float(1024**3),
     "Ti": float(1024**4),
 }
+FINDING_HEADING = "### Prior decisions and lessons this change touches"
+NO_FINDINGS_MESSAGE = "No recorded decision or lesson governs the files this change touches."
+VERDICT_ICONS = {"violates": "⛔", "consistent": "✅", "related": "ℹ️"}
+_UNSET = object()
 
 
 def match_glob(pattern: str, target: str) -> bool:
@@ -147,7 +171,7 @@ def compare_values(actual: Any, op: str, expected: Any) -> bool:
         return actual is None
     if op == "present":
         return actual is not None
-    if actual is None:
+    if actual is None or expected is None:
         return False
     if op == "regex":
         return bool(re.search(str(expected), str(actual), re.M | re.S))
@@ -158,6 +182,45 @@ def compare_values(actual: Any, op: str, expected: Any) -> bool:
     if aq is None or eq is None:
         return False
     return {">=": aq >= eq, ">": aq > eq, "<=": aq <= eq, "<": aq < eq}.get(op, False)
+
+
+def validate_guard_expect(exp: Any) -> List[str]:
+    """Validate a `guard.expect` mapping; return a list of human-readable errors."""
+    if exp is None:
+        return []
+    if not isinstance(exp, dict):
+        return ["guard.expect must be a mapping"]
+    if not exp:
+        return []
+    errs: List[str] = []
+    op = exp.get("op")
+    req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
+    missing_value = op not in VALUELESS_OPS and exp.get("value") is None
+    if not all(k in exp for k in req_fields) or missing_value:
+        errs.append(f"guard.expect needs {', '.join(req_fields)}")
+        return errs
+    raw_file = exp.get("file")
+    raw_path = exp.get("path")
+    if not isinstance(raw_file, str) or not raw_file.strip():
+        errs.append("guard.expect.file must be a non-empty string")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        errs.append("guard.expect.path must be a non-empty string")
+    if op not in VALID_OPS:
+        errs.append(f"guard.expect.op must be one of {VALID_OPS}")
+    if isinstance(raw_path, str) and raw_path.strip() and raw_path != TEXT_GUARD_PATH:
+        try:
+            path_tokens(raw_path)
+        except ValueError as exc:
+            errs.append(f"guard.expect.path is invalid: {exc}")
+    return errs
+
+
+def parse_yaml_docs(content: str) -> Optional[List[Any]]:
+    """Parse all non-None YAML documents from `content`; return None on YAMLError."""
+    try:
+        return [d for d in yaml.safe_load_all(content) if d is not None]
+    except yaml.YAMLError:
+        return None
 
 
 def _doc_resource_ids(doc: Any) -> List[str]:
@@ -180,6 +243,19 @@ def _doc_resource_ids(doc: Any) -> List[str]:
 def _doc_resource_id(doc: Any) -> Optional[str]:
     ids = _doc_resource_ids(doc)
     return ids[0] if ids else None
+
+
+def resources_in_docs(docs: Optional[List[Any]]) -> List[str]:
+    if not docs:
+        return []
+    out: List[str] = []
+    for doc in docs:
+        out.extend(_doc_resource_ids(doc))
+    return out
+
+
+def resources_in_yaml(content: str) -> List[str]:
+    return resources_in_docs(parse_yaml_docs(content))
 
 
 def _doc_applicable_to_path(doc: Any, path_expr: str) -> bool:
@@ -211,28 +287,34 @@ def evaluate_guard(
     expect: Dict[str, Any],
     files: Dict[str, str],
     scope_resources: Optional[List[str]] = None,
+    *,
+    parsed_docs: Optional[Dict[str, Optional[List[Any]]]] = None,
 ) -> List[Dict[str, Any]]:
+    """Evaluate a guard over `{path: content}`. One result per matching document."""
     results: List[Dict[str, Any]] = []
     op = str(expect["op"])
     path_expr = str(expect["path"])
     file_glob = str(expect["file"])
+    expected = expect.get("value")
     for fpath, content in sorted(files.items()):
         if not match_glob(file_glob, fpath):
             continue
-        if path_expr == "$text":
+        if path_expr == TEXT_GUARD_PATH:
             results.append({
                 "file": fpath,
-                "actual": "<text>",
-                "ok": compare_values(content, op, expect.get("value")),
+                "actual": TEXT_ACTUAL_SENTINEL,
+                "ok": compare_values(content, op, expected),
             })
             continue
-        try:
-            docs = [d for d in yaml.safe_load_all(content) if d is not None]
-        except yaml.YAMLError:
+        if parsed_docs is not None and fpath in parsed_docs:
+            docs = parsed_docs[fpath]
+        else:
+            docs = parse_yaml_docs(content)
+        if docs is None:
             results.append({"file": fpath, "actual": None, "ok": False})
             continue
         if not docs:
-            results.append({"file": fpath, "actual": None, "ok": op == "absent"})
+            results.append({"file": fpath, "actual": None, "ok": op == OP_ABSENT})
             continue
         if len(docs) > 1 and scope_resources:
             scoped = [
@@ -252,18 +334,18 @@ def evaluate_guard(
                 docs = applicable
         for doc in docs:
             actual = yaml_get(doc, path_expr)
-            if actual is None and op not in ("absent", "present"):
+            if actual is None and op not in VALUELESS_OPS:
                 results.append({"file": fpath, "actual": None, "ok": False})
                 continue
             results.append({
                 "file": fpath,
                 "actual": actual,
-                "ok": compare_values(actual, op, expect.get("value")),
+                "ok": compare_values(actual, op, expected),
             })
     return results
 
 
-def _normalize_declares(meta: Dict[str, Any]) -> None:
+def normalize_declares(meta: Dict[str, Any]) -> None:
     declares = meta.get("declares")
     if not isinstance(declares, list) or not declares:
         return
@@ -302,6 +384,9 @@ def _normalize_declares(meta: Dict[str, Any]) -> None:
             }
     scope.update({"paths": paths, "resources": resources, "clusters": clusters, "checks": checks})
     meta["scope"] = scope
+
+
+_normalize_declares = normalize_declares
 
 
 def intent_record_dirs(repo: Path) -> List[str]:
@@ -401,20 +486,7 @@ def _validate_meta(meta: Dict[str, Any]) -> List[str]:
     if guard:
         if guard.get("severity") and guard["severity"] not in SEVERITIES:
             errs.append(f"invalid guard.severity {guard['severity']!r}")
-        exp = guard.get("expect")
-        if exp is not None and not isinstance(exp, dict):
-            errs.append("guard.expect must be a mapping")
-        elif exp:
-            req_keys = ("file", "path", "op") if exp.get("op") in ("absent", "present") else ("file", "path", "op", "value")
-            if not all(k in exp for k in req_keys):
-                errs.append("incomplete guard.expect")
-            elif exp.get("op") not in VALID_OPS:
-                errs.append(f"invalid op {exp.get('op')!r}")
-            elif exp.get("path") != "$text":
-                try:
-                    path_tokens(str(exp["path"]))
-                except ValueError as exc:
-                    errs.append(str(exc))
+        errs.extend(validate_guard_expect(guard.get("expect")))
     raw_ev = meta.get("evidence")
     if raw_ev is not None and not isinstance(raw_ev, dict):
         errs.append("evidence must be a mapping")
@@ -431,11 +503,14 @@ def _validate_meta(meta: Dict[str, Any]) -> List[str]:
     return errs
 
 
-def _is_fleet_wide(clusters: List[str]) -> bool:
+def is_fleet_wide_clusters(clusters: List[str]) -> bool:
     return not clusters or clusters == ["*"]
 
 
-def _target_file_matches_narrow_cluster(target_file: str, clusters: List[str]) -> bool:
+_is_fleet_wide = is_fleet_wide_clusters
+
+
+def target_file_matches_narrow_cluster(target_file: str, clusters: List[str]) -> bool:
     if _is_fleet_wide(clusters):
         return True
     segs = [s for s in target_file.strip("/").split("/") if s]
@@ -449,21 +524,38 @@ def _target_file_matches_narrow_cluster(target_file: str, clusters: List[str]) -
     return False
 
 
-def _precedence_suppression(
-    records: List[Dict[str, Any]], target_files: List[str]
+_target_file_matches_narrow_cluster = target_file_matches_narrow_cluster
+
+
+def _record_meta(rec: Any) -> Dict[str, Any]:
+    return rec["meta"] if isinstance(rec, dict) else rec.meta
+
+
+def _record_scope_list(meta: Dict[str, Any], key: str) -> List[str]:
+    raw_scope = meta.get("scope")
+    if not isinstance(raw_scope, dict):
+        return []
+    raw_vals = raw_scope.get(key)
+    return [str(x) for x in raw_vals] if isinstance(raw_vals, list) else []
+
+
+def precedence_suppression(
+    records: Iterable[Any], target_files: Iterable[str]
 ) -> Tuple[Dict[str, set], Dict[str, Dict[str, List[str]]]]:
-    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-    clusters_of = lambda r: [str(x) for x in ((r["meta"].get("scope") or {}).get("clusters") or [])]
-    resources_of = lambda r: [str(x) for x in ((r["meta"].get("scope") or {}).get("resources") or [])]
+    """Apply narrow-cluster precedence over fleet-wide guards for dicts or Record objects."""
+    grouped: Dict[Tuple[str, str], List[Any]] = {}
+    tfiles = list(target_files)
     for rec in records:
-        exp = (rec["meta"].get("guard") or {}).get("expect")
+        meta = _record_meta(rec)
+        raw_guard = meta.get("guard")
+        exp = raw_guard.get("expect") if isinstance(raw_guard, dict) else None
         if not isinstance(exp, dict) or not exp.get("path") or not exp.get("file"):
             continue
-        rec_clusters = clusters_of(rec)
-        for mf in target_files:
+        rec_clusters = _record_scope_list(meta, "clusters")
+        for mf in tfiles:
             if not match_glob(str(exp["file"]), mf):
                 continue
-            if not _is_fleet_wide(rec_clusters) and not _target_file_matches_narrow_cluster(mf, rec_clusters):
+            if not is_fleet_wide_clusters(rec_clusters) and not target_file_matches_narrow_cluster(mf, rec_clusters):
                 continue
             grouped.setdefault((mf, str(exp["path"])), []).append(rec)
     whole_file: Dict[str, set] = {}
@@ -475,11 +567,17 @@ def _precedence_suppression(
         scoped_narrow_resources: List[str] = []
         has_broad = False
         for r in group:
-            r_clusters = clusters_of(r)
-            if _is_fleet_wide(r_clusters):
+            meta = _record_meta(r)
+            r_clusters = _record_scope_list(meta, "clusters")
+            r_status = (
+                r.status
+                if not isinstance(r, dict) and hasattr(r, "status")
+                else str(meta.get("status") or STATUS_ACTIVE)
+            )
+            if is_fleet_wide_clusters(r_clusters):
                 has_broad = True
-            elif str(r["meta"].get("status") or "active") == "active":
-                r_res = resources_of(r)
+            elif r_status == STATUS_ACTIVE:
+                r_res = _record_scope_list(meta, "resources")
                 if not r_res:
                     has_unscoped_active_narrow = True
                 else:
@@ -487,9 +585,14 @@ def _precedence_suppression(
         if not has_broad or (not has_unscoped_active_narrow and not scoped_narrow_resources):
             continue
         for r in group:
-            if not _is_fleet_wide(clusters_of(r)):
+            meta = _record_meta(r)
+            if not is_fleet_wide_clusters(_record_scope_list(meta, "clusters")):
                 continue
-            rid = str(r["meta"]["id"])
+            rid = (
+                r.id
+                if not isinstance(r, dict) and hasattr(r, "id")
+                else str(meta.get("id") or "")
+            )
             if has_unscoped_active_narrow:
                 whole_file.setdefault(rid, set()).add(mf)
             else:
@@ -497,59 +600,127 @@ def _precedence_suppression(
     return whole_file, excluded_resources
 
 
-def _filter_yaml_content_excluding_resources(
-    content: str, excluded_globs: List[str]
-) -> Tuple[str, bool]:
-    if not excluded_globs:
-        return content, True
-    try:
-        docs = [d for d in yaml.safe_load_all(content) if d is not None]
-    except yaml.YAMLError:
-        return content, True
-    if not docs:
-        return content, True
-    kept: List[str] = []
-    for d in docs:
-        covered = any(
+_precedence_suppression = precedence_suppression
+
+
+def filter_docs_excluding_resources(
+    docs: Optional[List[Any]], excluded_globs: List[str]
+) -> Tuple[Optional[List[Any]], bool]:
+    """Filter pre-parsed YAML documents, dropping those matched by `excluded_globs`."""
+    if not excluded_globs or not docs:
+        return docs, True
+    kept = [
+        d
+        for d in docs
+        if not any(
             match_glob(g, rid)
             for rid in _doc_resource_ids(d)
             for g in excluded_globs
         )
-        if not covered:
-            kept.append(yaml.safe_dump(d, sort_keys=False, allow_unicode=True).strip())
+    ]
     if not kept:
+        return [], False
+    if len(kept) == len(docs):
+        return docs, True
+    return kept, True
+
+
+def render_yaml_docs(docs: List[Any]) -> str:
+    return YAML_DOC_SEPARATOR.join(
+        yaml.safe_dump(d, sort_keys=False, allow_unicode=True).strip() for d in docs
+    ) + "\n"
+
+
+def _filter_yaml_content_excluding_resources(
+    content: str, excluded_globs: List[str], *, parsed_docs: Any = _UNSET
+) -> Tuple[str, bool]:
+    if not excluded_globs:
+        return content, True
+    docs = parse_yaml_docs(content) if parsed_docs is _UNSET else parsed_docs
+    if not docs:
+        return content, True
+    kept, has_remaining = filter_docs_excluding_resources(docs, excluded_globs)
+    if not has_remaining:
         return "", False
-    return "\n---\n".join(kept) + "\n", True
+    if kept is docs or kept is None:
+        return content, True
+    return render_yaml_docs(kept), True
+
+
+def format_finding_markdown_lines(finding: Dict[str, Any]) -> List[str]:
+    lines: List[str] = []
+    ev_parts: List[str] = []
+    if finding.get("breaking_pr"):
+        ev_parts.append(f"breaking PR: {finding['breaking_pr']}")
+    if finding.get("incident"):
+        ev_parts.append(f"incident: {finding['incident']}")
+    if finding.get("pull_request"):
+        ev_parts.append(f"learned in: {finding['pull_request']}")
+    if finding.get("rejected_proposals"):
+        ev_parts.append(
+            "rejected proposals: " + ", ".join(str(x) for x in finding["rejected_proposals"])
+        )
+    ev_str = f" ({', '.join(ev_parts)})" if ev_parts else ""
+    lines.append(
+        f"- {VERDICT_ICONS[finding['verdict']]} **{finding['id']}** "
+        f"({finding['type']}, status={finding['status']}): {finding['title']}{ev_str}"
+    )
+    guard = finding.get("guard") or {}
+    if guard.get("rule"):
+        lines.append(f"  - Guard ({guard.get('severity', SEVERITY_WARN)}): {guard['rule']}")
+    for g in finding.get("guard_results") or []:
+        if not g["ok"]:
+            what = "deleted" if g.get("deleted") else f"is now `{g['actual']}`"
+            lines.append(f"  - `{g['file']}` {what}")
+    for sr in finding.get("superseded_records") or []:
+        lines.append(
+            f"  - Supersedes **{sr['id']}** ({sr['title']}, "
+            f"{sr.get('pull_request') or ''}, incident {sr.get('incident') or ''})"
+        )
+    if finding.get("body"):
+        for bline in str(finding["body"]).splitlines():
+            lines.append(f"  > {bline}")
+    return lines
 
 
 def render_markdown(findings: List[Dict[str, Any]]) -> str:
     if not findings:
-        return "No recorded decision or lesson governs the files this change touches."
-    lines = ["### Prior decisions and lessons this change touches", ""]
-    icons = {"violates": "⛔", "consistent": "✅", "related": "ℹ️"}
-    for f in findings:
-        ev = []
-        if f.get("breaking_pr"):
-            ev.append(f"breaking PR: {f['breaking_pr']}")
-        if f.get("incident"):
-            ev.append(f"incident: {f['incident']}")
-        if f.get("pull_request"):
-            ev.append(f"learned in: {f['pull_request']}")
-        if f.get("rejected_proposals"):
-            ev.append("rejected proposals: " + ", ".join(str(x) for x in f["rejected_proposals"]))
-        ev_str = f" ({', '.join(ev)})" if ev else ""
-        lines.append(f"- {icons[f['verdict']]} **{f['id']}** ({f['type']}, status={f['status']}): {f['title']}{ev_str}")
-        guard = f.get("guard") or {}
-        if guard.get("rule"):
-            lines.append(f"  - Guard ({guard.get('severity', 'warn')}): {guard['rule']}")
-        for g in f.get("guard_results") or []:
-            if not g["ok"]:
-                what = "deleted" if g.get("deleted") else f"is now `{g['actual']}`"
-                lines.append(f"  - `{g['file']}` {what}")
-        if f.get("body"):
-            for bline in str(f["body"]).splitlines():
-                lines.append(f"  > {bline}")
+        return NO_FINDINGS_MESSAGE
+    lines = [FINDING_HEADING, ""]
+    for finding in findings:
+        lines.extend(format_finding_markdown_lines(finding))
     return "\n".join(lines)
+
+
+def prepare_guard_eval_inputs(
+    expect: Dict[str, Any],
+    changed: Dict[str, Optional[str]],
+    hits: Iterable[str],
+    parsed_by_file: Dict[str, Optional[List[Any]]],
+    filtered_docs_by_file: Dict[str, Optional[List[Any]]],
+    oversize_set: Optional[set] = None,
+) -> Tuple[Dict[str, str], Dict[str, Optional[List[Any]]]]:
+    """Build `(present_files, eval_parsed_docs)` for `evaluate_guard` without re-parsing YAML."""
+    hit_set = set(hits)
+    skip_set = oversize_set or set()
+    is_text_guard = str(expect["path"]) == TEXT_GUARD_PATH
+    present_files: Dict[str, str] = {}
+    eval_parsed_docs: Dict[str, Optional[List[Any]]] = {}
+    for p, c in changed.items():
+        if c is None or p not in hit_set or p in skip_set:
+            continue
+        if p in filtered_docs_by_file:
+            fdocs = filtered_docs_by_file[p]
+            eval_parsed_docs[p] = fdocs
+            if is_text_guard and fdocs is not parsed_by_file.get(p) and fdocs is not None:
+                present_files[p] = render_yaml_docs(fdocs)
+            else:
+                present_files[p] = str(c)
+        else:
+            if p in parsed_by_file:
+                eval_parsed_docs[p] = parsed_by_file[p]
+            present_files[p] = str(c)
+    return present_files, eval_parsed_docs
 
 
 def check_changed_files(
@@ -565,16 +736,16 @@ def check_changed_files(
     whole_suppressed, excluded_resources = _precedence_suppression(
         candidates, [p for p in sorted(changed) if p not in oversize_set]
     )
-    new_resources: Dict[str, List[str]] = {}
-    for fpath, content in changed.items():
-        if content:
-            try:
-                rids: List[str] = []
-                for d in yaml.safe_load_all(content):
-                    rids.extend(_doc_resource_ids(d))
-                new_resources[fpath] = rids
-            except yaml.YAMLError:
-                new_resources[fpath] = []
+    parsed_by_file: Dict[str, Optional[List[Any]]] = {
+        fpath: parse_yaml_docs(content)
+        for fpath, content in changed.items()
+        if content is not None
+    }
+    new_resources: Dict[str, List[str]] = {
+        fpath: resources_in_docs(docs)
+        for fpath, docs in parsed_by_file.items()
+        if changed.get(fpath)
+    }
 
     findings: List[Dict[str, Any]] = []
     for rec in candidates:
@@ -589,7 +760,7 @@ def check_changed_files(
         exp = guard.get("expect") if isinstance(guard, dict) else None
         sup_for_rec = whole_suppressed.get(rid, set())
         excl_for_rec = excluded_resources.get(rid, {})
-        filtered_content_by_file: Dict[str, str] = {}
+        filtered_docs_by_file: Dict[str, Optional[List[Any]]] = {}
         hits = set()
         for fpath in changed:
             if fpath in oversize_set:
@@ -627,16 +798,11 @@ def check_changed_files(
             excl_globs = excl_for_rec.get(fpath, [])
             file_rids = new_resources.get(fpath, [])
             if excl_globs and changed.get(fpath) is not None:
-                filt, rem = _filter_yaml_content_excluding_resources(str(changed[fpath]), excl_globs)
+                kept_docs, rem = filter_docs_excluding_resources(parsed_by_file.get(fpath), excl_globs)
                 if not rem:
                     continue
-                filtered_content_by_file[fpath] = filt
-                try:
-                    file_rids = []
-                    for d in yaml.safe_load_all(filt):
-                        file_rids.extend(_doc_resource_ids(d))
-                except yaml.YAMLError:
-                    file_rids = []
+                filtered_docs_by_file[fpath] = kept_docs
+                file_rids = resources_in_docs(kept_docs)
             if (
                 not _is_fleet_wide(s_clusters)
                 and s_paths
@@ -655,12 +821,10 @@ def check_changed_files(
         detail: List[Dict[str, Any]] = []
         oversize_hits = [p for p in sorted(hits) if p in oversize_set]
         if exp:
-            present_files = {
-                p: filtered_content_by_file.get(p, str(c))
-                for p, c in changed.items()
-                if c is not None and p in hits and p not in oversize_set
-            }
-            detail = evaluate_guard(exp, present_files, s_res)
+            present_files, eval_parsed_docs = prepare_guard_eval_inputs(
+                exp, changed, hits, parsed_by_file, filtered_docs_by_file, oversize_set
+            )
+            detail = evaluate_guard(exp, present_files, s_res, parsed_docs=eval_parsed_docs)
             deleted = [
                 p
                 for p in sorted(hits)
