@@ -53,7 +53,8 @@ diff of the changed field.
 Any other alert records neither.
 
 Only the first report in a thread takes the alert. ``POST /v1/incidents``
-keeps the first report per thread, and a second one edited over it would
+keeps the notifier's first report per thread (it takes over only a row that
+names no source), and a second one edited over it would
 show options the stored row does not have and erase the first from Slack; a
 thread that already has a row gets the reply upstream posts. That row is a
 best-effort write after the send, so this process also remembers the alerts

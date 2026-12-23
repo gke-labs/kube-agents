@@ -299,6 +299,8 @@ Everything above describes the _agent_. The controller-manager that reconciles `
 
 **Every write verb on a namespaced kind is the Role, and the ClusterRole holds reads.** The controller writes each kind it renders in two namespaces only: the namespace of the `PlatformAgent` it reconciles, which both install paths make the install namespace, and that namespace's profile namespace. The Role carries `create`, `update`, `patch` and `delete` on every one of them. Those are Secrets, ConfigMaps, ServiceAccounts, Services, PVCs, Pods, ResourceQuotas, Deployments, StatefulSets, Jobs, Leases, NetworkPolicies, FQDNNetworkPolicies, PodDisruptionBudgets, Roles and RoleBindings, and the dispatcher's `DispatchJobTemplate` params. It also carries `create` and `patch` on Events and the `create`-only dry run of PodTemplates. A RoleBinding binds it in each namespace, and the ClusterRole carries no write verb on any of them.
 
+The Role also carries `create` on `pods/eviction`. The controller restarts a proxy replica still on an older profile identity map by evicting it, so the proxy's PodDisruptionBudget applies.
+
 The read verbs (`get`, `list`, `watch`) stay in the ClusterRole, cluster-wide, for two reasons. The controller watches the rendered kinds it caches through cluster-wide informers for drift. And the agent's `minimal` role above grants cluster-wide reads, which Kubernetes refuses to let a subject grant without holding them; Jobs, ResourceQuotas, Pods and Secrets, which the controller reads uncached or by name, keep their reads for that reason alone. No read verb is in the Role: a read there is refused wherever the Role is not bound, and the controller reads the dispatcher's `DispatchJobTemplate` params in a profile namespace.
 
 The controller itself reads Secrets by name only. Controller code never starts a Secret informer or lists Secrets, and [`tests/test_operator_secrets_grant.py`](https://github.com/gke-labs/kube-agents/blob/main/tests/test_operator_secrets_grant.py) fails if that changes; the same file pins the verb set of each document in `role.yaml`, and the chart's copy is held to it by `make chart-check`.
@@ -521,11 +523,13 @@ of the two applies: at Explain the broker refuses what `none` refuses, and the r
 the dial. The broker keeps the last level it was given for as long as its Pod lives; a new broker Pod,
 which every operator roll makes, reads Explain until it is given one.
 
-The level is set through the broker's `POST /v1/dial` route, which only the agent Pod's chat role may call, so no command the agent
+The level is set through the broker's `POST /v1/dial` route, which only the agent Pod's chat role and [Session KV's own role](/reference/credential-isolation/) may call, so no command the agent
 runs in the sandbox can move it. Per-kind, per-repository clean-merge track-record summaries are reported to `POST /v1/track-record`
-under the same chat-role-only guard, and the broker deterministically stamps (or strips spoofed) track-record lines directly on fix pull
+under the same guard, and the broker deterministically stamps (or strips spoofed) track-record lines directly on fix pull
 request bodies on the forge. Below Auto-merge proven fixes the broker also withholds the `kube-agents/auto-merge` commit status and refuses any write that
-adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`. `session-kv` reports the stored level (defaulting to Propose fixes) on startup and every minute while `KUBEAGENTS_DIAL` is `on`, and the Slack Home tab raises or lowers it.
+adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`.
+
+Session KV reports the stored level (defaulting to Propose fixes) with the agent Pod's chat-role token, on startup and every minute while `KUBEAGENTS_DIAL` is `on`, and the Slack Home tab raises or lowers it.
 
 At Propose fixes, a green `kube-agents/auto-merge` status already on a pull request is set back to
 pending when the broker next judges it. At Explain the broker refuses the judgement too, as it does

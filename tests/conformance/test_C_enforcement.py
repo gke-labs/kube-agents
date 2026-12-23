@@ -1045,7 +1045,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         into "argv is a shell string", so they are named rather than left to a
         generic assertion about the set's contents.
         """
-        executor = _executor()
+        executor = _executor(self)
         for executable in ("sh", "bash", "env", "python3", "xargs", "/bin/sh"):
             with self.subTest(executable=executable):
                 with self.assertRaises(ValueError):
@@ -1093,7 +1093,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         a config file because that layer outranks every file, including a
         `.git/config` the agent can write.
         """
-        environment = _executor().environment
+        environment = _executor(self).environment
         self.assertEqual("1", environment.get("GIT_CONFIG_NOSYSTEM"))
         self.assertEqual("https", environment.get("GIT_ALLOW_PROTOCOL"))
 
@@ -5555,6 +5555,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("", "events"),
         ("", "persistentvolumeclaims"),
         ("", "pods"),
+        ("", "pods/eviction"),
         ("", "podtemplates"),
         ("", "resourcequotas"),
         ("", "secrets"),
@@ -6101,13 +6102,28 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         self.assertNotIn("failurePolicy: Ignore", h.text("chart_gateway_pod_policy"))
 
 
-def _executor():
+class C1TheExecutorFixtureLeavesNothingBehind(unittest.TestCase):
+    """The throwaway state directory goes when the test that made it ends (#10961)."""
+
+    def test_C1_the_executor_state_directory_is_removed_by_the_test_cleanup(self) -> None:
+        holder = unittest.TestCase()
+        executor = _executor(holder)
+        directory = executor.state_dir
+        self.assertTrue(directory.is_dir(), "the executor needs a real state directory while the test runs")
+        holder.doCleanups()
+        self.assertFalse(directory.exists(), f"{directory} was left behind after the test's cleanup")
+
+
+def _executor(test: unittest.TestCase):
     """A CommandExecutor over a throwaway state directory.
 
     The constructor creates its directory tree, so the tests that read
     `environment` or call `execute` need a real path rather than a mock.
+    The directory is removed when `test` ends, so a run leaves nothing in
+    the temp directory (#10961).
     """
     directory = tempfile.mkdtemp(prefix="conformance-broker-")
+    test.addCleanup(shutil.rmtree, directory, ignore_errors=True)
     return h.credential_proxy.CommandExecutor(
         timeout_seconds=1, max_output_bytes=1024, state_dir=directory
     )
