@@ -89,7 +89,7 @@ kube-agents/
 │   │   credential-isolation-design.md, eval-gate-roster.md, ci-health.md,
 │   │   testing-map.md, ownership.md, pull-request-workflow.md  standalone docs
 │   ├── chatops/, samples/                         the Teams integration and its
-│   │                                              sample manifests
+│   │                                              sample manifest
 │   ├── prow-jobs/                                 extracted OSS Prow job notes
 │   │                                              (README + per-file docs)
 │   └── site/                                      Astro + Starlight site: README +
@@ -217,11 +217,8 @@ CI enforcement: `make docs-check` runs the same checks as
   fenced code, inline code and comments are not read, nor is prose on the line
   a multi-line HTML comment closes on; a number counts once per line, so a
   reference-style link or a link wrapped after its number counts twice;
-  `contributing.md` is exempt). The pages that carried findings when a shape arrived are pinned per
-  page and shape in `scripts/docs_audience_allowlist.txt`, which only shrinks
-  and pins only those shapes: a count that rises fails, and so does one left
-  higher than the page. It also fails when it finds no site page or derives no
-  project ID. The rule is `.agents/rules/documentation.md`.
+  `contributing.md` is exempt). It also fails when it finds no site page or
+  derives no project ID. The rule is `.agents/rules/documentation.md`.
 - `docs-check-prose` — `scripts/check_docs_prose.py`; the prose on each page
   under `docs/site/src/content/docs/` (frontmatter, fences, comments, generated
   regions, component tags, code spans and link URLs set aside) may not carry

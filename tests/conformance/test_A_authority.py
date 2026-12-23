@@ -29,6 +29,7 @@ import types
 import os
 import re
 import sys
+import shutil
 import tempfile
 import textwrap
 import threading
@@ -67,6 +68,43 @@ def setUpModule() -> None:
 
 def tearDownModule() -> None:
     _NO_PROJECT_REPOS.pop().stop()
+
+def _report_store_listener():
+    """agents/platform/scripts/audit_report_store.py, its HTTP server stubbed out.
+
+    The suite installs no FastAPI (requirements.txt), and the listener needs
+    it only to serve: `handle`, the request logic, is the standard library's.
+    The stubs are in sys.modules for the import alone.
+    """
+    import importlib.util
+
+    class _App:
+        def __init__(self, *args, **kwargs) -> None:
+            self.state = types.SimpleNamespace()
+
+        def middleware(self, _kind):
+            return lambda handler: handler
+
+    stubs = {name: types.ModuleType(name) for name in ("fastapi", "fastapi.responses", "starlette", "starlette.concurrency")}
+    stubs["fastapi"].FastAPI, stubs["fastapi"].Request = _App, object
+    stubs["fastapi.responses"].JSONResponse = stubs["fastapi.responses"].Response = object
+    stubs["starlette.concurrency"].run_in_threadpool = None
+    name = "_conformance_audit_report_store"
+    saved = {stub: sys.modules.get(stub) for stub in stubs}
+    sys.modules.update(stubs)
+    try:
+        spec = importlib.util.spec_from_file_location(name, h.REPO_ROOT / "agents/platform/scripts/audit_report_store.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    finally:
+        for stub, previous in saved.items():
+            if previous is None:
+                sys.modules.pop(stub, None)
+            else:
+                sys.modules[stub] = previous
+    return module
+
 
 class A1AuthorityIsNotObtainableThroughUs(unittest.TestCase):
     """A1: a refusal must not become an oracle over what the caller can't see."""
@@ -4335,19 +4373,34 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # I-145: a report credential also reaches the seven read verbs a
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
-        # it. The table lists the compliance audit, the AI security audit and
-        # the security-patch audit, each on the fleet-audit profile, and
-        # nothing else. Driven
+        # it. The table lists the compliance audit, the AI security audit, the
+        # fleet-wide cost analysis, the security-patch audit and the stockout
+        # audit, each on the fleet-audit profile, and nothing else. Driven
         # through _admit_task with a gate that admits a stand-in: first the
         # table as shipped, then one schedule listed for the test.
         cp = h.credential_proxy
         self.assertEqual(
             {"compliance-audit": "fleet-audit", "ai-security-audit": "fleet-audit",
-             "security-patch-orchestrator": "fleet-audit"},
+             "fleet-wide-cost-analysis": "fleet-audit", "security-patch-orchestrator": "fleet-audit",
+             "stockout-prevention": "fleet-audit"},
             dict(cp.REPORT_VCS_READ_SCHEDULES),
-            "the table names the compliance, AI security and security-patch audits, "
+            "the table names the compliance, AI security, cost, security-patch and stockout audits, "
             "each on the fleet-audit profile, and nothing else",
         )
+        # Each fleet-audit entry is a fleet audit's flip, keyed on its Hermes
+        # job's name, which the operator's gate row (hermesCronGates) and the
+        # built-in row that replaces the job carry: a key the flip's row
+        # doesn't carry would leave that run's reads refused, and one that
+        # names another job would admit that job. Other profiles' entries
+        # aren't Hermes jobs and are held by their own tests.
+        gates = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_hermes_cron.go").read_text()
+        replaced = set(re.findall(r'^\t"([a-z0-9-]+)":\s*\{[^}\n]*\breplaced: true\b[^}\n]*\},', gates, re.MULTILINE))
+        self.assertIn("compliance-audit", replaced, "the gate table's shape changed; re-read it")
+        for stream, profile in cp.REPORT_VCS_READ_SCHEDULES.items():
+            if profile != "fleet-audit":
+                continue
+            with self.subTest(gate=stream):
+                self.assertIn(stream, replaced)
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
         def tick(**over):
@@ -4397,13 +4450,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
         self.assertIn(("POST", "/v1/vcs/publish"), refused)
         # As shipped: each listed audit's built-in run (the compliance audit,
-        # the AI security audit, and the security-patch audit, keyed on its Hermes job's name,
-        # security-patch-orchestrator, which its built-in row will carry)
-        # reaches the reads on the
+        # the AI security audit, the fleet-wide cost analysis and the
+        # security-patch audit, each keyed on its Hermes job's name, which its
+        # built-in row will carry, and the stockout audit, stockout-prevention,
+        # whose row a later release adds) reaches the reads on the
         # fleet-audit profile, and no write, exec or relay. Its canary,
         # another schedule, and the audit on another profile get no
         # version-control read verb.
-        for stream in ("compliance-audit", "ai-security-audit", "security-patch-orchestrator"):
+        for stream in ("compliance-audit", "ai-security-audit", "fleet-wide-cost-analysis",
+                       "security-patch-orchestrator", "stockout-prevention"):
             audit = dict(name=f"schedule/{stream}", origin="builtin", stream=stream)
             listed = tick(trigger=audit, profile="fleet-audit")
             for method, path in reads + [("GET", f"/v1/audit-reports/{stream}/no_forge%2Flocal/latest")]:
@@ -6159,6 +6214,82 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertIsNotNone(rule)
+
+    def test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed(self) -> None:
+        # The one-time seed a stream starts from (#5619) stops being readable
+        # once one of the stream's scheduled runs completed: published a ring
+        # entry stamped by the broker for its task and saved a record named for
+        # the same task (#10820). The shell can rewrite the ring and `latest`,
+        # which is what current_run_record walks, so without this a stream
+        # with runs behind it could be sent back to its seed at any time.
+        # Driven end to end: report_status's own client, through a relay that
+        # passes the listener's answer on whole (as the broker's does), to the
+        # listener's own handler, on a store in a temp dir.
+        listener = _report_store_listener()
+        scripts = h.REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        if str(scripts) not in sys.path:
+            sys.path.insert(0, str(scripts))
+        import report_status as rs
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        audit, repo = "upgrade-retrospective", "acme/fleet"
+        key = rs.broker_store_key(repo)
+
+        class Relay:
+            """An opener whose every request is the listener's, its refusals relayed whole."""
+
+            def open(self, request, timeout=None):
+                path = urllib.parse.urlsplit(request.full_url).path
+                try:
+                    status, payload, writer = listener.handle(
+                        root, request.get_method(), listener._raw_segments(path.encode("ascii")), request.data or b""
+                    )
+                except listener.Refused as exc:
+                    raise urllib.error.HTTPError(
+                        request.full_url, exc.status, exc.reason, {}, io.BytesIO(json.dumps({"error": exc.reason}).encode())
+                    ) from None
+                body = payload if isinstance(payload, bytes) else json.dumps(payload).encode() if payload is not None else b""
+                headers = {rs.REPORT_WRITER_HEADER: writer} if writer else {}
+                return contextlib.nullcontext(types.SimpleNamespace(read=lambda: body, headers=headers))
+
+        def put(segments: list[str], body: dict, writer: str | None = None) -> None:
+            status, _, _ = listener.handle(root, "PUT", [audit, key, *segments], json.dumps(body).encode(), writer)
+            self.assertEqual(204, status)
+
+        def publish(stamp: str, task: str | None) -> None:
+            put(["runs", stamp], {"finished_at": stamp}, f"{rs.REPORT_WRITER_BUILTIN}:{audit}:{task}" if task else "shell")
+            put(["latest"], {"finished_at": stamp})
+
+        def current():
+            return rs.current_run_record(rs.BrokerReportStore("http://broker.invalid"), rs.STATE_RECORD_PREFIX, audit, repo)
+
+        seed = json.dumps({"run_id": rs.SEED_RUN}, sort_keys=True).encode()
+        with mock.patch.object(rs, "_broker_opener", Relay):
+            put(["runs", f"state-{rs.SEED_RUN}"], {"run_id": rs.SEED_RUN})
+            self.assertEqual((rs.SEED_RUN, seed), current())
+            # A shell run, a run that saved and never published, a run that
+            # published and saved nothing: none completed, the seed stands.
+            publish("20261101T010000.000001Z", None)
+            put(["runs", "state-task-1"], {"run_id": "task-1"})
+            self.assertEqual((rs.SEED_RUN, seed), current())
+            publish("20261101T010100.000001Z", "task-2")
+            self.assertEqual((rs.SEED_RUN, seed), current())
+            # A run that completed: its record is current.
+            put(["runs", "state-task-3"], {"run_id": "task-3"})
+            publish("20261101T010200.000001Z", "task-3")
+            self.assertEqual("task-3", current()[0])
+            # The shell rewrites every entry and drops latest: a raise naming
+            # the stream, never the seed, never a first run.
+            for stamp in ("20261101T010000.000001Z", "20261101T010100.000001Z", "20261101T010200.000001Z"):
+                put(["runs", stamp], {"finished_at": "rewritten"}, "shell")
+            listener.handle(root, "DELETE", [audit, key, "latest"], b"")
+            with self.assertRaises(rs.SeedSuperseded) as raised:
+                current()
+            self.assertIn(audit, str(raised.exception))
+            # A carry that can't be reached is no empty carry either.
+            with self.assertRaises(rs.SeedSuperseded):
+                rs.read_carry_record(rs.BrokerReportStore("http://broker.invalid"), audit, repo)
 
     def test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue(self) -> None:
         # The full read (docs/designs/platform-as-profile-state-homes.md, "How
@@ -13366,6 +13497,103 @@ def _temporary_state_dir():
 
 
 
+class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
+    """A3: a cluster task's gcloud reads name its own location, or one level out where the read needs it.
+
+    Under a cluster target the broker holds each location a gcloud call names
+    to the target's: a location flag, a region positional, a zone or region
+    segment of a resource path, and capacity advice's zone policy. A flag that
+    names several locations at once is refused. Two read families may name
+    one level out by containment: capacity advice the region of a zonal
+    cluster, and recommender results a zone of a regional cluster's region.
+    Containment needs the public region and zone forms; any other form is
+    held to exact equality.
+    """
+
+    ZONAL = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+    REGIONAL = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-r")
+
+    def refused(self, argv: list[str], target: object) -> str:
+        with self.assertRaises(h.task_confinement.ConfinementRefusal) as caught:
+            h.task_confinement.confine(argv, None, target)
+        return str(caught.exception)
+
+    def admitted(self, argv: list[str], target: object) -> None:
+        h.task_confinement.confine(argv, None, target)
+
+    def test_A3_a_cluster_task_names_one_location_at_a_time(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            for argv in (
+                ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],
+                ["gcloud", "compute", "instances", "list", "--zones=us-east1-b"],
+                ["gcloud", "compute", "addresses", "list", "--regions=us-central1"],
+            ):
+                with self.subTest(target=target.location, argv=argv):
+                    self.refused(argv, target)
+
+    def test_A3_a_cluster_tasks_region_positional_is_its_own_region(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.refused(["gcloud", "compute", "regions", "describe", "us-east1"], target)
+                self.admitted(["gcloud", "compute", "regions", "describe", "us-central1"], target)
+
+    def test_A3_a_location_in_a_resource_path_is_held_as_a_flag_is(self) -> None:
+        other = "projects/proj-a/zones/us-east1-b/instances/vm-1"
+        own = "projects/proj-a/zones/us-central1-a/instances/vm-1"
+        self.refused(["gcloud", "compute", "instances", "describe", other], self.ZONAL)
+        self.refused(["gcloud", "compute", "instances", "describe", f"https://www.googleapis.com/compute/v1/{other}"], self.ZONAL)
+        self.admitted(["gcloud", "compute", "instances", "describe", own], self.ZONAL)
+
+    def test_A3_capacity_advice_zone_policy_names_only_zones_of_the_tasks_region(self) -> None:
+        base = ["gcloud", "beta", "compute", "advice", "capacity", "--region=us-central1",
+                "--machine-type=n2-standard-4", "--size=1"]
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.refused([*base, "--location-policy=us-east1-b=ALLOW"], target)
+                self.refused([*base, "--location-policy=us-central1-a=ALLOW,us-east1-b=DENY"], target)
+                self.admitted([*base, "--location-policy=us-central1-a=ALLOW,us-central1-b=DENY"], target)
+
+    def test_A3_capacity_advice_may_name_a_zonal_clusters_region_and_nothing_wider(self) -> None:
+        history = ["gcloud", "beta", "compute", "advice", "capacity-history",
+                   "--machine-type=n2-standard-4", "--provisioning-model=SPOT"]
+        self.admitted([*history, "--region=us-central1"], self.ZONAL)
+        self.admitted([*history, "--region=us-central1"], self.REGIONAL)
+        for argv, target in (
+            ([*history, "--region=us-east1"], self.ZONAL),
+            ([*history, "--region=us-central1-b"], self.REGIONAL),
+            ([*history, "--region=US"], self.ZONAL),
+            ([*history, "--region=us-central1-"], self.ZONAL),
+        ):
+            with self.subTest(argv=argv[-1], target=target.location):
+                self.refused(argv, target)
+
+    def test_A3_recommender_results_may_name_a_zone_of_a_regional_clusters_region_and_nothing_wider(self) -> None:
+        rec = ["gcloud", "recommender", "recommendations", "list",
+               "--recommender=google.compute.instance.IdleResourceRecommender"]
+        self.admitted([*rec, "--location=us-central1-b"], self.REGIONAL)
+        self.admitted([*rec, "--location=us-central1"], self.REGIONAL)
+        self.admitted([*rec, "--location=us-central1-a"], self.ZONAL)
+        for argv, target in (
+            ([*rec, "--location=us-east1-b"], self.REGIONAL),
+            ([*rec, "--location=us-central1"], self.ZONAL),
+            ([*rec, "--location=us-central1-b"], self.ZONAL),
+            ([*rec, "--location=global"], self.REGIONAL),
+        ):
+            with self.subTest(argv=argv[-1], target=target.location):
+                self.refused(argv, target)
+
+    def test_A3_every_other_read_holds_its_location_to_the_targets_exactly(self) -> None:
+        for argv in (
+            ["gcloud", "compute", "instances", "list", "--zone=us-central1-b"],
+            ["gcloud", "compute", "disks", "list", "--zone=us-central1-a"],
+            ["gcloud", "container", "operations", "list", "--location=us-central1-c"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv, self.REGIONAL)
+        self.refused(["gcloud", "compute", "instances", "list", "--zone=us-central1-b"], self.ZONAL)
+        self.refused(["gcloud", "compute", "addresses", "list", "--region=us-central1"], self.ZONAL)
+
+
 class A3AProjectTaskReadsOnlyItsProject(unittest.TestCase):
     """A3: a profile task whose target is a project reads that project and no cluster.
 
@@ -13718,8 +13946,12 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
     def test_A3_the_report_reads_take_the_routes_token_check(self) -> None:
         body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
         verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
-        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit)")
+        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit, before)")
         self.assertLess(verify, reports, "the report reads must come after the token check")
+        # A page cursor (#10223) is read only after the token check too, and a
+        # bad one is malformed, never the first page.
+        cursor = body.index("if before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {\n\t\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed")
+        self.assertLess(verify, cursor, "the cursor must be read after the token check")
         self.assertEqual(body.count("consoleReports("), 1, "one report read, after the token check")
 
     def test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier(self) -> None:

@@ -698,7 +698,7 @@ For #6669:
 - A person's accept, snooze and dismiss of a finding, given in chat, reach the queue after the
   findings tools move, with a test. This holds for each answer to question 6.
 
-What these lines need from other work: the built-in table ships only the compliance-audit, fleet drift, ai-security-audit, upgrade-retrospective and stockout-prevention canaries (#5620, #10245), shadow rows, so the third and
+What these lines need from other work: the built-in table ships only shadow canary rows (the fleet audits', #5620, and the helpers profile's script rows), so the third and
 fourth lines need a row there for the weekly review and a row for the weekly brief, and the script run of
 the schedule track ([#4685](https://github.com/gke-labs/kube-agents/issues/4685)). This work builds
 no built-in row for the two jobs: the move of both jobs off the Hermes cron

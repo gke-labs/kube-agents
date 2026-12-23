@@ -831,6 +831,7 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		"fleet-consistency-drift-canary": "20 8 * * 1",
 		"ai-security-audit-canary":       "50 8 * * *",
 		"upgrade-retrospective-canary":   "0 18 * * 0",
+		"obtainability-audit-canary":     "50 6 * * *",
 		"stockout-prevention-canary":     "20 9 * * *",
 	}
 	rows := builtinSchedules(builtinTestAgent())
@@ -990,7 +991,7 @@ func TestTheRetrospectiveCanaryAssemblesFromTheMergesManifest(t *testing.T) {
 }
 
 // The collector canaries' children collect their own cluster and return a sealed record built
-// from the collector's manifest, so neither prompt carries the check roster; the parent merges
+// from the collector's manifest, so no canary's prompt carries the check roster; the parent merges
 // the records by saved path, each bound to its delegated cluster, and finishes with the waiver,
 // since it holds no collector manifest of its own.
 // The seal a cluster child runs, placeholders filled, qualifies under the shipped verbatim
@@ -1012,6 +1013,41 @@ func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
 	if err := json.Unmarshal(raw, &allow); err != nil {
 		t.Fatalf("the shipped allowlist doesn't decode: %v", err)
 	}
+	// The audits come from the shipped table, every built-in whose prompt carries a child's
+	// seal command, never from a list: a loop over the audits the allowlist already admits
+	// can't see a prompt whose seal it doesn't (#9462's obtainability canary).
+	// Every `audit_report.py record` command in a prompt is a whole backticked command, compared
+	// whole to the helper's: interpreter, script path, flag order and spelling, and nothing after
+	// --seal, as the worker's anchored entry reads it. A mention outside backticks fails too.
+	sealCall := regexp.MustCompile("`([^`\\n]*audit_report\\.py record\\b[^`\\n]*)`")
+	auditFlag := regexp.MustCompile(`--audit[ =]([a-z0-9-]+)`)
+	var audits []string
+	for _, row := range builtinSchedules(builtinTestAgent()) {
+		calls := sealCall.FindAllStringSubmatch(row.Spec.Prompt, -1)
+		if mentions := strings.Count(row.Spec.Prompt, "audit_report.py record"); mentions != len(calls) {
+			t.Errorf("%s: its prompt names audit_report.py record %d times, %d of them a whole backticked command", row.Name, mentions, len(calls))
+		}
+		for _, c := range calls {
+			call := c[1]
+			m := auditFlag.FindStringSubmatch(call)
+			if m == nil {
+				t.Errorf("%s: its prompt runs a record command naming no audit: %q", row.Name, call)
+				continue
+			}
+			// A seal spelled any other way than the helper's would never qualify for the
+			// worker's verbatim route, so it fails here rather than drop out of the scan.
+			if call != collectorChildSealCommand(m[1]) {
+				t.Errorf("%s: its prompt runs a %s record command that isn't collectorChildSealCommand's: %q", row.Name, m[1], call)
+				continue
+			}
+			if !slices.Contains(audits, m[1]) {
+				audits = append(audits, m[1])
+			}
+		}
+	}
+	if !slices.Contains(audits, "compliance-audit") {
+		t.Fatalf("no built-in prompt carries the compliance canary's seal command (found %v): the scan reads nothing", audits)
+	}
 	var entries int
 	for _, c := range allow.Commands {
 		if !strings.HasSuffix(c.Script, "/audit_report.py") {
@@ -1019,7 +1055,7 @@ func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
 		}
 		entries++
 		args := regexp.MustCompile(`^(?:` + c.Args + `)$`)
-		for _, audit := range []string{"compliance-audit", "ai-security-audit"} {
+		for _, audit := range audits {
 			filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(collectorChildSealCommand(audit))
 			fields := strings.Fields(filled)
 			if len(fields) < 3 || fields[0] != "python3" || fields[1] != c.Script || !slices.Contains(fields[2:], c.Flag) || !args.MatchString(strings.Join(fields[2:], " ")) {
@@ -1127,7 +1163,7 @@ func TestTheStockoutCanaryDelegatesRecordsAndMergesOnce(t *testing.T) {
 }
 
 func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
-	for audit, prompt := range map[string]string{"compliance-audit": complianceAuditCanaryPrompt, "ai-security-audit": aiSecurityAuditCanaryPrompt} {
+	for audit, prompt := range map[string]string{"compliance-audit": complianceAuditCanaryPrompt, "ai-security-audit": aiSecurityAuditCanaryPrompt, "obtainability-audit": obtainabilityAuditCanaryPrompt} {
 		for _, part := range []string{
 			"/opt/kube-agents/scripts/fleet-audit/collect.py " + audit + " --project <project> --cluster <location>/<cluster> --scope-projects <project> --out /tmp/fleet-audit-manifest.json`",
 			"then, as its own command, exactly `python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit " + audit + " --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster <project>/<location>/<cluster> --seal`",

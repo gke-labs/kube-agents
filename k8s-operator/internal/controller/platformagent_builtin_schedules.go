@@ -158,7 +158,7 @@ func collectorChildSealCommand(audit string) string {
 // collectorChildRecordSteps is the record route for an audit whose collector, collect.py, reads
 // one cluster (#9572). Each child collects its own cluster and returns its collection as a
 // sealed record (`record --from-manifest ... --seal`), which carries the audit's check roster,
-// so neither prompt has to. The seal runs as its own plain command, so it qualifies for the
+// so no canary's prompt has to. The seal runs as its own plain command, so it qualifies for the
 // worker's verbatim allowlist (#5620): the worker returns the record from that call's stdout,
 // and the model never retypes it. The parent merges the records by the saved paths, each bound
 // to the cluster it delegated. It has no collector manifest of its own, so it finishes with the
@@ -199,6 +199,23 @@ var fleetDriftCanaryPrompt = "Run the fleet-consistency-drift fleet audit (audit
 	"Save the vote's output as the collector manifest, `/tmp/manifest-fleet-consistency-drift.json`. " +
 	fleetAuditFinishSteps("fleet-consistency-drift", "--manifest-file <that manifest>", "--manifest-file <that manifest>") +
 	" `assemble` lists each candidate the vote named as a finding and each gate-failed row as a cluster not compared."
+
+// The obtainability-audit canary (#5620): the obtainability audit in shadow on the fleet-audit
+// profile, on the compliance canary's terms above. Each child runs the stream's collector
+// (`collect.py obtainability-audit`, already in the worker image) for its one cluster. Its
+// declarable postures go through the declared-intent search the broker runs for a scheduled shadow
+// run (#7950), as the compliance canary's do.
+// It runs at the Hermes job's time (agents/platform/cron/jobs.json: obtainability-audit,
+// "50 6 * * *") so the two runs see the same fleet.
+const (
+	obtainabilityAuditCanaryName     = "obtainability-audit" + builtinCanarySuffix
+	obtainabilityAuditCanarySchedule = "50 6 * * *"
+)
+
+// obtainabilityAuditCanaryPrompt is the task's request: each child records its cluster on the
+// collector's record route, as the compliance canary's do (collectorChildRecordSteps).
+var obtainabilityAuditCanaryPrompt = "Run the obtainability-audit fleet audit (audit id obtainability-audit) on every cluster the delegate tool lists as in scope.\n\n" +
+	collectorChildRecordSteps("obtainability-audit")
 
 // The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
 // fleet-audit profile, on the compliance canary's terms above. Each child runs the stream's
@@ -346,6 +363,16 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Schedule:              upgradeRetroCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                upgradeRetroCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         obtainabilityAuditCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              obtainabilityAuditCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                obtainabilityAuditCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}, {

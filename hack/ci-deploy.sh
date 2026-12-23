@@ -2418,9 +2418,10 @@ A2A_OPERATOR_ENV_ARGS=(
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
 # canaries' built-in schedules (compliance-audit-canary,
-# ai-security-audit-canary and stockout-prevention-canary daily, and
-# fleet-consistency-drift-canary and upgrade-retrospective-canary weekly, all
-# rendered with the fleet-audit profile) are suspended: their crons would otherwise fire real runs in the
+# obtainability-audit-canary, ai-security-audit-canary and
+# stockout-prevention-canary daily, and fleet-consistency-drift-canary and
+# upgrade-retrospective-canary weekly, all rendered with the fleet-audit
+# profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. This is a CI opt-in for this install, not a
 # change to the chart's defaults.
@@ -2452,10 +2453,12 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[2].suspend=true"
       --set-string "platformAgent.schedules.overrides[3].name=upgrade-retrospective-canary"
       --set "platformAgent.schedules.overrides[3].suspend=true"
-      --set-string "platformAgent.schedules.overrides[4].name=stockout-prevention-canary"
+      --set-string "platformAgent.schedules.overrides[4].name=obtainability-audit-canary"
       --set "platformAgent.schedules.overrides[4].suspend=true"
+      --set-string "platformAgent.schedules.overrides[5].name=stockout-prevention-canary"
+      --set "platformAgent.schedules.overrides[5].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, drift, ai-security-audit, upgrade-retrospective and stockout-prevention canaries' crons (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit, upgrade-retrospective and stockout-prevention canaries' crons (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
