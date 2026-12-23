@@ -255,12 +255,17 @@ The allowlist is the read allowlist: the pair of the task's profile and its stre
 and the table. Each condition that does not hold has its own rule id: `findings.write.role`,
 `findings.write.no-task-credential`, `findings.write.task-target`,
 `findings.write.trigger-origin`, `findings.write.trigger-stream`, `findings.write.canary`,
-`findings.write.pair`, `findings.write.no-row` and `findings.write.verb`. A write takes no query
+`findings.write.pair`, `findings.write.no-row` and `findings.write.verb`. The broker forwards
+no `source` parameter, so it cannot hold a surfaced mark to a row's source: it refuses the mark
+for a row that names a source (`findings.write.source`), and the operator renders no row that
+names a source beside the mark. A write takes no query
 (`findings.write.query`). The broker forwards no body on the expiry, and accepts only an empty
 body or an empty object from the caller. It builds a surfaced mark again from `publisher`,
 `added_class` and `run`, and refuses any other field or a body over its cap
 (`findings.write.body`). The publisher must be the row's (`findings.write.publisher`). The answer
-is the listener's status alone. The other four verbs are on no list, and the gate refuses a
+is the listener's status alone, with an empty body. The operator drops a row that the broker
+would not read (a stream, verb or publisher out of form), so one bad row never empties the
+table, and the exec tier gets no copy of the table. The other four verbs are on no list, and the gate refuses a
 report credential on them.
 
 **What holds a shadow run.** Two rules hold it. The first is default deny: a stream with no row
