@@ -411,6 +411,11 @@ RUN su node -s /bin/sh -c 'cd / && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "impo
 # /usr/bin/python3; the absolute line keeps that from depending on PATH. The
 # source keeps its env line for the platform agent's cron. The directory is made above, for feedback-prompt's copies.
 COPY --chmod=0755 agents/platform/scripts/sa_role_watch.py /opt/kube-agents/scripts/helpers/sa_role_watch.py
+# listing_none_watch.py (#5622, I-1030), the repo watcher's listing_none sweep:
+# it reads the broker's listing-none-watch route and imports the same four
+# modules as sa_role_watch.py, from the one copy below. The admission policy
+# pins its entry to this path too.
+COPY --chmod=0755 agents/platform/scripts/listing_none_watch.py /opt/kube-agents/scripts/helpers/listing_none_watch.py
 COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/report_status.py \
      agents/platform/scripts/credential_proxy_client.py \
      agents/platform/scripts/gitops_workspace.py \
@@ -421,7 +426,12 @@ RUN cd /opt/kube-agents/scripts/helpers \
     && test "$(head -n 1 sa_role_watch.py)" = '#!/usr/bin/python3 -sE' \
     && test "$(stat -c '%U %a' sa_role_watch.py)" = 'root 755' \
     && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
-    && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run
+    && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' listing_none_watch.py \
+    && test "$(head -n 1 listing_none_watch.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' listing_none_watch.py)" = 'root 755' \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import listing_none_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
+    && PYTHONDONTWRITEBYTECODE=1 ./listing_none_watch.py --help | grep -q -- --dry-run
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
 # namespace's NetworkPolicy bounds the pod's egress. deploy/shared/worker-gitconfig,

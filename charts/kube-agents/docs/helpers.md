@@ -136,8 +136,8 @@ CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES=1 and
 CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES=1 on the broker under it, and
 kube-agents.profilePins sets the helpers entry's admissionPolicy from it. The
 broker serves its sa-role-watch, upgrade-readiness watch and listing-none watch
-routes only with those variables, and the operator renders sa-role-watch-canary only where that
-admissionPolicy is true, so none of them is on where the profile they trust
+routes only with those variables, and the operator renders sa-role-watch-canary and
+listing-none-watch-canary only where that admissionPolicy is true, so none of them is on where the profile they trust
 isn't pinned.
 ```
 
@@ -149,10 +149,10 @@ _before the define, above:_ `{{- define "kube-agents.helpersScriptPaths" -}}`
 The helpers profile's pinned scripts, as a JSON object of script name to path in
 the worker image (a2a/Dockerfile.worker puts them there). The chart's one source
 of these paths: the kube-agents-helpers-script-paths admission policy renders its
-CEL `pinned` map from it, the helpers profile's sa-role-watch entry takes its path
-from it, and kube-agents.profilePins hands it to the operator as the helpers
-entry's scriptPaths. upgrade-readiness-watch and listing-none-watch are pinned
-ahead of the profile listing them, so no entry by those names can point elsewhere. A path or name may not
+CEL `pinned` map from it, the helpers profile's sa-role-watch and listing-none-watch
+entries take their paths from it, and kube-agents.profilePins hands it to the operator as the helpers
+entry's scriptPaths. upgrade-readiness-watch is pinned ahead of the profile
+listing it, so no entry by that name can point elsewhere. A path or name may not
 hold a single quote: the policy's CEL quotes them with it, and the render fails.
 ```
 

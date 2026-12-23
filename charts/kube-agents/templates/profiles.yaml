@@ -226,7 +226,8 @@ as script-run tasks, one script from spec.scripts per task, with no model turn.
 Its persona is agents/helpers/persona, published as the persona-helpers image,
 which grants no tools. Each helper's port adds its script to the worker image
 and its entry here, with the schedule that runs it. sa-role-watch-canary,
-which runs sa-role-watch, renders only while this profile passes the
+which runs sa-role-watch, and listing-none-watch-canary, which runs
+listing-none-watch, render only while this profile passes the
 kube-agents-helpers-script-paths policy's pins (the operator checks it on
 every pass, #9905). scriptsOnly is always set, so the gateway
 refuses a prompt task (a chat turn, a delegation, a schedule's prompt run). It
@@ -363,8 +364,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   Hermes job, copied into the worker image under /opt/kube-agents/scripts/
   (a2a/Dockerfile.worker) and run by a built-in schedule. Not a value: the
   operator's rows name these. The credential broker gives a run of
-  sa-role-watch on this profile reads of its own, and the
-  kube-agents-helpers-script-paths admission policy refuses that entry at any
+  sa-role-watch or listing-none-watch on this profile reads of its own, and the
+  kube-agents-helpers-script-paths admission policy refuses either entry at any
   other path, scriptsOnly other than true, any spec.tools, and an image
   outside the repositories rendered here. */}}
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scripts") }}
@@ -377,6 +378,9 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       timeoutSeconds: 300
     - name: sa-role-watch
       path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "sa-role-watch" }}
+      timeoutSeconds: 600
+    - name: listing-none-watch
+      path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "listing-none-watch" }}
       timeoutSeconds: 600
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}

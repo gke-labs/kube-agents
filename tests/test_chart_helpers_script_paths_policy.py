@@ -129,10 +129,12 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 spec = profile[0]["spec"]
                 scripts = {s["name"]: s["path"] for s in spec["scripts"]}
                 self.assertEqual(SCRIPT_PATH, scripts["sa-role-watch"])
+                # The profile lists listing-none-watch at its pinned path, as the
+                # worker image ships it.
+                self.assertEqual(LN_SCRIPT_PATH, scripts["listing-none-watch"])
                 # Pinned before the profile carries it: an entry by that name
                 # must have that path, whoever adds it.
                 self.assertEqual(UR_SCRIPT_PATH, scripts.get("upgrade-readiness-watch", UR_SCRIPT_PATH))
-                self.assertEqual(LN_SCRIPT_PATH, scripts.get("listing-none-watch", LN_SCRIPT_PATH))
                 self.assertIs(True, spec["scriptsOnly"])
                 self.assertNotIn("tools", spec)
                 self.assertTrue(in_repository(spec["harness"]["image"], worker), spec["harness"]["image"])
@@ -241,7 +243,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 profile = named(docs, "AgentProfile", "helpers")[0]
                 listed = {s["name"]: s["path"] for s in profile["spec"]["scripts"]}
                 shared = set(listed) & set(helpers["scriptPaths"])
-                self.assertIn("sa-role-watch", shared)
+                self.assertLessEqual({"sa-role-watch", "listing-none-watch"}, shared)
                 for name in shared:
                     self.assertEqual(helpers["scriptPaths"][name], listed[name], name)
 
