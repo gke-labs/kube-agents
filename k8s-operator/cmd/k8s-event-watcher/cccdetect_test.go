@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -550,7 +551,7 @@ func TestCCCDetectorClearReadStatusesAndPersistence(t *testing.T) {
 	}
 
 	// Steady-state sustained poll on an already-alerted episode with no cooldown
-	// and no cursor change does not rewrite disk (kills M76).
+	// and no cursor change does not rewrite disk.
 	infoBefore, err := os.Stat(persistPath)
 	if err != nil {
 		t.Fatal(err)
@@ -565,7 +566,7 @@ func TestCCCDetectorClearReadStatusesAndPersistence(t *testing.T) {
 		t.Errorf("steady-state sustained poll unnecessarily rewrote %s", persistPath)
 	}
 
-	// PendingShort when HealthyTicks is already 0 does not rewrite disk (kills M49).
+	// PendingShort when HealthyTicks is already 0 does not rewrite disk.
 	now = now.Add(5 * time.Minute)
 	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: []cccPoint{{Key: key, EndTime: now, Value: 1}}}})
 	infoPending, err := os.Stat(persistPath)
@@ -704,7 +705,7 @@ func TestCCCDetectorClearReadStatusesAndPersistence(t *testing.T) {
 	}
 
 	// Two consecutive absent polls after clearing (including point outside 15m)
-	// must not re-clear or extend cooldown (kills M52).
+	// must not re-clear or extend cooldown.
 	for i := range 2 {
 		now = now.Add(5 * time.Minute)
 		dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: []cccPoint{{Key: key, EndTime: now.Add(-15*time.Minute - time.Second), Value: 1}}}})
@@ -717,7 +718,7 @@ func TestCCCDetectorClearReadStatusesAndPersistence(t *testing.T) {
 	}
 
 	// Two consecutive explicit-zero healthy polls after clearing must not
-	// re-clear or extend cooldown (kills M51).
+	// re-clear or extend cooldown.
 	for i := range 2 {
 		now = now.Add(5 * time.Minute)
 		dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(key, now)}})
@@ -730,7 +731,7 @@ func TestCCCDetectorClearReadStatusesAndPersistence(t *testing.T) {
 	}
 
 	// Accepted on a cleared (cooldown-only) entry is a no-op (even with zero
-	// firstUnhealthyAt, matching the cleared entry's zero timestamp; kills M34).
+	// firstUnhealthyAt, matching the cleared entry's zero timestamp).
 	for _, ts := range []time.Time{openAt, {}} {
 		if err := d.RecordOutcome(key, ts, cccOutcomeAccepted); err != nil {
 			t.Fatalf("RecordOutcome(%v) on cooldown-only entry: %v", ts, err)
@@ -832,7 +833,7 @@ func TestCCCDetectorCooldownOnlyOnAlertedAndRestart(t *testing.T) {
 		t.Errorf("CooldownUntil not cleared at 4h00m: %+v", ep)
 	}
 
-	// Cooldown-only entry pruned cleanly at 4h00m and persisted to disk (kills M110).
+	// Cooldown-only entry pruned cleanly at 4h00m and persisted to disk.
 	k2 := cccTestKey("c1", "gpu-h100")
 	open2 := now
 	mustEvaluate(t, d3, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(k2, now)}})
@@ -884,8 +885,8 @@ func TestCCCDetectorSelectionCapCursorFairnessAndDeferredStale(t *testing.T) {
 	kC := cccTestKey("c1", "c")
 	persistPath := cccEpisodesPersistPath(filepath.Join(t.TempDir(), "dedup.json"))
 
-	// Direct sortAndRotateCCCCandidates checks: unsorted tied slice sorts by key
-	// (kills M106), and cursor rotates only the tie group matching cursorAt.
+	// Direct sortAndRotateCCCCandidates checks: unsorted tied slice sorts by key,
+	// and cursor rotates only the tie group matching cursorAt.
 	t0 := now
 	t1 := now.Add(5 * time.Minute)
 	t2 := now.Add(10 * time.Minute)
@@ -918,7 +919,7 @@ func TestCCCDetectorSelectionCapCursorFairnessAndDeferredStale(t *testing.T) {
 		t.Fatalf("mixed group rotation = %v; want [a, c, b]", mixed)
 	}
 
-	// 2 tied candidates rotate with MaxAlertsPerPoll=1 (kills M60).
+	// 2 tied candidates rotate with MaxAlertsPerPoll=1.
 	dTwo := newTestCCCDetector(t, cccDetectorConfig{MaxAlertsPerPoll: 1}, &now)
 	twoPts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
 	dec := mustEvaluate(t, dTwo, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: twoPts}})
@@ -1104,7 +1105,7 @@ func TestCCCDetectorEpisodeCap4096AndEvictionOrder(t *testing.T) {
 	}
 
 	// Same-poll eviction of an unalerted newcomer (3 new at MaxEpisodes=2) does
-	// not panic when building candidates (kills M54).
+	// not panic when building candidates.
 	samePoll := newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: 2}, &now)
 	k1 := cccTestKey("c1", "a")
 	k2 := cccTestKey("c1", "b")
@@ -1117,7 +1118,7 @@ func TestCCCDetectorEpisodeCap4096AndEvictionOrder(t *testing.T) {
 	}
 
 	// Existing alerted episode is NEVER evicted before healthy/absent clears of
-	// a later-sorting key, and never re-inserted as a duplicate alert (S1-1).
+	// a later-sorting key, and never re-inserted as a duplicate alert.
 	t.Run("clears-before-insert-no-dup-alert", func(t *testing.T) {
 		det := newTestCCCDetector(t, cccDetectorConfig{MaxEpisodes: 2}, &now)
 		kA := cccTestKey("c1", "a-new")
@@ -1158,8 +1159,8 @@ func TestCCCDetectorEpisodeCap4096AndEvictionOrder(t *testing.T) {
 		det.episodes[k1] = &cccEpisode{FirstUnhealthyAt: now.Add(-20 * time.Minute), LastAlertAt: now.Add(-19 * time.Minute), HealthyTicks: 1}
 
 		pts := append(cccSustainedPoints(kNew, now), cccSustainedPoints(k0, now)...)
-		// cls-1 is omitted -> wait, cls-1 stays recovering if we send a stale sample,
-		// so both cls-0 (tier 4) and cls-1 (tier 3) stay active alerted.
+		// Send a stale sample for cls-1 so both cls-0 (active alerted, tier 4)
+		// and cls-1 (recovering alerted, tier 3) stay active and protected.
 		pts = append(pts, cccPoint{Key: k1, EndTime: now.Add(-5 * time.Minute), Value: 0})
 		for poll := range 2 {
 			dec := mustEvaluate(t, det, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}})
@@ -1214,7 +1215,7 @@ func TestCCCDetectorEpisodeCap4096AndEvictionOrder(t *testing.T) {
 	small.episodes[kRecAlert] = &cccEpisode{FirstUnhealthyAt: now.Add(-25 * time.Minute), LastAlertAt: now.Add(-24 * time.Minute), HealthyTicks: 1}
 	small.episodes[kAlert] = &cccEpisode{FirstUnhealthyAt: now.Add(-30 * time.Minute), LastAlertAt: now.Add(-29 * time.Minute)}
 
-	// Updating existing entries at full cap preserves every single key (S1-13).
+	// Updating existing entries at full cap preserves every single key.
 	keepPts := append(cccSustainedPoints(kCoolEarly, now), cccSustainedPoints(kRecUnalert, now)...)
 	keepPts = append(keepPts, cccSustainedPoints(kUnalert, now)...)
 	keepPts = append(keepPts, cccSustainedPoints(kRecAlert, now)...)
@@ -1321,7 +1322,7 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat %s: %v", path, err)
 		}
-		// Compare against literal 0o600 (kills M124 constant mutation).
+		// Compare against literal 0o600 to verify the persisted file mode directly.
 		if perm := info.Mode().Perm(); perm != 0o600 {
 			t.Errorf("file mode = %o; want 600", perm)
 		}
@@ -1353,7 +1354,7 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 		assertRewrittenEmpty(t, p)
 	})
 
-	// Pre-existing loose-mode .tmp file does not loosen ccc-episodes.json's mode (S1-9).
+	// Pre-existing loose-mode .tmp file does not loosen ccc-episodes.json's mode.
 	t.Run("preexisting-loose-tmp-ignored", func(t *testing.T) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, cccEpisodesFilename)
@@ -1371,7 +1372,7 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 		assertNoTmpFiles(t, p)
 	})
 
-	// Non-ErrNotExist read error starts empty WITHOUT rewriting the file (kills M89).
+	// Non-ErrNotExist read error starts empty WITHOUT rewriting the file.
 	t.Run("non-notexist-read-error-does-not-rewrite", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses 0000 permissions")
@@ -1433,11 +1434,11 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 		})
 	}
 
-	// Valid version 1 file: sanitizes invalid/empty items (kills M01, M03, M92, M93),
-	// clamps negative ticks, strips active fields from cooldown-only entries,
-	// normalizes all timestamps to UTC (kills M128-M130), prunes expired cooldowns
-	// via cfg.Now before capping, ignores invalid cursor, and trims by tier even
-	// when cooldown-only sorts after active alerted entries (S1-2).
+	// Valid version 1 file: sanitizes invalid/empty items, clamps negative ticks,
+	// strips active fields from cooldown-only entries, normalizes all timestamps
+	// to UTC, prunes expired cooldowns via cfg.Now before capping, ignores
+	// invalid cursor, and trims by tier even when cooldown-only sorts after
+	// active alerted entries.
 	t.Run("current-version-sanitizes-prunes-and-caps", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
 		content := fmt.Sprintf(`{
@@ -1501,9 +1502,9 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 		}
 	})
 
-	// Valid cursor normalizes cursorAt to UTC (kills M128); duplicate keys at
-	// MaxEpisodes=2 collapse without evicting the second distinct key (M96);
-	// recovering alerted is trimmed before active alerted when snapshot exceeds cap.
+	// Valid cursor normalizes cursorAt to UTC; duplicate keys at MaxEpisodes=2
+	// collapse without evicting the second distinct key; recovering alerted is
+	// trimmed before active alerted when snapshot exceeds cap.
 	t.Run("restore-cursor-utc-dups-and-alerted-tiers", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
 		content := `{
@@ -1534,7 +1535,7 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 		}
 	})
 
-	// Invalid cursor keys with empty project or cluster are ignored (kills M01, M03).
+	// Invalid cursor keys with empty project or cluster are ignored.
 	for _, cursorJSON := range []string{
 		`{"project": "", "location": "l", "cluster": "c", "entityName": "e"}`,
 		`{"project": "p", "location": "l", "cluster": "", "entityName": "e"}`,
@@ -1579,53 +1580,219 @@ func TestCCCDetectorStateFileVersionsAndAtomicity(t *testing.T) {
 	})
 }
 
-func TestCCCDetectorConcurrentAccess(t *testing.T) {
-	p := cccEpisodesPersistPath(filepath.Join(t.TempDir(), "dedup.json"))
-	now := time.Unix(1_700_000_000, 0).UTC()
-	var clockMu sync.Mutex
-	d := newCCCDetector(cccDetectorConfig{
-		PersistPath: p,
-		Now: func() time.Time {
-			clockMu.Lock()
-			defer clockMu.Unlock()
-			return now
-		},
-	})
-	var wg sync.WaitGroup
-	for g := range 4 {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			c := cccTestCluster(fmt.Sprintf("c-%d", id))
-			key := cccTestKey(c.Cluster, "cls")
-			for range 10 {
-				clockMu.Lock()
-				ts := now
-				clockMu.Unlock()
-				dec, _ := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c}, Status: cccReadComplete, Points: cccSustainedPoints(key, ts)}})
-				for _, cand := range dec.Candidates {
-					_ = d.RecordOutcome(cand.Key, cand.FirstUnhealthyAt, cccOutcomeAccepted)
-				}
-				_ = d.Len()
-				_, _ = d.Episode(key)
-				_ = d.Persist()
-			}
-		}(g)
+func assertCCCDiskMatchesMemory(t *testing.T, d *cccDetector, path string, now time.Time) {
+	t.Helper()
+	d.mu.Lock()
+	stateGen := d.stateGen
+	persistedGen := d.persistedGen
+	wantEpisodes := make(map[cccEpisodeKey]cccEpisode, len(d.episodes))
+	for k, ep := range d.episodes {
+		wantEpisodes[k] = *ep
 	}
-	wg.Wait()
-	if d.Len() != 4 {
-		t.Errorf("len=%d after concurrent updates; want 4", d.Len())
+	var wantCursor *cccEpisodeKey
+	if d.cursorKey != nil {
+		k := *d.cursorKey
+		wantCursor = &k
+	}
+	wantCursorAt := d.cursorAt
+	d.mu.Unlock()
+
+	if stateGen != persistedGen {
+		t.Fatalf("stateGen=%d != persistedGen=%d after concurrent operations", stateGen, persistedGen)
+	}
+	reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: path}, &now)
+	if reloaded.Len() != len(wantEpisodes) {
+		t.Fatalf("reloaded len=%d; want %d", reloaded.Len(), len(wantEpisodes))
+	}
+	for k, wantEp := range wantEpisodes {
+		gotEp, ok := reloaded.Episode(k)
+		if !ok || !gotEp.FirstUnhealthyAt.Equal(wantEp.FirstUnhealthyAt) ||
+			!gotEp.LastAlertAt.Equal(wantEp.LastAlertAt) ||
+			gotEp.HealthyTicks != wantEp.HealthyTicks ||
+			!gotEp.CooldownUntil.Equal(wantEp.CooldownUntil) {
+			t.Fatalf("reloaded episode %v = (%+v, %t); want %+v", k, gotEp, ok, wantEp)
+		}
+	}
+	if (reloaded.cursorKey == nil) != (wantCursor == nil) ||
+		(wantCursor != nil && *reloaded.cursorKey != *wantCursor) ||
+		!reloaded.cursorAt.Equal(wantCursorAt) {
+		t.Fatalf("reloaded cursor = (%+v, %v); want (%+v, %v)", reloaded.cursorKey, reloaded.cursorAt, wantCursor, wantCursorAt)
 	}
 }
 
-func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
+func TestCCCPersistSerializesAndSnapshotsUnderPersistMu(t *testing.T) {
+	p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	c1 := cccTestCluster("c1")
+	kA := cccTestKey("c1", "a")
+	kB := cccTestKey("c1", "b")
+	d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+	pts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
+	mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}})
+
+	// Hold persistMu while a concurrent RecordOutcome(kA) stamps kA and queues
+	// on Persist(); mutate kB under d.mu before releasing persistMu. Because
+	// Persist snapshots inside persistMu, the disk snapshot must include both
+	// kA and kB.
+	d.persistMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- d.RecordOutcome(kA, now, cccOutcomeAccepted)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if ep, ok := d.Episode(kA); ok && !ep.LastAlertAt.IsZero() {
+			break
+		}
+		if time.Now().After(deadline) {
+			d.persistMu.Unlock()
+			t.Fatal("timed out waiting for RecordOutcome(kA) to stamp LastAlertAt")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	alertB := now.Add(time.Second)
+	d.mu.Lock()
+	d.episodes[kB].LastAlertAt = alertB
+	d.stateGen++
+	d.mu.Unlock()
+	d.persistMu.Unlock()
+
+	if err := <-done; err != nil {
+		t.Fatalf("RecordOutcome(kA) error: %v", err)
+	}
+	reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+	if epA, ok := reloaded.Episode(kA); !ok || epA.LastAlertAt.IsZero() {
+		t.Fatalf("reloaded kA = (%+v, %t); want LastAlertAt persisted", epA, ok)
+	}
+	if epB, ok := reloaded.Episode(kB); !ok || !epB.LastAlertAt.Equal(alertB) {
+		t.Fatalf("reloaded kB = (%+v, %t); want LastAlertAt=%v persisted", epB, ok, alertB)
+	}
+}
+
+func TestCCCDetectorConcurrentAccess(t *testing.T) {
+	t.Run("plain", func(t *testing.T) {
+		p := cccEpisodesPersistPath(filepath.Join(t.TempDir(), "dedup.json"))
+		now := time.Unix(1_700_000_000, 0).UTC()
+		var clockMu sync.Mutex
+		d := newCCCDetector(cccDetectorConfig{
+			PersistPath: p,
+			Now: func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			},
+		})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 128)
+		for g := range 4 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				c := cccTestCluster(fmt.Sprintf("c-%d", id))
+				key := cccTestKey(c.Cluster, "cls")
+				for range 10 {
+					clockMu.Lock()
+					ts := now
+					clockMu.Unlock()
+					dec, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c}, Status: cccReadComplete, Points: cccSustainedPoints(key, ts)}})
+					if err != nil {
+						errCh <- err
+						return
+					}
+					for _, cand := range dec.Candidates {
+						if err := d.RecordOutcome(cand.Key, cand.FirstUnhealthyAt, cccOutcomeAccepted); err != nil {
+							errCh <- err
+							return
+						}
+					}
+					_ = d.Len()
+					_, _ = d.Episode(key)
+				}
+			}(g)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent error: %v", err)
+		}
+		if d.Len() != 4 {
+			t.Errorf("len=%d after concurrent updates; want 4", d.Len())
+		}
+		assertCCCDiskMatchesMemory(t, d, p, now)
+	})
+
+	// Overlapping in-flight Persist and a concurrent Evaluate whose IsBackedOff
+	// callback suppresses selection: persistedGen must record only the
+	// snapshot's captured gen, never the newer d.stateGen, so the backed-off
+	// Evaluate still persists its newly inserted episode.
+	t.Run("backed-off-overlap-persists-every-gen", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0).UTC()
+		for round := range 40 {
+			p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+			cA := cccTestCluster("c-a")
+			cB := cccTestCluster("c-b")
+			kA := cccTestKey("c-a", fmt.Sprintf("cls-a-%d", round))
+			kB := cccTestKey("c-b", fmt.Sprintf("cls-b-%d", round))
+
+			var stopA atomic.Bool
+			aDone := make(chan struct{})
+			aStarted := make(chan struct{})
+			var d *cccDetector
+			d = newCCCDetector(cccDetectorConfig{
+				PersistPath: p,
+				Now:         func() time.Time { return now },
+				IsBackedOff: func(k cccEpisodeKey, _ time.Time) bool {
+					if k == kB {
+						// Stop writer A from starting any new Persist after kB
+						// was inserted and wait for its already-in-flight
+						// Persist to complete before Evaluate checks dirty gen.
+						stopA.Store(true)
+						<-aDone
+						return true
+					}
+					return false
+				},
+			})
+			mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{cA}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}})
+
+			errCh := make(chan error, 1)
+			go func() {
+				defer close(aDone)
+				close(aStarted)
+				for !stopA.Load() {
+					if err := d.Persist(); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}()
+			<-aStarted
+			// Yield briefly so writer A enters Persist's disk I/O window before kB mutates stateGen.
+			time.Sleep(time.Duration(round%4) * 100 * time.Microsecond)
+
+			if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{cB}, Status: cccReadComplete, Points: cccSustainedPoints(kB, now)}}); err != nil {
+				t.Fatalf("round %d Evaluate(kB): %v", round, err)
+			}
+			<-aDone
+			close(errCh)
+			for err := range errCh {
+				t.Fatalf("round %d concurrent Persist error: %v", round, err)
+			}
+			assertCCCDiskMatchesMemory(t, d, p, now)
+		}
+	})
+}
+
+func TestCCCDetectorOrderingPersistenceAndBackoffEdges(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	c1 := cccTestCluster("c1")
 	kA := cccTestKey("c1", "a")
 	kB := cccTestKey("c1", "b")
 	kC := cccTestKey("c1", "c")
 
-	// N20: strictly older key sorting alphabetically AFTER newer keys wins.
+	// Strictly older key sorting alphabetically AFTER newer keys wins.
 	t.Run("oldest-first-beats-key-order", func(t *testing.T) {
 		kZ := cccTestKey("c1", "z-oldest")
 		d := newTestCCCDetector(t, cccDetectorConfig{}, &now)
@@ -1638,7 +1805,7 @@ func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
 		}
 	})
 
-	// N31 & N32: cursor-only stateChanged persists immediately (with and without IsBackedOff).
+	// Cursor-only state change persists immediately (with and without IsBackedOff).
 	for _, withBackoff := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cursor-only-persists-backoff-%t", withBackoff), func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), cccEpisodesFilename)
@@ -1663,7 +1830,7 @@ func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
 		})
 	}
 
-	// N29: updating only cursorAt (same cursorKey) marks state changed and persists.
+	// Updating only cursorAt (same cursorKey) marks state changed and persists.
 	t.Run("cursorAt-only-update-persists", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
 		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
@@ -1694,7 +1861,7 @@ func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
 		}
 	})
 
-	// N58: explicit-zero healthy tick and clear persist immediately without extra writes.
+	// Explicit-zero healthy tick and clear persist immediately without extra writes.
 	t.Run("explicit-zero-healthy-persists-immediately", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
 		clockNow := now
@@ -1717,7 +1884,7 @@ func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
 		}
 	})
 
-	// N55 & N57: HealthyTicks reset on Sustained and PendingShort persists immediately.
+	// HealthyTicks reset on Sustained and PendingShort persists immediately.
 	for _, tc := range []struct {
 		name string
 		pts  []cccPoint
@@ -1740,7 +1907,7 @@ func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
 		})
 	}
 
-	// N59: Phase 3 insert persists even when IsBackedOff suppresses selection (no cursor change).
+	// Phase 3 insert persists even when IsBackedOff suppresses selection (no cursor change).
 	t.Run("phase3-insert-persists-when-backed-off", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
 		d := newTestCCCDetector(t, cccDetectorConfig{
@@ -1754,7 +1921,7 @@ func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
 		}
 	})
 
-	// N22, N23, N25, N26: remaining IsBackedOff post-unlock re-check clauses.
+	// Remaining IsBackedOff post-unlock re-check clauses.
 	for _, tc := range []struct {
 		name   string
 		mutate func(d *cccDetector, k cccEpisodeKey)
@@ -1781,7 +1948,7 @@ func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
 		})
 	}
 
-	// N60: restore preserves last entry among interleaved duplicate keys (SortStableFunc).
+	// Restore preserves last entry among interleaved duplicate keys (SortStableFunc).
 	t.Run("restore-stable-on-many-duplicates", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
 		items := make([]cccStateSnapshotItem, 0, 24)
