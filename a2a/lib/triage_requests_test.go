@@ -165,8 +165,10 @@ func TestTriageEpisodeBoundFitsTheLongestClusterAndNamespace(t *testing.T) {
 	if why := TriageRequestRefusal(r); why != "episode key is longer than its bound" {
 		t.Fatalf("a token one byte over: %q", why)
 	}
-	r.Episode = r.Cluster + "/other/" + strings.Repeat("e", 8)
-	if why := TriageRequestRefusal(r); why != "episode does not start with its cluster and namespace" {
-		t.Fatalf("a wrong prefix: %q", why)
+	for _, token := range []string{strings.Repeat("e", 8), strings.Repeat("e", triageEpisodeTokenMax+64)} {
+		r.Episode = r.Cluster + "/other/" + token
+		if why := TriageRequestRefusal(r); why != "episode does not start with its cluster and namespace" {
+			t.Fatalf("a wrong prefix with a %d-byte token: %q", len(token), why)
+		}
 	}
 }
