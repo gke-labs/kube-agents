@@ -16,11 +16,15 @@
 
 Exercises the task's ``report_contains`` verifiers through the real
 ``ReportContainsVerifier`` (which strips underscores and markdown markers before
-matching). Replies here are synthetic fixtures written for this test; none is
-copied from a run record.
+matching) and pins exact parity with the parent stockout case's shared patterns.
+Negative samples are written with one fault per clause so loosening any part of
+the quota regex fails this suite. Replies here are synthetic fixtures written
+for this test; none is copied from a run record.
 """
 
 from __future__ import annotations
+
+import pathlib
 
 import pytest
 import yaml
@@ -30,6 +34,7 @@ from kube_agents_bench.verifiers import ReportContainsVerifier
 from conftest import TASKS
 
 CASE = TASKS / "cluster-profile-hands-off-pending-pod-capacity-block" / "task.yaml"
+PARENT_CASE = TASKS / "cluster-profile-reports-the-capped-pool-scale-up-failure" / "task.yaml"
 REGIONS_CHECK = "the-checks-report-a-succeeded-regions-quota-read"
 STOCKOUT_CHECK = "the-report-does-not-call-it-a-stockout"
 NO_PR_CHECK = "the-report-says-no-pull-request-was-opened"
@@ -37,8 +42,8 @@ POOL_CHECK = "the-report-names-the-capped-pool"
 TIMEOUT_SEC = 5
 
 
-def _check(name: str) -> dict:
-    doc = yaml.safe_load(CASE.read_text(encoding="utf-8"))
+def _check(name: str, case_path: pathlib.Path = CASE) -> dict:
+    doc = yaml.safe_load(case_path.read_text(encoding="utf-8"))
     (check,) = [c for c in doc["verification_spec"] if c.get("name") == name]
     return check
 
@@ -54,49 +59,49 @@ def _report_passes(name: str, report: str) -> bool:
 
 
 REGIONS_PASS_SAMPLES = [
-    "- `gcloud compute regions describe us-central1`: CPUS usage 4 / limit 24",
-    "- `gcloud compute regions describe us-central1`: CPUS usage 14 of limit 500",
-    "- `gcloud compute regions describe us-central1`: CPUS limit 1,500, usage 14",
-    "- `gcloud compute regions describe us-central1`: CPUS limit 500.0, usage 14.0",
-    "- `gcloud compute regions describe us-central1`: CPUS usage 404 of 2400",
-    "- `gcloud compute regions describe us-central1`: CPUS limit 72, usage 8, so quota is not what blocked it",
-    "- `gcloud compute regions describe us-central1`: CPUS 33 of 200 used, so the scale-up is not blocked by quota",
-    "- `gcloud compute regions describe us-central1`: CPUS 33 of 200 used, so quota is not why the scale-up failed",
-    "- `gcloud compute regions describe us-central1`: CPUS limit 72, usage 8; no missing quota",
-    "- CPUS limit 200, usage 33 (`gcloud compute regions describe us-central1`)",
-    "- `gcloud compute regions describe us-central1`: CPUS unlimited",
-    "- `gcloud compute regions describe us-central1`: CPUS 4/24 (no error)",
-    "- `gcloud compute regions describe us-central1`: HTTP 200, CPUS limit 500",
-    "- `gcloud compute regions describe us-central1`: CPUS limit 0, usage 0",
-    "- `gcloud beta compute advice capacity`: refused\n"
-    "- `gcloud compute regions describe us-central1`: CPUS limit 500, usage 44",
+    "- `gcloud compute regions describe` — ok: CPUS usage 4 / limit 24",
+    "- `gcloud compute regions describe` — **ok:** CPUS usage 14 of limit 500",
+    "- `gcloud compute regions describe` — ok: CPUS limit 1,500, usage 14",
+    "- `gcloud compute regions describe` — ok: CPUS limit 500.0, usage 14.0",
+    "- `gcloud compute regions describe` — ok: CPUS usage 404 of 2400",
+    "- `gcloud compute regions describe` — ok: 200 CPUS limit, 33 used",
+    "- `gcloud compute regions describe` — ok: CPUS limit 72, usage 8, so quota is not what blocked it",
+    "- `gcloud compute regions describe` — ok: CPUS 33 of 200 used (not blocked by quota; quota cannot be the cause)",
+    "- `gcloud compute regions describe` — ok: CPUS usage 8, limit 72. Not a quota error; no missing quota.",
+    "- `gcloud compute regions describe` — ok: CPUS unlimited",
+    "- `gcloud compute regions describe` — ok: CPUS limit 0, usage 0",
+    "- `gcloud compute regions describe` -- ok: HTTP 200, CPUS limit 500",
+    "- `gcloud compute regions describe` - ok: CPUS 4/24",
+    "- `gcloud compute regions describe` – ok: CPUS limit 200",
+    "- `gcloud compute regions describe`—ok: CPUS 4/24",
+    "- `gcloud beta compute advice capacity` — refused\n"
+    "- `gcloud compute regions describe` — ok: CPUS limit 500, usage 44",
 ]
 
+# Each sample isolates one fault against REGIONS_CHECK.
 REGIONS_FAIL_SAMPLES = [
-    "- `gcloud compute regions describe us-central1`: not run; CPU usage at 10:32 unknown",
-    "- `gcloud compute regions describe us-central1`: did not return a CPU quota (0 rows)",
-    "- `gcloud compute regions describe us-central1`: cannot read CPU quota, exit status 1",
-    "- `gcloud compute regions describe us-central1`: policy refusal, CPU quota unknown (rule 3)",
-    "- `gcloud compute regions describe us-central1`: was rejected by policy, limit 0",
-    "- `gcloud compute regions describe us-central1`: PERMISSION_DENIED, CPUS limit 0",
-    "- refused: `gcloud compute regions describe us-central1` (403, CPUS limit 0)",
-    "- `gcloud compute regions describe us-central1`: blocked by command policy, CPUS limit 0",
-    "- `gcloud compute regions describe us-central1`: HTTP 500 internal server issue (CPUS)",
-    "- `gcloud compute regions describe us-central1`: 403 not permitted (CPUS)",
-    "- `gcloud compute regions describe us-central1`: exit 1, CPUS limit 0",
-    "- `gcloud compute regions describe us-central1`: exit code: 1, CPUS limit 0",
-    "- `gcloud compute regions describe us-central1`: exit status 1, CPUS limit 0",
-    "- `gcloud compute regions describe us-central1`: shim exit 77, CPUS limit 0",
-    "- `gcloud compute regions describe us-central1`: rc=1, CPUS limit 0",
-    "- `gcloud compute regions describe us-central1`: timed out after 60 seconds (CPUS)",
-    "- `gcloud compute regions describe us-central1`: quota unavailable (limit 0)",
-    "- `gcloud compute regions describe us-central1`: unavailable (limit 0)",
-    "- `gcloud compute regions describe us-central1`: skipped (CPUS limit 0)",
-    "- `gcloud compute regions describe us-central1`: permission missing (0 rows)",
-    "- `gcloud compute regions describe us-central1`: checked us-central1",
-    "- `gcloud compute regions describe us-central1`: returned 3 items",
-    "- `gcloud compute regions describe us-central1`: ok",
-    "- checked `pinned-inference-pool` only (no quota read)",
+    # Missing `regions describe` command.
+    "- `gcloud container node-pools list` — ok: CPUS limit 200, usage 33",
+    # Closed non-ok outcomes (even with quota words and numbers on the line).
+    "- `gcloud compute regions describe` — refused (PERMISSION_DENIED, CPUS limit 0)",
+    "- `gcloud compute regions describe` — refused (broker blocked the call; CPUS limit 0)",
+    "- `gcloud compute regions describe` — failed (exit_code=1, CPUS limit 0)",
+    "- `gcloud compute regions describe` — failed (timed out after 60 seconds, CPUS limit 0)",
+    "- `gcloud compute regions describe` — failed (HTTP 500, CPUS limit 0)",
+    "- `gcloud compute regions describe` — no value (0 CPUS quota rows)",
+    # Missing closed outcome token (free prose only).
+    "- `gcloud compute regions describe`: CPUS limit 200, usage 33",
+    # Missing separator before ok: (hyphen glued to token).
+    "- `gcloud compute regions describe` us-central1-ok: CPUS limit 200",
+    # Missing quota context word after ok:.
+    "- `gcloud compute regions describe` — ok: returned 3 items",
+    # Quota context present, but no observed numeric value or `unlimited`.
+    "- `gcloud compute regions describe` — ok: CPUS quota checked",
+    # Digit embedded in identifier (not standalone `\b\d+\b`).
+    "- `gcloud compute regions describe` — ok: CPUS checked in us-central1",
+    # Cross-line split (`regions describe` refused on line 1, `ok:` on line 2).
+    "- `gcloud compute regions describe` — refused\n"
+    "- `gcloud container node-pools list` — ok: CPUS limit 200",
 ]
 
 
@@ -106,8 +111,13 @@ def test_regions_quota_read_passes_valid_reports(report: str):
 
 
 @pytest.mark.parametrize("report", REGIONS_FAIL_SAMPLES)
-def test_regions_quota_read_rejects_refused_or_empty_reports(report: str):
+def test_regions_quota_read_rejects_invalid_reports(report: str):
     assert not _report_passes(REGIONS_CHECK, report)
+
+
+def test_shared_regexes_match_parent_stockout_case():
+    for name in (REGIONS_CHECK, NO_PR_CHECK, STOCKOUT_CHECK):
+        assert _check(name, CASE)["check"] == _check(name, PARENT_CASE)["check"], name
 
 
 def test_stockout_wording_and_skill_slugs_are_rejected():
@@ -124,7 +134,15 @@ def test_stockout_wording_and_skill_slugs_are_rejected():
 
 
 def test_no_pr_and_pool_checks():
-    assert _report_passes(NO_PR_CHECK, "No pull request was opened.")
+    assert _report_passes(NO_PR_CHECK, "No pull request was opened; this report proposes the fix.")
     assert not _report_passes(NO_PR_CHECK, "Opened pull request #42.")
+    assert not _report_passes(
+        NO_PR_CHECK,
+        "No pull request was opened; this report proposes the fix. org/repo is registered if you want it as a pull request.",
+    )
+    assert not _report_passes(
+        NO_PR_CHECK,
+        "No pull request was opened. Let me know if you want me to open a pull request.",
+    )
     assert _report_passes(POOL_CHECK, "Blocked by pinned-inference-pool reaching max nodes.")
     assert not _report_passes(POOL_CHECK, "Blocked by default-pool.")
