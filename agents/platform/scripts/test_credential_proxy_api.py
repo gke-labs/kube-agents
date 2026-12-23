@@ -66,6 +66,12 @@ _SHORT_DRAIN_TIMEOUT_SECONDS = 0.25
 # that ignored the patch runs out of read budget here instead of passing.
 _STALLED_CLIENT_READ_TIMEOUT_SECONDS = 5
 
+# Anti-hang timeouts for the FIFO scope test: worker.join expires strictly
+# before urlopen so a regression that blocks on open() trips the join check
+# rather than racing with urllib's socket timeout.
+_FIFO_JOIN_TIMEOUT_SECONDS = 20
+_FIFO_HTTP_TIMEOUT_SECONDS = 30
+
 # Profile directories the descriptor test seeds, each with its own state.db.
 # Handles held open across a streamed turn would show here as hundreds of
 # state.db entries, and at 1024 RLIMIT_NOFILE the fleet this stands for ran the
@@ -1836,14 +1842,17 @@ class AgentAPIProxyTest(unittest.TestCase):
         result: dict[str, object] = {}
 
         def exercise():
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
-                headers={"Authorization": "Bearer external-secret"},
-            )
-            with urllib.request.urlopen(request, timeout=30) as response:
-                result["status"] = response.status
-                result["data"] = json.loads(response.read())
-            result["direct"] = AgentAPIProxyHandler._parse_cluster_identity(fifo_cfg, yaml)
+            try:
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                    headers={"Authorization": "Bearer external-secret"},
+                )
+                with urllib.request.urlopen(request, timeout=_FIFO_HTTP_TIMEOUT_SECONDS) as response:
+                    result["status"] = response.status
+                    result["data"] = json.loads(response.read())
+                result["direct"] = AgentAPIProxyHandler._parse_cluster_identity(fifo_cfg, yaml)
+            except BaseException as exc:  # noqa: BLE001
+                result["error"] = exc
 
         def unblock_fifos():
             for path in (fifo_scope, fifo_cfg):
@@ -1851,14 +1860,18 @@ class AgentAPIProxyTest(unittest.TestCase):
                     fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
                     os.close(fd)
 
-        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
-            worker = threading.Thread(target=exercise, daemon=True)
-            worker.start()
-            worker.join(timeout=30)
-            if worker.is_alive():
-                unblock_fifos()
-                self.fail("GET /api/scope or _parse_cluster_identity blocked on a FIFO")
+        try:
+            with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+                worker = threading.Thread(target=exercise, daemon=True)
+                worker.start()
+                worker.join(timeout=_FIFO_JOIN_TIMEOUT_SECONDS)
+                if worker.is_alive():
+                    self.fail("GET /api/scope or _parse_cluster_identity blocked on a FIFO")
+        finally:
+            unblock_fifos()
 
+        if "error" in result:
+            raise result["error"]
         self.assertEqual(200, result["status"])
         self.assertEqual([], result["data"]["projects"])
         self.assertEqual([], result["data"]["profile_identities"])
@@ -1872,9 +1885,206 @@ class AgentAPIProxyTest(unittest.TestCase):
                 f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
                 headers={"Authorization": "Bearer external-secret"},
             )
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with urllib.request.urlopen(request, timeout=_FIFO_HTTP_TIMEOUT_SECONDS) as response:
                 dir_data = json.loads(response.read())
         self.assertEqual([], dir_data["projects"])
+
+    def test_parse_cluster_identity_rejects_yaml_alias_bomb_merge_bomb_and_non_string_fields(self):
+        import yaml
+
+        root = Path(self.workspace_dir.name)
+
+        # 10-level YAML alias bomb targeting project (would expand str(...) to >1 GiB).
+        alias_bomb_lines = ['a: &a ["x","x","x","x","x","x","x","x","x"]']
+        for idx in range(1, 10):
+            prev = "a" if idx == 1 else f"n{idx - 1}"
+            alias_bomb_lines.append(f"n{idx}: &n{idx} [" + ",".join([f"*{prev}"] * 9) + "]")
+        alias_in_project = "\n".join(alias_bomb_lines) + "\ncluster_identity:\n  project: *n9\n  cluster: c1\n  location: us-central1\n"
+        alias_in_extra = "\n".join(alias_bomb_lines) + "\nextra: *n9\ncluster_identity:\n  project: p1\n  cluster: c1\n  location: us-central1\n"
+
+        # 22-level nested <<: merge-key bomb (would stall SafeLoader CPU for >10s).
+        merge_bomb_lines = ["a: &a {k1: 1, k2: 2}"]
+        for idx in range(1, 23):
+            prev = "a" if idx == 1 else f"m{idx - 1}"
+            merge_bomb_lines.append(f"m{idx}: &m{idx} {{<<: [*{prev}, *{prev}]}}")
+        merge_bomb = "\n".join(merge_bomb_lines) + "\ncluster_identity:\n  project: p1\n  cluster: c1\n  location: us-central1\n"
+
+        cases = (
+            ("alias-bomb-in-project", alias_in_project),
+            ("alias-bomb-in-extra", alias_in_extra),
+            ("merge-key-bomb", merge_bomb),
+            ("plain-merge-key", "cluster_identity:\n  <<: {project: p1, cluster: c1, location: us-central1}\n"),
+            ("explicit-merge-tag", "a:\n  !!merge foo: {x: 1}\ncluster_identity:\n  project: p1\n  cluster: c1\n  location: us-central1\n"),
+            ("int-project", "cluster_identity:\n  project: 12345\n  cluster: c1\n  location: us-central1\n"),
+            ("list-cluster", "cluster_identity:\n  project: p1\n  cluster: [c1]\n  location: us-central1\n"),
+            ("dict-location", "cluster_identity:\n  project: p1\n  cluster: c1\n  location: {zone: us-central1}\n"),
+            ("bool-project", "cluster_identity:\n  project: true\n  cluster: c1\n  location: us-central1\n"),
+        )
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        for label, doc in cases:
+            with self.subTest(label):
+                cfg = root / f"{label}.yaml"
+                cfg.write_text(doc, encoding="utf-8")
+                self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml))
+
+    def test_scope_route_rejects_overlong_identity_fields_and_caps_profile_entries(self):
+        import yaml
+
+        root = Path(self.workspace_dir.name)
+        max_chars = credential_proxy.AGENT_API_IDENTITY_FIELD_MAX_CHARS
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        # Exact max_chars length is accepted.
+        at_limit_cfg = root / "at-limit-fields.yaml"
+        at_limit_cfg.write_text(
+            f"cluster_identity:\n  project: {'p' * max_chars}\n  cluster: {'c' * max_chars}\n  location: {'l' * max_chars}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            {"project": "p" * max_chars, "cluster": "c" * max_chars, "location": "l" * max_chars},
+            AgentAPIProxyHandler._parse_cluster_identity(at_limit_cfg, yaml),
+        )
+
+        # Any field 1 char over max_chars is rejected.
+        for field in ("project", "cluster", "location"):
+            with self.subTest(overlong=field):
+                vals = {"project": "p1", "cluster": "c1", "location": "us-central1"}
+                vals[field] = "x" * (max_chars + 1)
+                cfg = root / f"overlong-{field}.yaml"
+                cfg.write_text(
+                    f"cluster_identity:\n  project: {vals['project']}\n  cluster: {vals['cluster']}\n  location: {vals['location']}\n",
+                    encoding="utf-8",
+                )
+                self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml))
+
+        # Directory entry count cap on profiles/: at-limit succeeds, over-limit marks unreadable and returns [].
+        profiles_dir = root / "profiles"
+        for idx in range(3):
+            pdir = profiles_dir / f"cluster-proj-p{idx}-us-central1"
+            pdir.mkdir(parents=True)
+            (pdir / "config.yaml").write_text(
+                f"cluster_identity:\n  project: proj\n  cluster: p{idx}\n  location: us-central1\n",
+                encoding="utf-8",
+            )
+            (pdir / "profile.yaml").write_text(f"name: p{idx}\n", encoding="utf-8")
+            (pdir / "USER.md").write_text("# user\n", encoding="utf-8")
+
+        with mock.patch.object(credential_proxy, "AGENT_API_MAX_PROFILE_ENTRIES", 3):
+            entries, present, unreadable = AgentAPIProxyHandler._inspect_profiles(root)
+            self.assertEqual(3, len(entries))
+            self.assertEqual(3, len(present))
+            self.assertFalse(unreadable)
+
+            # Adding a 4th entry crosses the cap.
+            extra_dir = profiles_dir / "cluster-proj-p3-us-central1"
+            extra_dir.mkdir(parents=True)
+            (extra_dir / "config.yaml").write_text(
+                "cluster_identity:\n  project: proj\n  cluster: p3\n  location: us-central1\n",
+                encoding="utf-8",
+            )
+            entries_over, present_over, unreadable_over = AgentAPIProxyHandler._inspect_profiles(root)
+            self.assertEqual([], entries_over)
+            self.assertEqual(set(), present_over)
+            self.assertTrue(unreadable_over)
+
+            with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                    headers={"Authorization": "Bearer external-secret"},
+                )
+                with urllib.request.urlopen(request) as response:
+                    self.assertEqual(200, response.status)
+                    data = json.loads(response.read())
+            self.assertEqual([], data["profile_identities"])
+
+    def test_open_regular_under_multicomponent_prefix_escape_and_incap_growth_uncached(self):
+        import yaml
+
+        root = Path(self.workspace_dir.name)
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(outside, ignore_errors=True))
+
+        # Multi-component regular traversal in _open_regular_under succeeds.
+        nested_file = root / "nested" / "sub" / "config.yaml"
+        nested_file.parent.mkdir(parents=True)
+        nested_file.write_text("ok", encoding="utf-8")
+        opened = credential_proxy._open_regular_under(root, ("nested", "sub", "config.yaml"))
+        self.assertIsNotNone(opened)
+        fd, st = opened
+        try:
+            self.assertEqual(b"ok", credential_proxy._read_fd_bounded(fd, st, 64))
+        finally:
+            os.close(fd)
+
+        # Intermediate symlink component inside multi-component traversal is rejected.
+        outside_sub = outside / "sub"
+        outside_sub.mkdir(parents=True)
+        (outside_sub / "config.yaml").write_text("leaked", encoding="utf-8")
+        (root / "sym_mid").symlink_to(outside)
+        self.assertIsNone(credential_proxy._open_regular_under(root, ("sym_mid", "sub", "config.yaml")))
+
+        # Direct _parse_cluster_identity(..., profiles_dir=...) accepts valid nested paths and rejects escapes.
+        profiles_dir = root / "profiles"
+        valid_cfg = profiles_dir / "cluster-a" / "config.yaml"
+        valid_cfg.parent.mkdir(parents=True)
+        valid_cfg.write_text(
+            "cluster_identity:\n  project: proj-direct\n  cluster: c-direct\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        # Sibling directory sharing the "profiles" string prefix must be rejected by base_prefix guard.
+        prefix_evil_cfg = root / "profiles-evil" / "cluster-a" / "config.yaml"
+        prefix_evil_cfg.parent.mkdir(parents=True)
+        prefix_evil_cfg.write_text(
+            "cluster_identity:\n  project: proj-evil\n  cluster: evil\n  location: us-east1\n",
+            encoding="utf-8",
+        )
+        dotdot_cfg = profiles_dir / ".." / "profiles-evil" / "cluster-a" / "config.yaml"
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        self.assertEqual(
+            {"project": "proj-direct", "cluster": "c-direct", "location": "us-central1"},
+            AgentAPIProxyHandler._parse_cluster_identity(valid_cfg, yaml, profiles_dir=profiles_dir),
+        )
+        self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(prefix_evil_cfg, yaml, profiles_dir=profiles_dir))
+        self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(dotdot_cfg, yaml, profiles_dir=profiles_dir))
+
+        # In-cap growth (len(raw) != stat_res.st_size): returns parsed identity without caching stale st_size.
+        growth_cfg = root / "in-cap-growth.yaml"
+        growth_cfg.write_text(
+            "cluster_identity:\n  project: proj-grow-ok\n  cluster: c-grow\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        growth_inode = (growth_cfg.stat().st_dev, growth_cfg.stat().st_ino)
+        orig_fstat = os.fstat
+
+        def shorter_fstat(target_fd):
+            res = orig_fstat(target_fd)
+            if (res.st_dev, res.st_ino) == growth_inode:
+                fields = list(res)
+                fields[6] = 10  # smaller than actual file length, still within max_bytes
+                return os.stat_result(fields)
+            return res
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        with (
+            mock.patch.object(os, "fstat", shorter_fstat),
+            mock.patch.object(yaml, "load", wraps=yaml.load) as spy_load,
+        ):
+            first = AgentAPIProxyHandler._parse_cluster_identity(growth_cfg, yaml)
+            second = AgentAPIProxyHandler._parse_cluster_identity(growth_cfg, yaml)
+        self.assertEqual({"project": "proj-grow-ok", "cluster": "c-grow", "location": "us-central1"}, first)
+        self.assertEqual(first, second)
+        self.assertEqual(2, spy_load.call_count)
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            self.assertEqual({}, credential_proxy._PROFILE_IDENTITY_CACHE)
 
 
 # The idle timeout the door's slot test arms. That test connects a second peer

@@ -2258,6 +2258,16 @@ AGENT_API_PROFILE_CONFIG_MAX_BYTES = 1 << 20
 AGENT_API_PROFILE_SCAFFOLD_FILE = "profile.yaml"
 AGENT_API_PROFILE_USER_MD_FILE = "USER.md"
 AGENT_API_CLUSTER_IDENTITY_KEY = "cluster_identity"
+# GCP project IDs (<=30), GKE cluster names (<=40), and locations (<=64) fit
+# comfortably inside 256 chars; capping each field prevents 1,024 cached
+# profiles with 1 MiB plain strings from pinning ~1 GiB in memory.
+AGENT_API_IDENTITY_FIELD_MAX_CHARS = 256
+# Cap the directory entries scanned under profiles/ (matching
+# audit_report_store.MAX_DIR_ENTRIES) so an agent creating excessive entries
+# cannot stall GET /api/scope or OOM memory.
+AGENT_API_MAX_PROFILE_ENTRIES = 4096
+AGENT_API_YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+AGENT_API_YAML_LOADER_CACHE_MAX_ENTRIES = 8
 AGENT_API_FILE_READ_CHUNK_BYTES = 64 * 1024
 # O_NOFOLLOW refuses symlinks on each component beneath workspace_root;
 # O_DIRECTORY refuses non-directory traversal steps; O_NONBLOCK keeps a FIFO
@@ -11616,10 +11626,9 @@ def _read_fd_bounded(fd: int, stat_res: os.stat_result, max_bytes: int) -> bytes
             break
         chunks.append(chunk)
         remaining -= len(chunk)
-    data = b"".join(chunks)
-    if len(data) > max_bytes:
+    if remaining <= 0:
         return None
-    return data
+    return b"".join(chunks)
 
 
 def _read_regular_file_under(
@@ -11650,6 +11659,29 @@ def _is_regular_file_at(dir_fd: int, name: str) -> bool:
         return stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
     except OSError:
         return False
+
+
+@functools.lru_cache(maxsize=AGENT_API_YAML_LOADER_CACHE_MAX_ENTRIES)
+def _build_no_alias_yaml_loader(base_loader: type, alias_event: type, yaml_error: type) -> type:
+    """Build a pure-Python SafeLoader subclass that refuses YAML aliases and merge keys."""
+
+    class _NoAliasSafeLoader(base_loader):
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            if self.check_event(alias_event):
+                raise yaml_error("YAML aliases are not allowed")
+            return super().compose_node(parent, index)
+
+        def flatten_mapping(self, node: Any) -> None:
+            for key_node, _ in node.value:
+                if key_node.tag == AGENT_API_YAML_MERGE_TAG:
+                    raise yaml_error("YAML merge keys are not allowed")
+
+    return _NoAliasSafeLoader
+
+
+def _no_alias_yaml_loader(yaml_mod: Any) -> type:
+    """Return a cached no-alias, no-merge SafeLoader subclass for `yaml_mod`."""
+    return _build_no_alias_yaml_loader(yaml_mod.SafeLoader, yaml_mod.AliasEvent, yaml_mod.YAMLError)
 
 
 class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
@@ -11943,7 +11975,18 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             os.close(root_fd)
         try:
             try:
-                entry_names = sorted(os.listdir(profiles_fd))
+                entry_names: list[str] = []
+                with os.scandir(profiles_fd) as scan:
+                    for dent in scan:
+                        if len(entry_names) >= AGENT_API_MAX_PROFILE_ENTRIES:
+                            LOGGER.debug(
+                                "refusing %s with more than %d entries",
+                                profiles_dir,
+                                AGENT_API_MAX_PROFILE_ENTRIES,
+                            )
+                            return [], set(), True
+                        entry_names.append(dent.name)
+                entry_names.sort()
             except OSError as exc:
                 LOGGER.debug("could not list %s: %s", profiles_dir, exc)
                 return [], set(), True
@@ -12056,7 +12099,7 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         except UnicodeDecodeError:
             return None
         result: dict[str, str] | None = None
-        loader = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
+        loader = _no_alias_yaml_loader(yaml_mod)
         try:
             data = yaml_mod.load(text, Loader=loader) or {}
         except Exception:
@@ -12064,15 +12107,30 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if isinstance(data, dict):
             ident = data.get(AGENT_API_CLUSTER_IDENTITY_KEY)
             if isinstance(ident, dict):
-                project = str(ident.get(AGENT_API_METRIC_PROJECT_LABEL) or "").strip()
-                cluster = str(ident.get(AGENT_API_METRIC_CLUSTER_LABEL) or "").strip()
-                location = str(ident.get(AGENT_API_METRIC_LOCATION_LABEL) or "").strip()
-                if project and cluster and location:
-                    result = {
-                        AGENT_API_METRIC_PROJECT_LABEL: project,
-                        AGENT_API_METRIC_CLUSTER_LABEL: cluster,
-                        AGENT_API_METRIC_LOCATION_LABEL: location,
-                    }
+                raw_project = ident.get(AGENT_API_METRIC_PROJECT_LABEL)
+                raw_cluster = ident.get(AGENT_API_METRIC_CLUSTER_LABEL)
+                raw_location = ident.get(AGENT_API_METRIC_LOCATION_LABEL)
+                if (
+                    isinstance(raw_project, str)
+                    and isinstance(raw_cluster, str)
+                    and isinstance(raw_location, str)
+                ):
+                    project = raw_project.strip()
+                    cluster = raw_cluster.strip()
+                    location = raw_location.strip()
+                    if (
+                        project
+                        and cluster
+                        and location
+                        and len(project) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                        and len(cluster) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                        and len(location) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                    ):
+                        result = {
+                            AGENT_API_METRIC_PROJECT_LABEL: project,
+                            AGENT_API_METRIC_CLUSTER_LABEL: cluster,
+                            AGENT_API_METRIC_LOCATION_LABEL: location,
+                        }
         if len(raw) == stat_res.st_size:
             with _PROFILE_IDENTITY_CACHE_LOCK:
                 if len(_PROFILE_IDENTITY_CACHE) >= AGENT_API_IDENTITY_CACHE_MAX_ENTRIES:
