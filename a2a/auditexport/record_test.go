@@ -659,6 +659,7 @@ func TestBuildRecordPreservesCanonicalHexTaskIDsWhileScrubbingSecrets(t *testing
 	const (
 		taskID      = "task-0123456789abcdef01234567"
 		parentID    = "task-fedcba9876543210fedcba98"
+		capKey      = "root." + taskID
 		artifactID  = "artifact-" + taskID + "-steps"
 		ghFixture   = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
 		openAIFake  = "sk-SYNTHETIC0123456789abcdef"
@@ -678,7 +679,7 @@ func TestBuildRecordPreservesCanonicalHexTaskIDsWhileScrubbingSecrets(t *testing
 	if err != nil {
 		t.Fatalf("NewArtifactUpdateEnvelope: %v", err)
 	}
-	env.Authority = json.RawMessage(`{"via":{"taskId":"` + parentID + `","session":"chat-1"}}`)
+	env.Authority = json.RawMessage(`{"via":{"taskId":"` + parentID + `","session":"chat-1"},"grants":{"capability":{"key":"` + capKey + `","revision":4}}}`)
 
 	subject := lib.TaskEventsSubject("platform", taskID)
 	rec := BuildRecord(DefaultStream, subject, 40, time.Now().UTC(), 1, mustMarshal(t, env), time.Now().UTC())
@@ -694,8 +695,12 @@ func TestBuildRecordPreservesCanonicalHexTaskIDsWhileScrubbingSecrets(t *testing
 	if rec.Via == nil || rec.Via.TaskID != parentID {
 		t.Errorf("via.task_id = %+v, want %q", rec.Via, parentID)
 	}
+	if rec.Capability == nil || rec.Capability.Ref != capKey {
+		t.Errorf("capability.ref = %+v, want %q", rec.Capability, capKey)
+	}
 
-	// Secrets adjacent to or disguised with a task ID must still be scrubbed.
+	// Secrets adjacent to, disguised with, or spanning across a canonical task
+	// ID must still be scrubbed in a single whole-string pass.
 	if got := sanitizeTaskField("artifact-"+taskID+"-"+ghFixture, maxFieldBytes); strings.Contains(got, ghFixture) || !strings.Contains(got, taskID) {
 		t.Errorf("adjacent secret in artifact_id = %q, want taskID preserved and ghFixture scrubbed", got)
 	}
@@ -704,5 +709,19 @@ func TestBuildRecordPreservesCanonicalHexTaskIDsWhileScrubbingSecrets(t *testing
 	}
 	if got := sanitizeTaskField(slackSmuggl, maxFieldBytes); strings.Contains(got, "xoxb-1234") {
 		t.Errorf("slack token prefixed to task ID must not split past scrubber: %q", got)
+	}
+	if got := sanitizeTaskField("postgres://u:p."+taskID+"-secretpass@db.example/prod", maxFieldBytes); strings.Contains(got, "secretpass") || strings.Contains(got, "u:p.") {
+		t.Errorf("URL password spanning .task-<hex> leaked: %q", got)
+	}
+	if got := sanitizeTaskField("Bearer ."+taskID+"-supersecrettoken", maxFieldBytes); strings.Contains(got, "supersecrettoken") {
+		t.Errorf("Bearer credential spanning .task-<hex> leaked: %q", got)
+	}
+	const jwtHeaderPayload = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+	if got := sanitizeTaskField(jwtHeaderPayload+"."+taskID, maxFieldBytes); strings.Contains(got, "eyJhbGciOiJIUzI1NiI") {
+		t.Errorf("JWT spanning .task-<hex> leaked: %q", got)
+	}
+	// Existing literal "tid0-" in the input must not be rewritten to "task-".
+	if got := sanitizeTaskField("tid0-keep."+taskID, maxFieldBytes); got != "tid0-keep."+taskID {
+		t.Errorf("mask prefix collision rewrote literal tid0-: got %q", got)
 	}
 }

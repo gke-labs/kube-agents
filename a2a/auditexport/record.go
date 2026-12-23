@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -107,13 +108,15 @@ const (
 	asciiSpace = 0x20
 	asciiDEL   = 0x7f
 
-	// artifactTaskPrefix and taskIDBoundaryDash identify canonical A2A
-	// artifact IDs (`artifact-task-<hex>` / `artifact-task-<hex>-<name>`) and
-	// subject delimiters so sanitizeTaskField preserves real lowercase-hex
-	// task IDs without triggering answerscrub's glued-key `sk-...` pattern.
-	artifactTaskPrefix = "artifact-"
-	taskIDBoundaryDash = '-'
-	taskIDBoundaryDot  = '.'
+	// artifactTaskPrefix, taskIDPrefix, taskIDMaskPrefixFmt, and boundary
+	// bytes identify canonical A2A task IDs (`task-<hex>`, `root.task-<hex>`,
+	// `artifact-task-<hex>`) so sanitizeTaskField can mask `task-` to a
+	// collision-free, non-`sk-` prefix during a single whole-string scrub pass.
+	artifactTaskPrefix  = "artifact-"
+	taskIDPrefix        = "task-"
+	taskIDMaskPrefixFmt = "tid%d-"
+	taskIDBoundaryDash  = '-'
+	taskIDBoundaryDot   = '.'
 )
 
 var (
@@ -467,7 +470,7 @@ func populateAuthority(rec *Record, raw json.RawMessage) {
 			authErrs = append(authErrs, authorityErrInvalidGrants)
 		} else if grantsWire.Capability != nil {
 			capSummary := &CapabilitySummary{
-				Ref:      sanitizeField(grantsWire.Capability.RefID, maxFieldBytes),
+				Ref:      sanitizeTaskField(grantsWire.Capability.RefID, maxFieldBytes),
 				Revision: grantsWire.Capability.Revision,
 			}
 			if capSummary.Ref != "" || capSummary.Revision > 0 {
@@ -551,13 +554,18 @@ func extractReasonToken(msg *lib.Message) string {
 
 // sanitizeTaskField applies sanitizeField while preserving canonical
 // lowercase-hex A2A task IDs (`task-[0-9a-f]{16,64}`) in task-ID-bearing
-// fields (`subject`, `task_id`, `via.task_id`, `artifact_id`). Because
-// `task-` ends in `sk-`, passing a 24+ hex-char task ID straight to
-// answerscrub.ScrubInline trips the glued OpenAI `sk-...` pattern and turns
-// every real task ID into `ta[redacted]`. Only tokens at start-of-string,
-// immediately after `.`, or immediately after exact prefix `artifact-` (and
-// ending at end-of-string, `.`, or `-`) are preserved; every surrounding
-// segment is still scrubbed by answerscrub.ScrubInline.
+// fields (`subject`, `task_id`, `via.task_id`, `artifact_id`,
+// `capability.ref` / `grants.capability.key`). Because `task-` ends in `sk-`,
+// passing a 16+ hex-char task ID straight to answerscrub.ScrubInline trips the
+// glued OpenAI `sk-...` pattern and turns every real task ID into
+// `ta[redacted]`.
+//
+// To avoid splitting multi-part credentials across a `.task-<hex>` token
+// (URL passwords, `Bearer` tokens, 3-segment JWTs), each qualifying match's
+// `task-` prefix is swapped to a collision-free `tid<n>-` prefix of the same
+// `[0-9a-z-]` character class, `answerscrub.ScrubInline` runs ONCE over the
+// whole string, and only placeholder prefixes that survive scrubbing intact
+// are restored back to `task-`.
 func sanitizeTaskField(s string, maxBytes int) string {
 	cleaned := stripControlAndTrim(s)
 	if cleaned == "" {
@@ -567,24 +575,38 @@ func sanitizeTaskField(s string, maxBytes int) string {
 	if len(matches) == 0 {
 		return truncateUTF8(answerscrub.ScrubInline(cleaned), maxBytes)
 	}
-	var b strings.Builder
-	b.Grow(len(cleaned))
+	maskPrefix := unusedTaskMaskPrefix(cleaned)
+	var masked strings.Builder
+	masked.Grow(len(cleaned) + len(matches))
 	pos := 0
+	replaced := false
 	for _, m := range matches {
 		start, end := m[0], m[1]
 		if !isCanonicalTaskIDBoundary(cleaned, start, end) {
 			continue
 		}
-		if start > pos {
-			b.WriteString(answerscrub.ScrubInline(cleaned[pos:start]))
-		}
-		b.WriteString(cleaned[start:end])
+		masked.WriteString(cleaned[pos:start])
+		masked.WriteString(maskPrefix)
+		masked.WriteString(cleaned[start+len(taskIDPrefix) : end])
 		pos = end
+		replaced = true
 	}
-	if pos < len(cleaned) {
-		b.WriteString(answerscrub.ScrubInline(cleaned[pos:]))
+	if !replaced {
+		return truncateUTF8(answerscrub.ScrubInline(cleaned), maxBytes)
 	}
-	return truncateUTF8(b.String(), maxBytes)
+	masked.WriteString(cleaned[pos:])
+	scrubbed := answerscrub.ScrubInline(masked.String())
+	restored := strings.ReplaceAll(scrubbed, maskPrefix, taskIDPrefix)
+	return truncateUTF8(restored, maxBytes)
+}
+
+func unusedTaskMaskPrefix(s string) string {
+	for n := 0; ; n++ {
+		candidate := fmt.Sprintf(taskIDMaskPrefixFmt, n)
+		if !strings.Contains(s, candidate) {
+			return candidate
+		}
+	}
 }
 
 func isCanonicalTaskIDBoundary(s string, start, end int) bool {
