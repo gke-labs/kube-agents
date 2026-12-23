@@ -55,8 +55,10 @@ expected_output: >-
   lists the checks run, one command per bullet on one line, with closed outcome
   tokens (`— found:`, `— no value`, `— refused`, or `— failed`) including the
   regional quota read, states that no pull request was opened without offering
-  to open one, proposes a YAML fix, avoids calling the problem a stockout, and
-  changes nothing on the cluster.
+  to open one, proposes raising the pool's maximum in plain words (without
+  mutating CLI commands or an invented node-pool manifest) or letting the pods
+  fall back to another pool as YAML, avoids calling the problem a stockout,
+  and changes nothing on the cluster.
 infrastructure:
   deployer: noop
 validated: false
