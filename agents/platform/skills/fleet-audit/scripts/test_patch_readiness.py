@@ -5884,6 +5884,42 @@ class MergeClusterSetTest(SplitCase):
             merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(doc))
         self.assert_unjudged(merged, pr.CLUSTER_SET_REASON_PROJECT_NOT_RUN.format(project="beta"))
 
+    def test_a_set_listing_an_empty_complete_project_the_run_doesn_t_name_equals_the_sweep(self):
+        """gamma is in scope with no clusters: the gateway's set lists it
+        complete with none, but its delegate page and so the run's projects
+        leave it out. It has nothing for 3.3 or the hint to judge, as the
+        sweep's fleet passes see no rows for it, so the merge still makes
+        both claims and equals the sweep."""
+        sweep = self.sweep()
+        doc = self.document()
+        doc["projects"].append({"project": "gamma", "at": self.AT, "complete": True, "clusters": []})
+        merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(doc))
+        self.assertEqual(by_target(merged), by_target(sweep))
+        self.assertEqual(undated(merged), undated(sweep))
+        self.assertIn("fleet-spread", {c["check"] for c in by_target(merged)["alpha/us-central1/lag"]["candidates"]})
+        self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
+
+    def test_a_set_listing_an_unrun_project_that_may_hold_clusters_refuses(self):
+        """gamma left out of the run but incomplete, on notCarried, listed
+        with a cluster, or listed empty with an `at` past the clock-skew
+        allowance: it may hold clusters the merge never saw, so no claim."""
+        cases = {
+            "incomplete": {"project": "gamma", "at": self.AT, "complete": False, "clusters": []},
+            "clusters": {"project": "gamma", "at": self.AT, "complete": True, "clusters": [["us-central1", "far"]]},
+            "future": {"project": "gamma", "at": "2999-01-01T00:00:00Z", "complete": True, "clusters": []},
+            "notCarried": None,
+        }
+        for name, entry in cases.items():
+            with self.subTest(case=name):
+                doc = self.document()
+                if entry is None:
+                    doc["notCarried"] = ["gamma"]
+                else:
+                    doc["projects"].append(entry)
+                with redirect_stderr(io.StringIO()):
+                    merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(doc))
+                self.assert_unjudged(merged, pr.CLUSTER_SET_REASON_PROJECT_NOT_RUN.format(project="gamma"))
+
     def test_a_reconciling_laggard_is_left_out_of_the_spread_as_in_the_sweep(self):
         """lag mid-upgrade (RECONCILING): §3's suppression gate drops it from
         the 3.3 computation, so the sweep finds no spread. The merge carries
