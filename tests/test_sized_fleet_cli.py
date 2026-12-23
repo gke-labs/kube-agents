@@ -57,6 +57,29 @@ class TeardownTest(unittest.TestCase):
         self.assertTrue(any("down failed" in f for f in verdict["checks"]["teardown"]["failures"]))
 
 
+class VerdictTransportTest(unittest.TestCase):
+    def run_once(self, transport):
+        out = Path(tempfile.mkdtemp())
+        record = mock.Mock(windows={}, errors=[], fleet_check={})
+        with mock.patch.object(cli.sf, "fleet"), mock.patch.object(cli, "credentials"), \
+                mock.patch.object(cli.kube, "context_name", return_value="ctx"), \
+                mock.patch.object(cli.collect, "Install"), \
+                mock.patch.object(cli.sized_run, "run", return_value=(record, {"green": True, "checks": {}})), \
+                mock.patch.object(cli.sized_records, "cost_record", return_value={}), \
+                mock.patch.object(cli.attribution, "read_stores", return_value={}), \
+                mock.patch.object(cli.operations, "agent_transport", return_value=transport), \
+                mock.patch("builtins.print"):
+            rc, _ = cli.run_once(args(out=str(out), host_location="l", host_cluster="h", namespace="ns",
+                                      soak_minutes=0, churn_minutes=0, eval_cases=None, results_bucket=None))
+        self.assertEqual(rc, 0)
+        return json.loads((out / cli.VERDICT_FILE).read_text())
+
+    def test_the_verdict_records_the_door_the_prompts_took(self):
+        for transport in ("inject", "api"):
+            with self.subTest(transport=transport):
+                self.assertEqual(self.run_once(transport)["transport"], transport)
+
+
 class RunDownTest(unittest.TestCase):
     def test_a_run_that_raises_still_deletes_the_fleet(self):
         with mock.patch.object(cli, "run_once", side_effect=RuntimeError("boom")), \
@@ -303,6 +326,31 @@ class RegistryPrefixTest(unittest.TestCase):
         argv = self._helm_upgrade_argv({cli.REGISTRY_PREFIX_ENV: AR_PREFIX})
         self.assertIn(f"--set-string={cli.IMAGE_REGISTRY_KEY}={AR_PREFIX}", argv)
 
+    def test_the_install_arms_the_inject_door_and_keeps_the_release_s_operator_env(self):
+        """The door the prompts submit to; a values-file list replaces the release's, so its entries ride along."""
+        release = {"operator": {"extraEnv": [{"name": "KEEP", "value": "1"},
+                                             {"name": "A2A_INJECT_BACKEND", "value": "false"}]}}
+        overrides = []
+
+        def run(argv, **kwargs):
+            if argv[0] == "helm":
+                overrides.append(json.loads(Path(argv[argv.index("-f") + 1]).read_text()))
+            return mock.Mock(returncode=0, stderr="", stdout=b"")
+
+        with mock.patch.object(cli.kube, "gcloud"), mock.patch.object(cli.kube, "run", return_value=json.dumps(release)), \
+                mock.patch.object(cli, "check_host"), mock.patch.object(cli, "host_lease"), \
+                mock.patch.object(cli.subprocess, "run", side_effect=run):
+            self.assertEqual(cli.cmd_install(args(sha="abc", host_cluster="h", host_location="z", namespace="ns")), 0)
+        (values,) = overrides
+        self.assertEqual(values["operator"]["extraEnv"],
+                         [{"name": "KEEP", "value": "1"}, {"name": "A2A_INJECT_BACKEND", "value": "true"}])
+        self.assertIn("deployment", values["platformAgent"])
+
+    def test_the_inject_switch_is_the_one_the_eval_deploy_arms(self):
+        deploy = (REPO / "hack" / "ci-deploy.sh").read_text()
+        self.assertIn(f'readonly A2A_INJECT_BACKEND_ENV_VAR="{cli.INJECT_BACKEND_ENV}"', deploy)
+        self.assertIn(f'readonly A2A_INJECT_BACKEND_ON="{cli.INJECT_BACKEND_ON}"', deploy)
+
     def test_the_default_resets_a_registry_the_release_kept(self):
         """--reset-then-reuse-values keeps the release's values, another run's registry among them."""
         argv = self._helm_upgrade_argv({cli.REGISTRY_PREFIX_ENV: ""})
@@ -323,7 +371,8 @@ class EvalCaseIsolationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cases = Path(tmp) / "cases.txt"
             cases.write_text("./tasks/a/task.yaml\n./tasks/b/task.yaml\n")
-            with mock.patch.object(cli.operations, "Relay", return_value=relay), \
+            with mock.patch.dict(cli.os.environ, {"SCALE_AGENT_TRANSPORT": "api"}), \
+                    mock.patch.object(cli.operations, "Relay", return_value=relay), \
                     mock.patch.object(cli.operations, "agent_env", return_value={}), \
                     mock.patch.object(cli, "run_case", side_effect=run_case):
                 summary = cli.run_evals(args(eval_cases=str(cases), namespace="ns", host_cluster="h"), "ctx",
@@ -333,6 +382,98 @@ class EvalCaseIsolationTest(unittest.TestCase):
         self.assertFalse(summary["a"]["passed"])
         self.assertTrue(summary["b"]["passed"])
         relay.stop.assert_called_once()
+
+
+class EvalTransportTest(unittest.TestCase):
+    def _run(self, environ):
+        envs, made = [], []
+
+        def run_case(case, name, env, evals):
+            envs.append(env)
+            return {"passed": True}
+
+        def agent_env(context, namespace, port, transport):
+            return {"AGENT_TRANSPORT": transport, "PORT_GIVEN": str(port)}
+
+        relay = mock.Mock(port=4321)
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = Path(tmp) / "cases.txt"
+            cases.write_text("./tasks/a/task.yaml\n")
+            with mock.patch.dict(cli.os.environ, environ), \
+                    mock.patch.object(cli.operations, "Relay", side_effect=lambda *a: made.append(a) or relay), \
+                    mock.patch.object(cli.operations, "agent_env", side_effect=agent_env), \
+                    mock.patch.object(cli, "run_case", side_effect=run_case):
+                cli.run_evals(args(eval_cases=str(cases), namespace="ns", host_cluster="h", project="p"), "ctx", Path(tmp))
+        return envs[0], made, relay
+
+    def test_the_cases_take_the_inject_door_by_default_without_the_relay(self):
+        with mock.patch.dict(cli.os.environ, {}, clear=False):
+            cli.os.environ.pop("SCALE_AGENT_TRANSPORT", None)
+            env, made, _ = self._run({})
+        self.assertEqual(env["AGENT_TRANSPORT"], "inject")
+        self.assertEqual(made, [])
+        # The harness's own port-forward, on a port of its own.
+        self.assertTrue(env["AGENT_INJECT_LOCAL_PORT"].isdigit())
+
+    def test_the_comparison_night_takes_the_api_door_through_the_relay(self):
+        env, made, relay = self._run({"SCALE_AGENT_TRANSPORT": "api"})
+        self.assertEqual((env["AGENT_TRANSPORT"], env["PORT_GIVEN"]), ("api", "4321"))
+        self.assertNotIn("AGENT_INJECT_LOCAL_PORT", env)
+        self.assertEqual(len(made), 1)
+        relay.start.assert_called_once()
+        relay.stop.assert_called_once()
+
+    def test_a_transport_that_is_neither_door_is_refused_before_the_host_is_touched(self):
+        with mock.patch.dict(cli.os.environ, {"SCALE_AGENT_TRANSPORT": "slack"}), \
+                mock.patch.object(cli.kube, "gcloud") as gcloud:
+            with self.assertRaises(ValueError):
+                cli.cmd_run(args(host_cluster="h", host_location="z", namespace="ns", down=False))
+        gcloud.assert_not_called()
+
+    def test_a_run_with_eval_cases_stops_before_the_lease_without_the_inject_token(self):
+        reads = []
+        with mock.patch.dict(cli.os.environ, {"SCALE_AGENT_TRANSPORT": "inject"}), \
+                mock.patch.object(cli.kube, "gcloud"), mock.patch.object(cli, "check_host"), \
+                mock.patch.object(cli.operations.kube, "kubectl", side_effect=lambda *a, **k: reads.append(a) or ""), \
+                mock.patch.object(cli, "host_lease") as lease:
+            with self.assertRaisesRegex(cli.kube.CommandError, "A2A_INJECT_BACKEND=true"):
+                cli.cmd_run(args(host_cluster="h", host_location="z", namespace="ns", down=False,
+                                 eval_cases="cases.txt"))
+        self.assertEqual(len(reads), 1)
+        lease.assert_not_called()
+
+    def test_a_run_without_eval_cases_does_not_read_the_token(self):
+        with mock.patch.dict(cli.os.environ, {"SCALE_AGENT_TRANSPORT": "inject"}), \
+                mock.patch.object(cli.kube, "gcloud"), mock.patch.object(cli, "check_host"), \
+                mock.patch.object(cli.operations, "preflight_transport") as preflight, \
+                mock.patch.object(cli, "host_lease"), mock.patch.object(cli, "run_once", return_value=(0, None)), \
+                mock.patch.object(cli, "interruptible"), mock.patch.object(cli, "shielded"):
+            self.assertEqual(cli.cmd_run(args(host_cluster="h", host_location="z", namespace="ns", down=False,
+                                              eval_cases=None)), 0)
+        preflight.assert_not_called()
+
+
+class NightlyTransportTest(unittest.TestCase):
+    """hack/ci-scale-nightly.sh: inject by default, api on the comparison night, nothing else."""
+
+    SCRIPT = REPO / "hack" / "ci-scale-nightly.sh"
+
+    def test_the_script_defaults_to_inject_and_exports_the_choice(self):
+        text = self.SCRIPT.read_text()
+        self.assertIn('AGENT_TRANSPORT_DEFAULT="inject"', text)
+        self.assertIn('AGENT_TRANSPORT_LEGACY="api"', text)
+        self.assertIn('export SCALE_AGENT_TRANSPORT="${SCALE_AGENT_TRANSPORT:-$AGENT_TRANSPORT_DEFAULT}"', text)
+        self.assertEqual((cli.operations.INJECT_TRANSPORT, cli.operations.API_TRANSPORT,
+                          cli.operations.TRANSPORT_SELECT_ENV), ("inject", "api", "SCALE_AGENT_TRANSPORT"))
+
+    def test_another_transport_is_a_setup_failure_before_any_tool_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = cli.subprocess.run(
+                ["bash", str(self.SCRIPT)], capture_output=True, text=True, timeout=30, check=False,
+                env={"PATH": cli.os.environ["PATH"], "HOME": tmp, "SCALE_PROJECT_ID": "p",
+                     "SCALE_AGENT_TRANSPORT": "slack", "ARTIFACTS": tmp})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("SCALE_AGENT_TRANSPORT=slack", result.stderr)
 
 
 class TestBedValuesTest(unittest.TestCase):

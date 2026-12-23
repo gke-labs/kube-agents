@@ -1,7 +1,7 @@
 # Cluster-wide ValidatingAdmissionPolicies that backstop agent RBAC at apply
 # time: read verbs only, no Secrets, and no cluster-scoped binding to a
 # namespace-tier agent ServiceAccount. Read the header of
-# templates/agent-rbac-admission-policy.yaml before relying on them — notably,
+# k8s-operator/config/admission/agent-rbac-policy.yaml before relying on them — notably,
 # they cannot check the rules of a *referenced* Role, and the content policy is
 # evadable by a manifest that carries neither the `kube-agents/tier` label nor
 # the `*-agent` naming convention.
@@ -55,7 +55,7 @@
 # operator's record of that list.
 #
 # What the policies do and do not enforce is in the header of
-# templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
+# k8s-operator/config/admission/agent-rbac-policy.yaml. Read it before relying on them:
 # on a default install with no GitOps overlay, the content policy matches
 # nothing the operator creates.
 admissionPolicy:
@@ -71,7 +71,7 @@ admissionPolicy:
   # named principal (the impersonate verb, a token of a named ServiceAccount)
   # writes under that name. A delete is not held, but a delete with foreground
   # or orphan propagation finishes only when a named principal removes the
-  # finalizer. templates/teambinding-admission-policy.yaml has the details.
+  # finalizer. k8s-operator/config/admission/teambinding-policy.yaml has the details.
   teamBindingPrincipals: []
 
 # The TeamBindings of the install: the chart renders one TeamBinding for each
@@ -198,8 +198,9 @@ operator:
   # A2A bus images from global.thirdPartyImageRegistry) and the image values
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
-  # appended afterwards and therefore still wins. The one exception is
-  # HELPERS_PROFILE_IMAGE_REPOSITORIES: an entry of that name fails the render.
+  # appended afterwards and therefore still wins. The exceptions are
+  # KUBE_AGENTS_PROFILE_PINS and the HELPERS_PROFILE_IMAGE_REPOSITORIES it
+  # replaced: an entry of either name fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator
@@ -311,7 +312,9 @@ operator:
   # gateway; an A2A_SLACK_TEST_USERS entry in extraEnv wins.
   slackTestUsers: []
   # How many delegate requests one AgentProfile task may make, each minted or
-  # refused using one up (the A2A gateway's delegation.rounds rule). 1, the
+  # refused using one up (the A2A gateway's delegation.rounds rule), except a
+  # scheduled script run, which gets the rounds its scope sweep needs
+  # (A2A_SCRIPT_DELEGATION_ROUNDS_MAX on the gateway, 16 by default). 1, the
   # only value supported for now (lifting it is a later change): the schema
   # and the render refuse anything else. Rendered onto the gateway as
   # A2A_DELEGATION_ROUNDS_MAX by the controller manager, which renders 1 for
@@ -1769,8 +1772,8 @@ platformAgent:
       # harness.experimental.shellSandbox.runtimeClassName, which defaults to
       # "gvisor"), while the gateway pod holds SQLite databases whose WAL mode
       # gVisor corrupts on the gofer mount. Set "gvisor" here only if you also
-      # want to isolate the gateway pod itself (which pins Hermes' SQLite
-      # databases to DELETE journal mode; the session KV store stays in WAL).
+      # want to isolate the gateway pod itself (which pins most of its SQLite
+      # databases to DELETE journal mode; the CRD reference lists which).
       runtimeClassName: ""
       # Pod placement forwarded to spec.deployment.availability on the
       # PlatformAgent CR when non-empty. The operator applies these three
@@ -2488,8 +2491,8 @@ platformAgent:
     #
     # forges:
     #   - name: github            # what repositories[].forge refers to
-    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud) or
-    #                             # bitbucket-datacenter; required when host is not github.com
+    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud),
+    #                             # bitbucket-datacenter or azure-devops; required when host is not github.com
     #     host: ""                # empty is the provider's default (github.com), or a GitHub Enterprise
     #                             # Server hostname; required for gitea, which has none
     #     scheme: https           # https (default); http only for gitea on an
@@ -2525,6 +2528,11 @@ platformAgent:
     #       name: bitbucket-dc-token
     #     caBundleRef:            # optional: the private CA that signed the instance's certificate
     #       name: bitbucket-dc-ca
+    #   - name: azure-devops
+    #     provider: azure-devops  # Azure DevOps Services (dev.azure.com); Server is not usable until PAT Basic auth is added
+    #     namespace: my-org/my-project # organization or organization/project
+    #     credentialsRef:         # required: a Secret with a Microsoft Entra bearer token under `token`
+    #       name: azure-devops-token
     forges: []
     # repositories:
     #   - forge: github
@@ -3051,8 +3059,10 @@ profiles:
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
   # operator runs the compliance-audit-canary, obtainability-audit-canary,
-  # ai-security-audit-canary, fleet-consistency-drift-canary and
-  # upgrade-retrospective-canary built-ins (shadow runs) on it.
+  # ai-security-audit-canary, fleet-consistency-drift-canary,
+  # upgrade-retrospective-canary and security-patch-orchestrator-canary
+  # built-ins (shadow runs) on it. It also renders
+  # onboarding-canary, which doesn't run yet: its first-boot run-now ships off.
   fleetAudit:
     enabled: false
     description: >-
@@ -3149,7 +3159,8 @@ profiles:
   # helpers, for helper scripts that read one target cluster: meant for a
   # helper that reads every cluster in scope, as one task per cluster, each
   # confined to the cluster it names (project, cluster and location, all
-  # required). Nothing sends it those tasks yet.
+  # required). An optional start_namespace lets a split read of one cluster
+  # name the namespace it starts from. Nothing sends it those tasks yet.
   # Its tiers are read and unattended and it is always scriptsOnly, none a
   # value: the gateway refuses a prompt task on it, and no chat session sees
   # it as a delegate target. Unattended is what lets a scheduled run hand it

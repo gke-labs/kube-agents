@@ -1322,7 +1322,8 @@ SESSION_KV_URL = "http://127.0.0.1:8699"
 
 #: The source the notifier names its ``incidents`` rows with (POST
 #: /v1/incidents ``source``). An ``apply`` acts only on rows whose source is on
-#: session_kv_server.INCIDENT_APPLY_SOURCES, and this is the one on it today.
+#: session_kv_server.INCIDENT_APPLY_SOURCES, and this is the one on it today
+#: (the A2A gateway's triage source is stored but not on it yet).
 INCIDENT_SOURCE = "kanban-triage"
 
 #: Matches the two other callers of this server. The notifier polls every five

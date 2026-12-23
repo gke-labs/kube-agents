@@ -124,11 +124,11 @@ const (
 	// refetched. Entra rotates its keys on a cadence of weeks and keeps the
 	// old ones in the set for the overlap, so a day is well inside it.
 	a2aEntraKeysTTL = 24 * time.Hour
-	// a2aEntraKeysMinRefresh is the least time between two fetches made
-	// because a token named a key the set does not hold. A real rotation
-	// needs one such fetch; anyone who can reach the door can present
-	// tokens naming invented keys, and this is what keeps that from
-	// becoming a stream of fetches.
+	// a2aEntraKeysMinRefresh is the least time between two fetches — when a
+	// token names a key the set does not hold, or when retrying a failed
+	// refresh of an expired set. A real rotation needs one such fetch;
+	// anyone who can reach the door can present tokens naming invented
+	// keys, and this is what keeps that from becoming a stream of fetches.
 	a2aEntraKeysMinRefresh = time.Minute
 
 	// a2aMaxObjectIDRunes bounds the verified object id: with the prefix it
@@ -164,9 +164,12 @@ type entraTokenVerifier struct {
 	// rather than starting another.
 	keysMu sync.Mutex
 	keys   map[string]*rsa.PublicKey
-	// fetched is when the last fetch started, successful or not; it is
-	// what a2aEntraKeysTTL and a2aEntraKeysMinRefresh are measured from.
-	fetched time.Time
+	// fetched is when the key set was last read successfully; a2aEntraKeysTTL
+	// is measured from it. attempted is when a fetch last started, successful
+	// or not; a2aEntraKeysMinRefresh is measured from it, so a failed fetch is
+	// tried again after a minute rather than after a day.
+	fetched   time.Time
+	attempted time.Time
 	// fetchErr is the last fetch's failure, kept so a token naming an
 	// unknown key can say whether the set is current or unreachable.
 	fetchErr error
@@ -407,8 +410,7 @@ func entraObjectIDWellFormed(oid string) error {
 func (v *entraTokenVerifier) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	v.keysMu.Lock()
 	now := v.now()
-	age := now.Sub(v.fetched)
-	if key, ok := v.keys[kid]; ok && age < a2aEntraKeysTTL {
+	if key, ok := v.keys[kid]; ok && !v.fetched.IsZero() && now.Sub(v.fetched) < a2aEntraKeysTTL {
 		v.keysMu.Unlock()
 		return key, nil
 	}
@@ -424,10 +426,10 @@ func (v *entraTokenVerifier) key(ctx context.Context, kid string) (*rsa.PublicKe
 		}
 		v.keysMu.Lock()
 		fresh = true
-	case age >= a2aEntraKeysMinRefresh:
+	case v.attempted.IsZero() || now.Sub(v.attempted) >= a2aEntraKeysMinRefresh:
 		done := make(chan struct{})
 		v.pending = done
-		v.fetched = now
+		v.attempted = now
 		v.keysMu.Unlock()
 		// Not on the requester's context: others may be waiting on this
 		// fetch, and a client that leaves must not fail theirs or leave
@@ -439,6 +441,7 @@ func (v *entraTokenVerifier) key(ctx context.Context, kid string) (*rsa.PublicKe
 		v.fetchErr = err
 		if err == nil {
 			v.keys = keys
+			v.fetched = v.now()
 		}
 		v.pending = nil
 		close(done)

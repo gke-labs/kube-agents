@@ -30,6 +30,8 @@ _EVAL = _ROOT / "hack" / "eval"
 _CI_EVAL = _ROOT / "hack" / "ci-eval-pr.sh"
 _CI_DEPLOY = _ROOT / "hack" / "ci-deploy.sh"
 _BUILTINS = _ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go"
+# The onboarding row's own file: its name is defined there, not in the table's.
+_ONBOARDING_BUILTIN = _ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_onboarding.go"
 _LANE = _EVAL / "fleet-audit-lane-cases.txt"
 _PRESUBMIT = _EVAL / "presubmit-cases.txt"
 _NIGHTLY = _EVAL / "nightly-cases.txt"
@@ -307,8 +309,10 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
                         m.group(2) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=(\S+)", "\n".join(helm_sets))
                         if f"platformAgent.schedules.overrides[{m.group(1)}].suspend=true" in helm_sets
                     }
-                    canaries = set(re.findall(r'CanaryName\s+=\s+"([a-z-]+)"\s*\+\s*builtinCanarySuffix', _BUILTINS.read_text()))
+                    canaries = set(re.findall(r'CanaryName\s+=\s+"([a-z-]+)"\s*\+\s*builtinCanarySuffix',
+                                              _BUILTINS.read_text() + _ONBOARDING_BUILTIN.read_text()))
                     self.assertTrue(canaries)
+                    self.assertIn("onboarding", canaries)
                     self.assertEqual({c + "-canary" for c in canaries} - suspended, set())
                 else:
                     self.assertFalse([a for a in env_args if "A2A_AGENT_SCHEDULES" in a])

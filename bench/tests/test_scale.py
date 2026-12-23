@@ -16,7 +16,7 @@ import pytest
 
 from kube_agents_bench.scale import collect, fixtures, kube, operations, records, runner
 from kube_agents_bench.scale.collect import Snapshot
-from kube_agents_bench.scale.config import load_plan
+from kube_agents_bench.scale.config import Operation, load_plan
 
 REPO_BENCH = Path(__file__).resolve().parents[1]
 PHASE1 = REPO_BENCH / "scale" / "phase1.yaml"
@@ -258,14 +258,96 @@ def test_a_rate_limited_failure_is_a_429_not_a_failed_prompt():
     assert outcome.response_seconds == []
 
 
-def test_agent_env_clears_the_inject_door(monkeypatch):
-    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: "dG9rZW4=")
-    env = operations.agent_env("ctx", "ns", 12345)
+def test_agent_env_on_the_api_door_clears_the_inject_door(monkeypatch):
+    reads = []
+    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "dG9rZW4=")
+    env = operations.agent_env("ctx", "ns", 12345, operations.API_TRANSPORT)
     assert env["AGENT_TRANSPORT"] == "api" and env["AGENT_INJECT_TOKEN"] == ""
+    assert env["PLATFORM_AGENT_TOKEN"] == "token"
+    assert reads[0][3] == operations.AGENT_TOKEN_SOURCE_NAME
     # The relay on 12345 is the caller's own listener, which the harness rides
     # only when AGENT_URL names it; on AGENT_LOCAL_PORT it would be refused.
     assert env["AGENT_URL"] == "http://127.0.0.1:12345"
     assert "AGENT_LOCAL_PORT" not in env
+
+
+def test_agent_env_defaults_to_the_inject_door_and_clears_the_api_door(monkeypatch):
+    reads = []
+    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "dG9rZW4=")
+    env = operations.agent_env("ctx", "ns")
+    assert env["AGENT_TRANSPORT"] == "inject" and env["AGENT_INJECT_TOKEN"] == "token"
+    # The harness's own port-forward to the gateway: no caller listener, no API door key.
+    assert env["AGENT_INJECT_URL"] == env["AGENT_INJECT_SERVICE"] == ""
+    assert env["AGENT_URL"] == env["PLATFORM_AGENT_TOKEN"] == ""
+    assert env["AGENT_CLUSTER_CONTEXT"] == "ctx" and env["AGENT_NAMESPACE"] == "ns"
+    [read] = reads
+    assert read[:6] == ("ctx", "get", "secret", "platform-agent-a2a-inject", "-n", "ns")
+    assert "jsonpath={.data.token}" in read
+
+
+@pytest.mark.parametrize("stored", ["", "IA=="])
+def test_agent_env_refuses_an_install_without_the_inject_door(monkeypatch, stored):
+    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: stored)
+    with pytest.raises(kube.CommandError) as raised:
+        operations.agent_env("ctx", "ns")
+    message = str(raised.value)
+    assert "A2A_INJECT_BACKEND=true" in message and "SCALE_AGENT_TRANSPORT=api" in message
+
+
+def test_the_inject_token_names_are_the_harness_s(monkeypatch):
+    from kube_agents_bench import harness
+    assert operations.INJECT_TOKEN_SOURCE_NAME == harness._DEFAULT_AGENT_SERVICE_NAME + harness._INJECT_TOKEN_SECRET_SUFFIX
+    assert operations.INJECT_TOKEN_FIELD == harness._INJECT_TOKEN_SECRET_KEY
+    assert (operations.INJECT_TRANSPORT, operations.API_TRANSPORT) == (harness.TRANSPORT_INJECT, harness.TRANSPORT_API)
+    assert operations.INJECT_PORT_ENV in {name for name, _, _ in harness._TOKEN_PORTS}
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, "inject"), ("", "inject"), ("inject", "inject"), ("api", "api")])
+def test_the_transport_is_inject_unless_api_is_named(value, expected):
+    environ = {} if value is None else {operations.TRANSPORT_SELECT_ENV: value}
+    assert operations.agent_transport(environ) == expected
+
+
+def test_a_transport_that_is_neither_door_is_refused():
+    with pytest.raises(ValueError, match="SCALE_AGENT_TRANSPORT"):
+        operations.agent_transport({operations.TRANSPORT_SELECT_ENV: "slack"})
+
+
+def test_each_inject_prompt_process_gets_a_port_of_its_own(monkeypatch):
+    # Back-to-back probes can return a port twice; the repeat is skipped, not handed out again.
+    ports = iter([40001, 40001, 40002, 40001, 40003])
+    monkeypatch.setattr(operations, "free_port", lambda: next(ports))
+    env = {"AGENT_TRANSPORT": "inject", "AGENT_INJECT_TOKEN": "t"}
+    workers = operations.worker_envs(env, 3)
+    assert [worker["AGENT_INJECT_LOCAL_PORT"] for worker in workers] == ["40001", "40002", "40003"]
+    assert "AGENT_INJECT_LOCAL_PORT" not in env
+    api = {"AGENT_TRANSPORT": "api", "AGENT_URL": "http://127.0.0.1:1"}
+    assert all(worker is api for worker in operations.worker_envs(api, 2))
+
+
+def test_too_few_distinct_ports_is_an_error_not_a_shared_port(monkeypatch):
+    monkeypatch.setattr(operations, "free_port", lambda: 40001)
+    with pytest.raises(kube.CommandError, match="distinct free local ports"):
+        operations.worker_envs({"AGENT_TRANSPORT": "inject"}, 2)
+
+
+def test_the_preflight_reads_the_inject_token_once_and_skips_the_api_door(monkeypatch):
+    reads = []
+    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "")
+    with pytest.raises(kube.CommandError, match="A2A_INJECT_BACKEND=true"):
+        operations.preflight_transport("ctx", "ns", "inject")
+    assert len(reads) == 1
+    operations.preflight_transport("ctx", "ns", "api")
+    assert len(reads) == 1
+
+
+def test_an_inject_record_keeps_its_own_key_and_an_api_one_the_old_key():
+    old = records.record_key("e" * 40, "next", "base", 0, "fan_out", 1)
+    assert records.record_key("e" * 40, "next", "base", 0, "fan_out", 1, "api") == old
+    assert records.record_key("e" * 40, "next", "base", 0, "fan_out", 1, "inject") == old + "|inject"
+    stored = records.Record.from_dict({"commit": "e" * 40, "mode": "next", "phase": "p", "factor": "base",
+                                       "level": 0, "operation": "fan_out", "run": 1, "started": "s", "ended": "e"})
+    assert stored.transport == "" and stored.key == old
 
 
 def test_triage_lost_counts_every_marker():
@@ -297,7 +379,8 @@ def test_pending_keys_follow_the_install_build(monkeypatch, tmp_path):
     path = tmp_path / "data.json"
     records.merge(path, [records.Record(
         commit="eeb8a95ceb0a9efd66434161f87820b35b65360c", mode="next", phase="phase1", factor="base",
-        level=0, operation="fan_out", run=1, started="2026-10-23T00:00:00Z", ended="2026-10-23T00:10:00Z")])
+        level=0, operation="fan_out", run=1, started="2026-10-23T00:00:00Z", ended="2026-10-23T00:10:00Z",
+        transport="inject")])
     run = runner.Runner(plan, path)
 
     class Install:
@@ -312,6 +395,10 @@ def test_pending_keys_follow_the_install_build(monkeypatch, tmp_path):
     monkeypatch.setattr(runner.operations, "wait_gateway_ready", lambda *a, **k: None)
     specs = [s for s in plan.matrix() if s.factor == "base" and s.operation.name == "fan_out"]
     assert [s.run for s in run.pending(specs)] == [2, 3]
+    # The same build on the other door is a measurement of its own (#10235).
+    run._transport = "api"
+    assert [s.run for s in run.pending(specs)] == [1, 2, 3]
+    run._transport = "inject"
     run.install.image = lambda: "ghcr.io/x/platform-agent:fffffffffffffffffffffffffffffffffffffff0"
     assert [s.run for s in run.pending(specs)] == [1, 2, 3]
 
@@ -375,6 +462,85 @@ def test_an_answer_without_a_model_call_is_a_failed_prompt():
                                      "errors": [], "preview": "I ran this audit a minute ago"})
     assert outcome.failed_prompts == 1 and outcome.response_seconds == []
     assert "no model call" in outcome.errors[0] and outcome.previews == ["I ran this audit a minute ago"]
+
+
+def test_an_answer_whose_only_usage_is_the_partial_flag_is_a_failed_prompt():
+    # usage_partial is a bool; True is not a token count, so no model call stands behind the answer.
+    outcome = operations.OperationResult()
+    operations.fold_answer(outcome, {"seconds": 9.0, "output_chars": 300, "errors": [], "preview": "done",
+                                     "tokens": {"input": None, "output": None, "total": None,
+                                                "usage_partial": True}})
+    assert outcome.failed_prompts == 1 and outcome.response_seconds == []
+    assert "no model call" in outcome.errors[0]
+
+
+def test_an_answer_with_a_reported_count_beside_the_partial_flag_is_a_success():
+    outcome = operations.OperationResult()
+    operations.fold_answer(outcome, {"seconds": 9.0, "output_chars": 300, "errors": [], "preview": "done",
+                                     "tokens": {"input": 1200, "output": None, "total": None,
+                                                "usage_partial": True}})
+    assert outcome.failed_prompts == 0 and outcome.response_seconds == [9.0]
+
+
+def _alive(pid: int) -> bool:
+    """Whether ``pid`` runs; a zombie waiting on its reaper has stopped."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state != "Z"
+
+
+def _forwards_left(pid_dir: Path, settle_seconds: float = 10.0) -> list[int]:
+    """The stub forwards still running once ``settle_seconds`` have passed for the last to stop."""
+    pids = [int(p.name) for p in pid_dir.iterdir()]
+    deadline = time.monotonic() + settle_seconds
+    while any(_alive(pid) for pid in pids) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return [pid for pid in pids if _alive(pid)]
+
+
+def _stub_env(tmp_path: Path) -> dict[str, str]:
+    import scale_prompt_stub
+
+    pid_dir = tmp_path / "forwards"
+    pid_dir.mkdir()
+    return {scale_prompt_stub.PID_DIR_ENV: str(pid_dir)}
+
+
+def test_each_prompt_stops_its_port_forwards_when_it_ends(tmp_path):
+    import scale_prompt_stub
+
+    env = _stub_env(tmp_path)
+    op = Operation(name="ask", kind="prompt", factors=(), prompt="q {first_cluster}", timeout_seconds=60)
+    try:
+        outcome = operations.run_prompts(op, env, 2, "c1", ask=scale_prompt_stub.forward_then_answer)
+        assert outcome.failed_prompts == 0 and len(outcome.response_seconds) == 2
+        assert len(list((tmp_path / "forwards").iterdir())) == 2
+        assert _forwards_left(tmp_path / "forwards") == []
+    finally:
+        for pid in [int(p.name) for p in (tmp_path / "forwards").iterdir()]:
+            if _alive(pid):
+                os.kill(pid, 9)
+
+
+def test_a_prompt_hung_past_the_deadline_is_terminated_and_its_forwards_stopped(tmp_path, monkeypatch):
+    import scale_prompt_stub
+
+    monkeypatch.setattr(operations, "PROMPT_WIND_DOWN_SECONDS", 0.5)
+    env = _stub_env(tmp_path)
+    op = Operation(name="ask", kind="prompt", factors=(), prompt="q", timeout_seconds=5)
+    started = time.monotonic()
+    try:
+        outcome = operations.run_prompts(op, env, 1, "c1", ask=scale_prompt_stub.forward_then_hang)
+        assert time.monotonic() - started < scale_prompt_stub.HANG_SECONDS / 10
+        assert outcome.failed_prompts == 1 and "no answer within 5s" in outcome.errors[0]
+        assert len(list((tmp_path / "forwards").iterdir())) == 1
+        assert _forwards_left(tmp_path / "forwards") == []
+    finally:
+        for pid in [int(p.name) for p in (tmp_path / "forwards").iterdir()]:
+            if _alive(pid):
+                os.kill(pid, 9)
 
 
 def test_counters_follow_a_pod_recreated_under_its_old_name():
@@ -803,7 +969,7 @@ def test_a_stored_combined_run_of_another_point_is_pending(monkeypatch, tmp_path
     commit = "eeb8a95ceb0a9efd66434161f87820b35b65360c"
     records.merge(path, [records.Record(
         commit=commit, mode="next", phase="phase2", factor="combined", level=1, operation="fan_out", run=run_number,
-        started="2026-10-27T00:00:00Z", ended="2026-10-27T00:10:00Z",
+        started="2026-10-27T00:00:00Z", ended="2026-10-27T00:10:00Z", transport="inject",
         values={**plan.base, "clusters": 8.0, "objects": objects}) for run_number, objects in ((1, 4000.0), (2, 999.0))])
     run = runner.Runner(plan, path)
     run.install = type("Install", (), {"image": lambda self: f"x:{commit}", "mode": lambda self: "next",
@@ -819,7 +985,7 @@ def test_a_combined_point_that_would_replace_another_plan_s_record_is_refused(mo
     commit = "eeb8a95ceb0a9efd66434161f87820b35b65360c"
     records.merge(path, [records.Record(
         commit=commit, mode="next", phase="phase4", factor="combined", level=1, operation="fan_out", run=1,
-        started="2026-10-27T00:00:00Z", ended="2026-10-27T00:10:00Z",
+        started="2026-10-27T00:00:00Z", ended="2026-10-27T00:10:00Z", transport="inject",
         values={**plan.base, "clusters": 40.0, "objects": 100.0})])
     run = runner.Runner(plan, path)
     run.install = type("Install", (), {"image": lambda self: f"x:{commit}", "mode": lambda self: "next",
@@ -978,9 +1144,70 @@ def test_a_level_that_cannot_be_applied_stops_the_run(monkeypatch, tmp_path):
     monkeypatch.setattr(run, "pending", lambda specs: specs)
     monkeypatch.setattr(runner.operations.Relay, "start", lambda self: None)
     monkeypatch.setattr(runner.operations.Relay, "stop", lambda self: None)
+    monkeypatch.setattr(runner.operations, "preflight_transport", lambda *a: None)
     assert run.run([s for s in plan.matrix() if s.factor == "clusters"], force=False) is False
     # The 8-cluster level, which would delete the clusters the 16-cluster level holds, never starts.
     assert applied == [16]
+
+
+@pytest.mark.parametrize(("transport", "relayed"), [(None, False), ("api", True)])
+def test_the_relay_runs_only_for_the_api_door(monkeypatch, tmp_path, transport, relayed):
+    if transport:
+        monkeypatch.setenv("SCALE_AGENT_TRANSPORT", transport)
+    else:
+        monkeypatch.delenv("SCALE_AGENT_TRANSPORT", raising=False)
+    plan = load_plan(PHASE3, environ=ENV)
+    run = runner.Runner(plan, tmp_path / "data.json")
+    assert run.transport == (transport or "inject")
+    seen = []
+
+    class FakeRelay:
+        port = 4321
+
+        def __init__(self, context, namespace):
+            seen.append("made")
+
+        def start(self):
+            seen.append("start")
+
+        def stop(self):
+            seen.append("stop")
+    monkeypatch.setattr(runner.operations, "Relay", FakeRelay)
+    monkeypatch.setattr(runner.operations, "preflight_transport", lambda *a: None)
+    monkeypatch.setattr(run, "apply_level", lambda factor, level: (_ for _ in ()).throw(kube.CommandError("stop")))
+    monkeypatch.setattr(run, "backfill_peaks", lambda *a, **k: None)
+    monkeypatch.setattr(run, "pending", lambda specs: specs)
+    run.run([s for s in plan.matrix() if s.factor == "clusters"], force=False)
+    assert seen == (["made", "start", "stop"] if relayed else [])
+
+
+def test_a_bad_transport_stops_a_run_but_not_a_teardown_or_reclassify(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCALE_AGENT_TRANSPORT", "console")
+    plan = load_plan(PHASE3, environ=ENV)
+    run = runner.Runner(plan, tmp_path / "data.json")
+    assert run.reclassify() == 0
+    applied = []
+    monkeypatch.setattr(run, "apply_level", lambda factor, level: applied.append(level))
+    monkeypatch.setattr(run, "backfill_peaks", lambda *a, **k: None)
+    monkeypatch.setattr(run, "pending", lambda specs: specs)
+    with pytest.raises(ValueError, match="SCALE_AGENT_TRANSPORT"):
+        run.run(plan.matrix(), force=False)
+    assert applied == []
+
+
+def test_a_run_without_the_inject_token_stops_before_any_level(monkeypatch, tmp_path):
+    monkeypatch.delenv("SCALE_AGENT_TRANSPORT", raising=False)
+    plan = load_plan(PHASE3, environ=ENV)
+    run = runner.Runner(plan, tmp_path / "data.json")
+    reads, applied = [], []
+    monkeypatch.setattr(runner.operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "")
+    monkeypatch.setattr(run, "apply_level", lambda factor, level: applied.append(level))
+    monkeypatch.setattr(run, "backfill_peaks", lambda *a, **k: None)
+    monkeypatch.setattr(run, "pending", lambda specs: specs)
+    assert any(spec.operation.kind == "prompt" for spec in plan.matrix())
+    with pytest.raises(kube.CommandError, match="A2A_INJECT_BACKEND=true"):
+        run.run(plan.matrix(), force=False)
+    assert len(reads) == 1 and applied == []
 
 
 def test_remonitor_replaces_only_the_monitoring_metrics(monkeypatch, tmp_path):
@@ -1343,7 +1570,8 @@ def test_a_run_another_phase_recorded_is_skipped_with_a_warning(monkeypatch, tmp
     spec = next(s for s in plan.matrix() if s.operation.kind == "prompt" and s.factor == "clusters")
     records.merge(tmp_path / "data.json", [records.Record(
         commit="e" * 40, mode="next", phase="phase3", factor=spec.factor, level=spec.level,
-        operation=spec.operation.name, run=spec.run, started="2026-10-27T00:00:00Z", ended="2026-10-27T00:05:00Z")])
+        operation=spec.operation.name, run=spec.run, started="2026-10-27T00:00:00Z", ended="2026-10-27T00:05:00Z",
+        transport="inject")])
     monkeypatch.setattr(runner.operations, "wait_gateway_ready", lambda *a: None)
     run.install = type("Install", (), {"context": "ctx", "namespace": "ns", "image": lambda self: "img:" + "e" * 40,
                                        "mode": lambda self: "next"})()

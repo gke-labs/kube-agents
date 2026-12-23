@@ -250,12 +250,12 @@ func TestAProfileParentsListAdvertisesRoundsOverOne(t *testing.T) {
 		t.Fatalf("the part at one round carries roundsMax: %s", part.Data)
 	}
 	g := &Gateway{cfg: &Config{DelegationRoundsMax: 3}}
-	if got := g.advertisedRounds(); got != 3 {
+	if got := g.advertisedRounds(TaskRef{}); got != 3 {
 		t.Fatalf("advertised rounds at 3 = %d, want 3", got)
 	}
 	for _, n := range []int{0, 1} {
 		g.cfg.DelegationRoundsMax = n
-		if got := g.advertisedRounds(); got != 0 {
+		if got := g.advertisedRounds(TaskRef{}); got != 0 {
 			t.Fatalf("advertised rounds at %d = %d, want none", n, got)
 		}
 	}
