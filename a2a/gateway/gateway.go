@@ -5058,6 +5058,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// attaches nothing.
 	if ts.Route != nil {
 		extra = append(extra, g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())...)
+		// A task to the profile the shared recall names carries the shared
+		// decision records its question recalls (shared_recall.go), under the
+		// same conditions, and never a task whose change was requested. A
+		// schedule's own run starts at the trigger ingress, so no task here
+		// is a run of an unattended-write schedule.
+		extra = append(extra, g.sharedRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Text, capRef != nil, ts.scheduledChild(), ts.ChangeRequested, false)...)
 	}
 	// A script child delegated below a schedule's run carries the run's root
 	// row's install settings (#10787): taken from the row the record names,

@@ -216,6 +216,11 @@ const (
 const envPeopleSeen = "A2A_PEOPLE_SEEN"
 const envGoogleCloudUniverseDomain = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
 
+// envSharedRecallProfile names the profile the shared memory recall serves
+// (Config.SharedRecallProfile, shared_recall.go). Nothing renders it yet: it
+// is set by hand on the gateway.
+const envSharedRecallProfile = "A2A_SHARED_RECALL_PROFILE"
+
 // envKubectlCostTier is the variable the kubectl admission
 // (deploy/sandbox/kubectl-admit.py) reads its sizing tier from when no tier
 // file names one: the shell sandbox's name for it, on the session pod.
@@ -1112,6 +1117,12 @@ type Config struct {
 	// Empty serves none.
 	ProjectPlannerProfile string
 
+	// SharedRecallProfile is the profile the shared memory recall serves
+	// (A2A_SHARED_RECALL_PROFILE, stripped): a task the gateway submits to
+	// exactly this profile gets the shared decision records its question
+	// recalls. Empty serves none.
+	SharedRecallProfile string
+
 	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
 	// operator sets with the Role's AgentSchedules read): the trigger
 	// ingress holds each schedule submission to the AgentSchedule it names,
@@ -1317,6 +1328,7 @@ func FromEnv() (*Config, error) {
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
+	cfg.SharedRecallProfile = strings.TrimSpace(os.Getenv(envSharedRecallProfile))
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)
 	for _, u := range strings.Split(os.Getenv("A2A_GCHAT_ALLOWED_USERS"), ",") {

@@ -1590,3 +1590,24 @@ func TestScriptDelegationRoundsMaxFromEnv(t *testing.T) {
 		}
 	}
 }
+
+// A2A_SHARED_RECALL_PROFILE: unset names no profile, and a value is taken
+// stripped, since the shared recall compares it to a profile's name exactly.
+func TestSharedRecallProfileFromEnv(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv(envSharedRecallProfile, "")
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SharedRecallProfile != "" {
+		t.Fatalf("unset gave %q, want no profile", cfg.SharedRecallProfile)
+	}
+	t.Setenv(envSharedRecallProfile, "  advisor\n")
+	if cfg, err = FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SharedRecallProfile != "advisor" {
+		t.Fatalf("a padded value gave %q, want %q", cfg.SharedRecallProfile, "advisor")
+	}
+}
