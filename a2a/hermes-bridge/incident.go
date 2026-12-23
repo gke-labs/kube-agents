@@ -223,7 +223,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	}
 	if report, ok := b.relayedReport(env, parts); ok {
 		verdict := lib.JudgeIncidentApply(prompt, report)
-		if verdict.Kind != lib.ApplyRefusedNoFix {
+		if !verdict.Refused() {
 			b.cfg.Logger.Info("pushed report attached from the gateway's relay",
 				"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text),
 				incidentSourceLogKey, report.Source())
@@ -232,12 +232,14 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 			}
 			return incidentReply(report.Text, prompt)
 		}
-		return b.refuseIncidentApply(env, sessionID, key, report.Source(), verdict.Reply)
+		return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt, verdict)
 	}
 	first, addr, ok := b.findIncident(ctx, env, sessionID, addrs, func(storedIncident) bool { return true })
 	if !ok {
 		return prompt
 	}
+	// MayBeIncidentApply is a superset of IsIncidentApply, so a reply it
+	// turns down is no apply under any row and skipping the scan is safe.
 	if lib.MayBeIncidentApply(prompt) && !lib.IncidentOffersFix(first.source, first.report) {
 		// Whether the reply is an apply depends on the report: a button or
 		// colon form names an option only the card's report has. So look
@@ -247,8 +249,8 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		// before it held no row, and its own row offers no fix.
 		if incident, at, found := b.findIncident(ctx, env, sessionID, addrsAfter(addrs, addr), offersFix); found {
 			first, addr = incident, at
-		} else if verdict := judge(first); verdict.Kind == lib.ApplyRefusedNoFix {
-			return b.refuseIncidentApply(env, sessionID, key, first.source, verdict.Reply)
+		} else if verdict := judge(first); verdict.Refused() {
+			return b.refuseIncidentApply(env, sessionID, key, first.source, prompt, verdict)
 		}
 	}
 	b.cfg.Logger.Info("pushed report attached to the reply under it",
@@ -260,13 +262,17 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	return incidentReply(first.report, prompt)
 }
 
-// refuseIncidentApply logs a refused `apply` and returns reply, the
-// verdict's prompt (lib.ApplyVerdict.Reply): the user's words under
-// lib.IncidentReportNothingToApply, nothing recorded.
-func (b *Bridge) refuseIncidentApply(env *lib.Envelope, sessionID, key, source, reply string) string {
-	b.cfg.Logger.Info("apply not acted on: the report in its thread offers nothing to apply",
-		"task", env.TaskID, "session", sessionID, "conversation", key, incidentSourceLogKey, source)
-	return reply
+// refuseIncidentApply logs a refused `apply`, with the verdict's kind, and
+// returns the verdict's prompt (lib.ApplyVerdict.Reply): the user's words
+// under lib.IncidentReportNothingToApply, nothing recorded. A refusal that
+// carries no prompt of its own gets lib.IncidentApplyRefusedReply of prompt.
+func (b *Bridge) refuseIncidentApply(env *lib.Envelope, sessionID, key, source, prompt string, verdict lib.ApplyVerdict) string {
+	b.cfg.Logger.Info("apply not acted on",
+		"task", env.TaskID, "session", sessionID, "conversation", key, incidentSourceLogKey, source, "verdict", verdict.Kind.String())
+	if verdict.Reply == "" {
+		return lib.IncidentApplyRefusedReply(prompt)
+	}
+	return verdict.Reply
 }
 
 // addrsAfter is the addresses in addrs after addr, in order: empty when addr
