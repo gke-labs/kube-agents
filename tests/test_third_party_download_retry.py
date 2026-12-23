@@ -88,13 +88,15 @@ OLDEST_ENVTEST_FETCH_PATTERN = re.compile(
     % (re.escape(ENVTEST_OLDEST_TEST_TARGET), re.escape(ENVTEST_OLDEST_PATH_TARGET))
 )
 
-#: The Makefile targets that fetch envtest binaries. Only envtest-path is on a
-#: CI path -- both workflows and `make test` go through it -- while
-#: setup-envtest is what a developer runs by hand, and the one in-repo caller
-#: (the root coverage target's Go half) sits inside the branch CI skips with
-#: COVERAGE_SKIP_GO=1. Both are here because a retry that covers only the
-#: target CI happens to use leaves the other to fail on the next bad second.
+#: The Makefile targets that fetch envtest binaries. `envtest-path` and
+#: `envtest-oldest-path` are on CI paths (`make test` and
+#: `make test-crds-oldest-k8s`), while `setup-envtest` is what a developer runs
+#: by hand (and the root coverage target's Go half sits inside the branch CI
+#: skips with COVERAGE_SKIP_GO=1). All three are here because a retry that
+#: covers only one CI target leaves the others to fail on the next bad second.
 ENVTEST_FETCH_TARGETS = ("envtest-path", "envtest-oldest-path", "setup-envtest")
+ENVTEST_OLDEST_FLOOR_TEST = "TestOldestEnvtestVersionMatchesChartKubeVersionFloor"
+ENVTEST_OLDEST_ADMIT_TEST = "TestAllCRDsAdmittedByAPIServerEnvtest"
 
 #: Build- and CI-time downloads live in these. `hack/` is here because
 #: ci-env.sh fetches helm from the same host deploy/sandbox does, and a guard
@@ -955,6 +957,8 @@ class EnvtestFetchWiringTest(unittest.TestCase):
         self.assertNotRegex(recipe, r"KUBEBUILDER_ASSETS=\"\$\$\(.*go test")
         self.assertRegex(recipe, r"-x \"\$\$assets/kube-apiserver\"")
         self.assertIn("--no-print-directory", recipe)
+        self.assertIn(ENVTEST_OLDEST_FLOOR_TEST, recipe)
+        self.assertIn(ENVTEST_OLDEST_ADMIT_TEST, recipe)
 
     def test_the_recipe_keeps_stdout_clean(self):
         """Static half of the stdout contract the behaviour test exercises."""

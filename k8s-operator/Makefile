@@ -130,7 +130,7 @@ test-crds-oldest-k8s: ## Verify every CRD manifest is admitted by the oldest sup
 		exit 1; \
 	fi; \
 	minor="$$(echo '$(ENVTEST_OLDEST_K8S_VERSION)' | cut -d. -f1-2)"; \
-	ENVTEST_POOL_OFF=1 EXPECTED_ENVTEST_K8S_MINOR="$$minor" KUBEBUILDER_ASSETS="$$assets" go test -v -count=1 -run '^TestAllCRDsAdmittedByAPIServerEnvtest$$' ./internal/controller/
+	ENVTEST_POOL_OFF=1 EXPECTED_ENVTEST_K8S_MINOR="$$minor" KUBEBUILDER_ASSETS="$$assets" go test -v -count=1 -run '^(TestOldestEnvtestVersionMatchesChartKubeVersionFloor|TestAllCRDsAdmittedByAPIServerEnvtest)$$' ./internal/controller/
 
 .PHONY: test-python
 # Discovery, not a hand-maintained list, so a new test file beside
