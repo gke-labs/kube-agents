@@ -615,7 +615,9 @@ plugin both read) and ignores any kind the caller sends. For non-recipe proposal
 the server stores `kind = 'risk:pending'` and `budget = ''` and ignores any opener-supplied classification or target
 fields; `post_merge_check.py notice` classifies merged `risk:pending` rows through the credential
 broker's `proposal-classify-risk` and populates `kind = 'risk:<PRIMARY_REASON_CODE>'`, `risk_level`,
-`reason_codes`, and target coordinates (dropping non-trackable rows). `project` and `location` come from the Cluster Agent profile
+`reason_codes`, and target coordinates (dropping non-trackable rows). That placeholder row is only for a
+request that the `SESSION_KV_API_KEY` key admitted: a request that the record insert key admitted gets no
+such row, and with no finding it gets `400`. `project` and `location` come from the Cluster Agent profile
 whose `cluster_identity` names that cluster (all three parts must match for the audit's qualified
 `<project>/<location>/<name>`), empty when none names it or the profiles that do disagree. The finding itself is
 still the opener's word, so the check verifies the fix rather than trusting the row. `repo` is read

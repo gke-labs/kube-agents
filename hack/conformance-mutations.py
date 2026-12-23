@@ -5588,8 +5588,12 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-record-insert-takes-the-findings-key",
         "agents/platform/scripts/session_kv_server.py",
-        ('"/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])',
-         '"/v1/post-merge/records", dependencies=[Depends(verify_findings_key)])'),
+        ('"/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_record_insert_key)\n',
+         '"/v1/post-merge/records", dependencies=[Depends(verify_findings_key)])\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_findings_key)\n'),
         "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
         "put the record insert under the findings check, one derived key for the listener's writes -- "
         "the findings key then reaches a route outside /v1/findings",
@@ -5606,8 +5610,12 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-record-insert-route-unauthenticated",
         "agents/platform/scripts/session_kv_server.py",
-        ('"/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])',
-         '"/v1/post-merge/records")'),
+        ('"/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_record_insert_key)\n',
+         '"/v1/post-merge/records")\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = False\n'),
         "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
         "drop the key check from the record insert, since the listener checks its caller -- any caller "
         "on the pod's loopback then writes a post-merge record",

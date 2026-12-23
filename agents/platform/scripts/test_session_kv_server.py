@@ -17536,6 +17536,65 @@ class TestProposalOrigin(unittest.TestCase):
         self.assertIsNone(row["risk_level"])
         self.assertIsNone(row["reason_codes"])
 
+    def _post_merge_rows(self, url):
+        import sqlite3
+
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,))]
+
+    def test_post_merge_record_writes_no_placeholder_row_for_the_record_insert_key(self):
+        from fastapi.testclient import TestClient
+
+        # A client with no key of its own: each request names the one key it presents.
+        client = TestClient(session_kv_server.app)
+        record_insert_key = session_kv_server.findings_key.derive_record_insert(API_KEY)
+        url = "https://github.com/example/fleet/pull/779"
+        body = {"url": url, "track_risk": True, "origin": "chat"}
+        for name, headers in (
+            ("bearer", {"Authorization": f"Bearer {record_insert_key}"}),
+            ("x-api-key", {"X-Api-Key": record_insert_key}),
+        ):
+            for change in ({}, {"finding_id": ""}, {"finding_id": None}, {"kind": "risk:pending"}, {"cluster": "c", "object": "D/x"}):
+                with self.subTest(header=name, change=change):
+                    res = client.post("/v1/post-merge/records", json={**body, **change}, headers=headers)
+                    self.assertEqual(res.status_code, 400, res.text)
+                    self.assertIn("finding_id must name a finding of one of", res.json()["detail"])
+        self.assertEqual(self._post_merge_rows(url), [])
+        # The same key with a finding of a known kind writes the recipe row, with or without the field.
+        finding = {"finding_id": "no-pdb.c.shop.Deployment/x", "cluster": "c", "object": "Deployment/x"}
+        res = client.post(
+            "/v1/post-merge/records", json={**body, **finding}, headers={"Authorization": f"Bearer {record_insert_key}"}
+        )
+        self.assertEqual((res.status_code, res.json()), (200, {"recorded": True}))
+        self.assertEqual([row["kind"] for row in self._post_merge_rows(url)], ["no-pdb"])
+
+    def test_post_merge_record_keeps_the_placeholder_row_for_the_session_kv_key(self):
+        from fastapi.testclient import TestClient
+
+        client = TestClient(session_kv_server.app)
+        for n, headers in ((780, AUTH_HEADERS), (781, {"X-Api-Key": API_KEY})):
+            url = f"https://github.com/example/fleet/pull/{n}"
+            with self.subTest(headers=sorted(headers)):
+                res = client.post("/v1/post-merge/records", json={"url": url, "track_risk": True, "origin": "chat"}, headers=headers)
+                self.assertEqual((res.status_code, res.json()), (200, {"recorded": True}))
+                (row,) = self._post_merge_rows(url)
+                self.assertEqual(
+                    (row["kind"], row["finding_id"], row["cluster"], row["object"]),
+                    (session_kv_server.POST_MERGE_RISK_PENDING_KIND, "", "", ""),
+                )
+
+    def test_the_record_insert_check_says_which_key_passed(self):
+        record_insert_key = session_kv_server.findings_key.derive_record_insert(API_KEY)
+        check = session_kv_server.verify_record_insert_key
+        self.assertIs(check(authorization=f"Bearer {record_insert_key}", x_api_key=""), True)
+        self.assertIs(check(authorization="", x_api_key=record_insert_key), True)
+        self.assertIs(check(authorization=f"Bearer {API_KEY}", x_api_key=""), False)
+        self.assertIs(check(authorization="", x_api_key=API_KEY), False)
+        # The bearer token is the presented key when both headers are there.
+        self.assertIs(check(authorization=f"Bearer {API_KEY}", x_api_key=record_insert_key), False)
+        self.assertIs(check(authorization=f"Bearer {record_insert_key}", x_api_key=API_KEY), True)
+
     def test_post_merge_record_stores_budget_for_recipe_fix(self):
         import sqlite3
 
