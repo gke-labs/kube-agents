@@ -1,0 +1,74 @@
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: "helpers"
+  namespace: kubeagents-system
+  labels:
+    helm.sh/chart: kube-agents-0.1.0
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/part-of: kube-agents
+    app.kubernetes.io/version: "v0.1.0"
+  annotations:
+    kubeagents.x-k8s.io/image-pin: "persona: by tag (this chart records no release digests); worker: by tag (this chart records no release digests)"
+spec:
+  description: "Deterministic helper-script runner: each task runs one script from the profile's allowlist, with no model turn."
+  persona:
+    image: "ghcr.io/gke-labs/kube-agents/persona-helpers:v0.1.0"
+  harness:
+    image: "ghcr.io/gke-labs/kube-agents/a2a-worker:v0.1.0"
+    model: "model-default"
+    maxTurns: 1
+  identity: {}
+  allowedTiers:
+    - unattended
+  scriptsOnly: true
+  parameters:
+    - name: dry_run
+      required: false
+    - name: namespace
+      required: false
+    - name: management_project
+      required: false
+    - name: min_age_minutes
+      required: false
+    - name: refresh_days
+      required: false
+    - name: min_severity
+      required: false
+    - name: min_drift
+      required: false
+    - name: min_max_domain_share
+      required: false
+    - name: min_excess_over_floor
+      required: false
+    - name: installed_at
+      required: false
+    - name: enabled
+      required: false
+    - name: delay
+      required: false
+    - name: interval_hours
+      required: false
+  scripts:
+    - name: feedback-prompt
+      path: /opt/kube-agents/scripts/helpers/feedback_prompt_row.py
+      timeoutSeconds: 300
+    - name: memory-dream
+      path: /opt/kube-agents/scripts/helpers/memory_dream_row.py
+      timeoutSeconds: 300
+      bus: true
+    - name: sa-role-watch
+      path: /opt/kube-agents/scripts/helpers/sa_role_watch.py
+      timeoutSeconds: 600
+  lifecycle:
+    activeDeadlineSeconds: 3000
+    ttlSecondsAfterFinished: 600
+  concurrency: 2
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 100m
+      memory: 256Mi

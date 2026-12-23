@@ -21,9 +21,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -575,5 +577,101 @@ func TestTheHelpersPolicyHoldsEachScriptsBusToTheChartsList(t *testing.T) {
 		setBus(helpersBusAllowedOnly, true)(p)
 	}); err == nil || !strings.Contains(err.Error(), busRefusal(helpersBusUnlisted)) || strings.Contains(err.Error(), "scripts."+helpersBusAllowedOnly+".bus") {
 		t.Errorf("bus on an allowed and a not-allowed script: %v, want the refusal naming %s alone", err, helpersBusUnlisted)
+	}
+}
+
+// The in-between state #11093 creates (tests/test_chart_helpers_script_paths_policy.py writes
+// both files): memory-dream's entry hand-writes bus: true while the chart allows memory-dream
+// on the bus and requires nothing.
+var (
+	helpersHandBusPolicyFile  = filepath.Join("testdata", "helpers-script-paths-policy-handbus.yaml")
+	helpersHandBusProfileFile = filepath.Join("testdata", "helpers-profile-handbus.yaml")
+)
+
+// helpersHandBusScript is the entry that hand-writes bus in the #11093 state.
+const helpersHandBusScript = "memory-dream"
+
+// TestTheHelpersPolicyAdmitsAHandWrittenBusOnAnAllowedScript runs the #11093 state: the
+// policy rendered with memory-dream allowed admits the profile whose memory-dream entry
+// hand-writes bus: true, and the default policy (nothing allowed), which the same chart copy
+// renders with the allowed list empty, refuses it naming scripts.memory-dream.bus. The
+// allowed list is what admits it.
+func TestTheHelpersPolicyAdmitsAHandWrittenBusOnAnAllowedScript(t *testing.T) {
+	profile := chartHelpersProfile(t, helpersHandBusProfileFile)
+	onBus := 0
+	for _, s := range profile.Spec.Scripts {
+		if s.Bus {
+			onBus++
+			if s.Name != helpersHandBusScript {
+				t.Fatalf("%s sets bus on %s", helpersHandBusProfileFile, s.Name)
+			}
+		}
+	}
+	if onBus != 1 {
+		t.Fatalf("%s sets bus on %d entries, want %s alone", helpersHandBusProfileFile, onBus, helpersHandBusScript)
+	}
+	for _, c := range []struct {
+		policy string
+		admit  bool
+	}{
+		{helpersHandBusPolicyFile, true},
+		{helpersScriptPathsPolicyFiles[0], false},
+	} {
+		t.Run(filepath.Base(c.policy), func(t *testing.T) {
+			cfg, scheme := startEnvtestConfig(t)
+			admin, err := client.New(cfg, client.Options{Scheme: scheme})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: helpersScriptPathsNamespace}})
+			applyAdmissionPolicyFile(ctx, t, admin, c.policy)
+			// Enforced once a bus on a script neither policy allows is refused.
+			unlisted := profile.DeepCopy()
+			for i := range unlisted.Spec.Scripts {
+				unlisted.Spec.Scripts[i].Bus = unlisted.Spec.Scripts[i].Name == saRoleWatchScript
+			}
+			deadline := time.Now().Add(helpersScriptPathsActivation)
+			for {
+				err := admin.Create(ctx, unlisted.DeepCopy())
+				if err != nil && strings.Contains(err.Error(), helpersBusRefusal) {
+					break
+				}
+				if err == nil {
+					_ = admin.Delete(ctx, unlisted.DeepCopy())
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the policy was not enforced within %s (last create: %v)", helpersScriptPathsActivation, err)
+				}
+				time.Sleep(helpersScriptPathsPoll)
+			}
+			err = admin.Create(ctx, profile.DeepCopy())
+			switch {
+			case c.admit && err != nil:
+				t.Errorf("the hand-written bus on allowed %s: %v", helpersHandBusScript, err)
+			case !c.admit && (err == nil || !strings.Contains(err.Error(), busRefusal(helpersHandBusScript))):
+				t.Errorf("the hand-written bus with nothing allowed: %v, want the refusal %q", err, busRefusal(helpersHandBusScript))
+			}
+		})
+	}
+}
+
+// The operator gate passes the #11093 state: the live profile whose memory-dream entry
+// hand-writes bus: true, against a document that allows memory-dream and requires nothing.
+func TestThePinGatePassesAHandWrittenBusOnAnAllowedScript(t *testing.T) {
+	profile := chartHelpersProfile(t, helpersHandBusProfileFile)
+	doc := pinDocWithEntry(t, true, map[string]string{saRoleWatchScript: testSARoleWatchPath}, func(e map[string]any) {
+		e["scriptBusAllowed"] = []string{helpersHandBusScript}
+		e["scriptBus"] = []string{}
+	})
+	pass, failed, older := pinVerdict(doc, profile, saRoleWatchRow(saRoleWatchTestAgent()))
+	if !pass || older != nil {
+		t.Fatalf("pass %v, failed %q, older %v, want pass", pass, failed, older)
+	}
+	// With nothing allowed, the same entry fails the gate, naming it.
+	none := pinDocWithEntry(t, true, map[string]string{saRoleWatchScript: testSARoleWatchPath}, func(map[string]any) {})
+	want := fmt.Sprintf(scriptBusNotAllowedFmt, helpersHandBusScript)
+	if pass, failed, _ := pinVerdict(none, profile, saRoleWatchRow(saRoleWatchTestAgent())); pass || !slices.Contains(failed, want) {
+		t.Fatalf("pass %v, failed %q with nothing allowed, want %q", pass, failed, want)
 	}
 }

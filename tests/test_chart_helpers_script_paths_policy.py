@@ -106,6 +106,11 @@ TEST_BUS_LISTS = (
 )
 # The "bus" case the envtest runs: feedback-prompt allowed only, memory-dream required.
 ENVTEST_BUS_LISTS = TEST_BUS_LISTS[1]
+# The in-between state #11093 creates: memory-dream's entry writes bus: true by hand,
+# after its include, while the chart allows memory-dream on the bus and requires nothing.
+HAND_BUS_ANCHOR = '      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "memory-dream") }}\n'
+HAND_BUS_LINE = "      bus: true\n"
+HAND_BUS_SCRIPT = "memory-dream"
 REQUIRED_NOT_ALLOWED = "which kube-agents.helpersScriptBusAllowed doesn't allow: a name is allowed one release before it is required"
 # kube-agents.agentProfileScriptFieldGuard: the define, its CRD lookup (empty under helm
 # template, so a chart copy stands a CRD in for it), and the refusal it fails with.
@@ -387,6 +392,54 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         entries = re.findall(r"^    - name: (\S+)$", block.split("  scripts:\n", 1)[1], re.M)
         fields = re.findall(r'include "kube-agents.helpersScriptBusField" \(dict "root" \. "name" "([^"]+)"\)', block)
         self.assertEqual(entries, fields, "each helpers script entry renders its bus from the define, under its own name")
+
+    def test_a_hand_written_bus_on_an_allowed_script_renders_once_and_is_admitted(self) -> None:
+        """#11093's in-between state: memory-dream's entry hand-writes bus: true
+        while helpersScriptBusAllowed=["memory-dream"] and helpersScriptBus=[].
+        The entry renders bus once (the include adds no second key), and the
+        policy's busAllowed names it, so the policy admits the profile (the
+        envtest runs both goldens written here:
+        TestTheHelpersPolicyAdmitsAHandWrittenBusOnAnAllowedScript). With
+        nothing allowed the same copy's policy is the default render, which
+        refuses it, so the allowed list is what admits it."""
+        update = os.environ.get(UPDATE_ENV) == "1"
+
+        def hand_bus_chart(directory: Path, allowed: list[str]) -> Path:
+            chart = bus_chart(directory, allowed, [])
+            profiles = chart / "templates" / "profiles.yaml"
+            text = profiles.read_text(encoding="utf-8")
+            self.assertEqual(1, text.count(HAND_BUS_ANCHOR), "memory-dream's entry no longer renders its bus through the include; update this test")
+            profiles.write_text(text.replace(HAND_BUS_ANCHOR, HAND_BUS_ANCHOR + HAND_BUS_LINE), encoding="utf-8")
+            return chart
+
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = hand_bus_chart(Path(tmp), [HAND_BUS_SCRIPT])
+            profile_text = helpers_profile_text(chart)
+            entry = profile_text.split(f"    - name: {HAND_BUS_SCRIPT}\n", 1)[1].split("    - name: ", 1)[0]
+            self.assertEqual(1, entry.count("bus:"), entry)
+            self.assertIn("      bus: true\n", entry)
+            profile = yaml.safe_load(profile_text)
+            self.assertEqual({n: n == HAND_BUS_SCRIPT for n in profile_bus(profile)}, profile_bus(profile))
+            policy_doc = policy_text((), chart)
+            policy = next(d for d in yaml.safe_load_all(policy_doc) if d and d["kind"] == "ValidatingAdmissionPolicy")
+            self.assertEqual([HAND_BUS_SCRIPT], bus_allowed(policy))
+            # The policy's rule, over the render: bus true only on an allowed name.
+            self.assertEqual([], [n for n, on in profile_bus(profile).items() if on and n not in bus_allowed(policy)])
+            pins = self.operator_pins([d for d in yaml.safe_load_all(rendered(chart, ("profiles.helpers.enabled=true",))) if isinstance(d, dict)])
+            self.assertEqual(([], [HAND_BUS_SCRIPT]), (pins["helpers"]["scriptBus"], pins["helpers"]["scriptBusAllowed"]))
+            for name, text in (("helpers-script-paths-policy-handbus.yaml", policy_doc), ("helpers-profile-handbus.yaml", profile_text)):
+                with self.subTest(file=name):
+                    path = TESTDATA / name
+                    if update:
+                        path.write_text(text, encoding="utf-8")
+                    self.assertEqual(text, path.read_text(encoding="utf-8"), f"{path} is not the chart's render; rerun with {UPDATE_ENV}=1")
+        with tempfile.TemporaryDirectory() as tmp:
+            refusing = policy_text((), hand_bus_chart(Path(tmp), []))
+            policy = next(d for d in yaml.safe_load_all(refusing) if d and d["kind"] == "ValidatingAdmissionPolicy")
+            self.assertEqual([], bus_allowed(policy))
+            self.assertIn(HAND_BUS_SCRIPT, [n for n, on in profile_bus(yaml.safe_load(profile_text)).items() if on and n not in bus_allowed(policy)])
+            # The envtest runs the default golden against the hand-written profile for this.
+            self.assertEqual((TESTDATA / "helpers-script-paths-policy-default.yaml").read_text(encoding="utf-8"), refusing)
 
     def test_the_envtest_runs_the_render(self) -> None:
         """The envtest's copies: the policy under each set of values, the
