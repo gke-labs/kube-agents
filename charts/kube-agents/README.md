@@ -1150,7 +1150,9 @@ off a real install, and a listed member's posts through any app in the workspace
 ### Delegation rounds (`operator.delegation.roundsMax`)
 
 How many delegate requests one AgentProfile task may make, each minted or refused using one up;
-the A2A gateway refuses one past it under its `delegation.rounds` rule. `1`, the default, is the
+the A2A gateway refuses one past it under its `delegation.rounds` rule. A scheduled script run is
+the exception: it gets the rounds its scope sweep needs, up to the gateway's
+`A2A_SCRIPT_DELEGATION_ROUNDS_MAX` (16 by default), whatever this value. `1`, the default, is the
 only value supported for now (lifting it is a later change): the values schema and the render
 refuse any other. The controller manager renders `A2A_DELEGATION_ROUNDS_MAX=1` onto the gateway,
 and an `A2A_DELEGATION_ROUNDS_MAX` it carries from `operator.extraEnv` other than `1` is refused
@@ -1474,8 +1476,8 @@ These knobs need context beyond the chart:
   corrupts on the gofer mount and does not execute model-authored shell
   commands, so keeping it separate lets an install sandbox the untrusted
   execution pods without sandboxing the gateway pod. Set `gvisor` here only if
-  you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
-  databases to `DELETE` journal mode; the session KV store stays in WAL).
+  you also want to isolate `<agent>-gateway` (which pins most of its SQLite
+  databases to `DELETE` journal mode; the CRD reference lists which).
 - `deployment.availability.{nodeSelector,tolerations,affinity}` and the matching
   `{nodeSelector,tolerations,affinity}` blocks under `operator`, `litellm`,
   `litellm.replayShadow`, `hindsight.api`, `hindsight.postgresql`, `githubMinter`,
@@ -2245,6 +2247,13 @@ other tier. The rendered field needs the
 current AgentProfile CRD: `helm upgrade` does not apply `crds/`, so the chart
 refuses to render it over an older CRD.
 
+`AgentProfile/triage` has no key under `profiles`. It renders while
+`platformAgent.harness.tuning.triage.watcherSubmit` is `true`, the value that
+also gives the event watcher and the drift detector their own bus principal.
+It runs the cluster profile's persona and images from `profiles.cluster`, lists
+the `unattended` tier alone, and takes runs only from those two watchers'
+triggers.
+
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
 `AgentProfile` named by its `name`. It takes `name`, `description` and
@@ -2269,7 +2278,7 @@ as `{repository, tag}`, and follows the mirror and the chart's tag.
 Nothing compares the profile's list with the persona's, so keep them the same.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `triage`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied
@@ -2406,7 +2415,10 @@ helm uninstall kube-agents -n kubeagents-system
   first matters when upgrading between two published releases.
 - The CRD, RBAC and admission-policy manifests under this chart are generated
   copies of `k8s-operator/config/` — edit the source and run `make chart-sync`
-  (CI enforces this via `make chart-check`). `make chart-check` also renders
+  (CI enforces this via `make chart-check`; admission-policy copies strip YAML
+  `#` comments via `hack/strip_yaml_comments.py` to stay within Helm's 1 MiB
+  release Secret budget, while full policy comments remain in
+  `k8s-operator/config/admission/`). `make chart-check` also renders
   `templates/operator-webhooks.yaml`, which is hand-maintained, and fails when
   its webhooks or Service `targetPort` differ from `k8s-operator/config/webhook`
   (`hack/check_chart_webhooks.py`); fix that one by editing the template. It
