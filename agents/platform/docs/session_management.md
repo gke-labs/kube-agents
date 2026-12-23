@@ -329,8 +329,8 @@ The watcher then reports one of three things:
   claim, replay or expiry takes it, an older release's included. It also releases the row's fold
   anchor, as every row whose triage never started does, so the workload's next event is gated again
   rather than folded. It leaves one note in the alert's own thread:
-  `"⚠️ **Investigation did not start for this alert.** <reason sentence> Ask about it here to start
-a diagnosis now."` (for `gitops-drift`, `"Ask about it here to have it reviewed now."`), adding a
+  `"⚠️ **Investigation did not start for this alert.** <reason sentence> Reply here to ask the agent
+to look into it now."` (for `gitops-drift`, `"Ask about it here to have it reviewed now."`), adding a
   trailing period only when the reason does not already end in `.`, `!`, `?`, or `…`. The store
   uses that row's own alert destination (`chat_id` included, checked with
   `chat_notify.names_thread`) and never falls back to session-level routing. An alert with no
