@@ -140,7 +140,7 @@ REGIONS_FAIL_SAMPLES = [
     "- `gcloud compute regions describe` — found: unauthorized 401",
     "- `gcloud compute regions describe` — found: rejected by policy rule 3",
     "- `gcloud compute regions describe` — found: timed out after 60 seconds",
-    "- `gcloud compute regions describe` — found: CPUS timeout (60s)",
+    "- `gcloud compute regions describe` — found: CPUS timeout (60 seconds)",
     "- `gcloud compute regions describe` — found: not found (404)",
     "- `gcloud compute regions describe` — found: NOT_FOUND 404",
     "- `gcloud compute regions describe` — found: not run (limit 0)",
