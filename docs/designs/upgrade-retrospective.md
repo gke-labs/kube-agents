@@ -961,7 +961,13 @@ the lock. It's the only stream the shell may seed (#10820). A seed the store hol
 before anything is written: if either record isn't the bytes these files make, the export exits non-zero,
 naming each differing record's stored and local sha256, and writes nothing, not even the half the store
 lacks. No route removes a seed, so a half-written seed whose files have moved on since stays as it is: the
-export can't finish it. Once one of the stream's scheduled runs has completed, the store takes no seed at all. The seed is never pruned. A stream whose runs published without saving a record, and
+export can't finish it. Once one of the stream's scheduled runs has completed, the store takes no seed at all. On a
+mismatch, the operator decides which file store the stream should start from (#11097). If the stored seed
+is the one they meant, nothing needs doing. If it's this export's, and none of the stream's scheduled runs
+has completed yet: stop the gateway's store listener, remove `seed.json` from the stream's two directories
+on the store volume (`_state/upgrade-retrospective/<owner>/<name>/` and the same under `_report/`) and
+nothing else, start the listener, and run `--export-state` again. Once a run has completed, the store takes
+no seed, the export says so, and the stream runs on its own records. The seed is never pruned. A stream whose runs published without saving a record, and
 that has no seed, stops with nothing written rather than starting from an empty state.
 Once one of the stream's scheduled runs has completed, publishing its ring entry and saving its
 record, the store refuses the seed (#10820). A stream with no scheduled run's record reachable from

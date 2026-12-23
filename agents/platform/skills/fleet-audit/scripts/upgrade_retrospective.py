@@ -316,7 +316,7 @@ EXPORT_NOTHING_TEXT = "no ledger at {path}: nothing to seed"
 EXPORT_UNAVAILABLE_TEXT = "the audit-report store could not take the seed: {error}"
 EXPORT_DIFFERS_TEXT = (
     "{stream}'s seed in the audit-report store isn't this file store's: {records}. A seed is written once, so "
-    "nothing written; export from the file store the stored seed came from, or leave it"
+    "nothing written; see --export-state in docs/designs/upgrade-retrospective.md for what to do"
 )
 EXPORT_DIFFERS_RECORD_TEXT = "{run} sha256 {stored} stored, {local} here"
 EXPORT_SUPERSEDED_TEXT = "{stream} has had a completed scheduled run, so the audit-report store no longer takes or serves its seed; nothing written"
