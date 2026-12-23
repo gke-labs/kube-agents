@@ -10906,6 +10906,26 @@ class ClusterRecordMergeTest(unittest.TestCase):
         names = [e["name"] for e in first["clusters"] if not e["name"].startswith(fw.PROJECT_TARGET_PREFIX)]
         self.assertEqual(names, sorted(names, key=lambda n: tuple(n.split("/"))))
 
+    def test_an_unhashable_value_in_a_record_is_that_clusters_gap_alone(self):
+        """A record whose fields hold an array or object where a string goes
+        (sealed, so the digest holds) used to raise TypeError in the shape
+        checks and end the whole merge: it is that cluster's gate-failed row."""
+        _, bodies = self.both()
+        whole = {e["name"]: e for e in self.merge(self.results(bodies))["clusters"]}
+        target = T("acme", "us-central1-a", "c2")
+        for name, change in (
+            ("outcome", lambda b: b["entry"].__setitem__("outcome", ["collected"])),
+            ("check", lambda b: b["entry"].__setitem__("candidates", [{"check": {"x": 1}, "object": "Pod/a", "namespace": "n", "excerpt": "e"}])),
+        ):
+            with self.subTest(name):
+                bad = json.loads(json.dumps(bodies[target]))
+                change(bad)
+                results = [(t, ("the child says:\n" + fw.seal_record(bad) + "\ndone") if t == target else text)
+                           for t, text in self.results(bodies)]
+                by_name = {e["name"]: e for e in self.merge(results)["clusters"]}
+                self.assertEqual(by_name[target]["outcome"], "gate-failed")
+                self.assertEqual(by_name[T("acme", "us-central1", "c1")], whole[T("acme", "us-central1", "c1")])
+
     def test_a_gate_failed_child_is_its_own_gap_and_its_disks_are_skipped(self):
         fleet = WasteFleet()
         fleet.compute["acme"]["disks"].append(
@@ -11174,7 +11194,7 @@ class ClusterRecordTest(unittest.TestCase):
 
         def run(argv, **kwargs):
             issued.append(" ".join(argv))
-            return Run(list(argv), 1, "", "should not be called", 0.0)
+            return fw.Run(list(argv), 1, "", "should not be called", 0.0)
 
         fw.declared_scope.set("proj-a", None)
         body = fw.cluster_record("proj-b", "us-central1", "c1", run=run, project_reads=True)

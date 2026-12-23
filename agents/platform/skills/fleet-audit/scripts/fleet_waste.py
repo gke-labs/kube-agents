@@ -8375,6 +8375,8 @@ def merge_records(
             body, claimed, reason = parse_record(lines[0])
         except RecursionError:
             body, claimed, reason = None, "", "the record nests deeper than the merge reads"
+        except Exception as exc:  # noqa: BLE001 -- a shape no validator foresaw (an array where a string goes) is a bad record, never the whole merge's end
+            body, claimed, reason = None, "", f"the record's shape couldn't be read ({type(exc).__name__})"
         if body is None:
             refused[target] = reason
         elif claimed != target:
