@@ -120,16 +120,33 @@ type findingsWriteStreamsDocument struct {
 // built-in rows: one row, keyed by the row's name (its stream), for each row
 // that is live (neither marked Canary nor named with builtinCanarySuffix) and
 // whose FindingsQueue names at least one verb and passes
-// findingsWriteStreamsRowValid. With no such row it is the empty table, which
-// writes nothing.
+// findingsWriteStreamsRowValid, and whose publisher no other such row names.
+// With no such row it is the empty table, which writes nothing.
 func findingsWriteStreamsTable(rows []builtinSchedule) string {
 	document := findingsWriteStreamsDocument{Version: findingsWriteStreamsVersion, Rows: map[string]findingsWriteStreamsRow{}}
+	candidates := make([]builtinSchedule, 0, len(rows))
+	publishers := map[string]int{}
 	for _, row := range rows {
 		queue := row.FindingsQueue
 		if queue == nil || len(queue.Verbs) == 0 || row.Canary || strings.HasSuffix(row.Name, builtinCanarySuffix) {
 			continue
 		}
 		if !findingsWriteStreamsRowValid(row.Name, queue) {
+			continue
+		}
+		candidates = append(candidates, row)
+		publishers[queue.Publisher]++
+	}
+	for _, row := range candidates {
+		queue := row.FindingsQueue
+		// A stream acts only as the publisher that its own row names, so no two
+		// rows name one publisher: docs/designs/platform-as-profile-state-homes.md,
+		// question 5, "A stream acts only as the publisher that its own row
+		// names" and "a stream must not name a publisher that is not its own".
+		// Both rows are dropped, not the later one, so the render does not hang
+		// on the order of the built-in table. Only rows that would render are
+		// counted: a canary or a row dropped above takes no live row with it.
+		if publishers[queue.Publisher] > 1 {
 			continue
 		}
 		document.Rows[row.Name] = findingsWriteStreamsRow{

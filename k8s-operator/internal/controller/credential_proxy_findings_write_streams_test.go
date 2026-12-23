@@ -244,6 +244,31 @@ func TestFindingsWriteStreamsTableGivesTheExpiryOnlyToARowWithNoSource(t *testin
 	}
 }
 
+func TestFindingsWriteStreamsTableDropsBothRowsThatNameOnePublisher(t *testing.T) {
+	// "A stream acts only as the publisher that its own row names": two rows
+	// that name one publisher are both dropped, in either order, and a row
+	// with a publisher of its own keeps its entry.
+	nudge := builtinSchedule{Name: testNudgeStream, FindingsQueue: nudgeQueueRow()}
+	second := builtinSchedule{Name: "weekly-review", FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"surfaced"}, Publisher: "nudge"}}
+	own := builtinSchedule{Name: "inventory-sweep", FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"surfaced"}, Publisher: "inventory-sweep"}}
+	want := map[string]any{
+		"inventory-sweep": map[string]any{
+			"verbs":       []any{"surfaced"},
+			"publisher":   "inventory-sweep",
+			"source":      "",
+			"checkFamily": "",
+		},
+	}
+	for name, rows := range map[string][]builtinSchedule{
+		"the nudge first":  {nudge, second, own},
+		"the nudge second": {second, own, nudge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantFindingsWriteTable(t, findingsWriteStreamsTable(rows), want)
+		})
+	}
+}
+
 func TestFindingsWriteStreamsTableDropsARowTheBrokerWouldNotRead(t *testing.T) {
 	// The broker reads a table with one row it cannot read as no table at
 	// all, so the operator drops such a row alone and keeps the others.
