@@ -203,6 +203,21 @@ class LoadingTest(unittest.TestCase):
         self.assertEqual(loaded.replicas["litellm-container"], 2)
         self.assertEqual(loaded.errors, ("monitoring: TimeoutError: timed out",))
 
+    def test_a_missing_or_empty_transport_is_api(self):
+        for transport in (None, ""):
+            with self.subTest(transport=transport):
+                item = record()
+                item["transport"] = transport
+                self.assertEqual(parse(item)[0].transport, "api")
+
+    def test_a_transport_that_is_not_a_string_is_refused_even_when_falsy(self):
+        for transport in (False, 0, [], {}, 1, ["inject"]):
+            with self.subTest(transport=transport):
+                item = record()
+                item["transport"] = transport
+                with self.assertRaisesRegex(hl.HarnessDataError, "transport is not a string"):
+                    parse(item)
+
     def test_errors_that_are_not_strings_are_refused(self):
         with self.assertRaisesRegex(hl.HarnessDataError, "errors is not a list of strings"):
             parse(record(errors=[{"reason": "timeout"}]))

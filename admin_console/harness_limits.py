@@ -902,9 +902,11 @@ def _record(item: Any, where: str) -> Record:
     image = item.get("image", "")
     if not isinstance(image, str):
         raise HarnessDataError(f"{where}: image is not a string")
-    transport = item.get("transport") or LEGACY_TRANSPORT
-    if not isinstance(transport, str):
+    # Checked before the default: a falsy non-string (false, 0, []) is malformed, not a legacy record.
+    transport = item.get("transport")
+    if transport is not None and not isinstance(transport, str):
         raise HarnessDataError(f"{where}: transport is not a string")
+    transport = transport or LEGACY_TRANSPORT
     return Record(
         key=_text(item, "key", where),
         commit=_text(item, "commit", where),

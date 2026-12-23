@@ -57,6 +57,29 @@ class TeardownTest(unittest.TestCase):
         self.assertTrue(any("down failed" in f for f in verdict["checks"]["teardown"]["failures"]))
 
 
+class VerdictTransportTest(unittest.TestCase):
+    def run_once(self, transport):
+        out = Path(tempfile.mkdtemp())
+        record = mock.Mock(windows={}, errors=[], fleet_check={})
+        with mock.patch.object(cli.sf, "fleet"), mock.patch.object(cli, "credentials"), \
+                mock.patch.object(cli.kube, "context_name", return_value="ctx"), \
+                mock.patch.object(cli.collect, "Install"), \
+                mock.patch.object(cli.sized_run, "run", return_value=(record, {"green": True, "checks": {}})), \
+                mock.patch.object(cli.sized_records, "cost_record", return_value={}), \
+                mock.patch.object(cli.attribution, "read_stores", return_value={}), \
+                mock.patch.object(cli.operations, "agent_transport", return_value=transport), \
+                mock.patch("builtins.print"):
+            rc, _ = cli.run_once(args(out=str(out), host_location="l", host_cluster="h", namespace="ns",
+                                      soak_minutes=0, churn_minutes=0, eval_cases=None, results_bucket=None))
+        self.assertEqual(rc, 0)
+        return json.loads((out / cli.VERDICT_FILE).read_text())
+
+    def test_the_verdict_records_the_door_the_prompts_took(self):
+        for transport in ("inject", "api"):
+            with self.subTest(transport=transport):
+                self.assertEqual(self.run_once(transport)["transport"], transport)
+
+
 class RunDownTest(unittest.TestCase):
     def test_a_run_that_raises_still_deletes_the_fleet(self):
         with mock.patch.object(cli, "run_once", side_effect=RuntimeError("boom")), \

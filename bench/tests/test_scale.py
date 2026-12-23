@@ -16,7 +16,7 @@ import pytest
 
 from kube_agents_bench.scale import collect, fixtures, kube, operations, records, runner
 from kube_agents_bench.scale.collect import Snapshot
-from kube_agents_bench.scale.config import load_plan
+from kube_agents_bench.scale.config import Operation, load_plan
 
 REPO_BENCH = Path(__file__).resolve().parents[1]
 PHASE1 = REPO_BENCH / "scale" / "phase1.yaml"
@@ -462,6 +462,85 @@ def test_an_answer_without_a_model_call_is_a_failed_prompt():
                                      "errors": [], "preview": "I ran this audit a minute ago"})
     assert outcome.failed_prompts == 1 and outcome.response_seconds == []
     assert "no model call" in outcome.errors[0] and outcome.previews == ["I ran this audit a minute ago"]
+
+
+def test_an_answer_whose_only_usage_is_the_partial_flag_is_a_failed_prompt():
+    # usage_partial is a bool; True is not a token count, so no model call stands behind the answer.
+    outcome = operations.OperationResult()
+    operations.fold_answer(outcome, {"seconds": 9.0, "output_chars": 300, "errors": [], "preview": "done",
+                                     "tokens": {"input": None, "output": None, "total": None,
+                                                "usage_partial": True}})
+    assert outcome.failed_prompts == 1 and outcome.response_seconds == []
+    assert "no model call" in outcome.errors[0]
+
+
+def test_an_answer_with_a_reported_count_beside_the_partial_flag_is_a_success():
+    outcome = operations.OperationResult()
+    operations.fold_answer(outcome, {"seconds": 9.0, "output_chars": 300, "errors": [], "preview": "done",
+                                     "tokens": {"input": 1200, "output": None, "total": None,
+                                                "usage_partial": True}})
+    assert outcome.failed_prompts == 0 and outcome.response_seconds == [9.0]
+
+
+def _alive(pid: int) -> bool:
+    """Whether ``pid`` runs; a zombie waiting on its reaper has stopped."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state != "Z"
+
+
+def _forwards_left(pid_dir: Path, settle_seconds: float = 10.0) -> list[int]:
+    """The stub forwards still running once ``settle_seconds`` have passed for the last to stop."""
+    pids = [int(p.name) for p in pid_dir.iterdir()]
+    deadline = time.monotonic() + settle_seconds
+    while any(_alive(pid) for pid in pids) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return [pid for pid in pids if _alive(pid)]
+
+
+def _stub_env(tmp_path: Path) -> dict[str, str]:
+    import scale_prompt_stub
+
+    pid_dir = tmp_path / "forwards"
+    pid_dir.mkdir()
+    return {scale_prompt_stub.PID_DIR_ENV: str(pid_dir)}
+
+
+def test_each_prompt_stops_its_port_forwards_when_it_ends(tmp_path):
+    import scale_prompt_stub
+
+    env = _stub_env(tmp_path)
+    op = Operation(name="ask", kind="prompt", factors=(), prompt="q {first_cluster}", timeout_seconds=60)
+    try:
+        outcome = operations.run_prompts(op, env, 2, "c1", ask=scale_prompt_stub.forward_then_answer)
+        assert outcome.failed_prompts == 0 and len(outcome.response_seconds) == 2
+        assert len(list((tmp_path / "forwards").iterdir())) == 2
+        assert _forwards_left(tmp_path / "forwards") == []
+    finally:
+        for pid in [int(p.name) for p in (tmp_path / "forwards").iterdir()]:
+            if _alive(pid):
+                os.kill(pid, 9)
+
+
+def test_a_prompt_hung_past_the_deadline_is_terminated_and_its_forwards_stopped(tmp_path, monkeypatch):
+    import scale_prompt_stub
+
+    monkeypatch.setattr(operations, "PROMPT_WIND_DOWN_SECONDS", 0.5)
+    env = _stub_env(tmp_path)
+    op = Operation(name="ask", kind="prompt", factors=(), prompt="q", timeout_seconds=5)
+    started = time.monotonic()
+    try:
+        outcome = operations.run_prompts(op, env, 1, "c1", ask=scale_prompt_stub.forward_then_hang)
+        assert time.monotonic() - started < scale_prompt_stub.HANG_SECONDS / 10
+        assert outcome.failed_prompts == 1 and "no answer within 5s" in outcome.errors[0]
+        assert len(list((tmp_path / "forwards").iterdir())) == 1
+        assert _forwards_left(tmp_path / "forwards") == []
+    finally:
+        for pid in [int(p.name) for p in (tmp_path / "forwards").iterdir()]:
+            if _alive(pid):
+                os.kill(pid, 9)
 
 
 def test_counters_follow_a_pod_recreated_under_its_old_name():

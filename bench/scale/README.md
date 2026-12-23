@@ -163,7 +163,7 @@ carries it.
 `SCALE_AGENT_TRANSPORT=api` sends the prompts through the legacy agent API door instead, over the
 repository's `kubectl exec` relay (`scripts/hermes-dashboard-tunnel.py`), because the agent pod runs
 under gVisor ([`bench/README.md`](../README.md#sandboxed-installs)); the runner starts and stops it.
-That is kept for the one night that measures the change of door (#10235) and goes with the API
+That is kept for the one night that measures the change of door, and goes with the API
 door. The two doors measure different paths: on the inject door a prompt's time and tokens include
 the gateway, the bus and the hermes-bridge, its tokens come from the gateway's usage summary (input
 includes cached reads; there is no cached split, so `run_tokens_cached` is absent), and a prompt

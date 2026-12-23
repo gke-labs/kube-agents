@@ -17,6 +17,7 @@ import logging
 import multiprocessing
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -25,7 +26,7 @@ import time
 from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from kube_agents_bench.scale import kube
 from kube_agents_bench.scale.collect import GATEWAY_SELECTOR
@@ -85,6 +86,9 @@ REFUSAL_MARKERS = (
 ANSWER_PREVIEW_CHARS = 240
 SPAWN = "spawn"
 NO_DEADLINE_SECONDS = 86400
+# How long run_prompts waits, after the deadline, for a prompt still running to end before it
+# terminates the prompt's worker.
+PROMPT_WIND_DOWN_SECONDS = 10
 # The `api` transport only: the agent pod runs under gVisor, which kubectl port-forward cannot
 # reach, so AGENT_URL points the harness at the repository's kubectl-exec relay into the sidecar
 # that fronts the agent API (bench/README.md, "Sandboxed installs"). The inject door is on the
@@ -291,13 +295,37 @@ class Relay:
         self.kubeconfig.unlink(missing_ok=True)
 
 
-def _prompt_worker(prompt: str, env: dict[str, str]) -> dict[str, Any]:
-    """Run one prompt in this process and return the parts a record needs."""
-    os.environ.update(env)
+def _ask_harness(prompt: str) -> Any:
+    """Send one prompt through the harness, the transport the evals use."""
     from kube_agents_bench.harness import KubeAgentsHarness  # imported after the environment is set
 
-    started = time.monotonic()
-    result = KubeAgentsHarness().run(prompt)
+    return KubeAgentsHarness().run(prompt)
+
+
+def _stop_on_sigterm(signum: int, frame: Any) -> None:
+    raise SystemExit(128 + signum)
+
+
+def _prompt_worker(prompt: str, env: dict[str, str], ask: Callable[[str], Any] = _ask_harness) -> dict[str, Any]:
+    """Run one prompt in this process and return the parts a record needs.
+
+    The harness's port-forwards are stopped when the prompt ends, however it ends. Their atexit
+    cleanup is not enough: the pool's terminate kills a worker without running it, which would
+    leave each ``kubectl port-forward`` running after the run. A terminate's SIGTERM is turned
+    into an exit here, so a prompt cut off at the deadline stops its forwards too.
+    """
+    os.environ.update(env)
+    previous = signal.signal(signal.SIGTERM, _stop_on_sigterm)
+    try:
+        started = time.monotonic()
+        result = ask(prompt)
+    finally:
+        # A second SIGTERM must not cut the stop short; _stop_process bounds how long it takes.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        from kube_agents_bench import harness
+
+        harness._cleanup_port_forwards()
+        signal.signal(signal.SIGTERM, previous)
     return {
         "seconds": time.monotonic() - started,
         "tokens": dict(result.tokens or {}),
@@ -348,7 +376,9 @@ def fold_answer(outcome: OperationResult, answer: dict[str, Any]) -> None:
     """
     errors = list(answer.get("errors") or [])
     outcome.previews.append(str(answer.get("preview", "")))
-    reported_tokens = any(isinstance(v, (int, float)) and v for v in (answer.get("tokens") or {}).values())
+    # A bool is not a count: the harness's usage_partial flag beside null counts reports no usage.
+    reported_tokens = any(isinstance(v, (int, float)) and not isinstance(v, bool) and v
+                          for v in (answer.get("tokens") or {}).values())
     # Failed: the transport says so, the answer is empty, or no model call stands behind it (the harness
     # erred first, or the agent answered from memory of an earlier run), so it did not do the operation.
     failed = (any(INFRA_FAILURE_MARKER in error for error in errors) or not answer.get("output_chars")
@@ -401,13 +431,15 @@ def worker_envs(env: dict[str, str], count: int) -> list[dict[str, str]]:
     return [{**env, INJECT_PORT_ENV: str(port)} for port in ports]
 
 
-def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, first_cluster: str) -> OperationResult:
+def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, first_cluster: str,
+                ask: Callable[[str], Any] = _ask_harness) -> OperationResult:
     """The operation's prompt, plus ``concurrent - 1`` follow-up questions sent at the same moment.
 
     The whole batch shares one deadline, the operation's timeout. A prompt still
     running at the deadline is counted as failed, and its local worker is
-    terminated; the agent may still finish the turn and its delegated cards on
-    the server, so the next run can start with that work in flight.
+    terminated after a short wind-down (:func:`_close_pool`); the agent may still
+    finish the turn and its delegated cards on the server, so the next run can
+    start with that work in flight. ``ask`` sends one prompt; tests replace it.
     """
     prompt = operation.prompt.format(first_cluster=first_cluster)
     follow_up = (operation.follow_up or operation.prompt).format(first_cluster=first_cluster)
@@ -415,8 +447,9 @@ def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, firs
     outcome = OperationResult()
     deadline = time.monotonic() + (operation.timeout_seconds or NO_DEADLINE_SECONDS)
     pool = multiprocessing.get_context(SPAWN).Pool(processes=len(prompts))
+    pending: list[Any] = []
     try:
-        pending = [pool.apply_async(_prompt_worker, (text, worker))
+        pending = [pool.apply_async(_prompt_worker, (text, worker, ask))
                    for text, worker in zip(prompts, worker_envs(env, len(prompts)))]
         for job in pending:
             remaining = max(0.0, deadline - time.monotonic())
@@ -429,9 +462,25 @@ def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, firs
                 outcome.failed_prompts += 1
                 outcome.errors.append(f"{PROMPT_FAILED}: {type(exc).__name__}: {exc}")
     finally:
-        pool.terminate()
-        pool.join()
+        _close_pool(pool, pending)
     return outcome
+
+
+def _close_pool(pool: Any, pending: list[Any]) -> None:
+    """Let the workers exit on their own, and terminate them only when a prompt outlives a short wind-down.
+
+    Each worker stops its port-forwards as its prompt ends, then exits when the pool is closed. A
+    prompt still running past the wind-down is cut off with ``terminate``, whose SIGTERM the worker
+    turns into an exit that stops its forwards first.
+    """
+    wind_down = time.monotonic() + PROMPT_WIND_DOWN_SECONDS
+    for job in pending:
+        job.wait(max(0.0, wind_down - time.monotonic()))
+    if all(job.ready() for job in pending):
+        pool.close()
+    else:
+        pool.terminate()
+    pool.join()
 
 
 def proxy_load(context: str, namespace: str, operation: Operation, concurrency: int,
