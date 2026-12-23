@@ -520,7 +520,7 @@ SESSION_TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_token
 # says the server could not be reached or did not answer in time: no reply
 # was seen, which the harness records as infrastructure.
 _TURN_SCRIPT = r"""
-import json, os, sqlite3, sys, time, urllib.error, urllib.request
+import http.client, json, os, sqlite3, sys, time, urllib.error, urllib.request
 
 (SENTINEL, HERMES_ROOT, DATA_ROOT, STORE, MODEL, SESSION, WAKE, EXTRA, BUDGET,
  RETRY_STATUSES, RETRY_DELAYS, COLUMNS, TEXT) = sys.argv[1:14]
@@ -562,7 +562,11 @@ try:
                 payload = json.loads(response.read().decode("utf-8"))
                 if not isinstance(payload, dict):
                     raise ValueError("a %s, not an object" % type(payload).__name__)
+                # A failed turn that still has text is a 200 marked hermes.failed,
+                # its reason in the same header a refusal carries.
+                reason = response.headers.get("X-Hermes-Failure-Reason")
             out["status"] = response.status
+            out["failure_reason"] = reason.strip() if reason and reason.strip() else None
             out["seconds"] = time.monotonic() - started
             choices = payload.get("choices")
             message = choices[0].get("message") if isinstance(choices, list) and choices else None
@@ -591,7 +595,9 @@ try:
             out["status"] = 200
             out["detail"] = "the API server's answer is not JSON: %s" % exc
             break
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            # Unreached, timed out, or gone mid-answer (IncompleteRead,
+            # BadStatusLine): no answer seen, as _post_turn treats them.
             out["transport"] = "%s: %s" % (type(exc).__name__, exc)
             break
     if out["status"] is not None:
@@ -908,7 +914,8 @@ class Turn:
     """What one in-pod turn came back with.
 
     ``status`` is the API server's HTTP status; ``reply`` the assistant's text
-    on a 200; ``failure_reason`` the server's reason header on a refusal;
+    on a 200; ``failure_reason`` the server's reason header, on a refusal or
+    on a 200 it marks failed (``hermes.failed``);
     ``detail`` the refusal's message, or why a 200 could not be read;
     ``usage`` the answer's own counts; ``tokens`` the session row's, keyed by
     :data:`SESSION_TOKEN_COLUMNS`, ``None`` when unread; ``seconds`` how long

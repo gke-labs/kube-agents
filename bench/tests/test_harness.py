@@ -6209,7 +6209,6 @@ class _ReplayPod:
         session_found: bool = True,
     ) -> None:
         self.scripts: list[str] = []
-        self.timeouts: list[float] = []
         self.sent: list[dict[str, Any]] = []
         self.board_sessions: list[str] = []
         self.plant_reply = plant_reply
@@ -6226,7 +6225,6 @@ class _ReplayPod:
 
     def __call__(self, script: str, timeout: float) -> str:
         self.scripts.append(script)
-        self.timeouts.append(timeout)
         if shlex.quote(card_wake._TURN_SCRIPT) in script:
             tokens = shlex.split(script)
             sent = dict(zip(_TURN_ARG_NAMES, tokens[tokens.index("-c") + 2 :]))
@@ -6509,6 +6507,89 @@ def test_a_card_wake_turn_502_with_rate_limit_is_infra(replay_pod: Callable[...,
     assert "rate_limit" in result.errors[0]
     assert len(pod.sent) == 1
     assert pod.archived
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_card_wake_turn_refused_until_its_retries_ran_out_is_infra(
+    replay_pod: Callable[..., _ReplayPod], status: int
+) -> None:
+    """The cap (429) or a draining gateway (503), naming no reason, retried in the pod
+    until it gave up: no turn ran, as _post_turn's retryable statuses on the api path,
+    so infrastructure, and not the #2430 resend a non-retryable 5xx gets."""
+    pod = replay_pod(turns=[_turn_refused(status, detail="Too many concurrent runs")])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert f"HTTP {status}" in result.errors[0]
+    assert len(pod.sent) == 1
+    assert pod.archived
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_card_wake_answer_turn_refused_until_its_retries_ran_out_is_infra(
+    replay_pod: Callable[..., _ReplayPod], status: int
+) -> None:
+    """On the answer turn too: the api path's retryable statuses end in infrastructure on any turn."""
+    pod = replay_pod(turns=[_turn_ok("Which cluster?"), _turn_refused(status)])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert len(pod.sent) == 2
+    assert pod.archived
+
+
+def _turn_failed(reply: str, reason: str | None) -> dict[str, Any]:
+    """A 200 the server marked failed (hermes.failed), with the reason header's value."""
+    return {
+        **_turn_ok(reply),
+        "hermes": {"completed": False, "partial": False, "failed": True, "error": "provider said no"},
+        "failure_reason": reason,
+    }
+
+
+def test_a_failed_wake_turn_naming_an_infra_reason_on_a_200_is_infra(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(turns=[_turn_failed("I hit a rate limit.", "rate_limit")])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "rate_limit" in result.errors[0]
+    # No answer turn after a failed wake.
+    assert len(pod.sent) == 1
+    assert pod.archived
+
+
+@pytest.mark.parametrize("reason", ["tool_error", None])
+def test_a_failed_wake_turn_on_a_200_otherwise_is_an_agent_error(
+    replay_pod: Callable[..., _ReplayPod], reason: str | None
+) -> None:
+    pod = replay_pod(turns=[_turn_failed("Something broke.", reason)])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.has_errors()
+    assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
+    assert "provider said no" in result.errors[0]
+    if reason:
+        assert reason in result.errors[0]
+    assert len(pod.sent) == 1
+    assert pod.archived
+
+
+def test_a_failed_answer_turn_naming_an_infra_reason_on_a_200_is_an_agent_error(
+    replay_pod: Callable[..., _ReplayPod],
+) -> None:
+    pod = replay_pod(turns=[_turn_ok("Which cluster?"), _turn_failed("I hit a rate limit.", "rate_limit")])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.has_errors()
+    assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
+    assert "rate_limit" in result.errors[0]
+    assert result.output == "Which cluster?"
+    assert len(pod.sent) == 2
 
 
 def test_a_card_wake_turn_transient_500_clears_on_retry(replay_pod: Callable[..., _ReplayPod]) -> None:

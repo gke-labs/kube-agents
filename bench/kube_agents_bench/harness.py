@@ -7857,11 +7857,16 @@ class KubeAgentsHarness(AgentHarness):
         """One card-wake turn sent from inside the agent pod (:func:`card_wake.send_turn`).
 
         Classified as the api path classifies its turns: no answer seen is
-        infrastructure; a refusal naming an infrastructure reason (rate limit,
-        billing) is infrastructure on the wake turn and an error on the answer
-        turn, whose wake reply stays graded; a 5xx naming no reason on the wake
-        turn is tried once more (the .env reload race, #2430); any other
-        refusal is an error.
+        infrastructure; a refusal, or a 200 the server marks failed
+        (``hermes.failed``, as the hermes-bridge's apiTurnFailed reads it),
+        naming an infrastructure reason (rate limit, billing) is
+        infrastructure on the wake turn and an error on the answer turn, whose
+        wake reply stays graded; a failed 200 naming any other reason or none
+        is an error; a 429 or 503 naming no reason, refused until the pod's
+        retries ran out, is infrastructure on either turn, as _post_turn's
+        retryable statuses end on the api path; another 5xx naming no reason
+        on the wake turn is tried once more (the .env reload race, #2430); any
+        other refusal is an error.
         """
         model = os.environ.get("AGENT_MODEL_NAME", "model-default")
         attempt = 0
@@ -7884,15 +7889,26 @@ class KubeAgentsHarness(AgentHarness):
                 return _infra_failure(str(exc))
             except card_wake.ReplayBroken as exc:
                 return AgentResult.errored(str(exc))
-            if turn.status == 200 and turn.reply is not None:
+            failed = turn.status == 200 and turn.hermes is not None and turn.hermes.get("failed") is True
+            if turn.status == 200 and turn.reply is not None and not failed:
                 break
             detail = turn.detail or "no detail"
+            if failed:
+                detail = str(turn.hermes.get("error") or detail)[:500]
             if turn.failure_reason is not None:
                 if turn.failure_reason in _INFRA_FAILURE_REASONS and opening_turn:
                     return _infra_failure(
                         f"opening turn hit infrastructure failure ({turn.failure_reason}): HTTP {turn.status}: {detail}"
                     )
                 return AgentResult.errored(f"agent turn failed with {turn.failure_reason}: HTTP {turn.status}: {detail}")
+            if failed:
+                return AgentResult.errored(f"agent turn failed: HTTP {turn.status}, turn failed: {detail}")
+            if turn.status in card_wake.RETRY_STATUSES:
+                # The script hands one back only once its retries or the budget ran out.
+                return _infra_failure(
+                    f"the {'wake' if wake else 'answer'} turn was refused with HTTP {turn.status} "
+                    f"until its retries in the pod ran out: {detail}"
+                )
             if opening_turn and 500 <= turn.status < 600 and attempt < 1:
                 attempt += 1
                 _log.warning("card wake: wake turn failed with HTTP %d: %s; retrying once (#2430)", turn.status, detail)

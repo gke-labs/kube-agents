@@ -1190,9 +1190,11 @@ def test_the_wake_turns_headers_are_the_self_posts_and_the_answers_the_bridges()
 
 
 class _ApiServer:
-    """A stand-in for the pod's API server: answers ``replies`` in order and records each request."""
+    """A stand-in for the pod's API server: answers ``replies`` in order and records each request.
 
-    def __init__(self, replies: list[tuple[int, dict, dict]]) -> None:
+    A reply given as bytes is written as is and the connection closed."""
+
+    def __init__(self, replies: list[tuple[int, dict, dict] | bytes]) -> None:
         import http.server
         import threading
 
@@ -1204,7 +1206,14 @@ class _ApiServer:
             def do_POST(self) -> None:  # noqa: N802
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.requests.append((dict(self.headers), body))
-                status, headers, payload = outer.replies.pop(0)
+                reply = outer.replies.pop(0)
+                if isinstance(reply, bytes):
+                    # Raw bytes, then the connection closed: a server dying mid-answer.
+                    self.wfile.write(reply)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                status, headers, payload = reply
                 data = json.dumps(payload).encode()
                 self.send_response(status)
                 for name, value in headers.items():
@@ -1336,11 +1345,39 @@ def test_a_refusal_carries_its_status_reason_and_message(tmp_path: Path) -> None
 
 
 def test_a_server_nobody_answers_on_is_unavailable(tmp_path: Path) -> None:
-    server = _ApiServer([])
-    port = server.port
-    server.close()
-    with pytest.raises(card_wake.ReplayUnavailable, match="wake turn"):
-        _send(_pod_shell(tmp_path, port), wake=True)
+    import socket
+
+    # Bound and never listening, held until the turn has run: a connect is
+    # refused, and no other worker can take the port meanwhile.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        port = held.getsockname()[1]
+        with pytest.raises(card_wake.ReplayUnavailable, match="wake turn"):
+            _send(_pod_shell(tmp_path, port), wake=True)
+
+
+def test_a_server_that_dies_mid_answer_is_unavailable_not_broken(tmp_path: Path) -> None:
+    """An IncompleteRead is a transport failure, as _post_turn treats it on the api path."""
+    server = _ApiServer([b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"cho"])
+    try:
+        with pytest.raises(card_wake.ReplayUnavailable, match="IncompleteRead"):
+            _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+
+
+def test_a_failed_answer_carries_its_reason_on_a_200(tmp_path: Path) -> None:
+    """The server answers a failed turn that still has text with a 200, hermes.failed and
+    the reason header (apply_api_failure_reason_header.py); the script reads the header there too."""
+    status, _headers, payload = _answer("I hit the provider's rate limit.")
+    failed = {**payload, "hermes": {"completed": False, "partial": False, "failed": True, "error": "rate limited"}}
+    server = _ApiServer([(status, {"X-Hermes-Failure-Reason": "rate_limit"}, failed)])
+    try:
+        turn = _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+    assert (turn.status, turn.failure_reason) == (200, "rate_limit")
+    assert turn.hermes is not None and turn.hermes["failed"] is True
 
 
 def test_a_container_without_the_key_is_broken_not_unavailable(tmp_path: Path) -> None:
@@ -1406,16 +1443,7 @@ def test_a_card_still_blocked_archived_or_unread_was_not_unblocked(status: str |
 # image's real kanban_wake_guard.py, so a refusal is told from a call by the
 # guard's own text, returned through tool_error as {"error": <text>}.
 
-GUARD = REPO / "deploy" / "docker" / "patches" / "kanban_wake_guard.py"
 CALLS_SESSION = f"{card_wake.SESSION_PREFIX}calls"
-
-
-def _guard_text(name: str) -> str:
-    spec = importlib.util.spec_from_file_location("_bench_wake_guard", GUARD)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return getattr(module, name)
 
 
 def _store(tmp_path: Path, messages: list[tuple], sessions: list[tuple] = ((CALLS_SESSION, None, None),)) -> Path:
@@ -1466,8 +1494,8 @@ def _call(call_id: str, name: str, arguments: dict) -> dict:
 
 
 def test_read_calls_counts_a_call_the_wake_guard_refused(tmp_path: Path) -> None:
-    refusal = json.dumps({"error": _guard_text("WAKE_REFUSAL")})
-    unblock_refusal = json.dumps({"error": _guard_text("UNBLOCK_REFUSAL")})
+    refusal = json.dumps({"error": _guard_constants()["WAKE_REFUSAL"]})
+    unblock_refusal = json.dumps({"error": _guard_constants()["UNBLOCK_REFUSAL"]})
     data = _store(tmp_path, [
         (CALLS_SESSION, "user", "[kanban] Task t_card blocked", None, None),
         (CALLS_SESSION, "assistant", "", [
