@@ -477,18 +477,38 @@ func (r *PlatformAgentReconciler) readProfilePin(ctx context.Context, agent *age
 	return r.profilePinChecker().read(ctx, agent.Namespace, pin)
 }
 
-// read reads the pin's policy and binding by name, with no cache, and the
-// pinned AgentProfile in namespace, and says whether the pin is in force: the
-// policy and binding as the chart renders them, the live profile passing its
-// pins in the pin document (profilePinVerdict), and a server-side dry-run of
-// a merge patch of the resourceVersion read on the live profile admitted.
-// The pin document comes first (profilePinGateFor): an entry that says the
-// policy doesn't ship reads not expected, with nothing read. Anything else is not in force, with the
-// reason: an object not in the cluster, a kind the API server does not serve,
-// a read the role refuses, any other failed read, and a dry-run refused or
-// failed.
+// read reads the inputs of the pin's gate decision and takes it
+// (profilePinChecker.decide): the profile's entry in the chart's pin document
+// (profilePinGateFor) and, where the entry expects the pin and the role can
+// read AgentProfiles, the pinned AgentProfile in namespace. The fire-time
+// refusal of an AgentSchedule (scheduleProfilePinRefusal, which a run-now
+// takes too), the broker's helper route strip (helpersPinForBroker) and the
+// built-in rows' suspension (rowsWithProfilePins) all read the pin here.
 func (c profilePinChecker) read(ctx context.Context, namespace string, pin profilePin) profilePinRead {
 	gate := profilePinGateFor(pin)
+	if !gate.expected || c.profilesUnreadable {
+		return c.decide(ctx, namespace, pin, gate, nil, nil)
+	}
+	var profile agentv1alpha1.AgentProfile
+	if err := c.profiles.Get(ctx, client.ObjectKey{Namespace: namespace, Name: pin.profile}, &profile); err != nil {
+		return c.decide(ctx, namespace, pin, gate, nil, err)
+	}
+	return c.decide(ctx, namespace, pin, gate, &profile, nil)
+}
+
+// decide is the one gate decision for pin: given the profile's entry in the
+// pin document (gate) and the live AgentProfile (profile, or profileErr from
+// its read; both nil where the entry doesn't expect the pin or the role can't
+// read AgentProfiles), it says whether the pin is in force: the policy and
+// binding, read by name with no cache, as the chart renders them, the live
+// profile passing its pins in the pin document (profilePinVerdict), and a
+// server-side dry-run of a merge patch of the resourceVersion read on the
+// live profile admitted. The entry comes first: one that says the policy
+// doesn't ship reads not expected, with nothing read. Anything else is not
+// in force, with the reason: an object not in the cluster, a kind the API
+// server does not serve, a read the role refuses, any other failed read, and
+// a dry-run refused or failed.
+func (c profilePinChecker) decide(ctx context.Context, namespace string, pin profilePin, gate profilePinGate, profile *agentv1alpha1.AgentProfile, profileErr error) profilePinRead {
 	switch {
 	case !gate.expected:
 		return profilePinRead{notExpected: true}
@@ -496,11 +516,8 @@ func (c profilePinChecker) read(ctx context.Context, namespace string, pin profi
 		// A pinned profile not in the cluster is nothing to say, as below;
 		// any other reading of it leaves the pin document's failure.
 		read := profilePinRead{checked: true, notInForce: gate.why, waiting: gate.waiting}
-		if !c.profilesUnreadable {
-			var profile agentv1alpha1.AgentProfile
-			if err := c.profiles.Get(ctx, client.ObjectKey{Namespace: namespace, Name: pin.profile}, &profile); apierrors.IsNotFound(err) {
-				read.noProfile = true
-			}
+		if !c.profilesUnreadable && apierrors.IsNotFound(profileErr) {
+			read.noProfile = true
 		}
 		return read
 	}
@@ -526,10 +543,13 @@ func (c profilePinChecker) read(ctx context.Context, namespace string, pin profi
 	if c.profilesUnreadable {
 		return profilePinNotInForce(profilePinProfilesUnreadable)
 	}
-	var profile agentv1alpha1.AgentProfile
-	err := c.profiles.Get(ctx, client.ObjectKey{Namespace: namespace, Name: pin.profile}, &profile)
+	err := profileErr
 	switch {
+	case err == nil && profile != nil:
 	case err == nil:
+		// No read was made, which read only skips where the entry doesn't
+		// expect the pin or the role can't read AgentProfiles.
+		return profilePinNotInForce(profilePinProfilesUnreadable)
 	case apierrors.IsNotFound(err):
 		return profilePinRead{checked: true, noProfile: true, notInForce: fmt.Sprintf(profilePinNotInClusterFormat, profilePinAgentProfileKind, pin.profile)}
 	case apierrors.IsForbidden(err), apimeta.IsNoMatchError(err):
@@ -542,10 +562,10 @@ func (c profilePinChecker) read(ctx context.Context, namespace string, pin profi
 		// finalizer is still there, and not in force.
 		return profilePinNotInForce(fmt.Sprintf(profilePinProfileDeleting, pin.profile))
 	}
-	if pass, failed := profilePinVerdict(gate.doc, &profile); !pass {
+	if pass, failed := profilePinVerdict(gate.doc, profile); !pass {
 		return profilePinNotInForce(fmt.Sprintf(profilePinFailsPinsFormat, profile.Name, strings.Join(failed, profilePinPartSeparator)))
 	}
-	if why := c.dryRunRefused(ctx, &profile); why != "" {
+	if why := c.dryRunRefused(ctx, profile); why != "" {
 		return profilePinNotInForce(why)
 	}
 	return profilePinRead{checked: true}
