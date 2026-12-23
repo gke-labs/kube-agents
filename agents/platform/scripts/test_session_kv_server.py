@@ -18181,26 +18181,38 @@ class TestTriageGate(unittest.TestCase):
     def test_an_event_over_the_byte_cap_is_refused(self):
         cap = session_kv_server.GATE_MESSAGE_MAX_BYTES
         self.assertEqual(cap, session_kv_server.CHAT_REPORT_MAX_BYTES)
-        for unit in ("x", "é"):  # é is stored as six bytes (\u00e9)
-            with self.subTest(unit=unit):
-                base = self._event(message="")
-                room = cap - session_kv_server._gate_message_bytes(base)
-                width = len(json.dumps(unit)) - 2
-                fill = unit * (room // width) + "x" * (room % width)
-                at = self._event(name=base["name"], message=fill)
-                self.assertEqual(session_kv_server._gate_message_bytes(at), cap)
-                resp = self._gate(at)
-                self.assertEqual(resp.status_code, 200)
-                # The record keeps the payload and the alert that repeats its
-                # message: within about twice the cap.
-                with closing_db() as conn:
-                    record = conn.execute(
-                        "SELECT gate_record FROM intercepted_events WHERE id = ?", (int(resp.json()["ledger_row_id"]),)
-                    ).fetchone()[0]
-                self.assertLessEqual(len(record.encode("utf-8")), 2 * cap + 4096)
-                over = self._event(message=fill + "x")
-                resp = self._gate(over)
-                self.assertEqual(resp.status_code, 413)
+        threaded = self.thread
+        # The record keeps the payload and the alert that repeats its message:
+        # within about twice the cap. An alert sent without a thread stores its
+        # text once more in the notice: within about three times.
+        for delivery, thread, copies in (
+            ("threaded", threaded, 2),
+            ("unthreaded", session_kv_server.ALERT_SENT_WITHOUT_THREAD, 3),
+        ):
+            self.thread = thread
+            for unit in ("x", "é"):  # é is stored as six bytes (\u00e9)
+                with self.subTest(delivery=delivery, unit=unit):
+                    base = self._event(message="")
+                    room = cap - session_kv_server._gate_message_bytes(base)
+                    width = len(json.dumps(unit)) - 2
+                    fill = unit * (room // width) + "x" * (room % width)
+                    at = self._event(name=base["name"], message=fill)
+                    self.assertEqual(session_kv_server._gate_message_bytes(at), cap)
+                    resp = self._gate(at)
+                    self.assertEqual(resp.status_code, 200)
+                    with closing_db() as conn:
+                        record = conn.execute(
+                            "SELECT gate_record FROM intercepted_events WHERE id = ?", (int(resp.json()["ledger_row_id"]),)
+                        ).fetchone()[0]
+                    size = len(record.encode("utf-8"))
+                    self.assertLessEqual(size, copies * cap + 4096)
+                    # The bound is the tight one: each copy is really there,
+                    # so a record missing one falls a whole cap short.
+                    self.assertGreater(size, copies * cap - 4096)
+                    over = self._event(message=fill + "x")
+                    resp = self._gate(over)
+                    self.assertEqual(resp.status_code, 413)
+        self.thread = threaded
         # Measured as the record keeps it, not as sent: the same event at the cap,
         # sent indented (more bytes on the wire), is still taken.
         resp = self.client.post(

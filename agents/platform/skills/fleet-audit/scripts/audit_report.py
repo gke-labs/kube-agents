@@ -24381,7 +24381,7 @@ def _draft_refusal(path: Path, fresh: str) -> str | None:
 # document they did not produce. This generalises the upgrade retrospective's
 # sealed reviews (`upgrade_retrospective.py --cluster-review`,
 # `--merge-reviews`) to the findings document itself. The fleet-audit persona
-# and the compliance, ai-security, drift and upgrade canaries use them.
+# and the compliance, ai-security, obtainability, drift and upgrade canaries use them.
 RECORD_KIND = "fleet-audit-findings-record"
 RECORD_VERSION = 1
 RECORD_PREFIX = "FLEET_AUDIT_RECORD "

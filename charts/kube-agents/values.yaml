@@ -287,8 +287,8 @@ operator:
     enabled: true
   # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
   # runs, submitting them to the A2A gateway as unattended tasks, and renders
-  # the built-in schedules (today only the compliance-audit canary, where
-  # profiles.fleetAudit is enabled). false sets
+  # the built-in schedules (shadow canaries, each where its profile is
+  # enabled: profiles.fleetAudit or profiles.helpers). false sets
   # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
   # stored and nothing fires, and the operator holds no trigger grant on the
   # bus. An A2A_AGENT_SCHEDULES entry in extraEnv wins.
@@ -3050,9 +3050,9 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary, ai-security-audit-canary,
-  # fleet-consistency-drift-canary and upgrade-retrospective-canary built-ins
-  # (shadow runs) on it.
+  # operator runs the compliance-audit-canary, obtainability-audit-canary,
+  # ai-security-audit-canary, fleet-consistency-drift-canary and
+  # upgrade-retrospective-canary built-ins (shadow runs) on it.
   fleetAudit:
     enabled: false
     description: >-
@@ -3182,13 +3182,21 @@ profiles:
       ttlSecondsAfterFinished: 600
     # Tasks for different clusters run side by side.
     concurrency: 4
+    # The limit, not the request, is 1Gi: the worker's kubectl admission
+    # (deploy/sandbox/kubectl-admit.py) lets one cluster-wide read take the
+    # memory guard's watermark less a 256 MiB floor, less 3 MiB a process on
+    # gVisor. At 512Mi that is 128 MiB (about 38 MiB on gVisor at 30
+    # processes), under the 256 MiB the cost table charges a kind it doesn't
+    # list (a CRD), so such a read is refused there. At 1Gi it is 512 MiB
+    # (about 422 MiB on gVisor at 30 processes). The request, which
+    # scheduling reserves, is unchanged.
     resources:
       requests:
         cpu: 100m
         memory: 256Mi
       limits:
         cpu: 500m
-        memory: 512Mi
+        memory: 1Gi
   # Project planner (`agents/project-planner/persona`): reads the managed
   # repositories' issues, PRs, and reviewed decision/lesson records (owners,
   # active work, decisions). Read-only; not for clusters, alert history,
