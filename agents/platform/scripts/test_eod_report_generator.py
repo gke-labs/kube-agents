@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 # Script mode publishes its run with the fleet-audit store client, which the
 # worker image ships beside it (as test_sa_role_watch.py imports it).
 sys.path.append(str(Path(__file__).resolve().parents[1] / "skills" / "fleet-audit" / "scripts"))
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 import audit_report_store  # noqa: E402
 import eod_report_generator  # noqa: E402
@@ -2620,6 +2621,53 @@ class TestScriptMode(unittest.TestCase):
             self.assertEqual(0, eod_report_generator.run_script(out, err))
         self.assertEqual([out.getvalue()], at_write)
         self.assertIn("third message", at_write[0])
+
+    def test_the_stored_lines_stop_where_the_worker_cuts_the_output(self):
+        """The worker posts at most its stdout cap of a script's output, so the
+        record keeps no more of the recap than that: the first bytes up to the
+        cap, marked lines_truncated. What prints is unchanged."""
+        broker = self.broker()
+        _, whole, _ = self.run_once(broker)
+        cap = 200
+        self.assertGreater(len(whole.encode("utf-8")), cap)
+        with mock.patch.object(eod_report_generator, "SCRIPT_STDOUT_CAP_BYTES", cap):
+            broker.reset()
+            code, out, err = self.run_once(broker)
+        self.assertEqual((0, "", whole), (code, err, out))
+        body = json.loads(broker.writes[0][1])
+        self.assertIs(True, body["lines_truncated"])
+        kept = "\n".join(body["lines"])
+        self.assertLessEqual(len(kept.encode("utf-8")), cap)
+        self.assertTrue(whole.startswith(kept), kept)
+        self.assertGreater(len(kept), 0)
+
+    def test_the_stdout_cap_is_the_workers(self):
+        go = (REPO_ROOT / "a2a" / "worker-adapter" / "script.go").read_text()
+        self.assertIn("scriptStdoutCap = 64 << 10", go)
+        self.assertEqual(64 << 10, eod_report_generator.SCRIPT_STDOUT_CAP_BYTES)
+
+    def test_a_run_without_time_left_for_the_store_writes_no_record(self):
+        """The worker drops a script's stdout once it runs past its entry's
+        timeout, so a run that hasn't the time for two store requests left
+        skips the record rather than risk the recap: one line on stderr, the
+        recap printed the same."""
+        broker = self.broker()
+        _, want, _ = self.run_once(broker)
+        with mock.patch.object(eod_report_generator, "SCRIPT_TIMEOUT_S", eod_report_generator.PUBLISH_RESERVE_S - 1):
+            broker.reset()
+            code, out, err = self.run_once(broker)
+        self.assertEqual((0, want), (code, out))
+        self.assertEqual([], broker.writes)
+        self.assertIn("not written", err)
+        self.assertIn("time", err)
+        self.assertEqual(1, len(err.strip().splitlines()), err)
+
+    def test_the_timeout_is_the_profile_entrys(self):
+        chart = (REPO_ROOT / "charts" / "kube-agents" / "templates" / "profiles.yaml").read_text()
+        entry = re.search(r'- name: eod-event-watcher-daily-report\n\s+path: [^\n]+\n\s+timeoutSeconds: (\d+)', chart)
+        self.assertIsNotNone(entry)
+        self.assertEqual(int(entry.group(1)), eod_report_generator.SCRIPT_TIMEOUT_S)
+        self.assertGreaterEqual(eod_report_generator.PUBLISH_RESERVE_S, 2 * report_status.BROKER_TIMEOUT_S)
 
     def test_an_oversize_body_is_cut_to_the_stores_bound(self):
         broker = self.broker()

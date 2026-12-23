@@ -37,10 +37,14 @@ The body holds the recap's ``lines`` as printed, its ``outcome`` (``failed``,
 with a ``failure`` of stage ``read``, when the read failed and the recap is
 the read-failure card; ``ok`` otherwise) and, when ``KA_PARAM_DRY_RUN``
 (checked to be true or false) is true, ``shadow: true``: that is all a dry run
-changes, and a canary row's delivery is the row's to decide. A body over the
-store's cap keeps the recap's first lines that fit, marked ``lines_truncated``.
-A write that fails is one line on stderr and changes neither the printed recap
-nor the exit status. The recap's title names the cluster from ``KA_PARAM_CLUSTER_NAME``
+changes, and a canary row's delivery is the row's to decide. The lines stop
+where the worker cuts a script's output (``SCRIPT_STDOUT_CAP_BYTES``), and a
+body over the store's cap keeps the recap's first lines that fit; either cut is
+marked ``lines_truncated``. A status read of the store never carries the lines
+(report_status's ``_NEVER_PROJECTED``). A write that fails is one line on
+stderr and changes neither the printed recap nor the exit status, and a run
+with less than ``PUBLISH_RESERVE_S`` left of its entry's timeout writes no
+record rather than risk the recap the worker would drop. The recap's title names the cluster from ``KA_PARAM_CLUSTER_NAME``
 (the row's ``cluster_name``, the operator's copy of what the Hermes job reads
 as ``GKE_CLUSTER_NAME``), and the namespace exclusions are the defaults
 (``DEFAULT_EXCLUDE_NAMESPACES``): the cleared environment carries no
@@ -56,6 +60,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -123,6 +128,15 @@ LINES_TRUNCATED_KEY = "lines_truncated"
 # equal by a test): the listener answers a larger one 413. report_status names
 # no such bound, and importing the listener here would pull in its server.
 REPORT_STORE_BODY_MAX_BYTES = 1 << 20
+# The most of a script's stdout the worker posts (a2a/worker-adapter/script.go,
+# scriptStdoutCap): the record keeps no more of the recap than a live row posts.
+SCRIPT_STDOUT_CAP_BYTES = 64 << 10
+# The helpers profile entry's timeoutSeconds for this script
+# (charts/kube-agents/templates/profiles.yaml). The worker drops a script's
+# stdout once it runs past it, so the store is written only with time left for
+# both of its requests (report_status.BROKER_TIMEOUT_S each) and a margin.
+SCRIPT_TIMEOUT_S = 300
+PUBLISH_RESERVE_S = 50
 # How much of a store failure's text the stderr line carries.
 STORE_FAILURE_MAX_CHARS = 200
 
@@ -1159,7 +1173,8 @@ def _envelope_bytes(envelope: Dict[str, Any]) -> bytes:
 
 
 def run_envelope(
-    stream: str, repo: str, run: str, lines: List[str], problems: List[str], shadow: bool, now: datetime.datetime
+    stream: str, repo: str, run: str, lines: List[str], problems: List[str], shadow: bool, now: datetime.datetime,
+    truncated: bool = False,
 ) -> bytes:
     """The run's ring entry and ``latest``: the recap's lines as printed, its
     outcome, and ``shadow`` on a canary's (dry_run) run, the shape
@@ -1189,6 +1204,8 @@ def run_envelope(
         envelope[report_status.OUTCOME_KEY] = report_status.OK_OUTCOME
     if shadow:
         envelope[report_status.SHADOW_KEY] = True
+    if truncated:
+        envelope[LINES_TRUNCATED_KEY] = True
     data = _envelope_bytes({**envelope, LINES_KEY: lines})
     if len(data) <= REPORT_STORE_BODY_MAX_BYTES:
         return data
@@ -1204,6 +1221,15 @@ def run_envelope(
         kept.append(line)
         budget -= cost
     return _envelope_bytes({**envelope, LINES_KEY: kept})
+
+
+def posted_text(report: str) -> "tuple[str, bool]":
+    """The recap as far as the worker posts it: its first SCRIPT_STDOUT_CAP_BYTES
+    bytes, cut back to a whole character, and whether it was cut."""
+    data = report.encode("utf-8")
+    if len(data) <= SCRIPT_STDOUT_CAP_BYTES:
+        return report, False
+    return data[:SCRIPT_STDOUT_CAP_BYTES].decode("utf-8", "ignore"), True
 
 
 def publish_run(url: str, report: str, problems: List[str], shadow: bool, err) -> None:
@@ -1224,7 +1250,8 @@ def publish_run(url: str, report: str, problems: List[str], shadow: bool, err) -
     repo = publish_repo()
     store = report_status.BrokerReportStore(url, log=lambda line: print(line, file=err))
     now = utc_now()
-    envelope = run_envelope(stream, repo, run, report.split("\n"), problems, shadow, now)
+    text, cut = posted_text(report)
+    envelope = run_envelope(stream, repo, run, text.split("\n"), problems, shadow, now, truncated=cut)
     store.write_run(stream, repo, now.strftime(report_status.RUN_STAMP_FORMAT) + ".json", envelope)
     store.write_latest(stream, repo, envelope)
 
@@ -1245,6 +1272,7 @@ def run_script(out=None, err=None) -> int:
     recap's own read-failure card, exit 0, as on the database path. A store
     write that fails is said on ``err`` and changes neither the recap nor the
     exit status."""
+    started = time.monotonic()
     out = out or sys.stdout
     err = err or sys.stderr
     dry_run = os.environ.get(PARAM_DRY_RUN_ENV, "").strip().lower()
@@ -1269,9 +1297,11 @@ def run_script(out=None, err=None) -> int:
         summary, cluster_name=cluster, problems=problems, window_hours=window_hours
     )
     # Printed first, then stored. The recap's stdout is what a live row posts,
-    # and nothing the store does may change or hold it back: a refused or
-    # failed write is one line on stderr after it, and a store that hangs or
-    # crashes the process finds the recap already written to the pipe. The
+    # and nothing the store does may change it: a refused or failed write is
+    # one line on stderr after it. Printing first doesn't protect against a
+    # run past the entry's timeout, whose stdout the worker drops, so the store
+    # is written only with PUBLISH_RESERVE_S left of SCRIPT_TIMEOUT_S (two
+    # requests of report_status.BROKER_TIMEOUT_S and a margin). The
     # other order is sa_role_watch.py's, whose ledger claim decides whether a
     # retried run speaks at all; the recap keeps no state and claims nothing,
     # so its ring entry is a record of what was printed, not a gate on it. A
@@ -1279,6 +1309,14 @@ def run_script(out=None, err=None) -> int:
     # reader of the stream sees as a missing run rather than a wrong one.
     print(report, file=out)
     out.flush()
+    left = SCRIPT_TIMEOUT_S - (time.monotonic() - started)
+    if left < PUBLISH_RESERVE_S:
+        print(
+            f"eod_report_generator: the run's ring entry and latest were not written: "
+            f"{max(0, int(left))}s left of the {SCRIPT_TIMEOUT_S}s timeout is too little time for the store",
+            file=err,
+        )
+        return 0
     try:
         publish_run(url, report, problems, dry_run in DRY_RUN_TRUE, err)
     except Exception as exc:  # noqa: BLE001 - the recap is printed; the record is said missing on stderr
