@@ -5026,13 +5026,14 @@ infra_lock_exempt() { # <task-name>
     # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
     # likewise waits out the canary's whole scheduled run in its stack's apply
     # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold), as
-    # do upgrade-retrospective-canary-merges-child-reviews (#8996) and
-    # fleet-drift-canary-votes-over-child-records (#8845) on the same stack.
+    # do upgrade-retrospective-canary-merges-child-reviews (#8996),
+    # fleet-drift-canary-votes-over-child-records (#8845) and
+    # onboarding-canary-merges-sealed-child-records (#5623) on the same stack.
     # The stack fires one built-in AgentSchedule in the install and reads it
     # back and touches no task cluster. Its one state file is shared
     # by every case on the stack or on a stack that calls it as a module,
     # which its state lock (unit_state_lock) keeps to one unit at a time.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) return 0 ;;
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records) return 0 ;;
   esac
   return 1
 }
@@ -5061,7 +5062,7 @@ unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
     fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
-    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | ai-security-canary-shadow-run-stores-only | obtainability-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed) echo "builtin-schedule-run-now" ;;
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records | ai-security-canary-shadow-run-stores-only | obtainability-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed) echo "builtin-schedule-run-now" ;;
   esac
 }
 
@@ -5835,8 +5836,9 @@ unit_cost_hint() {
     # of #7825 and #8099. Off the infra lock, priced so it launches early on
     # main-c, as its scheduled siblings are. The retrospective (#8996) and
     # drift (#8845) canaries' cases run on the same stack and are priced
-    # alike; neither is measured on the lane yet.
-    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) echo 1200 ;;
+    # alike, as is the onboarding canary's (#5623), whose children each read
+    # one cluster's inventory; none is measured on the lane yet.
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.

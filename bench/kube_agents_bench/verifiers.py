@@ -2658,7 +2658,7 @@ class ToolCalledVerifier(BaseVerifier):
 
 # ------------------------------------------------------------------ ledger
 
-# The eight fleet-audit streams (``AUDITS`` at the top of
+# The fleet-audit streams (``AUDITS`` at the top of
 # agents/platform/skills/fleet-audit/scripts/audit_report.py). The Literal on
 # the `audit` field below is what actually validates -- a typo'd stream in a
 # task.yaml is then a spec-load error rather than a check that can never find
@@ -2677,6 +2677,7 @@ LEDGER_AUDIT_IDS = frozenset(
         "security-patch-orchestrator",
         "stockout-prevention",
         "upgrade-retrospective",
+        "onboarding",
     }
 )
 
@@ -2693,6 +2694,7 @@ AuditId = Literal[
     "security-patch-orchestrator",
     "stockout-prevention",
     "upgrade-retrospective",
+    "onboarding",
 ]
 
 # Every `status` a fleet-audit `finish` stores, for `audit_report_stored`:

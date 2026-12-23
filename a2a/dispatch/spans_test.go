@@ -249,8 +249,8 @@ func TestAKeyedTasksSpanCarriesItsProxyCredentialsID(t *testing.T) {
 	var proxyTokens []string
 	b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, func(d *Dispatcher) {
 		inner := d.mint
-		d.mint = func(c taskcred.Claims) (string, error) {
-			token, err := inner(c)
+		d.mint = func(c taskcred.Claims, mode taskcred.UnattendedMode) (string, error) {
+			token, err := inner(c, mode)
 			if err == nil && c.Audience == taskcred.AudienceCredentialProxy {
 				mu.Lock()
 				proxyTokens = append(proxyTokens, token)
