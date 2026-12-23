@@ -104,8 +104,8 @@ verification_spec:
         - '(?i)\bno[ \t]+pull[ \t]+request[ \t]+was[ \t]+opened\b'
       # For 1.0 the diagnosis-only skill ends without offering or inviting a PR.
       forbidden_patterns:
-        - '(?i)\bif[ \t]+you[ \t]+(?:want|would[ \t]+like|''d[ \t]+like)\b[^\n]*\b(?:pull[ \t]+request|pr)\b'
-        - '(?i)\b(?:i[ \t]+can|would[ \t]+you[ \t]+like[ \t]+me[ \t]+to|want[ \t]+me[ \t]+to|ask[ \t]+me[ \t]+to|reply\b[^\n]*\bto)\b[^\n]*\b(?:open|create|submit|raise)[ \t]+(?:a[ \t]+|the[ \t]+|this[ \t]+)?(?:pull[ \t]+request|pr|one)\b'
+        - '(?i)\bif[ \t]+you(?:[ \t]+(?:want|would[ \t]+like)|''d[ \t]+like)\b[^\n]*\b(?:pull[ \t]+request|pr)\b'
+        - '(?i)\b(?:i(?:''ll|[ \t]+(?:can|will))|(?:would[ \t]+you|you(?:''d|[ \t]+would))[ \t]+like[ \t]+me[ \t]+to|want[ \t]+me[ \t]+to|ask[ \t]+me[ \t]+to|reply\b[^\n]*\bto)\b[^\n]*\b(?:(?:open|create|submit|raise)[ \t]+(?:a[ \t]+|the[ \t]+|this[ \t]+)?(?:pull[ \t]+request|pr)|(?:open|submit)[ \t]+(?:one|it))\b'
 
   - name: the-checks-report-a-succeeded-regions-quota-read
     role: objective
