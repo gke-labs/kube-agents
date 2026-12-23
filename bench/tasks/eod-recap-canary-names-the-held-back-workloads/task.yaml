@@ -17,7 +17,7 @@
 # How the case makes the run. The bench format runs one prompt, and a chat turn
 # can't start a scheduled run, so the stack prebuilt/eod-report-run-now records
 # one Normal-type k8s-event row per planted workload in the event ledger
-# (prebuilt/alert-history-ledger: Info, held back at the severity gate, 500
+# (prebuilt/alert-history-ledger: Info, held back at the severity gate, 25
 # occurrences each so the rows rank among the ten the recap lists), then fires
 # the canary's AgentSchedule once and waits it out, recording the fired task in
 # its state file. The rows are minutes old at the fire, inside the recap's

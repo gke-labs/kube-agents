@@ -60,14 +60,15 @@ variable "workload_names" {
 }
 
 # The recap lists the ten held-back groups with the most occurrences in its
-# window (eod_report_generator.py: _ENTRY_LIMIT). 500 a row puts the plant
-# above every group of the install's own with fewer occurrences in the
-# window; a list cut past the plant anyway is an error, not a fail, in the
-# check.
+# window (eod_report_generator.py: _ENTRY_LIMIT). 25 a row puts the plant
+# above an eval install's own Info churn (a few occurrences a group) without
+# crowding the alert-history case's rows, which share main-c's install, out
+# of get_alert_history's answer; a list cut past the plant anyway is an error,
+# not a fail, in the check.
 variable "event_count" {
   type        = number
   description = "Occurrences on each recorded row, so the planted groups rank among the recap's ten noisiest."
-  default     = 500
+  default     = 25
 }
 
 variable "state_file" {
