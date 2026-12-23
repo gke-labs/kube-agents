@@ -53,11 +53,15 @@ const (
 // carries it (kube-agents.helpersScriptPaths).
 const testSARoleWatchPath = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
 
+// testMemoryDreamPath is the memory-dream script's pinned path, as the chart's pin document
+// carries it.
+const testMemoryDreamPath = "/opt/kube-agents/scripts/helpers/memory_dream_row.py"
+
 // testHelpersPins is the helpers entry of the pin document the chart writes, with the
-// chart's default repositories and the sa-role-watch path.
+// chart's default repositories and the memory-dream and sa-role-watch paths.
 func testHelpersPins(admissionPolicy bool) string {
-	return fmt.Sprintf(`{"admissionPolicy":%t,"profileShips":true,"images":{"harness":%q,"persona":%q},"scriptsOnly":true,"tools":"none","scriptPaths":{"sa-role-watch":%q}}`,
-		admissionPolicy, saRoleWatchTestWorkerRepo, saRoleWatchTestPersonaRepo, testSARoleWatchPath)
+	return fmt.Sprintf(`{"admissionPolicy":%t,"profileShips":true,"images":{"harness":%q,"persona":%q},"scriptsOnly":true,"tools":"none","scriptPaths":{"memory-dream":%q,"sa-role-watch":%q}}`,
+		admissionPolicy, saRoleWatchTestWorkerRepo, saRoleWatchTestPersonaRepo, testMemoryDreamPath, testSARoleWatchPath)
 }
 
 // withHelpersImageRepositories sets the chart's pin document with the helpers entry.
@@ -84,6 +88,7 @@ func passingHelpersProfile(namespace string) *agentv1alpha1.AgentProfile {
 			Scripts: []agentv1alpha1.AgentProfileScript{
 				{Name: feedbackPromptScript, Path: "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py"},
 				{Name: saRoleWatchScript, Path: testSARoleWatchPath},
+				{Name: memoryDreamScript, Path: testMemoryDreamPath, Bus: true},
 			},
 		},
 	}

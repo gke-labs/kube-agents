@@ -1868,7 +1868,7 @@ second release's operator, which then uses no entry of
 `kube-agents-helpers-script-paths`, so its broker does not serve the
 sa-role-watch, upgrade-readiness watch or listing-none watch routes, and its
 operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers profile's `admissionPolicy`
-false, so it renders no `sa-role-watch-canary`.
+false, so it renders no `sa-role-watch-canary` or `memory-dream-canary`.
 
 ### Quota preflight
 
@@ -2162,19 +2162,21 @@ the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
 feedback request that records its decision in the report store and posts
 nothing. The second is `memory-dream`, run hourly by the `memory-dream-canary`
 built-in, a shadow run of the decision-memory dream pass that records which
-managed repository a live run would dream for, and runs no curator command.
-`sa-role-watch` is at the path the worker image puts that script (the
-`kube-agents-helpers-script-paths` admission policy pins it), run by the
-`sa-role-watch-canary` built-in at 25 minutes past each hour, a shadow run that
-posts nothing. The operator renders that built-in only in the release
+managed repository a live run would dream for, and runs no curator command. Its
+entry opts in to the bus (`bus: true`) for the live run's curator calls.
+`sa-role-watch` and `memory-dream` are at the paths the worker image puts those
+scripts (the `kube-agents-helpers-script-paths` admission policy pins them).
+`sa-role-watch` is run by the `sa-role-watch-canary` built-in at 25 minutes past
+each hour, a shadow run that posts nothing. The operator renders those two
+built-ins only in the release
 namespace, and only while the live profile passes the policy's pins, checked on
 every pass against the pins the chart passes it in `KUBE_AGENTS_PROFILE_PINS`
 (one JSON document keyed by profile name, rendered from the same values as the
-policy; `operator.extraEnv` may not set it). Otherwise it removes it, and where the
+policy; `operator.extraEnv` may not set it). Otherwise it removes them, and where the
 profile is installed says why on the PlatformAgent's `BuiltinSchedules`
 condition. Where the policy doesn't ship, the helpers entry's `admissionPolicy`
-is false: the row isn't rendered, and the condition says `no-admission-policy`.
-Under an older chart, which sets no document, the operator renders no row, sets
+is false: the rows aren't rendered, and the condition says `no-admission-policy`.
+Under an older chart, which sets no document, the operator renders neither, sets
 no condition, and logs that once. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed

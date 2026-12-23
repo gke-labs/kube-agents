@@ -24,8 +24,8 @@ the last one printed (hash and revision) prints the sweep's diary
 result in the home channel, and a quiet run prints exactly `[SILENT]`, which
 isn't posted. The diary's hash is committed when it is printed: a post that
 then fails shows on the schedule's status and isn't repeated until the report
-changes. No curator answering stops the run and backs off for an hour, as the
-sweep does. A run starts no dream it can't finish inside RUN_BUDGET_S, under
+changes. No curator answering stops the run and backs off for about an hour (less
+the due check's start-time slack), as the sweep does. A run starts no dream it can't finish inside RUN_BUDGET_S, under
 the entry's 300-second limit: the repositories left stay due for the next
 run, and what the run did is saved. Without the bus settings or the client, a
 live run fails and says why, so a live row that can't reach the curator shows
