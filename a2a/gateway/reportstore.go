@@ -63,11 +63,11 @@ func reportLabel(key string) string {
 	return "report " + key
 }
 
-// GetReport reads the row at addr: nil when there is none, when the row
-// there names another address (read as none), or when addr is not
-// lib.ReportAddress.Valid. Its apply report and apply record are dropped
-// unless live as of now (lib.ReportRecord.KeepLiveApply), so no reader
-// sees expired apply state.
+// GetReport reads the row at addr: nil when there is none, or when the row
+// there names another address (a hash collision, read as none). It is also
+// nil when addr is not lib.ReportAddress.Valid. Its apply report and apply
+// record are dropped unless live as of now (lib.ReportRecord.KeepLiveApply),
+// so no reader sees expired apply state.
 func (r *Registry) GetReport(ctx context.Context, addr lib.ReportAddress) (*lib.ReportRecord, error) {
 	rec, err := r.getReportRow(ctx, addr)
 	if err != nil || rec == nil {
