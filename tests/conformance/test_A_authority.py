@@ -13947,8 +13947,11 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         self.assertLess(verify, reports, "the report reads must come after the token check")
         # A page cursor (#10223) is read only after the token check too, and a
         # bad one is malformed, never the first page.
-        cursor = body.index("if before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {\n\t\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed")
-        self.assertLess(verify, cursor, "the cursor must be read after the token check")
+        # Whitespace-agnostic: the check sits inside a per-op switch (each op reads its own
+        # cursor kind), and its nesting isn't what this holds.
+        found = re.search(r"if before, err = lib\.ParseConsoleReportCursor\(ask\.Before\); err != nil \{\s*return lib\.ConsoleReadAnswer\{Code: lib\.ConsoleReadMalformed", body)
+        self.assertIsNotNone(found, "a bad report cursor must be refused as malformed")
+        self.assertLess(verify, found.start(), "the cursor must be read after the token check")
         self.assertEqual(body.count("consoleReports("), 1, "one report read, after the token check")
 
     def test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier(self) -> None:
