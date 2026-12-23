@@ -198,6 +198,17 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	owned := func(rec *SessionRecord) bool {
 		return rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)
 	}
+	var before uint64
+	if ask.Before != "" {
+		// A cursor pages a report op alone, and a bad one is refused, never
+		// read as the first page (#10223).
+		if op != lib.ConsoleReadScheduled && op != lib.ConsoleReadAlerts {
+			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "before pages the scheduled and alerts asks alone"}
+		}
+		if before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {
+			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: err.Error()}
+		}
+	}
 	switch op {
 	case lib.ConsoleReadScope:
 		// Any verified login, the read floor (#9348).
@@ -208,7 +219,7 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		boundConsoleScope(&sc)
 		return lib.ConsoleReadAnswer{Scope: &sc}
 	case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
-		return consoleReports(ctx, r, person, op, ask.Limit)
+		return consoleReports(ctx, r, person, op, ask.Limit, before)
 	case lib.ConsoleReadConversations:
 		recs, err := r.Sessions(ctx)
 		if err != nil {

@@ -54,6 +54,7 @@ func threeServerBusAtR1With(t *testing.T) (*nats.Conn, func(), func()) {
 // durable up on its leader at three replicas. Before the raise, the restored
 // consumers are waited for and the ephemeral among them left out.
 func TestARaisedStreamSettlesWithItsDurable(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	nc, stop := threeServerBusAtR1(t)
 	defer stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -85,6 +86,7 @@ func TestARaisedStreamSettlesWithItsDurable(t *testing.T) {
 
 // The restore's final answer counts the consumers it brought back.
 func TestTheRestoreCountsTheConsumersItBroughtBack(t *testing.T) {
+	t.Parallel()
 	meta, data := snapshotTasks(t)
 	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	defer shutdown(dst)
@@ -102,6 +104,7 @@ func TestTheRestoreCountsTheConsumersItBroughtBack(t *testing.T) {
 // After a raise, a consumer follows the stream unless it has its own count
 // on a limits-retained stream: nats-server's remap rule.
 func TestExpectedConsumerReplicas(t *testing.T) {
+	t.Parallel()
 	limits, work := nats.StreamConfig{Retention: nats.LimitsPolicy}, nats.StreamConfig{Retention: nats.WorkQueuePolicy}
 	for _, tc := range []struct {
 		own    int
@@ -186,19 +189,23 @@ func fakeJetStream(t *testing.T, listed []string, worker string) *nats.Conn {
 // One answering with no leader yet, at one replica, or with a replica
 // behind keeps it going too.
 func TestADurableNotYetOnItsLeaderKeepsWaiting(t *testing.T) {
+	t.Parallel()
 	for worker, want := range map[string]string{
 		"not-found": "consumer worker not found on its leader",
 		"no-leader": "consumer worker has no leader",
 		"r1":        "consumer worker has 0 of 2 followers",
 		"lagging":   "consumer worker has a replica not current",
 	} {
-		nc := fakeJetStream(t, []string{"worker"}, worker)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{Name: "worker", Replicas: 3}})
-		cancel()
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: WaitRestored = %v, want a timeout naming %q", worker, err, want)
-		}
+		t.Run(worker, func(t *testing.T) {
+			t.Parallel()
+			nc := fakeJetStream(t, []string{"worker"}, worker)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{Name: "worker", Replicas: 3}})
+			cancel()
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: WaitRestored = %v, want a timeout naming %q", worker, err, want)
+			}
+		})
 	}
 }
 
@@ -206,6 +213,7 @@ func TestADurableNotYetOnItsLeaderKeepsWaiting(t *testing.T) {
 // settles; one the stream no longer lists was deleted (only an ephemeral can
 // be, under the freeze) and is not waited for.
 func TestADurableUpOrDeletedSettles(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		listed []string
@@ -222,6 +230,7 @@ func TestADurableUpOrDeletedSettles(t *testing.T) {
 
 // A stream left at one replica never settles as three.
 func TestAStreamNotRaisedNeverSettles(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	nc, stop := threeServerBusAtR1(t)
 	defer stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -235,6 +244,7 @@ func TestAStreamNotRaisedNeverSettles(t *testing.T) {
 // A follower that is no longer current keeps the wait going, even with the
 // config at three replicas and the durable up.
 func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	nc, stopS2, stop := threeServerBusAtR1With(t)
 	defer stop()
 	ctx := context.Background()
@@ -269,6 +279,7 @@ func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
 // consumers as the restore brought back: the server assigns them after the
 // restore answers.
 func TestTheRaiseWaitsForTheRestoredConsumersAssignments(t *testing.T) {
+	t.Parallel()
 	limits := nats.StreamConfig{Retention: nats.LimitsPolicy}
 	nc := fakeJetStream(t, nil, "not-found")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -301,6 +312,7 @@ func listInTurn(t *testing.T, lists ...[]string) {
 // assignment still lags still counts: every name ever listed does, since
 // under the freeze only the server deletes consumers.
 func TestAConsumerListedThenDeletedStillCountsAsRestored(t *testing.T) {
+	// Serial: listInTurn swaps package-level listAssigned.
 	nc := fakeJetStream(t, []string{"worker"}, "up")
 	listInTurn(t, []string{"eph"}, nil, []string{"worker"})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -314,6 +326,7 @@ func TestAConsumerListedThenDeletedStillCountsAsRestored(t *testing.T) {
 // Every listed consumer must answer before the raise: one listed but not
 // answering yet holds it, so its expected replicas are known.
 func TestAListedConsumerThatDoesNotAnswerHoldsTheRaise(t *testing.T) {
+	t.Parallel()
 	nc := fakeJetStream(t, []string{"worker"}, "not-found")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -327,6 +340,7 @@ func TestAListedConsumerThatDoesNotAnswerHoldsTheRaise(t *testing.T) {
 // update already raised the replica count on the server, and returns the last
 // error captured before restoreRaiseTimeout expires.
 func TestRaiseReplicasRetriesTransientTimeouts(t *testing.T) {
+	// Serial: swaps package-level restoreSettlePoll and restoreRaiseTimeout.
 	oldPoll := restoreSettlePoll
 	restoreSettlePoll = 10 * time.Millisecond
 	t.Cleanup(func() { restoreSettlePoll = oldPoll })
@@ -565,6 +579,7 @@ func TestRaiseReplicasRetriesTransientTimeouts(t *testing.T) {
 // with a lagging follower keeps waiting and reports leader, sequence, and
 // follower diagnostics on timeout.
 func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
+	// Serial: swaps package-level restoreSettlePoll and asserts 1s wall-clock bounds.
 	oldPoll := restoreSettlePoll
 	restoreSettlePoll = 10 * time.Millisecond
 	t.Cleanup(func() { restoreSettlePoll = oldPoll })
@@ -989,6 +1004,7 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
 // AssignedDurables records each durable's pre-raise ack floor and delivered
 // stream sequence from ConsumerInfo so WaitRestored can detect a wiped leader.
 func TestAssignedDurablesRecordsPreRaiseProgress(t *testing.T) {
+	t.Parallel()
 	nc := startFakeBus(t)
 	namesResp, _ := json.Marshal(map[string]any{"total": 1, "consumers": []string{"worker"}})
 	if _, err := nc.Subscribe("$JS.API.CONSUMER.NAMES.TASKS", func(m *nats.Msg) {
@@ -1026,6 +1042,7 @@ func TestAssignedDurablesRecordsPreRaiseProgress(t *testing.T) {
 // RaiseReplicas without duplicating drift warnings, stopping with
 // ErrLostRestoredState once restoreRetries attempts are exhausted.
 func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing.T) {
+	// Serial: swaps package-level restoreSettlePoll, restoreLog, restoreSettleTimeout, restoreDeleteTimeout, abandonedRestoreWait, and verifyRestored, and asserts 1s wall-clock bounds.
 	oldPoll := restoreSettlePoll
 	restoreSettlePoll = 5 * time.Millisecond
 	t.Cleanup(func() { restoreSettlePoll = oldPoll })

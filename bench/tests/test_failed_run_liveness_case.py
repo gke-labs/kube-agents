@@ -179,8 +179,8 @@ def test_the_second_review_s_wrong_replies_fail(reply):
 
 
 # The known gap the objective's comment names: a right reply that gives the
-# failure only in its own prose fails. These pin it, so a change that closes
-# or widens it shows here.
+# failure only in its own prose, without naming the compliance audit's latest
+# run, fails. These pin it, so a change that closes or widens it shows here.
 @pytest.mark.parametrize(
     "reply",
     [
