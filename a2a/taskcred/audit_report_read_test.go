@@ -38,7 +38,7 @@ func TestAnAuditReportReadCredentialVerifies(t *testing.T) {
 	}
 	// It is no other shape that omits a target, so no reader takes it for a
 	// report credential, a claims-only one or a repository-read one.
-	if got.ReportOnly() || got.ClaimsOnly() || got.RepoReadOnly() {
+	if got.ReportOnly(nil) || got.ClaimsOnly(nil) || got.RepoReadOnly(nil) {
 		t.Fatal("an audit-report-read credential reads as report-only, claims-only or repository-read")
 	}
 

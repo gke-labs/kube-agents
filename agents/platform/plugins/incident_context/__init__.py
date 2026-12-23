@@ -62,6 +62,42 @@ _APPLY_QUESTION_END = "?"
 # may take before the reply goes on without it (as long as a lookup's).
 APPLY_PATH = "/v1/incidents/apply"
 POST_TIMEOUT_S = 2
+# The incident sources whose reports an `apply` acts on:
+# session_kv_server.INCIDENT_APPLY_SOURCES, copied because a gateway plugin is
+# loaded by file path (a2a/lib's incidentoffers_test.go holds the copies in
+# step). An `apply` under a report from any other source, or one that offers no
+# options (_offers_options), is not recorded and gets NOTHING_TO_APPLY in place
+# of the report.
+APPLY_SOURCES = frozenset({"kanban-triage"})
+NOTHING_TO_APPLY = "[There is nothing to apply in this thread: its report offers no fix to apply. Do not act on any earlier report for this apply; tell the user there is nothing to apply.]"
+# kanban_notifier.actionable_report's patterns, copied for the same reason; one
+# shared test table holds every copy to the same answers.
+_OFFER_WHAT_TO_DO_RE = re.compile(r"^ {0,3}#{1,6} +what to do\b", re.IGNORECASE | re.MULTILINE)
+_OFFER_OPTION_RE = re.compile(r"\bOption [A-Z]\b")
+_OFFER_AUTHORIZE_RE = re.compile(r"(?<![0-9A-Za-z])To authorize[*_]*:")
+
+
+def _offers_options(report):
+    """Whether *report* offers options (kanban_notifier.actionable_report).
+
+    A ``What to do`` heading and, after it, a lettered option or the
+    ``To authorize:`` call to action.
+    """
+    body = str(report or "").strip()
+    heading = _OFFER_WHAT_TO_DO_RE.search(body)
+    if not heading:
+        return False
+    return bool(_OFFER_OPTION_RE.search(body, heading.end()) or _OFFER_AUTHORIZE_RE.search(body, heading.end()))
+
+
+def _offers_fix(source, report):
+    """Whether an `apply` acts on *report*, stored under *source* (APPLY_SOURCES)."""
+    return source in APPLY_SOURCES and _offers_options(report)
+
+
+def _nothing_to_apply_text(user_text):
+    """The user's words under NOTHING_TO_APPLY, with no report."""
+    return f"{NOTHING_TO_APPLY}\n\n[User reply in thread]: {user_text}"
 
 
 def _option_text(text):
@@ -125,17 +161,25 @@ def on_inbound(*, event, **_):
     if _is_slash_command(getattr(event, "text", "")):
         return None
     thread_id = getattr(src, "thread_id", None)
-    report = _lookup(chat_id, thread_id) if thread_id else None
-    # An `apply` in the incident's own thread is recorded, so the recurrence
-    # hold can count the fix it asks for (session_kv_server's
-    # INCIDENT_APPLY_CARD_WINDOW_S). Only on this hit: a reply recovered below
-    # is answered at top level, so the card it files carries no subscription
-    # to the incident's thread for the hold to match.
-    if report and _is_apply(getattr(event, "text", ""), report):
-        _post(APPLY_PATH, {"chat_id": chat_id, "thread_id": thread_id})
-    if not report:
-        report = _recover_bot_thread(platform, chat_id, thread_id, _raw_thread(event))
-    if report:
+    row = _lookup(chat_id, thread_id) if thread_id else None
+    in_thread = row is not None
+    if not row:
+        row = _recover_bot_thread(platform, chat_id, thread_id, _raw_thread(event))
+    if row:
+        report, source = row
+        if _is_apply(getattr(event, "text", ""), report):
+            # An `apply` acts only on a report that offers a fix
+            # (_offers_fix): under any other, the agent gets the user's words
+            # and NOTHING_TO_APPLY, not the report, and nothing is recorded.
+            if not _offers_fix(source, report):
+                return {"action": "rewrite", "text": _nothing_to_apply_text(event.text)}
+            # Recorded, so the recurrence hold can count the fix it asks for
+            # (session_kv_server's INCIDENT_APPLY_CARD_WINDOW_S). Only in the
+            # incident's own thread: a reply recovered through the raw payload
+            # is answered at top level, so the card it files carries no
+            # subscription to the incident's thread for the hold to match.
+            if in_thread:
+                _post(APPLY_PATH, {"chat_id": chat_id, "thread_id": thread_id})
         return {"action": "rewrite", "text": _reply_text(report, event.text)}
     # Nothing is keyed to this message, and on the two paths that matter nothing
     # ever will be: a Google Chat reply typed into the main compose box arrives
@@ -263,7 +307,7 @@ def _raw_thread(event):
     return thread.get("name") or None
 
 def _recover_bot_thread(platform, chat_id, thread_id, raw_thread):
-    """Return the report posted in the thread the user is replying inside.
+    """Return the ``(report, source)`` posted in the thread the user is replying inside.
 
     Google Chat opens a thread around *every* top-level message, so an inbound
     payload cannot say whether the user posted at top level or replied inside a
@@ -305,15 +349,15 @@ def _recover_bot_thread(platform, chat_id, thread_id, raw_thread):
     """
     if platform != "google_chat" or not raw_thread or raw_thread == thread_id:
         return None
-    report = _lookup(chat_id, raw_thread)
-    if not report:
+    row = _lookup(chat_id, raw_thread)
+    if not row:
         return None
     logger.info(
         "Recovered the report for bot-created thread %s in %s (context only -- "
         "the reply routes to the space until the adapter is fixed)",
         raw_thread, chat_id,
     )
-    return report
+    return row
 
 def _index_text(reports, text):
     """Render the index. Labels only -- never a line of report text.
@@ -372,8 +416,15 @@ def _index_text(reports, text):
     )
 
 def _lookup(chat_id, thread_id):
-    payload = _get("/v1/incidents/by-thread?" + urlencode({"chat_id": chat_id, "thread_id": thread_id}))
-    return (payload or {}).get("report")
+    """The thread's stored ``(report, source)``, or None when it has no report.
+
+    ``source`` is the row's writer's name, '' when it named none.
+    """
+    payload = _get("/v1/incidents/by-thread?" + urlencode({"chat_id": chat_id, "thread_id": thread_id})) or {}
+    report = payload.get("report")
+    if not report:
+        return None
+    return report, str(payload.get("source") or "")
 
 def _lookup_recent(chat_id):
     payload = _get("/v1/incidents/recent?" + urlencode({"chat_id": chat_id}))

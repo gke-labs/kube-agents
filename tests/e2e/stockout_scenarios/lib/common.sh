@@ -58,7 +58,7 @@ AGENT_NAMESPACE="${AGENT_NAMESPACE:-kubeagents-system}"
 
 # The cluster under investigation. CLUSTER_NAME has to match the adapter's filter
 # expression (`resource.labels.cluster_name == '<name>'`) or the alert is dropped
-# before it reaches the agent — see templates/agentplugin.yaml.
+# before it reaches the agent — see agentplugins/gke-stockout-investigator/templates/agentplugin.yaml.
 # Required — validated in preflight rather than here so --help still works. It has to
 # match the adapter's filter expression, so there is no safe guess: a wrong name means
 # every alert is dropped and the run looks like the agent ignored it.

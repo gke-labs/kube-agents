@@ -109,7 +109,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import shlex
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
