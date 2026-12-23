@@ -129,8 +129,7 @@ it reads):
         keep reading the agent's later messages on the session (default 120 s).
     AGENT_TRANSPORT: ``inject`` (the default, below), ``api`` (everything above;
         an explicit, legacy choice, kept for the scale
-        and sized-fleet tooling and the gitops pilot until they move to
-        inject (#10235), and removed with the API door (#9209)), ``slack`` (advisory, for
+        and sized-fleet tooling's comparison night (#10235), and removed with the API door (#9209)), ``slack`` (advisory, for
         the Slack lane: a test user's post in a CI channel, read back from the
         thread, :mod:`kube_agents_bench.slack_transport`; its whole-turn budget is
         ``AGENT_SLACK_TIMEOUT``, 600 s unset; a prompt opening with
@@ -314,8 +313,7 @@ SKIP_REPORT_ONLY_JUDGES_ENV = "KUBE_AGENTS_SKIP_REPORT_ONLY_JUDGES"
 # (:func:`_agent_transport`). ``api`` is the agent's own HTTP endpoint, which
 # is identical under both modes and therefore says nothing about the next
 # stack: an explicit, legacy choice, kept for the scale
-# and sized-fleet tooling and the gitops pilot until they move to inject
-# (#10235), and removed with the API door (#9209).
+# and sized-fleet tooling's comparison night (#10235), and removed with the API door (#9209).
 TRANSPORT_API = "api"
 TRANSPORT_INJECT = "inject"
 # ``slack`` goes the way a person does: a test user's post in a CI channel, the
@@ -4241,6 +4239,25 @@ def _infra_failure(detail: str) -> AgentResult:
     )
 
 
+def _await_gitops_fix_cycle(result: AgentResult, *, since: float | None) -> None:
+    """Hold a finished turn open for its GitOps fix cycle (:func:`gitops.await_fix_cycle`).
+
+    GitOps cases (``GITOPS_RUN_BRANCH`` set): the agent's answer is a pull
+    request, and the cluster the verifiers grade only changes once that PR
+    has merged and Argo has synced it. Hold the run open for that, or for the
+    evidence it will not happen; the outcome is recorded in
+    ``metadata["gitops"]`` and, in the pilot, not scored. Nothing here reads
+    the transport: both the api and the inject paths call it once their turn
+    and its delegation wait are done. Never fatal: a poll failure must not
+    turn a finished agent run into a crashed one.
+    """
+    try:
+        gitops.await_fix_cycle(result, since=since)
+    except Exception as exc:  # noqa: BLE001 - recorded, never raised past here
+        _log.error("gitops wait failed: %s", exc)
+        result.metadata.setdefault("gitops", {})["error"] = str(exc)
+
+
 def _agent_transport() -> str:
     """The transport ``AGENT_TRANSPORT`` names, :data:`DEFAULT_TRANSPORT` when it is unset.
 
@@ -5635,6 +5652,11 @@ class KubeAgentsHarness(AgentHarness):
             return self._execute_burst_reads(prompt)
         if transport == TRANSPORT_INJECT:
             result = self._execute_inject(prompt)
+            # After the turn and its delegation wait, as on the api path. A
+            # run classed as infrastructure never reached the agent, or lost
+            # it, so there is no pull request of its to wait for.
+            if not (result.errors and str(result.errors[0]).startswith(INFRA_FAILURE_MARKER)):
+                _await_gitops_fix_cycle(result, since=getattr(self, "_run_started_at", None))
             _fold_worker_total(result.tokens)
             return result
         if stop_hook.is_stopped_ask(prompt):
@@ -7046,17 +7068,7 @@ class KubeAgentsHarness(AgentHarness):
                 # transport, so this is the run class, not an answer.
                 return _infra_failure(str(exc))
 
-        # GitOps cases (GITOPS_RUN_BRANCH set): the agent's answer is a pull
-        # request, and the cluster the verifiers grade only changes once that
-        # PR has merged and Argo has synced it. Hold the run open for that, or
-        # for the evidence it will not happen; the outcome is recorded in
-        # metadata["gitops"] and, in the pilot, not scored. Never fatal: a poll
-        # failure must not turn a finished agent run into a crashed one.
-        try:
-            gitops.await_fix_cycle(result, since=getattr(self, "_run_started_at", None))
-        except Exception as exc:  # noqa: BLE001 - recorded, never raised past here
-            _log.error("gitops wait failed: %s", exc)
-            result.metadata.setdefault("gitops", {})["error"] = str(exc)
+        _await_gitops_fix_cycle(result, since=getattr(self, "_run_started_at", None))
 
         # One lookup, after the last turn: the session row is cumulative over
         # the conversation, so it supersedes the summed envelopes outright.

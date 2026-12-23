@@ -90,11 +90,11 @@ code says two of those don't cross the door:
 
 The callers that do cross the door fall into three classes:
 
-| Class       | Who                                                                                                                                   | How it reaches `:8643`                                                                                                                     |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| **console** | the web console (`a2a/cmd/web-console`)                                                                                               | the Service, `HERMES_URL=http://<agent>.<ns>.svc.cluster.local:8642` (`charts/kube-agents/templates/web-console.yaml:94-95`)               |
-| **eval**    | the bench's api transport (`bench/kube_agents_bench/harness.py`), driven by `hack/ci-eval-pr.sh` and `bench/hack/run-gitops-pilot.sh` | a port-forward to the Service (`_ensure_port_forward()`), or an exec relay to `agent-api-auth:8643` under gVisor (`bench/README.md:60-63`) |
-| **ops**     | install and CI smoke checks: `hack/ci-deploy.sh` and the e2e suite (`tests/e2e/conftest.py`)                                          | the Service, or the e2e exec relay                                                                                                         |
+| Class       | Who                                                                                              | How it reaches `:8643`                                                                                                                     |
+| ----------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| **console** | the web console (`a2a/cmd/web-console`)                                                          | the Service, `HERMES_URL=http://<agent>.<ns>.svc.cluster.local:8642` (`charts/kube-agents/templates/web-console.yaml:94-95`)               |
+| **eval**    | the bench's api transport (`bench/kube_agents_bench/harness.py`), driven by `hack/ci-eval-pr.sh` | a port-forward to the Service (`_ensure_port_forward()`), or an exec relay to `agent-api-auth:8643` under gVisor (`bench/README.md:60-63`) |
+| **ops**     | install and CI smoke checks: `hack/ci-deploy.sh` and the e2e suite (`tests/e2e/conftest.py`)     | the Service, or the e2e exec relay                                                                                                         |
 
 The bench's inject transport goes to the gateway's `:8099`, and its board, worker-session and
 triage reads use `kubectl exec` and sqlite, so none of those cross the door
