@@ -19,7 +19,6 @@ unscoped ConfigMap lists, and any cluster-autoscaler-status output flag (includi
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import pathlib
 import re
 import shlex
@@ -522,7 +521,6 @@ def validate_markdown(
     allowed_cluster_values: frozenset[str] = frozenset({"$PROFILE_TASK_CLUSTER"}),
     placeholder_values: dict[str, str] | None = None,
     location_placeholders: tuple[str, ...] = (),
-    extra_gcloud_check: Callable[[str, str, tuple[str, ...], list[str]], list[str]] | None = None,
 ) -> list[str]:
     """Validate every fenced and inline command in markdown_text. Returns error strings."""
     commands, errors = _extract_shell_lines(markdown_text)
@@ -698,8 +696,6 @@ def validate_markdown(
                         f"{origin}: alpha services quota list must pass one --filter with "
                         f"dimensions.region=<region> AND dimensions.vm_family=<FAMILY> (no OR): {line!r}"
                     )
-            if extra_gcloud_check is not None:
-                errors.extend(extra_gcloud_check(origin, line, path, raw_tokens))
             for label, argv, target in (("regional", argv_reg, t_reg), ("zonal", argv_zon, t_zon)):
                 try:
                     task_confinement.confine(argv, None, target)
