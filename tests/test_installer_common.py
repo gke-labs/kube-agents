@@ -240,6 +240,18 @@ def _drain_stdout_eof(proc, timeout_seconds):
             return
 
 
+def _killpg_quiet(pgid, sig):
+    """Send `sig` to process group `pgid`, ignoring exited/zombie-only groups.
+
+    Linux raises ProcessLookupError (ESRCH) once a group is gone, while Darwin
+    raises PermissionError (EPERM) when only the unreaped zombie leader remains.
+    """
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _terminate_proc_group(proc, grace_seconds):
     """Terminate and reap a session-leader child process and all its descendants.
 
@@ -249,18 +261,14 @@ def _terminate_proc_group(proc, grace_seconds):
     if proc.returncode is not None:
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    _drain_stdout_eof(proc, grace_seconds)
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        proc.wait(timeout=grace_seconds)
-    except subprocess.TimeoutExpired:
-        pass
+        _killpg_quiet(proc.pid, signal.SIGTERM)
+        _drain_stdout_eof(proc, grace_seconds)
+        _killpg_quiet(proc.pid, signal.SIGKILL)
+    finally:
+        try:
+            proc.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 class _InstallerCommonBashWorker:
@@ -466,32 +474,36 @@ class _InstallerCommonBashWorker:
         self._buf.clear()
 
     def _kill_and_reset(self):
-        if self._proc is not None:
-            _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
-        self._cleanup_after_exit()
+        try:
+            if self._proc is not None:
+                _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
+        finally:
+            self._cleanup_after_exit()
 
     def close(self):
         with self._lock:
-            if self._proc is not None:
-                if self._proc.stdin is not None:
+            try:
+                if self._proc is not None:
+                    if self._proc.stdin is not None:
+                        try:
+                            self._proc.stdin.close()
+                        except OSError:
+                            pass
+                    # Wait for the worker to exit on stdin EOF without reaping yet,
+                    # then SIGKILL its PGID before proc.wait() frees the PID so any
+                    # detached or SIGTERM-ignoring descendants cannot outlive close().
                     try:
-                        self._proc.stdin.close()
-                    except OSError:
-                        pass
-                # Wait for the worker to exit on stdin EOF without reaping yet,
-                # then SIGKILL its PGID before proc.wait() frees the PID so any
-                # detached or SIGTERM-ignoring descendants cannot outlive close().
-                _drain_stdout_eof(self._proc, _WORKER_CLOSE_GRACE_SECONDS)
-                if self._proc.returncode is None:
-                    try:
-                        os.killpg(self._proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        self._proc.wait(timeout=_WORKER_TERM_GRACE_SECONDS)
-                    except subprocess.TimeoutExpired:
-                        pass
-            self._cleanup_after_exit()
+                        _drain_stdout_eof(self._proc, _WORKER_CLOSE_GRACE_SECONDS)
+                        if self._proc.returncode is None:
+                            _killpg_quiet(self._proc.pid, signal.SIGKILL)
+                    finally:
+                        if self._proc.returncode is None:
+                            try:
+                                self._proc.wait(timeout=_WORKER_TERM_GRACE_SECONDS)
+                            except subprocess.TimeoutExpired:
+                                pass
+            finally:
+                self._cleanup_after_exit()
 
 
 _INSTALLER_WORKER = _InstallerCommonBashWorker()
