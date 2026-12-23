@@ -89,7 +89,7 @@ go higher.
 
 `Info` events do arrive — nothing on the path from the kubelet to `inject_message` filters on `Event.Type`, and `BackOff` is on the watcher's default reason list emitted as `type: Normal` for image-pull back-off — but none of them ever bills this bucket, because the [severity gate](#severity-gate) drops every `Info` event before the claim. The `Info` row is kept regardless: deleting it would turn the entry into a `.get(severity, 0)` miss, and `_claim_alert_quota` treats that miss exactly as it treats a limit of `0` — allowed through, uncapped. Narrowing that gate afterwards would therefore send an unbounded `Info` stream to chat rather than restore a ceiling. Setting a limit to `0` turns that severity's cap off entirely, by the same branch.
 
-All four are tunable without rebuilding the image. Set them at install time: the `ALERT_DAILY_LIMIT_*` keys in `install.env`, the chart value `platformAgent.deployment.alertDailyLimits`, or the Terraform variable `alert_daily_limits`. Each route renders the keys that are set into the CR's `spec.deployment.env`. The [site's chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling) gives the routes and a sizing method. They reach the container because they are on the sandbox env allowlist in `safeSandboxEnvOverrides` (`k8s-operator/internal/controller/platformagent_manifests.go`) — `spec.deployment.env` is filtered, so an arbitrary variable set there is dropped, and a ceiling left off that allowlist is an override that renders, validates and silently does nothing.
+The first four (`Critical`, `Warning`, `Info`, and `GitOpsDrift`) are tunable without rebuilding the image. Set them at install time: the `ALERT_DAILY_LIMIT_*` keys in `install.env`, the chart value `platformAgent.deployment.alertDailyLimits`, or the Terraform variable `alert_daily_limits`. Each route renders the keys that are set into the CR's `spec.deployment.env`. The [site's chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling) gives the routes and a sizing method. They reach the container because they are on the sandbox env allowlist in `safeSandboxEnvOverrides` (`k8s-operator/internal/controller/platformagent_manifests.go`) — `spec.deployment.env` is filtered, so an arbitrary variable set there is dropped, and a ceiling left off that allowlist is an override that renders, validates and silently does nothing. `ALERT_DAILY_LIMIT_CCC_STOCKOUT` is currently read from the container environment only (not yet on `safeSandboxEnvOverrides` or the install-time surfaces), so operator-managed installs keep the default of `5` until that wiring is added.
 
 An entry on the CR itself also works:
 
@@ -239,10 +239,12 @@ every other kind, and for a payload field its fingerprint or ledger row reads
 (`TRIAGE_GATE_TEXT_FIELDS`) that is not a string (or for `ccc-stockout`, missing or over-length
 required identity fields `project`, `location`, `cluster`, `entity_name` — each capped at 253
 characters, `CCC_STOCKOUT_LABEL_MAX_CHARS`, matching Kubernetes DNS-1123 subdomains — or invalid
-non-negative integers `pending_count`, `streak_minutes`, `failed_attempts`). `/healthz` advertises
+non-negative integers `pending_count`, `streak_minutes`, `failed_attempts`, each bounded to
+`0..SQLITE_INT64_MAX`). `/healthz` advertises
 support for `ccc-stockout` under `features` as `triage-gate-ccc-stockout`
 (`TRIAGE_GATE_CCC_STOCKOUT_FEATURE`) while keeping `triage-gate` and `triage-gate-close` unchanged;
-`ccc-stockout` is served only on `/v1/triage-gate` and is not listed in `inject_kinds`.
+`ccc-stockout` is served only on `/v1/triage-gate` (refused with `400` on `/sessions/{id}/inject`)
+and is not listed in `inject_kinds`.
 A `session_id` here, and in the inject route's path, must be letters, digits, `.`, `_` or `-`,
 start with a letter or digit (`INJECT_SESSION_ID_RE`), and be at most 200 characters
 (`TRIAGE_GATE_SESSION_ID_MAX_CHARS`); any other id

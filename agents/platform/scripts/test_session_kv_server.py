@@ -19845,20 +19845,143 @@ class TestTriageGate(unittest.TestCase):
         )
         self.assertEqual(
             S._ccc_stockout_alert_message("scale-out", "c1", 0, 5, 0, ""),
-            "⚠️ **ComputeClass scale-out is stuck on c1.** pending pods unable to provision for 5m.\n"
+            "⚠️ **ComputeClass scale-out is stuck on c1.** Pending pods unable to provision for 5m.\n"
             "🌱 _Checking capacity and quota options..._",
         )
 
     def test_ccc_stockout_accepts_compute_class_alias_and_normalizes_fingerprint(self):
         first_payload = self._ccc(project="p-alias", location="us-west1", cluster="c1", entity_name="gpu-l4")
-        alias_payload = dict(first_payload)
-        del alias_payload["entity_name"]
-        alias_payload["compute_class"] = "gpu-l4"
         first = self._gate(first_payload).json()
-        # Same identity while still gate-allowed replays the first answer.
-        replay = self._gate(alias_payload).json()
-        self.assertEqual(replay, first)
+        # Same identity while still gate-allowed replays the first answer whether
+        # entity_name is omitted, empty, or whitespace-only when compute_class is set.
+        for variant in ("omitted", "", "   "):
+            with self.subTest(entity_name=variant):
+                alias_payload = dict(first_payload)
+                if variant == "omitted":
+                    del alias_payload["entity_name"]
+                else:
+                    alias_payload["entity_name"] = variant
+                alias_payload["compute_class"] = "gpu-l4"
+                replay = self._gate(alias_payload).json()
+                self.assertEqual(replay, first)
         self.assertEqual(len(self.posts), 1)
+
+    def test_ccc_stockout_is_refused_on_legacy_inject(self):
+        S = session_kv_server
+
+        def clean_quota():
+            with closing_db() as conn:
+                conn.execute("DELETE FROM alert_quota WHERE severity IN ('Warning', ?)", (S.CCC_STOCKOUT_QUOTA_KEY,))
+                conn.commit()
+
+        clean_quota()
+        self.addCleanup(clean_quota)
+        with closing_db() as conn:
+            before_rows = conn.execute("SELECT COUNT(*) FROM intercepted_events").fetchone()[0]
+        with patch.object(S, "_claim_alert_quota", side_effect=self._real_claim_alert_quota):
+            resp = self.client.post(
+                f"/sessions/k8s-evt-{uuid.uuid4().hex[:8]}/inject",
+                json={"message": json.dumps(self._ccc())},
+            )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("POST /v1/triage-gate", resp.json()["detail"])
+        self.assertEqual(self.pool.starts, [])
+        self.assertEqual(self.posts, [])
+        with closing_db() as conn:
+            after_rows = conn.execute("SELECT COUNT(*) FROM intercepted_events").fetchone()[0]
+            spent = conn.execute(
+                "SELECT severity, sent FROM alert_quota WHERE severity IN ('Warning', ?)",
+                (S.CCC_STOCKOUT_QUOTA_KEY,),
+            ).fetchall()
+        self.assertEqual(after_rows, before_rows)
+        self.assertEqual(spent, [])
+
+    def test_ccc_stockout_zero_and_max_int_boundaries_session_title_and_object_uid(self):
+        S = session_kv_server
+        # Zero values (pre-flight stockouts with failed_attempts=0, pending_count=0, streak_minutes=0)
+        # must be accepted and write occurrences = max(pending_count, 1) == 1.
+        zero_payload = self._ccc(pending_count=0, streak_minutes=0, failed_attempts=0, idempotency_token="tok_1")
+        zero_resp = self._gate(zero_payload)
+        self.assertEqual(zero_resp.status_code, 200)
+        zero_body = zero_resp.json()
+        self.assertEqual(zero_body["decision"], "allow")
+        self.assertIn("Pending pods unable to provision.", self.posts[-1][1])
+        with closing_db() as conn:
+            uid, occ = conn.execute(
+                "SELECT object_uid, occurrences FROM intercepted_events WHERE id = ?",
+                (int(zero_body["ledger_row_id"]),),
+            ).fetchone()
+        self.assertEqual(uid, "tok_1")
+        self.assertEqual(occ, 1)
+
+        # Control characters in idempotency_token are stripped while underscores remain intact;
+        # omitted idempotency_token falls back to session_id; omitted pending_count writes occurrences=1.
+        ctrl_tok = self._gate(self._ccc(idempotency_token="tok\n\x00_2")).json()
+        omitted = self._ccc()
+        del omitted["pending_count"]
+        omitted_sid = f"k8s-evt-{uuid.uuid4().hex[:8]}"
+        omitted_body = self._gate(omitted, session_id=omitted_sid).json()
+        with closing_db() as conn:
+            ctrl_uid = conn.execute(
+                "SELECT object_uid FROM intercepted_events WHERE id = ?",
+                (int(ctrl_tok["ledger_row_id"]),),
+            ).fetchone()[0]
+            omit_uid, omit_occ = conn.execute(
+                "SELECT object_uid, occurrences FROM intercepted_events WHERE id = ?",
+                (int(omitted_body["ledger_row_id"]),),
+            ).fetchone()
+        self.assertEqual(ctrl_uid, "tok _2")
+        self.assertEqual(omit_uid, omitted_sid)
+        self.assertEqual(omit_occ, 1)
+
+        # Session title when KAGE_SLACK_UX is enabled vs disabled, including end-to-end _record_alert_title call.
+        with patch.object(S.slack_presenter, "enabled", return_value=False):
+            self.assertIsNone(S._ccc_stockout_session_title("gpu-a100", "prod-1"))
+            with patch.object(S, "_record_alert_title") as record_off:
+                r = self._gate(self._ccc(entity_name="gpu-a100-off", cluster="prod-1"))
+                self.assertEqual(r.status_code, 200)
+            record_off.assert_not_called()
+        with patch.object(S.slack_presenter, "enabled", return_value=True):
+            self.assertEqual(S._ccc_stockout_session_title("gpu-a100", "prod-1"), "gpu-a100 stockout in prod-1")
+            seen_titles = []
+            with patch.object(S, "_record_alert_title", side_effect=lambda sid, title, kind="": seen_titles.append((sid, title, kind))):
+                title_sid = f"k8s-evt-{uuid.uuid4().hex[:8]}"
+                r = self._gate(self._ccc(entity_name="gpu-a100", cluster="prod-1"), session_id=title_sid)
+                self.assertEqual(r.status_code, 200)
+            self.assertEqual(seen_titles, [(title_sid, "gpu-a100 stockout in prod-1", "")])
+
+        # Upper integer bound: SQLITE_INT64_MAX accepted; SQLITE_INT64_MAX + 1 and 10**1000 refused 400
+        # BEFORE claiming quota or writing ledger rows.
+        def clean_quota():
+            with closing_db() as conn:
+                conn.execute("DELETE FROM alert_quota WHERE severity = ?", (S.CCC_STOCKOUT_QUOTA_KEY,))
+                conn.commit()
+
+        clean_quota()
+        self.addCleanup(clean_quota)
+        max_val = S.CCC_STOCKOUT_INT_MAX
+        self.assertEqual(max_val, S.SQLITE_INT64_MAX)
+        for int_field in S.CCC_STOCKOUT_INT_FIELDS:
+            with self.subTest(field=int_field, bound="max"):
+                resp = self._gate(self._ccc(**{int_field: max_val}))
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["decision"], "allow")
+        with closing_db() as conn:
+            before_rows = conn.execute("SELECT COUNT(*) FROM intercepted_events").fetchone()[0]
+        with patch.object(S, "_claim_alert_quota", side_effect=self._real_claim_alert_quota):
+            for int_field in S.CCC_STOCKOUT_INT_FIELDS:
+                for over in (max_val + 1, 10**1000):
+                    with self.subTest(field=int_field, bound="over", digits=len(str(over))):
+                        resp = self._gate(self._ccc(**{int_field: over}))
+                        self.assertEqual(resp.status_code, 400)
+        with closing_db() as conn:
+            after_rows = conn.execute("SELECT COUNT(*) FROM intercepted_events").fetchone()[0]
+            spent = conn.execute(
+                "SELECT sent FROM alert_quota WHERE severity = ?",
+                (S.CCC_STOCKOUT_QUOTA_KEY,),
+            ).fetchone()
+        self.assertEqual(after_rows, before_rows)
+        self.assertIsNone(spent)
 
     def test_ccc_stockout_fingerprint_and_fold_isolate_project_and_location(self):
         # Same cluster and ComputeClass name in different projects or locations must NOT collide.
@@ -20012,6 +20135,31 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(len(S._scrub_chat_inline_text("c" * cmax, max_chars=cmax)), cmax)
         cut = S._scrub_chat_inline_text("c" * (cmax + 1), max_chars=cmax)
         self.assertEqual(cut, "c" * (cmax - 1) + "…")
+        # Truncation cutting right after a broadcast word must not emit a live @here/@channel/@everyone.
+        for word, pad in (("here", 193), ("channel", 190), ("everyone", 189)):
+            with self.subTest(trunc_word=word):
+                raw_ctx = ("x" * pad) + f" @{word}-ops"
+                scrubbed = S._scrub_chat_inline_text(raw_ctx, max_chars=cmax)
+                self.assertNotIn(f"@{word}", scrubbed.lower())
+                self.assertTrue(scrubbed.endswith(f"{word}…"), scrubbed)
+                self.assertLessEqual(len(scrubbed), cmax)
+                resp = self._gate(self._ccc(context=raw_ctx))
+                self.assertEqual(resp.status_code, 200)
+                self.assertNotIn(f"@{word}", self.posts[-1][1].lower())
+        # Non-ASCII neighbors match Go RE2's ASCII-only \w boundaries (stripped), while
+        # ASCII compound identifiers remain intact.
+        for raw, expected in (
+            ("café@here", "caféhere"),
+            ("@hereé", "hereé"),
+            ("résumé@channel", "résuméchannel"),
+            ("@channelï", "channelï"),
+            ("@everyoneü", "everyoneü"),
+            ("@channel-ops", "@channel-ops"),
+            ("oncall@here.example", "oncall@here.example"),
+            ("naïve@channel", "naïve@channel"),
+        ):
+            with self.subTest(neighbor=raw):
+                self.assertEqual(S._scrub_chat_inline_text(raw, max_chars=cmax), expected)
 
     def test_ccc_stockout_refuses_legacy_leaving_row_untouched(self):
         # Synchronous posted row: /legacy returns 409, starts nothing, leaves row gate-allowed.
@@ -20101,7 +20249,7 @@ class TestTriageGate(unittest.TestCase):
             self.assertEqual(self._row(row)[:2], ("watcher", "aborted"))
             self.assertEqual(self._record(row)["closed"], S.CCC_STOCKOUT_EXPIRED_REASON)
 
-    def test_ccc_stockout_started_and_closed_work_seamlessly(self):
+    def test_ccc_stockout_started_and_closed_paths(self):
         S = session_kv_server
         # /started path
         started_row = int(self._gate(self._ccc()).json()["ledger_row_id"])
@@ -20114,24 +20262,78 @@ class TestTriageGate(unittest.TestCase):
         self._age(started_row, 30)
         S._expire_waiting_gate_rows()
         self.assertEqual(self._row(started_row)[:2], ("watcher", "started"))
-        # /closed path uses the diagnosis tail ("Ask about it here to start a diagnosis now.")
+        # /closed path uses the diagnosis tail ("Ask about it here to start a diagnosis now."),
+        # releases fold_key so a subsequent alert for the same identity is admitted fresh, and
+        # does NOT refund daily quota (neither on /closed nor on 15-minute expiry).
+        def clean_quota():
+            with closing_db() as conn:
+                conn.execute("DELETE FROM alert_quota WHERE severity = ?", (S.CCC_STOCKOUT_QUOTA_KEY,))
+                conn.commit()
+
+        clean_quota()
+        self.addCleanup(clean_quota)
         notes = self._notes()
-        closed_row = int(self._gate(self._ccc()).json()["ledger_row_id"])
-        self.assertEqual(self._close(closed_row, "The triage profile is turned off.").status_code, 200)
-        self.assertEqual(self._row(closed_row)[:4], ("watcher", "aborted", "", ""))
+        same_identity = self._ccc(project="p-close", location="us-central1", cluster="c-close", entity_name="gpu-close")
+        with patch.object(S, "_claim_alert_quota", side_effect=self._real_claim_alert_quota):
+            closed_row = int(self._gate(same_identity).json()["ledger_row_id"])
+            self.assertEqual(self._close(closed_row, "The triage profile is turned off.").status_code, 200)
+            self.assertEqual(self._row(closed_row)[:4], ("watcher", "aborted", "", ""))
+            self.assertEqual(self.pool.starts, [])
+            self.assertEqual(
+                notes,
+                [
+                    (
+                        "google_chat",
+                        "⚠️ **Investigation did not start for this alert.** The triage profile is turned off. "
+                        "Ask about it here to start a diagnosis now.",
+                        "spaces/G",
+                        self.thread,
+                    )
+                ],
+            )
+            # Fold released: the same identity is admitted again with a new ledger_row_id.
+            re_admitted = self._gate(same_identity).json()
+            self.assertEqual(re_admitted["decision"], "allow")
+            self.assertNotEqual(int(re_admitted["ledger_row_id"]), closed_row)
+            # Expire the second row; neither /closed nor expiry refunds CCCStockout quota.
+            second_row = int(re_admitted["ledger_row_id"])
+            self._age(second_row, 16)
+            S._expire_waiting_gate_rows()
+            quota = self.client.get("/v1/alert-quota").json()["severities"][S.CCC_STOCKOUT_QUOTA_KEY]
+            self.assertEqual(quota["sent"], 2)
+
+        # Concurrent /closed vs expiry race on a ccc-stockout row: at most one thread note, no legacy start.
+        before_race = len(notes)
+        race_row = int(self._gate(self._ccc()).json()["ledger_row_id"])
+        self._age(race_row, 16)
+        barrier = threading.Barrier(2)
+        race_errors = []
+
+        def run_close():
+            try:
+                barrier.wait()
+                self._close(race_row, "The triage profile is turned off.")
+            except Exception as exc:
+                race_errors.append(exc)
+
+        def run_expire():
+            try:
+                barrier.wait()
+                S._expire_gate_row(race_row)
+            except Exception as exc:
+                race_errors.append(exc)
+
+        t1, t2 = threading.Thread(target=run_close), threading.Thread(target=run_expire)
+        t1.start()
+        t2.start()
+        t1.join(10)
+        t2.join(10)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(race_errors, [])
+        self.assertEqual(self._row(race_row)[:4], ("watcher", "aborted", "", ""))
         self.assertEqual(self.pool.starts, [])
-        self.assertEqual(
-            notes,
-            [
-                (
-                    "google_chat",
-                    "⚠️ **Investigation did not start for this alert.** The triage profile is turned off. "
-                    "Ask about it here to start a diagnosis now.",
-                    "spaces/G",
-                    self.thread,
-                )
-            ],
-        )
+        self.assertEqual(len(notes) - before_race, 1)
 
     def test_ccc_stockout_thread_vs_threadless_and_headless_delivery_metadata(self):
         S = session_kv_server
@@ -20187,17 +20389,27 @@ class TestTriageGate(unittest.TestCase):
         payload = self._ccc(project="conc-proj", location="us-central1", cluster="conc-c1", entity_name="gpu-h100")
         barrier = threading.Barrier(4)
         results = []
+        errors = []
+        results_lock = threading.Lock()
 
         def admit():
-            barrier.wait()
-            r = self._gate(payload)
-            results.append((r.status_code, r.json()))
+            try:
+                barrier.wait()
+                r = self._gate(payload)
+                with results_lock:
+                    results.append((r.status_code, r.json()))
+            except Exception as exc:
+                with results_lock:
+                    errors.append(exc)
 
         workers = [threading.Thread(target=admit) for _ in range(4)]
         for w in workers:
             w.start()
         for w in workers:
             w.join(10)
+            self.assertFalse(w.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 4)
         # Exactly one alert posted; others either replayed the same ledger_row_id, folded, or got 503 deciding.
         self.assertEqual(len(self.posts), 1)
         allowed_rows = {body["ledger_row_id"] for code, body in results if code == 200 and body.get("decision") == "allow"}

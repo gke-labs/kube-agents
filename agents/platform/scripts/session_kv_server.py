@@ -1154,7 +1154,9 @@ DRIFT_QUOTA_KEY = "GitOpsDrift"
 # The bucket ComputeClass stockout alerts (`ccc-stockout`) are billed to:
 # separate from Critical/Warning Pod events and GitOpsDrift so neither a Pod
 # storm nor a drift apply can starve ComputeClass stockout alerts, and vice
-# versa. Default 5 per UTC day, tunable via ALERT_DAILY_LIMIT_CCC_STOCKOUT.
+# versa. Default 5 per UTC day; reads ALERT_DAILY_LIMIT_CCC_STOCKOUT from the
+# container environment (not yet on safeSandboxEnvOverrides or install-time
+# surfaces).
 CCC_STOCKOUT_QUOTA_KEY = "CCCStockout"
 
 ALERT_DAILY_LIMITS = {
@@ -4918,6 +4920,11 @@ def _build_agent_query(payload: Dict[str, Any], session_id: str = "", open_pull_
     that setting: False is how the open pull-request limit
     (INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS) sends a triage the default.
     """
+    if payload.get("kind") == INJECT_KIND_CCC_STOCKOUT:
+        raise HTTPException(
+            status_code=400,
+            detail="ccc-stockout alerts are served only on POST /v1/triage-gate",
+        )
     if payload.get("kind") == INJECT_KIND_DRIFT:
         return _drift_agent_query(payload)
     if payload.get("kind") == INJECT_KIND_STALL:
@@ -9270,11 +9277,12 @@ TRIAGE_GATE_NO_LEGACY_KINDS = frozenset({INJECT_KIND_CCC_STOCKOUT})
 # subdomain ceiling (253 chars); optional fields and ledger metadata.
 CCC_STOCKOUT_LABEL_MAX_CHARS = 253
 CCC_STOCKOUT_CONTEXT_MAX_CHARS = 200
+CCC_STOCKOUT_INT_MAX = SQLITE_INT64_MAX
 CCC_STOCKOUT_OBJECT_KIND = "ComputeClass"
 CCC_STOCKOUT_LEDGER_REASON = "CCCStockout"
 CCC_STOCKOUT_SEVERITY_LABEL = "Warning"
 CCC_STOCKOUT_ALERT_EMOJI = "⚠️"
-CCC_STOCKOUT_EXPIRED_REASON = "The watcher did not report a started run within 15 minutes."
+CCC_STOCKOUT_EXPIRED_REASON = f"No automatic diagnosis started within {TRIAGE_GATE_EXPIRY_SECONDS // SECONDS_PER_MINUTE} minutes."
 CCC_STOCKOUT_INT_FIELDS = ("pending_count", "streak_minutes", "failed_attempts")
 
 
@@ -9287,6 +9295,18 @@ def _ccc_stockout_clean_label(raw: str) -> str:
     before scrubbing and checked again after).
     """
     return _scrub_chat_inline_text(raw)
+
+
+def _ccc_stockout_clean_token(raw: str) -> str:
+    """Scrub an `idempotency_token` stored only in `object_uid` (never rendered in chat).
+
+    Strips Unicode category C controls and collapses whitespace while preserving
+    identifier punctuation such as `_` so distinct tokens do not collide.
+    """
+    if not isinstance(raw, str):
+        return ""
+    kept = "".join(" " if unicodedata.category(ch).startswith(_UNICODE_CONTROL_CATEGORY_PREFIX) else ch for ch in raw)
+    return _GATE_CLOSE_REASON_SPACES_RE.sub(" ", kept).strip()
 
 
 def _ccc_stockout_entity_name(payload: Dict[str, Any]) -> str:
@@ -9344,8 +9364,8 @@ def _gate_field_refusal(payload: Dict[str, Any]) -> Optional[str]:
                 parsed = int(val)
             except (TypeError, ValueError):
                 return f"{int_field} must be a non-negative whole number"
-            if parsed < 0:
-                return f"{int_field} must be a non-negative whole number"
+            if parsed < 0 or parsed > CCC_STOCKOUT_INT_MAX:
+                return f"{int_field} must be a whole number between 0 and {CCC_STOCKOUT_INT_MAX}"
     return None
 
 
@@ -9361,7 +9381,7 @@ def _ccc_stockout_identity(payload: Dict[str, Any]) -> tuple[str, str, str, str]
 
 def _ccc_stockout_fold_key(project: str, location: str, cluster: str, entity_name: str) -> str:
     """Per-class fold key including `(project, location, cluster, entity_name)` to avoid cross-project cluster collisions."""
-    return json.dumps(["ccc-stockout", project, location, cluster, entity_name])
+    return json.dumps([INJECT_KIND_CCC_STOCKOUT, project, location, cluster, entity_name])
 
 
 def _gate_fingerprint(payload: Dict[str, Any]) -> str:
@@ -9411,7 +9431,7 @@ def _ccc_stockout_alert_message(
     if pending_count > 0:
         pod_phrase = f"{pending_count} pending {'pod' if pending_count == 1 else 'pods'}"
     else:
-        pod_phrase = "pending pods"
+        pod_phrase = "Pending pods"
     detail_parts = [f"{pod_phrase} unable to provision"]
     if streak_minutes > 0:
         detail_parts[0] += f" for {streak_minutes}m"
@@ -9455,7 +9475,7 @@ def _admit_ccc_stockout(
     failed_attempts = int(payload["failed_attempts"]) if payload.get("failed_attempts") is not None else 0
     raw_context = payload.get("context")
     context = _scrub_chat_inline_text(raw_context, max_chars=CCC_STOCKOUT_CONTEXT_MAX_CHARS) if raw_context else ""
-    idempotency_token = _ccc_stockout_clean_label(str(payload.get("idempotency_token") or ""))
+    idempotency_token = _ccc_stockout_clean_token(str(payload.get("idempotency_token") or ""))
     fold_key = _ccc_stockout_fold_key(project, location, cluster, entity_name)
 
     ledger_parts = [f"ComputeClass {entity_name} stuck on {cluster} ({project}/{location})"]
@@ -9922,6 +9942,11 @@ _GATE_CLAIM_STARTED_SQL = (
     "UPDATE intercepted_events SET triage_state = ?, triage_task_id = ? "
     "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL"
 )
+# Both SQL statements below bind a single `!= ?` parameter for the sole
+# no-legacy kind; fail at import time if a second kind is ever added to
+# TRIAGE_GATE_NO_LEGACY_KINDS without widening the SQL predicate.
+if TRIAGE_GATE_NO_LEGACY_KINDS != frozenset({INJECT_KIND_CCC_STOCKOUT}):
+    raise RuntimeError("update _GATE_CLAIM_LEGACY_SQL and _GATE_CLAIM_WAIT_SQL for multiple no-legacy kinds")
 _GATE_CLAIM_LEGACY_SQL = (
     "UPDATE intercepted_events SET triage_route = ?, triage_state = ? WHERE id = ? AND triage_route = ? AND triage_state = ? "
     "AND json_extract(gate_record, '$.handed_back') IS NULL "
@@ -10596,6 +10621,11 @@ def _dispatch_inject(
     post and triage start. Every other answer is the same either way. ``gate``
     is the gate's too: an admitted event's row is written allowed by it.
     """
+    if payload.get("kind") == INJECT_KIND_CCC_STOCKOUT:
+        raise HTTPException(
+            status_code=400,
+            detail="ccc-stockout alerts are served only on POST /v1/triage-gate",
+        )
     if payload.get("kind") == INJECT_KIND_DRIFT:
         return _inject_drift(session_id, payload, background_tasks)
     if payload.get("kind") == INJECT_KIND_STALL:
