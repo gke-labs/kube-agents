@@ -675,3 +675,39 @@ func (p *Process) LogTail() string {
 	}
 	return strings.Join(lines, "\n")
 }
+
+// HoldPort binds a stopped server's loopback TCP port and holds it until
+// release, closing every connection it accepts so reconnecting clients see a
+// failed handshake instead of another parallel test process taking the port.
+//
+// Call release right before starting the replacement server on the port; it
+// closes the listener and waits for the accept goroutine to exit so the kernel
+// socket is closed and the port is free on return. It is also registered as a
+// t.Cleanup and is safe to call more than once.
+func HoldPort(t testing.TB, port int) (release func()) {
+	t.Helper()
+	l, err := net.Listen(tcpNetwork, net.JoinHostPort(loopbackHost, strconv.Itoa(port)))
+	if err != nil {
+		t.Fatalf("hold port %d while the server is down: %v", port, err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			_ = l.Close()
+			<-done
+		})
+	}
+	t.Cleanup(release)
+	return release
+}

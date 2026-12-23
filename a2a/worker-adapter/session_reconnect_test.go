@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -89,30 +89,7 @@ func (b *restartableBus) stop() {
 	b.t.Helper()
 	b.s.Shutdown()
 	b.s.WaitForShutdown()
-	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", b.opts.Port))
-	if err != nil {
-		b.t.Fatalf("hold port %d while the bus is down: %v", b.opts.Port, err)
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			_ = c.Close()
-		}
-	}()
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			_ = l.Close()
-			<-done
-		})
-	}
-	b.releaseHold = release
-	b.t.Cleanup(release)
+	b.releaseHold = bustest.HoldPort(b.t, b.opts.Port)
 }
 
 // fastRawReconnects makes the raw connection retry every few milliseconds,

@@ -3,6 +3,7 @@ package bustest
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -23,6 +24,11 @@ const (
 	// runs while a port is leased, dropping the false-pass probability without lease
 	// tracking from 1/4 to 2^-20.
 	leaseExclusionChecks = 20
+	// holdPortReleaseIterations is the number of hold/release/rebind cycles run
+	// by TestHoldPortReleasesSocketBeforeReturn to exercise listener-close
+	// synchronization with the accept goroutine.
+	holdPortReleaseIterations = 200
+	holdPortDialTimeout       = 5 * time.Second
 )
 
 // Three servers form a JetStream cluster through Start, in whichever mode
@@ -487,4 +493,35 @@ func TestFreePortsLeaseExclusion(t *testing.T) {
 			t.Fatalf("FreePorts(2) = %v after holder cleanup, want {%d, %d}", both, base, base+1)
 		}
 	})
+}
+
+// Serial: frees and immediately rebinds a loopback port on every iteration.
+func TestHoldPortReleasesSocketBeforeReturn(t *testing.T) {
+	port := FreePorts(t, 1)[0]
+	addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
+	for i := range holdPortReleaseIterations {
+		release := HoldPort(t, port)
+		// Dial once and wait for the held listener to close the connection so
+		// the accept goroutine is running and re-entering Accept when release
+		// closes the listener.
+		c, err := net.DialTimeout(tcpNetwork, addr, holdPortDialTimeout)
+		if err != nil {
+			t.Fatalf("iteration %d: dial held port %s: %v", i, addr, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(holdPortDialTimeout))
+		if _, err := io.Copy(io.Discard, c); err != nil {
+			_ = c.Close()
+			t.Fatalf("iteration %d: read held port %s: %v", i, addr, err)
+		}
+		_ = c.Close()
+
+		release()
+		l, err := net.Listen(tcpNetwork, addr)
+		if err != nil {
+			t.Fatalf("iteration %d: listen %s immediately after release: %v", i, addr, err)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatalf("iteration %d: close %s: %v", i, addr, err)
+		}
+	}
 }
