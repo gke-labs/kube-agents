@@ -7,11 +7,14 @@ the binary and its state directory in that stage's first apt RUN. The build fail
 a package owns the file (a file removal does not take a package out of dpkg's database), and
 after the removal if a `pebble` is still on PATH.
 
-The Dockerfiles are found, not listed: each FROM is resolved through the ARG defaults before
-the first FROM of its Dockerfile, and a stage is on the Ubuntu base when the repository of
-its image is `ubuntu`. A new Dockerfile whose base resolves to that repository fails this
+The Dockerfiles are found, not listed: one reader gives the instructions of a Dockerfile as
+the builder reads them (continued lines joined, indentation and comment lines dropped), each
+FROM is resolved through the ARG defaults before the first FROM, and a stage is on the Ubuntu
+base when the repository of its image is `ubuntu`. A new Dockerfile whose base resolves to that repository fails this
 test until it has the removal. A base that only a build argument on the command line names
-is not found. Each check
+is not found. The check for `;` and a lone `&` reads the RUN up to `apt-get update`: after it,
+the Dockerfiles have `;` inside `if` and `case` blocks, which the check cannot tell from one
+that ends the chain. Each check
 also runs against changed copies that break it, so a matcher that reads nothing cannot pass.
 """
 
@@ -44,15 +47,19 @@ APT_UPDATE = "apt-get update"
 NO_OP = "true"
 CHAIN = "&&"
 OR_ELSE = "||"
-FROM_RE = re.compile(
-    r"^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?\s*$", re.MULTILINE | re.IGNORECASE
-)
+FROM = "FROM"
+ARG = "ARG"
+RUN = "RUN"
+FLAG_PREFIX = "--"
+COMMENT = "#"
+SEMICOLON = ";"
+# A lone `&` that starts a background command; not `&&`, and not the `&` of `2>&1`.
+BACKGROUND_RE = re.compile(r"(?<![&>])&(?!&)")
 RUN_RE = re.compile(r"^RUN (?:.*\\\n)*.*$", re.MULTILINE)
-COMMENT_LINE_RE = re.compile(r"^\s*#.*\n", re.MULTILINE)
-ARG_LINE_RE = re.compile(r"^ARG\s+(.+)$", re.MULTILINE | re.IGNORECASE)
-ARG_PAIR_RE = re.compile(r"(\w+)=(\S+)")
-VARIABLE_RE = re.compile(r"\$\{(\w+)(?::?[-+]([^}]*))?\}|\$(\w+)")
-CONTINUATION = "\\\n"
+ARG_PAIR_RE = re.compile(r"(\w+)=(\S*)")
+VARIABLE_RE = re.compile(r"\$\{(\w+)(?:(:?)([-+])([^}]*))?\}|\$(\w+)")
+IF_SET = "+"
+CONTINUATION = "\\"
 NOT_FOUND = -1
 
 
@@ -68,12 +75,42 @@ def _dockerfiles() -> list[str]:
     return sorted(set(listed))
 
 
+def _instructions(text: str) -> list[tuple[str, str]]:
+    """The instructions of a Dockerfile in order, as (keyword, arguments) pairs.
+
+    As the builder reads them: a continued line joins the next one, and indentation,
+    blank lines and comment lines are dropped, inside a continued instruction too.
+    """
+    instructions = []
+    pending: list[str] = []
+    lines = text.splitlines()
+    for number, raw in enumerate(lines, start=1):
+        line = raw.strip()
+        if not line or line.startswith(COMMENT):
+            continue
+        continued = line.endswith(CONTINUATION)
+        pending.append(line[: -len(CONTINUATION)] if continued else line)
+        if continued and number < len(lines):
+            continue
+        keyword, _, arguments = re.sub(r"\s+", " ", " ".join(pending)).strip().partition(" ")
+        instructions.append((keyword.upper(), arguments.strip()))
+        pending = []
+    return instructions
+
+
+def _expand(match: re.Match, defaults: dict[str, str]) -> str:
+    """One variable of a FROM, as Docker expands it from the ARG defaults."""
+    value = defaults.get(match.group(1) or match.group(5))
+    # With a colon the test is "set and not empty"; with no colon it is "set".
+    present = bool(value) if match.group(2) else value is not None
+    if match.group(3) == IF_SET:
+        return match.group(4) if present else ""
+    return (value or "") if present or not match.group(3) else match.group(4)
+
+
 def _repository(image: str, defaults: dict[str, str]) -> str:
     """The repository of a FROM image: ARG defaults filled in, quotes, registry, tag and digest dropped."""
-    resolved = VARIABLE_RE.sub(
-        lambda match: defaults.get(match.group(1) or match.group(3)) or match.group(2) or "",
-        image,
-    ).strip(QUOTES)
+    resolved = VARIABLE_RE.sub(lambda match: _expand(match, defaults), image).strip(QUOTES)
     for prefix in REGISTRY_PREFIXES:
         if resolved.startswith(prefix):
             resolved = resolved[len(prefix) :]
@@ -81,22 +118,29 @@ def _repository(image: str, defaults: dict[str, str]) -> str:
     return resolved.split("@")[0].split(":")[0]
 
 
-def _ubuntu_stages(text: str) -> list[tuple[int, int]]:
-    """The span of each stage whose FROM resolves to the Ubuntu base, up to the next FROM."""
-    starts = [(match.start(), match.group(1)) for match in FROM_RE.finditer(text)]
-    # Docker resolves a FROM only with the ARG lines before the first FROM.
-    before_first_from = text[: starts[0][0]] if starts else ""
-    defaults = {
-        name: value.strip(QUOTES)
-        for line in ARG_LINE_RE.findall(before_first_from)
-        for name, value in ARG_PAIR_RE.findall(line)
-    }
-    spans = []
-    for index, (start, image) in enumerate(starts):
-        if _repository(image, defaults) == UBUNTU_REPOSITORY:
-            end = starts[index + 1][0] if index + 1 < len(starts) else len(text)
-            spans.append((start, end))
-    return spans
+def _ubuntu_stages(text: str) -> list[list[str]]:
+    """The RUN commands of each stage whose FROM resolves to the Ubuntu base."""
+    defaults: dict[str, str] = {}
+    stages: list[list[str]] = []
+    in_ubuntu_stage = False
+    seen_from = False
+    for keyword, arguments in _instructions(text):
+        if keyword == ARG and not seen_from:
+            # Docker resolves a FROM only with the ARG lines before the first FROM.
+            defaults.update(
+                (name, value.strip(QUOTES)) for name, value in ARG_PAIR_RE.findall(arguments)
+            )
+        elif keyword == FROM:
+            seen_from = True
+            image = next(
+                (word for word in arguments.split() if not word.startswith(FLAG_PREFIX)), ""
+            )
+            in_ubuntu_stage = _repository(image, defaults) == UBUNTU_REPOSITORY
+            if in_ubuntu_stage:
+                stages.append([])
+        elif keyword == RUN and in_ubuntu_stage:
+            stages[-1].append(arguments)
+    return stages
 
 
 def _in_removal_run(text: str, change) -> str:
@@ -107,18 +151,13 @@ def _in_removal_run(text: str, change) -> str:
     )
 
 
-def _flat(instruction: str) -> str:
-    return re.sub(r"\s+", " ", instruction.replace(CONTINUATION, " "))
-
-
 def _pebble_problems(text: str) -> list[str]:
     """What is wrong with the pebble removal of a Dockerfile; empty when each Ubuntu stage has it."""
     stages = _ubuntu_stages(text)
     if not stages:
         return ["no stage is on the Ubuntu base"]
     problems: list[str] = []
-    for start, end in stages:
-        runs = [_flat(run) for run in RUN_RE.findall(COMMENT_LINE_RE.sub("", text[start:end]))]
+    for runs in stages:
         apt_runs = [run for run in runs if APT_UPDATE in run]
         if not apt_runs:
             problems.append("no RUN of the Ubuntu stage invokes apt-get update")
@@ -143,6 +182,9 @@ def _pebble_problems(text: str) -> list[str]:
         joints[-1] = first[positions[-1] + len(STEPS[-1]) :].strip()[: len(CHAIN)]
         if any(joint != CHAIN for joint in joints):
             problems.append("each removal and guard must chain into the next command with && alone")
+        up_to_update = first[positions[-1] + len(STEPS[-1]) : update_at]
+        if SEMICOLON in up_to_update or BACKGROUND_RE.search(up_to_update):
+            problems.append("no ; and no lone & from the PATH guard to apt-get update, which let a failed guard pass")
     return problems
 
 
@@ -191,6 +233,18 @@ class UbuntuBaseCarriesNoPebbleTest(unittest.TestCase):
                 text.replace(GUARD_PATH, GUARD_PATH + " ; " + NO_OP + " "),
                 "with && alone",
             )
+            broken["a semicolon after the command that follows the last step"] = (
+                _in_removal_run(
+                    text, lambda run: run.replace(APT_UPDATE, NO_OP + " ; " + APT_UPDATE, 1)
+                ),
+                "no ; and no lone &",
+            )
+            broken["a lone & after the command that follows the last step"] = (
+                _in_removal_run(
+                    text, lambda run: run.replace(APT_UPDATE, NO_OP + " & " + APT_UPDATE, 1)
+                ),
+                "no ; and no lone &",
+            )
             broken["a failed guard let through"] = (
                 _in_removal_run(
                     text, lambda run: run.replace(APT_UPDATE, APT_UPDATE + " || " + NO_OP, 1)
@@ -236,6 +290,13 @@ class UbuntuBaseCarriesNoPebbleTest(unittest.TestCase):
             "two arguments on one line": "ARG UBUNTU_IMAGE=ubuntu UBUNTU_VERSION=%s\nFROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION}\n" % pin,
             "a default in the FROM": "FROM ${UBUNTU_IMAGE:-ubuntu}:${UBUNTU_VERSION:-%s}\n" % pin,
             "a default in the FROM, argument with no value": "ARG UBUNTU_IMAGE\nFROM ${UBUNTU_IMAGE:-ubuntu}:%s\n" % pin,
+            "text for a set argument, argument not set": "ARG MIRROR\nFROM ${MIRROR:+registry.example/mirror/}ubuntu:%s\n" % pin,
+            "text for a set argument, argument set": "ARG USE_UBUNTU=1\nFROM ${USE_UBUNTU:+ubuntu:%s}\n" % pin,
+            "text for a set argument, no colon, empty value": "ARG USE_UBUNTU=\nFROM ${USE_UBUNTU+ubuntu}:%s\n" % pin,
+            "a continued ARG line": "ARG OTHER=1 \\\n    UBUNTU_IMAGE=ubuntu\nFROM ${UBUNTU_IMAGE}:%s\n" % pin,
+            "indented instructions": "  ARG UBUNTU_IMAGE=ubuntu\n  FROM ${UBUNTU_IMAGE}:%s\n" % pin,
+            "a continued FROM": "FROM \\\n    ubuntu:%s\n" % pin,
+            "a platform flag": "FROM --platform=linux/amd64 ubuntu:%s AS runtime\n" % pin,
             "a mirror default": "ARG UBUNTU_IMAGE=docker.io/library/ubuntu\nARG UBUNTU_VERSION=%s\nFROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION}\n" % pin,
         }
         for case, text in spellings.items():
