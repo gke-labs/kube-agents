@@ -46,6 +46,12 @@ def tearDownModule():
     audit_report.SETTLE_COMMAND = _SETTLE_COMMAND
 
 
+def hand_seal(body):
+    """A record sealed by hand, the way a forger would, without seal_record's
+    checks: assemble's own validation is what these tests hold."""
+    return audit_report.RECORD_PREFIX + audit_report._record_canonical({**body, "digest": audit_report._record_digest(body)})
+
+
 def scope(name, checks=None):
     checks = list(audit_report.audit_checks(AUDIT)) if checks is None else checks
     return {
@@ -1164,7 +1170,11 @@ class RecordsTest(unittest.TestCase):
         body["clusters"].append(scope("acme-prod/us-east1/prod-a"))
         body["findings"].append(finding("acme-prod/us-east1/prod-b"))
         saved = self.dir / "forged.txt"
-        saved.write_text(audit_report.seal_record(body), encoding="utf-8")
+        saved.write_text(hand_seal(body), encoding="utf-8")
+        # seal_record itself won't seal it: the parent would refuse it, so it
+        # comes out as the cluster skipped.
+        sealed = audit_report.seal_record(body)
+        self.assertEqual(json.loads(sealed[len(audit_report.RECORD_PREFIX):])["clusters"], [])
         b = self.child_result("acme-prod/us-east1/prod-b")
         rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", saved), ("acme-prod/us-east1/prod-b", b)])
         self.assertEqual(rc, 0, err)
@@ -1415,7 +1425,7 @@ class RecordsTest(unittest.TestCase):
         body["clusters"].append(scope(name))
         body["findings"].append(bad)
         saved = self.dir / "forged.txt"
-        saved.write_text(audit_report.seal_record(body), encoding="utf-8")
+        saved.write_text(hand_seal(body), encoding="utf-8")
         rc, out, err = self.assemble([(name, saved)])
         self.assertIn("is not the one its check", err)
 
@@ -1956,7 +1966,7 @@ class RecordsTest(unittest.TestCase):
         # A stamp naming another writer is refused at assemble.
         forged = dict(body, collected_by="me")
         saved = self.dir / "forged.txt"
-        saved.write_text(audit_report.seal_record(forged))
+        saved.write_text(hand_seal(forged))
         rc, out, mout, err = self.assemble_with_manifest([(name, saved)])
         self.assertIn("collection stamp", err)
 
@@ -2018,8 +2028,13 @@ class RecordsTest(unittest.TestCase):
     def fake_collector(self, manifest_path, rc=0, write=True, chatter="collect.py: 1 cluster collected"):
         """A stand-in for collect.py: writes `manifest_path`'s content to --out and prints a summary."""
         calls = []
+        real_run = audit_report.subprocess.run
 
         def run(argv, **kw):
+            # The seal's settle command goes through the same subprocess.run:
+            # only the collector is stood in for.
+            if argv and argv[0] == audit_report.SETTLE_COMMAND:
+                return real_run(argv, **kw)
             calls.append((list(argv), kw))
             out = Path(argv[argv.index("--out") + 1])
             if write:
@@ -2507,7 +2522,7 @@ class SealSettleTest(unittest.TestCase):
         # The child is told to shorten it and seal again, not sealed as skipped.
         self.stand_in("sys.stdin.read()\nsys.exit(2)\n")
         rec = self.record()
-        rec["clusters"][0]["checks_run"] += [{"check": "c", "command": "x" * 200}] * 200
+        rec["clusters"][0]["checks_run"] += [{"check": "c", "command": "x" * 200}] * (audit_report.RECORD_MAX_BYTES // 200 + 50)
         with self.assertRaises(audit_report.ValidationError) as caught:
             audit_report.seal_record(rec)
         self.assertIn("Shorten excerpts", str(caught.exception))
