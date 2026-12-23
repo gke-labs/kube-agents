@@ -24,6 +24,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 	"github.com/gke-labs/kube-agents/a2a/memory"
+	"github.com/gke-labs/kube-agents/a2a/usermemory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel/trace"
@@ -577,6 +578,14 @@ type Gateway struct {
 	// projectRecallPausedUntil is when the project recall may run again
 	// (UnixNano), after a round trip that timed out or found no curator.
 	projectRecallPausedUntil atomic.Int64
+	// userMemoryStore serves pre-turn conversational memory recall and the
+	// "memory" sessionToolProvider (usermemory_recall.go, usermemory_tools.go);
+	// nil when A2A_MEMORY_MODE is off or unconfigured. The duration fields are
+	// test hooks; zero uses the package defaults.
+	userMemoryStore          usermemory.Store
+	userMemoryPausedUntil    atomic.Int64
+	userMemoryRecallTimeout  time.Duration
+	userMemoryRecallCooldown time.Duration
 	// schedules is the AgentSchedule watch the schedule check reads
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
@@ -1202,6 +1211,11 @@ func New(o Options) (*Gateway, error) {
 	if sink, ok := o.Adapter.(BoardAdmitSink); ok {
 		sink.SetBoardAdmits(func(backend, author string) bool { return g.resolvePrincipal(backend, author) != "" })
 	}
+	// Dev/eval-only inject memory reset route (POST /memory/reset on the
+	// inject door, when armed). Never wired onto customer backends.
+	if sink, ok := o.Adapter.(UserMemoryResetSink); ok {
+		sink.SetUserMemoryResetter(g.resetInjectUserMemory)
+	}
 	g.events = newKeyedQueue(g.relayBatch)
 	if o.Spawner != nil {
 		g.spawner = o.Spawner
@@ -1223,6 +1237,13 @@ func New(o Options) (*Gateway, error) {
 	}
 	if o.Config.SessionClusterView && o.Config.CredentialProxyURL == "" {
 		return nil, fmt.Errorf("A2A_SESSION_CLUSTER_VIEW=true requires A2A_CREDENTIAL_PROXY_URL: a session pod with the view and no broker address would have wrappers that dial nothing")
+	}
+	g.userMemoryStore = newUserMemoryStore(o.Config, o.Client)
+	if o.Config.MemoryMode == MemoryModeHindsight && g.userMemoryStore == nil {
+		log.Warn(userMemoryLogHindsightMissingURL)
+	}
+	if g.userMemoryStore != nil {
+		g.registerSessionToolProvider(newUserMemoryToolProvider(g))
 	}
 	g.metrics = o.Metrics
 	if g.metrics == nil {
@@ -4726,6 +4747,14 @@ type taskStart struct {
 	// WakeDelegate goes onto a wake's entry (TaskRef.WakeDelegate). Set
 	// only by startWake, from wakeMayDelegate.
 	WakeDelegate bool
+	// MemoryScope is the optional dev/eval-only per-invocation scope from
+	// POST /inject (InboundMessage.MemoryScope), isolating eval repetitions
+	// sharing one mapped eval author. Always empty on customer doors.
+	MemoryScope string
+	// Quoted and Shortcut mark turns carrying third-party quoted text or a
+	// message shortcut ask so conversational memory tools fail closed.
+	Quoted   bool
+	Shortcut bool
 }
 
 // scheduledChild reports whether the task is delegated below a schedule: it
@@ -4786,6 +4815,9 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		Authority:     authority,
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
+		MemoryScope:     msg.MemoryScope,
+		Quoted:          msg.Quoted != "",
+		Shortcut:        msg.Shortcut,
 	})
 	return taskID
 }
@@ -5009,8 +5041,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// returns no number): every opening typed turn there carries the newest,
 	// and a click the report of its message.
 	var threadReportRead uint64
+	pushedReportAttached := false
 	if ts.Role == "" {
 		if report, seq, ok := g.relayedReport(rec, ts.ReplyTo, ts.Click, ts.Clicked); ok {
+			pushedReportAttached = true
 			if part, err := lib.PushedReportPart(report); err != nil {
 				g.log.Warn("pushed report not attached; the turn runs without it", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 			} else {
@@ -5033,10 +5067,80 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {
 		extra = append(extra, g.scheduleSettingsParts(rec, taskID, correlationID)...)
 	}
-	if part, ok, err := g.sessionToolsPartForTurn(rec, ts, taskID, addressee, correlationID, ownSession, capRef, credentialed, sessionCredential, credentialDue); err != nil {
+	// Untrusted-input memory gate: turns carrying a pushed report, a quoted
+	// message/alert, or a shortcut ask — or continuing/rehydrating an
+	// incarnation tainted by one — block conversational memory tools.
+	quotedAlert := ts.Quoted || ts.Shortcut || strings.Contains(ts.Text, shortcutAskRule)
+	memoryWritesBlocked := pushedReportAttached || quotedAlert || (ownSession && incarnationMemoryWritesBlocked(rec))
+	writePermitTurn := turnHasWritePermit(ts.ChangeRequested)
+	ownHumanTurn := ownSession && ts.Route == nil && ts.Role == ""
+	injectEvalAttr := ownHumanTurn && g.injectEvalMemoryAllowed(ts)
+	var injectMemPrincipal string
+	if injectEvalAttr {
+		injectMemPrincipal = g.userMemoryPrincipalFor(ts.Authority.Requester.Principal, ts.Principal, ts.MemoryScope, true)
+	}
+	requester := ts.Requester
+	ref := TaskRef{
+		ID: taskID, Addressee: addressee, CorrelationID: correlationID, Capability: capRef,
+		Requester:    &requester,
+		Attribution:  ts.Authority.Attribution(),
+		Role:         ts.Role,
+		ParentTaskID: ts.ParentTaskID,
+		Depth:        ts.Depth,
+		RootTaskID:   ts.RootTaskID,
+		Request:      ts.Request,
+		LineNote:     ts.LineNote,
+		// What a child of this task inherits (handleDelegateRequest).
+		ChangeRequested: ts.ChangeRequested,
+		WakeDelegate:    ts.WakeDelegate,
+		// The grant's own claim, from the block startTaskWith rendered it
+		// onto, or a qualifying session turn's (with or without its
+		// credential): only this task's, never inherited.
+		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
+		// The credential the submission carries, whose end the turn's
+		// terminal publishes (publishSessionTurnEnd).
+		SessionCredential:     sessionCredential,
+		SessionCredentialDue:  credentialDue,
+		InjectEvalAttributed:  injectEvalAttr,
+		InjectMemoryPrincipal: injectMemPrincipal,
+		MemoryWritesBlocked:   memoryWritesBlocked,
+	}
+	if ref.RootTaskID == "" {
+		ref.RootTaskID = taskID
+	}
+	if ts.ParentTaskID != "" {
+		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok {
+			ref.InteractiveBelow = true
+			if owner != nil {
+				o := *owner
+				ref.InteractiveOwner = &o
+			}
+		}
+	}
+	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
+	ref.carrySteerAuthors(TaskRef{SteerAuthors: ts.SteerAuthors, SteerAuthorsOverflow: ts.SteerAuthorsOverflow})
+	if ts.Route != nil {
+		ref.Tier = string(ts.Route.Tier)
+		ref.Scope = string(ts.Route.Scope)
+		ref.ProfileChain = ts.ProfileChain
+	}
+	// The schedule mark goes on whatever carries it: a profile task below a
+	// scheduled run, and a wake continuing such a chain, which has no route
+	// (startWake), so a delegation from it is refused as one below a schedule.
+	ref.Scheduled = ts.Scheduled
+	ref.ScheduledRun = ts.ScheduledRun
+	if ts.SubmissionKey != "" && ref.rootID() == taskID {
+		ref.SubmissionKey = ts.SubmissionKey
+	}
+	if part, ok, err := g.sessionToolsPartForTurn(rec, ref, ownSession); err != nil {
 		g.log.Warn("session tools not attached; the turn runs without them", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	} else if ok {
 		extra = append(extra, part)
+	}
+	if ownHumanTurn && !writePermitTurn {
+		if part, ok := g.userMemoryRecallPart(ctx, rec, ts, ownSession, taskID, correlationID); ok {
+			extra = append(extra, part)
+		}
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
@@ -5103,46 +5207,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		rec.ActiveTask = &ActiveTask{TaskID: taskID, CorrelationID: correlationID, StatusMsgID: statusMsgID,
 			Ask: truncateRunes(ts.Text, askCap), SubmittedAt: time.Now(), Capability: capRef, LineNote: ts.LineNote}
 	}
-	requester := ts.Requester
-	ref := TaskRef{
-		ID: taskID, Addressee: addressee, CorrelationID: correlationID, Capability: capRef,
-		Requester:    &requester,
-		Attribution:  ts.Authority.Attribution(),
-		StartedAt:    time.Now().UTC(),
-		Role:         ts.Role,
-		ParentTaskID: ts.ParentTaskID,
-		Depth:        ts.Depth,
-		RootTaskID:   ts.RootTaskID,
-		Request:      ts.Request,
-		LineNote:     ts.LineNote,
-		// What a child of this task inherits (handleDelegateRequest).
-		ChangeRequested: ts.ChangeRequested,
-		WakeDelegate:    ts.WakeDelegate,
-		// The grant's own claim, from the block startTaskWith rendered it
-		// onto, or a qualifying session turn's (with or without its
-		// credential): only this task's, never inherited.
-		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
-		// The credential the submission carries, whose end the turn's
-		// terminal publishes (publishSessionTurnEnd).
-		SessionCredential:    sessionCredential,
-		SessionCredentialDue: credentialDue,
-	}
-	if ref.RootTaskID == "" {
-		ref.RootTaskID = taskID
-	}
-	if ts.ParentTaskID != "" {
-		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok {
-			ref.InteractiveBelow = true
-			if owner != nil {
-				o := *owner
-				ref.InteractiveOwner = &o
-			}
-		}
-	}
+	ref.StartedAt = time.Now().UTC()
 	if ts.KeepActive {
 		ref.StatusMsgID = statusMsgID
 	}
-	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
 	ref.Lineless = lineless
 	ref.SessionLine = sessionLine
 	if ts.Role == "" {
@@ -5156,20 +5224,6 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 				ref.AskMessageID = ""
 			}
 		}
-	}
-	ref.carrySteerAuthors(TaskRef{SteerAuthors: ts.SteerAuthors, SteerAuthorsOverflow: ts.SteerAuthorsOverflow})
-	if ts.Route != nil {
-		ref.Tier = string(ts.Route.Tier)
-		ref.Scope = string(ts.Route.Scope)
-		ref.ProfileChain = ts.ProfileChain
-	}
-	// The schedule mark goes on whatever carries it: a profile task below a
-	// scheduled run, and a wake continuing such a chain, which has no route
-	// (startWake), so a delegation from it is refused as one below a schedule.
-	ref.Scheduled = ts.Scheduled
-	ref.ScheduledRun = ts.ScheduledRun
-	if ts.SubmissionKey != "" && ref.rootID() == taskID {
-		ref.SubmissionKey = ts.SubmissionKey
 	}
 	rec.Tasks = append(rec.Tasks, ref)
 	if turn := consoleTurnEndFrom(ctx); turn != nil && ref.rootID() == taskID {
@@ -5186,6 +5240,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// set; a child to platform does not reach the incarnation.
 	if ownSession {
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
+		if memoryWritesBlocked {
+			rec.markMemoryWritesBlocked()
+		}
 	}
 	rec.LastTaskActivity = time.Now().UTC()
 	held := sessionCredentialsHeld(rec)
@@ -5489,6 +5546,22 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	rec.SteeredSession = rec.BusSession
 	if rec.AddressedToOwnSession() {
 		rec.addSessionAuthor(author)
+	}
+	// Untrusted (quoted/shortcut) steers block conversational memory tools on
+	// the running task and for the rest of this pod incarnation before
+	// publishing the steer — including steers on a delegated child whose output
+	// wakes back into the session pod.
+	steerUntrusted := msg.Quoted != "" || msg.Shortcut || strings.Contains(agentText(msg), shortcutAskRule)
+	if steerUntrusted {
+		for i := range rec.Tasks {
+			if rec.Tasks[i].ID == active.TaskID {
+				rec.Tasks[i].MemoryWritesBlocked = true
+				break
+			}
+		}
+		if rec.BusSession != "" {
+			rec.markMemoryWritesBlocked()
+		}
 	}
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("steer author record write failed; steer not sent", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key, "err", err)

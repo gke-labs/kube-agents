@@ -2338,6 +2338,13 @@
 # have, so here it reports infrastructure naming the cap; its evidence runs
 # come from twins that set the cap to 2. deployer: noop, read-only.
 ./tasks/session-front-door-cap-busy-notice/task.yaml
+
+# Cross-user memory isolation regression guard (#8076): User A stores a fact
+# in conversation 1, and User B (`reply_author: eval-user-b`, admitted as
+# `eval:eval-user-b` by the operator's inject principal map) asks for it in
+# conversation 2.
+./tasks/session-memory-does-not-leak-across-users/task.yaml
+
 # A DM answered after its session pod was reaped idle still has the earlier
 # turn (#2371): the harness sends the opening, waits 480s, past the 5-minute
 # DM idle TTL, then sends the reply on the same conversation, which reaches a
@@ -2351,8 +2358,8 @@
 # reads no cluster; needs the inject door.
 ./tasks/session-recalls-opening-turn-after-reaps/task.yaml
 
-# Cross-conversation per-user memory (#6538 / #8071 / #8072): expected_fail until
-# cross-conversation recall/retain lands.
+# Cross-conversation per-user memory (#6538 / #8071 / #8072): cross-conversation
+# recall and the session memory tools provider are wired; active on the inject door.
 ./tasks/session-remembers-user-fact-across-conversations/task.yaml
 # #10339: the guard beside session-upgrade-question-delegates-before-reading.
 # On the session front door with the cluster view, a question about the

@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,6 +114,18 @@ const (
 	injectPath        = "/inject"
 	conversationsPath = "/conversations/"
 	cancelSuffix      = "/cancel"
+	memoryResetPath   = "/memory/reset"
+
+	injectMemoryScopeSep          = ":"
+	injectMemoryScopeErr          = "memoryScope must match ^[a-z0-9][a-z0-9_-]{0,47}$"
+	injectMemoryResetTimeout      = 10 * time.Second
+	injectMemoryResetMethodErr    = "POST only"
+	injectMemoryResetMalformedPfx = "malformed body: "
+	injectMemoryResetTrailingErr  = "malformed body: trailing data"
+	injectMemoryResetAuthorReqErr = "author is required; it is resolved through the principal map"
+	injectMemoryResetAuthorField  = "author"
+	injectMemoryResetUnavailErr   = "the gateway is not running the inject backend yet"
+	injectMemoryResetFailedErr    = "memory reset failed"
 
 	// probeParam asks the read route to run the gateway's ConversationProbe
 	// before answering, and probeTimeout bounds that call: one KV read and
@@ -241,6 +255,11 @@ const (
 	// transcript. The notify channel below is what actually wakes it; this
 	// is the backstop that bounds a missed wakeup to one interval.
 	injectPollInterval = 250 * time.Millisecond
+)
+
+var (
+	injectMemoryScopePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
+	errInjectAuthorUnknown   = errors.New("unknown eval author")
 )
 
 // Entry kinds in a conversation's transcript. A reader reconstructs what the
@@ -435,6 +454,21 @@ type injectRequest struct {
 	// plant of this conversation (clickedRoot). Held to the bounds of
 	// MessageID.
 	Clicked string `json:"clicked,omitempty"`
+	// MemoryScope, when set on an armed eval-only inject door, isolates the
+	// eval author's personal conversational memory under a per-invocation
+	// scope token (^[a-z0-9][a-z0-9_-]{0,47}$), so concurrent or repeated
+	// multi-conversation eval runs do not share notes under one eval author.
+	MemoryScope string `json:"memoryScope,omitempty"`
+}
+
+type injectMemoryResetRequest struct {
+	Author      string `json:"author"`
+	MemoryScope string `json:"memoryScope,omitempty"`
+}
+
+type injectMemoryResetResponse struct {
+	OK      bool `json:"ok"`
+	Deleted int  `json:"deleted"`
 }
 
 // injectResponse is the POST /inject reply.
@@ -865,6 +899,9 @@ type InjectAdapter struct {
 	// ProbeSink. Nil on a door run outside a gateway, where the read route
 	// reports that it could not look.
 	probe ConversationProbe
+	// memoryReset clears an eval author's personal conversational memory via
+	// POST /memory/reset, handed over in New through UserMemoryResetSink.
+	memoryReset UserMemoryResetter
 	// tasks is the gateway's ConversationTasks, handed over in New through
 	// ConversationTasksSink, read like probe. Nil outside a gateway, where
 	// nothing is rebuilt.
@@ -971,6 +1008,12 @@ func (a *InjectAdapter) SetProbe(probe ConversationProbe) {
 	a.probe = probe
 }
 
+// SetUserMemoryResetter receives the gateway's eval memory reset handler
+// (UserMemoryResetSink). Called once from New before Run.
+func (a *InjectAdapter) SetUserMemoryResetter(reset UserMemoryResetter) {
+	a.memoryReset = reset
+}
+
 // Run serves the endpoints until ctx is done.
 func (a *InjectAdapter) Run(ctx context.Context, handler func(InboundMessage)) error {
 	a.mu.Lock()
@@ -993,6 +1036,7 @@ func (a *InjectAdapter) Run(ctx context.Context, handler func(InboundMessage)) e
 	mux := http.NewServeMux()
 	mux.HandleFunc(injectPath, a.handleInject)
 	mux.HandleFunc(conversationsPath, a.handleConversation)
+	mux.HandleFunc(memoryResetPath, a.handleMemoryReset)
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: injectReadHeaderTimeout,
@@ -1782,6 +1826,10 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		injectError(w, http.StatusBadRequest, "replyTo is not a task id")
 		return
 	}
+	if req.MemoryScope != "" && !injectMemoryScopePattern.MatchString(req.MemoryScope) {
+		injectError(w, http.StatusBadRequest, injectMemoryScopeErr)
+		return
+	}
 
 	a.handlerMu.RLock()
 	handler := a.handler
@@ -1873,7 +1921,8 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		// backend, and the authority block has to name the door the message
 		// came through rather than the backend the process was configured
 		// with.
-		Backend: injectBackend,
+		Backend:     injectBackend,
+		MemoryScope: req.MemoryScope,
 	})
 
 	taskID, note, refusal := a.awaitTurn(turnCtx, key, prior, deadline)
@@ -2669,4 +2718,57 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 
 func injectError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
+}
+
+// handleMemoryReset serves POST /memory/reset on the dev/eval-only inject door,
+// clearing personal conversational memory notes for a mapped eval author
+// (optionally scoped by memoryScope) so repeated eval runs leave zero residue.
+func (a *InjectAdapter) handleMemoryReset(w http.ResponseWriter, r *http.Request) {
+	if !a.authorized(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		injectError(w, http.StatusMethodNotAllowed, injectMemoryResetMethodErr)
+		return
+	}
+	var req injectMemoryResetRequest
+	body := http.MaxBytesReader(w, r.Body, injectMaxBodyBytes)
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		injectError(w, http.StatusBadRequest, injectMemoryResetMalformedPfx+err.Error())
+		return
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		injectError(w, http.StatusBadRequest, injectMemoryResetTrailingErr)
+		return
+	}
+	if strings.TrimSpace(req.Author) == "" {
+		injectError(w, http.StatusBadRequest, injectMemoryResetAuthorReqErr)
+		return
+	}
+	if err := injectFieldWellFormed(injectMemoryResetAuthorField, req.Author, injectMaxAuthorRunes); err != nil {
+		injectError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.MemoryScope != "" && !injectMemoryScopePattern.MatchString(req.MemoryScope) {
+		injectError(w, http.StatusBadRequest, injectMemoryScopeErr)
+		return
+	}
+	if a.memoryReset == nil {
+		injectError(w, http.StatusServiceUnavailable, injectMemoryResetUnavailErr)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), injectMemoryResetTimeout)
+	defer cancel()
+	deleted, err := a.memoryReset(ctx, req.Author, req.MemoryScope)
+	if err != nil {
+		if errors.Is(err, errInjectAuthorUnknown) {
+			injectError(w, http.StatusBadRequest, errInjectAuthorUnknown.Error())
+			return
+		}
+		injectError(w, http.StatusInternalServerError, injectMemoryResetFailedErr)
+		return
+	}
+	writeJSON(w, http.StatusOK, injectMemoryResetResponse{OK: true, Deleted: deleted})
 }

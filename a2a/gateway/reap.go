@@ -246,6 +246,7 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		}
 		ref.Requester, ref.Attribution, ref.InteractiveOwner = nil, nil, nil
 		ref.SteerAuthors, ref.SteerAuthorsOverflow = nil, false
+		ref.InjectEvalAttributed, ref.InjectMemoryPrincipal = false, ""
 		ref.Request = "" // user content, the ActiveTask.Ask posture
 		requesterIDs = append(requesterIDs, ref.ID)
 		changed = true
@@ -321,10 +322,11 @@ func (g *Gateway) sessionAuthorsExpired(rec *SessionRecord, now time.Time) bool 
 
 // holdsRequesterCopy reports whether the entry holds any of the copies the
 // ask bound ages out: the requester, its attribution, the steer authors,
-// the request text, and the interactive owner copied below a turn.
+// the eval inject memory principal copy, the request text, and the interactive
+// owner copied below a turn.
 func (ref TaskRef) holdsRequesterCopy() bool {
 	return ref.Requester != nil || ref.Attribution != nil || len(ref.SteerAuthors) > 0 || ref.SteerAuthorsOverflow ||
-		ref.Request != "" || ref.InteractiveOwner != nil
+		ref.Request != "" || ref.InteractiveOwner != nil || ref.InjectEvalAttributed || ref.InjectMemoryPrincipal != ""
 }
 
 // requesterExpired reports whether any history entry's requester copy is
@@ -363,10 +365,16 @@ func (g *Gateway) requesterExpired(rec *SessionRecord, now time.Time) bool {
 // context beats a bot that suddenly remembers June. Session files are cache;
 // the stream is the record.
 func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord, current string) (primer string, authors []TaskRequester, unknown bool, since time.Time) {
+	primer, authors, unknown, since, _ = g.buildRehydrationPrimerFull(ctx, rec, current)
+	return primer, authors, unknown, since
+}
+
+func (g *Gateway) buildRehydrationPrimerFull(ctx context.Context, rec *SessionRecord, current string) (primer string, authors []TaskRequester, unknown bool, since time.Time, memoryBlocked bool) {
 	var turns []string
 	var people [][]TaskRequester // each kept turn's requester and steer authors
 	var started []time.Time
 	var overflow []bool
+	var blocked []bool
 	for _, ref := range rec.Tasks {
 		if ref.ID == current {
 			continue
@@ -427,6 +435,7 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 		people = append(people, append([]TaskRequester{*ref.Requester}, ref.SteerAuthors...))
 		started = append(started, ref.StartedAt)
 		overflow = append(overflow, ref.SteerAuthorsOverflow)
+		blocked = append(blocked, ref.MemoryWritesBlocked)
 		// Each turn's text is fenced the way the wake's is: a user's line
 		// that reads "You: ..." stays inside its own block and cannot pass
 		// for an earlier answer.
@@ -451,7 +460,7 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 		turns = append(turns, turn.String())
 	}
 	if len(turns) == 0 {
-		return "", nil, false, time.Time{}
+		return "", nil, false, time.Time{}, false
 	}
 	primer, kept := primerFromTurns(turns)
 	// Only the turns the primer carries count: a turn dropped to fit is
@@ -460,11 +469,12 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 	for _, i := range kept {
 		authors = append(authors, people[i]...)
 		unknown = unknown || overflow[i]
+		memoryBlocked = memoryBlocked || blocked[i]
 		if !started[i].IsZero() && (since.IsZero() || started[i].Before(since)) {
 			since = started[i]
 		}
 	}
-	return primer, authors, unknown, since
+	return primer, authors, unknown, since, memoryBlocked
 }
 
 // primerHeader opens the primer; primerOmitted marks the place where turns

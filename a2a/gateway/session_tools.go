@@ -13,7 +13,6 @@ import (
 
 	"github.com/nats-io/nats.go"
 
-	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -101,43 +100,17 @@ func (g *Gateway) collectSessionTools(rec *SessionRecord, ref TaskRef) ([]sessio
 
 // sessionToolsPartForTurn builds the sessionTools data part for a direct
 // session turn without mutating rec before submission publish.
-func (g *Gateway) sessionToolsPartForTurn(rec *SessionRecord, ts taskStart, taskID, addressee, correlationID string, ownSession bool, capRef *capability.Ref, credentialed bool, sessionCredential *SessionCredentialRef, credentialDue bool) (lib.Part, bool, error) {
-	if !ownSession || len(g.sessionTools) == 0 {
-		return lib.Part{}, false, nil
-	}
-	rootTaskID := ts.RootTaskID
-	if rootTaskID == "" {
-		rootTaskID = taskID
-	}
-	reqText := ts.Request
-	if ts.Role == "" {
-		reqText = capAsk(strings.TrimSpace(ts.Text))
-	}
-	requester := ts.Requester
-	ref := TaskRef{
-		ID: taskID, Addressee: addressee, CorrelationID: correlationID, Capability: capRef,
-		Requester: &requester, Attribution: ts.Authority.Attribution(),
-		Role: ts.Role, RootTaskID: rootTaskID, Request: reqText,
-		ChangeRequested:      ts.ChangeRequested,
-		Interactive:          credentialed,
-		SessionCredential:    sessionCredential,
-		SessionCredentialDue: credentialDue,
-		Scheduled:            ts.Scheduled, ScheduledRun: ts.ScheduledRun,
-	}
-	ref.carrySteerAuthors(TaskRef{SteerAuthors: ts.SteerAuthors, SteerAuthorsOverflow: ts.SteerAuthorsOverflow})
-	if ts.Route != nil {
-		ref.Tier, ref.Scope = string(ts.Route.Tier), string(ts.Route.Scope)
-	}
-	if !isSessionToolTaskRef(ref) {
+func (g *Gateway) sessionToolsPartForTurn(rec *SessionRecord, ref TaskRef, ownSession bool) (lib.Part, bool, error) {
+	if !ownSession || len(g.sessionTools) == 0 || !isSessionToolTaskRef(ref) || ref.Requester == nil {
 		return lib.Part{}, false, nil
 	}
 	projRec := *rec
 	projRec.SessionAuthors = slices.Clone(rec.SessionAuthors)
 	if rec.SessionAuthorsFor != rec.BusSession {
-		authors, unknown, _ := delegateAuthors(rec, requester)
+		authors, unknown, _ := delegateAuthors(rec, *ref.Requester)
 		projRec.seedSessionAuthors(authors, unknown, time.Time{})
 	}
-	projRec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
+	projRec.addTurnToSession(*ref.Requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
 	tools, err := g.collectSessionTools(&projRec, ref)
 	if err != nil || len(tools) == 0 {
 		return lib.Part{}, false, err
