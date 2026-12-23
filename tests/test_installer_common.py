@@ -6,17 +6,23 @@ unparseable or unreadable state fails safe), the comma-or-space splitting
 behind --custom-roles, and the API_SERVER_KEY guard in the tfvars generator.
 """
 
+import atexit
 import base64
 import datetime
+import functools
 import json
 import os
 import pathlib
 import re
+import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 import yaml
@@ -32,6 +38,487 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _INSTALLER_COMMON = _REPO_ROOT / "scripts" / "installer" / "installer_common.sh"
 _GKE_DNS_ENDPOINT = _REPO_ROOT / "scripts" / "installer" / "gke_dns_endpoint.sh"
 
+_BASH_BIN = shutil.which("bash") or "/bin/bash"
+_ENV_BASH_SHEBANG = "#!/usr/bin/env bash\n"
+# Linux's BINPRM_BUF_SIZE caps shebang lines at 128 bytes; stay well under it.
+_SHEBANG_PATH_MAX_LEN = 100
+_BASH_SHEBANG = (
+    f"#!{_BASH_BIN}\n"
+    if len(_BASH_BIN) <= _SHEBANG_PATH_MAX_LEN and not any(c.isspace() for c in _BASH_BIN)
+    else _ENV_BASH_SHEBANG
+)
+_WORKER_DIR_PREFIX = "kube-agents-bash-worker-"
+_WORKER_READY_LINE = "READY"
+_WORKER_DONE_PREFIX = "DONE "
+_WORKER_REQ_FILENAME = "req.sh"
+_WORKER_OUT_FILENAME = "out"
+_WORKER_ERR_FILENAME = "err"
+_WORKER_STARTUP_ERR_FILENAME = "startup.err"
+_WORKER_VARS_BEFORE_FILENAME = "vars_before"
+_WORKER_VARS_AFTER_FILENAME = "vars_after"
+_WORKER_VARS_RO_FILENAME = "vars_ro"
+_WORKER_START_TIMEOUT_SECONDS = 30.0
+_WORKER_CALL_TIMEOUT_SECONDS = 60.0
+_WORKER_CLOSE_GRACE_SECONDS = 2.0
+_WORKER_TERM_GRACE_SECONDS = 2.0
+_WORKER_READ_CHUNK_BYTES = 4096
+_WORKER_DONE_FIELDS = 2
+_WORKER_INLINE_STATE_MAX_BYTES = 32768
+_ENV_STUB_USAGE_EXIT = 125
+_WORKER_DEFAULT_PREFIX = "DEFAULT_"
+_WORKER_PATH_VAR = "PATH"
+_WORKER_FN_STUB_BINS = frozenset({"gcloud", "kubectl", "helm"})
+_BASH_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_READONLY_VAR_RE = re.compile(
+    r"^(?:declare\s+-[a-zA-Z]*r[a-zA-Z]*|readonly(?:\s+-[a-zA-Z]+)*)\s+([A-Za-z_][A-Za-z0-9_]*)(?:=|$)"
+)
+_BASH_SPECIAL_VARS = frozenset(
+    {
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
+        "UID",
+        "EUID",
+        "PPID",
+        "BASHOPTS",
+        "SHELLOPTS",
+        "BASHPID",
+        "RANDOM",
+        "SECONDS",
+        "LINENO",
+        "IFS",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "__ka_common",
+        "__ka_dir",
+        "__ka_seq",
+        "__ka_req",
+        "KUBE_AGENTS_INSTALL_DEFAULTS",
+    }
+)
+# Bash 3.2-compatible persistent worker loop: sources installer_common.sh once
+# under `set -u`, then runs each test request inside a plain `( ... )` subshell
+# (never on the left of `||`, which would suppress `set -e` and ERR traps inside
+# the subshell) with stdin from /dev/null and stdout/stderr redirected to per-call
+# regular files so large outputs never block a pipe buffer.
+_WORKER_SCRIPT = (
+    '__ka_common="$1"\n'
+    '__ka_dir="$2"\n'
+    "shift 2\n"
+    f'compgen -v >"${{__ka_dir}}/{_WORKER_VARS_BEFORE_FILENAME}"\n'
+    "set -u\n"
+    f'if ! . "$__ka_common" >/dev/null 2>"${{__ka_dir}}/{_WORKER_STARTUP_ERR_FILENAME}"; then\n'
+    "  exit 1\n"
+    "fi\n"
+    "set +u\n"
+    "unset __ka_common\n"
+    f'compgen -v >"${{__ka_dir}}/{_WORKER_VARS_AFTER_FILENAME}"\n'
+    f'readonly -p >"${{__ka_dir}}/{_WORKER_VARS_RO_FILENAME}"\n'
+    # Every python3 invocation in installer_common.sh uses stdlib modules only;
+    # skipping user/site-packages startup via -sS trims per-call interpreter cost
+    # while `command python3` still honours PATH stubs (e.g. python_noise tests).
+    # Uses ${1+"$@"} for bash 3.2 `set -u` safety when called with zero args.
+    # A test asserting that `python3` is absent from PATH must `unset -f python3`
+    # or run via fresh subprocess.run.
+    'python3() { command python3 -sS ${1+"$@"}; }\n'
+    f"printf '{_WORKER_READY_LINE}\\n'\n"
+    "while IFS= read -r __ka_seq; do\n"
+    "  (\n"
+    f'    __ka_req="${{__ka_dir}}/{_WORKER_REQ_FILENAME}"\n'
+    "    unset __ka_dir __ka_seq\n"
+    '    . "$__ka_req"\n'
+    f'  ) </dev/null >"${{__ka_dir}}/{_WORKER_OUT_FILENAME}" 2>"${{__ka_dir}}/{_WORKER_ERR_FILENAME}"\n'
+    f"  printf '{_WORKER_DONE_PREFIX}%s %s\\n' \"$__ka_seq\" \"$?\"\n"
+    "done\n"
+)
+
+
+def _stub_executable_text(content):
+    """Replace `#!/usr/bin/env bash` with the resolved bash path when safe.
+
+    Avoids an extra `/usr/bin/env` exec per stub call while still invoking the
+    exact `bash` first on PATH (including macOS bash-floor CI's bash 3.2).
+    """
+    if content.startswith(_ENV_BASH_SHEBANG):
+        return _BASH_SHEBANG + content[len(_ENV_BASH_SHEBANG):]
+    return content
+
+
+def _bash_stub_function(name, script_body):
+    """Wrap a bash stub body in a subshell-bodied shell function.
+
+    Resets shell options and ERR trap inside the subshell so the stub matches a
+    standalone `#!/usr/bin/env bash` script even when the caller enabled
+    `set -u`, `set -e`, `set -E`, `set -f`, or `pipefail`. Leaves `body`
+    unindented so heredoc terminators remain at column 0.
+    """
+    body = script_body
+    if body.startswith(_ENV_BASH_SHEBANG):
+        body = body[len(_ENV_BASH_SHEBANG):]
+    if body and not body.endswith("\n"):
+        body += "\n"
+    return (
+        f"{name}() (\n"
+        "  set +euEf\n"
+        "  set +o pipefail\n"
+        "  trap - ERR\n"
+        "  IFS=$' \\t\\n'\n"
+        f"{body}"
+        ")\n"
+    )
+
+
+def _env_stub_function(log_argv=False):
+    """Build a POSIX/BSD-faithful `env` shell-function stub.
+
+    Parses options (`-u VAR`, `--`) strictly before any `NAME=VALUE` operand,
+    then valid identifier `NAME=VALUE` assignments, then dispatches to `"$@"`,
+    exiting `_ENV_STUB_USAGE_EXIT` (125) on malformed usage, unknown flags,
+    options after assignments, invalid assignment names, or missing command.
+    """
+    rc = _ENV_STUB_USAGE_EXIT
+    log_line = 'echo "ENV-ARGV:$*" >>"$SCOPE_PROBE_LOG"\n' if log_argv else ""
+    body = (
+        f"{log_line}"
+        "while [ $# -gt 0 ]; do\n"
+        '  case "$1" in\n'
+        "    -u)\n"
+        f"      [ $# -ge 2 ] || exit {rc}\n"
+        f'      case "$2" in "" | [0-9]* | *[!A-Za-z0-9_]*) exit {rc} ;; esac\n'
+        f'      unset "$2" || exit {rc}\n'
+        "      shift 2\n"
+        "      ;;\n"
+        "    --)\n"
+        "      shift\n"
+        "      break\n"
+        "      ;;\n"
+        f"    -*) exit {rc} ;;\n"
+        "    *) break ;;\n"
+        "  esac\n"
+        "done\n"
+        "while [ $# -gt 0 ]; do\n"
+        '  case "$1" in\n'
+        "    *=*)\n"
+        '      __k="${1%%=*}"\n'
+        f'      case "$__k" in "" | [0-9]* | *[!A-Za-z0-9_]*) exit {rc} ;; esac\n'
+        f'      export "${{__k}}=${{1#*=}}" || exit {rc}\n'
+        "      shift\n"
+        "      ;;\n"
+        "    *) break ;;\n"
+        "  esac\n"
+        "done\n"
+        f"[ $# -gt 0 ] || exit {rc}\n"
+        f'case "$1" in -*) exit {rc} ;; esac\n'
+        '"$@"\n'
+    )
+    return _bash_stub_function("env", body)
+
+
+def _drain_stdout_eof(proc, timeout_seconds):
+    """Wait up to `timeout_seconds` for `proc.stdout` to hit EOF without reaping `proc`."""
+    if proc.stdout is None or proc.stdout.closed:
+        return
+    fd = proc.stdout.fileno()
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError):
+            return
+        if not ready:
+            return
+        try:
+            chunk = os.read(fd, _WORKER_READ_CHUNK_BYTES)
+        except OSError:
+            return
+        if not chunk:
+            return
+
+
+def _killpg_quiet(pgid, sig):
+    """Send `sig` to process group `pgid`, ignoring exited/zombie-only groups.
+
+    Linux raises ProcessLookupError (ESRCH) once a group is gone, while Darwin
+    raises PermissionError (EPERM) when only the unreaped zombie leader remains.
+    """
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _terminate_proc_group(proc, grace_seconds):
+    """Terminate and reap a session-leader child process and all its descendants.
+
+    Always sends SIGKILL to the process group before reaping `proc` so `proc.pid`
+    pins the PGID until every SIGTERM-ignoring or detached descendant is gone.
+    """
+    if proc.returncode is not None:
+        return
+    try:
+        _killpg_quiet(proc.pid, signal.SIGTERM)
+        _drain_stdout_eof(proc, grace_seconds)
+        _killpg_quiet(proc.pid, signal.SIGKILL)
+    finally:
+        try:
+            proc.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+class _InstallerCommonBashWorker:
+    """Persistent bash worker that sources installer_common.sh once and runs
+    each test snippet inside an isolated `( ... )` subshell."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+        self._dir = None
+        self._base_env = None
+        self._reserved_vars = frozenset()
+        self._seq = 0
+        self._buf = bytearray()
+
+    def _ensure_started(self):
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        if self._proc is not None:
+            self._kill_and_reset()
+        worker_dir = pathlib.Path(tempfile.mkdtemp(prefix=_WORKER_DIR_PREFIX))
+        base_env = get_isolated_test_env()
+        try:
+            proc = subprocess.Popen(
+                ["bash", "-c", _WORKER_SCRIPT, "bash", str(_INSTALLER_COMMON), str(worker_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=base_env,
+                cwd=str(_REPO_ROOT),
+                start_new_session=True,
+            )
+        except Exception:
+            shutil.rmtree(worker_dir, ignore_errors=True)
+            raise
+        self._proc = proc
+        self._dir = worker_dir
+        self._base_env = base_env
+        self._buf.clear()
+        ready = self._read_line(_WORKER_START_TIMEOUT_SECONDS)
+        if ready != _WORKER_READY_LINE:
+            try:
+                _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
+                startup_err_path = worker_dir / _WORKER_STARTUP_ERR_FILENAME
+                startup_err = (
+                    startup_err_path.read_text(encoding="utf-8", errors="replace")
+                    if startup_err_path.exists()
+                    else ""
+                )
+            finally:
+                self._cleanup_after_exit()
+            raise RuntimeError(
+                f"installer_common.sh bash worker failed to start (ready={ready!r}): {startup_err}"
+            )
+        try:
+            before = set((worker_dir / _WORKER_VARS_BEFORE_FILENAME).read_text().splitlines())
+            after = set((worker_dir / _WORKER_VARS_AFTER_FILENAME).read_text().splitlines())
+            ro_vars = {
+                m.group(1)
+                for line in (worker_dir / _WORKER_VARS_RO_FILENAME).read_text().splitlines()
+                if (m := _READONLY_VAR_RE.match(line))
+            }
+        except Exception:
+            self._kill_and_reset()
+            raise
+        self._reserved_vars = frozenset((after - before) | ro_vars | _BASH_SPECIAL_VARS)
+
+    def _read_line(self, timeout):
+        fd = self._proc.stdout.fileno()
+        deadline = time.monotonic() + timeout
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._buf[:nl]).decode("utf-8", errors="replace")
+                del self._buf[: nl + 1]
+                return line
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                return None
+            chunk = os.read(fd, _WORKER_READ_CHUNK_BYTES)
+            if not chunk:
+                return ""
+            self._buf.extend(chunk)
+
+    def _env_diff(self, target_env):
+        removed = [k for k in self._base_env if k not in target_env]
+        changed = {k: v for k, v in target_env.items() if self._base_env.get(k) != v}
+        for key in removed:
+            if not _BASH_IDENT_RE.match(key) or key in self._reserved_vars or key.startswith(_WORKER_DEFAULT_PREFIX):
+                return None
+        for key, val in changed.items():
+            if (
+                not _BASH_IDENT_RE.match(key)
+                or key in self._reserved_vars
+                or key.startswith(_WORKER_DEFAULT_PREFIX)
+                or "\x00" in val
+            ):
+                return None
+        return removed, changed
+
+    def _run_fresh(self, body, target_env, target_cwd, args, timeout):
+        cmd = ["bash", "-c", f'source "{_INSTALLER_COMMON}"\n{body}']
+        if args:
+            cmd.extend(["_", *args])
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=target_env,
+            cwd=target_cwd,
+            timeout=timeout,
+        )
+
+    def run(self, body, env=None, cwd=None, args=(), timeout=_WORKER_CALL_TIMEOUT_SECONDS):
+        target_env = get_isolated_test_env() if env is None else env
+        target_cwd = str(_REPO_ROOT) if cwd is None else str(cwd)
+        with self._lock:
+            self._ensure_started()
+            diff = self._env_diff(target_env)
+            if diff is None:
+                return self._run_fresh(body, target_env, target_cwd, args, timeout)
+            removed, changed = diff
+            preamble = ["unset __ka_req"]
+            if removed:
+                preamble.append("unset " + " ".join(removed))
+            for key, val in changed.items():
+                preamble.append(f"export {key}={shlex.quote(val)}")
+            if _WORKER_PATH_VAR in changed:
+                preamble.append("hash -r")
+            if target_cwd != str(_REPO_ROOT):
+                preamble.append(f"CDPATH= cd -- {shlex.quote(target_cwd)} || exit 1")
+            if args:
+                preamble.append("set -- " + " ".join(shlex.quote(a) for a in args))
+            preamble.append(body)
+            req_text = "\n".join(preamble)
+            if not req_text.endswith("\n"):
+                req_text += "\n"
+            req_path = self._dir / _WORKER_REQ_FILENAME
+            out_path = self._dir / _WORKER_OUT_FILENAME
+            err_path = self._dir / _WORKER_ERR_FILENAME
+            req_path.write_text(req_text)
+            self._seq += 1
+            expected_seq = str(self._seq)
+            try:
+                self._proc.stdin.write(f"{expected_seq}\n".encode("ascii"))
+                self._proc.stdin.flush()
+            except OSError:
+                self._kill_and_reset()
+                raise
+            line = self._read_line(timeout)
+            if line is None:
+                try:
+                    _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
+                    out_text = (
+                        out_path.read_text(encoding="utf-8", errors="replace")
+                        if out_path.exists()
+                        else ""
+                    )
+                    err_text = (
+                        err_path.read_text(encoding="utf-8", errors="replace")
+                        if err_path.exists()
+                        else ""
+                    )
+                finally:
+                    self._cleanup_after_exit()
+                raise subprocess.TimeoutExpired(
+                    cmd=["bash", "-c", body], timeout=timeout, output=out_text, stderr=err_text
+                )
+            if not line.startswith(_WORKER_DONE_PREFIX):
+                self._kill_and_reset()
+                raise RuntimeError(f"installer_common.sh bash worker protocol error: {line!r}")
+            parts = line[len(_WORKER_DONE_PREFIX):].split()
+            if len(parts) != _WORKER_DONE_FIELDS or parts[0] != expected_seq:
+                self._kill_and_reset()
+                raise RuntimeError(
+                    f"installer_common.sh bash worker sequence mismatch: got {line!r}, expected seq {expected_seq}"
+                )
+            rc = int(parts[1])
+            out_text = out_path.read_text() if out_path.exists() else ""
+            err_text = err_path.read_text() if err_path.exists() else ""
+            return subprocess.CompletedProcess(
+                args=["bash", "-c", body],
+                returncode=rc,
+                stdout=out_text,
+                stderr=err_text,
+            )
+
+    def _cleanup_after_exit(self):
+        if self._proc is not None:
+            for stream in (self._proc.stdin, self._proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            self._proc = None
+        if self._dir is not None:
+            shutil.rmtree(self._dir, ignore_errors=True)
+            self._dir = None
+        self._buf.clear()
+
+    def _kill_and_reset(self):
+        try:
+            if self._proc is not None:
+                _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
+        finally:
+            self._cleanup_after_exit()
+
+    def close(self):
+        with self._lock:
+            try:
+                if self._proc is not None:
+                    if self._proc.stdin is not None:
+                        try:
+                            self._proc.stdin.close()
+                        except OSError:
+                            pass
+                    # Wait for the worker to exit on stdin EOF without reaping yet,
+                    # then SIGKILL its PGID before proc.wait() frees the PID so any
+                    # detached or SIGTERM-ignoring descendants cannot outlive close().
+                    try:
+                        _drain_stdout_eof(self._proc, _WORKER_CLOSE_GRACE_SECONDS)
+                        if self._proc.returncode is None:
+                            _killpg_quiet(self._proc.pid, signal.SIGKILL)
+                    finally:
+                        if self._proc.returncode is None:
+                            try:
+                                self._proc.wait(timeout=_WORKER_TERM_GRACE_SECONDS)
+                            except subprocess.TimeoutExpired:
+                                pass
+            finally:
+                self._cleanup_after_exit()
+
+
+_INSTALLER_WORKER = _InstallerCommonBashWorker()
+
+
+def _close_bash_worker():
+    _INSTALLER_WORKER.close()
+
+
+atexit.register(_close_bash_worker)
+
+
+def tearDownModule():
+    _close_bash_worker()
+
 # The two ERR-trap tests below are real only on a bash that runs an inherited
 # ERR trap inside a `$(...)` whose failure the caller handles: bash 3.2 does,
 # bash 4.4 and 5.x do not (measured), so on the latter they pass with or
@@ -46,6 +533,7 @@ _INHERITED_TRAP_PROBE = (
 )
 
 
+@functools.lru_cache(maxsize=1)
 def _bash_runs_inherited_err_trap_in_substitution():
     proc = subprocess.run(["bash", "-c", _INHERITED_TRAP_PROBE], capture_output=True, text=True)
     return "FIRED" in proc.stderr
@@ -188,10 +676,13 @@ class InstallerCommonTest(unittest.TestCase):
     ):
         """Source installer_common.sh with print stubs and run `script`.
 
-        A stub `gcloud` on PATH prints `gcloud_stdout` (when given) and exits
-        `gcloud_exit` for `storage cat` calls on the state object;
-        `clusters describe` runs `describe_stub` (default: exit 1, meaning
-        the cluster does not exist).
+        Stubs `gcloud` and `kubectl` as subshell-bodied bash functions in the
+        fast path, falling back to executables on PATH when `env` overrides
+        `PATH`, `kubectl_script` uses a non-`#!/usr/bin/env bash` shebang, or
+        `gcloud_stdout` exceeds `_WORKER_INLINE_STATE_MAX_BYTES`. The `gcloud`
+        stub prints `gcloud_stdout` (when given) and exits `gcloud_exit` for
+        `storage cat` calls on the state object; `clusters describe` runs
+        `describe_stub` (default: exit 1, meaning the cluster does not exist).
 
         `gcloud_extra_cases` is spliced in ahead of those arms, for a caller
         that needs to answer a subcommand none of them match — `get-credentials`
@@ -205,30 +696,89 @@ class InstallerCommonTest(unittest.TestCase):
                 "ERROR: (gcloud.storage.cat) The following URLs matched no objects or files"
                 if gcloud_exit else ""
             )
+        get_cred_case = (
+            f'  *"clusters get-credentials"*) {get_credentials_stub} ;;\n'
+            if get_credentials_stub
+            else ""
+        )
+        overrides = {
+            "PROJECT_ID": "test-project",
+            "CLUSTER_NAME": "test-cluster",
+            "REGION": "us-central1",
+            # The generator reads both as ${VAR:-}, so empty is unset;
+            # a developer's exported memory mode must not steer a test.
+            "MEMORY": "",
+            "MEMORY_PROVIDER": "",
+            # Same reasoning, and the same ${VAR:-} read in
+            # write_tfvars_from_state. get_isolated_test_env already strips CI
+            # variables and SEEDED_INSTALLER_ENV_KEYS, and these blanks also
+            # insulate non-seeded keys (MEMORY, SCOPED_SA_POOL_MAX_ACCOUNTS,
+            # PLATFORM_AGENT_STORAGE_SIZE, PLATFORM_AGENT_SIZING_PROFILE) and
+            # guard the seeded ones defensively so a shell export never steers
+            # a case. Blanking is "unset" here: `:-` takes the default for an
+            # empty value as well as an absent one.
+            "ENABLE_DRIFT_DETECTOR": "",
+            # Same again for the scoped pool's two keys, read as
+            # ${VAR:-} and refused (rc=1, no tfvars) on a malformed
+            # value: a shell exporting SCOPED_SA_POOL_MAX_ACCOUNTS=0
+            # would otherwise fail every generator case that does not
+            # set them, and SCOPED_SA_POOL_ENABLED=true would arm the
+            # pool in every file the cases read.
+            "SCOPED_SA_POOL_ENABLED": "",
+            "SCOPED_SA_POOL_MAX_ACCOUNTS": "",
+            "WEB_CONSOLE_ENABLED": "",
+            "ACCEPT_NO_NETWORK_POLICY": "",
+            # And the data volume size and sizing profile, refused when malformed.
+            "PLATFORM_AGENT_STORAGE_SIZE": "",
+            "PLATFORM_AGENT_SIZING_PROFILE": "",
+            "CHAT_PROJECT_ID": "",
+            "CHAT_MANAGE_PROJECT": "",
+            **(env or {}),
+        }
+        use_fn_stubs = (
+            (kubectl_script is None or kubectl_script.startswith(_ENV_BASH_SHEBANG))
+            and _WORKER_PATH_VAR not in (env or {})
+        )
+        if use_fn_stubs and (gcloud_stdout is None or len(gcloud_stdout) <= _WORKER_INLINE_STATE_MAX_BYTES):
+            state_emit = "" if gcloud_stdout is None else f"printf '%s' {shlex.quote(gcloud_stdout)}\n"
+            gcloud_body = (
+                'case "$*" in\n'
+                f"{gcloud_extra_cases}"
+                f'  *"clusters describe"*) {describe_stub} ;;\n'
+                f"{get_cred_case}"
+                f'  *"keys versions list"*) printf \'%s\' {shlex.quote(kms_versions)}; exit 0 ;;\n'
+                f'  *"service-accounts describe"*) {sa_describe_stub} ;;\n'
+                f'  *"service-accounts list"*) {sa_list_stub} ;;\n'
+                "esac\n"
+                f"printf '%s' {shlex.quote(gcloud_stderr)} >&2\n"
+                f"{state_emit}"
+                f"exit {gcloud_exit}\n"
+            )
+            stubs = (
+                _bash_stub_function("gcloud", gcloud_body)
+                + _bash_stub_function("kubectl", kubectl_script or "exit 1\n")
+            )
+            full_env = get_isolated_test_env(overrides=overrides)
+            return _INSTALLER_WORKER.run(f"set -u\n{_PRINT_STUBS}\n{stubs}{script}", env=full_env)
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = pathlib.Path(tmp) / "bin"
             bin_dir.mkdir()
             state_file = pathlib.Path(tmp) / "default.tfstate"
             if gcloud_stdout is not None:
                 state_file.write_text(gcloud_stdout)
-            get_cred_case = (
-                f"  *\"clusters get-credentials\"*) {get_credentials_stub} ;;\n"
-                if get_credentials_stub
-                else ""
-            )
             gcloud = bin_dir / "gcloud"
             gcloud.write_text(
-                "#!/usr/bin/env bash\n"
+                f"{_BASH_SHEBANG}"
                 'case "$*" in\n'
                 f"{gcloud_extra_cases}"
-                f"  *\"clusters describe\"*) {describe_stub} ;;\n"
+                f'  *"clusters describe"*) {describe_stub} ;;\n'
                 f"{get_cred_case}"
-                f"  *\"keys versions list\"*) printf '%s' '{kms_versions}'; exit 0 ;;\n"
-                f"  *\"service-accounts describe\"*) {sa_describe_stub} ;;\n"
-                f"  *\"service-accounts list\"*) {sa_list_stub} ;;\n"
+                f'  *"keys versions list"*) printf \'%s\' {shlex.quote(kms_versions)}; exit 0 ;;\n'
+                f'  *"service-accounts describe"*) {sa_describe_stub} ;;\n'
+                f'  *"service-accounts list"*) {sa_list_stub} ;;\n'
                 "esac\n"
-                f"printf '%s' '{gcloud_stderr}' >&2\n"
-                f"[ -f '{state_file}' ] && cat '{state_file}'\n"
+                f"printf '%s' {shlex.quote(gcloud_stderr)} >&2\n"
+                f"[ -f {shlex.quote(str(state_file))} ] && cat {shlex.quote(str(state_file))}\n"
                 f"exit {gcloud_exit}\n"
             )
 
@@ -237,53 +787,10 @@ class InstallerCommonTest(unittest.TestCase):
             # live Secret when it can, and a developer's real kube context
             # must never answer a unit test.
             kubectl = bin_dir / "kubectl"
-            kubectl.write_text(kubectl_script or "#!/usr/bin/env bash\nexit 1\n")
+            kubectl.write_text(_stub_executable_text(kubectl_script or f"{_BASH_SHEBANG}exit 1\n"))
             kubectl.chmod(kubectl.stat().st_mode | stat.S_IEXEC)
-            full_env = get_isolated_test_env(
-                overrides={
-                    "PROJECT_ID": "test-project",
-                    "CLUSTER_NAME": "test-cluster",
-                    "REGION": "us-central1",
-                    # The generator reads both as ${VAR:-}, so empty is unset;
-                    # a developer's exported memory mode must not steer a test.
-                    "MEMORY": "",
-                    "MEMORY_PROVIDER": "",
-                    # Same reasoning, and the same ${VAR:-} read in
-                    # write_tfvars_from_state. get_isolated_test_env filters
-                    # the CI names and nothing else, so without this a shell
-                    # exporting ENABLE_DRIFT_DETECTOR=false reaches every case
-                    # that does not set it -- including the arm below that
-                    # asserts the drift keys are written when nobody asks.
-                    # Blanking it is "unset", which that arm wants: `:-` takes
-                    # the default for an empty value as well as an absent one.
-                    "ENABLE_DRIFT_DETECTOR": "",
-                    # Same again for the scoped pool's two keys, read as
-                    # ${VAR:-} and refused (rc=1, no tfvars) on a malformed
-                    # value: a shell exporting SCOPED_SA_POOL_MAX_ACCOUNTS=0
-                    # would otherwise fail every generator case that does not
-                    # set them, and SCOPED_SA_POOL_ENABLED=true would arm the
-                    # pool in every file the cases read.
-                    "SCOPED_SA_POOL_ENABLED": "",
-                    "SCOPED_SA_POOL_MAX_ACCOUNTS": "",
-                    "WEB_CONSOLE_ENABLED": "",
-                    "ACCEPT_NO_NETWORK_POLICY": "",
-                    # And the data volume size and sizing profile, refused when malformed.
-                    "PLATFORM_AGENT_STORAGE_SIZE": "",
-                    "PLATFORM_AGENT_SIZING_PROFILE": "",
-                    "CHAT_PROJECT_ID": "",
-                    "CHAT_MANAGE_PROJECT": "",
-                    **(env or {}),
-                },
-                bin_dir=str(bin_dir),
-            )
-            body = f'set -u\n{_PRINT_STUBS}\nsource "{_INSTALLER_COMMON}"\n{script}'
-            return subprocess.run(
-                ["bash", "-c", body],
-                capture_output=True,
-                text=True,
-                env=full_env,
-                cwd=str(_REPO_ROOT),
-            )
+            full_env = get_isolated_test_env(overrides=overrides, bin_dir=str(bin_dir))
+            return _INSTALLER_WORKER.run(f"set -u\n{_PRINT_STUBS}\n{script}", env=full_env)
 
     # ── tf_state_has_cluster: the create_cluster re-run probe ────────────────
 
@@ -1104,18 +1611,8 @@ class InstallerCommonTest(unittest.TestCase):
         env = get_isolated_test_env(overrides={} if home is None else {"HOME": home})
         if home is None:
             env.pop("HOME", None)
-        body = (
-            f"set -u\n{_PRINT_STUBS}\n"
-            f'source "{_INSTALLER_COMMON}"\n'
-            f'expand_tilde_path "{path}"'
-        )
-        return subprocess.run(
-            ["bash", "-c", body],
-            capture_output=True,
-            text=True,
-            env=env,
-            cwd=str(_REPO_ROOT),
-        )
+        body = f'set -u\n{_PRINT_STUBS}\nexpand_tilde_path "{path}"'
+        return _INSTALLER_WORKER.run(body, env=env)
 
     def test_expand_tilde_path_resolves_a_leading_tilde(self):
         for path, expected in (("~/app.pem", "/home/me/app.pem"), ("~", "/home/me")):
@@ -1586,24 +2083,19 @@ class InstallerCommonTest(unittest.TestCase):
                     self.assertFalse(dest.exists(), "no tfvars is written for a value Terraform would refuse")
 
     def test_the_scoped_sa_pool_cap_is_a_whole_number_of_at_least_one(self):
+        printers = 'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
         for bad in ("0", "00", "abc", "2.5", "-3", " 12", "1e3"):
             with self.subTest(bad=bad):
-                proc = subprocess.run(
-                    ["bash", "-c",
-                     'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
-                     f'source "{_INSTALLER_COMMON}"\nrequire_scoped_sa_pool_max_accounts {shlex.quote(bad)}; echo "rc=$?"'],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                proc = _INSTALLER_WORKER.run(
+                    f'{printers}require_scoped_sa_pool_max_accounts {shlex.quote(bad)}; echo "rc=$?"'
                 )
                 self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
                 self.assertIn(f"SCOPED_SA_POOL_MAX_ACCOUNTS='{bad}' is not a whole number of at least 1", proc.stdout)
                 self.assertIn("default (100)", proc.stdout)
         for good in ("", "1", "100", "0250", "5000"):
             with self.subTest(good=good):
-                proc = subprocess.run(
-                    ["bash", "-c",
-                     'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
-                     f'source "{_INSTALLER_COMMON}"\nrequire_scoped_sa_pool_max_accounts {shlex.quote(good)}; echo "rc=$?"'],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                proc = _INSTALLER_WORKER.run(
+                    f'{printers}require_scoped_sa_pool_max_accounts {shlex.quote(good)}; echo "rc=$?"'
                 )
                 self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
 
@@ -3827,12 +4319,10 @@ class InstallDefaultsFileTest(unittest.TestCase):
         keeps its own copy of the per-provider default models for a
         hand-driven Helm install, because a chart cannot source this file. The copy is allowed only while it is
         equal, and this is what makes that true."""
-        proc = subprocess.run(
-            ["bash", "-c",
-             f'set -u; source "{self._INSTALLER_COMMON}"; '
-             'for p in gemini openai anthropic vertex_ai sap; do '
-             'echo "$p=$(default_model_for_provider "$p")"; done'],
-            capture_output=True, text=True, cwd=str(_REPO_ROOT),
+        proc = _INSTALLER_WORKER.run(
+            'set -u\n'
+            'for p in gemini openai anthropic vertex_ai sap; do '
+            'echo "$p=$(default_model_for_provider "$p")"; done'
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         defaults = dict(line.split("=", 1) for line in proc.stdout.split())
@@ -3859,12 +4349,10 @@ class InstallDefaultsFileTest(unittest.TestCase):
         prefix; both read these values, so the two cannot name different
         objects. The literal here is the contract every existing install's
         state already sits under."""
-        proc = subprocess.run(
-            ["bash", "-c",
-             f'set -u; source "{self._INSTALLER_COMMON}"; '
-             'PROJECT_ID=p CLUSTER_NAME=c; echo "$(tf_state_bucket) $(tf_state_prefix)"; '
-             'KUBE_AGENTS_STATE_BUCKET=named; echo "$(tf_state_bucket)"'],
-            capture_output=True, text=True, cwd=str(_REPO_ROOT),
+        proc = _INSTALLER_WORKER.run(
+            'set -u\n'
+            'PROJECT_ID=p CLUSTER_NAME=c; echo "$(tf_state_bucket) $(tf_state_prefix)"; '
+            'KUBE_AGENTS_STATE_BUCKET=named; echo "$(tf_state_bucket)"'
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.split("\n")[:2],
@@ -3888,12 +4376,9 @@ class NormalizeMemoryVarsTest(unittest.TestCase):
     _INSTALLER_COMMON = _REPO_ROOT / "scripts" / "installer" / "installer_common.sh"
 
     def _normalize(self, assignments):
-        proc = subprocess.run(
-            ["bash", "-c",
-             f'set -u; {_PRINT_STUBS}\nsource "{self._INSTALLER_COMMON}"\n'
-             f'{assignments}\nnormalize_memory_vars\n'
-             'echo "P=${MEMORY_PROVIDER:-}"'],
-            capture_output=True, text=True, cwd=str(_REPO_ROOT),
+        proc = _INSTALLER_WORKER.run(
+            f'set -u\n{_PRINT_STUBS}\n{assignments}\nnormalize_memory_vars\necho "P=${{MEMORY_PROVIDER:-}}"',
+            env=get_isolated_test_env(absent=("MEMORY", "MEMORY_PROVIDER")),
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout.strip()
@@ -3962,14 +4447,21 @@ class HelmReleaseSelfHealingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = pathlib.Path(tmp) / "bin"
             bin_dir.mkdir()
-            helm = bin_dir / "helm"
-            helm.write_text(helm_script)
-            helm.chmod(helm.stat().st_mode | stat.S_IEXEC)
+            fn_stubs = []
+            if helm_script.startswith(_ENV_BASH_SHEBANG):
+                fn_stubs.append(_bash_stub_function("helm", helm_script))
+            else:
+                helm = bin_dir / "helm"
+                helm.write_text(_stub_executable_text(helm_script))
+                helm.chmod(helm.stat().st_mode | stat.S_IEXEC)
             if extra_bins:
                 for name, content in extra_bins.items():
-                    target = bin_dir / name
-                    target.write_text(content)
-                    target.chmod(target.stat().st_mode | stat.S_IEXEC)
+                    if name in _WORKER_FN_STUB_BINS and content.startswith(_ENV_BASH_SHEBANG):
+                        fn_stubs.append(_bash_stub_function(name, content))
+                    else:
+                        target = bin_dir / name
+                        target.write_text(_stub_executable_text(content))
+                        target.chmod(target.stat().st_mode | stat.S_IEXEC)
             # An empty kubeconfig of the test's own: ensure_clean_helm_release
             # asks kubectl for a pending release's Secret, and a developer's
             # default context must never answer a unit test.
@@ -3979,20 +4471,14 @@ class HelmReleaseSelfHealingTest(unittest.TestCase):
                 overrides={"KUBECONFIG": str(kubeconfig), **(env_overrides or {})}, bin_dir=str(bin_dir)
             )
             body = (
-                f'set -u\n'
-                f'{_PRINT_STUBS}\n'
-                f'print_warning() {{ echo "WARNING: $*" >&2; }}\n'
-                f'print_success() {{ echo "SUCCESS: $*" >&2; }}\n'
-                f'source "{_INSTALLER_COMMON}"\n'
-                f'{script}'
+                "set -u\n"
+                f"{_PRINT_STUBS}\n"
+                'print_warning() { echo "WARNING: $*" >&2; }\n'
+                'print_success() { echo "SUCCESS: $*" >&2; }\n'
+                f"{''.join(fn_stubs)}"
+                f"{script}"
             )
-            return subprocess.run(
-                ["bash", "-c", body],
-                capture_output=True,
-                text=True,
-                env=full_env,
-                cwd=str(_REPO_ROOT),
-            )
+            return _INSTALLER_WORKER.run(body, env=full_env)
 
     def test_clean_deployed_release_is_noop(self):
         helm_script = (
@@ -4636,23 +5122,18 @@ class ScopeKeysReachTheTfvarsTest(unittest.TestCase):
             self.assertFalse(dest.exists())
 
     def test_a_cap_outside_the_crds_bounds_stops_the_run_naming_the_key(self):
+        printers = 'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
         for bad in ("0", "abc", "5001", "2.5", "-3", " 12", "18446744073709551716"):
             with self.subTest(bad=bad):
-                proc = subprocess.run(
-                    ["bash", "-c",
-                     'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
-                     f'source "{_INSTALLER_COMMON}"\nrequire_scope_max_projects {shlex.quote(bad)}; echo "rc=$?"'],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                proc = _INSTALLER_WORKER.run(
+                    f'{printers}require_scope_max_projects {shlex.quote(bad)}; echo "rc=$?"'
                 )
                 self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
                 self.assertIn(f"SCOPE_MAX_PROJECTS='{bad}' is not a whole number from 1 to 5000", proc.stdout)
         for good in ("", "1", "250", "5000", "0250"):
             with self.subTest(good=good):
-                proc = subprocess.run(
-                    ["bash", "-c",
-                     'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
-                     f'source "{_INSTALLER_COMMON}"\nrequire_scope_max_projects {shlex.quote(good)}; echo "rc=$?"'],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                proc = _INSTALLER_WORKER.run(
+                    f'{printers}require_scope_max_projects {shlex.quote(good)}; echo "rc=$?"'
                 )
                 self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
 
@@ -4773,73 +5254,70 @@ class PreApplyScopeCheckTest(unittest.TestCase):
         'denied', each after client-go's discovery 404 line. served: the values of the
         previous revision; with latest_failed the history reads deployed then
         failed, otherwise superseded then deployed."""
-        with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
-            ctx_rc = 0 if context_present else 1
-            cr_case = {
-                "notype": 'echo "error: the server doesn\x27t have a resource type \\"platformagents\\"" >&2; exit 1',
-                "err": 'echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1',
-                "stale": f"printf '%s' {shlex.quote(_KUBECTL_DISCOVERY_404 + _KUBECTL_STALE_DISCOVERY)} >&2; exit 1",
-                "denied": f"printf '%s' {shlex.quote(_KUBECTL_DISCOVERY_404 + _KUBECTL_LIST_DENIED)} >&2; exit 1",
-            }.get(cr, f"printf '%s\\n' '{cr}'; exit 0")
-            record_case = {
-                "norelease": 'echo "Error: release: not found" >&2; exit 1',
-                "err": 'echo "Error: Kubernetes cluster unreachable" >&2; exit 1',
-            }.get(record, f"printf '%s\\n' '{record}'; exit 0")
-            (bin_dir / "kubectl").write_text(
-                "#!/usr/bin/env bash\n"
-                'case "$*" in\n'
-                f'  *"config get-contexts"*) exit {ctx_rc} ;;\n'
-                f'  *"get platformagents"*) {cr_case} ;;\n'
-                "esac\nexit 1\n"
-            )
-            if served is None:
-                history = '[{"revision": 3, "status": "deployed"}]'
-                served_case = "exit 1"
-            else:
-                history = ('[{"revision": 3, "status": "deployed"}, {"revision": 4, "status": "failed"}]'
-                           if latest_failed else
-                           '[{"revision": 3, "status": "superseded"}, {"revision": 4, "status": "deployed"}]')
-                served_case = f"printf '%s\\n' '{served}'; exit 0"
-            (bin_dir / "helm").write_text(
-                "#!/usr/bin/env bash\n"
-                'case "$*" in\n'
-                f'  *"get values"*"--revision 3"*) {served_case} ;;\n'
-                f'  *"get values"*) {record_case} ;;\n'
-                f"  *\"history\"*) printf '%s\\n' '{history}'; exit 0 ;;\n"
-                "esac\nexit 1\n"
-            )
-            if python_noise:
+        ctx_rc = 0 if context_present else 1
+        cr_case = {
+            "notype": 'echo "error: the server doesn\x27t have a resource type \\"platformagents\\"" >&2; exit 1',
+            "err": 'echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1',
+            "stale": f"printf '%s' {shlex.quote(_KUBECTL_DISCOVERY_404 + _KUBECTL_STALE_DISCOVERY)} >&2; exit 1",
+            "denied": f"printf '%s' {shlex.quote(_KUBECTL_DISCOVERY_404 + _KUBECTL_LIST_DENIED)} >&2; exit 1",
+        }.get(cr, f"printf '%s\\n' '{cr}'; exit 0")
+        record_case = {
+            "norelease": 'echo "Error: release: not found" >&2; exit 1',
+            "err": 'echo "Error: Kubernetes cluster unreachable" >&2; exit 1',
+        }.get(record, f"printf '%s\\n' '{record}'; exit 0")
+        kubectl_body = (
+            'case "$*" in\n'
+            f'  *"config get-contexts"*) exit {ctx_rc} ;;\n'
+            f'  *"get platformagents"*) {cr_case} ;;\n'
+            "esac\nexit 1\n"
+        )
+        if served is None:
+            history = '[{"revision": 3, "status": "deployed"}]'
+            served_case = "exit 1"
+        else:
+            history = ('[{"revision": 3, "status": "deployed"}, {"revision": 4, "status": "failed"}]'
+                       if latest_failed else
+                       '[{"revision": 3, "status": "superseded"}, {"revision": 4, "status": "deployed"}]')
+            served_case = f"printf '%s\\n' '{served}'; exit 0"
+        helm_body = (
+            'case "$*" in\n'
+            f'  *"get values"*"--revision 3"*) {served_case} ;;\n'
+            f'  *"get values"*) {record_case} ;;\n'
+            f'  *"history"*) printf \'%s\\n\' \'{history}\'; exit 0 ;;\n'
+            "esac\nexit 1\n"
+        )
+        env = {"PROJECT_ID": "test-project", "CLUSTER_NAME": "test-cluster", "REGION": "us-central1",
+               "SCOPE_PROJECTS": "", "SCOPE_FOLDERS": "", "SCOPE_ORGANIZATIONS": "",
+               "SCOPE_SHARED_VPC_HOSTS": "", "SCOPE_METRICS_SCOPES": "",
+               "SCOPE_EXCLUDE_PROJECTS": "", "SCOPE_EXCLUDE_CLUSTERS": "",
+               # Read as ${VAR:-} like the scope keys: a developer's exported
+               # switch must not arm the declaration a case compares against.
+               "SCOPED_SA_POOL_ENABLED": ""}
+        env.update(keys or {})
+        body = (
+            "set -u\n"
+            'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
+            'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
+            + _bash_stub_function("kubectl", kubectl_body)
+            + _bash_stub_function("helm", helm_body)
+            + f'refuse_apply_over_undeclared_scope kubeagents-system {mode}; echo "rc=$?"\n'
+        )
+        if python_noise:
+            with tempfile.TemporaryDirectory() as tmp:
+                bin_dir = pathlib.Path(tmp) / "bin"
+                bin_dir.mkdir()
                 # An interpreter that writes to stderr and exits 0: PYTHONWARNINGS,
                 # -X dev, a half-installed prefix. The verdict must not read it.
                 real = shutil.which("python3")
-                (bin_dir / "python3").write_text(
-                    "#!/usr/bin/env bash\n"
+                py_stub = bin_dir / "python3"
+                py_stub.write_text(
+                    f"{_BASH_SHEBANG}"
                     'echo "warning: stderr noise from the interpreter" >&2\n'
                     f'exec "{real}" "$@"\n'
                 )
-            for stub in ("kubectl", "helm") + (("python3",) if python_noise else ()):
-                path = bin_dir / stub
-                path.chmod(path.stat().st_mode | stat.S_IEXEC)
-            env = {"PROJECT_ID": "test-project", "CLUSTER_NAME": "test-cluster", "REGION": "us-central1",
-                   "SCOPE_PROJECTS": "", "SCOPE_FOLDERS": "", "SCOPE_ORGANIZATIONS": "",
-                   "SCOPE_SHARED_VPC_HOSTS": "", "SCOPE_METRICS_SCOPES": "",
-                   "SCOPE_EXCLUDE_PROJECTS": "", "SCOPE_EXCLUDE_CLUSTERS": "",
-                   # Read as ${VAR:-} like the scope keys: a developer's exported
-                   # switch must not arm the declaration a case compares against.
-                   "SCOPED_SA_POOL_ENABLED": ""}
-            env.update(keys or {})
-            body = (
-                "set -u\n"
-                'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
-                'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
-                f'source "{_INSTALLER_COMMON}"\n'
-                f'refuse_apply_over_undeclared_scope kubeagents-system {mode}; echo "rc=$?"\n'
-            )
-            return subprocess.run(["bash", "-c", body], capture_output=True, text=True,
-                                  env=get_isolated_test_env(overrides=env, bin_dir=str(bin_dir)),
-                                  cwd=str(_REPO_ROOT))
+                py_stub.chmod(py_stub.stat().st_mode | stat.S_IEXEC)
+                return _INSTALLER_WORKER.run(body, env=get_isolated_test_env(overrides=env, bin_dir=str(bin_dir)))
+        return _INSTALLER_WORKER.run(body, env=get_isolated_test_env(overrides=env))
 
     def _assert_rc(self, proc, rc):
         self.assertIn(f"rc={rc}", proc.stdout, proc.stdout + proc.stderr)
@@ -5178,17 +5656,13 @@ class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
         discovery_404. pinned_first runs the pin before apply_crd_upgrades, as
         upgrade.sh does. Returns the process and kubectl's calls in order."""
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
             calls = pathlib.Path(tmp) / "kubectl-calls"
             list_case = f"printf '%s' {shlex.quote(listing)}; exit 0"
             if listing in self._LIST_ERRORS:
                 list_stderr = pathlib.Path(tmp) / "list-stderr"
                 list_stderr.write_text((_KUBECTL_DISCOVERY_404 if discovery_404 else "") + self._LIST_ERRORS[listing])
                 list_case = f"cat {shlex.quote(str(list_stderr))} >&2; exit 1"
-            kubectl = bin_dir / "kubectl"
-            kubectl.write_text(
-                "#!/usr/bin/env bash\n"
+            kubectl_body = (
                 f"printf '%s\\n' \"$*\" >> {shlex.quote(str(calls))}\n"
                 'case "$*" in\n'
                 f'  *" get platformagents.kubeagents.x-k8s.io "*) {list_case} ;;\n'
@@ -5196,20 +5670,17 @@ class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
                 '  *" apply --server-side "*) exit 0 ;;\n'
                 "esac\nexit 1\n"
             )
-            kubectl.chmod(kubectl.stat().st_mode | stat.S_IEXEC)
             body = (
                 ("set -e\n" if errexit else "")
                 + 'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
                 'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
-                f'source "{_INSTALLER_COMMON}"\n'
+                + _bash_stub_function("kubectl", kubectl_body)
                 + ("pin_unset_platform_agent_mode\n" if pinned_first else "")
                 + f'apply_crd_upgrades "{_REPO_ROOT}"\n'
                 'echo "rc=$?"\n'
             )
             env = {"PROJECT_ID": "test-project", "REGION": "us-central1", "CLUSTER_NAME": "test-cluster"}
-            proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True,
-                                  env=get_isolated_test_env(overrides=env, bin_dir=str(bin_dir)),
-                                  cwd=str(_REPO_ROOT))
+            proc = _INSTALLER_WORKER.run(body, env=get_isolated_test_env(overrides=env))
             return proc, (calls.read_text().splitlines() if calls.exists() else [])
 
     def _patch_call(self, namespace, name):
@@ -5345,19 +5816,15 @@ class ScopeSelectorApisTest(unittest.TestCase):
 
     def _run(self, keys, enabled=ALL, list_fails=False, enable_fails=False):
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
             log = pathlib.Path(tmp) / "gcloud.log"
             log.write_text("")
             listing = "exit 1" if list_fails else "printf '%s\\n' " + " ".join(enabled.split()) + "; exit 0"
-            (bin_dir / "gcloud").write_text(
-                "#!/usr/bin/env bash\n"
+            gcloud_body = (
                 'case "$*" in\n'
                 f'  *"services list --enabled"*) {listing} ;;\n'
                 f'  *"services enable"*) echo "$*" >>"$GCLOUD_LOG"; exit {1 if enable_fails else 0} ;;\n'
                 "esac\nexit 1\n"
             )
-            (bin_dir / "gcloud").chmod(0o755)
             # Every key the helper reads is blanked here, the pool's switch and
             # the container keys beside the selectors', so a developer's shell
             # (`set -a; source install.env`) cannot arm the pool in a case that
@@ -5370,11 +5837,10 @@ class ScopeSelectorApisTest(unittest.TestCase):
                 "set -u\n"
                 'print_info() { echo "INFO: $*"; }; print_error() { echo "ERROR: $*"; }\n'
                 'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
-                f'source "{_INSTALLER_COMMON}"\n'
-                'trap \'echo TRAP-FIRED\' ERR; set -eEo pipefail; enable_scope_selector_apis; echo "rc=$?"\n'
+                + _bash_stub_function("gcloud", gcloud_body)
+                + 'trap \'echo TRAP-FIRED\' ERR; set -eEo pipefail; enable_scope_selector_apis; echo "rc=$?"\n'
             )
-            proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True,
-                                  env=get_isolated_test_env(overrides=env, bin_dir=str(bin_dir)), cwd=str(_REPO_ROOT))
+            proc = _INSTALLER_WORKER.run(body, env=get_isolated_test_env(overrides=env))
             return proc, log.read_text()
 
     def test_no_selector_calls_nothing(self):
@@ -5522,12 +5988,9 @@ class ScopeContainerPreflightTest(unittest.TestCase):
         probe = probe or {}
         search_probe = search_probe or {}
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
             policy_json = "<not json>" if policy_garbage else json.dumps(policy or {"spec": {"rules": []}})
             services = "cloudasset.googleapis.com" if api_enabled else ""
-            (bin_dir / "gcloud").write_text(
-                "#!/usr/bin/env bash\n"
+            gcloud_body = (
                 'case "$*" in\n'
                 f'  *"services list"*) printf "%s\\n" "{services}"; exit 0 ;;\n'
                 + ('  *"org-policies describe"*) echo "ERROR: PERMISSION_DENIED" >&2; exit 1 ;;\n' if policy_error else
@@ -5549,6 +6012,7 @@ class ScopeContainerPreflightTest(unittest.TestCase):
                 + '  *"config get-value auth/access_token_file"*) echo "${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-${STUB_PROPERTY_TOKEN_FILE:-}}"; exit 0 ;;\n'
                 "esac\nexit 1\n"
             )
+            curl_fn = ""
             if curl_present:
                 cases = []
                 # The request body (-d) precedes the URL on curl's argv, so a
@@ -5574,21 +6038,21 @@ class ScopeContainerPreflightTest(unittest.TestCase):
                         cases.append(f"  *\"/{resource}:testIamPermissions\"*) printf '%s\\n%s' '{body}' '{status}'; exit 0 ;;")
                 # Records the bearer read from the header file, and refuses a
                 # token on argv, before answering.
-                (bin_dir / "curl").write_text(
-                    "#!/usr/bin/env bash\n"
+                curl_body = (
                     'case "$*" in *"Bearer "*) echo "TOKEN-ON-ARGV" >>"$SCOPE_PROBE_LOG"; exit 99 ;; esac\n'
-                    'for a in "$@"; do case "$a" in @-) echo "BEARER:$(sed -n \'s/^Authorization: Bearer //p\')" >>"$SCOPE_PROBE_LOG" ;; @*) echo "BEARER-FROM-FILE" >>"$SCOPE_PROBE_LOG" ;; "{\\"permissions\\""*) echo "PROBED:$(printf \'%s\' "$a" | sed \'s/.*\\["\\(.*\\)"\\].*/\\1/\')" >>"$SCOPE_PROBE_LOG" ;; esac; done\n'
-                    "case \"$*\" in\n" + "\n".join(cases) + "\nesac\nexit 22\n")
+                    '__open=\'["\'; __close=\'"]\'\n'
+                    'for a in "$@"; do case "$a" in\n'
+                    '  @-) __b=""; while IFS= read -r __l || [ -n "$__l" ]; do case "$__l" in "Authorization: Bearer "*) __b="${__b:+${__b}$\'\n\'}${__l#Authorization: Bearer }" ;; esac; done; echo "BEARER:$__b" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    '  @*) echo "BEARER-FROM-FILE" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    '  \'{"permissions"\'*) __p="${a#*"$__open"}"; __q="${__p%"$__close"*}"; [ "$__p" != "$a" ] && [ "$__q" != "$__p" ] && __p="$__q" || __p="$a"; echo "PROBED:${__p}" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    'esac; done\n'
+                    "case \"$*\" in\n" + "\n".join(cases) + "\nesac\nexit 22\n"
+                )
+                curl_fn = _bash_stub_function("curl", curl_body)
             # env is an external binary whose argv any local user can read: the
-            # stub records what it was handed, then hands over to the real one.
-            (bin_dir / "env").write_text(
-                "#!/usr/bin/env bash\n"
-                'echo "ENV-ARGV:$*" >>"$SCOPE_PROBE_LOG"\n'
-                'exec /usr/bin/env "$@"\n'
-            )
-            for stub in ("gcloud", "env") + (("curl",) if curl_present else ()):
-                path = bin_dir / stub
-                path.chmod(path.stat().st_mode | stat.S_IEXEC)
+            # stub records what it was handed, applies -u/VAR=VAL inside its
+            # subshell, and dispatches directly to the gcloud stub function.
+            env_fn = _env_stub_function(log_argv=True)
             # The library discards the stubs' stderr, so what they saw is
             # recorded in a file the test reads back into proc.stderr.
             probe_log = pathlib.Path(tmp) / "probe.log"
@@ -5610,18 +6074,19 @@ class ScopeContainerPreflightTest(unittest.TestCase):
                 "set -u\n"
                 'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
                 'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
-                f'source "{_INSTALLER_COMMON}"\n'
+                + _bash_stub_function("gcloud", gcloud_body)
+                + env_fn
+                + curl_fn
                 + call
             )
-            # For a curl-absent run PATH is the stubs plus a minimal toolbox
-            # (bash, coreutils, python3), so the real curl is not found behind it.
-            isolated = get_isolated_test_env(overrides=env, bin_dir=str(bin_dir))
+            # For a curl-absent run PATH is a minimal toolbox (bash, coreutils,
+            # python3) with no curl, so `command -v curl` fails.
+            isolated = get_isolated_test_env(overrides=env)
             if not curl_present:
                 tools = create_minimal_tools_bin(pathlib.Path(tmp) / "tools")
                 (tools / "python3").symlink_to(shutil.which("python3"))
-                isolated["PATH"] = f"{bin_dir}:{tools}"
-            proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True,
-                                  env=isolated, cwd=str(_REPO_ROOT))
+                isolated["PATH"] = str(tools)
+            proc = _INSTALLER_WORKER.run(body, env=isolated)
             proc.stderr += probe_log.read_text()
             return proc
 
@@ -5972,16 +6437,13 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
         probe = probe or {}
         get_probe = get_probe or {}
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
             if state_unreadable:
                 state_case = '  *"storage cat"*) echo "ERROR: HTTPError 503: Service Unavailable" >&2; exit 1 ;;\n'
             elif state is None:
                 state_case = '  *"storage cat"*) echo "ERROR: matched no objects" >&2; exit 1 ;;\n'
             else:
                 state_case = f"  *\"storage cat\"*) printf '%s' '{state}'; exit 0 ;;\n"
-            (bin_dir / "gcloud").write_text(
-                "#!/usr/bin/env bash\n"
+            gcloud_body = (
                 'case "$*" in\n'
                 + state_case
                 + ('  *"application-default print-access-token"*) echo "tok"; exit 0 ;;\n' if token else
@@ -5991,6 +6453,7 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
                 + '  *"config get-value auth/access_token_file"*) echo ""; exit 0 ;;\n'
                 "esac\nexit 1\n"
             )
+            curl_fn = ""
             if curl_present:
                 cases = []
                 # The request body (-d) precedes the URL on curl's argv, so a
@@ -6015,14 +6478,18 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
                         cases.append(f'  *"/projects/{project}:testIamPermissions"*) exit 7 ;;')
                     else:
                         cases.append(f"  *\"/projects/{project}:testIamPermissions\"*) printf '%s\\n%s' '{body}' '{status}'; exit 0 ;;")
-                (bin_dir / "curl").write_text(
-                    "#!/usr/bin/env bash\n"
+                curl_body = (
                     'case "$*" in *"Bearer "*) echo "TOKEN-ON-ARGV" >>"$SCOPE_PROBE_LOG"; exit 99 ;; esac\n'
-                    'for a in "$@"; do case "$a" in @-) echo "BEARER:$(sed -n \'s/^Authorization: Bearer //p\')" >>"$SCOPE_PROBE_LOG" ;; "{\\"permissions\\""*) echo "PROBED:$(printf \'%s\' "$a" | sed \'s/.*\\["\\(.*\\)"\\].*/\\1/\')" >>"$SCOPE_PROBE_LOG" ;; https://*:testIamPermissions) echo "RESOURCE:${a#*/v3/}" >>"$SCOPE_PROBE_LOG" ;; esac; done\n'
-                    "case \"$*\" in\n" + "\n".join(cases) + "\nesac\nexit 22\n")
-            for stub in ("gcloud",) + (("curl",) if curl_present else ()):
-                path = bin_dir / stub
-                path.chmod(path.stat().st_mode | stat.S_IEXEC)
+                    '__open=\'["\'; __close=\'"]\'\n'
+                    'for a in "$@"; do case "$a" in\n'
+                    '  @-) __b=""; while IFS= read -r __l || [ -n "$__l" ]; do case "$__l" in "Authorization: Bearer "*) __b="${__b:+${__b}$\'\n\'}${__l#Authorization: Bearer }" ;; esac; done; echo "BEARER:$__b" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    '  \'{"permissions"\'*) __p="${a#*"$__open"}"; __q="${__p%"$__close"*}"; [ "$__p" != "$a" ] && [ "$__q" != "$__p" ] && __p="$__q" || __p="$a"; echo "PROBED:${__p}" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    '  https://*:testIamPermissions) echo "RESOURCE:${a#*/v3/}" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    'esac; done\n'
+                    "case \"$*\" in\n" + "\n".join(cases) + "\nesac\nexit 22\n"
+                )
+                curl_fn = _bash_stub_function("curl", curl_body)
+            env_fn = _env_stub_function(log_argv=False)
             probe_log = pathlib.Path(tmp) / "probe.log"
             probe_log.write_text("")
             env = {"PROJECT_ID": "test-project", "CLUSTER_NAME": "test-cluster", "REGION": "us-central1",
@@ -6040,16 +6507,17 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
                 "set -u\n"
                 'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
                 'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
-                f'source "{_INSTALLER_COMMON}"\n'
+                + _bash_stub_function("gcloud", gcloud_body)
+                + env_fn
+                + curl_fn
                 + call
             )
-            isolated = get_isolated_test_env(overrides=env, bin_dir=str(bin_dir))
+            isolated = get_isolated_test_env(overrides=env)
             if not curl_present:
                 tools = create_minimal_tools_bin(pathlib.Path(tmp) / "tools")
                 (tools / "python3").symlink_to(shutil.which("python3"))
-                isolated["PATH"] = f"{bin_dir}:{tools}"
-            proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True,
-                                  env=isolated, cwd=str(cwd or _REPO_ROOT))
+                isolated["PATH"] = str(tools)
+            proc = _INSTALLER_WORKER.run(body, env=isolated, cwd=str(cwd or _REPO_ROOT))
             proc.stderr += probe_log.read_text()
             return proc
 
@@ -6291,14 +6759,10 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
             'print_success() { :; }\n'
             'print_warning() { echo "WARN: $*"; }\n'
             'print_error() { echo "ERROR: $*"; }\n'
-            f'source "{_INSTALLER_COMMON}"\n'
             f'rc=0; refuse_slack_gateway_settings {args} || rc=$?; echo "rc=$rc"\n'
             'case "$-" in *f*) echo "noglob-left-on" ;; esac\n'
         )
-        return subprocess.run(
-            ["bash", "-c", script], capture_output=True, text=True,
-            env=get_isolated_test_env(), cwd=str(cwd or _REPO_ROOT),
-        )
+        return _INSTALLER_WORKER.run(script, cwd=str(cwd or _REPO_ROOT))
 
     def _passes(self, **kw):
         proc = self._run(**kw)
@@ -6364,10 +6828,9 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
                              "the match must run in the C locale")
         for locale in ("en_US.UTF-8", "C"):
             with self.subTest(locale=locale):
-                proc = subprocess.run(
-                    ["bash", "-c", f'source "{_INSTALLER_COMMON}"; export LC_ALL={locale}; '
-                     'echo "[$(slack_home_channel_not_an_id C0lower)] [$(slack_home_channel_not_an_id C0HOME)] LC_ALL=$LC_ALL"'],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                proc = _INSTALLER_WORKER.run(
+                    f'export LC_ALL={locale}; '
+                    'echo "[$(slack_home_channel_not_an_id C0lower)] [$(slack_home_channel_not_an_id C0HOME)] LC_ALL=$LC_ALL"'
                 )
                 self.assertIn(f"[C0lower] [] LC_ALL={locale}", proc.stdout, proc.stderr)
 
@@ -6465,10 +6928,9 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
         script = (
             'print_info() { echo "INFO: $*"; }\nprint_success() { :; }\n'
             'print_warning() { echo "WARN: $*"; }\nprint_error() { echo "ERROR: $*"; }\n'
-            f'source "{_INSTALLER_COMMON}"\n'
             f'rc=0; refuse_slack_gateway_settings {args} || rc=$?; echo "rc=$rc"\n'
         )
-        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+        proc = _INSTALLER_WORKER.run(script)
         self.assertIn("rc=0", proc.stdout, proc.stderr)
         self.assertNotIn("ERROR:", proc.stdout)
         for said in (
@@ -6570,8 +7032,7 @@ class GchatHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
                  "spaces/A\u00a0A": ""}
         script = "".join(f'printf "[%s]\\n" "$(gchat_home_channel_not_a_space_name {shlex.quote(v)})"\n'
                          for v in cases)
-        proc = subprocess.run(["bash", "-c", f'source "{_INSTALLER_COMMON}"\n{script}'],
-                              capture_output=True, text=True, timeout=60)
+        proc = _INSTALLER_WORKER.run(script)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.splitlines(), [f"[{v}]" for v in cases.values()])
 
@@ -6590,12 +7051,10 @@ class GatewayHomeChannelUnsetWarningTest(unittest.TestCase):
             'print_info() { echo "INFO: $*"; }\n'
             'print_warning() { echo "WARN: $*"; }\n'
             'print_error() { echo "ERROR: $*"; }\n'
-            f'source "{_INSTALLER_COMMON}"\n'
             f'rc=0; warn_gateway_home_channel_unset {args} || rc=$?; echo "rc=$rc key=$GATEWAY_HOME_CHANNEL_UNSET_KEY"\n'
             + (f'print_gateway_home_channel_unset_summary {"flags" if flags else ""}\n' if summary else "")
         )
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
-                              env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+        return _INSTALLER_WORKER.run(script)
 
     def test_slack_without_a_home_channel_warns_and_names_the_key(self):
         proc = self._run()
@@ -6691,10 +7150,8 @@ class GatewayHomeChannelUnsetWarningTest(unittest.TestCase):
             for args, key in (('false true "" "\u00a0"', "GOOGLE_CHAT_HOME_CHANNEL"),
                               ('true false "\u3000\u202f" ""', "SLACK_HOME_CHANNEL")):
                 with self.subTest(locale=locale, key=key):
-                    proc = subprocess.run(
-                        ["bash", "-c", f'source "{_INSTALLER_COMMON}"; export LC_ALL={locale}; '
-                         f'echo "key=$(gateway_home_channel_unset_key {args})"'],
-                        capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                    proc = _INSTALLER_WORKER.run(
+                        f'export LC_ALL={locale}; echo "key=$(gateway_home_channel_unset_key {args})"'
                     )
                     self.assertIn(f"key={key}", proc.stdout, proc.stderr)
 
@@ -7082,30 +7539,35 @@ class FootprintSummaryTest(unittest.TestCase):
     def _run(self, script, helm_script=None, tfvars=_FOOTPRINT_TFVARS, without_helm=False):
         """Source installer_common.sh and run `script` with a tfvars file at $TFVARS.
 
-        `helm_script` puts a stub helm first on PATH; `without_helm` runs on a PATH
-        of the essential tools only, where no helm exists. Otherwise the real helm
+        `helm_script` stubs `helm` (as a bash function for `#!/usr/bin/env bash`
+        stubs, or first on PATH otherwise); `without_helm` runs on a PATH of the
+        essential tools only, where no helm exists. Otherwise the real helm
         answers.
         """
         with tempfile.TemporaryDirectory() as tmp:
             tfvars_path = pathlib.Path(tmp) / "terraform.tfvars"
             tfvars_path.write_text(tfvars)
+            helm_fn = ""
             if without_helm:
                 bin_dir = create_minimal_tools_bin(tmp)
                 env = get_isolated_test_env(overrides={"TFVARS": str(tfvars_path)})
                 env["PATH"] = str(bin_dir)
+            elif helm_script and helm_script.startswith(_ENV_BASH_SHEBANG):
+                helm_fn = _bash_stub_function("helm", helm_script)
+                env = get_isolated_test_env(overrides={"TFVARS": str(tfvars_path)})
             else:
                 bin_dir = pathlib.Path(tmp) / "bin"
                 bin_dir.mkdir()
                 if helm_script:
                     helm = bin_dir / "helm"
-                    helm.write_text(helm_script)
+                    helm.write_text(_stub_executable_text(helm_script))
                     helm.chmod(helm.stat().st_mode | stat.S_IEXEC)
                 env = get_isolated_test_env(overrides={"TFVARS": str(tfvars_path)}, bin_dir=str(bin_dir))
             body = (
                 f'set -u\n{_PRINT_STUBS}\nprint_warning() {{ echo "WARN: $*"; }}\n'
-                f'print_info() {{ echo "INFO: $*"; }}\nsource "{_INSTALLER_COMMON}"\n{script}'
+                f'print_info() {{ echo "INFO: $*"; }}\n{helm_fn}{script}'
             )
-            return subprocess.run(["bash", "-c", body], capture_output=True, text=True, env=env, cwd=str(_REPO_ROOT))
+            return _INSTALLER_WORKER.run(body, env=env)
 
     def test_tfvars_scalar_reads_the_generator_shapes(self):
         proc = self._run(
@@ -7400,37 +7862,24 @@ class ClusterSizingScanTest(unittest.TestCase):
     and report_cluster_sizing_guidance."""
 
     def _run(self, script, env=None, gcloud_script=None, kubectl_script=None):
-        with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
-            if gcloud_script is not None:
-                g = bin_dir / "gcloud"
-                g.write_text("#!/usr/bin/env bash\n" + gcloud_script)
-                g.chmod(g.stat().st_mode | stat.S_IEXEC)
-            if kubectl_script is not None:
-                k = bin_dir / "kubectl"
-                k.write_text("#!/usr/bin/env bash\n" + kubectl_script)
-                k.chmod(k.stat().st_mode | stat.S_IEXEC)
-            full_env = get_isolated_test_env(
-                overrides={
-                    "PLATFORM_AGENT_STORAGE_SIZE": "",
-                    "PLATFORM_AGENT_SIZING_PROFILE": "",
-                    **(env or {}),
-                },
-                bin_dir=str(bin_dir),
-            )
-            body = (
-                f'set -u\n{_PRINT_STUBS}\nprint_warning() {{ echo "WARN: $*"; }}\n'
-                f'print_info() {{ echo "INFO: $*"; }}\n'
-                f'source "{_INSTALLER_COMMON}"\n{script}'
-            )
-            return subprocess.run(
-                ["bash", "-c", body],
-                capture_output=True,
-                text=True,
-                env=full_env,
-                cwd=str(_REPO_ROOT),
-            )
+        stubs = []
+        if gcloud_script is not None:
+            stubs.append(_bash_stub_function("gcloud", gcloud_script))
+        if kubectl_script is not None:
+            stubs.append(_bash_stub_function("kubectl", kubectl_script))
+        full_env = get_isolated_test_env(
+            overrides={
+                "PLATFORM_AGENT_STORAGE_SIZE": "",
+                "PLATFORM_AGENT_SIZING_PROFILE": "",
+                **(env or {}),
+            },
+        )
+        body = (
+            f'set -u\n{_PRINT_STUBS}\nprint_warning() {{ echo "WARN: $*"; }}\n'
+            f'print_info() {{ echo "INFO: $*"; }}\n'
+            f"{''.join(stubs)}{script}"
+        )
+        return _INSTALLER_WORKER.run(body, env=full_env)
 
     def test_sizing_tier_for_cluster_count(self):
         proc = self._run(
@@ -7712,24 +8161,20 @@ class TargetImageCheckTest(unittest.TestCase):
     def _run(self, statuses, mode="", kubectl="references", library=True, env=None, summary=False):
         with tempfile.TemporaryDirectory() as tmp:
             tree = self._tree(tmp, statuses, library)
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
             calls = pathlib.Path(tmp) / "kubectl.calls"
             body = {
                 "references": f"case \"$*\" in *deployments,*) cat <<'JSON'\n{json.dumps(self._REFERENCES)}\nJSON\n;; *) exit 1 ;; esac",
                 "fails": "exit 1",
             }[kubectl]
-            (bin_dir / "kubectl").write_text(f'#!/usr/bin/env bash\necho "$*" >> "{calls}"\n{body}\n')
-            (bin_dir / "kubectl").chmod(0o755)
+            kubectl_fn = _bash_stub_function("kubectl", f'echo "$*" >> "{calls}"\n{body}\n')
             script = (
                 'print_info() { echo "INFO: $*"; }\nprint_warning() { echo "WARN: $*"; }\n'
                 'print_error() { echo "ERROR: $*"; }\nprint_success() { echo "OK: $*"; }\n'
-                f'source "{_INSTALLER_COMMON}"\n'
+                f"{kubectl_fn}"
                 f'rc=0; check_target_images_exist "{tree}" "{self._PREFIX}/" "{self._TAG}" kube-agents {mode} || rc=$?\n'
                 'echo "rc=$rc"\n' + ("print_target_image_check_summary\n" if summary else "")
             )
-            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
-                                  env=get_isolated_test_env(env, bin_dir=bin_dir), cwd=str(_REPO_ROOT))
+            proc = _INSTALLER_WORKER.run(script, env=get_isolated_test_env(env))
             proc.kubectl_calls = calls.read_text() if calls.exists() else ""
             return proc
 
@@ -7795,9 +8240,7 @@ class TargetImageCheckTest(unittest.TestCase):
         }
         for text, referenced in cases.items():
             with self.subTest(text=text):
-                proc = subprocess.run(
-                    ["bash", "-c", f'source "{_INSTALLER_COMMON}"; target_image_is_referenced web-console "$1"', "_", text],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+                proc = _INSTALLER_WORKER.run('target_image_is_referenced web-console "$1"', args=(text,))
                 self.assertEqual(proc.returncode == 0, referenced, proc.stderr)
 
     def test_a_missing_image_with_unreadable_workloads_refuses(self):
@@ -7835,25 +8278,18 @@ class TargetImageCheckTest(unittest.TestCase):
 
     def test_the_served_registry_is_read_off_the_deployment_the_mode_moves(self):
         kubectl = (
-            "#!/usr/bin/env bash\n"
             'case "$*" in\n'
             '  *"deployment kube-agents-controller-manager "*\'@.name=="manager"\'*) echo "operator.example.com/x/k8s-operator:1" ;;\n'
             '  *"deployment platform-agent-gateway "*\'@.name=="platform-agent"\'*) echo "agent.example.com:5000/y/platform-agent:1" ;;\n'
             "  *) exit 1 ;;\n"
             "esac\n"
         )
-        with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
-            (bin_dir / "kubectl").write_text(kubectl)
-            (bin_dir / "kubectl").chmod(0o755)
-            script = (
-                f'source "{_INSTALLER_COMMON}"\n'
-                'for mode in operator harness full ""; do echo "$mode=$(running_image_registry kube-agents "$mode")"; done\n'
-                'echo "tag=$(running_image_tag kube-agents)"\n'
-            )
-            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
-                                  env=get_isolated_test_env(bin_dir=bin_dir), cwd=str(_REPO_ROOT))
+        script = (
+            _bash_stub_function("kubectl", kubectl)
+            + 'for mode in operator harness full ""; do echo "$mode=$(running_image_registry kube-agents "$mode")"; done\n'
+            'echo "tag=$(running_image_tag kube-agents)"\n'
+        )
+        proc = _INSTALLER_WORKER.run(script)
         self.assertEqual(
             proc.stdout.splitlines(),
             ["operator=operator.example.com/x", "harness=agent.example.com:5000/y", "full=agent.example.com:5000/y",
@@ -7879,8 +8315,7 @@ class TargetImageCheckTest(unittest.TestCase):
         self.assertIn(f"\n    {self._PREFIX}/k8s-operator:{self._TAG}\n", proc.stdout)
 
     def test_the_names_are_the_first_party_entries_of_the_inventory(self):
-        proc = subprocess.run(["bash", "-c", f'source "{_INSTALLER_COMMON}"; target_image_names "{_REPO_ROOT}"'],
-                              capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+        proc = _INSTALLER_WORKER.run(f'target_image_names "{_REPO_ROOT}"')
         inventory = json.loads((_REPO_ROOT / "images.json").read_text())["images"]
         self.assertEqual(proc.stdout.split(), [i["name"] for i in inventory if i["origin"] == "first-party"], proc.stderr)
         self.assertIn("k8s-operator", proc.stdout.split())
@@ -7892,7 +8327,7 @@ class TargetImageCheckTest(unittest.TestCase):
         the function the check calls; a library that loses the function, or
         changes a word, fails here."""
         curl = (
-            "#!/usr/bin/env bash\n"
+            f"{_BASH_SHEBANG}"
             'case "$*" in "--connect-timeout 10 --max-time 30 "*) ;; *) exit 28 ;; esac\n'
             'case "$*" in\n'
             '  *"/token?"*) echo \'{"token":"t"}\' ;;\n'
@@ -7906,13 +8341,12 @@ class TargetImageCheckTest(unittest.TestCase):
             (bin_dir / "curl").write_text(curl)
             (bin_dir / "curl").chmod(0o755)
             script = (
-                f'source "{_INSTALLER_COMMON}"\n'
                 f'target_image_statuses "{_REPO_ROOT}" ghcr.io/example/kube-agents 1.2.3 platform-agent k8s-operator a2a-worker | sort\n'
                 'echo "options=$-"\n'
             )
             env = get_isolated_test_env()
             env["PATH"] = str(bin_dir)
-            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, cwd=tmp)
+            proc = _INSTALLER_WORKER.run(script, env=env, cwd=tmp)
         self.assertEqual(
             proc.stdout.splitlines()[:3],
             ["a2a-worker error", "k8s-operator absent", "platform-agent present"],
@@ -7921,6 +8355,20 @@ class TargetImageCheckTest(unittest.TestCase):
         # The library's `set -euo pipefail` stays in its own shell.
         self.assertNotIn("e", proc.stdout.splitlines()[3].split("=")[1])
         self.assertEqual(proc.stderr, "")
+
+
+class InstallerCommonBashWorkerTest(unittest.TestCase):
+    """Regression checks on `_InstallerCommonBashWorker`'s env-diff safety."""
+
+    def test_env_diff_rejects_trailing_newline_variable_names(self):
+        worker = _InstallerCommonBashWorker()
+        worker._base_env = {"EXISTING": "1"}
+        worker._reserved_vars = frozenset()
+        self.assertIsNone(_BASH_IDENT_RE.match("FOO\n"))
+        self.assertIsNotNone(_BASH_IDENT_RE.match("FOO"))
+        self.assertIsNone(worker._env_diff({"EXISTING": "1", "FOO\n": "bar"}))
+        worker._base_env = {"FOO\n": "bar"}
+        self.assertIsNone(worker._env_diff({}))
 
 
 if __name__ == "__main__":
