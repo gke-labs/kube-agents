@@ -1267,11 +1267,11 @@ WORKLOAD_INCIDENT_INDEX_TERM = (
 # http for an in-cluster Gitea; the last marker before the number wins, and the
 # tail after it carries no further marker, `/-/` or `/issues/`).
 PR_OPENED_EVENT_KIND = "pr_opened"
-PROPOSAL_URL_RE = re.compile(r"^(https?://[^/\s]+/\S+)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/)(\d+)(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/merge_requests/)\S)*)?$")
+PROPOSAL_URL_RE = re.compile(r"^(https?://[^/\s]+/\S+)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/)(\d+)(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/pullrequest/|/merge_requests/)\S)*)?$")
 PROPOSAL_OPEN_STATE = "open"
 _PROPOSAL_URL_PREFIX_RE = re.compile(r"https?://[^/\s]+/")
-_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/")
-_PROPOSAL_URL_TAIL_REFUSED = ("/-/", "/issues/", "/pull/", "/pulls/", "/pull-requests/", "/merge_requests/")
+_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/", "/pullrequest/")
+_PROPOSAL_URL_TAIL_REFUSED = ("/-/", "/issues/", "/pull/", "/pulls/", "/pull-requests/", "/pullrequest/", "/merge_requests/")
 
 
 def proposal_url_parts(url: str) -> tuple[str, int] | None:
