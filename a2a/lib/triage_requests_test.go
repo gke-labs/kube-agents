@@ -145,6 +145,11 @@ func TestTriageEpisodeBoundFitsTheLongestClusterAndNamespace(t *testing.T) {
 	if triageEpisodeMaxBytes < triageClusterMaxBytes+1+triageNamespaceMax+1+1 {
 		t.Fatalf("episode bound %d leaves no token after the longest prefix", triageEpisodeMaxBytes)
 	}
+	// Every key the old fixed 256-byte bound admitted is still admitted: its
+	// shortest prefix (one-byte cluster and namespace) left 252 bytes of token.
+	if triageEpisodeTokenMax < 256-len("c/n/") {
+		t.Fatalf("token bound %d refuses a key the old bound admitted", triageEpisodeTokenMax)
+	}
 	r := triageTestRow()
 	r.Cluster = "project/" + strings.Repeat("p", triageClusterMaxBytes-len("project/"))
 	r.Namespace = strings.Repeat("n", triageNamespaceMax)

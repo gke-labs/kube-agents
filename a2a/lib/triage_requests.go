@@ -61,7 +61,7 @@ const (
 	triageNamespaceMax     = 63
 	triageKindMax          = 63
 	triageNameMax          = 253
-	triageEpisodeTokenMax  = 128
+	triageEpisodeTokenMax  = 253
 	triageEpisodeMaxBytes  = triageClusterMaxBytes + 1 + triageNamespaceMax + 1 + triageEpisodeTokenMax
 )
 
