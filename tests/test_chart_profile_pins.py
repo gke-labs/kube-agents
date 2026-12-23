@@ -226,6 +226,26 @@ class TheProfilePinsAreTheChartsAndTheOperatorsAlike(unittest.TestCase):
                 self.assertEqual([], self.operator_env(docs, RETIRED_FLEET_AUDIT_REPOS_ENV))
                 self.assertNotIn(RETIRED_FLEET_AUDIT_ENTRY, agent_env(docs))
 
+    def test_the_operators_helper_route_switches_are_the_charts(self) -> None:
+        """The operator's list of helper route switches (helperRoutesEnv) is
+        every CREDENTIAL_PROXY_*_ROUTES the chart's templates name, and every
+        one the PlatformAgent carries where the helpers policy ships; where it
+        doesn't, it carries none. Either side gaining one alone fails here."""
+        go = (OPERATOR_SOURCE).read_text(encoding="utf-8")
+        listed = re.search(r"var helperRoutesEnv = \[\]string\{([^}]*)\}", go)
+        self.assertIsNotNone(listed, "helperRoutesEnv not found")
+        operator = {self.constants[name.strip()] for name in listed.group(1).split(",") if name.strip()}
+        named = set()
+        for f in ("platform-agent-cr.yaml", "operator-deployment.yaml"):
+            named |= set(re.findall(r"CREDENTIAL_PROXY_[A-Z_]+_ROUTES", (TEMPLATES / f).read_text()))
+        self.assertEqual(operator, named)
+        for sets, kube, ships in GUARD_CASES:
+            with self.subTest(sets=sets, kube=kube):
+                out = render(*sets, kube=kube)
+                self.assertEqual(0, out.returncode, out.stderr)
+                rendered = {n for n in agent_env(docs_of(out)) if re.fullmatch(r"CREDENTIAL_PROXY_[A-Z_]+_ROUTES", n)}
+                self.assertEqual(operator if ships else set(), rendered)
+
     def test_the_operators_cluster_role_reads_each_policy_by_name(self) -> None:
         docs = docs_of(render(kube="1.30.0"))
         for pin in PINS:

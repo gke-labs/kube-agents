@@ -220,7 +220,11 @@ func pinTestAgent(env ...corev1.EnvVar) *agentv1alpha1.PlatformAgent {
 // pinRoutes is spec.deployment.env's helper route switches, as the chart sets
 // them.
 func pinRoutes() []corev1.EnvVar {
-	return []corev1.EnvVar{{Name: helperRoutesSaRoleWatchEnv, Value: "1"}, {Name: helperRoutesUpgradeReadinessEnv, Value: "1"}}
+	var env []corev1.EnvVar
+	for _, name := range helperRoutesEnv {
+		env = append(env, corev1.EnvVar{Name: name, Value: "1"})
+	}
+	return env
 }
 
 // pinFaults are the failures a pinReader's client returns.
@@ -766,6 +770,39 @@ func TestTheHelperRoutesStayOffWhereTheHelpersPolicyDoesNotShip(t *testing.T) {
 	}
 	if cond == nil || !strings.Contains(cond.Message, "pins the helpers profile is not in force: "+profilePinNotShipped) || !strings.Contains(cond.Message, profilePinRoutesOff) {
 		t.Errorf("condition = %+v, want it to say the routes are off and why", cond)
+	}
+}
+
+// Each helper route switch, set alone in spec.deployment.env, reaches the
+// broker only while the helpers pin is in force, is never passed while it is
+// not, not read, or not expected, never reaches agent-api-auth, and alone
+// makes a schedule on the helpers profile one the pin holds.
+func TestEachHelperRouteSwitchFollowsTheHelpersPin(t *testing.T) {
+	if len(helperRoutesEnv) != 3 || !slices.Contains(helperRoutesEnv, helperRoutesListingNoneEnv) {
+		t.Fatalf("helperRoutesEnv = %v, want the three switches", helperRoutesEnv)
+	}
+	for _, route := range helperRoutesEnv {
+		agent := pinTestAgent(corev1.EnvVar{Name: route, Value: "1"})
+		if !helperRoutesRequested(agent) {
+			t.Errorf("%s alone doesn't request the helper routes", route)
+		}
+		for name, c := range map[string]struct {
+			read profilePinRead
+			want int
+		}{
+			"in force":     {profilePinRead{checked: true}, 1},
+			"not in force": {profilePinRead{checked: true, notInForce: "the binding is not in the cluster"}, 0},
+			"not read":     {profilePinRead{}, 0},
+			"not expected": {profilePinRead{notExpected: true}, 0},
+		} {
+			env := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{HelpersPin: c.read})
+			if _, count := envValueCount(env, route); count != c.want {
+				t.Errorf("%s, %s: the broker has it %d times, want %d", route, name, count, c.want)
+			}
+		}
+		if _, count := envValueCount(buildAgentAPIAuthEnv(agent), route); count != 0 {
+			t.Errorf("agent-api-auth has %s", route)
+		}
 	}
 }
 

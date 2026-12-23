@@ -42,10 +42,11 @@ import (
 // while the admission policy that pins the profile they run on is in force:
 //
 //   - the credential broker's helper routes, which the chart turns on with
-//     CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES and
-//     CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES in spec.deployment.env:
-//     the operator leaves both out of the broker's env unless the policy that
-//     pins the helpers profile is in force;
+//     the switches in helperRoutesEnv (CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES,
+//     CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES and
+//     CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES) in spec.deployment.env: the
+//     operator leaves all of them out of the broker's env unless the policy
+//     that pins the helpers profile is in force;
 //   - the AgentSchedules on the helpers and fleet-audit profiles: while the
 //     chart's pin document (profilePinsEnv, readProfilePins) says the
 //     profile's policy ships (its entry's admissionPolicy is true) and the
@@ -86,6 +87,7 @@ const (
 	// spec.deployment.env under the helpers pin's guard.
 	helperRoutesSaRoleWatchEnv        = "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES"
 	helperRoutesUpgradeReadinessEnv   = "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES"
+	helperRoutesListingNoneEnv        = "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES"
 	profilePinAgentProfileResource    = "agentprofiles"
 	profilePinPolicyKind              = "ValidatingAdmissionPolicy"
 	profilePinBindingKind             = "ValidatingAdmissionPolicyBinding"
@@ -238,7 +240,7 @@ const (
 	// profilePinScheduleWaitingFormat is that message while the chart's pin
 	// document is not set on the operator.
 	profilePinScheduleWaitingFormat = profilePinNoDocument + ", so no scheduled run or run-now of this schedule on the %s AgentProfile runs; the operator looks again every 2 minutes"
-	profilePinRoutesOff             = "the credential broker's sa-role-watch and upgrade-readiness watch routes are off"
+	profilePinRoutesOff             = "the credential broker's helper routes (sa-role-watch, upgrade-readiness watch and listing-none watch) are off"
 	// profilePinNotShipped is why a pin the document says doesn't ship is
 	// not in force, where something still asks for it: the helper route
 	// switches.
@@ -253,8 +255,12 @@ const (
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=kube-agents-helpers-script-paths,verbs=get
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=kube-agents-fleet-audit-shape,verbs=get
 
-// helperRoutesEnv is the broker's helper route switches.
-var helperRoutesEnv = []string{helperRoutesSaRoleWatchEnv, helperRoutesUpgradeReadinessEnv}
+// helperRoutesEnv is the broker's helper route switches: the one list the
+// broker's and agent-api-auth's strip (withoutHelperRoutes), the fire-time
+// refusal and the BuiltinSchedules condition (helperRoutesRequested) read.
+// tests/test_chart_profile_pins.py holds it equal to the switches the chart
+// renders under the helpers pin's guard.
+var helperRoutesEnv = []string{helperRoutesSaRoleWatchEnv, helperRoutesUpgradeReadinessEnv, helperRoutesListingNoneEnv}
 
 // profilePin is one profile and the admission policy that pins it.
 type profilePin struct {
