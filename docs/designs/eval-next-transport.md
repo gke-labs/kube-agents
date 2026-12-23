@@ -99,17 +99,15 @@ Service, off by default, rendered by the operator only under the eval flag. Its 
 the gateway spec's "The inject backend" section; this document records what the harness does
 with it. The direct-bus transport survives as a diagnostic, below.
 
-Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when the variable is unset (#10235); `api`, set explicitly, is the agent API transport byte for byte (a legacy door kept for the scale tooling's one comparison night, `SCALE_AGENT_TRANSPORT=api`; no CI lane uses it). A card-wake replay uses neither door: its turns run inside the agent pod with `kubectl exec`, on the pod's own API server, as the kanban notifier delivers a card's wake under next. The exchange:
+Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when the variable is unset (#10235); `api`, the agent API transport this path replaced, was removed with the agent API door (#10236) and is refused like any unknown value. A card-wake replay uses neither door: its turns run inside the agent pod with `kubectl exec`, on the pod's own API server, as the kanban notifier delivers a card's wake under next. The exchange:
 
 1. Port-forward the adapter's Service on `AGENT_CLUSTER_CONTEXT`, through the harness's existing
    forward machinery and its retry classes.
 2. `POST /inject` with a synthetic conversation key, a principal the gateway resolves through
    the inject section of its principal map (below), the prompt as the text, and the run id, case
    id and repetition, `<run>/<case>/<rep>`, as the backend message id; the run id is minted fresh
-   on every harness invocation, and the pin the api transport honours for its conversation id,
-   `AGENT_CONVERSATION_ID`, is not honoured here, because on the api path a pinned id only
-   shares a conversation while on this path it would replay an earlier run's result through
-   the dedupe below. The gateway takes the message through `handleInbound` like a message from
+   on every harness invocation, and no pinned conversation id is honoured, because on this path
+   it would replay an earlier run's result through the dedupe below. The gateway takes the message through `handleInbound` like a message from
    any backend: routing, the session record, `startTask`, and the relay back, with `taskId`,
    `contextId`, `correlationId` and the `authority` block minted by the gateway. The gateway
    hands the adapter no task id: its inbound handler only enqueues, and `startTask` mints the id
@@ -148,8 +146,7 @@ Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when t
    Replies arrive the way the relay would post them to a conversation, over SSE or a `GET` on
    the conversation key, and the harness returns when the terminal lands or its deadline passes.
    The deadline on this path is the harness's own budget for the whole task,
-   `AGENT_INJECT_TIMEOUT` (default 1800 s), not one request as `AGENT_HTTP_TIMEOUT` bounds on
-   the api transport; it is floored at the gateway's first-event grace plus a margin (below),
+   `AGENT_INJECT_TIMEOUT` (default 1800 s), not one request's; it is floored at the gateway's first-event grace plus a margin (below),
    and the harness refuses to start below the floor. A timeout reads the conversation's state
    first, through the adapter's read route (below), classifies from what it reads, and then
    cancels whenever that state still holds an active task, whether or not an executor has
@@ -274,8 +271,7 @@ run as infrastructure when Chat is not the one, before any case grades. The stag
 renders the gateway's relay URL adds it to the operator's golden set, which is where a failed
 render is caught from then on; until then the eval install has no real backend to lose.
 
-A transport failure is classified as infrastructure with the same marker the api transport uses
-for a dead tunnel: the adapter unreachable, the gateway refusing the injection or failing to
+A transport failure is classified as infrastructure with the harness's marker for a dead tunnel: the adapter unreachable, the gateway refusing the injection or failing to
 publish it, no executor taking the task, or an executor that accepted the task and never
 started it. The window for a
 task nobody took is the gateway's, not the harness's: `A2A_FIRST_EVENT_GRACE` bounds how long an

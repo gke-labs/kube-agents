@@ -88,15 +88,14 @@ code says two of those don't cross the door:
   (`a2a/hermes-bridge/api.go:56,473-482`). The door's `a2a-*` refusal exists to keep `:8643` key
   holders out of those sessions (CP:2835-2842).
 
-The callers that do cross the door fall into three classes:
+The callers that do cross the door fall into two classes:
 
-| Class       | Who                                                                                              | How it reaches `:8643`                                                                                                                     |
-| ----------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| **console** | the web console (`a2a/cmd/web-console`)                                                          | the Service, `HERMES_URL=http://<agent>.<ns>.svc.cluster.local:8642` (`charts/kube-agents/templates/web-console.yaml:94-95`)               |
-| **eval**    | the bench's api transport (`bench/kube_agents_bench/harness.py`), driven by `hack/ci-eval-pr.sh` | a port-forward to the Service (`_ensure_port_forward()`), or an exec relay to `agent-api-auth:8643` under gVisor (`bench/README.md:60-63`) |
-| **ops**     | install and CI smoke checks: `hack/ci-deploy.sh` and the e2e suite (`tests/e2e/conftest.py`)     | the Service, or the e2e exec relay                                                                                                         |
+| Class       | Who                                                                                          | How it reaches `:8643`                                                                                                       |
+| ----------- | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| **console** | the web console (`a2a/cmd/web-console`)                                                      | the Service, `HERMES_URL=http://<agent>.<ns>.svc.cluster.local:8642` (`charts/kube-agents/templates/web-console.yaml:94-95`) |
+| **ops**     | install and CI smoke checks: `hack/ci-deploy.sh` and the e2e suite (`tests/e2e/conftest.py`) | the Service, or the e2e exec relay                                                                                           |
 
-The bench's inject transport goes to the gateway's `:8099`, and its board, worker-session and
+The bench no longer crosses it: its api transport was removed (#10236). Its inject transport goes to the gateway's `:8099`, and its board, worker-session and
 triage reads use `kubectl exec` and sqlite, so none of those cross the door
 (`inject_transport.py:122-125`, `harness._agent_shell`). Nor does a card-wake replay on any
 transport: its turns run in the agent pod with `kubectl exec`, on `127.0.0.1:8642` with the
@@ -120,17 +119,17 @@ the pod.
 
 ### 3.3 Routes each class uses today
 
-| Route                                 | Method | console | eval | ops | Kind                    |
-| ------------------------------------- | ------ | :-----: | :--: | :-: | ----------------------- |
-| `/health`, `/health/detailed`         | GET    |    ✓    |      |     | health                  |
-| `/api/scope`                          | GET    |    ✓    |      |     | scope (door-handled)    |
-| `/v1/models`                          | GET    |         |      |  ✓  | health                  |
-| `/api/sessions` (list)                | GET    |    ✓    |      |  ✓  | session admin: list     |
-| `/api/sessions/{id}`                  | GET    |    ✓    |  ✓   |     | session admin: read     |
-| `/api/sessions/{id}/messages`         | GET    |    ✓    |      |     | session admin: read     |
-| `/api/sessions` (create)              | POST   |    ✓    |      |     | session create          |
-| `/api/sessions/{id}/chat`, `…/stream` | POST   |    ✓    |      |     | turn                    |
-| `/v1/responses`                       | POST   |         |  ✓   |  ✓  | turn (and status polls) |
+| Route                                 | Method | console | ops | Kind                 |
+| ------------------------------------- | ------ | :-----: | :-: | -------------------- |
+| `/health`, `/health/detailed`         | GET    |    ✓    |     | health               |
+| `/api/scope`                          | GET    |    ✓    |     | scope (door-handled) |
+| `/v1/models`                          | GET    |         |  ✓  | health               |
+| `/api/sessions` (list)                | GET    |    ✓    |  ✓  | session admin: list  |
+| `/api/sessions/{id}`                  | GET    |    ✓    |     | session admin: read  |
+| `/api/sessions/{id}/messages`         | GET    |    ✓    |     | session admin: read  |
+| `/api/sessions` (create)              | POST   |    ✓    |     | session create       |
+| `/api/sessions/{id}/chat`, `…/stream` | POST   |    ✓    |     | turn                 |
+| `/v1/responses`                       | POST   |         |  ✓  | turn                 |
 
 Sources:
 
@@ -138,8 +137,6 @@ Sources:
   `channels.go:54`, `activity.go:256,279,442,591`, `stream.go:263`, `environment.go:422`,
   `scope.go:444,459`. The console already confines itself to its own `web-console-*` sessions plus
   event-triage and scheduled sessions (`main.go:41-46`).
-- **eval:** `harness.py:775-777` (token counts from the session row) and
-  `harness.py:1826,1879-1890,1977` (turns, and status polls with `conversation` = the run id).
 - **ops:** `ci-deploy.sh` (the `HEALTH_RESP` connectivity ping),
   `tests/e2e/conftest.py:475,526` (an `/api/sessions?limit=1` liveness probe) and
   `tests/e2e/test_agent_api_health.py:20`. (Each moves off the door in #10236: the

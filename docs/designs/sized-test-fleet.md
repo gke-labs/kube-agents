@@ -139,9 +139,8 @@ the nightly's images from `main`.
   report store instead. The scripted chat questions reach the agent through the eval harness, as
   the eval nightlies' questions do: through the gateway's inject door, which
   `hack/sized_fleet.py install` arms on this install only (`A2A_INJECT_BACKEND=true` on the
-  operator, as on every eval install). `SCALE_AGENT_TRANSPORT=api` on the nightly sends them through the legacy agent API door
-  instead, for the one night that measures the change (#10235); the verdict's `transport` says
-  which door a night took.
+  operator, as on every eval install). `SCALE_AGENT_TRANSPORT` accepts only `inject`; the legacy
+  agent API door was removed (#10236). The verdict's `transport` says which door a night took.
 - **A reset before each run.** The install's state volumes are reset before the burst window, so
   the first-run flow starts as on a new install. The runner already does this reset (`reset_soak`).
 

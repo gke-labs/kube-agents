@@ -161,16 +161,14 @@ its runs include a prompt, and stops there with that reason on an install withou
 failing each prompt run hours apart. Set it on a measured install only; a customer install never
 carries it.
 
-`SCALE_AGENT_TRANSPORT=api` sends the prompts through the legacy agent API door instead, over the
-repository's `kubectl exec` relay (`scripts/hermes-dashboard-tunnel.py`), because the agent pod runs
-under gVisor ([`bench/README.md`](../README.md#sandboxed-installs)); the runner starts and stops it.
-That is kept for the one night that measures the change of door, and goes with the API
-door. The two doors measure different paths: on the inject door a prompt's time and tokens include
-the gateway, the bus and the hermes-bridge, its tokens come from the gateway's usage summary (input
-includes cached reads; there is no cached split, so `run_tokens_cached` is absent), and a prompt
-past the bridge's concurrency queues rather than meeting the API server's run-slot refusal. Each
-record's `transport` says which door it took, and the key of an inject record ends in `|inject`, so
-one build measured on both doors keeps both.
+`SCALE_AGENT_TRANSPORT` names the door and accepts only `inject` (unset is `inject`); the legacy
+agent API door was removed (#10236), and `api` is refused. Records from before then took that door,
+which measures a different path: on the inject door a prompt's time and tokens include the gateway,
+the bus and the hermes-bridge, its tokens come from the gateway's usage summary (input includes
+cached reads; there is no cached split, so `run_tokens_cached` is absent), and a prompt past the
+bridge's concurrency queues rather than meeting the API server's run-slot refusal. Each record's
+`transport` says which door it took, and the key of an inject record ends in `|inject`, so a build
+measured on both doors keeps both.
 
 ## `harness-limits.json`
 
@@ -238,8 +236,8 @@ one build measured on both doors keeps both.
 
 `key` is `commit[:8]|mode|factor|level|operation|run`, with `|<transport>` after it for a record
 whose prompts did not take the agent API door; a record with the same key replaces the old one.
-`transport` is `inject` or `api`, and empty on a record written before the field, every one of which
-took the agent API door. The console fits each door apart: an inject run is its own choice on the
+`transport` is `inject` on a record a run writes now, `api` on an older one that took the removed
+agent API door, and empty on a record written before the field, every one of which took that door. The console fits each door apart: an inject run is its own choice on the
 mode axis (`next|inject`), so one build measured on both doors never mixes the two in a line. `commit` is the commit the agent image's tag pins (the tag itself when it is not a commit), read
 from the install. The key holds the commit's first 8 characters, or the whole tag when the tag is not a commit, so a new build is a new set of keys. A base record has `factor` `base` and `level`
 0; `values` holds every factor's planned value at the point, base records included. `totals` holds
@@ -280,7 +278,7 @@ Metric names:
 - tokens: `tokens_input`, `tokens_output`, `tokens_cached` (LiteLLM's counters over the run's window,
   every caller included; `tokens_input` counts the whole prompt, cached tokens included) and
   `run_tokens_input`, `run_tokens_output`, `run_tokens_cached` (the run's own prompts, as the harness
-  reports them; on the api door `run_tokens_input` is the non-cached part of the prompt, so the
+  reports them; on an older api-door record `run_tokens_input` is the non-cached part of the prompt, so the
   run's share of the window is `run_tokens_input + run_tokens_cached` against `tokens_input`; on the
   inject door `run_tokens_input` already includes the cached reads and `run_tokens_cached` is
   absent, so the run's share is `run_tokens_input` alone);
