@@ -2,7 +2,6 @@ package lib
 
 import (
 	"regexp"
-	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -29,43 +28,6 @@ const IncidentReportNothingToApply = "[There is nothing to apply in this thread:
 // user's words, without the report (incident_context._nothing_to_apply_text).
 func IncidentApplyRefusedReply(userText string) string {
 	return IncidentReportNothingToApply + "\n\n" + ReportFrameUser + userText
-}
-
-// IncidentApplyNotStoredOptionReply is the prompt of an `apply` under a
-// relayed a2a-triage report that names an option the stored report, the
-// thread's first triage report, does not have, when that stored report does
-// offer a fix: an apply acts on the stored report alone, so the reply is
-// refused with a line that names the stored report's options, then the
-// user's words, without either report.
-func IncidentApplyNotStoredOptionReply(userText, storedReport string) string {
-	line := "[This apply names an option that is not one of the stored report's options. Only the first triage report in this thread can be applied"
-	if opts := incidentReportOptions(storedReport); len(opts) > 0 {
-		line += ", and its options are: " + strings.Join(opts, "; ")
-	}
-	line += ". Do not act on any later report for this apply; tell the user which options of the first report they can apply.]"
-	return line + "\n\n" + ReportFrameUser + userText
-}
-
-// incidentReportOptions is report's lettered options as triageTitles reads
-// them, "Option A (title)" in letter order: none when it has no single
-// "What to do" section.
-func incidentReportOptions(report string) []string {
-	options, _ := triageTitles(report)
-	letters := make([]string, 0, len(options))
-	for l := range options {
-		letters = append(letters, l)
-	}
-	sort.Strings(letters)
-	out := make([]string, 0, len(letters))
-	for _, l := range letters {
-		title := strings.Join(strings.FieldsFunc(options[l], isPySpace), " ")
-		if title == "" {
-			out = append(out, "Option "+l)
-			continue
-		}
-		out = append(out, "Option "+l+" ("+title+")")
-	}
-	return out
 }
 
 // IncidentOffersFix reports whether an `apply` acts on report, stored or

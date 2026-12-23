@@ -198,18 +198,11 @@ func incidentThread(key string) (incidentAddress, bool) {
 //     lib.IncidentSourceTriage report the apply acts on the stored triage
 //     row at the home thread that offers a fix instead, refused when there
 //     is none: the store keeps a thread's first triage report and the
-//     gateway relays each one. Whether a reply there is an apply at all
-//     (lib.MayBeIncidentApply, then lib.IsIncidentApply) is judged against
-//     that stored row before the relayed text, so a button or colon form
-//     naming an option of the stored report is acted on when the relayed,
-//     later report has other options.
+//     gateway relays each one.
 //   - Under a stored report, when the first row found offers no fix, the
 //     apply acts on the first row at the remaining addresses that does.
 //
-// A refused apply records nothing. It gets lib.IncidentApplyRefusedReply,
-// or, when it names an option of a relayed a2a-triage report that the
-// stored row, which does offer a fix, lacks,
-// lib.IncidentApplyNotStoredOptionReply.
+// A refused apply gets lib.IncidentApplyRefusedReply and records nothing.
 // Any other reply gets the relayed report, or the first row found, as
 // before.
 func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *lib.Envelope, parts []lib.Part, prompt string) string {
@@ -230,7 +223,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	}
 	if report, ok := b.relayedReport(env, parts); ok {
 		apply := lib.IsIncidentApply(prompt, report.Text)
-		if report.Source() == lib.IncidentSourceTriage && (apply || lib.MayBeIncidentApply(prompt)) {
+		if apply && report.Source() == lib.IncidentSourceTriage {
 			// The gateway relays every triage report in the thread that
 			// passes its gate, but the store keeps the first (first-wins),
 			// so an apply acts on the stored row, never on relayed text
@@ -238,41 +231,21 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 			// thread, where the gateway keeps it (keepIncident), is that
 			// row: another apply source's row in the thread, such as the
 			// kanban notifier's card, is not the report relayed here.
-			//
-			// Whether the reply is an apply is judged against that row
-			// first, then against the relayed text: a button or colon form
-			// names an option only the stored report may have, when the
-			// relayed one is a later report with other options. A reply of
-			// that shape that is an apply under neither goes on as any
-			// other reply under the relayed report.
-			//
-			// An apply under the relayed text that the stored row, offering
-			// a fix, does not take as its apply names an option only a
-			// later report has: it is refused with the stored row's options,
-			// not as a report that offers no fix.
-			var incident storedIncident
-			stored := false
-			if hasHome {
-				triage := func(r storedIncident) bool { return r.source == lib.IncidentSourceTriage }
-				incident, _, stored = b.findIncident(ctx, env, sessionID, []incidentAddress{home}, triage)
-			}
-			found := stored && lib.IsIncidentApply(prompt, incident.report)
-			switch {
-			case found && !lib.IncidentOffersFix(incident.source, incident.report):
-				return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt)
-			case found:
-				b.cfg.Logger.Info("apply under a relayed triage report acts on the stored row",
-					"task", env.TaskID, "session", sessionID, "chat", home.chatID, "thread", home.threadID,
-					"bytes", len(incident.report), incidentSourceLogKey, incident.source)
-				b.recordIncidentApply(ctx, env, sessionID, key)
-				return incidentReply(incident.report, prompt)
-			case apply && stored && lib.IncidentOffersFix(incident.source, incident.report):
-				b.cfg.Logger.Info("apply not acted on: it names no option of the thread's stored triage report",
-					"task", env.TaskID, "session", sessionID, "conversation", key, incidentSourceLogKey, incident.source)
-				return lib.IncidentApplyNotStoredOptionReply(prompt, incident.report)
-			case apply:
+			if !hasHome {
 				return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt)
 			}
+			storedTriage := func(r storedIncident) bool {
+				return r.source == lib.IncidentSourceTriage && offersFix(r)
+			}
+			incident, _, found := b.findIncident(ctx, env, sessionID, []incidentAddress{home}, storedTriage)
+			if !found {
+				return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt)
+			}
+			b.cfg.Logger.Info("apply under a relayed triage report acts on the stored row",
+				"task", env.TaskID, "session", sessionID, "chat", home.chatID, "thread", home.threadID,
+				"bytes", len(incident.report), incidentSourceLogKey, incident.source)
+			b.recordIncidentApply(ctx, env, sessionID, key)
+			return incidentReply(incident.report, prompt)
 		}
 		if !apply || lib.IncidentOffersFix(report.Source(), report.Text) {
 			b.cfg.Logger.Info("pushed report attached from the gateway's relay",
