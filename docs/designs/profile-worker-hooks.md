@@ -79,6 +79,9 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   ignored and never written, so a newer section can't cost an older reader the ones it knows; a known
   section that doesn't read or breaks its bounds is dropped alone and logged by name, and the file
   holds the sections that read.
+  An operator from before the field rewrites a built-in row only when something else in it changed,
+  so after such a rollback a row keeps the last settings written until then; an install's change to
+  `spec.harness.stallWatch` in that window takes effect only after the next release that writes the field.
 - A script's delegate socket. The operator renders `A2A_PROFILE_SCRIPTS_ONLY` on every worker,
   `true` for a profile with `spec.scriptsOnly` and empty for any other. A script-run task gets a
   unix socket of its own (`A2A_DELEGATE_SOCKET`) and a targets file (`KA_DELEGATE_TARGETS_FILE`)

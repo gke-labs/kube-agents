@@ -134,7 +134,7 @@ func TestAnEventKindTheGatewayDoesNotAdmitIsRefused(t *testing.T) {
 	if reply := tr.submit(t, "event-watcher", goodEventSubmit("k8s-event", "a")); reply.Refused != nil {
 		t.Fatalf("the admitted kind refused: %+v", reply.Refused)
 	}
-	for _, kind := range []string{"a1", "a2", "gitops-drift"} {
+	for _, kind := range []string{"a1", "a2", "gitops-drift", "ccc-stockout"} {
 		if reply := tr.submit(t, "event-watcher", goodEventSubmit(kind, "b")); reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedInvalid {
 			t.Fatalf("kind %s = %+v, want invalid", kind, reply)
 		}
@@ -181,5 +181,65 @@ func TestAFailedEventMintSpendsNoRateToken(t *testing.T) {
 	}
 	if r := tr.submit(t, "event-watcher", s); r.Refused != nil || r.TaskID == "" {
 		t.Fatalf("after the failures = %+v, want the run started", r)
+	}
+}
+
+// event-watcher/ccc-stockout runs on the existing event-watcher submit subject
+// with its own trigger claim and rate bucket, isolated from
+// event-watcher/k8s-event.
+func TestCCCStockoutKindRunsWithItsOwnRateBucketApartFromK8sEvent(t *testing.T) {
+	tr := startTriggerRig(t, func(c *Config) {
+		c.TriggerEventKinds = []string{
+			"event-watcher/k8s-event",
+			"event-watcher/ccc-stockout",
+			"drift-detector/gitops-drift",
+		}
+		c.TriggerEventRatePerHour = 1
+	})
+	k8s := goodEventSubmit("k8s-event", "k8s-1")
+	if r := tr.submit(t, "event-watcher", k8s); r.Refused != nil || r.TaskID == "" {
+		t.Fatalf("k8s-event first submit = %+v, want started", r)
+	}
+	if r := tr.submit(t, "event-watcher", goodEventSubmit("k8s-event", "k8s-2")); r.Refused == nil || r.Refused.Reason != lib.TriggerRefusedRateLimited {
+		t.Fatalf("k8s-event second submit = %+v, want rate_limited", r)
+	}
+	ccc := goodEventSubmit("ccc-stockout", "ccc-1")
+	reply := tr.submit(t, "event-watcher", ccc)
+	if reply.Refused != nil || reply.TaskID != triggerTaskID(ccc.IdempotencyKey, 0) {
+		t.Fatalf("ccc-stockout first submit = %+v, want started", reply)
+	}
+	if r := tr.submit(t, "event-watcher", goodEventSubmit("ccc-stockout", "ccc-2")); r.Refused == nil || r.Refused.Reason != lib.TriggerRefusedRateLimited {
+		t.Fatalf("ccc-stockout second submit = %+v, want rate_limited", r)
+	}
+	waitFor(t, "both submissions", func() bool { return len(tr.submissions()) == 2 })
+	subs := tr.submissions()
+	if len(subs) != 2 {
+		t.Fatalf("got %d submissions, want 2", len(subs))
+	}
+	wantSubj := lib.TaskSubmitSubject("cluster", "unattended", lib.SubmitKindTop, reply.TaskID)
+	var cccSub []byte
+	for _, m := range subs {
+		if m.Subject == wantSubj {
+			cccSub = m.Data
+			break
+		}
+	}
+	if cccSub == nil {
+		t.Fatalf("no submission published on %s", wantSubj)
+	}
+	var env lib.Envelope
+	if err := json.Unmarshal(cccSub, &env); err != nil {
+		t.Fatal(err)
+	}
+	want := capability.Trigger{Name: "event-watcher/ccc-stockout", Origin: "builtin"}
+	if claimed, err := capability.TriggerFromAuthority(env.Authority); err != nil || claimed == nil || *claimed != want {
+		t.Fatalf("ccc-stockout authority trigger = %+v, %v", claimed, err)
+	}
+	ref, present, err := capability.RefFromAuthority(env.Authority)
+	if err != nil || !present {
+		t.Fatalf("ccc-stockout authority grant: %v, %v", present, err)
+	}
+	if entry := readCapEntry(t, tr.url, ref); entry.Tier != capability.TierUnattended || entry.Profile != "cluster" || entry.Trigger == nil || *entry.Trigger != want {
+		t.Errorf("ccc-stockout grant = %+v", entry)
 	}
 }

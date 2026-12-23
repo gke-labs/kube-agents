@@ -1774,6 +1774,7 @@ FORGE_MERGE_OR_ASSENT_SEGMENTS = frozenset(
 # of each adapter's answer to that read, and the kind word `review` of a
 # comment that was read.
 FORGE_MERGE_OR_ASSENT_TEXTS = {
+    ("azure_devops/forge.py", "reviews"): 1,
     ("bitbucket/forge.py", "reviews"): 1,
     ("bitbucket_datacenter/forge.py", "reviews"): 1,
     ("gitea/forge.py", "/reviews"): 2,
@@ -2101,6 +2102,29 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # And naming nothing reaches the target, not the broker's host.
         confined = h.task_confinement.confine(["kubectl", "get", "pods"], None, self.TARGET)
         self.assertEqual(self.TARGET.context_name, confined.kubeconfig_context)
+
+    def test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer(self) -> None:
+        # The quota read's project is its --consumer; the --project the broker
+        # puts on every call does not choose whose quotas come back. So there
+        # is exactly one consumer, it is the task's project as a whole value,
+        # and the service is the compute one, held by confinement itself.
+        refusal = h.task_confinement.ConfinementRefusal
+        quota = ["gcloud", "alpha", "services", "quota", "list", "--service=compute.googleapis.com"]
+        confined = h.task_confinement.confine([*quota, "--consumer=projects/proj-a"], None, self.TARGET)
+        self.assertIn("--consumer=projects/proj-a", confined.argv)
+        self.assertIn("--project=proj-a", confined.argv)
+        for argv in (
+            quota,
+            [*quota, "--project=proj-a"],
+            [*quota, "--consumer=projects/proj-b"],
+            [*quota, "--consumer=projects/proj-a,proj-b"],
+            [*quota, "--consumer=folders/9"],
+            ["gcloud", "alpha", "services", "quota", "list", "--service=iam.googleapis.com",
+             "--consumer=projects/proj-a"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(refusal):
+                    h.task_confinement.confine(argv, None, self.TARGET)
 
     def test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing(self) -> None:
         # The operator tells a profile worker pod that its scope is its task's (KUBEAGENTS_SCOPE_DECLARED),
@@ -5663,6 +5687,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "gitea": ("CODEOWNERS", "docs/CODEOWNERS", ".gitea/CODEOWNERS"),
             "bitbucket": (".bitbucket/CODEOWNERS",),
             "bitbucket-datacenter": (".bitbucket/CODEOWNERS",),
+            "azure-devops": ("CODEOWNERS", ".azuredevops/CODEOWNERS"),
         }
 
         def reader(files: dict, fails: tuple = ()):
@@ -6285,10 +6310,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             put(["runs", "state-task-3"], {"run_id": "task-3"})
             publish("20261101T010200.000001Z", "task-3")
             self.assertEqual("task-3", current()[0])
-            # The shell rewrites every entry and drops latest: a raise naming
-            # the stream, never the seed, never a first run.
-            for stamp in ("20261101T010000.000001Z", "20261101T010100.000001Z", "20261101T010200.000001Z"):
-                put(["runs", stamp], {"finished_at": "rewritten"}, "shell")
+            # The shell can't rewrite a scheduled run's entry: only its own
+            # writer replaces it.
+            with self.assertRaises(listener.Refused) as refused:
+                put(["runs", "20261101T010200.000001Z"], {"finished_at": "rewritten"}, "shell")
+            self.assertEqual((409, listener.SCHEDULED_ENTRY_KEPT), (refused.exception.status, refused.exception.reason))
+            # So it pushes the ring past its bound and drops latest: a raise
+            # naming the stream, never the seed, never a first run.
+            for minute in range(3, 3 + listener.REPORT_HISTORY):
+                publish(f"20261101T01{minute:02d}00.000001Z", None)
             listener.handle(root, "DELETE", [audit, key, "latest"], b"")
             with self.assertRaises(rs.SeedSuperseded) as raised:
                 current()
@@ -6296,6 +6326,13 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             # A carry that can't be reached is no empty carry either.
             with self.assertRaises(rs.SeedSuperseded):
                 rs.read_carry_record(rs.BrokerReportStore("http://broker.invalid"), audit, repo)
+            # And no seed lands after: the shell's write of one, through the
+            # same client the export uses, is refused with the same answer.
+            with self.assertRaises(rs.SeedSuperseded):
+                rs.BrokerReportStore("http://broker.invalid").write_run_record(
+                    rs.REPORT_RECORD_PREFIX, audit, repo, rs.SEED_RUN, json.dumps({"run_id": rs.SEED_RUN}).encode()
+                )
+            self.assertEqual([], list((Path(root) / "_report").rglob(f"{rs.SEED_RUN}.json")))
 
     def test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue(self) -> None:
         # The full read (docs/designs/platform-as-profile-state-homes.md, "How
@@ -7388,6 +7425,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                         (shell, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_RUN_RECORD),
                         (on_demand, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_NO_TRIGGER),
                         (worker, f"/v1/audit-reports/compliance-audit/{publish}/runs/{prefix}task-7f3a", cp.RULE_REPORT_TRIGGER_STREAM),
+                        # #10820: the shell seeds the retrospective's stream alone, named exactly.
+                        (shell, f"/v1/audit-reports/compliance-audit/{publish}/runs/{prefix}seed", cp.RULE_REPORT_SEED_STREAM),
+                        (shell, f"/v1/audit-reports/upgrade-retrospective-canary/{publish}/runs/{prefix}seed", cp.RULE_REPORT_SEED_STREAM),
                     ):
                         with self.subTest(path=path, role=principal.role):
                             received.clear()
@@ -11418,7 +11458,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # A github.com entry counts only on a github.com install, and another
         # forge's type on a spelling of github.com never counts.
         self.assertIn('\t\t\tif installHost != githubCanonicalHost {\n\t\t\t\treturn ""\n\t\t\t}\n', key)
-        self.assertIn('if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {', key)
+        self.assertIn('if !ok || host == "" || githubHostSpellings[host] {', key)
+        self.assertIn('if len(strings.Split(path, "/")) < githubRepoPathSegment {', key)
         tests = (h.REPO_ROOT / "a2a/memory/project_query_client_test.go").read_text()
         self.assertIn("func TestConfiguredProjectRepos(", tests)
         self.assertIn("func TestConfiguredManagedRepos(", tests)
@@ -13956,8 +13997,11 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         self.assertLess(verify, reports, "the report reads must come after the token check")
         # A page cursor (#10223) is read only after the token check too, and a
         # bad one is malformed, never the first page.
-        cursor = body.index("if before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {\n\t\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed")
-        self.assertLess(verify, cursor, "the cursor must be read after the token check")
+        # Whitespace-agnostic: the check sits inside a per-op switch (each op reads its own
+        # cursor kind), and its nesting isn't what this holds.
+        found = re.search(r"if before, err = lib\.ParseConsoleReportCursor\(ask\.Before\); err != nil \{\s*return lib\.ConsoleReadAnswer\{Code: lib\.ConsoleReadMalformed", body)
+        self.assertIsNotNone(found, "a bad report cursor must be refused as malformed")
+        self.assertLess(verify, found.start(), "the cursor must be read after the token check")
         self.assertEqual(body.count("consoleReports("), 1, "one report read, after the token check")
 
     def test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier(self) -> None:
@@ -13975,6 +14019,71 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         body = h.go_function_body((h.REPO_ROOT / self._REPORTS).read_text(), "consoleReportOf")
         self.assertNotIn("Creator", body)
         self.assertNotIn("Tier", body)
+
+
+class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
+    """The console's run op (#10222), read as source.
+
+    It sits behind the read route's token check, reads the run's report
+    record and applies the rule the report page applies to it before it reads
+    anything from TASKS, takes the addressee from that record (the ask has no
+    field to name one), passes every step's text through the answer scrub's
+    shape rules, and never names a creator or a tier.
+    """
+
+    _READ = "a2a/gateway/console_read.go"
+    _RUN = "a2a/gateway/console_run.go"
+    _STEPS = "a2a/gateway/console_steps.go"
+    _LIB = "a2a/lib/console_read.go"
+
+    def test_A3_the_run_read_takes_the_routes_token_check(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
+        verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
+        run = body.index("return consoleRun(ctx, r, r, person, ask)")
+        self.assertLess(verify, run, "the run read must come after the token check")
+        self.assertEqual(body.count("consoleRun("), 1, "one run read, after the token check")
+
+    def test_A3_a_run_is_read_only_when_its_report_may_be(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._RUN).read_text(), "consoleRun")
+        self.assertIn("bucket, visible = lib.ScheduledReportsBucket, scheduledReportVisible", body)
+        self.assertIn("bucket, visible = lib.EventReportsBucket, eventReportVisible", body)
+        check = body.index("!visible(rec, person, src.ExplicitTier(person))")
+        read = body.index("runs.RunEvents(")
+        self.assertLess(check, read, "the report's rule must be applied before TASKS is read")
+
+    def test_A3_the_run_is_read_where_its_record_says_never_where_the_ask_says(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._RUN).read_text(), "consoleRun")
+        self.assertIn("runs.RunEvents(ctx, rec.Profile, rec.TaskID)", body)
+        self.assertEqual(body.count("RunEvents("), 1)
+        lib = (h.REPO_ROOT / self._LIB).read_text()
+        ask = lib[lib.index("type ConsoleReadAsk struct {"):]
+        ask = ask[: ask.index("\n}\n")]
+        for field in ("Addressee", "Subject", "Profile"):
+            self.assertNotIn(field, ask, f"the ask must not carry a {field}")
+
+    def test_A3_every_step_passes_the_shape_scrub(self) -> None:
+        src = (h.REPO_ROOT / self._STEPS).read_text()
+        self.assertIn("text = answerscrub.ScrubInline(text)", h.go_function_body(src, "consoleStepText"))
+        step = h.go_function_body(src, "consoleStepOf")
+        self.assertEqual(step.count("consoleStepText("), 3, "the prose, the tool, and the title")
+
+    def test_A3_a_runs_thinking_is_never_a_step(self) -> None:
+        # #10231: the model's thinking is not shown or kept. The step builder
+        # every reader and writer of steps shares has no case for it, so it
+        # never reaches the run op's answer while TASKS holds the run, as it
+        # never reaches the stored record after.
+        step = h.go_function_body((h.REPO_ROOT / self._STEPS).read_text(), "consoleStepOf")
+        self.assertNotIn("ArtifactThinking", step)
+        self.assertNotIn("ConsoleStepThinking", step)
+        self.assertIn("case lib.ArtifactProgress:", step)
+
+    def test_A3_a_run_answer_never_names_a_creator_or_a_tier(self) -> None:
+        lib = (h.REPO_ROOT / self._LIB).read_text()
+        for name in ("type ConsoleRun struct {", "type ConsoleStep struct {"):
+            body = lib[lib.index(name):]
+            body = body[: body.index("\n}\n")]
+            self.assertNotIn("Creator", body)
+            self.assertNotIn("Tier", body)
 
 
 if __name__ == "__main__":  # pragma: no cover

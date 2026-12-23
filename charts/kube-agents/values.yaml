@@ -198,8 +198,9 @@ operator:
   # A2A bus images from global.thirdPartyImageRegistry) and the image values
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
-  # appended afterwards and therefore still wins. The one exception is
-  # HELPERS_PROFILE_IMAGE_REPOSITORIES: an entry of that name fails the render.
+  # appended afterwards and therefore still wins. The exceptions are
+  # KUBE_AGENTS_PROFILE_PINS and the HELPERS_PROFILE_IMAGE_REPOSITORIES it
+  # replaced: an entry of either name fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator
@@ -2488,8 +2489,8 @@ platformAgent:
     #
     # forges:
     #   - name: github            # what repositories[].forge refers to
-    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud) or
-    #                             # bitbucket-datacenter; required when host is not github.com
+    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud),
+    #                             # bitbucket-datacenter or azure-devops; required when host is not github.com
     #     host: ""                # empty is the provider's default (github.com), or a GitHub Enterprise
     #                             # Server hostname; required for gitea, which has none
     #     scheme: https           # https (default); http only for gitea on an
@@ -2525,6 +2526,11 @@ platformAgent:
     #       name: bitbucket-dc-token
     #     caBundleRef:            # optional: the private CA that signed the instance's certificate
     #       name: bitbucket-dc-ca
+    #   - name: azure-devops
+    #     provider: azure-devops  # Azure DevOps Services (dev.azure.com); Server is not usable until PAT Basic auth is added
+    #     namespace: my-org/my-project # organization or organization/project
+    #     credentialsRef:         # required: a Secret with a Microsoft Entra bearer token under `token`
+    #       name: azure-devops-token
     forges: []
     # repositories:
     #   - forge: github
@@ -3051,8 +3057,9 @@ profiles:
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
   # operator runs the compliance-audit-canary, obtainability-audit-canary,
-  # ai-security-audit-canary, fleet-consistency-drift-canary and
-  # upgrade-retrospective-canary built-ins (shadow runs) on it. It also renders
+  # ai-security-audit-canary, fleet-consistency-drift-canary,
+  # upgrade-retrospective-canary and security-patch-orchestrator-canary
+  # built-ins (shadow runs) on it. It also renders
   # onboarding-canary, which doesn't run yet: its first-boot run-now ships off.
   fleetAudit:
     enabled: false
@@ -3150,7 +3157,8 @@ profiles:
   # helpers, for helper scripts that read one target cluster: meant for a
   # helper that reads every cluster in scope, as one task per cluster, each
   # confined to the cluster it names (project, cluster and location, all
-  # required). Nothing sends it those tasks yet.
+  # required). An optional start_namespace lets a split read of one cluster
+  # name the namespace it starts from. Nothing sends it those tasks yet.
   # Its tiers are read and unattended and it is always scriptsOnly, none a
   # value: the gateway refuses a prompt task on it, and no chat session sees
   # it as a delegate target. Unattended is what lets a scheduled run hand it
