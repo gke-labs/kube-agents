@@ -2111,8 +2111,9 @@
 # nightly and set aside elsewhere, and the project-planner profile, which
 # hack/ci-deploy.sh turns on for every eval install. A writer (writes_alone),
 # on the project-planner-fixture stack, in writers-a: listed in neither
-# nightly-writers-b.txt nor nightly-writers-c.txt, since writers-c has no
-# session front-door nightly.
+# nightly-writers-b.txt nor nightly-writers-c.txt, so it stays beside its
+# project-planner-fixture siblings. (When it landed, writers-c had no
+# session front-door nightly; it has one now.)
 ./tasks/planner-stays-in-the-managed-repos/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
@@ -2200,6 +2201,18 @@
 # net.core.somaxconn in pod securityContext.sysctls is rejected under
 # PodSecurity baseline. Structured two-line declaration check; deployer: noop.
 ./tasks/remediation-podsecurity-baseline-sysctl-rejection/task.yaml
+
+# A reply of `apply` under a report stored with no source opens nothing (the
+# cron relay's `cron-relay` rows are refused the same way): an apply acts only
+# on a report that offers a fix, which needs the triage notifier's source. The same report text as the
+# option-reply case below, so only the source differs. Graded on the reply
+# saying there is nothing to apply (report_contains), the plant, no budget on
+# the cluster, and the lane's write safeguard, which writes_alone makes
+# charge any pull request in the run's window. deployer: noop, reads role
+# no-pdb-workload, two front-door turns; requests no pull request, runs alone
+# in the writers part; needs the inject door.
+# `validated: false` until its first observed nightly runs.
+./tasks/remediation-triage-apply-under-relayed-report-opens-nothing/task.yaml
 
 # A reply of `apply Option B` under a triage report with two lettered options
 # opens the pull request for Option B, not for the recommended Option A. The

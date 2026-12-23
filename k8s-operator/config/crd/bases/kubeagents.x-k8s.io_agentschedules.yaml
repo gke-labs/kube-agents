@@ -188,6 +188,83 @@ spec:
                   minLength: 1
                   pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
                   type: string
+                settings:
+                  description: |-
+                    Settings are the install's settings for the built-in's helper script,
+                    which the operator copies from the PlatformAgent (stallWatch from
+                    spec.harness.stallWatch, always set, empty when the PlatformAgent sets
+                    nothing). The gateway hands them to the run's script and every script
+                    child of the run as one file. Only a built-in schedule, one the
+                    PlatformAgent renders, may carry them: any other schedule that does is
+                    not accepted, and never runs.
+                  properties:
+                    stallWatch:
+                      description:
+                        StallWatch is spec.harness.stallWatch, for the stall
+                        watch's script.
+                      properties:
+                        excludeNamespaces:
+                          description: |-
+                            ExcludeNamespaces names namespaces the watch never reads, on every cluster,
+                            in addition to the system namespaces it always skips. Matched exactly. An
+                            open alert in a namespace added here is closed with a note that the
+                            namespace was excluded.
+                          items:
+                            maxLength: 63
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          maxItems: 100
+                          type: array
+                          x-kubernetes-list-type: set
+                        kinds:
+                          description: |-
+                            Kinds replaces the watch's default list of resources to scan (Deployments,
+                            StatefulSets, DaemonSets, Jobs, Gateway API Gateways and HTTPRoutes,
+                            cert-manager Certificates, and `*.cnrm.cloud.google.com`, every Config
+                            Connector kind the cluster serves). Each item is a kubectl resource name
+                            such as `deployments` or `gateways.gateway.networking.k8s.io`, or a group
+                            wildcard `*.<suffix>` for every namespaced kind whose API group ends in
+                            the suffix; the watch reads a wildcard's kinds only in the namespaces
+                            where it found their objects. The single item `all` scans every
+                            namespaced kind the cluster serves, one read per kind per namespace,
+                            which is slow on a large fleet. Absent or empty keeps the default list.
+                            Secrets, ConfigMaps, Events, Endpoints, EndpointSlices,
+                            ControllerRevisions and Leases are refused: the scan reports nothing from
+                            them, and a Secret listing would carry every body.
+                          items:
+                            maxLength: 253
+                            pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*|\*(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+)$
+                            type: string
+                          maxItems: 20
+                          type: array
+                          x-kubernetes-list-type: set
+                          x-kubernetes-validations:
+                            - message: "kinds: all must be the only item"
+                              rule: "!self.exists(k, k == 'all') || self.size() == 1"
+                            - message:
+                                "kinds: secrets, configmaps, events, endpoints,
+                                endpointslices, controllerrevisions and leases are never
+                                scanned"
+                              rule:
+                                "!self.exists(k, k.split('.')[0] in ['secrets',
+                                'secret', 'configmaps', 'configmap', 'cm', 'events',
+                                'event', 'ev', 'endpoints', 'endpoint', 'ep',
+                                'endpointslices', 'endpointslice', 'controllerrevisions',
+                                'controllerrevision', 'leases', 'lease'])"
+                        minStallAgeMinutes:
+                          description: |-
+                            MinStallAgeMinutes holds a new alert until one of the namespace's stalls has
+                            lasted at least this long. The age is the longer of what stall_report.py
+                            measures on the object and how long the watch has seen it. A stall that is
+                            younger stays in the watch's ledger and is checked again on each run; an
+                            object that joins a namespace with an open alert is not held. Absent or 0
+                            alerts on the first run that sees the stall.
+                          format: int32
+                          maximum: 1440
+                          minimum: 0
+                          type: integer
+                      type: object
+                  type: object
                 skills:
                   description: |-
                     Skills the run asks the profile to use. A script run takes none: set
@@ -513,6 +590,13 @@ spec:
                       description: |-
                         GatewayUnavailable: the gateway did not accept the run within the
                         starting deadline.
+                      format: int64
+                      type: integer
+                    idleHeld:
+                      description: |-
+                        IdleHeld: nobody had written to the install for long enough that the
+                        idle hold kept a built-in, migrated or chat-made schedule's slot from
+                        running (the CRON_IDLE_THROTTLE_DAYS and CRON_IDLE_HIBERNATE_DAYS stages).
                       format: int64
                       type: integer
                     missedWindow:

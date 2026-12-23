@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -25,6 +26,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -475,6 +477,32 @@ func (a answers) anyPort(t *testing.T) proxyGenerationReader {
 	}
 }
 
+// confirmTestBroker is the broker's running replica cp-a, created at created.
+func confirmTestBroker(agent *agentv1alpha1.PlatformAgent, created time.Time) *corev1.Pod {
+	pod := confirmTestPod(agent, "cp-a", created)
+	pod.Labels = credentialProxySelector(agent)
+	pod.UID = "cp-a-uid"
+	return pod
+}
+
+// confirmTestBrokerOwners are the broker's settled Deployment and a
+// ReplicaSet that controls broker: the chain a restart checks back to the
+// live Deployment before it evicts the pod. With foreign, another Deployment
+// controls the ReplicaSet.
+func confirmTestBrokerOwners(agent *agentv1alpha1.PlatformAgent, broker *corev1.Pod, foreign bool) (*appsv1.Deployment, *appsv1.ReplicaSet) {
+	dep := confirmTestDeployment(agent, "", 1, 1)
+	dep.Name = credentialProxyName(agent)
+	dep.UID = "cp-deployment-uid"
+	owner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: dep.Name, UID: dep.UID, Controller: ptr.To(true)}
+	if foreign {
+		owner.Name, owner.UID = "another-deployment", "another-deployment-uid"
+	}
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: dep.Name + "-abc", Namespace: agent.Namespace, UID: "cp-rs-uid",
+		OwnerReferences: []metav1.OwnerReference{owner}}}
+	broker.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: ptr.To(true)}}
+	return dep, rs
+}
+
 // The pass's verdict over every proxy, the record it stamps, and the
 // requeue: the planner's conditions at the level the reconcile sees them.
 func TestReconcileProxyProfileMap(t *testing.T) {
@@ -492,6 +520,7 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 		kubeProxyAt bool // a kube-proxy pod exists (and is never read)
 		broker      func() (proxyGenerationReading, error)
 		rolledOut   bool
+		unowned     bool   // the broker pod has no controller, under a settled Deployment
 		owned       bool   // a ReplicaSet of the broker's Deployment controls its pod
 		foreignRS   bool   // a ReplicaSet of another Deployment controls its pod
 		brokerAfter bool   // the broker pod was created after the write
@@ -502,6 +531,8 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 		requeue     bool
 		rollout     string // the rollout record after the pass
 		restarted   bool
+		refusal     error  // the API server's answer to the restart's eviction
+		message     string // a part of the verdict's message, and of its Event's where it is ReplicaNotConfirmed
 	}{
 		"every replica on the map": {
 			kubeProxy: kubeProxyHolds, broker: on(want), now: written.Add(time.Minute),
@@ -525,11 +556,31 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 		},
 		"past the bound, a broker replica on the old map is restarted": {
 			kubeProxy: kubeProxyHolds, broker: on("old"), owned: true, now: written.Add(proxyProfileMapBound),
-			reason: reasonProxyProfileMapNotConfirmed, requeue: true, restarted: true,
+			reason: reasonProxyProfileMapNotConfirmed, requeue: true, restarted: true, message: ": restarting it",
+		},
+		"past the bound, a broker replica whose eviction its PodDisruptionBudget refuses is left for a later pass": {
+			kubeProxy: kubeProxyHolds, broker: on("old"), owned: true, now: written.Add(proxyProfileMapBound),
+			refusal: apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0),
+			reason:  reasonProxyProfileMapNotConfirmed, requeue: true,
+			message: ": its eviction is refused (Cannot evict pod as it would violate the pod's disruption budget); trying again",
+		},
+		"past the bound, a broker replica whose eviction RBAC refuses keeps the verdict": {
+			kubeProxy: kubeProxyHolds, broker: on("old"), owned: true, now: written.Add(proxyProfileMapBound),
+			refusal: apierrors.NewForbidden(corev1.Resource("pods"), "cp-a", errors.New(`cannot create resource "pods/eviction"`)),
+			reason:  reasonProxyProfileMapNotConfirmed, requeue: true, message: `: its eviction is refused (pods "cp-a" is forbidden`,
+		},
+		"past the bound, a broker replica whose eviction runs out of time is left for a later pass": {
+			kubeProxy: kubeProxyHolds, broker: on("old"), owned: true, now: written.Add(proxyProfileMapBound),
+			refusal: fmt.Errorf("Post \"https://api/v1/namespaces/ns/pods/cp-a/eviction\": %w", context.DeadlineExceeded),
+			reason:  reasonProxyProfileMapNotConfirmed, requeue: true, message: ": its eviction did not complete within 15s; trying again",
 		},
 		"past the bound, a broker pod no ReplicaSet of its Deployment controls is left": {
 			kubeProxy: kubeProxyHolds, broker: on("old"), foreignRS: true, now: written.Add(proxyProfileMapBound),
-			reason: reasonProxyProfileMapNotConfirmed, requeue: true,
+			reason: reasonProxyProfileMapNotConfirmed, requeue: true, message: ": no ReplicaSet of its Deployment controls it, so it is left alone",
+		},
+		"past the bound, a broker pod with no controller is left": {
+			kubeProxy: kubeProxyHolds, broker: on("old"), unowned: true, now: written.Add(proxyProfileMapBound),
+			reason: reasonProxyProfileMapNotConfirmed, requeue: true, message: ": no ReplicaSet of its Deployment controls it, so it is left alone",
 		},
 		"an unreadable broker started after the write holds, but stays on the rollout record": {
 			kubeProxy: kubeProxyHolds, broker: unreachable, brokerAfter: true, was: "credential-proxy", now: written.Add(time.Minute),
@@ -560,9 +611,7 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			if tc.brokerAfter {
 				brokerCreated = written.Add(time.Second)
 			}
-			broker := confirmTestPod(agent, "cp-a", brokerCreated)
-			broker.Labels = credentialProxySelector(agent)
-			broker.UID = "cp-a-uid"
+			broker := confirmTestBroker(agent, brokerCreated)
 			secret := identitiesSecretFor(agent, config, "")
 			if tc.was != "" {
 				secret.Annotations = map[string]string{profileIdentitiesRolloutAnnotation: tc.was}
@@ -571,29 +620,24 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			if tc.kubeProxyAt {
 				objs = append(objs, confirmTestPod(agent, "kp-a", written.Add(-time.Hour)))
 			}
-			if tc.rolledOut || tc.owned || tc.foreignRS {
-				pin := ""
-				if tc.rolledOut {
-					pin = want
-				}
-				dep := confirmTestDeployment(agent, pin, 1, 1)
+			switch {
+			case tc.owned || tc.foreignRS:
+				dep, rs := confirmTestBrokerOwners(agent, broker, tc.foreignRS)
+				objs = append(objs, dep, rs)
+			case tc.rolledOut:
+				dep := confirmTestDeployment(agent, want, 1, 1)
 				dep.Name = credentialProxyName(agent)
-				dep.UID = "cp-deployment-uid"
 				objs = append(objs, dep)
-				if tc.owned || tc.foreignRS {
-					owner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: dep.Name, UID: dep.UID, Controller: ptr.To(true)}
-					if tc.foreignRS {
-						owner.Name, owner.UID = "another-deployment", "another-deployment-uid"
-					}
-					rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: dep.Name + "-abc", Namespace: agent.Namespace, UID: "cp-rs-uid",
-						OwnerReferences: []metav1.OwnerReference{owner}}}
-					broker.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: ptr.To(true)}}
-					objs = append(objs, rs)
-				}
+			case tc.unowned:
+				dep := confirmTestDeployment(agent, "", 1, 1)
+				dep.Name = credentialProxyName(agent)
+				objs = append(objs, dep)
 			}
 			objs = append(objs, broker)
 			var manager client.FieldOwner
-			var deleteUID string
+			var evictions []string
+			var evictedUID string
+			deletedDirectly := false
 			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).
 				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					for _, o := range opts {
@@ -603,12 +647,35 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 					}
 					return c.Patch(ctx, obj, patch, opts...)
 				}, Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-					do := &client.DeleteOptions{}
-					do.ApplyOptions(opts)
-					if do.Preconditions != nil && do.Preconditions.UID != nil {
-						deleteUID = string(*do.Preconditions.UID)
-					}
+					// The fake evicts with a Delete that bypasses this hook, so
+					// only a direct delete, which skips the budget, lands here.
+					deletedDirectly = deletedDirectly || obj.GetName() == broker.Name
 					return c.Delete(ctx, obj, opts...)
+				}, SubResourceCreate: func(ctx context.Context, c client.Client, sub string, obj, subResource client.Object, opts ...client.SubResourceCreateOption) error {
+					evictions = append(evictions, sub)
+					// Past the 10s Retry-After of a budget whose status lags its
+					// spec, so that client-go's first retry lands.
+					if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) <= 10*time.Second {
+						t.Errorf("the eviction call's deadline is %v away (set: %v); want one more than 10s away", time.Until(deadline), ok)
+					}
+					// Checked step by step: a nil dereference here would panic
+					// the package's test binary and name no assertion.
+					switch e, ok := subResource.(*policyv1.Eviction); {
+					case !ok:
+						t.Errorf("the restart sends a %T, want a *policyv1.Eviction", subResource)
+					case e.DeleteOptions == nil:
+						t.Error("the eviction carries no DeleteOptions")
+					case e.DeleteOptions.Preconditions == nil:
+						t.Error("the eviction's DeleteOptions carry no Preconditions")
+					case e.DeleteOptions.Preconditions.UID == nil:
+						t.Error("the eviction's Preconditions carry no UID")
+					default:
+						evictedUID = string(*e.DeleteOptions.Preconditions.UID)
+					}
+					if tc.refusal != nil {
+						return tc.refusal
+					}
+					return c.SubResource(sub).Create(ctx, obj, subResource, opts...)
 				}}).Build()
 			recorder := record.NewFakeRecorder(16)
 			r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op", Recorder: recorder,
@@ -626,6 +693,9 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			}
 			if (tc.reason == reasonProxyProfileMapPending || tc.reason == reasonProxyProfileMapNotConfirmed) && !strings.Contains(pass.verdict.Message, "replica ") {
 				t.Errorf("message %q names no replica", pass.verdict.Message)
+			}
+			if !strings.Contains(pass.verdict.Message, tc.message) {
+				t.Errorf("message %q, want it to hold %q", pass.verdict.Message, tc.message)
 			}
 			live := &corev1.Secret{}
 			if err := cl.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: profileIdentitiesSecretName(agent)}, live); err != nil {
@@ -646,13 +716,108 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			if restarted := apierrors.IsNotFound(err); restarted != tc.restarted {
 				t.Errorf("broker pod deleted: %v (%v), want %v", restarted, err, tc.restarted)
 			}
-			if tc.restarted && deleteUID != string(broker.UID) {
-				t.Errorf("the restart's delete names UID %q, want the pod's %q", deleteUID, broker.UID)
+			if deletedDirectly {
+				t.Error("the restart deleted the broker pod directly, past its PodDisruptionBudget; want an eviction")
 			}
-			if tc.restarted && !strings.Contains(strings.Join(drainEvents(recorder), "\n"), reasonProxyProfileMapRestarted) {
-				t.Errorf("no %s Event for the restart", reasonProxyProfileMapRestarted)
+			// No eviction unless restarted or refused: a pod no ReplicaSet of
+			// its Deployment controls is never evicted.
+			wantEvictions := 0
+			if tc.restarted || tc.refusal != nil {
+				wantEvictions = 1
+			}
+			if len(evictions) != wantEvictions || (wantEvictions > 0 && (evictions[0] != "eviction" || evictedUID != string(broker.UID))) {
+				t.Errorf("evictions %v, with UID %q; want %d on eviction, with the pod's UID %q", evictions, evictedUID, wantEvictions, broker.UID)
+			}
+			events := drainEvents(recorder)
+			if got := strings.Contains(strings.Join(events, "\n"), reasonProxyProfileMapRestarted); got != tc.restarted {
+				t.Errorf("%s Event recorded: %v, want %v", reasonProxyProfileMapRestarted, got, tc.restarted)
+			}
+			// The Event is recorded after the restarts, so it says what the
+			// condition says.
+			if tc.reason == reasonProxyProfileMapNotConfirmed {
+				i := slices.IndexFunc(events, func(e string) bool { return strings.Contains(e, " "+reasonProxyProfileMapNotConfirmed+" ") })
+				if i < 0 || !strings.HasSuffix(events[i], pass.verdict.Message) {
+					t.Errorf("events %q; want a %s Event with the message %q", events, reasonProxyProfileMapNotConfirmed, pass.verdict.Message)
+				}
 			}
 		})
+	}
+}
+
+// The words a restart's eviction that did not go through puts in the
+// verdict: the API server's answer, quoted, or the bound for a call that ran
+// out of time, whose error client-go words differently from call to call.
+func TestProxyEvictionRefusal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err      error
+		timedOut bool
+		want     string
+	}{
+		"the budget's refusal is quoted": {
+			err:  apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0),
+			want: "its eviction is refused (Cannot evict pod as it would violate the pod's disruption budget); trying again",
+		},
+		"an error with no API status is quoted": {
+			err:  errors.New("dial tcp 10.0.0.1:443: connect: connection refused"),
+			want: "its eviction did not complete (dial tcp 10.0.0.1:443: connect: connection refused); trying again",
+		},
+		"a call that ran out of time names the bound, not the error": {
+			err:      errors.New("client rate limiter Wait returned an error: rate: Wait(n=1) would exceed context deadline"),
+			timedOut: true,
+			want:     "its eviction did not complete within 15s; trying again",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := proxyEvictionRefusal(tc.err, tc.timedOut); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A refused eviction is tried again: the refused pass keeps its verdict and
+// its requeue, and the pass at that requeue, when the budget allows it,
+// evicts the pod.
+func TestARefusedEvictionIsTriedAgainOnALaterPass(t *testing.T) {
+	written := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	config := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{{ServiceAccount: "sa-a", Profile: "a", Tier: "read"}}}
+	agent := a2aTestAgent()
+	broker := confirmTestBroker(agent, written.Add(-time.Hour))
+	dep, rs := confirmTestBrokerOwners(agent, broker, false)
+	evictions := 0
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, identitiesSecretFor(agent, config, ""), dep, rs, broker).
+		WithInterceptorFuncs(interceptor.Funcs{SubResourceCreate: func(ctx context.Context, c client.Client, sub string, obj, subResource client.Object, opts ...client.SubResourceCreateOption) error {
+			if evictions++; evictions == 1 {
+				return apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0)
+			}
+			return c.SubResource(sub).Create(ctx, obj, subResource, opts...)
+		}}).Build()
+	recorder := record.NewFakeRecorder(16)
+	// The broker reports the older map on every read (anyPort repeats the
+	// last answer), so the second pass finds it past the bound again.
+	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op", Recorder: recorder,
+		proxyGeneration:            answers{"cp-a": {on("old")}}.anyPort(t),
+		profileIdentitiesWrittenAt: func(*corev1.Secret) (time.Time, bool) { return written, true }}
+	// pass runs one pass at now and reports whether the pod is still there and
+	// whether the pass recorded the restart's Event.
+	pass := func(now time.Time) (proxyProfileMapPass, bool, bool) {
+		t.Helper()
+		got, err := r.reconcileProxyProfileMap(context.Background(), agent, credentialProxyProfileRead{config: config}, kubeProxyProfileState{}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = cl.Get(context.Background(), client.ObjectKeyFromObject(broker), &corev1.Pod{})
+		return got, !apierrors.IsNotFound(err), strings.Contains(strings.Join(drainEvents(recorder), "\n"), reasonProxyProfileMapRestarted)
+	}
+	refused, present, restarted := pass(written.Add(proxyProfileMapBound))
+	if refused.verdict == nil || refused.verdict.Reason != reasonProxyProfileMapNotConfirmed || !strings.Contains(refused.verdict.Message, "its eviction is refused") ||
+		refused.requeue != proxyProfileMapRecheck || !present || restarted {
+		t.Fatalf("the refused pass: verdict %+v, requeue %v, pod present %v, %s Event %v; want %s naming the refusal, a %v requeue, the pod present, no Event",
+			refused.verdict, refused.requeue, present, reasonProxyProfileMapRestarted, restarted, reasonProxyProfileMapNotConfirmed, proxyProfileMapRecheck)
+	}
+	if _, present, restarted := pass(written.Add(proxyProfileMapBound + refused.requeue)); present || !restarted || evictions != 2 {
+		t.Errorf("the next pass: pod present %v, %s Event %v, %d evictions; want the pod evicted on the second, with the Event",
+			present, reasonProxyProfileMapRestarted, restarted, evictions)
 	}
 }
 
