@@ -24,6 +24,24 @@ import findings_queue  # noqa: E402
 from test_audit_report_store import BROKER, ISSUER, POD_PREFIX, RSAKey, mint  # noqa: E402
 
 FINDINGS_KEY = findings_key.derive("the-session-kv-key")
+EVENTS_KEY = findings_key.derive_events("the-session-kv-key")
+EVENTS_QUERY = "since=2027-01-01+21%3A00%3A00&since_id=40&limit=500"
+# Requests to the events family that the allowlist refuses, with the status. None is forwarded.
+EVENTS_REFUSED = (
+    ("POST", "/v1/events", 405),
+    ("PUT", "/v1/events", 405),
+    ("PATCH", "/v1/events", 405),
+    ("DELETE", "/v1/events", 405),
+    ("GET", "/v1/events/", 404),
+    ("GET", "/v1/events/1", 404),
+    ("GET", "/v1/events/ranked", 404),
+    ("GET", "/v1/eventsx", 404),
+    ("GET", "/v1/events/%2e%2e/board", 404),
+    ("GET", "/V1/events", 404),
+    ("GET", "/v1/intercepted-events", 404),
+    # A finding id in a findings route: PATCH alone.
+    ("GET", "/v1/findings/events", 405),
+)
 FINDING = "gke-node-pool-autoupgrade.acme.prod-1"
 # Each admitted request: the method, the path, the query (or ""), and a body (or None).
 ADMITTED = (
@@ -70,6 +88,7 @@ REFUSED = (
 )
 SESSION_KV_SOURCE = Path(__file__).resolve().parent / "session_kv_server.py"
 SESSION_KV_ROUTE_RE = re.compile(r'^@app\.(get|post|put|patch|delete)\("(/v1/findings[^"]*)"', re.MULTILINE)
+SESSION_KV_EVENTS_ROUTE_RE = re.compile(r'^@app\.(get|post|put|patch|delete)\("(/v1/events(?:[/?][^"]*)?)"', re.MULTILINE)
 # The parameters of the two read handlers of Session KV that take filters, as its source declares them.
 SESSION_KV_HANDLER_RE = r"^def %s\((.*?)\) ->"
 PARAMETER_NAME_RE = re.compile(r"(\w+):")
@@ -96,6 +115,7 @@ class ListenerTestCase(unittest.TestCase):
             listener.ALLOWED_SUBJECT_ENV: BROKER,
             listener.ALLOWED_POD_PREFIX_ENV: POD_PREFIX,
             listener.LISTENER_KEY_ENV: FINDINGS_KEY,
+            listener.LISTENER_EVENTS_KEY_ENV: EVENTS_KEY,
         }
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
@@ -169,6 +189,38 @@ class AllowlistTests(ListenerTestCase):
                 self.assertEqual(set(route.query), set(PARAMETER_NAME_RE.findall(declared.group(1))))
         self.assertEqual([r.segments for r in listener.ROUTES if r.query], [(), ("additions",)])
 
+    def test_the_events_read_is_forwarded_with_the_events_key_alone(self) -> None:
+        response = self.call("GET", "/v1/events?" + EVENTS_QUERY)
+        self.assertEqual((response.status_code, response.content), (200, b'{"ok": true}'))
+        self.assertEqual(self.forwards, [("GET", "/v1/events?" + EVENTS_QUERY, b"", EVENTS_KEY)])
+        self.assertNotEqual(EVENTS_KEY, FINDINGS_KEY)
+
+    def test_each_findings_route_is_forwarded_without_the_events_key(self) -> None:
+        for method, path, query, body in ADMITTED:
+            self.call(method, path + ("?" + query if query else ""), body)
+        self.assertEqual(len(self.forwards), len(ADMITTED))
+        self.assertEqual({forwarded[3] for forwarded in self.forwards}, {FINDINGS_KEY})
+
+    def test_each_other_method_and_path_of_the_events_family_is_refused_before_a_forward(self) -> None:
+        for method, path, status in EVENTS_REFUSED:
+            with self.subTest(method=method, path=path):
+                response = self.call(method, path + "?" + EVENTS_QUERY, b"{}")
+                self.assertEqual(response.status_code, status, response.text)
+        for raw_path in (b"/v1/events/..", b"/v1/events/../findings", b"//v1/events", b"/v1/events%00", b"/v1/events/"):
+            with self.subTest(raw_path=raw_path), self.assertRaises(store.Refused):
+                listener.match_route("GET", raw_path)
+        self.assertEqual(self.forwards, [])
+
+    def test_the_events_allowlist_is_the_events_read_of_session_kv(self) -> None:
+        source = SESSION_KV_SOURCE.read_text(encoding="utf-8")
+        self.assertEqual(SESSION_KV_EVENTS_ROUTE_RE.findall(source), [("get", "/v1/events")])
+        self.assertEqual(listener.EVENTS_ROUTES, (listener.Route("GET", (), query=("since", "since_id", "limit")),))
+        declared = re.search(SESSION_KV_HANDLER_RE % "list_events", source, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(declared)
+        self.assertEqual(set(listener.EVENTS_ROUTES[0].query), set(PARAMETER_NAME_RE.findall(declared.group(1))))
+        self.assertEqual(listener.FAMILIES, (listener.FINDINGS, listener.EVENTS))
+        self.assertIs(listener.FINDINGS.routes, listener.ROUTES)
+
     def test_a_route_without_a_body_forwards_none(self) -> None:
         self.call("POST", "/v1/findings/expire-snoozes", b'{"ignored": true}')
         self.call("GET", "/v1/findings/ranked", b'{"ignored": true}')
@@ -196,10 +248,29 @@ class QueryTests(ListenerTestCase):
         self.assertEqual(self.call("POST", "/v1/findings?cluster=a", b"{}").status_code, 400)
         self.assertEqual(self.forwards, [])
 
+    def test_a_query_the_events_read_does_not_take_is_refused(self) -> None:
+        for query in (
+            "since=x&cluster=a",
+            "since=x&since=y",
+            "since=x&limit=1&limit=2",
+            "since=x&state=surfaced",
+            "since",
+            "since=" + "a" * listener.QUERY_MAX_BYTES,
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(self.call("GET", "/v1/events?" + query).status_code, 400)
+        self.assertEqual(self.forwards, [])
+        # What the parameters say is Session KV's to judge: the listener only rebuilds the query.
+        self.assertEqual(self.call("GET", "/v1/events?since=x").status_code, 200)
+        self.assertEqual(self.call("GET", "/v1/events").status_code, 200)
+        self.assertEqual([forwarded[1] for forwarded in self.forwards], ["/v1/events?since=x", "/v1/events"])
+
 
 class CallerTests(ListenerTestCase):
     def test_a_request_with_no_token_is_refused_whatever_the_path(self) -> None:
-        for method, path in (("GET", "/v1/findings/ranked"), ("GET", "/v1/board"), ("DELETE", "/v1/findings")):
+        for method, path in (
+            ("GET", "/v1/findings/ranked"), ("GET", "/v1/board"), ("DELETE", "/v1/findings"), ("GET", "/v1/events?since=x"),
+        ):
             with self.subTest(path=path):
                 self.assertEqual(self.call(method, path, token=None).status_code, 401)
         self.assertEqual(self.forwards, [])
@@ -222,6 +293,8 @@ class CallerTests(ListenerTestCase):
         other_pod = mint(self.key, aud=[listener.AUDIENCE], **exec_tier_pod)
         for token in (other_subject, other_pod):
             self.assertEqual(self.call("GET", "/v1/findings/ranked", token=token).status_code, 403)
+            self.assertEqual(self.call("GET", "/v1/events?since=x", token=token).status_code, 403)
+        self.assertEqual(self.call("GET", "/v1/events?since=x", token=mint(self.key)).status_code, 401)
         self.assertEqual(self.forwards, [])
 
     def test_an_unset_subject_or_prefix_refuses_every_token(self) -> None:
@@ -251,10 +324,27 @@ class KeyTests(ListenerTestCase):
                 self.assertEqual(self.call("GET", "/v1/findings/ranked").status_code, 503)
         self.assertEqual(self.forwards, [])
 
+    def test_the_events_key_name_is_the_name_the_start_sets(self) -> None:
+        self.assertEqual(listener.LISTENER_EVENTS_KEY_ENV, findings_key.LISTENER_EVENTS_KEY_ENV)
+
+    def test_a_listener_with_no_events_key_forwards_no_events_read_and_still_the_findings_routes(self) -> None:
+        with mock.patch.dict(os.environ, {listener.LISTENER_EVENTS_KEY_ENV: ""}):
+            response = self.call("GET", "/v1/events?since=x")
+            self.assertEqual((response.status_code, response.json()), (503, {"error": "the listener has no events key"}))
+            self.assertEqual(self.call("GET", "/v1/findings/ranked").status_code, 200)
+        self.assertEqual(self.forwards, [("GET", "/v1/findings/ranked", b"", FINDINGS_KEY)])
+
+    def test_a_listener_with_no_findings_key_forwards_the_events_read_with_the_events_key(self) -> None:
+        with mock.patch.dict(os.environ, {listener.LISTENER_KEY_ENV: ""}):
+            self.assertEqual(self.call("GET", "/v1/findings/ranked").status_code, 503)
+            self.assertEqual(self.call("GET", "/v1/events?since=x").status_code, 200)
+        self.assertEqual(self.forwards, [("GET", "/v1/events?since=x", b"", EVENTS_KEY)])
+
     def test_the_session_kv_key_in_the_environment_is_not_sent(self) -> None:
         with mock.patch.dict(os.environ, {findings_key.SESSION_KV_AUTH_ENV: "the-session-kv-key"}):
             self.call("GET", "/v1/findings/ranked")
-        self.assertEqual(self.forwards[0][3], FINDINGS_KEY)
+            self.call("GET", "/v1/events?since=x")
+        self.assertEqual([forwarded[3] for forwarded in self.forwards], [FINDINGS_KEY, EVENTS_KEY])
 
     def test_the_log_line_holds_no_key_and_no_token(self) -> None:
         with self.assertLogs(listener.LOGGER, level="INFO") as logs:
@@ -265,6 +355,14 @@ class KeyTests(ListenerTestCase):
         self.assertIn("GET /v1/board -> 404", text)
         self.assertNotIn(FINDINGS_KEY, text)
         self.assertNotIn(self.token, text)
+
+    def test_the_events_log_line_holds_no_key(self) -> None:
+        with self.assertLogs(listener.LOGGER, level="INFO") as logs:
+            self.call("GET", "/v1/events?since=x")
+        text = "\n".join(logs.output)
+        self.assertIn("GET /v1/events -> 200 subject=" + BROKER, text)
+        self.assertNotIn(EVENTS_KEY, text)
+        self.assertNotIn(FINDINGS_KEY, text)
 
 
 class AnswerTests(ListenerTestCase):
@@ -281,6 +379,23 @@ class AnswerTests(ListenerTestCase):
         self.assertEqual((listener.SESSION_KV_KEY_REFUSED, response.status_code), (401, 502))
         self.assertNotIn(b"invalid or missing", response.content)
         self.assertEqual(len(self.forwards), 1)
+
+    def test_a_key_refusal_of_the_events_read_is_a_502_and_one_forward(self) -> None:
+        self.answer = (listener.SESSION_KV_KEY_REFUSED, b'{"detail": "invalid or missing API key"}')
+        response = self.call("GET", "/v1/events?since=x")
+        self.assertEqual((response.status_code, response.json()), (502, {"error": "Session KV refused the events key (401)"}))
+        self.assertEqual(len(self.forwards), 1)
+
+    def test_the_answers_of_the_events_read_go_back_as_they_are(self) -> None:
+        # 400 for a since Session KV refuses, 404 from a Session KV of a release without the route.
+        for status in (200, 400, 404, 503):
+            with self.subTest(status=status):
+                self.answer = (status, b'{"detail": "d"}')
+                response = self.call("GET", "/v1/events?since=x")
+                self.assertEqual((response.status_code, response.content), (status, b'{"detail": "d"}'))
+        with mock.patch.object(listener, "ANSWER_MAX_BYTES", 8):
+            self.answer = (200, b"123456789")
+            self.assertEqual(self.call("GET", "/v1/events?since=x").status_code, 502)
 
     def test_a_busy_findings_queue_goes_back_as_the_503_it_is(self) -> None:
         self.answer = (503, b'{"detail": "the findings queue is busy: database is locked"}')
@@ -360,6 +475,16 @@ class ForwardTests(ListenerTestCase):
         lowered = {name.lower() for name in headers}
         self.assertLessEqual(lowered, {"authorization", "accept", "content-type", "content-length", "host", "user-agent", "accept-encoding", "connection"})
         self.assertNotIn(self.token, json.dumps(headers))
+
+    def test_the_events_forward_carries_the_events_key_and_no_body(self) -> None:
+        fake = self.serve()
+        response = self.call("GET", "/v1/events?" + EVENTS_QUERY, b'{"ignored": true}', headers={"X-Api-Key": "from-the-caller"})
+        self.assertEqual((response.status_code, response.content), (200, b'{"from": "session-kv"}'))
+        ((method, path, headers, body),) = fake.requests
+        self.assertEqual((method, path, body), ("GET", "/v1/events?" + EVENTS_QUERY, b""))
+        self.assertEqual(headers["Authorization"], f"Bearer {EVENTS_KEY}")
+        self.assertNotIn("X-Api-Key", headers)
+        self.assertNotIn(FINDINGS_KEY, json.dumps(headers))
 
     def test_a_session_kv_without_the_findings_check_gets_one_request_and_the_listener_answers_502(self) -> None:
         fake = self.serve(status=401)

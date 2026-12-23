@@ -1,6 +1,6 @@
 # Persona content for the A2A bus
 
-What lives here: the platform agent's `a2a-topics` skill, which is how a
+What lives here: the platform agent's [`a2a-topics`](platform/skills/a2a-topics/SKILL.md) skill, which is how a
 running agent reads and writes the topic blackboard, and the session agent's
 persona ([`session/persona.md`](session/persona.md), below). The skill sits under `a2a/`
 rather than in `agents/platform/skills/` because the bus's content is owned

@@ -34,6 +34,7 @@ _SCRIPTS_OF_THE_JOB = {
     "install.sh",
     "upgrade.sh",
     "uninstall.sh",
+    "docs/site/install-bootstrap.sh",
     "scripts/release/common.sh",
     "scripts/confirm_agent_image.sh",
     "scripts/dev/repeat_under_load.sh",

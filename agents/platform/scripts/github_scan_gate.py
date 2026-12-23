@@ -315,9 +315,9 @@ UNREADABLE_WHY_LEGACY = {
     ),
 }
 LEGACY_FORGE = "GitHub"
-# A conversation too long for one page never clears on its own; the label is
-# the way out. The forge's 403 and 404 do not clear either: the credential or
-# the repository has to change.
+# A conversation past `forge.MAX_CONVERSATION_SIZE` never clears on its own;
+# the label is the way out. The forge's 403 and 404 do not clear either: the
+# credential or the repository has to change.
 UNREADABLE_WHY = {
     forge.REASON_CONVERSATION_TRUNCATED: (
         f"The conversation is too long for Kage to read. Add the `{forge.IGNORE_LABEL}` label to stop watching it."
@@ -556,9 +556,11 @@ LISTING_NONE_PARTS_SEPARATOR = " "
 
 # Decision Memory proposal sweep constants (declared above the first function per
 # .agents/rules/core_engineering.md).
-_PR_NUM_RE = re.compile(r"(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|#)(\d+)")
+_PR_NUM_RE = re.compile(
+    r"(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/|#)(\d+)"
+)
 _PR_URL_REPO_RE = re.compile(
-    r"^(https?://[^/\s]+/\S+?)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/)\d+"
+    r"^(https?://[^/\s]+/\S+?)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/)\d+"
 )
 DEFAULT_CURATOR_BIN = "/usr/local/bin/curator"
 # Set to "true" on the agent container by the operator only when it renders the curator

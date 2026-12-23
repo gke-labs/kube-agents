@@ -36,7 +36,7 @@
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
 # And templates/helpers-script-paths-admission-policy.yaml, written in the chart: the helpers
-# AgentProfile must keep its sa-role-watch and upgrade-readiness-watch script entries at the
+# AgentProfile must keep its sa-role-watch, upgrade-readiness-watch and listing-none-watch script entries at the
 # paths reserved for them in the worker image, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
 # repositories this chart renders for it from profiles.helpers and global.imageRegistry (any tag
 # or digest).
@@ -198,8 +198,9 @@ operator:
   # A2A bus images from global.thirdPartyImageRegistry) and the image values
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
-  # appended afterwards and therefore still wins. The one exception is
-  # HELPERS_PROFILE_IMAGE_REPOSITORIES: an entry of that name fails the render.
+  # appended afterwards and therefore still wins. The exceptions are
+  # KUBE_AGENTS_PROFILE_PINS and the HELPERS_PROFILE_IMAGE_REPOSITORIES it
+  # replaced: an entry of either name fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator
@@ -287,8 +288,8 @@ operator:
     enabled: true
   # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
   # runs, submitting them to the A2A gateway as unattended tasks, and renders
-  # the built-in schedules (today only the compliance-audit canary, where
-  # profiles.fleetAudit is enabled). false sets
+  # the built-in schedules (shadow canaries, each where its profile is
+  # enabled: profiles.fleetAudit or profiles.helpers). false sets
   # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
   # stored and nothing fires, and the operator holds no trigger grant on the
   # bus. An A2A_AGENT_SCHEDULES entry in extraEnv wins.
@@ -1212,7 +1213,7 @@ a2aBus:
   images:
     nats:
       repository: docker.io/library/nats
-      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+      tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
     natsBox:
       repository: docker.io/natsio/nats-box
       tag: "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
@@ -1245,10 +1246,10 @@ a2aBus:
       name: nats-hop-2-12-15
       repository: docker.io/library/nats
       tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
-    - version: "2.14.10"
-      name: nats-hop-2-14-10
+    - version: "2.14.11"
+      name: nats-hop-2-14-11
       repository: docker.io/library/nats
-      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+      tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
 
 # The shell sandbox StatefulSet the operator renders beside every agent pod.
 # Same shape as fluentBit above and for the same reason: the chart never renders
@@ -2192,11 +2193,12 @@ platformAgent:
     # `Disabled` (the default) or `Enabled`. Enabled gives the chart's built-in
     # `read` and `unattended` Tiers their read rules
     # (files/builtin-tier-read-rules.yaml) and sets the PlatformAgent's
-    # spec.security.tierIdentity. The operator turns tier identity on only in a
-    # release that carries every piece it needs (#9520, #9521, #9693), and only
-    # once the TierIdentityReady condition is True; until then the condition
-    # says what is missing and nothing changes. Once tier identity is on, a
-    # task at a built-in tier reads only the resources those rules name:
+    # spec.security.tierIdentity. The rules apply at once: the operator renders
+    # them, and kube-proxy holds a task at either built-in tier to them, while
+    # the broker runs no kubectl for those tasks. The per-tier mint waits: the
+    # operator turns it on only in a release that carries every piece it needs
+    # (#9520, #9521, #9693), and only once the TierIdentityReady condition is
+    # True. A task at a built-in tier reads only the resources those rules name:
     # every built-in Kubernetes resource but Secrets, plus metrics,
     # kube-agents' own resources and the Argo CD, Flux and Config Sync
     # resources; a cluster's other CustomResourceDefinitions only once added
@@ -2487,8 +2489,8 @@ platformAgent:
     #
     # forges:
     #   - name: github            # what repositories[].forge refers to
-    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud) or
-    #                             # bitbucket-datacenter; required when host is not github.com
+    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud),
+    #                             # bitbucket-datacenter or azure-devops; required when host is not github.com
     #     host: ""                # empty is the provider's default (github.com), or a GitHub Enterprise
     #                             # Server hostname; required for gitea, which has none
     #     scheme: https           # https (default); http only for gitea on an
@@ -2524,6 +2526,11 @@ platformAgent:
     #       name: bitbucket-dc-token
     #     caBundleRef:            # optional: the private CA that signed the instance's certificate
     #       name: bitbucket-dc-ca
+    #   - name: azure-devops
+    #     provider: azure-devops  # Azure DevOps Services (dev.azure.com); Server is not usable until PAT Basic auth is added
+    #     namespace: my-org/my-project # organization or organization/project
+    #     credentialsRef:         # required: a Secret with a Microsoft Entra bearer token under `token`
+    #       name: azure-devops-token
     forges: []
     # repositories:
     #   - forge: github
@@ -2539,7 +2546,7 @@ platformAgent:
     #     role: context           # read-only reference material
     #
     # role is what the agent does with the repository. The list holds up to
-    # 64 entries.
+    # 2,000 entries.
     #   gitops   At most one. Read-write. By default, the fleet audit puts its
     #            ledger issue and its fix pull requests here.
     #   managed  Any number. Read-write, with the same access as the gitops
@@ -2804,8 +2811,16 @@ webConsole:
   # older one still runs the turn but answers where the console can't read,
   # so the page says the gateway isn't answering and to check the
   # conversation before sending again. Roll the gateway before turning this
-  # on. Replies into the agent's own
-  # sessions (event triage, scheduled checks) stay on the agent API door.
+  # on. The console's reads move too (#9347): its conversation list, a
+  # thread's history, and #alerts and #scheduled, which show each run's
+  # report, come from the gateway's console read route. They need the
+  # ingress login (webConsole.gateway.identityToken); without it the page
+  # says history needs the login, and turns still work. Conversations older
+  # than 72 hours expire, and threads started before this was turned on
+  # show no history while it is on. Chat sessions aren't listed, report posts show no
+  # step transcript and take no reply, and only the newest reports show
+  # (#10221, #10222, #10223). Replies into the agent's own sessions (event
+  # triage, scheduled checks) stay on the agent API door.
   gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
@@ -3041,9 +3056,11 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary, ai-security-audit-canary,
-  # fleet-consistency-drift-canary and upgrade-retrospective-canary built-ins
-  # (shadow runs) on it.
+  # operator runs the compliance-audit-canary, obtainability-audit-canary,
+  # ai-security-audit-canary, fleet-consistency-drift-canary,
+  # upgrade-retrospective-canary and security-patch-orchestrator-canary
+  # built-ins (shadow runs) on it. It also renders
+  # onboarding-canary, which doesn't run yet: its first-boot run-now ships off.
   fleetAudit:
     enabled: false
     description: >-
@@ -3140,7 +3157,8 @@ profiles:
   # helpers, for helper scripts that read one target cluster: meant for a
   # helper that reads every cluster in scope, as one task per cluster, each
   # confined to the cluster it names (project, cluster and location, all
-  # required). Nothing sends it those tasks yet.
+  # required). An optional start_namespace lets a split read of one cluster
+  # name the namespace it starts from. Nothing sends it those tasks yet.
   # Its tiers are read and unattended and it is always scriptsOnly, none a
   # value: the gateway refuses a prompt task on it, and no chat session sees
   # it as a delegate target. Unattended is what lets a scheduled run hand it
@@ -3173,13 +3191,21 @@ profiles:
       ttlSecondsAfterFinished: 600
     # Tasks for different clusters run side by side.
     concurrency: 4
+    # The limit, not the request, is 1Gi: the worker's kubectl admission
+    # (deploy/sandbox/kubectl-admit.py) lets one cluster-wide read take the
+    # memory guard's watermark less a 256 MiB floor, less 3 MiB a process on
+    # gVisor. At 512Mi that is 128 MiB (about 38 MiB on gVisor at 30
+    # processes), under the 256 MiB the cost table charges a kind it doesn't
+    # list (a CRD), so such a read is refused there. At 1Gi it is 512 MiB
+    # (about 422 MiB on gVisor at 30 processes). The request, which
+    # scheduling reserves, is unchanged.
     resources:
       requests:
         cpu: 100m
         memory: 256Mi
       limits:
         cpu: 500m
-        memory: 512Mi
+        memory: 1Gi
   # Project planner (`agents/project-planner/persona`): reads the managed
   # repositories' issues, PRs, and reviewed decision/lesson records (owners,
   # active work, decisions). Read-only; not for clusters, alert history,
