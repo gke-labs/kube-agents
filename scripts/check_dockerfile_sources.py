@@ -228,7 +228,7 @@ def load_approved(root):
             pin = next((line.split("=", 1)[1] for line in lines if line.startswith(f"{key}=")), "")
         else:
             key, pin = None, image["tag"]
-        approved.setdefault(normalise(image["repository"]), []).append((pin, key))
+        approved.setdefault(normalise(image["repository"]), []).append((pin, key, image.get("buildArg", "")))
     return approved
 
 
@@ -323,7 +323,7 @@ def resolve(text, args):
     return VARIABLE_RE.sub(lambda match: args.get(match[1] or match[2], match[0]), text)
 
 
-def image_fault(image, args, stages, approved):
+def image_fault(image, args, stages, approved, require_build_arg=False):
     """Why `image` is not approved, or None when it is: `scratch`, one of `stages`, or the
     repository and the pin of an approved entry. `args` are the ARG defaults that resolve its variables."""
     resolved = resolve(image, args)
@@ -331,16 +331,24 @@ def image_fault(image, args, stages, approved):
         return None
     repository, pin = split_reference(resolved)
     entries = approved.get(normalise(repository), [])
-    for entry_pin, tag_key in entries:
+    raw_repo, raw_pin = split_reference(image)
+    for entry_pin, tag_key, build_arg in entries:
         # A tag variable is still in the pin only when no ARG gave it a default.
         if (pin and pin == entry_pin) or (tag_key and pin in (f"${{{tag_key}}}", f"${tag_key}")):
+            if require_build_arg and build_arg and (
+                raw_repo not in (f"${{{build_arg}}}", f"${build_arg}") or not VARIABLE_RE.fullmatch(raw_pin)
+            ):
+                return (
+                    f"the image `{image}` must parameterize repository (`${{{build_arg}}}`) and version via ARG "
+                    "so mirrored builds and Go-directive checks reach it."
+                )
             return None
     if not entries:
         return (
             f"the image `{image}` is not approved: the repository `{repository}` is not a `{APPROVED_ORIGIN}` "
             f"entry of {INVENTORY}. To approve a new base image, add a `{APPROVED_ORIGIN}` entry there."
         )
-    wanted = " or ".join(f"`{entry_pin}`" for entry_pin, _ in entries)
+    wanted = " or ".join(f"`{entry_pin}`" for entry_pin, _, _ in entries)
     return (
         f"the image `{image}` is not approved: its pin `{pin}` is not the pin of `{repository}` "
         f"in {INVENTORY} ({wanted})."
@@ -429,7 +437,7 @@ def download_faults(text):
     return faults
 
 
-def check_file(text, approved):
+def check_file(text, approved, require_build_arg=True):
     """The faults of one Dockerfile text, as (line number, reason)."""
     instructions = read_instructions(text)
     all_stages = {from_parts(instruction)[1] for instruction in instructions if instruction.keyword == FROM} - {""}
@@ -462,7 +470,7 @@ def check_file(text, approved):
                     args[name] = global_args[name]
         elif instruction.keyword == FROM:
             image, stage = from_parts(instruction)
-            reason = image_fault(image, global_args, earlier_stages, approved)
+            reason = image_fault(image, global_args, earlier_stages, approved, require_build_arg=require_build_arg)
             if reason:
                 faults.append((instruction.line, reason))
             if stage:
@@ -507,7 +515,11 @@ def check(root, dockerfiles, exceptions=EXCEPTIONS, not_read=NOT_READ):
             continue
         text = (root / name).read_text(encoding=UTF8_ENCODING)
         lines = text.splitlines()
-        for line, reason in check_file(text, approved):
+        is_literal_from = (
+            (name.startswith("agentplugins/") and name.count("/") == 2 and name.endswith(f"/{DOCKERFILE_NAME}"))
+            or name.startswith(f"a2a/{DOCKERFILE_NAME}.persona-")
+        )
+        for line, reason in check_file(text, approved, require_build_arg=not is_literal_from):
             excused_by = [e for e in exceptions if e.path == name and e.line_text in lines[line - 1]]
             used.update(excused_by)
             if not excused_by:

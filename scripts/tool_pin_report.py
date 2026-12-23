@@ -73,7 +73,7 @@ that the install line of the Dockerfile names (`595.0.0-0`). The index has no
 publish time, so the cooldown does not apply to gcloud: a newer version shows
 at once.
 
-The row `go` is the Go of the `toolchain` line of each go.mod (GO_MOD_FILES)
+The row `go` is the Go of the `toolchain` line of each tracked go.mod
 and the pin of the Go builder image, `golang` of `images.json`, whose tag names
 the same patch. It is no tool of an `ARG` line, and the data for the issues
 never holds it. Its release list is the release history of go.dev
@@ -91,8 +91,8 @@ tag that is not there, or a digest that the mirror does not serve, shows as
 "not checked". So does a tree whose Go the script cannot read: a go.mod with no
 `toolchain` line, two Go versions, or a builder tag that names no patch with a
 digest. Each read is anonymous. The patch then holds the whole bump: the
-`toolchain` line of each go.mod, and the tag with its digest in each file that
-holds it (GO_PIN_FILES). The patch never moves a `*_MIN_GO_VERSION` line of a
+`toolchain` line of each tracked go.mod, and the tag with its digest in each tracked file that
+holds it. The patch never moves a `*_MIN_GO_VERSION` line of a
 Dockerfile or a `_GO_FLOOR` constant of a test: a person raises a floor.
 
 kubectl is not in the patch: it has three copies, and a version change needs a
@@ -128,6 +128,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -358,20 +359,6 @@ NO_VALUE = "—"
 # The name of the row of Go. It is no entry of TOOLS: its pin is no `ARG` line of one
 # Dockerfile, and the data for the issues never holds it.
 GO_ROW = "go"
-# Each go.mod of the tree. The row of Go needs one `toolchain` line in each, all with one
-# Go; tests/test_go_toolchain_floor.py holds the go.mod files to one selected Go.
-# scripts/test_tool_pin_report.py holds this list to the tree.
-GO_MOD_FILES = (
-    "a2a/go.mod",
-    "deploy/github-token-minter/go.mod",
-    "hack/chart-release-size/go.mod",
-    "hack/ghes-proxy/go.mod",
-    "hack/licenses/go.mod",
-    "k8s-api-proxy/go.mod",
-    "k8s-operator/go.mod",
-    "kube-proxy/go.mod",
-    "mocks/fleet/go.mod",
-)
 # The `toolchain` line of a go.mod, and the line that the patch writes.
 GO_TOOLCHAIN_RE = re.compile(r"^toolchain go(\S+)$", re.MULTILINE)
 GO_TOOLCHAIN_LINE = "toolchain go{version}"
@@ -380,30 +367,6 @@ GO_TOOLCHAIN_LINE = "toolchain go{version}"
 GO_INVENTORY = "images.json"
 GO_INVENTORY_LIST = "images"
 GO_BUILDER_IMAGE = "golang"
-# Each file that holds the pin text of the Go builder image: the inventory, each Dockerfile
-# that builds with that image, and the generated page of the images.
-# scripts/test_tool_pin_report.py holds this list to the tree.
-GO_PIN_FILES = (
-    GO_INVENTORY,
-    "a2a/Dockerfile.authcallout",
-    "a2a/Dockerfile.dispatcher",
-    "a2a/Dockerfile.gateway",
-    "a2a/Dockerfile.hermes-bridge",
-    "a2a/Dockerfile.teams-inbound",
-    "a2a/Dockerfile.tools",
-    "a2a/Dockerfile.verifier",
-    "a2a/Dockerfile.web-console",
-    "a2a/Dockerfile.worker",
-    "deploy/docker/Dockerfile",
-    "deploy/github-token-minter/Dockerfile",
-    "deploy/k8s-api-proxy/Dockerfile",
-    "deploy/kube-proxy/Dockerfile",
-    "deploy/sandbox/Dockerfile",
-    "docs/site/src/content/docs/deploy/docker-images.md",
-    "hack/ghes-proxy/Dockerfile",
-    "k8s-operator/Dockerfile",
-    "mocks/fleet/Dockerfile",
-)
 # The digest of an image as a registry names it.
 DIGEST_PREFIX = "sha256:"
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -781,14 +744,35 @@ def assess(tool, pin, releases_dir, now, skip_cooldown, fetch):
     return row
 
 
+def discover_go_mod_files(root):
+    """Each tracked go.mod under `root`, sorted."""
+    done = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", ":(glob)**/go.mod"], capture_output=True, text=True, check=True)
+    return tuple(sorted({p for p in done.stdout.split("\0") if p}))
+
+
+def discover_go_pin_files(root):
+    """Each tracked file under `root` that must carry the Go builder image pin text."""
+    done = subprocess.run(
+        ["git", "-C", str(root), "grep", "-l", "-z", "-E", "-e", r"^ARG GOLANG_VERSION(=|$)", "--", "*Dockerfile*", ":!*.dockerignore"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if done.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(done.returncode, done.args, output=done.stdout, stderr=done.stderr)
+    return tuple(sorted({GO_INVENTORY, "docs/site/src/content/docs/deploy/docker-images.md", *(p for p in done.stdout.split("\0") if p)}))
+
+
 def load_go_pin(texts):
     """The pin of Go: the Go of the `toolchain` lines, the suffix of the builder tag and the
-    digest of that tag. `texts` holds the text of each file of GO_MOD_FILES and GO_PIN_FILES
-    by path. Each go.mod must have one `toolchain` line, all with one Go; the tag of the
-    builder image in the inventory must name that Go, with a digest; and each file of
-    GO_PIN_FILES must hold that pin text. A tree of another form raises PinFault."""
+    digest of that tag. `texts` holds each go.mod and pin file by path. A tree of another
+    form raises PinFault."""
+    mod_files = [path for path in texts if Path(path).name == "go.mod"]
+    pin_files = [path for path in texts if Path(path).name != "go.mod"]
+    if not mod_files:
+        raise PinFault("no go.mod files found in the tree")
     selected = set()
-    for path in GO_MOD_FILES:
+    for path in mod_files:
         found = GO_TOOLCHAIN_RE.findall(texts[path])
         if len(found) != 1:
             raise PinFault(f"{path} has {len(found)} lines `toolchain go<version>`; the report needs one")
@@ -806,7 +790,9 @@ def load_go_pin(texts):
         raise PinFault(
             f"the tag of `{GO_BUILDER_IMAGE}` in {GO_INVENTORY} is not `{version}<suffix>@<digest>`, with the Go of the `toolchain` lines"
         )
-    for path in GO_PIN_FILES:
+    if GO_INVENTORY not in pin_files:
+        raise PinFault(f"{GO_INVENTORY} is not among the files holding the pin text of `{GO_BUILDER_IMAGE}`")
+    for path in pin_files:
         if pin[0] not in texts[path]:
             raise PinFault(f"{path} does not hold the pin text of `{GO_BUILDER_IMAGE}`: {pin[0]}")
     return {"version": version, "suffix": pin[2], "digest": pin[3]}
@@ -896,9 +882,9 @@ def patch_text(texts, rows):
                 for name, value in row["move"]["values"].items():
                     new = _arg_line_re(name).sub(f"ARG {name}={value}", new)
             if row["move"] and row["tool"] == GO_ROW:
-                if path in GO_MOD_FILES:
+                if Path(path).name == "go.mod":
                     new = GO_TOOLCHAIN_RE.sub(GO_TOOLCHAIN_LINE.format(version=row["move"]["version"]), new)
-                if path in GO_PIN_FILES:
+                else:
                     new = new.replace(*row["move"]["pin_text"])
         if new != old:
             parts.extend(
@@ -1089,9 +1075,12 @@ def main(argv=None, fetch=None, now=None):
     # no `toolchain` line, a builder tag that names no patch) shows the row of Go as not
     # checked, and each tool keeps its row.
     try:
-        go_texts = {path: (args.root / path).read_text(encoding="utf-8") for path in (*GO_MOD_FILES, *GO_PIN_FILES)}
+        go_texts = {
+            path: (args.root / path).read_text(encoding="utf-8")
+            for path in (*discover_go_mod_files(args.root), *discover_go_pin_files(args.root))
+        }
         go_pin = load_go_pin(go_texts)
-    except (OSError, ValueError) as err:
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
         rows.append(go_row(None, f"pin: {type(err).__name__}: {err}"))
     else:
         # A Dockerfile can hold a tool pin and the pin text of Go: the patch has one part for it.

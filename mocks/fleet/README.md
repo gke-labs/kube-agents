@@ -94,6 +94,6 @@ request has different text on `/issues/N` and `/pulls/N`, and search matches the
 go -C mocks/fleet test -race ./...
 ```
 
-`make verify` runs `go vet` and the tests of the module, and `make gosec` scans it.
+`make verify` runs `go build`, `go vet` and the tests of the module, and `make gosec` scans it.
 [`mock-fleet-test.yml`](../../.github/workflows/mock-fleet-test.yml) runs `gofmt`, `go vet`, gosec
 and the tests with the race detector on a pull request that touches the module.
