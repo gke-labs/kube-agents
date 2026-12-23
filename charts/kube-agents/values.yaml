@@ -3053,7 +3053,8 @@ profiles:
   # operator runs the compliance-audit-canary, obtainability-audit-canary,
   # ai-security-audit-canary, fleet-consistency-drift-canary,
   # upgrade-retrospective-canary and security-patch-orchestrator-canary
-  # built-ins (shadow runs) on it.
+  # built-ins (shadow runs) on it. It also renders
+  # onboarding-canary, which doesn't run yet: its first-boot run-now ships off.
   fleetAudit:
     enabled: false
     description: >-
