@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
@@ -1247,6 +1248,9 @@ esac
 // and after a task once that task's terminal is out, so the kubelet restarts
 // it rather than leaving a pod that's alive and useless. A startup reset that
 // runs past its bound ends it the same way.
+//
+// A worker that doesn't end prints its log and every goroutine's stack, so a
+// red names the frame it's held in (#11196).
 func TestAFailedResetEndsTheWorker(t *testing.T) {
 	harness := stub(t, `
 read first || exit 1
@@ -1254,7 +1258,7 @@ echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in *RMWORD*) rm -rf "$RESETDIR" ;; esac
 echo '{"type":"result","text":"done"}'
 `)
-	waitEnd := func(t *testing.T, done <-chan error, want string) {
+	waitEnd := func(t *testing.T, done <-chan error, want string, logBuf *syncBuffer) {
 		t.Helper()
 		select {
 		case err := <-done:
@@ -1262,26 +1266,29 @@ echo '{"type":"result","text":"done"}'
 				t.Errorf("the worker ended with %v, want an error naming %q", err, want)
 			}
 		case <-time.After(15 * time.Second):
-			t.Fatal("the worker didn't end")
+			var stacks bytes.Buffer
+			_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+			t.Fatalf("the worker didn't end\nworker log:\n%s\ngoroutines:\n%s", logBuf.String(), stacks.String())
 		}
 	}
 	t.Run("at startup", func(t *testing.T) {
 		url := startServer(t)
 		var logBuf syncBuffer
 		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{filepath.Join(t.TempDir(), "missing")}}, &logBuf, false)
-		waitEnd(t, done, "workspace reset (startup)")
+		waitEnd(t, done, "workspace reset (startup)", &logBuf)
 	})
 	t.Run("past its bound", func(t *testing.T) {
 		url := startServer(t)
 		dir := t.TempDir()
-		for i := 0; i < 200; i++ {
-			if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), []byte("x"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
+		// The reset holds until the subtest ends, so it always outlasts its
+		// bound. A reset that finished first could win the select and read as
+		// a success, and the worker would then run on (#11196).
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		hold := func(string) { <-release }
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}, resetTimeout: time.Nanosecond}, &logBuf, false)
-		waitEnd(t, done, "took longer")
+		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}, resetTimeout: time.Nanosecond, resetHook: hold}, &logBuf, false)
+		waitEnd(t, done, "took longer", &logBuf)
 	})
 	t.Run("after a task", func(t *testing.T) {
 		url := startServer(t)
@@ -1296,7 +1303,7 @@ echo '{"type":"result","text":"done"}'
 		d.offer("task-rm", profileSubmission(t, "task-rm", "RMWORD", nil), 5)
 		d.nextAccept(5 * time.Second)
 		d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: "task-rm"})
-		waitEnd(t, done, "workspace reset (after-task)")
+		waitEnd(t, done, "workspace reset (after-task)", &logBuf)
 		if got := foldTask(t, testClient(t, url), pwProfile, "task-rm"); !got.Final || got.State != lib.StateCompleted {
 			t.Errorf("the task before the failed reset = %s (final %v), want its own completed terminal", got.State, got.Final)
 		}
