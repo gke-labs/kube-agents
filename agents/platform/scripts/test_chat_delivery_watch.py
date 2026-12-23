@@ -407,7 +407,9 @@ class SilentOutputTest(WatchCase):
         ):
             with self.subTest(text=text[-30:]):
                 self.write_output("a", text)
-                self.assertTrue(cdw.newest_output_is_silent(self.store, "a", utc_now_iso()))
+                document = cdw.newest_output(self.store, "a", utc_now_iso())
+                self.assertIsNotNone(document)
+                self.assertTrue(cdw.is_silent_document(document))
 
     def test_a_response_that_merely_mentions_silence_is_not_silent(self) -> None:
         self.assertFalse(cdw.is_silent_document("# Cron run\n\n## Response\n\nTwo findings; the [SILENT] rule did not apply.\n"))
@@ -416,11 +418,13 @@ class SilentOutputTest(WatchCase):
     def test_a_real_report_is_not_silent(self) -> None:
         self.write_store(job("a", RUN_2))
         self.write_output("a", "# Compliance audit\n\nTwo findings.\n")
-        self.assertFalse(cdw.newest_output_is_silent(self.store, "a", RUN_2))
+        document = cdw.newest_output(self.store, "a", RUN_2)
+        self.assertIsNotNone(document)
+        self.assertFalse(cdw.is_silent_document(document))
 
     def test_missing_output_errs_toward_recovered(self) -> None:
         self.write_store(job("a", RUN_2))
-        self.assertFalse(cdw.newest_output_is_silent(self.store, "a", RUN_2))
+        self.assertIsNone(cdw.newest_output(self.store, "a", RUN_2))
 
     def test_an_output_older_than_the_run_does_not_count(self) -> None:
         self.write_store(job("a", RUN_2))
@@ -428,7 +432,7 @@ class SilentOutputTest(WatchCase):
         stale = time.time() - 2 * cdw.SILENT_OUTPUT_SLACK_S
         path = self.store.parent / "output" / "a" / "2026-09-09_06-20-09.md"
         os.utime(path, (stale, stale))
-        self.assertFalse(cdw.newest_output_is_silent(self.store, "a", utc_now_iso()))
+        self.assertIsNone(cdw.newest_output(self.store, "a", utc_now_iso()))
 
 
 class TickTest(WatchCase):
@@ -679,6 +683,16 @@ class TickTest(WatchCase):
         (out / "2026-09-09_06-20-09.md").write_text("# Cron run\n\n## Response\n\nThe run failed: model quota exhausted.\n", encoding="utf-8")
         self.run_tick()
         self.assertEqual(self.state_data()["jobs"]["platform/a"]["streak"], 0)
+
+    def test_a_silent_run_seen_by_the_tick_holds_the_streak(self) -> None:
+        self.write_store(job("a", RUN_1, HARD_ERROR))
+        self.run_tick()
+        self.write_store(job("a", RUN_2))
+        out = self.store.parent / "output" / "a"
+        out.mkdir(parents=True)
+        (out / "2026-09-09_06-20-09.md").write_text("# Cron run\n\n## Response\n\n[SILENT]\n", encoding="utf-8")
+        self.run_tick()
+        self.assertEqual(self.state_data()["jobs"]["platform/a"]["streak"], 1)
 
     def test_a_lost_issue_number_is_looked_up_once_on_recovery(self) -> None:
         self.write_store(job("a", RUN_1, HARD_ERROR))

@@ -60,6 +60,9 @@ SOURCES = (
     # The onboarding task's per-cluster inventory collector (#5623):
     # collect.py's closure.
     "agents/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py",
+    # The stockout audit's collector (#10269) and its Cloud Logging reads.
+    "agents/platform/skills/fleet-audit/scripts/fleet_stockout.py",
+    "agents/platform/scripts/logging_reads.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
@@ -376,6 +379,54 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             )
         manifest = json.loads(out.stdout)
         self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [("acme/us-central1/c0", "collected")])
+
+    def _stockout_record(self):
+        """One child's sealed record, made by the repository's own collector
+        (the same file, so the same revision) over its tests' fleet."""
+        scripts = REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        sys.path.insert(0, str(scripts))
+        try:
+            import fleet_stockout  # noqa: PLC0415
+            import test_fleet_stockout  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+        fleet = test_fleet_stockout.SplitFleet({"acme": [{"name": "c0", "location": "us-central1", "status": "RUNNING"}]})
+        return fleet_stockout.seal_record(fleet.record("acme/us-central1/c0", project_reads=True))
+
+    def _stockout_merge(self, result: str) -> dict:
+        """The parent's merge over one child's result, from the flat
+        directory, with no gcloud."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            records = Path(tmp) / "results.txt"
+            records.write_text(result)
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            out = subprocess.run([sys.executable, "fleet_stockout.py", "--help"], cwd=d, env=env, check=True, capture_output=True, text=True)
+            self.assertIn("--merge-records", out.stdout)
+            out = subprocess.run(
+                [sys.executable, "fleet_stockout.py", "--merge-records", f"acme/us-central1/c0={records}"],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+        return json.loads(out.stdout)
+
+    def test_the_stockout_merge_runs_from_the_image_layout(self):
+        """A parent's merge over a child's record, from the flat directory."""
+        manifest = self._stockout_merge("the child said:\n" + self._stockout_record() + "\n")
+        self.assertEqual(manifest["audit"], "stockout-prevention")
+        entries = {e["name"]: e["outcome"] for e in manifest["clusters"]}
+        self.assertEqual(entries["acme/us-central1/c0"], "collected")
+
+    def test_the_stockout_merge_reads_a_verbatim_result_like_a_model_reply(self):
+        """A child whose worker returns its record verbatim (verbatimresult.go)
+        is merged like one whose model returned the line."""
+        go = VERBATIM_GO.read_text()
+        consts = {n: re.search(n + r'\s*=\s*"([^"]+)"', go).group(1) for n in ("verbatimNote", "verbatimDropped")}
+        composed = self._stockout_record() + "\n\n" + consts["verbatimNote"] + "\n\nDone.\n" + consts["verbatimDropped"]
+        manifest = self._stockout_merge(composed)
+        entries = {e["name"]: e["outcome"] for e in manifest["clusters"]}
+        self.assertEqual(entries["acme/us-central1/c0"], "collected")
 
     def test_a_dry_run_finish_completes_from_one_directory(self):
         # A real finish on the --dry-run path, which reaches the lazy imports
