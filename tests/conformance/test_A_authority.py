@@ -6124,6 +6124,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 replies, seen = _findings_write(self, _FINDINGS_SURFACED, body)
                 self.assertEqual([200], [status for status, _ in replies])
                 self.assertNotIn(_FINDINGS_WRITE_ANSWER_MARKER, repr(replies))
+                self.assertEqual(b"", replies[0][1], "the answer of a write is the status alone")
                 self.assertEqual([("POST", _FINDINGS_SURFACED)], [(method, path) for method, path, _ in seen])
                 self.assertEqual(json.loads(body), json.loads(seen[0][2]))
 
@@ -6363,6 +6364,23 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual([403], [status for status, _ in replies])
                 self.assertEqual(cp.RULE_FINDINGS_WRITE_VERB, replies[0][1]["rule"])
                 self.assertEqual([], seen)
+
+    def test_A3_a_surfaced_mark_for_a_row_that_names_a_source_writes_nothing(self) -> None:
+        # "A surfaced mark, an update and a verification name a finding id
+        # and carry no source": a row's grant of the mark is held to its
+        # source by Session KV's source parameter, which the broker does not
+        # forward. So a row that names a source gets no mark, failing closed;
+        # its expiry, which names no finding, is the row's verb as before.
+        cp = h.credential_proxy
+        sourced = {"version": 1, "rows": {_FINDINGS_WRITE_STREAM: dict(_FINDINGS_NUDGE_ROW, source="inventory")}}
+        replies, seen = _findings_write(self, _FINDINGS_SURFACED, table=sourced)
+        self.assertEqual([403], [status for status, _ in replies])
+        self.assertEqual(cp.RULE_FINDINGS_WRITE_SOURCE, replies[0][1]["rule"])
+        self.assertEqual([], seen)
+        replies, seen = _findings_write(self, _FINDINGS_EXPIRE, table=sourced)
+        self.assertEqual([200], [status for status, _ in replies])
+        self.assertEqual([("POST", _FINDINGS_EXPIRE, b"")], seen)
+        self.assertEqual("findings.write.source", cp.RULE_FINDINGS_WRITE_SOURCE)
 
     def test_A3_a_surfaced_mark_acts_only_as_the_rows_publisher(self) -> None:
         # Question 5: "A stream acts only as the publisher that its own row

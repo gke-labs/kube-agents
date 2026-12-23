@@ -3425,6 +3425,16 @@ MUTATIONS: list[Mutation] = [
         "source's snoozes",
     ),
     Mutation(
+        "A3-findings-write-mark-for-a-sourced-row",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if verb == FINDINGS_WRITE_VERB_SURFACED and row.source:\n",
+         "    if False:\n"),
+        "test_A3_a_surfaced_mark_for_a_row_that_names_a_source_writes_nothing",
+        "let a row with a source mark findings surfaced, since the nudge's row "
+        "names none -- a later row with a source then marks every source's "
+        "findings, with nothing holding the mark to its own",
+    ),
+    Mutation(
         "A3-findings-write-any-publisher",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not isinstance(publisher, str) or not publisher or publisher != row.publisher:\n",
