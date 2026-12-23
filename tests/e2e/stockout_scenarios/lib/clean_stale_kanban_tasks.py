@@ -2,7 +2,8 @@
 """Reclaims and archives stale Kanban tasks for a given route name.
 
 Executed inside the platform-agent gateway pod by both the shell scenario harness
-(scenarios/lib/common.sh) and the E2E pytest suite (tests/e2e/test_stockout_investigation.py).
+(tests/e2e/stockout_scenarios/lib/common.sh) and the E2E pytest suite
+(tests/e2e/test_stockout_investigation.py).
 """
 
 import json

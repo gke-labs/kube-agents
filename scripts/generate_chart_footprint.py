@@ -52,6 +52,10 @@ except ImportError:
     print(_MISSING_PYYAML, file=sys.stderr)
     sys.exit(_EXIT_CANNOT_RUN)
 
+# libyaml's C loader/dumper where PyYAML was built with it; pure-Python fallback otherwise.
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _GOLDEN_MANIFEST = (
     _ROOT
@@ -345,7 +349,7 @@ _YAML_STR_TAG = "tag:yaml.org,2002:str"
 _DOUBLE_QUOTE = '"'
 
 
-class _PrettierCompatibleDumper(yaml.SafeDumper):
+class _PrettierCompatibleDumper(_YAML_DUMPER):
     """Writes the quote style Prettier normalises to.
 
     The generated file is a `.yaml` under `charts/`, so the Prettier Check workflow
@@ -634,7 +638,7 @@ def _check_limits(pod_workloads: dict, summed_containers: set) -> None:
 
 def _exec_tier_entry() -> dict:
     """One exec-tier replica's footprint, from the exec tier's one-replica golden."""
-    for doc in yaml.safe_load_all(_EXEC_TIER_GOLDEN_MANIFEST.read_text()):
+    for doc in yaml.load_all(_EXEC_TIER_GOLDEN_MANIFEST.read_text(), Loader=_YAML_LOADER):  # noqa: S506 - CSafeLoader with SafeLoader fallback
         if not doc or doc.get(_KIND_FIELD) != _KIND_DEPLOYMENT:
             continue
         if (doc.get(_METADATA_FIELD) or {}).get(_NAME_FIELD) != _EXEC_TIER_WORKLOAD:
@@ -746,7 +750,7 @@ def _extract(golden: pathlib.Path) -> dict:
     if not golden.is_file():
         raise FileNotFoundError(f"Golden manifest missing: {golden}")
 
-    docs = list(yaml.safe_load_all(golden.read_text()))
+    docs = list(yaml.load_all(golden.read_text(), Loader=_YAML_LOADER))  # noqa: S506 - CSafeLoader with SafeLoader fallback
 
     shell_containers = {}
     cred_proxy_containers = {}

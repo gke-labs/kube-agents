@@ -37,8 +37,8 @@ kube-agents/
 │                                                  a2a/lib/persona/: the persona
 │                                                  format (+ cmd/persona);
 │                                                  a2a/memory/: OKF Curator (+ cmd/curator)
-├── agentplugins/                                  AgentPlugin charts (plugin READMEs, the
-│                                                  Pub/Sub adapter's, the stockout scenarios')
+├── agentplugins/                                  AgentPlugin charts (plugin READMEs and
+│                                                  the Pub/Sub adapter's)
 ├── agents/                                        agent blueprints (runtime docs)
 │   ├── chat/                                      Planning Agent front door: persona
 │   │                                              docs, onboarding templates,
@@ -89,7 +89,7 @@ kube-agents/
 │   │   credential-isolation-design.md, eval-gate-roster.md, ci-health.md,
 │   │   testing-map.md, ownership.md, pull-request-workflow.md  standalone docs
 │   ├── chatops/, samples/                         the Teams integration and its
-│   │                                              sample manifests
+│   │                                              sample manifest
 │   ├── prow-jobs/                                 extracted OSS Prow job notes
 │   │                                              (README + per-file docs)
 │   └── site/                                      Astro + Starlight site: README +
@@ -103,8 +103,9 @@ kube-agents/
 │                                                  feedback_form/ and testdata/ READMEs
 ├── terraform/                                     companion Terraform modules +
 │                                                  the full-install composition
-├── tests/                                         conformance/, e2e/, integration/ and
-│                                                  scale/ suite READMEs
+├── tests/                                         conformance/, e2e/ (and its stockout
+│                                                  scenarios'), integration/ and scale/
+│                                                  suite READMEs
 └── third_party/google-skills/                     upstream copies behind the mirrored
                                                    gke-* skills (scripts/skill_overlay.py)
 ```
@@ -166,7 +167,9 @@ CI enforcement: `make docs-check` runs the same checks as
   (`/...`), and published site URLs
   (`https://kubeagents.dev/...`) must resolve to **git-tracked**
   targets (pages under `docs/site/src/content/docs/`, static assets under
-  `docs/site/public/`, or redirects declared in `docs/site/astro.config.mjs`); a
+  `docs/site/public/`, redirects declared in `docs/site/astro.config.mjs`, or
+  the exact published URLs of deploy-staged root files in
+  `SITE_STAGED_PUBLIC_FILES`, currently `install.sh`); a
   `#fragment` on a relative link, a same-page link, a site route, or a published
   site URL whose target is a tracked Markdown file must name a heading there
   (slugged as GitHub and Starlight slug it) or an explicit `id` or `<a name>`; a
@@ -214,11 +217,8 @@ CI enforcement: `make docs-check` runs the same checks as
   fenced code, inline code and comments are not read, nor is prose on the line
   a multi-line HTML comment closes on; a number counts once per line, so a
   reference-style link or a link wrapped after its number counts twice;
-  `contributing.md` is exempt). The pages that carried findings when a shape arrived are pinned per
-  page and shape in `scripts/docs_audience_allowlist.txt`, which only shrinks
-  and pins only those shapes: a count that rises fails, and so does one left
-  higher than the page. It also fails when it finds no site page or derives no
-  project ID. The rule is `.agents/rules/documentation.md`.
+  `contributing.md` is exempt). It also fails when it finds no site page or
+  derives no project ID. The rule is `.agents/rules/documentation.md`.
 - `docs-check-prose` — `scripts/check_docs_prose.py`; the prose on each page
   under `docs/site/src/content/docs/` (frontmatter, fences, comments, generated
   regions, component tags, code spans and link URLs set aside) may not carry
@@ -419,7 +419,7 @@ identifier appears, add its source here.
 | Onboarding's filed first-run report: the issue label and body markers, its record and attempt files, the issue-body limit, and the one-day and one-week waits | `agents/chat/scripts/bootstrap_delivery.py` (`REPORT_ISSUE_LABEL`, `REPORT_ISSUE_SWEEP_MARKER`, `REPORT_ATTEMPTS_FILE`, `ISSUE_BODY_MAX_CHARS`, `UNSPOKEN_FILE_AFTER_SECONDS`, `UNDELIVERED_RETIRE_SECONDS`; the record files, the claim marker and its tags are the first-run report row's, `agents/platform/scripts/first_run_report.py`; the week is pinned to the plugin's `SCAN_MAX_AGE_SECONDS`) |
 | Controller stall watch: the `STALL_WATCH_*` environment variables, the opt-out annotation, the default kind list, the per-tick alert ceiling, the ledger path and its entry names, the tick budget and the credential refresh interval | `agents/platform/scripts/stall_watch.py` (`TICK_BUDGET_SECONDS`, `CREDENTIALS_REFRESH_SECONDS`, `EXEMPT_ANNOTATION`, the wildcard discovery cadence and cap `DISCOVERY_*` and `WILDCARD_KINDS_CAP`); the three set from the CR's `spec.harness.stallWatch` are pinned in the managed `.env` by `renderManagedEnv` in `k8s-operator/internal/controller/platformagent_manifests.go` |
 | Daily upgrade readiness watch's chat message: the blocked clusters it lists, the post's byte ceiling, the cut of a name, its log file, the silence marker and the dry-run parameter | `agents/platform/scripts/upgrade_readiness_watch.py` (`MAX_BLOCKED_CLUSTERS_SHOWN`, `CHAT_POST_MAX_BYTES`, `CHAT_NAME_MAX_CHARS`, `WATCH_LOG_FILE`, `SILENT_MARKER`, `DRY_RUN_PARAMETER`, `DRY_RUN_PARAMETER_FALSE`); `agents/platform/scripts/script_log.py` (`LOGS_DIR`); the ceiling is the A2A gateway's notify chunk, `discordChunk` in `a2a/gateway/relay.go` |
-| Weekly upgrade readiness review: the sandbox copy path, the runs kept, the `upgrade-` check family, its queue source and the severity rubric by kind; the batch limit is the queue's; its log file; the brief's pre-run queue read, its page limit and the fields it keeps | `agents/platform/scripts/upgrade_readiness_review.py` (`SANDBOX_COPY_DIR`, `KEEP_RUNS`, `CHECK_PREFIX`, `SOURCE`, `RUBRIC`, `REVIEW_LOG_FILE`); `agents/platform/scripts/script_log.py` (`LOGS_DIR`); `agents/platform/scripts/findings_queue.py` (`MAX_BATCH`); `agents/platform/scripts/upgrade_readiness_brief_queue.py` (`PAGE_LIMIT`, `DETAIL_FIELDS`, `STATE_FIELDS`) |
+| Weekly upgrade readiness review: the sandbox copy path, the runs kept, the `upgrade-` check family, its queue source and the severity rubric by kind; the batch limit is the queue's; its log file; the brief's pre-run queue read, its page limit and the fields it keeps | `agents/platform/scripts/upgrade_readiness_review.py` (`SANDBOX_COPY_DIR`, `KEEP_RUNS`, `CHECK_PREFIX`, `SOURCE`, `RUBRIC`, `REVIEW_LOG_FILE`); `agents/platform/scripts/script_log.py` (`LOGS_DIR`); `agents/platform/scripts/findings_queue.py` (`MAX_BATCH`); `agents/platform/scripts/upgrade_readiness_brief_queue.py` (`PAGE_LIMIT`, `DETAIL_FIELDS`, `STATE_FIELDS`, and `CHECK_PREFIX`, held equal to the review's) |
 | Topology skew daily watch (`leeway-watch`): the `LEEWAY_WATCH_*` environment variables, the `--topology-tier-c-signals --parallelism 2 --timeout` flags, the per-call cluster batch size and the per-cluster read time no call goes below (`CLUSTERS_PER_BATCH`, `CONSERVATIVE_CLUSTER_READ_SECONDS`), the ledger and report paths and the ledger's sweep-order stamps, and the `topology-skew` blackboard topic publish | `agents/platform/scripts/leeway_watch.py` |
 | Helm chart value defaults (KSA/secret names, image repos, tag rules) | `charts/kube-agents/values.yaml`; the accepted key set and types, `charts/kube-agents/values.schema.json` |
 | What a default install reserves (per-workload CPU, memory, pods, claims) | `charts/kube-agents/files/footprint.yaml` for the operator-rendered pods, generated by `scripts/generate_chart_footprint.py`; `charts/kube-agents/files/flagged-pods.yaml` for the ones rendered only behind an operator flag, held to `a2aFlaggedPods` (`k8s-operator/internal/controller/platformagent_a2a_flagged_pods.go`) by a test; `charts/kube-agents/files/transient-pods.yaml` for the scope publisher's Job pod, held to `buildScopePublisherJob` by a test; `charts/kube-agents/values.yaml` for the chart's own; the credential proxy's Autopilot requests: `credentialProxyAutopilot*` in `k8s-operator/internal/controller/credential_proxy_manifests.go` |
@@ -466,7 +466,7 @@ identifier appears, add its source here.
 | Testing-domain slugs a bench case may claim | `docs/designs/domains.yaml` |
 | Seeded-fleet fixture role names and the cluster slot each lives on (or null for the project-scoped roles: `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`, `declared-mtu-peering`, `psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot`) | `bench/tf/fleet/fixtures.json` |
 | Day-N availability gate per fixture, and the project-scoped fixtures that sit on no cluster | `bench/fleet-fixtures.yaml`, which overlays `fixtures.json` and may not rename a role |
-| Credential-proxy refusal rule ids, refused flags, forced git config | `agents/platform/scripts/credential_proxy.py`; the `gcp.api.*` relay rule ids and the relayed-read table in `agents/platform/scripts/api_policy.py`; the `gcp.watcher.*`, `kubernetes.watcher.*` and `gcp.pubsub.*` rule ids in `agents/platform/scripts/watcher_policy.py`; the `caller.scope-*` rule ids and the scope role's refused flags in `agents/platform/scripts/scope_policy.py`; the `caller.task-target` and `caller.profile-log-read` rule ids in `agents/platform/scripts/task_confinement.py`; the `scope.excluded-cluster`, `scope.exclude-unreadable`, `scope.held-cluster` and `scope.hold-unreadable` rule ids in `agents/platform/scripts/scope_exclude.py` (mirrored by the `Reason*` constants in `k8s-api-proxy/pkg/k8sapiproxy/exclude.go` and `hold.go`) |
+| Credential-proxy refusal rule ids, refused flags, forced git config | `agents/platform/scripts/credential_proxy.py`; the `caller.tier-permissions` rule id in `agents/platform/scripts/tier_permissions.py` (kube-proxy's `ReasonTierPermissions` in `kube-proxy/taskgate/tierrule.go`); the `gcp.api.*` relay rule ids and the relayed-read table in `agents/platform/scripts/api_policy.py`; the `gcp.watcher.*`, `kubernetes.watcher.*` and `gcp.pubsub.*` rule ids in `agents/platform/scripts/watcher_policy.py`; the `caller.scope-*` rule ids and the scope role's refused flags in `agents/platform/scripts/scope_policy.py`; the `caller.task-target` and `caller.profile-log-read` rule ids in `agents/platform/scripts/task_confinement.py`; the `scope.excluded-cluster`, `scope.exclude-unreadable`, `scope.held-cluster` and `scope.hold-unreadable` rule ids in `agents/platform/scripts/scope_exclude.py` (mirrored by the `Reason*` constants in `k8s-api-proxy/pkg/k8sapiproxy/exclude.go` and `hold.go`) |
 | Cloud Billing Catalog comparative SKU list-price helper: supported VM families, 730 hours/month conversion, Compute Engine and Kubernetes Engine service IDs, pricing source labels, regional multipliers, and reference SKU table | `SUPPORTED_VM_FAMILIES`, `DEFAULT_HOURS_PER_MONTH`, `COMPUTE_ENGINE_SERVICE_ID`, `KUBERNETES_ENGINE_SERVICE_ID`, `PRICING_SOURCE_*`, `REGION_MULTIPLIERS`, and `REFERENCE_US_CENTRAL1_SKUS` in `agents/platform/scripts/cloud_billing_pricing.py` |
 | Command-policy allowlisted verbs, denied `kubectl`/`gcloud` flags, the `kubernetes.read-only`, `kubernetes.raw-path` and `kubernetes.secret-read-forbidden` rule ids, and the raw-read collection and endpoint allowlists (`KUBECTL_RAW_COLLECTIONS`, `KUBECTL_RAW_GROUP_SUFFIXES`, `KUBECTL_RAW_ENDPOINTS`, `KUBECTL_RAW_QUERY_KEYS`) | `agents/platform/scripts/command_policy.py`; the paged reads' kind table (`LIST_KINDS`, `PAGE_SIZE`, `PAGE_SIZE_BY_RESOURCE`, `MAX_PAGES`) in `agents/platform/scripts/collector_run.py`, held equal to the collection allowlist by `test_collector_run.py`; the stall watch's raw collection table (`RAW_COLLECTIONS`, `PAGE_SIZE`, `RAW_MAX_PAGES`) in `agents/platform/scripts/stall_report.py`, held inside the collection allowlist by `test_stall_report.py` |
 | Credential-proxy shim exit codes and truncation marker (`EXIT_SECURITY_POLICY_BLOCKED`, `EXIT_OUTPUT_TRUNCATED`, `OUTPUT_TRUNCATED_MARKER` and its count suffix) | `agents/platform/scripts/credential_proxy_client.py`; the copies that must match the marker's prefix: `PROXY_TRUNCATED_MARKER` in `audit_certificates.py`, `audit_networking.py` and `audit_storage.py`, `PROXY_TRUNCATED_TEXT` in `stall_watch.py` and in `stall_report.py` (with `EXIT_OUTPUT_TRUNCATED`, both held equal to the shim's by `test_stall_report.py`), `PROXY_TRUNCATION_MARKER` in `fleet-upgrade-verification/scripts/readiness_rules/__init__.py` and `SHIM_TRUNCATION_NOTE` in `kube-agents-observability/scripts/get_chat_users.py`; `_PROXY_TRUNCATED_MARKER` in `cluster_agent_reconcile.py` is the bare `truncated` substring. The readiness rules and report, `collector_run`'s callers, the stall watch, the reconcile and `get_chat_users` read the marker before the exit code; the three `audit_*.py` readers read it on exit 0 and surface an exit 74 through their error text |

@@ -201,7 +201,6 @@ NO_FIT_LABEL = "no fit"
 PREDICTED_LABEL = "predicted, not measured"
 INTERPOLATED_LABEL = "within the measured range"
 MEASURED_LABEL = "measured at the base point"
-BASE_VALUE_LABEL = "base value"
 NO_VALUE = "—"
 NO_LIMIT_TEXT = "no limit"
 # Inputs from this value up read as whole numbers.
@@ -2520,87 +2519,8 @@ def percent(share: float | None) -> str:
     return f"{share:.0%}"
 
 
-def resource_rows(checks: Iterable[Check]) -> list[dict[str, str]]:
-    rows = []
-    for check in checks:
-        room = headroom(check)
-        room_text = NO_VALUE
-        if room is not None:
-            room_text = f"{format_value(check.metric, room)} ({room / check.lines[0].value:.0%})"
-        rows.append(
-            {
-                "Container": check.container or NO_VALUE,
-                "Resource": metric_spec(check.metric).label,
-                "Predicted peak": format_value(
-                    check.metric, check.prediction.value if check.prediction else None
-                ),
-                "Limit": format_value(
-                    check.metric, check.lines[0].value if check.lines else None
-                ),
-                "Headroom": room_text,
-                "Status": STATUS_LABELS[check.status],
-                "Reached at": percent(check.reached),
-                "Basis": basis(check.prediction),
-            }
-        )
-    return rows
-
-
-def threshold_rows(checks: Iterable[Check]) -> list[dict[str, str]]:
-    return [
-        {
-            "Check": check.name,
-            "Container": check.container or NO_VALUE,
-            "Predicted": format_value(
-                check.metric, check.prediction.value if check.prediction else None
-            ),
-            "Threshold": "; ".join(line.label for line in check.lines),
-            "Status": STATUS_LABELS[check.status],
-            "Reached at": percent(check.reached),
-            "Basis": basis(check.prediction),
-        }
-        for check in checks
-    ]
-
-
 def _optional_number(value: float | None) -> str:
     return NO_VALUE if value is None else _axis_text(value)
-
-
-def recommendation_rows(items: Iterable[Recommendation]) -> list[dict[str, str]]:
-    rows = []
-    for item in items:
-        flags = dict.fromkeys(
-            flag
-            for prediction in (item.memory, item.cpu)
-            if prediction is not None
-            for flag in basis_flags(prediction)
-        )
-        rows.append(
-            {
-                "Container": item.container,
-                "Field": item.field,
-                "Predicted memory peak": format_value(
-                    MEMORY_PEAK, item.memory.value if item.memory else None
-                ),
-                "Memory limit": memory_quantity(item.memory_bytes)
-                if item.memory_bytes
-                else NO_VALUE,
-                "Predicted CPU peak": format_value(
-                    CPU_PEAK, item.cpu.value if item.cpu else None
-                ),
-                "CPU limit": cpu_quantity(item.cpu_cores) if item.cpu_cores else NO_VALUE,
-                "Basis": "; ".join(flags) or NO_VALUE,
-            }
-        )
-    return rows
-
-
-def _request_text(memory_bytes: float, cpu_cores: float) -> tuple[str, str]:
-    return (
-        memory_quantity(memory_bytes) if memory_bytes > 0 else NO_VALUE,
-        cpu_quantity(cpu_cores) if cpu_cores > 0 else NO_VALUE,
-    )
 
 
 def unfixable_rows(checks: Iterable[Check]) -> list[dict[str, str]]:
@@ -2616,10 +2536,6 @@ def unfixable_rows(checks: Iterable[Check]) -> list[dict[str, str]]:
         for check in checks
         if check.metric in UNFIXABLE
     ]
-
-
-def _pairs(values: Mapping[str, float]) -> str:
-    return ", ".join(f"{name}={value:g}" for name, value in values.items())
 
 
 # --- charts -----------------------------------------------------------------
