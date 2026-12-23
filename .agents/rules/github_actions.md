@@ -178,8 +178,8 @@ required check, so a pool that is down holds every merge behind such a job.
 `tests/test_merge_group_triggers.py` holds the roster and the exact `runs-on` of each job on it, the
 pool label in this repository and a GitHub-hosted label in a fork, which has no pool; every other
 job in a required-check workflow stays on a GitHub-hosted runner. The roster holds the Python
-shards (`test-shard` in `python-tests.yml`) and the k8s-api-proxy tests (`test` in
-`k8sapiproxy-test.yml`).
+shards (`test-shard` in `python-tests.yml`), the k8s-api-proxy tests (`test` in
+`k8sapiproxy-test.yml`) and the A2A module tests (`test` in `a2a-test.yml`).
 
 There is no switch: when the pool is down and does not come back soon, open a pull request that
 changes the `runs-on` line of each job on the roster to `ubuntu-24.04`. Its own run and its
@@ -196,9 +196,9 @@ the `Makefile`, `RUNNER_CORES` in `tests/test_python_test_durations_refresh.py` 
 A job goes onto the roster only after a copy of it ran on the pool for pull requests as a check
 that is not required: the same steps, no required context, and a watch entry in the flaky-check
 sweep, so that the pool's size is set from measured load and the tests that fail or skip only on
-the pool are found first. `go-tests-pool.yml` holds such copies of the operator and A2A test jobs,
-and `tests/test_go_tests_pool_copy.py` holds each copy to its hosted job: a change to one of those
-two jobs goes into its copy in the same pull request. A copy turns the
+the pool are found first. `go-tests-pool.yml` holds such a copy of the operator test job, and
+`tests/test_go_tests_pool_copy.py` holds the copy to its hosted job: a change to that job goes into
+its copy in the same pull request. A copy turns the
 `setup-go` cache off, so it writes no cache that a required check restores. To remove a copy, delete
 its job and its row in that test; when the last one goes, delete the workflow, the test, its name in
 `WATCHED_WORKFLOWS` (`scripts/notify_flaky_check.py`) and in `_POOL_COPY_WORKFLOWS`
