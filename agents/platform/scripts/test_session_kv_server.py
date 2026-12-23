@@ -2197,6 +2197,22 @@ class TestInitDbHonoursTheJournalModePin(unittest.TestCase):
         self._init("existing")
         self.assertEqual(self._mode(), "wal")
 
+    def test_the_pin_is_the_key_the_conversion_reads(self):
+        import importlib.util
+
+        script = Path(__file__).resolve().parents[3] / "deploy" / "shared" / "sqlite_journal_migrate.py"
+        spec = importlib.util.spec_from_file_location("sqlite_journal_migrate", script)
+        sjm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sjm)
+        self.assertEqual(
+            (
+                session_kv_server.JOURNAL_MODE_CONFIG_SECTION,
+                session_kv_server.JOURNAL_MODE_CONFIG_KEY,
+                session_kv_server.JOURNAL_MODE_DELETE,
+            ),
+            (sjm.CONFIG_SECTION, sjm.CONFIG_KEY, sjm.JOURNAL_MODE_DELETE),
+        )
+
 
 class TestSessionRoutingRecordsThePlatform(unittest.TestCase):
     """The row has to say which platform its thread lives on.
