@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -151,14 +152,15 @@ func (s *Server) resolveVerifyCommand() ([]string, error) {
 		if err := validateVerifyArgValue(envVerifyScript, script); err != nil {
 			return nil, err
 		}
-		info, err := os.Stat(script)
+		cleanScript := filepath.Clean(script)
+		info, err := os.Stat(cleanScript) // #nosec G703 -- operator-configured KUBE_AGENTS_VERIFY_SCRIPT env var
 		if err != nil {
-			return nil, fmt.Errorf("%s %q is not accessible: %w", envVerifyScript, script, err)
+			return nil, fmt.Errorf("%s %q is not accessible: %w", envVerifyScript, cleanScript, err)
 		}
 		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("%s %q must be a regular file", envVerifyScript, script)
+			return nil, fmt.Errorf("%s %q must be a regular file", envVerifyScript, cleanScript)
 		}
-		return []string{pythonBinaryName, script}, nil
+		return []string{pythonBinaryName, cleanScript}, nil
 	}
 	if bin, err := exec.LookPath(verifyBinaryName); err == nil && bin != "" {
 		return []string{bin}, nil
