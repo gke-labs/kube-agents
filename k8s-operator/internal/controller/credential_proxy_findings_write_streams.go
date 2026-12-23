@@ -57,10 +57,11 @@ var (
 
 // findingsWriteStreamsRowValid reports whether a row renders: a stream the
 // broker reads as one, each verb one the broker routes and named once, a
-// publisher in the listener's segment form, and no surfaced mark beside a
-// source. The broker holds a mark to a row's source only by Session KV's
-// source parameter, which it does not forward, so it refuses such a mark
-// (findings.write.source); the operator renders no such row at all. A row
+// publisher in the listener's segment form, no surfaced mark beside a source,
+// and no snooze expiry beside a source. The broker holds a mark to a row's
+// source only by Session KV's source parameter, which it does not forward, so
+// it refuses such a mark (findings.write.source); the operator renders no such
+// row at all. A row
 // that does not pass is dropped alone, as a reserved env entry is, so it never
 // reaches the broker, which reads a table with one bad row as no table.
 func findingsWriteStreamsRowValid(stream string, queue *builtinFindingsQueueRow) bool {
@@ -78,6 +79,13 @@ func findingsWriteStreamsRowValid(stream string, queue *builtinFindingsQueueRow)
 		seen[verb] = true
 	}
 	if seen[findingsWriteVerbSurfaced] && queue.Source != "" {
+		return false
+	}
+	// The snooze expiry changes rows of each source, so a row that names a
+	// source never gets it: docs/designs/platform-as-profile-state-homes.md,
+	// "Only the row of the nudge gets it" (the verbs, ~319), and "The row of
+	// the nudge names no source" (question 5, decided on 2026-12-16).
+	if seen[findingsWriteVerbExpireSnoozes] && queue.Source != "" {
 		return false
 	}
 	return true

@@ -209,19 +209,39 @@ func TestFindingsWriteStreamsTheAgentAndTheSandboxGetNoTable(t *testing.T) {
 func TestFindingsWriteStreamsTableDropsASurfacedMarkBesideASource(t *testing.T) {
 	// The broker cannot hold a mark to a row's source (it forwards no source
 	// parameter), so it refuses such a mark; the operator renders no such row.
-	// A row with a source keeps the expiry, which names no finding.
 	got := findingsWriteStreamsTable([]builtinSchedule{
-		{Name: testNudgeStream, FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"surfaced", "expire-snoozes"}, Publisher: "nudge", Source: "inventory"}},
-		{Name: "weekly-review", FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"expire-snoozes"}, Publisher: "nudge", Source: "inventory"}},
+		{Name: "weekly-review", FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"surfaced"}, Publisher: "weekly-review", Source: "inventory"}},
+		{Name: testNudgeStream, FindingsQueue: nudgeQueueRow()},
 	})
 	wantFindingsWriteTable(t, got, map[string]any{
-		"weekly-review": map[string]any{
-			"verbs":       []any{"expire-snoozes"},
+		testNudgeStream: map[string]any{
+			"verbs":       []any{"surfaced", "expire-snoozes"},
 			"publisher":   "nudge",
-			"source":      "inventory",
+			"source":      "",
 			"checkFamily": "",
 		},
 	})
+}
+
+func TestFindingsWriteStreamsTableGivesTheExpiryOnlyToARowWithNoSource(t *testing.T) {
+	// The snooze expiry changes rows of each source: "Only the row of the
+	// nudge gets it", and the row of the nudge names no source. A row that
+	// names a source and asks for the expiry is dropped alone.
+	got := findingsWriteStreamsTable([]builtinSchedule{
+		{Name: "weekly-review", FindingsQueue: &builtinFindingsQueueRow{Verbs: []string{"expire-snoozes"}, Publisher: "weekly-review", Source: "inventory"}},
+		{Name: testNudgeStream, FindingsQueue: nudgeQueueRow()},
+	})
+	wantFindingsWriteTable(t, got, map[string]any{
+		testNudgeStream: map[string]any{
+			"verbs":       []any{"surfaced", "expire-snoozes"},
+			"publisher":   "nudge",
+			"source":      "",
+			"checkFamily": "",
+		},
+	})
+	if findingsWriteStreamsRowValid("weekly-review", &builtinFindingsQueueRow{Verbs: []string{"expire-snoozes"}, Publisher: "weekly-review", Source: "inventory"}) {
+		t.Error("a row that names a source and the snooze expiry passes the row check")
+	}
 }
 
 func TestFindingsWriteStreamsTableDropsARowTheBrokerWouldNotRead(t *testing.T) {
