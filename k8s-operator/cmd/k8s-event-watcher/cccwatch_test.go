@@ -133,9 +133,8 @@ func TestCCCWatchConfigFileDefaultOffAndHotReload(t *testing.T) {
 	}), clusters, "")
 
 	offCases := []struct {
-		name    string
-		setup   func() string
-		wantHit int32
+		name  string
+		setup func() string
 	}{
 		{name: "empty path", setup: func() string { return "" }},
 		{name: "missing file", setup: func() string { return filepath.Join(dir, "does-not-exist.json") }},
@@ -2691,6 +2690,415 @@ func TestCCCWatchClearedDryRunAndPerPollSuppressed(t *testing.T) {
 		w.dryRunMu.Unlock()
 		if stillHasOld {
 			t.Errorf("evicted cls-old was not pruned from dryRunCounted")
+		}
+	})
+
+	// 7. Failed Persist() on clear ticks defers cleared_dry_run until persistence
+	// succeeds without losing clears, emitting on failing polls, or miscounting
+	// evictions or uncounted episodes.
+	t.Run("failed-persist-defers-cleared-dry-run-across-polls-and-hold-all", func(t *testing.T) {
+		captureLog(t)
+		clusters := []targetCluster{{Name: "c1", ProjectID: "p1", Location: "us-central1"}}
+		cur := now
+
+		var seriesMu sync.Mutex
+		var currentSeries []monitoringTimeSeries
+		setSeries := func(s []monitoringTimeSeries) {
+			seriesMu.Lock()
+			currentSeries = s
+			seriesMu.Unlock()
+		}
+
+		w, _, dir := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			seriesMu.Lock()
+			s := append([]monitoringTimeSeries(nil), currentSeries...)
+			seriesMu.Unlock()
+			_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{TimeSeries: s})
+		}), clusters, "")
+		w.now = func() time.Time { return cur }
+
+		stateDir := filepath.Join(dir, "state-dir")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatalf("mkdir stateDir: %v", err)
+		}
+		persistPath := filepath.Join(stateDir, cccEpisodesFilename)
+		w.persistPath = persistPath
+
+		breakPersist := func(t *testing.T) {
+			t.Helper()
+			if err := os.RemoveAll(stateDir); err != nil {
+				t.Fatalf("remove stateDir: %v", err)
+			}
+			if err := os.WriteFile(stateDir, []byte("not-a-dir"), 0o600); err != nil {
+				t.Fatalf("create blocker: %v", err)
+			}
+		}
+		restorePersist := func(t *testing.T) {
+			t.Helper()
+			if err := os.Remove(stateDir); err != nil {
+				t.Fatalf("remove blocker: %v", err)
+			}
+			if err := os.MkdirAll(stateDir, 0o700); err != nil {
+				t.Fatalf("recreate stateDir: %v", err)
+			}
+		}
+
+		// Poll 1 (persist OK): cls-a and cls-b are sustained -> both counted
+		// (detected_dry_run=2); cls-c is cap-deferred (maxCCCAlertsPerPoll=2),
+		// so cls-c is open in detector memory but NOT in dryRunCounted.
+		setSeries([]monitoringTimeSeries{
+			sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2),
+			sustainedSeries("p1", "us-central1", "c1", "cls-b", cur, 2),
+			sustainedSeries("p1", "us-central1", "c1", "cls-c", cur, 2),
+		})
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 2 {
+			t.Fatalf("poll 1 detected_dry_run = %v, want 2", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeSuppressedCap)); got != 1 {
+			t.Fatalf("poll 1 suppressed_cap = %v, want 1 (cls-c deferred)", got)
+		}
+		clsCKey := cccEpisodeKey{Project: "p1", Location: "us-central1", Cluster: "c1", EntityName: "cls-c"}
+		if ep, ok := w.getDetector().Episode(clsCKey); !ok || !ep.active() {
+			t.Fatalf("poll 1 cls-c episode active=%v ok=%v, want active open uncounted episode", ep.active(), ok)
+		}
+
+		// Break persistence before any clear happens.
+		breakPersist(t)
+
+		// Polls 2a & 2b (persist fails): 2 consecutive healthy ticks clear cls-a
+		// AND uncounted cls-c, while cls-b stays sustained. Failing polls MUST emit
+		// 0 cleared_dry_run, defer cls-a, and ignore uncounted cls-c.
+		for range 2 {
+			cur = cur.Add(5 * time.Minute)
+			setSeries([]monitoringTimeSeries{
+				healthySeries("p1", "us-central1", "c1", "cls-a", cur),
+				sustainedSeries("p1", "us-central1", "c1", "cls-b", cur, 2),
+				healthySeries("p1", "us-central1", "c1", "cls-c", cur),
+			})
+			w.poll(context.Background())
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("poll 2 (failed persist) cleared_dry_run = %v, want 0", got)
+		}
+
+		// Polls 3a & 3b (persist STILL fails): 2 consecutive healthy ticks clear
+		// cls-b AND cls-a opens a brand-new sustained episode. Failing polls MUST
+		// still emit 0 cleared_dry_run and 0 new detected_dry_run, while queuing
+		// cls-b alongside cls-a.
+		for range 2 {
+			cur = cur.Add(5 * time.Minute)
+			setSeries([]monitoringTimeSeries{
+				sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2),
+				healthySeries("p1", "us-central1", "c1", "cls-b", cur),
+			})
+			w.poll(context.Background())
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("poll 3 (failed persist) cleared_dry_run = %v, want 0", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 2 {
+			t.Fatalf("poll 3 (failed persist) detected_dry_run = %v, want still 2", got)
+		}
+
+		// Poll 4 (hold.All while persist STILL fails): must NOT flush pending clears.
+		savedHold := w.holdFile
+		w.holdFile = writeTempJSON(t, dir, "hold-all-defer.json", `{"all":true}`+"\n")
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("poll 4 (hold.All with failed persist) cleared_dry_run = %v, want 0", got)
+		}
+
+		// Restore persistence; Poll 5 (normal poll with cls-a's new sustained episode):
+		// flushes BOTH deferred clears (cls-a old + cls-b = 2, NOT uncounted cls-c)
+		// AND selects cls-a's brand-new episode (detected_dry_run -> 3).
+		w.holdFile = savedHold
+		restorePersist(t)
+		cur = cur.Add(5 * time.Minute)
+		setSeries([]monitoringTimeSeries{
+			sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2),
+		})
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 2 {
+			t.Fatalf("poll 5 (recovered persist) cleared_dry_run = %v, want 2 (cls-a old + cls-b; uncounted cls-c excluded)", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 3 {
+			t.Fatalf("poll 5 (recovered persist) detected_dry_run = %v, want 3 (new cls-a episode not confused with old)", got)
+		}
+
+		// Polls 6a & 6b (cls-a clears on failed persist, then Poll 7 recovers under hold.All):
+		// verify hold.All successful Persist() flushes the deferred clear too, and
+		// Poll 8 does not double-emit.
+		breakPersist(t)
+		for range 2 {
+			cur = cur.Add(5 * time.Minute)
+			setSeries([]monitoringTimeSeries{
+				healthySeries("p1", "us-central1", "c1", "cls-a", cur),
+			})
+			w.poll(context.Background())
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 2 {
+			t.Fatalf("poll 6 (failed persist on cls-a clear) cleared_dry_run = %v, want still 2", got)
+		}
+		restorePersist(t)
+		w.holdFile = writeTempJSON(t, dir, "hold-all-recover.json", `{"all":true}`+"\n")
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 3 {
+			t.Fatalf("poll 7 (hold.All with recovered persist) cleared_dry_run = %v, want 3", got)
+		}
+		w.holdFile = savedHold
+		cur = cur.Add(5 * time.Minute)
+		setSeries(nil)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 3 {
+			t.Fatalf("poll 8 cleared_dry_run = %v, want unchanged 3 (no double flush)", got)
+		}
+	})
+
+	// 8. Eviction during a failed Persist() never enters dryRunPendingClears and
+	// is pruned cleanly on recovery without incrementing cleared_dry_run.
+	t.Run("eviction-during-failed-persist-does-not-count-clear", func(t *testing.T) {
+		captureLog(t)
+		clusters := []targetCluster{{Name: "c1", ProjectID: "p1", Location: "us-central1"}}
+		cur := now
+		var phase atomic.Int32
+		w, _, dir := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			var series []monitoringTimeSeries
+			if phase.Load() == 0 {
+				series = []monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-old", cur, 2)}
+			} else {
+				series = []monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-new", cur, 2)}
+			}
+			_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{TimeSeries: series})
+		}), clusters, "")
+		w.now = func() time.Time { return cur }
+
+		stateDir := filepath.Join(dir, "state-evict")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		persistPath := filepath.Join(stateDir, cccEpisodesFilename)
+		w.persistPath = persistPath
+		w.detectorMu.Lock()
+		w.detector = newCCCDetector(cccDetectorConfig{
+			MaxEpisodes: 1,
+			PersistPath: persistPath,
+			Now:         w.clock,
+			IsBackedOff: w.isDryRunEpisodeCounted,
+		})
+		w.detectorMu.Unlock()
+
+		// Poll 1 (persist OK): cls-old detected.
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 1 {
+			t.Fatalf("poll 1 detected_dry_run = %v, want 1", got)
+		}
+
+		// Break persistence; Poll 2 evicts cls-old for cls-new while Persist() fails.
+		if err := os.RemoveAll(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stateDir, []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		phase.Store(1)
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("poll 2 cleared_dry_run = %v, want 0", got)
+		}
+
+		// Restore persistence; Poll 3 persists cls-new, prunes evicted cls-old,
+		// and MUST emit 0 cleared_dry_run.
+		if err := os.Remove(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("poll 3 cleared_dry_run after eviction-during-persist-fail = %v, want 0", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 2 {
+			t.Fatalf("poll 3 detected_dry_run = %v, want 2 (cls-old + cls-new)", got)
+		}
+		oldKey := cccEpisodeKey{Project: "p1", Location: "us-central1", Cluster: "c1", EntityName: "cls-old"}
+		w.dryRunMu.Lock()
+		_, stillCounted := w.dryRunCounted[oldKey]
+		pendingLen := len(w.dryRunPendingClears)
+		w.dryRunMu.Unlock()
+		if stillCounted || pendingLen != 0 {
+			t.Errorf("post-eviction state: stillCounted=%v pendingLen=%d, want false and 0", stillCounted, pendingLen)
+		}
+	})
+
+	// 9. When all clusters disappear after a clear's Persist() failed, pending
+	// clears stay queued while Persist() fails and flush once Persist() recovers.
+	t.Run("empty-clusters-flushes-pending-clear-only-after-persist-recovers", func(t *testing.T) {
+		captureLog(t)
+		var clustersMu sync.Mutex
+		clusters := []targetCluster{{Name: "c1", ProjectID: "p1", Location: "us-central1"}}
+		cur := now
+		var stuck atomic.Bool
+		stuck.Store(true)
+		w, _, dir := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			var series []monitoringTimeSeries
+			if stuck.Load() {
+				series = []monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-gone", cur, 2)}
+			} else {
+				series = []monitoringTimeSeries{healthySeries("p1", "us-central1", "c1", "cls-gone", cur)}
+			}
+			_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{TimeSeries: series})
+		}), nil, "")
+		w.clusters = func() []targetCluster {
+			clustersMu.Lock()
+			defer clustersMu.Unlock()
+			return append([]targetCluster(nil), clusters...)
+		}
+		w.now = func() time.Time { return cur }
+
+		stateDir := filepath.Join(dir, "state-empty")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		w.persistPath = filepath.Join(stateDir, cccEpisodesFilename)
+
+		// Poll 1: detect cls-gone (persist OK).
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 1 {
+			t.Fatalf("poll 1 detected_dry_run = %v, want 1", got)
+		}
+
+		// Break persistence; Poll 2 clears cls-gone (2 healthy ticks via healthySeries).
+		if err := os.RemoveAll(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stateDir, []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stuck.Store(false)
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("failed-persist clear emitted cleared_dry_run = %v, want 0", got)
+		}
+
+		// All clusters disappear from watch set while persist STILL fails ->
+		// must NOT flush cleared_dry_run yet (both normal empty-clusters and hold.All empty-clusters).
+		clustersMu.Lock()
+		clusters = nil
+		clustersMu.Unlock()
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("empty clusters while persist broken flushed cleared_dry_run = %v, want 0", got)
+		}
+		savedHold := w.holdFile
+		w.holdFile = writeTempJSON(t, dir, "hold-all-empty.json", `{"all":true}`+"\n")
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("hold.All + empty clusters while persist broken flushed cleared_dry_run = %v, want 0", got)
+		}
+
+		// Restore persistence; next poll (even with empty clusters) flushes cleared_dry_run = 1.
+		w.holdFile = savedHold
+		if err := os.Remove(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 1 {
+			t.Fatalf("empty clusters after persist recovery cleared_dry_run = %v, want 1", got)
+		}
+	})
+
+	// 10. If a counted episode clears during a failed Persist(), and a second
+	// episode on the same key opens and clears while Persist() is still failing
+	// (so the second episode was never counted as detected_dry_run), recovery
+	// MUST flush cleared_dry_run == 1 (never 2), preserving cleared <= detected.
+	t.Run("uncounted-reopen-and-clear-during-persist-fail-does-not-double-clear", func(t *testing.T) {
+		captureLog(t)
+		clusters := []targetCluster{{Name: "c1", ProjectID: "p1", Location: "us-central1"}}
+		cur := now
+		var stuck atomic.Bool
+		stuck.Store(true)
+		w, _, dir := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			var series []monitoringTimeSeries
+			if stuck.Load() {
+				series = []monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-flap", cur, 2)}
+			} else {
+				series = []monitoringTimeSeries{healthySeries("p1", "us-central1", "c1", "cls-flap", cur)}
+			}
+			_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{TimeSeries: series})
+		}), clusters, "")
+		w.now = func() time.Time { return cur }
+
+		stateDir := filepath.Join(dir, "state-flap")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		w.persistPath = filepath.Join(stateDir, cccEpisodesFilename)
+
+		// Poll 1 (persist OK): first episode counted (detected_dry_run = 1).
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 1 {
+			t.Fatalf("poll 1 detected_dry_run = %v, want 1", got)
+		}
+
+		// Break persistence; Polls 2a/2b clear first episode (deferred).
+		if err := os.RemoveAll(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stateDir, []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stuck.Store(false)
+		for range 2 {
+			cur = cur.Add(5 * time.Minute)
+			w.poll(context.Background())
+		}
+
+		// Poll 3 (persist STILL fails): second episode opens on the same key,
+		// uncounted because Persist() fails before detected_dry_run increments.
+		stuck.Store(true)
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 1 {
+			t.Fatalf("poll 3 detected_dry_run = %v, want still 1", got)
+		}
+
+		// Polls 4a/4b (persist STILL fails): second uncounted episode clears.
+		// Must NOT increment dryRunPendingClears a second time.
+		stuck.Store(false)
+		for range 2 {
+			cur = cur.Add(5 * time.Minute)
+			w.poll(context.Background())
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("poll 4 cleared_dry_run = %v, want 0 while persist broken", got)
+		}
+
+		// Restore persistence; Poll 5 flushes exactly 1 clear (the counted first episode).
+		if err := os.Remove(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cur = cur.Add(5 * time.Minute)
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 1 {
+			t.Fatalf("poll 5 cleared_dry_run = %v, want 1 (must not double-clear uncounted second episode)", got)
 		}
 	})
 }

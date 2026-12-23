@@ -239,8 +239,9 @@ type cccWatcher struct {
 	detectorMu sync.Mutex
 	detector   *cccDetector
 
-	dryRunMu      sync.Mutex
-	dryRunCounted map[cccEpisodeKey]time.Time
+	dryRunMu            sync.Mutex
+	dryRunCounted       map[cccEpisodeKey]time.Time
+	dryRunPendingClears map[cccEpisodeKey]int
 
 	// Overridable seams for unit tests.
 	brokerFn         func() (*clusterprofiles.Broker, error)
@@ -262,20 +263,21 @@ func newCCCWatcher(cfg cccWatcherConfig) *cccWatcher {
 		m = newMetrics()
 	}
 	return &cccWatcher{
-		clusters:         cfg.clusters,
-		alertExclude:     cfg.alertExclude,
-		m:                m,
-		configFile:       cfg.configFile,
-		holdFile:         cfg.holdFile,
-		persistPath:      cfg.persistPath,
-		dryRunCounted:    make(map[cccEpisodeKey]time.Time),
-		brokerFn:         clusterprofiles.BrokerFromEnv,
-		callTimeout:      cccWatchCallTimeout,
-		workers:          cccWatchMaxConcurrency,
-		batchSize:        maxCCCClustersPerBatch,
-		maxPages:         maxCCCPages,
-		maxResponseBytes: maxCCCResponseBytes,
-		loggedNoIdentity: make(map[string]bool),
+		clusters:            cfg.clusters,
+		alertExclude:        cfg.alertExclude,
+		m:                   m,
+		configFile:          cfg.configFile,
+		holdFile:            cfg.holdFile,
+		persistPath:         cfg.persistPath,
+		dryRunCounted:       make(map[cccEpisodeKey]time.Time),
+		dryRunPendingClears: make(map[cccEpisodeKey]int),
+		brokerFn:            clusterprofiles.BrokerFromEnv,
+		callTimeout:         cccWatchCallTimeout,
+		workers:             cccWatchMaxConcurrency,
+		batchSize:           maxCCCClustersPerBatch,
+		maxPages:            maxCCCPages,
+		maxResponseBytes:    maxCCCResponseBytes,
+		loggedNoIdentity:    make(map[string]bool),
 	}
 }
 
@@ -349,6 +351,59 @@ func (w *cccWatcher) isDryRunEpisodeCounted(key cccEpisodeKey, _ time.Time) bool
 	countedAt, seen := w.dryRunCounted[key]
 	w.dryRunMu.Unlock()
 	return seen && countedAt.Equal(ep.FirstUnhealthyAt)
+}
+
+// deferCountedClears moves any cleared key that was counted as detected_dry_run
+// in this watcher process out of dryRunCounted into dryRunPendingClears. Calling
+// this before returning on a Persist() error ensures the failed poll emits zero
+// alert metrics while preserving the pending cleared_dry_run count so
+// pruneDryRunCounted cannot drop it as stale and a new episode on the same key
+// is not confused with the old FirstUnhealthyAt. Bounded naturally by
+// maxCCCEpisodes because only keys already in dryRunCounted can enter and no
+// new detected_dry_run entries are recorded while Persist() fails.
+func (w *cccWatcher) deferCountedClears(cleared []cccEpisodeKey) {
+	if len(cleared) == 0 {
+		return
+	}
+	w.dryRunMu.Lock()
+	for _, key := range cleared {
+		if _, wasCounted := w.dryRunCounted[key]; wasCounted {
+			delete(w.dryRunCounted, key)
+			w.dryRunPendingClears[key]++
+		}
+	}
+	w.dryRunMu.Unlock()
+}
+
+func (w *cccWatcher) hasPendingClears() bool {
+	w.dryRunMu.Lock()
+	has := len(w.dryRunPendingClears) > 0
+	w.dryRunMu.Unlock()
+	return has
+}
+
+// flushPendingClears emits cleared_dry_run once per deferred close in
+// deterministic key order after episode state persistence succeeds.
+func (w *cccWatcher) flushPendingClears() {
+	w.dryRunMu.Lock()
+	if len(w.dryRunPendingClears) == 0 {
+		w.dryRunMu.Unlock()
+		return
+	}
+	pending := w.dryRunPendingClears
+	w.dryRunPendingClears = make(map[cccEpisodeKey]int)
+	w.dryRunMu.Unlock()
+
+	keys := make([]cccEpisodeKey, 0, len(pending))
+	for key := range pending {
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, compareCCCEpisodeKey)
+	for _, key := range keys {
+		if count := pending[key]; count > 0 {
+			w.m.cccAlerts.WithLabelValues(key.Cluster, key.Project, key.Location, cccAlertOutcomeClearedDryRun).Add(float64(count))
+		}
+	}
 }
 
 // pruneDryRunCounted removes evicted or replaced episodes from dryRunCounted
@@ -443,6 +498,11 @@ func (w *cccWatcher) poll(ctx context.Context) {
 		log.Printf("k8s-event-watcher: ccc watch: fail-closed on hold file %s: %v", w.holdFile, err)
 		if herr := w.evaluateHeldOnly(clusters); herr != nil {
 			log.Printf("k8s-event-watcher: ccc watch: held-tick persist failed: %v", herr)
+		} else {
+			w.flushPendingClears()
+			if d := w.getDetector(); d != nil {
+				w.pruneDryRunCounted(d)
+			}
 		}
 		return
 	}
@@ -450,6 +510,11 @@ func (w *cccWatcher) poll(ctx context.Context) {
 		if herr := w.evaluateHeldOnly(clusters); herr != nil {
 			w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()
 			log.Printf("k8s-event-watcher: ccc watch: held-tick persist failed: %v", herr)
+		} else {
+			w.flushPendingClears()
+			if d := w.getDetector(); d != nil {
+				w.pruneDryRunCounted(d)
+			}
 		}
 		return
 	}
@@ -595,27 +660,30 @@ func (w *cccWatcher) poll(ctx context.Context) {
 	}
 
 	if len(evalBatches) == 0 {
+		if w.hasPendingClears() {
+			if d := w.getDetector(); d != nil {
+				if _, err := d.Evaluate(nil); err != nil {
+					w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()
+					log.Printf("k8s-event-watcher: ccc watch: episode state persist failed (deferring pending clears): %v", err)
+					return
+				}
+				w.flushPendingClears()
+				w.pruneDryRunCounted(d)
+			}
+		}
 		return
 	}
 
 	detector := w.ensureDetector()
 	decision, err := detector.Evaluate(evalBatches)
 	if err != nil {
+		w.deferCountedClears(decision.Cleared)
 		w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()
 		log.Printf("k8s-event-watcher: ccc watch: episode state persist failed (skipping candidate emission): %v", err)
 		return
 	}
-	for _, key := range decision.Cleared {
-		w.dryRunMu.Lock()
-		_, wasCounted := w.dryRunCounted[key]
-		if wasCounted {
-			delete(w.dryRunCounted, key)
-		}
-		w.dryRunMu.Unlock()
-		if wasCounted {
-			w.m.cccAlerts.WithLabelValues(key.Cluster, key.Project, key.Location, cccAlertOutcomeClearedDryRun).Inc()
-		}
-	}
+	w.deferCountedClears(decision.Cleared)
+	w.flushPendingClears()
 	w.pruneDryRunCounted(detector)
 
 	// Count alert-excluded sustained series without passing them to cccDetector.
@@ -669,7 +737,15 @@ func (w *cccWatcher) evaluateHeldOnly(clusters []targetCluster) error {
 		held = append(held, ck)
 	}
 	if len(held) == 0 {
-		return nil
+		if !w.hasPendingClears() {
+			return nil
+		}
+		d := w.getDetector()
+		if d == nil {
+			return nil
+		}
+		_, err := d.Evaluate(nil)
+		return err
 	}
 	_, err := w.ensureDetector().Evaluate([]cccPollBatch{{Clusters: held, Status: cccReadHeld}})
 	return err
