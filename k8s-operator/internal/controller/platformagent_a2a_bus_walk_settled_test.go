@@ -21,14 +21,14 @@ import (
 // the condition says Stepping on every pass until every server runs it.
 func TestServersBehindTheRecordAreReportedSteppingNotCurrent(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.12.15", defaultA2ANATSImage, recJSON("2.12.15"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	for pass := 1; pass <= 2; pass++ {
 		g := rig.reconcile()
 		if g.version.reason != a2aBusVersionReasonStepping || !strings.Contains(g.version.message, "2.12.15") || g.requeue != a2aBusWalkPoll {
 			t.Fatalf("pass %d = %+v, record %s; want Stepping naming the servers on 2.12.15, looking again in %v", pass, g, rig.record(), a2aBusWalkPoll)
 		}
 	}
-	rig.rolled("2.14.10")
+	rig.rolled("2.14.11")
 	restartBusPod(t, rig, "test-agent-a2a-nats-0")
 	if g := rig.reconcile(); g.version.reason != a2aBusVersionReasonCurrent {
 		t.Fatalf("after the roll = %+v; want Current", g)
@@ -41,7 +41,7 @@ func TestServersBehindTheRecordAreReportedSteppingNotCurrent(t *testing.T) {
 // StatefulSet, so it never rolls).
 func TestTheWalkIsUnderWayWhileAServerIsBehindTheRecord(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	rig.reconcile()
 	setBusRollout(t, rig.cl, client.ObjectKeyFromObject(rig.sts()), 3)
 	agent := rig.agent()
@@ -52,7 +52,7 @@ func TestTheWalkIsUnderWayWhileAServerIsBehindTheRecord(t *testing.T) {
 	if _, kind, _ := rig.poller.r.busReshapeRefusal(context.Background(), agent, "n1"); kind != "walking" {
 		t.Fatalf("reshape refusal kind %q, want walking", kind)
 	}
-	rig.rolled("2.14.10")
+	rig.rolled("2.14.11")
 	restartBusPod(t, rig, "test-agent-a2a-nats-0")
 	rig.reconcile()
 	if rig.poller.r.a2aBusWalking(rig.agent()) {
@@ -63,7 +63,7 @@ func TestTheWalkIsUnderWayWhileAServerIsBehindTheRecord(t *testing.T) {
 // #8986: an operator that restarted (no memory of a read) counts the walk
 // as under way until its first read of the servers settles it.
 func TestAnOperatorRestartCountsTheWalkUnderWayUntilItReadsTheServers(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 	setBusRollout(t, rig.cl, client.ObjectKeyFromObject(rig.sts()), 3)
 	// A busReplicas change asked for and held for the first read.
 	agent := rig.agent()
@@ -107,12 +107,12 @@ func restartBusPod(t *testing.T, rig *walkRig, name string) {
 }
 
 // At the operator's version, a busReplicas change held for the first read
-// of the servers says so (not "from 2.14.10 to 2.14.10"), under a key of its
+// of the servers says so (not "from 2.14.11 to 2.14.11"), under a key of its
 // own, and a run already under way gets no such Event.
 func TestTheWaitForTheFirstReadIsNotedAsSuch(t *testing.T) {
 	t.Setenv(a2aNATSImageEnvVar, "")
 	m := newMigrationRig(t, busMigrationShrink, busMigrationPinning, 3, time.Now().Add(time.Hour))
-	m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.10")}
+	m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.11")}
 	recorder := record.NewFakeRecorder(16)
 	m.r.Recorder = recorder
 	m.r.noteBusMigrationWaitsForWalk(m.agent, 1, 3)
@@ -123,21 +123,21 @@ func TestTheWaitForTheFirstReadIsNotedAsSuch(t *testing.T) {
 	m.r.noteBusMigrationWaitsForWalk(m.agent, 1, 3)
 	select {
 	case e := <-recorder.Events:
-		if strings.Contains(e, "from 2.14.10 to 2.14.10") || !strings.Contains(e, "read") {
+		if strings.Contains(e, "from 2.14.11 to 2.14.11") || !strings.Contains(e, "read") {
 			t.Errorf("event %q, want one saying it waits for a read of the servers", e)
 		}
 	default:
 		t.Fatal("no Event for the change held for the first read")
 	}
-	if _, seen := m.r.busWalkMigrationNoted.Load(string(m.agent.UID) + "/2.14.10"); seen {
-		t.Error("the first-read note took the walk's own key for 2.14.10")
+	if _, seen := m.r.busWalkMigrationNoted.Load(string(m.agent.UID) + "/2.14.11"); seen {
+		t.Error("the first-read note took the walk's own key for 2.14.11")
 	}
 }
 
 // With nothing asked for that the walk holds, the read that settles it
 // doesn't requeue: the pass keeps the pace the rest of the reconcile sets.
 func TestTheFirstReadRequeuesOnlyWhenSomethingWaitsForIt(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 	setBusRollout(t, rig.cl, client.ObjectKeyFromObject(rig.sts()), 3)
 	if g := rig.reconcile(); g.requeue != 0 {
 		t.Fatalf("the settling read with nothing waiting = %+v; want no requeue", g)

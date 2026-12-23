@@ -241,7 +241,8 @@ delegation the wake asks for meets the gateway's checks as any turn's does.
 `{"name": "schedule/compliance-audit", "origin": "builtin", "stream": "compliance-audit"}`.
 `name` is `schedule/<name>` or a bare trigger source, `origin` is `builtin`, or `migrated`
 (#9880: a migrated schedule's run, `schedule/<name>` with no `stream` or `script` and no run
-claims; readers accept it, and the gateway doesn't submit it yet). A user's schedule runs at its
+claims; the gateway admits one only behind the migrated-run checks in
+[`scheduling-on-profiles.md`](scheduling-on-profiles.md) §3). A user's schedule runs at its
 creator's tier and carries no trigger. `stream` is
 the report stream the grant binds, absent when it binds none. A stream is only ever the
 schedule's own name: `schedule/<stream>`, nothing else. `script`, absent on a prompt run, names
@@ -947,7 +948,7 @@ Every request the gateway handles for a task uses a round, minted or refused, ex
 has used its rounds (`roundsMax`, one by default) is refused with the next round, which is `2` today: the
 earlier request's children, if it minted any, are still the task's to wait for, and a waiting parent keeps
 waiting on them. The gateway mints nothing for that request, records nothing, and posts nothing to the room.
-With rounds left (`roundsMax` above one, which this gateway doesn't take yet), a task's next request waits
+With rounds left (`roundsMax` above one, which only a script run's parent takes), a task's next request waits
 for its current round to settle: every child ended and no child still running (a batch child that asked is
 cancelled, and counts until that lands), every end sent to the task, and for a single child, the task
 holding the conversation again. A request before that is refused as busy (`delegation.busy`, #7547): a refusal
@@ -973,7 +974,7 @@ stop record for a profile task, and nothing a canceled task writes afterwards re
 (`spec-chatops-gateway.md`, "Stop").
 
 **Delegate targets.** A turn the gateway submits to a conversation's own session pod carries
-`{"delegateTargets": {"targets": [{"name", "description"?, "parameters"?, "scripts"?, "scriptsOnly"?}, …], "truncated"?, "widthMax"?, "roundsMax"?, "scriptChildren"?}}`: the
+`{"delegateTargets": {"targets": [{"name", "description"?, "parameters"?, "scripts"?, "scriptsOnly"?}, …], "truncated"?, "widthMax"?, "roundsMax"?, "scriptChildren"?, "leftOut"?}}`: the
 agents that turn's requester may delegate to, `platform` first and then each AgentProfile whose card
 admits them, by the same checks a delegation meets (the target's list and the A2A door's own-list
 rule, for the requester and everyone else whose text reached the session, and the card's tiers). A
@@ -1013,11 +1014,13 @@ unchanged, and a worker that predates the part ignores it.
   more once the release before it reads more; each entry's text has the single shape's 16 KiB cap.
   The `scopeClusters` page's reader still stops at 16 (`lib.ScopeClustersPageMax`), so a release
   that offers more widens that reader first.
-- `roundsMax` is how many `delegate` requests a profile task may make, the gateway's
-  `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
+- `roundsMax` is how many `delegate` requests a profile task may make: a script run's recorded rounds,
+  and for every other profile task the gateway's `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
   absent means one. A gateway offers at most 16 (`lib.DelegateRoundsCeiling`), and a reader takes up
   to 64 (`lib.DelegateRoundsReadCeiling`). The gateway holds the setting to
-  one until a later change lifts it (the worker already takes later rounds), so no list carries it yet.
+  one until a later change lifts it (the worker already takes later rounds), so only a script run's
+  list carries it: the rounds its scope sweep needs at the script width, recorded when the run is
+  published ("Scope clusters sweep", below).
 - `scriptChildren` says the gateway takes a script child from this task (#8282). Only a script
   run's list carries it, set true. There each target lists `scripts`, the names from its card's
   `scripts` that a script child to it passes the delegation's checks with, so a profile whose
@@ -1027,6 +1030,8 @@ unchanged, and a worker that predates the part ignores it.
   `scriptChildren`. Each script is a lower-case DNS label, at most 16 a target, none twice, and a
   `scriptsOnly` target lists at least one. A client names a script only for a target listed with
   it; the list grants nothing, and the gateway checks the script child when it arrives.
+- `leftOut` counts the clusters a script run won't reach this run, with up to 32 named; see
+  "Scope clusters sweep" below.
 - A reader that finds a part breaking these bounds ignores it (`lib.DelegateTargetsOf`), as though
   the turn carried none.
 
@@ -1078,7 +1083,7 @@ when the task ends, however it ends. A warm or restarted worker removes a file l
 it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
 isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
 audit-report routes, or on the version-control read verbs when it claims `repo_read` or is a
-report credential (the `unattended` tier with a `builtin` trigger), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
+report credential (a `builtin` trigger and no `repo_read`; the broker checks that its tier is in unattended mode), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
@@ -1131,7 +1136,9 @@ list. At runtime, the session pod invokes a declared tool with a core-NATS reque
 `tools.session.ask.{pod}` carrying `lib.SessionToolRequest` (`{"taskId", "tool", "args"?}`, capped
 at 32 KiB, `args` a JSON object when set) and receives `lib.SessionToolResponse`
 (`{"result"?}` or `{"error"?}`, never both, capped at 96 KiB with `error` at most 512 bytes) on
-`tools.session.reply.{pod}.{id}`.
+`tools.session.reply.{pod}.{id}`. Use `tools.session.*` for gateway-owned in-process tools that
+authorize against gateway session state without adding an MCP server process or JSON-RPC layer;
+use MCP only when integrating an external MCP server.
 
 **Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
 gate: a card that says it delegates, no `via`, a route set) carries
@@ -1154,7 +1161,8 @@ can't be read, gets an empty page with a known `count` of 0.
 - The page is the first `min(width, 16)` accepted clusters in (project, location,
   cluster) order, where width is the parent's `widthMax` (16 for a script run's parent), so it is one batch of targets. `count` is every accepted cluster with a published
   listing, and `truncated` is `count` past the page.
-- `cursor` is reserved for a later paging contract and is always empty; a reader ignores it.
+- `cursor` is reserved and is always empty; a reader ignores it. A script run that sweeps more than
+  one page gets the clusters in a separate part instead (below, "Scope clusters sweep").
 - `unknown` is set when there is no cluster listing to count from: no document, one that isn't
   `ok`, or one with no listing the gateway can use. The listing is read only from the cluster
   listings' own ConfigMap (`A2A_SCOPE_CLUSTERS_CONFIGMAP`, #9662), when the document's `clustersRef`
@@ -1192,6 +1200,24 @@ can't be read, gets an empty page with a known `count` of 0.
   checked when a task is delegated. A reader that finds a part breaking these bounds ignores it
   (`lib.ScopeClustersOf`), and a worker that predates the part ignores it too: it reads text parts
   and its own data keys only.
+
+**Scope clusters sweep.** A script run's parent, the one parent the gateway lets take more than one
+delegation round (enough rounds of the script width to cover its scope, under
+`A2A_SCRIPT_DELEGATION_ROUNDS_MAX`), carries the clusters it sweeps beside its page:
+`{"scopeClustersSweep": {"count", "offset", "clusters": [{"project", "location", "cluster"}, …], "truncated", "notListed", "unknown"?}}`.
+`clusters` is a window of at most 1,024 of the clusters its scope accepts, by the page's own checks
+and in the page's order, starting at `offset` and wrapping, so the page is its first entries when
+`offset` is 0. `count` is every accepted cluster (a lower bound when `unknown`), and `notListed` is
+how many the window leaves out (at least `count` less the window when `unknown`), with `truncated`
+set whenever any is left out, so a reader reports them rather than dropping them. The part is
+capped at 256 KiB, which fits a full window of the longest cluster targets the wire admits
+(231 bytes each), so the window keeps a constant width as it moves from run to run. The
+`delegateTargets` part's `leftOut` counts the clusters a run won't reach (`{"count", "clusters"?}`,
+at most 32 named), and is always present when the sweep's count is unknown, its count then a lower
+bound that may be 0. A reader that predates either skips the part and ignores the field, and its run
+sweeps the page in one round. A worker older than the sweep part sees only the page, so its script
+sweeps at most the page and `leftOut` (counted against the window) understates what it leaves out;
+that is harmless while its rounds times the width cover the page.
 
 **Scope cluster set.** Beside the `scopeClusters` page, and only where the page goes (the same
 parents, from the same build), the gateway attaches

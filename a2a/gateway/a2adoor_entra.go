@@ -104,6 +104,9 @@ const (
 	// a2aEntraMinExponent is the least RSA public exponent a published key
 	// may carry; a smaller one is not a key, and crypto/rsa refuses it.
 	a2aEntraMinExponent = 3
+	// a2aEntraMinRSABits is the least RSA modulus length a published key
+	// may carry, matching minRSABits in a2a/lib/identitytoken/identitytoken.go.
+	a2aEntraMinRSABits = 2048
 
 	// a2aEntraClockSkew is the tolerance on exp and nbf: a token is live
 	// from nbf minus this to exp plus this. Microsoft's own token
@@ -514,7 +517,11 @@ func entraRSAKey(n, e string) (*rsa.PublicKey, error) {
 	if !ex.IsInt64() || ex.Int64() > int64(^uint32(0)) || ex.Int64() < a2aEntraMinExponent {
 		return nil, errors.New("exponent out of range")
 	}
-	return &rsa.PublicKey{N: new(big.Int).SetBytes(modulus), E: int(ex.Int64())}, nil
+	pub := &rsa.PublicKey{N: new(big.Int).SetBytes(modulus), E: int(ex.Int64())}
+	if pub.N.BitLen() < a2aEntraMinRSABits {
+		return nil, errors.New("modulus too short")
+	}
+	return pub, nil
 }
 
 // a2aEntraCaller is the door's caller for a verified object id.

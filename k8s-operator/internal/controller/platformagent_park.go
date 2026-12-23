@@ -47,8 +47,10 @@ import (
 // parked one is the active agent and its normal pass renders it again.
 
 const (
-	// reasonAnotherPlatformAgent is Ready's reason on a parked agent.
-	reasonAnotherPlatformAgent = "AnotherPlatformAgentInNamespace"
+	// reasonAnotherPlatformAgent is Ready's reason on a parked agent, one of
+	// agentv1alpha1.PlatformAgentParkedReasons(), which the MCP bridge's copy
+	// is checked against.
+	reasonAnotherPlatformAgent = agentv1alpha1.PlatformAgentParkedInNamespace
 	// parkRequeue is how often a parked agent looks again. A PlatformAgent
 	// deletion also enqueues every agent in its namespace
 	// (enqueueAgentsInNamespace), so promotion doesn't wait for it.

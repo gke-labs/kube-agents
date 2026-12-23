@@ -57,7 +57,7 @@ through several versions keeps the same record. Removing the annotation clears t
 minor line at a time, since upstream supports upgrading a cluster that way and an install can
 take several operator releases at once. The hops are listed in `A2A_NATS_HOP_IMAGES` (the chart
 renders it from `a2aBus.hopImages`, with the registry prefix), or in the operator's compiled
-copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.10. From the version in the
+copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.11. From the version in the
 record (or the StatefulSet's, with no record), the operator renders each listed hop above it
 and below its pin in turn, then the pin itself; a hop at the pin's version is skipped. Each hop
 is a rolling restart, recorded before it starts as the guard records any newer version. The

@@ -94,6 +94,7 @@ func parseA2ABusServerVersion(s string) (a2aBusServerVersion, bool) {
 var a2aBusEarlierPinDigests = map[string]string{
 	"sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927": "2.10.29", // nats:2.10.29-alpine
 	"sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00": "2.11.17", // nats:2.11.17-alpine
+	"sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e": "2.14.10", // nats:2.14.10-alpine
 }
 
 // a2aBusKnownDigestVersion is the version of a pinned image's digest: the
