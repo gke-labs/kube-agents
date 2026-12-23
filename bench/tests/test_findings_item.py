@@ -50,6 +50,8 @@ from devops_bench.verification.spec import parse_node
 from kube_agents_bench import findings, onboarding, pushed_report, verifiers
 from kube_agents_bench.verifiers import FindingsItemStateVerifier
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 REPO = Path(__file__).resolve().parents[2]
 STACK = REPO / "bench" / "tf" / "prebuilt" / "findings-item"
 ROWS = STACK / "findings.json"
@@ -188,7 +190,7 @@ def queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[_Qu
     """A served queue, its base URL, and the read command pointed at it and run locally."""
     served = _Queue(tmp_path / "session_kv.db")
     server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(served))
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
     monkeypatch.setenv("SESSION_KV_API_KEY", API_KEY)

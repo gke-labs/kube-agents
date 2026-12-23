@@ -31,6 +31,8 @@ from pathlib import Path
 
 from credential_proxy import AgentAPIProxyHandler
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 # The issue's fleet size: enough that a per-profile handle is unmistakable
 # against the request's own sockets, and well under a default 1024 soft limit.
 PROFILE_COUNT = 500
@@ -100,7 +102,7 @@ class AgentAPIProxyFdBoundTest(unittest.TestCase):
         AgentAPIProxyHandler.workspace_root = self.workspace_dir.name
         self.proxy = ThreadingHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler)
         for server in (self.upstream, self.proxy):
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def tearDown(self):
         self.release_second_chunk.set()

@@ -5,7 +5,9 @@ sidebar:
   order: 14
 ---
 
-A `ScheduleRunners` object names the A2A gateway that may write a person's AgentSchedules for them in its namespace. The operator writes one in each namespace that holds a PlatformAgent, named `kube-agents-schedule-runners`, and keeps it current as agents and their gateways come and go. It names the A2A gateway ServiceAccount, `<agent>-a2a-gateway`, of the namespace's active PlatformAgent alone: the oldest, the one the operator runs when a namespace holds more than one. It names it only while that gateway's Deployment and ServiceAccount are the agent's own, and none while the agent is being deleted. It never names the main agent pod's account, where the model runs. With no gateway to name, the list names no one:
+A `ScheduleRunners` object names the A2A gateway that may write a person's AgentSchedules for them in its namespace. The operator writes one in each namespace that holds a PlatformAgent, named `kube-agents-schedule-runners`, and keeps it current as agents and their gateways come and go. It names the A2A gateway ServiceAccount, `<agent>-a2a-gateway`, of the cluster's active PlatformAgent alone, and only in that agent's namespace: the oldest, the one the operator runs when the cluster holds more than one.
+
+A namespace whose agent is parked names no one. It names it only while that gateway's Deployment and ServiceAccount are the agent's own, and none while the agent is being deleted. It never names the main agent pod's account, where the model runs. With no gateway to name, the list names no one:
 
 ```yaml
 apiVersion: kubeagents.x-k8s.io/v1alpha1

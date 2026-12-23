@@ -25,6 +25,8 @@ import (
 // fleetAuditReferenceEdits applied.
 var fleetAuditVendored = map[string]string{
 	"references/findings-document.md": "../../../../agents/platform/skills/fleet-audit/references/findings-document.md",
+	// The onboarding stream's SOP (#5623): the parent's merge, ranking and document steps.
+	"references/onboarding-audit.md": "../../../../agents/platform/governance/onboarding_audit_sop.md",
 }
 
 // fleetAuditReferenceEdits is every way a vendored reference may differ from
