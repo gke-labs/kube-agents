@@ -101,8 +101,16 @@ func ownedGCECanarySchedule(t *testing.T, agent *agentv1alpha1.PlatformAgent) *a
 func TestTheGCECanaryIsTheGatedProjectRow(t *testing.T) {
 	agent := saRoleWatchTestAgent()
 	for _, row := range builtinSchedules(agent) {
-		if row.Spec.ProfileRef.Name == fleetAuditProjectProfileName && !row.PinGate {
+		if row.Spec.ProfileRef.Name != fleetAuditProjectProfileName {
+			continue
+		}
+		if !row.PinGate {
 			t.Errorf("%s runs the fleet-audit-project profile without the pin gate", row.Name)
+		}
+		// Every row on the profile runs for a project, so each has the project
+		// requirement: the profile's pins alone don't check the row's parameter.
+		if _, ok := pinRowRequirements[row.Name]; !ok {
+			t.Errorf("%s runs the fleet-audit-project profile with no pinRowRequirements entry", row.Name)
 		}
 	}
 	if _, ok := profilePinChecks[fleetAuditProjectProfileName]; !ok {
@@ -189,6 +197,8 @@ func TestTheGCECanaryIsWithheldWithoutAUsablePinEntry(t *testing.T) {
 		{name: "document unset"},
 		{name: "no entry", doc: `{"helpers":` + testHelpersPins(true) + `}`, want: "no pins configured for profile fleet-audit-project"},
 		{name: "no persona", doc: `{"fleet-audit-project":{"admissionPolicy":true,"profileShips":true,"images":{"harness":"` + fapTestWorkerRepo + `"}}}`, want: "malformed"},
+		{name: "no admissionPolicy", doc: `{"fleet-audit-project":{"profileShips":true,"images":{"harness":"` + fapTestWorkerRepo + `","persona":"` + fapTestPersonaRepo + `"}}}`, want: "malformed"},
+		{name: "no profileShips", doc: `{"fleet-audit-project":{"admissionPolicy":true,"images":{"harness":"` + fapTestWorkerRepo + `","persona":"` + fapTestPersonaRepo + `"}}}`, want: "malformed"},
 		{name: "not an object", doc: `{"fleet-audit-project":"` + fapTestWorkerRepo + `"}`, want: "malformed"},
 		{name: "no policy", doc: `{"fleet-audit-project":` + testFleetAuditProjectPins(false, true) + `}`, want: "no-admission-policy"},
 		{name: "profile not shipped", doc: `{"fleet-audit-project":` + testFleetAuditProjectPins(true, false) + `}`, want: "profile-not-shipped"},

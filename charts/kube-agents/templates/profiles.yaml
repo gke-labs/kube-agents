@@ -285,9 +285,9 @@ resources:
 {{- if include "kube-agents.fleetAuditProjectProfileShips" . }}
 {{- /* The profile ships only where its admission policy does
 (fleet-audit-project-admission-policy.yaml): a task for it gets a project
-credential, so it is never rendered unpinned. The same gate as #9907's
-helpersScriptPinShips. */}}
-{{- if not (and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version)) }}
+credential, so it is never rendered unpinned. The policy's own guard,
+kube-agents.fleetAuditProjectPolicyShips. */}}
+{{- if not (include "kube-agents.fleetAuditProjectPolicyShips" .) }}
 {{- fail "profiles.fleetAuditProject.enabled needs admissionPolicy.enabled and Kubernetes 1.30 or later: its admission policy pins the profile a project credential is minted for, and it isn't rendered unpinned" }}
 {{- end }}
 {{- /* values.yaml's profiles.fleetAuditProject block, under what the install
