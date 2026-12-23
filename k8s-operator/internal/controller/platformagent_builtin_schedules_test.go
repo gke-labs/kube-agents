@@ -838,21 +838,23 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 	// (lifecycle.activeDeadlineSeconds), since a schedule's isn't applied to its runs.
 	deadline := func(string) int64 { return 3600 }
 	rows := builtinSchedules(builtinTestAgent())
-	// The fleet-audit canaries, and the helpers profile's canaries: feedback-prompt,
+	// The fleet-audit canaries, the helpers profile's canaries: feedback-prompt,
 	// memory-dream and sa-role-watch (TestFeedbackPromptCanaryRow, TestMemoryDreamCanaryRow
-	// and TestSARoleWatchCanaryRow hold their shapes).
-	helpers := []string{feedbackPromptCanaryName, memoryDreamCanaryName, saRoleWatchCanaryName}
-	if len(rows) != len(want)+len(helpers) || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) ||
+	// and TestSARoleWatchCanaryRow hold their shapes), and the run-now-only onboarding
+	// canary (TestTheShippedOnboardingRowIsARunNowOnlyCanary holds its).
+	others := []string{feedbackPromptCanaryName, memoryDreamCanaryName, saRoleWatchCanaryName, onboardingCanaryName}
+	if len(rows) != len(want)+len(others) || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) ||
 		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == memoryDreamCanaryName }) ||
-		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == saRoleWatchCanaryName }) {
-		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), helpers)
+		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == saRoleWatchCanaryName }) ||
+		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == onboardingCanaryName }) {
+		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), others)
 	}
 	for _, row := range rows {
 		// Only sa-role-watch runs a script the broker grants reads to.
 		if row.SARoleWatchGate != (row.Name == saRoleWatchCanaryName) {
 			t.Errorf("%s pinned %v", row.Name, row.SARoleWatchGate)
 		}
-		if slices.Contains(helpers, row.Name) {
+		if slices.Contains(others, row.Name) {
 			continue
 		}
 		schedule, ok := want[row.Name]
@@ -1430,6 +1432,11 @@ func TestEveryFleetAuditCanaryGivesEachClusterTasksText(t *testing.T) {
 			continue
 		}
 		seen++
+		// The onboarding canary's prompt takes the record route with #10424 (its children's
+		// CLUSTER_INVENTORY_RECORD steps); until then it is a shadow run that stores no report.
+		if row.Name == onboardingCanaryName {
+			continue
+		}
 		if !strings.Contains(row.Spec.Prompt, "cluster task's text: ") {
 			t.Errorf("%s's prompt doesn't say what each cluster task's text is, so the persona would add its own record steps", row.Name)
 		}
