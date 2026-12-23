@@ -1,23 +1,24 @@
 name: Go Tests on the self-hosted pool
 
-# Copies of three jobs on the self-hosted runner pool: `test` in
-# k8s-operator-test.yml, in a2a-test.yml and in k8sapiproxy-test.yml, each with
-# the steps of its hosted job. They put the load of these jobs on the pool and
-# find what fails or skips only there, before a job behind a required check
-# moves (.agents/rules/github_actions.md, "What may run on the self-hosted
-# runner pool"). Not required checks: the three hosted workflows still decide,
-# and a red here holds no merge.
+# Copies of two jobs on the self-hosted runner pool: `test` in
+# k8s-operator-test.yml and in a2a-test.yml, each with the steps of its hosted
+# job. They put the load of these jobs on the pool and find what fails or
+# skips only there, before a job behind a required check moves
+# (.agents/rules/github_actions.md, "What may run on the self-hosted runner
+# pool"). Not required checks: the two hosted workflows still decide, and a
+# red here holds no merge. The k8s-api-proxy job had a copy here until it
+# moved to the pool.
 #
 # Each copy keeps its hosted job's change filter, and adds this file to it so
 # that a change to a copy runs the copy. Every pull request to main starts the
-# three jobs; a job whose filter matches nothing ends after the filter step.
+# two jobs; a job whose filter matches nothing ends after the filter step.
 #
 # A pool job writes no cache that a required check restores. `setup-go` saves
 # its cache after a job on any event, so each copy sets `cache: false` on it;
 # that is the one input a copy changes. The `actions/cache/restore` steps only
 # read, and the `actions/cache/save` steps run on a push to main, which this
-# workflow does not have. The operator and k8s-api-proxy copies therefore
-# build with no Go cache, and their time is an upper bound for a moved job.
+# workflow does not have. The operator copy therefore builds with no Go
+# cache, and its time is an upper bound for a moved job.
 #
 # Pull requests to main only: that is where the load is. Release branches,
 # the merge queue and pushes to main do not run it, and it has no manual
@@ -387,53 +388,3 @@ jobs:
         with:
           path: k8s-operator/bin/k8s
           key: envtest-${{ runner.os }}-${{ steps.envtest.outputs.k8s-version }}
-
-  k8sapiproxy-pool:
-    name: k8s-api-proxy tests on the pool (not required)
-    runs-on: kube-agents-ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: k8s-api-proxy
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Detect changes
-        id: filter
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        with:
-          token: ""
-          filters: |
-            k8sapiproxy:
-              - "k8s-api-proxy/**"
-              - "k8s-operator/go.mod"
-              - "k8s-operator/go.sum"
-              - ".github/workflows/k8sapiproxy-test.yml"
-              - ".github/workflows/go-tests-pool.yml"
-
-      - name: Set up Go
-        if: steps.filter.outputs.k8sapiproxy == 'true'
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: "k8s-api-proxy/go.mod"
-          cache: false
-
-      - name: Check formatting
-        if: steps.filter.outputs.k8sapiproxy == 'true'
-        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-
-      - name: Vet
-        if: steps.filter.outputs.k8sapiproxy == 'true'
-        run: go vet ./...
-
-      - name: Run gosec
-        if: steps.filter.outputs.k8sapiproxy == 'true'
-        run: |
-          go -C ../k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
-          "$RUNNER_TEMP/gosec" ./...
-
-      - name: Test
-        if: steps.filter.outputs.k8sapiproxy == 'true'
-        run: go test -race -count=1 ./...

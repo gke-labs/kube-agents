@@ -6,8 +6,8 @@ toolchain go1.27.5
 
 require (
 	github.com/bwmarrin/discordgo v0.29.0
-	github.com/go-steer/core-agent/v3 v3.3.0
-	github.com/go-steer/core-models v0.17.2
+	github.com/go-steer/core-agent/v3 v3.3.1
+	github.com/go-steer/core-models v0.17.3
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/modelcontextprotocol/go-sdk v1.9.1
@@ -72,7 +72,7 @@ require (
 	github.com/go-openapi/swag/stringutils v0.30.0 // indirect
 	github.com/go-openapi/swag/typeutils v0.30.1 // indirect
 	github.com/go-openapi/swag/yamlutils v0.30.1 // indirect
-	github.com/go-steer/core-models/adkv2 v0.17.2 // indirect
+	github.com/go-steer/core-models/adkv2 v0.17.3 // indirect
 	github.com/google/gnostic-models v0.7.3 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/go-tpm v0.9.8 // indirect

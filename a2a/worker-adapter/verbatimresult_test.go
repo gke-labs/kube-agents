@@ -168,6 +168,11 @@ func TestAnAllowlistedRunWithNoWholeRecordReturnsNone(t *testing.T) {
 		"two record lines":  bashResult(t, "c1", 0, testRecord+"\n"+testRecord+"\n"),
 		"an open last line": bashResult(t, "c1", 0, "reading\n"+testRecord),
 		"a cut output":      bashResult(t, "c1", 0, testRecord[:20]+"\n... [truncated by core-agent: original size 99999 bytes; ask with a narrower scope or read in chunks]"),
+		// core-agent v3.3.1's bash keeps a cut output's tail behind a first
+		// marker line (pkg/tools.truncateTail, unexported, so its format is
+		// copied here exactly). One whole record line survives the cut, and
+		// it still isn't the collector's whole output.
+		"a tail-cut output": bashResult(t, "c1", 0, "... [truncated by core-agent: dropped 131072 of 196608 bytes, 2000 lines; showing tail; narrow the command or redirect to a file]\nreading\n"+testRecord+"\n"),
 		"a failed call":     {Kind: EventToolResult, Tool: "bash", CallID: "c1", Failed: true},
 		"no exit code":      {Kind: EventToolResult, Tool: "bash", CallID: "c1", ToolResult: json.RawMessage(`{"stdout":"` + testDriftPrefix + `{}"}`)},
 		"timed out":         {Kind: EventToolResult, Tool: "bash", CallID: "c1", ToolResult: json.RawMessage(`{"exit_code":0,"timed_out":true,"stdout":"` + testDriftPrefix + `{}"}`)},
@@ -179,6 +184,19 @@ func TestAnAllowlistedRunWithNoWholeRecordReturnsNone(t *testing.T) {
 		if !strings.HasPrefix(got, verbatimNone) || strings.Contains(got, testDriftPrefix) {
 			t.Errorf("%s: compose = %q, want the no-record note and no record line", name, got)
 		}
+	}
+}
+
+// A whole record whose JSON quotes core-agent's marker text (a collector's
+// error excerpt, say) is not a cut output: the marker counts only as a line of
+// its own, at the start of stdout or after a newline.
+func TestARecordQuotingTheMarkerIsStillTheRecord(t *testing.T) {
+	record := testDriftPrefix + `{"error":"listing said: ... [truncated by core-agent: dropped 9 of 99 bytes]","digest":"0123"}`
+	c := newVerbatimCapture(testVerbatim())
+	c.started(bashCall(t, "c1", driftCmd))
+	c.ended(bashResult(t, "c1", 0, record+"\n"))
+	if got := c.compose("ok"); !strings.HasPrefix(got, record+"\n") {
+		t.Errorf("compose = %q, want the record that quotes the marker", got)
 	}
 }
 
@@ -712,6 +730,62 @@ func TestRecordShapedReadsTheWordNotItsStem(t *testing.T) {
 	} {
 		if got := recordShaped(c.line, p); got != c.want {
 			t.Errorf("recordShaped(%q) = %v, want %v", c.line, got, c.want)
+		}
+	}
+}
+
+// The security-patch canary's cluster record (#10244): patch_readiness.py's
+// --cluster-record, on the shipped allowlist with an exact argument form.
+const (
+	testPatchScript = lib.ScriptRoot + "fleet-audit/patch_readiness.py"
+	testPatchPrefix = "FLEET_PATCH_RECORD "
+	// patchRecordCmd is the canary child's command with its placeholders
+	// filled. The operator's
+	// TestThePatchChildsCommandIsTheOneTheWorkerReturnsVerbatim holds the
+	// prompt to the shipped allowlist itself, not to this copy.
+	patchRecordCmd = "python3 " + testPatchScript + " --cluster-record --project p1 --location us-central1 --cluster c1 --scope-projects p1 --config-connector"
+)
+
+// The shipped allowlist qualifies the patch child's command only in its exact
+// form: an extra token, a quote or variable, or a chained command all fail.
+func TestTheShippedAllowlistQualifiesOnlyTheExactPatchRecord(t *testing.T) {
+	v := shippedVerbatim(t)
+	for name, cmd := range map[string]string{
+		"the patch record":        patchRecordCmd,
+		"a domain-scoped project": strings.ReplaceAll(patchRecordCmd, " p1 ", " example.com:p1 "),
+		"a zonal cluster":         strings.Replace(patchRecordCmd, "us-central1", "us-central1-a", 1),
+	} {
+		got := v.match(cmd)
+		if got == nil {
+			t.Errorf("%s: %q does not qualify, want it to", name, cmd)
+			continue
+		}
+		if got.Prefix != testPatchPrefix {
+			t.Errorf("%s qualifies under %q, want %q", name, got.Prefix, testPatchPrefix)
+		}
+	}
+	for name, cmd := range map[string]string{
+		"an appended argument":       patchRecordCmd + " --verbose",
+		"an argument before the end": strings.Replace(patchRecordCmd, " --config-connector", " --verbose --config-connector", 1),
+		"no --config-connector":      strings.TrimSuffix(patchRecordCmd, " --config-connector"),
+		"the merge":                  "python3 " + testPatchScript + " --scope-projects p1 --merge-records p1/us-central1/c1=/tmp/r --cluster-record",
+		"a quoted project":           strings.Replace(patchRecordCmd, "--project p1", "--project 'p1'", 1),
+		"a variable project":         strings.Replace(patchRecordCmd, "--project p1", "--project $P", 1),
+		"a ; chain":                  patchRecordCmd + "; echo " + testPatchPrefix + "{}",
+		"an && chain":                patchRecordCmd + " && echo " + testPatchPrefix + "{}",
+		"a chain before it":          "echo hi && " + patchRecordCmd,
+		"a second line":              patchRecordCmd + "\necho " + testPatchPrefix + "{}",
+		"another script path":        strings.Replace(patchRecordCmd, testPatchScript, "/tmp/patch_readiness.py", 1),
+		"a cluster with a slash":     strings.Replace(patchRecordCmd, "--cluster c1", "--cluster c1/x", 1),
+		"a project with a slash":     strings.Replace(patchRecordCmd, "--project p1", "--project p1/x", 1),
+		"a project with an =":        strings.Replace(patchRecordCmd, "--project p1", "--project a=b", 1),
+		"an option as the project":   strings.Replace(patchRecordCmd, "--project p1", "--project --help", 1),
+		"an option as the cluster":   strings.Replace(patchRecordCmd, "--cluster c1", "--cluster -h", 1),
+		"an option as the location":  strings.Replace(patchRecordCmd, "--location us-central1", "--location --scope-unread", 1),
+		"the model's echo":           "echo " + testPatchPrefix + `{"digest":"0"}`,
+	} {
+		if got := v.match(cmd); got != nil {
+			t.Errorf("%s: %q qualifies under %+v, want it not to", name, cmd, *got)
 		}
 	}
 }

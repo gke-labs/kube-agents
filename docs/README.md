@@ -232,8 +232,9 @@ CI enforcement: `make docs-check` runs the same checks as
   `docs/upgrade-pending/` are read as table cells and must be clean. The rule
   is `.agents/rules/documentation.md`, "Write it straight".
 - `docs-check-context-budget` — `scripts/check_context_budget.py`; `AGENTS.md`
-  plus `CLAUDE.md` are loaded into every agent session before the first prompt,
-  and their combined size must stay inside the `BUDGET` that file sets.
+  plus `CLAUDE.md` are loaded into every agent session before the first prompt
+  and must stay inside `BUDGET`, and every rule file under `.agents/rules/*.md`
+  must stay inside `RULE_FILE_BYTE_CAP` (Antigravity's per-file truncation cap).
 - `docs-check-pr-template` — `scripts/check_pr_template.py`; no section of
   `.github/PULL_REQUEST_TEMPLATE.md` may tell the author to delete it, a section
   that opens with a condition names the one-line answer the rest write
