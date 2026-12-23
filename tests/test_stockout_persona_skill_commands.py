@@ -808,6 +808,7 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_quoted_env_assign": 'Run `FOO="a b" kubectl delete pod foo`.',
             "inline_subshell_paren": 'Run `(kubectl delete pod foo)`.',
             "inline_single_amp": 'Run `true & kubectl delete pod foo`.',
+            "inline_tight_amp": 'Run `true&kubectl delete pod foo`.',
             "inline_dollar_prompt": 'Run `$ kubectl delete pod foo`.',
             "yaml_quoted_env_assign": '```yaml\nFOO="a b" kubectl delete pod foo\n```',
             "yaml_sudo_flag_value": '```yaml\nrun: sudo -u root kubectl delete pod foo\n```',
@@ -817,7 +818,7 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "html_div_helm": '<div>helm upgrade foo bar</div>',
             "cas_clustered_An": "```bash\nkubectl get configmap -An kube-system -o jsonpath='{.data}'\n```",
             "cas_limit_50": '```bash\nkubectl get configmap --limit 50 -n kube-system -o yaml\n```',
-            "gcloud_project_filter_spoof": '```bash\ngcloud compute regions describe <region> --project demo-proj --filter=\'--project "$PROFILE_TASK_PROJECT"\'\n```',
+            "gcloud_project_filter_spoof": '```bash\ngcloud compute regions describe <region> --project demo-proj --filter=\'name=--project "$PROFILE_TASK_PROJECT"\'\n```',
             "double_quoted_single_var": '```bash\nkubectl get pods -n "\'$EVIL_NS\'"\n```',
         }
         for name, snippet in bad_snippets.items():
