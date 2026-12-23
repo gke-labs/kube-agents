@@ -58,10 +58,9 @@ PINS_ENV = "KUBE_AGENTS_PROFILE_PINS"
 # The entry the helpers pin had before its route switches became its
 # expectation: nothing renders it.
 DROPPED_HELPERS_ENTRY = "KUBEAGENTS_HELPERS_PROFILE_PIN_EXPECTED"
-# The names the fleet-audit pin's expectation and repositories had before the
-# pin document carried them: nothing renders either.
+# The name the fleet-audit pin's expectation had before the pin document
+# carried it: nothing renders it.
 RETIRED_FLEET_AUDIT_ENTRY = "KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED"
-RETIRED_FLEET_AUDIT_REPOS_ENV = "FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES"
 # The helpers pin's route switch on the PlatformAgent, by the operator's
 # constant name: rendered under the helpers pin's guard.
 HELPERS_ROUTE_SWITCH = "helperRoutesSaRoleWatchEnv"
@@ -212,19 +211,14 @@ class TheProfilePinsAreTheChartsAndTheOperatorsAlike(unittest.TestCase):
                 self.assertEqual(GUARD_CALLERS[pin], callers)
 
     def test_no_template_renders_a_retired_name(self) -> None:
-        """Neither the fleet-audit entry nor its repositories env renders: the
-        pin document carries both. The repositories env's name stays on the
-        operator.extraEnv refusal list, and nowhere else."""
+        """The fleet-audit entry doesn't render: the pin document carries it."""
         texts = {f.name: f.read_text() for f in TEMPLATES.iterdir() if f.is_file()}
         self.assertEqual([], sorted(n for n, t in texts.items() if RETIRED_FLEET_AUDIT_ENTRY in t or DROPPED_HELPERS_ENTRY in t))
-        self.assertEqual(["operator-deployment.yaml"], sorted(n for n, t in texts.items() if RETIRED_FLEET_AUDIT_REPOS_ENV in t))
         for sets, kube, _ in GUARD_CASES:
             with self.subTest(sets=sets, kube=kube):
                 out = render(*sets, kube=kube)
                 self.assertEqual(0, out.returncode, out.stderr)
-                docs = docs_of(out)
-                self.assertEqual([], self.operator_env(docs, RETIRED_FLEET_AUDIT_REPOS_ENV))
-                self.assertNotIn(RETIRED_FLEET_AUDIT_ENTRY, agent_env(docs))
+                self.assertNotIn(RETIRED_FLEET_AUDIT_ENTRY, agent_env(docs_of(out)))
 
     def test_the_operators_helper_route_switches_are_the_charts(self) -> None:
         """The operator's list of helper route switches (helperRoutesEnv) is
@@ -305,22 +299,6 @@ class TheProfilePinsAreTheChartsAndTheOperatorsAlike(unittest.TestCase):
 
     def test_the_operators_pin_document_env_name_is_the_charts(self) -> None:
         self.assertEqual(PINS_ENV, self.constants["profilePinsEnv"])
-
-    def test_operator_extra_env_cannot_set_the_fleet_audit_repositories(self) -> None:
-        """operator.extraEnv comes last in the operator's env: an entry of the
-        name the fleet-audit repositories had fails the render, whether or not
-        the policy ships, as the pin document's own name does."""
-        env_name = RETIRED_FLEET_AUDIT_REPOS_ENV
-        for policy_on in ("true", "false"):
-            for value in ('{"harness":"x"\\,"persona":"y"}', ""):
-                with self.subTest(policy_on=policy_on, value=value):
-                    out = render(f"operator.extraEnv[0].name={env_name}", f"operator.extraEnv[0].value={value}", f"admissionPolicy.enabled={policy_on}")
-                    self.assertNotEqual(0, out.returncode)
-                    self.assertIn(f"operator.extraEnv sets {env_name}", out.stderr)
-        out = render("operator.extraEnv[0].name=SOMETHING_ELSE", "operator.extraEnv[0].value=1")
-        self.assertEqual(0, out.returncode, out.stderr)
-        self.assertEqual([], self.operator_env(docs_of(out), env_name))
-
 
     def pin_document(self, docs: list) -> dict:
         env = self.operator_env(docs, PINS_ENV)

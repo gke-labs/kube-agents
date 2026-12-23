@@ -215,9 +215,8 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `KUBE_AGENTS_PROFILE_PINS`, the
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced, and
-`FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES`: an entry of any of these names fails
+therefore wins, except `KUBE_AGENTS_PROFILE_PINS` and the
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced: an entry of either name fails
 the render.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own

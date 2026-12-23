@@ -256,7 +256,7 @@ spec:
                    rather than let a value set what the operator checks. */}}
             {{- range $e := (.Values.operator.extraEnv | default list) }}
             {{- $n := toString (index ($e | default dict) "name") }}
-            {{- if has $n (list "KUBE_AGENTS_PROFILE_PINS" "HELPERS_PROFILE_IMAGE_REPOSITORIES" "FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES") }}
+            {{- if has $n (list "KUBE_AGENTS_PROFILE_PINS" "HELPERS_PROFILE_IMAGE_REPOSITORIES") }}
             {{- fail (printf "operator.extraEnv sets %s. The chart sets the operator's profile pins itself, in KUBE_AGENTS_PROFILE_PINS, from the chart's profile values. Remove the entry." $n) }}
             {{- end }}
             {{- end }}
