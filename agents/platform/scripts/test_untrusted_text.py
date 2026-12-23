@@ -174,15 +174,16 @@ class SubFoldedTest(unittest.TestCase):
         # a newer Unicode assigned: regenerate the table.
         import unicodedata
 
-        outside = set(untrusted_text.FOLD_DROPPED_CATEGORIES) | {"Cn"}
+        dropped = set(untrusted_text.FOLD_DROPPED_CATEGORIES) | {"Cn"}
         named = {0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0}
         for span in untrusted_text._TOKEN_VIEW_DROPPED_RANGES.split():
             start, end = (int(part, 16) for part in span.split("-"))
             for code in range(start, end + 1):
                 category = unicodedata.category(chr(code))
-                if category not in outside:
+                if category not in dropped:
                     self.assertIn(code, named,
-                                  f"U+{code:04X} ({category}): Unicode assigned a table member: regenerate the table")
+                                  f"U+{code:04X} ({category}): Unicode assigned a table member: regenerate the table, "
+                                  "or add it to the named set if it is Default_Ignorable_Code_Point")
 
     def test_fold_marks_reads_lookalikes_and_marks_as_the_base_letter(self):
         self.assertEqual(untrusted_text.fold_marks(fullwidth("Ab") + "e\u0301\u200b"), "Abe")
