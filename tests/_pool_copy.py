@@ -2,8 +2,9 @@
 
 A pool copy runs a hosted job's steps on the self-hosted runner pool as a
 check that is not required (`.agents/rules/github_actions.md`, "What may run
-on the self-hosted runner pool"). Each copy has a test of its own in `tests/`;
-these are the parts they share.
+on the self-hosted runner pool"). Each copy has a test of its own in `tests/`.
+These are the helpers the bus copy's test uses; a new copy's test can use them
+too.
 """
 
 import pathlib

@@ -61,7 +61,7 @@ INITIALIZING_PARENT_MARKER = "_initializing"
 # at interpreter startup, before any test code runs, so `sys.modules` is
 # already bound by the time the `sys.path.insert` above happens. Debian and
 # Ubuntu ship their own at `/usr/lib/python3.N/sitecustomize.py` — including on
-# `ubuntu-latest`, where `.github/workflows/k8s-operator-test.yml` runs
+# the Ubuntu runner where `.github/workflows/k8s-operator-test.yml` runs
 # `make -C k8s-operator test` against the system interpreter with no
 # `actions/setup-python` step. The plain import bound that module and every
 # test here failed with `AttributeError: no attribute 'install_hook'`.
