@@ -318,6 +318,48 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
                     self.assertFalse([a for a in env_args if "A2A_AGENT_SCHEDULES" in a])
                     self.assertEqual(helm_sets, [""] if helm_sets else [])
 
+    def test_the_lane_turns_on_the_helpers_profile_and_suspends_its_canaries(self):
+        # The helpers profile (#5622) is on for this lane, so its built-in rows render and a
+        # case can fire one by run-now. Each helpers canary that renders with a cron is
+        # suspended, as the audit canaries are, so a scheduled tick neither runs mid-shard
+        # nor races a case's run-now. The weekday recap's canary is left out until the
+        # operator renders it (#10067): an override naming a row the table doesn't hold is
+        # OverrideUnknown.
+        text = _CI_DEPLOY.read_text()
+        start = text.index("A2A_OPERATOR_ENV_ARGS=(\n")
+        array = text[start:text.index("\n)\n", start) + 3]
+        lane_start = text.index('EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"')
+        lane = text[lane_start:text.index("\nesac\n", lane_start) + 6]
+        script = array + lane + 'printf "%s\\n" ${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"} > "$1"\n'
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        out = tmp / "sets"
+        proc = subprocess.run([shutil.which("bash"), "-c", script, "deploy", str(out)],
+                              capture_output=True, text=True, timeout=_SHELL_TIMEOUT_SECONDS,
+                              env={"PATH": "/usr/bin:/bin", "EVAL_FLEET_AUDIT_LANE": "true"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        helm_sets = out.read_text().splitlines()
+        self.assertIn("profiles.helpers.enabled=true", helm_sets)
+        suspended = {
+            m.group(2) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=(\S+)", "\n".join(helm_sets))
+            if f"platformAgent.schedules.overrides[{m.group(1)}].suspend=true" in helm_sets
+        }
+        controller = _BUILTINS.parent
+        helpers_canaries = {
+            "sa-role-watch-canary": ("platformagent_builtin_sa_role_watch.go", '"sa-role-watch" + builtinCanarySuffix'),
+            "feedback-prompt-canary": ("platformagent_builtin_feedback_prompt.go", '"feedback-prompt" + builtinCanarySuffix'),
+            "memory-dream-canary": ("platformagent_builtin_memory_dream.go", "memoryDreamName + builtinCanarySuffix"),
+        }
+        for name, (source, spelling) in helpers_canaries.items():
+            with self.subTest(canary=name):
+                self.assertIn(spelling, (controller / source).read_text())
+                self.assertIn(name, suspended)
+        self.assertIn('"eod-event-watcher-daily-report" + builtinCanarySuffix',
+                      (controller / "platformagent_builtin_eod_report.go").read_text())
+        self.assertNotIn("eod-event-watcher-daily-report-canary", suspended)
+        indices = [int(m.group(1)) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=", "\n".join(helm_sets))]
+        self.assertEqual(sorted(indices), list(range(len(indices))))
+
     def test_an_unknown_value_stops_the_deploy(self):
         text = _CI_DEPLOY.read_text()
         lane_start = text.index('EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"')
