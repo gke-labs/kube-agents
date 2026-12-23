@@ -31,6 +31,7 @@ from tests.testing.common import (
     INSTALLER_HELP_BANNER,
     INVALID_IMMUTABLE_REFS,
     MOCK_GOOGLE_CHAT_MODE,
+    MOCK_SAMPLE_COMMIT_SHA,
     VALID_IMMUTABLE_REFS,
     create_minimal_tools_bin,
     create_mock_git_repo,
@@ -53,6 +54,12 @@ _INSTALLER_COMMON = _REPO_ROOT / "scripts" / "installer" / "installer_common.sh"
 # the two names its generator writes there.
 _CHECKOUT_COMPOSE_DIR = _REPO_ROOT / "terraform" / "examples" / "full-install"
 _GENERATED_TFVARS_NAMES = ("terraform.tfvars", "terraform.tfvars.tmp")
+# Stubbed CLI names used by min-version floor tests so step 1 passes presence
+# checks without touching host binaries or running auto_install_tool.
+_MIN_VERSIONS_STUB_TOOLS = ("kubectl", "gh", "helm", "jq", "gke-gcloud-auth-plugin")
+# Host environment variables that downgrade verify_local_source_ref refusals to
+# warnings when exported in a developer's shell.
+_LENIENT_SOURCE_ENV_KEYS = ("DRY_RUN", "ALLOW_UNVERIFIED_SOURCE")
 
 # install.sh sources the shared helpers from the acquired workspace partway
 # through main(), so a validator that leans on one is unreachable from a bare
@@ -932,14 +939,12 @@ out_dir=""; acquire_source_repo out_dir "{requested_ref}"; echo "RESOLVED=$out_d
         floors must run immediately after source_provisioning_helpers (before step 3
         gcloud auth), while a normal checkout run must still check each tool only once.
         """
-        dummy_tools = ("kubectl", "gh", "helm", "jq", "gke-gcloud-auth-plugin")
-
         def run_case(gcloud_ver, tf_ver, from_checkout=False):
             with tempfile.TemporaryDirectory(prefix="min-versions-floor-") as tmp:
                 tmp_path = pathlib.Path(tmp)
                 bin_dir = tmp_path / "bin"
                 bin_dir.mkdir()
-                for tool in dummy_tools:
+                for tool in _MIN_VERSIONS_STUB_TOOLS:
                     stub = bin_dir / tool
                     stub.write_text("#!/usr/bin/env bash\nexit 0\n")
                     stub.chmod(0o755)
@@ -976,7 +981,7 @@ out_dir=""; acquire_source_repo out_dir "{requested_ref}"; echo "RESOLVED=$out_d
 
                 driver = (
                     f'KUBE_AGENTS_SOURCE_ONLY=true source "{source_path}"\n'
-                    'resolve_effective_image_tag() { printf -v "$1" "%s" "0123456789abcdef0123456789abcdef01234567"; }\n'
+                    f'resolve_effective_image_tag() {{ printf -v "$1" "%s" "{MOCK_SAMPLE_COMMIT_SHA}"; }}\n'
                     f'acquire_source_repo() {{ printf -v "$1" "%s" "{_REPO_ROOT}"; }}\n'
                     "main --dry-run -y --gcp-project-id=test-proj --gke-cluster-name=test-cluster --gcp-region=us-central1\n"
                 )
@@ -997,21 +1002,25 @@ out_dir=""; acquire_source_repo out_dir "{requested_ref}"; echo "RESOLVED=$out_d
         self.assertNotIn("3. Verifying Google Cloud Authentication", old_tf.stdout)
 
         good_piped = run_case("999.0.0", "1.9.0", from_checkout=False)
-        self.assertIn("Google Cloud SDK 999.0.0 meets the minimum", good_piped.stdout)
-        self.assertIn("Terraform 1.9.0 meets the minimum", good_piped.stdout)
-        self.assertIn("3. Verifying Google Cloud Authentication", good_piped.stdout)
+        piped_details = good_piped.stdout + good_piped.stderr
+        gcloud_ok = "Google Cloud SDK 999.0.0 meets the minimum"
+        tf_ok = "Terraform 1.9.0 meets the minimum"
+        self.assertEqual(good_piped.stdout.count(gcloud_ok), 1, piped_details)
+        self.assertEqual(good_piped.stdout.count(tf_ok), 1, piped_details)
+        step2_piped = good_piped.stdout.index("2. Setting up Workspace Repository")
+        step3_piped = good_piped.stdout.index("3. Verifying Google Cloud Authentication")
+        self.assertLess(step2_piped, good_piped.stdout.index(gcloud_ok), piped_details)
+        self.assertLess(good_piped.stdout.index(gcloud_ok), step3_piped, piped_details)
+        self.assertLess(step2_piped, good_piped.stdout.index(tf_ok), piped_details)
+        self.assertLess(good_piped.stdout.index(tf_ok), step3_piped, piped_details)
 
         good_checkout = run_case("999.0.0", "1.9.0", from_checkout=True)
-        self.assertEqual(
-            good_checkout.stdout.count("Google Cloud SDK 999.0.0 meets the minimum"),
-            1,
-            good_checkout.stdout + good_checkout.stderr,
-        )
-        self.assertEqual(
-            good_checkout.stdout.count("Terraform 1.9.0 meets the minimum"),
-            1,
-            good_checkout.stdout + good_checkout.stderr,
-        )
+        checkout_details = good_checkout.stdout + good_checkout.stderr
+        self.assertEqual(good_checkout.stdout.count(gcloud_ok), 1, checkout_details)
+        self.assertEqual(good_checkout.stdout.count(tf_ok), 1, checkout_details)
+        step2_checkout = good_checkout.stdout.index("2. Setting up Workspace Repository")
+        self.assertLess(good_checkout.stdout.index(gcloud_ok), step2_checkout, checkout_details)
+        self.assertLess(good_checkout.stdout.index(tf_ok), step2_checkout, checkout_details)
         self.assertIn("3. Verifying Google Cloud Authentication", good_checkout.stdout)
 
     def test_a_missing_go_neither_refuses_a_dry_run_nor_installs_during_generate_only(self):
@@ -3112,7 +3121,10 @@ run_menu_system "."
             archive_dir = pathlib.Path(outer_dir) / "kube-agents-0.5.0"
             create_mock_release_bundle_marker(archive_dir, version="0.5.0")
 
-            cmd = f'BAKED_RELEASE_VERSION="0.6.0"; verify_local_source_ref "{archive_dir}" "0.6.0"'
+            cmd = (
+                'PARAM_DRY_RUN=false PARAM_ALLOW_UNVERIFIED_SOURCE=false '
+                f'BAKED_RELEASE_VERSION="0.6.0"; verify_local_source_ref "{archive_dir}" "0.6.0"'
+            )
             proc = self._run_install_func(cmd, cwd=archive_dir)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("it is release '0.5.0', not '0.6.0'", proc.stdout)
@@ -3120,7 +3132,10 @@ run_menu_system "."
             self.assertNotIn("Verified", proc.stdout)
 
             # Both lenient modes downgrade the mismatch to a warning and never claim Verified.
-            for flag_assign in ("PARAM_DRY_RUN=true", "PARAM_ALLOW_UNVERIFIED_SOURCE=true"):
+            for flag_assign in (
+                "PARAM_DRY_RUN=true PARAM_ALLOW_UNVERIFIED_SOURCE=false",
+                "PARAM_DRY_RUN=false PARAM_ALLOW_UNVERIFIED_SOURCE=true",
+            ):
                 with self.subTest(flag=flag_assign):
                     lenient_cmd = (
                         f'{flag_assign} BAKED_RELEASE_VERSION="0.6.0"; '
@@ -3138,7 +3153,10 @@ run_menu_system "."
             archive_dir.mkdir(parents=True)
             (archive_dir / ".release-bundle").write_text("name=kube-agents\ntag=0.5.0\n")
 
-            cmd = f'BAKED_RELEASE_VERSION="0.6.0"; verify_local_source_ref "{archive_dir}" "0.6.0"'
+            cmd = (
+                'PARAM_DRY_RUN=false PARAM_ALLOW_UNVERIFIED_SOURCE=false '
+                f'BAKED_RELEASE_VERSION="0.6.0"; verify_local_source_ref "{archive_dir}" "0.6.0"'
+            )
             proc = self._run_install_func(cmd, cwd=archive_dir)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("it is release '0.5.0', not '0.6.0'", proc.stdout)
@@ -3151,7 +3169,10 @@ run_menu_system "."
             archive_dir.mkdir(parents=True)
             (archive_dir / "install.sh").write_text('#!/usr/bin/env bash\nBAKED_RELEASE_VERSION="0.5.0"\n')
 
-            cmd = f'BAKED_RELEASE_VERSION="0.6.0"; verify_local_source_ref "{archive_dir}" "0.6.0"'
+            cmd = (
+                'PARAM_DRY_RUN=false PARAM_ALLOW_UNVERIFIED_SOURCE=false '
+                f'BAKED_RELEASE_VERSION="0.6.0"; verify_local_source_ref "{archive_dir}" "0.6.0"'
+            )
             proc = self._run_install_func(cmd, cwd=archive_dir)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("it is release '0.5.0', not '0.6.0'", proc.stdout)
@@ -3175,7 +3196,10 @@ run_menu_system "."
                 '#!/usr/bin/env bash\nBAKED_RELEASE_VERSION="0.6.0"\n'
             )
 
-            cmd = f'BAKED_RELEASE_VERSION="0.6.0"; verify_local_source_ref "{archive_dir}" "0.6.0"'
+            cmd = (
+                'PARAM_DRY_RUN=false PARAM_ALLOW_UNVERIFIED_SOURCE=false '
+                f'BAKED_RELEASE_VERSION="0.6.0"; verify_local_source_ref "{archive_dir}" "0.6.0"'
+            )
             proc = self._run_install_func(cmd, cwd=archive_dir)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("it is release '0.5.0', not '0.6.0'", proc.stdout)
@@ -3205,7 +3229,10 @@ run_menu_system "."
             archive_dir.mkdir(parents=True)
             (archive_dir / ".release-bundle").write_text("name=kube-agents\ntag=0.6.0\n")
 
-            cmd = f'BAKED_RELEASE_VERSION="0.6.0"; verify_local_source_ref "{archive_dir}" "0.6.0"'
+            cmd = (
+                'PARAM_DRY_RUN=false PARAM_ALLOW_UNVERIFIED_SOURCE=false '
+                f'BAKED_RELEASE_VERSION="0.6.0"; verify_local_source_ref "{archive_dir}" "0.6.0"'
+            )
             proc = self._run_install_func(cmd, cwd=archive_dir)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("Verified install sources match official release bundle 0.6.0", proc.stdout)
@@ -3233,7 +3260,8 @@ run_menu_system "."
                     overrides={
                         "KUBE_AGENTS_SOURCE_ONLY": "true",
                         "KUBE_AGENTS_INSTALL_ENV": str(self._empty_install_env),
-                    }
+                    },
+                    absent=_LENIENT_SOURCE_ENV_KEYS,
                 ),
                 cwd=str(archive_dir),
             )

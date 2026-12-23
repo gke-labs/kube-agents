@@ -1871,8 +1871,8 @@ release_version_of_source_tree() {
 # `--depth 1` clone of the line, which `git fetch --tags` alone does not mend);
 # else a running install.sh that is not the tree's own (piped, or run from
 # elsewhere); else a HEAD that does not descend from the release, which no
-# fetch mends. Printed only for a tree whose own install.sh carries the
-# version; the caller checks that.
+# fetch mends. Printed only for a tree whose own scripts carry the version;
+# the caller checks that.
 release_line_recognition_hint() {
   local repo_dir="${1:-.}" head_commit tag_commit remedies="" script_dir="" descends="false" line="${BAKED_RELEASE_VERSION%.*}"
   head_commit="$(git -C "$repo_dir" rev-parse HEAD 2>/dev/null || echo "")"
