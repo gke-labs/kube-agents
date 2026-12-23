@@ -172,9 +172,12 @@ readonly EVAL_DRIFT_READY_INTERVAL_SECONDS=5
 # and the Ready condition only.
 readonly DEPLOY_ARTIFACT_DIR="${ARTIFACTS:-/tmp/artifacts}"
 readonly CR_STATUS_ARTIFACT_PREFIX="platformagent-status"
-# The selector cr_phase_and_ready_condition (section 6b) spells out itself:
-# tests lift that function alone, so it carries no constant.
+# The CR's phase and Ready condition, tab-separated, read in one GET by
+# report_cr_status and gate_web_console.
 readonly CR_PHASE_READY_JSONPATH='{.status.phase}{"\t"}{range .status.conditions[?(@.type=="Ready")]}{.reason}{": "}{.message}{end}'
+# The CR's Ready condition alone ("<reason>: <message>"), read by
+# cr_ready_condition when wait_provision_job reports a Failed provision Job.
+readonly CR_READY_CONDITION_JSONPATH='{range .status.conditions[?(@.type=="Ready")]}{.reason}{": "}{.message}{end}'
 
 # Deliberately not --log-dropped here, though the detector takes it and
 # deploy/shared/start-services.sh will pass it on any install that sets
@@ -3420,20 +3423,11 @@ gate_mode_next_bus() {
   echo "✓ ${workload} rolled out: ${want} of ${want} servers Ready $((SECONDS - MODE_NEXT_START))s into the A2A gates"
 }
 
-# The CR's phase, a tab, then its Ready condition as "<reason>: <message>"
-# (nothing for either the CR does not carry), in one read. The operator writes
-# the phase and the condition in one status update, so a reader that needs
-# both takes them from this one read, never from two that can straddle that
-# update and pair a stale phase with a fresh condition.
-cr_phase_and_ready_condition() {
-  kubectl get platformagent "${PLATFORM_AGENT_CR_NAME}" -n "${NAMESPACE}" -o jsonpath='{.status.phase}{"\t"}{range .status.conditions[?(@.type=="Ready")]}{.reason}{": "}{.message}{end}' 2>/dev/null || true
-}
-
-# The CR's Ready condition alone, for the reader below that needs only that.
+# The CR's Ready condition as "<reason>: <message>" (nothing when absent or on
+# a dropped GET), used by wait_provision_job to report a Failed provision Job's
+# refusal.
 cr_ready_condition() {
-  local pair
-  pair="$(cr_phase_and_ready_condition)"
-  printf '%s' "${pair#*$'\t'}"
+  kubectl get platformagent "${PLATFORM_AGENT_CR_NAME}" -n "${NAMESPACE}" -o jsonpath="${CR_READY_CONDITION_JSONPATH}" 2>/dev/null || true
 }
 
 # Waits for the A2A provisioning Job to reach a terminal condition and stops

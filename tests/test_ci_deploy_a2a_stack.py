@@ -1105,7 +1105,7 @@ class FrontDoorSwitchTest(unittest.TestCase):
         self.assertIn('echo "${EVAL_FRONT_DOOR}" >"${DEPLOY_ARTIFACT_DIR}/front-door.txt"', block)
 
 
-# A `phase` entry for run_provision_wait that stands for a dropped read.
+# A `ready` entry for run_provision_wait that stands for a dropped read.
 DROPPED_READ = "<dropped>"
 
 
@@ -1115,34 +1115,25 @@ def run_provision_wait(
     call: str,
     observed: str = "",
     ready: str | list[str] = "",
-    phase: str | list[str] = "",
     status_attempts: int = 1,
 ) -> subprocess.CompletedProcess:
     """Run wait_provision_job as step 6b calls it, against a kubectl stub that
     answers each jsonpath read with what the test set: the Jobs listing (name,
     colon, True condition types each followed by a comma, then a space, per
-    Job), the CR's observedGeneration, its Ready condition as `reason: message`,
-    and its phase. On a budget of three seconds and a one-second poll.
+    Job), the CR's observedGeneration, and its Ready condition as
+    `reason: message`. On a budget of three seconds and a one-second poll.
 
-    `phase` and `ready` may each be a list, one entry per version of the
-    CR's status: every read of the CR's status (phase, Ready condition, or
-    both in one jsonpath) is answered from the next version, as if the
-    operator wrote a new status between any two reads, and reads past the
-    end repeat the last entry. A version whose phase is DROPPED_READ answers
-    every read of it with nothing and a failed kubectl, as a GET the API drops
-    does. The output counts the status reads (READS=) on both the pass and the
-    fail line."""
+    `ready` may be a list, one entry per cr_ready_condition read, repeating
+    the last entry past the end. An entry of DROPPED_READ answers with nothing
+    and a failed kubectl, as a GET the API drops does. The output counts the
+    status reads (READS=) on both the pass and the fail line."""
     consts = constants()
-    phases = phase if isinstance(phase, list) else [phase]
     readies = ready if isinstance(ready, list) else [ready]
     stub = (
         'kubectl() { local v; case "$*" in '
         '*"get jobs"*) printf "%s" "${JOBS_STUB}" ;; '
         '*observedGeneration*) printf "%s" "${OBSERVED_STUB}" ;; '
-        "*status.phase*'type==\"Ready\"'*) v=\"$(stub_version)\"; stub_dropped \"${v}\" && return 1; "
-        'printf "%s\t%s" "$(stub_nth "${v}" "${PHASE_STUB[@]}")" "$(stub_nth "${v}" "${READY_STUB[@]}")" ;; '
         "*'type==\"Ready\"'*) v=\"$(stub_version)\"; stub_dropped \"${v}\" && return 1; stub_nth \"${v}\" \"${READY_STUB[@]}\" ;; "
-        '*status.phase*) v="$(stub_version)"; stub_dropped "${v}" && return 1; stub_nth "${v}" "${PHASE_STUB[@]}" ;; '
         '*) echo "kubectl $*" ;; esac; }'
     )
     # The status version this read sees (from zero), counting the read.
@@ -1153,14 +1144,13 @@ def run_provision_wait(
         'if [ "${n}" -ge "$#" ]; then n=$(($# - 1)); fi; '
         'shift "${n}"; printf "%s" "$1"; }'
     )
-    # A version whose phase is DROPPED_READ is a read the API drops: kubectl
+    # A version whose entry is DROPPED_READ is a read the API drops: kubectl
     # prints nothing and fails, as a GET that errors does.
-    stub_dropped = f'stub_dropped() {{ [ "$(stub_nth "$1" "${{PHASE_STUB[@]}}")" = {shlex.quote(DROPPED_READ)} ]; }}'
+    stub_dropped = f'stub_dropped() {{ [ "$(stub_nth "$1" "${{READY_STUB[@]}}")" = {shlex.quote(DROPPED_READ)} ]; }}'
     return run_bash(
         "\n".join(
             [
                 f'export JOBS_STUB="{jobs}" OBSERVED_STUB="{observed}"',
-                f"PHASE_STUB=({' '.join(shlex.quote(p) for p in phases)})",
                 f"READY_STUB=({' '.join(shlex.quote(r) for r in readies)})",
                 'READS_FILE="$(mktemp)"',
                 'trap \'rm -f "${READS_FILE}"\' EXIT',
@@ -1176,13 +1166,13 @@ def run_provision_wait(
                 f'JOB_CONDITION_COMPLETE="{consts["JOB_CONDITION_COMPLETE"]}"',
                 f'JOB_CONDITION_FAILED="{consts["JOB_CONDITION_FAILED"]}"',
                 f'CR_READY_REASON_PROVISION_FAILED="{consts["CR_READY_REASON_PROVISION_FAILED"]}"',
+                f"CR_READY_CONDITION_JSONPATH={shlex.quote(consts['CR_READY_CONDITION_JSONPATH'])}",
                 "MODE_NEXT_START=0",
                 stub_version,
                 stub_nth,
                 stub_dropped,
                 stub,
                 'dump_mode_next_state() { echo "DUMPED ELAPSED=${SECONDS} READS=$(<"${READS_FILE}")"; }',
-                shell_function("cr_phase_and_ready_condition"),
                 shell_function("cr_ready_condition"),
                 shell_function("wait_provision_job"),
                 "SECONDS=0",
@@ -1254,12 +1244,12 @@ class ProvisionRerunGateTest(unittest.TestCase):
         self.assertLess(int(re.search(r"DUMPED ELAPSED=(\d+)", result.stdout).group(1)), 4)
 
     def test_a_dropped_status_read_after_a_failed_rerun_is_one_more_poll(self) -> None:
-        """The status wait after a Failed re-run shares the gate's read. A read
-        the API drops there matches no refusal, so it is one more poll, and
-        the step fails on the Job either way; it never passes."""
+        """A read the API drops during wait_provision_job's cr_ready_condition
+        poll matches no refusal, so it is one more poll, and the step fails on
+        the Job either way; it never passes."""
         refusal = "A2AProvisionFailed: TASKS holds 64 consumers and this configuration needs 71"
         result = run_provision_wait(
-            jobs="j2:Failed, ", call=self._RERUN, observed="3", phase=[DROPPED_READ, "Degraded"], ready=["", refusal], status_attempts=3
+            jobs="j2:Failed, ", call=self._RERUN, observed="3", ready=[DROPPED_READ, refusal], status_attempts=3
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"platform-agent Ready condition: {refusal}", result.stdout)
@@ -1273,7 +1263,10 @@ class ProvisionRerunGateTest(unittest.TestCase):
         self.assertIn("agent.Status.Phase = degradedPhase", controller)
         self.assertRegex(controller, rf'degradedPhase\s+= "{consts["CR_PHASE_DEGRADED"]}"')
         self.assertIn(f'r.updateStatusDegraded(ctx, instance, "{consts["CR_READY_REASON_PROVISION_FAILED"]}", a2aState.message', controller)
+        # gate_web_console matches both the reason and the "Pod <name> ..."
+        # prefix (WEB_CONSOLE_BUS_POD_RE) while waiting on an unscheduled bus server.
         self.assertIn(f'reason = "{consts["CR_READY_REASON_POD_UNSCHEDULABLE"]}"', controller)
+        self.assertIn('message = fmt.Sprintf("Pod %s cannot be scheduled onto any available node: %s.", pod.Name, cleanMsg)', controller)
         self.assertRegex(controller, r'Type:\s*"Ready",\s*Status:\s*metav1\.ConditionFalse,\s*Reason:\s*reason,')
         self.assertIn('ObservedGeneration int64 `json:"observedGeneration,omitempty"`', text(_API_TYPES))
         # The ordering the wait relies on: the pass rolls the agent
