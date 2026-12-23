@@ -179,6 +179,7 @@ PROVIDER_THOUGHT_SIGNATURE_KEY = "thought_signature"
 # id in another role's message or bound for another model, gets the text rules
 # like any other value.
 ID_KEY = "id"
+TOOL_CALL_ID_KEY = "tool_call_id"
 CALL_ID_SIGNATURE_SEPARATOR = "__thought__"
 CALL_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # A signature runs to hundreds of characters at least; the floor keeps a bare
@@ -613,6 +614,17 @@ class KubeAgentsRedactionCallback(CustomLogger):
                 self._carve_parts(message[THINKING_BLOCKS_KEY], (MESSAGES_KEY, i, THINKING_BLOCKS_KEY), kept, assistant=True)
             if assistant:
                 self._carve_assistant_opaque(message, (MESSAGES_KEY, i), kept, gemini)
+        # A tool result's tool_call_id, only when it is exactly a call id kept
+        # above: LiteLLM pairs a result with its call by comparing the two, and
+        # sends Gemini only the call id before the separator, so keeping it lets
+        # nothing new reach the provider.
+        kept_ids = {value for path, value in kept if len(path) == 5 and path[0] == MESSAGES_KEY and path[2] == TOOL_CALLS_KEY and path[4] == ID_KEY}
+        for i, message in enumerate((data.get(MESSAGES_KEY) or []) if kept_ids else []):
+            if not isinstance(message, dict) or message.get(ROLE_KEY) != TOOL_ROLE:
+                continue
+            call_id = message.get(TOOL_CALL_ID_KEY)
+            if isinstance(call_id, str) and call_id in kept_ids:
+                kept.append(((MESSAGES_KEY, i, TOOL_CALL_ID_KEY), message[TOOL_CALL_ID_KEY]))
         for i, item in enumerate(data.get(RESPONSES_INPUT_KEY) if isinstance(data.get(RESPONSES_INPUT_KEY), list) else []):
             if isinstance(item, dict) and item.get(TYPE_KEY) == REASONING_ITEM_TYPE and isinstance(item.get(ENCRYPTED_CONTENT_KEY), str):
                 kept.append(((RESPONSES_INPUT_KEY, i, ENCRYPTED_CONTENT_KEY), item[ENCRYPTED_CONTENT_KEY]))

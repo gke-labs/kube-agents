@@ -1048,15 +1048,43 @@ class TestCallback(unittest.TestCase):
         message, tool = out["messages"]
         got = message["tool_calls"][0]
         self.assertEqual(got["id"], "call_1__thought__" + sig)
+        self.assertEqual(tool["tool_call_id"], "call_1__thought__" + sig, "the matching tool result's id is kept with it")
         for where, value in (
             ("content", message["content"]),
             ("the arguments", got["function"]["arguments"]),
             ("extra_content, which LiteLLM doesn't read", got["extra_content"]["google"]["thought_signature"]),
             ("an id on the message itself", message["id"]),
-            ("the tool result's tool_call_id", tool["tool_call_id"]),
         ):
             with self.subTest(where=where):
                 self.assertNotIn(self._KEY_RUN, value)
+
+    def test_a_tool_results_id_is_kept_only_when_it_is_exactly_a_kept_call_id(self) -> None:
+        self._route({"gemini-alias": ["vertex_ai/gemini-3.5-flash"], "claude-alias": ["vertex_ai/claude-sonnet-5"]})
+        sig = self._signature()
+        kept_id = "call_1__thought__" + sig
+        other_id = "call_2__thought__" + sig[:-4] + "AAAA"
+
+        def request(model, assistant_id, results):
+            messages = [{"role": "assistant", "content": "", "tool_calls": [self._id_call(assistant_id)]}]
+            messages += results
+            return {"model": model, "messages": messages}
+
+        # Kept: a tool result naming exactly the kept call id.
+        out = self._run(request("gemini-alias", kept_id, [{"role": "tool", "tool_call_id": kept_id, "content": "ok"}]))
+        self.assertEqual(out["messages"][1]["tool_call_id"], kept_id)
+        for name, model, assistant_id, result in (
+            ("an id no assistant call carries", "gemini-alias", kept_id, {"role": "tool", "tool_call_id": other_id, "content": "ok"}),
+            ("the same id on a user message", "gemini-alias", kept_id, {"role": "user", "tool_call_id": kept_id, "content": "ok"}),
+            ("the same id on a system message", "gemini-alias", kept_id, {"role": "system", "tool_call_id": kept_id, "content": "ok"}),
+            ("bound for a model that isn't Gemini", "claude-alias", kept_id, {"role": "tool", "tool_call_id": kept_id, "content": "ok"}),
+            ("an assistant id that wasn't kept", "gemini-alias", "call 1__thought__" + sig, {"role": "tool", "tool_call_id": "call 1__thought__" + sig, "content": "ok"}),
+        ):
+            with self.subTest(name=name):
+                out = self._run(request(model, assistant_id, [result]))
+                self.assertNotIn(self._KEY_RUN, out["messages"][1]["tool_call_id"])
+        # A tool_call_id that isn't a string is walked like any value, never compared.
+        out = self._run(request("gemini-alias", kept_id, [{"role": "tool", "tool_call_id": [kept_id], "content": "ok"}]))
+        self.assertNotIn(self._KEY_RUN, json.dumps(out["messages"][1]["tool_call_id"]))
 
     def test_the_gemini_gate_matches_the_thinking_replay_callbacks(self) -> None:
         spec = importlib.util.spec_from_file_location("kube_agents_thinking_replay_parity", _CHART_FILES / "litellm_thinking_replay_callback.py")
