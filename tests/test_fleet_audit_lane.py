@@ -340,6 +340,9 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         helm_sets = out.read_text().splitlines()
         self.assertIn("profiles.helpers.enabled=true", helm_sets)
+        # helpers-cluster too: a helper's cluster children run there (the stall
+        # watch canary's scans, #11021).
+        self.assertIn("profiles.helpersCluster.enabled=true", helm_sets)
         suspended = {
             m.group(2) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=(\S+)", "\n".join(helm_sets))
             if f"platformAgent.schedules.overrides[{m.group(1)}].suspend=true" in helm_sets
