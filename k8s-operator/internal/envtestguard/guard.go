@@ -173,7 +173,11 @@ func Wrap(env *envtest.Environment) {
 // points path at the shim's link for it.
 func redirect(path *string, key, name, assetDir, dir string) {
 	real := *path
-	if real == "" || filepath.Dir(real) == dir {
+	if filepath.Dir(real) == dir {
+		// Already wrapped: keep the real binary the first Wrap recorded.
+		real = os.Getenv(key)
+	}
+	if real == "" {
 		real = binPath(name, assetDir)
 	}
 	_ = os.Setenv(key, real)

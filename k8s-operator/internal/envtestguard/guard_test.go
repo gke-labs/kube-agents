@@ -98,6 +98,25 @@ func TestWrapRedirectsBothServersToTheShim(t *testing.T) {
 	}
 }
 
+// A caller-set server Path survives a second Wrap: the first records it and
+// the second keeps that record rather than falling back to envtest's lookup.
+func TestASecondWrapKeepsACallerSetPath(t *testing.T) {
+	t.Setenv("KUBEBUILDER_ASSETS", "/assets")
+	t.Setenv(EtcdEnvVar, "")
+	t.Setenv(APIServerEnvVar, "")
+	env := &envtest.Environment{}
+	env.ControlPlane.Etcd = &envtest.Etcd{Path: "/custom/etcd"}
+	env.ControlPlane.GetAPIServer().Path = "/custom/kube-apiserver"
+	Wrap(env)
+	Wrap(env)
+	if got := os.Getenv(EtcdEnvVar); got != "/custom/etcd" {
+		t.Errorf("after a second Wrap, %s = %q, want the caller's /custom/etcd", EtcdEnvVar, got)
+	}
+	if got := os.Getenv(APIServerEnvVar); got != "/custom/kube-apiserver" {
+		t.Errorf("after a second Wrap, %s = %q, want the caller's /custom/kube-apiserver", APIServerEnvVar, got)
+	}
+}
+
 func mustEval(t *testing.T, p string) string {
 	t.Helper()
 	r, err := filepath.EvalSymlinks(p)
