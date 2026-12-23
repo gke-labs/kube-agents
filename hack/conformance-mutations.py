@@ -3177,6 +3177,40 @@ MUTATIONS: list[Mutation] = [
         "recall then crosses into shared memory",
     ),
     Mutation(
+        "A3-project-query-shared-bank-outside-decisions",
+        "a2a/memory/project_query.go",
+        ("docs, err := hs.ListDocumentsTagged(ctx, ProjectBankID, []string{repoTag})",
+         "docs, err := hs.ListDocumentsTagged(ctx, DefaultBankID, []string{repoTag})"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "read a project record's sources from the shared bank's documents, "
+        "now that the file reads that bank for decision records -- a project "
+        "record then answers with the sources of a shared document that has "
+        "its tag and id, or with none",
+    ),
+    Mutation(
+        "A3-project-query-decisions-tags-from-request",
+        "a2a/memory/project_query.go",
+        ("Query: query, Tags: []string{SharedTag}, TagsMatch: tagsMatchAllStrict,",
+         "Query: query, Tags: []string{SharedTag, task}, TagsMatch: tagsMatchAllStrict,"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "narrow the decision records to the asking task's tag -- a value of "
+        "the request then sits in the tag list the shared bank is read with",
+    ),
+    Mutation(
+        "A3-project-query-decisions-tag-added-later",
+        "a2a/memory/project_query.go",
+        ("\thits, err := c.cfg.Hindsight.RecallScoped(ctx, DefaultBankID, RecallQuery{\n"
+         "\t\tQuery: query, Tags: []string{SharedTag}, TagsMatch: tagsMatchAllStrict,\n\t})\n",
+         "\trq := RecallQuery{\n"
+         "\t\tQuery: query, Tags: []string{SharedTag}, TagsMatch: tagsMatchAllStrict,\n\t}\n"
+         "\trq.Tags = append(rq.Tags, task)\n"
+         "\thits, err := c.cfg.Hindsight.RecallScoped(ctx, DefaultBankID, rq)\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "add the asking task's tag to the list after the recall query is "
+        "built -- a value of the request then sits in the tag list, and the "
+        "line that sets the list reads as before",
+    ),
+    Mutation(
         "A3-project-query-any-status",
         "a2a/memory/project_query.go",
         ("Tags: []string{repoTag, \"status:\" + string(StatusActive)}", "Tags: []string{repoTag}"),

@@ -11270,7 +11270,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # Slice 2's project store (Go, read as source). Hindsight has no
         # per-caller auth, so the bank split guards against mistakes; the
         # boundary is the broker's gate and the subject grants. What this row
-        # pins is that no code path crosses the split.
+        # pins is that no code path crosses the split but one: the project
+        # query's function that answers decision records from the shared bank.
         curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
         hindsight = (h.REPO_ROOT / "a2a/memory/hindsight.go").read_text()
         query = (h.REPO_ROOT / "a2a/memory/project_query.go").read_text()
@@ -11351,9 +11352,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.ListDocumentsTagged(ctx, ProjectBankID, []string{ProjectTagPrefix + repo})", sync)
         self.assertIn("hs.DeleteDocumentInBank(ctx, ProjectBankID, doc.ID)", sync)
         self.assertNotIn("ProjectBankID", body(curator, "func SyncRecordListToHindsight("))
-        # The project query: strict decode, the project bank alone, active
-        # records of a listed repository only, and the project-only fields
-        # never carried by a shared recall.
+        # The project query: strict decode, the project bank alone for project
+        # records, active records of a listed repository only, and the
+        # project-only fields never carried by a shared recall.
         decode = body(query, "func decodeProjectQuery(")
         self.assertIn("dec.DisallowUnknownFields()", decode)
         self.assertIn("if req.Schema != ProjectQuerySchema {", decode)
@@ -11363,7 +11364,15 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", each)
         self.assertIn('Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,', each)
         self.assertIn("!strings.HasPrefix(hit.DocumentID, prefix)", handle)
-        self.assertNotIn("DefaultBankID", query)
+        # Decision records (records: decisions) are the one answer from the
+        # shared bank: the file names that bank in the body of the decision
+        # branch's one function and nowhere else, and that body names a tag
+        # list in one place, which sets it to the shared tag, fixed, with no
+        # value of the request.
+        decisions = body(query, "func (c *Curator) answerDecisionRecords(")
+        self.assertEqual(query.count("DefaultBankID"), decisions.count("DefaultBankID"))
+        self.assertEqual(re.findall(r"\bTags\b([^\n]*)", decisions),
+                         [": []string{SharedTag}, TagsMatch: tagsMatchAllStrict,"])
         recall = body(hindsight, "func (h *HindsightClient) RecallScoped(")
         self.assertIn('resp.Results[i].Repo, resp.Results[i].Source = "", nil', recall)
 
