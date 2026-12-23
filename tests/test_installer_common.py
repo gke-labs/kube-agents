@@ -68,7 +68,7 @@ _ENV_STUB_USAGE_EXIT = 125
 _WORKER_DEFAULT_PREFIX = "DEFAULT_"
 _WORKER_PATH_VAR = "PATH"
 _WORKER_FN_STUB_BINS = frozenset({"gcloud", "kubectl", "helm"})
-_BASH_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_BASH_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 _READONLY_VAR_RE = re.compile(
     r"^(?:declare\s+-[a-zA-Z]*r[a-zA-Z]*|readonly(?:\s+-[a-zA-Z]+)*)\s+([A-Za-z_][A-Za-z0-9_]*)(?:=|$)"
 )
@@ -8355,6 +8355,20 @@ class TargetImageCheckTest(unittest.TestCase):
         # The library's `set -euo pipefail` stays in its own shell.
         self.assertNotIn("e", proc.stdout.splitlines()[3].split("=")[1])
         self.assertEqual(proc.stderr, "")
+
+
+class InstallerCommonBashWorkerTest(unittest.TestCase):
+    """Regression checks on `_InstallerCommonBashWorker`'s env-diff safety."""
+
+    def test_env_diff_rejects_trailing_newline_variable_names(self):
+        worker = _InstallerCommonBashWorker()
+        worker._base_env = {"EXISTING": "1"}
+        worker._reserved_vars = frozenset()
+        self.assertIsNone(_BASH_IDENT_RE.match("FOO\n"))
+        self.assertIsNotNone(_BASH_IDENT_RE.match("FOO"))
+        self.assertIsNone(worker._env_diff({"EXISTING": "1", "FOO\n": "bar"}))
+        worker._base_env = {"FOO\n": "bar"}
+        self.assertIsNone(worker._env_diff({}))
 
 
 if __name__ == "__main__":
