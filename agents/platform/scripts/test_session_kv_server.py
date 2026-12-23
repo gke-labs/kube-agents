@@ -19883,7 +19883,7 @@ class TestTriageGate(unittest.TestCase):
         )
         self.assertEqual(
             S._ccc_stockout_alert_message("scale-out", "c1", 0, 5, 0, "", location="us-central1"),
-            "⚠️ **ComputeClass scale-out is stuck on c1 (us-central1).** New nodes can't be created for 5m.\n"
+            "⚠️ **ComputeClass scale-out is stuck on c1 (us-central1).** No new nodes could be created in the last 5m.\n"
             "🌱 _Checking capacity and quota options..._",
         )
         self.assertEqual(
@@ -20542,6 +20542,50 @@ class TestTriageGate(unittest.TestCase):
         since = int(first["ledger_row_id"]) - 1
         events = self.client.get(f"/v1/intercepted-events?since_id={since}&limit=10").json()["events"]
         self.assertEqual([e["status"] for e in events], ["injected", "folded", "suppressed"])
+
+    def test_ccc_stockout_expiry_of_a_queued_row_records_whether_its_alert_was_posted(self):
+        S = session_kv_server
+        self._notes()
+        self._no_thread_yet()
+        self.routed = set()
+        unposted = (0, S.CCC_STOCKOUT_EXPIRED_BEFORE_POST_ERROR)
+        real_present = S._queued_gate_post_present
+        for case, expected in (
+            ("lost to a restart", unposted),
+            ("still running", (1, "")),
+            ("posted earlier", (1, "")),
+            ("ends during the expiry", (1, "")),
+        ):
+            with self.subTest(case=case):
+                held = []
+                with patch.object(S, "_post_alert_queued", side_effect=lambda *a: held.append(a)):
+                    row = int(self._gate(self._ccc()).json()["ledger_row_id"])
+                self.addCleanup(S._QUEUED_GATE_POSTS.pop, row, None)
+                self._age(row, 16)
+                if case == "lost to a restart":
+                    S._QUEUED_GATE_POSTS.pop(row)
+                elif case == "posted earlier":
+                    S._post_alert_queued(*held[0])
+
+                def present(row_id):
+                    if case == "ends during the expiry" and held:
+                        S._post_alert_queued(*held.pop())
+                    return real_present(row_id)
+
+                with patch.object(S, "_queued_gate_post_present", side_effect=present):
+                    S._expire_gate_row(row)
+                with closing_db() as conn:
+                    got = conn.execute(
+                        "SELECT notified, delivery_error FROM intercepted_events WHERE id = ?",
+                        (row,),
+                    ).fetchone()
+                self.assertEqual(got, expected)
+
+    def test_ccc_stockout_omitted_pending_count_does_not_read_as_zero(self):
+        payload = self._ccc()
+        del payload["pending_count"]
+        self._gate(payload)
+        self.assertIn("Pending pods have waited 10m for a node.", self.posts[-1][1])
 
     def test_inject_still_starts_the_triage_whatever_the_watcher_claims(self):
         for features in ("", "policy-filtered,submit-triage"):

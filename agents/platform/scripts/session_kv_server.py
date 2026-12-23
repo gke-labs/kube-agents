@@ -1473,6 +1473,8 @@ INJECT_RESPONSE_FEATURES = [INJECT_FEATURE_FOLLOWUP]
 FOLLOWUP_EMOJI = "💤"
 WATCHDOG_EMOJI = "⏱️"
 SECONDS_PER_MINUTE = 60
+MINUTES_PER_HOUR = 60
+MINUTES_PER_DAY = 24 * MINUTES_PER_HOUR
 # How long after an alert posts the watchdog looks for a triage card on its
 # session and, finding none and no report in the thread, says so there. The
 # front door files the card inside a minute when its turn runs; an hour is
@@ -9414,13 +9416,13 @@ def _ccc_stockout_format_wait(minutes: int) -> str:
     """Format a stockout wait duration in minutes using compact m/h/d units."""
     if minutes <= 0:
         return ""
-    if minutes < 60:
+    if minutes < MINUTES_PER_HOUR:
         return f"{minutes}m"
-    if minutes < 1440:
-        hours, rem = divmod(minutes, 60)
+    if minutes < MINUTES_PER_DAY:
+        hours, rem = divmod(minutes, MINUTES_PER_HOUR)
         return f"{hours}h" if rem == 0 else f"{hours}h {rem}m"
-    days, rem = divmod(minutes, 1440)
-    hours, mins = divmod(rem, 60)
+    days, rem = divmod(minutes, MINUTES_PER_DAY)
+    hours, mins = divmod(rem, MINUTES_PER_HOUR)
     if hours > 0:
         return f"{days}d {hours}h"
     if mins > 0:
@@ -9453,7 +9455,7 @@ def _ccc_stockout_alert_message(
         else:
             lead = f"{pending_count} {pod_word} waiting for a node"
     elif pending_count == 0:
-        lead = f"New nodes can't be created for {wait_str}" if wait_str else "New nodes can't be created"
+        lead = f"No new nodes could be created in the last {wait_str}" if wait_str else "New nodes can't be created"
     else:
         lead = f"Pending pods have waited {wait_str} for a node" if wait_str else "Pending pods waiting for a node"
     detail_parts = [lead]
@@ -9888,6 +9890,11 @@ _GATE_EXPIRE_ABORT_SQL = (
 
 def _expire_no_legacy_gate_row(row_id: int) -> None:
     """Abort an expired gate row whose kind has no legacy fallback, without starting legacy or refunding quota."""
+    # Check before reading `state_row`: if a queued post finishes between the
+    # read and the check, `state_row` would still lack GATE_POSTED_ALERT_KEY
+    # while `_queued_gate_post_present` is already False, falsely marking a
+    # delivered alert failed.
+    post_pending = _queued_gate_post_present(row_id)
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
         with conn:
             cur = conn.execute(
@@ -9910,7 +9917,6 @@ def _expire_no_legacy_gate_row(row_id: int) -> None:
             f"Gate-allowed ledger row {row_id} (no legacy fallback) saw no /started or /closed in "
             f"{TRIAGE_GATE_EXPIRY_SECONDS}s; aborted it without starting legacy triage"
         )
-        queued_running = _queued_gate_post_present(row_id)
         if state_row and state_row[0] == 1 and not state_row[1] and state_row[2]:
             try:
                 rec = json.loads(state_row[2])
@@ -9919,9 +9925,13 @@ def _expire_no_legacy_gate_row(row_id: int) -> None:
             if isinstance(rec, dict):
                 answer = rec.get("answer")
                 alert_status = (answer.get("alert") or {}).get("status") if isinstance(answer, dict) else None
-                if answer is None or (alert_status == "queued" and rec.get("posted_alert") is None and not queued_running):
+                if answer is None or (
+                    alert_status == ALERT_STATUS_QUEUED
+                    and rec.get(GATE_POSTED_ALERT_KEY) is None
+                    and not post_pending
+                ):
                     mark_delivery_failed(row_id, CCC_STOCKOUT_EXPIRED_BEFORE_POST_ERROR)
-        if not queued_running:
+        if not _queued_gate_post_present(row_id):
             _note_closed_gate_row(row_id)
 
 
