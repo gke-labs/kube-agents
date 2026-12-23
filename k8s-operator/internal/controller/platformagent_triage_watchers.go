@@ -30,11 +30,12 @@ const (
 	a2aTriageWatchersUser = "triage-watchers"
 
 	// The two trigger sources the principal holds, one per watcher, and the
-	// one event kind each submits (docs/designs/scheduling-on-profiles.md).
-	triageEventWatcherSource  = "event-watcher"
-	triageDriftDetectorSource = "drift-detector"
-	triageEventWatcherKind    = "k8s-event"
-	triageDriftDetectorKind   = "gitops-drift"
+	// event kinds each submits (docs/designs/scheduling-on-profiles.md).
+	triageEventWatcherSource          = "event-watcher"
+	triageDriftDetectorSource         = "drift-detector"
+	triageEventWatcherKind            = "k8s-event"
+	triageEventWatcherCCCStockoutKind = "ccc-stockout"
+	triageDriftDetectorKind           = "gitops-drift"
 
 	// triageWatchersBusTokenAudience is the audience the principal's token
 	// is minted for: reserved in the API package, so a CR volume projecting
@@ -153,6 +154,7 @@ func triageWatchersGatewayEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVa
 	}
 	kinds := []string{
 		triageEventWatcherSource + "/" + triageEventWatcherKind,
+		triageEventWatcherSource + "/" + triageEventWatcherCCCStockoutKind,
 		triageDriftDetectorSource + "/" + triageDriftDetectorKind,
 	}
 	return []corev1.EnvVar{

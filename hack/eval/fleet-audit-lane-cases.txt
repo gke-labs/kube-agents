@@ -11,7 +11,8 @@
 # 2026-12-08) read schedules, AgentProfiles, the fleet-audit profile or the
 # cluster card's tiers, and its nights ran well inside the shard's timeout; two
 # held twins with the lane on matched its nights case by case (#7832). The
-# install suspends every canary's built-in cron, which a case fires by run-now.
+# install suspends every canary's built-in cron and the run-now-only onboarding
+# row's first-boot run, and a case fires one by run-now.
 ./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml
 # The upgrade retrospective canary's case (#8996): green on a held twin on
 # main's build with the lane on.
@@ -19,3 +20,8 @@
 # The drift canary's case (#8845): green on a held twin on main's build with
 # the lane on.
 ./tasks/fleet-drift-canary-votes-over-child-records/task.yaml
+# The onboarding canary's case (#5623, #10424): its children's sealed records
+# merged, a child's finding stored, nothing delivered. Not run on the lane yet.
+# Its red on main holds by construction (main has no onboarding row to fire);
+# its greens come from main-c nights after #10424 merges.
+./tasks/onboarding-canary-merges-sealed-child-records/task.yaml

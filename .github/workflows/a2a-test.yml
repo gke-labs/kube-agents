@@ -109,6 +109,8 @@ on:
       - "agents/*/persona/**"
       - ".github/workflows/docker-publish-ghcr.yml"
       - "agents/platform/skills/fleet-audit/references/findings-document.md"
+      - "agents/platform/governance/onboarding_audit_sop.md"
+      - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
       # hermes-bridge's incident_test.go reads the incident_context hook to
       # keep the bridge's copy of its frame and token list in step; an edit
       # to the hook alone has to run that test.
@@ -167,17 +169,14 @@ env:
 jobs:
   test:
     name: Run A2A Module Tests
-    # Pinned, not ubuntu-latest, as a test of where the runner queue is
-    # (#2943). In the week to 2026-12-07 a pull-request job on ubuntu-latest
-    # waited 46 to 54 minutes for a runner at the 90th percentile in weekday
-    # busy hours; a job on ubuntu-24.04 (Python Unit Tests) waited 6.6
-    # minutes. The pin also moves this job from the 26.04 image, which
-    # ubuntu-latest resolves to, to 24.04: an older node on PATH for the
-    # page-harness tests, an older C compiler under -race. Measure this
-    # job's wait again in the week of 2026-12-14 and record the result on
-    # #2943: keep the pin if the wait fell to match, put ubuntu-latest back
-    # if it did not.
-    runs-on: ubuntu-24.04
+    # On the self-hosted runner pool (.agents/rules/github_actions.md, "What
+    # may run on the self-hosted runner pool"). This is a required check, so
+    # a pool that is down holds every merge until the pool is back or this
+    # line names a GitHub-hosted runner again; the rule says how. A fork has
+    # no pool, so there the job runs on `ubuntu-24.04`, the release the pool's
+    # image has: ubuntu-latest resolves to 26.04, with a newer node on PATH
+    # for the page-harness tests and a newer C compiler under -race.
+    runs-on: ${{ github.repository == 'gke-labs/kube-agents' && 'kube-agents-ubuntu-latest' || 'ubuntu-24.04' }}
     # A cold run (no Go cache: modules, the gosec and nats builds, and every
     # test binary under -race compiled from nothing) measured 22 minutes to
     # over 30 in the week of #7607, against 16.5 warm. The fifteen runs the
@@ -233,6 +232,8 @@ jobs:
               - "agents/*/persona/**"
               - ".github/workflows/docker-publish-ghcr.yml"
               - "agents/platform/skills/fleet-audit/references/findings-document.md"
+              - "agents/platform/governance/onboarding_audit_sop.md"
+              - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
               - "agents/platform/plugins/incident_context/**"
               - "agents/platform/scripts/kanban_session_cards.py"
               - "agents/platform/scripts/chat_message.py"
@@ -445,7 +446,7 @@ jobs:
           go vet ./...
           # Each package's test binary gets go test's 10-minute default unless
           # told otherwise, and the slowest package has run close to that
-          # under -race on this runner: dispatch took about 580 seconds on
+          # under -race on a hosted runner: dispatch took about 580 seconds on
           # 2026-12-04, before its tests ran in parallel. 20 minutes per
           # package stays inside the job's 45-minute timeout (needed on cold
           # Go cache) and leaves room for the suite to grow.

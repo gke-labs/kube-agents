@@ -207,6 +207,9 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	a2aNATSCAFileEnv:                        true,
 	a2aBusUserEnv:                           true,
 	a2aBusTokenFileEnv:                      true,
+	// The schedule tool's switch: its calls relay through the revocation
+	// process, which an exec pod doesn't run.
+	a2aMintRunClaimsEnvVar: true,
 	// The external MCP server list: the relay is the stateful broker's, and
 	// an exec pod mounts no credential of a server.
 	externalMCPServersEnv: true,

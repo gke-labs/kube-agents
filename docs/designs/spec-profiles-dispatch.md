@@ -445,7 +445,7 @@ leave open:
   with one it gets a `proxyToken` for that cluster carrying its trigger. The broker admits a report credential to
   the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). There are four exceptions. The
   first is the seven version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its
-  profile; the table lists the compliance audit, the AI security audit, the fleet-wide cost analysis (`fleet-wide-cost-analysis`), the security-patch audit (`security-patch-orchestrator`) and the stockout audit (`stockout-prevention`), each on the fleet-audit profile, ahead of its
+  profile; the table lists the compliance audit, the AI security audit, the fleet-wide cost analysis (`fleet-wide-cost-analysis`), the obtainability audit, the security-patch audit (`security-patch-orchestrator`) and the stockout audit (`stockout-prevention`), each on the fleet-audit profile, ahead of its
   flip. The second is the three `sa-role-watch` reads under `/v1/helpers/sa-role-watch/`, for a
   built-in run of that script on the `helpers` profile while `CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES` is on (#5622). The third
   is the upgrade-readiness watch's two reads under `/v1/helpers/upgrade-readiness-watch/`, for a built-in run of that script on
@@ -471,6 +471,16 @@ leave open:
   `requester`, if any, and logs a dropped `interactive` by name: a person's turn of such a profile
   gets this credential in place of a claims-only one. A task that names a cluster, carries a
   trigger or runs at another tier is minted as before, and a profile without the opt-in mints none.
+  The two verifiers and the broker read a fourth `proxyToken` with no cluster, an
+  audit-report-read credential: `audit_report_read` true at the `read` tier, no permit, trigger,
+  `interactive`, scheduled run, child script or `repo_read`; a `requester` may come with it
+  (#10882). The broker binds it as any other and then admits it to six reads of the audit-report
+  store alone (the stream list, one stream's latest run, its run index, one run, and one run's
+  state and report records), refusing it on every other route; the kube-proxy gate refuses it for
+  naming no cluster. Behind those six routes the store's reader list still decides the read: a
+  credential whose profile is not on that list reads nothing. Nothing mints it yet:
+  `taskcred.Mint` refuses the claim, so the broker knows the shape a release before anything
+  issues one.
   A person's own turn on a session pod will get the same claims-only shape, signed with the
   session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
   task-signing key whose seed the gateway mounts. The broker trusts its public half

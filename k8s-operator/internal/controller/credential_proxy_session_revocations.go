@@ -299,12 +299,22 @@ func withBrokerTaskEnds(id a2aIdentity, profileEntries bool) a2aIdentity {
 // lifetime ceiling (A2A_TASK_CREDENTIAL_MAX_LIFETIME) is already the broker's,
 // and the token is at lib.BusTokenPath, the default.
 func credentialProxySessionRevocationsEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
-	return []corev1.EnvVar{
+	env := []corev1.EnvVar{
 		{Name: credentialProxySessionRevocationsEnvVar, Value: "1"},
 		{Name: credentialProxyNATSURLEnvVar, Value: a2aNATSClientURL(agent)},
 		a2aNATSCAFileEnvVar(),
 		{Name: a2aBusUserEnv, Value: a2aBrokerBusUser},
 	}
+	// The schedule tool (cron epic #4685, piece 4): the broker offers it, and
+	// the revocation process relays its calls to the gateway, under the same
+	// switch the gateway mints run claims under (runClaimsDecide), so the
+	// route is live exactly where the claims it reads are minted. The gateway
+	// verifies every call again; this only stops the broker answering not
+	// available.
+	if runClaimsDecide(agent).on {
+		env = append(env, corev1.EnvVar{Name: a2aMintRunClaimsEnvVar, Value: "true"})
+	}
+	return env
 }
 
 // withCredentialProxySessionRevocations mounts the projected bus token (the

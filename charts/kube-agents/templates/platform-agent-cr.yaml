@@ -275,7 +275,10 @@ spec:
       dropped (kube-agents.resourcesOverrideQuantities). */}}
     {{- include "kube-agents.sessionResourcesCheck" (dict "resources" $tuning.sessionResources "prefix" "platformAgent.harness.tuning.sessionResources") }}
     {{- $sessionQuantities := include "kube-agents.resourcesOverrideQuantities" $tuning.sessionResources | fromJson }}
-    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
+    {{- /* Only true writes the triage field: false is the field's default, and writing it
+      would need a CRD that has the field (crdFieldGuard) for no change in behavior. */}}
+    {{- $triageOn := eq ((($tuning.triage | default dict).watcherSubmit) | toString) "true" }}
+    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission $triageOn }}
     tuning:
       {{- if hasKey $tuning "maxInProgress" }}
       maxInProgress: {{ $tuning.maxInProgress }}
@@ -425,6 +428,18 @@ spec:
       {{- end }}
       profiles:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- /*
+        The watchers' own triage submissions (spec.harness.tuning.triage.watcherSubmit).
+        The same value renders the triage AgentProfile (templates/profiles.yaml), so
+        the profile and the principal that submits to it come and go together. A CRD
+        that predates the field fails the render (crdFieldGuard) when the chart can read it, and
+        prunes the field on write when it can't (helm template with no cluster).
+      */}}
+      {{- if $triageOn }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.triage.watcherSubmit" "path" (list "harness" "tuning" "triage") "field" "watcherSubmit") }}
+      triage:
+        watcherSubmit: true
       {{- end }}
       {{- with $tuning.admission }}
       {{- $defaultBudgetMiB := 4096 -}}
@@ -1359,7 +1374,7 @@ spec:
   {{- if and (has "gitea" (splitList "," $providers)) (not (has "gitea" $enum)) }}
   {{- fail "platformAgent.integration.forges declares a gitea forge, but the installed PlatformAgent CRD does not accept provider gitea, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" }}
   {{- end }}
-  {{- range (list "bitbucket" "bitbucket-datacenter") }}
+  {{- range (list "bitbucket" "bitbucket-datacenter" "azure-devops") }}
   {{- if and (has . (splitList "," $providers)) (not (has . $enum)) }}
   {{- fail (printf "platformAgent.integration.forges declares a %s forge, but the installed PlatformAgent CRD does not accept provider %s, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" . .) }}
   {{- end }}

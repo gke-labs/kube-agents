@@ -944,3 +944,46 @@ func TestAPI_AQuestionGetsTheFirstStoredRow(t *testing.T) {
 		t.Fatalf("prompt = %+v, want the home thread's report framed ahead of the reply", calls)
 	}
 }
+
+// An apply under a triage report the gateway relays under a2a-triage is
+// refused, even with the thread's a2a-triage row stored at the home thread
+// and offering the option named: the source is stored and relayed but is not
+// on the apply list (lib.TestA2ATriageIsNotOnTheApplyList), so nothing is
+// recorded and the store is not read for the apply. A question under the
+// same relay still gets the relayed report.
+func TestAPI_AnApplyUnderARelayedTriageReportIsRefusedOffTheApplyList(t *testing.T) {
+	key := [2]string{"C0HOME", "1712.0001"}
+	for _, reply := range []string{"yes, apply Option B", "what does Option B change?"} {
+		t.Run(reply, func(t *testing.T) {
+			_, url := startServer(t)
+			store := newIncidentStore(t, map[[2]string]string{key: incidentApplyReport})
+			store.sources = map[[2]string]string{key: lib.IncidentSourceTriage}
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+			c := gatewayClient(t, url)
+			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-later", Text: relayedCardReport, IncidentSource: lib.IncidentSourceTriage})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			submitParts(t, c, "task-rtr", "ctx-rtr", "slack:C0HOME/1712.0001", reply, relayed)
+			if task := waitTerminal(t, c, "task-rtr"); task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			calls := stub.seen()
+			if got := store.applied(); len(got) != 0 {
+				t.Fatalf("applies = %+v, want none", got)
+			}
+			if got := store.seen(); len(got) != 0 {
+				t.Fatalf("store reads = %+v, want none: the relay answers the turn", got)
+			}
+			want := incidentReply(relayedCardReport, reply)
+			if lib.IsIncidentApply(reply, relayedCardReport) {
+				want = lib.IncidentApplyRefusedReply(reply)
+			}
+			if len(calls) != 1 || calls[0].prompt != want {
+				t.Fatalf("prompt = %+v, want %q", calls, want)
+			}
+		})
+	}
+}
