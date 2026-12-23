@@ -34,14 +34,17 @@ func IncidentApplyRefusedReply(userText string) string {
 // relayed under source: source is one of IncidentApplySources and report
 // offers options (ActionableReport).
 func IncidentOffersFix(source, report string) bool {
-	listed := false
+	return IncidentApplySource(source) && ActionableReport(report)
+}
+
+// IncidentApplySource reports whether source is one of IncidentApplySources.
+func IncidentApplySource(source string) bool {
 	for _, s := range incidentApplySources {
 		if s == source {
-			listed = true
-			break
+			return true
 		}
 	}
-	return listed && ActionableReport(report)
+	return false
 }
 
 var (

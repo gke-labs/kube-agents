@@ -87,6 +87,109 @@ type ReportRecord struct {
 	// gateway's write as a session record's epoch does. Zero when the
 	// writer runs unelected.
 	Epoch uint64 `json:"epoch,omitempty"`
+	// ApplyReport is the thread's apply report: the first report kept at
+	// this address whose source (ReportSource) is on IncidentApplySources,
+	// carried from row to row as later reports replace the rest (WithApply).
+	// It is the report an `apply` in the thread acts on; nil when no such
+	// report was kept, and on a row written before the field, which a
+	// reader takes as nothing to apply. A gateway from before the field
+	// ignores it, and drops it when it rewrites the row, which reads as
+	// nothing to apply from then on: it fails closed.
+	ApplyReport *ApplyReport `json:"apply_report,omitempty"`
+	// ApplyRecord is the `apply` recorded against ApplyReport; nil when
+	// none was, and on a row written before the field. It goes with
+	// ApplyReport: a row with no live apply report holds none.
+	ApplyRecord *ApplyRecord `json:"apply_record,omitempty"`
+}
+
+// ReportSource is the incident source of the run that posted r's report:
+// IncidentSource, else CardSource, as PushedReport.Source reads a part.
+// It is not Source, which names the writer of the row.
+func (r *ReportRecord) ReportSource() string {
+	if r.IncidentSource != "" {
+		return r.IncidentSource
+	}
+	return r.CardSource
+}
+
+// ApplyReport is a thread's apply report (ReportRecord.ApplyReport): the
+// fields of the report row it was kept as, less the row's address and
+// writer, which the row it rides on carries.
+type ApplyReport struct {
+	Text           string    `json:"text"`
+	PostedAt       time.Time `json:"posted_at"`
+	Conversation   string    `json:"conversation"`
+	Root           string    `json:"root"`
+	MessageID      string    `json:"message_id,omitempty"`
+	IncidentSource string    `json:"incident_source,omitempty"`
+	CardSource     string    `json:"card_source,omitempty"`
+}
+
+// Source is a's incident source: IncidentSource, else CardSource.
+func (a *ApplyReport) Source() string {
+	if a.IncidentSource != "" {
+		return a.IncidentSource
+	}
+	return a.CardSource
+}
+
+// ApplyRecord is an `apply` recorded in a thread against its apply report
+// (ReportRecord.ApplyRecord), at the thread's row address.
+type ApplyRecord struct {
+	// Option is the option the apply chose ("A"); "" when it named none.
+	Option string `json:"option,omitempty"`
+	// At is when the apply was recorded.
+	At time.Time `json:"at"`
+	// SessionTaskID is the session-route task the apply opened.
+	SessionTaskID string `json:"session_task_id,omitempty"`
+	// CorrelationID ties the apply to the turn and the fix it started.
+	CorrelationID string `json:"correlation_id,omitempty"`
+}
+
+// applyReportOf is r's report as a thread's apply report.
+func applyReportOf(r *ReportRecord) *ApplyReport {
+	return &ApplyReport{
+		Text: r.Text, PostedAt: r.PostedAt, Conversation: r.Conversation, Root: r.Root,
+		MessageID: r.MessageID, IncidentSource: r.IncidentSource, CardSource: r.CardSource,
+	}
+}
+
+// LiveApply is r's apply report and apply record as of a read whose
+// retention horizon is horizon: nil for each when the apply report was
+// posted before horizon, or there is none, so the record expires with the
+// report it was recorded against; the record also expires on its own At.
+func (r *ReportRecord) LiveApply(horizon time.Time) (*ApplyReport, *ApplyRecord) {
+	if r == nil || r.ApplyReport == nil || r.ApplyReport.PostedAt.Before(horizon) {
+		return nil, nil
+	}
+	rec := r.ApplyRecord
+	if rec != nil && rec.At.Before(horizon) {
+		rec = nil
+	}
+	return r.ApplyReport, rec
+}
+
+// WithApply is r, about to replace stored at its address (nil when there is
+// no row, or it does not parse), carrying the thread's apply report and
+// apply record: stored's, while they are live as of horizon, first write
+// wins, as session-kv keeps a thread's first report (POST /v1/incidents
+// without replace); else r's own report when its source is on
+// IncidentApplySources, with no record; else none. r is not changed.
+func (r ReportRecord) WithApply(stored *ReportRecord, horizon time.Time) ReportRecord {
+	r.ApplyReport, r.ApplyRecord = nil, nil
+	if report, rec := stored.LiveApply(horizon); report != nil {
+		kept := *report
+		r.ApplyReport = &kept
+		if rec != nil {
+			applied := *rec
+			r.ApplyRecord = &applied
+		}
+		return r
+	}
+	if IncidentApplySource(r.ReportSource()) {
+		r.ApplyReport = applyReportOf(&r)
+	}
+	return r
 }
 
 // ReportAddress is one (chat_id, thread_id) a report may be stored under.
