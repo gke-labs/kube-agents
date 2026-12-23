@@ -476,11 +476,12 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	report.JobKey = scheduledRunJobKey(rec, taskID)
 	key := scheduledReportKey(report.JobKey, taskID)
 	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "conversation", rec.Key}
+	isEvent := isEventConversation(rec.Key)
 	store := g.deliveryStore(ctx, rec, ref)
 
 	have, rev, err := store.get(key)
 	if err != nil {
-		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
 	}
 	if have != nil && have.settled() {
 		// A redelivered terminal whose run is already settled: posted,
@@ -500,6 +501,8 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			report.LastError, report.DeliveryReason = scheduledOutcomeLostNote, lib.ScheduleReportOutcomeLost
 			if _, err := store.put(key, report, rev); err != nil {
 				g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
+			} else if isEvent {
+				g.metrics.eventReportSettled(report.TriggerName, report.Status)
 			}
 			g.log.Warn("scheduled report post outcome unknown; not posting again", logArgs...)
 			return false
@@ -555,7 +558,10 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	}
 	if report.Status != scheduledPosting {
 		if _, err := store.put(key, report, rev); err != nil {
-			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
+		}
+		if isEvent {
+			g.metrics.eventReportSettled(report.TriggerName, report.Status)
 		}
 		g.log.Info("scheduled report recorded", append(logArgs, "status", report.Status)...)
 		return false
@@ -575,14 +581,17 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			g.log.Warn("scheduled report not posted: "+scheduledNoTimeToPost, logArgs...)
 		}
 		if _, err := store.put(key, report, rev); err != nil {
-			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
+		}
+		if isEvent && !try.redeliverable {
+			g.metrics.eventReportSettled(report.TriggerName, report.Status)
 		}
 		return try.redeliverable
 	}
 	// The record first, saying a post is starting.
 	report.PostStartedAt = g.scheduleClock().UTC()
 	if rev, err = store.put(key, report, rev); err != nil {
-		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
 	}
 
 	// Into the schedule's thread for the UTC day, or a new one
@@ -633,6 +642,9 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
 		return try.redeliverable
 	}
+	if isEvent && !redeliver {
+		g.metrics.eventReportSettled(report.TriggerName, report.Status)
+	}
 	if report.Status == scheduledPosted {
 		g.log.Info("scheduled report posted", append(logArgs, "platform", report.Platform, "chatId", report.ChatID, "threadId", report.ThreadID)...)
 	}
@@ -645,7 +657,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 // them it is given up on, logged, with a best-effort post_failed on a record
 // left posting. A run with no delivery has nothing to post and is not
 // handed back.
-func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try terminalTry, err error, logArgs []any, status string) bool {
+func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try terminalTry, err error, logArgs []any, status string, isEvent bool) bool {
 	if status != scheduledNoDelivery && try.redeliverable && try.delivery < scheduledRecordAttempts {
 		g.log.Warn("scheduled report record unavailable; the terminal goes back for another try", append(logArgs, "delivery", try.delivery, "err", err)...)
 		return true
@@ -658,7 +670,9 @@ func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try te
 			have.Status, have.PostStartedAt = scheduledPostUnknown, time.Time{}
 			have.LastError, have.DeliveryReason = scheduledOutcomeLostNote, lib.ScheduleReportOutcomeLost
 		}
-		_, _ = store.put(key, *have, rev)
+		if _, perr := store.put(key, *have, rev); perr == nil && isEvent {
+			g.metrics.eventReportSettled(have.TriggerName, have.Status)
+		}
 	}
 	return false
 }
@@ -756,7 +770,7 @@ func (st scheduledStore) put(key string, r ScheduledReport, rev uint64) (next ui
 		next, e = writeScheduledReport(ctx, kv, key, data, rev)
 		return e
 	})
-	if !errors.Is(err, jetstream.ErrKeyExists) && !isMintedAlready(err) {
+	if st.once || (!errors.Is(err, jetstream.ErrKeyExists) && !isMintedAlready(err)) {
 		return next, err
 	}
 	var stored jetstream.KeyValueEntry

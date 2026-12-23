@@ -50,7 +50,7 @@ func (g *Gateway) eventStore(ctx context.Context) (scheduledStore, context.Cance
 	return scheduledStore{g: g, ctx: ctx, bucket: lib.EventReportsBucket, once: true}, cancel
 }
 
-// eventKVTimeout bounds an event record's write, read-back included.
+// eventKVTimeout bounds an event record's write.
 const eventKVTimeout = 2 * time.Second
 
 // recordsEventRun reports whether a run's end is written to EVENT_REPORTS
@@ -100,6 +100,9 @@ func (g *Gateway) recordEventReport(ctx context.Context, rec *SessionRecord, ref
 	_, err := store.put(key, report, 0)
 	switch {
 	case err == nil:
+		if report.Status == scheduledLocal {
+			g.metrics.eventReportSettled(report.TriggerName, report.Status)
+		}
 	case errors.Is(err, jetstream.ErrKeyExists) || isMintedAlready(err):
 		// A redelivered terminal: the run is already on record.
 		g.log.Debug("event report already recorded", "jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))

@@ -523,6 +523,10 @@ const usageTestStockoutNulls = `"stockoutProposalsAuthored":null,"stockoutPropos
 // deletions.
 const usageTestInferenceNulls = `"inputTokensTotal":null,"outputTokensTotal":null,"spendMicrosUSDTotal":null`
 
+// usageTestStockoutReportsNulls is the two stockout report totals as
+// merge-patch deletions.
+const usageTestStockoutReportsNulls = `"stockoutReportsPostedTotal":null,"stockoutReportsStoredNoHomeTotal":null`
+
 // usageHarness is a poller over a fake client, with the writes it makes
 // counted.
 type usageHarness struct {
@@ -582,6 +586,8 @@ type usageHarness struct {
 	pruningStockout bool
 	// pruningInference is a CRD serving all but the three inference totals.
 	pruningInference bool
+	// pruningStockoutReports is a CRD serving all but the two stockout report totals.
+	pruningStockoutReports bool
 	// pruningStorage makes the fake behave like a served CRD from before
 	// status.storageStatus carried its byte fields.
 	pruningStorage bool
@@ -605,8 +611,8 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 			// the echo, so the store is stripped with a second patch the poller
 			// never sees, and the echo the poller reads is stripped the same way.
 			pa, isAgent := obj.(*agentv1alpha1.PlatformAgent)
-			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningInference) {
-				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestStockoutNulls + `,` + usageTestInferenceNulls + `}}}`
+			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningInference || h.pruningStockoutReports) {
+				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestStockoutNulls + `,` + usageTestInferenceNulls + `,` + usageTestStockoutReportsNulls + `}}}`
 				if h.pruningReadings {
 					strip = `{"status":{"usage":{` + usageTestReadingsNulls + `}}}`
 				}
@@ -654,6 +660,9 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 				}
 				if h.pruningInference {
 					strip = `{"status":{"usage":{` + usageTestInferenceNulls + `}}}`
+				}
+				if h.pruningStockoutReports {
+					strip = `{"status":{"usage":{` + usageTestStockoutReportsNulls + `}}}`
 				}
 				if h.pruning {
 					strip = `{"status":{"usage":null}}`
@@ -728,6 +737,10 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 				pa.Status.Usage.InputTokensTotal = 0
 				pa.Status.Usage.OutputTokensTotal = 0
 				pa.Status.Usage.SpendMicrosUSDTotal = 0
+			}
+			if isAgent && (h.pruningGauges || h.pruningStockoutReports) {
+				pa.Status.Usage.StockoutReportsPostedTotal = 0
+				pa.Status.Usage.StockoutReportsStoredNoHomeTotal = 0
 			}
 			if err == nil && isAgent && h.pruningStorage {
 				stored := pa.DeepCopy()
@@ -1028,7 +1041,7 @@ func TestUsagePoller_RepairsAStatusBehindTheConfigMap(t *testing.T) {
 		Version:       usageDocumentVersion,
 		AgentUID:      usageTestAgentUID,
 		FirstRecorded: metav1.NewTime(usageClock(1)),
-		Totals:        map[string]int64{usageCounterToolExecutions: 10, usageCounterEventsIngested: 4, usageCounterRemediationsProposed: 0, usageCounterChatMessagesInbound: 0, usageCounterSessionsTriage: 0, usageCounterSessionsChat: 0, usageCounterToolExecutionsBlocked: 0, usageCounterBrokerFailures: 0, usageCounterChatTurnsErrored: 0, usageCounterBackgroundTasksGaveUp: 0, usageCounterNegativeFeedback: 0, usageCounterPositiveFeedback: 0, usageCounterAutonomousNegativeFeedback: 0, usageCounterAutonomousPositiveFeedback: 0, usageCounterInputTokens: 0, usageCounterOutputTokens: 0, usageCounterSpendMicros: 0},
+		Totals:        map[string]int64{usageCounterToolExecutions: 10, usageCounterEventsIngested: 4, usageCounterRemediationsProposed: 0, usageCounterChatMessagesInbound: 0, usageCounterSessionsTriage: 0, usageCounterSessionsChat: 0, usageCounterToolExecutionsBlocked: 0, usageCounterBrokerFailures: 0, usageCounterChatTurnsErrored: 0, usageCounterBackgroundTasksGaveUp: 0, usageCounterNegativeFeedback: 0, usageCounterPositiveFeedback: 0, usageCounterAutonomousNegativeFeedback: 0, usageCounterAutonomousPositiveFeedback: 0, usageCounterInputTokens: 0, usageCounterOutputTokens: 0, usageCounterSpendMicros: 0, usageCounterStockoutReportsPosted: 0, usageCounterStockoutReportsStoredNoHome: 0},
 		LastMoved:     &moved,
 		Pods: map[string]*usagePodEntry{
 			usagePodEntryKey("gw-a", usageCounterEventsIngested):            {Name: "agent-gateway-aaa", PodUID: "gw-a", Counter: usageCounterEventsIngested, Sample: 4, Marker: moved},
@@ -3091,10 +3104,11 @@ func TestUsagePoller_MigratesAVersionOneDocument_BrokerFailsTheMigratingPoll(t *
 	if doc.Totals[usageCounterInputTokens] != 1_000_000 || doc.Totals[usageCounterOutputTokens] != 50_000 || doc.Totals[usageCounterSpendMicros] != 5_000_000 {
 		t.Fatalf("totals after the recovery poll: %v, want the LiteLLM pod's whole samples, added on its first read", doc.Totals)
 	}
-	// positiveFeedbackTotal and the two autonomous feedback totals alone stay
-	// unseen: only the A2A gateway serves them, and this install runs none, so
-	// their first samples, whenever they come, add whole.
-	if !slices.Equal(doc.Unfolded, []string{usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterPositiveFeedback}) {
+	// positiveFeedbackTotal, the two autonomous feedback totals and the two
+	// stockout report totals alone stay unseen: only the A2A gateway serves
+	// them, and this install runs none, so their first samples, whenever they
+	// come, add whole.
+	if !slices.Equal(doc.Unfolded, []string{usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterPositiveFeedback, usageCounterStockoutReportsPosted, usageCounterStockoutReportsStoredNoHome}) {
 		t.Fatalf("the unfolded set outlived the first recorded sample: %v", doc.Unfolded)
 	}
 	if got := h.status().RemediationsProposedTotal; got != 2 {
@@ -5225,6 +5239,165 @@ func TestUsagePoller_TheInferenceTotalsShareOnePruningRecord(t *testing.T) {
 	}
 	if h.p.newerFieldPruned(agent, usageNewerFieldInference) {
 		t.Fatal("the echo carried the totals and the record was not cleared")
+	}
+}
+
+// ComputeClass stockout report counts fold from the A2A gateway pod into
+// stockoutReportsPostedTotal and stockoutReportsStoredNoHomeTotal, stay
+// monotonic across gateway container restarts (process_start_time_seconds
+// reset) and pod replacements, move lastActiveTime and leave
+// lastHumanActiveTime untouched.
+func TestUsagePoller_StockoutReportsFoldAcrossGatewayRestartsAndPodRollouts(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	a2a := usageA2AGatewayPod("agent-a2a-gateway-ccc", "a2a-c", usageTestA2AIP, created)
+	h := newUsageHarness(t, usageTestAgent(created), append(usageDefaultObjects(created), a2a)...)
+	h.stub.set(gatewayAddr(), 0, nil)
+	h.stub.set(brokerAddr(), 0, nil)
+	h.stub.set(chatAddr(), 0, ptr.To(1.0))
+	h.stub.set(a2aAddr(), 0, ptr.To(100.0))
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsPosted, 2)
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsStoredNoHome, 1)
+	// First poll baselines pre-existing pod history.
+	h.poll(5)
+	if status := h.status(); status.StockoutReportsPostedTotal != 0 || status.StockoutReportsStoredNoHomeTotal != 0 {
+		t.Fatalf("after baseline poll: %+v, want 0 and 0", status)
+	}
+
+	// Poll 2: normal monotonic increment (+3 posted, +2 stored).
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsPosted, 5)
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsStoredNoHome, 3)
+	h.poll(10)
+	status := h.status()
+	if status.StockoutReportsPostedTotal != 3 || status.StockoutReportsStoredNoHomeTotal != 2 {
+		t.Fatalf("after +3 posted and +2 stored: %+v, want 3 and 2", status)
+	}
+	if status.LastActiveTime == nil || !status.LastActiveTime.Time.Equal(usageClock(10)) {
+		t.Fatalf("lastActiveTime = %v, want %v", status.LastActiveTime, usageClock(10))
+	}
+	if status.LastHumanActiveTime != nil {
+		t.Fatalf("stockout reports moved lastHumanActiveTime: %v", status.LastHumanActiveTime)
+	}
+	doc := h.document()
+	for _, counter := range usageStockoutReportCounters {
+		if doc.Pods[usagePodEntryKey("a2a-c", counter)] == nil || doc.Pods[usagePodEntryKey("gw-a", counter)] != nil {
+			t.Fatalf("the %s entry belongs to the A2A gateway alone: %v", counter, doc.Pods)
+		}
+	}
+
+	// Poll 3: in-place container restart (process_start_time_seconds advances
+	// and raw counters reset to lower values 1 and 4 -> whole new sample adds).
+	h.stub.set(a2aAddr(), 0, ptr.To(200.0))
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsPosted, 1)
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsStoredNoHome, 4)
+	h.poll(15)
+	status = h.status()
+	if status.StockoutReportsPostedTotal != 4 || status.StockoutReportsStoredNoHomeTotal != 6 {
+		t.Fatalf("after gateway restart (counters reset to 1 and 4): %+v, want 4 and 6", status)
+	}
+
+	// Poll 4: pod replacement (new UID created after FirstRecorded -> whole sample adds).
+	replacement := usageA2AGatewayPod("agent-a2a-gateway-ddd", "a2a-d", "10.0.0.44", usageClock(16))
+	if err := h.cl.Delete(context.Background(), a2a); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.cl.Create(context.Background(), replacement); err != nil {
+		t.Fatal(err)
+	}
+	repAddr := "10.0.0.44:" + strconv.Itoa(int(a2aGatewayMetricsPort))
+	h.stub.set(repAddr, 0, ptr.To(300.0))
+	h.stub.setSample(repAddr, usageCounterStockoutReportsPosted, 2)
+	h.stub.setSample(repAddr, usageCounterStockoutReportsStoredNoHome, 1)
+	h.poll(20)
+	status = h.status()
+	if status.StockoutReportsPostedTotal != 6 || status.StockoutReportsStoredNoHomeTotal != 7 {
+		t.Fatalf("after gateway pod replacement (+2 posted, +1 stored): %+v, want 6 and 7", status)
+	}
+	doc = h.document()
+	if doc.Pods[usagePodEntryKey("a2a-c", usageCounterStockoutReportsPosted)] != nil {
+		t.Fatalf("departed gateway pod kept its entry: %v", doc.Pods)
+	}
+	if doc.Pods[usagePodEntryKey("a2a-d", usageCounterStockoutReportsStoredNoHome)] == nil {
+		t.Fatalf("replacement gateway pod has no entry: %v", doc.Pods)
+	}
+}
+
+// A served CRD from before the two stockout report totals prunes them
+// together: their absence is one record (usageNewerFieldStockoutReports), the
+// other A2A counters keep landing, both gauge rows are held back, a poll with
+// only those two behind does not re-patch while fresh, and both totals land
+// once the CRD upgrades.
+func TestUsagePoller_TheStockoutReportTotalsShareOnePruningRecord(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	agent := usageTestAgent(created)
+	a2a := usageA2AGatewayPod("agent-a2a-gateway-ccc", "a2a-c", usageTestA2AIP, created)
+	h := newUsageHarness(t, agent, append(usageDefaultObjects(created), a2a)...)
+	h.pruningStockoutReports = true
+	h.stub.set(gatewayAddr(), 0, nil)
+	h.stub.set(brokerAddr(), 0, ptr.To(200.0))
+	h.stub.set(chatAddr(), 0, ptr.To(1.0))
+	h.stub.set(a2aAddr(), 0, ptr.To(100.0))
+	h.poll(5)
+	h.stub.setSample(a2aAddr(), usageCounterPositiveFeedback, 2)
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsPosted, 3)
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsStoredNoHome, 1)
+	h.poll(10)
+	if status := h.status(); status.PositiveFeedbackTotal != 2 || status.StockoutReportsPostedTotal != 0 || status.StockoutReportsStoredNoHomeTotal != 0 {
+		t.Fatalf("status under a CRD without stockout report totals: %+v, want 2 positive feedback and 0/0 stockout reports", status)
+	}
+	if !h.p.newerFieldPruned(agent, usageNewerFieldStockoutReports) {
+		t.Fatal("the absence of the two stockout report totals was not recorded against their shared record")
+	}
+	for _, counter := range usageStockoutReportCounters {
+		if h.p.newerFieldPruned(agent, counter) {
+			t.Fatalf("a record was kept under %s alone", counter)
+		}
+	}
+	if h.r.usageStatusPruned(agent) {
+		t.Fatal("the absence of the stockout report totals was recorded as whole-status pruning")
+	}
+	if doc := h.document(); doc.Totals[usageCounterStockoutReportsPosted] != 3 || doc.Totals[usageCounterStockoutReportsStoredNoHome] != 1 {
+		t.Fatalf("the ConfigMap fell behind under the pruning CRD: %v", doc.Totals)
+	}
+	// A quiet poll inside the interval: only the two stockout report totals
+	// are behind status.usage, and their shared pruning record holds the patch back.
+	patches := h.patches
+	h.poll(12)
+	if h.patches != patches {
+		t.Fatal("a poll with only the stockout report totals behind re-patched while their record was fresh")
+	}
+	// Further advances while pruned keep accumulating in the ConfigMap without
+	// clearing or refreshing the pruning record.
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsPosted, 5)
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsStoredNoHome, 2)
+	h.poll(14)
+	if doc := h.document(); doc.Totals[usageCounterStockoutReportsPosted] != 5 || doc.Totals[usageCounterStockoutReportsStoredNoHome] != 2 {
+		t.Fatalf("the ConfigMap did not accumulate under the pruning CRD: %v", doc.Totals)
+	}
+	if status := h.status(); status.StockoutReportsPostedTotal != 0 || status.StockoutReportsStoredNoHomeTotal != 0 {
+		t.Fatalf("pruned stockout report totals leaked into status: %+v", status)
+	}
+	stored := &agentv1alpha1.PlatformAgent{}
+	if err := h.cl.Get(context.Background(), client.ObjectKey{Namespace: usageTestNamespace, Name: usageTestAgentName}, stored); err != nil {
+		t.Fatalf("reading the agent: %v", err)
+	}
+	held := h.r.heldUsageFields(stored)
+	for _, counter := range usageStockoutReportCounters {
+		if !held[counter] {
+			t.Errorf("held fields %v, want %s held", held, counter)
+		}
+	}
+	if held[usageCounterPositiveFeedback] {
+		t.Errorf("held fields %v, want positiveFeedbackTotal published", held)
+	}
+
+	h.pruningStockoutReports = false
+	h.p.expireNewerFieldsRecordForTest(agent)
+	h.poll(20)
+	if status := h.status(); status.StockoutReportsPostedTotal != 5 || status.StockoutReportsStoredNoHomeTotal != 2 {
+		t.Fatalf("after CRD landed: %+v, want 5 and 2", status)
+	}
+	if h.p.newerFieldPruned(agent, usageNewerFieldStockoutReports) {
+		t.Fatal("the echo carried the stockout report totals and the record was not cleared")
 	}
 }
 
