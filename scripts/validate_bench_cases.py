@@ -907,6 +907,17 @@ FIXTURE_NOT_READY = {
         "github.com GitOps repository runs its minter for each unit, so no CI tier "
         "can run it; run it by hand against such an install"
     ),
+    # Needs an install that recalls a shared decision record for a task of the
+    # named profile. The eval deploy turns memory off (MEMORY_ENABLED in
+    # hack/ci-deploy.sh), so no eval install has Hindsight or the curator;
+    # nothing renders the two settings, and no bench stack plants a record in
+    # the bank.
+    "named-profile-answers-from-a-decision-record": (
+        "#10210: needs Hindsight-backed memory with the curator on each eval install, "
+        "A2A_SHARED_RECALL_PROFILE=project-planner on the gateway, "
+        "CURATOR_PROJECT_QUERY_DECISIONS=true on the curator, and a stack that plants the "
+        "decision record of the case header in the kube-agents-decisions bank under scope:shared"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
