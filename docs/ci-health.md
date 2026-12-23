@@ -1860,11 +1860,12 @@ first shows up as a 403 in an agent transcript on whichever pull request leased
 the project (#1927: a role missing on all 30 projects for two weeks). The
 `fixture-state-scan` job runs the verifier on a clock instead. After the fleet
 scan, every hour, `scripts/eval_dashboard/pool_state.py` runs
-`verify_ci_pool_project.py --checks project_and_apis,iam,artifact_registry,gke_and_state,forge_pieces,gitops_default_branch,gemini_api_key,token_minter_kms,drift_audit_ingress,pool_install_reconcile --report`
+`verify_ci_pool_project.py --checks project_and_apis,iam,artifact_registry,gke_and_state,forge_pieces,gitops_default_branch,gemini_api_key,token_minter_kms,drift_audit_ingress,pool_install_reconcile,rollout_sequence --report`
 against every pool project, ten at a time, and publishes
 `gs://kube-agents-dashboards/evals/pool-state.json` beside `fixture-state.json`.
 The verifier is the one implementation; the scan runs it and reads its report.
 `pool_install_reconcile` reads the pool install reconciler's roles (`docs/ci-pool-projects.md` 6.4). It never fails a project, so it sets no condition: a missing or extra role is a warning on the project's entry. The marker check, `pool_install_marker`, is not in the scan: its identity cannot read an object in the state bucket.
+`rollout_sequence` reads the rollout-sequence precheck case's fixture: the project's fleet resource and the RolloutSequence `seeded-train` with the stages `bench/tf/fleet/rollout-sequence.tf` declares (`gkehub.viewer`). It never fails a project either: a missing fleet (`rollout-sequence/fleet/missing`), or a `seeded-train` missing or with other stages (`rollout-sequence/seeded-train/wrong`), is a warning on the project's entry, since no case on the blocking roster reads the fixture and a project has neither between a merge and the fleet reconcile's pass.
 `drift_audit_ingress` reads the drift detector's input (the topic, the subscription, the Log Router sink, and the runners', the detector's and the sink writer's grants on them; `docs/ci-pool-projects.md` section 3). Its findings pass every leased run, so the advice does not blame them, but like any finding they still count toward rule 3e: the same finding on three or more projects in one scan, or on one project in two scans in a row, sets DEGRADED / POOL_DRIFT and files the tracking issue. A missing topic, subscription, runner publish grant or detector grant still reds a nightly drift case on that project, and the advice says so; the sink's findings red no case. `forge_pieces` reads the once-per-project pieces a self-managed forge VM needs (the private zone, the two reserved addresses and their records, the 443 allow rule and the deny rule on the tag, each held to its shape, the VM identity; `docs/ci-pool-projects.md` 5.8); its findings pass every leased run on the public lanes, so the bot's pool-drift advice does not blame them. `gemini_api_key` reads the eval nightlies' Gemini Developer API key, its secret and the runners' grants on it (`docs/ci-pool-projects.md` section 3); its findings red the runs that lease the project with provider `gemini` in their eval-model pair (`docs/ci-pool-projects.md` 5.10); a lane whose pair names `vertex_ai` does not read the key. `gitops_default_branch` is the one GitHub read: the project's private `*-infra` repository must default to `main` (a default left on an agent branch makes every rca write a no-op; the finding is `gitops/default-branch`, the repair the `gh api -X PATCH` that moves it back, run by an owner of gke-agentic because the field needs repository admin), read with the credential the job's `GITOPS_METADATA_READ_TOKEN` secret puts in `GH_TOKEN` and "not checked" with that reason while the secret is unset.
 
 The secret is a fine-grained personal access token: resource owner `gke-agentic`, repository access the pool's `*-infra` repositories picked one by one (a fine-grained token has no wildcard, so a new pool project's repository is added to the token's list before the project is registered, as `docs/ci-pool-projects.md` 5.4 does for the ledger App's installation), permission Repository -> Metadata: read-only and nothing else, expiry one year at most. Whoever creates it records their name and the expiry date here: held by _(unset)_, expires _(unset)_. Its expiry is silent by design: the check goes "not checked" on every project and the hourly digest reads "35 checks not read in full", with no alert and no issue, so the owner puts the renewal on a calendar. The durable form is the one 5.4 chose for the ledger read, a third App holding Metadata: read-only on the selected repositories, its PEM as the repository secret and `actions/create-github-app-token` in the step exporting `GH_TOKEN`; the verifier reads only `GH_TOKEN`, so that swap is a workflow-step and docs change.
@@ -1908,7 +1909,7 @@ or more calls; `reason` says which.
 **The identity and the grant.** Every read runs as the bot itself,
 `eval-dashboard-publisher@kube-agents-prow`, which needs `roles/iam.securityReviewer`,
 `roles/container.clusterViewer`, `roles/artifactregistry.reader`, `roles/cloudkms.viewer`,
-`roles/storage.bucketViewer`, `roles/compute.networkViewer` and `roles/dns.reader` on each
+`roles/storage.bucketViewer`, `roles/compute.networkViewer`, `roles/dns.reader` and `roles/gkehub.viewer` on each
 project (`POOL_STATE_READER_ROLES` in the
 verifier; together they cover every read the scan's checks make, and none writes;
 the reads outside the project, the warm-cache and candidate-image repositories' policies in the
@@ -1930,7 +1931,7 @@ for p in $(sed -n '/^gitops_repo_for_project() {/,/^}/p' hack/ci-deploy.sh \
           | sed -n 's/^[[:space:]]*\(kube-agents-evals[-0-9]*\)).*/\1/p'); do
   for role in roles/iam.securityReviewer roles/container.clusterViewer \
               roles/artifactregistry.reader roles/cloudkms.viewer roles/storage.bucketViewer \
-              roles/compute.networkViewer roles/dns.reader; do
+              roles/compute.networkViewer roles/dns.reader roles/gkehub.viewer; do
     gcloud projects add-iam-policy-binding "$p" --member "serviceAccount:${BOT}" --role "$role" --quiet >/dev/null
   done
 done

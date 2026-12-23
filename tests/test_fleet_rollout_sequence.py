@@ -1,12 +1,12 @@
 """bench/tf/fleet's fleet resource and the standing RolloutSequence seeded-train.
 
 The rollout-sequence precheck case (#3798, #11122) pins `existing 1; plan
-blocked`, which needs a fleet and seeded-train on the project. The scheduled
-reconcile applies this stack to every pool project on a merge, so both
-resources are off unless the project is listed in
-var.rollout_sequence_projects, which defaults to empty. Both are create-only:
-deletion_policy PREVENT, and no reconcile allowlist entry lets a plan delete or
-replace either one.
+blocked`, which needs a fleet and seeded-train on the project. Both resources
+are on for a project in var.rollout_sequence_projects, whose default is the
+pool, the same list as var.post_merge_sync_projects: the scheduled reconcile
+applies this stack to every pool project, so merging is the apply. Both are
+create-only: deletion_policy PREVENT, and no reconcile allowlist entry lets a
+plan delete or replace either one.
 """
 
 import json
@@ -21,17 +21,24 @@ _ADDRESSES = ("google_gke_hub_fleet.default", "google_gke_hub_rollout_sequence.s
 _BLOCK = re.compile(r'^resource "([a-z0-9_]+)" "([a-z0-9_]+)" \{\n(.*?)^\}', re.MULTILINE | re.DOTALL)
 
 
+def _default_list(variable):
+    """The literal project IDs in a variables.tf list's default, in order."""
+    variables = (_FLEET / "variables.tf").read_text()
+    block = re.search(r'variable "%s" \{(.*?)\n\}' % variable, variables, re.DOTALL).group(1)
+    default = re.search(r"default\s+= \[(.*?)\]", block, re.DOTALL).group(1)
+    return re.findall(r'"([a-z][a-z0-9-]{4,28}[a-z0-9])"', default)
+
+
 def _blocks():
     return {f"{rtype}.{rname}": body for rtype, rname, body in _BLOCK.findall(_FILE.read_text())}
 
 
 class RolloutSequenceFixtureTest(unittest.TestCase):
-    def test_the_list_defaults_to_empty_and_drives_the_switch(self):
-        # Empty: merging the stack applies nothing to any project until one is
-        # listed, which is the apply's own decision.
-        variables = (_FLEET / "variables.tf").read_text()
-        block = re.search(r'variable "rollout_sequence_projects" \{(.*?)\n\}', variables, re.DOTALL).group(1)
-        self.assertRegex(block, r"default\s+= \[\]")
+    def test_the_list_is_the_pool_and_drives_the_switch(self):
+        # The pool, as post_merge_sync_projects lists it: every pool project
+        # gets the fixture from the reconcile, and a dev fleet passes -var.
+        self.assertEqual(_default_list("rollout_sequence_projects"), _default_list("post_merge_sync_projects"))
+        self.assertIn("kube-agents-evals", _default_list("rollout_sequence_projects"))
         self.assertIn(
             "rollout_sequence_enabled = contains(var.rollout_sequence_projects, var.project_id)",
             _FILE.read_text(),

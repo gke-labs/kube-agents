@@ -20,16 +20,19 @@
 # `existing 1; plan blocked`, the line the case pins. The sequence has no
 # members and starts nothing.
 #
-# Off unless the project is listed in var.rollout_sequence_projects (empty by
-# default), so merging this file plans and applies nothing anywhere; a project
-# is listed once its pool steps hold (gkehub.googleapis.com enabled, and
-# roles/gkehub.editor for the reconciler). A host project holds one sequence at
+# On for a project listed in var.rollout_sequence_projects, whose default is the
+# pool, so the scheduled reconcile creates both on every pool project; a listed
+# project needs gkehub.googleapis.com enabled and roles/gkehub.editor for the
+# reconciler, which every pool project holds. An unlisted project, a dev fleet
+# included, plans none of it. A host project holds one sequence at
 # most and one fleet, so a project that already has either made by hand (the
 # 2026-10-23 dev project) is imported, never replaced: the create fails with
 # "already exists" and the reconcile names the project. Both resources set
 # deletion_policy PREVENT, so nothing here deletes either one.
 #
-# Not a defect, and not a drift facet: no audit compares a sequence's fields.
+# Not a defect the agent is graded on. The hourly pool-state scan reports a
+# project with no fleet, or with seeded-train missing or not these stages
+# (check_rollout_sequence in scripts/verify_ci_pool_project.py).
 
 locals {
   rollout_sequence_enabled = contains(var.rollout_sequence_projects, var.project_id)

@@ -5926,6 +5926,14 @@ FLEET_RESOURCE_ROLES = {
     "google_gke_hub_membership": {"roles/gkehub.editor", "roles/container.admin"},
     "google_gke_hub_feature": {"roles/gkehub.editor"},
     "google_gke_hub_feature_membership": {"roles/gkehub.editor"},
+    # The rollout-sequence fixture (rollout-sequence.tf): the fleet resource is
+    # gkehub.fleet.create, gkehub.editor's. The sequence's create is
+    # gkehub.rolloutsequences.create, a permission the API checks (a
+    # testIamPermissions call names it) that no published predefined role
+    # lists as of 2026-12-23, owner included; mapped to gkehub.editor, and the
+    # pull request that lists pool projects confirms the reconciler holds it.
+    "google_gke_hub_fleet": {"roles/gkehub.editor"},
+    "google_gke_hub_rollout_sequence": {"roles/gkehub.editor"},
     # The post-merge sync's deploy key: no project role. The provisioning
     # script grants secretAccessor on that one secret
     # (scripts/provision_ci_pool_post_merge_sync.sh), so the reconciler reads
@@ -6601,6 +6609,7 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
              mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
              mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
+             mock.patch.object(checker, "check_rollout_sequence", return_value=checker.CheckResult("rs", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3")
         # IAM, Artifact Registry and the warm-cache readers all need the
@@ -6632,6 +6641,7 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
              mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
              mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
+             mock.patch.object(checker, "check_rollout_sequence", return_value=checker.CheckResult("rs", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-6")
         dependent = [c for c in results if c.name in
@@ -6649,7 +6659,7 @@ class ChecksSelectionTest(unittest.TestCase):
     def _mocks(self):
         return {
             name: mock.patch.object(checker, name, return_value=checker.CheckResult(name, True))
-            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces", "check_drift_audit_ingress", "check_pool_install_reconcile", "check_pool_install_marker")
+            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces", "check_drift_audit_ingress", "check_pool_install_reconcile", "check_pool_install_marker", "check_rollout_sequence")
         }
 
     def test_parse_checks_orders_and_refuses_unknown_ids(self):
@@ -6693,6 +6703,8 @@ class ChecksSelectionTest(unittest.TestCase):
         self.addCleanup(mocks["check_pool_install_reconcile"].stop)
         pool_marker = mocks["check_pool_install_marker"].start()
         self.addCleanup(mocks["check_pool_install_marker"].stop)
+        rollout = mocks["check_rollout_sequence"].start()
+        self.addCleanup(mocks["check_rollout_sequence"].stop)
         with mock.patch.object(checker, "check_project_and_apis", return_value=("123", checker.CheckResult("p", True))) as apis, \
              mock.patch.object(checker, "check_iam_and_service_accounts", return_value=checker.CheckResult("i", True)) as iam, \
              mock.patch.object(checker, "check_artifact_registry", return_value=checker.CheckResult("a", True)) as ar, \
@@ -6705,6 +6717,7 @@ class ChecksSelectionTest(unittest.TestCase):
             drift_ingress.assert_called_once_with("kube-agents-evals-3")
             pool_install.assert_called_once_with("kube-agents-evals-3")
             pool_marker.assert_not_called()
+            rollout.assert_called_once_with("kube-agents-evals-3")
             self.assertEqual(warm.call_count, 0, "the warm-cache check is not in the scan's set")
             branch.assert_called_once_with("kube-agents-evals-3")
             forge.assert_called_once_with("kube-agents-evals-3", "us-central1")
@@ -6825,6 +6838,7 @@ class ReportDocumentTest(unittest.TestCase):
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
              mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
+             mock.patch.object(checker, "check_rollout_sequence", return_value=checker.CheckResult("rs", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS), deadline=time.monotonic() + 60)
         self.assertEqual(iam.call_count, 1)
@@ -8288,6 +8302,114 @@ class PoolInstallReconcilerRolesMatchGrantersTest(unittest.TestCase):
             self.assertNotRegex(role, r"roles/(container\.(admin|developer|clusterAdmin)|secretmanager\.|owner|editor|resourcemanager\.projectIamAdmin)", role)
         self.assertNotEqual(checker.POOL_INSTALL_RECONCILER_MEMBER, checker.FLEET_RECONCILER_MEMBER)
         self.assertNotEqual(checker.POOL_INSTALL_RECONCILER_STATE_PREFIX, checker.FLEET_RECONCILER_STATE_PREFIX)
+
+
+class RolloutSequenceCheckTest(unittest.TestCase):
+    """check_rollout_sequence: the fleet resource and seeded-train as
+    bench/tf/fleet/rollout-sequence.tf declares them. Every finding is a
+    warning; a refused read is unread, never a missing piece."""
+
+    PROJECT = "kube-agents-evals-3"
+    FLEET_MISSING = (
+        "ERROR: (gcloud.container.fleet.describe) NOT_FOUND: Resource "
+        "'projects/kube-agents-evals-3/locations/global/fleets/default' was not found. "
+        "This command is authenticated as eval-dashboard-publisher@kube-agents-prow.iam.gserviceaccount.com "
+        "which is the active account specified by the [core/account] property"
+    )
+    FLEET_REFUSED = (
+        "ERROR: (gcloud.container.fleet.describe) PERMISSION_DENIED: Permission 'gkehub.fleet.get' "
+        "denied on 'projects/kube-agents-evals-3/locations/global/fleets/default'"
+    )
+
+    def _sequence(self, selectors=checker.ROLLOUT_SEQUENCE_SELECTORS, sequence_id=checker.ROLLOUT_SEQUENCE_ID):
+        stages = [
+            {"fleetProjects": ["projects/123"], "soakDuration": "604800s", **({"clusterSelector": {"labelSelector": s}} if s else {})}
+            for s in selectors
+        ]
+        return {"name": f"projects/{self.PROJECT}/locations/global/rolloutSequences/{sequence_id}", "stages": stages}
+
+    def _run(self, fleet_err=None, listed=None, list_err=None):
+        listed = [self._sequence()] if listed is None else listed
+        seen = []
+
+        def run_cmd(cmd, *args, **kwargs):
+            seen.append(cmd)
+            if cmd[:4] == ["gcloud", "container", "fleet", "describe"]:
+                return _fail(fleet_err) if fleet_err else _ok(json.dumps({"name": f"projects/{self.PROJECT}/locations/global/fleets/default"}))
+            if cmd[:5] == ["gcloud", "container", "fleet", "rolloutsequences", "list"]:
+                return _fail(list_err) if list_err else _ok(json.dumps(listed))
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.object(checker, "run_cmd", side_effect=run_cmd):
+            result = checker.check_rollout_sequence(self.PROJECT)
+        for cmd in seen:
+            self.assertIn(f"--project={self.PROJECT}", cmd)
+        return result
+
+    def test_the_declared_fleet_and_sequence_pass_clean(self):
+        result = self._run()
+        self.assertTrue(result.passed)
+        self.assertEqual((result.warnings, result.findings), ([], []))
+        self.assertIs(result.read, True)
+
+    def test_no_fleet_and_no_sequence_are_two_warnings_and_never_a_failure(self):
+        result = self._run(fleet_err=self.FLEET_MISSING, listed=[])
+        self.assertTrue(result.passed)
+        self.assertIs(result.read, True)
+        self.assertEqual(
+            [f.id for f in result.findings],
+            [checker.FINDING_ROLLOUT_FLEET_MISSING, checker.FINDING_ROLLOUT_SEQUENCE_WRONG],
+        )
+        self.assertTrue(all(f.repair == checker.REPAIR_ROLLOUT_SEQUENCE for f in result.findings))
+        self.assertFalse(any(isinstance(w, checker.Unread) for w in result.warnings))
+
+    def test_another_sequence_is_not_seeded_train(self):
+        result = self._run(listed=[self._sequence(sequence_id="someone-elses")])
+        self.assertEqual([f.id for f in result.findings], [checker.FINDING_ROLLOUT_SEQUENCE_WRONG])
+
+    def test_seeded_train_with_other_stages_is_wrong(self):
+        canary, rest, _ = checker.ROLLOUT_SEQUENCE_SELECTORS
+        for selectors in (
+            (rest, canary, None),
+            (canary, rest),
+            (canary, rest, rest),
+            ("resource.labels.upgrade-stage=='seeded-regular-canary'", rest, None),
+        ):
+            with self.subTest(selectors=selectors):
+                result = self._run(listed=[self._sequence(selectors=selectors)])
+                self.assertTrue(result.passed)
+                self.assertEqual([f.id for f in result.findings], [checker.FINDING_ROLLOUT_SEQUENCE_WRONG])
+
+    def test_a_refused_or_failed_read_is_unread_not_missing(self):
+        for kwargs in (
+            {"fleet_err": self.FLEET_REFUSED},
+            {"fleet_err": "ERROR: (gcloud.container.fleet.describe) NOT_FOUND: Resource 'projects/other/locations/global/fleets/default' was not found."},
+            {"list_err": "ERROR: (gcloud.container.fleet.rolloutsequences.list) PERMISSION_DENIED: Permission 'gkehub.rolloutsequences.list' denied"},
+            {"listed": {"not": "a list"}},
+        ):
+            with self.subTest(**{k: str(v)[:40] for k, v in kwargs.items()}):
+                result = self._run(**kwargs)
+                self.assertTrue(result.passed)
+                self.assertEqual((result.message, result.read, result.findings), ("Not checked", False, []))
+                self.assertIsInstance(result.warnings[-1], checker.Unread)
+
+    def test_the_fixture_constants_are_the_stacks(self):
+        # The id and the selectors, in order, as rollout-sequence.tf builds
+        # them: the dynamic stages from the label list, then the catch-all.
+        tf = (checker._ROOT / "bench" / "tf" / "fleet" / "rollout-sequence.tf").read_text()
+        self.assertIn(f'rollout_sequence_id = "{checker.ROLLOUT_SEQUENCE_ID}"', tf)
+        labels = re.findall(r'"([^"]+)"', re.search(r"rollout_sequence_stage_labels\s*=\s*\[(.*?)\]", tf, re.S).group(1))
+        template = re.search(r'label_selector = "(.*?)"\n', tf).group(1)
+        self.assertEqual(
+            checker.ROLLOUT_SEQUENCE_SELECTORS,
+            tuple(template.replace("${stages.value}", label) for label in labels) + (None,),
+        )
+
+    def test_the_scan_runs_it_and_holds_the_role_its_reads_need(self):
+        self.assertIn(checker.CHECK_ROLLOUT_SEQUENCE, checker.POOL_STATE_CHECKS)
+        self.assertIn(checker.CHECK_ROLLOUT_SEQUENCE, checker.DEFAULT_CHECKS)
+        self.assertIn("roles/gkehub.viewer", checker.GCLOUD_SURFACE_READ_ROLES["container"])
+        self.assertIn("roles/gkehub.viewer", checker.POOL_STATE_READER_ROLES)
 
 
 if __name__ == "__main__":

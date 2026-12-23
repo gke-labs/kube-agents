@@ -579,10 +579,13 @@ the project itself: the canary and rest selectors on `upgrade_stage`, then a cat
 members and starts nothing, so a worker's `gcloud container fleet rolloutsequences list` answers
 `existing 1; plan blocked`, the line the case pins.
 
-The list is empty by default, so merging a change to this file applies nothing until a project is
-listed. Listing projects is the apply, and the scheduled reconcile then creates both resources on
-its next pass. List a project only once `gkehub.googleapis.com` is enabled and the reconciler
-holds `roles/gkehub.editor`. Both resources are create-only:
+The list defaults to the pool, the same projects as `post_merge_sync_projects`, so the scheduled
+reconcile creates both resources on every pool project on its next pass after a merge: the merge is
+the apply. A listed project needs `gkehub.googleapis.com` enabled and the reconciler holding
+`roles/gkehub.editor`, which every pool project has. A dev fleet passes
+`-var 'rollout_sequence_projects=["<project>"]'`. The hourly pool-state scan reads both back
+(`rollout_sequence` in `scripts/verify_ci_pool_project.py`) and warns on a project with no fleet,
+or with `seeded-train` missing or not these stages. Both resources are create-only:
 - `deletion_policy = "PREVENT"`;
 - no `reconcile-allow.json` entry lets a plan delete or replace either one.
 
