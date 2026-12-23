@@ -19122,17 +19122,17 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(
             S._gate_closed_note("The triage profile is turned off."),
             "⚠️ **Investigation did not start for this alert.** The triage profile is turned off. "
-            "Ask about it here to start a diagnosis now.",
+            "Reply here to ask the agent to look into it now.",
         )
         self.assertEqual(
             S._gate_closed_note("The triage profile is turned off.", source=S.TRIAGE_SOURCE_DRIFT),
             "⚠️ **Investigation did not start for this alert.** The triage profile is turned off. "
             "Ask about it here to have it reviewed now.",
         )
-        self.assertIn(" The gateway refused it. Ask", S._gate_closed_note("The gateway refused it"))
+        self.assertIn(" The gateway refused it. Reply", S._gate_closed_note("The gateway refused it"))
         for end in ("Why?", "Now!", "cut…"):
             with self.subTest(end=end):
-                self.assertIn(f" {end} Ask", S._gate_closed_note(end))
+                self.assertIn(f" {end} Reply", S._gate_closed_note(end))
         self.assertNotIn("\n", S._gate_closed_note(self.REASON))
 
     def test_a_drift_row_closes_the_same_way(self):

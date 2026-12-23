@@ -9956,7 +9956,7 @@ _GATE_CLOSE_TOKEN_REPLACEMENT = _LABEL_TOKEN_REPLACEMENT.strip("[]")
 # works now (a reply in the alert's thread reaches the Chat Agent with the
 # alert attached). It promises no retry, since nothing retries a closed row.
 TRIAGE_GATE_CLOSED_NOTE_HEAD = "⚠️ **Investigation did not start for this alert.**"
-TRIAGE_GATE_CLOSED_NOTE_TAIL = "Ask about it here to start a diagnosis now."
+TRIAGE_GATE_CLOSED_NOTE_TAIL = "Reply here to ask the agent to look into it now."
 TRIAGE_GATE_CLOSED_NOTE_TAIL_DRIFT = "Ask about it here to have it reviewed now."
 # The punctuation a reason may already end its sentence with.
 _SENTENCE_END = (".", "!", "?", TRIAGE_GATE_CLOSE_REASON_CUT)
