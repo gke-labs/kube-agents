@@ -4824,7 +4824,7 @@ func asNativeSidecar(c corev1.Container) corev1.Container {
 }
 
 // resolveAgentAPIAuthResources merges the CR's spec.deployment.agentAPIAuth
-// override over the tier's row (agentAPIAuthTierResources; the small row is
+// override over the tier's row (agentAPIAuthTierResourcesFor; the small row is
 // the operator's defaults), one key at a time, so a CR that sets only
 // limits.memory keeps every other figure of the row. A nil override on the
 // small row returns the defaults unchanged, which the goldens and the chart's

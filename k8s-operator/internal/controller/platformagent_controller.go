@@ -5084,19 +5084,6 @@ func (r *PlatformAgentReconciler) reconcileCredentialBrokerTokenReviewRBAC(ctx c
 	return nil
 }
 
-// deleteIfManaged removes a cluster-scoped object this controller created.
-// Cluster-scoped objects cannot carry an owner reference to a namespaced agent,
-// so the managed-by label is the only evidence of provenance there is.
-func (r *PlatformAgentReconciler) deleteIfManaged(ctx context.Context, object client.Object) error {
-	if err := r.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if object.GetLabels()[labelManagedBy] != fieldOwner {
-		return fmt.Errorf("refusing to delete unmanaged %T %s", object, object.GetName())
-	}
-	return client.IgnoreNotFound(r.Delete(ctx, object))
-}
-
 // reasonEgressAllowlistRefused refuses the contents of an egress policy: the
 // policy is fine and still gets rendered, minus the destinations that were
 // refused.
