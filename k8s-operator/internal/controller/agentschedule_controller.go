@@ -82,10 +82,16 @@ const (
 	// agentScheduleReasonUserDeferred: a user schedule that is admitted (a
 	// creator written under the creator policy in place, or migrated under
 	// the provenance policy in place; within the limits; its profile exists)
-	// but doesn't fire yet:
-	// the gateway takes user submissions from Track 7's fire path (#5624),
-	// which this operator doesn't send yet.
+	// but doesn't fire yet: one with a creator waits for its PlatformAgent's
+	// run claims (the RunClaims condition True, #5624 Track 7), since the
+	// gateway refuses a user run without them; a migrated one waits for the
+	// operator to submit migrated schedules.
 	agentScheduleReasonUserDeferred = "UserSchedulesDeferred"
+	// agentScheduleReasonUserAdmitted: a user schedule with a creator that is
+	// admitted and fires: its PlatformAgent mints run claims, so each run is
+	// submitted under the user origin and runs at its creator's tier
+	// (acceptUser).
+	agentScheduleReasonUserAdmitted = "UserScheduleAdmitted"
 	// agentScheduleEventRunNowIgnored: the Warning a not-admitted user
 	// schedule's run-now token gets (ignoreUserRunNow).
 	agentScheduleEventRunNowIgnored = "RunNowIgnored"
@@ -181,7 +187,7 @@ const (
 
 	// userScheduleAdmittedMessage is an admitted user schedule's Accepted
 	// message (UserSchedulesDeferred), before any note after it.
-	userScheduleAdmittedMessage = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
+	userScheduleAdmittedMessage = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; it fires once this PlatformAgent's run claims are on (spec.harness.tuning.runClaims, with its RunClaims condition True)"
 	// migratedScheduleAdmittedMessage is the same for a migrated schedule.
 	migratedScheduleAdmittedMessage = "admitted: migrated from Hermes cron under the provenance policy in force, within the limits, and its profile exists; it will run at its profile's unattended tier once the operator submits migrated schedules (Track 7, #5624)"
 
@@ -561,6 +567,9 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// retried. So is an admitted migrated schedule, whose admission holds
 		// only while the provenance policy does: a policy deleted or
 		// loosened is seen within the retry, not at the next unrelated event.
+		// So is a deferred user schedule with a creator: it fires once its
+		// PlatformAgent's RunClaims condition turns True, a status write the
+		// PlatformAgent watch (generation changes only) doesn't see.
 		// And so is any user schedule whose place under the cap counted
 		// neighbours by a policy it doesn't itself need (capReadPolicy): a
 		// policy change, or a neighbour's own status move, requeues nothing,
@@ -569,7 +578,7 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// until an unrelated event.
 		if c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil &&
 			(c.Reason == agentScheduleReasonCreatorPolicyMissing || c.Reason == agentScheduleReasonProvenancePolicyMissing ||
-				(c.Reason == agentScheduleReasonUserDeferred && migratedSchedule(&sched)) || pass.capReadPolicy) {
+				c.Reason == agentScheduleReasonUserDeferred || pass.capReadPolicy) {
 			return ctrl.Result{RequeueAfter: creatorPolicyRetry}, r.writeStatus(ctx, &sched, pass)
 		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
@@ -676,6 +685,14 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 			if err != nil {
 				return nil, nil, false, err
 			}
+			// Admitted with a creator, and its PlatformAgent mints run
+			// claims: it fires at its creator's tier (#5624 Track 7). Without
+			// run claims the gateway refuses every user run, so it stays
+			// deferred rather than submitting a run per slot to be refused.
+			// A migrated schedule (no creator) is left to its own path.
+			if reason == agentScheduleReasonUserDeferred && !migratedSchedule(sched) && runClaimsOn(agent) {
+				return r.acceptUser(ctx, sched, agent, cronSched, cond, pass)
+			}
 			cond.Reason, cond.Message = reason, msg
 		}
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
@@ -735,6 +752,42 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
 	return cronSched, agent, cond.Status == metav1.ConditionTrue, nil
+}
+
+// runClaimsOn is whether agent's run claims are in force: its RunClaims
+// condition True, which the PlatformAgent reconciler sets only when it renders
+// the gateway's A2A_MINT_RUN_CLAIMS. Absent or False (the field unset, or the
+// operator refusing it) is off.
+func runClaimsOn(agent *agentv1alpha1.PlatformAgent) bool {
+	return agent != nil && meta.IsStatusConditionTrue(agent.Status.Conditions, runClaimsCondition)
+}
+
+// acceptUser accepts a user schedule with a creator that userScheduleProblem
+// admitted, on a PlatformAgent that mints run claims: Accepted=True,
+// UserScheduleAdmitted, with its run windows from its profile as a built-in's.
+// Its runs are submitted under the user origin with the creator
+// (triggerSubmitFor), and the gateway runs each at the creator's tier.
+func (r *AgentScheduleReconciler) acceptUser(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent,
+	cronSched cron.Schedule, cond metav1.Condition, pass *schedulePass) (cron.Schedule, *agentv1alpha1.PlatformAgent, bool, error) {
+	var profile agentv1alpha1.AgentProfile
+	if err := r.Get(ctx, types.NamespacedName{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile); err != nil {
+		return nil, nil, false, err
+	}
+	// The run windows as the built-in branch of accept sets them.
+	applied := agentScheduleDefaultActiveDeadline
+	if d, _ := cappedTaskDeadline(agent, &profile); d > 0 {
+		applied = time.Duration(d) * time.Second
+	}
+	pass.offerWindow = time.Duration(profile.QueueTimeout())*time.Second + agentScheduleJobStart
+	pass.activeDeadline = pass.offerWindow + applied
+	cond.Status, cond.Reason = metav1.ConditionTrue, agentScheduleReasonUserAdmitted
+	cond.Message = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; it runs at its creator's tier" +
+		unappliedRunLimits(sched, applied, &profile)
+	if n := maxTurnsAboveBudgetNote(sched, &profile); n != "" {
+		cond.Message += "; " + n
+	}
+	meta.SetStatusCondition(&sched.Status.Conditions, cond)
+	return cronSched, agent, true, nil
 }
 
 // unappliedRunLimits is the note an accepted schedule's condition carries for
