@@ -22,6 +22,7 @@ regex over the file the weaker substitute.
 
 import fnmatch
 import importlib.util
+import json
 import os
 import posixpath
 import re
@@ -74,9 +75,17 @@ COPY_HEREDOC_MARKER = "<<"
 COPY_OPTION_PREFIX = "--"
 COPY_FROM_PREFIX = "--from="
 COPY_CHMOD_PREFIX = "--chmod="
+COPY_JSON_OPEN = "["
+COPY_LEADING_OPTION_RE = re.compile(r"^(--\S+)(?:\s+(.*))?$", re.DOTALL)
+MIN_COPY_OPERANDS = 2
 PATH_SEP = "/"
 CURRENT_DIR = "."
 GLOBSTAR_SEGMENT = "**"
+GLOB_CLASS_OPEN = "["
+GLOB_CLASS_CLOSE = "]"
+GLOB_GO_NEGATE = "^"
+GLOB_FNMATCH_NEGATE = "!"
+GLOB_CLASS_NEGATORS = (GLOB_GO_NEGATE, GLOB_FNMATCH_NEGATE)
 
 # Specialist templates baked into platform-agent: (profile, source tree,
 # in-image template dir, sibling AgentProfile persona tree left out of the
@@ -1316,24 +1325,49 @@ def grants_world_read(mode: str) -> bool:
 def _parse_copy(argument: str):
     """(sources, destination, --chmod value or None, --from value or None), or None.
 
+    Supports both shell-form arguments and Docker JSON exec-form lists
+    (``COPY --chown=... ["src", "/dst"]``). Raises ValueError on malformed
+    JSON lists so a broken JSON-form COPY/ADD cannot silently bypass a guard.
     Heredoc COPY/ADD instructions are skipped — the repository has none, and
     guessing at one would be a false failure rather than a caught bug.
     """
-    if COPY_HEREDOC_MARKER in argument:
-        return None
-    try:
-        tokens = shlex.split(argument)
-    except ValueError:
-        return None
+    rest = argument.strip()
     mode = None
     from_stage = None
-    while tokens and tokens[0].startswith(COPY_OPTION_PREFIX):
-        flag = tokens.pop(0)
+    while rest.startswith(COPY_OPTION_PREFIX):
+        match = COPY_LEADING_OPTION_RE.match(rest)
+        if match is None:
+            break
+        flag = match.group(1)
+        rest = (match.group(2) or "").lstrip()
         if flag.startswith(COPY_CHMOD_PREFIX):
             mode = flag[len(COPY_CHMOD_PREFIX) :]
         elif flag.startswith(COPY_FROM_PREFIX):
             from_stage = flag[len(COPY_FROM_PREFIX) :]
-    if len(tokens) < 2:
+    if rest.startswith(COPY_JSON_OPEN):
+        try:
+            items = json.loads(rest)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"malformed JSON-form COPY/ADD arguments: {rest!r}"
+            ) from exc
+        if (
+            not isinstance(items, list)
+            or len(items) < MIN_COPY_OPERANDS
+            or not all(isinstance(item, str) for item in items)
+        ):
+            raise ValueError(
+                f"JSON-form COPY/ADD must be a list of at least "
+                f"{MIN_COPY_OPERANDS} strings: {rest!r}"
+            )
+        return items[:-1], items[-1], mode, from_stage
+    if COPY_HEREDOC_MARKER in rest:
+        return None
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        return None
+    if len(tokens) < MIN_COPY_OPERANDS:
         return None
     return tokens[:-1], tokens[-1], mode, from_stage
 
@@ -1546,6 +1580,41 @@ def _top_level_template_entries(source_dir: str) -> set[str]:
     return entries - {EXCLUDED_PERSONA_SUBDIR}
 
 
+def _translate_go_glob_segment(segment: str) -> str:
+    """Translate BuildKit/Go `[^...]` character classes to fnmatch `[!...]`."""
+    out: list[str] = []
+    index = 0
+    length = len(segment)
+    while index < length:
+        if segment[index] != GLOB_CLASS_OPEN:
+            out.append(segment[index])
+            index += 1
+            continue
+        cursor = index + 1
+        negated_caret = False
+        if cursor < length and segment[cursor] in GLOB_CLASS_NEGATORS:
+            negated_caret = segment[cursor] == GLOB_GO_NEGATE
+            cursor += 1
+        if cursor < length and segment[cursor] == GLOB_CLASS_CLOSE:
+            cursor += 1
+        while cursor < length and segment[cursor] != GLOB_CLASS_CLOSE:
+            cursor += 1
+        if cursor >= length:
+            out.append(segment[index])
+            index += 1
+            continue
+        if negated_caret:
+            out.append(
+                GLOB_CLASS_OPEN
+                + GLOB_FNMATCH_NEGATE
+                + segment[index + 2 : cursor + 1]
+            )
+        else:
+            out.append(segment[index : cursor + 1])
+        index = cursor + 1
+    return "".join(out)
+
+
 def _source_reaches_path(src: str, target: str) -> bool:
     """Whether build-context source `src` can copy any file at or under `target`."""
     norm_src = posixpath.normpath(src).lstrip(PATH_SEP)
@@ -1557,7 +1626,7 @@ def _source_reaches_path(src: str, target: str) -> bool:
     for tgt_part, src_part in zip(tgt_parts, src_parts):
         if src_part == GLOBSTAR_SEGMENT:
             return True
-        if not fnmatch.fnmatchcase(tgt_part, src_part):
+        if not fnmatch.fnmatchcase(tgt_part, _translate_go_glob_segment(src_part)):
             return False
     return True
 
@@ -1673,6 +1742,10 @@ class SpecialistTemplateCopyScopeTest(unittest.TestCase):
             "agents/*/persona",
             "agents/cluster/per*/*",
             "agents/**/persona",
+            "agents/cluster/[^x]ersona",
+            "agents/cluster/[^]x]ersona",
+            "agents/cluster/[^^]ersona",
+            "agents/cluster/[!x]ersona",
         ):
             with self.subTest(reaching=reaching):
                 self.assertTrue(_source_reaches_path(reaching, target))
@@ -1680,12 +1753,65 @@ class SpecialistTemplateCopyScopeTest(unittest.TestCase):
             "agents/cluster/SOUL.md",
             "agents/cluster/skills/",
             "agents/cluster/persona-other",
+            "agents/cluster/[^p]ersona",
+            "agents/cluster/[a^b]ersona",
+            "agents/cluster/[^x",
             "agents/tse/persona",
             "agents/platform/skills/",
             "https://example.com/agents/cluster/persona.tar.gz",
         ):
             with self.subTest(disjoint=disjoint):
                 self.assertFalse(_source_reaches_path(disjoint, target))
+
+    def test_parse_copy_handles_json_form_and_rejects_malformed_json(self):
+        cases = (
+            (
+                '["agents/cluster/persona", "/opt/cluster-template/persona"]',
+                (["agents/cluster/persona"], "/opt/cluster-template/persona"),
+            ),
+            (
+                '["agents/cluster/","/opt/cluster-template/"]',
+                (["agents/cluster/"], "/opt/cluster-template/"),
+            ),
+            (
+                '--chown=hermes:hermes ["agents/cluster/persona", "/opt/cluster-template/persona"]',
+                (["agents/cluster/persona"], "/opt/cluster-template/persona"),
+            ),
+            (
+                '--chmod=0644 --chown=hermes:hermes ["agents/cluster/SOUL.md","agents/cluster/config.yaml","/opt/cluster-template/"]',
+                (
+                    ["agents/cluster/SOUL.md", "agents/cluster/config.yaml"],
+                    "/opt/cluster-template/",
+                ),
+            ),
+        )
+        for argument, expected in cases:
+            with self.subTest(argument=argument):
+                self.assertEqual(copy_sources_and_destination(argument), expected)
+
+        self.assertEqual(
+            copy_destination_and_mode(
+                '--chmod=0644 ["agents/cluster/SOUL.md","/opt/hermes/hermes_cli/x.py"]'
+            ),
+            ("/opt/hermes/hermes_cli/x.py", "0644"),
+        )
+        self.assertEqual(
+            copy_sources_and_destination('--from=builder ["/out/a", "/dst/a"]'),
+            ([], None),
+        )
+
+        for malformed in (
+            '["agents/cluster/persona", "/opt/cluster-template/persona"',
+            '--chown=hermes:hermes ["only-one"]',
+            "[]",
+            '[123, "/opt/cluster-template/"]',
+            '["agents/cluster/persona", "/opt/cluster-template/"] trailing',
+        ):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(ValueError):
+                    copy_sources_and_destination(malformed)
+                with self.assertRaises(ValueError):
+                    copy_destination_and_mode(malformed)
 
 
 if __name__ == "__main__":

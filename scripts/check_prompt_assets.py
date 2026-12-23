@@ -1071,13 +1071,11 @@ def _resolves(ref: str, path: Path, roots: list[Path]) -> bool:
             rel = ref[len(prefix) :].lstrip(TEMPLATE_PATH_SEP)
             if not rel:
                 return (REPO / source).is_dir()
+            if TEMPLATE_PARENT_DIR in rel.split(TEMPLATE_PATH_SEP):
+                return False
             norm = posixpath.normpath(rel)
             if norm == TEMPLATE_CURRENT_DIR:
                 return (REPO / source).is_dir()
-            if norm == TEMPLATE_PARENT_DIR or norm.startswith(
-                f"{TEMPLATE_PARENT_DIR}{TEMPLATE_PATH_SEP}"
-            ):
-                return False
             head = norm.split(TEMPLATE_PATH_SEP, 1)[0]
             return head in items and (REPO / source / norm).exists()
     if ref.startswith("/opt/"):

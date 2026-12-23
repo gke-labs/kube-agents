@@ -1543,6 +1543,8 @@ class CheckoutPathTests(unittest.TestCase):
         self.assertEqual([], self._findings())
 
     def test_unshipped_persona_paths_under_specialist_templates_are_reported(self):
+        self.fixture.write("agents/platform/SOUL.md", "# platform\n")
+        self.fixture.write("agents/platform/docs/glossary.md", "# glossary\n")
         self.fixture.write("agents/cluster/SOUL.md", "# cluster\n")
         self.fixture.write("agents/cluster/persona/instructions.md", "# persona\n")
         self.fixture.write("agents/tse/persona/persona.yaml", "name: tse\n")
@@ -1554,20 +1556,26 @@ class CheckoutPathTests(unittest.TestCase):
             "agents/platform/governance/sop.md",
             (
                 "Good: `/opt/cluster-template/`, `/opt/cluster-template/SOUL.md`, "
+                "`/opt/cluster-template/./SOUL.md`, `./SOUL.md`, "
                 "`/opt/tse-template/skills/support-escalation-bundle/SKILL.md`.\n"
                 "Bad: `/opt/cluster-template/persona/instructions.md`, "
                 "`/opt/cluster-template/SOUL.md/../persona/instructions.md`, "
+                "`/opt/cluster-template/persona/../SOUL.md`, "
+                "`/opt/platform-template/docs/../SOUL.md`, "
                 "`/opt/tse-template/persona/persona.yaml`.\n"
             ),
         )
         findings = self._findings()
-        self.assertEqual(len(findings), 3, findings)
+        self.assertEqual(len(findings), 5, findings)
         messages = "\n".join(f.message for f in findings)
-        self.assertIn("/opt/cluster-template/persona/instructions.md", messages)
-        self.assertIn(
-            "/opt/cluster-template/SOUL.md/../persona/instructions.md", messages
-        )
-        self.assertIn("/opt/tse-template/persona/persona.yaml", messages)
+        for bad in (
+            "/opt/cluster-template/persona/instructions.md",
+            "/opt/cluster-template/SOUL.md/../persona/instructions.md",
+            "/opt/cluster-template/persona/../SOUL.md",
+            "/opt/platform-template/docs/../SOUL.md",
+            "/opt/tse-template/persona/persona.yaml",
+        ):
+            self.assertIn(bad, messages)
 
     def test_the_finding_names_the_spelling_that_would_work(self):
         """The author checked that the file exists; saying only "does not
