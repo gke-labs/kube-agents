@@ -132,8 +132,7 @@ const (
 
 	// maxSharedHTTPClients bounds the shared *http.Client cache so distinct
 	// token files, timeouts, or test http.DefaultTransport swaps cannot grow
-	// the map without bound. A broker-routed fleet occupies two entries
-	// (list and watch).
+	// the map without bound. A broker-routed fleet occupies one entry.
 	maxSharedHTTPClients = 64
 
 	// Dispatch log formats. Settle holds, scale-up marks, and dedup
@@ -493,29 +492,21 @@ func preferProtobuf(cfg *rest.Config) {
 }
 
 // coreV1Client is the CoreV1-only subset of kubernetes.Interface needed by
-// callers that only access CoreV1 resources (such as ownerResolver,
-// fleet-shape count lists, and the non-pooled Events watch client).
+// callers that only access CoreV1 resources (such as ownerResolver and
+// fleet-shape count lists).
 type coreV1Client interface {
 	CoreV1() corev1.CoreV1Interface
 }
 
 // clusterClient is the narrow subset of kubernetes.Interface that
-// k8s-event-watcher calls on a cluster's list and preflight client. Narrowing
-// the type makes any call to an unimplemented API group a compile-time error
-// rather than a nil-interface panic at runtime. Both *kubernetes.Clientset and
+// k8s-event-watcher calls on a watched cluster's client. Narrowing the type
+// makes any call to an unimplemented API group a compile-time error rather
+// than a nil-interface panic at runtime. Both *kubernetes.Clientset and
 // *fake.Clientset satisfy it.
 type clusterClient interface {
 	coreV1Client
 	AuthorizationV1() authorizationv1.AuthorizationV1Interface
 	AuthenticationV1() authenticationv1.AuthenticationV1Interface
-}
-
-// newClusterClient builds the minimal client (see minimalKubeClient) every
-// watched cluster is read with, from a config preferring protobuf (see
-// preferProtobuf).
-func newClusterClient(cfg *rest.Config) (clusterClient, error) {
-	client, _, err := newClusterClients(cfg)
-	return client, err
 }
 
 type sharedHTTPClientKey struct {
@@ -532,10 +523,10 @@ var (
 
 // canShareClusterHTTPClient reports whether cfg carries no per-cluster TLS,
 // CA, client certificate, static or plugin authentication, impersonation,
-// proxy, dialer, compression, or transport-wrapping configuration, so its
-// *http.Client can be reused safely across clusters that differ only in Host
-// (such as clusters addressed through the credential broker with the same
-// projected token file).
+// proxy, dialer, compression, custom transport, or transport-wrapping
+// configuration, so its *http.Client can be reused safely across clusters that
+// differ only in Host (such as clusters addressed through the credential broker
+// with the same projected token file).
 //
 // Implemented as a fail-closed allowlist over rest.Config: only fields ignored
 // by rest.HTTPClientFor or explicitly keyed/verified by sharedClusterHTTPClient
@@ -553,7 +544,6 @@ func canShareClusterHTTPClient(cfg *rest.Config) bool {
 	stripped.ContentConfig = rest.ContentConfig{}
 	stripped.BearerTokenFile = ""
 	stripped.UserAgent = ""
-	stripped.Transport = nil
 	stripped.QPS = 0
 	stripped.Burst = 0
 	stripped.RateLimiter = nil
@@ -564,25 +554,16 @@ func canShareClusterHTTPClient(cfg *rest.Config) bool {
 }
 
 // sharedClusterHTTPClient returns a cached *http.Client for qualifying configs
-// whose Transport is either nil (http.DefaultTransport) or the process-wide
-// shared watch transport derived from the current http.DefaultTransport. Any
-// config with custom TLS, auth, transport, or a swapped non-*http.Transport
-// DefaultTransport bypasses the cache and calls rest.HTTPClientFor directly.
+// that use the current http.DefaultTransport. Any config with custom TLS,
+// auth, transport, or a swapped non-*http.Transport DefaultTransport bypasses
+// the cache and calls rest.HTTPClientFor directly.
 func sharedClusterHTTPClient(cfg *rest.Config) (*http.Client, error) {
 	if !canShareClusterHTTPClient(cfg) {
 		return rest.HTTPClientFor(cfg)
 	}
-	base, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || transport == nil {
 		return rest.HTTPClientFor(cfg)
-	}
-	transport := base
-	if cfg.Transport != nil {
-		watchTr, matched := matchSharedWatchTransport(cfg.Transport, base)
-		if !matched {
-			return rest.HTTPClientFor(cfg)
-		}
-		transport = watchTr
 	}
 	key := sharedHTTPClientKey{
 		transport:       transport,
@@ -649,16 +630,6 @@ func (c *minimalKubeClient) AuthenticationV1() authenticationv1.AuthenticationV1
 	return client
 }
 
-// watchKubeClient implements coreV1Client for the non-pooled Events watch
-// client (see watchConfig), retaining no rest.Config copy.
-type watchKubeClient struct {
-	coreV1 *corev1.CoreV1Client
-}
-
-func (c *watchKubeClient) CoreV1() corev1.CoreV1Interface {
-	return c.coreV1
-}
-
 func newMinimalKubeClient(cfg *rest.Config) (*minimalKubeClient, error) {
 	httpClient, err := sharedClusterHTTPClient(cfg)
 	if err != nil {
@@ -675,34 +646,18 @@ func newMinimalKubeClient(cfg *rest.Config) (*minimalKubeClient, error) {
 	}, nil
 }
 
-func newWatchKubeClient(cfg *rest.Config) (*watchKubeClient, error) {
-	httpClient, err := sharedClusterHTTPClient(cfg)
-	if err != nil {
-		return nil, err
-	}
-	coreClient, err := corev1.NewForConfigAndClient(cfg, httpClient)
-	if err != nil {
-		return nil, err
-	}
-	return &watchKubeClient{coreV1: coreClient}, nil
-}
-
-// newClusterClients is newClusterClient plus the client the Events watch is
-// opened with, whose connections are never reused (see watchConfig). Where cfg
-// doesn't qualify for that, the second is the first.
-func newClusterClients(cfg *rest.Config) (client clusterClient, watchClient coreV1Client, err error) {
+// newClusterClient builds the minimal client (see minimalKubeClient) every
+// watched cluster is read with, from a config preferring protobuf (see
+// preferProtobuf).
+func newClusterClient(cfg *rest.Config) (clusterClient, error) {
 	preferProtobuf(cfg)
 	baseCfg := rest.CopyConfig(cfg)
 	if baseCfg.UserAgent == "" {
 		baseCfg.UserAgent = rest.DefaultKubernetesUserAgent()
 	}
-	// Derive watchCfg before populating baseCfg.RateLimiter so the watch client
-	// keeps its own client-go rate limiter and never queues behind list pages.
-	watchCfg, separate := watchConfig(baseCfg)
-
 	if baseCfg.RateLimiter == nil && baseCfg.QPS >= 0 {
 		if baseCfg.QPS > 0 && baseCfg.Burst <= 0 {
-			return nil, nil, fmt.Errorf("kubernetes client: burst is required to be greater than 0 when RateLimiter is not set and QPS is set to greater than 0")
+			return nil, fmt.Errorf("kubernetes client: burst is required to be greater than 0 when RateLimiter is not set and QPS is set to greater than 0")
 		}
 		qps := baseCfg.QPS
 		if qps == 0 {
@@ -713,22 +668,15 @@ func newClusterClients(cfg *rest.Config) (client clusterClient, watchClient core
 			burst = rest.DefaultBurst
 		}
 		if burst <= 0 {
-			return nil, nil, fmt.Errorf("kubernetes client: burst must be greater than 0 when RateLimiter is not set")
+			return nil, fmt.Errorf("kubernetes client: burst must be greater than 0 when RateLimiter is not set")
 		}
 		baseCfg.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(qps, burst)
 	}
 	minClient, err := newMinimalKubeClient(baseCfg)
 	if err != nil {
-		return nil, nil, fmt.Errorf("kubernetes client: %w", err)
+		return nil, fmt.Errorf("kubernetes client: %w", err)
 	}
-	if !separate {
-		return minClient, minClient, nil
-	}
-	minWatchClient, err := newWatchKubeClient(watchCfg)
-	if err != nil {
-		return nil, nil, fmt.Errorf("kubernetes watch client: %w", err)
-	}
-	return minClient, minWatchClient, nil
+	return minClient, nil
 }
 
 // targetCluster is one cluster the watcher should monitor, discovered from a
@@ -753,11 +701,6 @@ type targetCluster struct {
 	// order, which boot need not have chosen (a refused describe skips it).
 	Source string
 	Client clusterClient
-	// WatchClient is the client the Events watch is opened with: Client's
-	// twin with no pooled connections where Client shares the process's
-	// default transport (see watchConfig), else Client itself. Nil means
-	// Client, which is what a test's fake and the direct cluster leave.
-	WatchClient coreV1Client
 	// Autopilot says this is a GKE Autopilot cluster, read off the describe
 	// call discovery already makes (clusterprofiles.Cluster.Autopilot). The
 	// FailedScheduling gate is the only reader: an Autopilot cluster with no
@@ -847,18 +790,17 @@ func discoverClusterProfilesWanting(ctx context.Context, dir string, m *metrics,
 		if c.Profile == directProfile {
 			return targetCluster{}, fmt.Errorf("the profile directory name %q is reserved for the directly reached cluster; rename the profile", directProfile)
 		}
-		client, watchClient, err := newClusterClients(c.Config)
+		client, err := newClusterClient(c.Config)
 		if err != nil {
 			return targetCluster{}, err
 		}
 		return targetCluster{
-			Name:        c.Identity.Cluster,
-			ProjectID:   c.Identity.Project,
-			Location:    c.Identity.Location,
-			Profile:     c.Profile,
-			Client:      client,
-			WatchClient: watchClient,
-			Autopilot:   c.Autopilot,
+			Name:      c.Identity.Cluster,
+			ProjectID: c.Identity.Project,
+			Location:  c.Identity.Location,
+			Profile:   c.Profile,
+			Client:    client,
+			Autopilot: c.Autopilot,
 		}, nil
 	})
 	if err != nil {
