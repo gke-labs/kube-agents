@@ -283,12 +283,17 @@ func TestTriageViewTableIsTheSharedTable(t *testing.T) {
 		if testDropped(r) && !triageViewDroppedRune(r) {
 			t.Fatalf("U+%04X: Unicode added a member: regenerate the table", r)
 		}
-		// At the table's own Unicode version the runtime's tables and the
-		// table are the same set, member for member.
-		if unicode.Version == triageViewTableUnicode && triageViewDroppedRune(r) && !testDropped(r) && !testUnassigned(r) {
-			t.Fatalf("U+%04X is in the table but in none of the categories or the property, and is assigned", r)
+		// A table member the runtime assigns outside the categories and the
+		// property fails at any version: at the table's own it is a bad
+		// table, and under a newer Unicode it is a character the table
+		// still drops as unassigned, so the table needs regenerating.
+		if triageViewDroppedRune(r) && !testDropped(r) && !testUnassigned(r) {
+			t.Fatalf("U+%04X is in the table but the runtime assigns it outside the categories and the property: regenerate the table", r)
 		}
-		if unicode.Version == triageViewTableUnicode && testUnassigned(r) && !unicode.Is(unicode.Cs, r) && !triageViewDroppedRune(r) {
+		// At the table's own Unicode version every unassigned code point is
+		// in the table too (an older runtime counts later assignments as
+		// unassigned, so this half waits for the version).
+		if unicode.Version == triageViewTableUnicode && testUnassigned(r) && !triageViewDroppedRune(r) {
 			t.Fatalf("U+%04X is unassigned and not in the table", r)
 		}
 	}
