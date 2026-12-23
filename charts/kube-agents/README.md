@@ -1788,9 +1788,12 @@ other task gets, so what runs under the name can't be changed. It also refuses
 bus connection (`kube-agents.helpersScriptBusAllowed`, empty today), naming each
 such entry as `scripts.<name>.bus`. The chart's own profile sets `bus: true` on
 the scripts it requires (`kube-agents.helpersScriptBus`, also empty), which the
-operator, not the policy, requires of the live profile. A name is allowed one
-release before it is required, so neither an upgrade nor a rollback meets a
-profile the other release's policy refuses. That one is a convenience, not a
+operator, not the policy, requires of the live profile. A name may be required
+in release R only if release R-1's policy already admits bus on it: allowed in
+R-1, or R-1 had no bus check (releases before this one). Usually a name is
+allowed one release before it is required. To remove one, drop it from required
+in release K and from allowed in K+1; dropping both at once breaks a rollback.
+That one is a convenience, not a
 boundary: a script runs as the worker's user and can read the pod's bus token
 either way, so it keeps the profile to what the chart declares and contains no
 script. It checks the

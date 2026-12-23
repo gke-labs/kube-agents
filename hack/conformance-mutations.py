@@ -2088,6 +2088,31 @@ MUTATIONS: list[Mutation] = [
         "rows keep running on a profile the chart doesn't declare",
     ),
     Mutation(
+        "A3-helpers-bus-required-allowed-check-removed",
+        "charts/kube-agents/templates/_helpers.tpl",
+        ("{{- if not (has $name $allowed) -}}\n", "{{- if false -}}\n"),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "drop the render's required-within-allowed check, since the release "
+        "notes say to allow a name first -- until a release requires a name "
+        "its own policy refuses, and the chart's profile can't be applied",
+    ),
+    Mutation(
+        "A3-helpers-bus-null-list-read-as-empty",
+        "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
+        ("\t\treturn nil, fmt.Errorf(scriptListNullFmt, key)\n", "\t\treturn nil, nil\n"),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "read a null list as empty, as Go's JSON does -- until a document "
+        "that isn't the chart's requires and allows nothing, and passes",
+    ),
+    Mutation(
+        "A3-helpers-bus-null-list-read-as-older",
+        "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
+        ("\t\treturn nil, fmt.Errorf(scriptListNullFmt, key)\n", "\t\treturn nil, errOlderPinDocument\n"),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "read a null list as an older chart's, withholding silently -- until a "
+        "malformed document hides every gated row with no condition to say why",
+    ),
+    Mutation(
         "A3-helpers-bus-operator-check-dropped",
         "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
         ("\tfailed = append(failed, helpersScriptBusFailures(profile.Spec.Scripts, allowed, required)...)\n", ""),

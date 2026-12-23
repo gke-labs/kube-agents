@@ -4775,6 +4775,16 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 (copy / "templates" / "_helpers.tpl").write_text(with_lists(tpl, allowed, required), encoding="utf-8")
                 check(h.helm_rendered("profiles.helpers.enabled=true", chart=copy), allowed, required)
 
+        # A release that requires a name it doesn't allow can't render
+        # (helpersScriptBusRequiredAllowed): its policy would refuse the chart's
+        # own profile.
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "kube-agents"
+            shutil.copytree(h.REPO_ROOT / h.HELM_CHART_DIR, copy)
+            (copy / "templates" / "_helpers.tpl").write_text(with_lists(tpl, [], ["memory-dream"]), encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, re.escape("kube-agents.helpersScriptBus requires memory-dream, which kube-agents.helpersScriptBusAllowed doesn't allow")):
+                h.helm_rendered("profiles.helpers.enabled=true", chart=copy)
+
         # A required script on an install whose AgentProfile CRD predates
         # spec.scripts[].bus: the render fails (agentProfileScriptFieldGuard)
         # rather than the API server pruning bus silently. lookup is empty
@@ -4827,6 +4837,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertIn("iferrors.Is(err,errOlderPinDocument){", lines("pinVerdict"))
         self.assertIn("returnfalse,nil,errOlderPinDocument", lines("pinVerdict"))
+        # A null list is malformed (loud), never read as empty or as an older chart's.
+        name_list = lines("scriptNameList")
+        null_at = name_list.index('ifstring(raw)=="null"{')
+        self.assertEqual("returnnil,fmt.Errorf(scriptListNullFmt,key)", name_list[null_at + 1])
 
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two

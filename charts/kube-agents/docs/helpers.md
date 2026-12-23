@@ -167,9 +167,17 @@ the script its worker's bus connection settings). It starts empty. profiles.yaml
 renders each helpers script entry's bus from it (bus: true where listed, no key
 otherwise), and kube-agents.profilePins hands it to the operator as the helpers
 entry's scriptBus, which the operator requires of the live profile. Every name
-here must also be in kube-agents.helpersScriptBusAllowed, a release earlier
-(kube-agents.helpersScriptBusRequiredAllowed fails the render otherwise). A
-script opts in by its name here, never by a bus: true written by hand. A
+here must also be in kube-agents.helpersScriptBusAllowed
+(kube-agents.helpersScriptBusRequiredAllowed fails the render otherwise), and
+the rule across releases is a condition: a name may be required in release R
+only if release R-1's policy already admits bus on it, because it is allowed in
+R-1 or R-1 has no bus check (a release before this one). The usual case: allow
+a name one release before requiring it. Removal runs the other way: drop a name
+from required in release K and from allowed in K+1; dropping both at once
+breaks a rollback. The procedure for the release R that first requires a name:
+its upgrade fragment says that an install skipping release R-1 meets the same
+refusal, so upgrade through R-1 (as upgrade.md's 0.57.0 and 0.62.0 skip notes
+do). A script opts in by its name here, never by a bus: true written by hand. A
 convenience, not a boundary: a script can read the pod's bus token either way,
 so the pin keeps the profile to the chart's declared intent and contains no
 script.
@@ -185,9 +193,13 @@ spec.scripts entry may set bus true only where this names it. It starts empty.
 The kube-agents-helpers-script-paths admission policy renders its CEL busAllowed
 from it, and kube-agents.profilePins hands it to the operator as the helpers
 entry's scriptBusAllowed. The policy allows and the operator requires: a name
-moves into this list one release before kube-agents.helpersScriptBus, so an
-upgrade's policy already admits the bus: true the next release renders, and a
-rollback's policy still admits the one the newer release rendered. A name may
+may be required in release R only if release R-1's policy already admits bus on
+it (allowed in R-1, or R-1 has no bus check, a release before this one), so
+neither an upgrade nor a rollback meets a profile the other release's policy
+refuses. The usual case: a name moves into this list one release before
+kube-agents.helpersScriptBus. To remove one, drop it from
+kube-agents.helpersScriptBus in release K and from this list in K+1; dropping
+both at once breaks a rollback. A name may
 not hold a single quote: the policy's CEL quotes it with one, and the render
 fails.
 ```

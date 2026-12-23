@@ -381,9 +381,9 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   sa-role-watch on this profile reads of its own, and the
   kube-agents-helpers-script-paths admission policy refuses that entry at any
   other path, scriptsOnly other than true, any spec.tools, and an image
-  outside the repositories rendered here, or a bus other than
-  kube-agents.helpersScriptBus says (each entry renders it through
-  kube-agents.helpersScriptBusField). */}}
+  outside the repositories rendered here, or bus true on a script not in
+  kube-agents.helpersScriptBusAllowed (each entry renders its bus, true for a
+  kube-agents.helpersScriptBus name, through kube-agents.helpersScriptBusField). */}}
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scripts") }}
   scripts:
     - name: feedback-prompt

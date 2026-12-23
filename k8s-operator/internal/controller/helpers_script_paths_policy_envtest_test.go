@@ -578,6 +578,40 @@ func TestTheHelpersPolicyHoldsEachScriptsBusToTheChartsList(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), busRefusal(helpersBusUnlisted)) || strings.Contains(err.Error(), "scripts."+helpersBusAllowedOnly+".bus") {
 		t.Errorf("bus on an allowed and a not-allowed script: %v, want the refusal naming %s alone", err, helpersBusUnlisted)
 	}
+	// An explicit bus: false on a script not allowed passes: the rule is has(s.bus) && s.bus,
+	// not has(s.bus). The Go field is omitempty, so a raw merge patch writes the false out;
+	// spec.scripts is a map list keyed by name, which a merge patch replaces whole.
+	scripts, err := json.Marshal(chart.Spec.Scripts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicitFalse := strings.Replace(string(scripts), `"name":"`+helpersBusUnlisted+`",`, `"name":"`+helpersBusUnlisted+`","bus":false,`, 1)
+	if explicitFalse == string(scripts) {
+		t.Fatalf("no %s entry in %s", helpersBusUnlisted, scripts)
+	}
+	var stored agentv1alpha1.AgentProfile
+	if err := admin.Get(ctx, key, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Patch(ctx, &stored, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"scripts":`+explicitFalse+`}}`))); err != nil {
+		t.Errorf("bus: false written out on a script not allowed: %v", err)
+	}
+	var patched unstructured.Unstructured
+	patched.SetGroupVersionKind(agentv1alpha1.GroupVersion.WithKind("AgentProfile"))
+	if err := admin.Get(ctx, key, &patched); err != nil {
+		t.Fatal(err)
+	}
+	written, _, _ := unstructured.NestedSlice(patched.Object, "spec", "scripts")
+	found := false
+	for _, e := range written {
+		m, _ := e.(map[string]any)
+		if bus, ok := m["bus"]; m["name"] == helpersBusUnlisted && ok && bus == false {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the stored %s entry doesn't hold an explicit bus: false: %v", helpersBusUnlisted, written)
+	}
 }
 
 // The in-between state #11093 creates (tests/test_chart_helpers_script_paths_policy.py writes

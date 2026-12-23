@@ -111,7 +111,7 @@ ENVTEST_BUS_LISTS = TEST_BUS_LISTS[1]
 HAND_BUS_ANCHOR = '      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "memory-dream") }}\n'
 HAND_BUS_LINE = "      bus: true\n"
 HAND_BUS_SCRIPT = "memory-dream"
-REQUIRED_NOT_ALLOWED = "which kube-agents.helpersScriptBusAllowed doesn't allow: a name is allowed one release before it is required"
+REQUIRED_NOT_ALLOWED = "which kube-agents.helpersScriptBusAllowed doesn't allow: a name may be required in release R only if release R-1's policy already admits bus on it, so allow it one release before requiring it"
 # kube-agents.agentProfileScriptFieldGuard: the define, its CRD lookup (empty under helm
 # template, so a chart copy stands a CRD in for it), and the refusal it fails with.
 SCRIPT_GUARD_DEFINE = re.compile(r'\{\{- define "kube-agents\.agentProfileScriptFieldGuard" -\}\}\n.*?\n\{\{- end \}\}', re.S)

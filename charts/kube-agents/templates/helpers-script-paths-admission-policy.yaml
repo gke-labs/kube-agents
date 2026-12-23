@@ -37,9 +37,13 @@ WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named `helpers` by any
   5. a spec.scripts entry sets bus true only where its name is in `busAllowed` (rendered from
      kube-agents.helpersScriptBusAllowed, which the operator's pins carry too). The refusal
      names each such entry as scripts.<name>.bus. The policy allows and the operator requires
-     (kube-agents.helpersScriptBus): a name moves into the allowed list one release before
-     the required one, so neither an upgrade nor a rollback meets a profile the other
-     version's policy refuses. Honest scope: AgentProfileScript.Bus is a convenience, not a
+     (kube-agents.helpersScriptBus): a name may be required in release R only if release
+     R-1's policy already admits bus on it (allowed in R-1, or R-1 had no bus check, as
+     releases before this one), so neither an upgrade nor a rollback meets a profile the
+     other release's policy refuses. Usually a name is allowed one release before it is
+     required. To remove one, drop it from required in release K and from allowed in K+1;
+     dropping both at once breaks a rollback. An explicit bus: false passes anywhere.
+     Honest scope: AgentProfileScript.Bus is a convenience, not a
      boundary (a script runs as the worker's user and can read the pod's bus token either
      way), so this keeps the profile to the chart's declared intent; it contains no script.
 Another profile, and another script entry name, pass. So does a `helpers` profile in another

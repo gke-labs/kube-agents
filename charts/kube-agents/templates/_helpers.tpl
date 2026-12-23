@@ -89,7 +89,7 @@ imagePullSecrets:
 {{- $allowed := include "kube-agents.helpersScriptBusAllowed" . | fromJsonArray -}}
 {{- range $name := include "kube-agents.helpersScriptBus" . | fromJsonArray -}}
 {{- if not (has $name $allowed) -}}
-{{- fail (printf "kube-agents.helpersScriptBus requires %s, which kube-agents.helpersScriptBusAllowed doesn't allow: a name is allowed one release before it is required" $name) -}}
+{{- fail (printf "kube-agents.helpersScriptBus requires %s, which kube-agents.helpersScriptBusAllowed doesn't allow: a name may be required in release R only if release R-1's policy already admits bus on it, so allow it one release before requiring it" $name) -}}
 {{- end -}}
 {{- end -}}
 {{- end }}
