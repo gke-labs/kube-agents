@@ -215,8 +215,9 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `HELPERS_PROFILE_IMAGE_REPOSITORIES`: an entry of that
-name fails the render.
+therefore wins, except `KUBE_AGENTS_PROFILE_PINS` and the
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced: an entry of either name fails
+the render.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -1000,8 +1001,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `platformAgent.integration.repositories` the repositories on them (`forge`,
   `repository`, optional `namespace`, and `role`: `gitops` for the one the
   agent publishes to, `managed` for others it may change, `context` for
-  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud) or `bitbucket-datacenter`. If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
-  ignored for `github` and required for `gitlab`, `gitea`, `bitbucket` and `bitbucket-datacenter`: a Secret holding the access
+  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud), `bitbucket-datacenter`, or `azure-devops` (Azure DevOps Services at `dev.azure.com`; the schema also accepts a self-hosted Server host, which cannot authenticate until PAT Basic auth is added). If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
+  ignored for `github` and required for `gitlab`, `gitea`, `bitbucket`, `bitbucket-datacenter`, and `azure-devops`: a Secret holding the access
   token under the key `token`, mounted into the credential broker only. A
   `gitlab` forge's `host` is gitlab.com by default or a self-managed instance,
   never a GitHub name, and one `gitlab` forge per host. A `github` forge's
@@ -1011,17 +1012,18 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   a second `github` forge at another host, or one host for two providers,
   fails the render. A self-managed
   instance whose certificate a private CA signed (`gitlab` at a self-managed
-  host, `github` at a GitHub Enterprise Server host, or `gitea` over `https`)
-  also sets `caBundleRef`
+  host, `github` at a GitHub Enterprise Server host, `https` `gitea`,
+  `bitbucket-datacenter`, or `azure-devops` at a custom host — though on-premises
+  Azure DevOps Server cannot authenticate until PAT Basic auth is added) also sets `caBundleRef`
   (`name`, and an optional `key` that defaults to `ca.crt`): a Secret that
   holds the CA, which the broker trusts for that host only. On a GitHub
   Enterprise Server forge, the token minter also gets the CA, and it trusts
   the CA for all of its outbound calls (see the token minter guide). A Secret, so
   changing the CA needs the same rights as changing the token. It is for a
-  forge at a self-managed host, GitLab, GitHub Enterprise Server, or `https`
-  Gitea, never gitlab.com or github.com. With a `gitlab`, `gitea` or Bitbucket forge
+  forge at a self-managed host, never gitlab.com, github.com, bitbucket.org, or
+  dev.azure.com. With a `gitlab`, `gitea`, Bitbucket or `azure-devops` forge
   declared beside GitHub, a bare `owner/name` still works for a GitHub
-  repository that the install registered by URL. Name a GitLab, Gitea or Bitbucket repository, or
+  repository that the install registered by URL. Name a GitLab, Gitea, Bitbucket or Azure DevOps repository, or
   a GitHub repository that the install did not register, by its URL. Apply `crds/` before upgrading
   to a release that adds a provider, since `helm upgrade` does not update CRDs. A GitHub forge's
   `host` is a spelling of github.com (`github.com`, `www.github.com`,
@@ -1036,9 +1038,15 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `bitbucket` forge per install. A `bitbucket-datacenter` forge needs `host`
   (the instance, served at the root path on port 443, so no `port` and no
   `scheme: http`), may set `caBundleRef`, and its `namespace` is a project key.
-  `identity` is for these two providers only: the account the token acts as,
+  `identity` is for `bitbucket`, `bitbucket-datacenter`, and `azure-devops` only: the account the token acts as,
   1 to 255 letters, digits and `. _ @ + { } -`; on `bitbucket` it is the
   account UUID, which a workspace, project or repository access token needs.
+  An `azure-devops` forge targets Azure DevOps Services (`dev.azure.com` by
+  default; the schema accepts a custom Azure DevOps Server hostname and optional
+  `caBundleRef`, but on-premises Server does not accept Microsoft Entra bearer
+  tokens and is not usable until PAT Basic auth is added), its `namespace` is
+  `<org>` or `<org>/<project>`, and repositories use `<org>/<project>/<repo>`
+  (pasted `/_git/` URLs are normalized).
   A repository must name a declared forge.
   `platformAgent.integration.github.org` / `.gitRepo` remain as a deprecated
   alias for one GitHub forge and its gitops repository — set the lists or the
@@ -1142,7 +1150,9 @@ off a real install, and a listed member's posts through any app in the workspace
 ### Delegation rounds (`operator.delegation.roundsMax`)
 
 How many delegate requests one AgentProfile task may make, each minted or refused using one up;
-the A2A gateway refuses one past it under its `delegation.rounds` rule. `1`, the default, is the
+the A2A gateway refuses one past it under its `delegation.rounds` rule. A scheduled script run is
+the exception: it gets the rounds its scope sweep needs, up to the gateway's
+`A2A_SCRIPT_DELEGATION_ROUNDS_MAX` (16 by default), whatever this value. `1`, the default, is the
 only value supported for now (lifting it is a later change): the values schema and the render
 refuse any other. The controller manager renders `A2A_DELEGATION_ROUNDS_MAX=1` onto the gateway,
 and an `A2A_DELEGATION_ROUNDS_MAX` it carries from `operator.extraEnv` other than `1` is refused
@@ -1865,8 +1875,9 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch, upgrade-readiness watch or listing-none watch routes, and its operator gets no
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` and renders no `sa-role-watch-canary`.
+sa-role-watch, upgrade-readiness watch or listing-none watch routes, and its
+operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers profile's `admissionPolicy`
+false, so it renders no `sa-role-watch-canary`.
 
 ### Quota preflight
 
@@ -2140,8 +2151,8 @@ at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
 `compliance-audit-canary`, `obtainability-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
-`fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
-weekly, shadow runs that keep their reports in the report store (and the
+`fleet-consistency-drift-canary`, `upgrade-retrospective-canary` and
+`security-patch-orchestrator-canary` built-ins weekly, shadow runs that keep their reports in the report store (and the
 retrospective its ledger and guards) and post nothing. It also renders `onboarding-canary`,
 onboarding's shadow run, which doesn't run yet: its first-boot run-now ships off.
 Its children go to the `cluster` profile,
@@ -2166,12 +2177,14 @@ managed repository a live run would dream for, and runs no curator command.
 `sa-role-watch-canary` built-in at 25 minutes past each hour, a shadow run that
 posts nothing. The operator renders that built-in only in the release
 namespace, and only while the live profile passes the policy's pins, checked on
-every pass against the repositories the chart passes it in
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` (set where the policy ships;
-`operator.extraEnv` may not set it). Otherwise it removes it, and where the
+every pass against the pins the chart passes it in `KUBE_AGENTS_PROFILE_PINS`
+(one JSON document keyed by profile name, rendered from the same values as the
+policy; `operator.extraEnv` may not set it). Otherwise it removes it, and where the
 profile is installed says why on the PlatformAgent's `BuiltinSchedules`
-condition. Where the policy doesn't ship, the variable is unset: the operator
-renders no row, sets no condition, and logs that once. Its persona is the `persona-helpers`
+condition. Where the policy doesn't ship, the helpers entry's `admissionPolicy`
+is false: the row isn't rendered, and the condition says `no-admission-policy`.
+Under an older chart, which sets no document, the operator renders no row, sets
+no condition, and logs that once. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
@@ -2193,7 +2206,11 @@ the install's deterministic helper scripts that read one target cluster, as
 script-run tasks. It is meant for a helper that reads every cluster in scope, as
 one task per cluster, each confined to the cluster it names; nothing sends it
 those tasks yet. Its parameters are that
-target, `project`, `cluster` and `location`, all required. Its tiers are
+target, `project`, `cluster` and `location`, all required, and an optional
+`start_namespace`: the namespace a script's split read of the cluster starts
+from. The gateway bounds its value by the generic task-parameter grammar, and a
+script that takes it must check that it is a DNS-1123 label, which the grammar
+alone doesn't ensure. Its tiers are
 `read` and `unattended`, and `spec.scriptsOnly` is always set; none is a value.
 So the gateway refuses a prompt task sent to it, and no chat session sees it as
 a delegate target. `unattended` is what lets a scheduled run hand it a child,

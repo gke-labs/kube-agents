@@ -137,7 +137,11 @@ the nightly's images from `main`.
   writes no ledger issue. `KUBEAGENTS_AUDIT_AUTO_PROMOTE` is set to `false` as well. A reset install
   has no home channel, so no report reaches a chat; the verdict reads the run records and the
   report store instead. The scripted chat questions reach the agent through the eval harness, as
-  the eval nightlies' questions do.
+  the eval nightlies' questions do: through the gateway's inject door, which
+  `hack/sized_fleet.py install` arms on this install only (`A2A_INJECT_BACKEND=true` on the
+  operator, as on every eval install). `SCALE_AGENT_TRANSPORT=api` on the nightly sends them through the legacy agent API door
+  instead, for the one night that measures the change (#10235); the verdict's `transport` says
+  which door a night took.
 - **A reset before each run.** The install's state volumes are reset before the burst window, so
   the first-run flow starts as on a new install. The runner already does this reset (`reset_soak`).
 
