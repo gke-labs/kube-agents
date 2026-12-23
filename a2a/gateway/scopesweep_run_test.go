@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -127,22 +128,27 @@ func TestAPromptRunGetsNoSweepAndOneRound(t *testing.T) {
 
 // markScriptRun records the profile parent origin as a script run held to
 // rounds rounds (TriggerScript, ScriptRounds), as scriptSweepParts does for a
-// trigger's run.
+// trigger's run. The gateway writes the record too, so a write over a
+// revision it moved is read again and retried.
 func markScriptRun(t *testing.T, r *rig, conv, taskID string, rounds int) {
 	t.Helper()
 	ctx := context.Background()
-	rec, err := r.g.reg.Get(ctx, conv)
-	if err != nil || rec == nil {
-		t.Fatalf("record: %v", err)
-	}
-	for i := range rec.Tasks {
-		if rec.Tasks[i].ID == taskID {
-			rec.Tasks[i].TriggerScript, rec.Tasks[i].ScriptRounds = "leeway-watch", rounds
+	waitFor(t, "the script run marked on the record", func() bool {
+		rec, err := r.g.reg.Get(ctx, conv)
+		if err != nil || rec == nil {
+			t.Fatalf("record: %v", err)
 		}
-	}
-	if err := r.g.reg.Put(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
+		for i := range rec.Tasks {
+			if rec.Tasks[i].ID == taskID {
+				rec.Tasks[i].TriggerScript, rec.Tasks[i].ScriptRounds = "leeway-watch", rounds
+			}
+		}
+		err = r.g.reg.Put(ctx, rec)
+		if err != nil && !errors.Is(err, ErrRecordChanged) {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
 }
 
 // The delegation's own checks hold a script run to its recorded rounds, not
