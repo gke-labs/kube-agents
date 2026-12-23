@@ -879,13 +879,16 @@ def _check_embedded_location(value: str, command: tuple[str, ...], target: "Clus
             )
     for location in _EMBEDDED_LOCATIONS_SEGMENT.findall(value):
         if location not in {target.location, _region_of(target.location), _GLOBAL_LOCATION}:
-            region = _region_of(target.location)
             raise ConfinementRefusal(
                 f"{where} names a location in a resource path; a profile task for cluster {target.cluster} "
-                f"reaches only its location, {target.location}"
-                + (f", its region, {region}," if region and region != target.location else "")
-                + " or global"
+                f"reaches only its location, {target.location}{_region_hint(target)}, or global"
             )
+
+
+def _region_hint(target: "ClusterTarget") -> str:
+    """A zonal target's region, for a refusal's message; nothing for a regional one."""
+    region = _region_of(target.location)
+    return f", its region, {region}" if region and region != target.location else ""
 
 
 def _check_location_policy(value: str, target: "ClusterTarget") -> None:
