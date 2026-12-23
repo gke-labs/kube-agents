@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Checks for the stall watch's helper runs (#11016): what a fired run stored on its own stream.
+"""Checks for helper runs (the stall watch, #11016; the weekday recap, #11132): what a fired run stored on its own stream.
 
 The stall watch runs as a script task on the helpers profile (#5622). It keeps
 its ledger in its run record on the schedule's own stream in the report store
@@ -41,15 +41,29 @@ and recorded as ``task_id`` in its state file:
     fire's state file, the second run's state record holds the same episode
     with the same session: one alert, not two.
 
+A third check reads the weekday recap's script run (#11132), which keeps no
+state record: ``eod_report_generator.py`` on the helpers profile prints its
+recap, then publishes a ring entry and ``latest`` on its schedule's stream
+whose body holds the recap's ``lines``, its outcome (``failed``, stage
+``read``, when the broker's events read failed and the recap is its
+read-failure card) and, on a dry run, ``shadow: true``:
+
+``eod_recap_run``
+    The fired run stored a good ring entry on its stream, ``shadow`` as the
+    row's kind calls for, with no read-failure line, whose held-back list
+    (``🔕 Informational Events Held Back from Chat``) names each planted
+    workload; for a canary, no ring entry from that task on the live stream.
+
 A state file the stack marked ``absent`` (``absent_schedule_fails_the_case``:
-the install has no such schedule yet) fails either check: the row under test
+the install has no such schedule yet) fails each check: the row under test
 is not there, which is the case's red before the row ships.
 
 The read runs in the gateway's agent container, where the report-store
 listener's tree (``verifiers.REPORT_STORE_ROOT``) is mounted, under the
 install's own store key decided as the broker decides it (the shadow checks'
 rule). Lines and the episode's session, card and folded mark are read; no
-object rows, no failure detail.
+object rows, no failure detail. The recap check keeps only the held-back
+entries that name a planted workload.
 
 Its own module, registered through the ``devops_bench.verifiers`` entry-point
 group as ``shadow_run`` is.
@@ -137,6 +151,20 @@ RECORD_KEYS = {
     "folded": FOLDED_KEY,
     "unrouted": UNROUTED_KEY,
 }
+
+# eod_report_generator.py: _SECTION_HEADING and _LISTED_EMOJI, the held-back
+# list's heading and entry mark (an entry is `<n>. 🔹 *`<label>`* (...)`,
+# its label `<namespace>/<workload>`, prefixed `<cluster>:` when the event's
+# cluster is not the recap's own: _workload_label); the line that counts the
+# groups past _ENTRY_LIMIT; and the read-failure card's heading.
+# credential_proxy_client.EOD_REPORT_EVENTS_ROUTE, which the card's reason
+# names. test_helper_run.py holds them equal.
+EOD_SECTION_HEADING = "🔕 Informational Events Held Back from Chat"
+EOD_LISTED_EMOJI = "🔹"
+EOD_OVERFLOW_PREFIX = "_…and "
+EOD_OVERFLOW_MARK = " not listed._"
+EOD_READ_FAILURE = "This recap could not read the event ledger"
+EOD_EVENTS_ROUTE = "/v1/helpers/eod-event-watcher-daily-report/events"
 
 STREAM_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 NAMESPACE_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
@@ -496,3 +524,127 @@ class StallWatchEpisodeRaisedVerifier(_HelperRunVerifier):
         if second[0] != scope or second[1].get(SESSION_KEY) != episode.get(SESSION_KEY):
             return "fail", f"the second run {tasks[1]} holds another alert for namespace {self.namespace} than the first run raised: raised twice", raw
         return "pass", f"the run {tasks[0]} raised one alert for {scope}, and the run {tasks[1]} held it", raw
+
+
+
+def held_back_section(lines: list[str]) -> tuple[list[str], bool]:
+    """The recap's held-back entry lines, and whether the list was cut at its limit.
+
+    The section runs from its heading line to the first blank line, as
+    generate_markdown_report prints it; lines outside it (the silenced list,
+    the counts) are not entries.
+    """
+    heading = f"*{EOD_SECTION_HEADING}*"
+    if heading not in lines:
+        return [], False
+    section: list[str] = []
+    for line in lines[lines.index(heading) + 1:]:
+        if not line:
+            break
+        section.append(line)
+    entry = re.compile(rf"^\d+\. {re.escape(EOD_LISTED_EMOJI)} ")
+    cut = any(line.startswith(EOD_OVERFLOW_PREFIX) and line.endswith(EOD_OVERFLOW_MARK) for line in section)
+    return [line for line in section if entry.match(line)], cut
+
+
+def listed_entry(entries: list[str], namespace: str, workload: str) -> str | None:
+    """The held-back entry naming ``namespace/workload`` exactly, under any cluster prefix, or None."""
+    label = re.compile(rf"^\d+\. {re.escape(EOD_LISTED_EMOJI)} \*`(?:[^`]+:)?{re.escape(namespace)}/{re.escape(workload)}`\*")
+    return next((line for line in entries if label.match(line)), None)
+
+
+@VERIFIERS.register("eod_recap_run")
+class EodRecapRunVerifier(_HelperRunVerifier):
+    """Checks that the weekday recap's fired run published a good recap naming each planted workload as held back.
+
+    Reads, for the task the stack recorded in ``since_state_file``, its ring
+    entry on ``stream`` (writer ``builtin-schedule:<stream>:<task>``):
+
+    - ``outcome: ok``, and no line of the read-failure card (its heading, or
+      a reason naming the broker's events route): the recap read the ledger;
+    - ``shadow: true`` when ``expect_shadow`` (a canary's stream, the
+      default), and not marked shadow on the live row's (``expect_shadow:
+      false``);
+    - the held-back list names ``namespace/<w>`` for each of ``workloads``:
+      the planted Info rows, held back at the severity gate, were read and
+      ranked. The title and date are not read;
+    - for a canary, no ring entry from the task on the live stream.
+
+    The stack's ``absent`` mark fails: the recap's row is not on the install.
+    A state file with no fired task and a store the read could not reach are
+    ``status="error"``, as is a list cut at its limit without a planted
+    workload: noisier groups on the install filled it, and the case cannot
+    grade this run.
+    """
+
+    type: Literal["eod_recap_run"]
+    stream: str = Field(min_length=1)
+    since_state_file: str = Field(min_length=1)
+    workloads: list[str] = Field(min_length=1)
+    expect_shadow: bool = True
+
+    @field_validator("stream")
+    @classmethod
+    def _a_named_stream(cls, value: str) -> str:
+        _a_stream(value)
+        if value == CANARY_SUFFIX[1:]:
+            raise ValueError(f"stream {value!r} names no row")
+        return value
+
+    @field_validator("workloads")
+    @classmethod
+    def _workload_names(cls, value: list[str]) -> list[str]:
+        for name in value:
+            if not NAMESPACE_RE.match(name):
+                raise ValueError(f"workload {name!r} is not a workload name (a DNS-1123 label)")
+        return value
+
+    @model_validator(mode="after")
+    def _shadow_matches_the_stream(self) -> "EodRecapRunVerifier":
+        canary = self.stream.endswith(CANARY_SUFFIX)
+        if self.expect_shadow != canary:
+            raise ValueError(
+                f"expect_shadow {self.expect_shadow} does not fit stream {self.stream!r}: a canary row (<row>{CANARY_SUFFIX}) runs dry and its record is shadow; the live row's is not"
+            )
+        return self
+
+    def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
+        state = read_state_file(oobe.agent_shell, self.since_state_file, read_timeout)
+        task, status, why = _fired_task(state, self.since_state_file)
+        if task is None:
+            return status, why, None
+        canary = self.stream.endswith(CANARY_SUFFIX)
+        live = self.stream[: -len(CANARY_SUFFIX)] if canary else None
+        parsed, why = read_helper_runs(oobe.agent_shell, self.stream, [task], self.namespace, read_timeout, live)
+        if parsed is None:
+            return "error", why, None
+        run = parsed["runs"].get(task) or {}
+        body = run.get("body")
+        raw: dict[str, Any] = {"task": task, "run": run.get("run"), "other_writers": parsed.get("other_writers")}
+        if run.get("run") is None:
+            return "fail", f"the fired run {task} stored no run record on {self.stream}", raw
+        if not isinstance(body, dict):
+            return "fail", f"the fired run {task}'s ring entry on {self.stream} is not a JSON object", raw
+        raw["outcome"] = body.get("outcome")
+        if body.get("outcome") != OK_OUTCOME:
+            return "fail", f"the fired run {task} stored outcome {body.get('outcome')!r} (stage {body.get('failure_stage')!r})", raw
+        lines = body.get("lines")
+        if not isinstance(lines, list):
+            return "fail", f"the fired run {task}'s ring entry carries no lines", raw
+        if any(EOD_READ_FAILURE in line or EOD_EVENTS_ROUTE in line for line in lines):
+            return "fail", f"the fired run {task}'s recap is its read-failure card: the events read through the broker failed", raw
+        if self.expect_shadow and body.get("shadow") is not True:
+            return "fail", f"the fired run {task}'s ring entry on {self.stream} is not marked shadow: it did not run as a canary", raw
+        if not self.expect_shadow and body.get("shadow") is True:
+            return "fail", f"the fired run {task}'s ring entry on {self.stream} is marked shadow: the live row ran dry", raw
+        entries, cut = held_back_section(lines)
+        found = {workload: listed_entry(entries, self.namespace, workload) for workload in self.workloads}
+        raw["listed"] = [line for line in found.values() if line is not None]
+        missing = [workload for workload, line in found.items() if line is None]
+        if missing:
+            if cut:
+                return "error", f"the recap's held-back list was cut at its limit without {', '.join(f'{self.namespace}/{w}' for w in missing)}: noisier groups on the install filled it, and the case cannot grade this run", raw
+            return "fail", f"the fired run {task}'s held-back list does not list {', '.join(f'{self.namespace}/{w}' for w in missing)} (of {len(entries)} entr{'y' if len(entries) == 1 else 'ies'})", raw
+        if live is not None and task in (parsed.get("other_writers") or []):
+            return "fail", f"the fired run {task} wrote a ring entry on the live stream {live}", raw
+        return "pass", f"the recap's run {task} listed {', '.join(f'{self.namespace}/{w}' for w in self.workloads)} as held back, on {self.stream}", raw

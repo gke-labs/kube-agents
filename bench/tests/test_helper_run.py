@@ -36,12 +36,14 @@ import pytest
 from pydantic import ValidationError
 
 from kube_agents_bench import helper_run, oobe, verifiers
-from kube_agents_bench.helper_run import StallWatchCanaryRunVerifier, StallWatchEpisodeRaisedVerifier
+from kube_agents_bench.helper_run import EodRecapRunVerifier, StallWatchCanaryRunVerifier, StallWatchEpisodeRaisedVerifier
 
 REPO = Path(__file__).resolve().parents[2]
 INSTALL_SCRIPTS = REPO / "agents" / "platform" / "scripts"
 REPORT_HELPERS = REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts"
 STALL_WATCH = INSTALL_SCRIPTS / "stall_watch.py"
+EOD = INSTALL_SCRIPTS / "eod_report_generator.py"
+PROXY_CLIENT = INSTALL_SCRIPTS / "credential_proxy_client.py"
 STORE = INSTALL_SCRIPTS / "audit_report_store.py"
 RUN_NOW = REPO / "bench" / "tf" / "prebuilt" / "builtin-schedule-run-now" / "run_now.py"
 INSTALL_KEY = ("acme", "fleet-gitops")
@@ -523,3 +525,256 @@ def test_both_checks_are_registered():
     entry_points = tomllib.loads((REPO / "bench" / "pyproject.toml").read_text())["project"]["entry-points"]["devops_bench.verifiers"]
     assert entry_points["stall_watch_canary_run"] == "kube_agents_bench.helper_run:StallWatchCanaryRunVerifier"
     assert entry_points["stall_watch_episode_raised"] == "kube_agents_bench.helper_run:StallWatchEpisodeRaisedVerifier"
+
+
+# ---------------------------------------------------------------- eod_recap_run
+
+EOD_CANARY = "eod-event-watcher-daily-report-canary"
+EOD_LIVE = "eod-event-watcher-daily-report"
+EOD_NS = "eval-eod-recap"
+EOD_WORKLOADS = ["eval-eod-recap-api", "eval-eod-recap-worker"]
+EOD_ROUTE = "/v1/helpers/eod-event-watcher-daily-report/events"
+
+
+def _listed(idx: int, workload: str, ns: str = EOD_NS, cluster: str = "", count: int = 500) -> list[str]:
+    """One held-back entry as generate_markdown_report prints it, with its issue line."""
+    label = f"{cluster}:{ns}/{workload}" if cluster else f"{ns}/{workload}"
+    return [f"{idx}. 🔹 *`{label}`* (`BackOff` • {count} events)", '    • *Issue:* Back-off pulling image "registry.example.invalid/app:1.2.3"']
+
+
+def _recap(entries: list[list[str]] | None = None, tail: list[str] | None = None) -> list[str]:
+    """A recap's printed lines: title, counts, the held-back list, the 📉 total."""
+    if entries is None:
+        entries = [_listed(1, "seeded-noisy", ns="seeded", count=900), _listed(2, EOD_WORKLOADS[0]), _listed(3, EOD_WORKLOADS[1], cluster="host")]
+    lines = [
+        "*🛰️ Daily Activity Recap*",
+        "_Forwarded *1900 events* across *3 workload/reason groups*. *0 alerts* went to chat as it happened and are not repeated here._",
+        "",
+        "*🔕 Informational Events Held Back from Chat*",
+    ]
+    for entry in entries:
+        lines.extend(entry)
+    lines.extend(tail or [])
+    lines.extend(["", "📉 _*1900 informational events* held back from chat in this window, across every workload counted here._"])
+    return lines
+
+
+def _eod_body(lines: list[str] | None = None, **extra: Any) -> dict[str, Any]:
+    body = {"audit_id": EOD_CANARY, "repo": "acme/fleet-gitops", "run_id": TASK, "finished_at": "2026-12-22T21:00:30+00:00",
+            "silent_ok": False, "outcome": "ok", "shadow": True, "lines": _recap() if lines is None else lines}
+    body.update(extra)
+    return {k: v for k, v in body.items() if v is not None}
+
+
+def _eod(budget: float = 1.0, **fields: Any):
+    check = {"type": "eod_recap_run", "stream": EOD_CANARY, "namespace": EOD_NS, "workloads": EOD_WORKLOADS, "since_state_file": STATE_FILE, **fields}
+    return EodRecapRunVerifier(**check).verify(budget)
+
+
+@pytest.fixture
+def eod_gateway(gateway: Gateway) -> Gateway:
+    gateway.files[STATE_FILE] = {"schedule": EOD_CANARY, "fired_at": "2026-12-22T21:00:00+00:00", "task_id": TASK}
+    return gateway
+
+
+def test_a_canary_recap_naming_each_planted_workload_passes(store, eod_gateway):
+    _ring(store, EOD_CANARY, TASK, _eod_body())
+    result = _eod()
+    assert result.status == "pass", result.reason
+    # Only the planted workloads' entries are kept, never the install's other rows.
+    assert result.raw["listed"] == [_listed(2, EOD_WORKLOADS[0])[0], _listed(3, EOD_WORKLOADS[1], cluster="host")[0]]
+    assert "seeded" not in json.dumps(result.raw)
+
+
+def test_an_absent_recap_row_is_a_fail_not_an_error(store, eod_gateway):
+    eod_gateway.files[STATE_FILE] = {"schedule": EOD_CANARY, "absent": True}
+    result = _eod()
+    assert result.status == "fail"
+    assert "not on the install" in result.reason
+
+
+def test_a_recap_state_file_with_no_task_is_an_error(store, eod_gateway):
+    eod_gateway.files[STATE_FILE] = {"schedule": EOD_CANARY, "fired_at": "2026-12-22T21:00:00+00:00"}
+    assert _eod().status == "error"
+
+
+def test_no_recap_state_file_is_an_error(store, eod_gateway):
+    eod_gateway.files.clear()
+    assert _eod().status == "error"
+
+
+def test_a_recap_entry_from_another_writer_is_not_the_tasks(store, eod_gateway):
+    _ring(store, EOD_CANARY, "task-older", _eod_body())
+    result = _eod()
+    assert result.status == "fail"
+    assert "stored no run record" in result.reason
+
+
+def test_a_recap_entry_written_for_another_stream_is_not_the_tasks(store, eod_gateway):
+    # The writer names the live stream while the bytes sit on the canary's: not this run's entry here.
+    directory = store / EOD_CANARY / INSTALL_KEY[0] / INSTALL_KEY[1] / "runs"
+    directory.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(_eod_body()).encode("utf-8")
+    (directory / "20261222T210000.000000Z.json").write_bytes(data)
+    sidecar = {"writer": f"builtin-schedule:{EOD_LIVE}:{TASK}", "sha256": hashlib.sha256(data).hexdigest()}
+    (directory / "20261222T210000.000000Z.writer").write_bytes(json.dumps(sidecar).encode("ascii"))
+    assert "stored no run record" in _eod().reason
+
+
+def test_a_failed_recap_fails_naming_its_stage_and_no_detail(store, eod_gateway):
+    _ring(store, EOD_CANARY, TASK, _eod_body(outcome="failed", failure={"stage": "read", "detail": "secret-ish detail"}))
+    result = _eod()
+    assert result.status == "fail"
+    assert "'read'" in result.reason
+    assert "secret-ish" not in result.reason and "secret-ish" not in json.dumps(result.raw)
+
+
+def test_the_read_failure_card_fails_even_marked_ok(store, eod_gateway):
+    card = [
+        "*🛰️ Daily Activity Recap*",
+        "*⚠️ This recap could not read the event ledger — it does not describe the fleet.*",
+        f"• `{EOD_ROUTE}` — the broker answered HTTP 502",
+    ]
+    _ring(store, EOD_CANARY, TASK, _eod_body(card))
+    result = _eod()
+    assert result.status == "fail"
+    assert "read-failure card" in result.reason
+
+
+def test_a_line_naming_the_events_route_fails_on_its_own(store, eod_gateway):
+    _ring(store, EOD_CANARY, TASK, _eod_body(_recap(tail=[f"• `{EOD_ROUTE}` — the broker could not be read (URLError)"])))
+    assert "read-failure card" in _eod().reason
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [_listed(1, EOD_WORKLOADS[0])],
+        [_listed(1, EOD_WORKLOADS[0]), _listed(2, EOD_WORKLOADS[1], ns="other-ns")],
+        [_listed(1, EOD_WORKLOADS[0]), _listed(2, EOD_WORKLOADS[1] + "-2")],
+        [_listed(1, EOD_WORKLOADS[0]), _listed(2, "x-" + EOD_WORKLOADS[1])],
+        [],
+    ],
+    ids=["one-missing", "another-namespace", "longer-name", "prefixed-name", "empty-list"],
+)
+def test_a_planted_workload_missing_from_the_held_back_list_fails(store, eod_gateway, entries):
+    _ring(store, EOD_CANARY, TASK, _eod_body(_recap(entries)))
+    result = _eod()
+    assert result.status == "fail"
+    assert "does not list" in result.reason
+
+
+def test_a_planted_name_outside_the_held_back_list_does_not_count(store, eod_gateway):
+    # The 🔇 silenced list names workloads too, before the held-back heading.
+    lines = _recap([_listed(1, EOD_WORKLOADS[0])])
+    lines.insert(1, f"    • `{EOD_NS}/{EOD_WORKLOADS[1]}` (3 events)")
+    lines.append(_listed(9, EOD_WORKLOADS[1])[0])  # after the list's blank line
+    _ring(store, EOD_CANARY, TASK, _eod_body(lines))
+    assert "does not list" in _eod().reason
+
+
+def test_a_held_back_list_cut_at_its_limit_without_the_plant_is_an_error(store, eod_gateway):
+    entries = [_listed(n, f"seeded-{n}", ns="seeded", count=9000) for n in range(1, 11)]
+    _ring(store, EOD_CANARY, TASK, _eod_body(_recap(entries, tail=["_…and 2 further groups not listed._"])))
+    result = _eod()
+    assert result.status == "error"
+    assert "cut" in result.reason
+
+
+def test_a_cut_list_holding_one_planted_workload_is_still_an_error(store, eod_gateway):
+    entries = [_listed(n, f"seeded-{n}", ns="seeded", count=9000) for n in range(1, 10)] + [_listed(10, EOD_WORKLOADS[0])]
+    _ring(store, EOD_CANARY, TASK, _eod_body(_recap(entries, tail=["_…and 2 further groups not listed._"])))
+    assert _eod().status == "error"
+
+
+def test_a_cut_list_that_still_names_the_plant_passes(store, eod_gateway):
+    entries = [_listed(1, EOD_WORKLOADS[0]), _listed(2, EOD_WORKLOADS[1])]
+    _ring(store, EOD_CANARY, TASK, _eod_body(_recap(entries, tail=["_…and 2 further groups not listed._"])))
+    assert _eod().status == "pass"
+
+
+def test_a_canary_recap_not_marked_shadow_fails(store, eod_gateway):
+    _ring(store, EOD_CANARY, TASK, _eod_body(shadow=None))
+    result = _eod()
+    assert result.status == "fail"
+    assert "not marked shadow" in result.reason
+
+
+def test_a_live_recap_marked_shadow_fails(store, eod_gateway):
+    eod_gateway.files[STATE_FILE]["schedule"] = EOD_LIVE
+    _ring(store, EOD_LIVE, TASK, _eod_body(audit_id=EOD_LIVE))
+    result = _eod(stream=EOD_LIVE, expect_shadow=False)
+    assert result.status == "fail"
+    assert "marked shadow" in result.reason
+
+
+def test_a_live_recap_not_marked_shadow_passes(store, eod_gateway):
+    eod_gateway.files[STATE_FILE]["schedule"] = EOD_LIVE
+    _ring(store, EOD_LIVE, TASK, _eod_body(audit_id=EOD_LIVE, shadow=None))
+    assert _eod(stream=EOD_LIVE, expect_shadow=False).status == "pass"
+
+
+def test_a_canary_recap_with_an_entry_on_the_live_stream_fails(store, eod_gateway):
+    _ring(store, EOD_CANARY, TASK, _eod_body())
+    _ring(store, EOD_LIVE, TASK, _eod_body(shadow=None))
+    result = _eod()
+    assert result.status == "fail"
+    assert "live stream" in result.reason
+
+
+def test_another_tasks_recap_on_the_live_stream_is_the_live_rows(store, eod_gateway):
+    _ring(store, EOD_CANARY, TASK, _eod_body())
+    _ring(store, EOD_LIVE, "task-live", _eod_body(shadow=None))
+    assert _eod().status == "pass"
+
+
+def test_a_recap_entry_with_no_lines_fails(store, eod_gateway):
+    body = _eod_body()
+    body.pop("lines")
+    _ring(store, EOD_CANARY, TASK, body)
+    assert "carries no lines" in _eod().reason
+
+
+def test_an_unreachable_pod_is_an_error_for_the_recap(store, monkeypatch):
+    monkeypatch.setattr(oobe, "agent_shell", lambda script, timeout: json.dumps({"task_id": TASK}) if script.startswith("cat ") else "")
+    assert _eod().status == "error"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"stream": EOD_LIVE},  # a live stream with expect_shadow left true
+        {"stream": EOD_CANARY, "expect_shadow": False},
+        {"stream": "-canary"},
+        {"stream": "Eod"},
+        {"workloads": []},
+        {"workloads": ["a/b"]},
+        {"namespace": "a/b"},
+    ],
+    ids=["live-expecting-shadow", "canary-not-expecting-shadow", "bare-canary", "not-a-name", "no-workloads", "workload-not-a-name", "namespace-not-a-name"],
+)
+def test_the_recap_check_refuses_what_it_cannot_grade(fields):
+    check = {"type": "eod_recap_run", "stream": EOD_CANARY, "namespace": EOD_NS, "workloads": EOD_WORKLOADS, "since_state_file": STATE_FILE, **fields}
+    with pytest.raises(ValidationError):
+        EodRecapRunVerifier(**check)
+
+
+def test_the_recap_names_are_the_scripts():
+    assert _constant(EOD, "_SECTION_HEADING") == helper_run.EOD_SECTION_HEADING
+    assert _constant(EOD, "_LISTED_EMOJI") == helper_run.EOD_LISTED_EMOJI
+    assert _constant(PROXY_CLIENT, "EOD_REPORT_ROUTE_PREFIX") + "events" == helper_run.EOD_EVENTS_ROUTE == EOD_ROUTE
+    assert re.search(r'^EOD_REPORT_EVENTS_ROUTE = EOD_REPORT_ROUTE_PREFIX \+ "events"$', PROXY_CLIENT.read_text(), re.M)
+    text = EOD.read_text()
+    assert f'"*⚠️ {helper_run.EOD_READ_FAILURE} — it does not describe the fleet.*"' in text
+    assert 'lines.append(f"*{_SECTION_HEADING}*")' in text
+    assert 'f"{idx}. {_LISTED_EMOJI} "\n                f"*`{_workload_label(e, cluster_name)}`* "' in text
+    assert 'label = f"{entry[\'namespace\']}/{entry[\'workload\']}"' in text
+    assert 'return f"{cluster}:{label}"' in text
+    assert 'lines.append(f"_…and {_plural(remaining, \'further group\')} not listed._")' in text
+    assert helper_run.EOD_OVERFLOW_PREFIX == "_…and " and helper_run.EOD_OVERFLOW_MARK == " not listed._"
+    assert _constant(EOD, "LISTED_SEVERITIES") is None and 'LISTED_SEVERITIES = frozenset({"Info"})' in text
+
+
+def test_the_recap_check_is_registered():
+    entry_points = tomllib.loads((REPO / "bench" / "pyproject.toml").read_text())["project"]["entry-points"]["devops_bench.verifiers"]
+    assert entry_points["eod_recap_run"] == "kube_agents_bench.helper_run:EodRecapRunVerifier"

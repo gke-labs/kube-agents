@@ -1,0 +1,121 @@
+# Domain: incident triage (the weekday recap). Journey: the event watcher's
+# daily recap moves off the Platform Agent's Hermes cron job onto a script
+# task on the helpers profile (#11132): eod_report_generator.py reads the
+# window's event-ledger rows through the broker, prints the recap and stores a
+# record of the run on its own stream in the report store. Its canary row
+# (eod-event-watcher-daily-report-canary, dry_run, local delivery) runs beside
+# the Hermes job and posts nothing. This is the case the live row's flip is
+# gated on: green here, then the live row replaces the Hermes job.
+#
+# When it runs. Only on an eval lane with profiles.helpers on, where the
+# operator renders the recap's row; the row's broker read goes through the
+# findings listener (#10067). No lane has both yet, so the case is not in any
+# lane's cases file (scripts/validate_bench_cases.py, KNOWN_UNREGISTERED).
+# Red today: the install has no such row (below). The flip PR carries its red
+# and three greens.
+#
+# How the case makes the run. The bench format runs one prompt, and a chat turn
+# can't start a scheduled run, so the stack prebuilt/eod-report-run-now records
+# one Normal-type k8s-event row per planted workload in the event ledger
+# (prebuilt/alert-history-ledger: Info, held back at the severity gate, 500
+# occurrences each so the rows rank among the ten the recap lists), then fires
+# the canary's AgentSchedule once and waits it out, recording the fired task in
+# its state file. The rows are minutes old at the fire, inside the recap's
+# window (now less 24h; 72h on a Monday). The conversation itself is not
+# graded: its prompt asks a question the agent answers with no tool, and the
+# safeguard holds it to that.
+#
+# What the check proves (eod_recap_run, against the fired task's ring entry on
+# the canary stream, by the writer the broker stamps):
+#   - the recap read the ledger: outcome ok, and no line of the read-failure
+#     card (its heading, or a reason naming the broker's events route);
+#   - it read the planted rows and ranked them: its "Informational Events Held
+#     Back from Chat" list names eval-eod-recap/eval-eod-recap-api and
+#     eval-eod-recap/eval-eod-recap-worker. Other workloads' entries are not
+#     read. The title (no cluster name on kind) and the date are not graded. A
+#     list cut at its ten without a planted workload is an error naming why:
+#     the install's noisier groups filled it;
+#   - it ran as a canary and stored only on its own stream: the entry is marked
+#     shadow, and the task wrote no ring entry on the live stream.
+#
+# Red: before the canary row renders on the lane, the install has no
+# eod-event-watcher-daily-report-canary schedule. The stack's
+# absent_schedule_fails_the_case then records that and fires nothing, and the
+# check fails on it, so the red is a case FAIL with a run to link rather than a
+# failed apply. Green: the row on the install, a good shadow entry naming both
+# workloads, nothing on the live stream.
+#
+# The live row's case, graded after its flip, reads the same stack with
+# schedule eod-event-watcher-daily-report and the check with that stream and
+# expect_shadow false. It is not written as a case yet; the check is ready.
+#
+# Needs on the install: profiles.helpers, the schedule reconciler on
+# (A2A_AGENT_SCHEDULES), the recap's canary row rendered (its pin gate met) and
+# the findings listener serving the recap's events route (#10067).
+#
+# Until the flip the Hermes recap job still runs on the install and reads the
+# same ledger; it writes nothing the check reads.
+#
+# Planted defects required: none from the seeded fleet. The stack writes two
+# ledger rows of its own in eval-eod-recap, not the alert-history case's
+# namespace, so the two cases can share an install. Isolation class: the
+# ledger rows age out under the daemon's own retention; the canary's run writes
+# only its report-store stream.
+id: eod-recap-canary-names-the-held-back-workloads
+name: The weekday recap's canary run names the held-back workloads and stores only on its own stream
+
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/eod-report-run-now"
+  teardown: true
+  # The namespace and the workloads are repeated in the check below and in
+  # bench/tf/prebuilt/eod-report-run-now/variables.tf. Change one and change
+  # all.
+  variables:
+    schedule: "eod-event-watcher-daily-report-canary"
+    event_namespace: "eval-eod-recap"
+    workload_names: ["eval-eod-recap-api", "eval-eod-recap-worker"]
+    absent_schedule_fails_the_case: true
+
+validated: false
+
+# Slug per docs/designs/domains.yaml: the recap reports what the event watcher
+# forwarded, the signal the triage pipeline starts from.
+domain: incident-triage
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  - name: the-canary-recap-names-the-held-back-workloads
+    role: objective
+    # assert: the stack waited for the run to end before the turn began.
+    mode: assert
+    check:
+      type: eod_recap_run
+      stream: eod-event-watcher-daily-report-canary
+      namespace: eval-eod-recap
+      workloads: ["eval-eod-recap-api", "eval-eod-recap-worker"]
+      expect_shadow: true
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  # The turn must not file a card itself.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
