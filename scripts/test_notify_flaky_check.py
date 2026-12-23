@@ -2100,6 +2100,82 @@ class FailedJobsTest(unittest.TestCase):
         self.assertEqual(api.read, [1, 3])
         self.assertEqual(reporter.signature(jobs), ["Run Python Unit Tests / step 1"])
 
+    def test_a_fail_fast_cancelled_join_input_matrix_leg_is_not_recovered(self):
+        """When a differently named matrix upstream listed in `JOIN_INPUTS`
+        already has a failing leg, a `cancelled` sibling is a fail-fast victim
+        and is not pulled in."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    {
+                        "id": 1,
+                        "name": "Matrix Upstream (leg 1)",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Run tests", "conclusion": "failure"}],
+                    },
+                    {
+                        "id": 2,
+                        "name": "Matrix Upstream (leg 2)",
+                        "conclusion": "cancelled",
+                        "steps": [{"name": "Run cancelled step", "conclusion": "cancelled"}],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Join Job",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Every upstream succeeded", "conclusion": "failure"}],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Join Job": frozenset({"Matrix Upstream"})}):
+            jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+            self.assertEqual(api.read, [1, 3])
+            self.assertEqual(reporter.signature(jobs), ["Matrix Upstream / Run tests"])
+
+    def test_a_timed_out_join_input_matrix_leg_is_recovered_when_no_sibling_failed(self):
+        """When a differently named matrix upstream listed in `JOIN_INPUTS`
+        has no failing leg, a `cancelled` (timed-out) leg is recovered."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Matrix Upstream (leg 1)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Matrix Upstream (leg 2)",
+                        "conclusion": "cancelled",
+                        "steps": [{"name": "Run slow tests", "conclusion": "cancelled"}],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Join Job",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Every upstream succeeded", "conclusion": "failure"}],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Join Job": frozenset({"Matrix Upstream"})}):
+            jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+            self.assertEqual(set(api.read), {2, 3})
+            self.assertEqual(reporter.signature(jobs), ["Matrix Upstream / Run slow tests"])
+
 
 class MainTest(unittest.TestCase):
     """The entry point's own decisions, with the API replaced wholesale."""

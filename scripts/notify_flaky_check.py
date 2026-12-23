@@ -1514,12 +1514,9 @@ def _timed_out_join_inputs(listed, failing):
         if job["id"] in failing_ids or job.get("conclusion") in JOB_FALLBACK_EXCLUDED:
             continue
         base_name = MATRIX_SUFFIX.sub("", job["name"])
-        is_cancelled_leg = (
-            bool(MATRIX_SUFFIX.search(job["name"]))
-            and base_name in join_names
-            and base_name not in failing_legs
-        )
-        is_cancelled_input = base_name in upstream_names
+        is_matrix_leg = bool(MATRIX_SUFFIX.search(job["name"]))
+        is_cancelled_leg = is_matrix_leg and base_name in join_names and base_name not in failing_legs
+        is_cancelled_input = base_name in upstream_names and (not is_matrix_leg or base_name not in failing_legs)
         if is_cancelled_leg or is_cancelled_input:
             extra.append(job)
     return extra
