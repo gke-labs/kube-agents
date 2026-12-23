@@ -1275,12 +1275,12 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
   decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).
   Older readers select their parts by key, so they skip it.
-- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** A split merge reads it through
-  `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` (`cluster_set.py`). The security-patch merge
-  (`patch_readiness.py --merge-records`) does: it judges `fleet-spread` and names the fleet's
-  notification topic only when the set names no project the run doesn't and covers every project of
-  the run with a good record (collected, or out of scope) from each listed cluster, and otherwise
-  leaves `fleet-spread` unevaluated with the reason. The other
+- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** The security-patch merge
+  (`patch_readiness.py --merge-records`) reads it through `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"`
+  (`cluster_set.py`). It judges `fleet-spread` and names the fleet's notification topic only when the
+  set names no project the run doesn't (other than one listed complete with no clusters) and lists
+  every project of the run complete and fresh, with a good record (collected, or out of scope) from
+  each listed cluster; otherwise it leaves `fleet-spread` unevaluated with the reason. The other split
   merges take it in a later step. See "Declared-part files" below.
 
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
