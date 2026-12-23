@@ -33,7 +33,13 @@ WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named `helpers` by any
      the helpers profile (profiles.helpers.{harness,persona}.image.repository over the helpers
      defaults, through global.imageRegistry, as kube-agents.profileImage renders them),
      followed by a tag, a sha256 digest, or both. Any tag or digest passes, so an upgrade or a
-     rollback that moves only the tag or the digest is admitted.
+     rollback that moves only the tag or the digest is admitted;
+  5. every spec.scripts entry sets bus true exactly when its name is in `busScripts` (rendered
+     from kube-agents.helpersScriptBus, the operator's pins' source and the chart profile's
+     too), and leaves it false or absent otherwise. The refusal names each entry that differs
+     as scripts.<name>.bus. Honest scope: AgentProfileScript.Bus is a convenience, not a
+     boundary (a script runs as the worker's user and can read the pod's bus token either
+     way), so this keeps the profile to the chart's declared intent; it contains no script.
 Another profile, and another script entry name, pass. So does a `helpers` profile in another
 namespace: the broker serves the routes only to this release's own profiles (the operator binds
 profiles in its own namespace), and a second release, which sets admissionPolicy.enabled=false,
@@ -65,6 +71,14 @@ Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 {{- end }}
 {{- $pinned = append $pinned (printf "'%s': '%s'" $name $path) }}
 {{- end }}
+{{- /* busScripts, as CEL, from kube-agents.helpersScriptBus. */}}
+{{- $busScripts := list }}
+{{- range $name := include "kube-agents.helpersScriptBus" . | fromJsonArray }}
+{{- if contains "'" $name }}
+{{- fail (printf "kube-agents.helpersScriptBus: %s has a quote the policy's CEL can't hold" $name) }}
+{{- end }}
+{{- $busScripts = append $busScripts (printf "'%s'" $name) }}
+{{- end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -93,6 +107,8 @@ spec:
     - name: pinned
       expression: >-
         {{ printf "{%s}" (join ",\n         " $pinned) }}
+    - name: busScripts
+      expression: {{ printf "[%s]" (join ", " $busScripts) | quote }}
     - name: harnessRepository
       expression: {{ $images.harness | toJson | quote }}
     - name: personaRepository
@@ -128,6 +144,15 @@ spec:
         variables.personaImage.startsWith(variables.personaRepository) &&
         variables.personaImage.substring(size(variables.personaRepository)).matches(variables.imageSuffix)
       message: "the helpers AgentProfile's persona image must be in the persona image repository the chart renders for it"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.scripts) ||
+        object.spec.scripts.all(s, (has(s.bus) && s.bus) == (s.name in variables.busScripts))
+      # Names each entry that differs, as scripts.<name>.bus; message is the fallback.
+      messageExpression: >-
+        object.spec.scripts.filter(s, (has(s.bus) && s.bus) != (s.name in variables.busScripts)).map(s, 'scripts.' + s.name + '.bus').join(', ') +
+        ': the helpers AgentProfile must set bus true on exactly the scripts the chart lists for it'
+      message: "scripts[].bus: the helpers AgentProfile must set bus true on exactly the scripts the chart lists for it"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

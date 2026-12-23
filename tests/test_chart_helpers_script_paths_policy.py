@@ -12,6 +12,12 @@ helpers-script-paths-policy-*.yaml) equal to the render; holds the policy to the
 admissionPolicy gate the chart's other policies share; and holds the operator's
 KUBE_AGENTS_PROFILE_PINS (kube-agents.profilePins) to the policy's pins.
 
+The bus pin (kube-agents.helpersScriptBus, the scripts whose spec.scripts entry sets
+bus) is held the same way: the profile's entries, the policy's busScripts and the
+document's scriptBus all equal the define, under every set of values, and again on a
+copy of the chart whose define lists names (bus_chart), since the chart's own list
+starts empty and an empty list can't tell a rendered bus from a hard-coded absence.
+
 Run:
   python3 -m unittest discover -s tests -p 'test_chart_helpers_script_paths_policy.py' -v
 Rewrite the envtest's copies after a template change:
@@ -23,8 +29,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -76,6 +84,15 @@ CASES = {
         "example.com/team/helpers-persona",
     ),
 }
+# The define the bus pin renders from, and its body on main: no script opts in yet.
+BUS_DEFINE = re.compile(r'(\{\{- define "kube-agents\.helpersScriptBus" -\}\}\n)(.*)(\n\{\{- end \}\})')
+HELPERS_TPL = REPO_ROOT / CHART / "templates" / "_helpers.tpl"
+PROFILES_TEMPLATE = "templates/profiles.yaml"
+CHART_BUS_SCRIPTS: list[str] = []
+# The script names the test-only chart copy lists (bus_chart): one, and every entry
+# of the chart's helpers profile, so an entry that renders its bus under another name
+# than its own is caught.
+TEST_BUS_LISTS = (["memory-dream"], ["feedback-prompt", "memory-dream", "sa-role-watch"])
 # What the policy admits after the repository: a tag, a sha256 digest, or both.
 IMAGE_SUFFIX = re.compile(r"(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?\Z")
 
@@ -92,18 +109,75 @@ def pinned_map(policy: dict) -> dict[str, str]:
     return dict(re.findall(r"'([^']+)':\s*'([^']+)'", variables(policy)["pinned"]))
 
 
+def bus_scripts(policy: dict) -> list[str]:
+    """The policy's busScripts variable, a CEL list of quoted names."""
+    expr = variables(policy)["busScripts"]
+    names = re.findall(r"'([^']+)'", expr)
+    if expr != "[" + ", ".join(f"'{n}'" for n in names) + "]":
+        raise AssertionError(f"busScripts is not a CEL list of names: {expr!r}")
+    return names
+
+
+def chart_bus_define() -> list[str]:
+    """kube-agents.helpersScriptBus as _helpers.tpl writes it: the one source."""
+    found = BUS_DEFINE.search(HELPERS_TPL.read_text(encoding="utf-8"))
+    if not found:
+        raise AssertionError(f"{HELPERS_TPL} has no kube-agents.helpersScriptBus define")
+    return json.loads(found.group(2))
+
+
+def profile_bus(profile: dict) -> dict[str, bool]:
+    """Each spec.scripts entry's bus, as the policy reads it: absent is false."""
+    return {s["name"]: s.get("bus", False) is True for s in profile["spec"]["scripts"]}
+
+
+def bus_chart(directory: Path, names: list[str]) -> Path:
+    """A copy of the chart under directory whose kube-agents.helpersScriptBus lists names."""
+    chart = directory / "kube-agents"
+    shutil.copytree(REPO_ROOT / CHART, chart)
+    tpl = chart / "templates" / "_helpers.tpl"
+    text, count = BUS_DEFINE.subn(lambda m: m.group(1) + json.dumps(names) + m.group(3), tpl.read_text(encoding="utf-8"))
+    if count != 1:
+        raise AssertionError(f"expected one kube-agents.helpersScriptBus define, replaced {count}")
+    tpl.write_text(text, encoding="utf-8")
+    return chart
+
+
+def rendered(chart: Path, sets: tuple[str, ...], show_only: str | None = None) -> str:
+    args = [HELM, "template", "t", str(chart), "--namespace", "kubeagents-system"]
+    if show_only:
+        args += ["--show-only", show_only]
+    for value in (*CHART_SETS, *sets):
+        args += ["--set", value]
+    return subprocess.run(args, capture_output=True, text=True, check=True).stdout
+
+
+def without_source_lines(text: str) -> str:
+    return "".join(line for line in text.splitlines(keepends=True) if not line.startswith("# Source: "))
+
+
+def helpers_profile_text(chart: Path, sets: tuple[str, ...] = ()) -> str:
+    """The rendered helpers AgentProfile document alone, as helm writes it."""
+    out = rendered(chart, ("profiles.helpers.enabled=true", *sets), PROFILES_TEMPLATE)
+    found = []
+    for doc in re.split(r"(?m)^---\n", out):
+        body = "".join(line for line in doc.splitlines(keepends=True) if not line.startswith("# "))
+        parsed = yaml.safe_load(body) if body.strip() else None
+        if isinstance(parsed, dict) and parsed.get("kind") == "AgentProfile" and parsed["metadata"]["name"] == "helpers":
+            found.append(body)
+    if len(found) != 1:
+        raise AssertionError(f"expected one AgentProfile/helpers in the render, found {len(found)}")
+    return found[0]
+
+
 def in_repository(image: str, repository: str) -> bool:
     """The policy's image check, as written in its CEL."""
     return len(image) > len(repository) and image.startswith(repository) and bool(IMAGE_SUFFIX.match(image[len(repository):]))
 
 
-def policy_text(sets: tuple[str, ...]) -> str:
+def policy_text(sets: tuple[str, ...], chart: Path = REPO_ROOT / CHART) -> str:
     # The envtest's namespace (helpersScriptPathsNamespace): the policy matches the release's own.
-    args = [HELM, "template", "t", str(REPO_ROOT / CHART), "--namespace", "kubeagents-system", "--show-only", TEMPLATE]
-    for value in (*CHART_SETS, *sets):
-        args += ["--set", value]
-    out = subprocess.run(args, capture_output=True, text=True, check=True).stdout
-    return "".join(line for line in out.splitlines(keepends=True) if not line.startswith("# Source: "))
+    return without_source_lines(rendered(chart, sets, TEMPLATE))
 
 
 class TheHelpersScriptPathsPolicy(unittest.TestCase):
@@ -135,6 +209,11 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 self.assertEqual(LN_SCRIPT_PATH, scripts.get("listing-none-watch", LN_SCRIPT_PATH))
                 self.assertIs(True, spec["scriptsOnly"])
                 self.assertNotIn("tools", spec)
+                # The bus pin: the policy's list is the define, and each entry's bus is
+                # whether the list names it. An unlisted entry renders no bus key.
+                self.assertEqual(chart_bus_define(), bus_scripts(policies[0]))
+                self.assertEqual({name: name in chart_bus_define() for name in scripts}, profile_bus(profile[0]))
+                self.assertEqual([], [s["name"] for s in spec["scripts"] if "bus" in s and s["name"] not in chart_bus_define()])
                 self.assertTrue(in_repository(spec["harness"]["image"], worker), spec["harness"]["image"])
                 self.assertTrue(in_repository(spec["persona"]["image"], persona), spec["persona"]["image"])
                 conditions = {c["name"]: c["expression"] for c in policies[0]["spec"]["matchConditions"]}
@@ -158,16 +237,60 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         for image in (DEFAULT_WORKER, DEFAULT_WORKER + "-evil:1", DEFAULT_WORKER + "/sub:1", DEFAULT_WORKER + ":1/x", "x" + DEFAULT_WORKER + ":1"):
             self.assertFalse(in_repository(image, DEFAULT_WORKER), image)
 
+    def test_the_chart_starts_with_no_script_on_the_bus(self) -> None:
+        """No helpers entry sets bus on main; a script opts in by its name in
+        kube-agents.helpersScriptBus, not by a bus: true written by hand."""
+        self.assertEqual(CHART_BUS_SCRIPTS, chart_bus_define())
+
+    def test_a_name_added_to_the_bus_list_flows_to_the_profile_the_policy_and_the_pins(self) -> None:
+        """On a copy of the chart whose define lists names, each listed entry
+        of the chart's helpers profile renders bus: true and no other does, the
+        policy's busScripts is the list, and the operator's scriptBus is too."""
+        for names in TEST_BUS_LISTS:
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
+                chart = bus_chart(Path(tmp), names)
+                docs = [d for d in yaml.safe_load_all(rendered(chart, ("profiles.helpers.enabled=true",))) if isinstance(d, dict)]
+                policy = named(docs, "ValidatingAdmissionPolicy", POLICY)[0]
+                profile = named(docs, "AgentProfile", "helpers")[0]
+                self.assertEqual(names, bus_scripts(policy))
+                self.assertEqual(names, self.operator_pins(docs)["helpers"]["scriptBus"])
+                listed = profile_bus(profile)
+                self.assertEqual({name: name in names for name in listed}, listed)
+                self.assertEqual(set(names), {name for name, bus in listed.items() if bus})
+
+    def test_the_bus_list_is_one_define(self) -> None:
+        """The policy, the profile's entries and the pin document read
+        kube-agents.helpersScriptBus, and nothing writes bus by hand."""
+        templates = REPO_ROOT / CHART / "templates"
+        callers = sorted(f.name for f in templates.iterdir() if f.is_file() and 'include "kube-agents.helpersScriptBus"' in f.read_text())
+        self.assertEqual(["_helpers.tpl", "helpers-script-paths-admission-policy.yaml", "profiles.yaml"], callers)
+        profiles = (templates / "profiles.yaml").read_text()
+        block = profiles.split('{{- if include "kube-agents.helpersProfileShips" . }}', 1)[1].split("{{- end }}\n{{- if and", 1)[0]
+        self.assertNotIn("bus:", block)
+        entries = re.findall(r"^    - name: (\S+)$", block.split("  scripts:\n", 1)[1], re.M)
+        fields = re.findall(r'include "kube-agents.helpersScriptBusField" \(dict "root" \. "name" "([^"]+)"\)', block)
+        self.assertEqual(entries, fields, "each helpers script entry renders its bus from the define, under its own name")
+
     def test_the_envtest_runs_the_render(self) -> None:
+        """The envtest's copies: the policy under each set of values, the
+        chart's helpers profile, and both again from a chart copy whose bus
+        list names memory-dream (the "bus" case)."""
         update = os.environ.get(UPDATE_ENV) == "1"
-        for case, (sets, _, _) in CASES.items():
-            with self.subTest(case=case):
-                path = TESTDATA / f"helpers-script-paths-policy-{case}.yaml"
-                text = policy_text(sets)
-                if update:
-                    path.write_text(text, encoding="utf-8")
-                self.assertEqual(text, path.read_text(encoding="utf-8"), f"{path} is not the chart's render; rerun with {UPDATE_ENV}=1")
-                self.assertEqual(2, len([d for d in yaml.safe_load_all(text) if d]))
+        with tempfile.TemporaryDirectory() as tmp:
+            listed = bus_chart(Path(tmp), TEST_BUS_LISTS[0])
+            files = [(f"helpers-script-paths-policy-{case}.yaml", policy_text(sets), 2) for case, (sets, _, _) in CASES.items()]
+            files += [
+                ("helpers-script-paths-policy-bus.yaml", policy_text((), listed), 2),
+                ("helpers-profile-default.yaml", helpers_profile_text(REPO_ROOT / CHART), 1),
+                ("helpers-profile-bus.yaml", helpers_profile_text(listed), 1),
+            ]
+            for name, text, count in files:
+                with self.subTest(file=name):
+                    path = TESTDATA / name
+                    if update:
+                        path.write_text(text, encoding="utf-8")
+                    self.assertEqual(text, path.read_text(encoding="utf-8"), f"{path} is not the chart's render; rerun with {UPDATE_ENV}=1")
+                    self.assertEqual(count, len([d for d in yaml.safe_load_all(text) if d]))
 
     def render(self, *sets: str, kube: str | None = None) -> subprocess.CompletedProcess:
         args = [HELM, "template", "t", str(REPO_ROOT / CHART)]
@@ -225,7 +348,9 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 pins = self.operator_pins(docs)
                 self.assertEqual(["helpers"], list(pins))
                 helpers = pins["helpers"]
-                self.assertEqual({"admissionPolicy", "profileShips", "images", "scriptsOnly", "tools", "scriptPaths"}, set(helpers))
+                self.assertEqual({"admissionPolicy", "profileShips", "images", "scriptsOnly", "tools", "scriptPaths", "scriptBus"}, set(helpers))
+                self.assertEqual(bus_scripts(policy), helpers["scriptBus"])
+                self.assertEqual(chart_bus_define(), helpers["scriptBus"])
                 self.assertIs(True, helpers["profileShips"])
                 self.assertEqual({"harness": worker, "persona": persona}, helpers["images"])
                 self.assertEqual(

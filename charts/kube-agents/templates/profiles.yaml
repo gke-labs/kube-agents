@@ -306,6 +306,16 @@ spec:
     maxTurns: {{ $p.harness.maxTurns }}
   identity: {}
 {{- end }}
+{{- /* One helpers spec.scripts entry's bus: `bus: true` where
+kube-agents.helpersScriptBus lists the entry's name, and no key otherwise. The
+kube-agents-helpers-script-paths policy and the operator's pin document read
+the same list, so every entry renders it from there rather than by hand.
+Takes (dict "root" $ "name" <the entry's name>). */}}
+{{- define "kube-agents.helpersScriptBusField" }}
+{{- if has .name (include "kube-agents.helpersScriptBus" .root | fromJsonArray) }}
+      bus: true
+{{- end }}
+{{- end }}
 {{- define "kube-agents.helpersProfileTail" }}
   lifecycle:
     activeDeadlineSeconds: {{ .lifecycle.activeDeadlineSeconds }}
@@ -366,18 +376,23 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   sa-role-watch on this profile reads of its own, and the
   kube-agents-helpers-script-paths admission policy refuses that entry at any
   other path, scriptsOnly other than true, any spec.tools, and an image
-  outside the repositories rendered here. */}}
+  outside the repositories rendered here, or a bus other than
+  kube-agents.helpersScriptBus says (each entry renders it through
+  kube-agents.helpersScriptBusField). */}}
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scripts") }}
   scripts:
     - name: feedback-prompt
       path: /opt/kube-agents/scripts/helpers/feedback_prompt_row.py
       timeoutSeconds: 300
+      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "feedback-prompt") }}
     - name: memory-dream
       path: /opt/kube-agents/scripts/helpers/memory_dream_row.py
       timeoutSeconds: 300
+      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "memory-dream") }}
     - name: sa-role-watch
       path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "sa-role-watch" }}
       timeoutSeconds: 600
+      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "sa-role-watch") }}
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpersCluster .Values.profiles.helpersCluster.enabled }}

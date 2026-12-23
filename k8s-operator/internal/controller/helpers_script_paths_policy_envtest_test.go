@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -48,6 +49,16 @@ var helpersScriptPathsPolicyFiles = []string{
 	filepath.Join("testdata", "helpers-script-paths-policy-registry.yaml"),
 	filepath.Join("testdata", "helpers-script-paths-policy-custom.yaml"),
 }
+
+// The chart's own rendered helpers profile, which the default policy must admit, and the
+// "bus" case: the policy and the profile rendered from a chart copy whose
+// kube-agents.helpersScriptBus lists memory-dream (helpersBusListed), since the chart's
+// own list starts empty. tests/test_chart_helpers_script_paths_policy.py writes both.
+var (
+	helpersChartProfileFile = filepath.Join("testdata", "helpers-profile-default.yaml")
+	helpersBusPolicyFile    = filepath.Join("testdata", "helpers-script-paths-policy-bus.yaml")
+	helpersBusProfileFile   = filepath.Join("testdata", "helpers-profile-bus.yaml")
+)
 
 const (
 	helpersScriptPathsNamespace = "kubeagents-system"
@@ -63,6 +74,16 @@ const (
 	helpersScriptPathsActivation = 30 * time.Second
 	helpersScriptPathsPoll       = 250 * time.Millisecond
 	helpersTestDigest            = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
+
+// The bus pin's refusal, and the "bus" case's names.
+const (
+	// helpersBusRefusal is the part of the bus refusal no other refusal has.
+	helpersBusRefusal = "must set bus true on exactly the scripts the chart lists for it"
+	// helpersBusListed is the one name the "bus" case's chart copy lists, and
+	// helpersBusUnlisted an entry of the chart's profile it doesn't.
+	helpersBusListed   = "memory-dream"
+	helpersBusUnlisted = "feedback-prompt"
 )
 
 // helpersPolicyRepositories reads the two repositories a rendered policy pins.
@@ -107,6 +128,28 @@ func helpersPolicyRepositories(t *testing.T, path string) (harness, persona stri
 		t.Fatalf("%s pins no repositories", path)
 	}
 	return harness, persona
+}
+
+// chartHelpersProfile reads a rendered helpers AgentProfile, as the chart writes it.
+func chartHelpersProfile(t *testing.T, path string) *agentv1alpha1.AgentProfile {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p agentv1alpha1.AgentProfile
+	if err := yaml.UnmarshalStrict(raw, &p); err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	if p.Name != "helpers" || p.Namespace != helpersScriptPathsNamespace {
+		t.Fatalf("%s is %s/%s, want %s/helpers", path, p.Namespace, p.Name, helpersScriptPathsNamespace)
+	}
+	return &p
+}
+
+// busRefusal is the bus refusal naming the entry, as the policy's messageExpression writes it.
+func busRefusal(name string) string {
+	return "scripts." + name + ".bus: the helpers AgentProfile " + helpersBusRefusal
 }
 
 func pinnedHelpersProfile(name, harness, persona string, scripts ...agentv1alpha1.AgentProfileScript) *agentv1alpha1.AgentProfile {
@@ -251,6 +294,18 @@ func helpersPolicyCases(t *testing.T, file string) {
 	for _, image := range badImages(personaRepo) {
 		refusedCreate(pinnedHelpersProfile("helpers", worker, image, pinned), helpersPersonaImageRefusal, "persona image "+image)
 	}
+	// The policy's bus list is empty: bus true on any entry, the pinned ones included, is
+	// refused, the refusal naming it.
+	onBus := agentv1alpha1.AgentProfileScript{Name: "stall-watch", Path: repointed, TimeoutSeconds: 60, Bus: true}
+	refusedCreate(pinnedHelpersProfile("helpers", worker, persona, onBus, pinned), busRefusal("stall-watch"), "bus on an unlisted script")
+	pinnedOnBus := pinned
+	pinnedOnBus.Bus = true
+	refusedCreate(pinnedHelpersProfile("helpers", worker, persona, pinnedOnBus), busRefusal("sa-role-watch"), "bus on a pinned, unlisted script")
+	if file == helpersScriptPathsPolicyFiles[0] {
+		chart := chartHelpersProfile(t, helpersChartProfileFile)
+		allowed(admin.Create(ctx, chart), "the chart's own helpers profile")
+		allowed(admin.Delete(ctx, chart), "deleting the chart's own helpers profile")
+	}
 	allowed(admin.Create(ctx, pinnedHelpersProfile("other", "registry.example/elsewhere:1", "registry.example/elsewhere:1", saRoleWatchAt(repointed))),
 		"another profile at any path and image")
 	allowed(admin.Create(ctx, pinnedHelpersProfile("helpers", worker, persona,
@@ -295,6 +350,7 @@ func helpersPolicyCases(t *testing.T, file string) {
 	refused(update(func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
 	}), helpersToolsRefusal, "adding a tools image")
+	refused(update(func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts[0].Bus = true }), busRefusal("stall-watch"), "setting bus on an unlisted script")
 	for _, image := range badImages(harnessRepo) {
 		refused(update(func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Image = image }), helpersHarnessImageRefusal, "harness image to "+image)
 	}
@@ -409,5 +465,112 @@ func TestTheHelpersPolicyHoldsOnlyThisReleasesLiveProfile(t *testing.T) {
 	// The pins still hold in this release's namespace.
 	if err := admin.Create(ctx, pinnedHelpersProfile("helpers", elsewhere, personaRepo+":1", saRoleWatchAt(helpersSaRoleWatchPath))); err == nil || !strings.Contains(err.Error(), helpersHarnessImageRefusal) {
 		t.Errorf("a helpers profile in this namespace with another image: %v, want the refusal %q", err, helpersHarnessImageRefusal)
+	}
+}
+
+// TestTheHelpersPolicyHoldsEachScriptsBusToTheChartsList runs the policy rendered from a
+// chart copy whose kube-agents.helpersScriptBus lists memory-dream, against that copy's
+// helpers profile. The chart's profile is admitted; bus missing on the listed script, or set
+// on an unlisted one, is refused on create and on update, the refusal naming
+// scripts.<name>.bus; and bus false written out passes where absent does.
+func TestTheHelpersPolicyHoldsEachScriptsBusToTheChartsList(t *testing.T) {
+	chart := chartHelpersProfile(t, helpersBusProfileFile)
+	listedAt, unlistedAt := -1, -1
+	for i, s := range chart.Spec.Scripts {
+		switch s.Name {
+		case helpersBusListed:
+			listedAt = i
+		case helpersBusUnlisted:
+			unlistedAt = i
+		}
+	}
+	if listedAt < 0 || unlistedAt < 0 || !chart.Spec.Scripts[listedAt].Bus || chart.Spec.Scripts[unlistedAt].Bus {
+		t.Fatalf("%s doesn't set bus on %s alone: %+v", helpersBusProfileFile, helpersBusListed, chart.Spec.Scripts)
+	}
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: helpersScriptPathsNamespace}})
+	applyAdmissionPolicyFile(ctx, t, admin, helpersBusPolicyFile)
+
+	variant := func(mutate func(*agentv1alpha1.AgentProfile)) *agentv1alpha1.AgentProfile {
+		p := chart.DeepCopy()
+		mutate(p)
+		return p
+	}
+	dropListed := func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts[listedAt].Bus = false }
+	deadline := time.Now().Add(helpersScriptPathsActivation)
+	for {
+		p := variant(dropListed)
+		err := admin.Create(ctx, p)
+		if err != nil && strings.Contains(err.Error(), helpersBusRefusal) {
+			break
+		}
+		if err == nil {
+			_ = admin.Delete(ctx, p)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the policy was not enforced within %s (last create: %v)", helpersScriptPathsActivation, err)
+		}
+		time.Sleep(helpersScriptPathsPoll)
+	}
+	refusedCreate := func(p *agentv1alpha1.AgentProfile, want, what string) {
+		t.Helper()
+		err := admin.Create(ctx, p)
+		if err == nil {
+			_ = admin.Delete(ctx, p)
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want the refusal %q", what, err, want)
+		}
+	}
+	refusedCreate(variant(dropListed), busRefusal(helpersBusListed), "bus missing on the listed script")
+	refusedCreate(variant(func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts[unlistedAt].Bus = true }), busRefusal(helpersBusUnlisted), "bus on an unlisted script")
+	refusedCreate(variant(func(p *agentv1alpha1.AgentProfile) {
+		dropListed(p)
+		p.Spec.Scripts[unlistedAt].Bus = true
+	}), "scripts."+helpersBusUnlisted+".bus, "+busRefusal(helpersBusListed), "both at once, each named")
+
+	if err := admin.Create(ctx, chart.DeepCopy()); err != nil {
+		t.Fatalf("the chart's own helpers profile: %v", err)
+	}
+	key := client.ObjectKey{Namespace: helpersScriptPathsNamespace, Name: "helpers"}
+	patch := func(body string) error {
+		var stored agentv1alpha1.AgentProfile
+		if err := admin.Get(ctx, key, &stored); err != nil {
+			t.Fatal(err)
+		}
+		return admin.Patch(ctx, &stored, client.RawPatch(types.MergePatchType, []byte(body)))
+	}
+	update := func(mutate func(*agentv1alpha1.AgentProfile)) error {
+		var stored agentv1alpha1.AgentProfile
+		if err := admin.Get(ctx, key, &stored); err != nil {
+			t.Fatal(err)
+		}
+		changed := stored.DeepCopy()
+		mutate(changed)
+		return admin.Update(ctx, changed)
+	}
+	if err := update(dropListed); err == nil || !strings.Contains(err.Error(), busRefusal(helpersBusListed)) {
+		t.Errorf("dropping bus from the listed script: %v, want the refusal %q", err, busRefusal(helpersBusListed))
+	}
+	if err := update(func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts[unlistedAt].Bus = true }); err == nil || !strings.Contains(err.Error(), busRefusal(helpersBusUnlisted)) {
+		t.Errorf("setting bus on an unlisted script: %v, want the refusal %q", err, busRefusal(helpersBusUnlisted))
+	}
+	// spec.scripts is a map list keyed by name: a merge patch replaces it whole, so
+	// write bus: false out on the unlisted entry, beside the listed one's bus: true.
+	scripts, err := json.Marshal(chart.Spec.Scripts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicitFalse := strings.Replace(string(scripts), `"name":"`+helpersBusUnlisted+`",`, `"name":"`+helpersBusUnlisted+`","bus":false,`, 1)
+	if explicitFalse == string(scripts) {
+		t.Fatalf("no %s entry in %s", helpersBusUnlisted, scripts)
+	}
+	if err := patch(`{"spec":{"scripts":` + explicitFalse + `}}`); err != nil {
+		t.Errorf("bus: false written out on an unlisted script: %v", err)
 	}
 }

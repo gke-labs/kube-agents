@@ -915,6 +915,10 @@ type PlatformAgentReconciler struct {
 	// operator process, no condition.
 	noPinDocumentLogged atomic.Bool
 
+	// olderPinDocumentLogged is the same for a pin document from an older chart, one whose
+	// profile entry lacks a pin this operator checks (errOlderPinDocument).
+	olderPinDocumentLogged atomic.Bool
+
 	// tiersUnreadable is the same for Tiers (TierAccessDenied): the Tier
 	// watch is skipped and the tiers file renders an empty list, which serves
 	// the compiled-in tiers, rather than listing a kind whose informer would

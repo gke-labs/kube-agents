@@ -156,6 +156,25 @@ ahead of the profile listing them, so no entry by those names can point elsewher
 hold a single quote: the policy's CEL quotes them with it, and the render fails.
 ```
 
+## kube-agents.helpersScriptBus
+
+_before the define, above:_ `{{- define "kube-agents.helpersScriptBus" -}}`
+
+```text
+The helpers scripts that opt in to the bus, as a JSON list of script names: each
+one's spec.scripts entry sets bus true (AgentProfileScript.Bus, which hands the
+script its worker's bus connection settings), and every other entry leaves bus
+unset. It starts empty. The chart's one source of the list: profiles.yaml renders
+each helpers script entry's bus from it (bus: true where listed, no key
+otherwise), the kube-agents-helpers-script-paths admission policy renders its CEL
+`busScripts` from it, and kube-agents.profilePins hands it to the operator as
+the helpers entry's scriptBus. A script opts in by its name here, never by a
+bus: true written by hand. A name may not hold a single quote: the policy's CEL
+quotes it with one, and the render fails. A convenience, not a boundary: a
+script can read the pod's bus token either way, so the pin keeps the profile to
+the chart's declared intent and contains no script.
+```
+
 ## kube-agents.helpersProfileShips
 
 _before the define, above:_ `{{- define "kube-agents.helpersProfileShips" -}}`
@@ -184,9 +203,11 @@ helpers profile even where the chart ships none. The helpers entry:
   scriptsOnly      true
   tools            "none"
   scriptPaths      kube-agents.helpersScriptPaths
+  scriptBus        kube-agents.helpersScriptBus
 The operator withholds a gated row whose profile has no entry, or whose entry's
 admissionPolicy or profileShips is false, or whose live profile doesn't match the
-entry.
+entry. An entry with no scriptBus is an older chart's: the operator withholds the
+row with no condition until the chart catches up.
 ```
 
 ## kube-agents.thirdPartyImage

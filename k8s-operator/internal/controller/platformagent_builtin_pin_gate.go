@@ -19,8 +19,10 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -53,9 +55,21 @@ const (
 	// policy from that chart for the profile either.
 	noPinDocumentLogMsg = "pin-gated built-in rows withheld: no pin document (" + profilePinsEnv + " unset)"
 
+	// olderPinDocumentLogMsg: a document whose profile entry lacks a pin this operator
+	// checks (errOlderPinDocument) is from an older chart, an upgrade in flight. Each row
+	// gated on that profile is withheld with no condition, logged once per process.
+	olderPinDocumentLogMsg = "pin-gated built-in rows withheld: the pin document (" + profilePinsEnv + ") is from an older chart, and lacks a pin this operator checks"
+
 	// pinValueCap caps a value a namespace admin wrote, in a condition message.
 	pinValueCap = 200
 )
+
+// errOlderPinDocument is a profile entry that lacks a pin this operator checks, as an older
+// chart writes it (the helpers entry's scriptBus, say). Mixed versions, an operator ahead of
+// its chart: pinVerdict fails the row with no reason, so it is withheld silently, as with no
+// document at all, until the chart catches up. Not read as an empty pin, which an older
+// chart's profile could pass without the chart meaning it.
+var errOlderPinDocument = errors.New("the pin document is from an older chart")
 
 // profilePinChecks is each profile the operator can check, by name: the profile's pin
 // failures for a row, each prefixed with the pin it names. A profile the document names that
@@ -103,6 +117,9 @@ func readProfilePins() (doc map[string]json.RawMessage, set bool, err error) {
 //   - the operator has checks for that profile;
 //   - the profile passes them (each failure named with its pin's prefix);
 //   - the row's own requirement (pinRowRequirements).
+//
+// A fail with no reason is an older chart's document (errOlderPinDocument): the row is
+// withheld silently.
 func pinVerdict(doc map[string]json.RawMessage, profile *agentv1alpha1.AgentProfile, row builtinSchedule) (bool, []string) {
 	name := row.Spec.ProfileRef.Name
 	entry, ok := doc[name]
@@ -114,6 +131,9 @@ func pinVerdict(doc map[string]json.RawMessage, profile *agentv1alpha1.AgentProf
 		return false, []string{"the operator has no pin checks for profile " + name}
 	}
 	failed, err := check(entry, profile, row)
+	if errors.Is(err, errOlderPinDocument) {
+		return false, nil
+	}
 	if err != nil {
 		return false, []string{fmt.Sprintf("the pins for profile %s are malformed: %v", name, err)}
 	}
@@ -127,7 +147,7 @@ func pinVerdict(doc map[string]json.RawMessage, profile *agentv1alpha1.AgentProf
 
 // helpersPins is the helpers profile's entry in the pin document, as the chart writes it:
 // whether its admission policy renders, its image repositories, scriptsOnly, tools "none",
-// and each script entry's pinned path.
+// each script entry's pinned path, and the scripts that opt in to the bus.
 type helpersPins struct {
 	AdmissionPolicy *bool `json:"admissionPolicy"`
 	// ProfileShips is whether the chart ships the helpers profile. The entry renders
@@ -141,19 +161,27 @@ type helpersPins struct {
 	ScriptsOnly *bool             `json:"scriptsOnly"`
 	Tools       string            `json:"tools"`
 	ScriptPaths map[string]string `json:"scriptPaths"`
+	// ScriptBus is the script names whose spec.scripts entry sets bus
+	// (kube-agents.helpersScriptBus); every other entry leaves it false. Nil, the key
+	// absent, is an older chart's entry (errOlderPinDocument), not an empty list.
+	ScriptBus *[]string `json:"scriptBus"`
 }
 
 // helpersPinFailures is each helpers pin the profile fails for row, named: the admission
 // policy rendering (every gated helpers row's script reaches broker routes that trust the
 // profile, so it renders only where the policy pins it too), the row's script entry and its
-// pinned path, scriptsOnly, tools, and the persona and harness images.
+// pinned path, every script entry's bus, scriptsOnly, tools, and the persona and harness
+// images. An entry with no scriptBus is an older chart's (errOlderPinDocument).
 func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfile, row builtinSchedule) ([]string, error) {
 	var pins helpersPins
 	if err := json.Unmarshal(entry, &pins); err != nil {
 		return nil, err
 	}
 	if pins.AdmissionPolicy == nil || pins.ProfileShips == nil || pins.ScriptsOnly == nil || pins.Images.Harness == "" || pins.Images.Persona == "" || pins.Tools != "none" {
-		return nil, fmt.Errorf("not the {admissionPolicy, profileShips, images: {harness, persona}, scriptsOnly, tools: \"none\", scriptPaths} the chart writes")
+		return nil, fmt.Errorf("not the {admissionPolicy, profileShips, images: {harness, persona}, scriptsOnly, tools: \"none\", scriptPaths, scriptBus} the chart writes")
+	}
+	if pins.ScriptBus == nil {
+		return nil, errOlderPinDocument
 	}
 	var failed []string
 	if !*pins.ProfileShips {
@@ -184,6 +212,7 @@ func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfi
 			failed = append(failed, fmt.Sprintf("scriptPaths.%s: spec.scripts has no %s entry", script, script))
 		}
 	}
+	failed = append(failed, helpersScriptBusFailures(profile.Spec.Scripts, *pins.ScriptBus)...)
 	if *pins.ScriptsOnly && !profile.Spec.ScriptsOnly {
 		failed = append(failed, "scriptsOnly: spec.scriptsOnly isn't true")
 	}
@@ -199,6 +228,20 @@ func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfi
 	return failed, nil
 }
 
+// helpersScriptBusFailures is each spec.scripts entry whose bus isn't the chart's: true
+// exactly where listed (scriptBus) names it. Every entry, not only the row's script: the pin
+// keeps the whole profile to the chart's declared intent. A convenience, not a boundary
+// (AgentProfileScript.Bus): a script can read the pod's bus token either way.
+func helpersScriptBusFailures(scripts []agentv1alpha1.AgentProfileScript, listed []string) []string {
+	var failed []string
+	for _, s := range scripts {
+		if want := slices.Contains(listed, s.Name); s.Bus != want {
+			failed = append(failed, fmt.Sprintf("scripts.%s.bus: its bus is %t, not %t", s.Name, s.Bus, want))
+		}
+	}
+	return failed
+}
+
 // pinGateVerdict decides whether a PinGate row renders: render, or the reason not to (empty
 // to withhold it silently). The impure steps around pinVerdict:
 //   - the agent is in the release's own namespace (r.OperatorNamespace), where the chart's
@@ -210,7 +253,8 @@ func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfi
 //   - the pin document is set. Unset, an operator ahead of its chart, withholds it with no
 //     condition and one log line per process (noPinDocumentNoted); malformed withholds it
 //     loudly;
-//   - pinVerdict passes.
+//   - pinVerdict passes. A fail with no reason, an older chart's document, withholds it
+//     with no condition and one log line per process (olderPinDocumentLogged).
 func (r *PlatformAgentReconciler) pinGateVerdict(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule) (reason string, render bool) {
 	if r.OperatorNamespace == "" || agent.Namespace != r.OperatorNamespace {
 		return "", false
@@ -241,6 +285,12 @@ func (r *PlatformAgentReconciler) pinGateVerdict(ctx context.Context, agent *age
 		return "the pin document is malformed: " + docErr.Error(), false
 	}
 	if pass, failed := pinVerdict(doc, &profile, row); !pass {
+		if len(failed) == 0 {
+			if r.olderPinDocumentLogged.CompareAndSwap(false, true) {
+				logf.FromContext(ctx).Info(olderPinDocumentLogMsg, "profile", name)
+			}
+			return "", false
+		}
 		return fmt.Sprintf("the %s AgentProfile fails its pins: %s", name, strings.Join(failed, "; ")), false
 	}
 	return "", true

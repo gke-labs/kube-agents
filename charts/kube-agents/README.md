@@ -1780,7 +1780,13 @@ path isn't the one reserved for that script in the worker image, a `spec.scripts
 renders for the profile (`profiles.helpers.harness.image.repository` and
 `profiles.helpers.persona.image.repository`, through `global.imageRegistry`).
 Any tag, digest, or both after the repository passes, so an upgrade or a
-rollback is admitted. The credential broker gives a run of that script reads no
+rollback is admitted. It also refuses a `spec.scripts` entry whose `bus` isn't
+`true` exactly when the chart lists the script as one that opts in to its
+worker's bus connection (`kube-agents.helpersScriptBus`, empty today), naming
+each such entry as `scripts.<name>.bus`; the chart's own profile renders each
+entry's `bus` from the same list. That one is a convenience, not a boundary: a
+script runs as the worker's user and can read the pod's bus token either way, so
+it keeps the profile to what the chart declares and contains no script. The credential broker gives a run of that script reads no
 other task gets, so what runs under the name can't be changed. It checks the
 content, not who writes it, since Helm applies the chart's profiles. Other
 entries and other profiles pass, and so does a `helpers` profile in another

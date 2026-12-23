@@ -54,9 +54,9 @@ const (
 const testSARoleWatchPath = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
 
 // testHelpersPins is the helpers entry of the pin document the chart writes, with the
-// chart's default repositories and the sa-role-watch path.
+// chart's default repositories, the sa-role-watch path and no script on the bus.
 func testHelpersPins(admissionPolicy bool) string {
-	return fmt.Sprintf(`{"admissionPolicy":%t,"profileShips":true,"images":{"harness":%q,"persona":%q},"scriptsOnly":true,"tools":"none","scriptPaths":{"sa-role-watch":%q}}`,
+	return fmt.Sprintf(`{"admissionPolicy":%t,"profileShips":true,"images":{"harness":%q,"persona":%q},"scriptsOnly":true,"tools":"none","scriptPaths":{"sa-role-watch":%q},"scriptBus":[]}`,
 		admissionPolicy, saRoleWatchTestWorkerRepo, saRoleWatchTestPersonaRepo, testSARoleWatchPath)
 }
 
@@ -302,7 +302,7 @@ func TestSARoleWatchIsWithheldWithoutItsPins(t *testing.T) {
 		"empty":                  {`{}`, "no pins configured for profile helpers"},
 		"no persona":             {`{"helpers":{"admissionPolicy":true,"profileShips":true,"images":{"harness":"` + saRoleWatchTestWorkerRepo + `"},"scriptsOnly":true,"tools":"none","scriptPaths":{}}}`, "the pins for profile helpers are malformed"},
 		"no admission policy":    {`{"helpers":` + testHelpersPins(false) + `}`, "no-admission-policy"},
-		"script path not pinned": {`{"helpers":{"admissionPolicy":true,"profileShips":true,"images":{"harness":"` + saRoleWatchTestWorkerRepo + `","persona":"` + saRoleWatchTestPersonaRepo + `"},"scriptsOnly":true,"tools":"none","scriptPaths":{}}}`, "scriptPaths.sa-role-watch: no pinned path"},
+		"script path not pinned": {`{"helpers":{"admissionPolicy":true,"profileShips":true,"images":{"harness":"` + saRoleWatchTestWorkerRepo + `","persona":"` + saRoleWatchTestPersonaRepo + `"},"scriptsOnly":true,"tools":"none","scriptPaths":{},"scriptBus":[]}}`, "scriptPaths.sa-role-watch: no pinned path"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(profilePinsEnv, tc.value)

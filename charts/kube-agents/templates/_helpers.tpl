@@ -74,6 +74,11 @@ imagePullSecrets:
 {"listing-none-watch":"/opt/kube-agents/scripts/helpers/listing_none_watch.py","sa-role-watch":"/opt/kube-agents/scripts/helpers/sa_role_watch.py","upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentshelpersscriptbus */}}
+{{- define "kube-agents.helpersScriptBus" -}}
+[]
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentshelpersprofileships */}}
 {{- define "kube-agents.helpersProfileShips" -}}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpers .Values.profiles.helpers.enabled -}}true{{- end -}}
@@ -88,7 +93,8 @@ imagePullSecrets:
   "images" (include "kube-agents.helpersProfileImageRepositories" . | fromJson)
   "scriptsOnly" true
   "tools" "none"
-  "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)) -}}
+  "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)
+  "scriptBus" (include "kube-agents.helpersScriptBus" . | fromJsonArray)) -}}
 {{- $pins | toJson -}}
 {{- end }}
 
