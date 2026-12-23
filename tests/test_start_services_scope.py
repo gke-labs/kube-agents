@@ -124,14 +124,16 @@ class StartServicesScopeDiscoveryTest(unittest.TestCase):
         self.assertNotIn("partial scope ConfigMap env", stderr)
 
     def test_partial_scope_env_warns_and_passes_no_scope_flags(self) -> None:
-        for partial in (
-            {"KUBEAGENTS_SCOPE_FILE": "/etc/kube-agents/scope.json"},
-            {
-                "KUBEAGENTS_SCOPE_FILE": "/etc/kube-agents/scope.json",
-                "KUBEAGENTS_RESOLVED_SCOPE_FILE": "/etc/kube-agents-resolved/resolved-scope.json",
-            },
-        ):
-            with self.subTest(partial=partial):
+        all_three = {
+            "KUBEAGENTS_SCOPE_FILE": "/etc/kube-agents/scope.json",
+            "KUBEAGENTS_RESOLVED_SCOPE_FILE": "/etc/kube-agents-resolved/resolved-scope.json",
+            "KUBEAGENTS_SCOPE_CLUSTERS_FILE": "/etc/kube-agents-scope-clusters/scope-clusters.json.gz",
+        }
+        keys = list(all_three)
+        # All 6 non-empty proper subsets of the 3 env vars.
+        for mask in range(1, (1 << len(keys)) - 1):
+            partial = {keys[i]: all_three[keys[i]] for i in range(len(keys)) if mask & (1 << i)}
+            with self.subTest(partial=sorted(partial)):
                 argv, stderr = _run_start_event_watcher(partial)
                 self.assertIn("partial scope ConfigMap env", stderr)
                 for flag in ("--scope-file=", "--resolved-scope-file=", "--scope-clusters-file="):
@@ -139,6 +141,17 @@ class StartServicesScopeDiscoveryTest(unittest.TestCase):
 
     def test_cluster_location_omitted_without_management_project(self) -> None:
         argv, _ = _run_start_event_watcher({"EVENT_WATCHER_CLUSTER_LOCATION": "us-central1"})
+        self.assertFalse(any(arg.startswith("--cluster-location=") for arg in argv), argv)
+
+    def test_cluster_location_omitted_without_cluster_name(self) -> None:
+        argv, _ = _run_start_event_watcher(
+            {
+                "KUBEAGENTS_MANAGEMENT_PROJECT": "mgmt-proj",
+                "EVENT_WATCHER_CLUSTER_LOCATION": "us-central1",
+                "EVENT_WATCHER_CLUSTER_NAME": "",
+            }
+        )
+        self.assertIn("--management-project=mgmt-proj", argv)
         self.assertFalse(any(arg.startswith("--cluster-location=") for arg in argv), argv)
 
 

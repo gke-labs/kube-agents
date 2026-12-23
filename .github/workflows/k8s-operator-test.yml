@@ -66,6 +66,8 @@ on:
       # The dispatch fixture tests read these rendered fixtures the same way.
       - "a2a/lib/testdata/**"
       - "a2a/dispatch/testdata/**"
+      # clusterprofiles' resolved-scope parity tests read the shared vectors here.
+      - "a2a/gateway/testdata/**"
       # The tier tests hold the operator's tiers.json and tier-permissions.json to these fixtures:
       # a2a/capability reads the first, and kube-proxy and the broker read the second.
       - "a2a/capability/testdata/**"
@@ -151,6 +153,7 @@ jobs:
               - "charts/kube-agents/**"
               - "a2a/lib/testdata/**"
               - "a2a/dispatch/testdata/**"
+              - "a2a/gateway/testdata/**"
               - "a2a/capability/testdata/**"
               - "agents/platform/scripts/testdata/operator-tier-permissions.json"
               - "a2a/cmd/verifier/capbucket.go"

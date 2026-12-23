@@ -342,6 +342,27 @@
       "management": "mgmt",
       "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
       "admitted": false
+    },
+    {
+      "name": "malformed exclude.projects glob before valid match refuses target",
+      "scope": {"present": true, "projects": ["drop-me"], "exclude": {"projects": ["bad-[z-a]", "drop-*"]}},
+      "management": "mgmt",
+      "target": {"project": "drop-me", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "malformed exclude.projects glob after valid match refuses target",
+      "scope": {"present": true, "projects": ["drop-me"], "exclude": {"projects": ["drop-*", "bad-[z-a]"]}},
+      "management": "mgmt",
+      "target": {"project": "drop-me", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "malformed exclude.projects glob refuses non-matching non-management target",
+      "scope": {"present": true, "projects": ["keep-me"], "exclude": {"projects": ["bad-[z-a]", "drop-*"]}},
+      "management": "mgmt",
+      "target": {"project": "keep-me", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
     }
   ]
 }

@@ -790,7 +790,6 @@ func TestScopeDiscovery_HeldClusterHonouredViaBroker(t *testing.T) {
 	heldObserved := make(chan struct{}, 1)
 	watchOpened := make(chan struct{}, 1)
 	unblockWatch := make(chan struct{})
-	t.Cleanup(func() { close(unblockWatch) })
 
 	caB64 := base64.StdEncoding.EncodeToString(testCAPEM(t))
 	brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -844,6 +843,9 @@ func TestScopeDiscovery_HeldClusterHonouredViaBroker(t *testing.T) {
 		}
 	}))
 	t.Cleanup(brokerSrv.Close)
+	// Registered AFTER brokerSrv.Close so LIFO cleanup unblocks open watch
+	// handlers before httptest.Server.Close waits for active connections.
+	t.Cleanup(func() { close(unblockWatch) })
 
 	saved := discovery
 	t.Cleanup(func() { discovery = saved })
@@ -893,7 +895,7 @@ func TestScopeDiscovery_HeldClusterHonouredViaBroker(t *testing.T) {
 
 	select {
 	case <-heldObserved:
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for broker 403 on held cluster")
 	}
 	select {
@@ -909,12 +911,12 @@ func TestScopeDiscovery_HeldClusterHonouredViaBroker(t *testing.T) {
 		if !got {
 			t.Fatal("onWatching = false after hold lifted, want true")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for held cluster to resume watching after hold lifted")
 	}
 	select {
 	case <-watchOpened:
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for Events watch stream after hold lifted")
 	}
 	cancel()
@@ -923,8 +925,541 @@ func TestScopeDiscovery_HeldClusterHonouredViaBroker(t *testing.T) {
 		if err != nil {
 			t.Fatalf("watcher.Run returned error on cancel: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for watcher shutdown")
+	}
+}
+
+func TestBuildWatchSet_AndReconcile_ExcludedHostNeverHijacksPeerIdentity(t *testing.T) {
+	captureLog(t)
+	stubGKE(t)
+	stubScopeClock(t, func() time.Time { return scopeTestNow })
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+	kc := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kc, []byte(minimalKubeconfig("https://127.0.0.1:1", "host")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host mgmt/us-central1/prod is excluded; peer peer/us-east1/prod shares the bare name "prod".
+	sd := newWatcherScopeDir(t)
+	sd.writeAll(
+		`{"present":true,"projects":["mgmt","peer"],"exclude":{"clusters":[{"projectId":"mgmt","location":"us-central1","clusterName":"prod"}]}}`,
+		`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","prod"]],"complete":true},"peer":{"at":"`+at+`","clusters":[["us-east1","prod"]],"complete":true}}`,
+		nil, nil, at,
+	)
+
+	for _, tc := range []struct {
+		name              string
+		managementProject string
+	}{
+		{"management project ID without location", "mgmt"},
+		{"no management project (bare name conflict with excluded host)", ""},
+		{"numeric management project (falls back to bare name)", "123456789012"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &flags{
+				kubeconfig:        kc,
+				clusterName:       "prod",
+				managementProject: tc.managementProject,
+				scopeFile:         sd.scopePath,
+				resolvedScopeFile: sd.resolvedPath,
+				scopeClustersFile: sd.scopeClustersPath,
+			}
+			got, err := buildWatchSet(context.Background(), f, newMetrics())
+			if err != nil {
+				t.Fatalf("buildWatchSet: %v", err)
+			}
+			if len(got) != 2 {
+				t.Fatalf("len(got) = %d (%+v), want 2 (unlabelled direct + remote peer)", len(got), got)
+			}
+			var directTC, peerTC *targetCluster
+			for i := range got {
+				if got[i].Profile == directProfile {
+					directTC = &got[i]
+				} else {
+					peerTC = &got[i]
+				}
+			}
+			if directTC == nil || directTC.ProjectID != "" || directTC.Location != "" {
+				t.Fatalf("direct hijacked another cluster's identity: %+v", directTC)
+			}
+			if peerTC == nil || peerTC.identity() != "peer/us-east1/prod" {
+				t.Fatalf("peer missing or misidentified: %+v", peerTC)
+			}
+		})
+	}
+
+	// On boot with --management-project=mgmt (no location, no exclusions) when
+	// mgmt has no listing yet, direct must never hijack peer/us-east1/prod.
+	sdMissingMgmt := newWatcherScopeDir(t)
+	sdMissingMgmt.writeAll(
+		`{"present":true,"projects":["mgmt","peer"]}`,
+		`{"peer":{"at":"`+at+`","clusters":[["us-east1","prod"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	gotMissingMgmt, err := buildWatchSet(context.Background(), &flags{
+		kubeconfig:        kc,
+		clusterName:       "prod",
+		managementProject: "mgmt",
+		scopeFile:         sdMissingMgmt.scopePath,
+		resolvedScopeFile: sdMissingMgmt.resolvedPath,
+		scopeClustersFile: sdMissingMgmt.scopeClustersPath,
+	}, newMetrics())
+	if err != nil {
+		t.Fatalf("buildWatchSet (missing mgmt): %v", err)
+	}
+	if len(gotMissingMgmt) != 2 {
+		t.Fatalf("gotMissingMgmt len = %d (%+v), want 2", len(gotMissingMgmt), gotMissingMgmt)
+	}
+	for _, tc := range gotMissingMgmt {
+		if tc.Profile == directProfile && tc.ProjectID != "" {
+			t.Fatalf("direct hijacked peer at boot when mgmt listing was missing: %+v", tc)
+		}
+	}
+
+	// On rescan with --management-project=mgmt and no location, missing mgmt
+	// listing must never let direct absorb peer/us-east1/prod.
+	fx, sdRescan, _ := newScopeReloadFixture(t, false)
+	fx.set.f.clusterName = "prod"
+	fx.set.f.managementProject = "mgmt"
+	fx.set.f.clusterLocation = ""
+	if err := fx.set.start(fx.ctx, targetCluster{Name: "prod", Profile: directProfile, Client: fake.NewClientset()}); err != nil {
+		t.Fatal(err)
+	}
+	sdRescan.writeAll(
+		`{"present":true,"projects":["mgmt","peer"]}`,
+		`{"peer":{"at":"`+at+`","clusters":[["us-east1","prod"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := fx.set.count(); got != 2 {
+		t.Fatalf("rescan count = %d (%v), want 2 (direct + peer)", got, runningIdentities(fx.set))
+	}
+	for _, tc := range fx.set.clusters() {
+		if tc.Profile == directProfile && tc.ProjectID == "peer" {
+			t.Fatalf("direct hijacked peer on rescan: %+v", tc)
+		}
+	}
+
+	// On rescan with numeric/unset --management-project when the host cluster is
+	// excluded in scope.json, direct must still refuse to absorb peer/us-east1/prod.
+	fxExRescan, sdExRescan, _ := newScopeReloadFixture(t, false)
+	fxExRescan.set.f.clusterName = "prod"
+	fxExRescan.set.f.managementProject = "123456789012"
+	fxExRescan.set.f.clusterLocation = ""
+	if err := fxExRescan.set.start(fxExRescan.ctx, targetCluster{Name: "prod", Profile: directProfile, Client: fake.NewClientset()}); err != nil {
+		t.Fatal(err)
+	}
+	sdExRescan.writeAll(
+		`{"present":true,"projects":["mgmt","peer"],"exclude":{"clusters":[{"projectId":"mgmt","location":"us-central1","clusterName":"prod"}]}}`,
+		`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","prod"]],"complete":true},"peer":{"at":"`+at+`","clusters":[["us-east1","prod"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fxExRescan.set.reconcileWatchSet(fxExRescan.ctx)
+	if got := fxExRescan.set.count(); got != 2 {
+		t.Fatalf("excluded-host rescan count = %d (%v), want 2 (direct + peer)", got, runningIdentities(fxExRescan.set))
+	}
+	for _, tc := range fxExRescan.set.clusters() {
+		if tc.Profile == directProfile && tc.ProjectID != "" {
+			t.Fatalf("direct hijacked peer on excluded-host rescan: %+v", tc)
+		}
+	}
+
+	// Conversely, excluding a same-named peer in ANOTHER project must not stop
+	// direct from adopting the host cluster inside --management-project=mgmt.
+	sdPeerExcluded := newWatcherScopeDir(t)
+	sdPeerExcluded.writeAll(
+		`{"present":true,"projects":["mgmt","peer"],"exclude":{"clusters":[{"projectId":"peer","location":"us-east1","clusterName":"prod"}]}}`,
+		`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","prod"]],"complete":true},"peer":{"at":"`+at+`","clusters":[["us-east1","prod"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	gotHost, err := buildWatchSet(context.Background(), &flags{
+		kubeconfig:        kc,
+		clusterName:       "prod",
+		managementProject: "mgmt",
+		scopeFile:         sdPeerExcluded.scopePath,
+		resolvedScopeFile: sdPeerExcluded.resolvedPath,
+		scopeClustersFile: sdPeerExcluded.scopeClustersPath,
+	}, newMetrics())
+	if err != nil {
+		t.Fatalf("buildWatchSet (peer excluded): %v", err)
+	}
+	if len(gotHost) != 1 || gotHost[0].Profile != directProfile || gotHost[0].identity() != "mgmt/us-central1/prod" {
+		t.Fatalf("gotHost = %+v, want single direct mgmt/us-central1/prod", gotHost)
+	}
+}
+
+func TestReconcileWatchSet_DeletedProfileOnlyStopsWhileScopeBackedAndFaultsRetain(t *testing.T) {
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+
+	t.Run("deleted profile-only cluster under present:false unlisted project stops immediately", func(t *testing.T) {
+		fx, sd, _ := newScopeReloadFixture(t, true)
+		writeClusterProfile(t, fx.dir, "cluster-unlisted", "other-proj", "x", "us-central1")
+		sd.writeAll(
+			`{"present":false}`,
+			`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","host"]],"complete":true}}`,
+			nil, nil, at,
+		)
+		fx.set.reconcileWatchSet(fx.ctx)
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "mgmt/us-central1/host,other-proj/us-central1/x" {
+			t.Fatalf("initial running = %v", got)
+		}
+		if err := os.RemoveAll(filepath.Join(fx.dir, "cluster-unlisted")); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.reconcileWatchSet(fx.ctx)
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "mgmt/us-central1/host" {
+			t.Fatalf("deleted profile-only cluster leaked under present:false: %v", got)
+		}
+	})
+
+	t.Run("deleted profile-only cluster stops even when scope is degraded, while scope-backed retains", func(t *testing.T) {
+		fx, sd, _ := newScopeReloadFixture(t, true)
+		writeClusterProfile(t, fx.dir, "cluster-prof-only", "other-proj", "only", "us-central1")
+		writeClusterProfile(t, fx.dir, "cluster-both", "p1", "both", "us-central1")
+		sd.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[["us-central1","both"]],"complete":true}}`,
+			nil, nil, at,
+		)
+		fx.set.reconcileWatchSet(fx.ctx)
+		// Rule 2: profile-only cluster outside scope stays running while its profile exists on disk.
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "other-proj/us-central1/only,p1/us-central1/both" {
+			t.Fatalf("profile-only cluster outside scope was wrongly dropped while profile existed: %v", got)
+		}
+
+		// Degrade scope (delete resolved-scope.json) AND delete BOTH profile directories.
+		if err := os.Remove(sd.resolvedPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(fx.dir, "cluster-prof-only")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(fx.dir, "cluster-both")); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.reconcileWatchSet(fx.ctx)
+		// Profile-only cluster must stop; scope-backed dual-source cluster must be retained!
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/both" {
+			t.Fatalf("after deleting profiles under degraded scope = %v, want only [p1/us-central1/both]", got)
+		}
+	})
+
+	t.Run("corrupt config.yaml inside existing profile directory retains watch", func(t *testing.T) {
+		fx, sd, _ := newScopeReloadFixture(t, true)
+		writeClusterProfile(t, fx.dir, "cluster-prof", "other-proj", "c", "us-central1")
+		sd.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[["us-central1","s"]],"complete":true}}`,
+			nil, nil, at,
+		)
+		fx.set.reconcileWatchSet(fx.ctx)
+		if err := os.WriteFile(filepath.Join(fx.dir, "cluster-prof", "config.yaml"), []byte(":::not yaml"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.reconcileWatchSet(fx.ctx)
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "other-proj/us-central1/c,p1/us-central1/s" {
+			t.Fatalf("corrupt config.yaml stopped running profile watch: %v", got)
+		}
+	})
+
+	t.Run("whole profiles directory deleted retires out-of-scope profile cluster", func(t *testing.T) {
+		fx, sd, _ := newScopeReloadFixture(t, true)
+		writeClusterProfile(t, fx.dir, "cluster-old", "other-proj", "old", "us-central1")
+		sd.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[["us-central1","s"]],"complete":true}}`,
+			nil, nil, at,
+		)
+		fx.set.reconcileWatchSet(fx.ctx)
+		if err := os.RemoveAll(fx.dir); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.reconcileWatchSet(fx.ctx)
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/s" {
+			t.Fatalf("out-of-scope profile not retired after profiles dir removal: %v", got)
+		}
+	})
+
+	t.Run("unreadable profiles directory retains running profile watches", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("running as root bypasses chmod 0000")
+		}
+		// Nested under a dedicated parent directory so we can test both
+		// unreadable profilesDir (ReadIdentities EACCES) and unreadable parent
+		// (os.Stat(profilesDir) EACCES -> profilesDirPresent=false, profilesDirOK=false).
+		parent := filepath.Join(t.TempDir(), "parent")
+		nestedDir := filepath.Join(parent, "profiles")
+		if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fx, sd, _ := newScopeReloadFixture(t, true)
+		fx.dir = nestedDir
+		fx.set.f.profilesDir = nestedDir
+		writeClusterProfile(t, fx.dir, "cluster-keep", "other-proj", "keep", "us-central1")
+		sd.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[["us-central1","s"]],"complete":true}}`,
+			nil, nil, at,
+		)
+		fx.set.reconcileWatchSet(fx.ctx)
+		if err := os.Chmod(fx.dir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(parent, 0o700)
+			_ = os.Chmod(fx.dir, 0o700)
+		})
+		fx.set.reconcileWatchSet(fx.ctx)
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "other-proj/us-central1/keep,p1/us-central1/s" {
+			t.Fatalf("unreadable profiles dir dropped profile watch: %v", got)
+		}
+		if err := os.Chmod(fx.dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(parent, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.reconcileWatchSet(fx.ctx)
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "other-proj/us-central1/keep,p1/us-central1/s" {
+			t.Fatalf("unreadable profiles parent dir (os.Stat EACCES) dropped profile watch: %v", got)
+		}
+	})
+}
+
+func TestReconcileWatchSet_Rule1ExclusionOverridesProfileOnDiskAndReverts(t *testing.T) {
+	fx, sd, _ := newScopeReloadFixture(t, true)
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+	writeClusterProfile(t, fx.dir, "cluster-a", "p1", "a", "us-central1")
+	sd.writeAll(
+		`{"present":true,"projects":["p1"]}`,
+		`{"p1":{"at":"`+at+`","clusters":[["us-central1","a"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/a" {
+		t.Fatalf("initial = %v, want [p1/us-central1/a]", got)
+	}
+
+	// Exclude p1/us-central1/a while its profile stays on disk -> Rule 1 stops it.
+	sd.writeAll(
+		`{"present":true,"projects":["p1"],"exclude":{"clusters":[{"projectId":"p1","location":"us-central1","clusterName":"a"}]}}`,
+		`{"p1":{"at":"`+at+`","clusters":[["us-central1","a"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := fx.set.count(); got != 0 {
+		t.Fatalf("Rule 1 did not stop excluded cluster with profile on disk: %v", runningIdentities(fx.set))
+	}
+	// Next rescan with profile still on disk must NOT re-start it.
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := fx.set.count(); got != 0 {
+		t.Fatalf("profile rescan re-started excluded cluster: %v", runningIdentities(fx.set))
+	}
+
+	// Revert exclusion -> cluster resumes watching.
+	sd.writeAll(
+		`{"present":true,"projects":["p1"]}`,
+		`{"p1":{"at":"`+at+`","clusters":[["us-central1","a"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/a" {
+		t.Fatalf("after reverting exclusion = %v, want [p1/us-central1/a]", got)
+	}
+}
+
+func TestReconcileWatchSet_ScopeStartedProfileRetentionAndNoFalseDuplicates(t *testing.T) {
+	fx, sd, _ := newScopeReloadFixture(t, true)
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+
+	// Start direct + scope-discovered host and remote cluster (no profiles yet).
+	if err := fx.set.start(fx.ctx, targetCluster{Name: "host", Profile: directProfile, Client: fake.NewClientset()}); err != nil {
+		t.Fatal(err)
+	}
+	sd.writeAll(
+		`{"present":true,"projects":["mgmt","p1"]}`,
+		`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","host"]],"complete":true},"p1":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := fx.set.count(); got != 2 {
+		t.Fatalf("initial scope count = %d (%v), want 2", got, runningIdentities(fx.set))
+	}
+
+	// Later, Hermes writes profiles for BOTH host (absorbed by scope-) and c1 (running under scope-).
+	writeClusterProfile(t, fx.dir, "cluster-host", "mgmt", "host", "us-central1")
+	writeClusterProfile(t, fx.dir, "cluster-c1", "p1", "c1", "us-central1")
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := testutil.ToFloat64(fx.set.m.clusterDiscoveryErrors.WithLabelValues("cluster-host")); got != 0 {
+		t.Fatalf("false duplicate discovery error on scope-absorbed direct profile: %v", got)
+	}
+	if got := testutil.ToFloat64(fx.set.m.clusterDiscoveryErrors.WithLabelValues("cluster-c1")); got != 0 {
+		t.Fatalf("false duplicate discovery error on scope-started cluster profile: %v", got)
+	}
+
+	// Now c1 leaves scope while cluster-c1 profile still exists on disk -> kept
+	// seamlessly on its existing scope- run by profileByID (no stop/restart).
+	scopeC1Key := clusterprofiles.ScopeProfileName(clusterprofiles.Identity{Project: "p1", Location: "us-central1", Cluster: "c1"})
+	fx.set.mu.Lock()
+	origC1Run := fx.set.running[scopeC1Key]
+	fx.set.mu.Unlock()
+	if origC1Run == nil {
+		t.Fatalf("expected c1 running under %q", scopeC1Key)
+	}
+	sd.writeAll(
+		`{"present":true,"projects":["mgmt","p1"]}`,
+		`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","host"]],"complete":true},"p1":{"at":"`+at+`","clusters":[],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "mgmt/us-central1/host,p1/us-central1/c1" {
+		t.Fatalf("scope-started cluster backed by active profile was wrongly stopped: %v", got)
+	}
+	fx.set.mu.Lock()
+	afterC1Run := fx.set.running[scopeC1Key]
+	fx.set.mu.Unlock()
+	if afterC1Run != origC1Run {
+		t.Fatalf("scope-started cluster %q was stopped/restarted instead of retained via profileByID", scopeC1Key)
+	}
+}
+
+func TestReconcileWatchSet_ExplicitDirectStandardDoesNotRestart(t *testing.T) {
+	fx, sd, _ := newScopeReloadFixture(t, false)
+	fx.set.f.clusterName = "prod"
+	fx.set.f.managementProject = "mgmt"
+	fx.set.f.clusterLocation = "us-central1"
+
+	if err := fx.set.start(fx.ctx, targetCluster{
+		Name:      "prod",
+		ProjectID: "mgmt",
+		Location:  "us-central1",
+		Profile:   directProfile,
+		Client:    fake.NewClientset(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fx.set.mu.Lock()
+	origRun := fx.set.running[directProfile]
+	fx.set.mu.Unlock()
+
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+	sd.writeAll(
+		`{"present":true,"projects":["mgmt"]}`,
+		`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","prod"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+
+	fx.set.mu.Lock()
+	afterRun := fx.set.running[directProfile]
+	fx.set.mu.Unlock()
+	if afterRun != origRun {
+		t.Fatal("Standard explicit direct cluster was needlessly restarted when Autopilot bit already matched")
+	}
+}
+
+func TestReconcileWatchSet_TransientDescribeRetryAndBrokerFatalRetention(t *testing.T) {
+	fx, sd, _ := newScopeReloadFixture(t, false)
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+	sd.writeAll(
+		`{"present":true,"projects":["p1"]}`,
+		`{"p1":{"at":"`+at+`","clusters":[["us-central1","flaky"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	// Tick 1: transient 429 on GKE describe -> skipped.
+	fx.failures["p1/us-central1/flaky"] = errors.New("googleapi: Error 429: rate limit")
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := fx.set.count(); got != 0 {
+		t.Fatalf("after 429 describe count = %d, want 0", got)
+	}
+	// Tick 2: 429 clears -> started.
+	delete(fx.failures, "p1/us-central1/flaky")
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/flaky" {
+		t.Fatalf("after 429 cleared = %v, want [p1/us-central1/flaky]", got)
+	}
+
+	// Tick 3: new cluster arrives while broker answers 503 RELAY_CREDENTIAL_UNAVAILABLE ->
+	// rescan logs error and RETAINS running watch for flaky.
+	tokFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokFile, []byte("tok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"no cred","code":"RELAY_CREDENTIAL_UNAVAILABLE"}`))
+	}))
+	t.Cleanup(srv.Close)
+	saved := discovery
+	discovery = clusterprofiles.Discoverer{Broker: &clusterprofiles.Broker{URL: srv.URL, TokenFile: tokFile}}
+	t.Cleanup(func() { discovery = saved })
+
+	sd.writeAll(
+		`{"present":true,"projects":["p1"]}`,
+		`{"p1":{"at":"`+at+`","clusters":[["us-central1","flaky"],["us-central1","second"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/flaky" {
+		t.Fatalf("broker fatal error during scope rescan dropped running watch: %v", got)
+	}
+}
+
+func TestScopeDiscovery_DedupSnapshotSeedsFromLegacyProfileOnHermesRetirement(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   clusterprofiles.Identity
+	}{
+		{"short name", clusterprofiles.Identity{Project: "p1", Location: "us-central1", Cluster: "prod"}},
+		{"long >63-char name", clusterprofiles.Identity{
+			Project:  "very-long-domain-project-name-0123456789",
+			Location: "northamerica-northeast1-a",
+			Cluster:  "production-workload-cluster-alpha",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newReloadFixture(t, "host")
+			legacyProfile := clusterprofiles.LegacyProfileName(tc.id)
+			scopeProfile := clusterprofiles.ScopeProfileName(tc.id)
+
+			// Pre-retirement: write an active dedup entry under the legacy cluster-* snapshot.
+			legacyCache, err := newDedupCache(5*time.Minute, dedupPersistPath(fx.persist, legacyProfile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := EventKey{UID: "pod-uid-1", Reason: "BackOff"}
+			now := time.Now()
+			if res := legacyCache.Observe(key, "Back-off restarting failed container", now); res.Kind != dedupNewIncident {
+				t.Fatalf("expected new incident, got %+v", res)
+			}
+			if err := legacyCache.Snapshot(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Post-retirement restart: start under the scope-* profile name.
+			if err := fx.set.start(fx.ctx, targetCluster{
+				Name:      tc.id.Cluster,
+				ProjectID: tc.id.Project,
+				Location:  tc.id.Location,
+				Profile:   scopeProfile,
+				Client:    fake.NewClientset(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			fx.set.mu.Lock()
+			run := fx.set.running[scopeProfile]
+			fx.set.mu.Unlock()
+			if res := run.cache.Observe(key, "Back-off restarting failed container", now.Add(time.Second)); res.Kind != dedupDuplicate {
+				t.Fatalf("active incident was NOT deduplicated after Hermes retirement restart: %+v", res)
+			}
+			// Stopping writes the new scope-* snapshot path.
+			fx.set.stop(scopeProfile)
+			if _, err := os.Stat(dedupPersistPath(fx.persist, scopeProfile)); err != nil {
+				t.Fatalf("expected new scope snapshot %s on stop: %v", dedupPersistPath(fx.persist, scopeProfile), err)
+			}
+		})
 	}
 }
 

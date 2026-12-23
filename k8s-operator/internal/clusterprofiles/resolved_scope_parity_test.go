@@ -15,10 +15,14 @@
 package clusterprofiles
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
 	"os"
-	"strings"
 	"testing"
 	"time"
 )
@@ -60,23 +64,62 @@ func TestMemberHash_MatchesGatewaySharedVectors(t *testing.T) {
 
 func TestResolvedScopeConstants_MatchGatewaySource(t *testing.T) {
 	t.Parallel()
-	srcBytes, err := os.ReadFile(gatewayResolvedScopeSource)
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, gatewayResolvedScopeSource, nil, 0)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("parse %s: %v", gatewayResolvedScopeSource, err)
 	}
-	src := string(srcBytes)
-	for _, want := range []string{
-		"resolvedScopeVersion = 1",
-		"scopeClustersMaxBytes = 16 << 20",
-		"resolvedScopeClockSkew = time.Minute",
-		`resolvedListingTimeFormat = "2006-01-02T15:04:05Z"`,
-		"publisherInterval = 15 * time.Minute",
-		"publisherListBudget        = 300 * time.Second",
-		"publisherProjectsPerBudget = 100",
-		"defaultScopeMaxProjects = 100",
-	} {
-		if !strings.Contains(src, want) {
-			t.Errorf("%s no longer contains %q; update resolved_scope.go to stay in parity with a2a/gateway", gatewayResolvedScopeSource, want)
+	gwConsts := map[string]string{}
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if i < len(vs.Values) {
+					var buf bytes.Buffer
+					if err := printer.Fprint(&buf, fset, vs.Values[i]); err != nil {
+						t.Fatal(err)
+					}
+					gwConsts[name.Name] = buf.String()
+				}
+			}
+		}
+	}
+
+	// Verify BOTH the gateway source AST expression AND clusterprofiles' own
+	// compiled constant value so drifting on either side fails this test.
+	checks := []struct {
+		name      string
+		wantExpr  string
+		gotLocal  any
+		wantLocal any
+	}{
+		{"resolvedScopeVersion", "1", resolvedScopeVersion, 1},
+		{"scopeClustersMaxBytes", "16 << 20", scopeClustersMaxBytes, 16 << 20},
+		{"resolvedScopeClockSkew", "time.Minute", resolvedScopeClockSkew, time.Minute},
+		{"resolvedListingTimeFormat", `"2006-01-02T15:04:05Z"`, resolvedListingTimeFormat, "2006-01-02T15:04:05Z"},
+		{"publisherInterval", "15 * time.Minute", publisherInterval, 15 * time.Minute},
+		{"publisherListBudget", "300 * time.Second", publisherListBudget, 300 * time.Second},
+		{"publisherProjectsPerBudget", "100", publisherProjectsPerBudget, 100},
+		{"defaultScopeMaxProjects", "100", defaultScopeMaxProjects, 100},
+	}
+	for _, tc := range checks {
+		gwExpr, ok := gwConsts[tc.name]
+		if !ok {
+			t.Errorf("%s missing const %s", gatewayResolvedScopeSource, tc.name)
+			continue
+		}
+		if gwExpr != tc.wantExpr {
+			t.Errorf("%s const %s = %s, want %s", gatewayResolvedScopeSource, tc.name, gwExpr, tc.wantExpr)
+		}
+		if tc.gotLocal != tc.wantLocal {
+			t.Errorf("clusterprofiles const %s = %v, want %v (must match gateway)", tc.name, tc.gotLocal, tc.wantLocal)
 		}
 	}
 }

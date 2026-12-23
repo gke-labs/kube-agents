@@ -125,7 +125,7 @@ const (
 	// in a few minutes; the gate costs the queued clusters time, not events.
 	defaultInitialListConcurrency = 4
 	// defaultProfilesRescan is how often the profiles directory is read again
-	// after boot (see runProfileReload): a minute is well inside the two in
+	// after boot (see runWatchSetReload): a minute is well inside the two in
 	// which a newly onboarded cluster is expected to be watched, and far above
 	// the cost of a directory read plus a describe per new profile.
 	defaultProfilesRescan = time.Minute
@@ -279,7 +279,7 @@ func parseFlags(args []string) (*flags, error) {
 	fs.StringVar(&f.clusterLocation, "cluster-location", "", "Optional GKE location (region or zone) of the directly-watched cluster. Requires --management-project and --cluster-name.")
 	fs.DurationVar(&f.profilesRescan, "profiles-rescan", defaultProfilesRescan, "How often --profiles-dir and the scope ConfigMap files are read again after startup. A cluster added since the last read starts a watcher, one skipped on an earlier read (a GKE lookup refused with 429 or 5xx) is tried again, and one removed or excluded stops its watcher and snapshots its dedup cache. --alert-exclude-file is read again on the same interval. 0 = read once, at startup.")
 	fs.IntVar(&f.initialListConcurrency, "initial-list-concurrency", defaultInitialListConcurrency, "How many clusters may receive their initial Event state at once: the reflector's first list (every page of it, on a control plane without watch-list), or the initial events of its watch-list stream, and the relist after a 410 or a hold. Bounds the startup burst a fleet of large clusters makes on this container's memory; the rest wait their turn. 0 = no bound.")
-	fs.StringVar(&f.clusterName, "cluster-name", "", "Human-readable cluster name included in every inject payload (single-cluster mode only; with --profiles-dir the name comes from each profile's cluster_identity).")
+	fs.StringVar(&f.clusterName, "cluster-name", "", "Human-readable cluster name included in every inject payload (required in single-cluster mode and when combining --in-cluster or --kubeconfig with --profiles-dir or scope ConfigMap discovery).")
 
 	// Operational.
 	fs.StringVar(&f.logLevel, "log-level", "info", "One of: debug, info, warn, error.")
@@ -857,6 +857,11 @@ type targetCluster struct {
 	// would then not apply; that combination is not a deployed path, since the
 	// entrypoint passes --in-cluster with --profiles-dir.
 	Autopilot bool
+	// ScopeBacked records that the scope ConfigMaps positively listed this
+	// cluster at boot (or that it was discovered from scope ConfigMaps), so
+	// dual-source rescans distinguish scope-backed clusters from profile-only
+	// clusters when a profile directory is deleted.
+	ScopeBacked bool
 }
 
 // identity names this cluster in logs and in the startup line, in the form
@@ -1915,6 +1920,7 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 		}
 	}
 
+	var excludedProfilesNamed []clusterprofiles.Identity
 	if f.profilesDir != "" {
 		skipProfiles := false
 		if f.scopeEnabled() {
@@ -1930,8 +1936,11 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 			var want func(clusterprofiles.Identity) bool
 			if f.scopeEnabled() {
 				want = func(id clusterprofiles.Identity) bool {
-					if excluded, reason := scopeSnap.IsExcluded(id); excluded {
+					if ok, reason := scopeSnap.ProfileAdmissible(id); !ok {
 						log.Printf("k8s-event-watcher: skipping profile cluster %s: %s", id, reason)
+						if id.Cluster == f.clusterName {
+							excludedProfilesNamed = append(excludedProfilesNamed, id)
+						}
 						return false
 					}
 					return true
@@ -1946,9 +1955,13 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 				// the reason --in-cluster is still passed at all.
 				log.Printf("k8s-event-watcher: no Cluster Agent profiles in %s (nothing to fan out to yet)", f.profilesDir)
 			}
-			for _, tc := range discovered {
-				profilesNamed[tc.Name] = append(profilesNamed[tc.Name], tc)
-				seenIdentities[clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}.String()] = true
+			for i := range discovered {
+				id := clusterprofiles.Identity{Project: discovered[i].ProjectID, Location: discovered[i].Location, Cluster: discovered[i].Name}
+				if f.scopeEnabled() && scopeSnap.Lists(id) {
+					discovered[i].ScopeBacked = true
+				}
+				profilesNamed[discovered[i].Name] = append(profilesNamed[discovered[i].Name], discovered[i])
+				seenIdentities[id.String()] = true
 			}
 			clusters = append(clusters, discovered...)
 		}
@@ -1964,9 +1977,10 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 			if err != nil {
 				return nil, err
 			}
-			for _, tc := range discovered {
-				profilesNamed[tc.Name] = append(profilesNamed[tc.Name], tc)
-				seenIdentities[clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}.String()] = true
+			for i := range discovered {
+				discovered[i].ScopeBacked = true
+				profilesNamed[discovered[i].Name] = append(profilesNamed[discovered[i].Name], discovered[i])
+				seenIdentities[clusterprofiles.Identity{Project: discovered[i].ProjectID, Location: discovered[i].Location, Cluster: discovered[i].Name}.String()] = true
 			}
 			clusters = append(clusters, discovered...)
 		}
@@ -2000,9 +2014,19 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 			direct.Client = client
 			clusters = append(clusters, direct)
 		} else {
-			// Matched on the bare name: --in-cluster reads no cluster_identity,
-			// so there is no triple to compare.
+			// Matched on the bare name (narrowed to --management-project when
+			// a non-numeric management project ID is known, so the host watch
+			// can never take over a same-named peer in another project).
 			candidates := profilesNamed[f.clusterName]
+			if f.managementProject != "" && !isAllDigits(f.managementProject) {
+				filtered := make([]targetCluster, 0, len(candidates))
+				for _, tc := range candidates {
+					if tc.ProjectID == f.managementProject {
+						filtered = append(filtered, tc)
+					}
+				}
+				candidates = filtered
+			}
 			if len(candidates) > 1 {
 				// Ambiguous, so absorb nothing and add no direct entry. Picking one
 				// would unwatch the other cluster and stamp this one with its
@@ -2020,16 +2044,44 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 				direct := targetCluster{Name: f.clusterName, Profile: directProfile}
 				if len(candidates) == 1 {
 					covered := candidates[0]
-					clusters = removeProfile(clusters, covered.Profile)
-					// Autopilot travels with the identity: the absorbed entry's
-					// describe call already answered it, and dropping it here
-					// would leave the one cluster the watcher knows most about
-					// reading as Standard.
-					direct.ProjectID, direct.Location = covered.ProjectID, covered.Location
-					direct.Autopilot = covered.Autopilot
-					direct.Source = covered.Profile
-					log.Printf("k8s-event-watcher: %s is covered by profile %s and by the direct client; watching it once, directly, as %s (the pod's own credential cannot be denied by IAM or by master authorized networks)",
-						f.clusterName, covered.Profile, direct.identity())
+					coveredID := clusterprofiles.Identity{Project: covered.ProjectID, Location: covered.Location, Cluster: covered.Name}
+					// If an excluded cluster also shares this bare name under a
+					// different identity (for example, the host itself was
+					// excluded while a peer keeps the same name), leave direct
+					// unlabelled and keep the peer watched remotely rather than
+					// hijacking the peer's identity.
+					excludedConflict := f.scopeEnabled() && scopeSnap.HasExcludedClusterNamed(f.clusterName, coveredID)
+					if !excludedConflict {
+						filterProject := ""
+						if f.managementProject != "" && !isAllDigits(f.managementProject) {
+							filterProject = f.managementProject
+						}
+						for _, exID := range excludedProfilesNamed {
+							if exID == coveredID {
+								continue
+							}
+							if filterProject != "" && exID.Project != "" && exID.Project != filterProject {
+								continue
+							}
+							excludedConflict = true
+							break
+						}
+					}
+					if excludedConflict {
+						log.Printf("k8s-event-watcher: %q matches both %s and an excluded cluster; keeping the direct client unlabelled and watching %s through %s",
+							f.clusterName, coveredID, coveredID, covered.Profile)
+					} else {
+						clusters = removeProfile(clusters, covered.Profile)
+						// Autopilot travels with the identity: the absorbed entry's
+						// describe call already answered it, and dropping it here
+						// would leave the one cluster the watcher knows most about
+						// reading as Standard.
+						direct.ProjectID, direct.Location = covered.ProjectID, covered.Location
+						direct.Autopilot = covered.Autopilot
+						direct.Source = covered.Profile
+						log.Printf("k8s-event-watcher: %s is covered by profile %s and by the direct client; watching it once, directly, as %s (the pod's own credential cannot be denied by IAM or by master authorized networks)",
+							f.clusterName, covered.Profile, direct.identity())
+					}
 				}
 				client, err := buildKubeClient(f)
 				if err != nil {
