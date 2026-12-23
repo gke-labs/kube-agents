@@ -69,6 +69,29 @@ imagePullSecrets:
 {{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}true{{- end -}}
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentshelpersscriptpaths */}}
+{{- define "kube-agents.helpersScriptPaths" -}}
+{"listing-none-watch":"/opt/kube-agents/scripts/helpers/listing_none_watch.py","sa-role-watch":"/opt/kube-agents/scripts/helpers/sa_role_watch.py","upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentshelpersprofileships */}}
+{{- define "kube-agents.helpersProfileShips" -}}
+{{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpers .Values.profiles.helpers.enabled -}}true{{- end -}}
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentsprofilepins */}}
+{{- define "kube-agents.profilePins" -}}
+{{- $pins := dict -}}
+{{- $_ := set $pins "helpers" (dict
+  "admissionPolicy" (eq (include "kube-agents.helpersScriptPinShips" .) "true")
+  "profileShips" (eq (include "kube-agents.helpersProfileShips" .) "true")
+  "images" (include "kube-agents.helpersProfileImageRepositories" . | fromJson)
+  "scriptsOnly" true
+  "tools" "none"
+  "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)) -}}
+{{- $pins | toJson -}}
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentsthirdpartyimage */}}
 {{- define "kube-agents.thirdPartyImage" -}}
 {{- $registry := include "kube-agents.thirdPartyImageRegistry" .root -}}

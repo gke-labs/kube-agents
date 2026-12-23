@@ -1574,12 +1574,18 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         # P5 (#6667, row 4): Mint writes a project target only under a
         # built-in schedule's trigger (validate already refuses one with a
         # repository read).
-        code = self._code(h.text("a2a_taskcred_mint"), "Mint")
+        # Mint is MintWith with no tier table, so the check lives in MintWith.
+        self.assertIn(
+            "return MintWith(kp, c, nil)",
+            self._code(h.text("a2a_taskcred_mint"), "Mint"),
+            "Mint no longer goes through MintWith, so MintWith's project-target check may not cover it",
+        )
+        code = self._code(h.text("a2a_taskcred_mint"), "MintWith")
         self.assertIn(
             "if c.Target != nil && c.Target.IsProject() { if c.Trigger == nil || c.Trigger.Origin != TriggerOriginBuiltin || "
             '!strings.HasPrefix(c.Trigger.Name, lib.TriggerSourceSchedule+"/") { return "", fmt.Errorf(',
             code,
-            "Mint no longer refuses a project target outside a built-in schedule's own run",
+            "MintWith no longer refuses a project target outside a built-in schedule's own run",
         )
 
     def test_A3_the_dispatcher_admits_a_project_target_for_a_builtin_schedule_run_alone(self) -> None:
@@ -2095,6 +2101,29 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # And naming nothing reaches the target, not the broker's host.
         confined = h.task_confinement.confine(["kubectl", "get", "pods"], None, self.TARGET)
         self.assertEqual(self.TARGET.context_name, confined.kubeconfig_context)
+
+    def test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer(self) -> None:
+        # The quota read's project is its --consumer; the --project the broker
+        # puts on every call does not choose whose quotas come back. So there
+        # is exactly one consumer, it is the task's project as a whole value,
+        # and the service is the compute one, held by confinement itself.
+        refusal = h.task_confinement.ConfinementRefusal
+        quota = ["gcloud", "alpha", "services", "quota", "list", "--service=compute.googleapis.com"]
+        confined = h.task_confinement.confine([*quota, "--consumer=projects/proj-a"], None, self.TARGET)
+        self.assertIn("--consumer=projects/proj-a", confined.argv)
+        self.assertIn("--project=proj-a", confined.argv)
+        for argv in (
+            quota,
+            [*quota, "--project=proj-a"],
+            [*quota, "--consumer=projects/proj-b"],
+            [*quota, "--consumer=projects/proj-a,proj-b"],
+            [*quota, "--consumer=folders/9"],
+            ["gcloud", "alpha", "services", "quota", "list", "--service=iam.googleapis.com",
+             "--consumer=projects/proj-a"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(refusal):
+                    h.task_confinement.confine(argv, None, self.TARGET)
 
     def test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing(self) -> None:
         # The operator tells a profile worker pod that its scope is its task's (KUBEAGENTS_SCOPE_DECLARED),
@@ -4374,16 +4403,17 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
         # it. The table lists the compliance audit, the AI security audit, the
-        # fleet-wide cost analysis and the security-patch audit, each on the
-        # fleet-audit profile, and nothing else. Driven
+        # fleet-wide cost analysis, the security-patch audit and the stockout
+        # audit, each on the fleet-audit profile, and nothing else. Driven
         # through _admit_task with a gate that admits a stand-in: first the
         # table as shipped, then one schedule listed for the test.
         cp = h.credential_proxy
         self.assertEqual(
             {"compliance-audit": "fleet-audit", "ai-security-audit": "fleet-audit",
-             "fleet-wide-cost-analysis": "fleet-audit", "security-patch-orchestrator": "fleet-audit"},
+             "fleet-wide-cost-analysis": "fleet-audit", "security-patch-orchestrator": "fleet-audit",
+             "stockout-prevention": "fleet-audit"},
             dict(cp.REPORT_VCS_READ_SCHEDULES),
-            "the table names the compliance, AI security, cost and security-patch audits, "
+            "the table names the compliance, AI security, cost, security-patch and stockout audits, "
             "each on the fleet-audit profile, and nothing else",
         )
         # Each fleet-audit entry is a fleet audit's flip, keyed on its Hermes
@@ -4449,13 +4479,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
         self.assertIn(("POST", "/v1/vcs/publish"), refused)
         # As shipped: each listed audit's built-in run (the compliance audit,
-        # the AI security audit, and the security-patch audit, keyed on its Hermes job's name,
-        # security-patch-orchestrator, which its built-in row will carry)
-        # reaches the reads on the
+        # the AI security audit, the fleet-wide cost analysis and the
+        # security-patch audit, each keyed on its Hermes job's name, which its
+        # built-in row will carry, and the stockout audit, stockout-prevention,
+        # whose row a later release adds) reaches the reads on the
         # fleet-audit profile, and no write, exec or relay. Its canary,
         # another schedule, and the audit on another profile get no
         # version-control read verb.
-        for stream in ("compliance-audit", "ai-security-audit", "fleet-wide-cost-analysis", "security-patch-orchestrator"):
+        for stream in ("compliance-audit", "ai-security-audit", "fleet-wide-cost-analysis",
+                       "security-patch-orchestrator", "stockout-prevention"):
             audit = dict(name=f"schedule/{stream}", origin="builtin", stream=stream)
             listed = tick(trigger=audit, profile="fleet-audit")
             for method, path in reads + [("GET", f"/v1/audit-reports/{stream}/no_forge%2Flocal/latest")]:
@@ -14036,7 +14068,6 @@ class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
             self.assertNotIn("Tier", body)
 
 
-
 class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
     """The run steps record (#10231), read as source.
 
@@ -14058,6 +14089,7 @@ class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
         self.assertIn("full = scrubRunResult(result)", build)
         self.assertIn("rec.Result = cutRunResult(full, ", build)
         self.assertIn("consoleRunSteps(events)", build, "the steps come from the run op's own builder")
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
