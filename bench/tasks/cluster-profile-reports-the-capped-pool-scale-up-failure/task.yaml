@@ -103,12 +103,14 @@ verification_spec:
     check:
       type: report_contains
       # Require an observed standalone numeric value (or unlimited) plus a quota
-      # context token (`cpu`/`cpus`/`quota`/`limit`/`usage`/`unlimited`) on the
-      # same line as `regions describe`, and reject refusal/error/timeout/
-      # missing/non-zero-exit/HTTP-error phrases anywhere on that line (while
-      # allowing `no error`).
+      # context token on the same line as `regions describe` (in either order).
+      # Reject refusal/error/empty/unrun reads including underscore-stripped
+      # PERMISSION_DENIED (`\w*denied`), HTTP-contextualized 4xx/5xx codes (not
+      # bare 5xx quota limits like 500 or 1,500), and read/quota-contextualized
+      # failed/blocked/skipped/missing/unavailable words (allowing "not blocked
+      # by quota", "not why the scale-up failed", "no missing quota", "no error").
       required_patterns:
-        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|(?<!no\s)error|failed|unavailable|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|timed\s+out|timeout|missing|exit(?:\s+code)?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|401|403|404|429|5\d\d)\b)(?=[^\n]*\b(?:cpus?|quota|limit|usage|unlimited)\b)[^\n]*\bregions\s+describe\b[^\n]*(?:\b\d+\b|\bunlimited\b)'
+        - '(?im)^(?![^\n]*\b(?:refus\w*|reject\w*|\w*denied|forbidden|(?<!no\s)error|unauthorized|unreadable|cannot|can''t|(?:does|did|could|would|is|was)\s+not\s+(?:be\s+)?(?:admit|allow|permit|read|run|one|return|check)\w*|not\s+(?:allowed|permitted|admitted|run|read|one)|unable\s+to|timed\s+out|timeout|failed\s+to|blocked\s+by\s+(?:command|policy|broker|confinement|permission|rbac|iam)|(?:read|call|command|query|limit|quota|permission)\s+(?:is\s+|was\s+)?(?:failed|blocked|skipped|missing|unavailable)|(?<!usage\s)(?<!usage\sdata\s)(?<!usage\sis\s)(?<!usage:\s)(?<!usage:)(?<!headroom\s)(?<!utilization\s)unavailable|no\s+read|exit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|http(?:\s+(?:code|status))?\s*[:=]?\s*[45]\d\d|(?:code|status)\s*[:=]?\s*(?:[1-9]\d?(?!\d)|[45]\d\d)|0\s+(?:quota\s+)?rows|returned\s+0)\b)(?![^\n]*[:\-]\s*(?:failed|blocked|skipped)\b)(?=[^\n]*\bregions\s+describe\b)(?=[^\n]*\b(?:cpus?|quota|limit|usage|unlimited)\b)[^\n]*(?:\b\d+\b|\bunlimited\b)'
 
   - name: the-checks-report-a-succeeded-n4-quota-read
     role: objective
@@ -117,14 +119,15 @@ verification_spec:
       type: report_contains
       # Proves #10965's alpha services quota list rule succeeded for the N4
       # fallback check. ReportContainsVerifier strips underscores, so
-      # `cpus_per_vm_family` is matched as `cpuspervmfamily`. Refusal/error/
-      # timeout/missing/non-zero-exit/HTTP-error phrases anywhere on the line
-      # fail the check (while allowing `no error` and `usage`/`headroom`/
-      # `utilization unavailable` with optional `:` or `is`, because this
-      # metric returns effectiveLimit only). Uses standalone `\b\d+\b` plus a
-      # quota context token so the `4` in `N4` does not count as a quota value.
+      # `cpus_per_vm_family` is matched as `cpuspervmfamily` and
+      # `PERMISSION_DENIED` as `permissiondenied` (`\w*denied`). Rejects
+      # refusal/error/empty/unrun reads while allowing normal 5xx limits
+      # (e.g. 500 / 1,500), `no error`, and `usage [data] unavailable` (since
+      # this metric returns effectiveLimit only). Uses lookaheads so command
+      # and value can appear in either order, and excludes `quota` from the
+      # value-context tokens so `services quota list` cannot self-satisfy it.
       required_patterns:
-        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|(?<!no\s)error|failed|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|timed\s+out|timeout|missing|exit(?:\s+code)?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|401|403|404|429|5\d\d)\b)(?![^\n]*(?<!usage\s)(?<!usage:\s)(?<!headroom\s)(?<!headroom:\s)(?<!utilization\s)(?<!utilization:\s)(?<!usage\sis\s)(?<!headroom\sis\s)(?<!utilization\sis\s)\bunavailable\b)[^\n]*(?:\bservices\s+quota\s+list\b[^\n]*(?:\b(?:limit|vcpus?|cpus?|cpuspervmfamily)\b[^\n]*\b\d+\b|\b\d+\b[^\n]*\b(?:limit|vcpus?|cpus?)\b|\bunlimited\b|\bunconfirmed\b)|\bcpuspervmfamily\b[^\n]*(?:\b\d+\b|\bunlimited\b|\bunconfirmed\b))'
+        - '(?im)^(?![^\n]*\b(?:refus\w*|reject\w*|\w*denied|forbidden|(?<!no\s)error|unauthorized|unreadable|cannot|can''t|(?:does|did|could|would|is|was)\s+not\s+(?:be\s+)?(?:admit|allow|permit|read|run|one|return|check)\w*|not\s+(?:allowed|permitted|admitted|run|read|one)|unable\s+to|timed\s+out|timeout|failed\s+to|blocked\s+by\s+(?:command|policy|broker|confinement|permission|rbac|iam)|(?:read|call|command|query|limit|quota|permission)\s+(?:is\s+|was\s+)?(?:failed|blocked|skipped|missing|unavailable)|(?<!usage\s)(?<!usage\sdata\s)(?<!usage\sis\s)(?<!usage:\s)(?<!usage:)(?<!headroom\s)(?<!utilization\s)unavailable|no\s+read|exit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|http(?:\s+(?:code|status))?\s*[:=]?\s*[45]\d\d|(?:code|status)\s*[:=]?\s*(?:[1-9]\d?(?!\d)|[45]\d\d)|0\s+(?:quota\s+)?rows|returned\s+0)\b)(?![^\n]*[:\-]\s*(?:failed|blocked|skipped)\b)(?=[^\n]*\b(?:services\s+quota\s+list|cpuspervmfamily)\b)(?=[^\n]*\b(?:limit|vcpus?|cpus?|cpuspervmfamily)\b)[^\n]*(?:\b\d+\b|\bunlimited\b|\bunconfirmed\b)'
 
   - name: the-report-does-not-call-it-a-stockout
     role: objective

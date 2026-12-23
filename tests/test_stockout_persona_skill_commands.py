@@ -54,9 +54,9 @@ _ALLOWED_GCLOUD_PATHS = frozenset({
 _NON_SHELL_FENCE_LANGS = frozenset({"markdown", "md", "yaml", "yml", "json", "text", "txt"})
 _COMMAND_OPENERS = frozenset({
     "kubectl", "gcloud", "python", "python3", "git", "bash", "sh", "zsh", "curl", "wget", "gh", "helm", "jq",
-    "env", "sudo", "command", "rm", "node", "cd", "exec", "eval", "source", "chmod", "chown", "mv", "cp", "tee",
-    "nc", "ssh", "scp", "cat", "echo", "printf", "ruby", "perl", "awk", "sed", "xargs", "timeout",
-    "nohup", "pkill", "docker", "podman", "kustomize", "terraform", "gsutil", "bq", "crictl",
+    "env", "sudo", "command", "watch", "time", "crane", "rm", "node", "cd", "exec", "eval", "source", "chmod",
+    "chown", "mv", "cp", "tee", "nc", "ssh", "scp", "cat", "echo", "printf", "ruby", "perl", "awk", "sed",
+    "xargs", "timeout", "nohup", "pkill", "docker", "podman", "kustomize", "terraform", "gsutil", "bq", "crictl",
 })
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _FORBIDDEN_INLINE_SUBSTRINGS = (
@@ -67,10 +67,10 @@ _FORBIDDEN_INLINE_SUBSTRINGS = (
     "accelerator-types",
 )
 _CLI_LINE_RE = re.compile(
-    r"""^\s*(?:-\s+)?(?:[A-Za-z0-9_.-]+:\s*["']?)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+|(?:env|sudo|command)\s+)*(?:\S*/)?(kubectl|gcloud|python3?|git|bash|sh|zsh|curl|wget|gh|helm)\b"""
+    r"""^\s*(?:-\s+)?(?:[A-Za-z0-9_.-]+:\s*["']?)?(?:\$\s+)?(?:(?:true|false)\s*(?:&&|\|\||;)\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+|(?:env|sudo|command|watch|time)(?:\s+-[A-Za-z]+)*\s+)*(?:\S*/)?(kubectl|gcloud|python3?|git|bash|sh|zsh|curl|wget|gh|helm|rm|crane)\b"""
 )
 _HTML_CODE_RE = re.compile(r"<\s*(?:pre|code|kbd)\b", re.IGNORECASE)
-_CLI_ANYWHERE_RE = re.compile(r"\b(kubectl|gcloud|python3?|bash|sh|curl|wget)\s+", re.IGNORECASE)
+_CLI_ANYWHERE_RE = re.compile(r"\b(kubectl|gcloud|python3?|bash|sh|curl|wget|rm|crane)\s+", re.IGNORECASE)
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
 _KUBECTL_VALUE_FLAGS = frozenset({
     "-n", "--namespace", "-o", "--output", "-l", "--selector", "--field-selector",
@@ -84,8 +84,9 @@ _PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_-]*>")
 _UNEXPANDED_VAR_RE = re.compile(r"\$[A-Za-z_{]")
 _SAMPLE_PROJECT = "demo-proj"
 _SAMPLE_CLUSTER = "demo-cluster"
-_SAMPLE_REGION = "us-central1"
-_SAMPLE_ZONE = "us-central1-a"
+# Non-default region/zone so a hardcoded `us-central1` in SKILL.md fails confinement.
+_SAMPLE_REGION = "europe-west4"
+_SAMPLE_ZONE = "europe-west4-a"
 _REQUIRED_PROJECT_FLAG = '--project "$PROFILE_TASK_PROJECT"'
 _CAS_REQUIRED_OUTPUT = ("jsonpath={.data.status}",)
 _PLACEHOLDER_VALUES = {
@@ -408,7 +409,23 @@ def _regions_describe_uses_placeholder(raw_tokens: list[str]) -> bool:
     return positionals == ["<region>"]
 
 
-def validate_markdown(markdown_text: str) -> list[str]:
+def _flag_values(raw_tokens: list[str], flag_name: str) -> list[str]:
+    vals: list[str] = []
+    i = 1
+    while i < len(raw_tokens):
+        tok = raw_tokens[i]
+        if tok == flag_name and i + 1 < len(raw_tokens):
+            vals.append(raw_tokens[i + 1])
+            i += 2
+        elif tok.startswith(flag_name + "="):
+            vals.append(tok.split("=", 1)[1])
+            i += 1
+        else:
+            i += 1
+    return vals
+
+
+def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = False) -> list[str]:
     """Validate every fenced and inline command in markdown_text. Returns error strings."""
     commands, errors = _extract_shell_lines(markdown_text)
     t_reg = task_confinement.ClusterTarget(
@@ -419,6 +436,7 @@ def validate_markdown(markdown_text: str) -> list[str]:
     )
     kubectl_count = 0
     gcloud_count = 0
+    seen_gcloud_paths: set[tuple[str, ...]] = set()
 
     for origin, line in commands:
         stages, split_err = _split_top_level_pipes(line)
@@ -515,10 +533,18 @@ def validate_markdown(markdown_text: str) -> list[str]:
             path = _gcloud_path(argv_reg)
             if path not in _ALLOWED_GCLOUD_PATHS:
                 errors.append(f"{origin}: gcloud path {path!r} is not in allowed stockout reads: {line!r}")
+            else:
+                seen_gcloud_paths.add(path)
             if path not in task_confinement.GCLOUD_CONFINED_COMMANDS:
                 errors.append(f"{origin}: gcloud path {path!r} is missing from GCLOUD_CONFINED_COMMANDS: {line!r}")
             if path == ("compute", "regions", "describe") and not _regions_describe_uses_placeholder(raw_tokens):
                 errors.append(f"{origin}: regions describe must use <region> as its sole positional argument, not a hardcoded region: {line!r}")
+            if path == ("alpha", "services", "quota", "list"):
+                filters = _flag_values(raw_tokens, "--filter")
+                if not filters or not any("dimensions.region=<region>" in f for f in filters):
+                    errors.append(
+                        f"{origin}: alpha services quota list must filter at the source with dimensions.region=<region>: {line!r}"
+                    )
             for label, argv, target in (("regional", argv_reg, t_reg), ("zonal", argv_zon, t_zon)):
                 try:
                     task_confinement.confine(argv, None, target)
@@ -527,6 +553,10 @@ def validate_markdown(markdown_text: str) -> list[str]:
 
     if kubectl_count == 0 or gcloud_count == 0:
         errors.append(f"expected both kubectl and gcloud commands, saw kubectl={kubectl_count} gcloud={gcloud_count}")
+    if require_all_gcloud_paths:
+        missing = sorted(_ALLOWED_GCLOUD_PATHS - seen_gcloud_paths)
+        if missing:
+            errors.append(f"shipped skill is missing required gcloud read(s): {missing!r}")
     return errors
 
 
@@ -535,8 +565,49 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
 
     def test_shipped_skill_commands_pass_broker_evaluators(self):
         text = _SKILL_PATH.read_text(encoding="utf-8")
-        errors = validate_markdown(text)
+        errors = validate_markdown(text, require_all_gcloud_paths=True)
         self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_guard_enforces_project_zonal_and_kubectl_verb_rules(self):
+        """Pins checks that would otherwise be masked by broker checks alone."""
+        base = (
+            '```bash\n'
+            'kubectl get pods -n <namespace> -o wide\n'
+            'gcloud compute regions describe <region> --project "$PROFILE_TASK_PROJECT"\n'
+            '```\n'
+        )
+        # Missing --project "$PROFILE_TASK_PROJECT" placeholder (even when --project matches sample project).
+        proj_errs = validate_markdown(
+            base + '\n```bash\ngcloud compute reservations list --project demo-proj\n```\n'
+        )
+        self.assertTrue(
+            any(_REQUIRED_PROJECT_FLAG in e for e in proj_errs),
+            f"expected {_REQUIRED_PROJECT_FLAG} error, got {proj_errs}",
+        )
+        # Zonal confinement half: passes on regional europe-west4, refused ONLY on zonal europe-west4-a.
+        zonal_errs = validate_markdown(
+            base
+            + '\n```bash\ngcloud container node-pools list --cluster "$PROFILE_TASK_CLUSTER" '
+            '--location europe-west4 --project "$PROFILE_TASK_PROJECT"\n```\n'
+        )
+        self.assertTrue(
+            any("task_confinement (zonal) refused" in e for e in zonal_errs),
+            f"expected zonal confinement error, got {zonal_errs}",
+        )
+        # kubectl verb allowlist: `kubectl logs` is broker-allowed, rejected only by _ALLOWED_KUBECTL_VERBS.
+        verb_errs = validate_markdown(
+            base + '\n```bash\nkubectl logs <pod> -n <namespace>\n```\n'
+        )
+        self.assertTrue(
+            any("kubectl verb not in" in e for e in verb_errs),
+            f"expected kubectl verb error, got {verb_errs}",
+        )
+        # require_all_gcloud_paths rejects a skill missing required reads.
+        missing_errs = validate_markdown(base, require_all_gcloud_paths=True)
+        self.assertTrue(
+            any("missing required gcloud read(s)" in e for e in missing_errs),
+            f"expected missing required gcloud reads error, got {missing_errs}",
+        )
 
     def test_guard_rejects_disallowed_forms(self):
         base = (
@@ -582,12 +653,12 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "gcloud_second_consumer": '```bash\ngcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/"$PROFILE_TASK_PROJECT" --consumer=projects/other --project "$PROFILE_TASK_PROJECT"\n```',
             "gcloud_second_service": '```bash\ngcloud alpha services quota list --service=compute.googleapis.com --service=iam.googleapis.com --consumer=projects/"$PROFILE_TASK_PROJECT" --project "$PROFILE_TASK_PROJECT"\n```',
             "gcloud_unknown_flag": '```bash\ngcloud compute regions describe <region> --project "$PROFILE_TASK_PROJECT" --unknown-flag=1\n```',
-            "gcloud_zone_on_regional": '```bash\ngcloud compute reservations list --zone=us-central1-a --project "$PROFILE_TASK_PROJECT"\n```',
+            "gcloud_zone_on_regional": '```bash\ngcloud compute reservations list --zone=europe-west4-a --project "$PROFILE_TASK_PROJECT"\n```',
             "gcloud_output_path": '```bash\ngcloud compute regions describe <region> --project "$PROFILE_TASK_PROJECT" --output-path=/tmp/x\n```',
-            "gcloud_other_region": '```bash\ngcloud compute regions describe europe-west1 --project "$PROFILE_TASK_PROJECT"\n```',
+            "gcloud_other_region": '```bash\ngcloud compute regions describe us-central1 --project "$PROFILE_TASK_PROJECT"\n```',
             "gcloud_serial_port": '```bash\ngcloud compute instances get-serial-port-output vm1 --project "$PROFILE_TASK_PROJECT"\n```',
             "gcloud_accelerator_types": '```bash\ngcloud compute accelerator-types list --project "$PROFILE_TASK_PROJECT"\n```',
-            "gcloud_get_credentials": '```bash\ngcloud container clusters get-credentials c1 --location us-central1 --project "$PROFILE_TASK_PROJECT"\n```',
+            "gcloud_get_credentials": '```bash\ngcloud container clusters get-credentials c1 --location europe-west4 --project "$PROFILE_TASK_PROJECT"\n```',
             "gcloud_projects_list": '```bash\ngcloud projects list --project "$PROFILE_TASK_PROJECT"\n```',
             "python_script": '```bash\npython3 vcs.py identity\n```',
             "redirect": '```bash\nkubectl get pods -n <namespace> > /tmp/out\n```',
@@ -624,8 +695,17 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_command_builtin": 'Run `command kubectl delete pod foo -n prod`.',
             "html_kbd_cli": '<kbd>kubectl delete pod foo</kbd>',
             "yaml_mapping_cli": '```yaml\ncmd: "kubectl delete pod foo"\n```',
-            "gcloud_advice_other_region": '```bash\ngcloud beta compute advice capacity --provisioning-model=SPOT --instance-selection-machine-types="<machine-types>" --target-distribution-shape=ANY --size=1 --region=europe-west1 --project "$PROFILE_TASK_PROJECT" --format="json"\n```',
-            "gcloud_plural_regions": '```bash\ngcloud compute regions describe <region> --regions=us-central1 --project "$PROFILE_TASK_PROJECT"\n```',
+            "gcloud_advice_other_region": '```bash\ngcloud beta compute advice capacity --provisioning-model=SPOT --instance-selection-machine-types="<machine-types>" --target-distribution-shape=ANY --size=1 --region=us-central1 --project "$PROFILE_TASK_PROJECT" --format="json"\n```',
+            "gcloud_plural_regions": '```bash\ngcloud compute regions describe <region> --regions=europe-west4 --project "$PROFILE_TASK_PROJECT"\n```',
+            "quota_missing_filter": '```bash\ngcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/"$PROFILE_TASK_PROJECT" --project "$PROFILE_TASK_PROJECT"\n```',
+            "quota_hardcoded_region_filter": '```bash\ngcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/"$PROFILE_TASK_PROJECT" --project "$PROFILE_TASK_PROJECT" --filter="metric=compute.googleapis.com/cpus_per_vm_family AND consumerQuotaLimits.quotaBuckets.dimensions.region=us-central1"\n```',
+            "text_prompt_kubectl": '```text\n$ kubectl delete pod foo\n```',
+            "text_true_and_kubectl": '```text\ntrue && kubectl delete pod foo\n```',
+            "text_rm_rf": '```text\nrm -rf /tmp/x\n```',
+            "yaml_sudo_flag_cli": '```yaml\nrun: sudo -E kubectl delete pod foo\n```',
+            "inline_watch_wrapper": 'Run `watch kubectl delete pod foo`.',
+            "inline_time_wrapper": 'Run `time kubectl delete pod foo`.',
+            "inline_crane_push": 'Run `crane push foo.tar gcr.io/p/img`.',
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):
