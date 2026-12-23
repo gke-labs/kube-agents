@@ -1213,8 +1213,11 @@ set whenever any is left out, so a reader reports them rather than dropping them
 capped at 256 KiB, which fits a full window of the longest cluster targets the wire admits
 (231 bytes each), so the window keeps a constant width as it moves from run to run. The
 `delegateTargets` part's `leftOut` counts the clusters a run won't reach (`{"count", "clusters"?}`,
-at most 32 named). A reader that predates either skips the part and ignores the field, and its run
-sweeps the page in one round.
+at most 32 named), and is always present when the sweep's count is unknown, its count then a lower
+bound that may be 0. A reader that predates either skips the part and ignores the field, and its run
+sweeps the page in one round. A worker older than the sweep part sees only the page, so its script
+sweeps at most the page and `leftOut` (counted against the window) understates what it leaves out;
+that is harmless while its rounds times the width cover the page.
 
 **Scope cluster set.** Beside the `scopeClusters` page, and only where the page goes (the same
 parents, from the same build), the gateway attaches
