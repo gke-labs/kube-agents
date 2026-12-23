@@ -2247,6 +2247,13 @@ other tier. The rendered field needs the
 current AgentProfile CRD: `helm upgrade` does not apply `crds/`, so the chart
 refuses to render it over an older CRD.
 
+`AgentProfile/triage` has no key under `profiles`. It renders while
+`platformAgent.harness.tuning.triage.watcherSubmit` is `true`, the value that
+also gives the event watcher and the drift detector their own bus principal.
+It runs the cluster profile's persona and images from `profiles.cluster`, lists
+the `unattended` tier alone, and takes runs only from those two watchers'
+triggers.
+
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
 `AgentProfile` named by its `name`. It takes `name`, `description` and
@@ -2271,7 +2278,7 @@ as `{repository, tag}`, and follows the mirror and the chart's tag.
 Nothing compares the profile's list with the persona's, so keep them the same.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `triage`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied
