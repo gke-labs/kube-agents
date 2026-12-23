@@ -109,7 +109,7 @@ func shim(args []string, getenv func(string) string, stderr *os.File) {
 			env = append(env, kv)
 		}
 	}
-	err := syscall.Exec(real, append([]string{real}, args[1:]...), env)
+	err := syscall.Exec(real, append([]string{real}, args[1:]...), env) // #nosec G204 G702 -- test-only shim: real is the envtest server path the parent test process resolved and passed to its own child, checked to be an executable file above; args are envtest's own flags, exec'd without a shell
 	fmt.Fprintf(stderr, "envtestguard: exec %q: %v\n", real, err)
 	os.Exit(shimFailed)
 }
