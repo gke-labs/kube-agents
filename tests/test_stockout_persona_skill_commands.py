@@ -53,14 +53,21 @@ _ALLOWED_GCLOUD_PATHS = frozenset({
     ("beta", "compute", "advice", "capacity-history"),
 })
 _NON_SHELL_FENCE_LANGS = frozenset({"markdown", "md", "yaml", "yml", "json", "text", "txt"})
-_COMMAND_OPENERS = frozenset({
-    "kubectl", "gcloud", "python", "python3", "git", "bash", "sh", "zsh", "curl", "wget", "gh", "helm", "jq",
-    "env", "sudo", "command", "watch", "time", "nice", "strace", "busybox", "crane", "rm", "node", "cd",
-    "exec", "eval", "source", "chmod", "chown", "mv", "cp", "tee", "nc", "ssh", "scp", "cat", "echo", "printf",
-    "ruby", "perl", "awk", "sed", "xargs", "timeout", "nohup", "pkill", "docker", "podman", "kustomize",
-    "terraform", "gsutil", "bq", "crictl",
+_WRAPPER_COMMANDS = frozenset({
+    "env", "sudo", "command", "watch", "time", "nice", "strace", "busybox", "timeout", "nohup", "xargs",
+})
+_CLI_BINARIES = frozenset({
+    "kubectl", "gcloud", "python", "python3", "git", "gh", "helm", "bash", "sh", "zsh", "curl", "wget",
+    "rm", "crane", "docker", "podman", "kustomize", "terraform", "gsutil", "bq", "crictl",
+})
+_COMMAND_OPENERS = _CLI_BINARIES | _WRAPPER_COMMANDS | frozenset({
+    "jq", "node", "cd", "exec", "eval", "source", "chmod", "chown", "mv", "cp", "tee", "nc",
+    "ssh", "scp", "cat", "echo", "printf", "ruby", "perl", "awk", "sed", "pkill",
 })
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_YAML_PREFIX_RE = re.compile(r"^\s*(?:-\s+)?(?:[A-Za-z0-9_.-]+:\s+)?")
+_SHELL_SEPARATORS = frozenset({";", "&", "&&", "|", "||", "(", ")"})
+_LEADING_SHELL_TOKENS = frozenset({"$", "!", "("})
 _FORBIDDEN_INLINE_SUBSTRINGS = (
     "vcs.py",
     "submit_suggestion",
@@ -68,19 +75,12 @@ _FORBIDDEN_INLINE_SUBSTRINGS = (
     "get-credentials",
     "accelerator-types",
 )
-_CLI_LINE_RE = re.compile(
-    r"""^\s*(?:-\s+)?(?:[A-Za-z0-9_.-]+:\s*(?:\[\s*)?["']?)?(?:\$\s+)?(?:(?:true|false)\s*(?:&&|\|\||;)\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+|(?:env|sudo|command|watch|time|nice|strace|busybox)(?:\s+-[A-Za-z]+)*\s+)*(?:\S*/)?(kubectl|gcloud|python3?|git|bash|sh|zsh|curl|wget|gh|helm|rm|crane)\b"""
-)
 _HTML_CODE_RE = re.compile(r"<\s*(?:pre|code|kbd)\b", re.IGNORECASE)
-_CLI_ANYWHERE_RE = re.compile(r"\b(kubectl|gcloud|python3?|bash|sh|curl|wget|rm|crane)\s+", re.IGNORECASE)
+_CLI_ANYWHERE_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(_CLI_BINARIES | frozenset({"sudo", "env", "busybox"}))) + r")\s+",
+    re.IGNORECASE,
+)
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
-_KUBECTL_VALUE_FLAGS = frozenset({
-    "-n", "--namespace", "-o", "--output", "-l", "--selector", "--field-selector",
-    "--sort-by", "--chunk-size", "--context", "--as", "--as-group", "--as-uid",
-    "--kubeconfig", "--server", "--token", "--certificate-authority",
-    "--client-certificate", "--client-key", "--request-timeout", "--subresource",
-    "--template", "--raw", "-f", "--filename",
-})
 _GCLOUD_WORD_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 _PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_-]*>")
 _UNEXPANDED_VAR_RE = re.compile(r"\$[A-Za-z_{]")
@@ -117,18 +117,79 @@ _PROSE_FRAGMENTS_ALLOWLIST = frozenset({
 })
 
 
+def _tokenize_shell_segments(text: str) -> list[list[str]]:
+    """Split shell text into top-level command segments using shlex (handles quotes, `&`, `&&`, `||`, `;`, `|`, `()`)."""
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        tokens = []
+        for raw_seg in re.split(r"&&|\|\||[;&|()]", text):
+            tokens.extend(raw_seg.strip().split())
+            tokens.append(";")
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEPARATORS:
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def _segment_opens_with_binary(seg: list[str], binaries: frozenset[str], *, unwrap_wrappers: bool) -> bool:
+    """Return True if a tokenized shell segment opens with a binary in `binaries` (after `$`/`!`/env/wrappers)."""
+    i = 0
+    while i < len(seg):
+        tok = seg[i]
+        if tok in _LEADING_SHELL_TOKENS or _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        break
+    if i >= len(seg):
+        return False
+    first = seg[i].lstrip("(!$").strip("\"'")
+    base = pathlib.PurePosixPath(first).name if first else ""
+    if base in binaries:
+        return True
+    if unwrap_wrappers and base in _WRAPPER_COMMANDS:
+        # Walk past wrapper flags/flag-values (e.g. `sudo -u root kubectl ...`, `env FOO=1 kubectl ...`)
+        # and flag any wrapped binary in `binaries`.
+        for tok in seg[i + 1 :]:
+            cleaned = tok.lstrip("(!$").strip("\"'")
+            if pathlib.PurePosixPath(cleaned).name in binaries:
+                return True
+    return False
+
+
 def _inline_looks_like_command(span: str) -> bool:
     """Return True if any command segment in span opens with a known CLI binary."""
-    for seg in re.split(r";|&&|\|\||\|", span):
-        words = seg.strip().split()
-        i = 0
-        while i < len(words) and _ENV_ASSIGN_RE.match(words[i]):
-            i += 1
-        if i >= len(words):
-            continue
-        first = words[i].strip("\"'")
-        base = pathlib.PurePosixPath(first).name if first else ""
-        if base in _COMMAND_OPENERS:
+    for seg in _tokenize_shell_segments(span):
+        if _segment_opens_with_binary(seg, _COMMAND_OPENERS, unwrap_wrappers=True):
+            return True
+    return False
+
+
+def _non_shell_fence_line_has_cli(raw: str) -> bool:
+    """Return True if a line inside a yaml/text/markdown fence contains a CLI command."""
+    stripped = raw.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    candidate = _YAML_PREFIX_RE.sub("", stripped, count=1).strip()
+    if not candidate:
+        return False
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = " ".join(part.strip().strip("\"'") for part in candidate[1:-1].split(",") if part.strip())
+    elif len(candidate) >= 2 and candidate[0] == candidate[-1] and candidate[0] in ("'", '"'):
+        candidate = candidate[1:-1].strip()
+    for seg in _tokenize_shell_segments(candidate):
+        if _segment_opens_with_binary(seg, _CLI_BINARIES, unwrap_wrappers=True):
             return True
     return False
 
@@ -155,7 +216,7 @@ def _extract_shell_lines(markdown_text: str) -> tuple[list[tuple[str, str]], lis
             lang = info.split()[0] if info else ""
             if lang in _NON_SHELL_FENCE_LANGS:
                 for offset, raw in enumerate(tok.content.splitlines(), start=1):
-                    if _CLI_LINE_RE.match(raw):
+                    if _non_shell_fence_line_has_cli(raw):
                         errors.append(
                             f"fence({lang}) line {line_no + offset}: CLI command inside non-shell fence: {raw.strip()!r}"
                         )
@@ -255,6 +316,13 @@ def _split_top_level_pipes(line: str) -> tuple[list[str], str | None]:
             i += 1
             continue
         # Outside quotes.
+        if ch == "\\":
+            if not nxt:
+                return [], "trailing backslash outside quotes is forbidden"
+            buf.append(ch)
+            buf.append(nxt)
+            i += 2
+            continue
         if ch == "'":
             in_single = True
             buf.append(ch)
@@ -299,6 +367,48 @@ def _split_top_level_pipes(line: str) -> tuple[list[str], str | None]:
     return segments, None
 
 
+def _strip_single_quoted_outside_double(text: str) -> str:
+    """Remove POSIX single-quoted spans only when outside double quotes."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and nxt:
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and nxt:
+            out.append(ch)
+            out.append(nxt)
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _substitute(stage: str, location: str) -> tuple[str, str | None]:
     out = (
         stage.replace('"$PROFILE_TASK_PROJECT"', _SAMPLE_PROJECT)
@@ -310,8 +420,8 @@ def _substitute(stage: str, location: str) -> tuple[str, str | None]:
     leftover = _PLACEHOLDER_RE.search(out)
     if leftover:
         return "", f"unknown placeholder {leftover.group(0)}"
-    # Ignore jsonpath / jq '$' inside single quotes by checking outside single quotes.
-    unquoted = re.sub(r"'[^']*'", "", out)
+    # Ignore jsonpath / jq '$' inside POSIX single quotes outside double quotes.
+    unquoted = _strip_single_quoted_outside_double(out)
     var = _UNEXPANDED_VAR_RE.search(unquoted)
     if var:
         return "", f"unexpanded variable near {var.group(0)!r}"
@@ -335,98 +445,41 @@ def _gcloud_path(argv: list[str]) -> tuple[str, ...]:
 
 
 def _kubectl_output_values(argv: list[str]) -> list[str]:
-    vals: list[str] = []
-    i = 1
-    while i < len(argv):
-        tok = argv[i]
-        if tok in ("-o", "--output") and i + 1 < len(argv):
-            vals.append(argv[i + 1])
-            i += 2
-        elif tok.startswith("--output="):
-            vals.append(tok.split("=", 1)[1])
-            i += 1
-        elif tok.startswith("-") and not tok.startswith("--") and "o" in tok[1:]:
-            idx = tok.find("o", 1)
-            if idx < len(tok) - 1:
-                vals.append(tok[idx + 1 :])
-                i += 1
-            elif i + 1 < len(argv):
-                vals.append(argv[i + 1])
-                i += 2
-            else:
-                i += 1
-        else:
-            i += 1
-    return vals
+    try:
+        flags, _, _ = task_confinement._kubectl_walk(argv)
+    except task_confinement.ConfinementRefusal:
+        return []
+    return [val for name, val in flags if name == "--output" and val is not None]
 
 
 def _is_kubectl_configmap_list(argv: list[str]) -> bool:
     """Return True if kubectl get/describe lists all ConfigMaps without a specific name."""
-    if len(argv) < 3 or argv[1] not in ("get", "describe"):
+    try:
+        _, words, rest = task_confinement._kubectl_walk(argv)
+    except task_confinement.ConfinementRefusal:
         return False
-    positionals: list[str] = []
-    i = 2
-    while i < len(argv):
-        tok = argv[i]
-        if tok == "--":
-            positionals.extend(argv[i + 1 :])
-            break
-        if tok.startswith("--"):
-            if "=" in tok:
-                i += 1
-            elif tok in _KUBECTL_VALUE_FLAGS:
-                i += 2
-            else:
-                i += 1
-        elif tok.startswith("-") and len(tok) > 1:
-            if tok in _KUBECTL_VALUE_FLAGS or ("o" in tok[1:] and tok.endswith("o")):
-                i += 2
-            else:
-                i += 1
-        else:
-            positionals.append(tok)
-            i += 1
-    if len(positionals) != 1:
+    positionals = words + (rest or [])
+    if len(positionals) != 2 or positionals[0] not in ("get", "describe"):
         return False
-    kinds = {part.lower().split(".", 1)[0] for part in positionals[0].split(",")}
+    kinds = {part.lower().split(".", 1)[0] for part in positionals[1].split(",")}
     return bool(kinds & _CONFIGMAP_RESOURCES)
 
 
 def _regions_describe_uses_placeholder(raw_tokens: list[str]) -> bool:
     """Return True if `compute regions describe` has exactly one positional arg: `<region>`."""
-    if len(raw_tokens) < 5 or tuple(raw_tokens[1:4]) != ("compute", "regions", "describe"):
+    try:
+        _, words = task_confinement._gcloud_walk(raw_tokens)
+    except task_confinement.ConfinementRefusal:
         return False
-    positionals: list[str] = []
-    i = 4
-    while i < len(raw_tokens):
-        tok = raw_tokens[i]
-        if tok == "--":
-            positionals.extend(raw_tokens[i + 1 :])
-            break
-        if tok.startswith("--"):
-            i += 1 if "=" in tok else 2
-        elif tok.startswith("-") and len(tok) > 1:
-            i += 1
-        else:
-            positionals.append(tok)
-            i += 1
-    return positionals == ["<region>"]
+    return words == ["compute", "regions", "describe", "<region>"]
 
 
 def _flag_values(raw_tokens: list[str], flag_name: str) -> list[str]:
-    vals: list[str] = []
-    i = 1
-    while i < len(raw_tokens):
-        tok = raw_tokens[i]
-        if tok == flag_name and i + 1 < len(raw_tokens):
-            vals.append(raw_tokens[i + 1])
-            i += 2
-        elif tok.startswith(flag_name + "="):
-            vals.append(tok.split("=", 1)[1])
-            i += 1
-        else:
-            i += 1
-    return vals
+    try:
+        flags, _ = task_confinement._gcloud_walk(raw_tokens)
+    except task_confinement.ConfinementRefusal:
+        return []
+    return [val for name, val in flags if name == flag_name and val is not None]
 
 
 def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = False) -> list[str]:
@@ -532,7 +585,7 @@ def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = Fa
                     errors.append(f"{origin}: task_confinement ({label}) refused ({exc}): {line!r}")
         else:
             gcloud_count += 1
-            if _REQUIRED_PROJECT_FLAG not in head:
+            if _flag_values(raw_tokens, "--project") != ["$PROFILE_TASK_PROJECT"]:
                 errors.append(f"{origin}: gcloud call missing {_REQUIRED_PROJECT_FLAG}: {line!r}")
             path = _gcloud_path(argv_reg)
             if path not in _ALLOWED_GCLOUD_PATHS:
@@ -623,6 +676,25 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
         self.assertTrue(
             any("missing required gcloud read(s)" in e for e in missing_errs),
             f"expected missing required gcloud reads error, got {missing_errs}",
+        )
+        # Boolean gcloud flag `--quiet` before `<region>` must still pass (not skip `<region>`).
+        quiet_ok = (
+            '```bash\n'
+            'kubectl get pods -n <namespace> -o wide\n'
+            'gcloud compute regions describe --quiet <region> --project "$PROFILE_TASK_PROJECT"\n'
+            '```\n'
+        )
+        self.assertEqual(validate_markdown(quiet_ok), [])
+        # Boolean gcloud flag `--quiet` must NOT hide an extra hardcoded positional region.
+        quiet_bad = (
+            base
+            + '\n```bash\ngcloud compute regions describe <region> --quiet europe-west4 '
+            '--project "$PROFILE_TASK_PROJECT"\n```\n'
+        )
+        quiet_errs = validate_markdown(quiet_bad)
+        self.assertTrue(
+            any("sole positional argument" in e for e in quiet_errs),
+            f"expected sole positional error, got {quiet_errs}",
         )
 
     def test_guard_rejects_disallowed_forms(self):
@@ -730,6 +802,23 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_strace_wrapper": 'Run `strace kubectl delete pod foo`.',
             "inline_busybox_wrapper": 'Run `busybox sh -c id`.',
             "inline_crane_push": 'Run `crane push foo.tar gcr.io/p/img`.',
+            "escaped_single_quote_chain": "```bash\nkubectl get pods -n <namespace> \\' ; kubectl delete pod foo \\'\n```",
+            "escaped_double_quote_chain": '```bash\nkubectl get pods -n <namespace> \\" ; kubectl delete pod foo \\"\n```',
+            "escaped_backslash_semi": '```bash\nkubectl get pods -n <namespace> \\\\; kubectl delete pod foo\n```',
+            "inline_quoted_env_assign": 'Run `FOO="a b" kubectl delete pod foo`.',
+            "inline_subshell_paren": 'Run `(kubectl delete pod foo)`.',
+            "inline_single_amp": 'Run `true & kubectl delete pod foo`.',
+            "inline_dollar_prompt": 'Run `$ kubectl delete pod foo`.',
+            "yaml_quoted_env_assign": '```yaml\nFOO="a b" kubectl delete pod foo\n```',
+            "yaml_sudo_flag_value": '```yaml\nrun: sudo -u root kubectl delete pod foo\n```',
+            "text_echo_and_kubectl": '```text\necho hi && kubectl delete pod foo\n```',
+            "html_div_git": '<div>git push --force</div>',
+            "html_div_gh": '<div>gh pr create</div>',
+            "html_div_helm": '<div>helm upgrade foo bar</div>',
+            "cas_clustered_An": "```bash\nkubectl get configmap -An kube-system -o jsonpath='{.data}'\n```",
+            "cas_limit_50": '```bash\nkubectl get configmap --limit 50 -n kube-system -o yaml\n```',
+            "gcloud_project_filter_spoof": '```bash\ngcloud compute regions describe <region> --project demo-proj --filter=\'--project "$PROFILE_TASK_PROJECT"\'\n```',
+            "double_quoted_single_var": '```bash\nkubectl get pods -n "\'$EVIL_NS\'"\n```',
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):

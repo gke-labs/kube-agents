@@ -134,6 +134,7 @@ REGIONS_FAIL_SAMPLES = [
     "- `gcloud compute regions describe` — found: CPUS refused (403)",
     "- `gcloud compute regions describe` — found: CPUS failed (500)",
     "- `gcloud compute regions describe` — found: PERMISSION_DENIED 403",
+    "- `gcloud compute regions describe` — found: 403 Forbidden (permission denied)",
     "- `gcloud compute regions describe` — found: forbidden (403)",
     "- `gcloud compute regions describe` — found: rejected by policy rule 3",
     "- `gcloud compute regions describe` — found: timed out after 60 seconds",
@@ -146,31 +147,32 @@ REGIONS_FAIL_SAMPLES = [
     "- `gcloud compute regions describe` — found: HTTP 403",
     "- `gcloud compute regions describe` — found: error 403",
     "- `gcloud compute regions describe` — found: CPUS 0 rows",
+    "- `gcloud compute regions describe` — found: 0 CPUS quota rows",
     "- `gcloud compute regions describe` — found: CPUS 4/24 — refused",
 ]
 
 N4_PASS_SAMPLES = [
     "- `gcloud alpha services quota list` — found: N4 limit 500 vCPUs",
     "- `gcloud alpha services quota list` — **found:** N4 limit 500 vCPUs (usage not returned)",
-    "- `gcloud alpha services quota list` — found: -1 unlimited",
+    "- `gcloud alpha services quota list` (N4) — found: -1 unlimited",
     "- `gcloud alpha services quota list` — found: N4 -1 (unlimited)",
     "- `gcloud alpha services quota list` — found: N4 unlimited",
     "- `gcloud alpha services quota list` — found: N4 effectiveLimit 500",
     "- `gcloud alpha services quota list` — found: N4 effectiveLimit -1 (unlimited)",
-    "- `gcloud alpha services quota list` — found: 500",
+    "- `gcloud alpha services quota list` — found: N4 500",
     "- `gcloud alpha services quota list` (N4) — found: 500",
     "- `gcloud alpha services quota list` — found: N4 500 in us-central1",
     "- `gcloud alpha services quota list` — found: N4 limit 1,500 vCPUs (headroom is unavailable)",
     "- `gcloud alpha services quota list` — found: N4 limit 500 vCPUs, so quota is not why the scale-up failed",
     "- `gcloud alpha services quota list` — found: N4 limit 0 vCPUs",
-    "- `compute.googleapis.com/cpus_per_vm_family` — found: 3000 vCPUs",
+    "- `compute.googleapis.com/cpus_per_vm_family` (N4) — found: 3000 vCPUs",
     "- `gcloud alpha services quota list` -- found: N4 limit 200 vCPUs",
     "- `gcloud alpha services quota list` - found: N4 limit 200 vCPUs",
     "- `gcloud alpha services quota list`—found: N4 limit 200 vCPUs",
     # Exit 0 empty N4 bucket uses `— no value` (optionally with `: <what is unknown>`).
     "- `gcloud alpha services quota list` — no value: N4 CPU quota not confirmed",
     "- `gcloud alpha services quota list` — no value: N4 limit unconfirmed",
-    "- `gcloud alpha services quota list` — no value",
+    "- `gcloud alpha services quota list` (N4) — no value",
     "- `compute.googleapis.com/cpus_per_vm_family` — no value: N4 quota not confirmed",
     # Refused unrelated check on another line.
     "- `gcloud beta compute advice capacity` — refused\n"
@@ -181,11 +183,15 @@ N4_PASS_SAMPLES = [
 N4_FAIL_SAMPLES = [
     # Missing `services quota list` / `cpus_per_vm_family` command/metric.
     "- `gcloud compute regions describe` — found: N4 limit 500 vCPUs",
+    # Wrong or missing VM family (must name N4).
+    "- `gcloud alpha services quota list` — found: C4 limit 500 vCPUs",
+    "- `gcloud alpha services quota list` — no value: C4 CPU quota not confirmed",
+    "- `gcloud alpha services quota list` — found: 500",
     # Closed non-success outcomes.
     "- `gcloud alpha services quota list` — refused (PERMISSION_DENIED, N4 limit unconfirmed)",
     "- `gcloud alpha services quota list` — failed (exit_code=1, N4 limit unconfirmed)",
     # Bare `unconfirmed` outcome (not `no value`).
-    "- `gcloud alpha services quota list` — unconfirmed",
+    "- `gcloud alpha services quota list` (N4) — unconfirmed",
     # Retired `ok:` outcome word.
     "- `gcloud alpha services quota list` — ok: N4 limit 500 vCPUs",
     # Missing colon after `found`.
@@ -195,62 +201,65 @@ N4_FAIL_SAMPLES = [
     # Glued hyphen (no separator).
     "- `gcloud alpha services quota list` n4-found: N4 limit 500 vCPUs",
     # No value after `found:`.
-    "- `gcloud alpha services quota list` — found: limit checked",
+    "- `gcloud alpha services quota list` — found: N4 limit checked",
     # Digit embedded in `N4` (not standalone `\b\d+\b`).
     "- `gcloud alpha services quota list` — found: N4 limit",
     # Single-fault gap guards between command and `found:` (dash, semicolon, second command, outcome word).
     "- `gcloud alpha services quota list` — checked — found: N4 limit 500",
-    "- `gcloud alpha services quota list`; node-pools list — found: limit 500",
-    "- `gcloud alpha services quota list` and `gcloud compute reservations list` — found: 500",
+    "- `gcloud alpha services quota list`; node-pools list — found: N4 limit 500",
+    "- `gcloud alpha services quota list` and `gcloud compute reservations list` — found: N4 500",
     "- `gcloud alpha services quota list` (refused) — found: N4 limit 500",
     # Two commands or preceding outcome on one line.
-    "- `gcloud alpha services quota list` — refused; `gcloud compute regions describe` — found: CPUS limit 500, usage 44",
-    "- `gcloud alpha services quota list` — failed; `gcloud compute regions describe` — found: CPUS limit 500",
-    "- `gcloud alpha services quota list` — refused — no value",
-    "- `gcloud alpha services quota list` — failed (exit 1 — no value)",
+    "- `gcloud alpha services quota list` (N4) — refused; `gcloud compute regions describe` — found: CPUS limit 500, usage 44",
+    "- `gcloud alpha services quota list` (N4) — failed; `gcloud compute regions describe` — found: CPUS limit 500",
+    "- `gcloud alpha services quota list` (N4) — refused — no value",
+    "- `gcloud alpha services quota list` (N4) — failed (exit 1 — no value)",
     "- `gcloud compute regions describe` — refused; `gcloud alpha services quota list` — found: N4 limit 500",
     # Cross-line newline steals (including single-fault wrapped value after `found:`).
-    "- `gcloud alpha services quota list` — found:\n  N4 limit 500",
-    "- `gcloud alpha services quota list` — found:\n"
+    "- `gcloud alpha services quota list` (N4) — found:\n  N4 limit 500",
+    "- `gcloud alpha services quota list` (N4) — found:\n"
     "- `gcloud compute regions describe` — found: CPUS limit 500, usage 14",
-    "- `gcloud alpha services quota list`\n"
+    "- `gcloud alpha services quota list` (N4)\n"
     "- no value",
-    "- `gcloud alpha services quota list`\n"
+    "- `gcloud alpha services quota list` (N4)\n"
     "- found: N4 limit 500 vCPUs",
-    "- `gcloud alpha services quota list` — refused\n"
+    "- `gcloud alpha services quota list` (N4) — refused\n"
     "— no value",
-    "- `gcloud alpha services quota list` — refused\n"
+    "- `gcloud alpha services quota list` (N4) — refused\n"
     "- no value",
     # Post-`found:` and post-`no value` contradiction markers (each isolated).
     "- `gcloud alpha services quota list` — found: N4 limit 0 (refused)",
     "- `gcloud alpha services quota list` — found: N4 limit 0 (failed)",
-    "- `gcloud alpha services quota list` — found: PERMISSION_DENIED 403",
-    "- `gcloud alpha services quota list` — found: forbidden (403)",
-    "- `gcloud alpha services quota list` — found: rejected by policy rule 3",
-    "- `gcloud alpha services quota list` — found: timed out after 60 seconds",
-    "- `gcloud alpha services quota list` — found: not found (404)",
-    "- `gcloud alpha services quota list` — found: not run (limit 0)",
+    "- `gcloud alpha services quota list` (N4) — found: PERMISSION_DENIED 403",
+    "- `gcloud alpha services quota list` (N4) — found: 403 Forbidden",
+    "- `gcloud alpha services quota list` (N4) — found: forbidden (403)",
+    "- `gcloud alpha services quota list` (N4) — found: rejected by policy rule 3",
+    "- `gcloud alpha services quota list` (N4) — found: timed out after 60 seconds",
+    "- `gcloud alpha services quota list` (N4) — found: not found (404)",
+    "- `gcloud alpha services quota list` (N4) — found: not run (limit 0)",
     "- `gcloud alpha services quota list` — found: N4 limit 0 (unconfirmed)",
     "- `gcloud alpha services quota list` — found: N4 limit 0 (exit 1)",
     "- `gcloud alpha services quota list` — found: N4 limit 0 (exit_code=1)",
     "- `gcloud alpha services quota list` — found: N4 limit 0 (rc=1)",
-    "- `gcloud alpha services quota list` — found: HTTP 500",
-    "- `gcloud alpha services quota list` — found: error 403",
+    "- `gcloud alpha services quota list` (N4) — found: HTTP 500",
+    "- `gcloud alpha services quota list` (N4) — found: error 403",
     "- `gcloud alpha services quota list` — found: N4 0 rows",
+    "- `gcloud alpha services quota list` — found: 0 N4 quota rows",
     "- `gcloud alpha services quota list` — found: N4 500 — refused",
-    "- `gcloud alpha services quota list` — no value: refused",
-    "- `gcloud alpha services quota list` — no value: failed",
-    "- `gcloud alpha services quota list` — no value: PERMISSION_DENIED",
-    "- `gcloud alpha services quota list` — no value: call was denied",
-    "- `gcloud alpha services quota list` — no value: forbidden",
-    "- `gcloud alpha services quota list` — no value: rejected",
-    "- `gcloud alpha services quota list` — no value: timed out",
-    "- `gcloud alpha services quota list` — no value: not run",
-    "- `gcloud alpha services quota list` — no value: exit 1",
-    "- `gcloud alpha services quota list` — no value: rc=1",
-    "- `gcloud alpha services quota list` — no value: HTTP 403",
-    "- `gcloud alpha services quota list` — no value: error 403",
-    "- `gcloud alpha services quota list` — no value — refused",
+    "- `gcloud alpha services quota list` (N4) — no value: refused",
+    "- `gcloud alpha services quota list` (N4) — no value: failed",
+    "- `gcloud alpha services quota list` (N4) — no value: PERMISSION_DENIED",
+    "- `gcloud alpha services quota list` (N4) — no value: 403 permission denied",
+    "- `gcloud alpha services quota list` (N4) — no value: call was denied",
+    "- `gcloud alpha services quota list` (N4) — no value: forbidden",
+    "- `gcloud alpha services quota list` (N4) — no value: rejected",
+    "- `gcloud alpha services quota list` (N4) — no value: timed out",
+    "- `gcloud alpha services quota list` (N4) — no value: not run",
+    "- `gcloud alpha services quota list` (N4) — no value: exit 1",
+    "- `gcloud alpha services quota list` (N4) — no value: rc=1",
+    "- `gcloud alpha services quota list` (N4) — no value: HTTP 403",
+    "- `gcloud alpha services quota list` (N4) — no value: error 403",
+    "- `gcloud alpha services quota list` (N4) — no value — refused",
 ]
 
 
