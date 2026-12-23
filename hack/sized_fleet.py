@@ -13,11 +13,14 @@ crashed run left.
              exit 1 when it is not sound
   run        on a fleet that is up: reset the install on the host cluster, run the
              burst window (the first-run flow and every audit) and the soak window,
-             and write the verdict; exit 1 when it is red
+             and write the verdict; exit 1 when it is red. The soak window's eval
+             cases go through the gateway's inject door, or with
+             SCALE_AGENT_TRANSPORT=api through the legacy agent API door
   install    upgrade the host cluster's install to the newest `main` commit whose
              images are published, at the size's tier, from the registry
-             REGISTRY_PREFIX names (unset, GHCR); the release's secrets and other
-             values are kept
+             REGISTRY_PREFIX names (unset, GHCR), with the gateway's eval-only
+             inject door armed (A2A_INJECT_BACKEND=true); the release's secrets and
+             other values are kept
   usage      tokens by capability for any period (--since, --until), from the live install or a
              kept archive (--stores), checked against Vertex AI's own count
   sweep      delete any sized fleet older than --max-age-hours, whatever its size:
@@ -98,6 +101,10 @@ SIZING_KEY = "platformAgent.deployment.sizingProfile"
 AUTO_PROMOTE_ENV = "KUBEAGENTS_AUDIT_AUTO_PROMOTE"
 AUTO_PROMOTE_OFF = "false"
 CHAT_INTEGRATIONS = ("googleChat", "slack")
+# The operator env that renders the gateway's eval-only inject door, which the scale and sized-fleet
+# prompts submit to (operations.agent_transport); hack/ci-deploy.sh arms CI's installs the same way.
+INJECT_BACKEND_ENV = operations.INJECT_BACKEND_ENV
+INJECT_BACKEND_ON = "true"
 GITOPS_LISTS = ("forges", "repositories")
 # The fleet-sizing page's tier for each size, by its fleet-controllers row.
 TIERS = {"S": "medium", "M": "medium", "L": "fleet"}
@@ -425,6 +432,8 @@ def shielded() -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    # A transport that is neither door is refused before the host is touched, not at the soak window.
+    operations.agent_transport()
     kube.gcloud("container", "clusters", "get-credentials", args.host_cluster, f"--location={args.host_location}",
                 project=args.project)
     check_host(args)
@@ -518,13 +527,19 @@ def run_evals(args: argparse.Namespace, host_context: str, out: Path) -> dict:
     """Run each listed case once against the host install; write each result and a summary under out/evals."""
     evals = out / EVALS_DIR
     evals.mkdir(parents=True, exist_ok=True)
-    # The agent runs under GKE Sandbox, which a port-forward cannot reach, so the harness rides
-    # the exec relay (bench/README.md, "Sandboxed installs").
-    relay = operations.Relay(host_context, args.namespace)
+    transport = operations.agent_transport()
+    # The inject door (the default) is on the gateway pod, which the harness port-forwards to
+    # itself, on a free local port. The legacy api door is on the agent pod, under GKE Sandbox,
+    # which a port-forward cannot reach, so that harness rides the exec relay (bench/README.md,
+    # "Sandboxed installs").
+    relay = operations.Relay(host_context, args.namespace) if transport == operations.API_TRANSPORT else None
     summary: dict[str, dict] = {}
-    relay.start()
+    if relay:
+        relay.start()
     try:
-        env = {**os.environ, **operations.agent_env(host_context, args.namespace, relay.port),
+        env = {**os.environ,
+               **operations.worker_env(operations.agent_env(host_context, args.namespace,
+                                                            relay.port if relay else 0, transport)),
                "PROJECT_ID": args.project, "GCP_PROJECT_ID": args.project, "CLUSTER_NAME": args.host_cluster,
                "AGENT_SERVICE_NAME": AGENT_SERVICE, "BENCH_TF_ROOT": "./tf",
                "JUDGE_PROVIDER": os.environ.get("JUDGE_PROVIDER", JUDGE_PROVIDER),
@@ -540,7 +555,8 @@ def run_evals(args: argparse.Namespace, host_context: str, out: Path) -> dict:
             LOG.info("eval case %s: %s", name, "passed" if entry["passed"] else "failed")
             summary[name] = entry
     finally:
-        relay.stop()
+        if relay:
+            relay.stop()
     (evals / EVAL_SUMMARY_FILE).write_text(json.dumps(summary, indent=2) + "\n")
     return summary
 
@@ -639,7 +655,7 @@ def run_once(args: argparse.Namespace) -> tuple[int, Path]:
     records = {
         # The chat questions are eval records beside the verdict; they do not change it.
         VERDICT_FILE: {"size": args.size, "run_id": args.run_id, "fleet": record.fleet_check, **result,
-                       "evals": evals},
+                       "evals": evals, "transport": operations.agent_transport()},
         MEASUREMENTS_FILE: {"size": args.size, "run_id": args.run_id, "windows": record.windows},
         COST_FILE: cost,
         USAGE_FILE: usage,
@@ -766,6 +782,18 @@ def test_bed_values(values: dict) -> tuple[list[str], list[dict]]:
     return problems, env + [{"name": AUTO_PROMOTE_ENV, "value": AUTO_PROMOTE_OFF}]
 
 
+def operator_env(values: dict) -> list[dict]:
+    """The release's operator env with the inject door armed (A2A_INJECT_BACKEND=true).
+
+    The door is what the harness's default transport submits to (#10235). It is armed on the
+    test bed whatever transport a night runs, so the night measured on the legacy api door
+    differs from an inject night in the transport alone. Eval installs only: a customer install
+    never carries it (bench/README.md, "Transports").
+    """
+    env = [e for e in (values.get("operator") or {}).get("extraEnv") or [] if e.get("name") != INJECT_BACKEND_ENV]
+    return env + [{"name": INJECT_BACKEND_ENV, "value": INJECT_BACKEND_ON}]
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     """Upgrade the host install to the commit under test, at the size's tier, under its lease."""
     sha = args.sha or newest_published()
@@ -796,7 +824,10 @@ def cmd_install(args: argparse.Namespace) -> int:
         prefix = registry_prefix()
         sets.append(f"--set-string={IMAGE_REGISTRY_KEY}={'' if prefix == DEFAULT_REGISTRY_PREFIX else prefix}")
         overrides = Path(tree) / "test-bed-values.json"
-        overrides.write_text(json.dumps({"platformAgent": {"deployment": {"env": env}}}))
+        # A list in a values file replaces the release's whole list, so each carries the release's
+        # own entries beside the ones set here.
+        overrides.write_text(json.dumps({"platformAgent": {"deployment": {"env": env}},
+                                         "operator": {"extraEnv": operator_env(values)}}))
         sets += ["-f", str(overrides)]
         # --reset-then-reuse-values: the chart's own defaults, then the release's values on top,
         # so a key the newer chart adds gets its default rather than nothing.

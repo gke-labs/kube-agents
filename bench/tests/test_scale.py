@@ -258,14 +258,79 @@ def test_a_rate_limited_failure_is_a_429_not_a_failed_prompt():
     assert outcome.response_seconds == []
 
 
-def test_agent_env_clears_the_inject_door(monkeypatch):
-    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: "dG9rZW4=")
-    env = operations.agent_env("ctx", "ns", 12345)
+def test_agent_env_on_the_api_door_clears_the_inject_door(monkeypatch):
+    reads = []
+    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "dG9rZW4=")
+    env = operations.agent_env("ctx", "ns", 12345, operations.API_TRANSPORT)
     assert env["AGENT_TRANSPORT"] == "api" and env["AGENT_INJECT_TOKEN"] == ""
+    assert env["PLATFORM_AGENT_TOKEN"] == "token"
+    assert reads[0][3] == operations.AGENT_TOKEN_SOURCE_NAME
     # The relay on 12345 is the caller's own listener, which the harness rides
     # only when AGENT_URL names it; on AGENT_LOCAL_PORT it would be refused.
     assert env["AGENT_URL"] == "http://127.0.0.1:12345"
     assert "AGENT_LOCAL_PORT" not in env
+
+
+def test_agent_env_defaults_to_the_inject_door_and_clears_the_api_door(monkeypatch):
+    reads = []
+    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "dG9rZW4=")
+    env = operations.agent_env("ctx", "ns")
+    assert env["AGENT_TRANSPORT"] == "inject" and env["AGENT_INJECT_TOKEN"] == "token"
+    # The harness's own port-forward to the gateway: no caller listener, no API door key.
+    assert env["AGENT_INJECT_URL"] == env["AGENT_INJECT_SERVICE"] == ""
+    assert env["AGENT_URL"] == env["PLATFORM_AGENT_TOKEN"] == ""
+    assert env["AGENT_CLUSTER_CONTEXT"] == "ctx" and env["AGENT_NAMESPACE"] == "ns"
+    [read] = reads
+    assert read[:6] == ("ctx", "get", "secret", "platform-agent-a2a-inject", "-n", "ns")
+    assert "jsonpath={.data.token}" in read
+
+
+@pytest.mark.parametrize("stored", ["", "IA=="])
+def test_agent_env_refuses_an_install_without_the_inject_door(monkeypatch, stored):
+    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: stored)
+    with pytest.raises(kube.CommandError) as raised:
+        operations.agent_env("ctx", "ns")
+    message = str(raised.value)
+    assert "A2A_INJECT_BACKEND=true" in message and "SCALE_AGENT_TRANSPORT=api" in message
+
+
+def test_the_inject_token_names_are_the_harness_s(monkeypatch):
+    from kube_agents_bench import harness
+    assert operations.INJECT_TOKEN_SOURCE_NAME == harness._DEFAULT_AGENT_SERVICE_NAME + harness._INJECT_TOKEN_SECRET_SUFFIX
+    assert operations.INJECT_TOKEN_FIELD == harness._INJECT_TOKEN_SECRET_KEY
+    assert (operations.INJECT_TRANSPORT, operations.API_TRANSPORT) == (harness.TRANSPORT_INJECT, harness.TRANSPORT_API)
+    assert operations.INJECT_PORT_ENV in {name for name, _, _ in harness._TOKEN_PORTS}
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, "inject"), ("", "inject"), ("inject", "inject"), ("api", "api")])
+def test_the_transport_is_inject_unless_api_is_named(value, expected):
+    environ = {} if value is None else {operations.TRANSPORT_SELECT_ENV: value}
+    assert operations.agent_transport(environ) == expected
+
+
+def test_a_transport_that_is_neither_door_is_refused():
+    with pytest.raises(ValueError, match="SCALE_AGENT_TRANSPORT"):
+        operations.agent_transport({operations.TRANSPORT_SELECT_ENV: "slack"})
+
+
+def test_each_inject_prompt_process_gets_a_port_of_its_own(monkeypatch):
+    ports = iter([40001, 40002])
+    monkeypatch.setattr(operations, "free_port", lambda: next(ports))
+    env = {"AGENT_TRANSPORT": "inject", "AGENT_INJECT_TOKEN": "t"}
+    first, second = operations.worker_env(env), operations.worker_env(env)
+    assert (first["AGENT_INJECT_LOCAL_PORT"], second["AGENT_INJECT_LOCAL_PORT"]) == ("40001", "40002")
+    assert "AGENT_INJECT_LOCAL_PORT" not in env
+    api = {"AGENT_TRANSPORT": "api", "AGENT_URL": "http://127.0.0.1:1"}
+    assert operations.worker_env(api) is api
+
+
+def test_an_inject_record_keeps_its_own_key_and_an_api_one_the_old_key():
+    old = records.record_key("e" * 40, "next", "base", 0, "fan_out", 1)
+    assert records.record_key("e" * 40, "next", "base", 0, "fan_out", 1, "api") == old
+    assert records.record_key("e" * 40, "next", "base", 0, "fan_out", 1, "inject") == old + "|inject"
+    stored = records.Record.from_dict({"commit": "e" * 40, "mode": "next", "phase": "p", "factor": "base",
+                                       "level": 0, "operation": "fan_out", "run": 1, "started": "s", "ended": "e"})
+    assert stored.transport == "" and stored.key == old
 
 
 def test_triage_lost_counts_every_marker():
@@ -297,7 +362,8 @@ def test_pending_keys_follow_the_install_build(monkeypatch, tmp_path):
     path = tmp_path / "data.json"
     records.merge(path, [records.Record(
         commit="eeb8a95ceb0a9efd66434161f87820b35b65360c", mode="next", phase="phase1", factor="base",
-        level=0, operation="fan_out", run=1, started="2026-10-23T00:00:00Z", ended="2026-10-23T00:10:00Z")])
+        level=0, operation="fan_out", run=1, started="2026-10-23T00:00:00Z", ended="2026-10-23T00:10:00Z",
+        transport="inject")])
     run = runner.Runner(plan, path)
 
     class Install:
@@ -312,6 +378,10 @@ def test_pending_keys_follow_the_install_build(monkeypatch, tmp_path):
     monkeypatch.setattr(runner.operations, "wait_gateway_ready", lambda *a, **k: None)
     specs = [s for s in plan.matrix() if s.factor == "base" and s.operation.name == "fan_out"]
     assert [s.run for s in run.pending(specs)] == [2, 3]
+    # The same build on the other door is a measurement of its own (#10235).
+    run.transport = "api"
+    assert [s.run for s in run.pending(specs)] == [1, 2, 3]
+    run.transport = "inject"
     run.install.image = lambda: "ghcr.io/x/platform-agent:fffffffffffffffffffffffffffffffffffffff0"
     assert [s.run for s in run.pending(specs)] == [1, 2, 3]
 
@@ -803,7 +873,7 @@ def test_a_stored_combined_run_of_another_point_is_pending(monkeypatch, tmp_path
     commit = "eeb8a95ceb0a9efd66434161f87820b35b65360c"
     records.merge(path, [records.Record(
         commit=commit, mode="next", phase="phase2", factor="combined", level=1, operation="fan_out", run=run_number,
-        started="2026-10-27T00:00:00Z", ended="2026-10-27T00:10:00Z",
+        started="2026-10-27T00:00:00Z", ended="2026-10-27T00:10:00Z", transport="inject",
         values={**plan.base, "clusters": 8.0, "objects": objects}) for run_number, objects in ((1, 4000.0), (2, 999.0))])
     run = runner.Runner(plan, path)
     run.install = type("Install", (), {"image": lambda self: f"x:{commit}", "mode": lambda self: "next",
@@ -819,7 +889,7 @@ def test_a_combined_point_that_would_replace_another_plan_s_record_is_refused(mo
     commit = "eeb8a95ceb0a9efd66434161f87820b35b65360c"
     records.merge(path, [records.Record(
         commit=commit, mode="next", phase="phase4", factor="combined", level=1, operation="fan_out", run=1,
-        started="2026-10-27T00:00:00Z", ended="2026-10-27T00:10:00Z",
+        started="2026-10-27T00:00:00Z", ended="2026-10-27T00:10:00Z", transport="inject",
         values={**plan.base, "clusters": 40.0, "objects": 100.0})])
     run = runner.Runner(plan, path)
     run.install = type("Install", (), {"image": lambda self: f"x:{commit}", "mode": lambda self: "next",
@@ -981,6 +1051,42 @@ def test_a_level_that_cannot_be_applied_stops_the_run(monkeypatch, tmp_path):
     assert run.run([s for s in plan.matrix() if s.factor == "clusters"], force=False) is False
     # The 8-cluster level, which would delete the clusters the 16-cluster level holds, never starts.
     assert applied == [16]
+
+
+@pytest.mark.parametrize(("transport", "relayed"), [(None, False), ("api", True)])
+def test_the_relay_runs_only_for_the_api_door(monkeypatch, tmp_path, transport, relayed):
+    if transport:
+        monkeypatch.setenv("SCALE_AGENT_TRANSPORT", transport)
+    else:
+        monkeypatch.delenv("SCALE_AGENT_TRANSPORT", raising=False)
+    plan = load_plan(PHASE3, environ=ENV)
+    run = runner.Runner(plan, tmp_path / "data.json")
+    assert run.transport == (transport or "inject")
+    seen = []
+
+    class FakeRelay:
+        port = 4321
+
+        def __init__(self, context, namespace):
+            seen.append("made")
+
+        def start(self):
+            seen.append("start")
+
+        def stop(self):
+            seen.append("stop")
+    monkeypatch.setattr(runner.operations, "Relay", FakeRelay)
+    monkeypatch.setattr(run, "apply_level", lambda factor, level: (_ for _ in ()).throw(kube.CommandError("stop")))
+    monkeypatch.setattr(run, "backfill_peaks", lambda *a, **k: None)
+    monkeypatch.setattr(run, "pending", lambda specs: specs)
+    run.run([s for s in plan.matrix() if s.factor == "clusters"], force=False)
+    assert seen == (["made", "start", "stop"] if relayed else [])
+
+
+def test_a_bad_transport_stops_the_runner_before_it_starts(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCALE_AGENT_TRANSPORT", "console")
+    with pytest.raises(ValueError, match="SCALE_AGENT_TRANSPORT"):
+        runner.Runner(load_plan(PHASE3, environ=ENV), tmp_path / "data.json")
 
 
 def test_remonitor_replaces_only_the_monitoring_metrics(monkeypatch, tmp_path):
@@ -1343,7 +1449,8 @@ def test_a_run_another_phase_recorded_is_skipped_with_a_warning(monkeypatch, tmp
     spec = next(s for s in plan.matrix() if s.operation.kind == "prompt" and s.factor == "clusters")
     records.merge(tmp_path / "data.json", [records.Record(
         commit="e" * 40, mode="next", phase="phase3", factor=spec.factor, level=spec.level,
-        operation=spec.operation.name, run=spec.run, started="2026-10-27T00:00:00Z", ended="2026-10-27T00:05:00Z")])
+        operation=spec.operation.name, run=spec.run, started="2026-10-27T00:00:00Z", ended="2026-10-27T00:05:00Z",
+        transport="inject")])
     monkeypatch.setattr(runner.operations, "wait_gateway_ready", lambda *a: None)
     run.install = type("Install", (), {"context": "ctx", "namespace": "ns", "image": lambda self: "img:" + "e" * 40,
                                        "mode": lambda self: "next"})()

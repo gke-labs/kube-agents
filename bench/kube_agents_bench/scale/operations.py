@@ -1,9 +1,12 @@
-"""The agent operations a run times: prompts through the agent API, soaks, a restart, a reset.
+"""The agent operations a run times: prompts through the gateway's inject door, soaks, a restart, a reset.
 
 Prompts go through :class:`kube_agents_bench.harness.KubeAgentsHarness`, the
 transport the evals use, so a prompt here is sent, delegated and awaited the
-same way an eval's is. Concurrent prompts run in separate processes, because
-the harness keeps its port-forward state per process.
+same way an eval's is: on the inject door by default, the transport every CI
+lane grades, or on the legacy agent API door when ``SCALE_AGENT_TRANSPORT=api``
+(#10235, kept for the night that measures the baseline break and removed with
+the API door). Concurrent prompts run in separate processes, because the
+harness keeps its port-forward state per process, each on a local port of its own.
 """
 
 from __future__ import annotations
@@ -31,9 +34,15 @@ from kube_agents_bench.scale.config import Operation
 LOG = logging.getLogger(__name__)
 
 # Named for what they hold: the name of the Kubernetes object and of the field that carry the
-# agent API's bearer value, not the value itself.
+# agent API's bearer value, not the value itself (the legacy `api` transport only).
 AGENT_TOKEN_SOURCE_NAME = "platform-agent-secrets"
 AGENT_TOKEN_FIELD = "API_SERVER_KEY"
+# The same for the inject door's bearer value: the `<agent>-a2a-inject` object and its `token`
+# field, which the operator renders only when it runs with A2A_INJECT_BACKEND=true
+# (hack/sized_fleet.py `install` sets it; the harness's own names are pinned by a test).
+INJECT_TOKEN_SOURCE_NAME = "platform-agent-a2a-inject"
+INJECT_TOKEN_FIELD = "token"
+INJECT_BACKEND_ENV = "A2A_INJECT_BACKEND"
 RESET_TIMEOUT_SECONDS = 1800
 READY_POLL_SECONDS = 10
 READY_WAIT_ARG = "--timeout=60s"
@@ -43,10 +52,20 @@ RUN_SLOT_REFUSAL = "Too many concurrent runs"
 RATE_LIMIT_MARKERS = ("RESOURCE_EXHAUSTED", "rate limit", "rate_limit", "Too Many Requests", "RateLimitError")
 # The harness marks a run its transport could not complete; such a run has no response to time.
 INFRA_FAILURE_MARKER = "KUBE_AGENTS_INFRA_FAILURE"
-# The eval lane's inject-door switches; cleared so every prompt takes the agent API.
+# The inject door's switches: the token set, a caller's own listener and Service cleared, so
+# every prompt rides the harness's own port-forward to the gateway's Lease holder; all of
+# them cleared on the `api` transport.
 INJECT_ENV = ("AGENT_INJECT_TOKEN", "AGENT_INJECT_URL", "AGENT_INJECT_SERVICE")
+INJECT_PORT_ENV = "AGENT_INJECT_LOCAL_PORT"
+# The agent API door's switches, cleared on the inject transport.
+API_ENV = ("AGENT_URL", "PLATFORM_AGENT_TOKEN")
 TRANSPORT_ENV = "AGENT_TRANSPORT"
 API_TRANSPORT = "api"
+INJECT_TRANSPORT = "inject"
+# Which door the scale and sized-fleet prompts take: inject unless this names api, for the one
+# night that measures the old transport against the new (#10235).
+TRANSPORT_SELECT_ENV = "SCALE_AGENT_TRANSPORT"
+TRANSPORTS = (INJECT_TRANSPORT, API_TRANSPORT)
 PROMPT_FAILED = "prompt failed"
 PROMPT_UNFINISHED = "prompt unfinished"
 # The harness's mark for delegated work that outlived its delegation wait.
@@ -64,9 +83,10 @@ REFUSAL_MARKERS = (
 ANSWER_PREVIEW_CHARS = 240
 SPAWN = "spawn"
 NO_DEADLINE_SECONDS = 86400
-# The agent pod runs under gVisor, which kubectl port-forward cannot reach, so AGENT_URL points the
-# harness at the repository's kubectl-exec relay into the sidecar that fronts the agent API (bench/README.md,
-# "Sandboxed installs").
+# The `api` transport only: the agent pod runs under gVisor, which kubectl port-forward cannot
+# reach, so AGENT_URL points the harness at the repository's kubectl-exec relay into the sidecar
+# that fronts the agent API (bench/README.md, "Sandboxed installs"). The inject door is on the
+# gateway pod, which the harness port-forwards to itself.
 RELAY_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "hermes-dashboard-tunnel.py"
 RELAY_CONTAINER = "agent-api-auth"
 RELAY_REMOTE_PORT = 8643
@@ -169,24 +189,57 @@ class OperationResult:
     metrics: dict[str, float] = field(default_factory=dict)
 
 
-def agent_env(context: str, namespace: str, local_port: int) -> dict[str, str]:
-    """The environment the harness reads, for the experiment install's agent API on ``local_port``."""
-    encoded = kube.kubectl(context, "get", "secret", AGENT_TOKEN_SOURCE_NAME, "-n", namespace,
-                           "-o", f"jsonpath={{.data.{AGENT_TOKEN_FIELD}}}")
-    # The agent API path, whatever the caller exported: the transport named, the inject door's settings blanked.
-    env = {name: "" for name in INJECT_ENV}
-    env.update({
-        TRANSPORT_ENV: API_TRANSPORT,
-        "AGENT_CLUSTER_CONTEXT": context,
-        "AGENT_NAMESPACE": namespace,
-        "AGENT_URL": f"http://{LOCALHOST}:{local_port}",
-        "PLATFORM_AGENT_TOKEN": base64.b64decode(encoded).decode(),
-    })
+def agent_transport(environ: dict[str, str] | None = None) -> str:
+    """The door the prompts take: ``SCALE_AGENT_TRANSPORT``, ``inject`` when unset or empty."""
+    environ = os.environ if environ is None else environ
+    transport = (environ.get(TRANSPORT_SELECT_ENV) or INJECT_TRANSPORT).strip()
+    if transport not in TRANSPORTS:
+        raise ValueError(f"{TRANSPORT_SELECT_ENV}={transport!r}: expected one of {', '.join(TRANSPORTS)}")
+    return transport
+
+
+def free_port() -> int:
+    """A local port nothing listens on now, so a listener another run left behind cannot block this one."""
+    with socket.socket() as probe:
+        probe.bind((LOCALHOST, 0))
+        return int(probe.getsockname()[1])
+
+
+def agent_env(context: str, namespace: str, local_port: int = 0, transport: str = INJECT_TRANSPORT) -> dict[str, str]:
+    """The environment the harness reads for the experiment install, whatever the caller exported.
+
+    ``inject``: the door's token, read at run time from the Secret the operator renders under
+    A2A_INJECT_BACKEND, and the harness's own port-forward to the gateway (each prompt process
+    gets its own local port from :func:`run_prompts`). ``api``: the agent API's key and the relay
+    on ``local_port``.
+    """
+    env = {TRANSPORT_ENV: transport, "AGENT_CLUSTER_CONTEXT": context, "AGENT_NAMESPACE": namespace}
+    if transport == API_TRANSPORT:
+        encoded = kube.kubectl(context, "get", "secret", AGENT_TOKEN_SOURCE_NAME, "-n", namespace,
+                               "-o", f"jsonpath={{.data.{AGENT_TOKEN_FIELD}}}")
+        env.update({name: "" for name in INJECT_ENV})
+        env.update({"AGENT_URL": f"http://{LOCALHOST}:{local_port}",
+                    "PLATFORM_AGENT_TOKEN": base64.b64decode(encoded).decode()})
+        return env
+    if transport != INJECT_TRANSPORT:
+        raise ValueError(f"unknown agent transport {transport!r}")
+    # --ignore-not-found: an absent object is a read that succeeded with nothing, refused below
+    # with the reason rather than kubectl's NotFound.
+    encoded = kube.kubectl(context, "get", "secret", INJECT_TOKEN_SOURCE_NAME, "-n", namespace, "--ignore-not-found",
+                           "-o", f"jsonpath={{.data.{INJECT_TOKEN_FIELD}}}")
+    token = base64.b64decode(encoded or "").decode().strip()
+    if not token:
+        raise kube.CommandError(
+            f"the inject door's {INJECT_TOKEN_SOURCE_NAME} object (key {INJECT_TOKEN_FIELD}) is missing or empty in "
+            f"{namespace}: the operator renders it only with {INJECT_BACKEND_ENV}=true in its own environment, which "
+            f"hack/sized_fleet.py install sets; or run with {TRANSPORT_SELECT_ENV}={API_TRANSPORT}")
+    env.update({name: "" for name in (*INJECT_ENV, *API_ENV)})
+    env["AGENT_INJECT_TOKEN"] = token
     return env
 
 
 class Relay:
-    """The kubectl-exec relay to the agent API, run with a kubeconfig of one context.
+    """The kubectl-exec relay to the agent API (the legacy ``api`` transport), run with a kubeconfig of one context.
 
     The relay resolves its pod through the current kubectl context; giving it a
     kubeconfig holding only the install's context keeps it off whatever context
@@ -207,9 +260,7 @@ class Relay:
                                                 f"--context={self.context}"))
         self.kubeconfig.chmod(KUBECONFIG_MODE)
         # A free port each time, so a relay another run left behind cannot block this one.
-        with socket.socket() as probe:
-            probe.bind((LOCALHOST, 0))
-            self.port = int(probe.getsockname()[1])
+        self.port = free_port()
         self.proc = subprocess.Popen(
             [sys.executable, str(RELAY_SCRIPT), "--namespace", self.namespace, "--container", RELAY_CONTAINER,
              "--remote-port", str(RELAY_REMOTE_PORT), "--local-port", str(self.port)],
@@ -317,6 +368,14 @@ def fold_answer(outcome: OperationResult, answer: dict[str, Any]) -> None:
         outcome.errors.extend(errors)
 
 
+def worker_env(env: dict[str, str]) -> dict[str, str]:
+    """One prompt process's environment: on the inject door, a local port of its own for its
+    port-forward, since the harness refuses a listener on its port that it did not spawn."""
+    if env.get(TRANSPORT_ENV) != INJECT_TRANSPORT:
+        return env
+    return {**env, INJECT_PORT_ENV: str(free_port())}
+
+
 def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, first_cluster: str) -> OperationResult:
     """The operation's prompt, plus ``concurrent - 1`` follow-up questions sent at the same moment.
 
@@ -332,7 +391,7 @@ def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, firs
     deadline = time.monotonic() + (operation.timeout_seconds or NO_DEADLINE_SECONDS)
     pool = multiprocessing.get_context(SPAWN).Pool(processes=len(prompts))
     try:
-        pending = [pool.apply_async(_prompt_worker, (text, env)) for text in prompts]
+        pending = [pool.apply_async(_prompt_worker, (text, worker_env(env))) for text in prompts]
         for job in pending:
             remaining = max(0.0, deadline - time.monotonic())
             try:

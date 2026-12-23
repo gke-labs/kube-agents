@@ -221,6 +221,9 @@ class Runner:
         self.churner: fixtures.Churner | None = None
         # What the latest watcher check found; replaced at each check, so a record carries only its own.
         self.watch_errors: list[str] = []
+        # The door the prompts take (SCALE_AGENT_TRANSPORT, inject unset), read once so every record
+        # of a run names the same one; the relay serves the legacy api door alone.
+        self.transport = operations.agent_transport()
         self.relay_port = 0
         # The fleet values of the level applied last, so a level that keeps them skips the settle.
         self.applied_fleet: dict[str, float] | None = None
@@ -604,7 +607,7 @@ class Runner:
         started_iso = _now_iso()
         LOG.info("run %s %s=%s #%s", op.name, spec.factor, spec.level, spec.run)
         if op.kind == "prompt":
-            env = operations.agent_env(self.install.context, self.install.namespace, self.relay_port)
+            env = operations.agent_env(self.install.context, self.install.namespace, self.relay_port, self.transport)
             outcome = operations.run_prompts(op, env, int(values["concurrent"]), self.cluster_names(count)[0])
         elif op.kind == "soak":
             outcome = operations.soak(op.window_seconds)
@@ -665,7 +668,7 @@ class Runner:
             excluded = excluded + list(RESOURCE_FITS + TOKEN_FITS)
         errors = [self.scrub(e) for e in errors]
         record = records.Record(
-            commit=commit, mode=mode, phase=self.plan.phase, runner=RUNNER_REVISION,
+            commit=commit, mode=mode, phase=self.plan.phase, runner=RUNNER_REVISION, transport=self.transport,
             factor=spec.factor, level=spec.level, operation=op.name, run=spec.run,
             started=started_iso, ended=ended_iso, image=self.scrub(image), values=values, totals=totals,
             limits=limits, requests=requests, replicas=replicas, metrics=metrics,
@@ -687,7 +690,8 @@ class Runner:
         mode = self.install.mode() or self.plan.target["mode"]
         pending = []
         for spec in specs:
-            key = records.record_key(commit, mode, spec.factor, spec.level, spec.operation.name, spec.run)
+            key = records.record_key(commit, mode, spec.factor, spec.level, spec.operation.name, spec.run,
+                                     self.transport)
             if key in done and not self.same_point(done[key], spec) and phases[key] != self.plan.phase:
                 # Another plan's point under the same key: running would replace its record in the file.
                 raise SystemExit(f"{key} holds {phases[key]}'s record of another point; give this plan's "
@@ -717,10 +721,12 @@ class Runner:
         LOG.info("%s runs to do (%s pending of %s)", len(todo), len(pending), len(specs))
         awaiting: list[tuple[float, records.Record]] = []
         stopped = False
-        relay = operations.Relay(self.install.context, self.install.namespace)
+        relay = operations.Relay(self.install.context, self.install.namespace) \
+            if self.transport == operations.API_TRANSPORT else None
         try:
-            relay.start()
-            self.relay_port = relay.port
+            if relay:
+                relay.start()
+                self.relay_port = relay.port
             for (factor, level), group in itertools.groupby(todo, key=lambda s: (s.factor, s.level)):
                 try:
                     values = self.apply_level(factor, level)
@@ -755,7 +761,8 @@ class Runner:
                     self.backfill_peaks(skip={pending.key for _, pending in awaiting})
         finally:
             self.stop_churn()
-            relay.stop()
+            if relay:
+                relay.stop()
             self.flush_peaks(awaiting, wait=True)
         return not stopped
 
