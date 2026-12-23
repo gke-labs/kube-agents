@@ -234,7 +234,7 @@ a constant of the broker code. The relay sends only a token of the audience
 namespace of the install, on the port 8701. When one of the three does not hold, the relay is
 not configured and sends nothing. The operator renders the address on the broker as
 `FINDINGS_LISTENER_URL`, and it reserves that name and
-`CREDENTIAL_PROXY_FINDINGS_READ_PAIRS`. A pod of the broker's exec tier gets no relay.
+`CREDENTIAL_PROXY_FINDINGS_READ_PAIRS` (rendered and reserved by #10067, in progress). A pod of the broker's exec tier gets no relay.
 
 **Who may write.** A profile task writes the queue only when each of these holds:
 
