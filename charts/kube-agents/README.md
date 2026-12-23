@@ -2191,7 +2191,8 @@ no condition, and logs that once.
 ledger through the broker, is at the path the worker image puts that script
 (the same policy pins it), run by the `eod-event-watcher-daily-report-canary`
 built-in at 21:00 UTC on weekdays, the Hermes job's time, a shadow run that
-keeps its recap and posts nothing. The operator renders it on the same terms
+records its recap in the report store, as a ring entry and `latest` on its own
+stream marked `shadow`, and posts nothing. The operator renders it on the same terms
 as `sa-role-watch-canary`, and only where it sees the findings listener
 rendered, since the recap reads its events from it; this operator doesn't yet
 detect the listener, so it leaves the row out of its table and says nothing. It passes the recap the cluster name the
