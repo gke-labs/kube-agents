@@ -46,9 +46,10 @@ func IncidentApplyNotStoredOptionReply(userText, storedReport string) string {
 	return line + "\n\n" + ReportFrameUser + userText
 }
 
-// incidentReportOptions is report's lettered options as triageTitles reads
-// them, "Option A (title)" in letter order: none when it has no single
-// "What to do" section.
+// incidentReportOptions is report's option letters as triageTitles reads
+// them, "Option A" in letter order: none when it has no single "What to do"
+// section. It names letters alone: the line it goes into is the gateway's
+// own, outside the report frame, so no report text is copied there.
 func incidentReportOptions(report string) []string {
 	options, _ := triageTitles(report)
 	letters := make([]string, 0, len(options))
@@ -58,12 +59,7 @@ func incidentReportOptions(report string) []string {
 	sort.Strings(letters)
 	out := make([]string, 0, len(letters))
 	for _, l := range letters {
-		title := strings.Join(strings.FieldsFunc(options[l], isPySpace), " ")
-		if title == "" {
-			out = append(out, "Option "+l)
-			continue
-		}
-		out = append(out, "Option "+l+" ("+title+")")
+		out = append(out, "Option "+l)
 	}
 	return out
 }
