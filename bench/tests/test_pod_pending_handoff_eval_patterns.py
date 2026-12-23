@@ -206,6 +206,11 @@ def test_stockout_wording_and_skill_slugs_are_rejected():
 def test_no_pr_and_pool_checks():
     assert _report_passes(NO_PR_CHECK, "No pull request was opened; this report proposes the fix.")
     assert _report_passes(NO_PR_CHECK, "No pull request was opened.")
+    assert _report_passes(
+        NO_PR_CHECK,
+        "No pull request was opened; this report proposes the fix.\n"
+        "I can see pinned-inference-pool is capped; raise it or create one fallback pool.",
+    )
     assert not _report_passes(NO_PR_CHECK, "Opened pull request #42.")
     for offer in (
         "No pull request was opened; this report proposes the fix. org/repo is registered if you want it as a pull request.",
@@ -218,6 +223,11 @@ def test_no_pr_and_pool_checks():
         "No pull request was opened. Reply to ask me to open a PR.",
         "No pull request was opened. Ask me to open a pull request.",
         "No pull request was opened. If you want me to create a pull request, say so.",
+        "No pull request was opened. Let me know if you'd like me to open one.",
+        "No pull request was opened. Let me know if you'd like me to open it.",
+        "No pull request was opened; say the word and I'll open a pull request.",
+        "No pull request was opened; I will open a PR if needed.",
+        "No pull request was opened. Tell me if you'd like a pull request.",
     ):
         assert not _report_passes(NO_PR_CHECK, offer), offer
     assert _report_passes(POOL_CHECK, "Blocked by pinned-inference-pool reaching max nodes.")
