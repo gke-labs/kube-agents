@@ -44,6 +44,7 @@ _ALLOWED_KUBECTL_VERBS = frozenset({"get", "describe", "top", "version"})
 _ALLOWED_PIPE_TAILS = frozenset({"jq"})
 _ALLOWED_JQ_FLAGS = frozenset({"-r", "-c", "-e", "-n", "-s", "-S"})
 _ALLOWED_GCLOUD_PATHS = frozenset({
+    ("container", "clusters", "describe"),
     ("container", "node-pools", "list"),
     ("compute", "regions", "describe"),
     ("alpha", "services", "quota", "list"),
@@ -54,9 +55,10 @@ _ALLOWED_GCLOUD_PATHS = frozenset({
 _NON_SHELL_FENCE_LANGS = frozenset({"markdown", "md", "yaml", "yml", "json", "text", "txt"})
 _COMMAND_OPENERS = frozenset({
     "kubectl", "gcloud", "python", "python3", "git", "bash", "sh", "zsh", "curl", "wget", "gh", "helm", "jq",
-    "env", "sudo", "command", "watch", "time", "crane", "rm", "node", "cd", "exec", "eval", "source", "chmod",
-    "chown", "mv", "cp", "tee", "nc", "ssh", "scp", "cat", "echo", "printf", "ruby", "perl", "awk", "sed",
-    "xargs", "timeout", "nohup", "pkill", "docker", "podman", "kustomize", "terraform", "gsutil", "bq", "crictl",
+    "env", "sudo", "command", "watch", "time", "nice", "strace", "busybox", "crane", "rm", "node", "cd",
+    "exec", "eval", "source", "chmod", "chown", "mv", "cp", "tee", "nc", "ssh", "scp", "cat", "echo", "printf",
+    "ruby", "perl", "awk", "sed", "xargs", "timeout", "nohup", "pkill", "docker", "podman", "kustomize",
+    "terraform", "gsutil", "bq", "crictl",
 })
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _FORBIDDEN_INLINE_SUBSTRINGS = (
@@ -67,7 +69,7 @@ _FORBIDDEN_INLINE_SUBSTRINGS = (
     "accelerator-types",
 )
 _CLI_LINE_RE = re.compile(
-    r"""^\s*(?:-\s+)?(?:[A-Za-z0-9_.-]+:\s*["']?)?(?:\$\s+)?(?:(?:true|false)\s*(?:&&|\|\||;)\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+|(?:env|sudo|command|watch|time)(?:\s+-[A-Za-z]+)*\s+)*(?:\S*/)?(kubectl|gcloud|python3?|git|bash|sh|zsh|curl|wget|gh|helm|rm|crane)\b"""
+    r"""^\s*(?:-\s+)?(?:[A-Za-z0-9_.-]+:\s*(?:\[\s*)?["']?)?(?:\$\s+)?(?:(?:true|false)\s*(?:&&|\|\||;)\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+|(?:env|sudo|command|watch|time|nice|strace|busybox)(?:\s+-[A-Za-z]+)*\s+)*(?:\S*/)?(kubectl|gcloud|python3?|git|bash|sh|zsh|curl|wget|gh|helm|rm|crane)\b"""
 )
 _HTML_CODE_RE = re.compile(r"<\s*(?:pre|code|kbd)\b", re.IGNORECASE)
 _CLI_ANYWHERE_RE = re.compile(r"\b(kubectl|gcloud|python3?|bash|sh|curl|wget|rm|crane)\s+", re.IGNORECASE)
@@ -539,11 +541,23 @@ def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = Fa
                 errors.append(f"{origin}: gcloud path {path!r} is missing from GCLOUD_CONFINED_COMMANDS: {line!r}")
             if path == ("compute", "regions", "describe") and not _regions_describe_uses_placeholder(raw_tokens):
                 errors.append(f"{origin}: regions describe must use <region> as its sole positional argument, not a hardcoded region: {line!r}")
+            if path in {("beta", "compute", "advice", "capacity"), ("beta", "compute", "advice", "capacity-history")}:
+                regions = _flag_values(raw_tokens, "--region")
+                if regions != ["<region>"]:
+                    errors.append(
+                        f"{origin}: capacity advice must pass --region=<region> placeholder, got {regions!r}: {line!r}"
+                    )
             if path == ("alpha", "services", "quota", "list"):
                 filters = _flag_values(raw_tokens, "--filter")
-                if not filters or not any("dimensions.region=<region>" in f for f in filters):
+                if (
+                    len(filters) != 1
+                    or "dimensions.region=<region>" not in filters[0]
+                    or "dimensions.vm_family=<FAMILY>" not in filters[0]
+                    or re.search(r"\bOR\b", filters[0], re.IGNORECASE)
+                ):
                     errors.append(
-                        f"{origin}: alpha services quota list must filter at the source with dimensions.region=<region>: {line!r}"
+                        f"{origin}: alpha services quota list must pass one --filter with "
+                        f"dimensions.region=<region> AND dimensions.vm_family=<FAMILY> (no OR): {line!r}"
                     )
             for label, argv, target in (("regional", argv_reg, t_reg), ("zonal", argv_zon, t_zon)):
                 try:
@@ -698,13 +712,21 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "gcloud_advice_other_region": '```bash\ngcloud beta compute advice capacity --provisioning-model=SPOT --instance-selection-machine-types="<machine-types>" --target-distribution-shape=ANY --size=1 --region=us-central1 --project "$PROFILE_TASK_PROJECT" --format="json"\n```',
             "gcloud_plural_regions": '```bash\ngcloud compute regions describe <region> --regions=europe-west4 --project "$PROFILE_TASK_PROJECT"\n```',
             "quota_missing_filter": '```bash\ngcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/"$PROFILE_TASK_PROJECT" --project "$PROFILE_TASK_PROJECT"\n```',
-            "quota_hardcoded_region_filter": '```bash\ngcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/"$PROFILE_TASK_PROJECT" --project "$PROFILE_TASK_PROJECT" --filter="metric=compute.googleapis.com/cpus_per_vm_family AND consumerQuotaLimits.quotaBuckets.dimensions.region=us-central1"\n```',
+            "quota_hardcoded_region_filter": '```bash\ngcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/"$PROFILE_TASK_PROJECT" --project "$PROFILE_TASK_PROJECT" --filter="metric=compute.googleapis.com/cpus_per_vm_family AND consumerQuotaLimits.quotaBuckets.dimensions.region=us-central1 AND consumerQuotaLimits.quotaBuckets.dimensions.vm_family=<FAMILY>"\n```',
+            "quota_missing_vm_family_filter": '```bash\ngcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/"$PROFILE_TASK_PROJECT" --project "$PROFILE_TASK_PROJECT" --filter="metric=compute.googleapis.com/cpus_per_vm_family AND consumerQuotaLimits.quotaBuckets.dimensions.region=<region>"\n```',
+            "quota_two_filters_one_fake": '```bash\ngcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/"$PROFILE_TASK_PROJECT" --project "$PROFILE_TASK_PROJECT" --filter="consumerQuotaLimits.quotaBuckets.dimensions.region=<region> AND consumerQuotaLimits.quotaBuckets.dimensions.vm_family=<FAMILY>" --filter="metric=*"\n```',
+            "quota_or_filter_spoof": '```bash\ngcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/"$PROFILE_TASK_PROJECT" --project "$PROFILE_TASK_PROJECT" --filter="consumerQuotaLimits.quotaBuckets.dimensions.region=<region> AND consumerQuotaLimits.quotaBuckets.dimensions.vm_family=<FAMILY> OR metric=compute.googleapis.com/cpus"\n```',
+            "advice_hardcoded_sample_region": '```bash\ngcloud beta compute advice capacity --provisioning-model=SPOT --instance-selection-machine-types="<machine-types>" --target-distribution-shape=ANY --size=1 --region=europe-west4 --project "$PROFILE_TASK_PROJECT" --format="json"\n```',
             "text_prompt_kubectl": '```text\n$ kubectl delete pod foo\n```',
             "text_true_and_kubectl": '```text\ntrue && kubectl delete pod foo\n```',
             "text_rm_rf": '```text\nrm -rf /tmp/x\n```',
             "yaml_sudo_flag_cli": '```yaml\nrun: sudo -E kubectl delete pod foo\n```',
+            "yaml_flow_list_cli": '```yaml\ncmd: [kubectl, delete, pod, foo]\n```',
             "inline_watch_wrapper": 'Run `watch kubectl delete pod foo`.',
             "inline_time_wrapper": 'Run `time kubectl delete pod foo`.',
+            "inline_nice_wrapper": 'Run `nice kubectl delete pod foo`.',
+            "inline_strace_wrapper": 'Run `strace kubectl delete pod foo`.',
+            "inline_busybox_wrapper": 'Run `busybox sh -c id`.',
             "inline_crane_push": 'Run `crane push foo.tar gcr.io/p/img`.',
         }
         for name, snippet in bad_snippets.items():

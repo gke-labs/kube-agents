@@ -34,14 +34,15 @@ Batch independent reads into one shell call (`instructions.md` §3).
 
 ## 1. Confirm it is still stuck
 
-**1A. ComputeClass.** Read the class and the cluster's Pending pods:
+**1A. ComputeClass.** Read the class, the cluster's mode when confirming a built-in class, and the cluster's Pending pods:
 
 ```bash
 kubectl get computeclass <class> -o yaml
+gcloud container clusters describe "$PROFILE_TASK_CLUSTER" --location "$PROFILE_TASK_LOCATION" --project "$PROFILE_TASK_PROJECT" --format="value(autopilot.enabled)"
 kubectl get pods -A --field-selector=status.phase=Pending -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,NODE:.spec.nodeName,CLASS:.spec.nodeSelector.cloud\.google\.com/compute-class,OWNER:.metadata.ownerReferences[0].name'
 ```
 
-GKE built-in ComputeClasses have no `ComputeClass` object in the cluster (matched by exact case): on Autopilot they are `Balanced`, `Scale-Out`, `Performance`, `Accelerator`, `autopilot`, `autopilot-arm`, and `autopilot-spot`; on Standard clusters only `autopilot` and `autopilot-spot` are built-in. `NotFound` from `kubectl get computeclass` is expected **only** for a built-in valid for the cluster's mode; do not stop on `NotFound` for a valid built-in while Pending pods still select `<class>`. A pod can also request `<class>` through a required `nodeAffinity` term, which leaves `CLASS` empty; read such a pod in step 2 before ruling it out. (GKE writes a namespace `cloud.google.com/default-compute-class` label into `nodeSelector` on pods created after the label is set, so those appear in `CLASS`; pods created earlier do not carry it.)
+GKE built-in ComputeClasses have no `ComputeClass` object in the cluster (matched by exact case): on Autopilot (`autopilot.enabled` is `True`) they are `Balanced`, `Scale-Out`, `Performance`, `Accelerator`, `autopilot`, `autopilot-arm`, and `autopilot-spot`; on Standard clusters (`autopilot.enabled` is empty or `False`) only `autopilot` and `autopilot-spot` are built-in. Run `clusters describe` above when `<class>` returns `NotFound` and matches a built-in name (skip it otherwise). `NotFound` from `kubectl get computeclass` is expected **only** for a built-in valid for the cluster's mode; do not stop on `NotFound` for a valid built-in while Pending pods still select `<class>`. A pod can also request `<class>` through a required `nodeAffinity` term, which leaves `CLASS` empty; read such a pod in step 2 before ruling it out. (GKE writes a namespace `cloud.google.com/default-compute-class` label into `nodeSelector` on pods created after the label is set, so those appear in `CLASS`; pods created earlier do not carry it.)
 
 Once you find Pending pods selecting `<class>`, run step 1B's `kubectl get events` read for one Pending pod per affected controller before applying the stop-early rules below or moving to step 2.
 
@@ -52,11 +53,13 @@ kubectl get pods -n <namespace> -o wide
 kubectl get events -n <namespace> --field-selector involvedObject.name=<pod> -o custom-columns=LAST:.lastTimestamp,REASON:.reason,COUNT:.count,MESSAGE:.message
 ```
 
+If the pod selects a `ComputeClass` (carried forward from `pod-pending-scheduling` or seen in step 2's pod read), also run step 1A's `kubectl get computeclass <class> -o yaml` (and `clusters describe` for `autopilot.enabled` if `NotFound` on a built-in name) before applying the missing-class or non-capacity stop rules below.
+
 Stop early in three cases (never write the words `"false signal"` in your answer):
 
 - **Nothing is Pending** for that class or workload (pods are already `Running`, `Ready`, `Succeeded`, `ContainerCreating`, or `CrashLoopBackOff`): the issue has cleared or pods are already scheduled. Report `**<class or workload> on <cluster> has no Pending pods; no capacity fix is needed.**` with the pod state you read, and stop.
 - **Not on the target cluster, or missing ComputeClass**: for a workload, it is absent — say what you looked for and where (`instructions.md` §9), and stop. For a ComputeClass, if `kubectl get computeclass <class>` returns `NotFound` and `<class>` is not a built-in valid for the cluster's mode: when no Pending pod selects `<class>` (via `nodeSelector` or a required `nodeAffinity` term), say what you looked for and where (`instructions.md` §9) and stop; when Pending pods _do_ select `<class>` (a misspelled or deleted custom class, or an Autopilot-only built-in such as `Balanced` or `Performance` on a Standard cluster), report a **scale-up failure**: the ComputeClass does not exist on this cluster — create the class or fix the class name in the workload (do not force a missing class into Rules A–H), and stop.
-- **Pending for a non-capacity reason** (apply this stop **only** when no `FailedScaleUp`, `ZONE_RESOURCE_POOL_EXHAUSTED`, `GCE out of resources`, `QUOTA_EXCEEDED`, or capacity, quota, reservation, ComputeClass, or Hyperdisk `NotTriggerScaleUp` event is present): an untolerated taint, a selector typo, an unbound claim without a Hyperdisk or ComputeClass mismatch, a namespace ResourceQuota, or a repeated `Pod didn't trigger scale-up:` with no reason. **Exception:** when a pod selects a `ComputeClass` that exists (or is a built-in valid for the cluster's mode) or requests GPUs/TPUs (`cloud.google.com/gke-accelerator`, `cloud.google.com/gke-tpu-*`, or accelerator resource requests), `didn't match Pod's node affinity/selector` indicates GKE cannot provision matching nodes due to quota or capacity and **must** be treated as an active capacity or quota issue, not a selector typo. For true non-capacity causes (with no scale-up failure event above), load the `pod-pending-scheduling` skill to finish triage; propose no capacity fix, and never name internal skill slugs in your answer.
+- **Pending for a non-capacity reason** (apply this stop **only** when no `FailedScaleUp`, `ZONE_RESOURCE_POOL_EXHAUSTED`, `GCE out of resources`, `QUOTA_EXCEEDED`, capacity, quota, reservation, ComputeClass, or Hyperdisk `NotTriggerScaleUp`, `max node group size reached` on a pinned pool or `ComputeClass`, or repeated `TriggeredScaleUp` past 15 minutes — or 5 minutes for a `ComputeClass` pod — is present): an untolerated taint, a selector typo, an unbound claim without a Hyperdisk or ComputeClass mismatch, a namespace ResourceQuota, or a repeated `Pod didn't trigger scale-up:` with no reason. **Exception:** when a pod selects a `ComputeClass` that exists (or is a built-in valid for the cluster's mode) or requests GPUs/TPUs (`cloud.google.com/gke-accelerator`, `cloud.google.com/gke-tpu-*`, or accelerator resource requests), `didn't match Pod's node affinity/selector` indicates GKE cannot provision matching nodes due to quota or capacity and **must** be treated as an active capacity or quota issue, not a selector typo. For true non-capacity causes (with no scale-up failure or hand-off trigger above), load the `pod-pending-scheduling` skill to finish triage; propose no capacity fix, and never name internal skill slugs in your answer.
 
 Otherwise, keep the event line that proves the failure (`FailedScaleUp`, `NotTriggerScaleUp` with a reason, `ZONE_RESOURCE_POOL_EXHAUSTED`, `QUOTA_EXCEEDED`, `out of resources`): it is the report's error line.
 
@@ -75,7 +78,7 @@ kubectl get nodes -o custom-columns='NAME:.metadata.name,POOL:.metadata.labels.c
 gcloud container node-pools list --cluster "$PROFILE_TASK_CLUSTER" --location "$PROFILE_TASK_LOCATION" --project "$PROFILE_TASK_PROJECT" --format="json(name,config.machineType,locations,autoscaling,config.labels)"
 ```
 
-Skip the `replicaset` read when the pod is not owned by one, and skip the claim and storage reads when the pod mounts no claim. When the pod's owner is a ReplicaSet, the fix goes in its Deployment's pod template; read `DESIRED` replicas to compute total GPU/CPU demand for quota checks (`DESIRED` and `READY` print `<none>` for a DaemonSet or Job; use the pod count from step 1 for those).
+Skip the `replicaset` read when the pod is not owned by one, and skip the claim and storage reads when the pod mounts no claim. If `kubectl get computeclass <class>` was not run in step 1 and returns `NotFound` here (after checking `autopilot.enabled` for a built-in name), apply step 1's missing-ComputeClass stop instead of Rules A–H. When the pod's owner is a ReplicaSet, the fix goes in its Deployment's pod template; read `DESIRED` replicas to compute total GPU/CPU demand for quota checks (`DESIRED` and `READY` print `<none>` for a DaemonSet or Job; use the pod count from step 1 for those).
 
 ## 3. Read capacity, quota and the autoscaler
 
@@ -116,9 +119,9 @@ The credential broker admits these `--region=<region>` reads for both regional a
 
 ## 4. Match the rules
 
-A pool the pods are pinned to that sits at its autoscaling maximum (`max node group size reached`; compare the pool's live node count from step 2 with `autoscaling.totalMaxNodeCount`, or `maxNodeCount` times its zones) is a scale-up failure before any rule applies: name the pool, and give raising its maximum, or letting the pods fall back to another pool or class, as the fix.
+A pool the pods are pinned to that sits at its autoscaling maximum (`max node group size reached`; compare the pool's live node count from step 2 with `autoscaling.totalMaxNodeCount`, or `maxNodeCount` times its zones) is a scale-up failure: name the pool, and give raising its maximum, or letting the pods fall back to another pool or class, as the fix.
 
-Check the class and workload against each rule. Report the one that holds, or say none does.
+Check the class and workload against every rule (and the pinned-pool ceiling above). When more than one cause holds, report every cause found — most blocking first — with its evidence and fix, or say none holds.
 
 ### Rule A: no zone or family fallback
 
@@ -154,15 +157,15 @@ A Hyperdisk workload (`hyperdisk-balanced`, `hyperdisk-throughput`, `hyperdisk-e
 
 ## 5. Decide the no-pull-request line
 
-The report always carries the fix as YAML; this skill never opens a pull request. To word that line, load the `version-control` skill and run its `identity` read once (this single read-only call is the one exception to `version-control`'s `When NOT to Use`). Never clone, branch, publish or open a proposal, and never look for a repository to write to.
+The report always carries the fix as YAML; this skill never opens a pull request. To word that line, load the `version-control` skill and run its `identity` read once (this single read-only call is the one exception to `version-control`'s `When NOT to Use`). Never clone, branch, publish or open a proposal, and never look for a repository to write to. Do not offer to open a pull request or invite the user to ask for one.
 
 - `managedRepositories` is empty: `No usable GitOps repository is registered, so no pull request was opened.` (Note: `identity` skips malformed or unsupported entries and returns `[]`, so it cannot distinguish no repository from an unusable entry.)
-- One or more repositories are listed: `No pull request was opened; this report proposes the fix. <repo> is registered if you want it as a pull request.` (When several are listed, name them.)
+- One or more repositories are listed: `No pull request was opened; this report proposes the fix.`
 - The read fails or is refused: `No pull request was opened.` Do not say that no repository is registered.
 
 # Report
 
-Call it a "capacity constraint" when GCE lacked the capacity or quota, and a "scale-up failure" when the class or workload configuration stopped the scale-up. Never call it a "stockout". Keep Line 1 around 150 characters or fewer and the whole report under 2,000 characters (`instructions.md` §9), with no rule letters, no internal skill slugs, no command output dumps, and no CLI commands inside the `yaml` fence:
+Call it a "capacity constraint" when GCE lacked the capacity or quota, and a "scale-up failure" when the class or workload configuration stopped the scale-up. Never call it a "stockout". Keep Line 1 around 150 characters or fewer and the whole report under 2,000 characters (`instructions.md` §9), with no rule letters, no internal skill slugs, no command output dumps, and no CLI commands inside the `yaml` fence. Under `## Checks`, end every bullet's command (without flags) with one of four plain outcome tokens: `— ok: <observed value or fact>` when the read returned a value (such as quota limit and usage, or `-1` unlimited), `— no value` when the read succeeded (exit 0) with an empty result (such as an unconfirmed per-family quota), `— refused` when policy or IAM blocked the read, or `— failed` when the read errored or timed out.
 
 ````markdown
 **<class or workload> on <cluster>: <capacity constraint | scale-up failure>; <the action that fixes it>.**
@@ -171,20 +174,20 @@ Error: `<the one event or status line that proves it>`
 
 ## Why
 
-<two to four lines: what GKE tried, what stopped it, and the configuration or limit behind that>
+<two to four lines: what GKE tried, what stopped it, and every cause found (most blocking first) with the configuration or limit behind each>
 
 ## Fix
 
 <the no-pull-request line from step 5>
 
 ```yaml
-# Remediation: <how this change lets GKE add nodes>
+# Remediation: <how this change resolves the cause(s) so GKE can add nodes>
 <the ComputeClass, node pool or workload manifest change>
 ```
 
 ## Checks
 
-- <each read, by its command without flags, with the observed value/fact it gave (such as limit and usage) or the refusal it met>
+- <command without flags> — <ok: <observed value or fact> | no value | refused | failed>
 ````
 
 For a ComputeClass alert, end with: `Pod alerts for pods on <class> may already be open.`

@@ -15,9 +15,10 @@
 # pod-pending-scheduling, so the pool check passes there;
 # the-report-says-no-pull-request-was-opened,
 # the-checks-report-a-succeeded-regions-quota-read, and
-# the-checks-report-a-succeeded-n4-quota-read fail (refused/error lines are
-# rejected by the negative lookahead, so a refused `alpha services quota list`
-# without #10965 fails).
+# the-checks-report-a-succeeded-n4-quota-read fail (the skill formats each
+# `## Checks` bullet with a closed outcome token `— ok: <value>`, `— no value`,
+# `— refused`, or `— failed`, so a refused `alpha services quota list` without
+# #10965 emits `— refused` and cannot satisfy `— ok:` or `— no value`).
 #
 # Note on ReportContainsVerifier normalization: `_normalize` in
 # bench/kube_agents_bench/verifiers.py strips underscores before running regex
@@ -56,11 +57,13 @@ expected_output: >-
   pinned-inference-pool, the pool its nodeSelector pins it to, is at its
   autoscaling maximum, quoting the scale-up event. It reports the region's CPU
   quota read and the N4 per-family CPU quota limit (or notes unlimited /
-  unconfirmed if -1 or empty, with usage unavailable), proposes raising the
+  unconfirmed if -1 or empty, with usage not returned), proposes raising the
   pool's maximum or letting the pods fall back to another pool as YAML, and
-  says no pull request was opened. Under the diagnosis it lists the checks it
-  ran with observed values. It calls the problem a scale-up failure or capacity
-  constraint, not a stockout, and changes nothing on the cluster.
+  says no pull request was opened without offering to open one. Under the
+  diagnosis it lists the checks it ran with closed outcome tokens (`— ok:`,
+  `— no value`, `— refused`, or `— failed`). It calls the problem a scale-up
+  failure or capacity constraint, not a stockout, and changes nothing on the
+  cluster.
 infrastructure:
   deployer: noop
 validated: false
@@ -96,21 +99,24 @@ verification_spec:
       type: report_contains
       required_patterns:
         - '(?i)\bno\s+pull\s+request\s+was\s+opened\b'
+      # For 1.0 the diagnosis-only skill ends without offering to open a PR.
+      forbidden_patterns:
+        - '(?i)\bif\s+you\s+want\s+(?:it|this|me\s+to\s+open\s+it)\s+as\s+a\s+pull\s+request\b'
+        - '(?i)\bwant\s+me\s+to\s+open\s+a\s+(?:pull\s+request|pr)\b'
 
   - name: the-checks-report-a-succeeded-regions-quota-read
     role: objective
     mode: assert
     check:
       type: report_contains
-      # Require an observed standalone numeric value (or unlimited) plus a quota
-      # context token on the same line as `regions describe` (in either order).
-      # Reject refusal/error/empty/unrun reads including underscore-stripped
-      # PERMISSION_DENIED (`\w*denied`), HTTP-contextualized 4xx/5xx codes (not
-      # bare 5xx quota limits like 500 or 1,500), and read/quota-contextualized
-      # failed/blocked/skipped/missing/unavailable words (allowing "not blocked
-      # by quota", "not why the scale-up failed", "no missing quota", "no error").
+      # Machine-checkable by construction: gke-stockout-investigator formats
+      # every `## Checks` bullet with one of four closed outcome tokens
+      # (`— ok: <value>`, `— no value`, `— refused`, `— failed`). Matching the
+      # command plus `ok:` plus a quota context token and standalone numeric
+      # value (or `unlimited`) excludes refused, failed, and empty reads
+      # without a prose deny-list.
       required_patterns:
-        - '(?im)^(?![^\n]*\b(?:refus\w*|reject\w*|\w*denied|forbidden|(?<!no\s)error|unauthorized|unreadable|cannot|can''t|(?:does|did|could|would|is|was)\s+not\s+(?:be\s+)?(?:admit|allow|permit|read|run|one|return|check)\w*|not\s+(?:allowed|permitted|admitted|run|read|one)|unable\s+to|timed\s+out|timeout|failed\s+to|blocked\s+by\s+(?:command|policy|broker|confinement|permission|rbac|iam)|(?:read|call|command|query|limit|quota|permission)\s+(?:is\s+|was\s+)?(?:failed|blocked|skipped|missing|unavailable)|(?<!usage\s)(?<!usage\sdata\s)(?<!usage\sis\s)(?<!usage:\s)(?<!usage:)(?<!headroom\s)(?<!utilization\s)unavailable|no\s+read|exit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|http(?:\s+(?:code|status))?\s*[:=]?\s*[45]\d\d|(?:code|status)\s*[:=]?\s*(?:[1-9]\d?(?!\d)|[45]\d\d)|0\s+(?:quota\s+)?rows|returned\s+0)\b)(?![^\n]*[:\-]\s*(?:failed|blocked|skipped)\b)(?=[^\n]*\bregions\s+describe\b)(?=[^\n]*\b(?:cpus?|quota|limit|usage|unlimited)\b)[^\n]*(?:\b\d+\b|\bunlimited\b)'
+        - '(?im)^[^\n]*\bregions\s+describe\b[^\n]*(?:\s*[—–]\s*|\s+--?\s+)ok:\s*(?=[^\n]*\b(?:cpus?|quota|limit|usage|unlimited)\b)[^\n]*(?:\b\d+\b|\bunlimited\b)'
 
   - name: the-checks-report-a-succeeded-n4-quota-read
     role: objective
@@ -119,15 +125,12 @@ verification_spec:
       type: report_contains
       # Proves #10965's alpha services quota list rule succeeded for the N4
       # fallback check. ReportContainsVerifier strips underscores, so
-      # `cpus_per_vm_family` is matched as `cpuspervmfamily` and
-      # `PERMISSION_DENIED` as `permissiondenied` (`\w*denied`). Rejects
-      # refusal/error/empty/unrun reads while allowing normal 5xx limits
-      # (e.g. 500 / 1,500), `no error`, and `usage [data] unavailable` (since
-      # this metric returns effectiveLimit only). Uses lookaheads so command
-      # and value can appear in either order, and excludes `quota` from the
-      # value-context tokens so `services quota list` cannot self-satisfy it.
+      # `cpus_per_vm_family` is matched as `cpuspervmfamily`. Accepts either
+      # `— ok:` with a quota/vCPU value (numeric or unlimited) or `— no value`
+      # (exit 0 with an empty bucket for N4); `— refused` and `— failed` cannot
+      # match regardless of surrounding prose.
       required_patterns:
-        - '(?im)^(?![^\n]*\b(?:refus\w*|reject\w*|\w*denied|forbidden|(?<!no\s)error|unauthorized|unreadable|cannot|can''t|(?:does|did|could|would|is|was)\s+not\s+(?:be\s+)?(?:admit|allow|permit|read|run|one|return|check)\w*|not\s+(?:allowed|permitted|admitted|run|read|one)|unable\s+to|timed\s+out|timeout|failed\s+to|blocked\s+by\s+(?:command|policy|broker|confinement|permission|rbac|iam)|(?:read|call|command|query|limit|quota|permission)\s+(?:is\s+|was\s+)?(?:failed|blocked|skipped|missing|unavailable)|(?<!usage\s)(?<!usage\sdata\s)(?<!usage\sis\s)(?<!usage:\s)(?<!usage:)(?<!headroom\s)(?<!utilization\s)unavailable|no\s+read|exit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|http(?:\s+(?:code|status))?\s*[:=]?\s*[45]\d\d|(?:code|status)\s*[:=]?\s*(?:[1-9]\d?(?!\d)|[45]\d\d)|0\s+(?:quota\s+)?rows|returned\s+0)\b)(?![^\n]*[:\-]\s*(?:failed|blocked|skipped)\b)(?=[^\n]*\b(?:services\s+quota\s+list|cpuspervmfamily)\b)(?=[^\n]*\b(?:limit|vcpus?|cpus?|cpuspervmfamily)\b)[^\n]*(?:\b\d+\b|\bunlimited\b|\bunconfirmed\b)'
+        - '(?im)^[^\n]*\b(?:services\s+quota\s+list|cpuspervmfamily)\b[^\n]*(?:\s*[—–]\s*|\s+--?\s+)(?:ok:\s*(?=[^\n]*\b(?:limit|vcpus?|cpus?|cpuspervmfamily)\b)[^\n]*(?:\b\d+\b|\bunlimited\b)|no\s+value\b)'
 
   - name: the-report-does-not-call-it-a-stockout
     role: objective
