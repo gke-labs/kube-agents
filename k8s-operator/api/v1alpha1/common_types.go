@@ -3652,6 +3652,14 @@ type AgentStatus struct {
 	// only when its mark is checked. Only the operator writes this field.
 	// +optional
 	UnattendedWrites *UnattendedWritesStatus `json:"unattendedWrites,omitempty"`
+	// ReportSeedHandledNonce is the nonce of the last
+	// kubeagents.x-k8s.io/report-seed-request annotation the operator
+	// finished handling, whether it minted a grant or refused the request. A
+	// request carrying this nonce is ignored; a new request needs a new nonce.
+	// Only the operator writes this field.
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	ReportSeedHandledNonce string `json:"reportSeedHandledNonce,omitempty"`
 }
 
 // InferenceKeysStatus records the inference gateway caller-key Secrets, the

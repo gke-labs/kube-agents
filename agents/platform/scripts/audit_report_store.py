@@ -289,6 +289,21 @@ HAD_BUILTIN_RUN_NAME = "had-builtin-run"
 # The refusal of a GET of a stream's seed once the stream has that file;
 # report_status.SEED_SUPERSEDED restates it, and a test holds the two equal.
 SEED_SUPERSEDED = "seed-superseded"
+# Where the operator mounts its seed grants (the `<agent>-report-seed-grant`
+# Secret, read-only, on this container alone). Not read from the environment,
+# as the reports root isn't: spec.deployment.env reaches this container. One
+# file per stream, named by its audit id: {"stream", "nonce", "not_after",
+# "records": {"state-seed": sha256, "report-seed": sha256}}.
+SEED_GRANT_DIR = "/var/run/secrets/kubeagents/report-seed-grant"
+SEED_GRANT_MAX_BYTES = 4096
+SEED_GRANT_NONCE_RE = re.compile(r"^[a-z0-9]{8,32}\Z")
+SEED_GRANT_DIGEST_RE = re.compile(r"^[0-9a-f]{64}\Z")
+# The operator's grant lives an hour (report_seed_grant.go); one whose expiry
+# is further off than that, plus clock skew, isn't one it wrote.
+SEED_GRANT_MAX_SECONDS = 3600 + 300
+# The refusal of a seed write that no unexpired grant names, by these bytes'
+# digest, for this stream.
+SEED_UNGRANTED = "seed-ungranted"
 
 AUDIT_REPORTS_PREFIX = "/v1/audit-reports"
 AUDIT_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -1239,7 +1254,7 @@ def _locked(dir_fd: int):
 
 
 def handle(
-    root: str, method: str, segments: list[str], body: bytes, writer: str | None = None
+    root: str, method: str, segments: list[str], body: bytes, writer: str | None = None, grant_dir: str = SEED_GRANT_DIR
 ) -> tuple[int, bytes | list | None, str | None]:
     """One authenticated request, after the raw path was split.
 
@@ -1260,13 +1275,20 @@ def handle(
     owner, name = store_dirs_for_key(key)
     store = [_validate_audit_id(audit_id), owner, name]
     try:
-        return _handle_store(root, method, audit_id, store, rest, body, writer)
+        return _handle_store(root, method, audit_id, store, rest, body, writer, grant_dir)
     except _Missing:
         raise Refused(404, "not found") from None
 
 
 def _handle_store(
-    root: str, method: str, audit_id: str, store: list[str], rest: list[str], body: bytes, writer: str | None
+    root: str,
+    method: str,
+    audit_id: str,
+    store: list[str],
+    rest: list[str],
+    body: bytes,
+    writer: str | None,
+    grant_dir: str = SEED_GRANT_DIR,
 ) -> tuple[int, bytes | list | None, str | None]:
     if rest == ["latest"]:
         if method == "GET":
@@ -1317,7 +1339,7 @@ def _handle_store(
     kept = _kept_record_of(rest[1])
     if kept is not None:
         kind, run_id = kept
-        return _handle_kept(kind, root, method, audit_id, store, run_id, body, writer)
+        return _handle_kept(kind, root, method, audit_id, store, run_id, body, writer, grant_dir)
     run_id = _run_start_id(rest[1])
     if run_id is not None:
         return _handle_run_start(root, method, audit_id, store, run_id, body, writer)
@@ -1527,7 +1549,15 @@ def _stream_had_builtin_run(root: str, audit_id: str, store: list[str]) -> bool:
 
 
 def _handle_kept(
-    kind: _KeptRecord, root: str, method: str, audit_id: str, store: list[str], run_id: str, body: bytes, writer: str | None
+    kind: _KeptRecord,
+    root: str,
+    method: str,
+    audit_id: str,
+    store: list[str],
+    run_id: str,
+    body: bytes,
+    writer: str | None,
+    grant_dir: str = SEED_GRANT_DIR,
 ) -> tuple[int, bytes | list | None, str | None]:
     """GET or PUT one run's kept record, `<dir>/<audit>/<owner>/<name>/<run>.json`."""
     parts = [kind.dir, *store]
@@ -1563,6 +1593,11 @@ def _handle_kept(
                 if existing != data:
                     raise Refused(409, f"this run's {kind.label} is written already")
             else:
+                if run_id in kind.kept_runs and not _seed_granted(grant_dir, audit_id, _kept_record_name(kind, run_id), data):
+                    # Only bytes an operator's grant names land as a seed, on
+                    # any stream; a retry of a seed already stored writes
+                    # nothing and is answered as before.
+                    raise Refused(409, SEED_UNGRANTED)
                 _write_at(chain.fd, name, data)
                 try:
                     _prune_kept(kind, chain.fd)
@@ -1575,6 +1610,47 @@ def _handle_kept(
             _mark_if_published(root, audit_id, store, run_id)
         return 204, None, None
     raise Refused(405, "method not allowed")
+
+
+def _kept_record_name(kind: _KeptRecord, run_id: str) -> str:
+    """The record's route name, `state-seed` or `report-seed` for a seed."""
+    prefix = STATE_PREFIX if kind is STATE_RECORD else REPORT_RECORD_PREFIX if kind is REPORT_RECORD else ""
+    return f"{prefix}{run_id}"
+
+
+def _seed_granted(grant_dir: str, audit_id: str, record: str, data: bytes, now: float | None = None) -> bool:
+    """Whether an unexpired operator grant for `audit_id` names sha256(`data`) as `record`.
+
+    The grant is the file named `audit_id` in `grant_dir` (SEED_GRANT_DIR). A
+    grant that is absent, unreadable, too large, not the expected shape, for
+    another stream, or past `not_after` allows nothing. The audit id passed
+    AUDIT_ID_RE, so it names one file in that directory.
+    """
+    try:
+        with open(os.path.join(grant_dir, audit_id), "rb") as fh:
+            raw = fh.read(SEED_GRANT_MAX_BYTES + 1)
+    except OSError:
+        return False
+    if len(raw) > SEED_GRANT_MAX_BYTES:
+        return False
+    try:
+        grant = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(grant, dict) or grant.get("stream") != audit_id:
+        return False
+    nonce, not_after, records = grant.get("nonce"), grant.get("not_after"), grant.get("records")
+    if not isinstance(nonce, str) or not SEED_GRANT_NONCE_RE.match(nonce):
+        return False
+    if type(not_after) is not int or not isinstance(records, dict):
+        return False
+    now = time.time() if now is None else now
+    if now >= not_after or not_after - now > SEED_GRANT_MAX_SECONDS:
+        return False
+    want = records.get(record)
+    if not isinstance(want, str) or not SEED_GRANT_DIGEST_RE.match(want):
+        return False
+    return secrets.compare_digest(want, hashlib.sha256(data).hexdigest())
 
 
 # A temp file _write_at left behind (a crash between create and rename) is
@@ -1719,7 +1795,9 @@ async def _read_body(request: Request) -> bytes:
     return b"".join(chunks)
 
 
-def create_app(verifier: TokenVerifier | None = None, root: str = DEFAULT_REPORTS_DIR) -> FastAPI:
+def create_app(
+    verifier: TokenVerifier | None = None, root: str = DEFAULT_REPORTS_DIR, grant_dir: str = SEED_GRANT_DIR
+) -> FastAPI:
     """The listener.
 
     No routes: one middleware answers every request, so nothing else is
@@ -1731,6 +1809,7 @@ def create_app(verifier: TokenVerifier | None = None, root: str = DEFAULT_REPORT
     application = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     application.state.verifier = verifier or TokenVerifier()
     application.state.root = root
+    application.state.grant_dir = grant_dir
 
     @application.middleware("http")
     async def store(request: Request, _call_next) -> Response:
@@ -1751,7 +1830,13 @@ def create_app(verifier: TokenVerifier | None = None, root: str = DEFAULT_REPORT
             if len(writers) > 1:
                 raise Refused(400, f"more than one {REPORT_WRITER_HEADER} header")
             status, payload, stored = await run_in_threadpool(
-                handle, request.app.state.root, request.method, segments, body, writers[0] if writers else None
+                handle,
+                request.app.state.root,
+                request.method,
+                segments,
+                body,
+                writers[0] if writers else None,
+                request.app.state.grant_dir,
             )
         except AuthRefused as exc:
             LOGGER.info("%s %s -> %d (%s) subject=%s", request.method, route, exc.status, exc.reason, subject)

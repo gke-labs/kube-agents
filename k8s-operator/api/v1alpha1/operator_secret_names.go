@@ -37,6 +37,7 @@ const (
 	kubeProxyTLSSecretSuffix           = "-kube-proxy-tls"           // #nosec G101 -- Secret name suffix, not a credential
 	credentialProxyControlSecretSuffix = "-credential-proxy-control" // #nosec G101 -- Secret name suffix, not a credential
 	profileIdentitiesSecretSuffix      = "-profile-identities"
+	reportSeedGrantSecretSuffix        = "-report-seed-grant" // #nosec G101 -- Secret name suffix, not a credential
 
 	// BusRunSecretInfix is between the agent's name and the run in the name
 	// of the Secret that the operator writes for a bus migration run:
@@ -126,8 +127,8 @@ func (f OperatorSecretNameForm) Matches(name string) bool {
 // (A2ACredentialSecretNames), the caller keys of the inference gateway and
 // their map, the access token of the A2A MCP server, the tokens of the inject
 // door and of the A2A door, the serving key of the kube-proxy, the control
-// token of the credential broker, the profile identity map, and the Secret of
-// a bus migration run. The operator package builds each name from the same
+// token of the credential broker, the profile identity map, the audit-report
+// store's seed grant, and the Secret of a bus migration run. The operator package builds each name from the same
 // parts. Tests there hold that each function that makes a Secret object
 // with a name is listed with its form, that each name function gives a name
 // with its form, and that each Secret of the golden renders has a form.
@@ -158,6 +159,7 @@ func OperatorSecretNameForms() []OperatorSecretNameForm {
 		ending(kubeProxyTLSSecretSuffix, operatorSecretNameOther),
 		ending(credentialProxyControlSecretSuffix, operatorSecretNameOther),
 		ending(profileIdentitiesSecretSuffix, operatorSecretNameOther),
+		ending(reportSeedGrantSecretSuffix, operatorSecretNameOther),
 		infix(BusRunSecretInfix, operatorSecretNameRun, operatorSecretNameOther),
 		infix(HermesCronOriginalsSecretInfix, operatorSecretNameProfileHash, operatorSecretNameOther),
 	)
@@ -213,6 +215,13 @@ func CredentialProxyControlSecretName(agentName string) string {
 // PlatformAgent of that name. It holds no credential.
 func ProfileIdentitiesSecretName(agentName string) string {
 	return agentName + profileIdentitiesSecretSuffix
+}
+
+// ReportSeedGrantSecretName is the Secret that holds the audit-report
+// store's seed grant, which the gateway's agent-api-auth container mounts,
+// for a PlatformAgent of that name. It holds digests and no credential.
+func ReportSeedGrantSecretName(agentName string) string {
+	return agentName + reportSeedGrantSecretSuffix
 }
 
 // SharedCredentialsSecretName is the default name of the shared credentials

@@ -81,7 +81,8 @@ type ExternalMCPServerSpec struct {
 	// ends with -a2a-nats-creds, -a2a-nats-config, -a2a-callout-keys,
 	// -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
 	// -a2a-session-signing-key, -a2a-cap-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
-	// -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
+	// -kube-proxy-tls, -credential-proxy-control, -profile-identities or
+	// -report-seed-grant, a
 	// name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
 	// and litellm-caller-keys. It may name the shared credentials Secret
 	// platform-agent-secrets, but none of these keys of it: API_SERVER_KEY,

@@ -6477,7 +6477,8 @@ spec:
                               ends with -a2a-nats-creds, -a2a-nats-config, -a2a-callout-keys,
                               -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
                               -a2a-session-signing-key, -a2a-cap-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
-                              -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
+                              -kube-proxy-tls, -credential-proxy-control, -profile-identities or
+                              -report-seed-grant, a
                               name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
                               and litellm-caller-keys. It may name the shared credentials Secret
                               platform-agent-secrets, but none of these keys of it: API_SERVER_KEY,
@@ -8931,6 +8932,15 @@ spec:
                     picked up within a day.
                   format: int64
                   type: integer
+                reportSeedHandledNonce:
+                  description: |-
+                    ReportSeedHandledNonce is the nonce of the last
+                    kubeagents.x-k8s.io/report-seed-request annotation the operator
+                    finished handling, whether it minted a grant or refused the request. A
+                    request carrying this nonce is ignored; a new request needs a new nonce.
+                    Only the operator writes this field.
+                  maxLength: 32
+                  type: string
                 resolvedUniverseDomain:
                   description: |-
                     ResolvedUniverseDomain is the Google Cloud API universe domain the
