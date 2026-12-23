@@ -11,7 +11,7 @@ The Kubernetes Agentic Harness (`kube-agents`): agent configurations, personas a
   - `platform/`: Platform Agent config, scaffolded at pod startup into the `platform` profile.
   - `cluster/`: Cluster Agent _template_ (persona, scoped config, runtime-debugging skills), scaffolded per cluster at runtime; not deployed directly.
   - `contributor/`: Contributor-agent protocol (claim/PR/review/escalation loop for external bots over GitHub alone); not a runtime blueprint or shipped.
-- `.agents/skills/`: Repo-level (unshipped) skills: PR/cluster review (`adversarial`, `security`, `docs-drift`, `chat UX`, `skill-review`), `review-preflight` (clean-context pre-PR set), `review-address-feedback`, `install-`/`uninstall-`/`upgrade-kube-agents`, and `edit-mirrored-skill` (mirrored `gke-*` skills).
+- `.agents/skills/`: Repo-level (unshipped) skills: PR/cluster review (adversarial, security, docs-drift, chat UX, `skill-review`), `review-preflight` (clean-context pre-PR set), `review-address-feedback`, `install-`/`uninstall-`/`upgrade-kube-agents`, and `edit-mirrored-skill` (mirrored `gke-*` skills).
 - `.agents/rules/`: Repo-level rules by family: `core_engineering.md`, `github_actions.md`, `pre_pr_review.md`, `eval_driven_development.md`, `documentation.md`, `chat_ux.md`, `public_surfaces.md`, `dependency_pins.md`, `test_flakes.md`, `third_party_cves.md`.
 - `a2a/`: Bus Go module: wire library, `a2a` topics CLI (`docs/designs/spec-a2a-payloads.md`), gateway, auth-callout, `memory/` (OKF Curator), `persona/` (bus content), `lib/persona/` (persona format).
 - `kube-proxy/`: `kube-proxy` image binary.
@@ -150,7 +150,8 @@ Rules (see also [`documentation.md`](.agents/rules/documentation.md)):
   (`SKILL.md` excepted per `.agents/skills/skill-review/SKILL.md`).
 
 Run `make docs-check` before pushing (generated regions, links/anchors/reachability, terminology,
-site audience/prose, context budget, PR template sections, upgrade-table labels).
+site audience/prose, context budget and rule caps, PR template sections, upgrade-table labels, cron
+inventory).
 
 ## Contributing as an agent
 
@@ -237,9 +238,9 @@ live contract: if it disagrees with this section, believe the comment and fix th
 [resolving the threads](docs/pull-request-workflow.md#resolving-conversations); full workflow skill:
 [`review-address-feedback`](.agents/skills/review-address-feedback/SKILL.md).
 
-**Read Self-Review first (human or bot):** absent, empty, or bare "reviewed it" → report first;
-unsupported claim → serious finding; rejected finding with a reason → engage with the reason rather
-than restating it.
+**What any reviewer reads first (human or agent):** read **Self-Review** before the diff — absent,
+empty, or bare "reviewed it" → report first; unsupported claim → serious finding; rejected finding
+with a reason → engage with the reason rather than restating it.
 
 **When it runs:** `opened`, `reopened`, and draft-marked-ready. Pushes re-trigger nothing unless the
 last review said the branch does not merge. Comment `/review` (strict on current commit) or
@@ -248,9 +249,10 @@ last review said the branch does not merge. Comment `/review` (strict on current
 **Human reviewer assignment:** `.github/workflows/auto_request_review.yml` assigns from
 `.github/auto_request_review.yml` on green `AI Review` (0 findings on first review; no 🔴 High on
 later ones; 🟠 Medium posted, not held: [the cases](docs/pull-request-workflow.md#what-the-check-means))
-or once at the third reviewed commit while grey (hand-off comment; reviewer decides). Bot-opened PRs
-assign on check completion; `/request-review` (start of comment; owners, members, collaborators)
-overrides the gate.
+or once at the third reviewed commit while grey. First request posts a hand-off comment: reviewer
+decides, you reply in threads. Bot-opened PRs assign on check completion; `/request-review` (start
+of comment; owners, members, collaborators) overrides the gate for a disputed finding or missing
+review.
 
 **What agents must do:** Drafts sit outside the queue until marked ready. After opening a ready PR,
 tell the user the bot review is coming and **offer to wait for it** (one-line "no findings" is a
@@ -263,7 +265,7 @@ fix/push back/defer, let them decide before editing code; answer disagreed findi
 - **Green is settled:** `success` ends the bot's part (no `/review` after it). Answer open 🟠
   Mediums by reply, push a fix only for defects you would have fixed unasked, and let the human rule
   on the rest. Only human `CHANGES_REQUESTED`, a non-author `/review`, or a diff >2× the green head
-  owes another pass; a no-op merge of `main` earns none.
+  owes another pass; a merge of `main` changing nothing of yours earns none.
 - **Later rounds decline by default:** fix 🟠 Medium only as a `behaviour` finding on PR-added code
   via one mechanical edit per site; fix valid 🔴 High on any round; any fix adding a mechanism is a
   human design question (defer to an issue).
@@ -272,11 +274,12 @@ run would show, why no install reaches it>`), and **Self-Review** in the same pu
   `/review`. A description ask repeated after your reply is for the human reviewer, not another edit.
 
 **Resolve threads** after replying (resolved threads collapse) once confident the issue is addressed
-(fix on PR head naming its commit, or factually wrong against `main` with proof), when declining or
-deferring a `kube-agents-bot` finding (reply gives reason + follow-up issue and **Self-Review**
-names it), or after editing the body for a description thread — open threads block merge
-([why](docs/pull-request-workflow.md#who-owns-an-open-pull-request)). Unresolve if a reviewer asks
-for the fix. Keep a person's judgment call, declined ask, or unanswered rebuttal open with a reply.
+(fix on PR head naming its commit, or factually wrong against `main` — not a stale checkout — with
+proof), when declining or deferring a `kube-agents-bot` finding (reply gives reason + any follow-up
+issue and **Self-Review** names it), or after editing the body for a description thread — open
+threads block merge ([why](docs/pull-request-workflow.md#who-owns-an-open-pull-request)). Unresolve
+if a reviewer asks for the fix. Keep a person's judgment call, declined ask, or unanswered rebuttal
+open with a reply.
 
 ## Before Reviewing Someone Else's Pull Request
 

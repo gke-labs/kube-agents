@@ -195,6 +195,17 @@ class MeasureRulesTest(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     check_context_budget.measure_rules()
 
+    def test_broken_symlink_raises_clean_relative_path(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rules_dir = root / ".agents" / "rules"
+            rules_dir.mkdir(parents=True)
+            (rules_dir / "dangling.md").symlink_to(rules_dir / "nonexistent.md")
+            with mock.patch.object(check_context_budget, "REPO", root):
+                with self.assertRaises(FileNotFoundError) as ctx:
+                    check_context_budget.measure_rules()
+        self.assertEqual(str(ctx.exception), ".agents/rules/dangling.md")
+
 
 class RealFilesTest(unittest.TestCase):
     """The repository's own files are inside the budget."""
@@ -319,6 +330,18 @@ class FailurePathTest(unittest.TestCase):
                 code, output = run_main()
         self.assertEqual(code, 1)
         self.assertIn("MISSING", output)
+
+    def test_broken_symlink_rule_file_fails_with_clean_path(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_temp_repo(root, 10)
+            rules_dir = root / check_context_budget.RULES_DIR
+            (rules_dir / "dangling.md").symlink_to(rules_dir / "nonexistent.md")
+            with mock.patch.object(check_context_budget, "REPO", root):
+                code, output = run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("MISSING  .agents/rules/dangling.md -- expected readable rule file(s)", output)
+        self.assertNotIn(str(root), output)
 
     def test_budget_above_rule_cap_fails(self):
         with mock.patch.object(

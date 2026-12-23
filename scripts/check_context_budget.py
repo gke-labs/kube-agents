@@ -145,9 +145,9 @@ def measure_rules(rules_dir: Path | None = None) -> dict[str, int]:
 
     Each rule file is measured with its own ``seen`` set because Antigravity
     applies ``RULE_FILE_BYTE_CAP`` independently to every rule file it loads.
-    Raises ``FileNotFoundError`` if the directory is missing or contains no
-    matching rule files, so a moved or renamed rules tree fails the check
-    rather than reporting zero.
+    Raises ``FileNotFoundError`` if the directory is missing, contains no
+    matching rule files, or has an unreadable/dangling entry, so a moved or
+    broken rules tree fails the check rather than reporting zero.
     """
     directory = REPO / RULES_DIR if rules_dir is None else rules_dir
     if not directory.is_dir():
@@ -160,6 +160,8 @@ def measure_rules(rules_dir: Path | None = None) -> dict[str, int]:
     sizes: dict[str, int] = {}
     for path in rule_files:
         name = path.relative_to(REPO).as_posix() if path.is_relative_to(REPO) else path.name
+        if not path.is_file():
+            raise FileNotFoundError(name)
         sizes[name] = loaded_size(path)
     return sizes
 
@@ -174,7 +176,7 @@ def main() -> int:
     try:
         rule_sizes = measure_rules()
     except FileNotFoundError as missing:
-        print(f"MISSING  {missing} -- expected at least one rule file under {RULES_DIR}")
+        print(f"MISSING  {missing} -- expected readable rule file(s) under {RULES_DIR}")
         return 1
 
     failed = False
