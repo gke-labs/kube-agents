@@ -711,6 +711,100 @@ class GuardTests(unittest.TestCase):
             )
         )
 
+    def test_valueless_value_requiring_ops_fail_closed_and_falsy_values_hold(self):
+        plain_deploy = DEPLOY.format(mem="256Mi")
+        files = {"clusters/prod-eu/payments/checkout.yaml": plain_deploy}
+
+        # Direct compare() fails closed when expected is None for value-requiring ops.
+        for op in ("!=", "==", "regex", ">=", ">", "<=", "<"):
+            with self.subTest(direct_op=op):
+                self.assertFalse(dm.compare("None", op, None))
+                self.assertFalse(dm.compare(3, op, None))
+
+        # evaluate_guard fails closed on omitted or None value for value-requiring ops (both $text and YAML).
+        for op in ("!=", "==", "regex"):
+            for path_expr in ("$text", "spec.replicas"):
+                for extra in ({}, {"value": None}):
+                    with self.subTest(op=op, path=path_expr, extra=extra):
+                        exp = {"file": "clusters/*/payments/checkout.yaml", "path": path_expr, "op": op, **extra}
+                        res = dm.evaluate_guard(exp, files)
+                        self.assertEqual(len(res), 1)
+                        self.assertFalse(res[0]["ok"])
+
+        def _rec(expect):
+            return dm.Record(
+                path="knowledge/decisions/DEC-2026-099.md",
+                meta={
+                    "type": "decision",
+                    "id": "DEC-2026-099",
+                    "title": "Guard validation test",
+                    "status": "active",
+                    "scope": {"paths": ["clusters/*/payments/checkout.yaml"]},
+                    "guard": {"rule": "test", "severity": "block", "expect": expect},
+                },
+                body="",
+            )
+
+        # validate_record rejects omitted or None value for value-requiring ops.
+        for op in ("!=", "==", "regex"):
+            for extra in ({}, {"value": None}):
+                with self.subTest(validate_op=op, extra=extra):
+                    errs = dm.validate_record(
+                        _rec({"file": "clusters/*/payments/checkout.yaml", "path": "spec.replicas", "op": op, **extra})
+                    )
+                    self.assertIn("guard.expect needs file, path, op, value", errs)
+
+        # validate_record omits 'value' from the missing-fields error for valueless ops.
+        missing_path_errs = dm.validate_record(
+            _rec({"file": "clusters/*/payments/checkout.yaml", "op": "absent"})
+        )
+        self.assertIn("guard.expect needs file, path, op", missing_path_errs)
+
+        # validate_record rejects non-string or blank file/path.
+        bad_file_errs = dm.validate_record(
+            _rec({"file": ["clusters/*/payments/checkout.yaml"], "path": "spec.replicas", "op": "absent"})
+        )
+        self.assertIn("guard.expect.file must be a non-empty string", bad_file_errs)
+        bad_path_errs = dm.validate_record(
+            _rec({"file": "clusters/*/payments/checkout.yaml", "path": "  ", "op": "absent"})
+        )
+        self.assertIn("guard.expect.path must be a non-empty string", bad_path_errs)
+
+        # Explicit falsy values (0, False, "") remain valid and pass evaluation.
+        falsy_manifest = (
+            "apiVersion: apps/v1\n"
+            "kind: Deployment\n"
+            "metadata:\n"
+            "  name: checkout\n"
+            "  namespace: payments\n"
+            "spec:\n"
+            "  replicas: 0\n"
+            "  paused: false\n"
+            "  note: \"\"\n"
+        )
+        repo = Repo()
+        self.addCleanup(repo.close)
+        repo.write("clusters/prod-eu/payments/falsy.yaml", falsy_manifest)
+        repo.commit("test: add falsy-value manifest")
+        for path_expr, val in (("spec.replicas", 0), ("spec.paused", False), ("spec.note", "")):
+            with self.subTest(falsy_path=path_expr, val=val):
+                exp = {"file": "clusters/*/payments/falsy.yaml", "path": path_expr, "op": "==", "value": val}
+                self.assertEqual(dm.validate_record(_rec(exp)), [])
+                self.assertTrue(dm.evaluate_guard(exp, {"clusters/prod-eu/payments/falsy.yaml": falsy_manifest})[0]["ok"])
+                self.assertTrue(dm._guard_passes_on_head(repo.path, {"expect": exp}, []))
+
+        # _guard_passes_on_head rejects omitted or None value on value-requiring ops (incl. != and regex).
+        for op in ("!=", "==", "regex"):
+            for extra in ({}, {"value": None}):
+                with self.subTest(head_op=op, extra=extra):
+                    self.assertFalse(
+                        dm._guard_passes_on_head(
+                            repo.path,
+                            {"expect": {"file": "clusters/*/payments/checkout.yaml", "path": "spec.replicas", "op": op, **extra}},
+                            [],
+                        )
+                    )
+
 
 class CheckTests(unittest.TestCase):
     def setUp(self):
@@ -1233,8 +1327,79 @@ class DreamTests(unittest.TestCase):
         self.assertEqual(len(out["conflicts"]), 1)
         by_id = {r["id"]: r["expect"] for r in out["conflicts"][0]["records"]}
         self.assertEqual(by_id["DEC-2026-005"], "absent")
+        self.assertEqual(by_id["DEC-2026-006"], "absent")
         self.assertEqual(by_id["DEC-2026-007"], "present")
+        self.assertEqual(dm._format_expect({"op": "present", "value": False}), "present")
+        self.assertEqual(dm._format_expect({"op": "==", "value": 0}), "== 0")
         self.assertFalse(out["silent"])
+
+    def test_dream_skips_invalid_and_valueless_malformed_guards(self):
+        # 1. Invalid active record with unhashable list guard.expect.file
+        self.r.write(
+            "knowledge/decisions/DEC-2026-008-list-file.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-008\n"
+            "title: Malformed list file guard\n"
+            "status: active\n"
+            "date: 2026-09-15\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: malformed file list.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file:\n"
+            "      - \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.replicas\n"
+            "    op: absent\n"
+            "---\n\nMalformed list file.\n",
+        )
+        # 2. Invalid active record with op: == omitting value on same (file, path) as DEC-2026-001
+        self.r.write(
+            "knowledge/decisions/DEC-2026-009-missing-val-eq.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-009\n"
+            "title: Malformed eq guard without value\n"
+            "status: active\n"
+            "date: 2026-09-15\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/quota.yaml\"]\n"
+            "guard:\n"
+            "  rule: missing value on eq.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/quota.yaml\"\n"
+            "    path: 'spec.hard.requests\\.memory'\n"
+            "    op: \"==\"\n"
+            "---\n\nMissing value.\n",
+        )
+        # 3. Lesson with malformed non-dict guard.expect
+        self.r.write(
+            "knowledge/lessons/LES-2026-010-non-dict-expect.md",
+            "---\n"
+            "type: lesson\n"
+            "id: LES-2026-010\n"
+            "title: Malformed non-dict expect\n"
+            "status: active\n"
+            "date: 2026-09-15\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: malformed expect.\n"
+            "  severity: warn\n"
+            "  expect: not-a-mapping\n"
+            "evidence:\n"
+            "  pull_request: https://github.com/acme/gitops/pull/99\n"
+            "---\n\nMalformed expect.\n",
+        )
+        self.r.commit("knowledge: add malformed records")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(out["verified"]), ["DEC-2026-001", "LES-2026-001"])
+        self.assertEqual(out["conflicts"], [])
+        self.assertTrue(out["silent"], out)
 
 
 class FakeHindsight(BaseHTTPRequestHandler):

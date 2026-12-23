@@ -125,7 +125,8 @@ EXTERNAL_DOC_STATUS_MAP = {
 }
 SEVERITIES = ("block", "warn", "info")
 VALID_OPS = ("==", "!=", ">=", ">", "<=", "<", "absent", "present", "regex")
-VALUELESS_OPS = frozenset({"absent", "present"})
+VALUELESS_OPS = ("absent", "present")
+TEXT_GUARD_PATH = "$text"
 EXPECT_BASE_FIELDS = ("file", "path", "op")
 EXPECT_VALUE_FIELDS = ("file", "path", "op", "value")
 SKIP_FILENAMES = frozenset({"index.md", "log.md", "readme.md", "template.md", "state_of_being.md"})
@@ -1009,15 +1010,21 @@ def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
         if exp is not None and not isinstance(exp, dict):
             errs.append("guard.expect must be a mapping")
         elif exp:
-            req_fields = EXPECT_BASE_FIELDS if exp.get("op") in VALUELESS_OPS else EXPECT_VALUE_FIELDS
-            if not all(k in exp for k in req_fields):
-                errs.append("guard.expect needs file, path, op, value")
+            op = exp.get("op")
+            req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
+            missing_value = op not in VALUELESS_OPS and exp.get("value") is None
+            if not all(k in exp for k in req_fields) or missing_value:
+                errs.append(f"guard.expect needs {', '.join(req_fields)}")
             else:
-                if exp.get("op") not in VALID_OPS:
+                if not isinstance(exp.get("file"), str) or not exp["file"].strip():
+                    errs.append("guard.expect.file must be a non-empty string")
+                if not isinstance(exp.get("path"), str) or not exp["path"].strip():
+                    errs.append("guard.expect.path must be a non-empty string")
+                if op not in VALID_OPS:
                     errs.append(f"guard.expect.op must be one of {VALID_OPS}")
-                if exp.get("path") != "$text":
+                if isinstance(exp.get("path"), str) and exp["path"].strip() and exp["path"] != TEXT_GUARD_PATH:
                     try:
-                        _path_tokens(str(exp["path"]))
+                        _path_tokens(exp["path"])
                     except ValueError as exc:
                         errs.append(f"guard.expect.path is invalid: {exc}")
     raw_ev = rec.meta.get("evidence")
@@ -1567,7 +1574,7 @@ def compare(actual: Any, op: str, expected: Any) -> bool:
         return actual is None
     if op == "present":
         return actual is not None
-    if actual is None:
+    if actual is None or expected is None:
         return False
     if op == "regex":
         return bool(re.search(str(expected), str(actual), re.M | re.S))
@@ -1639,7 +1646,7 @@ def evaluate_guard(expect: Dict[str, Any], files: Dict[str, str],
     for fpath, content in sorted(files.items()):
         if not _match_glob(file_glob, fpath):
             continue
-        if path_expr == "$text":
+        if path_expr == TEXT_GUARD_PATH:
             results.append({"file": fpath, "actual": "<text>",
                             "ok": compare(content, op, expected)})
             continue
@@ -1683,7 +1690,9 @@ def _expect_signature(exp: Dict[str, Any]) -> Tuple[str, Optional[str]]:
 def _format_expect(exp: Dict[str, Any]) -> str:
     op = str(exp["op"])
     val = exp.get("value")
-    return op if val is None else f"{op} {val}"
+    if op in VALUELESS_OPS or val is None:
+        return op
+    return f"{op} {val}"
 
 
 # --------------------------------------------------------------------------
@@ -2848,17 +2857,24 @@ def _guard_passes_on_head(repo: Path, guard: Dict[str, Any], resources: List[str
     exp = (guard or {}).get("expect")
     if not isinstance(exp, dict):
         return False
-    req_fields = EXPECT_BASE_FIELDS if exp.get("op") in VALUELESS_OPS else EXPECT_VALUE_FIELDS
+    op = exp.get("op")
+    req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
     if not all(k in exp for k in req_fields):
         return False
-    if exp.get("op") not in VALID_OPS:
+    if op not in VALUELESS_OPS and exp.get("value") is None:
         return False
-    if exp.get("path") != "$text":
+    if not isinstance(exp.get("file"), str) or not exp["file"].strip():
+        return False
+    if not isinstance(exp.get("path"), str) or not exp["path"].strip():
+        return False
+    if op not in VALID_OPS:
+        return False
+    if exp["path"] != TEXT_GUARD_PATH:
         try:
-            _path_tokens(str(exp["path"]))
+            _path_tokens(exp["path"])
         except ValueError:
             return False
-    matched_files = worktree_files(repo, [str(exp["file"])])
+    matched_files = worktree_files(repo, [exp["file"]])
     if not matched_files:
         return False
     results = evaluate_guard(exp, matched_files, resources)
@@ -3138,15 +3154,11 @@ def cmd_dream(a) -> Dict[str, Any]:
     # what decides which one is "the fact" — precedence has to be written down.
     guarded: Dict[Tuple[str, str], List[Record]] = {}
     for rec in records:
+        if rec.status != STATUS_ACTIVE or validate_record(rec):
+            continue
         exp = rec.guard.get("expect")
-        if (
-            rec.status == STATUS_ACTIVE
-            and isinstance(exp, dict)
-            and exp.get("file")
-            and exp.get("path")
-            and exp.get("op")
-        ):
-            guarded.setdefault((exp["file"], exp["path"]), []).append(rec)
+        if isinstance(exp, dict) and exp.get("file") and exp.get("path") and exp.get("op"):
+            guarded.setdefault((str(exp["file"]), str(exp["path"])), []).append(rec)
     for (fglob, fpath), recs in sorted(guarded.items()):
         exps = {_expect_signature(r.guard["expect"]) for r in recs}
         if len(recs) > 1 and len(exps) > 1:
@@ -3169,7 +3181,7 @@ def cmd_dream(a) -> Dict[str, Any]:
             continue
         keys = [f"check:{c}" for c in rec.scope["checks"]]
         exp = rec.guard.get("expect")
-        if isinstance(exp, dict) and exp.get("path"):
+        if isinstance(exp, dict) and isinstance(exp.get("path"), str) and exp["path"].strip():
             keys.append(f"field:{exp['path']}")
         for k in keys:
             groups.setdefault(k, []).append(rec)
