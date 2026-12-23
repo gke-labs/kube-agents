@@ -79,7 +79,23 @@ const (
 	// triggerTaskIDHex is the hex width of a task id derived from an
 	// idempotency key, the width lib.NewTaskID mints.
 	triggerTaskIDHex = 16
+
+	// triageProfileName is the AgentProfile the event watcher's and the
+	// drift detector's own triage runs go to: rendered by the chart only
+	// with spec.harness.tuning.triage.watcherSubmit on
+	// (charts/kube-agents/templates/profiles.yaml), and a name the chart
+	// refuses in profiles.custom. The rule below holds for any profile of
+	// this name, whoever applied it.
+	triageProfileName = "triage"
 )
+
+// triageProfileTriggers are the only triggers a run on triageProfileName is
+// taken from: each watcher's source with its own kind, as the operator
+// admits them (A2A_TRIGGER_EVENT_KINDS, platformagent_triage_watchers.go).
+// An AgentProfile has no field that says which triggers it takes, so this is
+// the one profile the ingress holds to a list: a schedule, an alert route or
+// any other event source naming it is refused, whatever its card's tiers say.
+var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}
 
 // startTriggerIngress subscribes the elected gateway to every source's
 // submission subject, retrying a failed subscribe as the directory does, for
@@ -282,6 +298,13 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	case !event && (g.cfg.Namespace == "" || s.Schedule.Namespace != g.cfg.Namespace):
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "schedule "+s.Schedule.Namespace+"/"+s.Schedule.Name+" is not in the install's namespace")
 	}
+	// The triage profile takes its two watchers' runs and nothing else,
+	// whoever applied a profile of that name. Checked before the key's
+	// record is read: a retry of a run admitted before this rule (on a
+	// hand-made profile named triage) is refused too, not answered.
+	if s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {
+		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+strconv.Quote(s.Trigger.Name)+" from source "+strconv.Quote(source)+" may not run on profile "+triageProfileName+", which takes runs only from the "+strings.Join(triageProfileTriggers, " and ")+" triggers")
+	}
 	key := triggerConversationKey(source, s.Schedule)
 	bucket := key
 	if event {
@@ -366,6 +389,13 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	if pending := rec.triggerRun(s.IdempotencyKey); s.Delivery.Mode == lib.ScheduleDeliveryThread && (pending == nil || pending.Delivery == nil) {
 		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
 			return g.triggerRefused(s.Trigger.Name, reason, detail)
+		}
+		// The triage source is held to the standard of one an apply acts
+		// on (lib.IncidentApplySources, once it is added), so only a
+		// triage trigger may name it (triageIncidentRefusal checks it again where
+		// the row is written).
+		if s.Delivery.IncidentSource == lib.IncidentSourceTriage && !lib.TriageIncidentTrigger(s.Trigger.Name) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+s.Trigger.Name+" may not name incident source "+lib.IncidentSourceTriage)
 		}
 	}
 	// The tier the run goes at: for a built-in schedule or an event, the
@@ -458,13 +488,15 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	if route.Profile != s.Profile {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the submission's target routes to profile "+route.Profile+", not "+s.Profile)
 	}
-	// A run naming no cluster gets a report credential, which the
-	// dispatcher, taskcred and the broker grant at the built-in unattended
-	// tier alone. A run at a Tier resource of that mode (#9769) names a
-	// cluster, or it is refused here rather than started with no credential.
-	if !user && tier != capability.TierUnattended {
+	// A run naming no cluster gets a report credential. The dispatcher mints
+	// it at any unattended-mode tier and the broker checks that mode from its
+	// tiers file, so a run at a Tier resource of that mode may name none. A
+	// script run is the exception: the worker re-verifies its credential with
+	// no tier table, so it takes one at the built-in tier alone, and a script
+	// run at a Tier resource names a cluster or is refused here.
+	if !user && tier != capability.TierUnattended && script != "" {
 		if _, ok := scopeCluster(route.Scope); !ok {
-			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a run at tier "+string(tier)+" must name a cluster; a run that names none runs only at the built-in unattended tier")
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a script run at tier "+string(tier)+" must name a cluster; a script run that names none runs only at the built-in unattended tier")
 		}
 	}
 	// A migrated run (#9880) gets no report credential, so with no cluster
@@ -690,10 +722,14 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// worker to apply below its own (#8121).
 	taskRoute := *route
 	taskRoute.MaxTurns = s.MaxTurns
+	// A script run's sweep first: it records the rounds the run is held to
+	// and what it leaves out, which the targets part then advertises.
+	sweepParts := g.scriptSweepParts(&entry, taskID)
 	extra, page := g.profileTargetsPartsWithPage(rec, entry, taskID)
 	// What the run's own page said of its listing, kept for the cause of a
 	// run that stores no report: that page, not one built later.
 	entry.ScopeListingUnavailable = page != nil && scopeListingUnavailable(*page)
+	extra = append(extra, sweepParts...)
 	// A run of the project planner (its tick) carries the project records
 	// its prompt recalls, as a turn's task does (project_recall.go). The run
 	// is its chain's root; a planner child delegated below it gets none.

@@ -489,12 +489,15 @@ func agentScheduleOrigin(sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha
 // script is accept()'s check, once it has read the profile. spec.writes is
 // held the same way: the operator alone copies write families to a built-in
 // (platformagent_unattended_writes.go), so any other schedule that carries
-// them is not accepted.
+// them is not accepted. spec.settings likewise: the operator alone copies the
+// install's helper settings onto a built-in (platformagent_schedule_settings.go).
 func agentScheduleScriptProblem(sched *agentv1alpha1.AgentSchedule, origin string) string {
 	hasPrompt, hasScript := sched.Spec.Prompt != "", sched.Spec.Script != ""
 	switch {
 	case len(sched.Spec.Writes) > 0 && origin != agentv1alpha1.AgentScheduleOriginBuiltin:
 		return "spec.writes names write families, which only a built-in schedule the PlatformAgent renders may carry"
+	case sched.Spec.Settings != nil && origin != agentv1alpha1.AgentScheduleOriginBuiltin:
+		return "spec.settings carries helper settings, which only a built-in schedule the PlatformAgent renders may carry"
 	case hasPrompt == hasScript:
 		return "exactly one of spec.prompt and spec.script must be set"
 	case hasScript && (len(sched.Spec.Skills) > 0 || sched.Spec.MaxTurns != nil):
@@ -697,13 +700,13 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	case tier == "":
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileDisallowed
 		cond.Message = fmt.Sprintf("AgentProfile %q does not allow an unattended-mode tier", profile.Name)
-	// A run at a Tier resource of the unattended mode names a cluster, or
-	// the gateway refuses it: the report credential a run with none needs is
-	// granted at the built-in tier alone (#9769). The target is the
-	// profile's pin, or the schedule's cluster parameter.
-	case tier != agentv1alpha1.AgentProfileTierUnattended && profile.Spec.ClusterRef == nil && sched.Spec.Parameters["cluster"] == "":
+	// A script run at a Tier resource of the unattended mode names a cluster,
+	// or the gateway refuses it: the worker re-verifies a script run's
+	// credential with no tier table, so one with no cluster runs only at the
+	// built-in tier. The target is the profile's pin, or the cluster parameter.
+	case sched.Spec.Script != "" && tier != agentv1alpha1.AgentProfileTierUnattended && profile.Spec.ClusterRef == nil && sched.Spec.Parameters["cluster"] == "":
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileDisallowed
-		cond.Message = fmt.Sprintf("AgentProfile %q runs scheduled work at tier %q, a Tier resource, which needs a cluster target; the profile is pinned to none and the schedule names no cluster", profile.Name, tier)
+		cond.Message = fmt.Sprintf("AgentProfile %q runs scheduled work at tier %q, a Tier resource, and a script run there needs a cluster target; the profile is pinned to none and the schedule names no cluster", profile.Name, tier)
 	case sched.Spec.Script != "" && !slices.ContainsFunc(profile.Spec.Scripts, func(s agentv1alpha1.AgentProfileScript) bool {
 		return s.Name == sched.Spec.Script
 	}):

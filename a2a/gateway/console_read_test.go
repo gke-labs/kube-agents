@@ -100,6 +100,10 @@ type fakeConsoleReader struct {
 	// scope is what Scope answers, or scopeErr fails it.
 	scope    lib.ConsoleScope
 	scopeErr error
+	// runs holds each run's events by addressee/taskID for the run op;
+	// runErr fails every run read.
+	runs   map[string][]*lib.Envelope
+	runErr error
 }
 
 func (f fakeConsoleReader) Scope() (lib.ConsoleScope, error) { return f.scope, f.scopeErr }

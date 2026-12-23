@@ -16,6 +16,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/gke-labs/kube-agents/a2a/taskcred"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -83,6 +84,16 @@ const defaultDelegationWidthMax = 10
 
 // delegationRoundsEnv sets DelegationRoundsMax.
 const delegationRoundsEnv = "A2A_DELEGATION_ROUNDS_MAX"
+
+// scriptDelegationRoundsEnv sets the most delegation rounds a script run may
+// take (ScriptDelegationRoundsMax): the ceiling on ceil(listed clusters /
+// width) (Gateway.scriptRoundsFor).
+const scriptDelegationRoundsEnv = "A2A_SCRIPT_DELEGATION_ROUNDS_MAX"
+
+// defaultScriptDelegationRoundsMax is ScriptDelegationRoundsMax unset: the
+// wire ceiling, lib.DelegateRoundsCeiling rounds of the script width
+// (scriptDelegationWidth x DelegateRoundsCeiling clusters).
+const defaultScriptDelegationRoundsMax = lib.DelegateRoundsCeiling
 
 // delegationRoundsSupportedMax is the most rounds New lets DelegationRoundsMax
 // keep: one for now. The gateway and the worker both take a profile
@@ -959,6 +970,22 @@ type Config struct {
 	// rather than guess at the cap, and still starts, as the callout does.
 	TaskCredentialMaxLifetime        time.Duration
 	TaskCredentialMaxLifetimeInvalid error
+	// TaskSigningPublicKeys (A2A_TASK_SIGNING_PUBLIC_KEYS, comma-separated)
+	// are the task-signing public keys, the dispatcher's. The schedule tool's
+	// writer verifies a dispatcher's claims-only credential with them
+	// (schedule_writer.go); unset, it verifies session turn credentials alone.
+	TaskSigningPublicKeys []string
+	// TaskSigningPublicKeysInvalid is why the variable didn't parse; the
+	// keys are then empty, and the writer verifies no task credential. The
+	// writer logs that it is set when it starts serving schedule asks
+	// (warnTaskSigningKeysInvalid), without the error, which quotes the value.
+	TaskSigningPublicKeysInvalid error
+	// CreatorPolicyUID (A2A_AGENTSCHEDULE_CREATOR_POLICY_UID) is the live
+	// AgentSchedule creator admission policy's metadata.uid, which the
+	// operator renders while the schedule writer is rendered. The schedule
+	// tool's create stamps it as the creator's provenance; unset, create and
+	// update stay refused, since no stamp would count.
+	CreatorPolicyUID string
 
 	// MaxSessions caps how many session pods run concurrently, gateway-wide
 	// (A2A_MAX_SESSIONS). "Delegate:" makes pod creation user-triggerable and
@@ -1053,6 +1080,10 @@ type Config struct {
 	// then to delegationRoundsSupportedMax (1, for now) with a warning.
 	// FromEnv refuses a value that is not an integer.
 	DelegationRoundsMax int
+	// ScriptDelegationRoundsMax is the most delegation rounds a script run's
+	// parent may take (A2A_SCRIPT_DELEGATION_ROUNDS_MAX, default and most
+	// lib.DelegateRoundsCeiling). Every other parent keeps DelegationRoundsMax.
+	ScriptDelegationRoundsMax int
 
 	// ScopeFile is the rendered spec.scope a profile task's target is
 	// checked against (A2A_SCOPE_FILE; checkTargetScope). It is read per
@@ -1193,6 +1224,14 @@ const EnvMintRunClaims = "A2A_MINT_RUN_CLAIMS"
 // EnvSessionSigningSeedFile names the session-signing seed's path
 // (Config.SessionSigningSeedFile), as the operator renders it.
 const EnvSessionSigningSeedFile = "A2A_SESSION_SIGNING_SEED_FILE"
+
+// EnvTaskSigningPublicKeys names the task-signing public keys
+// (Config.TaskSigningPublicKeys), the callout's variable.
+const EnvTaskSigningPublicKeys = "A2A_TASK_SIGNING_PUBLIC_KEYS"
+
+// EnvCreatorPolicyUID names the creator admission policy's uid
+// (Config.CreatorPolicyUID).
+const EnvCreatorPolicyUID = "A2A_AGENTSCHEDULE_CREATOR_POLICY_UID"
 
 // EnvCapSigningSeedFile names the capability signing seed's path
 // (Config.CapSigningSeedFile), as the operator renders it.
@@ -1377,6 +1416,13 @@ func FromEnv() (*Config, error) {
 	cfg.SessionSigningSeedFile = strings.TrimSpace(os.Getenv(EnvSessionSigningSeedFile))
 	cfg.CapSigningSeedFile = strings.TrimSpace(os.Getenv(EnvCapSigningSeedFile))
 	cfg.TaskCredentialMaxLifetime, cfg.TaskCredentialMaxLifetimeInvalid = parseTaskCredentialMaxLifetime(os.Getenv(EnvTaskCredentialMaxLifetime))
+	if raw := strings.TrimSpace(os.Getenv(EnvTaskSigningPublicKeys)); raw != "" {
+		cfg.TaskSigningPublicKeys, cfg.TaskSigningPublicKeysInvalid = taskcred.ParseTrustedKeys(raw)
+		if cfg.TaskSigningPublicKeysInvalid != nil {
+			cfg.TaskSigningPublicKeys = nil
+		}
+	}
+	cfg.CreatorPolicyUID = strings.TrimSpace(os.Getenv(EnvCreatorPolicyUID))
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}
@@ -1566,6 +1612,14 @@ func FromEnv() (*Config, error) {
 			return nil, fmt.Errorf("%s %q: need an integer from 1 to %d", delegationRoundsEnv, v, lib.DelegateRoundsCeiling)
 		}
 		cfg.DelegationRoundsMax = rm
+	}
+	cfg.ScriptDelegationRoundsMax = defaultScriptDelegationRoundsMax
+	if v := strings.TrimSpace(os.Getenv(scriptDelegationRoundsEnv)); v != "" {
+		sr, err := strconv.Atoi(v)
+		if err != nil || sr < 1 {
+			return nil, fmt.Errorf("%s=%q: want a whole number of at least 1", scriptDelegationRoundsEnv, v)
+		}
+		cfg.ScriptDelegationRoundsMax = sr
 	}
 	busyAt := envOr(busyNoticeAtEnv, strconv.Itoa(defaultBusyNoticeAt))
 	ba, err := strconv.Atoi(busyAt)

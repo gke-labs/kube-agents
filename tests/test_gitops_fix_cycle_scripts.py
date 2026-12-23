@@ -110,7 +110,8 @@ sys.stdout.write(str(code))
 # answers fresh, any other `exec` (gitops-run-repo.sh check) succeeds, and the
 # secret read records the default-branch switch the wrapper exported before
 # it, then stops the wrapper, or answers with a stub value when the state sets
-# token_read_answers.
+# token_read_answers; with inject_secret_missing, the read of the inject
+# door's Secret answers as `--ignore-not-found` does for an absent one.
 _STUB_KUBECTL = """\
 import base64, json, os, sys
 path = os.environ["STUB_STATE"]
@@ -275,7 +276,10 @@ elif verb == "exec":
                           "workspaces": [], "profiles": []}))
 elif verb == "get" and target == "secret":
     state["switch_at_token_read"] = os.environ.get("TF_VAR_gitops_switch_default_branch")
+    state.setdefault("secrets_read", []).append(rest[2])
     save()
+    if state.get("inject_secret_missing") and rest[2].endswith("-a2a-inject"):
+        sys.exit(0)
     if not state.get("token_read_answers"):
         sys.exit(%(stop)d)
     print(base64.b64encode(b"stub-secret-value").decode())
@@ -317,6 +321,7 @@ if args[:3] == ["run", "--no-sync", "devops-bench"]:
     path = os.environ["STUB_STATE"]
     state = json.load(open(path))
     state["harness_token_env"] = {name: os.environ.get(name) for name in ("BENCH_GITHUB_TOKEN_FILE", "BENCH_GITHUB_TOKEN")}
+    state["harness_door_env"] = {name: os.environ.get(name) for name in ("AGENT_TRANSPORT", "AGENT_INJECT_TOKEN", "PLATFORM_AGENT_TOKEN")}
     json.dump(state, open(path, "w"))
 if args[:1] == ["sync"]:
     sys.exit(0)
@@ -1225,6 +1230,48 @@ class WrapperCaseSelectionTest(_StubbedScriptTest):
         self.assertIn(f"{case} sets gitops_switch_default_branch false and pins no base", proc.stderr)
         self.assertNotIn("switch_at_token_read", self.state())
 
+    # The inject door's token: read from the operator's Secret when not
+    # given, and a run without one stopped before the bench (#10235).
+
+    def run_to_the_bench(self, **env):
+        case = "b-0022b-gitops"
+        text = (_WRAPPER.parents[1] / "tasks" / case / "task.yaml").read_text()
+        return self.run_wrapper(
+            wrapper=self.wrapper_with_case(case, text),
+            CASE=case,
+            # Skips the leak check, which reads GitHub and gcloud.
+            BENCH_NO_TEARDOWN="true",
+            **env,
+        )
+
+    def test_the_token_is_read_from_the_inject_secret_and_handed_to_the_harness(self):
+        self.given_cr(_platform_agent(), token_read_answers=True)
+        proc = self.run_to_the_bench()
+        self.assertEqual(proc.returncode, _UV_STOP, proc.stderr)
+        self.assertEqual(self.state()["secrets_read"][0], "platform-agent-a2a-inject")
+        self.assertEqual(
+            self.state()["harness_door_env"],
+            {"AGENT_TRANSPORT": "inject", "AGENT_INJECT_TOKEN": "stub-secret-value", "PLATFORM_AGENT_TOKEN": None},
+        )
+
+    def test_a_given_token_is_used_without_reading_the_secret(self):
+        self.given_cr(_platform_agent(), token_read_answers=True)
+        proc = self.run_to_the_bench(AGENT_INJECT_TOKEN="given-token", AGENT_TRANSPORT="api")
+        self.assertEqual(proc.returncode, _UV_STOP, proc.stderr)
+        self.assertNotIn("platform-agent-a2a-inject", self.state()["secrets_read"])
+        # An ambient AGENT_TRANSPORT does not send the run to another door.
+        self.assertEqual(self.state()["harness_door_env"]["AGENT_TRANSPORT"], "inject")
+        self.assertEqual(self.state()["harness_door_env"]["AGENT_INJECT_TOKEN"], "given-token")
+
+    def test_an_install_without_the_inject_door_is_stopped_before_the_bench(self):
+        self.given_cr(_platform_agent(), token_read_answers=True, inject_secret_missing=True)
+        proc = self.run_to_the_bench()
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("platform-agent-a2a-inject", proc.stderr)
+        self.assertIn("A2A_INJECT_BACKEND=true", proc.stderr)
+        self.assertNotIn("harness_door_env", self.state())
+        self.assertNotIn("==> devops-bench", proc.stdout)
+
 
 class PinnedBasePreconditionTest(unittest.TestCase):
     """main.tf's plan-time preconditions on null_resource.run_branch, evaluated over its variables."""
@@ -1311,13 +1358,15 @@ class RunPullRequestsTest(_StubbedScriptTest):
 
 
 class PilotTransportTest(unittest.TestCase):
-    """The pilot names the agent API door: gitops.await_fix_cycle runs only on
-    the harness's api path, and the harness's default is inject (#10235)."""
+    """The pilot runs on the inject door, the harness's default: the harness
+    holds an inject run open for the fix cycle as it does an api one (#10235)."""
 
-    def test_the_pilot_exports_the_api_transport_before_it_runs_the_bench(self):
+    def test_the_pilot_names_the_inject_transport_before_it_runs_the_bench(self):
         script = _WRAPPER.read_text(encoding="utf-8")
-        exported = re.search(r"(?m)^export AGENT_TRANSPORT=api$", script)
-        self.assertIsNotNone(exported, "run-gitops-pilot.sh no longer exports AGENT_TRANSPORT=api")
+        self.assertNotRegex(script, r"AGENT_TRANSPORT=api")
+        self.assertNotIn("PLATFORM_AGENT_TOKEN", script)
+        exported = re.search(r"(?m)^export AGENT_TRANSPORT=inject$", script)
+        self.assertIsNotNone(exported, "run-gitops-pilot.sh no longer exports AGENT_TRANSPORT=inject")
         run = script.index('uv run --no-sync devops-bench "${TASK_SOURCE}"')
         self.assertLess(exported.start(), run)
         self.assertNotRegex(script[exported.end():run], r"AGENT_TRANSPORT=")

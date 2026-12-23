@@ -209,14 +209,18 @@ func (g *Gateway) widthFor(parent TaskRef) int {
 }
 
 // advertisedRounds is the delegation rounds a profile parent's
-// delegateTargets part offers: the setting its requests are refused past
-// (DelegationRoundsMax, under delegation.rounds in handleDelegateRequest). It
+// delegateTargets part offers: what its requests are refused past
+// (roundsFor, under delegation.rounds in handleDelegateRequest), so the
+// advertised and the enforced cap are one value. It
 // rides the part only when over one, so at one the part is the shape a worker
 // built before rounds reads. A session parent's part never carries it: the
 // rule is a profile parent's.
-func (g *Gateway) advertisedRounds() int {
-	if g.cfg != nil && g.cfg.DelegationRoundsMax > 1 {
-		return g.cfg.DelegationRoundsMax
+func (g *Gateway) advertisedRounds(parent TaskRef) int {
+	if g.cfg == nil {
+		return 0
+	}
+	if r := g.roundsFor(parent); r > 1 {
+		return r
 	}
 	return 0
 }
@@ -263,7 +267,7 @@ const probeTargetToken = "probe_target"
 // other parent's list is as it was.
 func (g *Gateway) profileDelegateTargets(rec *SessionRecord, parent TaskRef) lib.DelegateTargets {
 	scriptRun := parent.TriggerScript != ""
-	out := lib.DelegateTargets{Targets: []lib.DelegateTarget{}, WidthMax: g.advertisedWidthFor(parent), RoundsMax: g.advertisedRounds(), ScriptChildren: scriptRun}
+	out := lib.DelegateTargets{Targets: []lib.DelegateTarget{}, WidthMax: g.advertisedWidthFor(parent), RoundsMax: g.advertisedRounds(parent), ScriptChildren: scriptRun, LeftOut: parent.scriptLeftOut}
 	if parent.Requester == nil || parent.Depth >= g.cfg.DelegationDepthMax {
 		return out
 	}

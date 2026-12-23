@@ -655,12 +655,6 @@ func credentialProxySlotCapIntForAgent(agent *agentv1alpha1.PlatformAgent, tier 
 	return v
 }
 
-// agentAPIAuthTierResources is the agent-api-auth sidecar's row before the
-// CR's override on Standard clusters.
-func agentAPIAuthTierResources(tier sizingTier) corev1.ResourceRequirements {
-	return agentAPIAuthTierResourcesFor(tier, false)
-}
-
 // agentAPIAuthTierResourcesFor is the agent-api-auth sidecar's row before the
 // CR's override. On GKE Autopilot, medium and fleet raise CPU and memory
 // requests alongside limits so non-bursting Autopilot does not clamp the
@@ -691,12 +685,6 @@ func agentAPIAuthTierResourcesFor(tier sizingTier, autopilot bool) corev1.Resour
 			corev1.ResourceEphemeralStorage: resource.MustParse(agentAPIAuthEphemeralStorageLimit),
 		},
 	}
-}
-
-// shellSandboxTierResources is the shell container's row before the CR's
-// override on Standard clusters.
-func shellSandboxTierResources(tier sizingTier) corev1.ResourceRequirements {
-	return shellSandboxTierResourcesFor(tier, false)
 }
 
 // shellSandboxTierResourcesFor is the shell container's row before the CR's

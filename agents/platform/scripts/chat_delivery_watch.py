@@ -267,17 +267,6 @@ def newest_output(store_path: Path, job_id: str, last_run_at: str | None) -> str
         return None
 
 
-def newest_output_is_silent(store_path: Path, job_id: str, last_run_at: str | None) -> bool:
-    """Whether the job's latest run delivered nothing on purpose.
-
-    Deliberately biased: with no document for the run, the run is treated as a
-    real delivery, so an unreadable history closes an alert rather than holding
-    one open.
-    """
-    text = newest_output(store_path, job_id, last_run_at)
-    return bool(text) and is_silent_document(text)
-
-
 def is_silent_document(text: str) -> bool:
     """Whether a saved run document records a response the scheduler treated as silence."""
     if SILENT_STATUS_MARKER in text:

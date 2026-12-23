@@ -173,8 +173,8 @@ func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
 	}
 }
 
-// The callout accepts the audience, and the gateway admits the two event kinds
-// and thread delivery from both sources, each env once.
+// The callout accepts the audience, and the gateway admits the three event
+// kinds and thread delivery from both sources, each env once.
 func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testing.T) {
 	agent := triageWatchersTestAgent()
 	callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
@@ -186,7 +186,7 @@ func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testin
 	}
 	gw := containerByName(t, buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers, "gateway")
 	for env, want := range map[string]string{
-		"A2A_TRIGGER_EVENT_KINDS":    "event-watcher/k8s-event,drift-detector/gitops-drift",
+		"A2A_TRIGGER_EVENT_KINDS":    "event-watcher/k8s-event,event-watcher/ccc-stockout,drift-detector/gitops-drift",
 		"A2A_TRIGGER_THREAD_SOURCES": "event-watcher,drift-detector",
 	} {
 		if v, n := triageEnv(gw.Env, env); n != 1 || v != want {
@@ -352,4 +352,22 @@ func TestRenderedTriageWatchersFixture(t *testing.T) {
 	withTriageWatcherSubmit(agent, true)
 	_, _, rendered := triageMapEntries(t, agent)
 	checkFixture(t, triageWatchersFixturePath, rendered)
+}
+
+// The triage AgentProfile the switch renders (charts/kube-agents/templates/profiles.yaml)
+// is no built-in schedule's profile. The unattended write opt-in names a
+// built-in schedule (docs/designs/unattended-write-permit.md, row 3), so no
+// opt-in can reach a triage run, and the gateway refuses a schedule's run on
+// the profile anyway (a2a/gateway, triageProfileTriggers).
+func TestNoBuiltinScheduleRunsOnTheTriageProfile(t *testing.T) {
+	const triageProfile = "triage"
+	for _, on := range []bool{false, true} {
+		agent := a2aTestAgent()
+		withTriageWatcherSubmit(agent, on)
+		for _, row := range builtinSchedules(agent) {
+			if row.Spec.ProfileRef.Name == triageProfile {
+				t.Errorf("watcherSubmit %v: built-in schedule %s runs on the %s profile", on, row.Name, triageProfile)
+			}
+		}
+	}
 }

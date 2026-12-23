@@ -5,7 +5,9 @@ imports, flat, into /opt/kube-agents/scripts/helpers. This holds the COPY to
 exactly that set of sources and to the path the chart's helpers profile and its
 admission policy name, and runs the script from that layout the way the worker
 runs it: by its path, with no arguments and a cleared environment, against a
-stand-in broker that answers its three reads and the audit-report store.
+stand-in broker that answers its three reads and the audit-report store. The
+weekday recap (eod_report_generator.py) is held the same way, against a
+stand-in broker that answers its one events read.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ MODULES = (
 )
 POLICY = REPO_ROOT / "charts" / "kube-agents" / "templates" / "helpers-script-paths-admission-policy.yaml"
 PROFILES = REPO_ROOT / "charts" / "kube-agents" / "templates" / "profiles.yaml"
+HELPERS_TPL = REPO_ROOT / "charts" / "kube-agents" / "templates" / "_helpers.tpl"
 DISPATCH_GO = REPO_ROOT / "a2a" / "lib" / "dispatch.go"
 MANAGEMENT = "mgmt-proj"
 NAMESPACE = "kubeagents-system"
@@ -189,8 +192,14 @@ class WorkerHelperScriptsTest(unittest.TestCase):
     def test_the_path_is_the_profiles_and_the_policys(self):
         m = re.search(r'^const ScriptRoot\s*=\s*"([^"]+)"', DISPATCH_GO.read_text(), re.M)
         self.assertTrue(m and SCRIPT_DEST.startswith(m.group(1)))
-        self.assertIn(f"'sa-role-watch': '{SCRIPT_DEST}'", POLICY.read_text())
-        self.assertRegex(PROFILES.read_text(), rf"- name: sa-role-watch\n\s+path: {re.escape(SCRIPT_DEST)}\n")
+        # The path is written once, in kube-agents.helpersScriptPaths; the policy's pins and
+        # the profile's entry both render from it (the render itself is checked in
+        # test_chart_helpers_script_paths_policy.py).
+        m = re.search(r'define "kube-agents\.helpersScriptPaths" -\}\}\n(\{.*\})\n', HELPERS_TPL.read_text())
+        self.assertTrue(m)
+        self.assertEqual(SCRIPT_DEST, json.loads(m.group(1))["sa-role-watch"])
+        self.assertIn('include "kube-agents.helpersScriptPaths"', POLICY.read_text())
+        self.assertRegex(PROFILES.read_text(), r'- name: sa-role-watch\n\s+path: \{\{ index \(include "kube-agents\.helpersScriptPaths" \. \| fromJson\) "sa-role-watch" \}\}\n')
         self.assertTrue((REPO_ROOT / SCRIPT).read_text().startswith(SOURCE_SHEBANG + "\n"))
 
     def test_the_image_names_the_interpreter_by_absolute_path(self):
@@ -298,6 +307,148 @@ class WorkerHelperScriptsTest(unittest.TestCase):
             self.assertEqual({}, broker.ring)
         parsed = {urllib.parse.urlsplit(path).path for _, path, _ in broker.seen}
         self.assertNotIn("/v1/exec", parsed)
+
+
+EOD_SCRIPT = "agents/platform/scripts/eod_report_generator.py"
+EOD_SCRIPT_DEST = DEST + "eod_report_generator.py"
+# The recap's closure beyond itself: copied by sa-role-watch's module COPY above.
+EOD_MODULES = ("agents/platform/scripts/credential_proxy_client.py",)
+EOD_ROUTE = "/v1/helpers/eod-event-watcher-daily-report/events"
+EOD_SCRIPT_NAME = "eod-event-watcher-daily-report"
+
+
+def eod_layout(tmp: str, interpreter: str = HOST_SHEBANG) -> Path:
+    d = Path(tmp) / DEST.strip("/")
+    d.mkdir(parents=True)
+    source = (REPO_ROOT / EOD_SCRIPT).read_text()
+    assert source.startswith(SOURCE_SHEBANG + "\n")
+    (d / "eod_report_generator.py").write_text(interpreter + source[len(SOURCE_SHEBANG):])
+    (d / "eod_report_generator.py").chmod(0o755)
+    for src in EOD_MODULES:
+        shutil.copy(REPO_ROOT / src, d / Path(src).name)
+    return d
+
+
+class EventsBroker:
+    """The broker as the recap sees it: its one events read, two pages of one row each."""
+
+    def __init__(self):
+        self.seen: list[tuple[str, str, bool]] = []
+        broker = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self, status, body):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):  # noqa: N802
+                broker.seen.append(("GET", self.path, bool(self.headers.get("X-Kube-Agents-Task-Credential"))))
+                route, _, query = self.path.partition("?")
+                if route != EOD_ROUTE:
+                    return self.answer(404, {"error": "not found"})
+                params = dict(urllib.parse.parse_qsl(query, strict_parsing=True))
+                row = {"cluster": "", "namespace": "prod", "workload": "api", "object_uid": "u1", "object_kind": "Pod",
+                       "reason": "BackOff", "message": "Back-off pulling image", "severity": "Info", "occurrences": 1,
+                       "notified": 0, "created_at": params["since"], "delivery_error": "", "duplicate_of": None, "excluded": 0}
+                if params.get("since_id") == "0":
+                    return self.answer(200, {"events": [{**row, "id": 1}], "truncated": True, "next_since_id": 1})
+                return self.answer(200, {"events": [{**row, "id": 2, "workload": "web"}], "truncated": False, "next_since_id": 2})
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def eod_task_token() -> str:
+    def segment(value: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+
+    nats = {"type": "task", "task": "task-1", "tier": "unattended", "trigger": {
+        "name": f"schedule/{EOD_SCRIPT_NAME}", "origin": "builtin", "stream": EOD_SCRIPT_NAME, "script": EOD_SCRIPT_NAME}}
+    return f"{segment({'typ': 'JWT'})}.{segment({'jti': 'J', 'nats': nats})}.c2ln"
+
+
+class WorkerEodScriptTest(unittest.TestCase):
+    def test_the_copy_names_exactly_the_script(self):
+        found = copies(WORKER_DOCKERFILE.read_text())
+        self.assertEqual([["COPY", "--chmod=0755", EOD_SCRIPT, EOD_SCRIPT_DEST]], [c for c in found if c[-1] == EOD_SCRIPT_DEST])
+        # Its one import is in the helpers directory already, from sa-role-watch's module copy.
+        shipped = {w for c in found if c[-1] == DEST for w in c[1:-1] if not w.startswith("--")}
+        self.assertLessEqual(set(EOD_MODULES), shipped)
+
+    def test_the_path_is_the_profiles_and_the_policys(self):
+        # kube-agents.helpersScriptPaths is the one source: the policy's pinned
+        # map and the operator's pin document render from it, and the profile's
+        # entry takes its path from it.
+        define = re.search(r'define "kube-agents.helpersScriptPaths" -}}\n(\{.*\})\n', HELPERS_TPL.read_text())
+        self.assertIsNotNone(define)
+        self.assertEqual(EOD_SCRIPT_DEST, json.loads(define.group(1)).get(EOD_SCRIPT_NAME))
+        self.assertIn('include "kube-agents.helpersScriptPaths"', POLICY.read_text())
+        self.assertRegex(
+            PROFILES.read_text(),
+            rf'- name: {EOD_SCRIPT_NAME}\n\s+path: \{{\{{ index \(include "kube-agents.helpersScriptPaths" \. \| fromJson\) "{EOD_SCRIPT_NAME}" \}}\}}\n',
+        )
+        self.assertTrue((REPO_ROOT / EOD_SCRIPT).read_text().startswith(SOURCE_SHEBANG + "\n"))
+
+    def test_the_image_names_the_interpreter_by_absolute_path(self):
+        joined = re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text())
+        self.assertIn(f"sed -i '1s|^{SOURCE_SHEBANG}$|{IMAGE_SHEBANG}|' eod_report_generator.py", joined)
+        self.assertIn(f"test \"$(head -n 1 eod_report_generator.py)\" = '{IMAGE_SHEBANG}'", joined)
+
+    def test_the_closure_imports_from_one_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = eod_layout(tmp)
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            subprocess.run(
+                [sys.executable, "-c", "import sys; sys.path[:0] = ['.']; import eod_report_generator, credential_proxy_client"],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+
+    def test_the_script_runs_as_the_worker_runs_it(self):
+        """By its path, with no arguments, and only the worker's hand-off
+        variables and the task's parameters (a2a/worker-adapter/script.go)."""
+        if not HOST_SHEBANG_FITS:
+            self.skipTest("this suite's interpreter path does not fit a #! line")
+        broker = EventsBroker()
+        self.addCleanup(broker.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = eod_layout(tmp)
+            (Path(tmp) / "broker-token").write_text("broker-token\n")
+            (Path(tmp) / "task-token").write_text(eod_task_token())
+            shadow = Path(tmp) / "tools-bin"
+            shadow.mkdir()
+            (shadow / "python3").write_text("#!/bin/sh\necho shadowed > \"$HOME/shadowed\"\nexit 3\n")
+            (shadow / "python3").chmod(0o755)
+            env = {
+                "PATH": f"{shadow}:{Path(sys.executable).parent}:/usr/bin:/bin",
+                "HOME": tmp,
+                "CREDENTIAL_PROXY_URL": broker.url,
+                "CREDENTIAL_PROXY_TOKEN_FILE": str(Path(tmp) / "broker-token"),
+                "CREDENTIAL_PROXY_TASK_TOKEN_FILE": str(Path(tmp) / "task-token"),
+                "KA_PARAM_DRY_RUN": "true",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            run = subprocess.run([str(d / "eod_report_generator.py")], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+            self.assertFalse((Path(tmp) / "shadowed").exists())
+        self.assertEqual(0, run.returncode, run.stderr)
+        self.assertIn("k8s-event-watcher Daily Activity Recap", run.stdout)
+        self.assertIn("prod/api", run.stdout)
+        self.assertIn("prod/web", run.stdout)
+        self.assertEqual(2, len(broker.seen), broker.seen)
+        self.assertTrue(all(sent and path.startswith(EOD_ROUTE + "?") for _, path, sent in broker.seen), broker.seen)
 
 
 if __name__ == "__main__":
