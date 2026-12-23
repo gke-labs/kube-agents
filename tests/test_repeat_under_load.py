@@ -127,6 +127,18 @@ CHILD_OUTLIVES_LEADER = (
 # A run that records its pid, so a test that kills the script outright can end the
 # run itself afterwards: the run is a foreign command in its own process group.
 PID_THEN_EXEC_SLEEP = 'echo $$ > cmd.pid; exec sleep 30'
+# A stand-in for bash, first on the PATH, that starts a busy loop with TERM ignored and
+# runs everything else unchanged: a busy loop that a TERM did not end. bash can lose a
+# TERM that lands between its fork of a loop and its exec; the stand-in makes that loop
+# on every run. {real} is the bash that the PATH finds without the stand-in.
+BUSY_LOOP_START = "while kill -0"
+BASH_WHOSE_BUSY_LOOPS_IGNORE_TERM = (
+    "#!/bin/sh\n"
+    'case "$1:$2" in\n'
+    f'  "-c:{BUSY_LOOP_START}"*) exec {{real}} -c "trap \'\' TERM; $2" ;;\n'
+    "esac\n"
+    'exec {real} "$@"\n'
+)
 # The script's own ceiling on busy loops.
 MAX_BUSY_LOOPS = 256
 # More busy loops than any machine should be asked for.
@@ -414,6 +426,23 @@ class RepeatUnderLoadTest(unittest.TestCase):
             pids_file = logs_dir(result) / LOAD_PIDS_FILE
             self.assertTrue(pids_file.exists(), result.stderr)
             pids = [int(p) for p in pids_file.read_text().split()]
+        self.assertTrue(pids, "the script recorded no busy-loop pids")
+        for pid in pids:
+            self.assertTrue(wait_until(lambda: not pid_alive(pid)), f"busy loop {pid} outlived the script")
+
+    def test_a_busy_loop_that_a_term_does_not_end_does_not_hang_the_script(self):
+        with TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            real = shlex.quote(shutil.which("bash"))
+            add_stand_in(bin_dir, "bash", BASH_WHOSE_BUSY_LOOPS_IGNORE_TERM.format(real=real))
+            path = os.pathsep.join([str(bin_dir), os.environ["PATH"]])
+            # Without an end to the loop the script waits on it until the deadline of
+            # run_script, which then raises.
+            result = run_script(["-n", "1", *LIGHT_LOAD, "--", "true"], cwd=tmp, env={"PATH": path})
+            pids = [int(p) for p in (logs_dir(result) / LOAD_PIDS_FILE).read_text().split()]
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 of 1 passed under load", result.stdout)
         self.assertTrue(pids, "the script recorded no busy-loop pids")
         for pid in pids:
             self.assertTrue(wait_until(lambda: not pid_alive(pid)), f"busy loop {pid} outlived the script")
