@@ -8451,7 +8451,7 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
     def test_A3_the_writer_refuses_all_but_a_persons_own_claims_only_credential(self) -> None:
         """Claims-only (interactive and a requester), bound to the pod the ask's subject names."""
         body = self.body("scheduleCallerRefusal")
-        for check in ("!c.ClaimsOnly()", "!c.Interactive", "c.Requester == nil", "c.Pod != pod"):
+        for check in ("!c.ClaimsOnly(nil)", "!c.Interactive", "c.Requester == nil", "c.Pod != pod"):
             self.assertIn(check, body, f"the writer no longer refuses on {check}")
         handle = self.body("handleScheduleAsk")
         caller = handle.index("scheduleCallerRefusal(")
