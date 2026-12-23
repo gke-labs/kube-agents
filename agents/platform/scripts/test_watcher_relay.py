@@ -10,6 +10,7 @@ import gzip
 import http.client
 import json
 import os
+import re
 import select
 import shutil
 import socket
@@ -2746,13 +2747,25 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
                 self.upstream_status = status_2xx
                 self.upstream_headers = {"Content-Type": "application/json"}
                 self.upstream_body = json.dumps(partial_doc).encode("utf-8")
-                status, body = self._request("GET", self._stage1_url())
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as log_ctx:
+                    status, body = self._request("GET", self._stage1_url())
                 self.assertEqual(status, 502, body)
                 self.assertNotIn(b"secret-metrics-scope-project", body)
                 self.assertNotIn(b"timeSeries", body)
                 payload = json.loads(body)
                 self.assertEqual(payload["code"], credential_proxy.WATCHER_GCP_MONITORING_PARTIAL_CODE)
                 self.assertEqual(payload["error"], credential_proxy.WATCHER_GCP_MONITORING_PARTIAL_ERROR)
+                self.assertTrue(
+                    any(
+                        re.fullmatch(r"watcher gcp partial monitoring response request_id=[0-9a-f-]+", rec.getMessage())
+                        for rec in log_ctx.records
+                    ),
+                    log_ctx.output,
+                )
+                for msg in log_ctx.output:
+                    self.assertNotIn("secret-metrics-scope-project", msg)
+                    self.assertNotIn("timeSeries", msg)
+                    self.assertNotIn(self.PROJECT, msg)
 
     def test_rebuilt_query_length_cap_and_expansion_boundary(self):
         # Raw query under 8192 bytes that expands past API_RELAY_MAX_QUERY_BYTES

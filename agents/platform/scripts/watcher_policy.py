@@ -251,9 +251,11 @@ _MONITORING_PAGE_SIZE_RE = re.compile(r"[1-9][0-9]{0,4}")
 _MONITORING_PAGE_TOKEN_RE = re.compile(rf"[\x21-\x7e]{{1,{MONITORING_PAGE_TOKEN_MAX_LENGTH}}}")
 MONITORING_RESPONSE_SERIES_KEY = "timeSeries"
 MONITORING_RESPONSE_EXECUTION_ERRORS_KEY = "executionErrors"
-# Matches monitoring_exclusion.ANSWER_KEYS: empty executionErrors ([] or null)
-# is omitted, and non-empty or malformed executionErrors fails closed with
-# MonitoringExecutionErrors (-> 502) so partial reads never look empty and
+# Keeps the same two extra fields as monitoring_exclusion.ANSWER_KEYS
+# (`nextPageToken`, `unit`). Unlike the profile relay (which strips
+# `executionErrors` and still answers 200), this watcher route fails closed
+# with MonitoringExecutionErrors (-> 502) whenever `executionErrors` is
+# present and neither null nor `[]`, so partial reads never look empty and
 # upstream error text (which can name projects in a metrics scope) is never
 # relayed.
 MONITORING_RESPONSE_EXTRA_FIELDS = ("nextPageToken", "unit")
