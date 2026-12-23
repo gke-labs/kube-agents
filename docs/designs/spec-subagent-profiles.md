@@ -516,8 +516,9 @@ What the operator renders per profile, as built (amended 10/6):
     argument must name the target. gcloud is held to an allowlist of its own
     (`GCLOUD_CONFINED_COMMANDS`): each read says how it names a project (by `--project`, by a
     positional project id, by a metrics scope, by a `<location>-docker.pkg.dev/<project>` or
-    `gcr.io/<project>` image path), and a read the policy admits but the table doesn't name is
-    refused, so a later addition to the read list fails closed. Each argv is parsed once,
+    `gcr.io/<project>` image path, by a required `--scope=projects/<id>`, or by a required
+    quota consumer, `--consumer=projects/<id>`), and a read the policy admits but the table
+    doesn't name is refused, so a later addition to the read list fails closed. Each argv is parsed once,
     with the CLI's flag arity; a flag whose value starts with `-` when written apart from it,
     or with `--` when written `=value`, is refused, as is an unknown flag. The broker runs
     the argv rebuilt from that parse (the command words, then each flag as one
