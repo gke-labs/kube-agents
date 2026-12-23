@@ -91,15 +91,30 @@ type ReportRecord struct {
 	// this address whose source (ReportSource) is on IncidentApplySources,
 	// carried from row to row as later reports replace the rest (WithApply).
 	// It is the report an `apply` in the thread acts on; nil when no such
-	// report was kept, and on a row written before the field, which a
-	// reader takes as nothing to apply. A gateway from before the field
-	// ignores it, and drops it when it rewrites the row, which reads as
-	// nothing to apply from then on: it fails closed.
+	// report was kept. Only a thread address (ReportThreadAddress) takes
+	// one: a console row (key, key#root) never does.
+	//
+	// A gateway from before the field ignores it and drops it, with
+	// ApplyRecord, ApplyV and ApplyClosed, when it rewrites the row. So a
+	// stored row that parses but lacks ApplyV was last written by such a
+	// gateway: either it dropped the thread's apply report and record, or
+	// the thread's first report predates the field. WithApply reads that
+	// row as closed for apply (ApplyClosed) and carries that forward, so no
+	// later report in the thread is marked and no apply is recorded there
+	// while the row lives. A thread with no row is new, and is marked as
+	// usual.
 	ApplyReport *ApplyReport `json:"apply_report,omitempty"`
 	// ApplyRecord is the `apply` recorded against ApplyReport; nil when
-	// none was, and on a row written before the field. It goes with
-	// ApplyReport: a row with no live apply report holds none.
+	// none was. It goes with ApplyReport: it lives exactly as long as that
+	// mark (LiveApply), and a row with no live apply report holds none.
 	ApplyRecord *ApplyRecord `json:"apply_record,omitempty"`
+	// ApplyV is ReportApplyVersion on every row a gateway with the apply
+	// fields writes; 0 on a row a gateway from before them wrote.
+	ApplyV int `json:"apply_v,omitempty"`
+	// ApplyClosed marks a thread closed for apply: its row was found
+	// without ApplyV (see ApplyReport). A closed row holds no apply report
+	// and takes none, and the mark is carried from row to row.
+	ApplyClosed bool `json:"apply_closed,omitempty"`
 }
 
 // ReportSource is the incident source of the run that posted r's report:
@@ -138,13 +153,23 @@ func (a *ApplyReport) Source() string {
 type ApplyRecord struct {
 	// Option is the option the apply chose ("A"); "" when it named none.
 	Option string `json:"option,omitempty"`
-	// At is when the apply was recorded.
+	// At is when the apply was recorded; never zero. It does not bound the
+	// record's life, which is its apply report's (LiveApply).
 	At time.Time `json:"at"`
+	// ReportMessageID and ReportPostedAt name the apply report the apply
+	// was made against (its MessageID and PostedAt). The record is taken
+	// only while they are the thread's live apply report's.
+	ReportMessageID string    `json:"report_message_id,omitempty"`
+	ReportPostedAt  time.Time `json:"report_posted_at"`
 	// SessionTaskID is the session-route task the apply opened.
 	SessionTaskID string `json:"session_task_id,omitempty"`
 	// CorrelationID ties the apply to the turn and the fix it started.
 	CorrelationID string `json:"correlation_id,omitempty"`
 }
+
+// ReportApplyVersion is the ApplyV every row write by a gateway with the
+// apply fields carries (ReportRecord.ApplyV).
+const ReportApplyVersion = 1
 
 // applyReportOf is r's report as a thread's apply report.
 func applyReportOf(r *ReportRecord) *ApplyReport {
@@ -154,29 +179,60 @@ func applyReportOf(r *ReportRecord) *ApplyReport {
 	}
 }
 
-// LiveApply is r's apply report and apply record as of a read whose
-// retention horizon is horizon: nil for each when the apply report was
-// posted before horizon, or there is none, so the record expires with the
-// report it was recorded against; the record also expires on its own At.
-func (r *ReportRecord) LiveApply(horizon time.Time) (*ApplyReport, *ApplyRecord) {
-	if r == nil || r.ApplyReport == nil || r.ApplyReport.PostedAt.Before(horizon) {
-		return nil, nil
-	}
-	rec := r.ApplyRecord
-	if rec != nil && rec.At.Before(horizon) {
-		rec = nil
-	}
-	return r.ApplyReport, rec
+// Names reports whether rec was made against a: it names a's MessageID
+// and PostedAt.
+func (a *ApplyReport) Names(rec *ApplyRecord) bool {
+	return a != nil && rec != nil && a.MessageID == rec.ReportMessageID && a.PostedAt.Equal(rec.ReportPostedAt)
 }
 
-// WithApply is r, about to replace stored at its address (nil when there is
-// no row, or it does not parse), carrying the thread's apply report and
-// apply record: stored's, while they are live as of horizon, first write
-// wins, as session-kv keeps a thread's first report (POST /v1/incidents
-// without replace); else r's own report when its source is on
-// IncidentApplySources, with no record; else none. r is not changed.
+// threadRow reports whether r is stored at its conversation's thread
+// address (ReportThreadAddress), the only rows that take an apply report.
+func (r *ReportRecord) threadRow() bool {
+	addr, ok := ReportThreadAddress(r.Conversation)
+	return ok && addr.ChatID == r.ChatID && addr.ThreadID == r.ThreadID
+}
+
+// LiveApply is r's apply report and apply record as of a read whose
+// retention horizon is horizon: nil for each when the apply report was
+// posted before horizon, when there is none, or when the row is closed for
+// apply or lacks ApplyV. The record lives exactly as long as its apply
+// report: its own At plays no part.
+func (r *ReportRecord) LiveApply(horizon time.Time) (*ApplyReport, *ApplyRecord) {
+	if r == nil || r.ApplyV == 0 || r.ApplyClosed || r.ApplyReport == nil || r.ApplyReport.PostedAt.Before(horizon) {
+		return nil, nil
+	}
+	return r.ApplyReport, r.ApplyRecord
+}
+
+// KeepLiveApply drops r's apply report and apply record unless they are
+// live as of horizon (LiveApply), so a reader sees no expired apply state.
+func (r *ReportRecord) KeepLiveApply(horizon time.Time) {
+	if r == nil {
+		return
+	}
+	r.ApplyReport, r.ApplyRecord = r.LiveApply(horizon)
+}
+
+// WithApply is r, about to replace stored at its address, stamped with
+// ReportApplyVersion and carrying the thread's apply state. stored is nil
+// when there is no row (or it does not parse, or names another address):
+// a new thread. Then, first write wins, as session-kv keeps a thread's
+// first report (POST /v1/incidents without replace):
+//   - stored lacks ApplyV, or is ApplyClosed: r is closed for apply, with
+//     no apply report or record (see ReportRecord.ApplyReport);
+//   - stored's apply report is live as of horizon: r carries it and its
+//     record;
+//   - else r's own report, when r is at a thread address and its source is
+//     on IncidentApplySources, with no record; else none.
+//
+// r's own apply fields are ignored, and r is not changed.
 func (r ReportRecord) WithApply(stored *ReportRecord, horizon time.Time) ReportRecord {
-	r.ApplyReport, r.ApplyRecord = nil, nil
+	r.ApplyReport, r.ApplyRecord, r.ApplyClosed = nil, nil, false
+	r.ApplyV = ReportApplyVersion
+	if stored != nil && (stored.ApplyV == 0 || stored.ApplyClosed) {
+		r.ApplyClosed = true
+		return r
+	}
 	if report, rec := stored.LiveApply(horizon); report != nil {
 		kept := *report
 		r.ApplyReport = &kept
@@ -186,7 +242,7 @@ func (r ReportRecord) WithApply(stored *ReportRecord, horizon time.Time) ReportR
 		}
 		return r
 	}
-	if IncidentApplySource(r.ReportSource()) {
+	if r.threadRow() && IncidentApplySource(r.ReportSource()) {
 		r.ApplyReport = applyReportOf(&r)
 	}
 	return r
@@ -198,7 +254,7 @@ type ReportAddress struct {
 }
 
 // Valid reports whether a may be stored or read: neither part carries a
-// NUL, which ReportKey uses as its separator.
+// NUL (ReportKey).
 func (a ReportAddress) Valid() bool {
 	return !strings.ContainsRune(a.ChatID, 0) && !strings.ContainsRune(a.ThreadID, 0)
 }

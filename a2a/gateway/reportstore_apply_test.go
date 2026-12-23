@@ -73,7 +73,7 @@ func TestPutReportKeepsTheFirstApplyListReportPerThread(t *testing.T) {
 		t.Fatalf("thread two's write moved thread one's mark: %+v", got)
 	}
 
-	want := lib.ApplyRecord{Option: "B", At: now, SessionTaskID: "task-9", CorrelationID: "corr-9"}
+	want := lib.ApplyRecord{Option: "B", At: now, SessionTaskID: "task-9", CorrelationID: "corr-9", ReportMessageID: "m-first", ReportPostedAt: at}
 	if got, err := reg.GetApplyRecord(ctx, one, now); err != nil || got != nil {
 		t.Fatalf("apply record before one = %+v %v", got, err)
 	}
@@ -86,14 +86,14 @@ func TestPutReportKeepsTheFirstApplyListReportPerThread(t *testing.T) {
 	if got, _ := reg.GetApplyRecord(ctx, two, now); got != nil {
 		t.Fatalf("thread two got thread one's record: %+v", got)
 	}
-	if err := reg.PutApplyRecord(ctx, one, lib.ApplyRecord{Option: "C", At: now}); !errors.Is(err, errApplyRecorded) {
+	if err := reg.PutApplyRecord(ctx, one, lib.ApplyRecord{Option: "C", At: now, ReportMessageID: "m-first", ReportPostedAt: at}); !errors.Is(err, errApplyRecorded) {
 		t.Fatalf("a second apply = %v, want errApplyRecorded", err)
 	}
 	// A later report keeps both, and its text is the row's.
 	if err := reg.PutReport(ctx, applyRelayRow(one, "third", listed, at.Add(2*time.Minute))); err != nil {
 		t.Fatal(err)
 	}
-	if row, _ := reg.GetReport(ctx, one); row == nil || row.Text != "third" || row.ApplyReport.Text != "first" || row.ApplyRecord == nil || *row.ApplyRecord != want {
+	if row, ok := readReportRow(t, reportKV(t, r), one.Key()); !ok || row.Text != "third" || row.ApplyReport == nil || row.ApplyReport.Text != "first" || row.ApplyRecord == nil || *row.ApplyRecord != want {
 		t.Fatalf("after a later report = %+v", row)
 	}
 }
@@ -113,7 +113,7 @@ func TestAnApplyReportAndItsRecordExpireWithRetention(t *testing.T) {
 	if err := reg.PutReport(ctx, applyRelayRow(addr, "triage", listed, at)); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.PutApplyRecord(ctx, addr, lib.ApplyRecord{Option: "A", At: at.Add(time.Hour)}); err != nil {
+	if err := reg.PutApplyRecord(ctx, addr, lib.ApplyRecord{Option: "A", At: at.Add(time.Hour), ReportMessageID: "m-triage", ReportPostedAt: at}); err != nil {
 		t.Fatal(err)
 	}
 	within, past := at.Add(reportRetention-time.Second), at.Add(reportRetention+time.Second)
@@ -178,71 +178,9 @@ func TestAnOldGatewaysRowHoldsNoApplyReport(t *testing.T) {
 	}
 }
 
-// Writers racing on one thread, each with an apply-list report, leave
-// exactly one apply report, one of theirs, and it does not move afterward.
-func TestRacingWritersLeaveExactlyOneApplyReport(t *testing.T) {
-	t.Parallel()
-	r := startRig(t)
-	ctx := context.Background()
-	listed := lib.IncidentApplySources()[0]
-	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
-	addr := lib.ReportAddress{ChatID: "C7", ThreadID: "7.7"}
-	const writers = 8
-	// Each writer its own registry, as gateways sharing the bucket.
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	errs := make(chan error, writers)
-	for i := 0; i < writers; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			reg := NewRegistry(r.client)
-			<-start
-			// The same posting time, so no write is dropped as older.
-			errs <- reg.PutReport(ctx, applyRelayRow(addr, fmt.Sprintf("w%d", i), listed, at))
-		}(i)
-	}
-	close(start)
-	wg.Wait()
-	close(errs)
-	won := 0
-	for err := range errs {
-		// fencedWriteAttempts bounds the retries; a writer past it lost,
-		// and its report is not the row's.
-		if err == nil {
-			won++
-		}
-	}
-	t.Logf("%d of %d writers stored", won, writers)
-	if won == 0 {
-		t.Fatal("no writer stored its report")
-	}
-	row, err := r.g.reg.GetReport(ctx, addr)
-	if err != nil || row == nil || row.ApplyReport == nil {
-		t.Fatalf("row = %+v %v, want an apply report", row, err)
-	}
-	first := row.ApplyReport.Text
-	if first == "" || first[0] != 'w' {
-		t.Fatalf("apply report %q is none of the writers'", first)
-	}
-	// Each writer wrote once, so with two or more stored the row's newest
-	// is a later writer's than the first, and the mark stayed on the first.
-	if won >= 2 && row.Text == first {
-		t.Fatalf("%d writers stored, and the apply report moved to the newest, %q", won, first)
-	}
-	// Each write after the first carried the first's mark: a further report
-	// keeps it.
-	if err := r.g.reg.PutReport(ctx, applyRelayRow(addr, "after", listed, at.Add(time.Minute))); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := r.g.reg.ApplyReport(ctx, addr, at); got == nil || got.Text != first {
-		t.Fatalf("apply report after the race = %+v, want %q", got, first)
-	}
-}
-
-// A row at a thread's key that names another address (a hash collision) is
-// read as no row by a write there: its apply report and apply record are
-// not carried to the thread, and an apply there is refused.
+// A row at a thread's key that names another address is read as no row by
+// a write there: its apply report and apply record are not carried to the
+// thread, and an apply there is refused.
 func TestAnotherThreadsRowAtTheKeyCarriesNoApplyState(t *testing.T) {
 	t.Parallel()
 	r := startRig(t)
@@ -312,5 +250,432 @@ func TestAReportAddressWithANULIsRefused(t *testing.T) {
 	}
 	if _, ok := reportWriteAddress("console:ab", "task-1"); !ok {
 		t.Fatal("a console report has no write address")
+	}
+}
+
+// oldGatewayRow is a row at addr in the literal bytes a gateway from before
+// the apply fields writes: no apply_v, apply_report, apply_record or
+// apply_closed.
+func oldGatewayRow(addr lib.ReportAddress, text string, at time.Time) []byte {
+	return []byte(fmt.Sprintf(`{"text":%q,"source":"relay","posted_at":%q,"conversation":"slack:%s/%s","root":"","chat_id":%q,"thread_id":%q,"message_id":"m-%s","card_source":%q}`,
+		text, at.Format(time.RFC3339Nano), addr.ChatID, addr.ThreadID, addr.ChatID, addr.ThreadID, text, lib.IncidentApplySources()[0]))
+}
+
+// wantClosed fails t unless the row at addr is closed for apply: stamped,
+// closed, with no apply report or record, none read through the registry,
+// and an apply naming named refused.
+func wantClosed(t *testing.T, r *rig, addr lib.ReportAddress, named lib.ApplyRecord) {
+	t.Helper()
+	ctx := context.Background()
+	row, ok := readReportRow(t, reportKV(t, r), addr.Key())
+	if !ok || row.ApplyV != lib.ReportApplyVersion || !row.ApplyClosed || row.ApplyReport != nil || row.ApplyRecord != nil {
+		t.Fatalf("row = %+v, want stamped and closed for apply", row)
+	}
+	if got, err := r.g.reg.ApplyReport(ctx, addr, named.At); err != nil || got != nil {
+		t.Fatalf("apply report on a closed row = %+v %v", got, err)
+	}
+	if err := r.g.reg.PutApplyRecord(ctx, addr, named); !errors.Is(err, errNoApplyReport) {
+		t.Fatalf("an apply on a closed row = %v, want errNoApplyReport", err)
+	}
+}
+
+// A thread whose row a gateway from before the apply fields wrote is closed
+// for apply: a later list report by a new gateway is stored but not marked,
+// the closed state is carried by every later write, and an apply is
+// refused. A thread with no row is marked as usual.
+func TestAnOldFormatRowClosesTheThreadForApply(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	reg := r.g.reg
+	kv := reportKV(t, r)
+	listed := lib.IncidentApplySources()[0]
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	addr := lib.ReportAddress{ChatID: "C10", ThreadID: "10.1"}
+	if _, err := kv.Put(ctx, addr.Key(), oldGatewayRow(addr, "old", at)); err != nil {
+		t.Fatal(err)
+	}
+	for i, text := range []string{"new-1", "new-2"} {
+		posted := at.Add(time.Duration(i+1) * time.Minute)
+		if err := reg.PutReport(ctx, applyRelayRow(addr, text, listed, posted)); err != nil {
+			t.Fatal(err)
+		}
+		if row, _ := readReportRow(t, kv, addr.Key()); row.Text != text {
+			t.Fatalf("the newest report is not stored: %+v", row)
+		}
+		wantClosed(t, r, addr, lib.ApplyRecord{Option: "A", At: posted, ReportMessageID: "m-" + text, ReportPostedAt: posted})
+	}
+
+	fresh := lib.ReportAddress{ChatID: "C10", ThreadID: "10.2"}
+	if err := reg.PutReport(ctx, applyRelayRow(fresh, "fresh", listed, at)); err != nil {
+		t.Fatal(err)
+	}
+	row, _ := readReportRow(t, kv, fresh.Key())
+	if row.ApplyV != lib.ReportApplyVersion || row.ApplyClosed || row.ApplyReport == nil || row.ApplyReport.Text != "fresh" {
+		t.Fatalf("a fresh thread's row = %+v, want marked", row)
+	}
+	if err := reg.PutApplyRecord(ctx, fresh, lib.ApplyRecord{Option: "A", At: at, ReportMessageID: "m-fresh", ReportPostedAt: at}); err != nil {
+		t.Fatalf("an apply on a fresh thread: %v", err)
+	}
+}
+
+// A rollback or an older replica rewriting a marked row drops the apply
+// fields; the next write by a new gateway closes the thread for apply, so
+// neither a later report is marked nor a second apply recorded.
+func TestARewriteByAnOldGatewayClosesTheThreadForApply(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	reg := r.g.reg
+	kv := reportKV(t, r)
+	listed := lib.IncidentApplySources()[0]
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	addr := lib.ReportAddress{ChatID: "C11", ThreadID: "11.1"}
+	if err := reg.PutReport(ctx, applyRelayRow(addr, "first", listed, at)); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutApplyRecord(ctx, addr, lib.ApplyRecord{Option: "A", At: at, ReportMessageID: "m-first", ReportPostedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Put(ctx, addr.Key(), oldGatewayRow(addr, "old", at.Add(time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	later := at.Add(2 * time.Minute)
+	if err := reg.PutReport(ctx, applyRelayRow(addr, "later", listed, later)); err != nil {
+		t.Fatal(err)
+	}
+	wantClosed(t, r, addr, lib.ApplyRecord{Option: "B", At: later, ReportMessageID: "m-later", ReportPostedAt: later})
+	wantClosed(t, r, addr, lib.ApplyRecord{Option: "B", At: later, ReportMessageID: "m-first", ReportPostedAt: at})
+}
+
+// An apply record with no time is refused; one dated before its apply
+// report still blocks a second apply for as long as the mark lives, since
+// the record's own time does not bound its life.
+func TestAnApplyRecordsTimeDoesNotBoundIt(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	reg := r.g.reg
+	listed := lib.IncidentApplySources()[0]
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	addr := lib.ReportAddress{ChatID: "C12", ThreadID: "12.1"}
+	if err := reg.PutReport(ctx, applyRelayRow(addr, "triage", listed, at)); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutApplyRecord(ctx, addr, lib.ApplyRecord{Option: "A", ReportMessageID: "m-triage", ReportPostedAt: at}); !errors.Is(err, errApplyAt) {
+		t.Fatalf("an apply with no time = %v, want errApplyAt", err)
+	}
+	back := at.Add(-30 * 24 * time.Hour)
+	if err := reg.PutApplyRecord(ctx, addr, lib.ApplyRecord{Option: "A", At: back, ReportMessageID: "m-triage", ReportPostedAt: at}); err != nil {
+		t.Fatalf("a backdated apply: %v", err)
+	}
+	within := at.Add(reportRetention - time.Second)
+	if got, _ := reg.GetApplyRecord(ctx, addr, within); got == nil || got.Option != "A" {
+		t.Fatalf("a backdated record while its mark lives = %+v, want it", got)
+	}
+	if err := reg.PutApplyRecord(ctx, addr, lib.ApplyRecord{Option: "B", At: within, ReportMessageID: "m-triage", ReportPostedAt: at}); !errors.Is(err, errApplyRecorded) {
+		t.Fatalf("a second apply after a backdated one = %v, want errApplyRecorded", err)
+	}
+}
+
+// An apply names the apply report it was made against: one made against a
+// mark that has since expired and been replaced is refused, and the new
+// mark stays appliable.
+func TestAnApplyNamingAnotherMarkIsRefused(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	reg := r.g.reg
+	listed := lib.IncidentApplySources()[0]
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	addr := lib.ReportAddress{ChatID: "C13", ThreadID: "13.1"}
+	if err := reg.PutReport(ctx, applyRelayRow(addr, "A", listed, at)); err != nil {
+		t.Fatal(err)
+	}
+	markA, err := reg.ApplyReport(ctx, addr, at.Add(time.Hour))
+	if err != nil || markA == nil {
+		t.Fatalf("mark A = %+v %v", markA, err)
+	}
+	atB := at.Add(reportRetention + time.Minute)
+	if err := reg.PutReport(ctx, applyRelayRow(addr, "B", listed, atB)); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reg.ApplyReport(ctx, addr, atB); got == nil || got.Text != "B" {
+		t.Fatalf("after A expired the mark = %+v, want B", got)
+	}
+	now := atB.Add(time.Minute)
+	if err := reg.PutApplyRecord(ctx, addr, lib.ApplyRecord{Option: "A", At: now, ReportMessageID: markA.MessageID, ReportPostedAt: markA.PostedAt}); !errors.Is(err, errApplyReportChanged) {
+		t.Fatalf("an apply naming A = %v, want errApplyReportChanged", err)
+	}
+	if got, _ := reg.GetApplyRecord(ctx, addr, now); got != nil {
+		t.Fatalf("a refused apply was recorded: %+v", got)
+	}
+	want := lib.ApplyRecord{Option: "B", At: now, ReportMessageID: "m-B", ReportPostedAt: atB}
+	if err := reg.PutApplyRecord(ctx, addr, want); err != nil {
+		t.Fatalf("an apply naming B: %v", err)
+	}
+	if got, _ := reg.GetApplyRecord(ctx, addr, now); got == nil || *got != want {
+		t.Fatalf("B's record = %+v, want %+v", got, want)
+	}
+}
+
+// GetReport returns a row's apply report and record only while they are
+// live, so no reader sees expired apply state; the row's report stays.
+func TestGetReportDropsExpiredApplyState(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	reg := r.g.reg
+	listed := lib.IncidentApplySources()[0]
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+		live bool
+	}{
+		{"expired", now.Add(-reportRetention - time.Hour), false},
+		{"live", now.Add(-time.Hour), true},
+	} {
+		addr := lib.ReportAddress{ChatID: "C14", ThreadID: tc.name}
+		if err := reg.PutReport(ctx, applyRelayRow(addr, tc.name, listed, tc.at)); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.PutApplyRecord(ctx, addr, lib.ApplyRecord{Option: "A", At: tc.at, ReportMessageID: "m-" + tc.name, ReportPostedAt: tc.at}); err != nil {
+			t.Fatal(err)
+		}
+		if raw, _ := readReportRow(t, reportKV(t, r), addr.Key()); raw.ApplyReport == nil || raw.ApplyRecord == nil {
+			t.Fatalf("%s: the premise: the stored row holds both, got %+v", tc.name, raw)
+		}
+		row, err := reg.GetReport(ctx, addr)
+		if err != nil || row == nil || row.Text != tc.name {
+			t.Fatalf("%s: row = %+v %v", tc.name, row, err)
+		}
+		if got := row.ApplyReport != nil && row.ApplyRecord != nil; got != tc.live {
+			t.Fatalf("%s: apply state read = %+v %+v, want live %v", tc.name, row.ApplyReport, row.ApplyRecord, tc.live)
+		}
+		if !tc.live && (row.ApplyReport != nil || row.ApplyRecord != nil) {
+			t.Fatalf("%s: expired apply state read: %+v %+v", tc.name, row.ApplyReport, row.ApplyRecord)
+		}
+	}
+}
+
+// A console report's row (key, key#root) never takes an apply report, nor
+// does a row stored at an address that is not its conversation's thread.
+func TestOnlyAThreadRowTakesAnApplyReport(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	reg := r.g.reg
+	kv := reportKV(t, r)
+	listed := lib.IncidentApplySources()[0]
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	console, ok := reportWriteAddress("console:abc", "task-1")
+	if !ok || console.ThreadID != "console:abc#task-1" {
+		t.Fatalf("console write address = %+v %v", console, ok)
+	}
+	rec := applyRelayRow(console, "console", listed, at)
+	rec.Conversation = "console:abc"
+	off := applyRelayRow(lib.ReportAddress{ChatID: "C15", ThreadID: "other"}, "off", listed, at)
+	off.Conversation = "slack:C15/15.1"
+	for _, rec := range []*lib.ReportRecord{rec, off} {
+		addr := lib.ReportAddress{ChatID: rec.ChatID, ThreadID: rec.ThreadID}
+		if err := reg.PutReport(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		row, ok := readReportRow(t, kv, addr.Key())
+		if !ok || row.Text != rec.Text || row.ApplyV != lib.ReportApplyVersion || row.ApplyReport != nil {
+			t.Fatalf("%s row = %+v, want stored, stamped and unmarked", rec.Text, row)
+		}
+		if err := reg.PutApplyRecord(ctx, addr, lib.ApplyRecord{Option: "A", At: at, ReportMessageID: "m-" + rec.Text, ReportPostedAt: at}); !errors.Is(err, errNoApplyReport) {
+			t.Fatalf("%s: an apply = %v, want errNoApplyReport", rec.Text, err)
+		}
+	}
+}
+
+// readBarrier is for n racing writers: each calls hook() once for its own
+// registry's afterCheck. Each writer's first attempt waits there until all
+// n have read the row and decided their write, so every first attempt reads
+// the same revision and all but one must retry on a re-read.
+func readBarrier(t *testing.T, n int) (hook func() func()) {
+	var arrived sync.WaitGroup
+	arrived.Add(n)
+	all := make(chan struct{})
+	go func() {
+		arrived.Wait()
+		close(all)
+	}()
+	return func() func() {
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				arrived.Done()
+				select {
+				case <-all:
+				case <-time.After(10 * time.Second):
+					t.Error("barrier: not every writer read the row")
+				}
+			})
+		}
+	}
+}
+
+// race runs each of writes at once, each on its own registry (as gateways
+// sharing the bucket), all first attempts reading the same revision, and
+// returns their errors in order.
+func race(t *testing.T, r *rig, writes ...func(*Registry) error) []error {
+	t.Helper()
+	hook := readBarrier(t, len(writes))
+	errs := make([]error, len(writes))
+	var wg sync.WaitGroup
+	for i, write := range writes {
+		reg := NewRegistry(r.client)
+		reg.afterCheck = hook()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = write(reg)
+		}()
+	}
+	wg.Wait()
+	return errs
+}
+
+// Writers racing on one thread, each with an apply-list report, leave
+// exactly one apply report: each write that lands after the first re-reads
+// the row and carries the first's mark rather than its own.
+func TestRacingWritersLeaveExactlyOneApplyReport(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	kv := reportKV(t, r)
+	listed := lib.IncidentApplySources()[0]
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	const writers, rounds = 8, 20
+	for round := 0; round < rounds; round++ {
+		addr := lib.ReportAddress{ChatID: "C7", ThreadID: fmt.Sprintf("7.%d", round)}
+		var writes []func(*Registry) error
+		for i := 0; i < writers; i++ {
+			// The same posting time, so no write is dropped as older.
+			rec := applyRelayRow(addr, fmt.Sprintf("w%d", i), listed, at)
+			writes = append(writes, func(reg *Registry) error { return reg.PutReport(ctx, rec) })
+		}
+		won := 0
+		for _, err := range race(t, r, writes...) {
+			// fencedWriteAttempts bounds the retries; a writer past it lost.
+			if err == nil {
+				won++
+			}
+		}
+		// Every first attempt read no row, so one created it and the rest
+		// re-read: at least two land.
+		if won < 2 {
+			t.Fatalf("round %d: %d of %d writers stored, want two or more", round, won, writers)
+		}
+		row, ok := readReportRow(t, kv, addr.Key())
+		if !ok || row.ApplyReport == nil || row.ApplyReport.Text == "" || row.ApplyReport.Text[0] != 'w' {
+			t.Fatalf("round %d: row = %+v, want a writer's apply report", round, row)
+		}
+		if row.Text == row.ApplyReport.Text {
+			t.Fatalf("round %d: %d writers stored, and the apply report moved to the newest, %q", round, won, row.Text)
+		}
+		first := row.ApplyReport.Text
+		if err := r.g.reg.PutReport(ctx, applyRelayRow(addr, "after", listed, at.Add(time.Minute))); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := r.g.reg.ApplyReport(ctx, addr, at); got == nil || got.Text != first {
+			t.Fatalf("round %d: apply report after the race = %+v, want %q", round, got, first)
+		}
+	}
+}
+
+// Applies racing on one thread's mark record exactly one: one wins, the
+// rest are refused as already recorded, and the record is the winner's and
+// names the mark.
+func TestRacingAppliesRecordExactlyOne(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	kv := reportKV(t, r)
+	listed := lib.IncidentApplySources()[0]
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	const appliers, rounds = 6, 10
+	for round := 0; round < rounds; round++ {
+		addr := lib.ReportAddress{ChatID: "C16", ThreadID: fmt.Sprintf("16.%d", round)}
+		if err := r.g.reg.PutReport(ctx, applyRelayRow(addr, "triage", listed, at)); err != nil {
+			t.Fatal(err)
+		}
+		var writes []func(*Registry) error
+		for i := 0; i < appliers; i++ {
+			apply := lib.ApplyRecord{Option: fmt.Sprintf("O%d", i), At: at.Add(time.Minute), ReportMessageID: "m-triage", ReportPostedAt: at}
+			writes = append(writes, func(reg *Registry) error { return reg.PutApplyRecord(ctx, addr, apply) })
+		}
+		winner := -1
+		for i, err := range race(t, r, writes...) {
+			switch {
+			case err == nil && winner >= 0:
+				t.Fatalf("round %d: appliers %d and %d both recorded", round, winner, i)
+			case err == nil:
+				winner = i
+			case !errors.Is(err, errApplyRecorded):
+				t.Fatalf("round %d: applier %d = %v, want errApplyRecorded", round, i, err)
+			}
+		}
+		if winner < 0 {
+			t.Fatalf("round %d: no apply recorded", round)
+		}
+		row, _ := readReportRow(t, kv, addr.Key())
+		if row.ApplyRecord == nil || row.ApplyRecord.Option != fmt.Sprintf("O%d", winner) || !row.ApplyReport.Names(row.ApplyRecord) {
+			t.Fatalf("round %d: record = %+v, want applier %d's naming the mark", round, row.ApplyRecord, winner)
+		}
+	}
+}
+
+// An apply racing a later report on the thread: both land, on whichever
+// order, and the row holds the later report, the first mark, and the one
+// record naming that mark.
+func TestAnApplyRacingAReportBothLand(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	kv := reportKV(t, r)
+	listed := lib.IncidentApplySources()[0]
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	const rounds = 20
+	for round := 0; round < rounds; round++ {
+		addr := lib.ReportAddress{ChatID: "C17", ThreadID: fmt.Sprintf("17.%d", round)}
+		if err := r.g.reg.PutReport(ctx, applyRelayRow(addr, "first", listed, at)); err != nil {
+			t.Fatal(err)
+		}
+		apply := lib.ApplyRecord{Option: "A", At: at.Add(time.Minute), ReportMessageID: "m-first", ReportPostedAt: at}
+		later := applyRelayRow(addr, "later", listed, at.Add(time.Minute))
+		errs := race(t, r,
+			func(reg *Registry) error { return reg.PutApplyRecord(ctx, addr, apply) },
+			func(reg *Registry) error { return reg.PutReport(ctx, later) },
+		)
+		if errs[0] != nil || errs[1] != nil {
+			t.Fatalf("round %d: apply %v, report %v, want both to land", round, errs[0], errs[1])
+		}
+		row, _ := readReportRow(t, kv, addr.Key())
+		if row.Text != "later" || row.ApplyReport == nil || row.ApplyReport.Text != "first" || row.ApplyRecord == nil || *row.ApplyRecord != apply || !row.ApplyReport.Names(row.ApplyRecord) {
+			t.Fatalf("round %d: row = %+v, want the later report, the first mark and its record", round, row)
+		}
+	}
+}
+
+// A read at an address with a NUL returns none even when a row naming that
+// very address is stored at its key.
+func TestGetReportRefusesANULAddressOverAStoredRow(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	kv := reportKV(t, r)
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	b := lib.ReportAddress{ChatID: "a", ThreadID: "b\x00c"}
+	seedReportRow(t, kv, *applyRelayRow(b, "seeded", "", at))
+	if _, ok := readReportRow(t, kv, b.Key()); !ok {
+		t.Fatal("the premise: a row is stored at the key")
+	}
+	if row, err := r.g.reg.GetReport(ctx, b); err != nil || row != nil {
+		t.Fatalf("a read at a NUL address = %+v %v, want none", row, err)
 	}
 }

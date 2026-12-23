@@ -158,3 +158,90 @@ func TestApplyFieldsAreOptionalBothWays(t *testing.T) {
 		t.Fatalf("round trip = %+v %+v", back.ApplyReport, back.ApplyRecord)
 	}
 }
+
+// A stored row that lacks ApplyV, as a gateway from before the apply fields
+// writes it, closes the thread for apply: the next row is closed with no
+// apply report though its report is on the list, the closed state is
+// carried, and LiveApply reads no apply state on either. No row at all is a
+// new thread, marked as usual.
+func TestARowWithoutTheApplyStampClosesTheThread(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	listed := IncidentApplySources()[0]
+	old := applyRow("old", listed, at)
+	// Even apply fields on a row without the stamp are not believed.
+	old.ApplyReport = applyReportOf(&old)
+	if report, rec := old.LiveApply(at); report != nil || rec != nil {
+		t.Fatal("a row without the stamp reads as an apply")
+	}
+	row := replaceRow(&old, applyRow("new", listed, at.Add(time.Minute)))
+	if row.ApplyV != ReportApplyVersion || !row.ApplyClosed || row.ApplyReport != nil || row.ApplyRecord != nil {
+		t.Fatalf("over an old row = %+v, want stamped and closed", row)
+	}
+	row = replaceRow(row, applyRow("newer", listed, at.Add(2*time.Minute)))
+	if !row.ApplyClosed || row.ApplyReport != nil {
+		t.Fatalf("the closed state was not carried: %+v", row)
+	}
+	row.ApplyReport = applyReportOf(row)
+	if report, _ := row.LiveApply(at); report != nil {
+		t.Fatal("a closed row reads as an apply")
+	}
+	if fresh := replaceRow(nil, applyRow("fresh", listed, at)); fresh.ApplyClosed || fresh.ApplyReport == nil || fresh.ApplyV != ReportApplyVersion {
+		t.Fatalf("a new thread = %+v, want marked", fresh)
+	}
+}
+
+// The record lives exactly as long as its apply report, whatever its own
+// At; KeepLiveApply drops both once the apply report is past; Names ties a
+// record to the apply report it was made against.
+func TestAnApplyRecordLivesAsLongAsItsMark(t *testing.T) {
+	t.Parallel()
+	retention := 14 * 24 * time.Hour
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	row := replaceRow(nil, applyRow("first", IncidentApplySources()[0], at))
+	row.ApplyRecord = &ApplyRecord{Option: "A", At: at.Add(-60 * 24 * time.Hour), ReportMessageID: "m-first", ReportPostedAt: at}
+	if _, rec := row.LiveApply(at.Add(-retention)); rec == nil {
+		t.Fatal("a backdated record expired before its mark")
+	}
+	if !row.ApplyReport.Names(row.ApplyRecord) {
+		t.Fatal("the record does not name its mark")
+	}
+	other := *row.ApplyRecord
+	other.ReportPostedAt = at.Add(time.Second)
+	if row.ApplyReport.Names(&other) {
+		t.Fatal("a record naming another posting time names the mark")
+	}
+	other = *row.ApplyRecord
+	other.ReportMessageID = "m-other"
+	if row.ApplyReport.Names(&other) {
+		t.Fatal("a record naming another message names the mark")
+	}
+	live := *row
+	live.KeepLiveApply(at.Add(-retention))
+	if live.ApplyReport == nil || live.ApplyRecord == nil {
+		t.Fatal("KeepLiveApply dropped live apply state")
+	}
+	past := *row
+	past.KeepLiveApply(at.Add(time.Second))
+	if past.ApplyReport != nil || past.ApplyRecord != nil || past.Text != "first" {
+		t.Fatalf("KeepLiveApply past retention = %+v", past)
+	}
+}
+
+// Only a row at its conversation's thread address takes an apply report: a
+// console row (key, key#root) never does, nor a row whose address is not
+// its conversation's thread.
+func TestOnlyAThreadRowIsMarked(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	listed := IncidentApplySources()[0]
+	console := applyRow("console", listed, at)
+	console.Conversation, console.ChatID, console.ThreadID = "console:abc", "console:abc", "console:abc"+ReportReplyTaskSep+"task-1"
+	off := applyRow("off", listed, at)
+	off.ThreadID = "2.2"
+	for _, rec := range []ReportRecord{console, off} {
+		if got := replaceRow(nil, rec); got.ApplyReport != nil || got.ApplyV != ReportApplyVersion {
+			t.Fatalf("%s = %+v, want stamped and unmarked", rec.Text, got)
+		}
+	}
+}

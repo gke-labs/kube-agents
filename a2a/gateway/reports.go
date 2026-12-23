@@ -129,8 +129,9 @@ const (
 	// writes, so this gateway's own newer report is seen at once.
 	reportHitTTL = time.Minute
 	// reportHitsMax bounds the cached rows, the oldest dropped first. Each
-	// holds up to lib.PushedReportTextCap of text, so the bound is smaller
-	// than the misses': 256 × 64 KiB is 16 MiB at the worst.
+	// holds up to two texts of lib.PushedReportTextCap (the newest report's
+	// and its thread's apply report's), so the bound is smaller than the
+	// misses': 256 × 128 KiB is 32 MiB at the worst.
 	reportHitsMax = 256
 )
 
