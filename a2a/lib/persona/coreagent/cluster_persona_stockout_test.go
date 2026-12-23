@@ -102,7 +102,7 @@ func TestTheClusterPersonaStockoutSkillOnlyDiagnoses(t *testing.T) {
 		"mandatory Report format for chat":    "Use this format for every answer that proposes a fix — whether triggered by an alert or a chat question (never omit `Error:`, `## Why`, `## Fix` with `No pull request was opened; this report proposes the fix.`, or `## Checks`).",
 		"capacity constraint wording":         `a "capacity constraint" when`,
 		"scale-up failure wording":            `a "scale-up failure" when`,
-		"never stockout":                      `Never call it a "stockout".`,
+		"never stockout":                      `Never write the word "stockout" anywhere in your answer — not even negated (such as "not a stockout"); write "capacity constraint" instead.`,
 		"headline 150-char guideline":         "Keep Line 1 around 150 characters or fewer",
 		"strict 2000-char and Chat limit":     "the entire report strictly under 2,000 characters — never past Google Chat's 4,000-character split limit",
 		"precedence over instructions §7/§9":  "For this report, this limit takes precedence over `instructions.md` §7 and §9: the `## Checks` list is the audit trail, trimmed as described below.",
