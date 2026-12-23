@@ -459,6 +459,11 @@ func TestACursorOfTheOtherKindRestartsTheRun(t *testing.T) {
 	if first := read(""); first.Run == nil || first.Run.Restarted {
 		t.Errorf("a kept run's first page asked for as such = %+v, want no restart flag", first.Run)
 	}
+	// A report cursor doesn't page a kept run either: the run op reads only
+	// its own two kinds.
+	if ans := read(lib.FormatConsoleReportCursor(5)); ans.Code != lib.ConsoleReadMalformed || ans.Run != nil {
+		t.Errorf("a report cursor on a kept run = %+v, want malformed", ans)
+	}
 
 	reader.runs["platform/t-turn"] = runEvents(t, "t-turn",
 		runItem{artifact: lib.ArtifactProgress, text: "live 0"}, runItem{artifact: lib.ArtifactProgress, text: "live 1"}, runItem{final: true})
@@ -473,7 +478,7 @@ func TestACursorOfTheOtherKindRestartsTheRun(t *testing.T) {
 		t.Errorf("TASKS' first page asked for as such = %+v, want no restart flag", first.Run)
 	}
 	for _, bad := range []string{"k1.0", "k1.01", "k1.", "k1.-1", "k2.1"} {
-		if ans := read(bad); ans.Code != lib.ConsoleReadMalformed {
+		if ans := read(bad); ans.Code != lib.ConsoleReadMalformed || ans.Run != nil {
 			t.Errorf("cursor %q = %+v, want malformed", bad, ans)
 		}
 	}

@@ -154,9 +154,10 @@ type ConsoleReadAsk struct {
 	TaskID  string `json:"taskId,omitempty"`
 	// Before asks for the page after an earlier one: the Next that page's
 	// answer carried, echoed back unread (#10223). The scheduled and alerts
-	// ops take a report cursor, and the run op a run's step cursor; each op
-	// reads only its own, and any other op with it, or a value its op didn't
-	// write, is malformed, never the first page. A console sends it only after
+	// ops take a report cursor, and the run op a run's step cursor or its
+	// kept-record cursor (ConsoleRunKeptCursorPrefix); each op reads only its
+	// own, and any other op with it, or a value its op didn't write, is
+	// malformed, never the first page. A console sends it only after
 	// an answer that carried Next, so a gateway that predates it is never sent
 	// one. A gateway rolled back between the two asks answers malformed, which
 	// the console reads as "older reports can't be loaded now" and falls back

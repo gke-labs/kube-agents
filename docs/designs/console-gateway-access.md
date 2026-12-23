@@ -1189,7 +1189,8 @@ What a reviewer should weigh, stated without softening:
    the record's state and steps, each scrubbed again, paged as above by an index into the kept
    steps, which don't change. A run that has lost its first events and has no record is read
    from TASKS as before, with no gap marked. A kept run's cursor has its own prefix (`k1.`, a
-   TASKS one `s1.`), and a cursor of the other kind restarts the run at its first page, marked `restarted` so the console redraws it. The
+   TASKS one `s1.`), and a cursor of the other kind restarts the run at its first page, marked `restarted` so the console redraws it. Both
+   kinds page the run ask alone: the report and conversation asks refuse either as `malformed`, as the run ask refuses a report cursor. The
    first page also carries `result`, the task's result as kept, and its bytes come out of that
    page's 128KiB. When the record dropped steps from a long run's middle, `notKept` (`at`, an
    index into the kept steps, and `count`) comes once, on the page whose steps cover `at`, or
