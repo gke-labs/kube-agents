@@ -912,7 +912,9 @@ class WhyNoMatchCompactionTests(unittest.TestCase):
                         f"          image: nginx:1.27.{idx}\n"
                     ),
                 )
-            if idx == 11:
+            if idx == 10:
+                msg = f"chore(web): reformat nginx deployment labels\n\n{long_body}"
+            elif idx == 11:
                 msg = (
                     "chore(web): tune nginx deployment readiness probes\n\n"
                     f"See merge request acme/gitops!{100 + idx}\n{long_body}"
@@ -955,9 +957,10 @@ class WhyNoMatchCompactionTests(unittest.TestCase):
                 item["history_omitted"],
                 dm.DEFAULT_WHY_HISTORY_LIMIT - dm.WHY_NO_MATCH_HISTORY_CAP,
             )
-            self.assertEqual(item["history_without_record_count"], dm.DEFAULT_WHY_HISTORY_LIMIT)
+            self.assertEqual(item["history_without_record_count"], dm.DEFAULT_WHY_HISTORY_LIMIT - 1)
             self.assertEqual(len(item["history"]), dm.WHY_NO_MATCH_HISTORY_CAP)
-            self.assertEqual([h["pull_request"] for h in item["history"]], ["112", "111", "110"])
+            self.assertEqual([h.get("pull_request") for h in item["history"]], ["112", "111", None])
+            self.assertNotIn("pull_request", item["history"][2])
             self.assertEqual(len(item["history"][0]["subject"]), dm.WHY_NO_MATCH_SUBJECT_MAX_CHARS)
             self.assertTrue(item["history"][0]["subject"].endswith(dm.WHY_TRUNCATION_SUFFIX))
             for entry in item["history"]:
@@ -974,7 +977,7 @@ class WhyNoMatchCompactionTests(unittest.TestCase):
         self.assertEqual(out["note"], dm.WHY_MULTI_NO_MATCH_NOTE)
         for item in out["results"]:
             self.assertEqual(len(item["history"]), dm.DEFAULT_WHY_HISTORY_LIMIT)
-            self.assertEqual(len(item["history_without_record"]), dm.DEFAULT_WHY_HISTORY_LIMIT)
+            self.assertEqual(len(item["history_without_record"]), dm.DEFAULT_WHY_HISTORY_LIMIT - 1)
             self.assertIn("body", item["history"][0])
             self.assertEqual(len(item["history"][0]["body"]), dm.MAX_COMMIT_BODY_SNIPPET)
             self.assertIn("author", item["history"][0])
@@ -987,7 +990,7 @@ class WhyNoMatchCompactionTests(unittest.TestCase):
         self.assertEqual(single["status"], "no_match")
         self.assertEqual(single["note"], dm.WHY_NO_MATCH_NOTE)
         self.assertEqual(len(single["history"]), dm.DEFAULT_WHY_HISTORY_LIMIT)
-        self.assertEqual(len(single["history_without_record"]), dm.DEFAULT_WHY_HISTORY_LIMIT)
+        self.assertEqual(len(single["history_without_record"]), dm.DEFAULT_WHY_HISTORY_LIMIT - 1)
         self.assertIn("body", single["history"][0])
 
     def test_single_path_no_match_is_compact_and_respects_small_limit(self):
@@ -1002,7 +1005,7 @@ class WhyNoMatchCompactionTests(unittest.TestCase):
             out["history_omitted"],
             dm.DEFAULT_WHY_HISTORY_LIMIT - dm.WHY_NO_MATCH_HISTORY_CAP,
         )
-        self.assertEqual(out["history_without_record_count"], dm.DEFAULT_WHY_HISTORY_LIMIT)
+        self.assertEqual(out["history_without_record_count"], dm.DEFAULT_WHY_HISTORY_LIMIT - 1)
         self.assertNotIn("body", out["history"][0])
         self.assertIn("not of why", out["note"])
         self.assertIn(dm.WHY_INCLUDE_HISTORY_FLAG, out["note"])
@@ -1013,6 +1016,26 @@ class WhyNoMatchCompactionTests(unittest.TestCase):
         self.assertEqual(out_lim["history_count"], 2)
         self.assertEqual(out_lim["history_omitted"], 0)
         self.assertEqual(out_lim["history_without_record_count"], 2)
+
+    def test_zero_history_no_match_does_not_suggest_include_history(self):
+        missing = ["clusters/prod-eu/web/uncommitted-a.yaml", "clusters/prod-eu/web/uncommitted-b.yaml"]
+        rc_s, _, single = self._run_raw("why", missing[0])
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(single["status"], "no_match")
+        self.assertEqual(single["history"], [])
+        self.assertEqual(single["history_count"], 0)
+        self.assertEqual(single["history_omitted"], 0)
+        self.assertEqual(single["history_without_record_count"], 0)
+        self.assertEqual(single["note"], dm.WHY_NO_MATCH_NOTE)
+        self.assertNotIn(dm.WHY_INCLUDE_HISTORY_FLAG, single["note"])
+
+        rc_m, _, multi = self._run_raw("why", *missing)
+        self.assertEqual(rc_m, 0)
+        self.assertEqual(multi["status"], "no_match")
+        self.assertEqual(multi["note"], dm.WHY_MULTI_NO_MATCH_NOTE)
+        self.assertNotIn(dm.WHY_INCLUDE_HISTORY_FLAG, multi["note"])
+        for item in multi["results"]:
+            self.assertEqual(item["note"], dm.WHY_NO_MATCH_NOTE)
 
     def test_mixed_multipath_keeps_full_history_on_found_and_compacts_no_match(self):
         rc, _, out = self._run_raw(

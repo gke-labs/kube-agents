@@ -2772,7 +2772,7 @@ def _why_single_path(
         "history_count": len(hist),
         "history_omitted": len(hist) - len(compact_hist),
         "history_without_record_count": len(uncovered),
-        "note": WHY_NO_MATCH_COMPACT_NOTE,
+        "note": WHY_NO_MATCH_COMPACT_NOTE if hist else WHY_NO_MATCH_NOTE,
     }
 
 
@@ -2798,6 +2798,7 @@ def cmd_why(a) -> Dict[str, Any]:
                 seen_ids.add(rec["id"])
                 combined_records.append(rec)
     any_found = any(item["status"] == WHY_STATUS_FOUND for item in per_path)
+    any_history = any(item.get("history_count", 0) > 0 for item in per_path)
     return {
         "status": WHY_STATUS_FOUND if any_found else WHY_STATUS_NO_MATCH,
         "paths": targets,
@@ -2807,7 +2808,11 @@ def cmd_why(a) -> Dict[str, Any]:
         "note": (
             WHY_FOUND_NOTE
             if any_found
-            else (WHY_MULTI_NO_MATCH_NOTE if include_history else WHY_MULTI_NO_MATCH_COMPACT_NOTE)
+            else (
+                WHY_MULTI_NO_MATCH_COMPACT_NOTE
+                if (not include_history and any_history)
+                else WHY_MULTI_NO_MATCH_NOTE
+            )
         ),
     }
 
