@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"regexp"
@@ -1801,7 +1802,8 @@ func (r *Registry) kv(ctx context.Context) (jetstream.KeyValue, error) {
 	return r.wrapKV(kv), nil
 }
 
-// Get returns the record for a session key, or nil if none exists.
+// Get returns the record for a session key, or nil if none exists. A
+// record whose stored key is empty or differs from sessionKey reads as nil.
 func (r *Registry) Get(ctx context.Context, sessionKey string) (*SessionRecord, error) {
 	if r.beforeRead != nil {
 		if err := r.beforeRead("get"); err != nil {
@@ -1849,6 +1851,12 @@ func (r *Registry) Get(ctx context.Context, sessionKey string) (*SessionRecord, 
 		var rec SessionRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
 			return nil, fmt.Errorf("session %s: %w: %w", sessionKey, errRecordUndecodable, err)
+		}
+		if rec.Key == "" || rec.Key != sessionKey {
+			// The record at this bucket key names another session key, or
+			// none: it is not this session's record, and reads as absent.
+			slog.Warn("session record names a different session key; read as absent", "session", sessionKey)
+			return nil, nil
 		}
 		rec.rev, rec.revEpoch = rev, rec.Epoch
 		return &rec, nil
