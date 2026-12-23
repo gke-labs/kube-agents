@@ -1774,6 +1774,7 @@ FORGE_MERGE_OR_ASSENT_SEGMENTS = frozenset(
 # of each adapter's answer to that read, and the kind word `review` of a
 # comment that was read.
 FORGE_MERGE_OR_ASSENT_TEXTS = {
+    ("azure_devops/forge.py", "reviews"): 1,
     ("bitbucket/forge.py", "reviews"): 1,
     ("bitbucket_datacenter/forge.py", "reviews"): 1,
     ("gitea/forge.py", "/reviews"): 2,
@@ -5686,6 +5687,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "gitea": ("CODEOWNERS", "docs/CODEOWNERS", ".gitea/CODEOWNERS"),
             "bitbucket": (".bitbucket/CODEOWNERS",),
             "bitbucket-datacenter": (".bitbucket/CODEOWNERS",),
+            "azure-devops": ("CODEOWNERS", ".azuredevops/CODEOWNERS"),
         }
 
         def reader(files: dict, fails: tuple = ()):
@@ -6308,10 +6310,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             put(["runs", "state-task-3"], {"run_id": "task-3"})
             publish("20261101T010200.000001Z", "task-3")
             self.assertEqual("task-3", current()[0])
-            # The shell rewrites every entry and drops latest: a raise naming
-            # the stream, never the seed, never a first run.
-            for stamp in ("20261101T010000.000001Z", "20261101T010100.000001Z", "20261101T010200.000001Z"):
-                put(["runs", stamp], {"finished_at": "rewritten"}, "shell")
+            # The shell can't rewrite a scheduled run's entry: only its own
+            # writer replaces it.
+            with self.assertRaises(listener.Refused) as refused:
+                put(["runs", "20261101T010200.000001Z"], {"finished_at": "rewritten"}, "shell")
+            self.assertEqual((409, listener.SCHEDULED_ENTRY_KEPT), (refused.exception.status, refused.exception.reason))
+            # So it pushes the ring past its bound and drops latest: a raise
+            # naming the stream, never the seed, never a first run.
+            for minute in range(3, 3 + listener.REPORT_HISTORY):
+                publish(f"20261101T01{minute:02d}00.000001Z", None)
             listener.handle(root, "DELETE", [audit, key, "latest"], b"")
             with self.assertRaises(rs.SeedSuperseded) as raised:
                 current()
@@ -6319,6 +6326,13 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             # A carry that can't be reached is no empty carry either.
             with self.assertRaises(rs.SeedSuperseded):
                 rs.read_carry_record(rs.BrokerReportStore("http://broker.invalid"), audit, repo)
+            # And no seed lands after: the shell's write of one, through the
+            # same client the export uses, is refused with the same answer.
+            with self.assertRaises(rs.SeedSuperseded):
+                rs.BrokerReportStore("http://broker.invalid").write_run_record(
+                    rs.REPORT_RECORD_PREFIX, audit, repo, rs.SEED_RUN, json.dumps({"run_id": rs.SEED_RUN}).encode()
+                )
+            self.assertEqual([], list((Path(root) / "_report").rglob(f"{rs.SEED_RUN}.json")))
 
     def test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue(self) -> None:
         # The full read (docs/designs/platform-as-profile-state-homes.md, "How
@@ -7411,6 +7425,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                         (shell, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_RUN_RECORD),
                         (on_demand, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_NO_TRIGGER),
                         (worker, f"/v1/audit-reports/compliance-audit/{publish}/runs/{prefix}task-7f3a", cp.RULE_REPORT_TRIGGER_STREAM),
+                        # #10820: the shell seeds the retrospective's stream alone, named exactly.
+                        (shell, f"/v1/audit-reports/compliance-audit/{publish}/runs/{prefix}seed", cp.RULE_REPORT_SEED_STREAM),
+                        (shell, f"/v1/audit-reports/upgrade-retrospective-canary/{publish}/runs/{prefix}seed", cp.RULE_REPORT_SEED_STREAM),
                     ):
                         with self.subTest(path=path, role=principal.role):
                             received.clear()
@@ -11441,7 +11458,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # A github.com entry counts only on a github.com install, and another
         # forge's type on a spelling of github.com never counts.
         self.assertIn('\t\t\tif installHost != githubCanonicalHost {\n\t\t\t\treturn ""\n\t\t\t}\n', key)
-        self.assertIn('if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {', key)
+        self.assertIn('if !ok || host == "" || githubHostSpellings[host] {', key)
+        self.assertIn('if len(strings.Split(path, "/")) < githubRepoPathSegment {', key)
         tests = (h.REPO_ROOT / "a2a/memory/project_query_client_test.go").read_text()
         self.assertIn("func TestConfiguredProjectRepos(", tests)
         self.assertIn("func TestConfiguredManagedRepos(", tests)

@@ -168,6 +168,11 @@ func TestAnAllowlistedRunWithNoWholeRecordReturnsNone(t *testing.T) {
 		"two record lines":  bashResult(t, "c1", 0, testRecord+"\n"+testRecord+"\n"),
 		"an open last line": bashResult(t, "c1", 0, "reading\n"+testRecord),
 		"a cut output":      bashResult(t, "c1", 0, testRecord[:20]+"\n... [truncated by core-agent: original size 99999 bytes; ask with a narrower scope or read in chunks]"),
+		// core-agent v3.3.1's bash keeps a cut output's tail behind a first
+		// marker line (pkg/tools.truncateTail, unexported, so its format is
+		// copied here exactly). One whole record line survives the cut, and
+		// it still isn't the collector's whole output.
+		"a tail-cut output": bashResult(t, "c1", 0, "... [truncated by core-agent: dropped 131072 of 196608 bytes, 2000 lines; showing tail; narrow the command or redirect to a file]\nreading\n"+testRecord+"\n"),
 		"a failed call":     {Kind: EventToolResult, Tool: "bash", CallID: "c1", Failed: true},
 		"no exit code":      {Kind: EventToolResult, Tool: "bash", CallID: "c1", ToolResult: json.RawMessage(`{"stdout":"` + testDriftPrefix + `{}"}`)},
 		"timed out":         {Kind: EventToolResult, Tool: "bash", CallID: "c1", ToolResult: json.RawMessage(`{"exit_code":0,"timed_out":true,"stdout":"` + testDriftPrefix + `{}"}`)},
@@ -179,6 +184,19 @@ func TestAnAllowlistedRunWithNoWholeRecordReturnsNone(t *testing.T) {
 		if !strings.HasPrefix(got, verbatimNone) || strings.Contains(got, testDriftPrefix) {
 			t.Errorf("%s: compose = %q, want the no-record note and no record line", name, got)
 		}
+	}
+}
+
+// A whole record whose JSON quotes core-agent's marker text (a collector's
+// error excerpt, say) is not a cut output: the marker counts only as a line of
+// its own, at the start of stdout or after a newline.
+func TestARecordQuotingTheMarkerIsStillTheRecord(t *testing.T) {
+	record := testDriftPrefix + `{"error":"listing said: ... [truncated by core-agent: dropped 9 of 99 bytes]","digest":"0123"}`
+	c := newVerbatimCapture(testVerbatim())
+	c.started(bashCall(t, "c1", driftCmd))
+	c.ended(bashResult(t, "c1", 0, record+"\n"))
+	if got := c.compose("ok"); !strings.HasPrefix(got, record+"\n") {
+		t.Errorf("compose = %q, want the record that quotes the marker", got)
 	}
 }
 
