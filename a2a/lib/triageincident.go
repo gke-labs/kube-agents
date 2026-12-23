@@ -4,7 +4,7 @@ package lib
 // the gateway posted into the alert's thread (a thread delivery naming it).
 // It is on IncidentApplySources, so the gateway stores and relays a report
 // under it only for a completed run whose report offers options
-// (ActionableReport), and only for a trigger on TriageIncidentTriggers.
+// (ActionableReport), and only for a trigger TriageIncidentTrigger admits.
 const IncidentSourceTriage = "a2a-triage"
 
 // The triage report kinds (the triage persona's `report` parameter): one per
