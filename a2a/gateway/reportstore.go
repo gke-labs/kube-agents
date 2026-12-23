@@ -54,8 +54,8 @@ const (
 // stored by another source: a writer replaces only its own rows.
 var errReportForeign = errors.New("the report row at this address belongs to another source")
 
-// errReportAddress is a row write naming an address that is not
-// lib.ReportAddress.Valid: one whose key another address could share.
+// errReportAddress is a row write naming an address the registry refuses
+// (lib.ReportAddress.Valid).
 var errReportAddress = errors.New("the report address carries a NUL")
 
 // reportLabel names a row in an error.
@@ -64,14 +64,18 @@ func reportLabel(key string) string {
 }
 
 // GetReport reads the row at addr: nil when there is none, when the row
-// there names another address (read as none), or when addr is not
-// lib.ReportAddress.Valid. Its apply report and apply record are dropped
-// unless live as of now (lib.ReportRecord.KeepLiveApply), so no reader
-// sees expired apply state.
+// there names another address (read as none), when the row is kept for its
+// apply state alone (lib.ReportRecord.NoReport: it has no report to relay),
+// or when addr is not lib.ReportAddress.Valid. Its apply report and apply
+// record are dropped unless live as of now (lib.ReportRecord.KeepLiveApply),
+// so no reader sees expired apply state.
 func (r *Registry) GetReport(ctx context.Context, addr lib.ReportAddress) (*lib.ReportRecord, error) {
 	rec, err := r.getReportRow(ctx, addr)
 	if err != nil || rec == nil {
 		return rec, err
+	}
+	if rec.NoReport {
+		return nil, nil
 	}
 	rec.KeepLiveApply(time.Now().Add(-reportRetention))
 	return rec, nil
@@ -110,7 +114,8 @@ func (r *Registry) getReportRow(ctx context.Context, addr lib.ReportAddress) (*l
 // no newer than rec (a newer one stays, and PutReport returns nil), on the
 // revision it read, so a write landing in between is re-read and checked
 // again, fencedWriteAttempts times at most. A stored row that does not
-// parse names no source and is replaced, as Put replaces such a record.
+// parse names no source and is replaced, as Put replaces such a record,
+// and the thread is closed for apply, as over a row without the stamp.
 //
 // The row it writes is stamped lib.ReportApplyVersion and carries the
 // thread's apply state (lib.ReportRecord.WithApply): closed for apply when
@@ -135,7 +140,13 @@ func (r *Registry) PutReport(ctx context.Context, rec *lib.ReportRecord) error {
 		return fmt.Errorf("%s: %w", reportLabel(key), errReportAddress)
 	}
 	horizon := rec.PostedAt.Add(-reportRetention)
-	return r.updateReportRow(ctx, key, func(stored *lib.ReportRecord) (*lib.ReportRecord, error) {
+	return r.updateReportRow(ctx, key, func(stored *lib.ReportRecord, unreadable bool) (*lib.ReportRecord, error) {
+		if unreadable {
+			// No source to check and no time to compare; the row's apply
+			// state is unknown, so the thread stays closed for apply.
+			next := rec.WithApply(&lib.ReportRecord{ApplyV: lib.ReportApplyVersion, ApplyClosed: true}, horizon)
+			return &next, nil
+		}
 		if stored != nil && (stored.ChatID != rec.ChatID || stored.ThreadID != rec.ThreadID) {
 			// Another address's row at this key: none of it is this
 			// thread's, its apply state least of all.
@@ -155,12 +166,13 @@ func (r *Registry) PutReport(ctx context.Context, rec *lib.ReportRecord) error {
 }
 
 // updateReportRow writes the row at key as next makes it from the stored
-// row (nil when there is none, or it does not parse), stamped with this
+// row (nil when there is none, or when it does not parse, which unreadable
+// then reports), stamped with this
 // gateway's term, on the revision it read: a write landing in between is
 // re-read and next asked again, fencedWriteAttempts times at most. next
 // returning nil leaves the row as it is; its error is returned as it is.
 // Fenced as Put is, above term 0 (PutReport).
-func (r *Registry) updateReportRow(ctx context.Context, key string, next func(stored *lib.ReportRecord) (*lib.ReportRecord, error)) error {
+func (r *Registry) updateReportRow(ctx context.Context, key string, next func(stored *lib.ReportRecord, unreadable bool) (*lib.ReportRecord, error)) error {
 	kv, err := r.kv(ctx)
 	if err != nil {
 		return err
@@ -186,22 +198,28 @@ func (r *Registry) updateReportRow(ctx context.Context, key string, next func(st
 			}
 		}
 		var stored *lib.ReportRecord
+		unreadable := false
 		if entry != nil {
 			var parsed lib.ReportRecord
 			if json.Unmarshal(entry.Value(), &parsed) == nil {
 				stored = &parsed
+			} else {
+				unreadable = true
 			}
 		}
-		want, err := next(stored)
+		want, err := next(stored, unreadable)
 		if err != nil || want == nil {
 			return err
 		}
 		stamped := *want
 		stamped.Epoch = mine
 		// At its largest a row holds two texts of lib.PushedReportTextCap
-		// (64 KiB: the newest report's and the apply report's), which JSON
-		// escaping grows at most sixfold, so 768 KiB, plus the short address,
-		// id and time fields: under the 1 MiB that one bus message may carry.
+		// (64 KiB: the newest report's and, when the apply report is an
+		// earlier report, the apply report's; an apply report that is the
+		// row's own report is stored without its text, lib.ApplyReport.Text),
+		// which JSON escaping grows at most sixfold, so 768 KiB, plus the
+		// short address, id and time fields: under the 1 MiB that one bus
+		// message may carry.
 		// That is the NATS server's default max_payload, which the install's
 		// nats.conf render leaves unset
 		// (k8s-operator/internal/controller/platformagent_a2a_manifests.go),
@@ -289,7 +307,7 @@ func (r *Registry) PutApplyRecord(ctx context.Context, addr lib.ReportAddress, a
 		return fmt.Errorf("%s: %w", reportLabel(key), errApplyAt)
 	}
 	horizon := apply.At.Add(-reportRetention)
-	return r.updateReportRow(ctx, key, func(stored *lib.ReportRecord) (*lib.ReportRecord, error) {
+	return r.updateReportRow(ctx, key, func(stored *lib.ReportRecord, _ bool) (*lib.ReportRecord, error) {
 		if stored == nil || stored.ChatID != addr.ChatID || stored.ThreadID != addr.ThreadID {
 			return nil, fmt.Errorf("%s: %w", reportLabel(key), errNoApplyReport)
 		}
@@ -334,12 +352,46 @@ func (r *Registry) deleteReport(ctx context.Context, kv jetstream.KeyValue, key 
 	}
 }
 
+// slimReport rewrites the row at key, read as rec, as rec kept for its
+// apply state alone (lib.ReportRecord.Slim), stamped with this gateway's
+// term, if it is still at revision rev. It reports whether it did, and the
+// bytes of the row it wrote: a row rewritten or deleted since it was read
+// is left for the next pass. Fenced as deleteReport is, above term 0.
+func (r *Registry) slimReport(ctx context.Context, kv jetstream.KeyValue, key string, rev uint64, rec *lib.ReportRecord) (bool, int, error) {
+	mine := r.epoch.Load()
+	if mine != 0 {
+		_, now, err := r.fencedKey(ctx, kv, key, reportLabel(key), mine)
+		if err != nil {
+			return false, 0, err
+		}
+		if now != rev {
+			return false, 0, nil
+		}
+	}
+	slim := rec.Slim()
+	slim.Epoch = mine
+	data, err := json.Marshal(&slim)
+	if err != nil {
+		return false, 0, err
+	}
+	_, err = kv.Update(ctx, key, data, rev)
+	switch {
+	case err == nil:
+		return true, len(data), nil
+	case errors.Is(err, jetstream.ErrKeyNotFound) || isRevisionConflict(err):
+		return false, 0, nil
+	default:
+		return false, 0, fmt.Errorf("%s: %w", reportLabel(key), err)
+	}
+}
+
 // reportRow is one row a prune pass read.
 type reportRow struct {
 	key      string
 	rev      uint64
 	size     int
 	postedAt time.Time
+	rec      *lib.ReportRecord
 }
 
 // PruneReports deletes the rows posted more than reportRetention before
@@ -347,6 +399,14 @@ type reportRow struct {
 // reportStoreRowsMax rows and reportStoreBytesMax bytes, a row's bytes
 // being its stored value's. A row that does not parse is deleted: only the
 // gateway writes under the prefix, so it is no one's report.
+//
+// The bounds do not delete a row that holds the thread's apply state
+// (lib.ReportRecord.HoldsApplyState: closed for apply, or a live apply
+// report), so a later report there is not marked anew: they rewrite it as
+// one kept for that state alone (lib.ReportRecord.Slim), a small row with
+// no report to relay, on the revision the pass read (slimReport). It still
+// counts as a row and by its bytes, and is deleted reportRetention after
+// its newest report as every row is.
 //
 // The cost of a pass is one key listing (a short-lived ordered consumer on
 // "report.>", reading at most reportPruneListMax keys) and one DIRECT.GET
@@ -405,6 +465,7 @@ func (r *Registry) pruneReportsIn(ctx context.Context, kv jetstream.KeyValue, no
 			continue
 		}
 		row.postedAt = rec.PostedAt
+		row.rec = &rec
 		rows = append(rows, row)
 	}
 	slices.SortFunc(rows, func(a, b reportRow) int { return a.postedAt.Compare(b.postedAt) })
@@ -412,12 +473,29 @@ func (r *Registry) pruneReportsIn(ctx context.Context, kv jetstream.KeyValue, no
 	for _, row := range rows {
 		total += row.size
 	}
-	for len(rows) > 0 && (len(rows) > reportStoreRowsMax || total > reportStoreBytesMax) {
-		if err := drop(rows[0]); err != nil {
+	kept := len(rows)
+	for _, row := range rows {
+		if kept <= reportStoreRowsMax && total <= reportStoreBytesMax {
+			break
+		}
+		if row.rec.HoldsApplyState(horizon) {
+			if row.rec.NoReport {
+				continue
+			}
+			slimmed, size, err := r.slimReport(ctx, kv, row.key, row.rev, row.rec)
+			if err != nil {
+				return deleted, err
+			}
+			if slimmed {
+				total += size - row.size
+			}
+			continue
+		}
+		if err := drop(row); err != nil {
 			return deleted, err
 		}
-		total -= rows[0].size
-		rows = rows[1:]
+		total -= row.size
+		kept--
 	}
 	return deleted, readErr
 }

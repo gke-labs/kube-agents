@@ -2,6 +2,7 @@ package lib
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -20,6 +21,13 @@ func applyRow(text, source string, at time.Time) ReportRecord {
 func replaceRow(stored *ReportRecord, next ReportRecord) *ReportRecord {
 	out := next.WithApply(stored, next.PostedAt.Add(-14*24*time.Hour))
 	return &out
+}
+
+// markOf is r's apply report as a reader gets it (LiveApply), with no
+// retention horizon.
+func markOf(r *ReportRecord) *ApplyReport {
+	mark, _ := r.LiveApply(time.Time{})
+	return mark
 }
 
 // The first apply-list report kept in a thread is its apply report, and a
@@ -53,7 +61,7 @@ func TestTheFirstApplyListReportInAThreadIsItsApplyReport(t *testing.T) {
 		t.Fatalf("a report with no source was marked: %+v", off.ApplyReport)
 	}
 	off = replaceRow(off, applyRow("triage", listed, at.Add(2*time.Minute)))
-	if off.ApplyReport == nil || off.ApplyReport.Text != "triage" {
+	if mark := markOf(off); mark == nil || mark.Text != "triage" {
 		t.Fatalf("the first list report after others = %+v, want marked", off.ApplyReport)
 	}
 	if again := replaceRow(off, applyRow("plain-2", "", at.Add(3*time.Minute))); again.ApplyReport == nil || again.ApplyReport.Text != "triage" {
@@ -93,7 +101,7 @@ func TestAnApplyReportAndItsRecordExpireTogether(t *testing.T) {
 		t.Fatalf("live apply past retention = %+v %+v, want none", report, rec)
 	}
 	later := replaceRow(row, applyRow("later", listed, at.Add(retention+time.Second)))
-	if later.ApplyReport == nil || later.ApplyReport.Text != "later" || later.ApplyRecord != nil {
+	if mark := markOf(later); mark == nil || mark.Text != "later" || later.ApplyRecord != nil {
 		t.Fatalf("after expiry = %+v %+v, want the later report and no record", later.ApplyReport, later.ApplyRecord)
 	}
 	var none *ReportRecord
@@ -243,5 +251,97 @@ func TestOnlyAThreadRowIsMarked(t *testing.T) {
 		if got := replaceRow(nil, rec); got.ApplyReport != nil || got.ApplyV != ReportApplyVersion {
 			t.Fatalf("%s = %+v, want stamped and unmarked", rec.Text, got)
 		}
+	}
+}
+
+// The apply report of a row's own report is stored without its text, so a
+// single listed report's row is about the size of the same row without the
+// apply fields; LiveApply reads the text from the row, and a later report
+// carries the earlier mark with its text.
+func TestAnApplyReportOfTheRowsOwnReportIsStoredOnce(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	listed := IncidentApplySources()[0]
+	first := applyRow("first", listed, at)
+	first.Text = strings.Repeat("t", 4096)
+	row := replaceRow(nil, first)
+	if row.ApplyReport == nil || row.ApplyReport.Text != "" || row.ApplyReport.MessageID != "m-first" {
+		t.Fatalf("stored apply report = %+v, want the mark's identity alone", row.ApplyReport)
+	}
+	if mark := markOf(row); mark == nil || mark.Text != first.Text || mark.Source() != listed {
+		t.Fatalf("live apply report = %+v, want the row's report", mark)
+	}
+	raw, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := first
+	upstream, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if extra := len(raw) - len(upstream); extra > 300 {
+		t.Fatalf("a single listed report's row is %d bytes over the row without apply fields (%d), want a few hundred at most", extra, len(upstream))
+	}
+
+	later := replaceRow(row, applyRow("later", listed, at.Add(time.Minute)))
+	if later.ApplyReport == nil || later.ApplyReport.Text != first.Text {
+		t.Fatalf("carried apply report = %+v, want its own text", later.ApplyReport)
+	}
+	// The same message and time with another text keeps the mark's own.
+	edited := applyRow("first", listed, at)
+	edited.Text = "edited"
+	if got := replaceRow(row, edited); got.ApplyReport == nil || got.ApplyReport.Text != first.Text {
+		t.Fatalf("an edit over the mark's report = %+v, want the mark's text", got.ApplyReport)
+	}
+}
+
+// Slim keeps a row's apply state and drops its report: the thread's next
+// listed report is not marked and the record stays; HoldsApplyState says
+// which rows the store's bounds keep that way.
+func TestASlimRowKeepsTheApplyStateAlone(t *testing.T) {
+	t.Parallel()
+	retention := 14 * 24 * time.Hour
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	listed := IncidentApplySources()[0]
+	row := replaceRow(nil, applyRow("first", listed, at))
+	row = replaceRow(row, applyRow("second", "", at.Add(time.Minute)))
+	row.ApplyRecord = &ApplyRecord{Option: "A", At: at, ReportMessageID: "m-first", ReportPostedAt: at}
+	horizon := at.Add(time.Hour).Add(-retention)
+	if !row.HoldsApplyState(horizon) {
+		t.Fatal("a marked row does not hold apply state")
+	}
+	slim := row.Slim()
+	if !slim.NoReport || slim.Text != "" || slim.MessageID != "" || slim.CardSource != "" || !slim.PostedAt.Equal(row.PostedAt) || slim.ChatID != "C" || slim.ThreadID != "1.1" || slim.Source != row.Source {
+		t.Fatalf("slim row = %+v", slim)
+	}
+	if slim.ApplyReport == nil || slim.ApplyReport.Text != "" || slim.ApplyReport.MessageID != "m-first" || slim.ApplyRecord == nil || *slim.ApplyRecord != *row.ApplyRecord {
+		t.Fatalf("slim apply state = %+v %+v", slim.ApplyReport, slim.ApplyRecord)
+	}
+	if !slim.HoldsApplyState(horizon) {
+		t.Fatal("a slim row does not hold apply state")
+	}
+	next := replaceRow(&slim, applyRow("third", listed, at.Add(2*time.Minute)))
+	if next.NoReport || next.Text != "third" || next.ApplyReport == nil || next.ApplyReport.MessageID != "m-first" || next.ApplyRecord == nil {
+		t.Fatalf("a report over a slim row = %+v, want the report and the kept mark and record", next)
+	}
+
+	closed := *row
+	closed.ApplyReport, closed.ApplyRecord, closed.ApplyClosed = nil, nil, true
+	if s := closed.Slim(); !s.HoldsApplyState(at.Add(10*retention)) || !s.ApplyClosed {
+		t.Fatalf("a closed slim row = %+v, want closed and held", s)
+	}
+	if row.HoldsApplyState(at.Add(time.Second)) {
+		t.Fatal("an expired mark holds apply state")
+	}
+	unstamped := *row
+	unstamped.ApplyV = 0
+	if unstamped.HoldsApplyState(horizon) {
+		t.Fatal("a row without the stamp holds apply state")
+	}
+	console := closed
+	console.Conversation, console.ChatID, console.ThreadID = "console:abc", "console:abc", "console:abc"+ReportReplyTaskSep+"task-1"
+	if console.HoldsApplyState(horizon) {
+		t.Fatal("a closed console row holds apply state")
 	}
 }

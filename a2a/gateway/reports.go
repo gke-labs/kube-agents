@@ -320,7 +320,8 @@ func reportWriteAddress(conversation, root string) (lib.ReportAddress, bool) {
 	default:
 		addr = lib.ReportAddress{ChatID: key, ThreadID: key + lib.ReportReplyTaskSep + root}
 	}
-	// An address another could share a key with stays in memory alone.
+	// An address the registry refuses (lib.ReportAddress.Valid) stays in
+	// memory alone.
 	return addr, addr.Valid()
 }
 

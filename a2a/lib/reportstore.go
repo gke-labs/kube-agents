@@ -112,9 +112,14 @@ type ReportRecord struct {
 	// fields writes; 0 on a row a gateway from before them wrote.
 	ApplyV int `json:"apply_v,omitempty"`
 	// ApplyClosed marks a thread closed for apply: its row was found
-	// without ApplyV (see ApplyReport). A closed row holds no apply report
-	// and takes none, and the mark is carried from row to row.
+	// without ApplyV (see ApplyReport), or did not parse. A closed row holds
+	// no apply report and takes none, and the mark is carried from row to
+	// row.
 	ApplyClosed bool `json:"apply_closed,omitempty"`
+	// NoReport marks a row kept for the thread's apply state alone (Slim):
+	// the store's bounds dropped its report and its apply report's text. It
+	// has no report to relay, as no row has, and is read as none.
+	NoReport bool `json:"no_report,omitempty"`
 }
 
 // ReportSource is the incident source of the run that posted r's report:
@@ -129,9 +134,13 @@ func (r *ReportRecord) ReportSource() string {
 
 // ApplyReport is a thread's apply report (ReportRecord.ApplyReport): the
 // fields of the report row it was kept as, less the row's address and
-// writer, which the row it rides on carries.
+// writer, which the row it rides on carries. Text is "" as stored when the
+// apply report is the row's own report (it names the row's MessageID and
+// PostedAt, and the texts match): it is read from the row then
+// (ReportRecord.LiveApply), so the row holds one copy. It is "" too on a
+// row kept for its apply state alone (ReportRecord.NoReport).
 type ApplyReport struct {
-	Text           string    `json:"text"`
+	Text           string    `json:"text,omitempty"`
 	PostedAt       time.Time `json:"posted_at"`
 	Conversation   string    `json:"conversation"`
 	Root           string    `json:"root"`
@@ -179,6 +188,12 @@ func applyReportOf(r *ReportRecord) *ApplyReport {
 	}
 }
 
+// namesOwnReport reports whether a names r's own report (its MessageID and
+// PostedAt) and r still holds that report's text.
+func (r *ReportRecord) namesOwnReport(a *ApplyReport) bool {
+	return !r.NoReport && a.MessageID == r.MessageID && a.PostedAt.Equal(r.PostedAt)
+}
+
 // Names reports whether rec was made against a: it names a's MessageID
 // and PostedAt.
 func (a *ApplyReport) Names(rec *ApplyRecord) bool {
@@ -196,12 +211,54 @@ func (r *ReportRecord) threadRow() bool {
 // retention horizon is horizon: nil for each when the apply report was
 // posted before horizon, when there is none, or when the row is closed for
 // apply or lacks ApplyV. The record lives exactly as long as its apply
-// report: its own At plays no part.
+// report: its own At plays no part. The apply report is a copy, with the
+// row's text when it is stored without its own (ApplyReport.Text).
 func (r *ReportRecord) LiveApply(horizon time.Time) (*ApplyReport, *ApplyRecord) {
 	if r == nil || r.ApplyV == 0 || r.ApplyClosed || r.ApplyReport == nil || r.ApplyReport.PostedAt.Before(horizon) {
 		return nil, nil
 	}
-	return r.ApplyReport, r.ApplyRecord
+	report := *r.ApplyReport
+	if report.Text == "" && r.namesOwnReport(&report) {
+		report.Text = r.Text
+	}
+	return &report, r.ApplyRecord
+}
+
+// HoldsApplyState reports whether r is at its conversation's thread
+// address and carries apply state a later write there reads as of horizon:
+// it is closed for apply, or holds a live apply report (LiveApply).
+func (r *ReportRecord) HoldsApplyState(horizon time.Time) bool {
+	if r == nil || r.ApplyV == 0 || !r.threadRow() {
+		return false
+	}
+	if r.ApplyClosed {
+		return true
+	}
+	report, _ := r.LiveApply(horizon)
+	return report != nil
+}
+
+// Slim is r kept for its apply state alone (NoReport): its address, writer,
+// conversation, root, posting time and term, ApplyV and ApplyClosed, its
+// apply report less the text, and its apply record. The report's text, its
+// message id and its sources are dropped, so the row is small and has no
+// report to relay, and it expires by its PostedAt as before.
+func (r ReportRecord) Slim() ReportRecord {
+	out := ReportRecord{
+		Source: r.Source, PostedAt: r.PostedAt, Conversation: r.Conversation, Root: r.Root,
+		ChatID: r.ChatID, ThreadID: r.ThreadID, Epoch: r.Epoch,
+		ApplyV: r.ApplyV, ApplyClosed: r.ApplyClosed, NoReport: true,
+	}
+	if r.ApplyReport != nil {
+		mark := *r.ApplyReport
+		mark.Text = ""
+		out.ApplyReport = &mark
+	}
+	if r.ApplyRecord != nil {
+		applied := *r.ApplyRecord
+		out.ApplyRecord = &applied
+	}
+	return out
 }
 
 // KeepLiveApply drops r's apply report and apply record unless they are
@@ -215,8 +272,9 @@ func (r *ReportRecord) KeepLiveApply(horizon time.Time) {
 
 // WithApply is r, about to replace stored at its address, stamped with
 // ReportApplyVersion and carrying the thread's apply state. stored is nil
-// when there is no row (or it does not parse, or names another address):
-// a new thread. Then, first write wins, as session-kv keeps a thread's
+// when there is no row (or it names another address): a new thread. A row
+// that does not parse is passed as one closed for apply (the gateway's
+// PutReport). Then, first write wins, as session-kv keeps a thread's
 // first report (POST /v1/incidents without replace):
 //   - stored lacks ApplyV, or is ApplyClosed: r is closed for apply, with
 //     no apply report or record (see ReportRecord.ApplyReport);
@@ -225,25 +283,27 @@ func (r *ReportRecord) KeepLiveApply(horizon time.Time) {
 //   - else r's own report, when r is at a thread address and its source is
 //     on IncidentApplySources, with no record; else none.
 //
-// r's own apply fields are ignored, and r is not changed.
+// The apply report of r's own report is stored without its text, which r
+// carries (ApplyReport.Text). r's own apply fields and NoReport are
+// ignored, and r is not changed.
 func (r ReportRecord) WithApply(stored *ReportRecord, horizon time.Time) ReportRecord {
-	r.ApplyReport, r.ApplyRecord, r.ApplyClosed = nil, nil, false
+	r.ApplyReport, r.ApplyRecord, r.ApplyClosed, r.NoReport = nil, nil, false, false
 	r.ApplyV = ReportApplyVersion
 	if stored != nil && (stored.ApplyV == 0 || stored.ApplyClosed) {
 		r.ApplyClosed = true
 		return r
 	}
 	if report, rec := stored.LiveApply(horizon); report != nil {
-		kept := *report
-		r.ApplyReport = &kept
+		r.ApplyReport = report
 		if rec != nil {
 			applied := *rec
 			r.ApplyRecord = &applied
 		}
-		return r
-	}
-	if r.threadRow() && IncidentApplySource(r.ReportSource()) {
+	} else if r.threadRow() && IncidentApplySource(r.ReportSource()) {
 		r.ApplyReport = applyReportOf(&r)
+	}
+	if r.ApplyReport != nil && r.namesOwnReport(r.ApplyReport) && r.ApplyReport.Text == r.Text {
+		r.ApplyReport.Text = ""
 	}
 	return r
 }
