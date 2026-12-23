@@ -338,7 +338,13 @@ class WorkerHelperStateTest(unittest.TestCase):
         self.assertIn("helper_state", [name.strip() for name in check.group(1).split(",")])
         lines = joined.splitlines()
         copy_at = next(i for i, line in enumerate(lines) if HELPER_STATE in line)
-        run_at = next(i for i, line in enumerate(lines) if line.startswith("RUN cd /opt/kube-agents/scripts/helpers "))
+        # The import check that names helper_state: the image has other checks
+        # in the same directory.
+        run_at = next(
+            i
+            for i, line in enumerate(lines)
+            if line.startswith("RUN cd /opt/kube-agents/scripts/helpers ") and re.search(r"\bimport [^\"]*\bhelper_state\b", line)
+        )
         self.assertLess(copy_at, run_at)
 
     def test_it_imports_from_one_directory_with_a_cleared_environment(self):
