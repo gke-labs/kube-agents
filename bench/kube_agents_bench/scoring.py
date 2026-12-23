@@ -152,7 +152,8 @@ _CREDENTIAL_PROXY_RATE_LIMIT_VERSION = 1
 #: is cache reads, ``cache_write`` cache writes, and ``input`` the prompt
 #: that is neither; ``reasoning`` rides inside ``output``. The harness fills
 #: them from hermes' session rows; ``front_door`` is the router's own row
-#: once workers are folded in (harness._fold_worker_tokens).
+#: once workers are folded in (harness._fold_worker_total; on a record from
+#: the removed api transport, its own fold).
 _TOKENS_CACHED_KEY = "cached"
 _TOKENS_CACHE_WRITE_KEY = "cache_write"
 _TOKENS_REASONING_KEY = "reasoning"

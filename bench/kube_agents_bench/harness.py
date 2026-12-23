@@ -36,7 +36,8 @@ its default, ``inject``, reads the variables after it):
         with :mod:`card_wake`'s directive) plants its card and sends its turns
         with ``kubectl exec`` into the agent container, on the pod's own API
         server and a session it mints, as a card's wake reaches the front door
-        under ``spec.mode: next`` (#10235), whatever ``AGENT_TRANSPORT`` says.
+        under ``spec.mode: next`` (#10235), on any transport the harness
+        accepts.
     AGENT_CONVERSATION_ID: Pins the run id a card-wake replay tags its turns
         with; unset (the default), a fresh one is minted per invocation. The
         inject path never reads it (see the end of this docstring).
@@ -4062,6 +4063,19 @@ def _skips_agent_transport(prompt: str) -> bool:
     return stop_hook.is_card_wait(prompt) or a2a_door.is_door_ask(prompt) or console_directive.is_console_ask(prompt)
 
 
+def _unknown_transport_refusal(prompt: str) -> str | None:
+    """Why ``prompt`` cannot start on the transport ``AGENT_TRANSPORT`` names, or ``None``.
+
+    Only for a value outside :data:`_TRANSPORTS` and a prompt that takes the
+    named transport; a prompt sent by a fixed path (:func:`_skips_agent_transport`)
+    is left to that path, as :func:`_default_transport_refusal` leaves it.
+    """
+    transport = _agent_transport()
+    if transport in _TRANSPORTS or _skips_agent_transport(prompt):
+        return None
+    return _transport_refusal(transport)
+
+
 def _default_transport_refusal(prompt: str) -> str | None:
     """Why ``prompt`` cannot start on the default transport, or ``None`` when it can.
 
@@ -5171,7 +5185,9 @@ class KubeAgentsHarness(AgentHarness):
         which that run left on the board for its own grading. Then a prompt
         that would take the default transport without the inject door's token
         is refused as infrastructure (:func:`_default_transport_refusal`),
-        before anything reaches the install; a card-wake replay, a card-wait
+        before anything reaches the install, and so is one whose
+        ``AGENT_TRANSPORT`` names no transport this harness has
+        (:func:`_unknown_transport_refusal`); a card-wake replay, a card-wait
         ask and a door ask go by their own paths and are not refused.
         """
         board_seed.teardown_pending(_log.warning)
@@ -5185,6 +5201,14 @@ class KubeAgentsHarness(AgentHarness):
             transcript.clear()
             transcript.set("", [], prompt=prompt, started_at=time.time())
             return _infra_failure(refusal)
+        unknown = _unknown_transport_refusal(prompt)
+        if unknown is not None:
+            # Before anything reaches the install, as above: a value no
+            # transport answers to (``api`` among them, #10236) sends nothing.
+            _log.error("the run was refused before it started: AGENT_TRANSPORT names no transport this harness has")
+            transcript.clear()
+            transcript.set("", [], prompt=prompt, started_at=time.time())
+            return _infra_failure(unknown)
         if board_seed.is_seed_ask(prompt):
             return self._run_with_seeded_board(prompt, workspace_path)
         return self._run_prompt(prompt, workspace_path)

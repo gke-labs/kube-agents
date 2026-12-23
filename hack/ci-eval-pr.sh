@@ -3758,7 +3758,7 @@ export TF_VAR_prow_build_id="${BUILD_ID:-}"
 export TF_VAR_prow_pull_number="${PULL_NUMBER:-}"
 
 # 4. Token & Model Configuration
-# Dynamically fetches API_SERVER_KEY from GKE secret and locks down the agent model
+# Reads the doors' tokens from their Secrets and locks down the agent model
 
 # read_secret_data SECRET KEY [KUBECTL_FLAG...]: the encoded .data.KEY of SECRET
 # in TARGET_NAMESPACE, on stdout. A read that fails is tried again, with the
@@ -3787,9 +3787,6 @@ secret_read_failed() {
   echo "       The error of kubectl above gives the cause." >&2
   exit 1
 }
-
-# No --ignore-not-found here: an absent Secret must stay the end of the run, and
-# with the flag it is a read with no value, which goes on with an empty token.
 
 # The deploy armed the inject door and declared the bridge; the matrix goes
 # through the door. The bench's card-wake replay sends its turns from inside

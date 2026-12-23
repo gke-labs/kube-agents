@@ -49,8 +49,8 @@ After this change, through the A2A gateway:
   "Unknown command", and this change adds no `legacy_slash_commands` rewrite for `/feedback`; the
   A2A gateway's own slash handling covers `/feedback summary` (`a2a/gateway/feedback_summary.go`).
   Everything else here is the same on both paths: an ask in words ("file this for me") takes the same
-  path on either, and the bench harness's api transport reaches the Planning Agent
-  without that gateway, so one case grades both.
+  path on either, and the bench harness's api transport reached the Planning Agent
+  without that gateway (that transport is removed, #10236), so one case graded both.
 - **The session route.** A conversation on `/session` is answered by the session persona.
   The gateway's bare `/feedback` answer is the same on every route; `/feedback <text>` there
   is an ordinary turn, which the session persona composes and confirms the same way and files
@@ -384,5 +384,6 @@ turn files, and grades the reply to a third message; the directive and the case 
 The pull request that introduced this document records the runs: the bare command and the
 compose-confirm-file flow on an install under `spec.mode: next` with Google Chat on the A2A
 gateway, the same confirmed text dispatched twice, and the case red against `main` and green
-three times against the branch's build through the harness's api transport. The one real
+three times against the branch's build through the harness's api transport (since removed,
+#10236). The one real
 filing's issue is closed with a comment naming that validation.

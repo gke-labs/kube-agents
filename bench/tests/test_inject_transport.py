@@ -667,8 +667,8 @@ def test_the_replys_shape_counts_the_tasks_posts(
 def test_an_opening_task_at_its_budget_writes_no_timing(
     stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
-    """The budget is not how long the turn took, as the api path's timed-out
-    turn writes nothing."""
+    """The budget is not how long the turn took, so a turn that timed out
+    writes nothing."""
     target = tmp_path / "timing.json"
     monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
     stub_gateway.entries = running_transcript(stub_gateway.task_id, "partial findings")

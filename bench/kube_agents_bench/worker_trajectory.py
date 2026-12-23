@@ -75,8 +75,7 @@ harness reads for the front door's session (``input_tokens``,
 ``session_model_usage`` is summed from there when the row is empty or missing. The
 counts come back per session in hermes' column names, are summed per profile
 in :attr:`WorkerCapture.tokens`, and the harness maps them into its buckets
-and adds them to the run's totals once the front door's own row is in
-(``harness._fold_worker_tokens``) -- a delegated run's ``tokens.total`` was
+and adds their total to the run's (``harness._fold_worker_total``) -- a delegated run's ``tokens.total`` was
 the router's spend alone before this, the smallest part of the run.
 
 The read also times each worker session's model calls from the profile's span
@@ -905,8 +904,8 @@ class WorkerCapture:
             worked in, keyed by profile and then by hermes' column name
             (:data:`TOKEN_COLUMNS` in the pod). A session whose store had no
             counts is absent from the sums and named in ``summary["errors"]``.
-            The harness maps these into its buckets and adds them to the run's
-            totals (``harness._fold_worker_tokens``).
+            The harness maps these into its buckets and adds their total to
+            the run's (``harness._fold_worker_total``).
         unbilled: The sessions that reported no counts, as ``agent`` /
             ``task`` / ``session``, so a record whose sums are partial says
             so on disk (``summary`` does not reach ``results.json``).

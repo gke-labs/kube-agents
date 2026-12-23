@@ -414,7 +414,7 @@ def _local_port() -> int:
     if os.environ.get(_LEGACY_LOCAL_PORT_ENV) and not os.environ.get(_LOCAL_PORT_ENV):
         warnings.warn(
             f"{_LEGACY_LOCAL_PORT_ENV} is set but this suite no longer reads it -- "
-            f"the name is bench's alone, where it means a fixed port. Taking an "
+            f"the name was bench's, for a fixed port (gone with its api transport). Taking an "
             f"ephemeral one; set {_LOCAL_PORT_ENV} to pin the local end instead.",
             stacklevel=2,
         )
