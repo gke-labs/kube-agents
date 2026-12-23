@@ -451,7 +451,6 @@ type flakyFlushWriter struct {
 	failWritesLeft int
 	failFlushLeft  int
 	lines          [][]byte
-	flushedBefore  int
 	notify         chan struct{}
 }
 
@@ -477,7 +476,6 @@ func (w *flakyFlushWriter) Flush() error {
 		w.failFlushLeft--
 		return errors.New("simulated stdout flush error")
 	}
-	w.flushedBefore++
 	select {
 	case w.notify <- struct{}{}:
 	default:

@@ -56,6 +56,12 @@ func TestFromEnvAuditExportOptInAndDurableValidation(t *testing.T) {
 			durableEnv: relayDurable,
 			wantErr:    relayDurable,
 		},
+		{
+			name:       "bridge-platform durable collision rejected",
+			exportEnv:  "true",
+			durableEnv: bridgePlatformDurable,
+			wantErr:    bridgePlatformDurable,
+		},
 	}
 
 	for _, tc := range cases {

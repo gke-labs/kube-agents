@@ -263,6 +263,10 @@ const (
 	// EnvAuditDurable overrides the JetStream durable consumer name on TASKS
 	// used by the audit exporter (defaults to auditexport.DefaultDurable).
 	EnvAuditDurable = "A2A_AUDIT_DURABLE"
+	// bridgePlatformDurable is the fixed TASKS durable owned by hermes-bridge
+	// (mirrored by k8s-operator's a2aTasksFixedDurables and a2a/mcp's
+	// consumerBridgePlatform). Rejected by FromEnv alongside relayDurable.
+	bridgePlatformDurable = "bridge-platform"
 )
 
 // defaultInjectPrincipalMapPath is where the operator mounts the inject
@@ -1441,8 +1445,8 @@ func FromEnv() (*Config, error) {
 		if !lib.ValidSubjectToken(cfg.AuditDurable) {
 			return nil, fmt.Errorf("%s %q is not a dot-free DNS-1123 label", EnvAuditDurable, cfg.AuditDurable)
 		}
-		if cfg.AuditDurable == relayDurable {
-			return nil, fmt.Errorf("%s %q collides with the gateway event relay durable %q", EnvAuditDurable, cfg.AuditDurable, relayDurable)
+		if cfg.AuditDurable == relayDurable || cfg.AuditDurable == bridgePlatformDurable {
+			return nil, fmt.Errorf("%s %q collides with fixed TASKS durable %q", EnvAuditDurable, cfg.AuditDurable, cfg.AuditDurable)
 		}
 	}
 	cfg.InjectListen = strings.TrimSpace(os.Getenv("A2A_INJECT_LISTEN"))
