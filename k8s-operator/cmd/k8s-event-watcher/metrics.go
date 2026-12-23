@@ -342,7 +342,7 @@ func newMetrics() *metrics {
 		}, []string{"project", "outcome"}),
 		cccAlerts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "k8s_event_watcher_ccc_alerts_total",
-			Help: "Total ComputeClass stockout detection outcomes, labeled by cluster, project, location, and outcome (metrics-only: detected_dry_run, suppressed_excluded, suppressed_cooldown, suppressed_cap; alert submission is wired separately).",
+			Help: "Total ComputeClass stockout detection outcomes, labeled by cluster, project, location, and outcome (metrics-only: detected_dry_run and cleared_dry_run count once per open episode per watcher process, using an in-memory marker kept separate from persisted alert state so upgrading to live alerting still alerts on already-stuck classes and cleared_dry_run never exceeds detected_dry_run across restarts; suppressed_excluded, suppressed_cooldown, and suppressed_cap count per poll while the condition persists; alert submission is wired separately).",
 		}, []string{"cluster", "project", "location", "outcome"}),
 	}
 	m.processStart.Set(processStartSeconds(time.Now()))

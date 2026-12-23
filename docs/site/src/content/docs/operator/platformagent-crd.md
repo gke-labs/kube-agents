@@ -397,9 +397,11 @@ What the rules hold back is counted in the watcher's
 many events and workloads they held back and names the five noisiest workloads. While
 the list is set, it replaces a `WATCHER_ALERT_EXCLUDE` entry in `spec.deployment.env`, and a move
 between the two rolls the pod once. The chart renders the list from `platformAgent.harness.eventWatcher.alertExclude`. A `helm upgrade`
-that removes the last rule removes the whole `eventWatcher` block from the CR (`enabled: false` with
-it) when neither `capacityMetricsEnabled` nor `plugins.stockoutInvestigator.enabled` keeps the block
-rendered, so set the emergency stop again after one.
+that removes the last rendered `eventWatcher` setting removes the whole `eventWatcher` block from
+the CR (`enabled: false` with it), so set the emergency stop again after one. That happens when
+removing the last rule while neither `capacityMetricsEnabled` nor
+`plugins.stockoutInvestigator.enabled` keeps the block rendered, or when turning off the last of
+those flags with no rules set.
 
 `capacityMetricsEnabled` (default `false`) opts into polling Cloud Monitoring every five minutes for
 sustained GKE ComputeClass `unable_to_provision` pending-pod metrics through the credential proxy.

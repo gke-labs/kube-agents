@@ -51,6 +51,7 @@ const (
 	maxCCCPageSize         = 20000
 	maxCCCResponseBytes    = 8 << 20
 	maxCCCErrorBodyBytes   = 64 << 10
+	maxCCCErrorCodeRunes   = 64
 	maxCCCLabelRunes       = 253
 
 	// Cloud Monitoring REST v3 route, query parameters, and Stage 1 filter constants.
@@ -108,6 +109,7 @@ const (
 	// Prometheus k8s_event_watcher_ccc_alerts_total{cluster, project, location, outcome}
 	// outcomes for metrics-only wiring (alert submission is wired in a follow-up PR).
 	cccAlertOutcomeDetectedDryRun     = "detected_dry_run"
+	cccAlertOutcomeClearedDryRun      = "cleared_dry_run"
 	cccAlertOutcomeSuppressedExcluded = "suppressed_excluded"
 	cccAlertOutcomeSuppressedCooldown = "suppressed_cooldown"
 	cccAlertOutcomeSuppressedCap      = "suppressed_cap"
@@ -232,7 +234,13 @@ type cccWatcher struct {
 	m            *metrics
 	configFile   string
 	holdFile     string
-	detector     *cccDetector
+	persistPath  string
+
+	detectorMu sync.Mutex
+	detector   *cccDetector
+
+	dryRunMu      sync.Mutex
+	dryRunCounted map[cccEpisodeKey]time.Time
 
 	// Overridable seams for unit tests.
 	brokerFn         func() (*clusterprofiles.Broker, error)
@@ -253,12 +261,14 @@ func newCCCWatcher(cfg cccWatcherConfig) *cccWatcher {
 	if m == nil {
 		m = newMetrics()
 	}
-	w := &cccWatcher{
+	return &cccWatcher{
 		clusters:         cfg.clusters,
 		alertExclude:     cfg.alertExclude,
 		m:                m,
 		configFile:       cfg.configFile,
 		holdFile:         cfg.holdFile,
+		persistPath:      cfg.persistPath,
+		dryRunCounted:    make(map[cccEpisodeKey]time.Time),
 		brokerFn:         clusterprofiles.BrokerFromEnv,
 		callTimeout:      cccWatchCallTimeout,
 		workers:          cccWatchMaxConcurrency,
@@ -267,11 +277,108 @@ func newCCCWatcher(cfg cccWatcherConfig) *cccWatcher {
 		maxResponseBytes: maxCCCResponseBytes,
 		loggedNoIdentity: make(map[string]bool),
 	}
-	w.detector = newCCCDetector(cccDetectorConfig{
-		PersistPath: cfg.persistPath,
-		Now:         w.clock,
+}
+
+func newCCCWatcherFromFlags(f *flags, clusters func() []targetCluster, alertExclude func() []alertExcludeRule, m *metrics) *cccWatcher {
+	persistPath := ""
+	if !f.dryRun {
+		persistPath = cccEpisodesPersistPath(f.dedupPersist)
+	}
+	return newCCCWatcher(cccWatcherConfig{
+		clusters:     clusters,
+		alertExclude: alertExclude,
+		metrics:      m,
+		configFile:   f.cccWatchConfigFile,
+		holdFile:     f.holdFile,
+		persistPath:  persistPath,
 	})
-	return w
+}
+
+func startCCCWatchIfEnabled(
+	ctx context.Context,
+	f *flags,
+	clusters func() []targetCluster,
+	alertExclude func() []alertExcludeRule,
+	m *metrics,
+	start func(context.Context, *cccWatcher, time.Duration),
+) bool {
+	if f.cccWatchInterval <= 0 {
+		return false
+	}
+	cccw := newCCCWatcherFromFlags(f, clusters, alertExclude, m)
+	log.Printf("k8s-event-watcher: ComputeClass capacity-metrics poll loop armed every %s (--ccc-watch-interval; config=%q, default off until enabled)",
+		f.cccWatchInterval, f.cccWatchConfigFile)
+	start(ctx, cccw, f.cccWatchInterval)
+	return true
+}
+
+func (w *cccWatcher) getDetector() *cccDetector {
+	w.detectorMu.Lock()
+	defer w.detectorMu.Unlock()
+	return w.detector
+}
+
+// ensureDetector lazily constructs cccDetector on the first enabled poll so
+// default-off installs never create or write ccc-episodes.json on disk.
+func (w *cccWatcher) ensureDetector() *cccDetector {
+	w.detectorMu.Lock()
+	defer w.detectorMu.Unlock()
+	if w.detector == nil {
+		w.detector = newCCCDetector(cccDetectorConfig{
+			PersistPath: w.persistPath,
+			Now:         w.clock,
+			IsBackedOff: w.isDryRunEpisodeCounted,
+		})
+	}
+	return w.detector
+}
+
+// isDryRunEpisodeCounted suppresses re-selection of an open incident episode
+// that has already incremented detected_dry_run in this watcher process,
+// keyed on (key, FirstUnhealthyAt). It runs outside cccDetector.mu.
+func (w *cccWatcher) isDryRunEpisodeCounted(key cccEpisodeKey, _ time.Time) bool {
+	d := w.getDetector()
+	if d == nil {
+		return false
+	}
+	ep, ok := d.Episode(key)
+	if !ok || !ep.active() {
+		return false
+	}
+	w.dryRunMu.Lock()
+	countedAt, seen := w.dryRunCounted[key]
+	w.dryRunMu.Unlock()
+	return seen && countedAt.Equal(ep.FirstUnhealthyAt)
+}
+
+// pruneDryRunCounted removes evicted or replaced episodes from dryRunCounted
+// so memory stays bounded by maxCCCEpisodes without falsely counting evictions
+// as cleared_dry_run.
+func (w *cccWatcher) pruneDryRunCounted(d *cccDetector) {
+	w.dryRunMu.Lock()
+	snapshot := make(map[cccEpisodeKey]time.Time, len(w.dryRunCounted))
+	for k, v := range w.dryRunCounted {
+		snapshot[k] = v
+	}
+	w.dryRunMu.Unlock()
+
+	var stale []cccEpisodeKey
+	for key, countedAt := range snapshot {
+		ep, ok := d.Episode(key)
+		if !ok || !ep.active() || !ep.FirstUnhealthyAt.Equal(countedAt) {
+			stale = append(stale, key)
+		}
+	}
+	if len(stale) == 0 {
+		return
+	}
+	w.dryRunMu.Lock()
+	for _, key := range stale {
+		if cur, ok := w.dryRunCounted[key]; ok && cur.Equal(snapshot[key]) {
+			delete(w.dryRunCounted, key)
+		}
+	}
+	w.dryRunMu.Unlock()
 }
 
 func (w *cccWatcher) clock() time.Time {
@@ -283,15 +390,19 @@ func (w *cccWatcher) clock() time.Time {
 
 // runCCCWatchLoop polls once at start and then every interval until ctx ends.
 func runCCCWatchLoop(ctx context.Context, w *cccWatcher, interval time.Duration) {
-	w.poll(ctx)
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	runCCCWatchLoopOn(ctx, w.poll, t.C)
+}
+
+func runCCCWatchLoopOn(ctx context.Context, pollFn func(context.Context), ticks <-chan time.Time) {
+	pollFn(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			w.poll(ctx)
+		case <-ticks:
+			pollFn(ctx)
 		}
 	}
 }
@@ -342,10 +453,7 @@ func (w *cccWatcher) poll(ctx context.Context) {
 		}
 		return
 	}
-	heldSet := make(map[cccClusterKey]bool, len(hold.Clusters))
-	for _, c := range hold.Clusters {
-		heldSet[cccClusterKey{Project: c.ProjectID, Location: c.Location, Cluster: c.ClusterName}] = true
-	}
+	holdMatcher := newCCCHoldMatcher(hold)
 
 	// 4. Partition live clusters into identity-less skips, held clusters, and
 	// eligible GKE clusters grouped by project.
@@ -363,7 +471,7 @@ func (w *cccWatcher) poll(ctx context.Context) {
 			continue
 		}
 		seenClusters[ck] = true
-		if heldSet[ck] {
+		if holdMatcher.isHeld(ck) {
 			heldClusters = append(heldClusters, ck)
 			continue
 		}
@@ -431,7 +539,6 @@ func (w *cccWatcher) poll(ctx context.Context) {
 	var excludedPoints []cccPoint
 
 	for _, res := range results {
-		w.m.cccPolls.WithLabelValues(res.batch.project, res.outcome).Inc()
 		clusterKeys := make([]cccClusterKey, 0, len(res.batch.clusters))
 		batchClusterMap := make(map[cccClusterKey]bool, len(res.batch.clusters))
 		for _, tc := range res.batch.clusters {
@@ -442,7 +549,18 @@ func (w *cccWatcher) poll(ctx context.Context) {
 
 		switch res.outcome {
 		case cccPollOutcomeOK:
-			parsed := parseStage1Series(res.batch.project, batchClusterMap, res.series)
+			parsed, parseErr := parseStage1Series(res.batch.project, batchClusterMap, res.series)
+			if parseErr != nil {
+				w.m.cccPolls.WithLabelValues(res.batch.project, cccPollOutcomeError).Inc()
+				log.Printf("k8s-event-watcher: ccc watch: project %s Stage 1 response had undecodable point (preserving open episodes): %v",
+					res.batch.project, parseErr)
+				evalBatches = append(evalBatches, cccPollBatch{
+					Clusters: clusterKeys,
+					Status:   cccReadFailed,
+				})
+				continue
+			}
+			w.m.cccPolls.WithLabelValues(res.batch.project, res.outcome).Inc()
 			kept := make([]cccPoint, 0, len(parsed))
 			for _, pt := range parsed {
 				if isCCCExcluded(excludeRules, pt.Key) {
@@ -458,6 +576,7 @@ func (w *cccWatcher) poll(ctx context.Context) {
 				Points:   kept,
 			})
 		case cccPollOutcomeTruncated:
+			w.m.cccPolls.WithLabelValues(res.batch.project, res.outcome).Inc()
 			log.Printf("k8s-event-watcher: ccc watch: project %s Stage 1 response truncated at %d pages; preserving open episodes",
 				res.batch.project, w.effectiveMaxPages())
 			evalBatches = append(evalBatches, cccPollBatch{
@@ -465,6 +584,7 @@ func (w *cccWatcher) poll(ctx context.Context) {
 				Status:   cccReadTruncated,
 			})
 		default:
+			w.m.cccPolls.WithLabelValues(res.batch.project, res.outcome).Inc()
 			log.Printf("k8s-event-watcher: ccc watch: project %s Stage 1 query %s: %v",
 				res.batch.project, res.outcome, res.err)
 			evalBatches = append(evalBatches, cccPollBatch{
@@ -478,12 +598,25 @@ func (w *cccWatcher) poll(ctx context.Context) {
 		return
 	}
 
-	decision, err := w.detector.Evaluate(evalBatches)
+	detector := w.ensureDetector()
+	decision, err := detector.Evaluate(evalBatches)
 	if err != nil {
 		w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()
 		log.Printf("k8s-event-watcher: ccc watch: episode state persist failed (skipping candidate emission): %v", err)
 		return
 	}
+	for _, key := range decision.Cleared {
+		w.dryRunMu.Lock()
+		_, wasCounted := w.dryRunCounted[key]
+		if wasCounted {
+			delete(w.dryRunCounted, key)
+		}
+		w.dryRunMu.Unlock()
+		if wasCounted {
+			w.m.cccAlerts.WithLabelValues(key.Cluster, key.Project, key.Location, cccAlertOutcomeClearedDryRun).Inc()
+		}
+	}
+	w.pruneDryRunCounted(detector)
 
 	// Count alert-excluded sustained series without passing them to cccDetector.
 	if len(excludedPoints) > 0 {
@@ -502,7 +635,9 @@ func (w *cccWatcher) poll(ctx context.Context) {
 	}
 
 	// 7. Record metrics-only alert outcomes. Submission and RecordOutcome are
-	// deliberately not wired in this change.
+	// deliberately not wired in this change; dryRunCounted deduplicates
+	// detected_dry_run to once per open (key, FirstUnhealthyAt) episode per
+	// watcher process.
 	for _, key := range decision.SuppressedCooldown {
 		w.m.cccAlerts.WithLabelValues(key.Cluster, key.Project, key.Location, cccAlertOutcomeSuppressedCooldown).Inc()
 	}
@@ -513,6 +648,9 @@ func (w *cccWatcher) poll(ctx context.Context) {
 		w.m.cccAlerts.WithLabelValues(key.Cluster, key.Project, key.Location, cccAlertOutcomeSuppressedCap).Inc()
 	}
 	for _, cand := range decision.Candidates {
+		w.dryRunMu.Lock()
+		w.dryRunCounted[cand.Key] = cand.FirstUnhealthyAt
+		w.dryRunMu.Unlock()
 		w.m.cccAlerts.WithLabelValues(cand.Key.Cluster, cand.Key.Project, cand.Key.Location, cccAlertOutcomeDetectedDryRun).Inc()
 		log.Printf("k8s-event-watcher: ccc watch: [%s] detected sustained ComputeClass stockout %q (pending=%d, stuckBuckets=%d/%d, metrics-only)",
 			cand.Key.Cluster, cand.Key.EntityName, cand.LatestCount, cand.StuckBuckets, cccFireWindowBuckets)
@@ -533,7 +671,7 @@ func (w *cccWatcher) evaluateHeldOnly(clusters []targetCluster) error {
 	if len(held) == 0 {
 		return nil
 	}
-	_, err := w.detector.Evaluate([]cccPollBatch{{Clusters: held, Status: cccReadHeld}})
+	_, err := w.ensureDetector().Evaluate([]cccPollBatch{{Clusters: held, Status: cccReadHeld}})
 	return err
 }
 
@@ -628,6 +766,54 @@ func (w *cccWatcher) readHoldFile() (cccHoldFile, error) {
 		}
 	}
 	return hold, nil
+}
+
+// cccHoldMatcher matches spec.hold.clusters with the same project-number rules
+// enforced by credential_proxy (scope_exclude.py) and kube-proxy (hold.go):
+// an all-digit projectId in hold.clusters matches (location, cluster) in any
+// project, and any target cluster whose ProjectID is all digits fails closed
+// whenever hold.clusters is non-empty.
+type cccHoldMatcher struct {
+	exact           map[cccClusterKey]bool
+	numbered        map[[2]string]bool
+	hasHeldClusters bool
+}
+
+func newCCCHoldMatcher(hold cccHoldFile) cccHoldMatcher {
+	m := cccHoldMatcher{
+		exact:           make(map[cccClusterKey]bool, len(hold.Clusters)),
+		numbered:        make(map[[2]string]bool),
+		hasHeldClusters: len(hold.Clusters) > 0,
+	}
+	for _, c := range hold.Clusters {
+		m.exact[cccClusterKey{Project: c.ProjectID, Location: c.Location, Cluster: c.ClusterName}] = true
+		if isAllDigits(c.ProjectID) {
+			m.numbered[[2]string{c.Location, c.ClusterName}] = true
+		}
+	}
+	return m
+}
+
+func (m cccHoldMatcher) isHeld(ck cccClusterKey) bool {
+	if !m.hasHeldClusters {
+		return false
+	}
+	if m.exact[ck] || m.numbered[[2]string{ck.Location, ck.Cluster}] {
+		return true
+	}
+	return isAllDigits(ck.Project)
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // buildCCCBatches deterministically groups clusters by project and splits each
@@ -758,7 +944,11 @@ func (w *cccWatcher) fetchMonitoringPage(ctx context.Context, hc *http.Client, r
 
 	if resp.StatusCode < cccHTTPStatusOKMin || resp.StatusCode >= cccHTTPStatusOKMax {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxCCCErrorBodyBytes))
-		outcome := classifyCCCMonitoringHTTPError(resp.StatusCode, errBody)
+		code := extractBrokerErrorCode(errBody)
+		outcome := classifyCCCMonitoringHTTPError(resp.StatusCode, code)
+		if code != "" {
+			return monitoringTimeSeriesResponse{}, outcome, fmt.Errorf("monitoring status %d (code=%s)", resp.StatusCode, code)
+		}
 		return monitoringTimeSeriesResponse{}, outcome, fmt.Errorf("monitoring status %d", resp.StatusCode)
 	}
 
@@ -790,14 +980,14 @@ func (w *cccWatcher) fetchMonitoringPage(ctx context.Context, hc *http.Client, r
 
 // classifyCCCMonitoringHTTPError maps non-2xx Cloud Monitoring / broker HTTP
 // responses to the closed k8s_event_watcher_ccc_polls_total outcome set.
-func classifyCCCMonitoringHTTPError(statusCode int, body []byte) string {
+func classifyCCCMonitoringHTTPError(statusCode int, brokerCode string) string {
 	switch statusCode {
 	case http.StatusNotFound:
 		return cccPollOutcome404Unsupported
 	case http.StatusTooManyRequests:
 		return cccPollOutcome429Quota
 	case http.StatusForbidden:
-		if isBrokerPolicyBlocked(body) {
+		if brokerCode == cccBrokerPolicyBlocked {
 			return cccPollOutcome403Policy
 		}
 		return cccPollOutcome403IAM
@@ -806,19 +996,22 @@ func classifyCCCMonitoringHTTPError(statusCode int, body []byte) string {
 	}
 }
 
-func isBrokerPolicyBlocked(body []byte) bool {
+func extractBrokerErrorCode(body []byte) string {
 	var env struct {
 		Code string `json:"code"`
 	}
 	if err := json.Unmarshal(body, &env); err != nil {
-		return false
+		return ""
 	}
-	return env.Code == cccBrokerPolicyBlocked
+	return sanitizeCCCLabelLimit(env.Code, maxCCCErrorCodeRunes)
 }
 
 // parseStage1Series converts raw Cloud Monitoring TimeSeries rows into
 // sanitized cccPoints scoped strictly to the requested project and batchClusters.
-func parseStage1Series(project string, batchClusters map[cccClusterKey]bool, series []monitoringTimeSeries) []cccPoint {
+// Any undecodable endTime or value on an in-scope series returns an error so
+// the caller fails the batch closed instead of mistaking dropped points for
+// healthy recovery.
+func parseStage1Series(project string, batchClusters map[cccClusterKey]bool, series []monitoringTimeSeries) ([]cccPoint, error) {
 	var points []cccPoint
 	for _, ts := range series {
 		entityName := sanitizeCCCLabel(ts.Resource.Labels[cccResourceLabelEntityName])
@@ -844,11 +1037,11 @@ func parseStage1Series(project string, batchClusters map[cccClusterKey]bool, ser
 		for _, pt := range ts.Points {
 			endTime, err := time.Parse(time.RFC3339Nano, pt.Interval.EndTime)
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("invalid point endTime %q for %s/%s: %w", sanitizeCCCLabelLimit(pt.Interval.EndTime, maxCCCErrorCodeRunes), cluster, entityName, err)
 			}
 			val, ok := pt.Value.asInt64()
 			if !ok {
-				continue
+				return nil, fmt.Errorf("undecodable point value for %s/%s", cluster, entityName)
 			}
 			points = append(points, cccPoint{
 				Key:     key,
@@ -857,21 +1050,25 @@ func parseStage1Series(project string, batchClusters map[cccClusterKey]bool, ser
 			})
 		}
 	}
-	return points
+	return points, nil
 }
 
 // sanitizeCCCLabel strips Unicode control characters and caps labels at
 // maxCCCLabelRunes (253) runes so untrusted ComputeClass or resource labels
 // cannot inject log control characters or unbounded strings.
 func sanitizeCCCLabel(s string) string {
+	return sanitizeCCCLabelLimit(s, maxCCCLabelRunes)
+}
+
+func sanitizeCCCLabelLimit(s string, maxRunes int) string {
 	var b strings.Builder
-	b.Grow(min(len(s), maxCCCLabelRunes))
+	b.Grow(min(len(s), maxRunes))
 	count := 0
 	for _, r := range s {
 		if unicode.IsControl(r) {
 			continue
 		}
-		if count >= maxCCCLabelRunes {
+		if count >= maxRunes {
 			break
 		}
 		b.WriteRune(r)

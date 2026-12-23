@@ -1717,23 +1717,9 @@ func realMain(argv []string) error {
 	// --ccc-watch-config-file on every tick and defaults off when absent or
 	// malformed, so enabling or disabling spec.harness.eventWatcher.capacityMetricsEnabled
 	// takes effect without restarting the pod.
-	if f.cccWatchInterval > 0 {
-		persistPath := ""
-		if !f.dryRun {
-			persistPath = cccEpisodesPersistPath(f.dedupPersist)
-		}
-		cccw := newCCCWatcher(cccWatcherConfig{
-			clusters:     set.clusters,
-			alertExclude: filter.alertExcludeRules,
-			metrics:      m,
-			configFile:   f.cccWatchConfigFile,
-			holdFile:     f.holdFile,
-			persistPath:  persistPath,
-		})
-		log.Printf("k8s-event-watcher: ComputeClass capacity-metrics poll loop armed every %s (--ccc-watch-interval; config=%q, default off until enabled)",
-			f.cccWatchInterval, f.cccWatchConfigFile)
-		go runCCCWatchLoop(ctx, cccw, f.cccWatchInterval)
-	}
+	startCCCWatchIfEnabled(ctx, f, set.clusters, filter.alertExcludeRules, m, func(ctx context.Context, w *cccWatcher, interval time.Duration) {
+		go runCCCWatchLoop(ctx, w, interval)
+	})
 
 	// Refuse to sit there watching nothing. Individual informers deliberately
 	// never give up — the reflector retries a failed list forever, so a cluster
