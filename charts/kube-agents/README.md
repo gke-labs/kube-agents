@@ -215,10 +215,10 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `KUBE_AGENTS_PROFILE_PINS` and the
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` and
-`FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES` it replaced: an entry of any of these
-names fails the render.
+therefore wins, except `KUBE_AGENTS_PROFILE_PINS`, the
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced, and
+`FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES`: an entry of any of these names fails
+the render.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -1784,9 +1784,13 @@ operator's finalizer removal completes the delete of a profile that no longer
 matches. The chart turns the broker's sa-role-watch and upgrade-readiness watch
 routes on where it renders this policy, and the operator passes them to the
 broker only while the policy is in force: the policy and its binding are as the
-chart renders them, the live `helpers` profile passes the same pins the
-operator checks before it renders `sa-role-watch-canary`, and a server-side
-dry-run of an unchanged update of that profile is admitted. Otherwise the
+chart renders them, the live `helpers` profile passes the admission policy's
+pins (scripts, `scriptsOnly`, tools and images), a server-side dry-run of a
+fixed update of that profile that the policy refuses on any profile (a tools
+entry) is refused by this policy by name, so the API server enforces it, and
+a server-side dry-run of an unchanged update of the profile is admitted. A
+policy the API server has not loaded yet, or one on a cluster with the
+`ValidatingAdmissionPolicy` admission plugin off, is not in force. Otherwise the
 routes are off, no AgentSchedule on the `helpers` profile runs (each reads
 `Accepted=False`, `ProfilePinNotInForce`), and the PlatformAgent's
 `BuiltinSchedules` condition reads `ProfilePinNotInForce`. The operator looks
@@ -1814,8 +1818,10 @@ being deleted passes. Where the chart renders the policy it also tells the
 operator so (the fleet-audit entry's `admissionPolicy` in
 `KUBE_AGENTS_PROFILE_PINS`), and the operator then runs AgentSchedules on the `fleet-audit`
 profile only while the policy is in force (the policy and its binding as the
-chart renders them, and a server-side dry-run of an unchanged update of the
-live profile admitted; and its repository variables, and the live profile's
+chart renders them; a server-side dry-run of a fixed update of the live
+profile that the policy refuses on any profile, a tools entry, refused by this
+policy by name, so the API server enforces it; a server-side dry-run of an
+unchanged update of the live profile admitted; and its repository variables, and the live profile's
 images, are those in the fleet-audit entry of the operator's
 `KUBE_AGENTS_PROFILE_PINS`, which the chart sets from the same values):
 otherwise the built-ins are suspended, not removed,
