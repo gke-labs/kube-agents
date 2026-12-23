@@ -28,6 +28,18 @@ logger = logging.getLogger("hermes.plugin.session_store")
 
 DEFAULT_SESSION_KV_DB_PATH = "/var/lib/kube-agents/session/session_kv.db"
 DEFAULT_RETENTION_DAYS = 7
+# The managed scope (HERMES_MANAGED_DIR, /etc/hermes when unset or empty, as
+# managed_scope.py resolves it) and its SQLite journal-mode pin. The operator renders
+# `database.journal_mode: delete` whenever the agent pod has a runtime class: under
+# gVisor the volume that holds this database is a gofer mount that accepts WAL and
+# then corrupts it. The Session KV server reads the same pin for the same file, and
+# deploy/shared/sqlite_journal_migrate.py converts a database that predates it.
+MANAGED_DIR_ENV = "HERMES_MANAGED_DIR"
+DEFAULT_MANAGED_DIR = "/etc/hermes"
+MANAGED_CONFIG_NAME = "config.yaml"
+JOURNAL_MODE_CONFIG_SECTION = "database"
+JOURNAL_MODE_CONFIG_KEY = "journal_mode"
+JOURNAL_MODE_DELETE = "delete"
 # The session's origin (docs/designs/proposal-origin.md §2.1), the keys the
 # Session KV server reads (agents/platform/scripts/session_kv_server.py
 # ORIGIN_KEY, ORIGIN_PLATFORM_KEY). A session this plugin records on a chat
@@ -133,6 +145,25 @@ class SessionMetadata:
 
 def _session_kv_db_path() -> str:
     return os.getenv("SESSION_KV_DB_PATH", DEFAULT_SESSION_KV_DB_PATH)
+
+
+def _managed_journal_mode() -> str:
+    """The managed scope's `database.journal_mode`, lower-cased, or `""` when it does not say."""
+    managed_dir = os.getenv(MANAGED_DIR_ENV, "").strip() or DEFAULT_MANAGED_DIR
+    path = os.path.join(managed_dir, MANAGED_CONFIG_NAME)
+    try:
+        import yaml
+
+        with open(path, "r", encoding="utf-8") as handle:
+            config = yaml.safe_load(handle)
+    except FileNotFoundError:
+        return ""
+    except Exception as exc:
+        logger.warning("session_store: cannot read %s for the journal mode: %s", path, exc)
+        return ""
+    section = config.get(JOURNAL_MODE_CONFIG_SECTION) if isinstance(config, dict) else None
+    mode = section.get(JOURNAL_MODE_CONFIG_KEY) if isinstance(section, dict) else None
+    return mode.strip().lower() if isinstance(mode, str) else ""
 
 
 def _retention_days() -> int:
@@ -254,8 +285,12 @@ class SessionMetadataStore:
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
         conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.commit()
+        # WAL unless the managed scope pins DELETE. Under the pin this connection sets no
+        # mode at all: a new file keeps SQLite's rollback journal, and switching a file
+        # still in WAL is entrypoint step 1.7's job, done before the gateway starts.
+        if _managed_journal_mode() != JOURNAL_MODE_DELETE:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.commit()
         conn.execute(CREATE_SESSION_METADATA_TABLE_SQL)
         conn.commit()
         return conn

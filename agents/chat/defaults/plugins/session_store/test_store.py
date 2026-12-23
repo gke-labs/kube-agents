@@ -6,6 +6,7 @@ compromised database would leak.
 """
 
 import contextvars
+import importlib.util
 import json
 import os
 import re
@@ -280,6 +281,74 @@ class TestWriteThrough(SaltedTestCase):
         # connection is opened.
         store.write_session_metadata("", {"session_id": ""})
         self.assertFalse(Path(os.environ["SESSION_KV_DB_PATH"]).exists())
+
+
+class TestJournalModePin(unittest.TestCase):
+    """The plugin opens the Session KV database in WAL unless the managed scope pins DELETE.
+
+    The operator renders `database.journal_mode: delete` whenever the agent pod has a
+    runtime class, because under gVisor the volume corrupts WAL. A file already in WAL
+    is entrypoint step 1.7's to convert, so the plugin never switches one itself.
+    """
+
+    _DELETE_PIN = "database:\n  journal_mode: delete\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.managed = self.root / "managed"
+        self.managed.mkdir()
+        patcher = mock.patch.dict(os.environ, {"HERMES_MANAGED_DIR": str(self.managed)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _mode_after_open(self, db):
+        SessionMetadataStore._open_connection(str(db)).close()
+        probe = sqlite3.connect(db)
+        try:
+            return probe.execute("PRAGMA journal_mode").fetchone()[0]
+        finally:
+            probe.close()
+
+    def test_without_a_pin_the_database_is_wal(self):
+        self.assertEqual(self._mode_after_open(self.root / "unpinned" / "session_kv.db"), "wal")
+
+    def test_the_delete_pin_keeps_a_new_database_out_of_wal(self):
+        (self.managed / "config.yaml").write_text(self._DELETE_PIN, encoding="utf-8")
+        self.assertEqual(self._mode_after_open(self.root / "pinned" / "session_kv.db"), "delete")
+
+    def test_any_other_config_is_no_pin(self):
+        configs = ("database:\n  journal_mode: wal\n", "database: delete\n", "- database\n", "database: [\n", "")
+        for index, text in enumerate(configs):
+            with self.subTest(config=text):
+                (self.managed / "config.yaml").write_text(text, encoding="utf-8")
+                self.assertEqual(self._mode_after_open(self.root / f"other-{index}" / "session_kv.db"), "wal")
+
+    def test_the_pin_does_not_switch_a_database_still_in_wal(self):
+        db = self.root / "existing" / "session_kv.db"
+        db.parent.mkdir()
+        conn = sqlite3.connect(db)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.close()
+        (self.managed / "config.yaml").write_text(self._DELETE_PIN, encoding="utf-8")
+        self.assertEqual(self._mode_after_open(db), "wal")
+
+    def test_an_empty_managed_dir_falls_back_to_the_default(self):
+        (self.managed / "config.yaml").write_text(self._DELETE_PIN, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HERMES_MANAGED_DIR": " "}), \
+                mock.patch.object(store, "DEFAULT_MANAGED_DIR", str(self.managed)):
+            self.assertEqual(self._mode_after_open(self.root / "fallback" / "session_kv.db"), "delete")
+
+    def test_the_pin_is_the_key_the_conversion_reads(self):
+        script = Path(__file__).resolve().parents[5] / "deploy" / "shared" / "sqlite_journal_migrate.py"
+        spec = importlib.util.spec_from_file_location("sqlite_journal_migrate", script)
+        sjm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sjm)
+        self.assertEqual(
+            (store.JOURNAL_MODE_CONFIG_SECTION, store.JOURNAL_MODE_CONFIG_KEY, store.JOURNAL_MODE_DELETE),
+            (sjm.CONFIG_SECTION, sjm.CONFIG_KEY, sjm.JOURNAL_MODE_DELETE),
+        )
 
 
 if __name__ == "__main__":

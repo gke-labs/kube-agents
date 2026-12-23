@@ -151,6 +151,15 @@ KANBAN_TASK_ORIGINS_SCHEMA = """
 STAMP_TICKET_BYTES = 16  # os.urandom(16).hex(): 32 hex characters
 STAMP_TICKET_TTL_SECONDS = 300
 STAMP_TICKET_MAX_CHARS = 2 * STAMP_TICKET_BYTES
+# The managed scope's SQLite journal-mode pin, and the value of it that keeps this
+# store out of WAL. The operator renders `database.journal_mode: delete` whenever the
+# agent pod has a runtime class (renderConfigYAML in platformagent_manifests.go):
+# under gVisor the system-metadata volume is a gofer mount that accepts WAL and then
+# corrupts it. deploy/shared/sqlite_journal_migrate.py reads the same key and converts
+# a store that ran in WAL before the pin (entrypoint step 1.7, before this server starts).
+JOURNAL_MODE_CONFIG_SECTION = "database"
+JOURNAL_MODE_CONFIG_KEY = "journal_mode"
+JOURNAL_MODE_DELETE = "delete"
 
 
 def _load_dotenv_ignoring_operator_switches(path: str) -> None:
@@ -1968,13 +1977,38 @@ STALL_TRUNCATION_MARKER = "..."
 _SQLITE_DUPLICATE_COLUMN_SUBSTR = "duplicate column"
 
 
+def _managed_journal_mode() -> str:
+    """The managed scope's `database.journal_mode`, lower-cased, or `""` when it does not say.
+
+    Read as sqlite_journal_migrate.configured_journal_mode reads it, so this store and
+    its conversion agree: an absent or unparsable file, a missing section and a value
+    that is not a string are all "no pin".
+    """
+    try:
+        import yaml
+        with open(MANAGED_CONFIG_PATH, "r") as handle:
+            cfg = yaml.safe_load(handle) or {}
+    except FileNotFoundError:
+        return ""
+    except Exception as exc:
+        logger.error(f"Failed to parse {MANAGED_CONFIG_PATH} for the journal mode: {exc}")
+        return ""
+    mode = _mapping(_mapping(cfg).get(JOURNAL_MODE_CONFIG_SECTION)).get(JOURNAL_MODE_CONFIG_KEY)
+    return mode.strip().lower() if isinstance(mode, str) else ""
+
+
 def init_db() -> None:
     db_dir = os.path.dirname(SESSION_KV_DB_PATH)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
-            conn.execute("PRAGMA journal_mode=WAL")
+            # WAL unless the managed scope pins DELETE. Under the pin a new store stays in
+            # SQLite's default rollback journal, and one already in WAL is left for
+            # entrypoint step 1.7 to convert: a switch here could race the gateway's
+            # session_store plugin, which opens the same file.
+            if _managed_journal_mode() != JOURNAL_MODE_DELETE:
+                conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS session_metadata (
