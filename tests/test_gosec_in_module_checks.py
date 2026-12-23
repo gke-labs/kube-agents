@@ -74,8 +74,10 @@ _OPERATOR_PIPEFAIL = re.compile(r"^set -o pipefail$", re.MULTILINE)
 #: The glob that covers the pin inputs if listed as a directory glob.
 _PIN_MODULE_GLOB = f"{_PIN_MODULE}/**"
 _CONTINUE_ON_ERROR = "continue-on-error"
-#: Directories a go.mod under them is not a module of this tree.
-_FOREIGN_MODULE_DIRS = ("node_modules", ".claude", "testdata")
+#: Directories whose go.mod files are not shipped modules of this tree.
+#: Test-only eval mocks under `.evals/` are not shipped code and do not need
+#: dedicated CI workflows or gosec scans.
+_FOREIGN_MODULE_DIRS = ("node_modules", ".claude", "testdata", ".evals")
 #: Modules that only pin a build tool and hold no code of their own, so there
 #: is nothing for gosec to scan: hack/gosec pins gosec for every module's scan,
 #: hack/licenses pins go-licenses for the image builds' and the release archives'
