@@ -3879,9 +3879,31 @@ def _unjudge_fleet_spread(entry: dict, reason: str) -> None:
     )
 
 
+def _exclusions_declared(cs, projects) -> bool:
+    """The `excluded_ok` the merge passes the set for `projects`: the sweep
+    drops exactly the run's declared exclusions from its listing before it
+    reads anything (`declared_scope.drop_excluded`), so a project the set
+    lists complete but for its excluded clusters is the whole of what the
+    sweep would judge only when each of those is one the run declares. A set
+    excluding any other cluster is refused (REASON_EXCLUDED): the sweep would
+    judge that cluster, and no child collected it. A set without the
+    excludedNamed marker may have lost its excluded pairs to an older worker,
+    so none showing proves nothing: it is refused too
+    (REASON_EXCLUSIONS_UNKNOWN). One rule for the run's projects and the
+    ones it leaves out, so the two can't drift."""
+    return cs.excluded_named and all(
+        (project, location, name) in declared_scope.excluded_clusters
+        for project in projects
+        for location, name in cs.status(project, excluded_ok=True).excluded
+    )
+
+
 def _listed_empty(cs, project: str, now: datetime) -> bool:
-    """Whether the set lists `project` complete at `now` with no clusters."""
-    st = cs.status(project, now=now)
+    """Whether the set lists `project` complete at `now` with no clusters,
+    its excluded ones aside when they are all the run's declared exclusions
+    (`_exclusions_declared`): the sweep drops those before reading, so it
+    has no rows for the project either."""
+    st = cs.status(project, now=now, excluded_ok=_exclusions_declared(cs, (project,)))
     return st.complete and not st.clusters
 
 
@@ -3894,8 +3916,12 @@ def _fleet_claims_reason(entries: list[dict], run_projects: frozenset[str], cs, 
     short scope page. Except a project the set lists complete (its status at
     `now`) with no clusters: the delegate page omits such a project, and it
     has nothing for 3.3 or the topic hint to judge, as the sweep's fleet
-    passes see no rows for it. An incomplete or notCarried one may hold
-    clusters, so it still refuses. Otherwise covers_all's answer over `run_projects` for
+    passes see no rows for it. So too one whose only clusters are excluded,
+    when the set carries the excludedNamed marker and the run declares each
+    of them excluded (`_exclusions_declared`, the same rule covers_all gets
+    for the run's projects): the sweep drops them unread. An unmarked set or
+    an exclusion the run doesn't declare, like an incomplete or notCarried
+    project, may hide clusters, so it still refuses. Otherwise covers_all's answer over `run_projects` for
     the (location, name) of each row from a good record, by project: a
     collected row, or an out-of-scope one (PROVISIONING, STOPPING, ERROR),
     which the sweep's 3.3 leaves out too, so it is present, not missing. A
@@ -3911,20 +3937,7 @@ def _fleet_claims_reason(entries: list[dict], run_projects: frozenset[str], cs, 
         if entry.get("outcome") in RECORD_OUTCOMES:
             _, location, name = entry["name"].split(QUALIFIED_TARGET_SEPARATOR)
             present.setdefault(entry["project"], []).append((location, name))
-    # excluded_ok: the sweep drops exactly the run's declared exclusions from
-    # its listing before it reads anything (`declared_scope.drop_excluded`),
-    # so a project the set lists complete but for its excluded clusters is
-    # the whole of what the sweep would judge only when each of those is one
-    # the run declares. A set excluding any other cluster is refused
-    # (REASON_EXCLUDED): the sweep would judge that cluster, and no child
-    # collected it. A set without the excludedNamed marker may have lost its
-    # excluded pairs to an older worker, so none showing proves nothing: it
-    # is refused too (REASON_EXCLUSIONS_UNKNOWN).
-    excluded_ok = cs.excluded_named and all(
-        (project, location, name) in declared_scope.excluded_clusters
-        for project in run_projects
-        for location, name in cs.status(project, excluded_ok=True).excluded
-    )
+    excluded_ok = _exclusions_declared(cs, run_projects)
     ok, why = cs.covers_all(present, projects=run_projects, now=now, excluded_ok=excluded_ok)
     return "" if ok else why
 
