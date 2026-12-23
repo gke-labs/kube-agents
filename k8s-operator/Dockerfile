@@ -54,7 +54,7 @@ COPY . .
 RUN if [ -n "$PREBUILT_BINARY" ] && [ -f "${TARGETPLATFORM}/${PREBUILT_BINARY}" ]; then \
       cp "${TARGETPLATFORM}/${PREBUILT_BINARY}" manager; \
     else \
-      CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -a -ldflags "-s -w -X github.com/gke-labs/kube-agents/k8s-operator/internal/controller.DefaultPlatformAgentVersion=${VERSION}" -o manager cmd/main.go; \
+      CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags "-s -w -X github.com/gke-labs/kube-agents/k8s-operator/internal/controller.DefaultPlatformAgentVersion=${VERSION}" -o manager cmd/main.go; \
     fi
 # The staging copier (cmd/stage, #9327): static, standard library only. The
 # operator's staging init containers run it from this image so the images they

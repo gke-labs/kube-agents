@@ -54,6 +54,11 @@ on:
       # from this file across the module line, so an operator-only edit of the
       # directory or the key has to run it.
       - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+      # mcpbridge/kube/parked_reasons_test.go holds discovery's park reasons
+      # equal to the operator's PlatformAgentParkedReasons, read from this file
+      # across the module line, so an operator-only edit of a park reason has
+      # to run it.
+      - "k8s-operator/api/v1alpha1/platformagent_park_reasons.go"
       # worker-adapter's scriptdelegate_test.go, childenv_test.go and
       # profile_restart_test.go read the worker pod's env from the operator's
       # pool file, and scriptdelegate_test.go runs the helper scripts' delegate
@@ -104,6 +109,8 @@ on:
       - "agents/*/persona/**"
       - ".github/workflows/docker-publish-ghcr.yml"
       - "agents/platform/skills/fleet-audit/references/findings-document.md"
+      - "agents/platform/governance/onboarding_audit_sop.md"
+      - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
       # hermes-bridge's incident_test.go reads the incident_context hook to
       # keep the bridge's copy of its frame and token list in step; an edit
       # to the hook alone has to run that test.
@@ -125,6 +132,11 @@ on:
       # lib/answerscrub's TestScrubAnswerCredentialShapes reads this fixture
       # across the module line, so a fixture-only change has to run it.
       - "tests/conformance/fixtures/credential-shapes.json"
+      # memory's served-forge and broker-key tests read these shared tables
+      # across the module line, as the broker's tests do.
+      - "tests/data/served_forge_keys.json"
+      - "tests/data/managed_repo_keys.json"
+      - "tests/data/github_registration_slugs.json"
       # gateway/teams_shortcut_test.go holds the sample Teams app manifest's
       # message action to the id the Teams adapter serves, read from this
       # file across the module line, so a manifest-only edit has to run it.
@@ -201,6 +213,7 @@ jobs:
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
               - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+              - "k8s-operator/api/v1alpha1/platformagent_park_reasons.go"
               - "k8s-operator/internal/controller/agentprofile_pool.go"
               - "agents/platform/scripts/delegate_client.py"
               - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"
@@ -222,6 +235,8 @@ jobs:
               - "agents/*/persona/**"
               - ".github/workflows/docker-publish-ghcr.yml"
               - "agents/platform/skills/fleet-audit/references/findings-document.md"
+              - "agents/platform/governance/onboarding_audit_sop.md"
+              - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
               - "agents/platform/plugins/incident_context/**"
               - "agents/platform/scripts/kanban_session_cards.py"
               - "agents/platform/scripts/chat_message.py"
@@ -230,6 +245,9 @@ jobs:
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"
+              - "tests/data/served_forge_keys.json"
+              - "tests/data/managed_repo_keys.json"
+              - "tests/data/github_registration_slugs.json"
               - "docs/samples/teams-manifest.json"
               - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
 
@@ -359,11 +377,18 @@ jobs:
       # tests link from, and vet's results, before the step after this one
       # saves it; lib/answerscrub once more without -race, for the second
       # pass Run Tests makes over it. Go caches compiled packages, not linked
-      # binaries, so Run Tests still links each test binary, and on a warm run
-      # this step is cache reads plus one link per package. -exec makes these
-      # runs uncacheable as test results, so Run Tests runs every test.
+      # binaries, so Run Tests still links each test binary. Gated on the same
+      # condition as the save step below: pull requests, merge-queue runs,
+      # manual dispatches, and warm main pushes do not save the cache, so they
+      # skip the discarded pre-link and duplicate go vet and run go vet plus
+      # both go test passes directly in Run Tests. -exec makes these runs
+      # uncacheable as test results, so Run Tests runs every test.
       - name: Compile the test binaries
-        if: steps.filter.outputs.a2a == 'true'
+        if: >-
+          steps.filter.outputs.a2a == 'true'
+          && github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
+          && steps.go-cache.outputs.cache-hit != 'true'
         working-directory: a2a
         run: |
           go vet ./...

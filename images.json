@@ -15,7 +15,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/credential-proxy",
       "tagPolicy": "release",
       "override": "CREDENTIAL_PROXY_IMAGE",
-      "pulledBy": "The credential-proxy Deployment, and the agent-api-auth sidecar in the agent pod.",
+      "pulledBy": "The credential-proxy Deployment, the agent-api-auth sidecar in the agent pod, and the scope publisher's Job.",
       "description": "Envoy, the credential runtime, and the CLIs it wraps, on the Python base with a pinned package set — the only image holding real credentials."
     },
     {
@@ -220,7 +220,7 @@
       "name": "nats",
       "origin": "third-party",
       "repository": "docker.io/library/nats",
-      "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
+      "tag": "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055",
       "override": "A2A_NATS_IMAGE",
       "pulledBy": "The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`<repository>:<version>-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin.",
       "description": "The JetStream bus behind the A2A stack, which every install runs. The chart sets the env var from a2aBus.images.nats, under global.thirdPartyImageRegistry when that is set; the operator's compiled default is the same pin, for an operator rendered outside the chart."
@@ -246,10 +246,10 @@
       "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
     {
-      "name": "nats-hop-2-14-10",
+      "name": "nats-hop-2-14-11",
       "origin": "third-party",
       "repository": "docker.io/library/nats",
-      "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
+      "tag": "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055",
       "override": "A2A_NATS_HOP_IMAGES",
       "lineHeld": "A bus upgrade steps through this version, so the pin stays on this release line: a refresh takes a newer patch or digest, never a newer line.",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
@@ -385,8 +385,8 @@
       "repository": "docker.io/library/python",
       "tag": "3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e",
       "buildArg": "PYTHON_IMAGE",
-      "pulledBy": "examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, mocks/llm/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage).",
-      "description": "Runtime base for the replay proxies, for the agent sandbox — which needs a python3 on PATH because that is what execute_code invokes — and for the credential proxy, whose runtime is Python."
+      "pulledBy": "hack/replay-proxy/Dockerfile and mocks/llm/Dockerfile.",
+      "description": "Runtime base for the shadow-mode replay proxy eval fixture and the mock LLM server."
     },
     {
       "name": "distroless-static",
@@ -402,9 +402,17 @@
       "origin": "build-time",
       "repository": "docker.io/library/debian",
       "tag": "trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
-      "buildArg": "DEBIAN_IMAGE",
-      "pulledBy": "agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage.",
-      "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image. A docker build of one of those upgrades the base's packages from the Debian archive, so the image holds the security updates published since this pin; a plugin image that an installer builds with crane does not, and holds the packages of this pin. Also the runtime base of the session worker image, which installs python3, jq, git and kubectl on it and creates the worker's user."
+      "pulledBy": "agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images.",
+      "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image. A docker build of one of those upgrades the base's packages from the Debian archive, so the image holds the security updates published since this pin; a plugin image that an installer builds with crane does not, and holds the packages of this pin."
+    },
+    {
+      "name": "ubuntu",
+      "origin": "build-time",
+      "repository": "docker.io/library/ubuntu",
+      "tag": "resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
+      "buildArg": "UBUNTU_IMAGE",
+      "pulledBy": "a2a/Dockerfile.worker, deploy/docker/Dockerfile (proxy-tools stage), deploy/sandbox/Dockerfile and examples/inference-replay/replay-proxy/Dockerfile.",
+      "description": "Ubuntu 26.04 LTS runtime base (restricted to main and universe apt components) for the session worker, credential proxy, agent sandbox and inference replay proxy images."
     }
   ]
 }

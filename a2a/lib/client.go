@@ -203,7 +203,8 @@ var (
 	// bindBackoff spaces the first bind's attempts; a test may fix it.
 	bindBackoff = fullJitterBackoff
 	// reconnectPoll paces Reconnect's wait for the rebuild to complete, and
-	// how often a rebuild waiting between dials checks for Close.
+	// how often a rebuild waiting between dials or re-subscribe attempts
+	// checks for Close.
 	reconnectPoll = 20 * time.Millisecond
 	// afterBind, when set, runs between a first-bind attempt succeeding and
 	// startWithRetry checking that it landed on the current connection, so a
@@ -448,6 +449,11 @@ type Client struct {
 	// rebuildMu serializes terminal-close rebuilds so a flapping server can
 	// never leave a stale rebuild storing a dead connection last.
 	rebuildMu sync.Mutex
+	// resubscribeBackoff spaces a rebuild's re-subscribe retries; a test may
+	// set it on its own Client before calling resubscribe or resubscribeCore
+	// so it never races with background rebuilds of other tests. Nil uses
+	// fullJitterBackoff.
+	resubscribeBackoff func(int) time.Duration
 
 	// rebuilds counts terminal-close recoveries (NR-2); exposed for tests and
 	// health.
@@ -475,9 +481,11 @@ func (c *Client) ProtocolViolations() int64 {
 type ClientOption func(*clientOptions)
 
 type clientOptions struct {
-	name     string
-	logger   *slog.Logger
-	natsOpts []nats.Option
+	name   string
+	logger *slog.Logger
+	// loggerOfTask is WithTaskLogger's: logger is the logger of a task.
+	loggerOfTask bool
+	natsOpts     []nats.Option
 	// firstDialOpts apply to Connect's dial alone, never to a rebuild
 	// (WithFirstDialNATSOptions).
 	firstDialOpts []nats.Option
@@ -502,7 +510,7 @@ func WithName(name string) ClientOption {
 
 // WithLogger routes the connection-event log lines NR-3 requires.
 func WithLogger(l *slog.Logger) ClientOption {
-	return func(o *clientOptions) { o.logger = l }
+	return func(o *clientOptions) { o.logger, o.loggerOfTask = l, false }
 }
 
 // WithAgreementPolicy sets the envelope-subject agreement policy this client
@@ -704,6 +712,9 @@ func (c *Client) rebuild() {
 			c.log.Info("nats rebuild complete")
 			return
 		}
+		if c.closing.Load() {
+			return
+		}
 		// The new connection died or its ClosedHandler fired mid-rebuild;
 		// that handler saw itself as current and could not schedule (this
 		// rebuild holds the lock), so go around and dial again.
@@ -711,9 +722,16 @@ func (c *Client) rebuild() {
 	}
 }
 
+func (c *Client) resubscribeDelay(attempt int) time.Duration {
+	if c.resubscribeBackoff != nil {
+		return c.resubscribeBackoff(attempt)
+	}
+	return fullJitterBackoff(attempt)
+}
+
 // sleepUnlessClosing waits d, or less if Close is called meanwhile, so a
-// rebuild between refused dials doesn't outlive its client by up to the
-// refused cap.
+// rebuild waiting between dials or re-subscribe attempts doesn't outlive its
+// client by more than reconnectPoll.
 func (c *Client) sleepUnlessClosing(d time.Duration) {
 	end := time.Now().Add(d)
 	for !c.closing.Load() {
@@ -728,8 +746,8 @@ func (c *Client) sleepUnlessClosing(d time.Duration) {
 // resubscribe re-establishes every durable on js, retrying failures — after a
 // server restart JetStream stream recovery can lag connection acceptance, and
 // abandoning a durable then would leave the process up, TCP green, and the
-// consumer silently deaf. Returns false if nc dies before every durable is
-// re-subscribed.
+// consumer silently deaf. Returns false if nc dies or Close is called before
+// every durable is re-subscribed.
 func (c *Client) resubscribe(subs []*durableSub, js jetstream.JetStream, nc *nats.Conn) bool {
 	pending := subs
 	attempt := 0
@@ -766,7 +784,7 @@ func (c *Client) resubscribe(subs []*durableSub, js jetstream.JetStream, nc *nat
 		}
 		pending = failed
 		attempt++
-		time.Sleep(fullJitterBackoff(attempt))
+		c.sleepUnlessClosing(c.resubscribeDelay(attempt))
 	}
 	return !nc.IsClosed()
 }
@@ -934,7 +952,7 @@ func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope, 
 			return 0, false, &ProtocolError{Msg: err.Error()}
 		}
 		c.protocolViolations.Add(1)
-		c.log.Warn("a2a publish disagrees with its subject (advisory)", "subject", subject, "err", err)
+		c.log.Warn("a2a publish disagrees with its subject (advisory)", c.taskAttr(env.TaskID), c.correlationAttr(env.CorrelationID), "subject", subject, "err", err)
 	}
 	// The topic plane has the same shape of rule: dot-free tokens, and the
 	// artifact's name is the topic the subject names (assertion 16).
@@ -1466,7 +1484,7 @@ func (s *durableSub) deliver(msg jetstream.Msg) {
 			_ = msg.Term()
 			return
 		}
-		s.c.log.Warn("a2a envelope disagrees with its subject (advisory)", "subject", msg.Subject(), "err", err)
+		s.c.log.Warn("a2a envelope disagrees with its subject (advisory)", s.c.taskAttr(env.TaskID), "subject", msg.Subject(), "err", err)
 	}
 	// Assertion 4: a wildcard consumer ignores envelopes addressed elsewhere.
 	if env.To != nil && env.To.Session != s.cfg.Session {

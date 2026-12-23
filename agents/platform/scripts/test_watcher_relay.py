@@ -76,6 +76,7 @@ POD_METADATA_PROJECTED = {
 # the broker closes its side.
 SHORT_IDLE_S = 0.5
 CLOSE_WAIT_S = 5
+TCP_CLOSE_WAIT_S = 3.0
 SETTLE_S = 0.5
 UNREAD_STREAM_CHUNK = b"a" * (64 * 1024)
 # Captured before any test points the seam at a fake.
@@ -445,7 +446,7 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(status, 200, body)
         cluster = json.loads(body)
         self.assertEqual(cluster["masterAuth"], {"clusterCaCertificate": "Q0EtUEVN"})
-        self.assertEqual(set(cluster), {"name", "endpoint", "controlPlaneEndpointsConfig", "masterAuth"})
+        self.assertEqual(set(cluster), {"name", "endpoint", "controlPlaneEndpointsConfig", "masterAuth", "nodePools"})
         self.assertNotIn(b"S0VZ", body)
         [(_, upstream_path, _, _)] = self.google_requests
         self.assertEqual(
@@ -656,10 +657,126 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertFalse(any("upstream timeout" in line for line in logs.output), logs.output)
         self.assertIn(("kagents-dev", "us-east4", "fleet-a"), CredentialProxyHandler.watcher_endpoints)
 
+    def test_an_idle_watch_over_tcp_closes_promptly_when_the_downstream_watcher_disconnects(self):
+        # On real Linux TCP sockets, closing the peer sends TCP FIN, which
+        # puts the broker socket in CLOSE_WAIT and delivers POLLIN | POLLRDHUP
+        # rather than POLLHUP. The broker must still reap the idle watch
+        # handler and close the upstream API server connection in < 3 s.
+        self.idle_watch = True
+        path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+            sock.sendall(
+                f"GET {path} HTTP/1.1\r\nHost: broker\r\nAuthorization: Bearer watcher-token\r\n\r\n".encode()
+            )
+            rfile = sock.makefile("rb")
+            status_line = rfile.readline()
+            self.assertIn(b"200", status_line)
+            while rfile.readline() not in (b"\r\n", b""):
+                pass
+            first = rfile.readline()
+            self.assertEqual(json.loads(first)["object"]["metadata"]["name"], "e1")
+            rfile.close()
+            closed_at = time.monotonic()
+            sock.close()
+            reaped = self.idle_watch_closed.wait(timeout=TCP_CLOSE_WAIT_S)
+            elapsed = time.monotonic() - closed_at
+            self.assertTrue(
+                reaped,
+                f"broker did not close upstream TCP watch connection within {TCP_CLOSE_WAIT_S:.1f}s after peer FIN (waited {elapsed:.2f}s)",
+            )
+            time.sleep(SETTLE_S)
+        self.assertFalse(any("upstream failed" in line for line in logs.output), logs.output)
+        self.assertFalse(any("upstream timeout" in line for line in logs.output), logs.output)
+        self.assertIn(("kagents-dev", "us-east4", "fleet-a"), CredentialProxyHandler.watcher_endpoints)
+
+    def test_an_idle_watch_over_tcp_closes_promptly_without_pollrdhup_via_msg_peek(self):
+        # On platforms where select.POLLRDHUP is unavailable (0), closing a
+        # real TCP peer must still reap the idle watch via POLLIN + MSG_PEEK EOF.
+        self.idle_watch = True
+        path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+        with mock.patch.object(credential_proxy, "WATCHER_TCP_POLLRDHUP", 0):
+            with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+                sock.sendall(
+                    f"GET {path} HTTP/1.1\r\nHost: broker\r\nAuthorization: Bearer watcher-token\r\n\r\n".encode()
+                )
+                rfile = sock.makefile("rb")
+                status_line = rfile.readline()
+                self.assertIn(b"200", status_line)
+                while rfile.readline() not in (b"\r\n", b""):
+                    pass
+                first = rfile.readline()
+                self.assertEqual(json.loads(first)["object"]["metadata"]["name"], "e1")
+                rfile.close()
+                closed_at = time.monotonic()
+                sock.close()
+                reaped = self.idle_watch_closed.wait(timeout=TCP_CLOSE_WAIT_S)
+                elapsed = time.monotonic() - closed_at
+                self.assertTrue(
+                    reaped,
+                    f"broker did not close upstream TCP watch via MSG_PEEK within {TCP_CLOSE_WAIT_S:.1f}s (waited {elapsed:.2f}s)",
+                )
+                time.sleep(SETTLE_S)
+        self.assertFalse(any("upstream failed" in line for line in logs.output), logs.output)
+        self.assertFalse(any("upstream timeout" in line for line in logs.output), logs.output)
+
+    def test_an_active_watch_over_tcp_keeps_streaming_without_false_disconnects(self):
+        # An active full-duplex HTTP/1.1 watch over a real loopback TCP socket
+        # must deliver all events across multiple poll intervals without false
+        # disconnects.
+        path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+        with mock.patch.object(credential_proxy, "WATCHER_WATCH_POLL_INTERVAL_S", EVENT_GAP_S / 4):
+            with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
+                sock.sendall(
+                    f"GET {path} HTTP/1.1\r\nHost: broker\r\nAuthorization: Bearer watcher-token\r\n\r\n".encode()
+                )
+                rfile = sock.makefile("rb")
+                try:
+                    status_line = rfile.readline()
+                    self.assertIn(b"200", status_line)
+                    while rfile.readline() not in (b"\r\n", b""):
+                        pass
+                    body = rfile.read()
+                finally:
+                    rfile.close()
+        self.assertEqual(
+            ["e1", "e2"],
+            [json.loads(line)["object"]["metadata"]["name"] for line in body.splitlines()],
+        )
+
+    def test_an_idle_watch_over_tcp_with_unread_client_bytes_still_streams(self):
+        # Unexpected unread client bytes on a TCP watch socket must not be
+        # mistaken for EOF (disconnect) and must not prevent subsequent events
+        # from streaming cleanly.
+        path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+        with mock.patch.object(credential_proxy, "WATCHER_WATCH_POLL_INTERVAL_S", EVENT_GAP_S / 4):
+            with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
+                sock.sendall(
+                    f"GET {path} HTTP/1.1\r\nHost: broker\r\nAuthorization: Bearer watcher-token\r\n\r\n".encode()
+                )
+                rfile = sock.makefile("rb")
+                try:
+                    status_line = rfile.readline()
+                    self.assertIn(b"200", status_line)
+                    while rfile.readline() not in (b"\r\n", b""):
+                        pass
+                    first = rfile.readline()
+                    self.assertEqual(json.loads(first)["object"]["metadata"]["name"], "e1")
+                    sock.sendall(b"X")
+                    rest = rfile.read()
+                finally:
+                    rfile.close()
+        self.assertEqual(
+            ["e2"],
+            [json.loads(line)["object"]["metadata"]["name"] for line in rest.splitlines()],
+        )
+
     def test_a_half_closed_watch_client_keeps_streaming(self):
-        # An HTTP/1.1 client that calls shutdown(SHUT_WR) after sending GET is
-        # still reading the response; _wait_for_watch_read must not treat EOF
-        # on the client socket as a disconnect and cut the watch stream.
+        # On the Envoy Unix socket, an HTTP/1.1 client that calls
+        # shutdown(SHUT_WR) after sending GET is still reading the response;
+        # _wait_for_watch_read must not treat EOF on the Unix client socket as
+        # a disconnect and cut the watch stream.
         sock_path = self._start_unix_broker()
         path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
         with mock.patch.object(credential_proxy, "WATCHER_WATCH_POLL_INTERVAL_S", EVENT_GAP_S / 4):

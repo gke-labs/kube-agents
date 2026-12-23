@@ -234,8 +234,7 @@ func TestCredentialProxyFullOverrideReplacesEveryKey(t *testing.T) {
 // holds the two caps plus the declared headroom for the writable layer and
 // the container's logs, and stays inside the 10Gi GKE Autopilot admits per
 // pod, because Autopilot sets the ephemeral-storage limit equal to the request
-// and the operator declares no request, so the API server defaults the request
-// to this limit.
+// and the operator requests this limit.
 func TestCredentialProxyEphemeralStorageLimitCoversItsEmptyDirs(t *testing.T) {
 	limit := resource.MustParse(credentialProxyEphemeralStorageLimit)
 	needed := resource.MustParse(credentialProxyStateSizeLimit)
@@ -245,7 +244,7 @@ func TestCredentialProxyEphemeralStorageLimitCoversItsEmptyDirs(t *testing.T) {
 		t.Errorf("ephemeral-storage limit %s is under the state and /tmp sizeLimits plus the %s headroom (%s): the kubelet evicts the pod before the state volume can fill, or the writable layer and logs have no room", limit.String(), credentialProxyEphemeralStorageHeadroom, needed.String())
 	}
 	if autopilotCeiling := resource.MustParse("10Gi"); limit.Cmp(autopilotCeiling) > 0 {
-		t.Errorf("ephemeral-storage limit %s is above the %s Autopilot admits per pod, and the request defaults to the limit", limit.String(), autopilotCeiling.String())
+		t.Errorf("ephemeral-storage limit %s is above the %s Autopilot admits per pod, and the request equals the limit", limit.String(), autopilotCeiling.String())
 	}
 }
 

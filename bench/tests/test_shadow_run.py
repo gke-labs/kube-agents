@@ -61,6 +61,8 @@ from kube_agents_bench.shadow_run import (
 from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import AuditReportStoredVerifier
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 REPO = Path(__file__).resolve().parents[2]
 AUDIT_REPORT = REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts" / "audit_report.py"
 REPORT_QUERY = REPO / "agents" / "platform" / "skills" / "fleet-audit-reports" / "scripts" / "report_query.py"
@@ -345,6 +347,131 @@ def test_a_required_finding_fails_when_its_fragments_are_only_in_different_ids(r
     result = _shadow(required_findings=[{"id_contains": ["no-pdb.", "deployment-notification-relay"]}])
     assert result.status == "fail"
     assert "no finding in its document has an id containing every one of ⟦['no-pdb.', 'deployment-notification-relay']⟧" in result.reason
+
+
+# On a miss, the envelope's partial flag and coverage gaps follow the reason:
+# a collector that held a cluster back (the upgrade retrospective's settle
+# floor) or refused its child's record leaves a gap naming it, so a missing
+# finding says which it was without a cluster read. Finding text never does.
+HELD_GAP = "seeded-b: not audited \u2014 UPGRADE_MASTER seeded-b ended 2026-12-17T03:10:02Z, under 15 min ago; reviewed on the next after-upgrade wake or the next full run"
+REFUSED_GAP = "seeded-c: not audited \u2014 a record whose clock is not this run's is its cluster's gap"
+BODY_EXCERPT = "roleRef: cluster-admin (excerpt-body-marker)"
+BODY_TITLE = "title-body-marker"
+BODY_SUMMARY = "summary-body-marker"
+
+
+def _gapped_envelope(gaps: list[str] | None, partial: Any = True) -> dict[str, Any]:
+    finding = {"id": BINDING_ID, "title": BODY_TITLE, "evidence": {"excerpt": BODY_EXCERPT}}
+    extra: dict[str, Any] = {"partial": partial}
+    if gaps is not None:
+        extra["coverage_gaps"] = gaps
+    return _shadow_envelope(CANARY, document={"findings": [finding]}, shadow_summary=BODY_SUMMARY, **extra)
+
+
+def _note(reason: str) -> str:
+    return reason[reason.rindex(" (the report ") :]
+
+
+def test_a_phrase_miss_names_the_gaps_that_tell_a_held_cluster_from_a_refused_record(root):
+    _store(root, CANARY, _gapped_envelope([HELD_GAP, REFUSED_GAP]))
+    result = _shadow(required_finding_phrases=["poddisruptionbudget-pin"])
+    assert result.status == "fail"
+    note = _note(result.reason)
+    assert "partial=True" in note
+    assert HELD_GAP in note and REFUSED_GAP in note
+
+
+def test_a_required_finding_miss_names_the_gaps_too(root):
+    _store(root, CANARY, _gapped_envelope([HELD_GAP]))
+    result = _shadow(required_findings=[{"id_contains": ["no-pdb.", "deployment-notification-relay"]}])
+    assert result.status == "fail"
+    assert HELD_GAP in _note(result.reason)
+
+
+def test_the_miss_note_carries_no_finding_body(root):
+    """Gap lines and the flag only: no finding's title, excerpt or the run's summary."""
+    _store(root, CANARY, _gapped_envelope([HELD_GAP]))
+    result = _shadow(required_finding_phrases=["poddisruptionbudget-pin"])
+    assert result.status == "fail"
+    for body in (BODY_EXCERPT, "excerpt-body-marker", BODY_TITLE, BODY_SUMMARY):
+        assert body not in result.reason
+        assert body not in json.dumps(result.raw)
+
+
+def test_a_gap_line_break_does_not_split_the_reason(root):
+    _store(root, CANARY, _gapped_envelope(["seeded-d: not audited \u2014 line one\n  line two"]))
+    note = _note(_shadow(required_finding_phrases=["poddisruptionbudget-pin"]).reason)
+    assert "\n" not in note
+    assert "line one line two" in note
+
+
+def test_a_miss_with_no_gaps_says_so(root):
+    _store(root, CANARY, _gapped_envelope([], partial=False))
+    result = _shadow(required_finding_phrases=["poddisruptionbudget-pin"])
+    assert _note(result.reason) == " (the report lists no coverage gap; partial=False)"
+
+
+def test_the_gap_lines_are_cut_and_capped(root):
+    gaps = [f"seeded-{n}: not audited \u2014 " + "x" * 400 for n in range(shadow_run.MISS_GAP_LINES + 2)]
+    _store(root, CANARY, _gapped_envelope(gaps))
+    note = _note(_shadow(required_finding_phrases=["poddisruptionbudget-pin"]).reason)
+    assert note.count("seeded-") == shadow_run.MISS_GAP_LINES
+    assert note.endswith("; and 2 more)")
+    assert all(len(line) <= shadow_run.MISS_GAP_CHARS for line in note.split(" | ")[1:-1])
+
+
+def test_a_pass_carries_no_miss_note(root):
+    _store(root, CANARY, _gapped_envelope([HELD_GAP]))
+    result = _shadow()
+    assert result.status == "pass", result.reason
+    assert "(the report " not in result.reason
+
+
+def test_the_note_alone_reads_only_gap_lines_and_the_flag():
+    envelope = {"partial": True, "coverage_gaps": [HELD_GAP, 7, "  "], "document": {"findings": [{"id": "x", "title": BODY_TITLE}]}}
+    assert shadow_run.coverage_note(envelope) == f" (the report is partial=True; its coverage gaps: {HELD_GAP})"
+    assert shadow_run.coverage_note({}) == " (the report carries no coverage gaps; partial=None)"
+
+
+# A forbidden phrase's hit names the ids that hold it, ids only, so a recurrence
+# says which check slug and object the finding was keyed on: a model-written
+# document can key a declared posture so no declaration matches it.
+READER_ID = "default-sa-automount.seeded-a.seeded-token.deployment-token-reader"
+
+
+def _reader_envelope(extra_ids: list[str] = ()) -> dict[str, Any]:
+    findings_ = [
+        {"id": BINDING_ID, "title": "binding", "evidence": {"excerpt": ""}},
+        {"id": READER_ID, "title": BODY_TITLE, "evidence": {"excerpt": BODY_EXCERPT}},
+    ] + [{"id": fid, "title": BODY_TITLE, "evidence": {"excerpt": BODY_EXCERPT}} for fid in extra_ids]
+    return _shadow_envelope(CANARY, document={"findings": findings_}, shadow_summary=BODY_SUMMARY)
+
+
+def test_a_forbidden_phrase_hit_names_the_matching_ids(root):
+    _store(root, CANARY, _reader_envelope())
+    result = _shadow(forbidden_finding_phrases=["token-reader"])
+    assert result.status == "fail"
+    assert result.reason.endswith(f"has an id containing ⟦['token-reader']⟧ (the matching ids: {READER_ID})")
+    assert BINDING_ID not in result.reason
+
+
+def test_the_forbidden_hit_note_carries_no_finding_body(root):
+    """Ids only: no finding's title, excerpt or the run's summary."""
+    _store(root, CANARY, _reader_envelope())
+    result = _shadow(forbidden_finding_phrases=["token-reader"])
+    assert result.status == "fail"
+    for body in (BODY_EXCERPT, "excerpt-body-marker", BODY_TITLE, BODY_SUMMARY):
+        assert body not in result.reason
+        assert body not in json.dumps(result.raw)
+
+
+def test_the_forbidden_hit_ids_are_capped():
+    ids = [f"default-sa-automount.seeded-{n}.ns.deployment-token-reader" for n in range(verifiers.STORED_IDS_LISTED + 3)]
+    note = verifiers.forbidden_ids_note(["other.id", *ids], ["token-reader"])
+    assert note.count("token-reader") == verifiers.STORED_IDS_LISTED
+    assert note.endswith("; and 3 more)")
+    assert "other.id" not in note
+    assert verifiers.forbidden_ids_note(["other.id"], ["token-reader"]) == ""
 
 
 def test_a_forbidden_finding_fails_when_one_id_holds_every_fragment(root):
@@ -805,6 +932,24 @@ def test_this_trees_reader_keeps_the_coverage_gaps_for_the_gap_phrases(root, mon
     assert result.raw["stored"][0]["coverage_gaps"] == [WITHHELD_GAP]
 
 
+@pytest.mark.skipif(not _reader_has_the_opt_in(), reason="needs report_query.py with --include-shadow (dev-5's reader change)")
+def test_this_trees_reader_keeps_what_the_miss_note_reads(root, monkeypatch):
+    """The tests above read through FAKE_READER; this one runs the install's
+    `show`, so the note's gap lines and partial flag are known to survive the
+    real projection, and the finding bodies are known not to reach it."""
+    monkeypatch.setattr(shadow_run, "READER_PATH", str(REPORT_QUERY))
+    _store(root, CANARY, _gapped_envelope([HELD_GAP, REFUSED_GAP]))
+    # The 30-second floor, as for the evidence read above.
+    result = _shadow(0.0, required_finding_phrases=["poddisruptionbudget-pin"])
+    assert result.status == "fail", result.reason
+    note = _note(result.reason)
+    assert "partial=True" in note
+    assert HELD_GAP in note and REFUSED_GAP in note
+    for body in (BODY_EXCERPT, "excerpt-body-marker", BODY_TITLE, BODY_SUMMARY):
+        assert body not in result.reason
+        assert body not in json.dumps(result.raw)
+
+
 def test_the_reader_path_is_in_the_image_beside_its_helpers():
     """The reader imports report_status from fleet-audit/scripts beside its own skill, as the image lays them out."""
     image_skills = "/opt/platform-template/skills/"
@@ -884,7 +1029,7 @@ class _QueueServer:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def write(self, operation, *args):
         conn = sqlite3.connect(self.path, isolation_level=None)

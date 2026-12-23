@@ -160,7 +160,11 @@ written), and splits anything past 4000 characters across messages:
   status card that carries it still gets the short answer. This rule outranks the link,
   backtick and table rules below: name the cluster once, name only the pod or
   node that is not healthy, and count the rest. A pod a finished Job left in
-  `Succeeded` is healthy, unless the card asks about that pod or Job. Count
+  `Succeeded` is healthy, unless the card asks about that pod or Job. A card
+  that asks which pods are not Running or not healthy does not ask about the
+  pods a finished Job left in `Succeeded`: past two, count them and say where,
+  and name one only when the card asks about that pod or its Job or asks you to
+  list them. Count
   what is healthy rather than list it: past two healthy things of one kind,
   give the count and where they are ("6 finished Job pods in
   kubeagents-system"). That count never covers what is unhealthy or what the

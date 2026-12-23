@@ -566,13 +566,14 @@ type Gateway struct {
 	// warnNoListing warned about, so it warns once per document.
 	noListingMu     sync.Mutex
 	noListingWarned string
-	// projectQueryFn, managedReposFn and projectReposFn stand in for the
-	// curator round trip and the two repository lists in tests
-	// (project_recall.go); nil uses the bus, /etc/gitops/managed_repos and
-	// /etc/gitops/project_repos.
+	// projectQueryFn, managedReposFn, projectReposFn and repoShadowsFn stand
+	// in for the curator round trip, the two repository lists and their
+	// entries' shadows in tests (project_recall.go); nil uses the bus,
+	// /etc/gitops/managed_repos and /etc/gitops/project_repos.
 	projectQueryFn func(context.Context, memory.ProjectQueryRequest) (memory.MemoryQueryResponse, error)
 	managedReposFn func() ([]string, error)
 	projectReposFn func() ([]string, error)
+	repoShadowsFn  func() ([]memory.RepoShadow, error)
 	// projectRecallPausedUntil is when the project recall may run again
 	// (UnixNano), after a round trip that timed out or found no curator.
 	projectRecallPausedUntil atomic.Int64
@@ -847,6 +848,10 @@ type Gateway struct {
 	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
 	// zero there is no early pass, only the interval's. Tests set it.
 	reportPruneFirst time.Duration
+	// sessionTools are the gateway-executed session tool providers projected
+	// into session turns and authorized on tools.session.ask.<pod>
+	// (session_tools.go). Registered before RunWith.
+	sessionTools []sessionToolProvider
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -1000,7 +1005,19 @@ func New(o Options) (*Gateway, error) {
 	}
 	consoleIdentity := consoleIdentityOrNone(o.Config, log)
 	targetAllowed := buildTargetAllowed(o.Config, ps)
-	tierMembers := buildTierMembers(o.Config.TierMembership, ps)
+	// Console members are keyed under the check's own issuer, the only one
+	// a token is verified from; with no usable check there is none, and
+	// buildTierMembers leaves them out.
+	consoleIssuer := ""
+	if consoleIdentity != nil {
+		consoleIssuer = consoleIdentity.Issuer()
+	}
+	tierMembers := buildTierMembers(o.Config.TierMembership, ps, consoleIssuer)
+	if consoleIssuer == "" {
+		if n := countConsoleMembers(o.Config.TierMembership); n > 0 {
+			log.Warn("console tier members left out: no console login check, so no console turn is verified as anyone", "entries", n)
+		}
+	}
 	if len(tierMembers) > 0 {
 		log.Info("tier membership loaded", "entries", len(tierMembers))
 	}
@@ -1462,6 +1479,9 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	// Session pods' asks for gateway-executed session tools (session_tools.go);
+	// inert when no provider is registered.
+	g.startSessionToolAsks(ctx)
 	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
 	if g.cfg.ConsoleRead {
 		g.startConsoleReads(ctx)
@@ -5006,6 +5026,17 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// attaches nothing.
 	if ts.Route != nil {
 		extra = append(extra, g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())...)
+	}
+	// A script child delegated below a schedule's run carries the run's root
+	// row's install settings (#10787): taken from the row the record names,
+	// never from the parent, whose delegate request can carry no part.
+	if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {
+		extra = append(extra, g.scheduleSettingsParts(rec, taskID, correlationID)...)
+	}
+	if part, ok, err := g.sessionToolsPartForTurn(rec, ts, taskID, addressee, correlationID, ownSession, capRef, credentialed, sessionCredential, credentialDue); err != nil {
+		g.log.Warn("session tools not attached; the turn runs without them", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
+	} else if ok {
+		extra = append(extra, part)
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {

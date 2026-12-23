@@ -48,7 +48,9 @@ const (
 	// token would resolve to; mounted into agent-api-auth alone, it makes
 	// that container a principal apart from its neighbours. Reserved like A2ABusTokenAudience
 	// (BusCredentialRoutes below) so no CR volume projects it into another
-	// container. Nothing projects or maps it yet.
+	// container. The operator projects and maps it only with
+	// spec.harness.tuning.triage.watcherSubmit on, for the triage-watchers
+	// principal.
 	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth" // #nosec G101 -- Token audience name, not a credential
 
 	// WatcherTokenAudience is the audience the gateway's watchers present to
@@ -1439,6 +1441,37 @@ type TuningSpec struct {
 	// the verdict.
 	// +optional
 	RunClaims *bool `json:"runClaims,omitempty"`
+
+	// Triage holds the switches for how event triage is started.
+	// +optional
+	Triage *TriageTuning `json:"triage,omitempty"`
+}
+
+// TriageTuning carries the event-triage switches on the PlatformAgent.
+type TriageTuning struct {
+	// WatcherSubmit provisions what the k8s-event-watcher and the
+	// drift-detector, in the gateway pod's agent-api-auth container, need to
+	// submit their triage runs to the A2A gateway's trigger ingress under a bus
+	// principal of their own, triage-watchers. The watchers in this release do
+	// not submit yet, so turning it on changes no triage behaviour. Off when
+	// unset or false, which renders the install as before.
+	//
+	// On, the operator projects a ServiceAccount token for the bus audience
+	// a2a-bus-agent-api-auth into agent-api-auth and no other container, maps
+	// it in the auth callout to triage-watchers (publish on the two watchers'
+	// trigger submit subjects, subscribe on their reply subjects, nothing
+	// else), has the callout accept that audience, admits the event kinds
+	// event-watcher/k8s-event and drift-detector/gitops-drift and thread
+	// delivery from both sources on the gateway, and sets TRIAGE_SUBMIT on
+	// agent-api-auth. A change rolls the gateway pod, the A2A gateway, the
+	// auth callout and the A2A bus (its nats.conf gains or loses the
+	// watchers' stream crossings).
+	//
+	// The auth callout must be at the release that keys its identity map on
+	// audience before this is turned on: an older one refuses the map. Turn
+	// it off before rolling the operator back past that release.
+	// +optional
+	WatcherSubmit *bool `json:"watcherSubmit,omitempty"`
 }
 
 // ProfileTuning carries the AgentProfile knobs on the PlatformAgent.
@@ -1924,13 +1957,22 @@ type DeploymentSpec struct {
 	// Autopilot) with 2 CPU and 4Gi limits, and the sidecar's memory limit to
 	// 4Gi. "fleet" raises the broker to 4 CPU and 8Gi requests with 8 CPU and
 	// 8Gi limits and the 8Gi ephemeral-storage limit, the sidecar's memory
-	// limit to 8Gi and the shell's to 4Gi. "auto" promotes the tier from the
-	// cluster count the operator polls into status.usage (the larger of
-	// clustersRegistered and clustersMonitored: medium at 10 clusters, fleet
-	// at 25) and proactively from sustained utilization (>= 75% of the current
+	// limit to 8Gi and the shell's to 4Gi. On GKE Autopilot, "medium" and
+	// "fleet" also raise the sidecar's and the shell's requests, to 500m CPU
+	// and 2Gi on medium and 1 CPU and 4Gi on fleet. "auto" promotes the tier
+	// from the fleet's shape as the operator polls it into status.usage, the
+	// highest tier any of these readings earns: the cluster count (the larger
+	// of clustersRegistered and clustersMonitored: medium at 10, fleet at 25),
+	// fleetNodes (1000, 15000), fleetNodePools (100, 500), fleetControllers
+	// (500, 3000), fleetPods (5000, 30000), fleetMaxClusterPods (2500, 7500)
+	// and remediationsOpen (25, 100). A reading other than the cluster count
+	// keeps a tier the install already runs at until it falls below 80% of
+	// that tier's threshold, so a reading that hovers at a threshold does not
+	// move the tier each way. It also promotes
+	// proactively from sustained utilization (>= 75% of the current
 	// tier's capacity for 5m across PodMetrics CPU/memory or credential-proxy
 	// slot/budget/cgroup metrics). Under "auto" the tier can also step down one
-	// tier at a time (never below the cluster-count floor) when all scaled
+	// tier at a time (never below the fleet-shape floor) when all scaled
 	// dimensions stay <= 55% of the lower tier's capacity for 25m after a 30m
 	// transition cooldown. It continues from the tier
 	// status.effectiveSizingTier holds, which is small on a CR that never named
@@ -1952,7 +1994,7 @@ type DeploymentSpec struct {
 	// credential-proxy in-cluster with active-standby maxSurge 1 / maxUnavailable 0
 	// handoff (after one Recreate hop on upgrade from a pre-standby pod) and
 	// restarts the gateway (every tier change) and the shell pod (on fleet
-	// transitions only), while fixed-2Gi credential-proxy-exec pods keep their
+	// transitions only; on GKE Autopilot on every tier change), while fixed-2Gi credential-proxy-exec pods keep their
 	// 8-slot cap unchanged.
 	// +kubebuilder:validation:Enum=small;medium;fleet;auto
 	// +optional
@@ -2579,7 +2621,7 @@ type IntegrationSpec struct {
 	// context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
 	// ConfigMap until an administrator removes it there too.
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=2000
 	// +kubebuilder:validation:XValidation:rule="self.filter(r, r.role == 'gitops').size() <= 1",message="at most one repository may have role gitops"
 	// +optional
 	Repositories []RepositorySpec `json:"repositories,omitempty"`
@@ -3416,9 +3458,11 @@ type AgentStatus struct {
 	// credential proxy, the agent-api-auth sidecar and the shell container at:
 	// "small", "medium" or "fleet". Under spec.deployment.sizingProfile "auto"
 	// it holds the current live tier: promoted proactively by sustained
-	// utilization (>= 75% for 5m) or cluster count (10 / 25), stepped down one
-	// tier when all dimensions stay <= 55% of the lower tier for 25m (never
-	// below the cluster-count floor, subject to a 30m cooldown), and rolled
+	// utilization (>= 75% for 5m) or by the fleet-shape floor (the cluster
+	// count and the other status.usage readings spec.deployment.sizingProfile
+	// lists), stepped down one tier when all dimensions stay <= 55% of the
+	// lower tier for 25m (never below that floor, subject to a 30m cooldown),
+	// and rolled
 	// back when admission or node capacity cannot schedule the replacement pod
 	// (the SizingCappedByQuota condition beside it says why). Under an explicit
 	// profile it repeats that profile. Absent before the first pass that
@@ -3461,6 +3505,15 @@ type AgentStatus struct {
 	// migration has run.
 	// +optional
 	BusMigration *BusMigrationStatus `json:"busMigration,omitempty"`
+
+	// Onboarding is the onboarding built-in's first-boot run (#5623): set once
+	// the operator sets the onboarding-canary schedule's first-boot run-now,
+	// and kept after it ends, so a schedule deleted and created again on this
+	// PlatformAgent doesn't onboard it a second time. It follows that run
+	// only; a run-now someone sets by hand isn't onboarding. Unset on an
+	// install that hasn't onboarded through the operator.
+	// +optional
+	Onboarding *PlatformAgentOnboardingStatus `json:"onboarding,omitempty"`
 
 	// Note, deliberately not a doc comment — the blank line below keeps it out of the
 	// CRD description that `kubectl explain` prints. As on the three status structs
@@ -3599,14 +3652,18 @@ type SizingStatus struct {
 	// +optional
 	ActiveTier string `json:"activeTier,omitempty"`
 
-	// DesiredTier is the tier currently justified by cluster count and
-	// sustained utilization before any ResourceQuota, LimitRange, or surge
+	// DesiredTier is the tier currently justified by the fleet-shape floor
+	// and sustained utilization before any ResourceQuota, LimitRange, or surge
 	// capacity cap.
 	// +optional
 	DesiredTier string `json:"desiredTier,omitempty"`
 
 	// Trigger identifies what drove the current ActiveTier or DesiredTier
 	// decision: "manual", "cluster-count", "utilization", or "both".
+	// "cluster-count" is the fleet-shape floor: the cluster count or any other
+	// reading the floor takes, including one that holds the running tier from
+	// inside the 80% retain band. The value predates the other readings and is
+	// kept so that existing readers of the field do not break.
 	// +optional
 	Trigger string `json:"trigger,omitempty"`
 
@@ -3620,7 +3677,7 @@ type SizingStatus struct {
 	// ScaleDownSustainedSince records when all dimensions that shrink in the
 	// lower tier first remained at or below the step-down threshold (<= 55%
 	// of the lower tier's capacity). Cleared when utilization rises above the
-	// threshold, at the cluster-count floor, or after demotion.
+	// threshold, at the fleet-shape floor, or after demotion.
 	// +optional
 	ScaleDownSustainedSince *metav1.Time `json:"scaleDownSustainedSince,omitempty"`
 
@@ -3656,6 +3713,37 @@ type BusMigrationRetry struct {
 	// Cause is why the retried attempt failed.
 	// +optional
 	Cause string `json:"cause,omitempty"`
+}
+
+// PlatformAgentOnboardingStatus is the onboarding built-in's first-boot run.
+type PlatformAgentOnboardingStatus struct {
+	// Phase is where the run is: Requested (the run-now is set and the
+	// schedule hasn't started it), Running, Succeeded or Failed. A run that
+	// was cancelled or lost reads Failed, with Reason saying which, and so
+	// does a run-now the schedule dropped without starting a task (Reason
+	// NotStarted), which nothing tries again, and one a person's run-now
+	// replaced before this record saw its task (Reason Superseded).
+	// +kubebuilder:validation:Enum=Requested;Running;Succeeded;Failed
+	Phase string `json:"phase"`
+
+	// RequestedAt is when the operator first recorded the first-boot run-now:
+	// the pass that set it, or a later pass when the field couldn't be
+	// written then (an older CRD that pruned it).
+	RequestedAt metav1.Time `json:"requestedAt"`
+
+	// TaskID is the run's task, once the schedule has started it.
+	// +optional
+	TaskID string `json:"taskID,omitempty"`
+
+	// CompletedAt is when the run ended.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
+	// Reason is how the run ended when it didn't succeed: the schedule's
+	// lastOutcome (Cancelled, Lost) or lastReason, NotStarted or Superseded.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{0,64}$`
+	// +optional
+	Reason string `json:"reason,omitempty"`
 }
 
 // BusMigrationStatus is one migration of the A2A bus between one NATS server
@@ -4286,6 +4374,42 @@ type AgentUsageStatus struct {
 	// in a row clear both because the operator has no current reading.
 	// +optional
 	ClustersMonitored *int64 `json:"clustersMonitored,omitempty"`
+
+	// FleetNodes is the total node count across watched clusters from the event
+	// watcher's latest fleet-shape probe (k8s_event_watcher_fleet_nodes).
+	// Absent until the first probe counts at least one cluster and while the
+	// watcher is off. One poll without a counted probe leaves the field where
+	// it was; two in a row clear it, as does a watcher that reports no
+	// registered cluster.
+	// +optional
+	FleetNodes *int64 `json:"fleetNodes,omitempty"`
+
+	// FleetNodePools is the total node pool count across watched clusters from the
+	// event watcher's latest fleet-shape probe (k8s_event_watcher_fleet_node_pools).
+	// Absent and cleared on FleetNodes' terms, and absent while the watcher
+	// that runs does not export that series.
+	// +optional
+	FleetNodePools *int64 `json:"fleetNodePools,omitempty"`
+
+	// FleetControllers is the total count of Deployments, StatefulSets, DaemonSets
+	// and CronJobs across watched clusters from the event watcher's latest
+	// fleet-shape probe (k8s_event_watcher_fleet_controllers). Absent and
+	// cleared on FleetNodes' terms.
+	// +optional
+	FleetControllers *int64 `json:"fleetControllers,omitempty"`
+
+	// FleetPods is the total pod count across watched clusters from the event
+	// watcher's latest fleet-shape probe (k8s_event_watcher_fleet_pods). Absent
+	// and cleared on FleetNodes' terms.
+	// +optional
+	FleetPods *int64 `json:"fleetPods,omitempty"`
+
+	// FleetMaxClusterPods is the pod count of the largest single watched cluster
+	// from the event watcher's latest fleet-shape probe
+	// (k8s_event_watcher_fleet_max_cluster_pods). Absent and cleared on
+	// FleetNodes' terms.
+	// +optional
+	FleetMaxClusterPods *int64 `json:"fleetMaxClusterPods,omitempty"`
 
 	// ActiveInterfaces lists the communication channels the spec enables, sorted:
 	// "dashboard" unless spec.harness.hermes.dashboardEnabled is false, and
