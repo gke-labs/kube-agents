@@ -9567,7 +9567,7 @@ Mutation(
     Mutation(
         "A3-console-run-names-the-tier",
         "a2a/lib/console_read.go",
-        ("\tExpired bool          `json:\"expired,omitempty\"`\n}", "\tExpired bool          `json:\"expired,omitempty\"`\n\tTier    string        `json:\"tier,omitempty\"`\n}"),
+        ("\tRestarted bool `json:\"restarted,omitempty\"`\n}", "\tRestarted bool `json:\"restarted,omitempty\"`\n\tTier string `json:\"tier,omitempty\"`\n}"),
         "test_A3_a_run_answer_never_names_a_creator_or_a_tier",
         "say what tier a run ran at, since it helps the reader -- the run's "
         "tier then leaves the gateway",
