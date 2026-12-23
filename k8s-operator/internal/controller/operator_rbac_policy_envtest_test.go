@@ -171,11 +171,17 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 		}
 	}
 	profileNS := profileNamespaceName(agent)
+	// The same agent with the schedule writer on, so its gateway Role
+	// carries create, update and delete on AgentSchedules.
+	writer := scheduleWriterOnAgent(t, agent)
 	rendered := []client.Object{
 		buildA2ACalloutClusterRoleBinding(agent),
 		buildA2ACalloutRole(agent, 1),
 		buildA2ACalloutRoleBinding(agent),
 		buildA2AGatewayRole(agent),
+		// The same Role with the schedule writer's rules, as it renders
+		// with run claims on while the creator policy's uid is known.
+		withA2AGatewayScheduleCreate(writer, buildA2AGatewayRole(writer), "creator-policy-uid"),
 		buildA2AGatewayRoleBinding(agent),
 		buildA2ADispatcherConfigRole(agent),
 		buildA2ADispatcherConfigRoleBinding(agent),
