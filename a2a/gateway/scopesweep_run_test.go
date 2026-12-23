@@ -125,9 +125,30 @@ func TestAPromptRunGetsNoSweepAndOneRound(t *testing.T) {
 	}
 }
 
+// markScriptRun records the profile parent origin as a script run held to
+// rounds rounds (TriggerScript, ScriptRounds), as scriptSweepParts does for a
+// trigger's run.
+func markScriptRun(t *testing.T, r *rig, conv, taskID string, rounds int) {
+	t.Helper()
+	ctx := context.Background()
+	rec, err := r.g.reg.Get(ctx, conv)
+	if err != nil || rec == nil {
+		t.Fatalf("record: %v", err)
+	}
+	for i := range rec.Tasks {
+		if rec.Tasks[i].ID == taskID {
+			rec.Tasks[i].TriggerScript, rec.Tasks[i].ScriptRounds = "leeway-watch", rounds
+		}
+	}
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The delegation's own checks hold a script run to its recorded rounds, not
 // DelegationRoundsMax: with the setting at one, a parent recorded as a script
-// run with two rounds takes its second round.
+// run with two rounds takes its second round, and its third request is
+// refused under delegation.rounds, tagged round 3, with nothing minted.
 func TestTheRoundsChecksHoldAScriptRunToItsRecordedRounds(t *testing.T) {
 	t.Parallel()
 	r := startProfileRig(t)
@@ -137,18 +158,7 @@ func TestTheRoundsChecksHoldAScriptRunToItsRecordedRounds(t *testing.T) {
 	if r.g.cfg.DelegationRoundsMax != 1 {
 		t.Fatalf("DelegationRoundsMax = %d, want 1", r.g.cfg.DelegationRoundsMax)
 	}
-	rec, err := r.g.reg.Get(ctx, conv)
-	if err != nil || rec == nil {
-		t.Fatalf("record: %v", err)
-	}
-	for i := range rec.Tasks {
-		if rec.Tasks[i].ID == origin.TaskID {
-			rec.Tasks[i].TriggerScript, rec.Tasks[i].ScriptRounds = "leeway-watch", 2
-		}
-	}
-	if err := r.g.reg.Put(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
+	markScriptRun(t, r, conv, origin.TaskID, 2)
 	completeChild(t, r, first[0], "a is fine")
 	completeChild(t, r, first[1], "b is fine")
 	waitFor(t, "round one's two ends", func() bool { return len(childResultsOn(t, r, "chat", origin.TaskID)) == 2 })
@@ -156,4 +166,65 @@ func TestTheRoundsChecksHoldAScriptRunToItsRecordedRounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "round two's children submitted", func() bool { return len(clusterSubmissions(t, r)) == 4 })
+	for _, k := range clusterSubmissions(t, r)[2:] {
+		completeChild(t, r, k, "done")
+	}
+	waitFor(t, "round two's two ends", func() bool { return len(childResultsOn(t, r, "chat", origin.TaskID)) == 4 })
+	if err := parent.PublishArtifact(ctx, twoClusterBatch(t, "e", "f")); err != nil {
+		t.Fatal(err)
+	}
+	var got []lib.DelegationRefusal
+	waitFor(t, "round three refused to the parent", func() bool {
+		got = refusalsOn(t, r, "chat", origin.TaskID)
+		return len(got) > 0
+	})
+	if len(got) != 1 || got[0].Round != 3 || got[0].Busy || got[0].Text != roundsRefusal(2, false) {
+		t.Fatalf("refusals = %+v, want one round-3 refusal %q", got, roundsRefusal(2, false))
+	}
+	if n := len(clusterSubmissions(t, r)); n != 4 {
+		t.Fatalf("%d child submissions after round three, want the two rounds' 4", n)
+	}
+}
+
+// A script run whose first request ended with no child (DelegationEnd, here
+// a target outside the scope) has rounds left under its recorded
+// ScriptRounds, though DelegationRoundsMax is one: its next request mints
+// round two.
+func TestAScriptRunsRefusedFirstRoundLeavesItsSecond(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	if r.g.cfg.DelegationRoundsMax != 1 {
+		t.Fatalf("DelegationRoundsMax = %d, want 1", r.g.cfg.DelegationRoundsMax)
+	}
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
+	ctx := context.Background()
+	conv := "console:tab-script-refused-first"
+	turn := profileTurn(conv, "chat", nil)
+	turn.Backend, turn.AuthorID = consoleBackend, consoleAuthor
+	r.adapter.inbox <- turn
+	origin := submissionOn(t, r, "chat")
+	parent := r.execFor(t, origin, "chat")
+	if err := parent.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	markScriptRun(t, r, conv, origin.TaskID, 2)
+	outside := delegateBatchArtifact(t,
+		lib.DelegateTask{Addressee: "cluster", Text: "look at x", Parameters: targetParams("p2", "us-east1", "x")},
+		lib.DelegateTask{Addressee: "cluster", Text: "look at y", Parameters: targetParams("p2", "us-east1", "y")})
+	if err := parent.PublishArtifact(ctx, outside); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "round one refused", func() bool { return len(refusalsOn(t, r, "chat", origin.TaskID)) == 1 })
+	rec, _ := r.g.reg.Get(ctx, conv)
+	if p, _ := rec.TaskRefFor(origin.TaskID); p.DelegationEnd == "" || len(p.Children) != 0 || roundsUsed(p) != 1 {
+		t.Fatalf("parent after round one = end %q children %v rounds used %d, want an end, no child, one round", p.DelegationEnd, p.Children, roundsUsed(p))
+	}
+	if err := parent.PublishArtifact(ctx, twoClusterBatch(t, "c", "d")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "round two minted", func() bool { return len(clusterSubmissions(t, r)) == 2 })
+	rec, _ = r.g.reg.Get(ctx, conv)
+	if p, _ := rec.TaskRefFor(origin.TaskID); p.DelegationRound != 2 || p.DelegationEnd != "" || len(p.Children) != 2 {
+		t.Fatalf("parent after round two = round %d end %q children %v", p.DelegationRound, p.DelegationEnd, p.Children)
+	}
 }
