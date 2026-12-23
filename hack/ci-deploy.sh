@@ -2417,10 +2417,10 @@ A2A_OPERATOR_ENV_ARGS=(
 # (A2A_AGENT_SCHEDULES; the chart turns it on, and this sets it outright) and
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
-# canaries' built-in schedules (compliance-audit-canary and
-# ai-security-audit-canary daily, and fleet-consistency-drift-canary and
-# upgrade-retrospective-canary weekly, all rendered with the fleet-audit
-# profile) are suspended: their crons would otherwise fire real runs in the
+# canaries' built-in schedules (compliance-audit-canary,
+# obtainability-audit-canary and ai-security-audit-canary daily, and
+# fleet-consistency-drift-canary and upgrade-retrospective-canary weekly,
+# all rendered with the fleet-audit profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. This is a CI opt-in for this install, not a
 # change to the chart's defaults.
@@ -2452,8 +2452,10 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[2].suspend=true"
       --set-string "platformAgent.schedules.overrides[3].name=upgrade-retrospective-canary"
       --set "platformAgent.schedules.overrides[3].suspend=true"
+      --set-string "platformAgent.schedules.overrides[4].name=obtainability-audit-canary"
+      --set "platformAgent.schedules.overrides[4].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, drift, ai-security-audit and upgrade-retrospective canaries' crons (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit and upgrade-retrospective canaries' crons (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -3892,14 +3894,34 @@ kubectl logs -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" --all-conta
 echo "✓ A2A stack gates finished in $((SECONDS - STEP_START))s"
 
 # ─── 7. Agent API Connectivity Verification ──────────────────────────────────
+# One real agent turn through the A2A gateway's inject door (#10236): the
+# agent API door it used to go through is retired with #9209. The inject gate
+# above has already required the door's Service and token Secret.
 STEP_START=$SECONDS
-echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Verifying Platform Agent API Connectivity ==="
-API_KEY="$(kubectl get secret platform-agent-secrets -n "${NAMESPACE}" -o jsonpath='{.data.API_SERVER_KEY}' | base64 --decode)"
+echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Verifying Platform Agent Connectivity (inject door) ==="
+INJECT_TOKEN="$(kubectl get secret "${A2A_INJECT_NAME}" -n "${NAMESPACE}" -o jsonpath="{.data.${A2A_INJECT_TOKEN_KEY}}" | base64 --decode)"
+if [ -z "${INJECT_TOKEN}" ]; then
+  echo "ERROR: secret/${A2A_INJECT_NAME} has no ${A2A_INJECT_TOKEN_KEY}; the connectivity check can't reach the inject door" >&2
+  exit 1
+fi
+readonly CONNECTIVITY_INJECT_PORT=8099
+readonly CONNECTIVITY_LOCAL_PORT=28099
+readonly CONNECTIVITY_PF_LOG=/tmp/pf-inject.log
+readonly CONNECTIVITY_POLL_SECONDS=5
+# How long an attempt waits for its tunnel to come up.
+readonly CONNECTIVITY_PF_READY_SECONDS="${CONNECTIVITY_PF_READY_SECONDS:-30}"
+# Whether something accepts a TCP connection on 127.0.0.1:$1, through bash's
+# own /dev/tcp (as the web console gate does). Nothing in the job installs
+# `nc`, and a probe that needs it never passes: every attempt of #10263's
+# smoke run timed out with the port-forward printing "Forwarding from".
+tcp_port_open() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
 
 # On cold autoscaling pools the API-server tunnel behind `kubectl port-forward`
 # drops mid-request ("error: lost connection to pod" with the gateway pod
 # healthy throughout), and a dead port-forward never comes back on its own —
-# so every attempt gets a fresh tunnel, and only the response decides health.
+# so every attempt gets a fresh tunnel, and only the turn's end decides health.
 PF_PID=""
 cleanup_pf_and_dump() {
   local exit_code=$?
@@ -3930,10 +3952,20 @@ readonly AGENT_API_CALLS_PER_TURN=4          # Hermes' default api_max_retries (
 readonly AGENT_RATE_LIMIT_FLOOR_MAX_SECONDS=60 # FLOOR_MAX_SECONDS in deploy/docker/patches/rate_limit_backoff_floor.py
 readonly PING_MODEL_LATENCY_ALLOWANCE_SECONDS=60
 readonly CONNECTIVITY_PING_MAX_TIME_SECONDS=$((AGENT_API_CALLS_PER_TURN * (EVAL_LITELLM_NUM_RETRIES + 1) * EVAL_LITELLM_RETRY_AFTER_SECONDS + (AGENT_API_CALLS_PER_TURN - 1) * AGENT_RATE_LIMIT_FLOOR_MAX_SECONDS + PING_MODEL_LATENCY_ALLOWANCE_SECONDS))
+# The connectivity ping is the deploy's own turn, not a person's. It goes
+# through the inject door, which the gateway deliberately leaves out of the
+# chat-message count, and the bridge marks the turn it relays as a relay, so it
+# stays out of chatMessagesInboundTotal and does not move lastHumanActiveTime
+# (deploy/docker/patches/apply_api_inbound_count.py).
 CONNECTIVITY_OK="false"
 CONNECTIVITY_GATEWAY_UIDS="$(gateway_pod_uids)"
 CONNECTIVITY_REPLACEMENT_SEEN="false"
-: >/tmp/pf-8642.log
+CONNECTIVITY_RUN="ci-connectivity-$(date +%s)"
+# Every tunnel's turn gets its own conversation, the waited-out replacement's
+# included: a retry on the same key would be answered from the earlier
+# submission (the door's dedupe) and start no turn.
+CONNECTIVITY_TUNNEL=0
+: >"${CONNECTIVITY_PF_LOG}"
 for ((attempt = 1; attempt <= CONNECTIVITY_ATTEMPTS; attempt++)); do
   # Kill any previous tunnel and start a fresh one; the log is appended so a
   # failure dump shows every attempt, not just the last.
@@ -3941,28 +3973,47 @@ for ((attempt = 1; attempt <= CONNECTIVITY_ATTEMPTS; attempt++)); do
     kill "${PF_PID}" 2>/dev/null || true
     wait "${PF_PID}" 2>/dev/null || true
   fi
-  echo "--- port-forward attempt ${attempt}/${CONNECTIVITY_ATTEMPTS} ---" >>/tmp/pf-8642.log
-  kubectl port-forward svc/platform-agent -n "${NAMESPACE}" 8642:8642 >>/tmp/pf-8642.log 2>&1 &
+  CONNECTIVITY_TUNNEL=$((CONNECTIVITY_TUNNEL + 1))
+  echo "--- port-forward attempt ${attempt}/${CONNECTIVITY_ATTEMPTS} ---" >>"${CONNECTIVITY_PF_LOG}"
+  PF_LOG_FROM=$(wc -l <"${CONNECTIVITY_PF_LOG}")
+  env NAMESPACE="${NAMESPACE}" CR_NAME="${PLATFORM_AGENT_CR_NAME}" "${SCRIPT_DIR}/gateway-port-forward.sh" "${CONNECTIVITY_INJECT_PORT}" "${CONNECTIVITY_LOCAL_PORT}" >>"${CONNECTIVITY_PF_LOG}" 2>&1 &
   PF_PID=$!
 
-  echo "Waiting for platform-agent port-forward on port 8642 (attempt ${attempt}/${CONNECTIVITY_ATTEMPTS})..."
-  for _ in {1..30}; do
-    if nc -z localhost 8642 2>/dev/null; then
+  echo "Waiting for the inject door's port-forward on port ${CONNECTIVITY_LOCAL_PORT} (attempt ${attempt}/${CONNECTIVITY_ATTEMPTS})..."
+  PF_UP="false"
+  for ((pf_wait = 0; pf_wait < CONNECTIVITY_PF_READY_SECONDS; pf_wait++)); do
+    # Up means this attempt's helper is alive and its port-forward is
+    # forwarding on 127.0.0.1 itself: a port that answers for another
+    # listener (or "localhost" resolving to another address) would get the
+    # token, so the address is explicit everywhere.
+    if kill -0 "${PF_PID}" 2>/dev/null \
+      && grep -qF "Forwarding from 127.0.0.1:${CONNECTIVITY_LOCAL_PORT} " <<<"$(tail -n +"$((PF_LOG_FROM + 1))" "${CONNECTIVITY_PF_LOG}")" \
+      && tcp_port_open "${CONNECTIVITY_LOCAL_PORT}"; then
+      PF_UP="true"
       break
     fi
+    kill -0 "${PF_PID}" 2>/dev/null || break
     sleep 1
   done
 
-  HEALTH_RESP="$(curl -s --max-time "${CONNECTIVITY_PING_MAX_TIME_SECONDS}" -X POST http://localhost:8642/v1/responses \
-    -H "Authorization: Bearer ${API_KEY}" \
-    -H "Content-Type: application/json" \
-    -d '{"model": "model-default", "input": "ping"}' || true)"
+  # One turn (hack/ci-connectivity-ping.py): "ping" on a fresh conversation
+  # per attempt, read until the task's terminal. It passes on a completed
+  # terminal with a reply posted; its stderr is the attempt's failure reason.
+  # The token goes by environment, never on a command line.
+  HEALTH_RESP=""
+  if [ "${PF_UP}" = "true" ]; then
+    HEALTH_RESP="$(INJECT_TOKEN="${INJECT_TOKEN}" python3 "${SCRIPT_DIR}/ci-connectivity-ping.py" \
+      --base "http://127.0.0.1:${CONNECTIVITY_LOCAL_PORT}" --conversation "${CONNECTIVITY_RUN}-${CONNECTIVITY_TUNNEL}" \
+      --deadline "${CONNECTIVITY_PING_MAX_TIME_SECONDS}" --poll "${CONNECTIVITY_POLL_SECONDS}" 2>&1 || true)"
+  fi
 
-  if [[ "$HEALTH_RESP" == *"output"* || "$HEALTH_RESP" == *"assistant"* || "$HEALTH_RESP" == *"pong"* ]]; then
+  if [[ "$HEALTH_RESP" == output:* ]]; then
     CONNECTIVITY_OK="true"
     break
   fi
-  if [ -z "${HEALTH_RESP}" ]; then
+  if [ "${PF_UP}" != "true" ]; then
+    FAIL_REASON="the inject door's port-forward did not come up"
+  elif [ -z "${HEALTH_RESP}" ]; then
     FAIL_REASON="empty response after port-forward drop"
   else
     FAIL_REASON="unexpected response: ${HEALTH_RESP}"
@@ -3984,12 +4035,12 @@ kill "${PF_PID:-}" 2>/dev/null || true
 trap deploy_exit EXIT
 
 if [ "${CONNECTIVITY_OK}" = "true" ]; then
-  echo "✓ Agent API Server responded successfully in $((SECONDS - STEP_START))s!"
+  echo "✓ The agent answered a turn through the inject door in $((SECONDS - STEP_START))s!"
 else
-  echo "ERROR: Platform Agent API server connectivity check failed after ${CONNECTIVITY_ATTEMPTS} attempts!"
+  echo "ERROR: Platform Agent connectivity check (one turn through the inject door) failed after ${CONNECTIVITY_ATTEMPTS} attempts!"
   echo "Response received: ${HEALTH_RESP}"
   echo "=== Debug: Port Forward Log (tail) ==="
-  tail -n 40 /tmp/pf-8642.log 2>/dev/null || true
+  tail -n 40 "${CONNECTIVITY_PF_LOG}" 2>/dev/null || true
   echo "=== Debug: Kubernetes Workloads in Namespace ${NAMESPACE} ==="
   kubectl get pods,svc -n "${NAMESPACE}" || true
   exit 1

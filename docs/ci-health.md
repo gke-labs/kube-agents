@@ -551,9 +551,14 @@ Three Prow jobs keep the pool in shape from outside any run, and until this
 rule existed they reported nowhere but TestGrid: `ci-kube-agents-pull-sweep`
 (the GitOps stale-pull-request sweep, hourly) and the seeded-fleet
 reconcile, as a postsubmit on every merge that changes the stack and as a
-daily pass over every project. Six more, `ci-kube-agents-validated-capabilities-1` to `-6`, are
+daily pass over every project. Twelve more, `ci-kube-agents-validated-capabilities-1` to `-12`, are
 not pool jobs but the validated-capabilities lane's weekly jobs, each grading the whole suite, watched here because
-their record is their logs bucket and nothing else reads a failed build of them. Another,
+their record is their logs bucket and nothing else reads a failed build of them. The lane's publish job,
+`ci-kube-agents-validated-capabilities-publish`, writes the lane's list; its only reader is the next
+release's packaging, which warns and ships without it. It is red, and writes nothing, until all twelve jobs'
+newest builds name the release it would publish; its error names each job behind. The next weekend's builds clear it; a weekday Rerun grades
+the newest GA release, so Rerun all twelve rather than only the jobs behind. It is also red on the other refusals
+[`ci-pool-projects.md`](ci-pool-projects.md#59-the-validated-capabilities-lane) lists, including a cut lane build, which no Rerun clears. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either, and so is
 `ci-kube-agents-replay-rerecord`, the replay re-record, whose red tick is a gate that could not read
@@ -564,7 +569,7 @@ its messages are built from, so adding the next periodic is one entry. The 15-mi
 latest builds` step reads each job's `latest-build.txt` from
 `gs://kube-agents-periodic-logs`, the bucket the pool jobs log to (their own
 identities cannot write the Prow archive), or from the nightlies' bucket
-`gs://kube-agents-evals-nightly-logs` for the validated-capabilities jobs, the replay lane and the re-record, which are
+`gs://kube-agents-evals-nightly-logs` for the validated-capabilities jobs, the lane's publish job, the replay lane and the re-record, which are
 decorated like the nightlies (each `WATCHED` entry names its root),
 walks back to a build with a `finished.json` (the newest is often still
 running; a validated-capabilities job's Sunday build that skipped carries
@@ -608,7 +613,7 @@ recovery needs a build that passed, or for the postsubmit reconcile a later
 daily run that reached its projects (below): a failed check under the
 threshold writes no note and is not one. One whose latest finished
 build is older than its stale window (two hours for the sweep, 36 hours for the
-daily reconcile and the daily replay lane, eight days for the weekly validated-capabilities jobs; the postsubmit runs on merges, so no age makes it stale) is `STALE`, whatever that build's
+daily reconcile and the daily replay lane, eight days for the weekly validated-capabilities jobs and the lane's publish job; the postsubmit runs on merges, so no age makes it stale) is `STALE`, whatever that build's
 verdict, measured on the wall clock rather than data.json's horizon, as the
 pool note is. The note carries the build, when it finished, `since` (kept for
 the job across ticks through the previous `health.json`, ticks with no reading
@@ -675,8 +680,11 @@ leaves one comment on each pull request (the newest red run per pull request
 when there are several). Three shapes outside that filter also get one, below:
 a not-evaluated run, a lost pod and a deadline kill.
 
-- a heading, `❌ Smoke gate: failed`, or `· hard failure` when the run failed
-  with no gate case collapsing (an absolute check, or a truncated log); during
+- a heading, `❌ Smoke gate: failed`; `· judged regression` when no gate case
+  collapsed and the only rung that blocked is rung 6 (a case's graded answers
+  below main's, `runs[].eval_red_rungs`), with a box that says so and names no
+  case; or `· hard failure` when the run failed with no gate case collapsing
+  for any other reason (an absolute check, or a truncated log); during
   a `forge_outage` condition the hard-failure box of a run that carries its
   signature (three forge repetitions) also names the outage, with no repetition count; a hard failure
   without it is left as it is;
@@ -1957,6 +1965,8 @@ run passes with is said the other way round: the verifier lists those in
 the lease and exports no traces; the one case that reads those traces,
 `observability-trace-latency-brokered`, runs in the nightly and fails its report
 check on such a cluster, while a presubmit run still passes the lease;
+`gke/host-autopilot`, a Standard host cluster, which serves and grades the lease
+on other capacity than the rest of the pool;
 `iam/compute-sweeper/missing`, which fails only the Compute plant sweep;
 `iam/prow-runner/missing/network-planter-role` and
 `iam/nightly-runner/missing/network-planter-role`, which fail only a case whose

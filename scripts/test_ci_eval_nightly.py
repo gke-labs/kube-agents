@@ -92,7 +92,6 @@ ROSTER_WRITERS = (
     "fleet-audit-scheduled-networking-run-files-the-finding",
     "fleet-audit-scheduled-obtainability-run-files-the-finding",
     "fleet-audit-scheduled-patch-run-files-the-finding",
-    "fleet-audit-scheduled-run-files-the-finding",
     "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
     "fleet-audit-unchanged-manifest-skips-synthesis",
     "oobe-first-run-audits",
@@ -847,6 +846,10 @@ class ArrayHygieneTest(unittest.TestCase):
             "fleet-audit-remediation-right-and-not-stale",
             "fleet-audit-wrong-kept-remediation-gives-way",
             "security-unbound-sa-broad-group-set-aside",
+            # Validated-capabilities full audits over a per-run plant, priced the same way.
+            "obtainability-readiness-probe-missing",
+            "obtainability-rollout-drops-traffic",
+            "obtainability-strategy-causes-downtime",
         ):
             with self.subTest(audit=audit):
                 result = run_bash(f"{hint_fn}\nunit_cost_hint {audit}")
@@ -890,6 +893,39 @@ class ArrayHygieneTest(unittest.TestCase):
                     f"{case} is measured well above the 200s default and must carry an explicit unit_cost_hint",
                 )
 
+    def test_every_observe_window_case_is_priced_at_least_its_window(self):
+        # A stopped ask can wait out its stop directive's observe window
+        # (stop_hook.py; 900s when the directive names none), so a repetition
+        # can take that long. Priced at the 200s default, such a case launched
+        # in the last cost tier, where a 6-hour cut took its third repetition
+        # (session-stop-fanout-reaches-card on the 12-22 nightly, #10868).
+        # Every stopped ask on either roster carries a price of at least its
+        # window, read the way the harness reads it, and the measured ones
+        # their floor.
+        sys.path.insert(0, str(BENCH_DIR))
+        import yaml
+        from kube_agents_bench import stop_hook
+
+        hint_fn = lifted_block(r"^unit_cost_hint\(\) \{.*?^\}$")
+        measured = {
+            "session-stop-fanout-reaches-card": 600,
+            "chat-stop-mid-turn-files-no-card": 700,
+            "chat-stop-during-card-wait-a2a-door": 1050,
+        }
+        self.assertLessEqual(set(measured), set(STOPPED_ASKS))
+        for case in STOPPED_ASKS:
+            with self.subTest(case=case):
+                doc = yaml.safe_load((TASKS_DIR / case / "task.yaml").read_text(encoding="utf-8"))
+                stop = stop_hook.parse(doc.get("prompt") or "")
+                self.assertIsNotNone(stop, f"{case} is a stopped ask but its prompt has no stop directive")
+                floor = max(int(stop.observe_seconds), measured.get(case, 0))
+                result = run_bash(f"{hint_fn}\nunit_cost_hint {case}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertGreaterEqual(
+                    int(result.stdout.strip()),
+                    floor,
+                    f"{case} waits observe={int(stop.observe_seconds)}s and must carry an explicit unit_cost_hint of at least {floor}",
+                )
 
 def exclusions_block() -> str:
     """The inject lane's exclusion step (#2039): the read, the existence

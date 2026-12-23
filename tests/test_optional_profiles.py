@@ -17,9 +17,27 @@ _HERE = pathlib.Path(__file__).resolve().parent
 _REPO_ROOT = _HERE.parent
 _CHART = _REPO_ROOT / "charts" / "kube-agents"
 _ENTRYPOINT = _REPO_ROOT / "deploy" / "shared" / "docker-entrypoint.sh"
+_PROJECT_PLANNER_PERSONA = (
+    _REPO_ROOT / "agents" / "project-planner" / "persona" / "persona.yaml"
+)
+_A2A_PAYLOAD_GO = _REPO_ROOT / "a2a" / "lib" / "payload.go"
+_DELEGATE_TARGET_DESCRIPTION_MAX_RE = re.compile(
+    r"^\s*DelegateTargetDescriptionMax\s*=\s*(\d+)\b",
+    re.MULTILINE,
+)
 
 sys.path.insert(0, str(_HERE))
 from _lift_shell import lift_constant, lift_function  # noqa: E402
+
+
+def _delegate_target_description_max() -> int:
+    text = _A2A_PAYLOAD_GO.read_text(encoding="utf-8")
+    match = _DELEGATE_TARGET_DESCRIPTION_MAX_RE.search(text)
+    if match is None:
+        raise AssertionError(
+            f"DelegateTargetDescriptionMax not found in {_A2A_PAYLOAD_GO}"
+        )
+    return int(match.group(1))
 
 
 class EntrypointOptionalProfilesTest(unittest.TestCase):
@@ -740,9 +758,13 @@ class HelmHelpersProfileTest(unittest.TestCase):
         # Unattended alone: a read tier would make it a chat session's delegate target.
         self.assertEqual(spec["allowedTiers"], ["unattended"])
         # Its allowlist is each ported helper's entry, which a built-in
-        # schedule runs, at the path a2a/Dockerfile.worker copies it to.
+        # schedule runs, at the path a2a/Dockerfile.worker copies it to
+        # (tests/test_worker_helper_scripts.py holds sa-role-watch's copy and
+        # the admission policy's pin).
         self.assertEqual(spec["scripts"], [
             {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 300},
+            {"name": "memory-dream", "path": "/opt/kube-agents/scripts/helpers/memory_dream_row.py", "timeoutSeconds": 300},
+            {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
         ])
         dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
         for script in spec["scripts"]:
@@ -756,6 +778,16 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertFalse(names & {"project", "location", "cluster"}, "a helper task takes no target, and a lone project is half of one")
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
+
+    def test_the_worker_image_ships_the_curator_client_for_bus_scripts(self):
+        # A helpers script whose entry opts in to the bus (spec.scripts[].bus,
+        # #9951) runs the curator client from the worker's PATH: the tools
+        # image's a2a/cmd/curator, built in the worker's build stage, copied
+        # root-owned, and covered by the image's license notices.
+        dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        self.assertIn('go build -trimpath -ldflags="-w -s" -o /out/curator ./cmd/curator', dockerfile)
+        self.assertIn("COPY --from=build /out/curator /usr/local/bin/curator\n", dockerfile)
+        self.assertRegex(dockerfile, r"notices\.sh save \. /out/licenses [^\n]*\./cmd/curator")
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_enabled_sets_scripts_only_and_no_value_turns_it_off(self):
@@ -853,6 +885,42 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         self.assertEqual(_helpers_cluster_profiles(self._render().stdout), [])
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_the_limit_lets_the_kubectl_admission_take_an_unlisted_cluster_read(self):
+        # A helpers-cluster script reads its target through the worker's kubectl
+        # admission (deploy/sandbox/kubectl-admit.py, run by session-kubectl.sh),
+        # which refuses at once (exit 3) a cluster-wide read whose charge is over
+        # the memory guard's watermark less SHELL_FLOOR_BYTES. A kind the cost
+        # table doesn't list (any CRD) is charged the tier's `other` figure. The
+        # rendered limit must leave room for that charge on every tier, on gVisor
+        # with a working set of processes, or a script's CRD read is refused
+        # before it reaches the API server. The request is not what the guard
+        # reads, so it stays the shared helpers default.
+        import importlib.util
+        import json
+
+        def load(name, path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        sandbox = _REPO_ROOT / "deploy" / "sandbox"
+        guard = load("shell_memory_guard_for_limit", sandbox / "shell-memory-guard.py")
+        admit = load("kubectl_admit_for_limit", sandbox / "kubectl-admit.py")
+        table = json.loads((sandbox / "kubectl-costs.json").read_text(encoding="utf-8"))
+        found = _helpers_cluster_profiles(self._render("--set", "profiles.helpersCluster.enabled=true").stdout)
+        resources = found[0]["spec"]["resources"]
+        self.assertEqual(resources["requests"], {"cpu": "100m", "memory": "256Mi"})
+        limit = resources["limits"]["memory"]
+        self.assertRegex(limit, r"\A[0-9]+(Mi|Gi)\Z")
+        limit_bytes = int(limit[:-2]) * (1024 if limit.endswith("Gi") else 1) * admit.MIB
+        processes = 30  # a worker's adapter, the script, leeway or kubectl, and their children
+        cap = guard.effective_watermark(limit_bytes, True, processes) - admit.SHELL_FLOOR_BYTES
+        for tier, column in table["tiers"].items():
+            other = int(column["other"]["peak_mib"]) * admit.MIB
+            self.assertGreaterEqual(cap, other, f"tier {tier}: an unlisted cluster read is refused at {limit}")
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_enabled_renders_a_scripts_only_read_profile_on_the_cluster_target(self):
         proc = self._render(
             "--set", "profiles.helpersCluster.enabled=true",
@@ -933,8 +1001,8 @@ class HelmHelpersClusterProfileReuseValuesTest(unittest.TestCase):
 
 
 class HelmProjectPlannerProfileTest(unittest.TestCase):
-    """The project planner's AgentProfile (#8279): read-only answers about the
-    install's own history, with repository reads and no cluster."""
+    """The project planner's AgentProfile (#8279): read-only repository and
+    reviewed decision/lesson history, with repository reads and no cluster."""
 
     def _render(self, *extra: str) -> subprocess.CompletedProcess:
         cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
@@ -994,6 +1062,29 @@ class HelmProjectPlannerProfileTest(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn('the name "project-planner" is reserved', proc.stderr)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_description_fits_delegate_target_cap_and_matches_persona(self):
+        persona = yaml.safe_load(_PROJECT_PLANNER_PERSONA.read_text(encoding="utf-8"))
+        values = yaml.safe_load((_CHART / "values.yaml").read_text(encoding="utf-8"))
+        rendered = self._profile(
+            self._render("--set", "profiles.projectPlanner.enabled=true").stdout
+        )["spec"]["description"]
+
+        persona_desc = " ".join(persona["description"].split())
+        values_desc = " ".join(values["profiles"]["projectPlanner"]["description"].split())
+        rendered_desc = " ".join(rendered.split())
+
+        max_bytes = _delegate_target_description_max()
+        self.assertEqual(values_desc, persona_desc)
+        self.assertEqual(rendered_desc, persona_desc)
+        self.assertLessEqual(
+            len(rendered_desc.encode("utf-8")),
+            max_bytes,
+            f"project-planner description exceeds {max_bytes} bytes: {rendered_desc!r}",
+        )
+        for required in ("managed repositories'", "alert history", "onboarding", "fleet-audit reports"):
+            self.assertIn(required, rendered_desc)
 
 
 class HelmProjectPlannerProfileReuseValuesTest(unittest.TestCase):

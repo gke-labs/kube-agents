@@ -159,13 +159,13 @@ CRD_KINDS: dict[str, Path] = {
 }
 # The narrative guide each field page points its reader at, as a site route.
 CRD_GUIDES = {
-    "PlatformAgent": "/kube-agents/operator/platformagent-crd/",
-    "AgentProfile": "/kube-agents/operator/agentprofile-crd/",
-    "AgentPlugin": "/kube-agents/operator/agentplugin-crd/",
-    "Tier": "/kube-agents/operator/tier-crd/",
-    "AgentSchedule": "/kube-agents/operator/agentschedule-crd/",
-    "TeamBinding": "/kube-agents/operator/teambinding-crd/",
-    "ScheduleRunners": "/kube-agents/operator/schedulerunners-crd/",
+    "PlatformAgent": "/operator/platformagent-crd/",
+    "AgentProfile": "/operator/agentprofile-crd/",
+    "AgentPlugin": "/operator/agentplugin-crd/",
+    "Tier": "/operator/tier-crd/",
+    "AgentSchedule": "/operator/agentschedule-crd/",
+    "TeamBinding": "/operator/teambinding-crd/",
+    "ScheduleRunners": "/operator/schedulerunners-crd/",
 }
 CRD_BLOCK_PREFIX = "crd-fields-"
 # Every block read from the operator's Go source, the field pages above and the
@@ -344,6 +344,7 @@ SKILL_GROUPS: dict[str, list[str]] = {
         "gke-reliability",
         "gke-upgrades",
         "topology-drift",
+        "upgrade-preflight-check",
         "upgrade-readiness-brief",
     ],
     "Manifests and remediation": [
@@ -814,7 +815,7 @@ ORIGIN_SECTIONS: list[tuple[str, str, str]] = [
         "build-time",
         "Base images",
         "Needed only to rebuild the images above from source, not to run an install. "
-        "Each is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference. "
+        "Each entry with an Override is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference. "
         "Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), the digest of the "
         "multi-platform index, so a rebuild starts from the image the pin names even if upstream "
         "builds the tag again.",

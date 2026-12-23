@@ -43,6 +43,7 @@ const (
 	hashKindHPA            = "hpa"
 	hashKindPDB            = "pdb"
 	hashKindResourceQuota  = "resourcequota"
+	hashKindSecret         = "secret"
 
 	serviceNameFormat       = "svc-%05d"
 	deploymentNameFormat    = "deploy-%05d"
@@ -54,6 +55,8 @@ const (
 	hpaNameFormat           = "hpa-%05d"
 	pdbNameFormat           = "pdb-%05d"
 	resourceQuotaNameFormat = "quota-%05d"
+	secretNameFormat        = "secret-%05d"
+	secretDataKey           = "value"
 	clusterIPFormat         = "10.96.%d.%d"
 	cronScheduleDefault     = "*/5 * * * *"
 	defaultReplicas         = int32(2)
@@ -387,5 +390,23 @@ func (g *Generator) ResourceQuota(i int) *corev1.ResourceQuota {
 			Hard: hard,
 			Used: corev1.ResourceList{},
 		},
+	}
+}
+
+// Secret generates the i-th Secret: one small value, and the annotations
+// Sizes.SecretPayloadBytes asks for (payload.go).
+func (g *Generator) Secret(i int) *corev1.Secret {
+	name := fmt.Sprintf(secretNameFormat, i)
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         g.namespace(i),
+			UID:               g.uid(hashKindSecret, i),
+			CreationTimestamp: g.at(workloadAgeStep, i),
+			Labels:            map[string]string{labelApp: name},
+			Annotations:       secretPayload(g.seed, i, g.sizes.SecretPayloadBytes),
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{secretDataKey: []byte(name)},
 	}
 }

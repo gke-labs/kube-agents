@@ -180,6 +180,20 @@
       .rail-item.static:hover {
         background: transparent;
       }
+      .rail-item.rail-note {
+        font-size: 12px;
+      }
+
+      /* With the console door on: a thread's expiry line, and the line under
+         a channel that has older reports than it shows. */
+      .thread-expiry-note {
+        max-width: 860px;
+        margin: 4px auto 8px;
+        width: 100%;
+        font-size: 12px;
+        color: var(--text-secondary);
+        text-align: center;
+      }
 
       .rail-label {
         flex: 1;
@@ -2205,6 +2219,20 @@
                 + New chat
               </button>
             </div>
+            <div
+              class="rail-item static rail-note"
+              id="threads-expiry-note"
+              hidden
+            >
+              Conversations older than 72 hours expire.
+            </div>
+            <div
+              class="rail-item static rail-note"
+              id="threads-login-note"
+              hidden
+            >
+              Conversation history needs the ingress login; turns still work.
+            </div>
             <div class="rail-section-body" id="thread-list"></div>
           </div>
 
@@ -2794,6 +2822,87 @@
                   style="font-size: 10px; text-transform: uppercase"
                   >none</span
                 >
+              </div>
+              <div
+                id="side-repos-notice"
+                role="status"
+                hidden
+                style="
+                  margin-bottom: 8px;
+                  padding: 8px 12px;
+                  border-radius: 6px;
+                  font-size: 12px;
+                  background: #fef7e0;
+                  color: #b06000;
+                  border: 1px solid #fdd663;
+                "
+              ></div>
+              <label
+                for="side-repos-search"
+                style="
+                  display: block;
+                  font-size: 11.5px;
+                  color: var(--text-sub);
+                  margin-bottom: 4px;
+                "
+                >Search repositories by name</label
+              >
+              <input
+                type="search"
+                class="skill-search-input"
+                id="side-repos-search"
+                placeholder="Part of a repository name…"
+                autocomplete="off"
+                maxlength="200"
+              />
+              <div
+                id="side-repos-pager"
+                style="
+                  display: flex;
+                  align-items: center;
+                  flex-wrap: wrap;
+                  gap: 6px;
+                  margin: 8px 0;
+                  font-size: 11.5px;
+                  color: var(--text-sub);
+                "
+              >
+                <button
+                  type="button"
+                  class="btn-msg-act"
+                  id="side-repos-prev"
+                  style="font-size: 11.5px; padding: 3px 10px"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  class="btn-msg-act"
+                  id="side-repos-next"
+                  style="font-size: 11.5px; padding: 3px 10px"
+                >
+                  Next
+                </button>
+                <span id="side-repos-page-status" role="status" aria-live="polite"></span>
+                <span
+                  style="
+                    margin-left: auto;
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 6px;
+                  "
+                >
+                  <label for="side-repos-page-size">Per page</label>
+                  <select
+                    id="side-repos-page-size"
+                    class="input-box"
+                    style="font-size: 11.5px; padding: 3px 6px; width: 64px"
+                  >
+                    <option value="25" selected>25</option>
+                    <option value="50">50</option>
+                    <option value="100">100</option>
+                  </select>
+                </span>
               </div>
               <div class="roster-list" id="side-repos-list"></div>
               <p class="about-caption" style="margin-top: 12px">
@@ -3663,6 +3772,24 @@
               At most one repository may have role <code>gitops</code> (the
               primary remediation target).
             </p>
+            <label
+              for="repo-custom-search"
+              style="
+                display: block;
+                font-size: 11.5px;
+                color: var(--text-sub);
+                margin-bottom: 4px;
+              "
+              >Search repositories by name</label
+            >
+            <input
+              type="search"
+              class="skill-search-input"
+              id="repo-custom-search"
+              placeholder="Part of a repository name…"
+              autocomplete="off"
+              maxlength="200"
+            />
             <div
               id="repo-custom-rows"
               style="
@@ -3672,6 +3799,55 @@
                 margin-bottom: 8px;
               "
             ></div>
+            <div
+              id="repo-custom-pager"
+              style="
+                display: flex;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin: 8px 0;
+                font-size: 11.5px;
+                color: var(--text-sub);
+              "
+            >
+              <button
+                type="button"
+                class="btn-msg-act"
+                id="repo-custom-prev"
+                style="font-size: 11.5px; padding: 3px 10px"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                class="btn-msg-act"
+                id="repo-custom-next"
+                style="font-size: 11.5px; padding: 3px 10px"
+              >
+                Next
+              </button>
+              <span id="repo-custom-page-status" role="status" aria-live="polite"></span>
+              <span
+                style="
+                  margin-left: auto;
+                  display: inline-flex;
+                  align-items: center;
+                  gap: 6px;
+                "
+              >
+                <label for="repo-custom-page-size">Per page</label>
+                <select
+                  id="repo-custom-page-size"
+                  class="input-box"
+                  style="font-size: 11.5px; padding: 3px 6px; width: 64px"
+                >
+                  <option value="25" selected>25</option>
+                  <option value="50">50</option>
+                  <option value="100">100</option>
+                </select>
+              </span>
+            </div>
             <button
               type="button"
               class="btn-msg-act"
@@ -3744,6 +3920,7 @@
           <!-- Status & Error Alert -->
           <div
             id="repos-status-alert"
+            role="alert"
             style="
               display: none;
               margin-bottom: 10px;
@@ -4088,6 +4265,10 @@
       const CHANNEL_NAMES = ["alerts", "scheduled"];
       const STATUS_SENDING = "Sending your message to the agent";
       const APP_TITLE = "kube-agents";
+      // Where this console sends its turns, from /api/status: "gateway" with
+      // the console door on (webConsole.gatewayTurns), else "agent-api".
+      const DOOR_EXPIRY_NOTE = "Conversations older than 72 hours expire.";
+      const DOOR_REMOTE_TITLE = "Conversation from another device";
 
       let threads = [];
       let activeId = "";
@@ -4140,6 +4321,7 @@
           unreadFrom: typeof t.unreadFrom === "number" ? t.unreadFrom : 0,
           wakeOpen: !!t.wakeOpen,
           started: !!t.started,
+          remote: !!t.remote,
         };
       }
 
@@ -4273,10 +4455,119 @@
         if (inflight[id] || isThreadBusy(t)) return false;
         threads = threads.filter((item) => item.id !== id);
         delete notices[id];
+        dismissRecent(id);
         if (activeId === id) activeId = threads[0] ? threads[0].id : "";
         saveThreads();
         threadsChanged();
         return true;
+      }
+
+      // Conversations removed from the list, kept in localStorage so the
+      // recent list's merge does not bring them back, in this tab or after a
+      // reload. Bounded: the oldest removals are forgotten first. Another
+      // tab's removals reach this one through the storage listener, and a
+      // removal here adds to what is stored rather than replacing it, so one
+      // tab never brings back or forgets another's.
+      const DISMISSED_KEY = "kube-agents-web-console-dismissed";
+      const DISMISSED_MAX = 200;
+      const dismissedRecent = new Set();
+      // The stored removals in raw, oldest first; [] for none or garbage.
+      function parseDismissed(raw) {
+        try {
+          const v = JSON.parse(raw || "[]");
+          return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+        } catch (e) {
+          return [];
+        }
+      }
+      function loadDismissed(raw) {
+        dismissedRecent.clear();
+        parseDismissed(raw).forEach((id) => dismissedRecent.add(id));
+      }
+      function storedDismissed() {
+        try {
+          return localStorage.getItem(DISMISSED_KEY);
+        } catch (e) {
+          return null;
+        }
+      }
+      loadDismissed(storedDismissed());
+      function dismissRecent(id) {
+        if (!gatewayDoor()) return;
+        const ids = [
+          ...new Set([
+            ...parseDismissed(storedDismissed()),
+            ...dismissedRecent,
+          ]),
+        ].filter((x) => x !== id);
+        ids.push(id);
+        loadDismissed(JSON.stringify(ids.slice(-DISMISSED_MAX)));
+        try {
+          localStorage.setItem(
+            DISMISSED_KEY,
+            JSON.stringify([...dismissedRecent]),
+          );
+        } catch (e) {
+          // Storage full or off: this tab still remembers.
+        }
+      }
+
+      // With the console door on, folds the person's console conversations
+      // from /api/sessions/recent (other devices and tabs included) into the
+      // list: an unknown one is added, named from its first ask when opened;
+      // a known one keeps its title and takes the later last-active time.
+      // One older than every thread in a full list is left out, so the cap
+      // does not drop and re-add it on every poll.
+      function mergeRecentConversations(sessions) {
+        let changed = false;
+        (sessions || [])
+          .filter(
+            (s) =>
+              s &&
+              s.kind === "console" &&
+              SESSION_ID_RE.test(s.id || "") &&
+              !dismissedRecent.has(s.id),
+          )
+          .sort((a, b) => (b.last_active || 0) - (a.last_active || 0))
+          .forEach((s) => {
+            const at = typeof s.last_active === "number" ? s.last_active : 0;
+            const t = findThread(s.id);
+            if (t) {
+              if (at > t.updated) {
+                t.updated = at;
+                changed = true;
+              }
+              return;
+            }
+            // Only threads capThreads may drop count: the open, pinned or
+            // busy ones stay whatever their age.
+            if (
+              threads.length >= MAX_THREADS &&
+              threads
+                .filter(
+                  (x) =>
+                    !inflight[x.id] &&
+                    x.id !== activeId &&
+                    !pinnedIds.has(x.id),
+                )
+                .every((x) => x.updated >= at)
+            )
+              return;
+            threads.push(
+              cleanThread({
+                id: s.id,
+                started: true,
+                remote: true,
+                updated: at || nowSeconds(),
+              }),
+            );
+            changed = true;
+          });
+        if (!changed) return;
+        threads.sort((a, b) => b.updated - a.updated);
+        capThreads();
+        saveThreads();
+        threadsChanged();
       }
 
       function threadTitle(text) {
@@ -4389,11 +4680,25 @@
       }
 
       // The one poll loop: every open thread in turn, one request at a time.
+      // On the gateway door each poll asks the gateway to read the thread's
+      // turns, so the threads not open are polled every POLL_IDLE_EVERY
+      // passes, the open one every pass.
+      const POLL_IDLE_EVERY = 6;
+      let pollPass = 0;
       async function pollAll() {
         if (pollRunning) return;
         pollRunning = true;
+        pollPass++;
         try {
-          for (const t of threads.slice()) await pollThread(t);
+          for (const t of threads.slice()) {
+            if (
+              gatewayDoor() &&
+              t.id !== activeId &&
+              pollPass % POLL_IDLE_EVERY !== 0
+            )
+              continue;
+            await pollThread(t);
+          }
         } finally {
           pollRunning = false;
           threadsChanged();
@@ -4495,7 +4800,13 @@
         t.unread = false;
         clearStream();
         const messages = (transcript && transcript.messages) || [];
-        if (!t.title) {
+        if (gatewayDoor()) {
+          // The gateway's title is the first ask it still keeps, so an
+          // expired turn's stand-in text never names the thread.
+          if (!t.title && transcript && transcript.title)
+            t.title = threadTitle(transcript.title);
+          showThreadExpiryNote();
+        } else if (!t.title) {
           const first = messages.find(
             (m) => m.role === "user" && (!m.author || m.author === "user"),
           );
@@ -4535,6 +4846,7 @@
           lastEventAt: now,
           steps: [],
           deltaText: "",
+          log: [],
         };
         return inflight[id];
       }
@@ -4544,6 +4856,9 @@
         if (!inflight[id]) return;
         inflight[id].status = text;
         inflight[id].lastEventAt = nowSeconds();
+        // The console door sends no steps: its progress lines are the log.
+        if (gatewayDoor())
+          (inflight[id].log = inflight[id].log || []).push(text);
         statusChanged(id);
       }
 
@@ -4598,6 +4913,7 @@
         const idle = t - last;
         let base = turn.status || "Working on it…";
         if (
+          !gatewayDoor() &&
           idle >= 3 &&
           !turn.deltaText &&
           (base === "The agent started working" || base.startsWith("Finished "))
@@ -4802,7 +5118,8 @@
       // properties, so it doesn't depend on the reader's browser's Unicode
       // tables and parses in every browser (#9316). A test pins it to the Go set
       // over every code point.
-      const LABEL_IGNORABLE = /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
+      const LABEL_IGNORABLE =
+        /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
 
       // linkLabelMisnamesHost: whether a link's label (escaped text) names an
       // http(s) URL whose host isn't the target's (escaped href), the check the
@@ -4818,7 +5135,11 @@
         // "//"): text the check can't read safely either way
         // (chattext.unsafeClaim).
         if (/[\u202A-\u202E\u2066-\u2069]/u.test(label)) return true;
-        if (/[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) && /http|ptth|\/\//i.test(shown)) return true;
+        if (
+          /[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) &&
+          /http|ptth|\/\//i.test(shown)
+        )
+          return true;
         const claims = shown.match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
         if (!claims) return false;
         let dest;
@@ -4868,9 +5189,15 @@
           (m0, label, href) => {
             // The check reads the label as written: a code span in it is put
             // back first, so a URL in backticks is a claim like any other.
-            const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
+            const written = label.replace(
+              /\u0000(\d+)\u0000/g,
+              (m1, i) => codeSpans[Number(i)],
+            );
             if (linkLabelMisnamesHost(written, href)) return m0;
-            const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+            const shown = label.replace(
+              /\*\*([^*\n]+)\*\*/g,
+              "<strong>$1</strong>",
+            );
             anchors.push(
               `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
             );
@@ -4892,7 +5219,10 @@
               ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
               : m0,
         );
-        html = html.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
+        html = html.replace(
+          /\u0001(\d+)\u0001/g,
+          (m0, i) => anchors[Number(i)],
+        );
         html = html.replace(
           /\u0000(\d+)\u0000/g,
           (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
@@ -5223,6 +5553,18 @@
         centreLastDay = "";
       }
 
+      // With the console door on, a loaded thread opens with the line that
+      // says turns expire, once.
+      function showThreadExpiryNote() {
+        const stream = $("chat-stream");
+        if (!gatewayDoor() || stream.querySelector(".thread-expiry-note"))
+          return;
+        const note = document.createElement("div");
+        note.className = "thread-expiry-note";
+        note.innerText = DOOR_EXPIRY_NOTE;
+        stream.prepend(note);
+      }
+
       function showIntro() {
         clearStream();
         $("chat-stream").appendChild(
@@ -5254,17 +5596,23 @@
         const streamEl = document.createElement("div");
         streamEl.className = "turn-stream";
         streamEl.hidden = true;
+        const logEl = document.createElement("div");
+        logEl.className = "turn-steps";
+        logEl.hidden = true;
         bubble.appendChild(line);
         bubble.appendChild(stepsEl);
+        bubble.appendChild(logEl);
         bubble.appendChild(streamEl);
         pending[where] = {
           row,
           line,
           stepsEl,
+          logEl,
           streamEl,
           id,
           lastStatus: "",
           lastStepsSig: "",
+          lastLogSig: "",
           lastDelta: "",
         };
         statusChanged(id);
@@ -5292,8 +5640,21 @@
           const sig = JSON.stringify(steps);
           if (sig !== p.lastStepsSig) {
             p.lastStepsSig = sig;
-            p.stepsEl.hidden = steps.length === 0;
+            p.stepsEl.hidden = steps.length === 0 || gatewayDoor();
             p.stepsEl.innerHTML = renderStepsHtml(steps);
+          }
+          // The console door's progress lines, as the turn's log.
+          const log = gatewayDoor() ? turn.log || [] : [];
+          const logSig = JSON.stringify(log);
+          if (logSig !== p.lastLogSig) {
+            p.lastLogSig = logSig;
+            p.logEl.hidden = log.length === 0;
+            p.logEl.innerHTML = log
+              .map(
+                (text) =>
+                  `<div class="step-row"><span class="step-title">${escapeHtml(text)}</span></div>`,
+              )
+              .join("");
           }
           const delta = turn.deltaText || "";
           if (delta !== p.lastDelta) {
@@ -5467,7 +5828,8 @@
           const t = findThread(id);
           if (t) {
             if (railFilter === "unread" && !t.unread && !onScreen(t.id)) return;
-            const title = t.title || "New chat";
+            const title =
+              t.title || (t.remote ? DOOR_REMOTE_TITLE : "New chat");
             const active = onScreen(t.id);
             items.push(`
             <div class="thread${active ? " active" : ""}">
@@ -5525,7 +5887,8 @@
               : t.unread
                 ? `<span class="thread-dot unread" title="New messages"></span>`
                 : "";
-            const title = t.title || "New chat";
+            const title =
+              t.title || (t.remote ? DOOR_REMOTE_TITLE : "New chat");
             const isPinned = pinnedIds.has(t.id);
             return `
           <div class="thread${onScreen(t.id) ? " active" : ""}">
@@ -5553,6 +5916,11 @@
       let feedIds = new Set();
       let feedSig = "";
       const channelErrors = {};
+      // With the console door on: whether a channel's read was refused for
+      // want of the ingress login (a note, not a failure), and whether older
+      // reports exist than the channel shows.
+      const channelLoginNote = {};
+      const channelMore = {};
 
       function postSubject(p) {
         return postHeadline(p).text;
@@ -5566,9 +5934,11 @@
         if (pane.mode === "post" && pane.id === p.id) classes.push("selected");
         const head = postHeadline(p);
         const label =
-          typeof replies === "number" && head.started
-            ? `${replies} ${replies === 1 ? "reply" : "replies"} · View thread`
-            : "View thread";
+          gatewayDoor() && p.report
+            ? "View report"
+            : typeof replies === "number" && head.started
+              ? `${replies} ${replies === 1 ? "reply" : "replies"} · View thread`
+              : "View thread";
         const isPinned = pinnedIds.has(p.id);
         return `
         <article class="${classes.join(" ")}">
@@ -5606,6 +5976,7 @@
           [...feedNew],
           [...pinnedIds],
           channelErrors[view] || "",
+          !!channelMore[view] && gatewayDoor(),
           posts.map((p) => [p.id, p.message_count, p.last_active, p.summary]),
           posts.length === 0 && view === "alerts" ? lastScope : null,
         ]);
@@ -5617,12 +5988,19 @@
           const error = channelErrors[view];
           if (!error && view === "alerts") {
             feed.innerHTML = renderAlertsEmptyStateHtml(lastScope);
+          } else if (error && channelLoginNote[view]) {
+            feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error)}</div></div>`;
           } else {
             feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error ? "Could not load posts." : ch.empty)}</div>
           ${error ? `<div>${escapeHtml(error)}</div>` : ""}</div>`;
           }
         } else {
-          feed.innerHTML = posts.map((p) => postHtml(p, ch)).join("");
+          // The feed reads oldest at the top, so the older reports not
+          // shown would be above the list.
+          feed.innerHTML =
+            (channelMore[view] && gatewayDoor()
+              ? `<div class="thread-expiry-note">Older reports aren't shown here.</div>`
+              : "") + posts.map((p) => postHtml(p, ch)).join("");
         }
         const arrived = posts.some((p) => !feedIds.has(p.id));
         feedIds = new Set(posts.map((p) => p.id));
@@ -5655,9 +6033,10 @@
           const data = await readBody(resp);
           if (!resp.ok)
             return {
-              error: data.detail || data.error || `HTTP ${resp.status}`,
+              error: readErrorText(resp.status, data),
+              code: data.error || "",
             };
-          return { posts: data.posts || [] };
+          return { posts: data.posts || [], more: !!data.more };
         } catch (e) {
           return { error: e.message };
         }
@@ -5668,8 +6047,11 @@
           const result = await fetchChannel(name);
           if (result.error) {
             channelErrors[name] = result.error;
+            channelLoginNote[name] = result.code === "history_needs_login";
           } else {
             delete channelErrors[name];
+            channelLoginNote[name] = false;
+            channelMore[name] = result.more;
             const visible = view === name && !document.hidden;
             const { fresh, unreadIds } = updateChannel(
               name,
@@ -5779,7 +6161,6 @@
         $("btn-roster").classList.toggle("active", mode === "roster");
         $("btn-repos").classList.toggle("active", mode === "repos");
         $("btn-about").classList.toggle("active", mode === "about");
-        if (mode === "repos") renderSideRepos();
       }
 
       function closeSide() {
@@ -5813,7 +6194,13 @@
         pane.latestId = null;
         pane.lastMsgId = 0;
         $("side-input").value = "";
-        $("side-title").innerText = "Thread";
+        // A report post with the console door on is the run's report, not a
+        // session: it has no thread to reply in. A post no longer among the
+        // newest reports (an old notification, a pin) is one too: on the
+        // gateway door every post is a report, as refreshPane reads it.
+        const report = gatewayDoor() && (!post || post.report);
+        $("side-thread").querySelector(".composer").hidden = !!report;
+        $("side-title").innerText = report ? "Report" : "Thread";
         $("side-sub").innerText = post ? postSubject(post) : id;
         $("side-body").replaceChildren(
           messageRow("agent", "Loading this thread…", "loading"),
@@ -5828,6 +6215,23 @@
         await refreshPane(true);
       }
 
+      // Draws a report post's report in the right pane: the report's text,
+      // rendered like any agent message, with its state. No transcript read.
+      function showReportPost(post) {
+        const r = post.report || {};
+        const state = [r.state, r.status].filter(Boolean).join(" · ");
+        // A cut report already ends with the gateway's note saying so.
+        const text = r.text || "(The report has no text.)";
+        $("side-body").replaceChildren(
+          messageRow(
+            "agent",
+            text,
+            state ? `Report · ${state}` : "Report",
+            post.last_active,
+          ),
+        );
+      }
+
       function sideLocalRows(body) {
         return [...body.querySelectorAll('[data-local-row="1"]')];
       }
@@ -5837,6 +6241,24 @@
       async function refreshPane(force) {
         if (pane.mode !== "post") return false;
         const id = pane.id;
+        const reportPost = gatewayDoor() ? findPost(id) : null;
+        if (reportPost && reportPost.report) {
+          if (force) showReportPost(reportPost);
+          return true;
+        }
+        if (gatewayDoor() && !reportPost) {
+          // On the gateway door a post is a report; one no longer among the
+          // newest has no transcript to fall back to.
+          if (force)
+            $("side-body").replaceChildren(
+              messageRow(
+                "agent",
+                "This report is no longer among the newest reports shown here.",
+                "note",
+              ),
+            );
+          return true;
+        }
         const token = ++paneToken;
         const result = await fetchTranscript(id);
         if (token !== paneToken || pane.mode !== "post" || pane.id !== id)
@@ -5845,11 +6267,14 @@
         if (result.error) {
           if (force) {
             const localRows = sideLocalRows(body);
+            const note = result.code === "history_needs_login";
             body.replaceChildren(
               messageRow(
                 "agent",
-                `Could not load this thread: ${result.error}`,
-                "error",
+                note
+                  ? result.error
+                  : `Could not load this thread: ${result.error}`,
+                note ? "note" : "error",
               ),
               ...localRows,
             );
@@ -6538,9 +6963,9 @@
                   if (shortenClusterProfileHandle(h) === handle) return true;
                   return Boolean(
                     !hostProj &&
-                      a.cluster &&
-                      targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
-                      h.endsWith(`-${targetCluster}`),
+                    a.cluster &&
+                    targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
+                    h.endsWith(`-${targetCluster}`),
                   );
                 });
                 if (byShortened.length === 1) {
@@ -6796,7 +7221,11 @@
         appendMessage("agent", "Loading this chat…", "loading");
         const result = await fetchTranscript(id);
         if (token !== switchToken || !onScreen(id)) return;
-        if (result.error) {
+        if (result.error && result.code === "history_needs_login") {
+          // Not a failure: turns still work without the ingress login.
+          clearStream();
+          appendMessage("agent", result.error, "note");
+        } else if (result.error) {
           clearStream();
           appendMessage(
             "agent",
@@ -6838,6 +7267,30 @@
         } catch (e) {
           return { detail: text.trim() || resp.statusText };
         }
+      }
+
+      // What a failed read through the console door says, by its code.
+      const DOOR_READ_ERRORS = {
+        history_needs_login:
+          "Conversation history needs the ingress login; turns still work.",
+        login_refused:
+          "Your login could not be checked; reload the page to sign in again.",
+        session_not_found:
+          "This conversation isn't one of yours, or it has expired.",
+        gateway_unavailable:
+          "The A2A gateway can't read conversations right now; try again in a moment.",
+        bus_not_connected:
+          "The console isn't connected to the A2A gateway right now; try again in a moment.",
+        gateway_not_answering:
+          "The A2A gateway didn't answer in time; try again in a moment.",
+      };
+
+      // The text a failed read shows: with the console door on, the copy for
+      // its code; else the server's detail, as before.
+      function readErrorText(status, data) {
+        if (gatewayDoor() && Object.hasOwn(DOOR_READ_ERRORS, data.error))
+          return DOOR_READ_ERRORS[data.error];
+        return data.detail || data.error || `HTTP ${status}`;
       }
 
       // The text a refused turn shows. Another writer's turn running on an
@@ -7032,7 +7485,8 @@
           const data = await readBody(resp);
           if (!resp.ok)
             return {
-              error: data.detail || data.error || `HTTP ${resp.status}`,
+              error: readErrorText(resp.status, data),
+              code: data.error || "",
             };
           return { data };
         } catch (e) {
@@ -7042,10 +7496,22 @@
 
       // Slack and Google Chat sessions, by title only. The server refuses
       // their transcripts, so the rows are not links.
+      // With the console door on, the list is the person's console
+      // conversations, merged into the thread list; no chat sessions come
+      // back. A page without the ingress login gets one line saying so.
       async function fetchChatList() {
         let data;
         try {
           const resp = await fetch("/api/sessions/recent");
+          if (gatewayDoor()) {
+            data = await readBody(resp);
+            $("chat-section").hidden = true;
+            $("threads-login-note").hidden = !(
+              resp.status === 403 && data.error === "history_needs_login"
+            );
+            if (resp.ok) mergeRecentConversations(data.sessions);
+            return;
+          }
           if (!resp.ok) return;
           data = await resp.json();
         } catch (e) {
@@ -7169,6 +7635,35 @@
         }
       }
 
+      // Where this console's turns go, from /api/status's door: "gateway"
+      // with webConsole.gatewayTurns on, else "agent-api". Parts of the page
+      // that change with it push a hook onto consoleDoorHooks; the first
+      // status can arrive after the first draw, so each hook redraws.
+      let consoleDoor = "agent-api";
+      const consoleDoorHooks = [];
+
+      function gatewayDoor() {
+        return consoleDoor === "gateway";
+      }
+
+      function setConsoleDoor(name) {
+        const next = name === "gateway" ? "gateway" : "agent-api";
+        if (next === consoleDoor) return;
+        consoleDoor = next;
+        for (const hook of consoleDoorHooks) hook();
+      }
+
+      // The rail's notes, the open thread or feed, an open post and the
+      // conversation list follow the door (#9347).
+      consoleDoorHooks.push(() => {
+        $("threads-expiry-note").hidden = !gatewayDoor();
+        if (!gatewayDoor()) $("threads-login-note").hidden = true;
+        if (view === "thread" && activeId) selectThread(activeId);
+        else renderFeed(true);
+        if (pane.mode === "post") openPost(pane.id);
+        fetchChatList();
+      });
+
       // "Sign out" ends the ingress gateway's session at the address the
       // install set (webConsole.gateway.signOutUrl): a path that starts with
       // one slash, or an https URL, with no dollar sign. The https URL's host
@@ -7209,6 +7704,7 @@
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          setConsoleDoor(data.door);
           showSignOut(data.sign_out_url);
           badge.title = data.agent ? data.agent.detail : "";
           if (data.agent && data.agent.healthy) {
@@ -7615,6 +8111,11 @@
           name: "upgrade-readiness-brief",
           cat: "lifecycle",
           desc: "Produces a pre-upgrade readiness brief covering deprecated APIs, PDBs and addon compatibility.",
+        },
+        {
+          name: "upgrade-preflight-check",
+          cat: "lifecycle",
+          desc: "Runs server-side GKE upgrade preflight checks via GKE OneMCP, verifies findings against live workloads, and hands off declarative fixes to submit-suggestion.",
         },
         {
           name: "decision-memory",
@@ -8029,7 +8530,12 @@
       function useSkillInChat(name) {
         closeSkillModal();
         const text = `Apply the $${name} skill: `;
-        if (pane.mode === "post") {
+        // A report post's pane has no composer (openPost hides it), so the
+        // text goes to the main prompt instead.
+        if (
+          pane.mode === "post" &&
+          !$("side-thread").querySelector(".composer").hidden
+        ) {
           $("side-input").value = text;
           updateSideComposer();
           $("side-input").focus();
@@ -8130,6 +8636,7 @@
           if (emptyBtn) emptyBtn.addEventListener("click", openReposModal);
           return;
         }
+        const total = reposTotal();
         el.innerHTML = repos
           .map(
             (
@@ -8152,46 +8659,151 @@
       </div>`,
           )
           .join("");
-        renderSideRepos();
+        if (total > repos.length) {
+          el.innerHTML += `<p class="about-caption">Showing ${repos.length} of ${total} repositories. Open <b>Repositories</b> to search the whole list.</p>`;
+        }
+      }
+
+      // The insights answer carries the head of the list and its length; the
+      // rest is read in pages from /api/repositories.
+      function reposTotal() {
+        const repos = (lastInsights && lastInsights.repositories) || [];
+        const total = lastInsights && lastInsights.repositories_total;
+        return typeof total === "number" && total > repos.length
+          ? total
+          : repos.length;
       }
 
       function reposSummaryLine() {
         const repos = (lastInsights && lastInsights.repositories) || [];
         const g = repos.find((r) => r.role === "gitops");
         if (repos.length === 0) return "no GitOps repo registered";
-        return `${g ? g.repository : repos[0].repository}${repos.length > 1 ? ` +${repos.length - 1} more` : ""}`;
+        const total = reposTotal();
+        return `${g ? g.repository : repos[0].repository}${total > 1 ? ` +${total - 1} more` : ""}`;
       }
 
       let lastRepos = null;
+      // How many repositories a save's answer leaves in lastInsights until
+      // the next insights poll replaces them.
+      const REPO_PREVIEW_SIZE = 50;
+      const REPO_SEARCH_DELAY_MS = 200;
+      // The page of the Repositories panel, which the server cuts, and of
+      // the Configure dialog's custom list, which the page cuts from the
+      // whole list it holds for the save.
+      let sideReposView = { q: "", page: 1, size: 25, timer: null };
+      let sideReposSeq = 0;
+      let customRepoModel = [];
+      let customRepoView = { q: "", page: 1, size: 25, timer: null };
+
+      // One page of the entries whose name contains q, as indexes into list.
+      function repoListPage(list, q, number, size) {
+        const needle = (q || "").trim().toLowerCase();
+        const indexes = [];
+        list.forEach((r, i) => {
+          if (!needle || (r.repository || "").toLowerCase().includes(needle))
+            indexes.push(i);
+        });
+        const pages = Math.max(1, Math.ceil(indexes.length / size));
+        const page = Math.min(Math.max(1, number), pages);
+        return {
+          indexes: indexes.slice((page - 1) * size, page * size),
+          number: page,
+          pages: pages,
+          matched: indexes.length,
+        };
+      }
+
+      function repoPagerStatus(number, pages, matched, total, q) {
+        const count = (q || "").trim()
+          ? `${matched} of ${total} match`
+          : `${total} ${total === 1 ? "repository" : "repositories"}`;
+        return `Page ${number} of ${pages} · ${count}`;
+      }
+
+      function setRepoPager(prefix, number, pages, matched, total, q) {
+        const status = $(`${prefix}-page-status`);
+        if (status)
+          status.textContent = repoPagerStatus(
+            number,
+            pages,
+            matched,
+            total,
+            q,
+          );
+        const prev = $(`${prefix}-prev`);
+        if (prev) prev.disabled = number <= 1;
+        const next = $(`${prefix}-next`);
+        if (next) next.disabled = number >= pages;
+      }
+
+      // Empty when count repositories can be saved; max comes from the
+      // server, and with none known the server alone decides.
+      function repoLimitMessage(count, max) {
+        if (!max || count <= max) return "";
+        return `The list has ${count} repositories and at most ${max} can be saved. Remove ${count - max} and save again. Nothing was saved.`;
+      }
+
+      // Takes the list a save, a connect or a disconnect answered, and
+      // refreshes the Repositories panel once: through the insights read,
+      // whose answer renders the panel when it shows, or directly while no
+      // insights answer has been read yet. A caller does not render the
+      // panel itself, or one action would ask for the panel's page twice.
+      function adoptSavedRepos(data) {
+        lastRepos = data;
+        if (!lastInsights) {
+          if (pane.mode === "repos") renderSideRepos();
+          return;
+        }
+        const all = data.repositories || [];
+        lastInsights.repositories = all.slice(0, REPO_PREVIEW_SIZE);
+        lastInsights.repositories_total = all.length;
+        lastInsights.topology = data.topology;
+        // The server picks the entries the insights answer carries.
+        fetchInsights();
+      }
+
+      function sideReposURL() {
+        return `/api/repositories?page=${sideReposView.page}&page_size=${sideReposView.size}&q=${encodeURIComponent(sideReposView.q)}`;
+      }
 
       async function renderSideRepos() {
         const listEl = $("side-repos-list");
         const countEl = $("side-repos-count");
         const badgeEl = $("side-repos-topology-badge");
+        const noticeEl = $("side-repos-notice");
         if (!listEl) return;
 
-        let repos = (lastInsights && lastInsights.repositories) || [];
-        let topo = (lastInsights && lastInsights.topology) || "none";
-
-        if (repos.length === 0 && !lastRepos) {
-          try {
-            const res = await fetch("/api/repositories");
-            if (res.ok) {
-              const data = await res.json();
-              lastRepos = data;
-              repos = data.repositories || [];
-              topo = data.topology || "none";
-              if (lastInsights) {
-                lastInsights.repositories = repos;
-                lastInsights.topology = topo;
-              }
-            }
-          } catch (e) {
-            console.warn("Could not fetch /api/repositories:", e);
-          }
+        const seq = ++sideReposSeq;
+        let data = null;
+        try {
+          const res = await fetch(sideReposURL());
+          if (res.ok) data = await res.json();
+        } catch (e) {
+          console.warn("Could not fetch /api/repositories:", e);
+        }
+        // A later request, for a later keystroke or page, answers instead.
+        if (seq !== sideReposSeq) return;
+        if (!data || !data.page) {
+          listEl.innerHTML = `<div class="skill-card" role="alert" style="padding:12px;">The repository list could not be read. It is read again within half a minute.</div>`;
+          return;
+        }
+        const repos = data.repositories || [];
+        const topo = data.topology || "none";
+        sideReposView.page = data.page.number;
+        setRepoPager(
+          "side-repos",
+          data.page.number,
+          data.page.pages,
+          data.page.matched,
+          data.total,
+          sideReposView.q,
+        );
+        if (noticeEl) {
+          noticeEl.textContent = data.notice || "";
+          noticeEl.hidden = !data.notice;
         }
 
-        if (countEl) countEl.textContent = repos.length;
+        if (countEl) countEl.textContent = data.total;
         if (badgeEl) {
           badgeEl.textContent = topo;
           badgeEl.className =
@@ -8203,6 +8815,10 @@
                 : "badge-grey");
         }
 
+        if (repos.length === 0 && data.total > 0) {
+          listEl.innerHTML = `<div class="skill-card" style="border-style:dashed;padding:14px;text-align:center;font-size:12.5px;">No repository name contains <b>${escapeHtml(sideReposView.q)}</b>.</div>`;
+          return;
+        }
         if (repos.length === 0) {
           listEl.innerHTML = `<div class="skill-card" style="border-style:dashed;padding:14px;text-align:center;">
           <div style="font-size:13px;font-weight:600;color:var(--text);margin-bottom:4px;">No repositories connected</div>
@@ -8280,7 +8896,8 @@
         role = role || "managed";
         if (!lastRepos) {
           try {
-            const r = await fetch("/api/repositories");
+            // Only the forges are read from it, so one entry is asked for.
+            const r = await fetch("/api/repositories?page_size=1");
             if (r.ok) lastRepos = await r.json();
           } catch (e) {
             console.warn("Could not fetch /api/repositories:", e);
@@ -8317,12 +8934,7 @@
             );
           }
           const data = await res.json();
-          lastRepos = data;
-          if (lastInsights) {
-            lastInsights.repositories = data.repositories;
-            lastInsights.topology = data.topology;
-          }
-          renderSideRepos();
+          adoptSavedRepos(data);
           renderRepos();
           const input = $("quick-repo-input");
           if (input) input.value = "";
@@ -8357,12 +8969,7 @@
             );
           }
           const data = await res.json();
-          lastRepos = data;
-          if (lastInsights) {
-            lastInsights.repositories = data.repositories;
-            lastInsights.topology = data.topology;
-          }
-          renderSideRepos();
+          adoptSavedRepos(data);
           renderRepos();
         } catch (err) {
           alert("Could not disconnect repository: " + err.message);
@@ -8413,6 +9020,26 @@
               }
               select.appendChild(opt);
             });
+            // The list here is the head of a long one: a repository picked
+            // in the Repositories panel is added, and the rest is named.
+            if (
+              defaultRepo &&
+              !repos.some(
+                (r) => r.repository.toLowerCase() === defaultRepo.toLowerCase(),
+              )
+            ) {
+              const opt = document.createElement("option");
+              opt.value = defaultRepo;
+              opt.textContent = defaultRepo;
+              opt.selected = true;
+              select.appendChild(opt);
+            }
+            if (reposTotal() > repos.length) {
+              const more = document.createElement("option");
+              more.disabled = true;
+              more.textContent = `${reposTotal() - repos.length} more: find one in the Repositories panel and use its Submit PR`;
+              select.appendChild(more);
+            }
           }
         }
 
@@ -8641,33 +9268,22 @@
             });
           }
         } else if (activeReposTopology === "custom") {
-          const rows = document.querySelectorAll(".custom-repo-row");
-          rows.forEach((r) => {
-            const path = (
-              r.querySelector(".custom-repo-path")?.value || ""
-            ).trim();
+          // The whole list, of which the rows on screen are one page.
+          customRepoModel.forEach((m) => {
+            const path = (m.repository || "").trim();
             if (path) {
-              const role =
-                r.querySelector(".custom-repo-role")?.value || "managed";
-              const prov =
-                r.querySelector(".custom-repo-provider")?.value || "github";
+              const role = m.role || "managed";
+              const prov = m.provider || "github";
               list.push({
-                forge: resolveForgeName(
-                  prov,
-                  r.dataset.forge,
-                  r.dataset.forgeProvider,
-                ),
+                forge: resolveForgeName(prov, m.forge, m.forgeProvider),
                 provider: prov,
                 repository: path,
                 role: role,
                 base_branch:
                   role === "context" || role === "project"
                     ? ""
-                    : (
-                        r.querySelector(".custom-repo-branch")?.value || ""
-                      ).trim(),
-                category:
-                  r.querySelector(".custom-repo-cat")?.value || "custom",
+                    : (m.base_branch || "").trim(),
+                category: m.category || "custom",
               });
             }
           });
@@ -8710,7 +9326,66 @@
         codeEl.textContent = generateHelmYAMLFromList(list);
       }
 
-      function addCustomRepoRow(data = {}) {
+      // One entry of the custom list, holding what its row shows.
+      function customRepoEntry(data = {}) {
+        // Read-only roles: a context or project repository takes no base branch.
+        const isContext = data.role === "context" || data.role === "project";
+        return {
+          category: data.category || "iam",
+          role: data.role || "managed",
+          provider: data.provider || "github",
+          repository: data.repository || "",
+          base_branch: isContext ? "" : data.base_branch || "main",
+          forge: data.forge || "",
+          forgeProvider: data.provider || "",
+        };
+      }
+
+      // Adds a repository to the custom list and shows the page it is on.
+      function addCustomRepo(data = {}) {
+        customRepoModel.push(customRepoEntry(data));
+        // A search typed just before would otherwise page away from the new row.
+        clearTimeout(customRepoView.timer);
+        customRepoView.q = "";
+        const search = $("repo-custom-search");
+        if (search) search.value = "";
+        customRepoView.page = customRepoModel.length;
+        renderCustomRepoRows();
+        const paths = document.querySelectorAll(".custom-repo-path");
+        if (paths.length) paths[paths.length - 1].focus();
+      }
+
+      // Shows one page of the custom list. Rows off the page stay in
+      // customRepoModel and are saved as they are.
+      function renderCustomRepoRows() {
+        const container = $("repo-custom-rows");
+        if (!container) return;
+        const view = repoListPage(
+          customRepoModel,
+          customRepoView.q,
+          customRepoView.page,
+          customRepoView.size,
+        );
+        customRepoView.page = view.number;
+        container.replaceChildren();
+        view.indexes.forEach((i) => addCustomRepoRow(customRepoModel[i]));
+        if (view.indexes.length === 0 && customRepoModel.length > 0) {
+          container.textContent = `No repository name contains "${customRepoView.q}".`;
+        }
+        setRepoPager(
+          "repo-custom",
+          view.number,
+          view.pages,
+          view.matched,
+          customRepoModel.length,
+          customRepoView.q,
+        );
+        updateLiveHelmYAML();
+      }
+
+      // Renders the row of one customRepoModel entry; what is typed or
+      // picked in the row is written to the entry at once.
+      function addCustomRepoRow(data) {
         const container = $("repo-custom-rows");
         if (!container) return;
         const id = ++customRepoIndex;
@@ -8719,35 +9394,32 @@
         row.style.padding = "8px 10px";
         row.style.marginBottom = "4px";
         row.id = `custom-repo-row-${id}`;
-        row.dataset.forge = data.forge || "";
-        row.dataset.forgeProvider = data.provider || "";
-        // Read-only roles: a context or project repository takes no base branch.
         const isContext = data.role === "context" || data.role === "project";
         row.innerHTML = `
         <div style="display:grid;grid-template-columns:110px 100px 90px 1fr 100px 28px;gap:6px;align-items:center;">
-          <select class="input-box custom-repo-cat" style="padding:4px 6px;font-size:11.5px;">
+          <select class="input-box custom-repo-cat" aria-label="Category" style="padding:4px 6px;font-size:11.5px;">
             <option value="iam" ${data.category === "iam" ? "selected" : ""}>🛡️ IAM</option>
             <option value="infra" ${data.category === "infra" ? "selected" : ""}>🏗️ Infra</option>
             <option value="workloads" ${data.category === "workloads" ? "selected" : ""}>📦 Workloads</option>
             <option value="monorepo" ${data.category === "monorepo" ? "selected" : ""}>🌐 Monorepo</option>
             <option value="context" ${data.category === "context" ? "selected" : ""}>📄 Context</option>
           </select>
-          <select class="input-box custom-repo-role" style="padding:4px 6px;font-size:11.5px;">
+          <select class="input-box custom-repo-role" aria-label="Role" style="padding:4px 6px;font-size:11.5px;">
             <option value="gitops" ${data.role === "gitops" ? "selected" : ""}>gitops</option>
             <option value="managed" ${!data.role || data.role === "managed" ? "selected" : ""}>managed</option>
             <option value="context" ${data.role === "context" ? "selected" : ""}>context</option>
             <option value="project" ${data.role === "project" ? "selected" : ""}>project</option>
           </select>
-          <select class="input-box custom-repo-provider" style="padding:4px 6px;font-size:11.5px;">
+          <select class="input-box custom-repo-provider" aria-label="Provider" style="padding:4px 6px;font-size:11.5px;">
             <option value="github" ${!data.provider || data.provider === "github" ? "selected" : ""}>GitHub</option>
             <option value="gitlab" ${data.provider === "gitlab" ? "selected" : ""}>GitLab</option>
             <option value="gitea" ${data.provider === "gitea" ? "selected" : ""}>Gitea</option>
             <option value="bitbucket" ${data.provider === "bitbucket" ? "selected" : ""}>Bitbucket Cloud</option>
             <option value="bitbucket-datacenter" ${data.provider === "bitbucket-datacenter" ? "selected" : ""}>Bitbucket Data Center</option>
           </select>
-          <input type="text" class="input-box custom-repo-path" value="${escapeHtml(data.repository || "")}" placeholder="org/repo or URL" style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" />
-          <input type="text" class="input-box custom-repo-branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? `n/a (${data.role})` : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
-          <button type="button" class="btn-close" style="font-size:15px;line-height:1;width:24px;height:24px;" title="Remove repository">&times;</button>
+          <input type="text" class="input-box custom-repo-path" aria-label="Repository" value="${escapeHtml(data.repository || "")}" placeholder="org/repo or URL" style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" />
+          <input type="text" class="input-box custom-repo-branch" aria-label="Base branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? `n/a (${data.role})` : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
+          <button type="button" class="btn-close" style="font-size:15px;line-height:1;width:24px;height:24px;" title="Remove repository" aria-label="Remove repository">&times;</button>
         </div>
       `;
         const roleSelect = row.querySelector(".custom-repo-role");
@@ -8770,15 +9442,23 @@
           });
         }
         row.querySelector(".btn-close").addEventListener("click", () => {
-          row.remove();
-          updateLiveHelmYAML();
+          const at = customRepoModel.indexOf(data);
+          if (at >= 0) customRepoModel.splice(at, 1);
+          renderCustomRepoRows();
         });
+        const readRow = () => {
+          data.category = row.querySelector(".custom-repo-cat").value;
+          data.role = row.querySelector(".custom-repo-role").value;
+          data.provider = row.querySelector(".custom-repo-provider").value;
+          data.repository = row.querySelector(".custom-repo-path").value;
+          data.base_branch = row.querySelector(".custom-repo-branch").value;
+          updateLiveHelmYAML();
+        };
         row.querySelectorAll("input, select").forEach((inp) => {
-          inp.addEventListener("input", updateLiveHelmYAML);
-          inp.addEventListener("change", updateLiveHelmYAML);
+          inp.addEventListener("input", readRow);
+          inp.addEventListener("change", readRow);
         });
         container.appendChild(row);
-        updateLiveHelmYAML();
       }
 
       async function openReposModal() {
@@ -8795,6 +9475,12 @@
 
         let repos = (lastInsights && lastInsights.repositories) || [];
         let topo = "split";
+        // Whether repos is the whole list. A save sends what the dialog
+        // holds, so a dialog holding part of the list must not save. Only
+        // the list answer below says so: the insights answer is short both
+        // for a short list and for one the server could not read.
+        let whole = false;
+        let notice = "";
 
         try {
           const res = await fetch("/api/repositories");
@@ -8802,12 +9488,29 @@
             const data = await res.json();
             lastRepos = data;
             repos = data.repositories || repos;
+            // An answer the server could not read the PlatformAgent for is
+            // an older list or an empty one, not the whole list.
+            whole = !!data.repositories && !data.unread;
+            notice = data.notice || "";
             if (data.topology && data.topology !== "none") {
               topo = data.topology;
             }
           }
         } catch (e) {
           console.warn("Could not fetch /api/repositories:", e);
+        }
+        if (!whole) {
+          notice =
+            (notice ? notice + " " : "") +
+            "The whole repository list could not be read, so it cannot be changed here. Close this dialog and open it again.";
+          if (saveBtn) saveBtn.disabled = true;
+        }
+        if (notice && alertEl) {
+          alertEl.style.display = "block";
+          alertEl.style.background = "#fef7e0";
+          alertEl.style.color = "#b06000";
+          alertEl.style.border = "1px solid #fdd663";
+          alertEl.textContent = notice;
         }
 
         // Populate Split panel: each repository is assigned to at most one slot.
@@ -8902,19 +9605,23 @@
           (monoRepo && monoRepo.provider) || "";
 
         // Populate Custom panel
-        const customContainer = $("repo-custom-rows");
-        if (customContainer) customContainer.replaceChildren();
-        if (repos.length > 0) {
-          repos.forEach((r) => addCustomRepoRow(r));
-        } else {
-          addCustomRepoRow({
-            category: "infra",
-            role: "gitops",
-            provider: "github",
-            repository: "",
-            base_branch: "main",
-          });
+        customRepoModel = repos.map((r) => customRepoEntry(r));
+        if (repos.length === 0) {
+          customRepoModel.push(
+            customRepoEntry({
+              category: "infra",
+              role: "gitops",
+              provider: "github",
+              repository: "",
+              base_branch: "main",
+            }),
+          );
         }
+        customRepoView.q = "";
+        customRepoView.page = 1;
+        const customSearch = $("repo-custom-search");
+        if (customSearch) customSearch.value = "";
+        renderCustomRepoRows();
 
         setReposTopology(topo);
         $("repos-modal").hidden = false;
@@ -8941,6 +9648,21 @@
             alertEl.style.border = "1px solid #fad2cf";
             alertEl.textContent =
               "Please configure at least one repository before saving.";
+          }
+          return;
+        }
+
+        const overLimit = repoLimitMessage(
+          list.length,
+          lastRepos && lastRepos.max_repositories,
+        );
+        if (overLimit) {
+          if (alertEl) {
+            alertEl.style.display = "block";
+            alertEl.style.background = "#fce8e6";
+            alertEl.style.color = "#c5221f";
+            alertEl.style.border = "1px solid #fad2cf";
+            alertEl.textContent = overLimit;
           }
           return;
         }
@@ -8987,10 +9709,7 @@
             );
           }
           const data = await res.json();
-          lastRepos = data;
-          if (lastInsights) {
-            lastInsights.repositories = data.repositories || list;
-          }
+          adoptSavedRepos(data);
           renderRepos();
           if (alertEl) {
             alertEl.style.display = "block";
@@ -9816,7 +10535,7 @@
         <p class="about-caption" style="margin:0 0 10px;">This install is owned by ${owner}.</p>
         ${patchesCard}
         ${upgradeCardsHtml}
-        <p class="about-caption" style="margin-top:6px;">Before upgrading: read the release notes for breaking changes, and see <a href="https://gke-labs.github.io/kube-agents/deploy/rollback/" target="_blank" rel="noopener">Rolling back a release &nearr;</a>.</p>`;
+        <p class="about-caption" style="margin-top:6px;">Before upgrading: read the release notes for breaking changes, and see <a href="https://kubeagents.dev/deploy/rollback/" target="_blank" rel="noopener">Rolling back a release &nearr;</a>.</p>`;
         const ask = $("upgrade-ask-btn");
         if (ask)
           ask.addEventListener("click", () => {
@@ -10182,6 +10901,13 @@
       let usageReportLookup = { state: "unread", detail: "" };
 
       async function fetchLatestUsageReport() {
+        // On the gateway door there is no agent API session to find it in,
+        // and no usage-report job ships to make one: say none, ask nothing.
+        if (gatewayDoor()) {
+          usageReportLookup = { state: "none", detail: "" };
+          lastUsageReport = null;
+          return null;
+        }
         const post = (channelPosts.scheduled || []).find((p) =>
           USAGE_REPORT_SESSION_PATTERN.test(p.id || ""),
         );
@@ -11640,9 +12366,41 @@
       $("chip-topo-custom").addEventListener("click", () =>
         setReposTopology("custom"),
       );
-      $("btn-add-custom-repo").addEventListener("click", () =>
-        addCustomRepoRow(),
-      );
+      $("btn-add-custom-repo").addEventListener("click", () => addCustomRepo());
+      // Search, page and page size of the Repositories panel and of the
+      // Configure dialog's custom list.
+      [
+        ["side-repos", sideReposView, renderSideRepos],
+        ["repo-custom", customRepoView, renderCustomRepoRows],
+      ].forEach(([prefix, view, render]) => {
+        const search = $(`${prefix}-search`);
+        if (search)
+          search.addEventListener("input", () => {
+            clearTimeout(view.timer);
+            view.timer = setTimeout(() => {
+              view.q = search.value.trim();
+              view.page = 1;
+              render();
+            }, REPO_SEARCH_DELAY_MS);
+          });
+        const step = (id, by) => {
+          const btn = $(id);
+          if (btn)
+            btn.addEventListener("click", () => {
+              view.page = Math.max(1, view.page + by);
+              render();
+            });
+        };
+        step(`${prefix}-prev`, -1);
+        step(`${prefix}-next`, 1);
+        const size = $(`${prefix}-page-size`);
+        if (size)
+          size.addEventListener("change", () => {
+            view.size = Number(size.value) || view.size;
+            view.page = 1;
+            render();
+          });
+      });
       $("repos-save-btn").addEventListener("click", saveRepositories);
       const copyHelmFn = () => {
         const yaml = generateHelmYAMLFromList(buildCurrentReposList());
@@ -11918,6 +12676,7 @@
           loadPinned();
           renderRail();
         }
+        if (e.key === DISMISSED_KEY) loadDismissed(e.newValue);
       });
 
       loadPinned();

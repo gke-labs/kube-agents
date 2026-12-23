@@ -47,8 +47,6 @@ DEREGISTRATION_WAIT_SECONDS = 600
 # Where a backend's group and a pool's manager URL carry the zone and the group name:
 # `.../zones/<zone>/instanceGroups/<name>` and `.../zones/<zone>/instanceGroupManagers/<name>`;
 # a NEG is `.../zones/<zone>/networkEndpointGroups/<name>`.
-ZONES_SEGMENT = "zones"
-REGIONS_SEGMENT = "regions"
 INSTANCE_GROUPS_SEGMENT = "instanceGroups"
 INSTANCE_GROUP_MANAGERS_SEGMENT = "instanceGroupManagers"
 NEG_SEGMENT = "networkEndpointGroups"

@@ -286,7 +286,7 @@ func TestARunAskThatNamesNoRunOrABadCursorIsMalformed(t *testing.T) {
 		{"a job key with a separator", lib.ConsoleReadAlerts, "k8s.event", "t-1", ""},
 		{"a wildcard task", lib.ConsoleReadAlerts, "k8s-event", "*", ""},
 		{"no task", lib.ConsoleReadAlerts, "k8s-event", "", ""},
-		{"the report cursor's form", lib.ConsoleReadAlerts, "k8s-event", "t-1", "r1.5"},
+		{"a report cursor", lib.ConsoleReadAlerts, "k8s-event", "t-1", lib.FormatConsoleReportCursor(5)},
 		{"zero", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.0"},
 		{"a leading zero", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.01"},
 		{"a sign", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.-1"},

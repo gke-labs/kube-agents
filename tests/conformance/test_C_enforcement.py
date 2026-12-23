@@ -261,8 +261,10 @@ class C1IsolationIsStructural(unittest.TestCase):
         mounting the projected volume (a mount is per container, the volume
         per pod), and a shared process namespace, through which a neighbour
         reads /proc/<pid>/root of the container that holds it. Checked on
-        every golden. Until the operator projects the audience the first holds
-        because nothing mounts it; the process namespace holds regardless.
+        every golden. The operator projects the audience only with
+        spec.harness.tuning.triage.watcherSubmit on (golden_triage_watchers);
+        elsewhere the first holds because nothing mounts it, and the process
+        namespace holds regardless.
         Minting a token instead is the next test's.
         """
         for fixture, documents in h.golden_documents().items():
@@ -745,6 +747,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
             handler.command, handler.path, handler.headers = method, target, {"Content-Length": str(len(body))}
             handler.rfile, handler.max_request_bytes = io.BytesIO(body), len(body)
+            handler._body_length = len(body)
             handler.principal = proxy.Principal(workload="system:serviceaccount:ns:caller", role=role)
             handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
             handler.watcher_subscription = subscription
@@ -1042,7 +1045,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         into "argv is a shell string", so they are named rather than left to a
         generic assertion about the set's contents.
         """
-        executor = _executor()
+        executor = _executor(self)
         for executable in ("sh", "bash", "env", "python3", "xargs", "/bin/sh"):
             with self.subTest(executable=executable):
                 with self.assertRaises(ValueError):
@@ -1090,7 +1093,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         a config file because that layer outranks every file, including a
         `.git/config` the agent can write.
         """
-        environment = _executor().environment
+        environment = _executor(self).environment
         self.assertEqual("1", environment.get("GIT_CONFIG_NOSYSTEM"))
         self.assertEqual("https", environment.get("GIT_ALLOW_PROTOCOL"))
 
@@ -1868,7 +1871,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         The form is the store listener's row above. The names the listener
         reads, each spelled through a module constant, are all in the
         operator's findingsListenerEnvNames, and its subject, its pod-name
-        prefix and its key are among them. A name that is not reserved is
+        prefix and its two keys are among them. A name that is not reserved is
         one that spec.deployment.env can set.
 
         The listener's source does not name the Session KV key's variable.
@@ -1908,6 +1911,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertLessEqual(read, reserved, "the listener reads a name a CR can set through spec.deployment.env")
         for name in (
             "FINDINGS_LISTENER_ALLOWED_SUBJECT", "FINDINGS_LISTENER_ALLOWED_POD_PREFIX", "FINDINGS_LISTENER_API_KEY",
+            "FINDINGS_LISTENER_EVENTS_API_KEY",
         ):
             self.assertIn(name, read, f"the listener does not read {name}")
 
@@ -1926,14 +1930,14 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual(opened, ["SESSION_KV_URL + target"], "the forward opens an address other than Session KV's")
 
     def test_C1_the_findings_listener_starts_without_the_session_kv_key(self) -> None:
-        """The findings listener's process gets the findings key and not the Session KV key.
+        """The findings listener's process gets the findings key and the events key, and not the Session KV key.
 
         Three parts. The start script has one line that names the listener's
         script, and that line runs it through the key program. The key
         program, run with a Session KV key, replaces itself with the command
         in the environment that `listener_environment` gives. That
-        environment has no `SESSION_KV_API_KEY`, and the findings key in it
-        is not the Session KV key; for an empty Session KV key there is no
+        environment has no `SESSION_KV_API_KEY`, and neither derived key in
+        it is the Session KV key; for an empty Session KV key there is no
         environment, so nothing is started.
         """
         from unittest import mock
@@ -1955,9 +1959,21 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         module = h.findings_key_module()
         key = "conformance-session-kv-key"
-        environ = {"SESSION_KV_API_KEY": key, "FINDINGS_LISTENER_API_KEY": "from-the-container", "PATH": "/usr/bin"}
+        environ = {
+            "SESSION_KV_API_KEY": key,
+            "FINDINGS_LISTENER_API_KEY": "from-the-container",
+            "FINDINGS_LISTENER_EVENTS_API_KEY": "from-the-container",
+            "PATH": "/usr/bin",
+        }
         child = module.listener_environment(environ)
-        self.assertEqual(child, {"FINDINGS_LISTENER_API_KEY": module.derive(key), "PATH": "/usr/bin"})
+        self.assertEqual(
+            child,
+            {
+                "FINDINGS_LISTENER_API_KEY": module.derive(key),
+                "FINDINGS_LISTENER_EVENTS_API_KEY": module.derive_events(key),
+                "PATH": "/usr/bin",
+            },
+        )
         self.assertNotIn(key, child.values())
         for empty in ({}, {"SESSION_KV_API_KEY": ""}, {"SESSION_KV_API_KEY": " ", "PATH": "/usr/bin"}):
             with self.subTest(environ=empty):
@@ -2540,7 +2556,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual(
             uses,
             [
-                "verbatim: newVerbatimCapture(cfg.VerbatimResults),",
+                # The match log (#10252): the capture writes one fixed-field line
+                # to the task's logger per collector call, and nothing else.
+                "verbatim: newVerbatimCapture(cfg.VerbatimResults).withLog(cfg.Logger),",
                 "a.verbatim.ended(ev)",
                 "a.verbatim.started(ev)",
                 "return a.completeWith(a.verbatim.compose(resultText))",
@@ -3555,6 +3573,65 @@ class C1IsolationIsStructural(unittest.TestCase):
             "lib's validateDelegateText no longer compares the text with DelegateTextCap",
         )
         self.assertNotRegex(text_check, magic_number, "lib's validateDelegateText hand-spells the delegate text cap")
+
+    def test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python(self) -> None:
+        """A script run's delegate socket speaks one wire from both ends.
+
+        The worker serves the socket (a2a/worker-adapter/scriptdelegate.go)
+        and a helper script talks to it through the Python client
+        (agents/platform/scripts/delegate_client.py); the shape is spelled once
+        in a2a/lib/scriptdelegate.go. Go and Python share no constant, so a
+        rename on one side ships with both suites green: the client's wait goes
+        out under a kind the worker refuses as unknown, its results read empty
+        fields, or it looks for a socket under a name the worker never sets and
+        every run fails closed with "no delegate socket". The worker reads the
+        kind and sets both names through the shared constants, so the
+        comparison here is about the strings that actually flow.
+        """
+        lib = h.text("a2a_lib_scriptdelegate")
+        worker = h.text("a2a_worker_adapter_scriptdelegate")
+        client = h.text("delegate_client_py")
+        mcp = h.text("a2a_worker_adapter_mcp")
+        go_kind = self._one_match(r'ScriptDelegateKindWait\s*=\s*"([^"]+)"', lib, "lib's wait kind")
+        py_kind = self._one_match(r'(?m)^WAIT_KIND\s*=\s*"([^"]+)"', client, "the client's WAIT_KIND")
+        self.assertEqual(go_kind, py_kind, "the client waits with kind %r and the worker takes %r" % (py_kind, go_kind))
+        take = _go_code(worker, "take")
+        self.assertIn("case lib.ScriptDelegateKindWait:", take, "the worker no longer reads the wait kind through lib's constant")
+        self.assertNotIn('"%s"' % go_kind, take, "the worker hand-spells the wait kind")
+        self.assertIn(
+            "req.Kind == lib.ScriptDelegateKindWait",
+            _go_code(worker, "serveScriptDelegateConn"),
+            "the listener no longer lifts a wait's deadline by lib's constant",
+        )
+        wait = client.split("def wait(")[1].split("\ndef ")[0]
+        self.assertRegex(wait, r'\{"kind":\s*WAIT_KIND\}', "the client's wait no longer sends WAIT_KIND under the kind key")
+
+        def tags(struct: str) -> list[str]:
+            body = lib.split("type %s struct {" % struct)[1].split("\n}")[0]
+            return sorted(re.findall(r'`json:"(\w+)[,"]', body))
+
+        self.assertEqual(["kind"], tags("ScriptDelegateRequest"), "lib.ScriptDelegateRequest's kind tag moved")
+        for struct, want, reads in (
+            ("ScriptDelegateReply", ["message", "ok", "results"], 'reply.get("%s"'),
+            ("ScriptChildResult", ["entry", "state", "target", "text"], 'r.get("%s"'),
+        ):
+            self.assertEqual(want, tags(struct), "lib.%s's wire shape changed; this test compared nothing" % struct)
+            for tag in want:
+                with self.subTest(struct=struct, tag=tag):
+                    self.assertIn(reads % tag, client, "the client no longer reads %s's %s" % (struct, tag))
+
+        for py_name, go_value, go_name in (
+            ("SOCKET_ENV", self._one_match(r'EnvDelegateSocket\s*=\s*"([^"]+)"', mcp, "the worker's EnvDelegateSocket"), "EnvDelegateSocket"),
+            (
+                "TARGETS_FILE_ENV",
+                self._one_match(r'EnvScriptDelegateTargetsFile\s*=\s*"([^"]+)"', lib, "lib's EnvScriptDelegateTargetsFile"),
+                "lib.EnvScriptDelegateTargetsFile",
+            ),
+        ):
+            with self.subTest(env=py_name):
+                py_value = self._one_match(r'(?m)^%s\s*=\s*"([^"]+)"' % py_name, client, "the client's " + py_name)
+                self.assertEqual(go_value, py_value, "the client reads %s=%r and the worker sets %r" % (py_name, py_value, go_value))
+                self.assertIn(go_name + '+"="+', _go_code(worker, "startScriptDelegate"), "the worker no longer sets %s by its constant" % go_name)
 
     def test_C1_the_delegate_tool_schema_names_agree_with_the_wire_shape(self) -> None:
         """The MCP tool schema and `lib.DelegateRequest` spell the same fields.
@@ -5478,6 +5555,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("", "events"),
         ("", "persistentvolumeclaims"),
         ("", "pods"),
+        ("", "pods/eviction"),
         ("", "podtemplates"),
         ("", "resourcequotas"),
         ("", "secrets"),
@@ -6024,13 +6102,28 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         self.assertNotIn("failurePolicy: Ignore", h.text("chart_gateway_pod_policy"))
 
 
-def _executor():
+class C1TheExecutorFixtureLeavesNothingBehind(unittest.TestCase):
+    """The throwaway state directory goes when the test that made it ends (#10961)."""
+
+    def test_C1_the_executor_state_directory_is_removed_by_the_test_cleanup(self) -> None:
+        holder = unittest.TestCase()
+        executor = _executor(holder)
+        directory = executor.state_dir
+        self.assertTrue(directory.is_dir(), "the executor needs a real state directory while the test runs")
+        holder.doCleanups()
+        self.assertFalse(directory.exists(), f"{directory} was left behind after the test's cleanup")
+
+
+def _executor(test: unittest.TestCase):
     """A CommandExecutor over a throwaway state directory.
 
     The constructor creates its directory tree, so the tests that read
     `environment` or call `execute` need a real path rather than a mock.
+    The directory is removed when `test` ends, so a run leaves nothing in
+    the temp directory (#10961).
     """
     directory = tempfile.mkdtemp(prefix="conformance-broker-")
+    test.addCleanup(shutil.rmtree, directory, ignore_errors=True)
     return h.credential_proxy.CommandExecutor(
         timeout_seconds=1, max_output_bytes=1024, state_dir=directory
     )

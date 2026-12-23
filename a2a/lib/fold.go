@@ -370,7 +370,7 @@ func (c *Client) tasksGetWithEvents(ctx context.Context, addressee, taskID strin
 	if task.PostFinalDropped > 0 {
 		c.protocolViolations.Add(int64(task.PostFinalDropped))
 		c.log.Warn("a2a events after final dropped from fold",
-			"task", taskID, "dropped", task.PostFinalDropped)
+			c.taskAttr(taskID), "dropped", task.PostFinalDropped)
 	}
 	if task.SubmittedMissing {
 		// Not a protocol violation and not counted as one — see the
@@ -382,7 +382,7 @@ func (c *Client) tasksGetWithEvents(ctx context.Context, addressee, taskID strin
 			opensAt = string(task.StatusHistory[0])
 		}
 		c.log.Warn("a2a task replayed without its submitted event",
-			"task", taskID, "events", len(events), "opensAt", opensAt)
+			c.taskAttr(taskID), "events", len(events), "opensAt", opensAt)
 	}
 	return task, terminal, true, events, nil
 }
@@ -401,7 +401,7 @@ func (c *Client) screenSupervisorEvents(taskID string, events []*Envelope, meta 
 			continue
 		}
 		c.log.Warn("a2a five-token supervisor message on a profile task, stored after the cutoff, left out of the fold",
-			"task", taskID, "subject", meta[i].subject, "storedAt", meta[i].storedAt, "cutoff", c.opts.profileSupervisorCutoff)
+			c.taskAttr(taskID), "subject", meta[i].subject, "storedAt", meta[i].storedAt, "cutoff", c.opts.profileSupervisorCutoff)
 		if keep < 0 {
 			keep = i
 		}
@@ -511,7 +511,7 @@ func (c *Client) LastEnvelopeOn(ctx context.Context, stream jetstream.Stream, su
 			return nil, seq, nil
 		}
 		// The advisory writer check, as in the replay: counted, returned.
-		c.log.Warn("a2a newest-message read returning envelope whose writer disagrees with its subject (advisory)", "subject", subject, "err", aerr)
+		c.log.Warn("a2a newest-message read returning envelope whose writer disagrees with its subject (advisory)", c.taskAttr(env.TaskID), "subject", subject, "err", aerr)
 	}
 	return env, seq, nil
 }
@@ -632,7 +632,7 @@ func (c *Client) replay(ctx context.Context, subjects []string, taskID string) (
 			// A hostile or foreign write must not revoke tasks/get for the
 			// task: the live path terms poison and keeps going, so replay
 			// skips it the same way rather than failing the whole fold.
-			c.log.Error("a2a replay skipping unparseable event", "subject", subject, "err", err)
+			c.log.Error("a2a replay skipping unparseable event", c.taskAttr(taskID), "subject", subject, "err", err)
 		} else if aerr := CheckSubjectAgreement(subject, env, c.opts.agreement); aerr != nil && !IsAdvisoryDisagreement(aerr) {
 			// A relocated envelope - the wrong kind for the class, another
 			// task's id, a writer the subject does not imply - carries no
@@ -641,7 +641,7 @@ func (c *Client) replay(ctx context.Context, subjects []string, taskID string) (
 			// taskId, and one foreign write must not revoke tasks/get for
 			// the task, so the screen drops it and counts it instead.
 			c.protocolViolations.Add(1)
-			c.log.Error("a2a replay skipping envelope that disagrees with its subject", "subject", subject, "err", aerr)
+			c.log.Error("a2a replay skipping envelope that disagrees with its subject", c.taskAttr(taskID), "subject", subject, "err", aerr)
 		} else {
 			if aerr != nil {
 				// The advisory `…events` writer check: a pre-split
@@ -649,7 +649,7 @@ func (c *Client) replay(ctx context.Context, subjects []string, taskID string) (
 				// and attributed to the subject's principal - never to
 				// its `from`.
 				c.protocolViolations.Add(1)
-				c.log.Warn("a2a replay folding envelope whose writer disagrees with its subject (advisory)", "subject", subject, "err", aerr)
+				c.log.Warn("a2a replay folding envelope whose writer disagrees with its subject (advisory)", c.taskAttr(taskID), "subject", subject, "err", aerr)
 			}
 			events = append(events, env)
 			eventMeta = append(eventMeta, replayTerminal{subject: subject, storedAt: meta.Timestamp})

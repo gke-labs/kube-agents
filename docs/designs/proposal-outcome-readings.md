@@ -204,7 +204,8 @@ only when:
   requests than a refresh reads, which the sweep therefore lists every sweep;
 - its shared listing changed since step 1 listed it: a proposal entered or left the install's open
   set or has a newer update time, or the listing's count of changes to the repository moved
-  (`ProposalListing.signal`). That covers a merge, a close and a reopen that a refresh sees, and a review, a
+  (`ProposalListing.signal`). Update times are compared as instants to the whole second, since
+  one forge can date a row to the second in one request and to the millisecond in another. That covers a merge, a close and a reopen that a refresh sees, and a review, a
   comment or a commit on an open proposal. The count moves each time a refresh stores a different set and each
   time the broker adds a proposal it opened, so it also covers a proposal the broker opened that
   was merged or closed before the next refresh with no sweep in between, where the open set is the

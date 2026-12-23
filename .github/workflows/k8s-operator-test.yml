@@ -67,7 +67,7 @@ on:
       - "a2a/lib/testdata/**"
       - "a2a/dispatch/testdata/**"
       # The tier tests hold the operator's tiers.json and tier-permissions.json to these fixtures:
-      # a2a/capability reads the first, and kube-proxy and the broker will read the second.
+      # a2a/capability reads the first, and kube-proxy and the broker read the second.
       - "a2a/capability/testdata/**"
       - "agents/platform/scripts/testdata/operator-tier-permissions.json"
       # platformagent_a2a_cap_bucket_setting_test.go holds the operator's cap
@@ -77,6 +77,9 @@ on:
       # task credential gate to this fixture, which the kube-proxy binary's
       # startup test reads too (kube-proxy-test.yml runs on kube-proxy/**).
       - "kube-proxy/testdata/**"
+      # served_forges_test.go holds the operator's served_forges value to the
+      # shared table the gateway and the broker read too.
+      - "tests/data/served_forge_keys.json"
       # kwok-seed's payload_test.go holds the scale lane's profile files to
       # the shapes the seeder documents (smoke-heavy is smoke plus a payload),
       # and kwok-fake-upstream's main_test.go reads every one of them too.
@@ -152,6 +155,7 @@ jobs:
               - "agents/platform/scripts/testdata/operator-tier-permissions.json"
               - "a2a/cmd/verifier/capbucket.go"
               - "kube-proxy/testdata/**"
+              - "tests/data/served_forge_keys.json"
               - "tests/scale/kwok/profiles/**"
               - "scripts/gen_crd_docs.go"
               - "scripts/generate_docs.py"
@@ -279,14 +283,33 @@ jobs:
       # argument is an int, is the analyzer being imprecise. G304 stays
       # enabled and still catches a file path that does come from outside.
       # The pin is k8s-operator/go.mod's; the module's tools.go imports it.
+      #
+      # gosec hands golang.org/x/tools/go/packages one absolute path per
+      # file, and go/packages loads a list over 16383 bytes in separate
+      # chunks, so on the runner's long checkout path internal/controller
+      # is type-checked in two halves and reads as having undefined names
+      # (#10485). Run it from a short, unique symlink to the module: the same
+      # packages and files, a much shorter list. Its output maps the link
+      # back to k8s-operator/, and pipefail keeps gosec's exit status.
       - name: Run gosec
         if: steps.filter.outputs.operator == 'true'
-        working-directory: k8s-operator
-        run: go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./...
+        run: |
+          set -o pipefail
+          link="$(mktemp -d /tmp/ko.XXXXXX)/m"
+          trap 'rm -rf "$(dirname "$link")"' EXIT
+          ln -s "$GITHUB_WORKSPACE/k8s-operator" "$link"
+          cd "$link"
+          go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
 
+      # Earlier steps in this job already verified gofmt and ran `make manifests`
+      # and `make generate` against the committed files. Skip those prerequisites
+      # here instead of running controller-gen, CRD doc/trim generation,
+      # prettier, and go fmt a second time, while keeping `vet`, `test-python`,
+      # `envtest-path`, `GO_TEST_TIMEOUT`, and the `go test` recipe in
+      # k8s-operator/Makefile as the single source of truth.
       - name: Run Tests
         if: steps.filter.outputs.operator == 'true'
-        run: make -C k8s-operator test
+        run: make -C k8s-operator --assume-old=manifests --assume-old=generate --assume-old=fmt test
 
       # The one writer, per the restore step's note. Gated on the restore having
       # missed as well as on main, because actions/cache/save is unconditional
