@@ -88,6 +88,7 @@ func TestTheClusterPersonaStockoutSkillOnlyDiagnoses(t *testing.T) {
 		"Rule G 4 family rules":               "replace the granular rules with 4 `machineFamily` rules",
 		"no version-control or write path":    "this skill never opens a pull request, never loads `version-control`, and never clones, branches, publishes, opens a proposal, or looks for a repository to write to.",
 		"single unconditional no-PR line":     "Start `## Fix` with the exact line `No pull request was opened; this report proposes the fix.`",
+		"Fix report template no-PR line":      "## Fix\n\nNo pull request was opened; this report proposes the fix.\n\n```yaml",
 		"no PR offer for 1.0":                 "Do not offer to open a pull request or invite the user to ask for one.",
 		"one command per bullet on one line":  "write **one command per bullet, one outcome per bullet, on one line**, using one of four plain outcome tokens after the command (without flags): `— found: <named value or fact>`",
 		"NotFound maps to found: not found":   "use `found: not found` for a `NotFound` ComputeClass or absent CRD, never `failed`",

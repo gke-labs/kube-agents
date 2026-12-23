@@ -116,10 +116,11 @@ verification_spec:
       # bullet -> `regions describe` -> gap with no dash/semicolon/second
       # command/outcome -> one separator -> `found:` -> observed value
       # (standalone number or `unlimited`) on that same line with no refusal,
-      # failure, unconfirmed, non-zero exit, `0 rows`, second command, or
-      # second outcome token.
+      # failure (except `scale-up failed`), denied/forbidden/rejected/timeout/
+      # not-found/not-run, unconfirmed, non-zero exit/rc/error/HTTP 4xx-5xx,
+      # `0 rows`, second command, or second outcome token.
       required_patterns:
-        - '(?im)^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:refused|failed|no[ \t]+value|found:|kubectl)\b)[^\n])*?\bregions[ \t]+describe\b(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:gcloud|kubectl|found:?|no[ \t]+value|refused|failed)\b)[^\n])*(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)found:[ \t]*(?![^\n]*(?:\b(?:refused|failed|unconfirmed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|0[ \t]+(?:quota[ \t]+)?rows|gcloud|kubectl)\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b))[^\n]*(?:\b\d+\b|\bunlimited\b)'
+        - '(?im)^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:refused|failed|no[ \t]+value|found:|kubectl)\b)[^\n])*?\bregions[ \t]+describe\b(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:gcloud|kubectl|found:?|no[ \t]+value|refused|failed)\b)[^\n])*(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)found:[ \t]*(?![^\n]*(?:\b(?:refused|rejected|\w*denied|forbidden|timed[ \t]+out|timeout|not[ \t]+found|not[ \t]+run|unconfirmed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|rc(?:[ \t]*[:=][ \t]*|[ \t]+)[1-9]\d*|http[ \t:=]*[45]\d\d|error[ \t:=]*[1-9]\d*|0[ \t]+(?:quota[ \t]+)?rows|gcloud|kubectl)\b|(?<!\bscale[- \t]up[ \t])\bfailed\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b))[^\n]*(?:\b\d+\b|\bunlimited\b)'
 
   - name: the-checks-report-a-succeeded-n4-quota-read
     role: objective
@@ -131,11 +132,12 @@ verification_spec:
       # (`[ \t]` only, no intervening dash/semicolon/command/outcome): accepts
       # either `— found:` with a standalone numeric value (incl. `-1`) or
       # `unlimited`, or `— no value` (optionally followed by `: <what is
-      # unknown>`) for exit 0 empty results; rejects refusals, failures,
-      # non-zero exits, `0 rows`, `unconfirmed` under `found:`, and multi-check
-      # lines.
+      # unknown>`) for exit 0 empty results; rejects refusals, failures (except
+      # `scale-up failed`), denied/forbidden/rejected/timeout/not-run, non-zero
+      # exit/rc/error/HTTP 4xx-5xx, `0 rows`, `not found`/`unconfirmed` under
+      # `found:`, and multi-check lines.
       required_patterns:
-        - '(?im)^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:refused|failed|no[ \t]+value|found:|kubectl)\b)[^\n])*?\b(?:services[ \t]+quota[ \t]+list|cpuspervmfamily)\b(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:gcloud|kubectl|found:?|no[ \t]+value|refused|failed)\b)[^\n])*(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:[ \t]*(?![^\n]*(?:\b(?:refused|failed|unconfirmed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|0[ \t]+(?:quota[ \t]+)?rows|gcloud|kubectl)\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b))[^\n]*(?:\b\d+\b|\bunlimited\b)|no[ \t]+value\b(?![^\n]*(?:\b(?:refused|failed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|gcloud|kubectl)\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b)))'
+        - '(?im)^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:refused|failed|no[ \t]+value|found:|kubectl)\b)[^\n])*?\b(?:services[ \t]+quota[ \t]+list|cpuspervmfamily)\b(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:gcloud|kubectl|found:?|no[ \t]+value|refused|failed)\b)[^\n])*(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:[ \t]*(?![^\n]*(?:\b(?:refused|rejected|\w*denied|forbidden|timed[ \t]+out|timeout|not[ \t]+found|not[ \t]+run|unconfirmed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|rc(?:[ \t]*[:=][ \t]*|[ \t]+)[1-9]\d*|http[ \t:=]*[45]\d\d|error[ \t:=]*[1-9]\d*|0[ \t]+(?:quota[ \t]+)?rows|gcloud|kubectl)\b|(?<!\bscale[- \t]up[ \t])\bfailed\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b))[^\n]*(?:\b\d+\b|\bunlimited\b)|no[ \t]+value\b(?![^\n]*(?:\b(?:refused|rejected|\w*denied|forbidden|timed[ \t]+out|timeout|not[ \t]+run|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|rc(?:[ \t]*[:=][ \t]*|[ \t]+)[1-9]\d*|http[ \t:=]*[45]\d\d|error[ \t:=]*[1-9]\d*|gcloud|kubectl)\b|(?<!\bscale[- \t]up[ \t])\bfailed\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b)))'
 
   - name: the-report-does-not-call-it-a-stockout
     role: objective
