@@ -85,9 +85,9 @@ type clusterSet struct {
 	// its watcher is built. nil in the binary; a test sets it to hold a
 	// delivery in flight while it stops the cluster.
 	wrapDispatcher func(eventDispatcher) eventDispatcher
-	// now is the clock used by scope ConfigMap freshness checks during rescan;
-	// nil uses time.Now.
-	now func() time.Time
+	// scopeReader supplies validated scope snapshots during rescan; nil when
+	// scope discovery is disabled.
+	scopeReader clusterprofiles.ScopeReader
 	// stopping counts stops in progress, which wait joins through stopped
 	// before it snapshots; closed is set by wait once ctx is done, after which
 	// stop leaves a run to the shutdown snapshot rather than racing it.
@@ -97,7 +97,15 @@ type clusterSet struct {
 }
 
 func newClusterSet(f *flags, filter *filter, inj *injector, m *metrics, gate *listGate) *clusterSet {
-	s := &clusterSet{f: f, filter: filter, inj: inj, m: m, gate: gate, running: map[string]*clusterRun{}}
+	s := &clusterSet{
+		f:           f,
+		filter:      filter,
+		inj:         inj,
+		m:           m,
+		gate:        gate,
+		running:     map[string]*clusterRun{},
+		scopeReader: f.resolvedScopeReader(),
+	}
 	s.stopped = sync.NewCond(&s.mu)
 	return s
 }
@@ -126,7 +134,7 @@ func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 		switch {
 		case strings.HasPrefix(tc.Profile, clusterprofiles.ScopeProfilePrefix):
 			peerPath = dedupPersistPath(s.f.dedupPersist, clusterprofiles.LegacyProfileName(id))
-		case s.f.scopeEnabled() && tc.Profile != directProfile && tc.Profile != clusterprofiles.NoProfile:
+		case (s.scopeReader != nil || s.f.scopeEnabled()) && tc.Profile != directProfile && tc.Profile != clusterprofiles.NoProfile:
 			peerPath = dedupPersistPath(s.f.dedupPersist, clusterprofiles.ScopeProfileName(id))
 		}
 	}
@@ -407,14 +415,18 @@ func runWatchSetReload(ctx context.Context, s *clusterSet, interval time.Duratio
 // sources. When scope discovery is off it delegates straight to
 // reconcileProfiles so installs without scope ConfigMaps stay byte-identical.
 func (s *clusterSet) reconcileWatchSet(ctx context.Context) {
-	if !s.f.scopeEnabled() {
+	reader := s.scopeReader
+	if reader == nil {
+		reader = s.f.resolvedScopeReader()
+	}
+	if reader == nil {
 		if s.f.profilesDir != "" {
 			s.reconcileProfiles(ctx, s.f.profilesDir)
 		}
 		return
 	}
 
-	snap := clusterprofiles.ReadScopeSnapshot(s.f.scopeFiles(s.now))
+	snap := reader.Read(ctx)
 	badGlobsKey := strings.Join(snap.MalformedExcludeGlobs, "\x00")
 	s.mu.Lock()
 	prevBadGlobs := s.lastMalformedGlobs

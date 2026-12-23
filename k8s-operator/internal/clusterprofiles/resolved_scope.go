@@ -17,6 +17,7 @@ package clusterprofiles
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha1" // #nosec G505 -- Legacy cluster_agent_profile.py profile_name compatibility for dedup snapshot migration, non-cryptographic
 	"crypto/sha256"
 	"encoding/hex"
@@ -116,6 +117,45 @@ type ScopeFiles struct {
 	maxListingBytes int
 }
 
+// ScopeRevision identifies one version of the mounted scope ConfigMaps for
+// downstream caches (#3658 comment 2, part 4b). ScopeSHA256 hashes the raw
+// scope.json bytes so changes to explicit projects or exclusions alter the
+// revision even when resolved-scope.json carries no rows for them.
+type ScopeRevision struct {
+	MemberHash  string
+	ResolvedAt  string
+	ScopeSHA256 string
+}
+
+// ScopeReader supplies validated scope snapshots for operator-side watchers
+// (#3658 comment 2, part 4b). A future fleet read cache wraps this interface
+// keyed on ScopeSnapshot.Revision without changing callers. Per-cluster
+// Facts(cluster) joins when a consumer or memory store needs it.
+type ScopeReader interface {
+	Read(ctx context.Context) ScopeSnapshot
+}
+
+// FileScopeReader reads validated scope snapshots from mounted ConfigMap files.
+type FileScopeReader struct {
+	Files ScopeFiles
+}
+
+// NewFileScopeReader returns a ScopeReader backed by the mounted ConfigMap files.
+func NewFileScopeReader(files ScopeFiles) *FileScopeReader {
+	return &FileScopeReader{Files: files}
+}
+
+// Read returns a validated ScopeSnapshot, failing safe if ctx is already canceled.
+func (r *FileScopeReader) Read(ctx context.Context) ScopeSnapshot {
+	if ctx != nil && ctx.Err() != nil {
+		return ScopeSnapshot{DegradedReason: fmt.Sprintf("scope read canceled: %v", ctx.Err())}
+	}
+	if r == nil {
+		return ScopeSnapshot{DegradedReason: "scope reader is nil"}
+	}
+	return ReadScopeSnapshot(r.Files)
+}
+
 // ScopeSnapshot is one validated read of the three mounted scope files.
 //
 // When Usable is true, Clusters holds every cluster admitted by scope.json,
@@ -129,10 +169,17 @@ type ScopeFiles struct {
 // ScopeReadable is true whenever scope.json itself parsed cleanly, even when
 // Usable is false, so IsExcluded and ShouldDrop still stop clusters newly
 // excluded in scope.json immediately while resolved-scope.json re-publishes.
+// Revision.ScopeSHA256 is populated whenever ScopeReadable is true; State,
+// Revision.MemberHash, and Revision.ResolvedAt are populated whenever
+// resolved-scope.json parses cleanly (even if state != "ok", stale, or
+// memberHash-mismatched) so reporting consumers can surface stale/too-large
+// status while fail-closed watchers stay closed.
 type ScopeSnapshot struct {
 	Clusters                []ProfileIdentity
 	Usable                  bool
 	ScopeReadable           bool
+	State                   string
+	Revision                ScopeRevision
 	DegradedReason          string
 	MalformedExcludeGlobs   []string
 	MalformedExcludeGlobErr error
@@ -289,7 +336,7 @@ func ReadScopeSnapshot(files ScopeFiles) ScopeSnapshot {
 	}
 	now := nowFn()
 
-	decl, err := loadScopeDeclaration(files.ScopeFile)
+	decl, scopeSHA, err := loadScopeDeclaration(files.ScopeFile)
 	if err != nil {
 		return ScopeSnapshot{DegradedReason: fmt.Sprintf("scope file: %v", err)}
 	}
@@ -304,6 +351,7 @@ func ReadScopeSnapshot(files ScopeFiles) ScopeSnapshot {
 	}
 	snap := ScopeSnapshot{
 		ScopeReadable:           true,
+		Revision:                ScopeRevision{ScopeSHA256: scopeSHA},
 		MalformedExcludeGlobs:   excludes.badPats,
 		MalformedExcludeGlobErr: excludes.firstErr,
 		decl:                    decl,
@@ -319,6 +367,9 @@ func ReadScopeSnapshot(files ScopeFiles) ScopeSnapshot {
 		snap.DegradedReason = fmt.Sprintf("resolved scope file: %v", err)
 		return snap
 	}
+	snap.State = doc.State
+	snap.Revision.MemberHash = doc.MemberHash
+	snap.Revision.ResolvedAt = doc.ResolvedAt
 	if doc.V != resolvedScopeVersion {
 		snap.DegradedReason = fmt.Sprintf("resolved scope version is %d, want %d", doc.V, resolvedScopeVersion)
 		return snap
@@ -638,19 +689,20 @@ func (s ScopeSnapshot) ShouldDrop(id Identity) (bool, string) {
 	return true, "absent from complete fresh scope-clusters listing"
 }
 
-func loadScopeDeclaration(path string) (*scopeDeclaration, error) {
+func loadScopeDeclaration(path string) (*scopeDeclaration, string, error) {
 	if path == "" {
-		return nil, errors.New("path is empty")
+		return nil, "", errors.New("path is empty")
 	}
 	raw, err := os.ReadFile(path) // #nosec G304 -- Operator-mounted scope.json path from flag
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var decl scopeDeclaration
 	if err := json.Unmarshal(raw, &decl); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, "", fmt.Errorf("parse %s: %w", path, err)
 	}
-	return &decl, nil
+	sum := sha256.Sum256(raw)
+	return &decl, hex.EncodeToString(sum[:]), nil
 }
 
 func loadResolvedScopeFile(path string) (*resolvedScope, error) {

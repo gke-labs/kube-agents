@@ -752,3 +752,125 @@ func TestDiscoverIdentitiesAndBuild_PipelineAndBrokerFatalError(t *testing.T) {
 		}
 	})
 }
+
+func TestFileScopeReader_RevisionStateAndCanceledContext(t *testing.T) {
+	t.Parallel()
+	at := testScopeNow.Add(-2 * time.Minute).Format(time.RFC3339)
+
+	t.Run("populates ScopeRevision and State on valid snapshot and changes ScopeSHA256 on scope.json edits", func(t *testing.T) {
+		fx := newScopeFixture(t, "mgmt")
+		scopeA := `{"present":true,"projects":["p1"]}`
+		hashA := fx.writeScope(t, scopeA)
+		shaA := fx.writeListing(t, `{"p1":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true}}`)
+		fx.writeResolved(t, validDoc(at, hashA, shaA, nil, nil))
+
+		var reader ScopeReader = NewFileScopeReader(fx.files())
+		snapA := reader.Read(context.Background())
+		if !snapA.Usable {
+			t.Fatalf("snapA Usable=false (%s)", snapA.DegradedReason)
+		}
+		if snapA.State != "ok" {
+			t.Fatalf("snapA.State = %q, want ok", snapA.State)
+		}
+		if snapA.Revision.MemberHash != hashA {
+			t.Fatalf("snapA.Revision.MemberHash = %q, want %q", snapA.Revision.MemberHash, hashA)
+		}
+		if snapA.Revision.ResolvedAt != at {
+			t.Fatalf("snapA.Revision.ResolvedAt = %q, want %q", snapA.Revision.ResolvedAt, at)
+		}
+		wantSumA := sha256.Sum256([]byte(scopeA))
+		if wantHexA := hex.EncodeToString(wantSumA[:]); snapA.Revision.ScopeSHA256 != wantHexA {
+			t.Fatalf("snapA.Revision.ScopeSHA256 = %q, want %q", snapA.Revision.ScopeSHA256, wantHexA)
+		}
+
+		// Adding a cluster exclusion changes scope.json bytes (and therefore
+		// ScopeSHA256) even when memberHash and resolved-scope.json stay identical.
+		scopeB := `{"present":true,"projects":["p1"],"exclude":{"clusters":[{"projectId":"p1","location":"us-central1","clusterName":"c1"}]}}`
+		hashB := fx.writeScope(t, scopeB)
+		if hashB != hashA {
+			t.Fatalf("expected exclude.clusters to leave memberHash unchanged (%q vs %q)", hashA, hashB)
+		}
+		snapB := reader.Read(context.Background())
+		if !snapB.Usable {
+			t.Fatalf("snapB Usable=false (%s)", snapB.DegradedReason)
+		}
+		if snapB.Revision.ScopeSHA256 == snapA.Revision.ScopeSHA256 || snapB.Revision.ScopeSHA256 == "" {
+			t.Fatalf("ScopeSHA256 did not change on exclude.clusters edit: %q vs %q", snapA.Revision.ScopeSHA256, snapB.Revision.ScopeSHA256)
+		}
+		if snapB.Revision == snapA.Revision {
+			t.Fatalf("ScopeRevision stayed equal after scope.json change: %+v", snapB.Revision)
+		}
+	})
+
+	t.Run("passes through State and Revision on degraded/non-ok/unreadable resolved-scope.json", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			state          string
+			removeResolved bool
+			wantState      string
+			wantMemberHash bool
+			wantResolvedAt bool
+		}{
+			{"state=too-large", "too-large", false, "too-large", true, true},
+			{"state=error", "error", false, "error", true, true},
+			{"missing resolved-scope.json", "", true, "", false, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := newScopeFixture(t, "mgmt")
+				scopeJSON := `{"present":true,"folders":["123"]}`
+				hash := fx.writeScope(t, scopeJSON)
+				if !tc.removeResolved {
+					doc := validDoc(at, hash, "", nil, nil)
+					doc["state"] = tc.state
+					fx.writeResolved(t, doc)
+				}
+				snap := NewFileScopeReader(fx.files()).Read(context.Background())
+				if snap.Usable {
+					t.Fatalf("expected Usable=false for %s", tc.name)
+				}
+				if !snap.ScopeReadable || snap.Revision.ScopeSHA256 == "" {
+					t.Fatalf("expected ScopeReadable=true and non-empty ScopeSHA256, got %+v", snap)
+				}
+				if snap.State != tc.wantState {
+					t.Fatalf("State = %q, want %q", snap.State, tc.wantState)
+				}
+				if tc.wantMemberHash && snap.Revision.MemberHash != hash {
+					t.Fatalf("Revision.MemberHash = %q, want %q", snap.Revision.MemberHash, hash)
+				}
+				if !tc.wantMemberHash && snap.Revision.MemberHash != "" {
+					t.Fatalf("Revision.MemberHash = %q, want empty", snap.Revision.MemberHash)
+				}
+				if tc.wantResolvedAt && snap.Revision.ResolvedAt != at {
+					t.Fatalf("Revision.ResolvedAt = %q, want %q", snap.Revision.ResolvedAt, at)
+				}
+				if !tc.wantResolvedAt && snap.Revision.ResolvedAt != "" {
+					t.Fatalf("Revision.ResolvedAt = %q, want empty", snap.Revision.ResolvedAt)
+				}
+			})
+		}
+	})
+
+	t.Run("canceled context fails safe without admitting clusters", func(t *testing.T) {
+		fx := newScopeFixture(t, "mgmt")
+		hash := fx.writeScope(t, `{"present":true,"projects":["p1"]}`)
+		sha := fx.writeListing(t, `{"p1":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true}}`)
+		fx.writeResolved(t, validDoc(at, hash, sha, nil, nil))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		snap := NewFileScopeReader(fx.files()).Read(ctx)
+		if snap.Usable || snap.ScopeReadable || len(snap.Clusters) != 0 {
+			t.Fatalf("canceled Read admitted clusters or marked usable: %+v", snap)
+		}
+		if !strings.Contains(snap.DegradedReason, "canceled") {
+			t.Fatalf("DegradedReason = %q, want 'canceled'", snap.DegradedReason)
+		}
+
+		// Nil receiver fails safe too.
+		var nilReader *FileScopeReader
+		nilSnap := nilReader.Read(context.Background())
+		if nilSnap.Usable || nilSnap.DegradedReason == "" {
+			t.Fatalf("nil FileScopeReader.Read = %+v, want degraded non-usable", nilSnap)
+		}
+	})
+}

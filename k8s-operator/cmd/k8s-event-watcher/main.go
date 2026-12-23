@@ -213,6 +213,10 @@ type flags struct {
 	// give the direct --in-cluster/--kubeconfig watch an exact identity triple.
 	managementProject string
 	clusterLocation   string
+	// scopeReader supplies validated scope snapshots when scope discovery is
+	// enabled. Populated once at startup via NewFileScopeReader in run() when
+	// the three scope file flags are set, or injected directly in tests.
+	scopeReader clusterprofiles.ScopeReader
 	// profilesRescan is how often --profiles-dir (and the scope ConfigMap
 	// files, when set) are read again after boot, to start watchers for
 	// clusters added since and stop those removed or excluded; 0 reads once.
@@ -460,7 +464,20 @@ func (f *flags) validate() error {
 }
 
 func (f *flags) scopeEnabled() bool {
-	return f.scopeFile != "" && f.resolvedScopeFile != "" && f.scopeClustersFile != ""
+	return f.scopeReader != nil || (f.scopeFile != "" && f.resolvedScopeFile != "" && f.scopeClustersFile != "")
+}
+
+func (f *flags) resolvedScopeReader() clusterprofiles.ScopeReader {
+	if f == nil {
+		return nil
+	}
+	if f.scopeReader != nil {
+		return f.scopeReader
+	}
+	if f.scopeFile != "" && f.resolvedScopeFile != "" && f.scopeClustersFile != "" {
+		return clusterprofiles.NewFileScopeReader(f.scopeFiles(scopeClock))
+	}
+	return nil
 }
 
 func (f *flags) multiClusterEnabled() bool {
@@ -1729,6 +1746,10 @@ func realMain(argv []string) error {
 		startAlertExcludeFile(ctx, f.alertExcludeFile, f.profilesRescan, filter, m)
 	}
 
+	if f.scopeEnabled() && f.scopeReader == nil {
+		f.scopeReader = clusterprofiles.NewFileScopeReader(f.scopeFiles(scopeClock))
+	}
+
 	clusters, err := buildWatchSet(ctx, f, m)
 	if err != nil {
 		return err
@@ -1912,9 +1933,10 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 	profilesNamed := make(map[string][]targetCluster)
 	seenIdentities := make(map[string]bool)
 
+	scopeReader := f.resolvedScopeReader()
 	var scopeSnap clusterprofiles.ScopeSnapshot
-	if f.scopeEnabled() {
-		scopeSnap = clusterprofiles.ReadScopeSnapshot(f.scopeFiles(scopeClock))
+	if scopeReader != nil {
+		scopeSnap = scopeReader.Read(ctx)
 		if len(scopeSnap.MalformedExcludeGlobs) > 0 {
 			log.Printf("k8s-event-watcher: scope.json contains malformed exclude.projects glob(s) %q (%v); skipping invalid patterns when checking exclusions and failing closed on new non-management admissions", scopeSnap.MalformedExcludeGlobs, scopeSnap.MalformedExcludeGlobErr)
 		}
@@ -1927,7 +1949,7 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 	refusedByGlob := make(map[string]bool)
 	if f.profilesDir != "" {
 		skipProfiles := false
-		if f.scopeEnabled() {
+		if scopeReader != nil {
 			if _, statErr := os.Stat(f.profilesDir); errors.Is(statErr, os.ErrNotExist) {
 				// When scope ConfigMaps are configured, an absent profiles
 				// directory (for example after Hermes removal) is expected and
@@ -1938,7 +1960,7 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 		}
 		if !skipProfiles {
 			var want func(clusterprofiles.Identity) bool
-			if f.scopeEnabled() {
+			if scopeReader != nil {
 				var profByID map[string]string
 				if scopeSnap.MalformedExcludeGlobErr != nil {
 					if ids, err := clusterprofiles.ReadIdentities(f.profilesDir, nil); err == nil {
@@ -1981,7 +2003,7 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 			}
 			for i := range discovered {
 				id := clusterprofiles.Identity{Project: discovered[i].ProjectID, Location: discovered[i].Location, Cluster: discovered[i].Name}
-				if f.scopeEnabled() && scopeSnap.Lists(id) {
+				if scopeReader != nil && scopeSnap.Lists(id) {
 					discovered[i].ScopeBacked = true
 				}
 				profilesNamed[discovered[i].Name] = append(profilesNamed[discovered[i].Name], discovered[i])
@@ -1991,7 +2013,7 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 		}
 	}
 
-	if f.scopeEnabled() && scopeSnap.Usable {
+	if scopeReader != nil && scopeSnap.Usable {
 		for _, pi := range scopeSnap.MalformedGlobRefused {
 			if !seenIdentities[pi.Identity.String()] && !refusedByGlob[pi.Identity.String()] {
 				m.clusterDiscoveryErrors.WithLabelValues(pi.Profile).Inc()
@@ -2056,7 +2078,7 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 				}
 				candidates = filtered
 			}
-			excludedConflict := f.scopeEnabled() && scopeSnap.HasExcludedClusterNamed(f.clusterName)
+			excludedConflict := scopeReader != nil && scopeSnap.HasExcludedClusterNamed(f.clusterName)
 			if !excludedConflict {
 				filterProject := ""
 				if f.managementProject != "" && !isAllDigits(f.managementProject) {

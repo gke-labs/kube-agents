@@ -491,7 +491,7 @@ func newScopeReloadFixture(t *testing.T, withProfilesDir bool) (*reloadFixture, 
 	fx.set.f.resolvedScopeFile = sd.resolvedPath
 	fx.set.f.scopeClustersFile = sd.scopeClustersPath
 	fx.set.f.managementProject = "mgmt"
-	fx.set.now = func() time.Time { return clock }
+	fx.set.scopeReader = clusterprofiles.NewFileScopeReader(fx.set.f.scopeFiles(func() time.Time { return clock }))
 	return fx, sd, &clock
 }
 
@@ -642,7 +642,7 @@ func TestReconcileWatchSet_AtomicKubeletSymlinkSwapAndDirectAbsorption(t *testin
 	fx.set.f.resolvedScopeFile = resolvedFile
 	fx.set.f.scopeClustersFile = clustersFile
 	fx.set.f.managementProject = "mgmt"
-	fx.set.now = func() time.Time { return scopeTestNow }
+	fx.set.scopeReader = clusterprofiles.NewFileScopeReader(fx.set.f.scopeFiles(func() time.Time { return scopeTestNow }))
 
 	// Boot with direct only (scope ConfigMaps empty).
 	if err := fx.set.start(fx.ctx, targetCluster{Name: "host", Profile: directProfile, Client: fake.NewClientset()}); err != nil {
@@ -1079,10 +1079,11 @@ func TestBuildWatchSet_AndReconcile_ExcludedHostNeverHijacksPeerIdentity(t *test
 			}
 
 			// Rescan check (direct running unlabelled before scope/profiles appear).
-			fxR, sdR, _ := newScopeReloadFixture(t, tc.useProfile)
+			fxR, sdR, clockR := newScopeReloadFixture(t, tc.useProfile)
 			fxR.set.f.clusterName = "prod"
 			fxR.set.f.managementProject = tc.managementProject
 			fxR.set.f.clusterLocation = ""
+			fxR.set.scopeReader = clusterprofiles.NewFileScopeReader(fxR.set.f.scopeFiles(func() time.Time { return *clockR }))
 			if err := fxR.set.start(fxR.ctx, targetCluster{Name: "prod", Profile: directProfile, Client: fake.NewClientset()}); err != nil {
 				t.Fatal(err)
 			}
@@ -1160,10 +1161,11 @@ func TestBuildWatchSet_AndReconcile_ExcludedHostNeverHijacksPeerIdentity(t *test
 
 	// On rescan with numeric/unset --management-project when the host cluster is
 	// excluded in scope.json, ambiguous direct is dropped and peer is watched once.
-	fxExRescan, sdExRescan, _ := newScopeReloadFixture(t, false)
+	fxExRescan, sdExRescan, clockEx := newScopeReloadFixture(t, false)
 	fxExRescan.set.f.clusterName = "prod"
 	fxExRescan.set.f.managementProject = "123456789012"
 	fxExRescan.set.f.clusterLocation = ""
+	fxExRescan.set.scopeReader = clusterprofiles.NewFileScopeReader(fxExRescan.set.f.scopeFiles(func() time.Time { return *clockEx }))
 	if err := fxExRescan.set.start(fxExRescan.ctx, targetCluster{Name: "prod", Profile: directProfile, Client: fake.NewClientset()}); err != nil {
 		t.Fatal(err)
 	}
@@ -1748,7 +1750,7 @@ func TestReconcileWatchSet_ScopeBackedBootAndRescanRefresh(t *testing.T) {
 		fx.set.f.scopeFile = sd.scopePath
 		fx.set.f.resolvedScopeFile = sd.resolvedPath
 		fx.set.f.scopeClustersFile = sd.scopeClustersPath
-		fx.set.now = func() time.Time { return scopeTestNow }
+		fx.set.scopeReader = clusterprofiles.NewFileScopeReader(fx.set.f.scopeFiles(func() time.Time { return scopeTestNow }))
 		got[0].Client = fake.NewClientset()
 		if err := fx.set.start(fx.ctx, got[0]); err != nil {
 			t.Fatal(err)
@@ -1980,4 +1982,93 @@ func mustNewDedup(t *testing.T, window time.Duration) *dedupCache {
 		t.Fatal(err)
 	}
 	return c
+}
+
+type fakeScopeReader struct {
+	snap  clusterprofiles.ScopeSnapshot
+	calls int
+	ctxs  []context.Context
+}
+
+func (r *fakeScopeReader) Read(ctx context.Context) clusterprofiles.ScopeSnapshot {
+	r.calls++
+	r.ctxs = append(r.ctxs, ctx)
+	return r.snap
+}
+
+func TestScopeDiscovery_FakeInMemoryScopeReader(t *testing.T) {
+	captureLog(t)
+	stubGKE(t)
+
+	id1 := clusterprofiles.Identity{Project: "p1", Location: "us-central1", Cluster: "c1"}
+	id2 := clusterprofiles.Identity{Project: "p2", Location: "us-east1", Cluster: "c2"}
+	reader := &fakeScopeReader{
+		snap: clusterprofiles.ScopeSnapshot{
+			Usable:        true,
+			ScopeReadable: true,
+			State:         "ok",
+			Revision: clusterprofiles.ScopeRevision{
+				MemberHash:  "sha256:fake1",
+				ResolvedAt:  scopeTestNow.Format(time.RFC3339),
+				ScopeSHA256: "fake-scope-sha-1",
+			},
+			Clusters: []clusterprofiles.ProfileIdentity{
+				{Profile: clusterprofiles.ScopeProfileName(id1), Identity: id1},
+			},
+		},
+	}
+
+	// Boot strictly through the injected ScopeReader with ZERO filesystem scope files.
+	type ctxKey struct{}
+	bootCtx := context.WithValue(context.Background(), ctxKey{}, "boot")
+	f := &flags{
+		scopeReader: reader,
+	}
+	got, err := buildWatchSet(bootCtx, f, newMetrics())
+	if err != nil {
+		t.Fatalf("buildWatchSet via fake ScopeReader: %v", err)
+	}
+	if reader.calls != 1 || reader.ctxs[0].Value(ctxKey{}) != "boot" {
+		t.Fatalf("boot Read calls=%d ctx=%v, want 1 with boot ctx", reader.calls, reader.ctxs)
+	}
+	if len(got) != 1 || got[0].identity() != "p1/us-central1/c1" || !got[0].ScopeBacked {
+		t.Fatalf("boot clusters = %+v, want [p1/us-central1/c1] ScopeBacked=true", got)
+	}
+
+	// Rescan strictly through the same injected ScopeReader (still zero files on disk).
+	fx := newReloadFixture(t, "host")
+	fx.set.f.profilesDir = ""
+	fx.set.f.scopeFile = ""
+	fx.set.f.resolvedScopeFile = ""
+	fx.set.f.scopeClustersFile = ""
+	fx.set.scopeReader = reader
+	got[0].Client = fake.NewClientset()
+	if err := fx.set.start(fx.ctx, got[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update in-memory snapshot to add id2.
+	reader.snap.Clusters = append(reader.snap.Clusters, clusterprofiles.ProfileIdentity{
+		Profile: clusterprofiles.ScopeProfileName(id2), Identity: id2,
+	})
+	rescanCtx := context.WithValue(fx.ctx, ctxKey{}, "rescan")
+	fx.set.reconcileWatchSet(rescanCtx)
+	if reader.calls != 2 || reader.ctxs[1].Value(ctxKey{}) != "rescan" {
+		t.Fatalf("rescan Read calls=%d ctx=%v, want 2 with rescan ctx", reader.calls, reader.ctxs)
+	}
+	if runs := runningIdentities(fx.set); strings.Join(runs, ",") != "p1/us-central1/c1,p2/us-east1/c2" {
+		t.Fatalf("after fake ScopeReader rescan = %v, want [p1/us-central1/c1 p2/us-east1/c2]", runs)
+	}
+
+	// Degrade snapshot in memory (state="too-large", Usable=false) -> retains both watches.
+	reader.snap = clusterprofiles.ScopeSnapshot{
+		Usable:         false,
+		ScopeReadable:  true,
+		State:          "too-large",
+		DegradedReason: `resolved scope state is "too-large", want "ok"`,
+	}
+	fx.set.reconcileWatchSet(fx.ctx)
+	if runs := runningIdentities(fx.set); strings.Join(runs, ",") != "p1/us-central1/c1,p2/us-east1/c2" {
+		t.Fatalf("degraded fake ScopeReader dropped running watches: %v", runs)
+	}
 }
