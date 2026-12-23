@@ -5313,12 +5313,13 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
 # its flip is prepared, in its own pull request a release before the flip.
 # Today it lists the compliance audit, the AI security audit, the fleet-wide
-# cost analysis, the security-patch audit and the stockout audit, each keyed
-# on its Hermes job's name (the operator's gate row, hermesCronGates), which
-# its built-in row will carry once a later release adds it, a release before
-# that audit's flip; the stockout audit (stockout-prevention) has no built-in
-# row yet. No canary is listed: not compliance-audit-canary, not
-# ai-security-audit-canary, not the security-patch audit's canary
+# cost analysis, the obtainability audit, the security-patch audit and the
+# stockout audit, each keyed on its Hermes job's name (the operator's gate
+# row, hermesCronGates), which its built-in row will carry once a later
+# release adds it, a release before that audit's flip; the stockout audit
+# (stockout-prevention) has no built-in row yet. No canary is listed: not
+# compliance-audit-canary, not ai-security-audit-canary, not
+# obtainability-audit-canary, not the security-patch audit's canary
 # (security-patch-orchestrator-canary), and not the stockout audit's planned
 # canary (stockout-prevention-canary, not yet a row), so a canary run's report
 # credential keeps the audit-report routes alone.
@@ -5326,6 +5327,7 @@ REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
     "ai-security-audit": "fleet-audit",
     "fleet-wide-cost-analysis": "fleet-audit",
+    "obtainability-audit": "fleet-audit",
     "security-patch-orchestrator": "fleet-audit",
     "stockout-prevention": "fleet-audit",
 })
