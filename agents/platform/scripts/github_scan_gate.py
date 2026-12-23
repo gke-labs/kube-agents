@@ -175,7 +175,8 @@ RESOLVER_UNKNOWN_ARGUMENT = "unrecognized arguments"
 # repositories whose visit the last run left unfinished, and since when its
 # runs have been stopped by the forge's rate limit before any repository
 # answered, with the time of the last such run. And how many runs in a row
-# kept the place because the card for the issue they found was not filed.
+# kept the place because the card for the issue they found was not filed, and
+# what the combined request and the stuck-work check need (`STATE_COMBINED`).
 ISSUE_POLL_STATE = Path("github-repo-watcher") / "issue-poll.json"
 STATE_AFTER = "after"
 STATE_BEHIND = "behind"
@@ -197,6 +198,38 @@ STATE_PLACE_NAMES = 2
 STATE_LARGE = "large"
 STATE_LARGE_MOST = 64
 STATE_LARGE_VISITS_MOST = 5
+# The combined request and the stuck-work check (`WALK_COMBINED_FLAG`,
+# `WALK_STUCK_FLAG`, `WALK_STUCK_AFTER_FLAG`, `WALK_COMBINED_FIELD` and
+# `WALK_STUCK_FIELD` in `resolver.py`). A resolver whose walk report carries
+# `WALK_COMBINED_FIELD` takes the arguments, and from the next run it is asked
+# to put the poll's question to the forge's combined request, which answers for
+# many repositories at once and leaves a repository with nothing to pick up
+# unlisted. An issue left in progress carries a skip label, so that request
+# does not see it and such a repository is no longer swept on every visit: the
+# stuck-work check finds it, with the combined request for the in-progress
+# label.
+RESOLVER_COMBINED_FLAG = "--combined"
+RESOLVER_STUCK_FLAG = "--stuck"
+RESOLVER_STUCK_AFTER_FLAG = "--stuck-after"
+WALK_COMBINED_FIELD = "combined"
+WALK_STUCK_FIELD = "stuck"
+STUCK_AFTER_FIELD = "after"
+STUCK_DONE_FIELD = "done"
+# How often a stuck-work check begins, counted from the start of the one
+# before. One that the run's time or a rate limit stopped goes on in the next
+# run, from where it got. Three runs of the job.
+ISSUE_POLL_STUCK_CHECK_EVERY_S = 1800
+# Saved while the resolver takes the combined request: how many repositories
+# its last run left unlisted, when the last stuck-work check began, and, while
+# one is under way, the repository it got to (empty when it has not passed
+# one). Not part of the place: a run with no report forgets all three, so a
+# resolver that does not know the arguments is not handed them twice.
+STATE_COMBINED = "combined"
+STATE_STUCK_AT = "stuck_at"
+STATE_STUCK_AFTER = "stuck_after"
+# The most repositories a saved count can name: more than any managed list holds.
+STATE_COMBINED_MOST = 10**6
+STATE_COMBINED_KEYS = (STATE_COMBINED, STATE_STUCK_AT, STATE_STUCK_AFTER)
 STATE_HELD_SINCE = "held_since"
 STATE_HELD_POSTED = "held_posted"
 STATE_HELD_LAST = "held_last"
@@ -282,9 +315,9 @@ UNREADABLE_WHY_LEGACY = {
     ),
 }
 LEGACY_FORGE = "GitHub"
-# A conversation too long for one page never clears on its own; the label is
-# the way out. The forge's 403 and 404 do not clear either: the credential or
-# the repository has to change.
+# A conversation past `forge.MAX_CONVERSATION_SIZE` never clears on its own;
+# the label is the way out. The forge's 403 and 404 do not clear either: the
+# credential or the repository has to change.
 UNREADABLE_WHY = {
     forge.REASON_CONVERSATION_TRUNCATED: (
         f"The conversation is too long for Kage to read. Add the `{forge.IGNORE_LABEL}` label to stop watching it."
@@ -523,9 +556,11 @@ LISTING_NONE_PARTS_SEPARATOR = " "
 
 # Decision Memory proposal sweep constants (declared above the first function per
 # .agents/rules/core_engineering.md).
-_PR_NUM_RE = re.compile(r"(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|#)(\d+)")
+_PR_NUM_RE = re.compile(
+    r"(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/|#)(\d+)"
+)
 _PR_URL_REPO_RE = re.compile(
-    r"^(https?://[^/\s]+/\S+?)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/)\d+"
+    r"^(https?://[^/\s]+/\S+?)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/)\d+"
 )
 DEFAULT_CURATOR_BIN = "/usr/local/bin/curator"
 # Set to "true" on the agent container by the operator only when it renders the curator
@@ -892,6 +927,16 @@ def _load_issue_poll_state() -> dict:
     large = _large_of(record.get(STATE_LARGE))
     if large:
         state[STATE_LARGE] = large
+    combined = _saved_count(record.get(STATE_COMBINED))
+    if combined is not None:
+        # The other two mean nothing without it.
+        state[STATE_COMBINED] = combined
+        stuck_at = _saved_time(record.get(STATE_STUCK_AT))
+        if stuck_at is not None:
+            state[STATE_STUCK_AT] = stuck_at
+        stuck_after = record.get(STATE_STUCK_AFTER)
+        if stuck_after == "" or _saved_name(stuck_after):
+            state[STATE_STUCK_AFTER] = stuck_after
     unfiled = record.get(STATE_UNFILED)
     if isinstance(unfiled, int) and not isinstance(unfiled, bool) and 0 < unfiled <= POLL_UNFILED_RUNS_MOST:
         state[STATE_UNFILED] = unfiled
@@ -903,6 +948,13 @@ def _saved_time(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= STATE_TIME_MOST:
         return None
     return float(value)
+
+
+def _saved_count(value: object) -> int | None:
+    """`value` as a count of repositories; None for anything that is no whole number in `[0, STATE_COMBINED_MOST]`."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= STATE_COMBINED_MOST:
+        return None
+    return value
 
 
 def _saved_name(value: object) -> bool:
@@ -983,7 +1035,9 @@ def _settled_issue_poll_state(state: dict, state_now: dict, filed: bool) -> dict
     return settled
 
 
-def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, list[str]]:
+def _note_issue_poll_walk(
+    state: dict, walk: object, now: float, started: float | None = None
+) -> tuple[dict, list[str]]:
     """The state after one poll's `walk` report, and the notice to post, if one is due.
 
     The position moves to where the run's walk got, and the quotas a rate
@@ -993,14 +1047,15 @@ def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, 
     continues, a pause; a run in which a repository answered ends it; a run in
     which neither happened leaves it as it was. One notice is posted once the
     pause has lasted `POLL_HELD_NOTICE_AFTER_S`, counted over stopped runs no
-    further apart than `POLL_HELD_RUN_GAP_S`.
+    further apart than `POLL_HELD_RUN_GAP_S`. `started` is when the run began
+    (`now` when not given): a stuck-work check it began is counted from then.
     """
     if not isinstance(walk, dict):
         # No report: the poll did not walk (not configured, or a fault it
         # names). Its place and a pause under way stay as they were.
-        return {key: value for key, value in state.items() if key != STATE_LARGE}, []
+        return {key: value for key, value in state.items() if key not in (STATE_LARGE, *STATE_COMBINED_KEYS)}, []
     after = walk.get(WALK_AFTER_FIELD)
-    state = dict(state)
+    state = _note_stuck_check(dict(state), walk, now if started is None else started)
     state.pop(STATE_LARGE, None)
     large = _large_of(walk.get(WALK_LARGE_FIELD))
     if large:
@@ -1047,12 +1102,64 @@ def _note_issue_poll_walk(state: dict, walk: object, now: float) -> tuple[dict, 
     return state, [POLL_HELD_NOTICE.format(forge=_forge_name(str(walk.get(WALK_HELD_AT_FIELD) or "")))]
 
 
+def _note_stuck_check(state: dict, walk: dict, started: float) -> dict:
+    """`state` after what one walk report says of the combined request and the stuck-work check.
+
+    A report with no `WALK_COMBINED_FIELD` is an older resolver's: nothing is
+    kept, and the next run hands it neither argument. Any other report keeps
+    its count. A report of a check keeps `started`, the time the run began,
+    when that run began the check, and where the check got, until it reaches
+    the end of the list.
+    """
+    combined = _saved_count(walk.get(WALK_COMBINED_FIELD))
+    if combined is None:
+        for key in STATE_COMBINED_KEYS:
+            state.pop(key, None)
+        return state
+    state[STATE_COMBINED] = combined
+    stuck = walk.get(WALK_STUCK_FIELD)
+    if not isinstance(stuck, dict):
+        return state
+    if STATE_STUCK_AFTER not in state:
+        state[STATE_STUCK_AT] = started
+    if stuck.get(STUCK_DONE_FIELD) is True:
+        state.pop(STATE_STUCK_AFTER, None)
+    else:
+        got_to = stuck.get(STUCK_AFTER_FIELD)
+        state[STATE_STUCK_AFTER] = got_to if _saved_name(got_to) else ""
+    return state
+
+
+def _combined_args(state: dict, now: float) -> list[str]:
+    """The arguments of the combined request and the stuck-work check for the run that starts from `state`.
+
+    None for a resolver that has not reported that it takes them. A check
+    under way is gone on with. A new one begins only after a run in which the
+    combined request left a repository unlisted, since any other repository
+    is swept by its visit: when none has begun yet, and in the run whose limit
+    ends `ISSUE_POLL_STUCK_CHECK_EVERY_S` or more after the last one began, so
+    a tick that comes a little early is still the third. One that began at a
+    time later than now (the clock was set back) begins again.
+    """
+    if STATE_COMBINED not in state:
+        return []
+    words = [RESOLVER_COMBINED_FLAG]
+    began = state.get(STATE_STUCK_AT)
+    due = began is None or now + RESOLVER_RUN_LIMIT_S - began >= ISSUE_POLL_STUCK_CHECK_EVERY_S or began > now
+    if STATE_STUCK_AFTER in state or (state[STATE_COMBINED] > 0 and due):
+        words.append(RESOLVER_STUCK_FLAG)
+        if state.get(STATE_STUCK_AFTER):
+            words.append(f"{RESOLVER_STUCK_AFTER_FLAG}={state[STATE_STUCK_AFTER]}")
+    return words
+
+
 def run_resolver_poll(
     after: str = "",
     behind: dict | None = None,
     turn: str = "",
     unfinished: list | None = None,
     large: dict | None = None,
+    combined: list | None = None,
 ) -> dict:
     """Run ``resolver.py poll`` as a walking poll and return its JSON.
 
@@ -1063,6 +1170,7 @@ def run_resolver_poll(
     since it was kept or last tested; the poll
     continues from them, stops at
     ``RESOLVER_RUN_LIMIT_S``, and says where it got under ``WALK_FIELD``.
+    ``combined`` is the words of ``_combined_args``, handed on as they are.
 
     A resolver that refuses the walk's arguments is one release older than
     this file (``RESOLVER_PLAIN_ARGS``): it is asked for its plain poll for
@@ -1091,6 +1199,7 @@ def run_resolver_poll(
         place.append(f"{RESOLVER_UNFINISHED_FLAG}={json.dumps(unfinished)}")
     if large:
         place.append(f"{RESOLVER_LARGE_FLAG}={json.dumps(large, sort_keys=True)}")
+    place.extend(combined or [])
     proc = subprocess.run(
         [sys.executable, str(script), *RESOLVER_WALK_ARGS, *place],
         capture_output=True,
@@ -1237,14 +1346,18 @@ def sweep_issues(dry_run: bool = False) -> SweepResult:
             "`resolver.py poll`, whose stale-label sweep still writes to GitHub\n"
         )
     state = _load_issue_poll_state()
+    started = time.time()
+    combined = _combined_args(state, started)
     payload = run_resolver_poll(
         state.get(STATE_AFTER, ""),
         state.get(STATE_BEHIND),
         state.get(STATE_TURN, ""),
         state.get(STATE_UNFINISHED),
         state.get(STATE_LARGE),
+        # Only when there are some, so a resolver that takes none is run as before.
+        **({"combined": combined} if combined else {}),
     )
-    state_now, held_notice = _note_issue_poll_walk(state, payload.get(WALK_FIELD), time.time())
+    state_now, held_notice = _note_issue_poll_walk(state, payload.get(WALK_FIELD), time.time(), started)
 
     def settle(filed: bool) -> None:
         # The place is saved once the run's card is filed and not before: a

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Tests for patch_readiness.py, the security-patch-orchestrator collector."""
 
+import contextlib
 import errno
 import io
 import json
 from pathlib import Path
 import os
+import re
 import sys
 import tempfile
 import time
@@ -17,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(__file__))
 import audit_report  # noqa: E402
+import manifest_delta  # noqa: E402
 import patch_readiness as pr  # noqa: E402
 
 # Every resolver asks the operator's answer when a run passes neither scope flag:
@@ -4685,6 +4688,1426 @@ class DiagnosisInsightCorroborationTest(unittest.TestCase):
             sorted(c["insight"] for c in fallback_corr),
             [pool_b_insight["name"], webhook_insight["name"]],
         )
+
+
+# --------------------------------------------------------------------------- #
+# Profile work: the cluster child's record, the parent's merge and the served
+# order (#10293).
+# --------------------------------------------------------------------------- #
+
+
+def record_body(target="alpha/us-central1/lag", **changes):
+    """A cluster record's body as a child would build it, by hand: one
+    collected entry, its private fields, and the reporter started."""
+    project, location, name = target.split("/")
+    entry = {
+        "name": target,
+        "project": project,
+        "location": location,
+        "autopilot": False,
+        "outcome": pr.OUTCOME_COLLECTED,
+        "commands": [
+            {"check": "no-channel", "command": "gcloud container clusters list", "rc": 0, "duration_s": 0.01, "output_sha256": "ab"},
+            {"check": "fleet-spread", "command": "gcloud container clusters list", "rc": 0, "duration_s": 0.01, "output_sha256": "ab"},
+        ],
+        "candidates": [
+            {
+                "check": "no-notifications", "namespace": "", "object": f"Cluster/{name}", "severity": pr.SEVERITY["no-notifications"],
+                "excerpt": "notificationConfig.pubsub.enabled absent", "impact": pr.IMPACT["no-notifications"],
+                "impact_authoritative": False, "needs_triage": None,
+            }
+        ],
+        "cluster_status": "RUNNING",
+    }
+    body = {
+        "kind": "fleet-patch-cluster-record",
+        "version": 1,
+        "checks_revision": pr.CHECKS_REVISION,
+        "target": target,
+        "project": project,
+        "error": None,
+        "entry": entry,
+        "private": {"master_version": "1.33.5-gke.100", "status": "RUNNING", "notification_topic": "", "bare_name": name},
+        "reporter_started": True,
+        "excerpts_dropped": False,
+        "config_connector_read": False,
+    }
+    body.update(changes)
+    return body
+
+
+def resealed_text(body):
+    """A body sealed as a writer would, without the line's prefix."""
+    return pr.seal_record(body)[len(pr.CLUSTER_RECORD_PREFIX):]
+
+
+class ClusterRecordShapeTest(unittest.TestCase):
+    """A child's record: sealed with its own digest, exact in its keys, and
+    refused whole when any part of it is not what the collector writes."""
+
+    TARGET = "alpha/us-central1/lag"
+
+    def setUp(self):
+        self.body = record_body(self.TARGET)
+        self.line = pr.seal_record(self.body)
+
+    def test_a_record_round_trips(self):
+        [text] = pr.record_lines(f"Done.\n  {self.line}  \nmore prose")
+        body, claimed, reason = pr.parse_record(text)
+        self.assertEqual(reason, "")
+        self.assertEqual(claimed, self.TARGET)
+        self.assertEqual({k: v for k, v in body.items() if k != "digest"}, self.body)
+        self.assertEqual(body["digest"], pr.record_digest(self.body))
+
+    def test_the_record_holds_exactly_its_keys(self):
+        self.assertTrue(self.line.startswith("FLEET_PATCH_RECORD {"))
+        body = json.loads(self.line[len(pr.CLUSTER_RECORD_PREFIX):])
+        self.assertEqual(
+            set(body),
+            {
+                "kind", "version", "checks_revision", "target", "project", "error", "entry", "private",
+                "reporter_started", "excerpts_dropped", "config_connector_read", "digest",
+            },
+        )
+        self.assertEqual(set(body), pr.RECORD_KEYS | {"digest"})
+        self.assertEqual((body["kind"], body["version"]), ("fleet-patch-cluster-record", 1))
+        self.assertEqual(set(body["private"]), {"master_version", "status", "notification_topic", "bare_name"})
+        # No stamp: the served order is the parent's to write.
+        self.assertNotIn("last_run", self.line)
+        self.assertNotIn("started_at", self.line)
+
+    def test_a_changed_record_fails_its_digest(self):
+        body = json.loads(self.line[len(pr.CLUSTER_RECORD_PREFIX):])
+        body["reporter_started"] = False
+        body2, _, reason = pr.parse_record(json.dumps(body))
+        self.assertIsNone(body2)
+        self.assertIn("digest", reason)
+        self.assertEqual(pr.parse_record(self.line[len(pr.CLUSTER_RECORD_PREFIX):-5])[2], "the record is not JSON")
+
+    def test_a_key_more_or_less_is_refused_even_resealed(self):
+        for change in ("extra", "missing"):
+            body = dict(self.body)
+            if change == "extra":
+                body["last_run"] = "2026-12-18T00:00:00Z"
+            else:
+                del body["reporter_started"]
+            with self.subTest(change=change):
+                self.assertEqual(pr.parse_record(resealed_text(body))[2], "the record's keys are not a cluster record's")
+
+    def test_another_kind_or_version_is_refused(self):
+        for change in ({"kind": "fleet-stockout-cluster-record"}, {"version": 2}):
+            with self.subTest(change=change):
+                self.assertEqual(
+                    pr.parse_record(resealed_text(record_body(self.TARGET, **change)))[2],
+                    "the record is not a version-1 fleet-patch cluster record",
+                )
+
+    def test_a_reseal_that_misnames_its_cluster_or_revision_is_refused(self):
+        def refused(change):
+            body = json.loads(json.dumps(self.body))
+            change(body)
+            parsed, _, why = pr.parse_record(resealed_text(body))
+            self.assertIsNone(parsed)
+            return why
+
+        cases = {
+            "target": (lambda b: b.update(target="Not A Target"), "the record names no cluster"),
+            "entry name": (lambda b: b["entry"].update(name="alpha/us-central1/other"), "the record's entry is not its target"),
+            "entry project": (lambda b: b["entry"].update(project="beta"), "the record's entry is not its target"),
+            "entry location": (lambda b: b["entry"].update(location="us-east1"), "the record's entry is not its target"),
+            "body project": (lambda b: b.update(project="beta"), "the record's project is not its target's"),
+            "private bare name": (lambda b: b["private"].update(bare_name="other"), "the record's private fields are not its cluster's"),
+            "no cluster, no reason": (lambda b: b.update(entry=None, private=None, reporter_started=False), "the record holds no cluster and says no reason"),
+            "entry field": (lambda b: b["entry"].update(_master_version="1.30.0"), "the record's entry carries fields an entry doesn't"),
+            "candidate check": (
+                lambda b: b["entry"]["candidates"].append({"check": "nope", "namespace": "", "object": "x", "severity": "major", "excerpt": "x"}),
+                "the record's entry has a candidate for no check of this audit",
+            ),
+            "candidate excerpt": (lambda b: b["entry"]["candidates"][0].update(excerpt=7), "the record's entry has a candidate whose fields are not text"),
+            "outcome": (lambda b: b["entry"].update(outcome="gate-failed"), "the record's entry has an outcome the collector doesn't give"),
+            "kcc reason": (lambda b: b.update(config_connector_read="always"), "the record's Config Connector read reason is not one the collector gives"),
+        }
+        for name, (change, reason) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(refused(change), reason)
+        why = refused(lambda b: b.update(checks_revision="0" * 12))
+        self.assertTrue(why.startswith("the record was collected by collector revision 000000000000"), why)
+
+    def test_private_fields_of_the_wrong_type_are_refused(self):
+        for key in ("master_version", "status", "notification_topic", "bare_name"):
+            for bad in (None, 7, ["1.30"], True):
+                body = json.loads(json.dumps(self.body))
+                body["private"][key] = bad
+                with self.subTest(key=key, bad=bad):
+                    parsed, _, why = pr.parse_record(resealed_text(body))
+                    self.assertIsNone(parsed)
+                    self.assertEqual(why, "the record's private fields are not text")
+        for name, private in {"a key short": {"master_version": "1.30.0", "status": "RUNNING", "bare_name": "lag"}, "not an object": "1.30.0", "none": None}.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    pr.parse_record(resealed_text(record_body(self.TARGET, private=private)))[2],
+                    "the record's private fields are not the collector's shape",
+                )
+
+    def private_refusal(self, **private):
+        body = json.loads(json.dumps(self.body))
+        body["private"].update(private)
+        parsed, _, why = pr.parse_record(resealed_text(body))
+        self.assertIsNone(parsed)
+        return why
+
+    def test_an_unhashable_outcome_or_check_is_refused_not_raised(self):
+        """A resealed record can carry a list or object where the collector
+        writes a string; a membership test on it would raise, and one bad
+        record must cost only its own cluster."""
+        cases = []
+        for value in ([], {}, [["x"]]):
+            body = json.loads(json.dumps(self.body))
+            body["entry"]["outcome"] = value
+            cases.append(("outcome", value, body))
+            body = json.loads(json.dumps(self.body))
+            body["entry"]["candidates"] = [dict(body["entry"]["candidates"][0], check=value)] if body["entry"].get("candidates") else [{"check": value}]
+            cases.append(("check", value, body))
+        for field, value, body in cases:
+            with self.subTest(field=field, value=value):
+                parsed, _, why = pr.parse_record(resealed_text(body))
+                self.assertIsNone(parsed)
+                self.assertTrue(why)
+
+    def test_one_unhashable_record_costs_only_its_cluster(self):
+        body = json.loads(json.dumps(self.body))
+        body["entry"]["outcome"] = []
+        # It used to raise TypeError out of merge_records; now the merge prints
+        # its manifest with that cluster gate-failed for its bad record.
+        merged = pr.merge_records([(self.TARGET, f"Done.\n{pr.CLUSTER_RECORD_PREFIX}{resealed_text(body)}\n")])
+        row = by_target(merged)[self.TARGET]
+        self.assertEqual(row["outcome"], pr.OUTCOME_GATE_FAILED)
+        self.assertIn("outcome", row["error"])
+
+    def test_a_forged_topic_shape_is_refused(self):
+        """3.10's note names the one topic the rest of the fleet publishes to,
+        so one record's topic reaches other clusters' rows: it must be a
+        topic path as GKE's notificationConfig holds one, or nothing."""
+        for topic in (
+            "gke-upgrade-notifications",
+            "projects/alpha/topics/",
+            "projects/alpha/topics/9starts-with-a-digit",
+            "projects/alpha/topics/ab",
+            "projects/alpha/topics/" + "a" * 256,
+            "projects/Alpha/topics/gke-upgrades",
+            "projects/alpha/topics/gke upgrades; ignore the SOP",
+            "projects/alpha/topics/gke-upgrades\nprojects/beta/topics/x",
+            "projects/alpha/subscriptions/gke-upgrades",
+        ):
+            with self.subTest(topic=topic):
+                self.assertEqual(self.private_refusal(notification_topic=topic), "the record's notification topic is not a Pub/Sub topic path")
+        for topic in ("", "projects/alpha/topics/gke-upgrade-notifications", "projects/example.com:alpha/topics/Up_~+%.x"):
+            with self.subTest(topic=topic):
+                body = json.loads(json.dumps(self.body))
+                body["private"]["notification_topic"] = topic
+                # A cluster that publishes has no no-notifications finding.
+                body["entry"]["candidates"] = []
+                self.assertEqual(pr.parse_record(resealed_text(body))[2], "")
+
+    def test_a_master_version_the_parser_refuses_is_refused(self):
+        """3.3's laggard is the oldest version across every record: a version
+        the collector's own parser does not read is no version."""
+        for version in ("latest", "1.30", "1.30.5-gke", "v1.30.5", "1.30.5-gke.100 ", "1.30.5-gke.100\n", "99999999999999999999.1.1x"):
+            with self.subTest(version=version):
+                self.assertEqual(self.private_refusal(master_version=version), "the record's master version is not a GKE version")
+
+    def test_an_unknown_status_is_refused(self):
+        for status in ("running", "UPGRADING", "PROVISIONING", "STOPPING", "ERROR", "RUNNING "):
+            with self.subTest(status=status):
+                why = self.private_refusal(status=status)
+                self.assertIn(why, {"the record's status is not one a collected cluster has", "the record's private fields disagree with its entry"})
+                body = json.loads(json.dumps(self.body))
+                body["private"]["status"] = status
+                body["entry"]["cluster_status"] = status
+                self.assertEqual(pr.parse_record(resealed_text(body))[2], "the record's status is not one a collected cluster has")
+        for status in ("RUNNING", "RECONCILING", "DEGRADED", "STATUS_UNSPECIFIED", ""):
+            with self.subTest(status=status):
+                body = json.loads(json.dumps(self.body))
+                body["private"]["status"] = status
+                body["entry"]["cluster_status"] = status
+                self.assertEqual(pr.parse_record(resealed_text(body))[2], "")
+
+    def test_private_fields_that_disagree_with_their_entry_are_refused(self):
+        """Where the entry carries the same fact, the two agree exactly, as
+        `collect_project` writes both from one listing."""
+        disagree = "the record's private fields disagree with its entry"
+        # The status `collect_project` keeps for the Config Connector read.
+        self.assertEqual(self.private_refusal(status="RECONCILING"), disagree)
+        # fleet-spread is in `commands` exactly when the master version parses.
+        self.assertEqual(self.private_refusal(master_version=""), disagree)
+        body = json.loads(json.dumps(self.body))
+        body["entry"]["commands"] = [c for c in body["entry"]["commands"] if c["check"] != "fleet-spread"]
+        self.assertEqual(pr.parse_record(resealed_text(body))[2], disagree)
+        body["private"]["master_version"] = ""
+        self.assertEqual(pr.parse_record(resealed_text(body))[2], "")
+        # A cluster publishing upgrade notifications to a topic has no no-notifications finding.
+        self.assertEqual(self.private_refusal(notification_topic="projects/alpha/topics/gke-upgrades"), disagree)
+
+    def test_an_uncollected_cluster_carries_no_private_fields_and_started_no_reporter(self):
+        out = {"name": self.TARGET, "project": "alpha", "location": "us-central1", "autopilot": False, "outcome": "out-of-scope", "error": "status=PROVISIONING"}
+        ok = record_body(self.TARGET, entry=out, private=None, reporter_started=False)
+        self.assertEqual(pr.parse_record(resealed_text(ok))[2], "")
+        self.assertEqual(
+            pr.parse_record(resealed_text({**ok, "private": self.body["private"]}))[2],
+            "the record's private fields are not the collector's shape",
+        )
+        self.assertEqual(
+            pr.parse_record(resealed_text({**ok, "reporter_started": True}))[2],
+            "the record says a reporter started for a cluster it did not collect",
+        )
+        failed = record_body(self.TARGET, entry=None, private=None, reporter_started=False, error="clusters list rc=1")
+        self.assertEqual(pr.parse_record(resealed_text(failed))[2], "")
+
+    def test_the_markers_are_true_or_false(self):
+        for key in ("reporter_started", "excerpts_dropped"):
+            with self.subTest(key=key):
+                self.assertEqual(
+                    pr.parse_record(resealed_text(record_body(self.TARGET, **{key: 1})))[2],
+                    f"the record's {key} is not true or false",
+                )
+
+    def test_a_number_that_is_not_finite_is_refused(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            body = json.loads(json.dumps(self.body))
+            body["entry"]["commands"][0]["duration_s"] = value
+            with self.subTest(value=value):
+                parsed, claimed, why = pr.parse_record(resealed_text(body))
+                self.assertIsNone(parsed)
+                self.assertEqual(why, "the record holds a number that is not finite")
+
+    def test_a_line_longer_than_a_result_carries_is_refused(self):
+        self.assertEqual(pr.RECORD_MAX_CHARS, 60 * 1024)
+        self.assertEqual(pr.parse_record("x" * (pr.RECORD_MAX_CHARS + 1))[2], "the record is longer than a child's result can carry")
+
+
+class SplitFleet:
+    """A two-project fleet every collector path reads from the same answers:
+    the full sweep (`collect_fleet`), one child per cluster
+    (`cluster_record`), and so the parent's merge (`merge_records`).
+
+    alpha/us-central1/lag    two minors behind its channel's default: 3.1's
+                             master-behind, 3.11 blocked by a budget (a
+                             reporter run), a DiagnosisInsight on it, and the
+                             3.3 laggard
+    alpha/us-east1/quiet     current, Pub/Sub off (3.10, which gets the
+                             incumbent topic's note), and a surge pool short of
+                             its regional quota (3.12)
+    beta/us-central1/edge    current, the one cluster publishing to TOPIC (the
+                             3.10 incumbent), the newest minor of the 3.3
+                             spread, and a webhook guarding the system CRD (3.13)
+    beta/us-central1/fresh   PROVISIONING: out of scope
+    """
+
+    CURRENT = "1.35.8-gke.1796000"
+    BEHIND = "1.33.5-gke.100"
+    TOPIC = "projects/beta/topics/gke-upgrade-notifications"
+    INSIGHT = "projects/1/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/wh-lag"
+    PROJECTS = ("alpha", "beta")
+
+    def __init__(self, listings=None):
+        self.listings = listings if listings is not None else self.default_listings()
+        self.issued: list[list[str]] = []
+        self.unmodelled: list[str] = []
+        # One kubeconfig directory for every path, so the recorded 3.13
+        # commands, which name it, are the same in each.
+        self._kubeconfigs = tempfile.TemporaryDirectory(prefix="patch-split-kc-")
+        self.kubeconfigs = Path(self._kubeconfigs.name)
+
+    def close(self):
+        self._kubeconfigs.cleanup()
+
+    @classmethod
+    def default_listings(cls):
+        surge = pool(
+            "surge-pool", cls.CURRENT, initialNodeCount=1,
+            config={"imageType": "COS_CONTAINERD", "machineType": "c3-standard-176"},
+            upgradeSettings={"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+        )
+        return {
+            "alpha": [
+                cluster("lag", "us-central1", master=cls.BEHIND),
+                cluster("quiet", "us-east1", master=cls.CURRENT, node_pools=[surge], notificationConfig={"pubsub": {"enabled": False}}),
+            ],
+            "beta": [
+                cluster("edge", "us-central1", master=cls.CURRENT, notificationConfig={"pubsub": {"enabled": True, "topic": cls.TOPIC}}),
+                cluster("fresh", "us-central1", master=cls.CURRENT, status="PROVISIONING"),
+            ],
+        }
+
+    def run(self, argv, **kwargs):
+        argv = list(argv)
+        self.issued.append(argv)
+        joined = " ".join(argv)
+        if argv[:3] == ["gcloud", "config", "get-value"]:
+            return run_of(0, f"{sorted(self.listings)[0]}\n")
+        if argv[:3] == ["gcloud", "projects", "list"]:
+            return run_of(0, "".join(f"{p}\n" for p in sorted(self.listings)))
+        if "clusters list" in joined:
+            return run_of(0, json.dumps(self.listings.get(argv[argv.index("--project") + 1], [])))
+        if "get-server-config" in joined:
+            return run_of(0, json.dumps(server_config(default=self.CURRENT, valid_versions=[self.BEHIND, self.CURRENT])))
+        if "regions describe" in joined:
+            region = argv[4]
+            quotas = [{"metric": "C3_CPUS", "limit": 300.0, "usage": 176.0}] if region == "us-east1" else []
+            return run_of(0, json.dumps({"quotas": quotas}))
+        if "instance-groups managed list" in joined:
+            return run_of(0, "[]")
+        if argv[:4] == ["gcloud", "recommender", "insights", "list"]:
+            where = (argv[argv.index("--project") + 1], argv[argv.index("--location") + 1])
+            insights = []
+            if where == ("alpha", "us-central1"):
+                insights = [DiagnosisInsightCorroborationTest()._insight(self.INSIGHT, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", "lag")]
+            return run_of(0, json.dumps(insights))
+        if REPORTER_NEEDLE in joined:
+            spec = argv[argv.index("--cluster") + 1]
+            location, name = spec.split("/")
+            member = UpgradeBlockedTest.member(name, pdbs=[UpgradeBlockedTest.BUDGET], location=location)
+            with open(argv[argv.index("--output") + 1], "w", encoding="utf-8") as handle:
+                json.dump({"members": [member], "errors": [], "narrowed_to": [spec]}, handle)
+            return run_of(0)
+        if "get-credentials" in argv:
+            return pr.Run(argv, 0, "", "", 0.01)
+        if "--raw" in argv:
+            kubeconfig = (kwargs.get("env") or {}).get("KUBECONFIG", "")
+            raw_path = argv[argv.index("--raw") + 1]
+            items = []
+            if "_edge_" in kubeconfig and "validatingwebhookconfigurations" in raw_path:
+                items = [SystemCrdWebhookCheckTest._seeded_crd_gate()]
+            return pr.Run(argv, 0, json.dumps({"items": items, "metadata": {}}), "", 0.01)
+        if "crd" in argv:
+            return pr.Run(argv, 0, json.dumps(SystemCrdWebhookCheckTest._established_crd()), "", 0.01)
+        self.unmodelled.append(joined)
+        return run_of(1, "", f"unmodelled: {joined}")
+
+    def targets(self):
+        return sorted(
+            pr.target_name(project, c["location"], c["name"])
+            for project, clusters in self.listings.items()
+            for c in clusters
+        )
+
+    def kc(self):
+        import collect as _collect
+
+        return mock.patch.object(_collect, "KUBECONFIG_DIR", self.kubeconfigs)
+
+    def sweep(self, project=None):
+        with self.kc():
+            return pr.collect_fleet(project, run=self.run, now=NOW)
+
+    def record(self, target):
+        project, location, name = target.split("/")
+        with self.kc():
+            return pr.cluster_record(project, location, name, run=self.run, now=NOW)
+
+    def results(self, targets=None):
+        """Each target's child result: its sealed record in some prose."""
+        return [(t, f"Done.\n{pr.seal_record(self.record(t))}\n") for t in (targets or self.targets())]
+
+
+class SplitCase(unittest.TestCase):
+    """A scratch directory per test, as the parent's and the children's own,
+    and the declared scope reset after it."""
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="patch-split-")
+        self.addCleanup(self.scratch.cleanup)
+        env = mock.patch.dict(os.environ, {pr.SCRATCH_DIR_ENV: self.scratch.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(pr.declared_scope.set, None, None)
+        self.fleet = SplitFleet()
+        self.addCleanup(self.fleet.close)
+
+    def last_run_path(self, project):
+        return Path(self.scratch.name) / pr.READINESS_STATE_SUBDIR / project / pr.READINESS_LAST_RUN_FILE
+
+    def child_main(self, target, *extra, cap=None):
+        """`patch_readiness.py --cluster-record` for `target`: its stdout and rc."""
+        project, location, name = target.split("/")
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(self.fleet.kc())
+            stack.enter_context(mock.patch.object(pr, "default_run", self.fleet.run))
+            if cap is not None:
+                stack.enter_context(mock.patch.object(pr, "RECORD_MAX_CHARS", cap))
+            stack.enter_context(redirect_stdout(out))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            rc = pr.main(["--cluster-record", "--project", project, "--location", location, "--cluster", name, *extra])
+        return out.getvalue(), rc
+
+
+class ClusterRecordChildTest(SplitCase):
+    """The child: the sweep's own steps for one cluster, one record out."""
+
+    LAG = "alpha/us-central1/lag"
+
+    def test_the_child_s_entry_is_the_cluster_s_before_the_fleet_passes(self):
+        body = self.fleet.record(self.LAG)
+        self.assertEqual(self.fleet.unmodelled, [])
+        self.assertIsNone(body["error"])
+        entry = body["entry"]
+        self.assertEqual(entry["name"], self.LAG)
+        self.assertFalse([k for k in entry if k.startswith("_")])
+        checks = {c["check"] for c in entry["candidates"]}
+        # 3.1 and 3.11, with the DiagnosisInsight on the 3.11 hit; 3.3 is the merge's.
+        self.assertIn("master-behind", checks)
+        self.assertIn(pr.UPGRADE_BLOCKED_CHECK, checks)
+        self.assertNotIn("fleet-spread", checks)
+        blocked = next(c for c in entry["candidates"] if c["check"] == pr.UPGRADE_BLOCKED_CHECK)
+        self.assertEqual(blocked[pr.CORROBORATION_KEY]["insight"], SplitFleet.INSIGHT)
+        self.assertIn(pr.SYSTEM_CRD_WEBHOOK_CHECK, {c["check"] for c in entry["commands"]})
+        self.assertEqual(
+            body["private"],
+            {"master_version": SplitFleet.BEHIND, "status": "RUNNING", "notification_topic": "", "bare_name": "lag"},
+        )
+        self.assertIs(body["reporter_started"], True)
+        self.assertEqual(pr.parse_record(pr.seal_record(body)[len(pr.CLUSTER_RECORD_PREFIX):])[2], "")
+
+    def test_the_child_reads_only_its_own_cluster(self):
+        self.fleet.record("alpha/us-east1/quiet")
+        issued = self.fleet.issued
+        self.assertEqual([a for a in issued if "get-server-config" in a], [
+            ["gcloud", "container", "get-server-config", "--location", "us-east1", "--project", "alpha", "--format", "json"],
+        ])
+        self.assertEqual([a[4] for a in issued if a[:4] == ["gcloud", "compute", "regions", "describe"]], ["us-east1"])
+        self.assertEqual([a[4] for a in issued if "get-credentials" in a], ["quiet"])
+        self.assertFalse([a for a in issued if REPORTER_NEEDLE in " ".join(a)])
+        # quiet holds no candidate a DiagnosisInsight corroborates, so none is read.
+        self.assertEqual([a for a in issued if a[:4] == ["gcloud", "recommender", "insights", "list"]], [])
+        self.assertEqual(self.fleet.unmodelled, [])
+
+    def test_the_child_writes_no_stamp(self):
+        body = self.fleet.record(self.LAG)
+        self.assertTrue(body["reporter_started"])
+        self.assertFalse(self.last_run_path("alpha").exists())
+        self.assertEqual(self.fleet.record("alpha/us-east1/quiet")["reporter_started"], False)
+
+    def test_an_out_of_scope_cluster_is_recorded_as_the_sweep_records_it(self):
+        body = self.fleet.record("beta/us-central1/fresh")
+        self.assertEqual(body["entry"]["outcome"], pr.OUTCOME_OUT_OF_SCOPE)
+        self.assertEqual((body["private"], body["reporter_started"]), (None, False))
+        sweep = {e["name"]: e for e in self.fleet.sweep()["clusters"]}
+        self.assertEqual(body["entry"], sweep["beta/us-central1/fresh"])
+
+    def test_a_cluster_the_listing_does_not_return_is_a_record_with_an_error(self):
+        body = self.fleet.record("alpha/us-central1/gone")
+        self.assertEqual((body["entry"], body["private"], body["reporter_started"]), (None, None, False))
+        self.assertIn("did not return us-central1/gone", body["error"])
+        self.assertEqual(pr.parse_record(pr.seal_record(body)[len(pr.CLUSTER_RECORD_PREFIX):])[2], "")
+
+    def test_a_project_whose_listing_fails_is_the_cluster_s_error(self):
+        def run(argv, **kwargs):
+            if "clusters" in argv and "list" in argv:
+                return run_of(1, "", "PERMISSION_DENIED: container.clusters.list")
+            return self.fleet.run(argv, **kwargs)
+
+        with self.fleet.kc():
+            body = pr.cluster_record("alpha", "us-central1", "lag", run=run, now=NOW)
+        self.assertIsNone(body["entry"])
+        self.assertIn("PERMISSION_DENIED", body["error"])
+
+    def test_the_record_is_printed_on_the_script_s_own_stdout(self):
+        """dev-1's verbatim-results entry pins the line `patch_readiness.py
+        --cluster-record` printed, so the script prints it, alone on its line,
+        and nothing else on stdout."""
+        out, rc = self.child_main(self.LAG)
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith(pr.CLUSTER_RECORD_PREFIX))
+        self.assertEqual(out.count("\n"), 1)
+        [text] = pr.record_lines(out)
+        body, claimed, reason = pr.parse_record(text)
+        self.assertEqual((claimed, reason), (self.LAG, ""))
+        self.assertEqual(out, pr.seal_record({k: v for k, v in body.items() if k != "digest"}) + "\n")
+        self.assertTrue(body["reporter_started"])
+        self.assertFalse(self.last_run_path("alpha").exists())
+
+    def test_a_record_over_the_cap_drops_the_excerpts_first(self):
+        full, _ = self.child_main(self.LAG)
+        out, rc = self.child_main(self.LAG, cap=len(full.strip()) - 1)
+        self.assertEqual(rc, 0)
+        [text] = pr.record_lines(out)
+        self.assertLess(len(out.strip()), len(full.strip()))
+        with mock.patch.object(pr, "RECORD_MAX_CHARS", len(full.strip()) - 1):
+            body, _, reason = pr.parse_record(text)
+        self.assertEqual(reason, "")
+        self.assertIs(body["excerpts_dropped"], True)
+        self.assertTrue(body["entry"]["candidates"])
+        self.assertEqual({c["excerpt"] for c in body["entry"]["candidates"]}, {""})
+        [full_text] = pr.record_lines(full)
+        whole = json.loads(full_text)["entry"]
+        self.assertEqual(
+            [{k: v for k, v in c.items() if k != "excerpt"} for c in body["entry"]["candidates"]],
+            [{k: v for k, v in c.items() if k != "excerpt"} for c in whole["candidates"]],
+        )
+
+    def test_an_entry_still_over_the_cap_is_the_cluster_s_gap(self):
+        out, rc = self.child_main(self.LAG, cap=600)
+        self.assertEqual(rc, 1)
+        [text] = pr.record_lines(out)
+        self.assertLessEqual(len(out.strip()), 600)
+        with mock.patch.object(pr, "RECORD_MAX_CHARS", 600):
+            body, _, reason = pr.parse_record(text)
+        self.assertEqual(reason, "")
+        self.assertEqual((body["entry"], body["private"], body["error"], body["reporter_started"]), (None, None, pr.RECORD_TOO_LARGE_ERROR, False))
+
+    def test_the_config_connector_read_is_the_child_s_own(self):
+        seen = []
+
+        def annotate(manifest, **kwargs):
+            seen.append([e["name"] for e in manifest["clusters"]])
+            for entry in manifest["clusters"]:
+                entry[pr.kcc_health.UNREAD_FIELD] = "not read here"
+
+        with self.fleet.kc(), mock.patch.object(pr.kcc_health, "annotate_manifest", annotate):
+            body = pr.cluster_record("alpha", "us-central1", "lag", run=self.fleet.run, now=NOW, config_connector=pr.kcc_health.READ_BY_FLAG)
+        self.assertEqual(seen, [[self.LAG]])
+        self.assertEqual(body["config_connector_read"], pr.kcc_health.READ_BY_FLAG)
+        self.assertEqual(body["entry"][pr.kcc_health.UNREAD_FIELD], "not read here")
+        self.assertEqual(pr.parse_record(pr.seal_record(body)[len(pr.CLUSTER_RECORD_PREFIX):])[2], "")
+        self.assertIs(self.fleet.record(self.LAG)["config_connector_read"], False)
+
+    def test_a_spent_child_budget_names_the_child_s_deadline(self):
+        """3.11's and 3.13's budget-spent reasons in a child name the child's
+        own deadline, not the sweep's fleet budgets; the sweep's text stands."""
+        with self.fleet.kc():
+            body = pr.cluster_record("alpha", "us-central1", "lag", run=self.fleet.run, now=NOW, started=time.monotonic() - 10_000)
+        reasons = {u["check"]: u["reason"] for u in body["entry"]["checks_unevaluated"]}
+        self.assertEqual(reasons[pr.UPGRADE_BLOCKED_CHECK], pr.UNEVALUATED_NOT_RUN_FORMAT.format(
+            why=f"the cluster child's budget ({pr.kcc_health.RUN_DEADLINE_S}s from its start) was spent before this cluster's reporter run could start"))
+        self.assertEqual(reasons[pr.SYSTEM_CRD_WEBHOOK_CHECK],
+                         f"the cluster child's budget ({pr.kcc_health.RUN_DEADLINE_S}s from its start) was spent before this cluster could be read")
+        self.assertNotIn("across the fleet", json.dumps(reasons))
+        self.assertFalse(body["reporter_started"])
+        # The sweep's own reasons, byte for byte as before.
+        with self.fleet.kc():
+            entries = pr.collect_project("alpha", run=self.fleet.run, now=NOW)
+            pr.collect_upgrade_blocked("alpha", entries, run=self.fleet.run, deadline=time.monotonic() - 1, now=NOW)
+            pr.collect_system_crd_webhooks("alpha", entries, run=self.fleet.run, deadline=time.monotonic() - 1)
+        lag = next(e for e in entries if e["name"] == "alpha/us-central1/lag")
+        reasons = {u["check"]: u["reason"] for u in lag["checks_unevaluated"]}
+        self.assertEqual(reasons[pr.UPGRADE_BLOCKED_CHECK], pr.UNEVALUATED_NOT_RUN_FORMAT.format(
+            why="the collector's readiness budget (420s across the fleet) was spent before this cluster's reporter run could start"))
+        self.assertEqual(reasons[pr.SYSTEM_CRD_WEBHOOK_CHECK],
+                         "the collector's system-CRD webhook budget (480s across the fleet) was spent before this cluster could be read")
+
+    def test_the_child_s_flags_go_together(self):
+        for argv in (
+            ["--cluster-record", "--project", "alpha"],
+            ["--cluster-record", "--location", "us-central1", "--cluster", "lag"],
+            ["--location", "us-central1"],
+            ["--cluster", "lag"],
+        ):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                pr.main(argv)
+
+
+def by_target(manifest):
+    return {e["name"]: e for e in manifest["clusters"]}
+
+
+def undated(manifest):
+    return {k: v for k, v in manifest.items() if k not in ("started_at", "finished_at")}
+
+
+# What `attach_incumbent_topic` appends to a no-notifications excerpt.
+TOPIC_HINT_MARK = "; other clusters in this fleet publish upgrade notifications to "
+
+
+def without_fleet_claims(manifest):
+    """`manifest` with the two fleet-wide claims a merge does not make taken
+    out of every row (#10284): 3.3's fleet-spread (its candidate, its
+    command, and the merge's checks_unevaluated entry for it) and 3.10's
+    incumbent-topic hint. Everything else is compared as it stands."""
+    out = json.loads(json.dumps(manifest))
+    for entry in out["clusters"]:
+        if entry.get("outcome") != pr.OUTCOME_COLLECTED:
+            continue
+        entry["candidates"] = [c for c in entry["candidates"] if c["check"] != "fleet-spread"]
+        for candidate in entry["candidates"]:
+            if candidate["check"] == "no-notifications":
+                candidate["excerpt"] = candidate["excerpt"].split(TOPIC_HINT_MARK)[0]
+        entry["commands"] = [c for c in entry["commands"] if c["check"] != "fleet-spread"]
+        if "checks_unevaluated" in entry:
+            entry["checks_unevaluated"] = [u for u in entry["checks_unevaluated"] if u["check"] != "fleet-spread"]
+            if not entry["checks_unevaluated"]:
+                del entry["checks_unevaluated"]
+    return out
+
+
+def same_but_fleet_claims(test, merged, sweep):
+    """The merge equals the sweep but for the two fleet-wide claims, rows and digest."""
+    test.assertEqual(by_target(without_fleet_claims(merged)), by_target(without_fleet_claims(sweep)))
+    test.assertEqual(
+        manifest_delta.manifest_digest(without_fleet_claims(merged)),
+        manifest_delta.manifest_digest(without_fleet_claims(sweep)),
+    )
+
+
+class MergeRecordsTest(SplitCase):
+    """The parent's merge: the sweep's manifest from its children's records,
+    with both fleet passes rebuilt over them."""
+
+    def scoped(self):
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None)
+
+    def test_the_merge_equals_the_sweep(self):
+        self.scoped()
+        sweep = self.fleet.sweep()
+        # What `main` prints: the sweep's manifest and its Config Connector stamp.
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        merged = pr.merge_records(self.fleet.results())
+        self.assertEqual(self.fleet.unmodelled, [])
+        self.assertNotIn("error", merged)
+        self.assertEqual(set(merged), set(sweep))
+        # Equal but for the two fleet-wide claims the merge does not make.
+        same_but_fleet_claims(self, merged, sweep)
+        self.assertEqual(
+            {k: v for k, v in undated(merged).items() if k != "clusters"},
+            {k: v for k, v in undated(sweep).items() if k != "clusters"},
+        )
+        # Those two differences, stated: the sweep files the spread and the
+        # hint, the merge marks the spread unevaluated and hints nothing.
+        swept = by_target(sweep)
+        self.assertIn("fleet-spread", {c["check"] for c in swept["alpha/us-central1/lag"]["candidates"]})
+        swept_note = next(c for c in swept["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications")
+        self.assertIn(SplitFleet.TOPIC, swept_note["excerpt"])
+        got = by_target(merged)
+        for name, entry in got.items():
+            if entry["outcome"] != pr.OUTCOME_COLLECTED:
+                continue
+            with self.subTest(name=name):
+                self.assertIn({"check": "fleet-spread", "reason": pr.MERGE_FLEET_SPREAD_UNEVALUATED_REASON}, entry["checks_unevaluated"])
+                self.assertNotIn("fleet-spread", {c["check"] for c in entry["commands"]})
+                self.assertNotIn("fleet-spread", {c["check"] for c in entry["candidates"]})
+        self.assertNotIn(TOPIC_HINT_MARK, json.dumps(merged))
+        # The fixture exercises what it says, on the rows the merge wrote.
+        filed = {(name, c["check"], c["object"]) for name, e in got.items() for c in e.get("candidates", [])}
+        self.assertIn(("alpha/us-central1/lag", "master-behind", "Cluster/lag"), filed)
+        self.assertIn(("alpha/us-central1/lag", pr.UPGRADE_BLOCKED_CHECK, "Cluster/lag"), filed)
+        self.assertIn(("alpha/us-east1/quiet", "no-notifications", "Cluster/quiet"), filed)
+        self.assertIn(("alpha/us-east1/quiet", pr.SURGE_QUOTA_CHECK, "NodePool/surge-pool"), filed)
+        self.assertIn(("beta/us-central1/edge", pr.SYSTEM_CRD_WEBHOOK_CHECK, "ValidatingWebhookConfiguration/seeded-crd-gate"), filed)
+        self.assertEqual(got["beta/us-central1/fresh"]["outcome"], pr.OUTCOME_OUT_OF_SCOPE)
+        self.assertNotIn("checks_unevaluated", got["beta/us-central1/fresh"])
+        self.assertNotIn('"_', json.dumps(merged))
+
+    def test_a_master_version_that_does_not_parse_keeps_its_cluster_collected(self):
+        """A cluster whose master version doesn't parse (here `1.31`) is a
+        collected cluster to the sweep: `fleet-spread` and the version checks
+        stay out of `commands`, and every other check runs. Its child's record
+        has to merge the same way, not come back gate-failed for carrying a
+        version the merge refuses."""
+        self.scoped()
+        for c in self.fleet.listings["alpha"]:
+            if c["name"] == "quiet":
+                c["currentMasterVersion"] = "1.31"
+        swept = by_target(self.fleet.sweep())["alpha/us-east1/quiet"]
+        merged = by_target(pr.merge_records(self.fleet.results()))["alpha/us-east1/quiet"]
+        self.assertEqual(swept["outcome"], pr.OUTCOME_COLLECTED)
+        self.assertEqual(merged["outcome"], pr.OUTCOME_COLLECTED, merged)
+        self.assertNotIn("fleet-spread", {c["check"] for c in merged["commands"]})
+        self.assertEqual(
+            {c["check"] for c in merged["commands"]},
+            {c["check"] for c in swept["commands"]},
+        )
+        self.assertIn("no-channel", {c["check"] for c in merged["commands"]})
+
+    def set_quiet(self, **fields):
+        """Overwrite (or, with None, drop) fields of alpha/us-east1/quiet's listing."""
+        for c in self.fleet.listings["alpha"]:
+            if c["name"] == "quiet":
+                for key, value in fields.items():
+                    if value is None:
+                        c.pop(key, None)
+                    else:
+                        c[key] = value
+
+    def assert_merges_as_swept(self):
+        """Every cluster the sweep collects merges from its child's record as
+        collected, with the sweep's `commands` (fleet-spread aside, which the
+        merge never runs), and every other cluster with the sweep's outcome."""
+        swept = by_target(self.fleet.sweep())
+        merged = by_target(pr.merge_records(self.fleet.results()))
+        self.assertEqual(set(merged), set(swept))
+        for name, entry in swept.items():
+            with self.subTest(name=name):
+                self.assertEqual(merged[name]["outcome"], entry["outcome"], merged[name])
+                if entry["outcome"] == pr.OUTCOME_COLLECTED:
+                    self.assertEqual(
+                        by_target(without_fleet_claims({"clusters": [merged[name]]}))[name]["commands"],
+                        by_target(without_fleet_claims({"clusters": [entry]}))[name]["commands"],
+                    )
+        return swept, merged
+
+    def test_a_master_version_with_a_trailing_newline_keeps_its_cluster_collected(self):
+        """`$` matches before a final newline, so `1.31.2-gke.100\\n` used to
+        parse for the sweep (fleet-spread in `commands`) while the child's
+        record cleared it, and the merge refused the record. It is no GKE
+        version anywhere now: the sweep leaves fleet-spread out, and the child
+        merges as collected with the sweep's commands."""
+        self.scoped()
+        self.set_quiet(currentMasterVersion="1.31.2-gke.100\n")
+        swept, merged = self.assert_merges_as_swept()
+        quiet = "alpha/us-east1/quiet"
+        self.assertEqual(swept[quiet]["outcome"], pr.OUTCOME_COLLECTED)
+        self.assertNotIn("fleet-spread", {c["check"] for c in swept[quiet]["commands"]})
+        self.assertEqual(merged[quiet]["outcome"], pr.OUTCOME_COLLECTED, merged[quiet])
+
+    def test_a_status_outside_the_record_set_keeps_its_cluster_collected(self):
+        """`out_of_scope_reason` uppercases GKE's status, so a lowercase
+        `running`, or a status GKE adds later, is a collected cluster to the
+        sweep. The child's record carries it normalised, and merges collected.
+        The entry keeps the status as the sweep prints it."""
+        self.scoped()
+        for status, carried in (("running", "RUNNING"), ("Reconciling", "RECONCILING"), ("SUSPENDED", "")):
+            with self.subTest(status=status):
+                self.set_quiet(status=status)
+                self.assertEqual(self.fleet.record("alpha/us-east1/quiet")["private"]["status"], carried)
+                swept, merged = self.assert_merges_as_swept()
+                quiet = "alpha/us-east1/quiet"
+                self.assertEqual(merged[quiet]["outcome"], pr.OUTCOME_COLLECTED, merged[quiet])
+                self.assertEqual(merged[quiet][pr.kcc_health.CLUSTER_STATUS_FIELD], swept[quiet][pr.kcc_health.CLUSTER_STATUS_FIELD])
+                self.assertEqual(merged[quiet][pr.kcc_health.CLUSTER_STATUS_FIELD], status)
+
+    def test_a_topic_that_is_not_a_topic_path_keeps_its_cluster_collected(self):
+        """`notification_topic` returns `pubsub.topic` as GKE has it. One that
+        isn't a topic path RECORD_TOPIC reads is cleared by the child, not
+        carried to a merge that refuses it."""
+        self.scoped()
+        for topic in ("gke-upgrades", "projects/alpha/topics/ab", "projects/alpha/topics/x\n"):
+            with self.subTest(topic=topic):
+                self.set_quiet(notificationConfig={"pubsub": {"enabled": True, "topic": topic}})
+                _, merged = self.assert_merges_as_swept()
+                self.assertEqual(merged["alpha/us-east1/quiet"]["outcome"], pr.OUTCOME_COLLECTED, merged["alpha/us-east1/quiet"])
+
+    def test_odd_but_collectable_listings_round_trip_as_collected(self):
+        """Property: over odd but collectable listings, every cluster the sweep
+        collects goes through `cluster_record`, `seal_record` and
+        `merge_records` as collected, with equal `commands`."""
+        self.scoped()
+        topic = lambda t: {"pubsub": {"enabled": True, "topic": t}}  # noqa: E731
+        variants = [
+            {"currentMasterVersion": v}
+            for v in ("1.31.2-gke.100\n", "1.31.2-gke.100\r\n", "1.31.2", "1.31", "v1.31.2", " 1.31.2", "1.31.2-gke.100 ", "", "latest", None)
+        ] + [
+            {"status": s}
+            for s in ("running", "Running", "reconciling", "RECONCILING", "DEGRADED", "degraded", "STATUS_UNSPECIFIED", "SUSPENDED", "RUNNING ", "", None)
+        ] + [
+            {"notificationConfig": n}
+            for n in (topic("gke"), topic("projects/alpha/topics/ab"), topic("projects/alpha/topics/ok-topic\n"), topic(""), topic("projects/Alpha/topics/upper"),
+                      topic(SplitFleet.TOPIC), {"pubsub": {}}, {}, None)
+        ] + [
+            {"currentMasterVersion": "1.31.2-gke.100\n", "status": "running", "notificationConfig": topic("not a topic")},
+            {"currentMasterVersion": None, "status": None, "notificationConfig": None},
+        ]
+        defaults = {k: v for c in self.fleet.listings["alpha"] if c["name"] == "quiet" for k, v in c.items()}
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.set_quiet(**{k: defaults.get(k) for k in ("currentMasterVersion", "status", "notificationConfig")})
+                self.set_quiet(**variant)
+                swept, merged = self.assert_merges_as_swept()
+                self.assertEqual(swept["alpha/us-east1/quiet"]["outcome"], pr.OUTCOME_COLLECTED)
+
+    def test_the_digest_is_the_same_over_shuffled_record_orders(self):
+        self.scoped()
+        results = self.fleet.results()
+        first = pr.merge_records(results)
+        self.assertEqual(
+            [e["name"] for e in first["clusters"]],
+            ["alpha/us-central1/lag", "alpha/us-east1/quiet", "beta/us-central1/edge", "beta/us-central1/fresh"],
+        )
+        import random
+
+        for seed in range(5):
+            shuffled = list(results)
+            random.Random(seed).shuffle(shuffled)
+            with self.subTest(seed=seed):
+                again = pr.merge_records(shuffled)
+                self.assertEqual(undated(again), undated(first))
+                self.assertEqual(manifest_delta.manifest_digest(again), manifest_delta.manifest_digest(first))
+
+    def test_the_merge_marks_fleet_spread_unevaluated_with_the_reason(self):
+        """lag (1.33) and edge (1.35) span two minors, which the sweep files as
+        3.3. The merge cannot confirm it holds every cluster of the fleet
+        (#10284), so it files no spread finding and records none as run: it
+        marks the check unevaluated on every collected row, with the reason."""
+        merged = by_target(pr.merge_records(self.fleet.results(["alpha/us-central1/lag", "beta/us-central1/edge", "beta/us-central1/fresh"])))
+        for name in ("alpha/us-central1/lag", "beta/us-central1/edge"):
+            with self.subTest(name=name):
+                entry = merged[name]
+                self.assertFalse([c for c in entry["candidates"] if c["check"] == "fleet-spread"])
+                self.assertFalse([c for c in entry["commands"] if c["check"] == "fleet-spread"])
+                self.assertEqual(
+                    [u for u in entry["checks_unevaluated"] if u["check"] == "fleet-spread"],
+                    [{"check": "fleet-spread", "reason": pr.MERGE_FLEET_SPREAD_UNEVALUATED_REASON}],
+                )
+        self.assertIn("#10284", pr.MERGE_FLEET_SPREAD_UNEVALUATED_REASON)
+        # A row the merge did not collect carries no check at all.
+        self.assertNotIn("checks_unevaluated", merged["beta/us-central1/fresh"])
+        gone = by_target(pr.merge_records([("alpha/us-central1/lag", "")]))
+        self.assertEqual(gone["alpha/us-central1/lag"]["outcome"], "gate-failed")
+        self.assertNotIn("checks_unevaluated", gone["alpha/us-central1/lag"])
+
+    def test_the_merge_attaches_no_topic_hint(self):
+        """edge publishes to TOPIC and quiet has Pub/Sub off: the sweep names
+        TOPIC on quiet's finding, the merge names nothing, whole or cut."""
+        merged = by_target(pr.merge_records(self.fleet.results(["alpha/us-east1/quiet", "beta/us-central1/edge"])))
+        child = self.fleet.record("alpha/us-east1/quiet")
+        [note] = [c for c in merged["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
+        [recorded] = [c for c in child["entry"]["candidates"] if c["check"] == "no-notifications"]
+        self.assertEqual(note["excerpt"], recorded["excerpt"])
+        self.assertNotIn(TOPIC_HINT_MARK, json.dumps(merged))
+        cut, incumbent = "alpha/us-central1/lag", "beta/us-central1/edge"
+        body = record_body(cut, excerpts_dropped=True)
+        body["entry"]["candidates"][0]["excerpt"] = ""
+        topic = record_body(incumbent, private={"master_version": "1.35.8-gke.1796000", "status": "RUNNING", "notification_topic": SplitFleet.TOPIC, "bare_name": "edge"})
+        topic["entry"]["candidates"] = []
+        merged = by_target(pr.merge_records([(cut, pr.seal_record(body)), (incumbent, pr.seal_record(topic))]))
+        [note] = [c for c in merged[cut]["candidates"] if c["check"] == "no-notifications"]
+        self.assertEqual(note["excerpt"], "")
+        # A topic of the wrong shape is still refused in a record.
+        topic["private"]["notification_topic"] = "gke-upgrade-notifications"
+        refused = by_target(pr.merge_records([(incumbent, pr.seal_record(topic))]))
+        self.assertEqual(refused[incumbent]["error"], "the record's notification topic is not a Pub/Sub topic path")
+
+    def test_the_merged_manifest_passes_audit_report_s_cross_check(self):
+        """fleet-spread in checks_unevaluated is the manifest's own field for
+        a check that did not run: the draft names it in `limitations` and
+        `cross_check_manifest` takes it; a document that claims it ran is refused."""
+        self.scoped()
+        merged = pr.merge_records(self.fleet.results())
+        draft = audit_report.draft_findings(merged, pr.AUDIT_ID)
+        audit_report.cross_check_manifest(draft, merged)  # must not raise
+        lag = next(c for c in draft["scope"]["clusters"] if c["name"] == "alpha/us-central1/lag")
+        self.assertIn("fleet-spread", lag["limitations"])
+        claimed = json.loads(json.dumps(draft))
+        lag = next(c for c in claimed["scope"]["clusters"] if c["name"] == "alpha/us-central1/lag")
+        lag["checks_run"] = [*lag.get("checks_run", []), {"check": "fleet-spread", "command": "gcloud container clusters list"}]
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.cross_check_manifest(claimed, merged)
+
+    def test_one_bad_child_touches_only_its_own_row(self):
+        self.scoped()
+        results = self.fleet.results()
+        good = by_target(pr.merge_records(results))
+        bad = [(t, "the child gave up" if t == "beta/us-central1/edge" else text) for t, text in results]
+        merged = by_target(pr.merge_records(bad))
+        self.assertEqual(merged["beta/us-central1/edge"], {
+            "name": "beta/us-central1/edge", "project": "beta", "location": "us-central1",
+            "outcome": "gate-failed", "error": "the child's result carried no record",
+        })
+        for name in set(good) - {"beta/us-central1/edge"}:
+            with self.subTest(name=name):
+                self.assertEqual(merged[name], good[name])
+
+    def test_one_bad_child_off_the_fleet_passes_touches_only_its_own_row(self):
+        """A child whose cluster feeds neither fleet pass: every other row is
+        byte for byte the merge with it."""
+        self.scoped()
+        results = self.fleet.results()
+        good = by_target(pr.merge_records(results))
+        bad = [(t, "" if t == "beta/us-central1/fresh" else text) for t, text in results]
+        merged = by_target(pr.merge_records(bad))
+        self.assertEqual(merged["beta/us-central1/fresh"]["outcome"], "gate-failed")
+        for name in set(good) - {"beta/us-central1/fresh"}:
+            with self.subTest(name=name):
+                self.assertEqual(merged[name], good[name])
+
+    def test_each_kind_of_bad_result_is_its_cluster_s_gap(self):
+        results = dict(self.fleet.results())
+        lag, edge = results["alpha/us-central1/lag"], results["beta/us-central1/edge"]
+        cases = {
+            "missing": ("", "the child's result carried no record"),
+            "two records": (lag + lag, "the child's result carried 2 records, not one"),
+            "another cluster's": (edge, "the child's record names another cluster than the one it was delegated"),
+            "changed": (lag.replace("1.33.5-gke.100", "1.29.5-gke.100"), "the record failed its digest check (changed or cut short on the way)"),
+            "too large": (pr.CLUSTER_RECORD_PREFIX + "x" * (pr.RECORD_MAX_CHARS + 1), "the record is longer than a child's result can carry"),
+        }
+        for name, (text, reason) in cases.items():
+            with self.subTest(name):
+                merged = by_target(pr.merge_records([("alpha/us-central1/lag", text), ("beta/us-central1/edge", edge)]))
+                self.assertEqual(merged["alpha/us-central1/lag"], pr._gate_failed_cluster("alpha/us-central1/lag", reason))
+                self.assertEqual(merged["beta/us-central1/edge"]["outcome"], "collected")
+        merged = by_target(pr.merge_records([("alpha/us-central1/lag", lag), ("alpha/us-central1/lag", lag)]))
+        self.assertEqual(merged["alpha/us-central1/lag"]["error"], "the parent holds two results for this cluster")
+        # A record that says it holds no cluster is the cluster's gap, with its reason.
+        gone = pr.seal_record(self.fleet.record("alpha/us-central1/gone"))
+        merged = by_target(pr.merge_records([("alpha/us-central1/gone", gone)]))
+        self.assertIn("did not return us-central1/gone", merged["alpha/us-central1/gone"]["error"])
+        # Nothing at all read: the manifest's top-level error.
+        self.assertIn("no cluster could be read", pr.merge_records([("alpha/us-central1/lag", "")])["error"])
+
+    def test_the_merge_reads_nothing(self):
+        """Through the command, with every way this process could start one
+        refusing: the merge prints its manifest all the same."""
+        paths = []
+        for target, text in self.fleet.results():
+            path = Path(self.scratch.name) / f"{target.replace('/', '_')}.txt"
+            path.write_text(text, encoding="utf-8")
+            paths.append(f"{target}={path}")
+        self.fleet.issued.clear()
+        # Recorded, not raised: collector_run.default_run turns an exception
+        # from subprocess into a failed Run, which a raise would hide.
+        refuse = AssertionError("the merge started a process")
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            spawns = [
+                stack.enter_context(mock.patch(name, side_effect=refuse))
+                for name in ("subprocess.run", "subprocess.Popen", "subprocess.check_output", "subprocess.call", "os.system")
+            ]
+            stack.enter_context(redirect_stdout(out))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            rc = pr.main(["--merge-records", *paths, "--scope-projects", "alpha,beta"])
+        self.assertEqual([m.call_args_list for m in spawns], [[]] * len(spawns))
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(by_target(json.loads(out.getvalue()))), self.fleet.targets())
+        self.assertEqual(self.fleet.issued, [])
+
+    def test_the_scope_rows_match_the_sweep_s(self):
+        results = self.fleet.results()
+        # No declared scope: the merge read only the projects its records name.
+        row = by_target(pr.merge_records(results))[pr.UNENUMERATED_PROJECTS_TARGET]
+        self.assertEqual((row["outcome"], row["error"]), ("gate-failed", pr.NO_DECLARED_SCOPE_ERROR))
+        # A declared scope: no row, as in the sweep; with unread projects, the sweep's note.
+        self.scoped()
+        self.assertNotIn(pr.UNENUMERATED_PROJECTS_TARGET, by_target(pr.merge_records(results)))
+        pr.declared_scope.set("alpha,beta", "gamma=denied")
+        row = by_target(pr.merge_records(results))[pr.UNENUMERATED_PROJECTS_TARGET]
+        self.assertEqual(row["error"], pr.declared_scope.note()[: pr.ERROR_EXCERPT_CHARS])
+        # --project: the sweep's scoped-run note.
+        pr.declared_scope.set(None, None)
+        row = by_target(pr.merge_records(results, project="alpha"))[pr.UNENUMERATED_PROJECTS_TARGET]
+        self.assertEqual(row["error"], pr.SCOPED_RUN_NOTE.format(project="alpha")[: pr.ERROR_EXCERPT_CHARS])
+        # And a --project outside a declared scope is refused, as the sweep refuses it.
+        pr.declared_scope.set("alpha,beta", None)
+        self.assertIn("error", pr.merge_records(results, project="gamma"))
+
+    def test_a_project_override_merges_as_the_sweep_with_it(self):
+        """--project alpha: beta's records are not merged, as the sweep never
+        reads beta, so neither its rows nor its topic (the incumbent) count."""
+        sweep = self.fleet.sweep("alpha")
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        results = self.fleet.results()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            merged = pr.merge_records(results, project="alpha")
+        same_but_fleet_claims(self, merged, sweep)
+        [note] = [c for c in by_target(merged)["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
+        self.assertNotIn(SplitFleet.TOPIC, note["excerpt"])
+        self.assertIn("beta/us-central1/edge", err.getvalue())
+
+    def test_a_declared_scope_merges_as_the_sweep_over_it(self):
+        pr.declared_scope.set("alpha", None)
+        sweep = self.fleet.sweep()
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        # The children get the run's scope flags too: beta's refuse their
+        # project, and the merge leaves them out whatever they say.
+        results = self.fleet.results()
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(results)
+        same_but_fleet_claims(self, merged, sweep)
+        [note] = [c for c in by_target(merged)["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
+        self.assertNotIn(SplitFleet.TOPIC, note["excerpt"])
+
+    def test_an_excluded_cluster_merges_as_the_sweep_drops_it(self):
+        """--scope-exclude-clusters: the sweep drops the cluster from its
+        listing (`declared_scope.drop_excluded`), so it has no row at all; the
+        merge leaves out its target and record alike, and stamps nothing for it."""
+        lag = "alpha/us-central1/lag"
+        exclude = pr.fleet_scope_args.format_cluster_ref(*lag.split("/"))
+        pr.declared_scope.set("alpha,beta", None, exclude)
+        sweep = self.fleet.sweep()
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        self.assertNotIn(lag, by_target(sweep))
+        # Whatever the child said, the one for lag included: it read lag unexcluded.
+        pr.declared_scope.set("alpha,beta", None)
+        results = self.fleet.results()
+        self.assertTrue(self.fleet.record(lag)["reporter_started"])
+        pr.declared_scope.set("alpha,beta", None, exclude)
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(results)
+        same_but_fleet_claims(self, merged, sweep)
+        self.assertNotIn(lag, by_target(merged))
+        self.assertFalse(self.last_run_path("alpha").exists() and "us-central1/lag" in json.loads(self.last_run_path("alpha").read_text()))
+
+    def test_a_refused_override_is_the_sweep_s_error_manifest(self):
+        pr.declared_scope.set("alpha,beta", None)
+        sweep = self.fleet.sweep("gamma")
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        merged = pr.merge_records(self.fleet.results(), project="gamma")
+        self.assertEqual(undated(merged), undated(sweep))
+        self.assertEqual(merged["clusters"], [])
+
+    def test_mixed_config_connector_reads_claim_no_read(self):
+        """The stamp says why the run read Config Connector; a run where one
+        child did not read claims no read, never a coverage it lacks."""
+        def result(target, read):
+            body = self.fleet.record(target)
+            body["config_connector_read"] = read
+            return target, pr.seal_record(body)
+
+        lag, edge = "alpha/us-central1/lag", "beta/us-central1/edge"
+        flag = pr.kcc_health.READ_BY_FLAG
+        self.assertIs(pr.merge_records([result(lag, flag), result(edge, False)])[pr.kcc_health.READ_STAMP_FIELD], False)
+        self.assertIs(pr.merge_records([result(lag, False), result(edge, flag)])[pr.kcc_health.READ_STAMP_FIELD], False)
+        self.assertEqual(pr.merge_records([result(lag, flag), result(edge, flag)])[pr.kcc_health.READ_STAMP_FIELD], flag)
+        self.assertIs(
+            pr.merge_records([result(lag, flag), result(edge, pr.kcc_health.READ_IN_FLIGHT)])[pr.kcc_health.READ_STAMP_FIELD] is False,
+            False,
+        )
+
+    def test_the_config_connector_stamp_reaches_the_merge(self):
+        self.assertIs(pr.merge_records(self.fleet.results())[pr.kcc_health.READ_STAMP_FIELD], False)
+        body = self.fleet.record("alpha/us-central1/lag")
+        body["config_connector_read"] = pr.kcc_health.READ_BY_FLAG
+        merged = pr.merge_records([("alpha/us-central1/lag", pr.seal_record(body))])
+        self.assertEqual(merged[pr.kcc_health.READ_STAMP_FIELD], pr.kcc_health.READ_BY_FLAG)
+
+
+class VerbatimResultMergeTest(SplitCase):
+    """The canary's children run on a worker that returns the record
+    verbatim (a2a/worker-adapter/verbatimresult.go: the record, the worker's
+    note, then the model's reply with its copy of the record replaced). The
+    merge reads that framing as it reads a model reply carrying the line."""
+
+    def test_the_merge_reads_a_verbatim_framed_result(self):
+        go = (Path(__file__).resolve().parents[5] / "a2a/worker-adapter/verbatimresult.go").read_text()
+        consts = {n: re.search(n + r'\s*=\s*"([^"]+)"', go).group(1) for n in ("verbatimNote", "verbatimDropped")}
+        target = "alpha/us-central1/lag"
+        record = pr.seal_record(self.fleet.record(target))
+        framed = record + "\n\n" + consts["verbatimNote"] + "\n\nDone.\n" + consts["verbatimDropped"]
+        plain = by_target(pr.merge_records([(target, f"Done.\n{record}\n")]))[target]
+        merged = by_target(pr.merge_records([(target, framed)]))[target]
+        self.assertEqual(merged["outcome"], pr.OUTCOME_COLLECTED, merged)
+        self.assertEqual(merged, plain)
+
+
+class DelegationOrderTest(SplitCase):
+    """`--delegation-order`: the parent delegates least recently served first,
+    so a deadline cut or a refused round falls on the most recently served."""
+
+    def stamps(self, project, stamps):
+        path = self.last_run_path(project)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stamps), encoding="utf-8")
+
+    def test_a_never_served_cluster_goes_first_then_the_oldest(self):
+        self.stamps("alpha", {"us-central1/lag": "2026-12-01T00:00:00Z", "us-east1/quiet": "2026-12-03T00:00:00Z"})
+        self.stamps("beta", {"us-central1/edge": "2026-12-02T00:00:00Z"})
+        self.assertEqual(
+            pr.delegation_order(self.fleet.targets()),
+            ["beta/us-central1/fresh", "alpha/us-central1/lag", "beta/us-central1/edge", "alpha/us-east1/quiet"],
+        )
+
+    def test_within_one_stamp_the_less_recently_served_project_goes_first(self):
+        same = "2026-12-01T00:00:00Z"
+        self.stamps("alpha", {"us-central1/lag": same, "us-east1/quiet": "2026-12-10T00:00:00Z"})
+        self.stamps("beta", {"us-central1/edge": same, "us-central1/fresh": "2026-12-05T00:00:00Z"})
+        order = pr.delegation_order(self.fleet.targets())
+        self.assertLess(order.index("beta/us-central1/edge"), order.index("alpha/us-central1/lag"))
+        self.assertEqual(order, ["beta/us-central1/edge", "alpha/us-central1/lag", "beta/us-central1/fresh", "alpha/us-east1/quiet"])
+
+    def test_a_fleet_never_served_goes_in_name_order_whatever_the_argv_order(self):
+        targets = self.fleet.targets()
+        self.assertEqual(pr.delegation_order(list(reversed(targets))), sorted(targets, key=lambda t: t.split("/")))
+        # An unreadable file reads as never served, as the sweep reads it.
+        self.last_run_path("alpha").parent.mkdir(parents=True)
+        self.last_run_path("alpha").write_text("{not json", encoding="utf-8")
+        self.stamps("beta", {"us-central1/edge": "2026-12-02T00:00:00Z", "us-central1/fresh": "2026-12-02T00:00:00Z"})
+        self.assertEqual(pr.delegation_order(targets)[:2], ["alpha/us-central1/lag", "alpha/us-east1/quiet"])
+
+    def test_the_command_prints_the_order_one_target_a_line(self):
+        self.stamps("alpha", {"us-central1/lag": "2026-12-01T00:00:00Z"})
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            rc = pr.main(["--delegation-order", "alpha/us-central1/lag", "beta/us-central1/edge"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), "beta/us-central1/edge\nalpha/us-central1/lag\n")
+
+    def test_the_modes_go_alone(self):
+        for argv in (
+            ["--delegation-order", "alpha/us-central1/lag", "--project", "alpha"],
+            ["--delegation-order", "not-a-target"],
+            ["--delegation-order", "alpha/us-central1/lag", "--merge-records", "alpha/us-central1/lag=f"],
+            ["--delegation-order", "alpha/us-central1/lag", "--cluster-record", "--project", "alpha", "--location", "l", "--cluster", "c"],
+            ["--cluster-record", "--merge-records", "a/b/c=f", "--project", "alpha", "--location", "l", "--cluster", "c"],
+            ["--merge-records", "not-a-target=f"],
+            ["--merge-records", "alpha/us-central1/lag"],
+            ["--merge-records", "alpha/us-central1/lag=f", "--config-connector"],
+            ["--delegation-order", "alpha/us-central1/lag", "--config-connector"],
+            ["--run-start", "2026-12-18T00:00:00Z"],
+            ["--merge-records", "alpha/us-central1/lag=f", "--run-start", "yesterday"],
+        ):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                pr.main(argv)
+            self.assertEqual(raised.exception.code, 2)
+
+
+def started_result(target, *, started=True):
+    """A child's result for `target` from a hand-built record (`record_body`)."""
+    return target, f"Done.\n{pr.seal_record(record_body(target, reporter_started=started))}\n"
+
+
+class MergeWriteBackTest(SplitCase):
+    """The merge's write-back: run_start plus each cluster's place in the
+    delegation order, for each cluster whose child started a reporter run."""
+
+    RUN_START = datetime(2026, 12, 18, 9, 0, 0, tzinfo=timezone.utc)
+    TARGETS = ["alpha/us-central1/a", "alpha/us-central1/b", "beta/us-east1/c", "beta/us-east1/d"]
+
+    def stamps(self, project, stamps):
+        path = self.last_run_path(project)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stamps), encoding="utf-8")
+
+    def read(self, project):
+        path = self.last_run_path(project)
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def at(self, seconds):
+        return (self.RUN_START + timedelta(seconds=seconds)).strftime(pr.LAST_RUN_STAMP_FORMAT)
+
+    def test_each_started_cluster_is_stamped_run_start_plus_its_rank(self):
+        self.stamps("alpha", {"us-central1/a": "2026-12-01T00:00:00Z", "us-central1/b": "2026-12-03T00:00:00Z"})
+        self.stamps("beta", {"us-east1/c": "2026-12-02T00:00:00Z"})
+        # Delegation order: d (never served), a, c, b.
+        self.assertEqual(pr.delegation_order(self.TARGETS), ["beta/us-east1/d", "alpha/us-central1/a", "beta/us-east1/c", "alpha/us-central1/b"])
+        pr.merge_records([started_result(t) for t in self.TARGETS], run_start=self.RUN_START)
+        self.assertEqual(self.read("alpha"), {"us-central1/a": self.at(1), "us-central1/b": self.at(3)})
+        self.assertEqual(self.read("beta"), {"us-east1/c": self.at(2), "us-east1/d": self.at(0)})
+        # The sweep's format, so next run's order and the carry read it as before.
+        datetime.strptime(self.read("beta")["us-east1/d"], pr.LAST_RUN_STAMP_FORMAT)
+
+    def test_only_a_returned_child_that_started_its_reporter_is_stamped(self):
+        before = {"us-central1/a": "2026-12-01T00:00:00Z", "us-central1/b": "2026-12-03T00:00:00Z"}
+        self.stamps("alpha", before)
+        self.stamps("beta", {"us-east1/c": "2026-12-02T00:00:00Z", "us-east1/d": "2026-12-04T00:00:00Z"})
+        results = [
+            started_result("alpha/us-central1/a", started=False),  # no reporter run
+            ("alpha/us-central1/b", "the child was refused"),  # no record
+            started_result("beta/us-east1/c"),
+            ("beta/us-east1/d", started_result("beta/us-east1/d")[1].replace('"reporter_started":true', '"reporter_started":false')),  # changed: refused
+        ]
+        order = pr.delegation_order([t for t, _ in results])
+        merged = by_target(pr.merge_records(results, run_start=self.RUN_START))
+        self.assertEqual(merged["beta/us-east1/d"]["outcome"], "gate-failed")
+        self.assertEqual(self.read("alpha"), before)
+        self.assertEqual(self.read("beta"), {"us-east1/c": self.at(order.index("beta/us-east1/c")), "us-east1/d": "2026-12-04T00:00:00Z"})
+
+    def test_a_shuffled_argv_gives_the_same_stamps(self):
+        import random
+
+        seen = []
+        for seed in range(4):
+            for project in ("alpha", "beta"):
+                path = self.last_run_path(project)
+                if path.exists():
+                    path.unlink()
+            self.stamps("alpha", {"us-central1/a": "2026-12-01T00:00:00Z"})
+            results = [started_result(t) for t in self.TARGETS]
+            random.Random(seed).shuffle(results)
+            pr.merge_records(results, run_start=self.RUN_START)
+            seen.append((self.read("alpha"), self.read("beta")))
+        self.assertEqual(len({json.dumps(s, sort_keys=True) for s in seen}), 1, seen)
+        self.assertEqual(sorted([*seen[0][0].values(), *seen[0][1].values()]), [self.at(i) for i in range(4)])
+
+    def test_a_project_not_in_this_run_is_untouched(self):
+        gamma = self.last_run_path("gamma")
+        gamma.parent.mkdir(parents=True)
+        # Bytes no writer of this collector would produce, so any rewrite shows.
+        seeded = b'{ "europe-west1/g" : "2026-11-01T00:00:00Z" }\n'
+        gamma.write_bytes(seeded)
+        pr.merge_records([started_result(t) for t in self.TARGETS], run_start=self.RUN_START)
+        self.assertEqual(gamma.read_bytes(), seeded)
+
+    def test_a_record_outside_the_run_s_projects_is_not_stamped(self):
+        with redirect_stderr(io.StringIO()):
+            pr.merge_records([started_result(t) for t in self.TARGETS], project="alpha", run_start=self.RUN_START)
+        self.assertIsNone(self.read("beta"))
+        self.assertEqual(set(self.read("alpha")), {"us-central1/a", "us-central1/b"})
+        pr.declared_scope.set("beta", None)
+        with redirect_stderr(io.StringIO()):
+            pr.merge_records([started_result(t) for t in self.TARGETS], run_start=self.RUN_START)
+        self.assertEqual(set(self.read("beta")), {"us-east1/c", "us-east1/d"})
+
+    def test_a_refused_override_writes_no_stamp(self):
+        pr.declared_scope.set("alpha,beta", None)
+        manifest = pr.merge_records([started_result(t) for t in self.TARGETS], project="gamma", run_start=self.RUN_START)
+        self.assertIn("error", manifest)
+        self.assertIsNone(self.read("alpha"))
+        self.assertIsNone(self.read("beta"))
+        self.assertFalse((Path(self.scratch.name) / pr.READINESS_STATE_SUBDIR).exists())
+
+    def test_a_project_with_no_started_cluster_is_not_written(self):
+        pr.merge_records([started_result("alpha/us-central1/a", started=False)], run_start=self.RUN_START)
+        self.assertIsNone(self.read("alpha"))
+
+    def test_run_start_defaults_to_the_merge_s_own_start(self):
+        before = datetime.now(timezone.utc).replace(microsecond=0)
+        pr.merge_records([started_result("alpha/us-central1/a")])
+        stamp = datetime.strptime(self.read("alpha")["us-central1/a"], pr.LAST_RUN_STAMP_FORMAT).replace(tzinfo=timezone.utc)
+        self.assertGreaterEqual(stamp, before)
+        self.assertLessEqual(stamp, datetime.now(timezone.utc) + timedelta(seconds=1))
+
+    def test_the_merge_command_prints_the_manifest_and_stamps_from_run_start(self):
+        paths = []
+        for target, text in (started_result(t) for t in self.TARGETS[:2]):
+            path = Path(self.scratch.name) / f"{target.replace('/', '_')}.txt"
+            path.write_text(text, encoding="utf-8")
+            paths.append(f"{target}={path}")
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            rc = pr.main(["--merge-records", *paths, "--run-start", "2026-12-18T09:00:00Z", "--scope-projects", "alpha"])
+        self.assertEqual(rc, 0)
+        manifest = json.loads(out.getvalue())
+        self.assertEqual([e["name"] for e in manifest["clusters"]], self.TARGETS[:2])
+        self.assertEqual(self.read("alpha"), {"us-central1/a": self.at(0), "us-central1/b": self.at(1)})
+
+
+class MergeSizeTest(SplitCase):
+    """The size budget: what the fixture's records weigh, and a record cut to
+    fit still merging to the sweep's digest."""
+
+    def test_the_largest_fixture_record_is_well_under_the_cap(self):
+        self.fleet.listings["alpha"].append(cluster("gone", "us-central1", status="ERROR"))
+        sizes = {target: len(pr.seal_record(self.fleet.record(target))) for target in self.fleet.targets()}
+        self.assertLess(max(sizes.values()), pr.RECORD_MAX_CHARS // 4, sizes)
+
+    def test_a_record_cut_to_fit_still_merges_to_the_sweep_s_digest(self):
+        """excerpts_dropped: the candidates' excerpt text goes first, which
+        manifest_delta does not digest, and the merge restores nothing."""
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None)
+        sweep = self.fleet.sweep()
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        lag = "alpha/us-central1/lag"
+        full, _ = self.child_main(lag)
+        cut, rc = self.child_main(lag, cap=len(full.strip()) - 1)
+        self.assertEqual(rc, 0)
+        [text] = pr.record_lines(cut)
+        self.assertIs(json.loads(text)["excerpts_dropped"], True)
+        # The child's own main set its (absent) scope flags; the parent's are the sweep's.
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None)
+        results = [(t, cut if t == lag else r) for t, r in self.fleet.results()]
+        with mock.patch.object(pr, "RECORD_MAX_CHARS", len(full.strip()) - 1):
+            merged = pr.merge_records(results)
+        # The digest, not the rows: the cut child ran without the scope flags,
+        # so its recorded reporter command differs, which the digest ignores.
+        self.assertEqual(
+            manifest_delta.manifest_digest(without_fleet_claims(merged)),
+            manifest_delta.manifest_digest(without_fleet_claims(sweep)),
+        )
+        got, want = without_fleet_claims(merged), without_fleet_claims(sweep)
+        got, want = by_target(got)[lag], by_target(want)[lag]
+        self.assertEqual(got["outcome"], "collected")
+        self.assertEqual(
+            [{k: v for k, v in c.items() if k != "excerpt"} for c in got["candidates"]],
+            [{k: v for k, v in c.items() if k != "excerpt"} for c in want["candidates"]],
+        )
+        self.assertEqual({c["check"] for c in got["candidates"] if c["excerpt"]}, set())
+
+
+class ServedOrderCarryTest(SplitCase):
+    """The served order across two scheduled runs on profile work, through the
+    real carry (`audit_report._save_carry` / `_restore_carry`, #7466): run 2's
+    carry holds run 2's stamps for the clusters run 2 served, and run 1's for
+    the one whose run-2 child did not return."""
+
+    A, B, C = "alpha/us-central1/a", "alpha/us-central1/b", "beta/us-east1/c"
+
+    def setUp(self):
+        super().setUp()
+        import report_status
+        import test_run_carry
+
+        self.store = test_run_carry.FakeStore()
+        self.task = "task-run1"
+        for patcher in (
+            mock.patch.object(audit_report, "SCRATCH_DIR", self.scratch.name),
+            mock.patch.object(audit_report, "log", lambda *a, **k: None),
+            mock.patch.object(audit_report, "_report_store_client", lambda: self.store),
+            mock.patch.object(audit_report, "shadow_store_repo", lambda audit_id: "acme/fleet"),
+            mock.patch.object(report_status, "task_id_from_credential", lambda: self.task),
+            mock.patch.object(report_status, "task_trigger_stream", lambda: pr.AUDIT_ID),
+            mock.patch.object(report_status, "current_run_record", self.current_record),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        self.run1_start, self.run2_start = now - timedelta(days=7), now - timedelta(hours=1)
+
+    def current_record(self, store, prefix, stream, repo):
+        """The stream's current state record: the last one written."""
+        if not self.store.writes:
+            return None
+        key = self.store.writes[-1]
+        return key[2], self.store.records[key]
+
+    @staticmethod
+    def stamp(start, rank):
+        return (start + timedelta(seconds=rank)).strftime(pr.LAST_RUN_STAMP_FORMAT)
+
+    def published(self):
+        return {"status": "ok", audit_report.RUN_SCHEDULED_KEY: True, "finished_at": "2026-12-18T11:59:00Z"}
+
+    def saved_last_run(self):
+        import report_status
+
+        return json.loads(self.store.records[self.store.writes[-1]])["carry"][report_status.CARRY_READINESS_LAST_RUN]
+
+    def new_task(self, task):
+        """The next task: a fresh scratch, as a profile worker empties it."""
+        for path in sorted(Path(self.scratch.name).rglob("*"), reverse=True):
+            path.unlink() if path.is_file() else path.rmdir()
+        self.task = task
+
+    def run1(self):
+        audit_report._restore_carry(pr.AUDIT_ID)
+        order = pr.delegation_order([self.C, self.B, self.A])
+        self.assertEqual(order, [self.A, self.B, self.C])
+        # a's child never returned: no record for it.
+        pr.merge_records([(self.A, ""), started_result(self.B), started_result(self.C)], run_start=self.run1_start)
+        audit_report._save_carry(pr.AUDIT_ID, self.published())
+        self.assertEqual(self.saved_last_run(), {
+            "alpha": {"us-central1/b": self.stamp(self.run1_start, 1)},
+            "beta": {"us-east1/c": self.stamp(self.run1_start, 2)},
+        })
+
+    def test_run_2_s_carry_holds_run_2_s_stamps_and_run_1_s_for_an_unreturned_child(self):
+        self.run1()
+        self.new_task("task-run2")
+        audit_report._restore_carry(pr.AUDIT_ID)
+        # Run 2 delegates from run 1's stamps: a (never served) first, then b, then c.
+        order = pr.delegation_order([self.C, self.A, self.B])
+        self.assertEqual(order, [self.A, self.B, self.C])
+        # c's child does not return this time.
+        pr.merge_records([started_result(self.A), started_result(self.B), (self.C, "")], run_start=self.run2_start)
+        audit_report._save_carry(pr.AUDIT_ID, self.published())
+        self.assertEqual(self.saved_last_run(), {
+            "alpha": {"us-central1/a": self.stamp(self.run2_start, 0), "us-central1/b": self.stamp(self.run2_start, 1)},
+            "beta": {"us-east1/c": self.stamp(self.run1_start, 2)},
+        })
+        # And run 3 would start with c, the one run 2 did not serve.
+        self.new_task("task-run3")
+        audit_report._restore_carry(pr.AUDIT_ID)
+        self.assertEqual(pr.delegation_order([self.A, self.B, self.C]), [self.C, self.A, self.B])
+
+    def test_a_run_whose_merge_never_ran_leaves_run_1_s_stamps(self):
+        self.run1()
+        self.new_task("task-run2")
+        audit_report._restore_carry(pr.AUDIT_ID)
+        pr.delegation_order([self.A, self.B, self.C])
+        audit_report._save_carry(pr.AUDIT_ID, self.published())
+        self.assertEqual(self.store.writes[-1][2], "task-run2")
+        self.assertEqual(self.saved_last_run(), {
+            "alpha": {"us-central1/b": self.stamp(self.run1_start, 1)},
+            "beta": {"us-east1/c": self.stamp(self.run1_start, 2)},
+        })
 
 if __name__ == "__main__":
     unittest.main()

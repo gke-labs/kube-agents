@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -283,8 +284,9 @@ const DelegateTextCap = 16 * 1024
 // DelegateBatchMax is the ceiling on a batch's length a writer holds to,
 // whatever width a gateway is configured with: FromEnv refuses a width
 // setting above it and New clamps one, so no part a gateway writes offers a
-// wider batch. The width a turn may use is the gateway's setting, advertised
-// as DelegateTargets.WidthMax. The batch readers take up to
+// wider batch. The width a turn may use is the gateway's (its setting, or a
+// wider one for a script run's parent), advertised as
+// DelegateTargets.WidthMax. The batch readers take up to
 // DelegateBatchReadMax. The scopeClusters page's reader still stops here
 // (ScopeClustersPageMax), so a release that raises this widens that reader
 // first.
@@ -419,6 +421,24 @@ func (r DelegateRequest) Entries() []DelegateTask {
 		return r.Tasks
 	}
 	return []DelegateTask{{Addressee: r.Addressee, Text: r.Text, Script: r.Script, Parameters: r.Parameters}}
+}
+
+// HandOffLine is how a published request reads in the delegating turn's reply
+// and result: the addressee for one child, the count and the distinct
+// addressees for a batch, each trimmed. The worker adapter writes it and the
+// gateway compares a turn's result to it, so both read this one spelling.
+func (r DelegateRequest) HandOffLine() string {
+	entries := r.Entries()
+	if len(entries) == 1 {
+		return "delegated to " + strings.TrimSpace(entries[0].Addressee)
+	}
+	var names []string
+	for _, e := range entries {
+		if name := strings.TrimSpace(e.Addressee); !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return fmt.Sprintf("delegated %d tasks to %s", len(entries), strings.Join(names, ", "))
 }
 
 // ValidateDelegateRequest holds a request to its shape: the single fields or a
@@ -628,12 +648,15 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 // the bounds below.
 //
 // WidthMax is how many children one delegation from this turn may ask for
-// (the gateway's A2A_DELEGATION_WIDTH_MAX). Absent means one: the single
+// (the gateway's A2A_DELEGATION_WIDTH_MAX, or DelegateBatchMax for a script
+// run's parent). Absent means one: the single
 // shape only, which is all a gateway built before batches takes, so the
 // session's tool offers a batch only when the part says more (Width).
 //
-// RoundsMax is how many delegate requests this turn's task may make (the
-// gateway's A2A_DELEGATION_ROUNDS_MAX). A gateway advertises at most
+// RoundsMax is how many delegate requests this turn's task may make: for a
+// script run's parent, the rounds recorded for its scope sweep (held to
+// A2A_SCRIPT_DELEGATION_ROUNDS_MAX), else the gateway's
+// A2A_DELEGATION_ROUNDS_MAX. A gateway advertises at most
 // DelegateRoundsCeiling, and a reader takes up to DelegateRoundsReadCeiling.
 // Absent means one, which is all a gateway built before rounds takes
 // (Rounds).
@@ -653,11 +676,13 @@ type DelegateTargets struct {
 	WidthMax       int              `json:"widthMax,omitempty"`
 	RoundsMax      int              `json:"roundsMax,omitempty"`
 	ScriptChildren bool             `json:"scriptChildren,omitempty"`
+	LeftOut        *DelegateLeftOut `json:"leftOut,omitempty"`
 }
 
 // DelegateRoundsCeiling bounds the delegation rounds a writer offers: New
-// holds A2A_DELEGATION_ROUNDS_MAX to at most this bound, so it is the most a
-// gateway's delegateTargets part advertises. Every round reader takes up to
+// holds A2A_DELEGATION_ROUNDS_MAX and A2A_SCRIPT_DELEGATION_ROUNDS_MAX (which
+// bounds a script run's recorded rounds) to at most this bound, so it is the
+// most a gateway's delegateTargets part advertises. Every round reader takes up to
 // DelegateRoundsReadCeiling, so a release can raise this once the readers of
 // the one before take more, and a rollback to that one still reads what the
 // higher bound wrote.
@@ -743,6 +768,11 @@ func validateDelegateTargets(t DelegateTargets) error {
 	}
 	if t.WidthMax < 0 || t.WidthMax > DelegateBatchReadMax {
 		return fmt.Errorf("delegate targets: width %d, want 1 to %d", t.WidthMax, DelegateBatchReadMax)
+	}
+	if t.LeftOut != nil {
+		if err := validateDelegateLeftOut(*t.LeftOut); err != nil {
+			return err
+		}
 	}
 	if !validRound(t.RoundsMax) {
 		return fmt.Errorf("delegate targets: rounds %d, want 1 to %d", t.RoundsMax, DelegateRoundsReadCeiling)
@@ -934,8 +964,9 @@ func SessionTurnCredentialOf(parts []Part) (SessionTurnCredential, bool, error) 
 // the install's in-scope clusters, each one a `cluster` child delegation
 // would be accepted for, in (project, location, cluster) order. Count is
 // how many clusters are in scope in all, so Truncated is Count past the
-// page. Cursor is reserved for a later paging contract and is always empty
-// for now; a reader ignores it.
+// page. Cursor is reserved and always empty; a reader ignores it. A script
+// run that sweeps more than a page gets the clusters in a separate part,
+// ScopeClustersSweep.
 //
 // Three fields say what the page can't. Unknown is set when the gateway has
 // no full cluster list to count (the resolved scope carries none, or dropped
@@ -980,8 +1011,9 @@ type ScopeCluster struct {
 
 // ScopeClustersPageMax is the most clusters one scopeClusters page carries:
 // the widest batch any gateway offers (DelegateBatchMax). A gateway caps its
-// page at its own delegation width under this bound, so the page is one
-// batch's worth of targets. The page's reader holds to it too: unlike the
+// page at the parent's delegation width (the setting, or DelegateBatchMax for
+// a script run's parent) under this bound, so the page is one batch's worth
+// of targets. The page's reader holds to it too: unlike the
 // batch, the page has no wider read bound yet. ScopeClustersUnlistedMax is the
 // most projects UnlistedProjects names. ScopeClustersMaxBytes bounds the
 // encoded part, which the session pod hands its tool server in one environment
@@ -1090,6 +1122,276 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 	return *found, true, nil
 }
 
+// ScopeClusterSet is the scopeClusterSet data part: the per-project cluster
+// set a split audit's merge needs to judge the checks that want every
+// cluster of a project (#10284). The gateway builds it beside the
+// scopeClusters page, in the same pass, for the same parent and only where
+// the page goes, from the same listing and the same scope verdict; where the
+// page is one batch of targets, this is the whole set, bounded by
+// ScopeClusterSetMaxClusters and ScopeClusterSetMaxBytes.
+//
+// Projects is in strictly increasing project order. Each entry is a project the scope admits for
+// the parent: its clusters as [location, name] pairs (the publisher's own
+// listing shape, with excluded clusters dropped as the page drops them), the
+// listing's At in the publisher's time format (ScopeClusterSetTimeFormat),
+// and Complete. Complete is true only when the gateway can vouch that the
+// clusters are the project's whole set for this run: the publisher said the
+// listing was complete, it is within the resolved scope's freshness bound,
+// and nothing but an exclusion dropped a cluster. A project the scope admits
+// but no listing carries is an entry with no At, no clusters, and Complete
+// false. NotCarried names the projects left out whole because they didn't
+// fit the caps; a project there, or absent, is not complete.
+//
+// Unknown mirrors ScopeClusters.Unknown: the gateway has no listing to build
+// the set from (the resolved scope carries none), or the scope declares no
+// boundary, or the parent is scoped to one cluster. An empty set with
+// Unknown false says the gateway read a listing and nothing was admitted.
+//
+// The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
+// (worker-adapter/declaredfiles.go); no merge reads that file yet.
+type ScopeClusterSet struct {
+	Unknown    bool                     `json:"unknown,omitempty"`
+	Projects   []ScopeClusterSetProject `json:"projects"`
+	NotCarried []string                 `json:"notCarried,omitempty"`
+}
+
+// ScopeClusterSetProject is one project's entry in a scopeClusterSet.
+type ScopeClusterSetProject struct {
+	Project  string     `json:"project"`
+	At       string     `json:"at,omitempty"`
+	Complete bool       `json:"complete"`
+	Clusters [][]string `json:"clusters"`
+}
+
+// ScopeClusterSetMaxClusters is the most clusters one scopeClusterSet
+// carries across its projects, and ScopeClusterSetMaxBytes bounds the encoded
+// set (the part's value), both mirroring the sweep's bound. A reader refuses
+// a value past the byte bound before it decodes it. ScopeClusterSetTimeFormat
+// is an entry's `at`: the scope publisher's SNAPSHOT_TIME_FORMAT.
+const (
+	ScopeClusterSetMaxClusters = 1024
+	ScopeClusterSetMaxBytes    = 256 * 1024
+	ScopeClusterSetTimeFormat  = "2006-01-02T15:04:05Z"
+)
+
+const scopeClusterSetKey = "scopeClusterSet"
+
+// onValidateScopeClusterSet, when set (tests only), runs on each validation
+// of a scopeClusterSet, so a test can count them.
+var onValidateScopeClusterSet func()
+
+func validateScopeClusterSet(s ScopeClusterSet) error {
+	if onValidateScopeClusterSet != nil {
+		onValidateScopeClusterSet()
+	}
+	listed := make(map[string]bool, len(s.Projects))
+	total := 0
+	for i, p := range s.Projects {
+		if !validDNS1123Label(p.Project) {
+			return fmt.Errorf("scope cluster set: %q is not a project", p.Project)
+		}
+		if listed[p.Project] {
+			return fmt.Errorf("scope cluster set: project %q is listed twice", p.Project)
+		}
+		if i > 0 && p.Project < s.Projects[i-1].Project {
+			return fmt.Errorf("scope cluster set: project %q is out of project order", p.Project)
+		}
+		listed[p.Project] = true
+		if p.At != "" {
+			if at, err := time.Parse(ScopeClusterSetTimeFormat, p.At); err != nil || at.Format(ScopeClusterSetTimeFormat) != p.At {
+				return fmt.Errorf("scope cluster set: project %q's at %q is not the publisher's time", p.Project, p.At)
+			}
+		}
+		if p.At == "" && (p.Complete || len(p.Clusters) > 0) {
+			return fmt.Errorf("scope cluster set: project %q has clusters or is complete with no listing time", p.Project)
+		}
+		total += len(p.Clusters)
+		if total > ScopeClusterSetMaxClusters {
+			return fmt.Errorf("scope cluster set: more than %d clusters", ScopeClusterSetMaxClusters)
+		}
+		seen := make(map[[2]string]bool, len(p.Clusters))
+		for _, c := range p.Clusters {
+			if len(c) != 2 || !validDNS1123Label(c[0]) || !validDNS1123Label(c[1]) {
+				return fmt.Errorf("scope cluster set: %q in project %q is not a [location, name] pair", c, p.Project)
+			}
+			k := [2]string{c[0], c[1]}
+			if seen[k] {
+				return fmt.Errorf("scope cluster set: %s/%s is listed twice in project %q", c[0], c[1], p.Project)
+			}
+			seen[k] = true
+		}
+	}
+	notCarried := make(map[string]bool, len(s.NotCarried))
+	for _, p := range s.NotCarried {
+		if !validDNS1123Label(p) {
+			return fmt.Errorf("scope cluster set: not carried %q is not a project", p)
+		}
+		if notCarried[p] || listed[p] {
+			return fmt.Errorf("scope cluster set: not carried %q is named twice or also listed", p)
+		}
+		notCarried[p] = true
+	}
+	if raw, err := json.Marshal(s); err != nil || len(raw) > ScopeClusterSetMaxBytes {
+		return fmt.Errorf("scope cluster set: encoded past %d bytes", ScopeClusterSetMaxBytes)
+	}
+	return nil
+}
+
+// NewScopeClusterSet packs projects, in the order given, into a set under the
+// caps: each project is carried whole or named in NotCarried, never half
+// listed. A project that would take the set past ScopeClusterSetMaxClusters
+// or ScopeClusterSetMaxBytes goes to NotCarried, and a later one that still
+// fits is carried. The byte count is exact, and reserves room for every
+// project not yet carried to be named in NotCarried, so the set always fits.
+// It is an error when the projects' names alone don't fit, or the result
+// breaks a bound (a bad name, say).
+func NewScopeClusterSet(unknown bool, projects []ScopeClusterSetProject) (ScopeClusterSet, error) {
+	out := ScopeClusterSet{Unknown: unknown, Projects: []ScopeClusterSetProject{}}
+	entries := make([]int, len(projects))
+	names := make([]int, len(projects))
+	head, _ := json.Marshal(ScopeClusterSet{Unknown: unknown, Projects: []ScopeClusterSetProject{}})
+	// Every project starts named in NotCarried: `,"notCarried":[` + `]`.
+	const notCarriedKey = len(`,"notCarried":[]`)
+	size := len(head)
+	for i, p := range projects {
+		if p.Clusters == nil {
+			p.Clusters = [][]string{}
+		}
+		e, err := json.Marshal(p)
+		if err != nil {
+			return ScopeClusterSet{}, err
+		}
+		n, _ := json.Marshal(p.Project)
+		entries[i], names[i] = len(e), len(n)
+		size += names[i]
+		if i > 0 {
+			size++
+		}
+	}
+	if len(projects) > 0 {
+		size += notCarriedKey
+	}
+	if size > ScopeClusterSetMaxBytes {
+		return ScopeClusterSet{}, fmt.Errorf("scope cluster set: %d projects' names alone pass %d bytes", len(projects), ScopeClusterSetMaxBytes)
+	}
+	clusters, carried, named := 0, 0, len(projects)
+	in := make([]bool, len(projects))
+	for i, p := range projects {
+		// Carrying p moves it from NotCarried to Projects.
+		next := size - names[i] + entries[i]
+		if named > 1 {
+			next-- // one comma fewer among the names
+		} else {
+			next -= notCarriedKey // the names list goes
+		}
+		if carried > 0 {
+			next++ // one comma more among the entries
+		}
+		if clusters+len(p.Clusters) > ScopeClusterSetMaxClusters || next > ScopeClusterSetMaxBytes {
+			continue
+		}
+		if p.Clusters == nil {
+			p.Clusters = [][]string{}
+		}
+		out.Projects = append(out.Projects, p)
+		in[i] = true
+		size, clusters, carried, named = next, clusters+len(p.Clusters), carried+1, named-1
+	}
+	for i, p := range projects {
+		if !in[i] {
+			out.NotCarried = append(out.NotCarried, p.Project)
+		}
+	}
+	if err := validateScopeClusterSet(out); err != nil {
+		return ScopeClusterSet{}, err
+	}
+	return out, nil
+}
+
+// PackScopeClusterSetPart is NewScopeClusterSet(unknown, projects) as a data
+// part: the same bytes as ScopeClusterSetPart of that set, with the set
+// validated once, by NewScopeClusterSet, rather than again on the way out.
+func PackScopeClusterSetPart(unknown bool, projects []ScopeClusterSetProject) (Part, error) {
+	s, err := NewScopeClusterSet(unknown, projects)
+	if err != nil {
+		return Part{}, err
+	}
+	return scopeClusterSetPartOf(s)
+}
+
+// scopeClusterSetPartOf is s, already validated, as a data part.
+func scopeClusterSetPartOf(s ScopeClusterSet) (Part, error) {
+	data, err := json.Marshal(map[string]ScopeClusterSet{scopeClusterSetKey: s})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: "data", Data: data}, nil
+}
+
+// ScopeClusterSetPart is s as a data part, refused when s breaks the bounds.
+// A nil Projects or a project's nil Clusters is carried as an empty list, as
+// NewScopeClusterSet carries it, so ScopeClusterSetOf reads back every part
+// this accepts; the caller's slices are not changed.
+func ScopeClusterSetPart(s ScopeClusterSet) (Part, error) {
+	if s.Projects == nil {
+		s.Projects = []ScopeClusterSetProject{}
+	} else {
+		projects := make([]ScopeClusterSetProject, len(s.Projects))
+		for i, p := range s.Projects {
+			if p.Clusters == nil {
+				p.Clusters = [][]string{}
+			}
+			projects[i] = p
+		}
+		s.Projects = projects
+	}
+	if err := validateScopeClusterSet(s); err != nil {
+		return Part{}, err
+	}
+	return scopeClusterSetPartOf(s)
+}
+
+// ScopeClusterSetOf finds the scopeClusterSet part among parts, by its own
+// key, so a reader of the parts before it never sees it. A value past
+// ScopeClusterSetMaxBytes is refused before it is decoded; a part that breaks
+// the bounds, or a second one, is an error, and the reader has no set (every
+// project reads as not complete).
+func ScopeClusterSetOf(parts []Part) (ScopeClusterSet, bool, error) {
+	var found *ScopeClusterSet
+	for _, p := range parts {
+		raw, ok := wrappedData(p, scopeClusterSetKey)
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return ScopeClusterSet{}, true, errors.New("scope cluster set: more than one scopeClusterSet part")
+		}
+		if len(raw) > ScopeClusterSetMaxBytes {
+			return ScopeClusterSet{}, true, fmt.Errorf("scope cluster set: past %d bytes", ScopeClusterSetMaxBytes)
+		}
+		var s ScopeClusterSet
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return ScopeClusterSet{}, true, fmt.Errorf("scope cluster set: %w", err)
+		}
+		if s.Projects == nil {
+			return ScopeClusterSet{}, true, errors.New("scope cluster set: the part carries no projects list")
+		}
+		for _, e := range s.Projects {
+			if e.Clusters == nil {
+				return ScopeClusterSet{}, true, fmt.Errorf("scope cluster set: project %q carries no clusters list", e.Project)
+			}
+		}
+		if err := validateScopeClusterSet(s); err != nil {
+			return ScopeClusterSet{}, true, err
+		}
+		found = &s
+	}
+	if found == nil {
+		return ScopeClusterSet{}, false, nil
+	}
+	return *found, true, nil
+}
+
 // ReplyTo is the replyTo data part: the task whose stored report this turn
 // answers (spec-a2a-payloads.md, "Task parameters and child results");
 // written by the gateway only.
@@ -1148,14 +1450,43 @@ type PushedReport struct {
 	TaskID string `json:"taskId,omitempty"`
 	Text   string `json:"text"`
 	// IncidentSource is the incident source of the run that posted the
-	// report: IncidentSourceAlert for the post of an alert route's run.
-	// Empty for each other report, from a gateway from before the field,
+	// report: IncidentSourceAlert for the post of an alert route's run, and
+	// for a report that the inject door planted with the mark of such a
+	// post. Empty for each other report, from a gateway from before the field,
 	// and for a report that the gateway reads back from a row stored before
 	// the field. It is the word that the stored incident row of a new alert
 	// thread has (IncidentKeep.Source), but the two can differ: a reply in a
 	// thread recorded with no source, and a thread delivery, are stored
 	// under another source and still relayed with this one.
 	IncidentSource string `json:"incidentSource,omitempty"`
+	// CardSource is the source the card relay named for a kanban card's
+	// report (NotifyRequest.Source), one of CardReportSources; empty for
+	// each other report, from a gateway from before the field, and with
+	// IncidentSource set. It is a field of its own because a reader from
+	// before it refuses a part whose IncidentSource has no a2a- prefix
+	// (validatePushedReport) and goes on as though the turn carried no
+	// report, while it ignores a field it does not know. A value off the
+	// list is read and written as empty (normalizePushedReport).
+	CardSource string `json:"cardSource,omitempty"`
+}
+
+// Source is r's incident source: IncidentSource, else CardSource.
+func (r PushedReport) Source() string {
+	if r.IncidentSource != "" {
+		return r.IncidentSource
+	}
+	return r.CardSource
+}
+
+// normalizePushedReport is r with a CardSource off CardReportSources, or
+// beside an IncidentSource, read as none: the report stands, with no card
+// source.
+func normalizePushedReport(r PushedReport) PushedReport {
+	r.CardSource = CardReportSource(r.CardSource)
+	if r.IncidentSource != "" {
+		r.CardSource = ""
+	}
+	return r
 }
 
 // PushedReportTextCap bounds PushedReport.Text in bytes; the gateway cuts a
@@ -1167,8 +1498,10 @@ const pushedReportKey = "pushedReport"
 // PushedReportPart is r as a data part, refused with no text, text past
 // PushedReportTextCap, a task id that is not a subject token, or an
 // incident source that is not one a keep of the gateway may name
-// (ValidKeptIncidentSource).
+// (ValidKeptIncidentSource). A card source off CardReportSources, or beside
+// an incident source, is written as none (normalizePushedReport).
 func PushedReportPart(r PushedReport) (Part, error) {
+	r = normalizePushedReport(r)
 	if err := validatePushedReport(r); err != nil {
 		return Part{}, err
 	}
@@ -1197,7 +1530,8 @@ func validatePushedReport(r PushedReport) error {
 
 // PushedReportOf finds the pushedReport part among parts. A part breaking
 // the bounds, or a second one, is an error, and the reader goes on as
-// though the turn carried none.
+// though the turn carried none. A card source off CardReportSources, or
+// beside an incident source, is read as none (normalizePushedReport).
 func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 	var found *PushedReport
 	for _, p := range parts {
@@ -1215,6 +1549,7 @@ func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 		if err := validatePushedReport(r); err != nil {
 			return PushedReport{}, true, err
 		}
+		r = normalizePushedReport(r)
 		found = &r
 	}
 	if found == nil {

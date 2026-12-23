@@ -1,16 +1,16 @@
 # 🧭 kube-agents — The Kubernetes Agentic Harness
 
-**Stop driving your clusters. Start delegating them.**
+**Read-only in your clusters, delivering reviewed GitOps changes with opt-in post-merge verification.**
 
-`kube-agents` replaces the traditional imperative DevOps presentation layer — `kubectl`, `gcloud`, the Google Cloud Console — with autonomous, proactive AI agents that manage your Kubernetes/GKE infrastructure, enforce multi-tenant governance, and continuously audit security posture. Instead of you reacting to pages and typing commands, a **Platform Agent** watches your fleet around the clock, opens pull requests with fixes, and reports to you in chat.
+`kube-agents` runs inside your GKE environment alongside coding agents. It turns routine changes into reviewed GitOps pull requests (with opt-in post-merge health checks for supported change classes), runs scheduled fleet audits across security, reliability, capacity, and upgrade readiness, and answers developer questions in chat.
 
-| Traditional Ops                              | With `kube-agents`                                                                                           |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| Reactive, manual toil (`kubectl` + runbooks) | Proactive, intent-driven operations                                                                          |
-| Drift discovered during incidents            | Scheduled compliance & blueprint audits ([autonomous watchdogs](agents/platform/cron/jobs.json))             |
-| Hand-rolled RBAC and tenancy reviews         | Automated RBAC & boundary enforcement, [credential isolation by design](docs/credential-isolation-design.md) |
-| Patch Tuesdays and CVE spreadsheets          | Daily vulnerability & patch scans with staggered rollout orchestration                                       |
-| One human, one terminal                      | ChatOps with the agent over Google Chat, Slack & Microsoft Teams                                             |
+| Traditional Ops                             | With `kube-agents`                                                                                           |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Manual change checks and slow review queues | Reviewed GitOps PRs with opt-in post-merge health checks on supported changes                                |
+| Drift discovered during incidents           | Scheduled compliance & fleet audits ([autonomous watchdogs](agents/platform/cron/jobs.json))                 |
+| Hand-rolled RBAC and tenancy reviews        | Automated RBAC & boundary enforcement, [credential isolation by design](docs/credential-isolation-design.md) |
+| Patch Tuesdays and CVE spreadsheets         | Weekly upgrade & patch-readiness audits (daily patching on the roadmap)                                      |
+| One human, one terminal                     | ChatOps with the agent over Google Chat, Slack & Microsoft Teams                                             |
 
 📗 **Full documentation: [kubeagents.dev](https://kubeagents.dev/)**
 
@@ -26,22 +26,22 @@ The list lives on the documentation site: [First prompts](https://kubeagents.dev
 
 ## ⚡ Try it now
 
-The fastest, zero-friction way to install `kube-agents` in **Google Cloud Shell** or your terminal:
+The fastest, zero-friction way to install the latest release of `kube-agents` in **Google Cloud Shell** or your terminal:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash
+curl -fsSL https://kubeagents.dev/install.sh | bash
 ```
 
-_Substitute `<RELEASE_VERSION>` with the desired version tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (for example, `0.4.0`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later)._
+_Set `KUBE_AGENTS_VERSION` before `bash` to install a specific tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (for example, `curl -fsSL https://kubeagents.dev/install.sh | KUBE_AGENTS_VERSION=0.61.0 bash`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later)._
 
 This interactive installer (recommended for initial setup) guides you through GCP authentication, project selection, GKE cluster setup (Autopilot or Standard), chat integrations (Google Chat & Slack), and LLM model provider credentials. Sensible defaults are detected from your `gcloud` context, requiring minimal input. Microsoft Teams is turned on after the install: see [Microsoft Teams app setup](https://kubeagents.dev/install/teams-app/).
 
 ### 🤖 AI Agent & Automation Usage
 
-For automated environments, CI/CD pipelines, and AI Agents where no interactive TTY is available, invoke the release installer with `--non-interactive` and CLI flags:
+For automated environments, CI/CD pipelines, and AI Agents where no interactive TTY is available, invoke the installer with `--non-interactive` and CLI flags (set `KUBE_AGENTS_VERSION=<RELEASE_VERSION>` before `bash` to pin a release):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
+curl -fsSL https://kubeagents.dev/install.sh | bash -s -- \
   --non-interactive \
   --gcp-project-id="my-gcp-project" \
   --gke-cluster-name="platform-agent-host" \
@@ -90,7 +90,7 @@ The harness runs co-located agents in a single operator-deployed pod: the **Plan
 
 The runtime is built on the Hermes agent framework and wires in MCP servers for platform control and GKE's hosted MCP endpoint, so the agent speaks to your clusters through structured tools rather than raw shell access.
 
-For three scenarios from trigger to pull request (a scheduled audit, a crash loop alert, and a chat question), see [A day with kube-agents](https://kubeagents.dev/overview/day-in-the-life/).
+For end-to-end scenarios from trigger to pull request (a post-merge verified disruption-budget fix, a scheduled audit, a crash loop alert, and a chat question), see [A day with kube-agents](https://kubeagents.dev/overview/day-in-the-life/).
 
 ---
 

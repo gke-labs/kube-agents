@@ -777,10 +777,30 @@ func postIndex(r *rig, needle string) int {
 	return -1
 }
 
-// TestARefusalFollowsTheDelegatingTurnsAnswer: the human sees the
-// session's "delegated to platform" and then the refusal, so the notice waits
-// for the delegating turn's terminal, from the executor or the supervisor.
-func TestARefusalFollowsTheDelegatingTurnsAnswer(t *testing.T) {
+// handOffPosted reports whether any post is exactly the worker's hand-off
+// line.
+func handOffPosted(r *rig, line string) bool {
+	for _, p := range r.adapter.postTexts() {
+		if strings.TrimSpace(p) == line {
+			return true
+		}
+	}
+	return false
+}
+
+// publishResult publishes text as the task's result artifact.
+func publishResult(t *testing.T, exec *lib.TaskExecution, text string) {
+	t.Helper()
+	if err := exec.PublishArtifact(context.Background(), lib.Artifact{ArtifactID: "a-r", Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: text}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestARefusalIsTheDelegatingTurnsOnePost: the notice waits for the
+// delegating turn's terminal, from the executor or the supervisor, and the
+// turn's bare "delegated to chat-other-1" isn't posted above it: nothing was
+// delegated.
+func TestARefusalIsTheDelegatingTurnsOnePost(t *testing.T) {
 	t.Parallel()
 	const notice = `there is no agent profile named "chat-other-1"`
 	for _, supervisor := range []bool{false, true} {
@@ -796,7 +816,7 @@ func TestARefusalFollowsTheDelegatingTurnsAnswer(t *testing.T) {
 			_ = exec.PublishArtifact(ctx, delegateArtifact(t, "chat-other-1", "x"))
 			waitFor(t, "refusal line", loggedContaining(r, "delegation refused", "rule="+ruleDelegationTarget))
 			if i := postIndex(r, notice); i >= 0 {
-				t.Fatalf("the notice was posted before the turn's answer: %v", r.adapter.postTexts())
+				t.Fatalf("the notice was posted before the turn's end: %v", r.adapter.postTexts())
 			}
 			if supervisor {
 				if err := r.g.publishSupervisorTerminal(ctx, session, origin.TaskID, origin.ContextID, origin.CorrelationID, lib.StateFailed, "the pod died"); err != nil {
@@ -808,13 +828,238 @@ func TestARefusalFollowsTheDelegatingTurnsAnswer(t *testing.T) {
 				}
 				return
 			}
-			_ = exec.PublishArtifact(ctx, lib.Artifact{ArtifactID: "a-r", Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "delegated to platform"}}})
+			publishResult(t, exec, "delegated to chat-other-1")
 			_ = exec.PublishStatus(ctx, lib.StateCompleted, true)
 			waitFor(t, "notice", postedContaining(r, notice))
-			if i, j := postIndex(r, "delegated to platform"), postIndex(r, notice); i < 0 || j < i {
+			waitFor(t, "the hand-off line held back", loggedContaining(r, "hand-off line not posted: the delegation was refused", origin.TaskID))
+			if handOffPosted(r, "delegated to chat-other-1") {
+				t.Fatalf("posts %v: want the notice without the hand-off line", r.adapter.postTexts())
+			}
+			if n := len(r.adapter.postsContaining(notice)); n != 1 {
+				t.Fatalf("posts %v: the notice posted %d times, want once", r.adapter.postTexts(), n)
+			}
+		})
+	}
+}
+
+// TestARefusedTurnsOwnAnswerStillPosts: only the bare hand-off line is held
+// back. A refused turn whose result says anything else posts it, and the
+// notice follows.
+func TestARefusedTurnsOwnAnswerStillPosts(t *testing.T) {
+	t.Parallel()
+	const notice = `there is no agent profile named "chat-other-1"`
+	const answer = "The fleet is fine. I asked chat-other-1 to look at the upgrade."
+	r, spawn := startRigWithSpawner(t)
+	ctx := context.Background()
+	exec, _, _ := sessionTurn(t, r, spawn, "discord:g1/t-refused-answer", "x")
+	_ = exec.PublishArtifact(ctx, delegateArtifact(t, "chat-other-1", "x"))
+	waitFor(t, "refusal line", loggedContaining(r, "delegation refused", "rule="+ruleDelegationTarget))
+	publishResult(t, exec, answer)
+	_ = exec.PublishStatus(ctx, lib.StateCompleted, true)
+	waitFor(t, "notice", postedContaining(r, notice))
+	if i, j := postIndex(r, answer), postIndex(r, notice); i < 0 || j < i {
+		t.Fatalf("posts %v: want the answer, then the notice", r.adapter.postTexts())
+	}
+}
+
+// TestARefusedBatchsHandOffLineIsNotPosted: a batch refused whole, for one
+// entry, mints nothing, so its "delegated 2 tasks to …" isn't posted either.
+func TestARefusedBatchsHandOffLineIsNotPosted(t *testing.T) {
+	t.Parallel()
+	const notice = `there is no agent profile named "chat-other-1"`
+	const line = "delegated 2 tasks to platform, chat-other-1"
+	r, spawn := startBatchRig(t, 2)
+	ctx := context.Background()
+	exec, origin, _ := sessionTurn(t, r, spawn, "discord:g1/t-refused-batch", "x")
+	_ = exec.PublishArtifact(ctx, delegateBatchArtifact(t, platformTask("a"), lib.DelegateTask{Addressee: "chat-other-1", Text: "b"}))
+	waitFor(t, "refusal line", loggedContaining(r, "delegation refused", "rule="+ruleDelegationTarget, origin.TaskID))
+	publishResult(t, exec, line)
+	_ = exec.PublishStatus(ctx, lib.StateCompleted, true)
+	waitFor(t, "notice", postedContaining(r, notice))
+	if handOffPosted(r, line) {
+		t.Fatalf("posts %v: want the notice without the hand-off line", r.adapter.postTexts())
+	}
+}
+
+// TestARefusedHandOffLinePostsWhenItsNoticeWasLost: the held notice is render
+// state, which a gateway restart loses. With no notice to post in its place,
+// the hand-off line posts as before, so the turn's end is not silent.
+func TestARefusedHandOffLinePostsWhenItsNoticeWasLost(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	ctx := context.Background()
+	exec, origin, _ := sessionTurn(t, r, spawn, "discord:g1/t-refused-lost", "x")
+	_ = exec.PublishArtifact(ctx, delegateArtifact(t, "chat-other-1", "x"))
+	// The notice is held after the refusal is logged, so wait for it itself.
+	waitFor(t, "the held notice", func() bool {
+		r.g.mu.Lock()
+		defer r.g.mu.Unlock()
+		rs, ok := r.g.relays[origin.TaskID]
+		if !ok || len(rs.notices) == 0 {
+			return false
+		}
+		rs.notices = nil
+		return true
+	})
+	publishResult(t, exec, "delegated to chat-other-1")
+	_ = exec.PublishStatus(ctx, lib.StateCompleted, true)
+	waitFor(t, "the hand-off line", func() bool { return handOffPosted(r, "delegated to chat-other-1") })
+}
+
+// TestARefusedHandOffLineIsNotEditedOntoTheLine: on a backend that takes a
+// short answer whole on the task's live message, as Teams does, a refused
+// turn's hand-off line doesn't become the line's text; the line closes to
+// the bare mark and the notice posts.
+func TestARefusedHandOffLineIsNotEditedOntoTheLine(t *testing.T) {
+	t.Parallel()
+	// The rig's piece size cuts the notice, so its opening is what's read.
+	const notice = "delegation refused"
+	r, spawn := startRigWithSpawnerAdapter(t, targetPlatform, 0, func(*Config) {}, func(a *fakeAdapter) Adapter {
+		return wholeLineAnsweringAdapter{a}
+	})
+	ctx := context.Background()
+	exec, _, _ := sessionTurn(t, r, spawn, "discord:g1/t-refused-on-line", "x")
+	line := lineID(t, r)
+	_ = exec.PublishArtifact(ctx, delegateArtifact(t, "chat-other-1", "x"))
+	waitFor(t, "refusal line", loggedContaining(r, "delegation refused", "rule="+ruleDelegationTarget))
+	publishResult(t, exec, "delegated to chat-other-1")
+	_ = exec.PublishStatus(ctx, lib.StateCompleted, true)
+	waitFor(t, "notice", postedContaining(r, notice))
+	waitFor(t, "the line closed to the bare mark", func() bool {
+		edits := editsOf(r, line)
+		return len(edits) > 0 && edits[len(edits)-1] == lineDoneMark
+	})
+	for _, e := range editsOf(r, line) {
+		if strings.Contains(e, "delegated to chat-other-1") {
+			t.Fatalf("edits = %q, want no hand-off line on the line", editsOf(r, line))
+		}
+	}
+	if handOffPosted(r, "delegated to chat-other-1") {
+		t.Fatalf("posts %v: want the notice without the hand-off line", r.adapter.postTexts())
+	}
+}
+
+// TestARefusedHandOffLineIsHeldBackWhateverItNames: the held line is the
+// refused request's own, so an addressee no profile name could be (a slash, a
+// colon, a space, padding the worker trims) is held back like any other, for
+// one child and for a batch.
+func TestARefusedHandOffLineIsHeldBackWhateverItNames(t *testing.T) {
+	t.Parallel()
+	const notice = "delegation refused"
+	for _, tc := range []struct {
+		name, line string
+		artifact   func(t *testing.T) lib.Artifact
+	}{
+		{"a slash", "delegated to cluster/prod", func(t *testing.T) lib.Artifact { return delegateArtifact(t, "cluster/prod", "x") }},
+		{"a colon", "delegated to platform:read", func(t *testing.T) lib.Artifact { return delegateArtifact(t, "platform:read", "x") }},
+		{"a space", "delegated to my profile", func(t *testing.T) lib.Artifact { return delegateArtifact(t, "my profile", "x") }},
+		{"padding", "delegated to cluster/prod", func(t *testing.T) lib.Artifact { return delegateArtifact(t, " cluster/prod\t", "x") }},
+		{"a batch", "delegated 3 tasks to platform, cluster/prod, my profile", func(t *testing.T) lib.Artifact {
+			return delegateBatchArtifact(t, platformTask("a"), lib.DelegateTask{Addressee: "cluster/prod", Text: "b"}, lib.DelegateTask{Addressee: " my profile ", Text: "c"})
+		}},
+		{"a batch that repeats a name", "delegated 3 tasks to cluster/prod, platform", func(t *testing.T) lib.Artifact {
+			return delegateBatchArtifact(t, lib.DelegateTask{Addressee: "cluster/prod", Text: "a"}, platformTask("b"), lib.DelegateTask{Addressee: "cluster/prod", Text: "c"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, spawn := startBatchRig(t, 3)
+			ctx := context.Background()
+			exec, origin, _ := sessionTurn(t, r, spawn, "discord:g1/t-refused-name", "x")
+			_ = exec.PublishArtifact(ctx, tc.artifact(t))
+			waitFor(t, "refusal line", loggedContaining(r, "delegation refused", "rule="+ruleDelegationTarget, origin.TaskID))
+			publishResult(t, exec, tc.line)
+			_ = exec.PublishStatus(ctx, lib.StateCompleted, true)
+			waitFor(t, "notice", postedContaining(r, notice))
+			waitFor(t, "the hand-off line held back", loggedContaining(r, "hand-off line not posted: the delegation was refused", origin.TaskID))
+			if handOffPosted(r, tc.line) {
+				t.Fatalf("posts %v: want the notice without the hand-off line", r.adapter.postTexts())
+			}
+		})
+	}
+}
+
+// TestARefusedTurnsAnswerThatOpensLikeAHandOffStillPosts: the result is held
+// back only when it is the refused request's line exactly. An answer that
+// opens with it, or the line for another name, posts.
+func TestARefusedTurnsAnswerThatOpensLikeAHandOffStillPosts(t *testing.T) {
+	t.Parallel()
+	const notice = "delegation refused"
+	for name, answer := range map[string]string{
+		"an answer that opens with the line": "delegated to cluster/prod is what I tried; the fleet is fine otherwise.",
+		"the line for another name":          "delegated to staging",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, spawn := startRigWithSpawner(t)
+			ctx := context.Background()
+			exec, origin, _ := sessionTurn(t, r, spawn, "discord:g1/t-refused-prose", "x")
+			_ = exec.PublishArtifact(ctx, delegateArtifact(t, "cluster/prod", "x"))
+			waitFor(t, "refusal line", loggedContaining(r, "delegation refused", "rule="+ruleDelegationTarget, origin.TaskID))
+			publishResult(t, exec, answer)
+			_ = exec.PublishStatus(ctx, lib.StateCompleted, true)
+			waitFor(t, "notice", postedContaining(r, notice))
+			if i, j := postIndex(r, answer), postIndex(r, notice); i < 0 || j < i {
 				t.Fatalf("posts %v: want the answer, then the notice", r.adapter.postTexts())
 			}
 		})
+	}
+}
+
+// TestOnlyARefusedBareHandOffLineIsHeldBack: a turn's result is held back
+// for a refusal only when the turn minted no child and its entry carries a
+// refusal (refusedHandOff), and the result is exactly the hand-off line of
+// the request a held notice refused (heldRefusalLine).
+func TestOnlyARefusedBareHandOffLineIsHeldBack(t *testing.T) {
+	refused := refusedEnd("⚠️ delegation refused: there is no agent profile named \"x\"")
+	rec := &SessionRecord{Tasks: []TaskRef{
+		{ID: "refused", DelegationEnd: refused},
+		{ID: "wake", Role: taskRoleWake, DelegationEnd: refused},
+		{ID: "not-started", DelegationEnd: notStartedEnd(whyChildOffBus)},
+		{ID: "no-end"},
+		{ID: "minted", Children: []string{"kid"}},
+		{ID: "kid", Role: taskRoleChild, StatusMsgID: "m-kid"},
+		// A batch cut short keeps its children and a reason.
+		{ID: "minted-then-refused", Children: []string{"kid"}, DelegationEnd: refused},
+		{ID: "profile", Tier: "read", DelegationEnd: refused},
+	}}
+	for task, want := range map[string]bool{
+		"refused": true, "wake": true,
+		"not-started": false, "no-end": false, "minted": false, "minted-then-refused": false, "profile": false, "missing": false,
+	} {
+		if got := rec.refusedHandOff(task); got != want {
+			t.Errorf("refusedHandOff(%q) = %v, want %v", task, got, want)
+		}
+	}
+
+	g := &Gateway{relays: map[string]*relayState{}}
+	single := lib.DelegateRequest{Addressee: " cluster/prod ", Text: "x"}.HandOffLine()
+	batch := lib.DelegateRequest{Tasks: []lib.DelegateTask{{Addressee: "my profile"}, {Addressee: "platform:read"}, {Addressee: "my profile"}}}.HandOffLine()
+	g.deferNotice("single", "notice", single)
+	g.deferNotice("batch", "notice", batch)
+	g.deferNotice("unparsed", "notice", "")
+	g.relays["no-notice"] = &relayState{refusedLine: single}
+	for _, tc := range []struct {
+		task, result string
+		want         bool
+	}{
+		{"single", "delegated to cluster/prod", true},
+		{"single", "  delegated to cluster/prod\n", true},
+		{"batch", "delegated 3 tasks to my profile, platform:read", true},
+		{"single", "delegated to cluster", false},
+		{"single", "delegated to cluster/prod; here is what I found so far", false},
+		{"single", "delegated 3 tasks to my profile, platform:read", false},
+		{"single", "The fleet is fine.", false},
+		{"single", "I delegated to cluster/prod", false},
+		{"single", "", false},
+		{"batch", "delegated 2 tasks to my profile, platform:read", false},
+		{"unparsed", "delegated to cluster/prod", false},
+		{"unparsed", "", false},
+		{"no-notice", "delegated to cluster/prod", false},
+	} {
+		if got := g.heldRefusalLine(g.relays[tc.task], tc.result); got != tc.want {
+			t.Errorf("heldRefusalLine(%q, %q) = %v, want %v", tc.task, tc.result, got, tc.want)
+		}
 	}
 }
 
@@ -1763,12 +2008,12 @@ func TestDelegateChecksEverySteerAuthor(t *testing.T) {
 			waitFor(t, "refusal line", loggedContaining(r, "delegation refused", "rule="+ruleDelegationSteerAuthor,
 				"steerBackend=discord", "steerAuthor="+want.Subject))
 			if i := postIndex(r, "not allowed to reach platform"); i >= 0 {
-				t.Fatalf("the notice was posted before the turn's answer: %v", r.adapter.postTexts())
+				t.Fatalf("the notice was posted before the turn's end: %v", r.adapter.postTexts())
 			}
 			completeTask(t, exec, "delegated to platform")
 			waitFor(t, "refusal notice", postedContaining(r, "🚫 not allowed to reach platform from here"))
-			if i, j := postIndex(r, "delegated to platform"), postIndex(r, "🚫 not allowed"); i < 0 || j < i {
-				t.Fatalf("posts %v: want the answer, then the notice", r.adapter.postTexts())
+			if handOffPosted(r, "delegated to platform") {
+				t.Fatalf("posts %v: want the notice without the hand-off line", r.adapter.postTexts())
 			}
 			if strings.Contains(r.logs.String(), "steerAuthor=1002") {
 				t.Fatal("the audit line carries the plaintext steer author")
@@ -2070,8 +2315,8 @@ func TestAnEarlierAuthorInTheIncarnationRefusesTheDelegation(t *testing.T) {
 		"sessionBackend=discord", "sessionAuthor="+off.Subject))
 	completeTask(t, exec, "delegated to platform")
 	waitFor(t, "notice", postedContaining(r, fmt.Sprintf(noticeDelegationNotAllowed, targetPlatform)))
-	if i, j := postIndex(r, "delegated to platform"), postIndex(r, fmt.Sprintf(noticeDelegationNotAllowed, targetPlatform)); i < 0 || j < i {
-		t.Fatalf("posts %v: want the answer, then the notice", r.adapter.postTexts())
+	if handOffPosted(r, "delegated to platform") {
+		t.Fatalf("posts %v: want the notice without the hand-off line", r.adapter.postTexts())
 	}
 	if n := platformSubmissions(t, r); n != 0 {
 		t.Fatalf("minted past an earlier off-list author: %d", n)
@@ -2516,6 +2761,139 @@ func TestTheWakesAskStaysWithinItsCapAfterRunsAreBroken(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, wakeAskTruncatedNote) {
 		t.Fatalf("the cut ask is not marked: %q", got[len(got)-40:])
+	}
+}
+
+// TestTheWakeKeepsLongAskTrailingInstructions: prompts longer than 1 KiB
+// frequently place output-format instructions at the end; wakeAskCap must keep
+// them intact through capAsk and wakeText instead of truncating the tail.
+func TestTheWakeKeepsLongAskTrailingInstructions(t *testing.T) {
+	trailing := "Answer with one line starting VERDICT: READY or VERDICT: BLOCKED."
+	ask := strings.Repeat("Check upgrade readiness across the fleet. ", 32) + "\n" + trailing
+	if len(ask) <= 1024 || len(ask) > wakeAskCap {
+		t.Fatalf("fixture assumption broken: len(ask) = %d, want in (1024, %d]", len(ask), wakeAskCap)
+	}
+	if capped := capAsk(ask); capped != ask {
+		t.Fatalf("capAsk truncated a %d-byte ask: len=%d suffix=%q", len(ask), len(capped), capped[max(0, len(capped)-80):])
+	}
+	text := wakeText(lib.StateCompleted, "task-1", ask, nil, "cluster-a uses legacy dataplane", "", wakeSawResult, false, false)
+	got, _, ok := splitWakeAsk(text)
+	if !ok {
+		t.Fatalf("no ask block in %q", text)
+	}
+	if got != ask {
+		t.Fatalf("wakeText altered a %d-byte ask: got len=%d suffix=%q", len(ask), len(got), got[max(0, len(got)-80):])
+	}
+	if !strings.HasSuffix(got, trailing) || strings.HasSuffix(got, wakeAskTruncatedNote) {
+		t.Fatalf("trailing format instruction was lost: suffix=%q", got[max(0, len(got)-80):])
+	}
+}
+
+// TestCapAskBoundsJSONEncodedBytes: Registry.Put serializes SessionRecord with
+// json.Marshal, where HTML-escaped and control characters grow up to 6×.
+// capAsk must bound the JSON-encoded content to wakeAskCap so a full
+// taskHistoryCap history of worst-case asks stays well under NATS's 1 MiB
+// max_payload.
+func TestCapAskBoundsJSONEncodedBytes(t *testing.T) {
+	// Verify jsonStringLen never underestimates encoding/json.Marshal on any
+	// ASCII byte or invalid UTF-8 byte, and matches it exactly on printable
+	// ASCII, standard whitespace, and valid multi-byte Unicode.
+	for b := 0; b < utf8.RuneSelf; b++ {
+		s := string([]byte{byte(b)})
+		raw, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, want := jsonStringLen(s), len(raw)-2
+		if got < want {
+			t.Fatalf("byte 0x%02x: jsonStringLen = %d < json.Marshal %d (%s)", b, got, want, raw)
+		}
+		if b != '\b' && b != '\f' && got != want {
+			t.Fatalf("byte 0x%02x: jsonStringLen = %d, json.Marshal wrote %d (%s)", b, got, want, raw)
+		}
+	}
+	for _, s := range []string{"\u0080", "\u0085", "\u00a0", "\u200b", "…", "\u2028", "\u2029", "\ufffd", "é", "計", "😀"} {
+		raw, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := jsonStringLen(s), len(raw)-2; got != want {
+			t.Fatalf("sample %q: jsonStringLen = %d, json.Marshal wrote %d (%s)", s, got, want, raw)
+		}
+	}
+	if raw, err := json.Marshal("\xff"); err != nil {
+		t.Fatal(err)
+	} else if got, want := jsonStringLen("\xff"), len(raw)-2; got < want {
+		t.Fatalf("invalid UTF-8: jsonStringLen = %d < json.Marshal %d (%s)", got, want, raw)
+	}
+
+	// Exact boundary: 666 × 6 + 4 = 4000 JSON bytes survives unchanged; +1 cuts.
+	exact := strings.Repeat("<", 666) + "abcd"
+	if got := capAsk(exact); got != exact {
+		t.Fatalf("exact %d JSON-byte ask was truncated: len=%d", wakeAskCap, len(got))
+	}
+	over := capAsk(exact + "e")
+	if !strings.HasSuffix(over, wakeAskTruncatedNote) {
+		t.Fatalf("ask one byte past JSON cap was not marked truncated")
+	}
+	rawOver, err := json.Marshal(over)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(rawOver) - 2; n > wakeAskCap {
+		t.Fatalf("over-cap ask marshaled to %d JSON bytes, over wakeAskCap %d", n, wakeAskCap)
+	}
+
+	// Worst-case 6× inputs (<>&\x00, U+2028/U+2029, and invalid UTF-8) stay
+	// strictly within wakeAskCap after json.Marshal.
+	for name, worst := range map[string]string{
+		"html-and-nul": strings.Repeat("<>&\x00", wakeAskCap),
+		"line-seps":    strings.Repeat("\u2028\u2029", wakeAskCap),
+		"invalid-utf8": strings.Repeat("\xff", wakeAskCap),
+	} {
+		capped := capAsk(worst)
+		raw, err := json.Marshal(capped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := len(raw) - 2; n > wakeAskCap {
+			t.Errorf("%s: marshaled content is %d JSON bytes, over wakeAskCap %d", name, n, wakeAskCap)
+		}
+		if !strings.HasSuffix(capped, wakeAskTruncatedNote) {
+			t.Errorf("%s: capped ask lacks truncation marker", name)
+		}
+		if name != "invalid-utf8" && !utf8.ValidString(capped) {
+			t.Errorf("%s: capped ask is not valid UTF-8", name)
+		}
+	}
+
+	// A full taskHistoryCap (50) history of worst-case capped asks marshals
+	// well under NATS's 1 MiB max_payload.
+	worstAsk := capAsk(strings.Repeat("<>&\x00", wakeAskCap))
+	now := time.Now().UTC()
+	someone := &TaskRequester{Backend: "slack", Subject: "person-hash-0123456789abcdef"}
+	rec := SessionRecord{
+		Key:       "slack:T1/C1/1700000000.000100",
+		ContextID: "ctx-0123456789abcdef",
+		Addressee: "chat-otter-01234567",
+		Tasks:     make([]TaskRef, 0, taskHistoryCap),
+	}
+	for i := range taskHistoryCap {
+		rec.Tasks = append(rec.Tasks, TaskRef{
+			ID:         fmt.Sprintf("task-%016d", i),
+			RootTaskID: fmt.Sprintf("task-%016d", i),
+			Addressee:  "chat-otter-01234567",
+			StartedAt:  now,
+			Requester:  someone,
+			Request:    worstAsk,
+		})
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) >= 300*1024 {
+		t.Fatalf("%d worst-case TaskRefs marshaled to %d bytes, want < 300 KiB (well under 1 MiB max_payload)", taskHistoryCap, len(data))
 	}
 }
 
@@ -3590,8 +3968,12 @@ func TestAWokenSessionDelegatingToPlatformIsRefusedAndStartsNothing(t *testing.T
 	if err := wexec.PublishArtifact(context.Background(), delegateArtifact(t, "platform", "open the PodDisruptionBudget pull request")); err != nil {
 		t.Fatal(err)
 	}
+	publishResult(t, wexec, "delegated to platform")
 	_ = wexec.PublishStatus(context.Background(), lib.StateCompleted, true)
 	waitFor(t, "the wake-to-platform notice", postedContaining(r, noticeWakeToPlatform))
+	if handOffPosted(r, "delegated to platform") {
+		t.Fatalf("posts %v: want the notice without the wake's hand-off line", r.adapter.postTexts())
+	}
 	if n := platformSubmissions(t, r); n != 1 {
 		t.Fatalf("%d submissions to platform, want only the first child's", n)
 	}

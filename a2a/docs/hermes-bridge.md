@@ -192,7 +192,7 @@ paths, to do the same work. The operator renders both volumes into the pod; the 
 names them and declares no volume of its own. The webhook refuses a mount of either on any
 other CR container, and on an init container or `extraVolumeMounts`, and the render leaves such
 a mount out of the Pod (`VolumesDropped` names it). The operator's other credential volumes
-(`event-watcher-ksa-token`, `event-watcher-kubeconfig`, `sandbox-ssh-secret`) are refused on
+(`event-watcher-ksa-token`, `event-watcher-kubeconfig`, `a2a-bus-agent-api-auth-token`, `sandbox-ssh-secret`) are refused on
 every CR container, the declared bridge included.
 
 The bridge starts no Hermes process: each task is a request to the agent container's API
@@ -532,7 +532,7 @@ message steered into the thread's running task empties them once the steer is on
 turn after falls back to the lookup below, and an alert's triage report is hidden for that one turn
 and no longer; a click on a choice button is not such a turn: it carries the report the gateway kept
 as the message the click was made on, or none, whatever the newest is, so a click on an alert's option
-falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run): the bridge frames the report the same way, and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The relay outranks the store by design: the gateway posted the report, so what it kept is what
+falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run): the bridge frames the report the same way, and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The part can also name the source the kanban notifier's card relay named for a card's report (`cardSource`: `kanban-triage` on a completed card's report that offers options, sent as `a2a notify --report --source kanban-triage`; `lib.PushedReport.Source` reads either field). The gateway keeps any other value as no source. A gateway or a notifier from before the field sends none, and the report is relayed with no source. The relay outranks the store by design: the gateway posted the report, so what it kept is what
 the person read; it holds reports only, and when two reports share one root (two cards from one
 turn) or one thread a typed reply carries the newest. This is how a card filed in a delegated
 child's turn is answered: its row is in the child's pod's session-kv, which the pod answering the
@@ -570,13 +570,13 @@ shares it and would carry the first stored report for the row's life. A row foun
 the opening prompt in the hook's frame: the notice that it is untrusted data, the report with
 the hook's template tokens blunted, then the user's words last (`incident.go`, kept in step with
 the hook by its test). The read also answers the source of the row, the name its writer stored it under
-([scheduling-on-profiles.md](../../docs/designs/scheduling-on-profiles.md#4-where-an-unattended-result-goes) lists the gateway's sources; the other writers name none).
+([scheduling-on-profiles.md](../../docs/designs/scheduling-on-profiles.md#4-where-an-unattended-result-goes) lists the gateway's sources; the kanban notifier names its rows `kanban-triage`, the cron relay `cron-relay`, and the notification tool names none).
 The bridge reads the source with the report and
-writes it as `source` on the log line of the attach; it changes nothing that the turn carries. No relayed part and no row, a store that errors, or a bridge with no route store leaves the
+writes it as `source` on the log line of the attach. Under any reply but an `apply` it changes nothing the turn carries; an `apply` is acted on only under a listed source (below). No relayed part and no row, a store that errors, or a bridge with no route store leaves the
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
-When the opening reply under an alert's report is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
+When the opening reply under the kanban notifier's report of a triage card is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
 `_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option led by its label,
 `<label> — apply Option B` whose label is the title of the option it names, or `<label> — apply` whose label is the
 report's single proposed fix, both read from the report's "What to do" bullets as the buttons are made; a title the
@@ -588,6 +588,22 @@ Teams thread; a session-keyed row is no alert's incident) and the address a card
 refused or failed record is logged and the turn goes on. A Google Chat quote-reply is not recorded: its prompt is the
 ask the gateway composes around the quoted message (`InboundMessage.Quoted`), the member's words followed by the quote,
 so nothing in it reads as an `apply`. That fails closed: no fix is recorded and the recurrence is announced.
+
+An `apply` acts only on a report that offers a fix (`lib.IncidentOffersFix`): the row's source, or the relayed
+report's source, is on the apply list (`lib.IncidentApplySources`, today only the kanban notifier's
+`kanban-triage`), and the report carries a "What to do" heading followed by a lettered option or the
+`To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). Under any other
+report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
+turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
+before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. A relayed report is
+acted on only under its own source, and the store is not read for an `apply` under one that is not on the list. The
+relayed report's source is the one the gateway kept with the post (`lib.PushedReport.Source`): a kanban card's
+report carries the card relay's `kanban-triage`, so an `apply` under a triage card's relayed report on the A2A path
+is acted on. Under a
+stored report, when the first row found at the conversation's addresses offers no fix, an `apply` acts on the first
+row at the remaining addresses that does. Whether the reply is an `apply` is judged against each row, since a button or a colon form names an option only the card's report has; any other reply gets the first row found, as before. The `apply` is
+recorded only when the row it acts on is the home-channel thread's, since the recurrence hold reads applies there
+alone.
 
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 
@@ -1209,7 +1225,7 @@ In a run of `key=value` pairs with no blank between them (joined by a mark such 
 
 Where the value behind a prose credential noun and verb is the key of a pair (`the token is API_TOKEN='…'`, or `The password is:` with `password: …` on the next line), the scrub redacts that key as the prose value, and more with it: under a credential key, the pair's value as the `key=value` rule redacts it there; under any other key, the first word of the pair's value when that word is token-shaped and starts no pair of a credential key. Where the pair's value is a second pair or holds one (`the token is API_TOKEN: token: …`), the value of the second pair is redacted under its own key as well.
 
-Where the scrub's marker has a `]` straight after it and a token-shaped run of letters and digits glued onto that `]`, a step after the last scrub of a text takes the `]` and the run with the marker (`answerscrub.ScrubMarkerBracketRuns`): the bridge runs it on the answer, a step title and a command text, and the worker adapter in its scrub of a task's text. In front of that step, at the same places, a second step after the last scrub reads a credential key's value behind two more forms of the separator, straight after the key: an arrow with no blank in front of it, and a run of backticks before the colon that no run pairs with (`answerscrub.ScrubKeySeparatorForms`). It only adds markers to the scrub's output.
+Where the scrub's marker has a `]` straight after it and a token-shaped run of letters and digits glued onto that `]`, a step after the last scrub of a text takes the `]` and the run with the marker (`answerscrub.ScrubMarkerBracketRuns`): the bridge runs it on the answer, a step title and a command text, and the worker adapter in its scrub of a task's text. In front of that step, at the same places, a second step after the last scrub reads a credential key's value behind two more forms of the separator, straight after the key: an arrow with no blank in front of it, and a run of backticks before the colon that no run pairs with (`answerscrub.ScrubKeySeparatorForms`). It only adds markers to the scrub's output. The bracket step takes a chain of runs glued on one after another in one round, then settles the text: with a run gone, a value the run had hidden can be read, so it runs the scrub with no seen set, the separator step and itself again until nothing changes, at most eight rounds. When it settles within those rounds, what an executor publishes is a fixed point of that chain, so running the chain over it again changes nothing; the gateway's pass over a child's result (`a2a/gateway/child_scrub.go`, #9860) runs the same chain, so it leaves such a text unchanged. A text that needs more stops at the bound, having masked no less, and a caller that needs a settled text runs the chain once more and refuses a text it changes.
 
 In both modes, values under keys with `token`, `secret`, `password`,
 `passwd`, `authorization`, `passphrase`, `api_key`/`api-key`, `private_key`, `ssh_key`,

@@ -957,8 +957,21 @@ store refuses, or one over its 1 MiB cap, is a skipped target in the manifest. S
 publishes the run as partial, never as clean. `--latest-report` reads the newest full report in either place: the records on profile work, the
 files in the shell. `--export-state`, run once from the shell before its
 volume retires, seeds the live stream's `state-seed` and `report-seed` from the files above, under
-the lock. The seed is never pruned. A stream whose runs published without saving a record, and
+the lock. It's the only stream the shell may seed (#10820). A seed the store holds already is compared
+before anything is written: if either record isn't the bytes these files make, the export exits non-zero,
+naming each differing record's stored and local sha256, and writes nothing, not even the half the store
+lacks. No route removes a seed, so a half-written seed whose files have moved on since stays as it is: the
+export can't finish it. Once one of the stream's scheduled runs has completed, the store takes no seed at all. The seed is never pruned. A stream whose runs published without saving a record, and
 that has no seed, stops with nothing written rather than starting from an empty state.
+Once one of the stream's scheduled runs has completed, publishing its ring entry and saving its
+record, the store refuses the seed (#10820). A stream with no scheduled run's record reachable from
+`latest` or the ring then stops the same way, with nothing written and a line naming the stream,
+rather than starting from the seed. A run that published and failed its save, or saved its record
+and died before publishing, didn't complete, so the run after it starts from the seed as before.
+Recovery is an operator's, never automatic: with the gateway's store listener stopped, remove the
+stream's `had-builtin-run` file from its store directory, and nothing else. The seed and the
+records stay where they are. That lets one run read the seed (or start as a first run, if there is
+no seed), and that run's completion leaves the file again.
 
 On the fleet-audit profile's canary (`upgrade-retrospective-canary`, #5620) the run is split, because
 the parent holds the state and reaches no cluster, and a child reaches its one cluster and holds no

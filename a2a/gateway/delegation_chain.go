@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 // clusterScopeSegments is how many segments a cluster scope has:
@@ -42,6 +43,15 @@ func profileParentRefusal(parent TaskRef) (rule, notice string) {
 	// chain is unknown too. Refused, never read as "no chain".
 	if parent.Scope == "" {
 		return ruleDelegationParentScopeUnknown, noticeParentScopeUnknown
+	}
+	// A project task runs no child (#6667, docs/designs/profile-reads-with-no-cluster.md
+	// rows 3 and 10): its project scope path-contains every cluster of its
+	// project, so parentScopeHolds alone would admit them. Refused here, which
+	// the delegate list and the scopeClusters page also call, so a project
+	// task gets an empty list and an empty page. The dispatcher refuses the
+	// same child (profileParentRefusal in a2a/dispatch).
+	if capability.Scope(parent.Scope).IsProject() {
+		return ruleDelegationProjectParent, noticeProjectParent
 	}
 	return "", ""
 }
@@ -140,8 +150,17 @@ func scopeCluster(s capability.Scope) (clusterTarget, bool) {
 	return clusterTarget{}, false
 }
 
-// belowSchedule reports whether a task is a scheduled run (the unattended
-// tier) or a profile task below one (#6744).
+// belowSchedule reports whether a task is a scheduled run or a profile task
+// below one (#6744). A scheduled run is a run a built-in trigger started,
+// recorded at submit (TriggerOrigin), which holds whatever becomes of its
+// tier's Tier resource later; or a profile task at a tier that isn't
+// interactive: the built-in unattended, a Tier resource of the unattended
+// mode (#9769), or a tier the table doesn't hold (a table that lags), which
+// is held to the schedule rules rather than let past them. A task with no
+// tier was addressed to platform or a session.
 func (t TaskRef) belowSchedule() bool {
-	return t.Tier == string(capability.TierUnattended) || t.Scheduled
+	if t.Scheduled || t.TriggerOrigin == lib.TriggerOriginBuiltin {
+		return true
+	}
+	return t.Tier != "" && !capability.IsInteractiveProfileTier(capability.Tier(t.Tier))
 }

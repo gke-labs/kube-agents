@@ -120,7 +120,11 @@ const (
 	// it; the tool's own schema (mcp.go) covers how to call it. Only session
 	// pods carry it (an AgentProfile pool sets A2A_DELEGATE_TOOL=off for a
 	// profile that does not delegate, and profileModeConfig gives a profile
-	// that delegates the tool with no prompt). Its
+	// that delegates the tool with no prompt). Its sentence on when to
+	// delegate puts the hand-off before the session's own reads and skill
+	// loads, which on the cluster view ran ten or more calls ahead of a
+	// delegation the agent then repeated (#10339); the next one names what
+	// a session answers itself with or without the view. Its
 	// last two sentences are for a session with the cluster view: its own
 	// reads pull it toward reading first, and an ask that also needs a change
 	// then splits into read delegations whose change never reaches platform
@@ -132,7 +136,8 @@ const (
 	delegatePrompt = "You can hand a task to another agent with the `delegate` tool. Its addressee field lists the agents you may use this turn: usually `platform`, the platform agent, which can read and act on the fleet, and any agent profile this conversation can reach. If it says no agent is available, don't call it. " +
 		"When the person asks for one of those agents by name, delegate to it under that name. " +
 		"The gateway checks that the user may reach that agent before anything runs. Calling `delegate` ends your turn; the agent's result arrives as your next turn, so say what you are delegating and why in one line first. " +
-		"Delegate when the ask needs the fleet, a cluster or privileges you do not have; answer yourself when you can. " +
+		"Delegate when the ask needs the fleet, a cluster or privileges you do not have, a fact the cluster can't show (a product limit, a supported version, what the documentation says), or a review another agent holds the procedure for (whether a cluster is safe to upgrade, an audit, a capacity or cost review), and make that `delegate` your first tool call, before any read or skill load of your own. " +
+		"Answer yourself when what you have settles the ask: output the person pasted, a question one of your own skills covers, a conceptual question, or, with the cluster view, a few reads of one cluster, a value it shows such as its version or a replica count included. " +
 		"When the person wants a change made, applied or opened as a pull request, and `platform` is listed, hand the whole ask to `platform` in the turn it arrives, with the reads it depends on, unless they named another agent: one handoff is the shorter path, and `platform` makes those reads itself. " +
 		"A fix you are only asked to propose is not a change: write it in your reply."
 )
@@ -439,6 +444,8 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	// The profile worker writes its own task token and active-skill file.
 	cfg.TurnCredentialFile = ""
 	cfg.ActiveSkillFile = ""
+	cfg.RemoteToolsEnabled = false
+	cfg.RemoteToolsSocket = ""
 	return cfg
 }
 
@@ -571,6 +578,7 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	if delegateToolEnabled() {
 		delegateSocket = workeradapter.DelegateSocketPath()
 	}
+	profileExecutor := os.Getenv(lib.EnvProfileExecutor) == "true"
 	return workeradapter.Config{
 		NATSURL:      natsURL,
 		NATSUser:     os.Getenv("NATS_USER"),
@@ -582,10 +590,12 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 		Session:      os.Getenv("A2A_SESSION"),
 		Primer:       readPrimer(start),
 		// Literal "true" only, like EnvClusterView.
-		ProfileExecutor: os.Getenv(lib.EnvProfileExecutor) == "true",
+		ProfileExecutor: profileExecutor,
 		Namespace:       namespace,
 		Scope:           scope,
 		DelegateSocket:  delegateSocket,
+		// Gateway-backed session tools run on core-agent session pods only.
+		RemoteToolsEnabled: driver != nil && driver.Harness() == persona.CoreAgent && !profileWorker && !profileExecutor,
 		// A harness that takes its MCP servers in the stdin envelope
 		// (core-agent) gets the delegate server, its grant and its
 		// instruction there, per turn, rather than in argv.

@@ -448,10 +448,10 @@ What it loads the proxy with. A `smoke-heavy` pods page of 500 is the generator'
 24.2 MiB of padding: 27.0 MiB of JSON as the one run below read it. The padding is base64 text of
 hash output, six bits of entropy a byte, which gzip cannot take under three quarters. The Go tests
 hold less than that, on smaller pages: a padded page stays at two thirds or more in gzip
-(`pkg/fakeapiserver`), and a page of 100 padded pods stays over the 2 MiB an entry of the proxy's
+(`pkg/fakeapiserver`), and a page of 100 padded pods stays over the 4 MiB an entry of the proxy's
 response cache may hold (the fake upstream's). The events and nodes pages are the `smoke` ones,
 and a worker makes the three reads in turn. Every worker's request is its own, so the proxy
-fetches each from the fake and shares none. A body over that 2 MiB is not kept whole: as
+fetches each from the fake and shares none. A body over that 4 MiB is not kept whole: as
 `cache.go` in `k8s-api-proxy` reads, the proxy buffers up to that size and streams the rest to the
 caller.
 

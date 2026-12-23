@@ -84,6 +84,16 @@ const defaultDelegationWidthMax = 10
 // delegationRoundsEnv sets DelegationRoundsMax.
 const delegationRoundsEnv = "A2A_DELEGATION_ROUNDS_MAX"
 
+// scriptDelegationRoundsEnv sets the most delegation rounds a script run may
+// take (ScriptDelegationRoundsMax): the ceiling on ceil(listed clusters /
+// width) (Gateway.scriptRoundsFor).
+const scriptDelegationRoundsEnv = "A2A_SCRIPT_DELEGATION_ROUNDS_MAX"
+
+// defaultScriptDelegationRoundsMax is ScriptDelegationRoundsMax unset: the
+// wire ceiling, lib.DelegateRoundsCeiling rounds of the script width
+// (scriptDelegationWidth x DelegateRoundsCeiling clusters).
+const defaultScriptDelegationRoundsMax = lib.DelegateRoundsCeiling
+
 // delegationRoundsSupportedMax is the most rounds New lets DelegationRoundsMax
 // keep: one for now. The gateway and the worker both take a profile
 // parent's later rounds (a new batch after the last one's ends are
@@ -95,6 +105,17 @@ const delegationRoundsSupportedMax = 1
 // accepts: ten, the fleet question's width (#5682). The children queue to
 // their profile's concurrency, which is what binds at once, not this.
 const delegationWidthBuiltMax = 10
+
+// scriptDelegationWidth is the batch width a script run's parent
+// (TaskRef.TriggerScript) is offered and held to (widthFor), whatever
+// DelegationWidthMax says: a script fans out one cluster a child, so its
+// width is how many clusters a round checks (#9950). It is
+// lib.DelegateBatchMax, the most any gateway may offer, which every reader
+// accepts (they take up to lib.DelegateBatchReadMax), and a test holds the
+// two equal: a wider script width raises lib.DelegateBatchMax first.
+// Every other parent (a session, a model profile turn, a user schedule's
+// run) keeps DelegationWidthMax.
+const scriptDelegationWidth = 16
 
 // defaultScopeFile is where the operator projects the install's rendered
 // spec.scope into the gateway pod: the same scope.json, at the same path, the
@@ -1011,7 +1032,8 @@ type Config struct {
 	// DelegationWidthMax bounds how many children one delegation may ask
 	// for (A2A_DELEGATION_WIDTH_MAX): a session's batch of more is refused
 	// whole, with a notice naming the bound. Each turn's delegateTargets
-	// part advertises it when over one, and the session's tool offers a
+	// part advertises it when over one (a script run's parent is offered and
+	// held to scriptDelegationWidth instead, widthFor), and the session's tool offers a
 	// batch only then. Width bounds what one conversation asks for, not
 	// what runs at once: the dispatcher queues children to each profile's
 	// concurrency.
@@ -1039,6 +1061,10 @@ type Config struct {
 	// then to delegationRoundsSupportedMax (1, for now) with a warning.
 	// FromEnv refuses a value that is not an integer.
 	DelegationRoundsMax int
+	// ScriptDelegationRoundsMax is the most delegation rounds a script run's
+	// parent may take (A2A_SCRIPT_DELEGATION_ROUNDS_MAX, default and most
+	// lib.DelegateRoundsCeiling). Every other parent keeps DelegationRoundsMax.
+	ScriptDelegationRoundsMax int
 
 	// ScopeFile is the rendered spec.scope a profile task's target is
 	// checked against (A2A_SCOPE_FILE; checkTargetScope). It is read per
@@ -1552,6 +1578,14 @@ func FromEnv() (*Config, error) {
 			return nil, fmt.Errorf("%s %q: need an integer from 1 to %d", delegationRoundsEnv, v, lib.DelegateRoundsCeiling)
 		}
 		cfg.DelegationRoundsMax = rm
+	}
+	cfg.ScriptDelegationRoundsMax = defaultScriptDelegationRoundsMax
+	if v := strings.TrimSpace(os.Getenv(scriptDelegationRoundsEnv)); v != "" {
+		sr, err := strconv.Atoi(v)
+		if err != nil || sr < 1 {
+			return nil, fmt.Errorf("%s=%q: want a whole number of at least 1", scriptDelegationRoundsEnv, v)
+		}
+		cfg.ScriptDelegationRoundsMax = sr
 	}
 	busyAt := envOr(busyNoticeAtEnv, strconv.Itoa(defaultBusyNoticeAt))
 	ba, err := strconv.Atoi(busyAt)

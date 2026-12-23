@@ -55,6 +55,11 @@ ANSWER = json.dumps({"findings": []}).encode()
 TOKEN_SHAPE = "ghp_" + "Z" * 36
 NAMESPACE = "kubeagents-system"
 LISTENER_URL = f"http://platform-agent-findings-listener.{NAMESPACE}.svc:8701"
+# The profile and the stream of the REPORT fixture: one pair of the read allowlist.
+REPORT_PROFILE = REPORT["claims"]["profile"]
+REPORT_STREAM = REPORT["claims"]["trigger"]["stream"]
+# The stream of the stand-in claims (_report_claims), on the profile of the fixture.
+STAND_IN_STREAM = "findings-nudge"
 
 
 def listener_token(audience: object, marker: str = "a") -> str:
@@ -141,11 +146,11 @@ class _Admits:
         return dataclasses.replace(principal, caller="task stand-in", **self.changes)
 
 
-def _schedule_trigger(stream="findings-nudge", origin="builtin", name=None):
+def _schedule_trigger(stream=STAND_IN_STREAM, origin="builtin", name=None):
     return types.SimpleNamespace(origin=origin, stream=stream, name=f"schedule/{stream}" if name is None else name)
 
 
-def _report_claims(profile="auditor", trigger="schedule", **changes):
+def _report_claims(profile=REPORT_PROFILE, trigger="schedule", **changes):
     claims = {
         "report_only": True, "repo_read_only": False, "claims_only": False, "target": None, "profile": profile,
         "trigger": _schedule_trigger() if trigger == "schedule" else trigger, "task": "task-1", "jti": "jti-1",
@@ -157,7 +162,7 @@ def _report_claims(profile="auditor", trigger="schedule", **changes):
 class FindingsTestCase(RoutesTestCase):
     def setUp(self):
         super().setUp()
-        for attribute in ("findings_relay", "findings_read_profiles"):
+        for attribute in ("findings_relay", "findings_read_pairs"):
             self.addCleanup(
                 self._restore, attribute, attribute in CredentialProxyHandler.__dict__,
                 CredentialProxyHandler.__dict__.get(attribute),
@@ -167,7 +172,7 @@ class FindingsTestCase(RoutesTestCase):
         self.listener_token_file = self.tmp / "listener-token"
         self.listener_token_file.write_text(LISTENER_TOKEN + "\n", encoding="utf-8")
         CredentialProxyHandler.findings_relay = self.relay()
-        CredentialProxyHandler.findings_read_profiles = frozenset({"auditor"})
+        CredentialProxyHandler.findings_read_pairs = frozenset({(REPORT_PROFILE, REPORT_STREAM)})
         self.addCleanup(self.assert_the_listener_token_is_not_logged)
 
     def relay(self, **changes):
@@ -203,12 +208,37 @@ class FindingsTestCase(RoutesTestCase):
 
 
 class FullReadTest(FindingsTestCase):
-    def test_a_builtin_scheduled_run_on_a_listed_profile_reads_each_route(self):
+    def test_a_builtin_scheduled_run_of_a_listed_pair_reads_each_route(self):
         for path in READS:
             with self.subTest(path=path):
                 self.assert_read(path, self.read(path))
         self.assertEqual(len(READS), len(self.listener.seen))
         self.assertTrue(any("findings-read GET" in record and "outcome=relayed" in record for record in self.records))
+
+    def test_the_pair_reads_beside_other_entries(self):
+        CredentialProxyHandler.findings_read_pairs = frozenset({
+            (REPORT_PROFILE, REPORT_STREAM), (REPORT_PROFILE, f"{REPORT_STREAM}-canary"), ("fleet-audit", "weekly-review"),
+        })
+        self.assert_read(READS[0], self.read(READS[0]))
+
+    def test_the_setting_gives_the_read_to_its_pair_alone(self):
+        # From the parser to the answer: the entry of the pair reads, and a
+        # plain profile name names no pair. The test sets the handler's list
+        # itself; test_serve_takes_the_list_from_the_parser holds serve().
+        for value, reads in (
+            (f"{REPORT_PROFILE}:{REPORT_STREAM}", True),
+            (REPORT_PROFILE, False),
+            (f"{REPORT_PROFILE}:{STAND_IN_STREAM}", False),
+        ):
+            with self.subTest(value=value):
+                with mock.patch.dict(os.environ, {credential_proxy.FINDINGS_READ_PAIRS_ENV: value}):
+                    with mock.patch.object(credential_proxy.LOGGER, "warning"):
+                        CredentialProxyHandler.findings_read_pairs = credential_proxy.findings_read_pairs_from_env()
+                del self.listener.seen[:]
+                if reads:
+                    self.assert_read(READS[0], self.read(READS[0]))
+                else:
+                    self.assert_not_relayed(self.read(READS[0]), rule=credential_proxy.RULE_FINDINGS_PROFILE)
 
     def test_the_relay_sends_headers_of_its_own_alone(self):
         self.request("GET", READS[0], token=REPORT["token"], headers={"X-Caller-Header": "never-passed-on"})
@@ -286,12 +316,23 @@ class RefusedTest(FindingsTestCase):
 
     def test_a_profile_off_the_read_allowlist(self):
         # The report list names the profile; that list does not count here.
-        self.assertIn("auditor", CredentialProxyHandler.report_profiles)
-        CredentialProxyHandler.findings_read_profiles = frozenset({"fleet-audit"})
+        # The stream of the task is on the read allowlist, with another profile.
+        self.assertIn(REPORT_PROFILE, CredentialProxyHandler.report_profiles)
+        CredentialProxyHandler.findings_read_pairs = frozenset({("fleet-audit", REPORT_STREAM)})
+        self.refused(credential_proxy.RULE_FINDINGS_PROFILE)
+
+    def test_a_listed_profile_on_another_stream(self):
+        CredentialProxyHandler.findings_read_pairs = frozenset({(REPORT_PROFILE, "weekly-review")})
+        self.refused(credential_proxy.RULE_FINDINGS_PROFILE)
+
+    def test_the_profile_and_the_stream_in_two_entries(self):
+        CredentialProxyHandler.findings_read_pairs = frozenset({
+            (REPORT_PROFILE, "weekly-review"), ("fleet-audit", REPORT_STREAM),
+        })
         self.refused(credential_proxy.RULE_FINDINGS_PROFILE)
 
     def test_an_empty_read_allowlist(self):
-        CredentialProxyHandler.findings_read_profiles = frozenset()
+        CredentialProxyHandler.findings_read_pairs = frozenset()
         self.refused(credential_proxy.RULE_FINDINGS_PROFILE)
 
     def test_each_other_role(self):
@@ -751,7 +792,7 @@ class RedactionTest(FindingsTestCase):
 class DecisionTest(unittest.TestCase):
     """findings_read_permitted, with stand-in claims: each condition has a rule of its own."""
 
-    ALLOWLIST = frozenset({"auditor"})
+    ALLOWLIST = frozenset({(REPORT_PROFILE, STAND_IN_STREAM)})
 
     def decide(self, task="report", role=credential_proxy.CALLER_ROLE_PROFILE, allowlist=None):
         return credential_proxy.findings_read_permitted(
@@ -760,6 +801,29 @@ class DecisionTest(unittest.TestCase):
 
     def test_the_full_read(self):
         self.assertIsNone(self.decide())
+
+    def test_each_pair_of_the_list_reads(self):
+        allowlist = frozenset({("fleet-audit", "weekly-brief"), ("fleet-audit", "weekly-brief-canary"), ("helper", "weekly-review")})
+        for profile, stream in sorted(allowlist):
+            with self.subTest(profile=profile, stream=stream):
+                task = _report_claims(profile=profile, trigger=_schedule_trigger(stream=stream))
+                self.assertIsNone(self.decide(task=task, allowlist=allowlist))
+
+    def test_the_pair_is_read_whole(self):
+        cp = credential_proxy
+        other_stream = _report_claims(trigger=_schedule_trigger(stream="weekly-review"))
+        two_entries = frozenset({(REPORT_PROFILE, "weekly-review"), ("helper", STAND_IN_STREAM)})
+        for name, got in (
+            ("the profile of the list on another stream", self.decide(task=other_stream)),
+            ("the stream of the list on another profile", self.decide(task=_report_claims(profile="helper"))),
+            ("the profile and the stream in two entries", self.decide(allowlist=two_entries)),
+            ("the stream of the list with a suffix", self.decide(task=_report_claims(trigger=_schedule_trigger(stream=f"{STAND_IN_STREAM}-canary")))),
+            ("the pair in the other order", self.decide(allowlist=frozenset({(STAND_IN_STREAM, REPORT_PROFILE)}))),
+            ("a list of plain profile names", self.decide(allowlist=frozenset({REPORT_PROFILE}))),
+            ("a list of entries that are not parsed", self.decide(allowlist=frozenset({f"{REPORT_PROFILE}:{STAND_IN_STREAM}"}))),
+        ):
+            with self.subTest(name):
+                self.assertEqual(cp.RULE_FINDINGS_PROFILE, got)
 
     def test_each_condition_has_its_rule(self):
         cp = credential_proxy
@@ -784,6 +848,8 @@ class DecisionTest(unittest.TestCase):
             ("a profile off the list", self.decide(task=_report_claims(profile="helper")), cp.RULE_FINDINGS_PROFILE),
             ("no profile", self.decide(task=_report_claims(profile=None)), cp.RULE_FINDINGS_PROFILE),
             ("an empty profile", self.decide(task=_report_claims(profile="")), cp.RULE_FINDINGS_PROFILE),
+            ("a profile that is no text", self.decide(task=_report_claims(profile=[REPORT_PROFILE])), cp.RULE_FINDINGS_PROFILE),
+            ("an empty profile beside an entry with one", self.decide(task=_report_claims(profile=""), allowlist=frozenset({("", STAND_IN_STREAM)})), cp.RULE_FINDINGS_PROFILE),
             ("an empty list", self.decide(allowlist=frozenset()), cp.RULE_FINDINGS_PROFILE),
         ):
             with self.subTest(name):
@@ -799,32 +865,109 @@ class DecisionTest(unittest.TestCase):
         )
 
 
-class ReadProfilesTest(unittest.TestCase):
-    def parse(self, value):
-        environ = {} if value is None else {credential_proxy.FINDINGS_READ_PROFILES_ENV: value}
-        with mock.patch.dict(os.environ, environ):
-            if value is None:
-                os.environ.pop(credential_proxy.FINDINGS_READ_PROFILES_ENV, None)
-            return credential_proxy.findings_read_profiles_from_env()
+class ReadPairsTest(unittest.TestCase):
+    # The name of the setting when the list held plain profile names. No code reads it.
+    OLD_NAME = "CREDENTIAL_PROXY_FINDINGS_READ_PROFILES"
+    BRIEF = ("fleet-audit", "upgrade-readiness-weekly-brief")
+    CANARY = ("fleet-audit", "upgrade-readiness-weekly-brief-canary")
 
-    def test_unset_or_empty_names_no_profile(self):
+    def parse(self, value, name=None):
+        name = credential_proxy.FINDINGS_READ_PAIRS_ENV if name is None else name
+        with mock.patch.dict(os.environ):
+            for known in (credential_proxy.FINDINGS_READ_PAIRS_ENV, self.OLD_NAME):
+                os.environ.pop(known, None)
+            if value is not None:
+                os.environ[name] = value
+            return credential_proxy.findings_read_pairs_from_env()
+
+    def test_unset_or_empty_names_no_pair(self):
         for value in (None, "", " ", ",", " , "):
             with self.subTest(value=value):
-                self.assertEqual(frozenset(), self.parse(value))
+                with self.assertNoLogs(credential_proxy.LOGGER, level="WARNING"):
+                    self.assertEqual(frozenset(), self.parse(value))
 
-    def test_it_parses_as_the_report_list(self):
-        self.assertEqual(frozenset({"fleet-audit", "platform"}), self.parse(" fleet-audit, platform ,,fleet-audit"))
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            self.assertEqual(frozenset({"fleet-audit"}), self.parse("fleet-audit,Not_A_Label,-x,x-," + "a" * 64))
-        self.assertEqual(frozenset({"a" * 63}), self.parse("a" * 63))
-        for value in (" fleet-audit, platform ,,fleet-audit", "fleet-audit,Not_A_Label,-x,x-," + "a" * 64):
+    def test_an_entry_is_a_profile_and_a_stream(self):
+        brief, canary = ":".join(self.BRIEF), ":".join(self.CANARY)
+        with self.assertNoLogs(credential_proxy.LOGGER, level="WARNING"):
+            self.assertEqual(frozenset({self.BRIEF}), self.parse(brief))
+            self.assertEqual(frozenset({self.BRIEF, self.CANARY}), self.parse(f" {brief}, {canary} ,,{brief}"))
+            self.assertEqual(frozenset({("a" * 63, "b" * 63)}), self.parse("a" * 63 + ":" + "b" * 63))
+            self.assertEqual(frozenset({("a", "b")}), self.parse("a:b"))
+
+    def test_the_stream_form_takes_each_builtin_row_of_today(self):
+        # The names of the operator's built-in table (builtinSchedules) and of the two rows of the weekly brief.
+        streams = (
+            "compliance-audit-canary", "fleet-consistency-drift-canary", "ai-security-audit-canary",
+            "upgrade-retrospective-canary", "feedback-prompt-canary", self.BRIEF[1], self.CANARY[1],
+        )
+        value = ",".join(f"fleet-audit:{stream}" for stream in streams)
+        self.assertEqual(frozenset(("fleet-audit", stream) for stream in streams), self.parse(value))
+
+    def test_an_entry_of_another_form_is_dropped_with_one_warning(self):
+        for name, entry in (
+            ("a plain profile name", "fleet-audit"),
+            ("a plain stream name", self.BRIEF[1]),
+            ("no stream", "fleet-audit:"),
+            ("no profile", ":weekly-brief"),
+            ("the separator alone", ":"),
+            ("two separators", "fleet-audit:weekly-brief:more"),
+            ("two separators with nothing between them", "fleet-audit::weekly-brief"),
+            ("a separator at the end of a pair", "fleet-audit:weekly-brief:"),
+            ("a profile that is no label", "Fleet_Audit:weekly-brief"),
+            ("a profile with an upper-case letter", "Fleet-Audit:weekly-brief"),
+            ("a stream with an upper-case letter", "fleet-audit:Weekly-Brief"),
+            ("a profile that starts with a hyphen", "-fleet-audit:weekly-brief"),
+            ("a profile that ends with a hyphen", "fleet-audit-:weekly-brief"),
+            ("a profile over the limit", "a" * 64 + ":weekly-brief"),
+            ("a stream that is no label", "fleet-audit:Weekly_Brief"),
+            ("a stream that starts with a hyphen", "fleet-audit:-weekly-brief"),
+            ("a stream that ends with a hyphen", "fleet-audit:weekly-brief-"),
+            ("a stream over the limit", "fleet-audit:" + "b" * 64),
+            ("a stream with its source", "fleet-audit:schedule/weekly-brief"),
+            ("a stream with a dot", "fleet-audit:weekly.brief"),
+            ("each stream", "fleet-audit:*"),
+            ("each profile", "*:weekly-brief"),
+            ("a space after the separator", "fleet-audit: weekly-brief"),
+            ("a space in front of the separator", "fleet-audit :weekly-brief"),
+            ("another separator", "fleet-audit=weekly-brief"),
+            ("two streams in one entry", "fleet-audit:weekly-brief|weekly-review"),
+        ):
+            with self.subTest(name):
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                    self.assertEqual(frozenset({self.BRIEF}), self.parse(f"{entry},{':'.join(self.BRIEF)}"))
+                self.assertEqual(1, len(logs.records), logs.output)
+                # The whole line: it names the setting, and it holds no text of the entry.
+                self.assertEqual(
+                    "ignoring a findings read entry that is not <profile>:<stream> of DNS-1123 labels "
+                    f"env={credential_proxy.FINDINGS_READ_PAIRS_ENV}",
+                    logs.records[0].getMessage(),
+                )
+                with mock.patch.object(credential_proxy.LOGGER, "warning"):
+                    self.assertEqual(frozenset(), self.parse(entry))
+
+    def test_each_dropped_entry_has_its_warning(self):
+        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+            self.assertEqual(frozenset({self.CANARY}), self.parse(f"fleet-audit,{':'.join(self.CANARY)},platform:,a:b:c"))
+        self.assertEqual(3, len(logs.records), logs.output)
+
+    def test_the_old_name_alone_gives_an_empty_list(self):
+        for value in ("fleet-audit", ":".join(self.BRIEF)):
             with self.subTest(value=value):
-                with mock.patch.dict(os.environ, {credential_proxy.REPORT_PROFILES_ENV: value}):
-                    with mock.patch.object(credential_proxy.LOGGER, "warning"):
-                        self.assertEqual(credential_proxy.report_profiles_from_env(), self.parse(value))
+                with self.assertNoLogs(credential_proxy.LOGGER, level="WARNING"):
+                    self.assertEqual(frozenset(), self.parse(value, name=self.OLD_NAME))
+        self.assertNotIn(self.OLD_NAME, inspect.getsource(credential_proxy))
+
+    def test_serve_takes_the_list_from_the_parser(self):
+        # No test starts serve(); its source holds the one line that gives
+        # the handler the list of the environment.
+        self.assertIn(
+            "CredentialProxyHandler.findings_read_pairs = findings_read_pairs_from_env()\n",
+            inspect.getsource(credential_proxy.serve),
+        )
 
     def test_the_names_are_those_of_the_design(self):
-        self.assertEqual("CREDENTIAL_PROXY_FINDINGS_READ_PROFILES", credential_proxy.FINDINGS_READ_PROFILES_ENV)
+        self.assertEqual("CREDENTIAL_PROXY_FINDINGS_READ_PAIRS", credential_proxy.FINDINGS_READ_PAIRS_ENV)
+        self.assertEqual(":", credential_proxy.FINDINGS_READ_PAIR_SEPARATOR)
         self.assertEqual("FINDINGS_LISTENER_URL", credential_proxy.FINDINGS_LISTENER_URL_ENV)
 
 

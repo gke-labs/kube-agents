@@ -69,6 +69,29 @@ imagePullSecrets:
 {{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}true{{- end -}}
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentshelpersscriptpaths */}}
+{{- define "kube-agents.helpersScriptPaths" -}}
+{"listing-none-watch":"/opt/kube-agents/scripts/helpers/listing_none_watch.py","sa-role-watch":"/opt/kube-agents/scripts/helpers/sa_role_watch.py","upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentshelpersprofileships */}}
+{{- define "kube-agents.helpersProfileShips" -}}
+{{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpers .Values.profiles.helpers.enabled -}}true{{- end -}}
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentsprofilepins */}}
+{{- define "kube-agents.profilePins" -}}
+{{- $pins := dict -}}
+{{- $_ := set $pins "helpers" (dict
+  "admissionPolicy" (eq (include "kube-agents.helpersScriptPinShips" .) "true")
+  "profileShips" (eq (include "kube-agents.helpersProfileShips" .) "true")
+  "images" (include "kube-agents.helpersProfileImageRepositories" . | fromJson)
+  "scriptsOnly" true
+  "tools" "none"
+  "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)) -}}
+{{- $pins | toJson -}}
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentsthirdpartyimage */}}
 {{- define "kube-agents.thirdPartyImage" -}}
 {{- $registry := include "kube-agents.thirdPartyImageRegistry" .root -}}
@@ -177,7 +200,7 @@ imagePullSecrets:
 {{- define "kube-agents.a2aBusImageDefaults" -}}
 nats:
   repository: docker.io/library/nats
-  tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+  tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
 natsBox:
   repository: docker.io/natsio/nats-box
   tag: "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
@@ -207,10 +230,10 @@ prometheusExporter:
   name: nats-hop-2-12-15
   repository: docker.io/library/nats
   tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
-- version: "2.14.10"
-  name: nats-hop-2-14-10
+- version: "2.14.11"
+  name: nats-hop-2-14-11
   repository: docker.io/library/nats
-  tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+  tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
 {{- end }}
 
 {{/* doc: docs/helpers.md#kube-agentsa2abushopimages */}}
@@ -1063,14 +1086,15 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 
 {{- /* doc: docs/helpers.md#kube-agentsforgeproviders */}}
 {{- define "kube-agents.forgeProviders" -}}
-{{- $registered := list "github" "gitlab" "gitea" "bitbucket" "bitbucket-datacenter" -}}
+{{- $registered := list "github" "gitlab" "gitea" "bitbucket" "bitbucket-datacenter" "azure-devops" -}}
 {{- $selfManaged := list "gitea" -}}
 {{- $defaultScheme := "https" -}}
 {{- $githubHosts := list "github.com" "www.github.com" "ssh.github.com" -}}
-{{- $reservedHosted := list "github.com" "www.github.com" "ssh.github.com" "gitlab.com" "www.gitlab.com" "bitbucket.org" "www.bitbucket.org" -}}
+{{- $reservedHosted := list "github.com" "www.github.com" "ssh.github.com" "gitlab.com" "www.gitlab.com" "bitbucket.org" "www.bitbucket.org" "dev.azure.com" -}}
 {{- $bitbucketHosts := list "bitbucket.org" "www.bitbucket.org" -}}
 {{- /* */ -}}
 {{- $bitbucketReserved := "(^|\\.)(bitbucket\\.org|bitbucket\\.io|atlassian\\.com|atlassian\\.net)$" -}}
+{{- $azureDevOpsReserved := "(^|\\.)(dev\\.azure\\.com|visualstudio\\.com)$" -}}
 {{- $integ := .Values.platformAgent.integration -}}
 {{- $forges := $integ.forges | default list -}}
 {{- $repos := $integ.repositories | default list -}}
@@ -1105,10 +1129,10 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- /* */ -}}
 {{- /* */ -}}
 {{- if and (not $f.provider) $host (regexMatch "^[A-Za-z0-9.-]+$" $host) (not (has (lower $host) $githubHosts)) -}}
-{{- fail (printf "platformAgent.integration.forges[%d].provider is required: the forge is at %q, not github.com; name it github for a GitHub Enterprise Server, gitlab for a GitLab instance, or bitbucket-datacenter for a Bitbucket Data Center instance" $i $f.host) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].provider is required: the forge is at %q, not github.com; name it github for a GitHub Enterprise Server, gitlab for a GitLab instance, bitbucket-datacenter for a Bitbucket Data Center instance, or azure-devops for an Azure DevOps Server instance" $i $f.host) -}}
 {{- end -}}
 {{- /* */ -}}
-{{- if and (eq $provider "github") $host (not (and (regexMatch "^[A-Za-z0-9.-]+$" $host) (has (lower $host) $githubHosts))) (or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host))) -}}
+{{- if and (eq $provider "github") $host (not (and (regexMatch "^[A-Za-z0-9.-]+$" $host) (has (lower $host) $githubHosts))) (or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) (regexMatch $azureDevOpsReserved (lower $host))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is %q, which provider github does not serve: name github.com or a GitHub Enterprise Server host" $i $f.host) -}}
 {{- end -}}
 {{- /* */ -}}
@@ -1127,6 +1151,8 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- fail (printf "platformAgent.integration.forges[%d].host is %q, but provider bitbucket is Bitbucket Cloud at bitbucket.org only; for a Bitbucket Data Center instance, use provider bitbucket-datacenter" $i $f.host) -}}
 {{- end -}}
 {{- $canon = "bitbucket.org" -}}
+{{- else if eq $provider "azure-devops" -}}
+{{- if not $canon }}{{ $canon = "dev.azure.com" }}{{ end -}}
 {{- end -}}
 {{- if and $canon (hasKey $hostProviders $canon) (ne (get $hostProviders $canon) $provider) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host: %s is already the host of a %s forge; one host is one forge's" $i $canon (get $hostProviders $canon)) -}}
@@ -1149,8 +1175,8 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- if eq $provider "bitbucket" -}}
 {{- fail (printf "platformAgent.integration.forges[%d].caBundleRef cannot be set on provider bitbucket: bitbucket.org uses the public CAs" $i) -}}
 {{- end -}}
-{{- if and (has $provider (list "github" "gitlab")) (or (not $host) (has (lower $host) (concat (list "gitlab.com" "www.gitlab.com") $githubHosts))) -}}
-{{- fail (printf "platformAgent.integration.forges[%d].caBundleRef is for a self-managed host; gitlab.com and github.com use the public CAs, so set host to the instance's hostname or drop caBundleRef" $i) -}}
+{{- if and (has $provider (list "github" "gitlab" "azure-devops")) (or (not $host) (has (lower $host) (concat (list "gitlab.com" "www.gitlab.com" "dev.azure.com") $githubHosts))) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].caBundleRef is for a self-managed host; gitlab.com, github.com and dev.azure.com use the public CAs, so set host to the instance's hostname or drop caBundleRef" $i) -}}
 {{- end -}}
 {{- if eq ($f.scheme | default $defaultScheme) "http" -}}
 {{- fail (printf "platformAgent.integration.forges[%d].caBundleRef cannot be set when scheme is http" $i) -}}
@@ -1181,7 +1207,7 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- if eq $provider "gitlab" -}}
 {{- /* */ -}}
 {{- /* */ -}}
-{{- if and $host (or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) (regexMatch $githubReserved (lower $host)) (regexMatch $bitbucketReserved (lower $host))) -}}
+{{- if and $host (or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) (regexMatch $githubReserved (lower $host)) (regexMatch $bitbucketReserved (lower $host)) (regexMatch $azureDevOpsReserved (lower $host))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is %q, which is not a hostname a gitlab forge can be at" $i $f.host) -}}
 {{- end -}}
 {{- if not $secret -}}
@@ -1208,7 +1234,7 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- if not $host -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is required: provider bitbucket-datacenter is self-managed and has no default host" $i) -}}
 {{- end -}}
-{{- if or (has (lower $host) $reservedHosted) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) -}}
+{{- if or (has (lower $host) $reservedHosted) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) (regexMatch $azureDevOpsReserved (lower $host)) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is %q, which is a hosted SaaS domain and cannot be targeted by self-managed provider bitbucket-datacenter; Bitbucket Cloud is provider bitbucket" $i $f.host) -}}
 {{- end -}}
 {{- if or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) -}}
@@ -1223,11 +1249,24 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- end -}}
 {{- $_ := set $credentialHosts $canonHost (toString $i) -}}
 {{- $_ := set $forgeHosts $f.name (list $canonHost) -}}
+{{- else if eq $provider "azure-devops" -}}
+{{- if and $host (ne (lower $host) "dev.azure.com") (or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) (regexMatch $azureDevOpsReserved (lower $host))) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].host is %q, which is not a hostname an azure-devops forge can be at" $i $f.host) -}}
+{{- end -}}
+{{- if not $secret -}}
+{{- fail (printf "platformAgent.integration.forges[%d] is an azure-devops forge with no credentialsRef.name; name the Secret that holds its access token under the key token" $i) -}}
+{{- end -}}
+{{- $adoHost := lower ($host | default "dev.azure.com") -}}
+{{- if hasKey $credentialHosts $adoHost -}}
+{{- fail (printf "platformAgent.integration.forges[%d].host: %s is already served by forges[%s]; the broker holds one credential per host, so declare one %s forge there" $i $adoHost (get $credentialHosts $adoHost) $provider) -}}
+{{- end -}}
+{{- $_ := set $credentialHosts $adoHost (toString $i) -}}
+{{- $_ := set $forgeHosts $f.name (list $adoHost) -}}
 {{- else if $isSelfManaged -}}
 {{- if not $host -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is required: provider %s is self-managed and has no default host" $i $provider) -}}
 {{- end -}}
-{{- if or (has (lower $host) $reservedHosted) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) -}}
+{{- if or (has (lower $host) $reservedHosted) (regexMatch $githubReserved (lower $host)) (regexMatch "(^|\\.)gitlab\\.com$" (lower $host)) (regexMatch $bitbucketReserved (lower $host)) (regexMatch $azureDevOpsReserved (lower $host)) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].host is %q, which is a hosted SaaS domain and cannot be targeted by self-managed provider %s" $i $f.host $provider) -}}
 {{- end -}}
 {{- if or (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$" $host)) (gt (len $host) 253) -}}
@@ -1265,7 +1304,7 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- end -}}
 {{- /* */ -}}
 {{- $first := lower (first (splitList "/" $namespace)) -}}
-{{- if or (has $first (list "github.com" "www.github.com" "ssh.github.com" "gitlab.com" "www.gitlab.com")) (eq $first (lower ($host | default "gitlab.com"))) -}}
+{{- if or (has $first $reservedHosted) (eq $first (lower ($host | default "gitlab.com"))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which starts with the forge host %q; name the group alone" $i $namespace $first) -}}
 {{- end -}}
 {{- end -}}
@@ -1294,10 +1333,30 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which is not a Bitbucket Data Center project key (a letter, then letters, digits and _)" $i $namespace) -}}
 {{- end -}}
 {{- end -}}
+{{- if eq $provider "azure-devops" -}}
+{{- if gt (len $namespace) 255 -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is longer than 255 characters" $i) -}}
+{{- end -}}
+{{- if and $namespace (not (regexMatch "^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?(/[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?)?$" $namespace)) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which is not an Azure DevOps organization or organization/project path" $i $namespace) -}}
+{{- end -}}
+{{- if $namespace -}}
+{{- if regexMatch "(?i)\\.git(/|$)" $namespace -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q; an Azure DevOps organization or project segment may not end in .git" $i $namespace) -}}
+{{- end -}}
+{{- if regexMatch "(?i)(^|/)_git(/|$)" $namespace -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q; _git is reserved for Azure DevOps URL syntax" $i $namespace) -}}
+{{- end -}}
+{{- $first := lower (first (splitList "/" $namespace)) -}}
+{{- if or (has $first $reservedHosted) (eq $first (lower ($host | default "dev.azure.com"))) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which starts with the forge host %q; name the organization alone" $i $namespace $first) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- /* */ -}}
 {{- with $f.identity -}}
-{{- if not (has $provider (list "bitbucket" "bitbucket-datacenter")) -}}
-{{- fail (printf "platformAgent.integration.forges[%d].identity is set, but provider %s does not read it; only bitbucket and bitbucket-datacenter do" $i $provider) -}}
+{{- if not (has $provider (list "bitbucket" "bitbucket-datacenter" "azure-devops")) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].identity is set, but provider %s does not read it; only bitbucket, bitbucket-datacenter and azure-devops do" $i $provider) -}}
 {{- end -}}
 {{- /* */ -}}
 {{- if not (regexMatch "^[A-Za-z0-9._@+{}-]{1,255}$" (toString .)) -}}
@@ -1305,6 +1364,9 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- end -}}
 {{- if and (eq $provider "bitbucket") (not (regexMatch "^(\\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$" (toString .))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].identity is %q; on provider bitbucket it is the account UUID the token acts as, with or without its braces" $i (toString .)) -}}
+{{- end -}}
+{{- if and (eq $provider "azure-devops") (not (regexMatch "^[A-Za-z0-9._@+-]{1,255}$" (toString .))) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].identity is %q; on provider azure-devops it is the bare account GUID (without braces) or unique name (email)" $i (toString .)) -}}
 {{- end -}}
 {{- end -}}
 {{- $names = append $names $f.name -}}
@@ -1937,9 +1999,9 @@ maxUnavailable: {{ $unavail }}
 {{- define "kube-agents.shellSandboxFootprint" -}}
 {{- include "kube-agents.shellSandboxResourcesCheck" .override -}}
 {{- if include "kube-agents.shellSandboxOverrideRefused" . -}}
-{{- include "kube-agents.overriddenPodFootprint" (dict "workload" .workload "override" dict) -}}
+{{- include "kube-agents.overriddenPodFootprint" (dict "workload" .workload "override" dict "autopilot" .autopilot "tier" .tier "container" "shellSandbox") -}}
 {{- else -}}
-{{- include "kube-agents.overriddenPodFootprint" . -}}
+{{- include "kube-agents.overriddenPodFootprint" (dict "workload" .workload "override" .override "autopilot" .autopilot "tier" .tier "container" "shellSandbox") -}}
 {{- end -}}
 {{- end }}
 
@@ -1984,10 +2046,19 @@ maxUnavailable: {{ $unavail }}
 {{- $memReq := $workload.memoryBytesRequest | default 0 | int64 -}}
 {{- /* */ -}}
 {{- if .autopilot -}}
+{{- $container := .container | default "credentialProxy" -}}
+{{- if eq $container "credentialProxy" -}}
 {{- $autopilotRow := include "kube-agents.sizingTierOverlay" (dict "defaults" (include "kube-agents.credentialProxyDefaults" . | fromJson) "tier" (.tier | default "small") "container" "credentialProxy") | fromJson -}}
 {{- $autopilotRequests := $autopilotRow.autopilotRequests -}}
 {{- $cpuReq = include "kube-agents.parseCpuMillis" $autopilotRequests.cpu | int64 -}}
 {{- $memReq = include "kube-agents.parseBytes" $autopilotRequests.memory | int64 -}}
+{{- else -}}
+{{- $rows := include "kube-agents.sizingTierRows" . | fromJson -}}
+{{- $tierRow := (index $rows (.tier | default "small")) | default dict -}}
+{{- $apReq := (index ((index $tierRow $container) | default dict) "autopilotRequests") | default dict -}}
+{{- with index $apReq "cpu" -}}{{- $cpuReq = include "kube-agents.parseCpuMillis" . | int64 -}}{{- end -}}
+{{- with index $apReq "memory" -}}{{- $memReq = include "kube-agents.parseBytes" . | int64 -}}{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- $memLim := $workload.memoryBytesLimit | default 0 | int64 -}}
 {{- $ephReq := $workload.ephemeralStorageBytesRequest | default 0 | int64 -}}
@@ -2066,15 +2137,22 @@ maxUnavailable: {{ $unavail }}
           "requests" (dict "cpu" "1" "memory" "4Gi")
           "autopilotRequests" (dict "cpu" "2" "memory" "4Gi")
           "limits" (dict "cpu" "2" "memory" "4Gi"))
-        "agentAPIAuth" (dict "limits" (dict "memory" "4Gi"))
-        "shellSandbox" (dict))
+        "agentAPIAuth" (dict
+          "autopilotRequests" (dict "cpu" "500m" "memory" "2Gi")
+          "limits" (dict "memory" "4Gi"))
+        "shellSandbox" (dict
+          "autopilotRequests" (dict "cpu" "500m" "memory" "2Gi")))
       "fleet" (dict
         "credentialProxy" (dict
           "requests" (dict "cpu" "4" "memory" "8Gi")
           "autopilotRequests" (dict "cpu" "4" "memory" "8Gi")
           "limits" (dict "cpu" "8" "memory" "8Gi" "ephemeral-storage" "8Gi"))
-        "agentAPIAuth" (dict "limits" (dict "memory" "8Gi"))
-        "shellSandbox" (dict "limits" (dict "memory" "4Gi")))
+        "agentAPIAuth" (dict
+          "autopilotRequests" (dict "cpu" "1" "memory" "4Gi")
+          "limits" (dict "memory" "8Gi"))
+        "shellSandbox" (dict
+          "autopilotRequests" (dict "cpu" "1" "memory" "4Gi")
+          "limits" (dict "memory" "4Gi")))
    | toJson -}}
 {{- end }}
 
@@ -2119,6 +2197,10 @@ maxUnavailable: {{ $unavail }}
 {{- $row := (index $rows (.tier | default "small")) | default dict -}}
 {{- $figures := (index $row .container) | default dict -}}
 {{- $requests := (index $figures "requests") | default dict -}}
+{{- if .autopilot -}}
+{{- $apReq := (index $figures "autopilotRequests") | default dict -}}
+{{- if $apReq -}}{{- $requests = $apReq -}}{{- end -}}
+{{- end -}}
 {{- $limits := (index $figures "limits") | default dict -}}
 {{- with index $requests "cpu" -}}{{- $_ := set $workload "cpuMillisRequest" (include "kube-agents.parseCpuMillis" . | int64) -}}{{- end -}}
 {{- with index $requests "memory" -}}{{- $_ := set $workload "memoryBytesRequest" (include "kube-agents.parseBytes" . | int64) -}}{{- end -}}
@@ -2421,7 +2503,12 @@ true
   {{- $defEph := include "kube-agents.parseBytes" (index $aaLimDef "ephemeral-storage") | int64 -}}
   {{- /* */ -}}
   {{- $aaRow := include "kube-agents.agentAPIAuthRow" . | fromJson -}}
-  {{- $aaReqRow := index $aaRow "requests" -}}
+  {{- $aaStdReqRow := index $aaRow "requests" -}}
+  {{- $aaAutopilot := include "kube-agents.gkeAutopilot" . -}}
+  {{- $aaReqRow := $aaStdReqRow -}}
+  {{- if and $aaAutopilot (index $aaRow "autopilotRequests") -}}
+  {{- $aaReqRow = index $aaRow "autopilotRequests" -}}
+  {{- end -}}
   {{- $aaLimRow := index $aaRow "limits" -}}
   {{- $rowCpuReq := include "kube-agents.parseCpuMillis" (index $aaReqRow "cpu") | int64 -}}
   {{- $rowCpuLim := include "kube-agents.parseCpuMillis" (index $aaLimRow "cpu") | int64 -}}
@@ -2439,9 +2526,9 @@ true
   {{- /* */ -}}
   {{- /* */ -}}
   {{- $mCpuLimRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaLim "cpu") "fallback" (index $aaLimRow "cpu")) -}}
-  {{- $mCpuReqRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "cpu") "fallback" (index $aaReqRow "cpu")) -}}
+  {{- $mCpuReqRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "cpu") "fallback" (index $aaStdReqRow "cpu")) -}}
   {{- $mMemLimRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaLim "memory") "fallback" (index $aaLimRow "memory")) -}}
-  {{- $mMemReqRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "memory") "fallback" (index $aaReqRow "memory")) -}}
+  {{- $mMemReqRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "memory") "fallback" (index $aaStdReqRow "memory")) -}}
   {{- $mEphLimRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaLim "ephemeral-storage") "fallback" (index $aaLimRow "ephemeral-storage")) -}}
   {{- $mEphReqRaw := include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "ephemeral-storage") "fallback" $mEphLimRaw) -}}
   {{- $xCpuLim := include "kube-agents.quantityExact" (dict "raw" $mCpuLimRaw "cpu" true "key" "platformAgent.deployment.agentAPIAuth.resources.limits.cpu") | float64 -}}
@@ -2458,6 +2545,20 @@ true
   {{- $mCpuReq = $rowCpuReq -}}{{- $mCpuLim = $rowCpuLim -}}
   {{- $mMemReq = $rowMemReq -}}{{- $mMemLim = $rowMemLim -}}
   {{- $mEphReq = $rowEph -}}{{- $mEphLim = $rowEph -}}
+  {{- else if $aaAutopilot -}}
+  {{- if and (include "kube-agents.declaredQuantity" (dict "value" (index $aaLim "cpu") "fallback" "")) (not (include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "cpu") "fallback" ""))) (gt $mCpuLim 0) (lt $mCpuLim $mCpuReq) -}}
+  {{- $mCpuReq = $mCpuLim -}}
+  {{- end -}}
+  {{- if and (include "kube-agents.declaredQuantity" (dict "value" (index $aaLim "memory") "fallback" "")) (not (include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "memory") "fallback" ""))) (gt $mMemLim 0) (lt $mMemLim $mMemReq) -}}
+  {{- $mMemReq = $mMemLim -}}
+  {{- end -}}
+  {{- if not (include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "cpu") "fallback" "")) -}}
+  {{- $aaBandMilli := add (mul (div $mMemReq 1073741824) 1000) (div (mul (mod $mMemReq 1073741824) 1000) 1073741824) | int64 -}}
+  {{- $aaBandMilli = max (mul (div $aaBandMilli 250) 250) 250 | int64 -}}
+  {{- if gt $mCpuReq $aaBandMilli -}}
+  {{- $mCpuReq = $aaBandMilli -}}
+  {{- end -}}
+  {{- end -}}
   {{- end -}}
   {{- /* */ -}}
   {{- $podReqCpu = include "kube-agents.satAdd" (dict "a" $podReqCpu "b" (sub $mCpuReq $defCpuReq)) | int64 -}}
@@ -2579,13 +2680,13 @@ true
               "ephemeralStorageBytesLimit" (div ($workload.ephemeralStorageBytesLimit | default 0 | int64) $n) -}}
       {{- end -}}
       {{- if and (or (eq $key "credentialProxy") (eq $key "shellSandbox")) (ne $sizingTier "small") -}}
-        {{- $workload = include "kube-agents.sizingTierFootprintEntry" (dict "workload" $workload "tier" $sizingTier "container" $key) | fromJson -}}
+        {{- $workload = include "kube-agents.sizingTierFootprintEntry" (dict "workload" $workload "tier" $sizingTier "container" $key "autopilot" false) | fromJson -}}
       {{- end -}}
       {{- if and (eq $key "credentialProxy") (or $proxyOverride $proxyAutopilot) -}}
         {{- $workload = include "kube-agents.credentialProxyFootprint" (dict "workload" $workload "override" $proxyOverride "autopilot" $proxyAutopilot "tier" $sizingTier) | fromJson -}}
       {{- end -}}
-      {{- if and (eq $key "shellSandbox") $sandboxOverride -}}
-        {{- $workload = include "kube-agents.shellSandboxFootprint" (dict "workload" $workload "override" $sandboxOverride) | fromJson -}}
+      {{- if and (eq $key "shellSandbox") (or $sandboxOverride $proxyAutopilot) -}}
+        {{- $workload = include "kube-agents.shellSandboxFootprint" (dict "workload" $workload "override" $sandboxOverride "autopilot" $proxyAutopilot "tier" $sizingTier) | fromJson -}}
       {{- end -}}
       {{- /* */ -}}
       {{- $reqPods = include "kube-agents.satAdd" (dict "a" $reqPods "b" (include "kube-agents.replicaCount" $workload.pods | int64)) | int64 -}}

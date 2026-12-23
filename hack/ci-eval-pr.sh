@@ -5026,13 +5026,14 @@ infra_lock_exempt() { # <task-name>
     # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
     # likewise waits out the canary's whole scheduled run in its stack's apply
     # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold), as
-    # do upgrade-retrospective-canary-merges-child-reviews (#8996) and
-    # fleet-drift-canary-votes-over-child-records (#8845) on the same stack.
+    # do upgrade-retrospective-canary-merges-child-reviews (#8996),
+    # fleet-drift-canary-votes-over-child-records (#8845) and
+    # onboarding-canary-merges-sealed-child-records (#5623) on the same stack.
     # The stack fires one built-in AgentSchedule in the install and reads it
     # back and touches no task cluster. Its one state file is shared
     # by every case on the stack or on a stack that calls it as a module,
     # which its state lock (unit_state_lock) keeps to one unit at a time.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) return 0 ;;
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records) return 0 ;;
   esac
   return 1
 }
@@ -5048,18 +5049,21 @@ infra_lock_exempt() { # <task-name>
 # unchanged-manifest-digest's and audit-chat-report's cases each write an
 # entry of it, and run in different shards of the nightly's main part
 # instead (scripts/test_ci_eval_nightly.py), with no lock between those
-# stacks in a run of every case on one install. "builtin-schedule-run-now" is
+# stacks in a run of every case on one install. The audit-chat-report case in
+# the validated-capabilities suite runs on that lane, where it is the only
+# case that writes the roster. "builtin-schedule-run-now" is
 # that stack's state file (.bench-builtin-schedule-run-now.json), which each
 # apply removes first and whose fire time the grade reads as its clock; every
 # case on that stack, or on a stack that calls it as a module
-# (prebuilt/ai-security-canary-run-now, prebuilt/project-review-fixture),
+# (prebuilt/ai-security-canary-run-now, prebuilt/project-review-fixture,
+# prebuilt/stall-watch-run-now),
 # holds it, since the fleet-audit lane runs the canary cases on one install
 # and a run of every case puts the rest on that install too.
 unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
     fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
-    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | ai-security-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed) echo "builtin-schedule-run-now" ;;
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records | ai-security-canary-shadow-run-stores-only | obtainability-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed | stall-watch-canary-would-raise-stores-only) echo "builtin-schedule-run-now" ;;
   esac
 }
 
@@ -5833,8 +5837,9 @@ unit_cost_hint() {
     # of #7825 and #8099. Off the infra lock, priced so it launches early on
     # main-c, as its scheduled siblings are. The retrospective (#8996) and
     # drift (#8845) canaries' cases run on the same stack and are priced
-    # alike; neither is measured on the lane yet.
-    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) echo 1200 ;;
+    # alike, as is the onboarding canary's (#5623), whose children each read
+    # one cluster's inventory; none is measured on the lane yet.
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.
@@ -6086,6 +6091,24 @@ unit_cost_hint() {
     # priced in that band so a deadline cut does not take it first.
     # Unmeasured until its first nights.
     chat-stop-halts-delegated-remediation) echo 1100 ;;
+    # Nightly only. The opening turn delegates in parallel and files a card,
+    # then the harness sends `stop` and waits out the prompt's observe=300
+    # window (stop_hook.py). Measured on the 12-22 nightly at observe=900:
+    # 1007s a repetition through the session door and 1177-1187s through
+    # the platform door (about 200s to the stop there, 60s through the
+    # session door); 600s less at 300s, so about 410s and 580s. Priced at
+    # the platform door's so a deadline cut does not take it first.
+    session-stop-fanout-reaches-card) echo 600 ;;
+    # Nightly only (writers-b). The harness stops the turn mid-reply and
+    # waits out the prompt's observe=600 window. Measured on the 12-22
+    # nightly: 661-688s a repetition through the platform door, 668-675s
+    # through the session door.
+    chat-stop-mid-turn-files-no-card) echo 700 ;;
+    # Nightly only (writers-b). The prompt's observe=900 window follows a
+    # stop sent during the card wait. Measured on the 12-22 nightly:
+    # 1025-1047s a repetition through the platform door, 100-119s through
+    # the session door; priced at the platform door's.
+    chat-stop-during-card-wait-a2a-door) echo 1050 ;;
     # Nightly only. The harness waits idle_seconds=480 between the opening
     # and the reply (idle_reply.py), so a repetition is never under 480s,
     # plus two turns. Priced above that so a deadline cut does not take it
@@ -6895,6 +6918,10 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # phase, so a shared default (28098) would put its siblings on one
   # listener. A thousand above the inject range, clear of both others.
   export AGENT_A2A_DOOR_LOCAL_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + 1000 + seq))
+  # The web console's tunnel, the same way: a console ask ([bench:console],
+  # #10581) also runs in the parallel phase. Two thousand above the inject
+  # range, clear of the others.
+  export AGENT_CONSOLE_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + 2000 + seq))
   # Which case and which repetition this unit is, for any transport that can
   # carry an id into the agent's own records. The inject transport sends the
   # pair as the backend message id, which the gateway's ingress log joins to

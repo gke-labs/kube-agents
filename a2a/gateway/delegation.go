@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -42,6 +43,9 @@ const (
 	// ruleDelegationParentScopeUnknown refuses when the profile parent's
 	// scope and chain aren't on its record: failing closed, not open.
 	ruleDelegationParentScopeUnknown = "delegation.parent-scope-unknown"
+	// ruleDelegationProjectParent refuses every child of a project task
+	// (#6667, row 10).
+	ruleDelegationProjectParent = "delegation.project-parent"
 	// ruleDelegationParentChainMismatch refuses when an ancestor the record
 	// still holds contradicts the parent's carried chain.
 	ruleDelegationParentChainMismatch = "delegation.parent-chain-mismatch"
@@ -102,6 +106,21 @@ const (
 	// whyBatchCutShort: a gateway stopped partway through the batch, and
 	// its request could not finish it when it came back.
 	whyBatchCutShort = "the batch was cut short and could not be finished"
+)
+
+// JSON string-content byte lengths matching encoding/json.Marshal (with
+// escapeHTML enabled): two bytes for \", \\, \n, \r, \t; six bytes for
+// \uXXXX escapes (<, >, &, U+2028, U+2029, other ASCII control bytes < 0x20,
+// and invalid UTF-8 bytes). Treating \b, \f, and invalid UTF-8 as six bytes
+// matches legacy json/v1 exactly and stays a safe upper bound under json/v2
+// (which emits two bytes for \b/\f and three for U+FFFD).
+const (
+	jsonShortEscapeLen = 2
+	jsonHexEscapeLen   = 6
+	jsonControlLimit   = 0x20
+	jsonLineSep        = '\u2028'
+	jsonParaSep        = '\u2029'
+	wakeAskEllipsis    = "…"
 )
 
 // notStartedEnd is the DelegationEnd for a request that minted no child for
@@ -206,12 +225,18 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		}
 		g.tellProfileParentNoChild(ctx, rec, session, taskID, reason, wireRound(round), false, false)
 	}
-	// A refusal's notice waits for the delegating turn's terminal, so the
-	// room reads the session's "delegated to platform" first and the
-	// refusal after it.
+	// A refusal's notice waits for the delegating turn's terminal. When the
+	// turn completes on its bare "delegated to platform", that line isn't
+	// posted above it (refusedHandOff), so the notice is the turn's one post.
+	// The line is the refused request's own, whatever its addressees are; a
+	// request that didn't parse has none, and its turn's result posts.
+	handOff := ""
+	if parsed {
+		handOff = req.HandOffLine()
+	}
 	refuse := func(rule, notice string, extra ...any) {
 		log.Warn("delegation refused", append(append([]any{"rule", rule}, audit...), extra...)...)
-		g.deferNotice(taskID, notice)
+		g.deferNotice(taskID, notice, handOff)
 		noChild(refusedEnd(notice))
 	}
 
@@ -231,7 +256,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		return
 	}
 	// refuseRounds refuses a profile parent's request made once the task
-	// has used its delegation rounds (DelegationRoundsMax): every request
+	// has used its delegation rounds (roundsFor(parent)): every request
 	// the gateway handled for it used one, minted or refused. The parent
 	// waits open, so it is told, tagged with the round the request would
 	// have been (lib.DelegationRefusal.Round), which is past the round it
@@ -241,7 +266,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	// (profileBatchChildEnded).
 	refuseRounds := func(notice string, extra ...any) {
 		used := roundsUsed(parent)
-		log.Warn("delegation refused", append(append([]any{"rule", ruleDelegationRounds, "roundsUsed", used, "roundsMax", g.cfg.DelegationRoundsMax}, audit...), extra...)...)
+		log.Warn("delegation refused", append(append([]any{"rule", ruleDelegationRounds, "roundsUsed", used, "roundsMax", g.roundsFor(parent)}, audit...), extra...)...)
 		g.tellProfileParentNoChild(ctx, rec, session, taskID, refusedEnd(noticeDelegationRefusedFor+fmt.Sprintf(noticeDelegationRounds, used, plural(used))+notice), used+1, true, false)
 	}
 	// A profile parent stays open after its request, so it can ask again
@@ -255,7 +280,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	// nothing; the parent is told, tagged so it ends nothing. That request
 	// used the task's round, so this is the delegation.rounds refusal at
 	// the one round there is today.
-	if profileParent && parent.DelegationEnd != "" && roundsUsed(parent) >= g.cfg.DelegationRoundsMax {
+	if profileParent && parent.DelegationEnd != "" && roundsUsed(parent) >= g.roundsFor(parent) {
 		refuseRounds("", "delegationEnd", parent.DelegationEnd)
 		return
 	}
@@ -279,7 +304,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 			// minted: one past its rounds is refused to it, and ends
 			// nothing. A request with rounds left while those children
 			// run is no new round, and is refused as busy below.
-			if profileParent && roundsUsed(parent) >= g.cfg.DelegationRoundsMax {
+			if profileParent && roundsUsed(parent) >= g.roundsFor(parent) {
 				// Told its children will still report back only while one
 				// of them has an end to send.
 				notice := ""
@@ -309,7 +334,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 				// refusal says Busy, so the worker doesn't count it
 				// either and its next request's round is the gateway's.
 				used := roundsUsed(parent)
-				log.Warn("delegation refused", append(append([]any{"rule", ruleDelegationBusy, "roundsUsed", used, "roundsMax", g.cfg.DelegationRoundsMax}, audit...), "child", last)...)
+				log.Warn("delegation refused", append(append([]any{"rule", ruleDelegationBusy, "roundsUsed", used, "roundsMax", g.roundsFor(parent)}, audit...), "child", last)...)
 				g.tellProfileParentNoChild(ctx, rec, session, taskID, refusedEnd(noticeDelegationRefusedFor+noticeDelegationRoundBusy), used+1, true, true)
 				return
 			}
@@ -373,12 +398,14 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		noChild(notStartedEnd(whyTurnStopped))
 		return
 	}
-	// A batch wider than this gateway's setting is refused whole, naming
-	// the cap, so the session can split it or choose. The adapter holds the
-	// width it was told, so this is a setting changed under a running turn,
-	// or a request from elsewhere.
-	if parsed && req.IsBatch() && len(req.Tasks) > g.cfg.DelegationWidthMax {
-		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), g.cfg.DelegationWidthMax), "tasks", len(req.Tasks))
+	// A batch wider than the parent's width (widthFor: the setting, or
+	// scriptDelegationWidth for a script run's parent) is refused whole,
+	// naming the cap, so the session can split it or choose. The adapter
+	// holds the width it was told, so this is a setting changed under a
+	// running turn, a rollback under a script run told the wider width, or a
+	// request from elsewhere.
+	if width := g.widthFor(parent); parsed && req.IsBatch() && len(req.Tasks) > width {
+		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), width), "tasks", len(req.Tasks))
 		return
 	}
 	// The adapter holds the same shape and cap and refuses blank text; a
@@ -596,8 +623,11 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 	}
 	if addressee != targetPlatform {
 		tier := capability.Tier(parent.Tier)
-		if profileParent && tier == capability.TierUnattended {
-			// A child of an unattended task (#6744) is minted at the read
+		if profileParent && parent.belowSchedule() {
+			// A child of a scheduled run (#6744), at the built-in tier or a
+			// Tier resource of its mode (#9769), at a tier the table doesn't
+			// hold, or started by a built-in trigger whatever its Tier
+			// resource became since (belowSchedule), is minted at the read
 			// tier, as a fresh root on the parent's scope (the chain checks
 			// below hold it there), and carries no trigger: an unattended
 			// grant is bound to its trigger, and only the parent writes
@@ -639,19 +669,18 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 		}
 		if profileParent && parent.belowSchedule() {
 			// The child runs at read, but for a schedule, with nobody
-			// watching: only a profile whose card lists unattended takes
-			// it, as only such a profile takes the trigger itself. So
+			// watching: only a profile whose card lists an unattended-mode
+			// tier takes it, as only such a profile takes the trigger itself. So
 			// does a grandchild: the mark rides the chain.
-			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardAllowsTier(card, capability.TierUnattended) {
+			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardListsUnattendedMode(card) {
 				return nil, refuseEntry(ruleDelegationUnattendedChild, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnattendedChild, route.Profile), "child", route.Profile)
 			}
-			// And a profile pinned to the child's target must list it
-			// too, as a trigger submitted there directly is held to
-			// (profileRouteFor's checkPinnedTiers at unattended).
+			// And a profile pinned to the child's target must take
+			// scheduled work too, by the mode of a tier it lists (#9769).
 			// resolveProfile already succeeded for this address above.
 			_, target, rerr := resolveProfile(g.profiles, addressee, e.Parameters, routed)
 			if rerr == nil {
-				rerr = g.checkPinnedTiers(route.Profile, target, capability.TierUnattended)
+				rerr = g.checkPinnedScheduledWork(route.Profile, target)
 			}
 			if rerr != nil {
 				return nil, refuseEntry(ruleDelegationUnattendedChild, refusalNotice(noticeDelegationRefusedFor, rerr), "child", route.Profile)
@@ -1100,24 +1129,75 @@ const wakeResultLabel = "Result from " + targetPlatform + " (not from the user):
 // reads a result to a question it never saw.
 const wakeAskLabel = "You were asked:"
 
-// wakeAskCap bounds the request copy on a history entry (TaskRef.Request), in
-// bytes, marker included. Smaller than lib.DelegateTextCap on purpose: every
-// human turn stores one, the record holds up to taskHistoryCap entries, and
-// 16 KiB each would put a full history near the KV's message-size ceiling,
-// where 1 KiB keeps it at 50 KiB. A question longer than that is rare, and
-// the wake needs the question, not every word of it.
-const wakeAskCap = 1024
+// wakeAskCap bounds the request copy on a history entry (TaskRef.Request) by
+// its JSON-encoded string-content byte length (excluding quotes), marker
+// included. Bounding JSON-encoded bytes rather than raw UTF-8 bytes prevents
+// characters that encoding/json escapes to six bytes (<, >, &, control bytes,
+// U+2028/U+2029) from expanding 50 full entries past NATS's 1 MiB
+// max_payload: 50 × 4000 bytes stays around 200 KB (~195 KiB) even in the
+// worst case, while normal prose gets the full 4000 bytes. Matches
+// feedbackAskMax and preserves long asks with trailing output-format
+// instructions across delegation wakes.
+const wakeAskCap = 4000
 
-// wakeAskTruncatedNote follows the "…" truncateRunes leaves on an ask cut at
-// wakeAskCap.
+// wakeAskTruncatedNote follows the "…" truncateJSONRunes leaves on an ask cut
+// at wakeAskCap.
 const wakeAskTruncatedNote = " (truncated)"
 
-// capAsk is text held to wakeAskCap bytes, cut on a rune boundary and marked.
+// jsonRuneLen is the byte length encoding/json.Marshal writes inside the
+// surrounding quotes for a rune (r, size) from utf8.DecodeRuneInString.
+func jsonRuneLen(r rune, size int) int {
+	if r == utf8.RuneError && size == 1 {
+		return jsonHexEscapeLen
+	}
+	switch r {
+	case '"', '\\', '\n', '\r', '\t':
+		return jsonShortEscapeLen
+	case '<', '>', '&', jsonLineSep, jsonParaSep:
+		return jsonHexEscapeLen
+	}
+	if r < jsonControlLimit {
+		return jsonHexEscapeLen
+	}
+	return size
+}
+
+// jsonStringLen is the byte length of s inside JSON quotes as
+// encoding/json.Marshal emits it.
+func jsonStringLen(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		n += jsonRuneLen(r, size)
+		i += size
+	}
+	return n
+}
+
+// truncateJSONRunes bounds s's JSON-encoded string content to maxJSONBytes on
+// a rune boundary, appending wakeAskEllipsis when it cuts (the caller reserves
+// room for the ellipsis and any suffix, as with truncateRunes).
+func truncateJSONRunes(s string, maxJSONBytes int) string {
+	used := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		n := jsonRuneLen(r, size)
+		if used+n > maxJSONBytes {
+			return s[:i] + wakeAskEllipsis
+		}
+		used += n
+		i += size
+	}
+	return s
+}
+
+// capAsk is text held to wakeAskCap JSON-encoded bytes (excluding surrounding
+// quotes), cut on a rune boundary and marked.
 func capAsk(text string) string {
-	if len(text) <= wakeAskCap {
+	if len(text) <= wakeAskCap && jsonStringLen(text) <= wakeAskCap {
 		return text
 	}
-	return truncateRunes(text, wakeAskCap-len("…")-len(wakeAskTruncatedNote)) + wakeAskTruncatedNote
+	return truncateJSONRunes(text, wakeAskCap-len(wakeAskEllipsis)-len(wakeAskTruncatedNote)) + wakeAskTruncatedNote
 }
 
 // wakeText is the wake turn's prompt. With the delegating turn's
@@ -1490,10 +1570,11 @@ func (g *Gateway) dropFailedWake(ctx context.Context, rec *SessionRecord, childI
 	rec.Tasks = kept
 }
 
-// deferNotice holds a notice for the task until its terminal relays
-// (flushNotices). Render state is cache, so a gateway restart in between
-// loses it; the audit line is the record.
-func (g *Gateway) deferNotice(taskID, notice string) {
+// deferNotice holds a refusal's notice for the task until its terminal relays
+// (flushNotices), with the hand-off line of the request it refused. Render
+// state is cache, so a gateway restart in between loses both; the audit line
+// is the record.
+func (g *Gateway) deferNotice(taskID, notice, handOff string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	rs, ok := g.relays[taskID]
@@ -1502,6 +1583,16 @@ func (g *Gateway) deferNotice(taskID, notice string) {
 		g.relays[taskID] = rs
 	}
 	rs.notices = append(rs.notices, notice)
+	rs.refusedLine = handOff
+}
+
+// heldRefusalLine reports whether result is exactly the hand-off line of the
+// request a held notice refused (deferNotice), so flushNotices has a notice
+// to post in its place.
+func (g *Gateway) heldRefusalLine(rs *relayState, result string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(rs.notices) > 0 && rs.refusedLine != "" && strings.TrimSpace(result) == rs.refusedLine
 }
 
 // flushNotices posts the notices held for a task, once.
@@ -1552,6 +1643,12 @@ func (g *Gateway) wakeSession(ctx context.Context, rec *SessionRecord, child Tas
 	// The delegating turn's request, carried down a longer chain: the
 	// human's question, not an intermediate wake's gateway-authored text.
 	mayDelegate := g.wakeMayDelegate(parent, child, cardsPending)
+	// The child's words reach the session's model here as they reach a
+	// profile parent's .in (publishChildResult): scrubbed first (#9807).
+	result, reason, turns, scrubbed := wakeChildTexts(state, result, reason, turns)
+	if scrubbed {
+		g.noteChildScrubbed(scrubPathWake, child, parent.ID, state)
+	}
 	text := wakeText(state, child.ID, parent.Request, turns, result, reason, wakeAudienceFor(&parent, resultPosted), cardsPending, mayDelegate)
 	// The wake reads the child's result, which steers into the child
 	// shaped, and continues the parent's turn: it carries both entries'
@@ -1906,8 +2003,8 @@ func (g *Gateway) roundSettled(ctx context.Context, rec *SessionRecord, parent T
 }
 
 // mintRound is the round a profile parent's child is minted in, as the child
-// records it (TaskRef.BatchRound): 0 for round one, so a record is what it
-// was before rounds while DelegationRoundsMax is one.
+// records it (TaskRef.BatchRound): 0 for round one, so a round-one record is
+// what it was before rounds.
 func mintRound(parent TaskRef, profileParent bool) int {
 	if !profileParent || parent.DelegationRound <= 1 {
 		return 0

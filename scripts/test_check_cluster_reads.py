@@ -477,6 +477,34 @@ class PythonReadingTest(unittest.TestCase):
     def test_unparseable_source_is_skipped(self):
         self.assertEqual(self._findings("def (:\n"), [])
 
+    def test_constructed_flags_shadowed_loops_and_strings_under_addition_are_read(self):
+        found = self._findings(
+            '''
+            DASH = "-"
+            KIND = "pods,svc"
+            def run():
+                a = ["kubectl", "get", "pods", "-" + "A", "-o", "json"]
+                b = ["kubectl", "get", "pods", "\\x2dA", "-o", "json"]
+                c = ["kubectl", "get", "pods", f"{DASH}A", "-o", "json"]
+                d = ["kubectl", "get", "--" + "raw", "/api/v1/pods"]
+                e = 1 + len("kubectl get pods -A -o json")
+                for KIND in ("pods", "svc"):
+                    f = ["get", KIND, "-A"]
+                return a, b, c, d, e, f
+            '''
+        )
+        self.assertEqual(
+            [(f.line, f.rule, f.text) for f in found],
+            [
+                (5, RULE_UNPAGED, "kubectl get pods -A -o json"),
+                (6, RULE_UNPAGED, "kubectl get pods -A -o json"),
+                (7, RULE_UNPAGED, "kubectl get pods -A -o json"),
+                (8, RULE_UNPAGED, "kubectl get --raw /api/v1/pods"),
+                (9, RULE_UNPAGED, "kubectl get pods -A -o json"),
+                (11, RULE_MULTI_KIND, "get pods,svc -A"),
+            ],
+        )
+
 
 class ShellAndMarkdownReadingTest(unittest.TestCase):
     def test_shell_lines_continuations_and_comments(self):
@@ -620,6 +648,52 @@ class ShellAndMarkdownReadingTest(unittest.TestCase):
     def test_unbalanced_quote_in_a_span_is_still_read(self):
         found = markdown_findings(Path("agents/x.md"), "Run `kubectl get pods -A -o json | jq 'it's`.\n")
         self.assertEqual([(f.line, f.rule) for f in found], [(1, RULE_UNPAGED)])
+
+    def test_quoted_escaped_and_placeholder_joined_kubectl_tokens_are_read(self):
+        found = shell_findings(
+            Path("agents/x.sh"),
+            textwrap.dedent(
+                '''
+                k"u"bectl get pods -A -o json
+                k'u'bectl get svc -A -o json
+                k\\ubectl get nodes -A -o json
+                <k>ubectl get cm -A -o json
+                '''
+            ),
+        )
+        self.assertEqual(
+            [(f.line, f.rule) for f in found],
+            [(2, RULE_UNPAGED), (3, RULE_UNPAGED), (4, RULE_UNPAGED), (5, RULE_UNPAGED)],
+        )
+        md_found = markdown_findings(
+            Path("agents/x.md"),
+            f"`kubectl get pods -A -o json`\nRun `k\"u\"bectl get svc -A -o json`.\n`kubectl get cm -A -o json` {WARNING_MARKER}\n",
+        )
+        self.assertEqual([(f.line, f.rule) for f in md_found], [(1, RULE_UNPAGED), (2, RULE_UNPAGED)])
+
+    def test_uppercase_and_joiner_only_documents_pass_prefilter(self):
+        sh_found = shell_findings(
+            Path("agents/x.sh"),
+            textwrap.dedent(
+                """
+                $KUBECTL get pods -A -o json
+                ${KUBECTL} get svc -A -o json
+                """
+            ),
+        )
+        self.assertEqual([(f.line, f.rule) for f in sh_found], [(2, RULE_UNPAGED), (3, RULE_UNPAGED)])
+
+        joiner_only_md = markdown_findings(
+            Path("agents/x.md"),
+            'Run `k"u"bectl get svc -A -o json`.\n',
+        )
+        self.assertEqual([(f.line, f.rule) for f in joiner_only_md], [(1, RULE_UNPAGED)])
+
+        upper_only_md = markdown_findings(
+            Path("agents/x.md"),
+            "Run `$KUBECTL get pods -A -o json`.\n",
+        )
+        self.assertEqual([(f.line, f.rule) for f in upper_only_md], [(1, RULE_UNPAGED)])
 
 
 class FixtureTree:
