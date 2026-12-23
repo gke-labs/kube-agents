@@ -951,10 +951,15 @@ func TestBuildWatchSet_AndReconcile_ExcludedHostNeverHijacksPeerIdentity(t *test
 	for _, tc := range []struct {
 		name              string
 		managementProject string
+		wantDirect        bool
 	}{
-		{"management project ID without location", "mgmt"},
-		{"no management project (bare name conflict with excluded host)", ""},
-		{"numeric management project (falls back to bare name)", "123456789012"},
+		// With --management-project=mgmt, peer is outside mgmt's candidate set so
+		// direct stays unlabelled and peer is watched remotely (zero hijack).
+		{"management project ID without location", "mgmt", true},
+		// Without a project ID filter, excluded mgmt/prod + admitted peer/prod
+		// are 2 bare-name candidates -> ambiguous: drop direct, watch peer once.
+		{"no management project (bare name conflict with excluded host)", "", false},
+		{"numeric management project (falls back to bare name)", "123456789012", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &flags{
@@ -969,8 +974,12 @@ func TestBuildWatchSet_AndReconcile_ExcludedHostNeverHijacksPeerIdentity(t *test
 			if err != nil {
 				t.Fatalf("buildWatchSet: %v", err)
 			}
-			if len(got) != 2 {
-				t.Fatalf("len(got) = %d (%+v), want 2 (unlabelled direct + remote peer)", len(got), got)
+			wantLen := 1
+			if tc.wantDirect {
+				wantLen = 2
+			}
+			if len(got) != wantLen {
+				t.Fatalf("len(got) = %d (%+v), want %d", len(got), got, wantLen)
 			}
 			var directTC, peerTC *targetCluster
 			for i := range got {
@@ -980,11 +989,119 @@ func TestBuildWatchSet_AndReconcile_ExcludedHostNeverHijacksPeerIdentity(t *test
 					peerTC = &got[i]
 				}
 			}
-			if directTC == nil || directTC.ProjectID != "" || directTC.Location != "" {
-				t.Fatalf("direct hijacked another cluster's identity: %+v", directTC)
+			if tc.wantDirect {
+				if directTC == nil || directTC.ProjectID != "" || directTC.Location != "" {
+					t.Fatalf("direct hijacked another cluster's identity: %+v", directTC)
+				}
+			} else if directTC != nil {
+				t.Fatalf("ambiguous direct should have been dropped, got %+v", directTC)
 			}
 			if peerTC == nil || peerTC.identity() != "peer/us-east1/prod" {
 				t.Fatalf("peer missing or misidentified: %+v", peerTC)
+			}
+		})
+	}
+
+	// R2-M1: host mgmt/us-central1/prod is NOT excluded while another cluster
+	// named "prod" IS excluded -> host must be watched ONCE (never twice via
+	// both unlabelled direct AND its own remote client) at boot AND on rescan.
+	for _, tc := range []struct {
+		name              string
+		managementProject string
+		scopeJSON         string
+		listingJSON       string
+		useProfile        bool
+		degradeScope      bool
+	}{
+		{
+			name:              "numeric management project with excluded peer",
+			managementProject: "123456789012",
+			scopeJSON:         `{"present":true,"projects":["mgmt","peer"],"exclude":{"clusters":[{"projectId":"peer","location":"us-east1","clusterName":"prod"}]}}`,
+			listingJSON:       `{"mgmt":{"at":"` + at + `","clusters":[["us-central1","prod"]],"complete":true},"peer":{"at":"` + at + `","clusters":[["us-east1","prod"]],"complete":true}}`,
+		},
+		{
+			name:              "no management project with excluded peer",
+			managementProject: "",
+			scopeJSON:         `{"present":true,"projects":["mgmt","peer"],"exclude":{"clusters":[{"projectId":"peer","location":"us-east1","clusterName":"prod"}]}}`,
+			listingJSON:       `{"mgmt":{"at":"` + at + `","clusters":[["us-central1","prod"]],"complete":true},"peer":{"at":"` + at + `","clusters":[["us-east1","prod"]],"complete":true}}`,
+		},
+		{
+			name:              "management project ID without location and second prod in mgmt excluded",
+			managementProject: "mgmt",
+			scopeJSON:         `{"present":true,"projects":["mgmt"],"exclude":{"clusters":[{"projectId":"mgmt","location":"us-east1","clusterName":"prod"}]}}`,
+			listingJSON:       `{"mgmt":{"at":"` + at + `","clusters":[["us-central1","prod"],["us-east1","prod"]],"complete":true}}`,
+		},
+		{
+			name:              "peer excluded via exclude.projects in listing",
+			managementProject: "",
+			scopeJSON:         `{"present":true,"projects":["mgmt","peer"],"exclude":{"projects":["peer"]}}`,
+			listingJSON:       `{"mgmt":{"at":"` + at + `","clusters":[["us-central1","prod"]],"complete":true},"peer":{"at":"` + at + `","clusters":[["us-east1","prod"]],"complete":true}}`,
+		},
+		{
+			name:              "peer excluded via profile on disk under degraded scope",
+			managementProject: "",
+			scopeJSON:         `{"present":true,"projects":["mgmt","peer"],"exclude":{"projects":["peer"]}}`,
+			useProfile:        true,
+			degradeScope:      true,
+		},
+	} {
+		t.Run("no double watch/"+tc.name, func(t *testing.T) {
+			sdCase := newWatcherScopeDir(t)
+			profDir := ""
+			if tc.useProfile {
+				profDir = t.TempDir()
+				writeClusterProfile(t, profDir, "cluster-host", "mgmt", "prod", "us-central1")
+				writeClusterProfile(t, profDir, "cluster-peer", "peer", "prod", "us-east1")
+			}
+			if tc.degradeScope {
+				if err := os.WriteFile(sdCase.scopePath, []byte(tc.scopeJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				sdCase.writeAll(tc.scopeJSON, tc.listingJSON, nil, nil, at)
+			}
+
+			// Boot check.
+			got, err := buildWatchSet(context.Background(), &flags{
+				kubeconfig:        kc,
+				profilesDir:       profDir,
+				clusterName:       "prod",
+				managementProject: tc.managementProject,
+				scopeFile:         sdCase.scopePath,
+				resolvedScopeFile: sdCase.resolvedPath,
+				scopeClustersFile: sdCase.scopeClustersPath,
+			}, newMetrics())
+			if err != nil {
+				t.Fatalf("buildWatchSet: %v", err)
+			}
+			if len(got) != 1 || got[0].Profile == directProfile || got[0].identity() != "mgmt/us-central1/prod" {
+				t.Fatalf("boot got = %+v, want single remote watch of mgmt/us-central1/prod (no direct double-watch)", got)
+			}
+
+			// Rescan check (direct running unlabelled before scope/profiles appear).
+			fxR, sdR, _ := newScopeReloadFixture(t, tc.useProfile)
+			fxR.set.f.clusterName = "prod"
+			fxR.set.f.managementProject = tc.managementProject
+			fxR.set.f.clusterLocation = ""
+			if err := fxR.set.start(fxR.ctx, targetCluster{Name: "prod", Profile: directProfile, Client: fake.NewClientset()}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.useProfile {
+				writeClusterProfile(t, fxR.dir, "cluster-host", "mgmt", "prod", "us-central1")
+				writeClusterProfile(t, fxR.dir, "cluster-peer", "peer", "prod", "us-east1")
+			}
+			if tc.degradeScope {
+				if err := os.WriteFile(sdR.scopePath, []byte(tc.scopeJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				sdR.writeAll(tc.scopeJSON, tc.listingJSON, nil, nil, at)
+			}
+			fxR.set.reconcileWatchSet(fxR.ctx)
+			fxR.set.reconcileWatchSet(fxR.ctx)
+			clusters := fxR.set.clusters()
+			if len(clusters) != 1 || clusters[0].Profile == directProfile || clusters[0].identity() != "mgmt/us-central1/prod" {
+				t.Fatalf("rescan clusters = %+v, want single remote watch of mgmt/us-central1/prod (no direct double-watch)", clusters)
 			}
 		})
 	}
@@ -1042,7 +1159,7 @@ func TestBuildWatchSet_AndReconcile_ExcludedHostNeverHijacksPeerIdentity(t *test
 	}
 
 	// On rescan with numeric/unset --management-project when the host cluster is
-	// excluded in scope.json, direct must still refuse to absorb peer/us-east1/prod.
+	// excluded in scope.json, ambiguous direct is dropped and peer is watched once.
 	fxExRescan, sdExRescan, _ := newScopeReloadFixture(t, false)
 	fxExRescan.set.f.clusterName = "prod"
 	fxExRescan.set.f.managementProject = "123456789012"
@@ -1056,13 +1173,9 @@ func TestBuildWatchSet_AndReconcile_ExcludedHostNeverHijacksPeerIdentity(t *test
 		nil, nil, at,
 	)
 	fxExRescan.set.reconcileWatchSet(fxExRescan.ctx)
-	if got := fxExRescan.set.count(); got != 2 {
-		t.Fatalf("excluded-host rescan count = %d (%v), want 2 (direct + peer)", got, runningIdentities(fxExRescan.set))
-	}
-	for _, tc := range fxExRescan.set.clusters() {
-		if tc.Profile == directProfile && tc.ProjectID != "" {
-			t.Fatalf("direct hijacked peer on excluded-host rescan: %+v", tc)
-		}
+	exClusters := fxExRescan.set.clusters()
+	if len(exClusters) != 1 || exClusters[0].Profile == directProfile || exClusters[0].identity() != "peer/us-east1/prod" {
+		t.Fatalf("excluded-host rescan clusters = %+v, want single remote peer/us-east1/prod", exClusters)
 	}
 
 	// Conversely, excluding a same-named peer in ANOTHER project must not stop
@@ -1419,12 +1532,11 @@ func TestScopeDiscovery_DedupSnapshotSeedsFromLegacyProfileOnHermesRetirement(t 
 			Cluster:  "production-workload-cluster-alpha",
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run("cluster->scope missing primary/"+tc.name, func(t *testing.T) {
 			fx := newReloadFixture(t, "host")
 			legacyProfile := clusterprofiles.LegacyProfileName(tc.id)
 			scopeProfile := clusterprofiles.ScopeProfileName(tc.id)
 
-			// Pre-retirement: write an active dedup entry under the legacy cluster-* snapshot.
 			legacyCache, err := newDedupCache(5*time.Minute, dedupPersistPath(fx.persist, legacyProfile))
 			if err != nil {
 				t.Fatal(err)
@@ -1438,7 +1550,6 @@ func TestScopeDiscovery_DedupSnapshotSeedsFromLegacyProfileOnHermesRetirement(t 
 				t.Fatal(err)
 			}
 
-			// Post-retirement restart: start under the scope-* profile name.
 			if err := fx.set.start(fx.ctx, targetCluster{
 				Name:      tc.id.Cluster,
 				ProjectID: tc.id.Project,
@@ -1454,12 +1565,411 @@ func TestScopeDiscovery_DedupSnapshotSeedsFromLegacyProfileOnHermesRetirement(t 
 			if res := run.cache.Observe(key, "Back-off restarting failed container", now.Add(time.Second)); res.Kind != dedupDuplicate {
 				t.Fatalf("active incident was NOT deduplicated after Hermes retirement restart: %+v", res)
 			}
-			// Stopping writes the new scope-* snapshot path.
 			fx.set.stop(scopeProfile)
 			if _, err := os.Stat(dedupPersistPath(fx.persist, scopeProfile)); err != nil {
 				t.Fatalf("expected new scope snapshot %s on stop: %v", dedupPersistPath(fx.persist, scopeProfile), err)
 			}
 		})
+	}
+
+	// R2-M2: bidirectional newest-wins (scope->cluster when scope saw the
+	// cluster first, then cluster->scope over an older scope-* snapshot).
+	t.Run("bidirectional newest-wins across restarts", func(t *testing.T) {
+		fx, sd, _ := newScopeReloadFixture(t, true)
+		_ = sd
+		id := clusterprofiles.Identity{Project: "p1", Location: "us-central1", Cluster: "prod"}
+		legacyProfile := clusterprofiles.LegacyProfileName(id)
+		scopeProfile := clusterprofiles.ScopeProfileName(id)
+		legacyPath := dedupPersistPath(fx.persist, legacyProfile)
+		scopePath := dedupPersistPath(fx.persist, scopeProfile)
+
+		now := time.Now()
+		k1 := EventKey{UID: "pod-from-scope", Reason: "BackOff"}
+		k2 := EventKey{UID: "pod-from-profile", Reason: "OOMKilled"}
+		k3 := EventKey{UID: "pod-from-newer-scope", Reason: "FailedMount"}
+
+		// Step 1: scope-* runs first and snapshots k1 at t1.
+		scopeCache, err := newDedupCache(5*time.Minute, scopePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scopeCache.Observe(k1, "msg1", now)
+		if err := scopeCache.Snapshot(); err != nil {
+			t.Fatal(err)
+		}
+		t1 := now.Add(-2 * time.Minute)
+		if err := os.Chtimes(scopePath, t1, t1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Restart under cluster-* (legacyPath absent) -> seeds from scope-* (k1 deduped).
+		if err := fx.set.start(fx.ctx, targetCluster{
+			Name: id.Cluster, ProjectID: id.Project, Location: id.Location,
+			Profile: legacyProfile, Client: fake.NewClientset(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.mu.Lock()
+		profRun := fx.set.running[legacyProfile]
+		fx.set.mu.Unlock()
+		if res := profRun.cache.Observe(k1, "msg1", now.Add(time.Second)); res.Kind != dedupDuplicate {
+			t.Fatalf("scope->cluster restart lost k1: %+v", res)
+		}
+		// Record k2 while running as cluster-* and snapshot at t2 > t1.
+		profRun.cache.Observe(k2, "msg2", now.Add(2*time.Second))
+		fx.set.stop(legacyProfile)
+		t2 := now.Add(-1 * time.Minute)
+		if err := os.Chtimes(legacyPath, t2, t2); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 2: Hermes retired -> restart as scope-* while older scopePath (t1) still exists.
+		// Newer legacyPath (t2 > t1) must win so k2 is deduplicated!
+		if err := fx.set.start(fx.ctx, targetCluster{
+			Name: id.Cluster, ProjectID: id.Project, Location: id.Location,
+			Profile: scopeProfile, Client: fake.NewClientset(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.mu.Lock()
+		scopeRun := fx.set.running[scopeProfile]
+		fx.set.mu.Unlock()
+		if res := scopeRun.cache.Observe(k2, "msg2", now.Add(3*time.Second)); res.Kind != dedupDuplicate {
+			t.Fatalf("cluster->scope restart ignored newer legacy snapshot (lost k2): %+v", res)
+		}
+		scopeRun.cache.Observe(k3, "msg3", now.Add(4*time.Second))
+		fx.set.stop(scopeProfile)
+		t3 := now
+		if err := os.Chtimes(scopePath, t3, t3); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 3: primary scopePath (t3) is newer than legacyPath (t2) -> loads primary (has k3).
+		reloaded, err := newDedupCacheWithPeer(5*time.Minute, scopePath, legacyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := reloaded.Observe(k3, "msg3", now.Add(5*time.Second)); res.Kind != dedupDuplicate {
+			t.Fatalf("newer primary scope snapshot was overridden by older peer (lost k3): %+v", res)
+		}
+	})
+
+	// Corrupt newer primary must NOT fall back to an older peer snapshot; corrupt
+	// peer when primary is missing must NOT log "seeded".
+	t.Run("corrupt primary does not revert to older peer; corrupt peer does not log seeded", func(t *testing.T) {
+		captureLog(t)
+		dir := t.TempDir()
+		primaryPath := filepath.Join(dir, "dedup.scope-a.json")
+		peerPath := filepath.Join(dir, "dedup.cluster-a.json")
+
+		now := time.Now()
+		kOld := EventKey{UID: "old-uid", Reason: "BackOff"}
+		peerCache, err := newDedupCache(5*time.Minute, peerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peerCache.Observe(kOld, "old", now)
+		if err := peerCache.Snapshot(); err != nil {
+			t.Fatal(err)
+		}
+		tOld := now.Add(-2 * time.Minute)
+		if err := os.Chtimes(peerPath, tOld, tOld); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(primaryPath, []byte("{corrupt json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tNew := now.Add(-1 * time.Minute)
+		if err := os.Chtimes(primaryPath, tNew, tNew); err != nil {
+			t.Fatal(err)
+		}
+
+		c, err := newDedupCacheWithPeer(5*time.Minute, primaryPath, peerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := c.Observe(kOld, "old", now.Add(time.Second)); res.Kind != dedupNewIncident {
+			t.Fatalf("corrupt newer primary fell back to older peer snapshot: %+v", res)
+		}
+
+		// Now missing primary + corrupt peer -> starts fresh and must NOT log "seeded".
+		peerLogs := captureLog(t)
+		missingPrimary := filepath.Join(dir, "dedup.missing.json")
+		corruptPeer := filepath.Join(dir, "dedup.corrupt-peer.json")
+		if err := os.WriteFile(corruptPeer, []byte("{bad"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c2, err := newDedupCacheWithPeer(5*time.Minute, missingPrimary, corruptPeer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c2.Len() != 0 {
+			t.Fatalf("c2.Len() = %d, want 0", c2.Len())
+		}
+		if strings.Contains(peerLogs.String(), "seeded") {
+			t.Fatalf("corrupt peer snapshot logged misleading 'seeded' message: %s", peerLogs.String())
+		}
+	})
+}
+
+func TestReconcileWatchSet_ScopeBackedBootAndRescanRefresh(t *testing.T) {
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+
+	t.Run("boot sets ScopeBacked on dual-source profile so later degraded+delete retains", func(t *testing.T) {
+		captureLog(t)
+		stubGKE(t)
+		stubScopeClock(t, func() time.Time { return scopeTestNow })
+		dir := t.TempDir()
+		writeClusterProfile(t, dir, "cluster-boot-both", "p1", "c1", "us-central1")
+		sd := newWatcherScopeDir(t)
+		sd.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true}}`,
+			nil, nil, at,
+		)
+		f := &flags{
+			profilesDir:       dir,
+			scopeFile:         sd.scopePath,
+			resolvedScopeFile: sd.resolvedPath,
+			scopeClustersFile: sd.scopeClustersPath,
+		}
+		got, err := buildWatchSet(context.Background(), f, newMetrics())
+		if err != nil {
+			t.Fatalf("buildWatchSet: %v", err)
+		}
+		if len(got) != 1 || !got[0].ScopeBacked {
+			t.Fatalf("boot dual-source cluster ScopeBacked = %+v, want true", got)
+		}
+
+		// Start it in a clusterSet, degrade scope AND delete its profile dir -> MUST retain.
+		fx := newReloadFixture(t, "host")
+		fx.dir = dir
+		fx.set.f.profilesDir = dir
+		fx.set.f.scopeFile = sd.scopePath
+		fx.set.f.resolvedScopeFile = sd.resolvedPath
+		fx.set.f.scopeClustersFile = sd.scopeClustersPath
+		fx.set.now = func() time.Time { return scopeTestNow }
+		got[0].Client = fake.NewClientset()
+		if err := fx.set.start(fx.ctx, got[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(sd.resolvedPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(dir, "cluster-boot-both")); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.reconcileWatchSet(fx.ctx)
+		if runs := runningIdentities(fx.set); strings.Join(runs, ",") != "p1/us-central1/c1" {
+			t.Fatalf("boot ScopeBacked cluster dropped on degraded+delete: %v", runs)
+		}
+	})
+
+	t.Run("rescan flips ScopeBacked false->true when scope starts listing it, and true->false when it leaves scope", func(t *testing.T) {
+		fx, sd, _ := newScopeReloadFixture(t, true)
+		writeClusterProfile(t, fx.dir, "cluster-a", "p1", "a", "us-central1")
+		writeClusterProfile(t, fx.dir, "cluster-b", "p1", "b", "us-central1")
+		// Tick 1: scope degraded -> both start with ScopeBacked=false.
+		if err := os.WriteFile(sd.scopePath, []byte(`{"present":true,"projects":["p1"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.reconcileWatchSet(fx.ctx)
+		// Tick 2: scope becomes usable listing both a and b -> both flip ScopeBacked=true.
+		sd.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[["us-central1","a"],["us-central1","b"]],"complete":true}}`,
+			nil, nil, at,
+		)
+		fx.set.reconcileWatchSet(fx.ctx)
+		// Tick 3: b leaves scope (complete listing has only a) while cluster-b stays on disk ->
+		// b flips ScopeBacked=false while staying watched via profile.
+		sd.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[["us-central1","a"]],"complete":true}}`,
+			nil, nil, at,
+		)
+		fx.set.reconcileWatchSet(fx.ctx)
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/a,p1/us-central1/b" {
+			t.Fatalf("tick 3 running = %v", got)
+		}
+		// Tick 4: scope degrades AND both profile dirs are deleted -> a (ScopeBacked=true)
+		// retains, b (ScopeBacked=false) stops immediately.
+		if err := os.Remove(sd.resolvedPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(fx.dir, "cluster-a")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(fx.dir, "cluster-b")); err != nil {
+			t.Fatal(err)
+		}
+		fx.set.reconcileWatchSet(fx.ctx)
+		if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/a" {
+			t.Fatalf("after ScopeBacked refresh + degrade/delete = %v, want only [p1/us-central1/a]", got)
+		}
+	})
+}
+
+func TestReconcileWatchSet_UnreadableProfilesDirRetainsScopeStartedCluster(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses chmod 0000")
+	}
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+	parent := filepath.Join(t.TempDir(), "parent")
+	nestedDir := filepath.Join(parent, "profiles")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fx, sd, _ := newScopeReloadFixture(t, true)
+	fx.dir = nestedDir
+	fx.set.f.profilesDir = nestedDir
+
+	// Start p1/us-central1/c1 from scope ConfigMaps (scope-* profile key).
+	sd.writeAll(
+		`{"present":true,"projects":["p1"]}`,
+		`{"p1":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/c1" {
+		t.Fatalf("initial = %v", got)
+	}
+
+	// Remove c1 from scope AND make --profiles-dir unreadable (EACCES) -> Rule 3 MUST retain.
+	sd.writeAll(
+		`{"present":true,"projects":["p1"]}`,
+		`{"p1":{"at":"`+at+`","clusters":[],"complete":true}}`,
+		nil, nil, at,
+	)
+	if err := os.Chmod(fx.dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(parent, 0o700)
+		_ = os.Chmod(fx.dir, 0o700)
+	})
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/c1" {
+		t.Fatalf("unreadable profiles dir stopped scope-started cluster: %v", got)
+	}
+
+	// Restore readable empty --profiles-dir -> c1 now drops cleanly.
+	if err := os.Chmod(fx.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := fx.set.count(); got != 0 {
+		t.Fatalf("after profiles dir readable again count = %d (%v), want 0", got, runningIdentities(fx.set))
+	}
+}
+
+func TestReconcileWatchSet_RepointedProfileToExcludedIdentityStopsOldWatch(t *testing.T) {
+	fx, sd, _ := newScopeReloadFixture(t, true)
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+	writeClusterProfile(t, fx.dir, "cluster-a", "p1", "a", "us-central1")
+	sd.writeAll(
+		`{"present":true,"projects":["p1","p2"],"exclude":{"clusters":[{"projectId":"p2","location":"us-central1","clusterName":"b"}]}}`,
+		`{"p1":{"at":"`+at+`","clusters":[["us-central1","a"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/a" {
+		t.Fatalf("initial = %v", got)
+	}
+
+	// Repoint cluster-a on disk to excluded p2/us-central1/b, while p1/a also leaves scope.
+	writeClusterProfile(t, fx.dir, "cluster-a", "p2", "b", "us-central1")
+	sd.writeAll(
+		`{"present":true,"projects":["p1","p2"],"exclude":{"clusters":[{"projectId":"p2","location":"us-central1","clusterName":"b"}]}}`,
+		`{"p1":{"at":"`+at+`","clusters":[],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := fx.set.count(); got != 0 {
+		t.Fatalf("repointed profile to excluded identity left watch running: %v", runningIdentities(fx.set))
+	}
+}
+
+func TestScopeDiscovery_MalformedGlobMetricAndLogOnce(t *testing.T) {
+	captureLog(t)
+	stubGKE(t)
+	stubScopeClock(t, func() time.Time { return scopeTestNow })
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+
+	// Boot check: malformed glob refuses non-management clusters and counts
+	// them in cluster_discovery_errors_total without counting excluded/mgmt clusters.
+	dir := t.TempDir()
+	writeClusterProfile(t, dir, "cluster-keep-prof", "keep-prof", "cp", "us-central1")
+	writeClusterProfile(t, dir, "cluster-drop-prof", "drop-me", "dp", "us-central1")
+	sd := newWatcherScopeDir(t)
+	sd.writeAll(
+		`{"present":true,"projects":["mgmt","keep-prof","keep-scope","drop-me"],"exclude":{"projects":["bad-[z-a]","drop-*"]}}`,
+		`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","host"]],"complete":true},"keep-prof":{"at":"`+at+`","clusters":[["us-central1","cp"]],"complete":true},"keep-scope":{"at":"`+at+`","clusters":[["us-central1","cs"]],"complete":true},"drop-me":{"at":"`+at+`","clusters":[["us-central1","dp"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	m := newMetrics()
+	got, err := buildWatchSet(context.Background(), &flags{
+		profilesDir:       dir,
+		managementProject: "mgmt",
+		scopeFile:         sd.scopePath,
+		resolvedScopeFile: sd.resolvedPath,
+		scopeClustersFile: sd.scopeClustersPath,
+	}, m)
+	if err != nil {
+		t.Fatalf("buildWatchSet: %v", err)
+	}
+	if len(got) != 1 || got[0].identity() != "mgmt/us-central1/host" {
+		t.Fatalf("boot clusters = %+v, want only mgmt/us-central1/host", got)
+	}
+	scopeKeepKey := clusterprofiles.ScopeProfileName(clusterprofiles.Identity{Project: "keep-scope", Location: "us-central1", Cluster: "cs"})
+	if v := testutil.ToFloat64(m.clusterDiscoveryErrors.WithLabelValues("cluster-keep-prof")); v != 1 {
+		t.Fatalf("boot clusterDiscoveryErrors{cluster-keep-prof} = %v, want 1", v)
+	}
+	if v := testutil.ToFloat64(m.clusterDiscoveryErrors.WithLabelValues(scopeKeepKey)); v != 1 {
+		t.Fatalf("boot clusterDiscoveryErrors{%s} = %v, want 1", scopeKeepKey, v)
+	}
+	if v := testutil.ToFloat64(m.clusterDiscoveryErrors.WithLabelValues("cluster-drop-prof")); v != 0 {
+		t.Fatalf("validly excluded cluster-drop-prof should not count as discovery error: %v", v)
+	}
+
+	// Rescan check: 3 rescans on the same malformed glob log the warning ONCE,
+	// increment cluster_discovery_errors_total, and re-log once after fix + relapse.
+	fx, sdR, _ := newScopeReloadFixture(t, true)
+	fx.set.f.managementProject = "mgmt"
+	writeClusterProfile(t, fx.dir, "cluster-keep-prof", "keep-prof", "cp", "us-central1")
+	sdR.writeAll(
+		`{"present":true,"projects":["mgmt","keep-prof","keep-scope"],"exclude":{"projects":["bad-[z-a]"]}}`,
+		`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","host"]],"complete":true},"keep-scope":{"at":"`+at+`","clusters":[["us-central1","cs"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	rescanLogs := captureLog(t)
+	fx.set.reconcileWatchSet(fx.ctx)
+	fx.set.reconcileWatchSet(fx.ctx)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if n := strings.Count(rescanLogs.String(), "malformed exclude.projects glob"); n != 1 {
+		t.Fatalf("3 rescans emitted malformed glob warning %d times, want 1:\n%s", n, rescanLogs.String())
+	}
+	if v := testutil.ToFloat64(fx.set.m.clusterDiscoveryErrors.WithLabelValues("cluster-keep-prof")); v != 3 {
+		t.Fatalf("rescan clusterDiscoveryErrors{cluster-keep-prof} = %v, want 3", v)
+	}
+	if v := testutil.ToFloat64(fx.set.m.clusterDiscoveryErrors.WithLabelValues(scopeKeepKey)); v != 3 {
+		t.Fatalf("rescan clusterDiscoveryErrors{%s} = %v, want 3", scopeKeepKey, v)
+	}
+	// Fix glob, then re-introduce a bad glob -> logs once again.
+	sdR.writeAll(
+		`{"present":true,"projects":["mgmt","keep-prof","keep-scope"]}`,
+		`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","host"]],"complete":true},"keep-scope":{"at":"`+at+`","clusters":[["us-central1","cs"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	sdR.writeAll(
+		`{"present":true,"projects":["mgmt","keep-prof","keep-scope"],"exclude":{"projects":["bad-[z-a]"]}}`,
+		`{"mgmt":{"at":"`+at+`","clusters":[["us-central1","host"]],"complete":true},"keep-scope":{"at":"`+at+`","clusters":[["us-central1","cs"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if n := strings.Count(rescanLogs.String(), "malformed exclude.projects glob"); n != 2 {
+		t.Fatalf("after fix + relapse, malformed glob warning count = %d, want 2", n)
 	}
 }
 

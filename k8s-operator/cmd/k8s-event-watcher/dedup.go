@@ -144,15 +144,16 @@ const maxDedupEntries = 10_000
 
 // newDedupCache constructs a new deduplication cache with a rolling window.
 func newDedupCache(window time.Duration, persistPath string) (*dedupCache, error) {
-	return newDedupCacheWithFallback(window, persistPath, "")
+	return newDedupCacheWithPeer(window, persistPath, "")
 }
 
-// newDedupCacheWithFallback constructs a dedupCache that writes snapshots to
-// persistPath and restores from persistPath when present, falling back to
-// fallbackPath only when persistPath does not yet exist (used once on Hermes
-// retirement to seed a scope-named cluster's cache from its legacy
-// cluster-*-profile snapshot without losing active dedup history).
-func newDedupCacheWithFallback(window time.Duration, persistPath, fallbackPath string) (*dedupCache, error) {
+// newDedupCacheWithPeer constructs a dedupCache that writes snapshots to
+// persistPath and, when peerPath is also supplied (the paired legacy cluster-*
+// or synthetic scope-* snapshot path for the same cluster identity), restores
+// from whichever valid snapshot was written most recently. If persistPath is
+// missing it seeds from peerPath; if persistPath is newer or equal and corrupt
+// or unreadable it starts fresh rather than reverting to an older peer.
+func newDedupCacheWithPeer(window time.Duration, persistPath, peerPath string) (*dedupCache, error) {
 	if window <= 0 {
 		return nil, fmt.Errorf("dedup: window must be > 0 (got %s)", window)
 	}
@@ -163,12 +164,30 @@ func newDedupCacheWithFallback(window time.Duration, persistPath, fallbackPath s
 		max:         maxDedupEntries,
 		persistPath: persistPath,
 	}
-	if persistPath != "" {
-		if !c.restoreFrom(persistPath) && fallbackPath != "" && fallbackPath != persistPath {
-			if c.restoreFrom(fallbackPath) {
-				log.Printf("dedup: seeded %s from legacy snapshot %s (%d entries)", persistPath, fallbackPath, c.Len())
+	if persistPath == "" {
+		return c, nil
+	}
+	if peerPath == "" || peerPath == persistPath {
+		c.restoreFrom(persistPath)
+		return c, nil
+	}
+	primaryInfo, primaryErr := os.Stat(persistPath)
+	peerInfo, peerErr := os.Stat(peerPath)
+	switch {
+	case errors.Is(primaryErr, os.ErrNotExist):
+		if peerErr == nil {
+			if _, loaded := c.restoreFrom(peerPath); loaded {
+				log.Printf("dedup: seeded %s from peer snapshot %s (%d entries)", persistPath, peerPath, c.Len())
 			}
 		}
+	case primaryErr == nil && peerErr == nil && peerInfo.ModTime().After(primaryInfo.ModTime()):
+		if _, loaded := c.restoreFrom(peerPath); loaded {
+			log.Printf("dedup: loaded newer peer snapshot %s for %s (%d entries)", peerPath, persistPath, c.Len())
+		} else {
+			c.restoreFrom(persistPath)
+		}
+	default:
+		c.restoreFrom(persistPath)
 	}
 	return c, nil
 }
@@ -584,23 +603,22 @@ func (c *dedupCache) Snapshot() error {
 //
 // It returns nothing for that reason: there is no failure a caller could act
 // on, and an error return here previously meant dropping the cluster.
-// restoreFrom reads path (if it exists) and hydrates the cache, returning true
-// when the file existed on disk (even if unreadable or corrupt, so a newer
-// snapshot is never overwritten by a stale fallback) and false only on
-// os.ErrNotExist.
-func (c *dedupCache) restoreFrom(path string) bool {
+// restoreFrom reads path (if it exists) and hydrates the cache. It returns
+// existed=true whenever the file existed on disk (even if unreadable or
+// corrupt) and loaded=true only when JSON unmarshaling succeeded.
+func (c *dedupCache) restoreFrom(path string) (existed, loaded bool) {
 	data, err := os.ReadFile(path) // #nosec G304 -- Dedup snapshot path derived from --dedup-persist and sanitized profile key
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false
+			return false, false
 		}
 		log.Printf("dedup: read %s (starting fresh, incidents inside the dedup window may be re-reported): %v", path, err)
-		return true
+		return true, false
 	}
 	var snapshot map[string]dedupEntry
 	if err := json.Unmarshal(data, &snapshot); err != nil {
 		log.Printf("dedup: unmarshal snapshot (starting fresh): %v", err)
-		return true
+		return true, false
 	}
 	type restoredEntry struct {
 		key   EventKey
@@ -629,7 +647,7 @@ func (c *dedupCache) restoreFrom(path string) bool {
 		e := item.entry
 		c.insertLocked(item.key, &e)
 	}
-	return true
+	return true, true
 }
 
 // serializeKey / deserializeKey encode an EventKey for use as a

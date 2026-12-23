@@ -221,14 +221,24 @@ func TestLegacyProfileName_MatchesClusterAgentProfilePy(t *testing.T) {
 	if short != "cluster-my-proj-prod-us-central1" {
 		t.Fatalf("short LegacyProfileName = %q, want cluster-my-proj-prod-us-central1", short)
 	}
+	// Pin exact 62 / 63 / 64-char boundaries against cluster_agent_profile.py:profile_name.
+	if got := LegacyProfileName(Identity{Project: strings.Repeat("a", 43), Location: "us-east1", Cluster: "b"}); got != "cluster-"+strings.Repeat("a", 43)+"-b-us-east1" || len(got) != 62 {
+		t.Fatalf("len-62 LegacyProfileName = %q (len=%d)", got, len(got))
+	}
+	if got := LegacyProfileName(Identity{Project: strings.Repeat("a", 44), Location: "us-east1", Cluster: "b"}); got != "cluster-"+strings.Repeat("a", 44)+"-b-us-east1" || len(got) != 63 {
+		t.Fatalf("len-63 LegacyProfileName = %q (len=%d), want unhashed 63-char name", got, len(got))
+	}
+	if got := LegacyProfileName(Identity{Project: strings.Repeat("a", 45), Location: "us-east1", Cluster: "b"}); got != "cluster-"+strings.Repeat("a", 45)+"--016a8694" {
+		t.Fatalf("len-64 LegacyProfileName = %q, want exact Python hash output", got)
+	}
 	longID := Identity{
 		Project:  "very-long-domain.example.com:project-name-0123456789",
 		Location: "northamerica-northeast1-a",
 		Cluster:  "production-workload-cluster-alpha",
 	}
-	longName := LegacyProfileName(longID)
-	if len(longName) != 63 || !strings.HasPrefix(longName, "cluster-very-long-domain-example-com-project-name-0123-") {
-		t.Fatalf("long LegacyProfileName = %q (len=%d)", longName, len(longName))
+	const wantLong = "cluster-very-long-domain-example-com-project-name-0123-4d702c66"
+	if longName := LegacyProfileName(longID); longName != wantLong {
+		t.Fatalf("long LegacyProfileName = %q, want exact Python output %q", longName, wantLong)
 	}
 }
 
@@ -377,9 +387,8 @@ func TestReadScopeSnapshot_RejectsMalformedProjectKeyUnderUnboundedScope(t *test
 	}
 }
 
-// Serial: triggers log.Printf on malformed exclude.projects glob.
 func TestScopeSnapshot_MalformedExcludeGlobBothOrders(t *testing.T) {
-	captureLog(t)
+	t.Parallel()
 	at := testScopeNow.Add(-2 * time.Minute).Format(time.RFC3339)
 	for _, tc := range []struct {
 		name     string
@@ -395,6 +404,9 @@ func TestScopeSnapshot_MalformedExcludeGlobBothOrders(t *testing.T) {
 			degraded := ReadScopeSnapshot(fx.files())
 			if !degraded.ScopeReadable || degraded.Usable {
 				t.Fatalf("expected ScopeReadable=true Usable=false, got %+v", degraded)
+			}
+			if len(degraded.MalformedExcludeGlobs) != 1 || degraded.MalformedExcludeGlobs[0] != "bad-[z-a]" || degraded.MalformedExcludeGlobErr == nil {
+				t.Fatalf("MalformedExcludeGlobs=%v err=%v", degraded.MalformedExcludeGlobs, degraded.MalformedExcludeGlobErr)
 			}
 			dropID := Identity{Project: "drop-me", Location: "us-central1", Cluster: "c1"}
 			keepID := Identity{Project: "keep-me", Location: "us-central1", Cluster: "c1"}
@@ -418,7 +430,8 @@ func TestScopeSnapshot_MalformedExcludeGlobBothOrders(t *testing.T) {
 				t.Errorf("ProfileAdmissible(mgmt) = false, want true (management exempt from exclude.projects)")
 			}
 
-			// With a usable listing, ReadScopeSnapshot admits only mgmt and refuses both drop-me and keep-me.
+			// With a usable listing, ReadScopeSnapshot admits only mgmt, refuses keep-me
+			// in MalformedGlobRefused, and excludes drop-me normally.
 			sha := fx.writeListing(t, `{"drop-me":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true},"keep-me":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true},"mgmt":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true}}`)
 			fx.writeResolved(t, validDoc(at, hash, sha, nil, nil))
 			usable := ReadScopeSnapshot(fx.files())
@@ -427,6 +440,9 @@ func TestScopeSnapshot_MalformedExcludeGlobBothOrders(t *testing.T) {
 			}
 			if len(usable.Clusters) != 1 || usable.Clusters[0].Identity != mgmtID {
 				t.Fatalf("Clusters = %+v, want only mgmt", usable.Clusters)
+			}
+			if len(usable.MalformedGlobRefused) != 1 || usable.MalformedGlobRefused[0].Identity != keepID {
+				t.Fatalf("MalformedGlobRefused = %+v, want only keep-me", usable.MalformedGlobRefused)
 			}
 		})
 	}
@@ -607,14 +623,27 @@ func TestScopeSnapshot_ShouldDropFailSafeRetentionAndImmediateExclusion(t *testi
 			t.Fatalf("failed container dropped missing project p2 (%q), want fail-safe retain", reason)
 		}
 
-		// Carried unreachable unnamed member: p2 has no row, MUST NOT drop.
-		docCarried := validDoc(at, hash, sha, rows, nil)
-		docCarried["containers"] = []map[string]any{{"id": "folders/1", "outcome": "ok", "projects": 1}}
-		docCarried["carried"] = []map[string]any{{"id": "222333444555", "outcome": "unreachable"}}
-		fx.writeResolved(t, docCarried)
-		snapCarried := ReadScopeSnapshot(fx.files())
-		if drop, reason := snapCarried.ShouldDrop(Identity{Project: "p2", Location: "us-central1", Cluster: "c2"}); drop {
-			t.Fatalf("unreachable carried member dropped missing project p2 (%q), want fail-safe retain", reason)
+		// Carried unnamed members (all-digit IDs) with any outcome (unreachable,
+		// denied, api-disabled) keep missing project rows fail-safe, matching
+		// scope_publisher.py's settled rule; a named carried entry with outcome
+		// "ok" does not block confirmed departure.
+		for _, outcome := range []string{"unreachable", "denied", "api-disabled"} {
+			docCarried := validDoc(at, hash, sha, rows, nil)
+			docCarried["containers"] = []map[string]any{{"id": "folders/1", "outcome": "ok", "projects": 1}}
+			docCarried["carried"] = []map[string]any{{"id": "222333444555", "outcome": outcome}}
+			fx.writeResolved(t, docCarried)
+			snapCarried := ReadScopeSnapshot(fx.files())
+			if drop, reason := snapCarried.ShouldDrop(Identity{Project: "p2", Location: "us-central1", Cluster: "c2"}); drop {
+				t.Fatalf("carried unnamed member (outcome=%q) dropped missing project p2 (%q), want fail-safe retain", outcome, reason)
+			}
+		}
+		docNamedCarried := validDoc(at, hash, sha, rows, nil)
+		docNamedCarried["containers"] = []map[string]any{{"id": "folders/1", "outcome": "ok", "projects": 1}}
+		docNamedCarried["carried"] = []map[string]any{{"id": "explicit-proj", "outcome": "ok"}}
+		fx.writeResolved(t, docNamedCarried)
+		snapNamedCarried := ReadScopeSnapshot(fx.files())
+		if drop, _ := snapNamedCarried.ShouldDrop(Identity{Project: "p2", Location: "us-central1", Cluster: "c2"}); !drop {
+			t.Fatal("named ok carried entry should not block confirmed departure of p2")
 		}
 
 		// Over-cap container (all sources answered): missing project row drops with "over cap".

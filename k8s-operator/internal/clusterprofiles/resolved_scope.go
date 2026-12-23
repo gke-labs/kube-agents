@@ -24,7 +24,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"regexp"
 	"slices"
@@ -131,23 +130,26 @@ type ScopeFiles struct {
 // Usable is false, so IsExcluded and ShouldDrop still stop clusters newly
 // excluded in scope.json immediately while resolved-scope.json re-publishes.
 type ScopeSnapshot struct {
-	Clusters       []ProfileIdentity
-	Usable         bool
-	ScopeReadable  bool
-	DegradedReason string
+	Clusters                []ProfileIdentity
+	Usable                  bool
+	ScopeReadable           bool
+	DegradedReason          string
+	MalformedExcludeGlobs   []string
+	MalformedExcludeGlobErr error
+	MalformedGlobRefused    []ProfileIdentity
 
-	decl                  *scopeDeclaration
-	excludes              compiledProjectExcludes
-	management            string
-	now                   time.Time
-	bound                 time.Duration
-	index                 *resolvedIndex
-	listing               map[string]scopeProjectListing
-	admittedSet           map[string]bool
-	excludedByName        map[string][]Identity
-	hasFailedContainers   bool
-	hasOverCapContainers  bool
-	hasUnreachableCarried bool
+	decl                 *scopeDeclaration
+	excludes             compiledProjectExcludes
+	management           string
+	now                  time.Time
+	bound                time.Duration
+	index                *resolvedIndex
+	listing              map[string]scopeProjectListing
+	admittedSet          map[string]bool
+	excludedByName       map[string][]Identity
+	hasFailedContainers  bool
+	hasOverCapContainers bool
+	hasUnresolvedCarried bool
 }
 
 type scopeProjectListing struct {
@@ -292,9 +294,6 @@ func ReadScopeSnapshot(files ScopeFiles) ScopeSnapshot {
 		return ScopeSnapshot{DegradedReason: fmt.Sprintf("scope file: %v", err)}
 	}
 	excludes := compileProjectExcludes(decl.Exclude.Projects)
-	if len(excludes.badPats) > 0 {
-		log.Printf("clusterprofiles: scope.json contains malformed exclude.projects glob(s) %q (%v); skipping invalid patterns when checking exclusions and failing closed on new admissions", excludes.badPats, excludes.firstErr)
-	}
 	bound := resolvedScopeBound(scopeMaxProjects(decl))
 	excludedByName := make(map[string][]Identity, len(decl.Exclude.Clusters))
 	for _, c := range decl.Exclude.Clusters {
@@ -304,13 +303,15 @@ func ReadScopeSnapshot(files ScopeFiles) ScopeSnapshot {
 		}
 	}
 	snap := ScopeSnapshot{
-		ScopeReadable:  true,
-		decl:           decl,
-		excludes:       excludes,
-		management:     files.ManagementProject,
-		now:            now,
-		bound:          bound,
-		excludedByName: excludedByName,
+		ScopeReadable:           true,
+		MalformedExcludeGlobs:   excludes.badPats,
+		MalformedExcludeGlobErr: excludes.firstErr,
+		decl:                    decl,
+		excludes:                excludes,
+		management:              files.ManagementProject,
+		now:                     now,
+		bound:                   bound,
+		excludedByName:          excludedByName,
 	}
 
 	doc, err := loadResolvedScopeFile(files.ResolvedScopeFile)
@@ -383,12 +384,17 @@ func ReadScopeSnapshot(files ScopeFiles) ScopeSnapshot {
 	}
 	if len(doc.Carried) > 0 && string(doc.Carried) != "null" {
 		var carried []struct {
+			ID      string `json:"id"`
 			Outcome string `json:"outcome"`
 		}
 		if json.Unmarshal(doc.Carried, &carried) == nil {
 			for _, item := range carried {
-				if item.Outcome == resolvedOutcomeUnreachable {
-					snap.hasUnreachableCarried = true
+				// Match scope_publisher.py's settled rule: any carried member
+				// with outcome "unreachable" OR an all-digit unnamed project
+				// number (regardless of outcome, e.g. denied/api-disabled)
+				// leaves the pass unsettled so missing rows are retained.
+				if item.Outcome == resolvedOutcomeUnreachable || isProjectNumber(item.ID) {
+					snap.hasUnresolvedCarried = true
 					break
 				}
 			}
@@ -402,6 +408,7 @@ func ReadScopeSnapshot(files ScopeFiles) ScopeSnapshot {
 	sort.Strings(projects)
 
 	var admitted []Identity
+	var malformedRefused []Identity
 	for _, project := range projects {
 		entry, ok := resolvedClustersEntry(entries[project])
 		if !ok {
@@ -427,29 +434,47 @@ func ReadScopeSnapshot(files ScopeFiles) ScopeSnapshot {
 				continue
 			}
 			pl.clusters[id.String()] = true
-			if scopeAdmitsTargetWith(decl, excludes, files.ManagementProject, idx, now, id) == nil {
+			if err := scopeAdmitsTargetWith(decl, excludes, files.ManagementProject, idx, now, id); err == nil {
 				projectAdmitted = append(projectAdmitted, id)
+			} else if excludes.firstErr != nil && (files.ManagementProject == "" || id.Project != files.ManagementProject) {
+				var ve scopeVerdictError
+				if errors.As(err, &ve) && ve.kind == scopeUnconfirmed {
+					malformedRefused = append(malformedRefused, id)
+				}
 			}
 		}
 		snap.listing[project] = pl
 		admitted = append(admitted, projectAdmitted...)
 	}
 
-	sort.Slice(admitted, func(i, j int) bool {
-		if admitted[i].Project != admitted[j].Project {
-			return admitted[i].Project < admitted[j].Project
-		}
-		if admitted[i].Location != admitted[j].Location {
-			return admitted[i].Location < admitted[j].Location
-		}
-		return admitted[i].Cluster < admitted[j].Cluster
-	})
-	admitted = slices.Compact(admitted)
+	sortIdentities := func(list []Identity) []Identity {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].Project != list[j].Project {
+				return list[i].Project < list[j].Project
+			}
+			if list[i].Location != list[j].Location {
+				return list[i].Location < list[j].Location
+			}
+			return list[i].Cluster < list[j].Cluster
+		})
+		return slices.Compact(list)
+	}
+	admitted = sortIdentities(admitted)
 	if len(admitted) > 0 {
 		snap.Clusters = make([]ProfileIdentity, 0, len(admitted))
 		for _, id := range admitted {
 			snap.admittedSet[id.String()] = true
 			snap.Clusters = append(snap.Clusters, ProfileIdentity{
+				Profile:  ScopeProfileName(id),
+				Identity: id,
+			})
+		}
+	}
+	malformedRefused = sortIdentities(malformedRefused)
+	if len(malformedRefused) > 0 {
+		snap.MalformedGlobRefused = make([]ProfileIdentity, 0, len(malformedRefused))
+		for _, id := range malformedRefused {
+			snap.MalformedGlobRefused = append(snap.MalformedGlobRefused, ProfileIdentity{
 				Profile:  ScopeProfileName(id),
 				Identity: id,
 			})
@@ -465,12 +490,12 @@ func (s ScopeSnapshot) Lists(id Identity) bool {
 }
 
 // HasExcludedClusterNamed reports whether scope.json or the verified listing
-// contains an excluded cluster named name with an identity different from
-// excludeID. When a non-numeric management project ID is known, only excluded
-// clusters in that project (or with an unspecified project) can conflict with
-// the host cluster's bare-name match. Used to prevent bare-name direct matching
-// from absorbing a same-named peer when the host cluster itself was excluded.
-func (s ScopeSnapshot) HasExcludedClusterNamed(name string, excludeID Identity) bool {
+// contains an excluded cluster named name. When a non-numeric management
+// project ID is known, only excluded clusters in that project (or with an
+// unspecified project) count as bare-name candidates for the host cluster.
+// Used alongside admitted candidates to apply the bare-name ambiguity rule so
+// the host is never misidentified or watched twice.
+func (s ScopeSnapshot) HasExcludedClusterNamed(name string) bool {
 	if !s.ScopeReadable || name == "" {
 		return false
 	}
@@ -479,9 +504,6 @@ func (s ScopeSnapshot) HasExcludedClusterNamed(name string, excludeID Identity) 
 		filterProject = s.management
 	}
 	for _, id := range s.excludedByName[name] {
-		if id == excludeID {
-			continue
-		}
 		if filterProject != "" && id.Project != "" && id.Project != filterProject {
 			continue
 		}
@@ -583,7 +605,7 @@ func (s ScopeSnapshot) ShouldDrop(id Identity) (bool, string) {
 		case scopeUnresolved:
 			row, ok := s.index.rows[id.Project]
 			if !ok {
-				if s.hasFailedContainers || s.hasUnreachableCarried {
+				if s.hasFailedContainers || s.hasUnresolvedCarried {
 					return false, ""
 				}
 				if s.hasOverCapContainers {

@@ -1915,12 +1915,16 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 	var scopeSnap clusterprofiles.ScopeSnapshot
 	if f.scopeEnabled() {
 		scopeSnap = clusterprofiles.ReadScopeSnapshot(f.scopeFiles(scopeClock))
+		if len(scopeSnap.MalformedExcludeGlobs) > 0 {
+			log.Printf("k8s-event-watcher: scope.json contains malformed exclude.projects glob(s) %q (%v); skipping invalid patterns when checking exclusions and failing closed on new non-management admissions", scopeSnap.MalformedExcludeGlobs, scopeSnap.MalformedExcludeGlobErr)
+		}
 		if !scopeSnap.Usable {
 			log.Printf("k8s-event-watcher: scope ConfigMaps not usable at boot (%s); watching no scope-discovered clusters yet", scopeSnap.DegradedReason)
 		}
 	}
 
 	var excludedProfilesNamed []clusterprofiles.Identity
+	refusedByGlob := make(map[string]bool)
 	if f.profilesDir != "" {
 		skipProfiles := false
 		if f.scopeEnabled() {
@@ -1935,11 +1939,31 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 		if !skipProfiles {
 			var want func(clusterprofiles.Identity) bool
 			if f.scopeEnabled() {
+				var profByID map[string]string
+				if scopeSnap.MalformedExcludeGlobErr != nil {
+					if ids, err := clusterprofiles.ReadIdentities(f.profilesDir, nil); err == nil {
+						profByID = make(map[string]string, len(ids))
+						for _, pi := range ids {
+							if _, exists := profByID[pi.Identity.String()]; !exists {
+								profByID[pi.Identity.String()] = pi.Profile
+							}
+						}
+					}
+				}
 				want = func(id clusterprofiles.Identity) bool {
 					if ok, reason := scopeSnap.ProfileAdmissible(id); !ok {
 						log.Printf("k8s-event-watcher: skipping profile cluster %s: %s", id, reason)
-						if id.Cluster == f.clusterName {
-							excludedProfilesNamed = append(excludedProfilesNamed, id)
+						if excluded, _ := scopeSnap.IsExcluded(id); excluded {
+							if id.Cluster == f.clusterName {
+								excludedProfilesNamed = append(excludedProfilesNamed, id)
+							}
+						} else if scopeSnap.MalformedExcludeGlobErr != nil {
+							prof := profByID[id.String()]
+							if prof == "" {
+								prof = clusterprofiles.ScopeProfileName(id)
+							}
+							m.clusterDiscoveryErrors.WithLabelValues(prof).Inc()
+							refusedByGlob[id.String()] = true
 						}
 						return false
 					}
@@ -1968,6 +1992,11 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 	}
 
 	if f.scopeEnabled() && scopeSnap.Usable {
+		for _, pi := range scopeSnap.MalformedGlobRefused {
+			if !seenIdentities[pi.Identity.String()] && !refusedByGlob[pi.Identity.String()] {
+				m.clusterDiscoveryErrors.WithLabelValues(pi.Profile).Inc()
+			}
+		}
 		if len(scopeSnap.Clusters) == 0 {
 			log.Printf("k8s-event-watcher: scope ConfigMaps list no clusters (nothing to fan out to yet)")
 		} else {
@@ -2027,14 +2056,34 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 				}
 				candidates = filtered
 			}
-			if len(candidates) > 1 {
+			excludedConflict := f.scopeEnabled() && scopeSnap.HasExcludedClusterNamed(f.clusterName)
+			if !excludedConflict {
+				filterProject := ""
+				if f.managementProject != "" && !isAllDigits(f.managementProject) {
+					filterProject = f.managementProject
+				}
+				for _, exID := range excludedProfilesNamed {
+					if filterProject != "" && exID.Project != "" && exID.Project != filterProject {
+						continue
+					}
+					excludedConflict = true
+					break
+				}
+			}
+			if len(candidates) > 1 || (len(candidates) == 1 && excludedConflict) {
 				// Ambiguous, so absorb nothing and add no direct entry. Picking one
 				// would unwatch the other cluster and stamp this one with its
-				// location, and the duplicate would survive through the entry not
-				// picked. Safe only here: two or more entries means the watch set
-				// cannot be the single never-syncing entry initialSyncGrace guards.
-				log.Printf("k8s-event-watcher: %d discovered clusters are named %q (%s) and the in-cluster client cannot say which one it is; watching them through their discovered clients and adding no direct entry",
-					len(candidates), f.clusterName, identities(candidates))
+				// location, and keeping an unlabelled direct entry beside a
+				// same-named candidate would watch the host twice (raising two
+				// alerts per event). Safe only here: at least one discovered
+				// candidate stays in clusters, or for len>1 multiple entries do.
+				if len(candidates) > 1 {
+					log.Printf("k8s-event-watcher: %d discovered clusters are named %q (%s) and the in-cluster client cannot say which one it is; watching them through their discovered clients and adding no direct entry",
+						len(candidates), f.clusterName, identities(candidates))
+				} else {
+					log.Printf("k8s-event-watcher: %q matches both %s and an excluded cluster and the in-cluster client cannot say which one it is; watching %s through %s and adding no direct entry",
+						f.clusterName, candidates[0].identity(), candidates[0].identity(), candidates[0].Profile)
+				}
 			} else {
 				// Profile stays "direct" whether or not a discovered entry was
 				// absorbed: it is the per-cluster filename for dedup snapshots,
@@ -2044,44 +2093,16 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 				direct := targetCluster{Name: f.clusterName, Profile: directProfile}
 				if len(candidates) == 1 {
 					covered := candidates[0]
-					coveredID := clusterprofiles.Identity{Project: covered.ProjectID, Location: covered.Location, Cluster: covered.Name}
-					// If an excluded cluster also shares this bare name under a
-					// different identity (for example, the host itself was
-					// excluded while a peer keeps the same name), leave direct
-					// unlabelled and keep the peer watched remotely rather than
-					// hijacking the peer's identity.
-					excludedConflict := f.scopeEnabled() && scopeSnap.HasExcludedClusterNamed(f.clusterName, coveredID)
-					if !excludedConflict {
-						filterProject := ""
-						if f.managementProject != "" && !isAllDigits(f.managementProject) {
-							filterProject = f.managementProject
-						}
-						for _, exID := range excludedProfilesNamed {
-							if exID == coveredID {
-								continue
-							}
-							if filterProject != "" && exID.Project != "" && exID.Project != filterProject {
-								continue
-							}
-							excludedConflict = true
-							break
-						}
-					}
-					if excludedConflict {
-						log.Printf("k8s-event-watcher: %q matches both %s and an excluded cluster; keeping the direct client unlabelled and watching %s through %s",
-							f.clusterName, coveredID, coveredID, covered.Profile)
-					} else {
-						clusters = removeProfile(clusters, covered.Profile)
-						// Autopilot travels with the identity: the absorbed entry's
-						// describe call already answered it, and dropping it here
-						// would leave the one cluster the watcher knows most about
-						// reading as Standard.
-						direct.ProjectID, direct.Location = covered.ProjectID, covered.Location
-						direct.Autopilot = covered.Autopilot
-						direct.Source = covered.Profile
-						log.Printf("k8s-event-watcher: %s is covered by profile %s and by the direct client; watching it once, directly, as %s (the pod's own credential cannot be denied by IAM or by master authorized networks)",
-							f.clusterName, covered.Profile, direct.identity())
-					}
+					clusters = removeProfile(clusters, covered.Profile)
+					// Autopilot travels with the identity: the absorbed entry's
+					// describe call already answered it, and dropping it here
+					// would leave the one cluster the watcher knows most about
+					// reading as Standard.
+					direct.ProjectID, direct.Location = covered.ProjectID, covered.Location
+					direct.Autopilot = covered.Autopilot
+					direct.Source = covered.Profile
+					log.Printf("k8s-event-watcher: %s is covered by profile %s and by the direct client; watching it once, directly, as %s (the pod's own credential cannot be denied by IAM or by master authorized networks)",
+						f.clusterName, covered.Profile, direct.identity())
 				}
 				client, err := buildKubeClient(f)
 				if err != nil {
