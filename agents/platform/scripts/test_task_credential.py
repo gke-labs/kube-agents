@@ -1375,3 +1375,53 @@ class ReportCredentialModeTest(unittest.TestCase):
         # Claims built after the change, or rebuilt with another tier, read it.
         self.assertFalse(replace(report, tier="nightly").report_only)
         self.assertFalse(replace(report, tier="oncall").report_only)
+
+
+class AuditReportReadTierModeTest(unittest.TestCase):
+    """The audit-report-read credential stays at the tier ``read``, whatever the tiers file says.
+
+    The tiers file A2A_TIERS_FILE names gives a custom tier a mode
+    (tier_modes). Here it defines one custom tier of each mode. A credential
+    with the claim is refused at each of the two tiers, and the same
+    credential at ``read`` is accepted: the shape reads the name of the tier.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.case = {case["name"]: case for case in cls.doc["cases"]}[AUDIT_REPORT_READ_ACCEPTED[0]]
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        tiers_file = os.path.join(directory.name, "tiers.json")
+        with open(tiers_file, "w", encoding="utf-8") as f:
+            json.dump({"tiers": [{"name": "oncall", "mode": "interactive"}, {"name": "nightly", "mode": "unattended"}]}, f)
+        env = patch.dict(os.environ, {"A2A_TIERS_FILE": tiers_file})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def verify(self, tier: str):
+        return task_credential.verify(
+            resigned(self.case["token"], tier=tier), tuple(self.doc["trusted"]), self.case["now"],
+            self.doc["max_lifetime_seconds"], self.doc["skew_seconds"],
+        )
+
+    def test_the_tiers_file_gives_each_custom_tier_its_mode(self):
+        # So the refusals below are at a tier that the file defines, of each mode.
+        self.assertEqual("interactive", task_credential.tier_modes.tier_mode("oncall"))
+        self.assertEqual("unattended", task_credential.tier_modes.tier_mode("nightly"))
+        self.assertTrue(task_credential.unattended("nightly"))
+        self.assertFalse(task_credential.unattended("oncall"))
+
+    def test_the_credential_at_read_is_accepted_beside_the_tiers_file(self):
+        # The re-signing helper itself: an unedited tier is accepted, so a
+        # refusal below is the tier's, not the signature's.
+        claims = self.verify(task_credential.AUDIT_REPORT_READ_TIER)
+        self.assertTrue(claims.audit_report_read_only)
+        self.assertFalse(claims.report_only or claims.claims_only or claims.repo_read_only)
+
+    def test_a_custom_tier_of_each_mode_refuses_the_claim(self):
+        for mode, tier in (("interactive", "oncall"), ("unattended", "nightly")):
+            with self.subTest(mode=mode), self.assertRaisesRegex(TaskCredentialError, "is not at tier 'read'"):
+                self.verify(tier)

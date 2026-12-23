@@ -166,3 +166,36 @@ func TestASessionCredentialNeverClaimsAuditReportRead(t *testing.T) {
 		t.Fatal("VerifySession accepted an audit-report-read credential")
 	}
 }
+
+// The tier of the shape is the one name "read", whatever the minter's tier
+// table says of another tier. Under a table in which the custom tier nightly
+// runs in unattended mode and the custom tier oncall does not, VerifyWith
+// refuses the claim at each of the two tiers, and takes the same credential
+// at the read tier.
+func TestAnAuditReportReadCredentialIsRefusedAtACustomTierOfEachMode(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	verify := func(extra map[string]any) (Claims, error) {
+		extra["audit_report_read"] = true
+		return VerifyWith(auditReportReadMint(t, kp, now, extra), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew, nightlyMode)
+	}
+	if !nightlyMode("nightly") || nightlyMode("oncall") {
+		t.Fatal("the tier table of the test does not give nightly the unattended mode and oncall the other one")
+	}
+	if got, err := verify(map[string]any{}); err != nil || !got.AuditReportReadOnly() || got.Tier != AuditReportReadTier {
+		t.Fatalf("at the read tier, under the tier table: %+v, %v", got, err)
+	}
+	for name, tier := range map[string]string{
+		"a custom tier that is not in unattended mode": "oncall",
+		"a custom tier in unattended mode":             "nightly",
+	} {
+		got, err := verify(map[string]any{"tier": tier})
+		if err == nil {
+			t.Errorf("%s: VerifyWith accepted the claim at tier %q: %+v", name, tier, got)
+			continue
+		}
+		if !strings.Contains(err.Error(), "an audit-report-read task credential is at tier") {
+			t.Errorf("%s: refused with %q, want the refusal of the tier of the shape", name, err)
+		}
+	}
+}
