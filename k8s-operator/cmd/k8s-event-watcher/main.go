@@ -925,15 +925,28 @@ func isReservedProfileName(name string, reserveScopePrefix bool) bool {
 	return name == directProfile || (reserveScopePrefix && strings.HasPrefix(name, clusterprofiles.ScopeProfilePrefix))
 }
 
+// validateProfileName returns a Discoverer.ValidateProfile check that rejects
+// reserved profile directory names before Want, duplicate tracking, or GKE
+// describe runs.
+func validateProfileName(reserveScopePrefix bool) func(string) error {
+	return func(profile string) error {
+		if profile == directProfile {
+			return fmt.Errorf("the profile directory name %q is reserved for the directly reached cluster; rename the profile", directProfile)
+		}
+		if reserveScopePrefix && strings.HasPrefix(profile, clusterprofiles.ScopeProfilePrefix) {
+			return fmt.Errorf("the profile directory name %q uses the reserved %q prefix for scope-discovered clusters; rename the profile", profile, clusterprofiles.ScopeProfilePrefix)
+		}
+		return nil
+	}
+}
+
 func buildTargetCluster(c clusterprofiles.Cluster) (targetCluster, error) {
-	// The running set is keyed by profile and the direct entry's key is
-	// directProfile, so a profile directory of that name would share the
-	// key, and the snapshot file, with the direct cluster: on a rescan it
-	// would read as the direct entry's identity changing and stop the
-	// host's watcher. Discover admits any directory carrying a complete
-	// cluster_identity, so the name is refused here, as a skip.
-	if c.Profile == directProfile {
-		return targetCluster{}, fmt.Errorf("the profile directory name %q is reserved for the directly reached cluster; rename the profile", directProfile)
+	// Defense-in-depth alongside Discoverer.ValidateProfile: the running set
+	// is keyed by profile and the direct entry's key is directProfile, so a
+	// profile directory of that name would share the key, and the snapshot
+	// file, with the direct cluster.
+	if err := validateProfileName(false)(c.Profile); err != nil {
+		return targetCluster{}, err
 	}
 	client, watchClient, err := newClusterClients(c.Config)
 	if err != nil {
@@ -951,12 +964,13 @@ func buildTargetCluster(c clusterprofiles.Cluster) (targetCluster, error) {
 }
 
 func buildProfileTargetCluster(reserveScopePrefix bool) func(clusterprofiles.Cluster) (targetCluster, error) {
+	validate := validateProfileName(reserveScopePrefix)
 	return func(c clusterprofiles.Cluster) (targetCluster, error) {
-		// When scope discovery is enabled, synthetic scope- keys share the
-		// running set and dedup snapshot namespace with --profiles-dir, so
-		// refuse scope-*-named directories on disk just like directProfile.
-		if reserveScopePrefix && strings.HasPrefix(c.Profile, clusterprofiles.ScopeProfilePrefix) {
-			return targetCluster{}, fmt.Errorf("the profile directory name %q uses the reserved %q prefix for scope-discovered clusters; rename the profile", c.Profile, clusterprofiles.ScopeProfilePrefix)
+		// Defense-in-depth alongside Discoverer.ValidateProfile: when scope
+		// discovery is enabled, synthetic scope- keys share the running set
+		// and dedup snapshot namespace with --profiles-dir.
+		if err := validate(c.Profile); err != nil {
+			return targetCluster{}, err
 		}
 		return buildTargetCluster(c)
 	}
@@ -1003,6 +1017,7 @@ func discoverClusterProfiles(ctx context.Context, dir string, m *metrics) ([]tar
 // with synthetic scope keys or snapshot filenames.
 func discoverClusterProfilesWanting(ctx context.Context, dir string, m *metrics, reserveScopePrefix bool, want func(clusterprofiles.Identity) bool) ([]targetCluster, error) {
 	d := discovery
+	d.ValidateProfile = validateProfileName(reserveScopePrefix)
 	d.Want = want
 	scan, err := clusterprofiles.DiscoverAndBuild(ctx, d, dir, clusterprofiles.ScanOptions{
 		Component:   componentName,

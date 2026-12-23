@@ -798,21 +798,79 @@ func TestDiscoverIdentitiesAndBuild_PipelineAndBrokerFatalError(t *testing.T) {
 	})
 
 	t.Run("per-cluster relayed 404 is skipped not fatal", func(t *testing.T) {
-		s := newStub()
-		s.failures["p1/us-central1/gone"] = errors.New("404 not found")
-		d := s.discoverer()
+		fb, broker := newFakeBroker(t)
+		fb.answers["gone"] = fakeAnswer{
+			status: http.StatusNotFound,
+			body:   `{"error":{"code":404,"message":"Not found","status":"NOT_FOUND"}}`,
+		}
+		var skipped []string
+		opts := testScanOptions
+		opts.OnSkip = func(profile string, _ error) { skipped = append(skipped, profile) }
+		d := Discoverer{Broker: broker}
 		candidates := []ProfileIdentity{
 			{Profile: "scope-gone", Identity: Identity{Project: "p1", Location: "us-central1", Cluster: "gone"}},
 			{Profile: "scope-live", Identity: Identity{Project: "p1", Location: "us-central1", Cluster: "live"}},
 		}
-		scan, err := DiscoverIdentitiesAndBuild(context.Background(), d, candidates, testScanOptions, func(c Cluster) (string, error) {
+		scan, err := DiscoverIdentitiesAndBuild(context.Background(), d, candidates, opts, func(c Cluster) (string, error) {
 			return c.Profile, nil
 		})
 		if err != nil {
 			t.Fatalf("unexpected fatal err: %v", err)
 		}
-		if len(scan.Built) != 1 || scan.Built[0] != "scope-live" || scan.Skipped != 1 {
-			t.Fatalf("Built=%v Skipped=%d, want [scope-live] and 1 skip", scan.Built, scan.Skipped)
+		if len(scan.Built) != 1 || scan.Built[0] != "scope-live" || scan.Skipped != 1 || len(skipped) != 1 || skipped[0] != "scope-gone" {
+			t.Fatalf("Built=%v Skipped=%d (%v), want [scope-live] and 1 skip [scope-gone]", scan.Built, scan.Skipped, skipped)
+		}
+		reqs, _ := fb.seen()
+		if len(reqs) != 2 {
+			t.Fatalf("broker requests = %v, want 2 (relayed 404 for gone + 200 for live)", reqs)
+		}
+	})
+
+	t.Run("Discover ValidateProfile rejects reserved names before Want, seen, and Describe", func(t *testing.T) {
+		dir := t.TempDir()
+		writeProfile := func(name, project, cluster, location string) {
+			pdir := filepath.Join(dir, name)
+			if err := os.MkdirAll(pdir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			body := "cluster_identity:\n  project: " + project + "\n  cluster: " + cluster + "\n  location: " + location + "\n"
+			if err := os.WriteFile(filepath.Join(pdir, "config.yaml"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeProfile("scope-shadow", "p1", "prod", "us-central1")
+		writeProfile("team-prod", "p1", "prod", "us-central1")
+		writeProfile("scope-unwanted", "p1", "other", "us-central1")
+
+		fb, broker := newFakeBroker(t)
+		d := Discoverer{
+			Broker: broker,
+			ValidateProfile: func(profile string) error {
+				if strings.HasPrefix(profile, ScopeProfilePrefix) {
+					return errors.New("reserved scope- prefix")
+				}
+				return nil
+			},
+		}
+		var skipped []string
+		opts := testScanOptions
+		opts.OnSkip = func(profile string, _ error) { skipped = append(skipped, profile) }
+
+		scan, err := DiscoverAndBuild(context.Background(), d, dir, opts, func(c Cluster) (string, error) {
+			return c.Profile, nil
+		})
+		if err != nil {
+			t.Fatalf("DiscoverAndBuild: %v", err)
+		}
+		if len(scan.Built) != 1 || scan.Built[0] != "team-prod" {
+			t.Fatalf("Built = %v, want [team-prod]", scan.Built)
+		}
+		reqs, _ := fb.seen()
+		if len(reqs) != 1 || !strings.HasSuffix(reqs[0], "/clusters/prod") {
+			t.Fatalf("broker describe requests = %v, want exactly 1 for prod (zero for scope-*)", reqs)
+		}
+		if len(skipped) != 2 || skipped[0] != "scope-shadow" || skipped[1] != "scope-unwanted" {
+			t.Fatalf("skipped = %v, want [scope-shadow scope-unwanted]", skipped)
 		}
 	})
 }

@@ -2380,4 +2380,111 @@ func TestScopeDiscovery_ScopePrefixProfilesAndExplicitProvenance(t *testing.T) {
 			t.Fatalf("false duplicate against SourceFromScope=true direct owner: errors = %v, want 0", got)
 		}
 	})
+
+	t.Run("reserved scope- or direct dir never shadows later-sorting valid profile and triggers zero describes", func(t *testing.T) {
+		captureLog(t)
+		stubScopeClock(t, func() time.Time { return scopeTestNow })
+		at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+
+		// Count every GKE Describe call by identity.
+		stubGKE(t)
+		described := map[string]int{}
+		wrapDescribe := func() {
+			orig := discovery.Describe
+			discovery.Describe = func(ctx context.Context, id clusterprofiles.Identity) (*container.Cluster, error) {
+				described[id.String()]++
+				return orig(ctx, id)
+			}
+		}
+		wrapDescribe()
+
+		sd := newWatcherScopeDir(t)
+		sd.writeAll(
+			`{"present":true,"projects":["p1"]}`,
+			`{"p1":{"at":"`+at+`","clusters":[],"complete":true}}`,
+			nil, nil, at,
+		)
+		dir := t.TempDir()
+		// "scope-shadow" sorts lexicographically BEFORE "team-prod", and both
+		// name p1/us-central1/prod; "scope-only" names p1/us-central1/never-describe;
+		// "direct" sorts BEFORE "team-direct" and both name p1/us-central1/d1.
+		writeClusterProfile(t, dir, "scope-shadow", "p1", "prod", "us-central1")
+		writeClusterProfile(t, dir, "team-prod", "p1", "prod", "us-central1")
+		writeClusterProfile(t, dir, "scope-only", "p1", "never-describe", "us-central1")
+		writeClusterProfile(t, dir, directProfile, "p1", "d1", "us-central1")
+		writeClusterProfile(t, dir, "team-direct", "p1", "d1", "us-central1")
+
+		m := newMetrics()
+		f := &flags{
+			profilesDir:       dir,
+			scopeFile:         sd.scopePath,
+			resolvedScopeFile: sd.resolvedPath,
+			scopeClustersFile: sd.scopeClustersPath,
+			managementProject: "mgmt",
+		}
+		got, err := buildWatchSet(context.Background(), f, m)
+		if err != nil {
+			t.Fatalf("buildWatchSet: %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("boot clusters = %+v, want [team-direct, team-prod] unshadowed", got)
+		}
+		profs := []string{got[0].Profile, got[1].Profile}
+		sort.Strings(profs)
+		if strings.Join(profs, ",") != "team-direct,team-prod" {
+			t.Fatalf("boot profiles = %v, want [team-direct team-prod]", profs)
+		}
+		if described["p1/us-central1/never-describe"] != 0 {
+			t.Fatalf("reserved scope-only triggered %d Describe calls at boot, want 0", described["p1/us-central1/never-describe"])
+		}
+		if described["p1/us-central1/prod"] != 1 {
+			t.Fatalf("p1/us-central1/prod Describe calls at boot = %d, want 1 (team-prod only, zero for scope-shadow)", described["p1/us-central1/prod"])
+		}
+		if described["p1/us-central1/d1"] != 1 {
+			t.Fatalf("p1/us-central1/d1 Describe calls at boot = %d, want 1 (team-direct only, zero for direct)", described["p1/us-central1/d1"])
+		}
+		if c := testutil.ToFloat64(m.clusterDiscoveryErrors.WithLabelValues("scope-shadow")); c != 1 {
+			t.Fatalf("boot errors{scope-shadow} = %v, want 1", c)
+		}
+		if c := testutil.ToFloat64(m.clusterDiscoveryErrors.WithLabelValues("scope-only")); c != 1 {
+			t.Fatalf("boot errors{scope-only} = %v, want 1", c)
+		}
+
+		// Rescan: start team-prod and team-direct, then reconcile twice; reserved
+		// dirs must trigger ZERO Describe calls and increment discovery errors
+		// exactly once per rescan (no double-count with reportClaimedDuplicates).
+		fx := newReloadFixture(t, "host")
+		fx.dir = dir
+		fx.set.f.profilesDir = dir
+		fx.set.f.scopeFile = sd.scopePath
+		fx.set.f.resolvedScopeFile = sd.resolvedPath
+		fx.set.f.scopeClustersFile = sd.scopeClustersPath
+		fx.set.f.managementProject = "mgmt"
+		fx.set.scopeReader = fx.set.f.resolvedScopeReader()
+		for _, tc := range got {
+			tc.Client = fake.NewClientset()
+			if err := fx.set.start(fx.ctx, tc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Reset describe counts before rescan and wrap newReloadFixture's Describe.
+		for k := range described {
+			delete(described, k)
+		}
+		wrapDescribe()
+
+		fx.set.reconcileWatchSet(fx.ctx)
+		if len(described) != 0 {
+			t.Fatalf("rescan made unexpected Describe calls for reserved dirs: %v", described)
+		}
+		if c := testutil.ToFloat64(fx.set.m.clusterDiscoveryErrors.WithLabelValues("scope-shadow")); c != 1 {
+			t.Fatalf("rescan errors{scope-shadow} = %v, want exactly 1 (no double count)", c)
+		}
+		if c := testutil.ToFloat64(fx.set.m.clusterDiscoveryErrors.WithLabelValues("scope-only")); c != 1 {
+			t.Fatalf("rescan errors{scope-only} = %v, want 1", c)
+		}
+		if c := testutil.ToFloat64(fx.set.m.clusterDiscoveryErrors.WithLabelValues(directProfile)); c != 1 {
+			t.Fatalf("rescan errors{direct} = %v, want 1", c)
+		}
+	})
 }

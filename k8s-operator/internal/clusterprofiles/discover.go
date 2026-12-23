@@ -129,6 +129,15 @@ type Discoverer struct {
 	// plane, so no token is minted here at all. nil is Workload Identity.
 	Broker *Broker
 
+	// ValidateProfile, when set, checks a cluster profile's directory name in
+	// Discover after ReadIdentity confirms the directory carries a complete
+	// cluster_identity and before Want, duplicate-identity tracking (seen),
+	// token minting, or Describe runs. Returning a non-nil error skips the
+	// profile through OnSkip without recording its identity as seen (so a
+	// reserved directory name cannot shadow a later-sorting valid profile) and
+	// without spending a Describe call.
+	ValidateProfile func(profile string) error
+
 	// Want decides whether a profile's cluster is one this caller wants at all,
 	// from its identity alone and before anything is spent on reaching it. nil
 	// wants every cluster.
@@ -426,6 +435,12 @@ func (d Discoverer) Discover(ctx context.Context, dir string) ([]Cluster, error)
 		}
 		if identity == nil {
 			continue // not a cluster profile
+		}
+		if d.ValidateProfile != nil {
+			if err := d.ValidateProfile(e.Name()); err != nil {
+				d.skip(e.Name(), err)
+				continue
+			}
 		}
 		c, ok, err := d.discoverOne(ctx, ProfileIdentity{Profile: e.Name(), Identity: *identity}, seen, &tokenSource)
 		if err != nil {

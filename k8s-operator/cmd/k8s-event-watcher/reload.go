@@ -781,20 +781,25 @@ const (
 	ambiguous
 )
 
-// absorbIntoDirect decides what a discovered profile named like the direct
-// cluster is. The match is the one buildWatchSet makes at boot, on
-// --cluster-name against the profile's cluster name, and it is a guess: the
-// in-cluster client reads no cluster_identity, so a bare name is all there is
-// to compare, and a fleet may run two clusters of that name in different
-// projects or locations. Boot resolves the guess by count: one same-named
-// profile is absorbed, two or more and the direct entry is dropped and every
-// one of them watched through its profile. The rescan sees the profiles one
-// at a time, so the same rule plays out in two steps: the first is absorbed
-// (absorbedNow), and a second with a different project or location makes
-// the earlier absorption a guess between two clusters (ambiguous): the one
-// absorbed earlier is no longer excluded by identity, so the next read
-// discovers it and starts it too, which leaves both watched through their
-// profiles and the direct entry gone, as at boot.
+// absorbIntoDirect decides what a discovered entry named like the direct
+// cluster is.
+//
+// When explicit direct identity is set (--management-project and
+// --cluster-location), only the exact triple f.directTriple() is absorbed:
+// every other same-named cluster returns notAbsorbed, and the matching triple
+// records directSource / directSourceFromScope (returning absorbedNow only if
+// its Autopilot bit differs from the running direct entry so restartDirect
+// picks it up, else absorbedBefore).
+//
+// Otherwise matching falls back to the bare --cluster-name (narrowed to
+// --management-project whenever a non-numeric project ID is known, so a peer
+// in another project is never absorbed). If an excluded cluster shares that
+// bare name in the matching project (excludedProfileNamed or
+// snap.HasExcludedClusterNamed), or if a second candidate arrives with a
+// different project or location after an earlier absorption, the bare-name
+// match is ambiguous: directIdentity/directSource are cleared and the caller
+// drops the direct entry so every non-excluded candidate is watched through
+// its own discovered client.
 func (s *clusterSet) absorbIntoDirect(tc targetCluster, snap *clusterprofiles.ScopeSnapshot, excludedProfileNamed bool) absorption {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -901,13 +906,15 @@ func (s *clusterSet) restartDirect(ctx context.Context, absorbed targetCluster) 
 // cluster's is owned by directSource, the profile boot or a rescan absorbed,
 // which is not always the first in directory order: a lexically earlier copy
 // whose describe was refused on the boot read is skipped there, and the later
-// one is absorbed. A directory named directProfile is left out:
-// discoverClusterProfilesWanting refuses it with a skip of its own.
+// one is absorbed. Reserved directory names (directProfile, or scope-* when
+// scope discovery is enabled) are left out: discoverClusterProfilesWanting
+// refuses them via ValidateProfile with a skip of its own.
 func (s *clusterSet) reportClaimedDuplicates(dir string) {
 	ids, err := clusterprofiles.ReadIdentities(dir, nil)
 	if err != nil {
 		return
 	}
+	reserveScopePrefix := s.scopeReader != nil || s.f.scopeEnabled()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	owners := make(map[string]string, len(s.running))
@@ -919,7 +926,7 @@ func (s *clusterSet) reportClaimedDuplicates(dir string) {
 		owners[clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}.String()] = profile
 	}
 	for _, pi := range ids {
-		if pi.Profile == directProfile {
+		if isReservedProfileName(pi.Profile, reserveScopePrefix) {
 			continue
 		}
 		if s.directIdentity != (clusterprofiles.Identity{}) && pi.Identity == s.directIdentity {

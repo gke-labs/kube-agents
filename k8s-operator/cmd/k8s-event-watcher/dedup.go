@@ -168,7 +168,9 @@ func newDedupCacheWithPeer(window time.Duration, persistPath, peerPath string) (
 		return c, nil
 	}
 	if peerPath == "" || peerPath == persistPath {
-		c.restoreFrom(persistPath)
+		if existed, loaded := c.restoreFrom(persistPath); existed && !loaded {
+			log.Printf("dedup: snapshot %s could not be loaded; starting fresh (incidents inside the dedup window may be re-reported)", persistPath)
+		}
 		return c, nil
 	}
 	primaryInfo, primaryErr := os.Stat(persistPath)
@@ -176,18 +178,24 @@ func newDedupCacheWithPeer(window time.Duration, persistPath, peerPath string) (
 	switch {
 	case errors.Is(primaryErr, os.ErrNotExist):
 		if peerErr == nil {
-			if _, loaded := c.restoreFrom(peerPath); loaded {
+			if existed, loaded := c.restoreFrom(peerPath); loaded {
 				log.Printf("dedup: seeded %s from peer snapshot %s (%d entries)", persistPath, peerPath, c.Len())
+			} else if existed {
+				log.Printf("dedup: peer snapshot %s could not be loaded; starting fresh (incidents inside the dedup window may be re-reported)", peerPath)
 			}
 		}
 	case primaryErr == nil && peerErr == nil && peerInfo.ModTime().After(primaryInfo.ModTime()):
 		if _, loaded := c.restoreFrom(peerPath); loaded {
 			log.Printf("dedup: loaded newer peer snapshot %s for %s (%d entries)", peerPath, persistPath, c.Len())
+		} else if _, primaryLoaded := c.restoreFrom(persistPath); primaryLoaded {
+			log.Printf("dedup: newer peer snapshot %s could not be loaded; fell back to primary snapshot %s (%d entries)", peerPath, persistPath, c.Len())
 		} else {
-			c.restoreFrom(persistPath)
+			log.Printf("dedup: neither newer peer snapshot %s nor primary snapshot %s could be loaded; starting fresh (incidents inside the dedup window may be re-reported)", peerPath, persistPath)
 		}
 	default:
-		c.restoreFrom(persistPath)
+		if existed, loaded := c.restoreFrom(persistPath); existed && !loaded {
+			log.Printf("dedup: snapshot %s could not be loaded; starting fresh (incidents inside the dedup window may be re-reported)", persistPath)
+		}
 	}
 	return c, nil
 }
@@ -612,12 +620,12 @@ func (c *dedupCache) restoreFrom(path string) (existed, loaded bool) {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, false
 		}
-		log.Printf("dedup: read %s (starting fresh, incidents inside the dedup window may be re-reported): %v", path, err)
+		log.Printf("dedup: read %s: %v", path, err)
 		return true, false
 	}
 	var snapshot map[string]dedupEntry
 	if err := json.Unmarshal(data, &snapshot); err != nil {
-		log.Printf("dedup: unmarshal snapshot (starting fresh): %v", err)
+		log.Printf("dedup: unmarshal snapshot %s: %v", path, err)
 		return true, false
 	}
 	type restoredEntry struct {
