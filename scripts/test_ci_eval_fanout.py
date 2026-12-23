@@ -169,7 +169,7 @@ class LockTest(unittest.TestCase):
 
 
 class QueueOrderTest(unittest.TestCase):
-    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "") -> list[tuple[int, int, int]]:
+    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "", own_reps: str = "") -> list[tuple[int, int, int]]:
         src = SCRIPT.read_text(encoding="utf-8")
         match = re.search(rf'^{block}="\$\(\n.*?^\)"$', src, re.DOTALL | re.MULTILINE)
         if match is None:  # pragma: no cover
@@ -183,6 +183,10 @@ class QueueOrderTest(unittest.TestCase):
                 lifted("unit_phase"),
                 lifted("case_repetitions"),
                 lifted("first_queued_rep"),
+                # own_reps stands in for a case_repetitions that gives one case
+                # its own count ("name=count").
+                (f'case_repetitions() {{ if [ "$1" = "{own_reps.split("=")[0]}" ]; then echo {own_reps.split("=")[-1]}; '
+                 'else echo "${EVAL_REPETITIONS}"; fi; }') if own_reps else "",
                 f"EVAL_REPETITIONS={reps}",
                 f'INJECT_LANE_REQUESTING="{requesting}"',
                 f'DEFERRED_CASES="{deferred}"',
@@ -225,6 +229,15 @@ class QueueOrderTest(unittest.TestCase):
         # decides what a cut-off writers night keeps.
         rows = self.queue(reps=3, block="UNIT_QUEUE_WRITERS", requesting="reliability-pdb-probe,compliance-rbac-overgrant")
         self.assertEqual([(r, i) for r, _, i in rows], [(1, 1), (2, 1), (3, 1), (1, 0), (2, 0), (3, 0)])
+
+
+    def test_a_writer_with_its_own_repetitions_launches_that_many(self):
+        # #9676: the writers queue counted EVAL_REPETITIONS while the launch line
+        # and grading counted case_repetitions, so a writer given 5 launched 3
+        # under "rep 1/5".
+        rows = self.queue(reps=3, block="UNIT_QUEUE_WRITERS", requesting="reliability-pdb-probe,compliance-rbac-overgrant",
+                          own_reps="compliance-rbac-overgrant=5")
+        self.assertEqual([(r, i) for r, _, i in rows], [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (1, 0), (2, 0), (3, 0)])
 
 
 class DelegationCeilingTest(unittest.TestCase):

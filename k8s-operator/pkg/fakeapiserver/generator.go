@@ -227,7 +227,8 @@ var eventShapes = []eventShape{
 // so callers that only set Nodes, Pods and Events generate byte-identical
 // objects. A zero Namespaces still serves the 25 default Namespace objects
 // when any namespaced kind is non-zero, and they count toward the server's
-// resource version. PodPayloadBytes is the one field that is not a count.
+// resource version. PodPayloadBytes and SecretPayloadBytes are the two
+// fields that are not counts.
 type Sizes struct {
 	Nodes          int
 	Pods           int
@@ -244,12 +245,17 @@ type Sizes struct {
 	HPAs           int
 	PDBs           int
 	ResourceQuotas int
+	Secrets        int
 	// PodPayloadBytes pads every generated Pod with that many bytes of
 	// values (payload.go); zero or less leaves the Pod as it is. The
 	// generator does not bound it: kwok-seed and kwok-fake-upstream hold a
 	// profile's payload to MaxPodPayloadBytes before it gets here.
 	// kwok-seed leaves the field zero and pads the Pod it has prepared.
 	PodPayloadBytes int
+	// SecretPayloadBytes pads every generated Secret with that many bytes
+	// of annotation values (payload.go); zero or less adds none.
+	// kwok-fake-upstream holds a profile's to MaxSecretPayloadBytes.
+	SecretPayloadBytes int
 }
 
 // Generator derives a cluster's objects from a seed and an index, so a fake

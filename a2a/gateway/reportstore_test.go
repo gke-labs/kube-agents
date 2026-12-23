@@ -261,10 +261,10 @@ func TestStoredThreadReportsAndWhatThisProcessForgot(t *testing.T) {
 
 	second := &pushedReports{durable: store, now: tick}
 	text, seq, ok := second.latestOrStored(thread)
-	if !ok || text != "the report" || seq == 0 {
+	if !ok || text.text != "the report" || seq == 0 {
 		t.Fatalf("after a restart: %q %d %v", text, seq, ok)
 	}
-	if again, seq2, _ := second.latestOrStored(thread); again != "the report" || seq2 != seq {
+	if again, seq2, _ := second.latestOrStored(thread); again.text != "the report" || seq2 != seq {
 		t.Fatalf("a second read before the forget = %q %d, want the same report and number", again, seq2)
 	}
 	second.forgetThrough(thread, seq)
@@ -281,7 +281,7 @@ func TestStoredThreadReportsAndWhatThisProcessForgot(t *testing.T) {
 	third.mu.Lock()
 	third.forgetLocked(thread) // as the bounds evict it
 	third.mu.Unlock()
-	if text, _, ok := third.latestOrStored(thread); !ok || text != "posted after the steer" {
+	if text, _, ok := third.latestOrStored(thread); !ok || text.text != "posted after the steer" {
 		t.Fatalf("an evicted report posted after the steer: %q %v", text, ok)
 	}
 
@@ -291,7 +291,7 @@ func TestStoredThreadReportsAndWhatThisProcessForgot(t *testing.T) {
 		t.Fatal("a failed read found a report")
 	}
 	broken.put(thread, "", "", "kept in memory")
-	if text, _, ok := broken.latestOrStored(thread); !ok || text != "kept in memory" {
+	if text, _, ok := broken.latestOrStored(thread); !ok || text.text != "kept in memory" {
 		t.Fatalf("after a failed write: %q %v", text, ok)
 	}
 }
@@ -352,7 +352,7 @@ func TestPutReportReplacesOnlyItsOwnSource(t *testing.T) {
 	}
 	// Through the relay: memory keeps it, the row stands.
 	r.g.reports.put("slack:C2/2.2", "", "", "relayed through put")
-	if text, _, ok := r.g.reports.latest("slack:C2/2.2"); !ok || text != "relayed through put" {
+	if text, _, ok := r.g.reports.latest("slack:C2/2.2"); !ok || text.text != "relayed through put" {
 		t.Fatalf("memory after a refused write: %q %v", text, ok)
 	}
 	if rec, _ := readReportRow(t, kv, key); rec.Text != "scheduled" {
@@ -615,7 +615,7 @@ func TestABucketMissIsCachedUntilAWriteOrTheTTL(t *testing.T) {
 	p.mu.Lock()
 	p.forgetLocked(thread) // as the bounds evict it
 	p.mu.Unlock()
-	if text, _, ok := p.latestOrStored(thread); !ok || text != "a report" {
+	if text, _, ok := p.latestOrStored(thread); !ok || text.text != "a report" {
 		t.Fatalf("after a write: %q %v, want the stored report", text, ok)
 	}
 	if n := store.reads.Load(); n != 3 {
@@ -729,7 +729,7 @@ func TestAFoundReportRowIsCachedUntilAPutOrTheTTL(t *testing.T) {
 	p := &pushedReports{durable: store, now: func() time.Time { return clock }}
 	read := func(want string, reads int32) {
 		t.Helper()
-		if text, ok := p.current(thread); !ok || text != want {
+		if text, ok := p.current(thread); !ok || text.text != want {
 			t.Fatalf("current = %q %v, want %q", text, ok, want)
 		}
 		if n := store.reads.Load(); n != reads {

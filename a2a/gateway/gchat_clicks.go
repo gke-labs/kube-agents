@@ -478,6 +478,12 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		Text:         reply,
 		Click:        true,
 		Clicked:      ev.Message.Name,
+		// The mark of a card held to its thread's newest report is one of
+		// the clicked button's parameters (gchatChatParamNewestOnly), in
+		// either wire layout. The parameters are the event's, so this is
+		// never authority: the gateway holds the click to the stricter rule,
+		// or to the rule of each click when the mark is absent (routeTurn).
+		NewestOnly: click.Parameters[gchatChatParamNewestOnly] == gchatChatParamNewestOnlyValue,
 	}, ""
 }
 

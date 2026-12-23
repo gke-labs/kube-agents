@@ -126,11 +126,24 @@ var incidentSourcePattern = regexp.MustCompile(`^a2a-[a-z0-9-]{1,28}$`)
 // thread delivery's rows never replace a scheduled report's.
 const IncidentSourceSchedule = "a2a-schedule"
 
+// IncidentSourceAlert is the incident source of an alert route's posted
+// report (the gateway's keepIncident): reserved as IncidentSourceSchedule
+// is, so a thread delivery never writes or replaces a row under it.
+const IncidentSourceAlert = "a2a-alert"
+
 // ValidIncidentSource reports whether s is an incident source a thread
 // delivery may write under: one of the gateway's, never the scheduled
-// reports'.
+// reports' and never the alert runs'.
 func ValidIncidentSource(s string) bool {
-	return s != IncidentSourceSchedule && incidentSourcePattern.MatchString(s)
+	return s != IncidentSourceSchedule && s != IncidentSourceAlert && incidentSourcePattern.MatchString(s)
+}
+
+// ValidKeptIncidentSource reports whether s is an incident source a keep of
+// the gateway may name (IncidentKeep.Source): a thread delivery's
+// (ValidIncidentSource), or the alert runs' own, which only the gateway's
+// post of an alert run names.
+func ValidKeptIncidentSource(s string) bool {
+	return s == IncidentSourceAlert || ValidIncidentSource(s)
 }
 
 // IncidentSourceOf is d's incident source: its own, or the default.

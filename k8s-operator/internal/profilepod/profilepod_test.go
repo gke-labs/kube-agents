@@ -42,8 +42,8 @@ func TestPersonaMountsReadOnlyAtSlashPersona(t *testing.T) {
 	if m.SubPath != "files" {
 		t.Errorf("persona mount subPath = %q, want files: the payload is the image's /files in both modes", m.SubPath)
 	}
-	if r.PathPrefix != "" || len(r.InitContainers) != 0 {
-		t.Errorf("no tools and image volumes: want no PATH prefix and no init containers, got %q and %d", r.PathPrefix, len(r.InitContainers))
+	if r.PathSuffix != "" || len(r.InitContainers) != 0 {
+		t.Errorf("no tools and image volumes: want no PATH suffix and no init containers, got %q and %d", r.PathSuffix, len(r.InitContainers))
 	}
 }
 
@@ -54,8 +54,8 @@ func TestToolsMountReadOnlyAndJoinPathInListOrder(t *testing.T) {
 		agentv1alpha1.AgentProfileTool{Name: "helm", Image: "registry.example/helm:3", ImagePullPolicy: &never},
 	), true, "")
 
-	if got, want := r.PathPrefix, "/opt/tools/jq/bin:/opt/tools/helm/bin"; got != want {
-		t.Errorf("PathPrefix = %q, want %q (list order)", got, want)
+	if got, want := r.PathSuffix, "/opt/tools/jq/bin:/opt/tools/helm/bin"; got != want {
+		t.Errorf("PathSuffix = %q, want %q (list order)", got, want)
 	}
 	if len(r.Mounts) != 3 {
 		t.Fatalf("want persona plus two tool mounts, got %d", len(r.Mounts))
@@ -130,8 +130,8 @@ func TestWithoutImageVolumesEachImageIsStagedIntoAnEmptyDir(t *testing.T) {
 	if r.InitContainers[0].Image != "registry.example/persona:1" || r.InitContainers[1].Image != "registry.example/jq:1" {
 		t.Errorf("init containers run the wrong images: %q, %q", r.InitContainers[0].Image, r.InitContainers[1].Image)
 	}
-	if r.PathPrefix != "/opt/tools/jq/bin" {
-		t.Errorf("PathPrefix = %q, want /opt/tools/jq/bin when staged too", r.PathPrefix)
+	if r.PathSuffix != "/opt/tools/jq/bin" {
+		t.Errorf("PathSuffix = %q, want /opt/tools/jq/bin when staged too", r.PathSuffix)
 	}
 }
 

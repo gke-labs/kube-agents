@@ -567,13 +567,15 @@ func (a *fakeAdapter) reactionCalls() []string {
 type fakeTurnEnd struct {
 	Conversation, InReplyTo, ReplySubject string
 	PostsBefore, EditsBefore              int
+	// OnOut is set for an end published on .out too.
+	OnOut bool
 }
 
 // PostTurnEnd records a console turn's end and where it fell among the posts.
-func (a *fakeAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string) error {
+func (a *fakeAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string, onOut bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.turnEnds = append(a.turnEnds, fakeTurnEnd{Conversation: conversation, InReplyTo: inReplyTo, ReplySubject: replySubject, PostsBefore: len(a.posts), EditsBefore: len(a.edits)})
+	a.turnEnds = append(a.turnEnds, fakeTurnEnd{Conversation: conversation, InReplyTo: inReplyTo, ReplySubject: replySubject, PostsBefore: len(a.posts), EditsBefore: len(a.edits), OnOut: onOut})
 	return nil
 }
 
@@ -1605,11 +1607,13 @@ type fakeSpawner struct {
 	uidReads []string
 	// warm is what WarmPods lists; warmSpawns records SpawnWarm's names,
 	// each added to warm as a pod not yet Ready; warmSpawnErr fails
-	// SpawnWarm and warmErr fails WarmPods.
+	// SpawnWarm and warmErr fails WarmPods. warmLists counts WarmPods
+	// calls: one per pool pass, and one per claim tried.
 	warm         []warmPod
 	warmSpawns   []string
 	warmSpawnErr error
 	warmErr      error
+	warmLists    int
 	// liveSpawns makes each spawn count in live, as the pod it creates
 	// would in the cluster, and maxLive the most live has been since; the
 	// session-cap line's tests free a slot by lowering live.

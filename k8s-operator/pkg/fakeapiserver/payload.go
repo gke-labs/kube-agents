@@ -57,6 +57,13 @@ const (
 	// index and the value's own name, so no two values of a cluster match
 	// and a second run with the same seed writes the same bytes.
 	podPayloadSourceFormat = "%d/%d/%s"
+
+	// MaxSecretPayloadBytes keeps a padded Secret's annotations, values and
+	// keys, under the API server's 256 KiB limit on them.
+	MaxSecretPayloadBytes = 128 << 10
+
+	secretPayloadAnnotations = 8
+	paddingAnnotationFormat  = "kwok-fake-upstream.example.com/payload-%02d"
 )
 
 // payloadText is n bytes of text for the value named by seed, pod and name:
@@ -121,4 +128,30 @@ func AddPodPayload(pod *corev1.Pod, seed int64, i, payloadBytes int) {
 		name := fmt.Sprintf(podPayloadEnvFormat, slot)
 		container.Env = append(container.Env, corev1.EnvVar{Name: name, Value: payloadText(seed, i, name, size)})
 	}
+}
+
+// secretPayload is the padding of the i-th Secret: payloadBytes bytes of
+// values over secretPayloadAnnotations annotations, and nil for a payload of
+// zero or less. It is all metadata, since metadata is what a reader that
+// asks for PartialObjectMetadata is sent, as k8s-api-proxy asks for a Secret:
+// a Secret's data never reaches such a reader, and its annotations do. The
+// padding is on purpose the kind the proxy's redaction keeps: the proxy
+// buffers it, decodes it and encodes it again, so it holds three copies and
+// answers with the padding in place. The heavy annotation of a real cluster,
+// a last-applied configuration, is buffered and decoded the same way and
+// then deleted, so a real cluster's answer is lighter than the fake's. The
+// fake alone serves Secrets; kwok-seed creates none.
+func secretPayload(seed int64, i, payloadBytes int) map[string]string {
+	if payloadBytes <= 0 {
+		return nil
+	}
+	annotations := map[string]string{}
+	for slot, size := range shares(payloadBytes, secretPayloadAnnotations) {
+		if size == 0 {
+			continue
+		}
+		key := fmt.Sprintf(paddingAnnotationFormat, slot)
+		annotations[key] = payloadText(seed, i, key, size)
+	}
+	return annotations
 }

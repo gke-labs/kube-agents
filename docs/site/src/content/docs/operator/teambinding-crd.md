@@ -31,11 +31,11 @@ spec:
         - payments
 ```
 
-- `members` lists the people of the team. Each is a backend and the person's id on it, the same form as a member of `spec.tiers.membership` ([Mapping people to a tier](/kube-agents/operator/tier-crd/#mapping-people-to-a-tier)) without the tier. A binding can't list the same backend and user twice. The API server compares the two texts as they are written, so it takes `Ana@example.com` and `ana@example.com` on `gchat` in one binding. A tier's membership compares the ids of `gchat` and `a2a-entra` without case, so there the two are one person. A person can be in more than one binding.
+- `members` lists the people of the team. Each is a backend and the person's id on it, the same form as a member of `spec.tiers.membership` ([Mapping people to a tier](/operator/tier-crd/#mapping-people-to-a-tier)) without the tier. A binding can't list the same backend and user twice. The API server compares the two texts as they are written, so it takes `Ana@example.com` and `ana@example.com` on `gchat` in one binding. A tier's membership compares the ids of `gchat` and `a2a-entra` without case, so there the two are one person. A person can be in more than one binding.
 - `clusters` lists the clusters of the team. Each has a `name` (a DNS label), the `cluster` it stands for (`projectId`, `location` and `clusterName`) and its `namespaces`, each a DNS label.
 - A binding can't list the `default`, `kube-system`, `kube-public` or `kube-node-lease` namespace: the API server refuses it.
 
-A `TeamBinding` has no status. `spec`, `members` and `clusters` are each required: the API server refuses a binding that lacks one of them. [TeamBinding fields](/kube-agents/operator/teambinding-fields/) lists each field and its limits.
+A `TeamBinding` has no status. `spec`, `members` and `clusters` are each required: the API server refuses a binding that lacks one of them. [TeamBinding fields](/operator/teambinding-fields/) lists each field and its limits.
 
 ## Who may write one
 
@@ -50,7 +50,7 @@ admissionPolicy:
 
 `kubectl auth whoami` prints your user name. On GKE it is the email of a Google account or of a Google service account. For a ServiceAccount it is `system:serviceaccount:<namespace>:<name>`. A name must match exactly, letter case included.
 
-On an install made with `install.sh` there is no values file. Put the same key on the `TF_VAR_extra_helm_values` line in `install.env`, as an HCL object, and run the installer again. [Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) describes that line; there is one of it, so add this key to whatever it already carries.
+On an install made with `install.sh` there is no values file. Put the same key on the `TF_VAR_extra_helm_values` line in `install.env`, as an HCL object, and run the installer again. [Operator settings](/install/quickstart-gke/#operator-settings) describes that line; there is one of it, so add this key to whatever it already carries.
 
 ```bash
 TF_VAR_extra_helm_values='{admissionPolicy={teamBindingPrincipals=["ana@example.com"]}}'
@@ -105,4 +105,4 @@ A binding from the values is an object of the Helm release: an entry that leaves
 
 The chart's values check holds each entry to the limits that this chart's CRD of the kind has, so a value outside them fails at the render. A user id that is only digits, as on `discord`, needs quotes.
 
-A hand-run `helm upgrade` applies no CRDs. On an install from before the kind, apply `charts/kube-agents/crds/` first; without the kind, an upgrade with an entry fails on the unknown kind. The [upgrade modes](/kube-agents/install/upgrade/#upgrade-modes) say which `upgrade.sh` runs apply the CRDs for you.
+A hand-run `helm upgrade` applies no CRDs. On an install from before the kind, apply `charts/kube-agents/crds/` first; without the kind, an upgrade with an entry fails on the unknown kind. The [upgrade modes](/install/upgrade/#upgrade-modes) say which `upgrade.sh` runs apply the CRDs for you.

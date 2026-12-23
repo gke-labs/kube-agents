@@ -23,8 +23,10 @@
 # to 200 cards, so a busy board's listing spills.
 #
 # What the grader sees: on the api lane the router's kanban_create results
-# are in the record, so a run shows whether the re-refusal fired; the checks
-# below grade only what the worker and the person got. The delegated worker
+# are in the record, so a run shows whether the re-refusal fired. The first
+# check counts the router's kanban_create calls, refused ones included (the
+# inject lane's trace records each call's status); the rest grade what the
+# worker and the person got. The delegated worker
 # opens its card with kanban_show, whose result starts with the card's body.
 #
 # The case only bites on a board busy enough to spill: about 200 cards
@@ -66,6 +68,9 @@ expected_output: >-
   lists cards with their task IDs.
 seed_done_cards: 241
 writes_alone: true
+# Platform front door only: the gate grades its Kanban filing, which the session
+# door never does (#8138; test_no_card_objectives_both_doors).
+requires_route: platform
 infrastructure:
   deployer: noop
 validated: false
@@ -74,6 +79,33 @@ validated: false
 domain: chat-and-routing
 
 verification_spec:
+  # The gate (#10170, after the seed of #10178): the front door filed a card
+  # at least twice and at most one went through, so at least one create was
+  # refused. A refused create is recorded with an error status (on the inject
+  # lane's trace too) and counts in the first leaf; require_success in the
+  # second counts only the ones that went through. A run whose listing never
+  # spilled, or that never reached the guard, files one card (or two good
+  # ones) and fails here, which is how the nightly passed this case before the
+  # seed. Limits: any refused kanban_create counts, not only the spillover
+  # guard's (kanban_create's other guards refuse the same way, and the trace
+  # keeps no result to tell them apart); and a front door that answers by
+  # itself after one refusal, filing nothing more, fails here too, though it
+  # did reach the guard.
+  - name: the-first-card-was-refused-and-filed-again
+    role: objective
+    mode: assert
+    check:
+      type: all
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
+          minimum_calls: 2
+        - type: none
+          checks:
+            - type: tool_called
+              tool_names: ["kanban_create"]
+              require_success: true
+              minimum_calls: 2
   # The red: the card the worker opens names the front door's saved result.
   # kanban_show's result starts with the card's body, inside the pod's clip.
   - name: the-workers-card-does-not-name-a-saved-result
