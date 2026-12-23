@@ -230,7 +230,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 			if apply {
 				b.recordIncidentApply(ctx, env, sessionID, key)
 			}
-			return incidentReply(report.Text, prompt)
+			return b.replyUnderReport(env, report.Text, report.Source(), prompt)
 		}
 		return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt)
 	}
@@ -257,7 +257,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	if lib.IsIncidentApply(prompt, first.report) && hasHome && addr == home {
 		b.recordIncidentApply(ctx, env, sessionID, key)
 	}
-	return incidentReply(first.report, prompt)
+	return b.replyUnderReport(env, first.report, first.source, prompt)
 }
 
 // refuseIncidentApply is the prompt of an `apply` under a report that
