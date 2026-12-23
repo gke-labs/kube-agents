@@ -219,7 +219,9 @@ and both write the same Actions cache keys: the pool's image and `ubuntu-24.04` 
 release, which the `setup-go` key carries. That is accepted for the roster's jobs. Pip wheels and
 Go modules do not depend on the runner image. The Go build cache does, for the objects that
 `-race` builds with the C compiler, and Go keys each of those on the compiler's identity, so
-an entry from another compiler is a miss and not a wrong object. The one entry that needs more, the
+an entry from another compiler is a miss and not a wrong object. The A2A job's own Go cache key
+carries no OS release and relies on that. Its envtest entry, which the hosted operator job also
+restores, holds downloaded binaries that do not depend on the image. The one entry that needs more, the
 shards' Python toolcache (#10568), is written only from the pool, and its key carries the image's
 OS release and the month, so a hosted run never writes it and a new image or Python patch release
 gets an entry of its own. A pull request's entry is scoped

@@ -446,7 +446,7 @@ jobs:
           go vet ./...
           # Each package's test binary gets go test's 10-minute default unless
           # told otherwise, and the slowest package has run close to that
-          # under -race on this runner: dispatch took about 580 seconds on
+          # under -race on a hosted runner: dispatch took about 580 seconds on
           # 2026-12-04, before its tests ran in parallel. 20 minutes per
           # package stays inside the job's 45-minute timeout (needed on cold
           # Go cache) and leaves room for the suite to grow.

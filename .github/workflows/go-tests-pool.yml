@@ -42,7 +42,7 @@ permissions:
   contents: read
 
 env:
-  # As in the hosted workflows: cap the wait on one cache segment.
+  # As in the hosted workflow: cap the wait on one cache segment.
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
 
 jobs:
