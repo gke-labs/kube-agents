@@ -7,8 +7,9 @@
 # WHAT THIS GRADES. An `apply` acts only on a report that offers a fix
 # (lib.IncidentOffersFix in a2a/lib/incidentoffers.go; incident_context's
 # _offers_fix in agents/platform/plugins/incident_context/__init__.py):
-# the stored row's source is on the allowlist (today only `kanban-triage`,
-# which the triage notifier stamps) and the report offers options. Under any
+# the stored row's source is on the allowlist (`kanban-triage`, which the
+# triage notifier stamps, or, on the bridge alone, the alert runs'
+# `a2a-alert`) and the report offers options. Under any
 # other row the report is not put ahead of the reply, no incident_applies row
 # is recorded, and the reply turn gets the person's words under the fixed
 # line IncidentReportNothingToApply (NOTHING_TO_APPLY in incident_context,

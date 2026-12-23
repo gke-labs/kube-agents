@@ -1481,7 +1481,7 @@ class StoreIncidentReportTest(unittest.TestCase):
 
     def test_the_row_is_named_kanban_triage(self):
         # An `apply` acts only on rows whose source is on the apply list
-        # (session_kv_server.INCIDENT_APPLY_SOURCES); this is the source on it.
+        # (session_kv_server.INCIDENT_APPLY_SOURCES); this is the notifier's source on it.
         with captured_post() as posted:
             store_incident_report(
                 Event("completed"), _Task(TRIAGE_REPORT), sub_with_thread()

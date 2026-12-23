@@ -2237,7 +2237,8 @@
 
 # A reply of `apply` under a report stored with no source opens nothing (the
 # cron relay's `cron-relay` rows are refused the same way): an apply acts only
-# on a report that offers a fix, which needs the triage notifier's source. The same report text as the
+# on a report that offers a fix, which needs a source on the apply list (the
+# triage notifier's, or an alert run's). The same report text as the
 # option-reply case below, so only the source differs. Graded on the reply
 # saying there is nothing to apply (report_contains), the plant, no budget on
 # the cluster, and the lane's write safeguard, which writes_alone makes

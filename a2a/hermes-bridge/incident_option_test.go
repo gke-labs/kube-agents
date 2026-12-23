@@ -143,7 +143,10 @@ func TestReplyUnderReport_AReportCarriesNoBlockOfItsOwn(t *testing.T) {
 // Through the executor, on both report paths: an option reply under the
 // stored row of an alert run, and under the report that the gateway relayed
 // with the source of an alert run, reaches Hermes with the text of the
-// option. The same reply under a row with no source is framed as before.
+// option, and the apply is recorded. The alert runs' source is on the apply
+// list (lib.IncidentApplySources), so the reply is acted on, and it is acted
+// on only through this frame. The same reply under a row with no source is
+// refused, as each apply under a source off the list.
 func TestAPI_AnOptionReplyUnderAnAlertRunsReportCarriesTheOption(t *testing.T) {
 	const key = "slack:C0HOME/1712.0001"
 	address := [2]string{"C0HOME", "1712.0001"}
@@ -156,10 +159,13 @@ func TestAPI_AnOptionReplyUnderAnAlertRunsReportCarriesTheOption(t *testing.T) {
 		source string
 		parts  []lib.Part
 		want   string
+		// applies is how many apply requests the bridge sends to the store.
+		applies int
 	}{
-		{"the stored row of an alert run", lib.IncidentSourceAlert, nil, optionTurn(incidentApplyReport, optionBlockB, "apply Option B")},
-		{"the relayed report of an alert run", "", []lib.Part{relayed}, optionTurn(incidentApplyReport, optionBlockB, "apply Option B")},
-		{"a stored row with no source", "", nil, incidentReply(incidentApplyReport, "apply Option B")},
+		{"the stored row of an alert run", lib.IncidentSourceAlert, nil, optionTurn(incidentApplyReport, optionBlockB, "apply Option B"), 1},
+		{"the relayed report of an alert run", "", []lib.Part{relayed}, optionTurn(incidentApplyReport, optionBlockB, "apply Option B"), 1},
+		{"the relayed report of an alert run over a notifier row", lib.IncidentSourceKanbanTriage, []lib.Part{relayed}, optionTurn(incidentApplyReport, optionBlockB, "apply Option B"), 1},
+		{"a stored row with no source", "", nil, lib.IncidentApplyRefusedReply("apply Option B"), 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, url := startServer(t)
@@ -176,9 +182,90 @@ func TestAPI_AnOptionReplyUnderAnAlertRunsReportCarriesTheOption(t *testing.T) {
 			if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != c.want {
 				t.Fatalf("prompt = %+v\nwant %q", calls, c.want)
 			}
-			// The apply is recorded for the recurrence hold as before.
-			if got := store.applied(); len(got) != 1 {
-				t.Fatalf("applies = %+v, want one", got)
+			// An apply that is acted on is sent to the store for the
+			// recurrence hold; a refused one sends nothing.
+			if got := store.applied(); len(got) != c.applies {
+				t.Fatalf("applies = %+v, want %d", got, c.applies)
+			}
+		})
+	}
+}
+
+// mixedAlertReport is the post of an alert route's run with two options of
+// its own: neither title is one of incidentApplyReport's.
+const (
+	mixedAlertOptionB = "- **Option B (Roll back the deployment):** roll back to the last revision."
+	mixedAlertReport  = "## What's wrong\nALERT RUN REPORT.\n\n## What to do\n" +
+		"- **Option A (Raise the replica count):** scale to three.\n" + mixedAlertOptionB + "\n"
+	mixedAlertBlockB = "[The reply below picks Option B of the report above" + optionPickTail + "<chosen_option letter=\"B\">\n" + mixedAlertOptionB + "\n</chosen_option>"
+)
+
+// newAlertAndTriageStore holds the report of an alert run at the home thread
+// and the notifier's report of a card filed in session a2a-<contextID> at
+// (session, key): the rows of a thread where a card was filed under the post
+// of an alert run.
+func newAlertAndTriageStore(t *testing.T, contextID string) *incidentStore {
+	t.Helper()
+	home := [2]string{"C0HOME", "1712.0001"}
+	card := [2]string{"a2a-" + contextID, "slack:C0HOME/1712.0001"}
+	store := newIncidentStore(t, map[[2]string]string{home: mixedAlertReport, card: incidentApplyReport})
+	store.sources = map[[2]string]string{home: lib.IncidentSourceAlert, card: lib.IncidentSourceKanbanTriage}
+	return store
+}
+
+// With an alert run's row at the home thread and a card's row behind it, a
+// reply that each report takes as its apply acts on the first row that offers
+// a fix, the alert run's: the turn carries the text of that report's option,
+// and the apply is sent for the home thread.
+func TestAPI_AnApplyBothReportsTakeGetsTheAlertRowsOption(t *testing.T) {
+	_, url := startServer(t)
+	store := newAlertAndTriageStore(t, "ctx-mixa")
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-mixa", "ctx-mixa", "slack:C0HOME/1712.0001", "apply Option B")
+	if task := waitTerminal(t, c, "task-mixa"); task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	want := optionTurn(mixedAlertReport, mixedAlertBlockB, "apply Option B")
+	if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != want {
+		t.Fatalf("prompt = %+v\nwant %q", calls, want)
+	}
+	if got := store.applied(); len(got) != 1 {
+		t.Fatalf("applies = %+v, want one, for the home thread", got)
+	}
+}
+
+// Under the same rows, a reply that is an apply of the card's report only (a
+// label form or a colon form that names its option) passes over the alert
+// run's row and acts on the card's report, as under a first row that offers
+// no fix. Nothing is sent to the store: the row acted on is not the home
+// thread's. A reply that no row takes as its apply gets the first row found,
+// as before.
+func TestAPI_AnApplyOfTheCardReportPassesOverAnAlertRow(t *testing.T) {
+	for reply, report := range map[string]string{
+		"Restore the secret — apply Option B": incidentApplyReport,
+		"apply Option B: Restore the secret":  incidentApplyReport,
+		"apply B: will it restart the pods?":  mixedAlertReport,
+	} {
+		t.Run(reply, func(t *testing.T) {
+			_, url := startServer(t)
+			store := newAlertAndTriageStore(t, "ctx-mixb")
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+			c := gatewayClient(t, url)
+
+			submitFrom(t, c, "task-mixb", "ctx-mixb", "slack:C0HOME/1712.0001", reply)
+			if task := waitTerminal(t, c, "task-mixb"); task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			want := incidentReply(report, reply)
+			if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != want {
+				t.Fatalf("prompt = %+v\nwant %q", calls, want)
+			}
+			if got := store.applied(); len(got) != 0 {
+				t.Fatalf("applies = %+v, want none", got)
 			}
 		})
 	}

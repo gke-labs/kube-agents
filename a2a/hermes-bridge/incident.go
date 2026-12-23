@@ -200,7 +200,9 @@ func incidentThread(key string) (incidentAddress, bool) {
 //     the post (lib.PushedReport.Source): a kanban card's report carries the
 //     card relay's source, so an apply under it is acted on.
 //   - Under a stored report, when the first row found offers no fix, the
-//     apply acts on the first row at the remaining addresses that does.
+//     apply acts on the first row at the remaining addresses that does. So
+//     it does when the first row is an alert run's that offers a fix and
+//     the reply is no apply of its report.
 //
 // A refused apply gets lib.IncidentApplyRefusedReply and records nothing.
 // Any other reply gets the relayed report, or the first row found, as
@@ -238,13 +240,20 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	if !ok {
 		return prompt
 	}
-	if lib.MayBeIncidentApply(prompt) && !lib.IncidentOffersFix(first.source, first.report) {
+	firstOffers := lib.IncidentOffersFix(first.source, first.report)
+	// An alert run's row that offers a fix takes only a reply that applies
+	// its own report. A reply that may apply another row's report is looked
+	// for at the remaining addresses, as under a first row that offers no
+	// fix: a card filed in the alert's thread has its report there.
+	alertRowNotApplied := firstOffers && first.source == lib.IncidentSourceAlert && !lib.IsIncidentApply(prompt, first.report)
+	if lib.MayBeIncidentApply(prompt) && (!firstOffers || alertRowNotApplied) {
 		// Whether the reply is an apply depends on the report: a button or
 		// colon form names an option only the card's report has. So look
 		// for a row that offers a fix and takes this reply as its apply
 		// before deciding from the first row alone.
 		// The scan resumes after the first row's address: every address
-		// before it held no row, and its own row offers no fix.
+		// before it held no row, and its own row takes no apply of this
+		// reply.
 		if incident, at, found := b.findIncident(ctx, env, sessionID, addrsAfter(addrs, addr), offersFix); found {
 			first, addr = incident, at
 		} else if lib.IsIncidentApply(prompt, first.report) {

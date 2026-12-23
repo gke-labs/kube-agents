@@ -11123,11 +11123,20 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
 _INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
 
 # The incident sources whose reports an `apply` acts on (POST
-# /v1/incidents/apply): the kanban notifier's rows (kanban_notifier.INCIDENT_SOURCE).
+# /v1/incidents/apply): the kanban notifier's rows (kanban_notifier.INCIDENT_SOURCE),
+# and the report of an alert route's run, which the A2A gateway posts and the
+# hermes-bridge stores under a2a-alert (a2a/lib IncidentSourceAlert). The
+# bridge acts on an apply under that source only through its confirm step: the
+# turn carries the text of the option, and the persona waits for a yes.
 # A source is added here, in incident_context.APPLY_SOURCES and in the A2A
 # gateway's incidentApplySources (a2a/lib/incidentoffers.go) together;
 # TestIncidentApplySourcesMatchThePythonCopies holds the three in step.
-INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage"})
+INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage", "a2a-alert"})
+
+# The kanban notifier's source (kanban_notifier.INCIDENT_SOURCE). Of the apply
+# sources, its write alone takes over a row that names no source
+# (store_incident).
+INCIDENT_NOTIFIER_SOURCE = "kanban-triage"
 
 # The source the cron relay's in-process write names its rows with
 # (_store_incident_report). Not on INCIDENT_APPLY_SOURCES.
@@ -11183,15 +11192,17 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     source. Replace without a source is refused, so it can never reach the ''
     rows.
 
-    One exception to first-write-wins: a write under a source on
-    INCIDENT_APPLY_SOURCES (the kanban notifier's ``kanban-triage``) takes
-    over a row whose source is '' (a row from before the column or from
-    before the notifier and the relay named their rows, or a
-    ``send_notification`` post that landed first), replacing its
-    report and source and restarting its ``created_at``, so an `apply` under
-    the notifier's report is acted on. A row with any other source stays as
-    it was, and the answer is ``stored`` either way, as for any write
-    without ``replace``.
+    One exception to first-write-wins: a write under the kanban notifier's
+    ``kanban-triage`` (INCIDENT_NOTIFIER_SOURCE) takes over a row whose
+    source is '' (a row from before the column or from before the notifier
+    and the relay named their rows, or a ``send_notification`` post that
+    landed first), replacing its report and source and restarting its
+    ``created_at``, so an `apply` under the notifier's report is acted on. A
+    row with any other source stays as it was, and the answer is ``stored``
+    either way, as for any write without ``replace``. The other source on
+    INCIDENT_APPLY_SOURCES, the alert runs' ``a2a-alert``, takes over no
+    row: a write under it without ``replace`` is first-write-wins, as a
+    write under any source off the list.
     """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
@@ -11217,9 +11228,10 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
                     (chat_id, thread_id, report, source),
                 )
                 stored = cur.rowcount > 0
-            elif source in INCIDENT_APPLY_SOURCES:
-                # An apply source's write also takes over a row that names no
-                # source; a row any other writer named stays as it was.
+            elif source == INCIDENT_NOTIFIER_SOURCE:
+                # The kanban notifier's write also takes over a row that names
+                # no source; a row any other writer named stays as it was. No
+                # other apply source takes a row over (the else below).
                 conn.execute(
                     "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
                     "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "

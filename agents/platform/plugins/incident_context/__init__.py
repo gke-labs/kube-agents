@@ -68,7 +68,13 @@ POST_TIMEOUT_S = 2
 # step). An `apply` under a report from any other source, or one that offers no
 # options (_offers_options), is not recorded and gets NOTHING_TO_APPLY in place
 # of the report.
-APPLY_SOURCES = frozenset({"kanban-triage"})
+APPLY_SOURCES = frozenset({"kanban-triage", "a2a-alert"})
+# The apply sources whose `apply` acts only through the hermes-bridge's confirm
+# step: the bridge puts the text of the picked option in front of the turn, and
+# the persona shows it and waits for a yes (a2a/hermes-bridge replyUnderReport).
+# This hook has no such step, so an `apply` under one of these sources is not
+# acted on here: it gets NOTHING_TO_APPLY, as under a source off the list.
+CONFIRM_STEP_SOURCES = frozenset({"a2a-alert"})
 NOTHING_TO_APPLY = "[There is nothing to apply in this thread: its report offers no fix to apply. Do not act on any earlier report for this apply; tell the user there is nothing to apply.]"
 # kanban_notifier.actionable_report's patterns, copied for the same reason; one
 # shared test table holds every copy to the same answers.
@@ -91,8 +97,12 @@ def _offers_options(report):
 
 
 def _offers_fix(source, report):
-    """Whether an `apply` acts on *report*, stored under *source* (APPLY_SOURCES)."""
-    return source in APPLY_SOURCES and _offers_options(report)
+    """Whether this hook acts on an `apply` under *report*, stored under *source*.
+
+    The source is on APPLY_SOURCES and not on CONFIRM_STEP_SOURCES, and the
+    report offers options.
+    """
+    return source in APPLY_SOURCES and source not in CONFIRM_STEP_SOURCES and _offers_options(report)
 
 
 def _nothing_to_apply_text(user_text):
