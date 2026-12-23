@@ -289,6 +289,28 @@ type ConsoleRunRecord struct {
 	Result string `json:"result,omitempty"`
 }
 
+// ConsoleRunRecordVersion is the ConsoleRunRecord shape this build writes.
+const ConsoleRunRecordVersion = 1
+
+// ConsoleRunRecord is one unattended run's steps as the gateway keeps them in
+// ScheduledRunStepsBucket or EventRunStepsBucket (#10231), under the run's
+// report key, so the console can show a run after TASKS has aged its events
+// out. Steps are the run op's (ConsoleStep: progress prose, a tool call's
+// tool and title; never thinking), scrubbed and cut alike. A long run keeps
+// its first and last steps; Cut counts the ones dropped between them, and
+// CutAt is the index in Steps where that dropped run would begin (the first
+// part's length), set only when Cut is. Result is the task's result text,
+// scrubbed by the same shape rules and cut with a note.
+type ConsoleRunRecord struct {
+	V      int           `json:"v"`
+	TaskID string        `json:"taskId"`
+	State  string        `json:"state,omitempty"`
+	Steps  []ConsoleStep `json:"steps,omitempty"`
+	Cut    int           `json:"cut,omitempty"`
+	CutAt  int           `json:"cutAt,omitempty"`
+	Result string        `json:"result,omitempty"`
+}
+
 // ConsoleStep kinds.
 const (
 	// ConsoleStepThinking is a kind the run op no longer sends (the model's
