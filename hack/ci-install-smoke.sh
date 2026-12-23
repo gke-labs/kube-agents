@@ -65,6 +65,7 @@ verify_install() {
   if kubectl get "${SHELL_WORKLOAD}" -n "${NAMESPACE}" >/dev/null 2>&1; then probe_endpoints "${SHELL_WORKLOAD}" "${SHELL_CONTAINER}" "${ENDPOINT_CRED_PROXY}" "${ENDPOINT_KUBE_PROXY}"; fi
   local token since deadline card="" rc=0 i ready=0
   token="$(kubectl get secret "${INJECT_SECRET}" -n "${NAMESPACE}" -o jsonpath='{.data.token}' | base64 --decode)"
+  while [[ "${token}" == *$'\r' || "${token}" == *$'\n' ]]; do token="${token%?}"; done
   if [ -z "${token}" ]; then echo "ERROR: ${INJECT_SECRET} token is empty" >&2; return 1; fi
   pf_log="$(mktemp)"; poll_err="$(mktemp)"
   trap 'kill "${PF_PID:-}" 2>/dev/null || true; rm -f "${pf_log:-}" "${poll_err:-}"' EXIT
