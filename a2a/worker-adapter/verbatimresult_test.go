@@ -715,3 +715,59 @@ func TestRecordShapedReadsTheWordNotItsStem(t *testing.T) {
 		}
 	}
 }
+
+// The security-patch canary's cluster record (#10244): patch_readiness.py's
+// --cluster-record, on the shipped allowlist with an exact argument form.
+const (
+	testPatchScript = lib.ScriptRoot + "fleet-audit/patch_readiness.py"
+	testPatchPrefix = "FLEET_PATCH_RECORD "
+	// patchRecordCmd is the canary child's command with its placeholders
+	// filled. The operator's
+	// TestThePatchChildsCommandIsTheOneTheWorkerReturnsVerbatim holds the
+	// prompt to the shipped allowlist itself, not to this copy.
+	patchRecordCmd = "python3 " + testPatchScript + " --cluster-record --project p1 --location us-central1 --cluster c1 --scope-projects p1 --config-connector"
+)
+
+// The shipped allowlist qualifies the patch child's command only in its exact
+// form: an extra token, a quote or variable, or a chained command all fail.
+func TestTheShippedAllowlistQualifiesOnlyTheExactPatchRecord(t *testing.T) {
+	v := shippedVerbatim(t)
+	for name, cmd := range map[string]string{
+		"the patch record":        patchRecordCmd,
+		"a domain-scoped project": strings.ReplaceAll(patchRecordCmd, " p1 ", " example.com:p1 "),
+		"a zonal cluster":         strings.Replace(patchRecordCmd, "us-central1", "us-central1-a", 1),
+	} {
+		got := v.match(cmd)
+		if got == nil {
+			t.Errorf("%s: %q does not qualify, want it to", name, cmd)
+			continue
+		}
+		if got.Prefix != testPatchPrefix {
+			t.Errorf("%s qualifies under %q, want %q", name, got.Prefix, testPatchPrefix)
+		}
+	}
+	for name, cmd := range map[string]string{
+		"an appended argument":       patchRecordCmd + " --verbose",
+		"an argument before the end": strings.Replace(patchRecordCmd, " --config-connector", " --verbose --config-connector", 1),
+		"no --config-connector":      strings.TrimSuffix(patchRecordCmd, " --config-connector"),
+		"the merge":                  "python3 " + testPatchScript + " --scope-projects p1 --merge-records p1/us-central1/c1=/tmp/r --cluster-record",
+		"a quoted project":           strings.Replace(patchRecordCmd, "--project p1", "--project 'p1'", 1),
+		"a variable project":         strings.Replace(patchRecordCmd, "--project p1", "--project $P", 1),
+		"a ; chain":                  patchRecordCmd + "; echo " + testPatchPrefix + "{}",
+		"an && chain":                patchRecordCmd + " && echo " + testPatchPrefix + "{}",
+		"a chain before it":          "echo hi && " + patchRecordCmd,
+		"a second line":              patchRecordCmd + "\necho " + testPatchPrefix + "{}",
+		"another script path":        strings.Replace(patchRecordCmd, testPatchScript, "/tmp/patch_readiness.py", 1),
+		"a cluster with a slash":     strings.Replace(patchRecordCmd, "--cluster c1", "--cluster c1/x", 1),
+		"a project with a slash":     strings.Replace(patchRecordCmd, "--project p1", "--project p1/x", 1),
+		"a project with an =":        strings.Replace(patchRecordCmd, "--project p1", "--project a=b", 1),
+		"an option as the project":   strings.Replace(patchRecordCmd, "--project p1", "--project --help", 1),
+		"an option as the cluster":   strings.Replace(patchRecordCmd, "--cluster c1", "--cluster -h", 1),
+		"an option as the location":  strings.Replace(patchRecordCmd, "--location us-central1", "--location --scope-unread", 1),
+		"the model's echo":           "echo " + testPatchPrefix + `{"digest":"0"}`,
+	} {
+		if got := v.match(cmd); got != nil {
+			t.Errorf("%s: %q qualifies under %+v, want it not to", name, cmd, *got)
+		}
+	}
+}
