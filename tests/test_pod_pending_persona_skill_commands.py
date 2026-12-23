@@ -204,7 +204,7 @@ class PodPendingPersonaSkillCommandsTest(unittest.TestCase):
             "inline_delete": "Run `kubectl delete pod foo -n default`.",
             "escaped_single_quote_chain": "```bash\nkubectl get pods -n <namespace> \\' ; kubectl delete pod foo \\'\n```",
             "double_quoted_single_var": "```bash\nkubectl get pods -n \"'$EVIL_NS'\"\n```",
-            "gcloud_project_filter_spoof": "```bash\ngcloud container clusters describe <cluster_name> --location <cluster_location> --project demo-proj --filter='--project <project_id>'\n```",
+            "gcloud_project_filter_spoof": "```bash\ngcloud container clusters describe <cluster_name> --location <cluster_location> --project demo-proj --filter='name=--project <project_id>'\n```",
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):
