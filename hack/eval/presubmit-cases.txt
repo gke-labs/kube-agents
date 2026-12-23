@@ -340,7 +340,5 @@
 #   superseded here by reliability-pdb-probe; and on 2026-09-15 the nine
 #   cases this file's predecessor held commented out.
 
-# DO NOT MERGE: twin-only for #10261: the three verbatim-route canaries (compliance, drift, retrospective), whose children run under the allowlist with the model-typed record drop in place.
+# DO NOT MERGE: twin-only for #10562: the compliance canary, whose children seal their records and whose parent assembles the document from them.
 ./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml
-./tasks/fleet-drift-canary-votes-over-child-records/task.yaml
-./tasks/upgrade-retrospective-canary-merges-child-reviews/task.yaml
