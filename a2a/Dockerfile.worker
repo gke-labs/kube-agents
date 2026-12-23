@@ -296,9 +296,11 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
 RUN mkdir -p /opt/kube-agents/scripts/helpers
 COPY --chmod=0644 agents/platform/scripts/feedback_prompt.py /opt/kube-agents/scripts/helpers/
 COPY --chmod=0755 agents/platform/scripts/feedback_prompt_row.py /opt/kube-agents/scripts/helpers/
-# memory_dream_row.py (#9951), the memory_dream sweep's port: it imports only the
+# memory_dream_row.py (#9951), the memory_dream sweep's port: it imports the
 # fleet-audit report_status.py, audit_report.py, gitops_workspace.py and
-# repo_ref.py above, from that directory.
+# repo_ref.py above, and dream_diary.py (the sweep's diary text, shared so the
+# two cannot drift), from that directory.
+COPY --chmod=0644 agents/platform/scripts/dream_diary.py /opt/kube-agents/scripts/helpers/
 COPY --chmod=0755 agents/platform/scripts/memory_dream_row.py /opt/kube-agents/scripts/helpers/
 # Each entry's copy names its interpreter by absolute path, isolated, as every
 # helper script entry in this image does (#9877, sa_role_watch.py below says
