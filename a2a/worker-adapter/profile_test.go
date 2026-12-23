@@ -1258,6 +1258,13 @@ echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in *RMWORD*) rm -rf "$RESETDIR" ;; esac
 echo '{"type":"result","text":"done"}'
 `)
+	// workerCtx ends the worker with the subtest, so a worker that never
+	// ended doesn't run on for the rest of the package.
+	workerCtx := func(t *testing.T) context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		return ctx
+	}
 	waitEnd := func(t *testing.T, done <-chan error, want string, logBuf *syncBuffer) {
 		t.Helper()
 		select {
@@ -1274,7 +1281,7 @@ echo '{"type":"result","text":"done"}'
 	t.Run("at startup", func(t *testing.T) {
 		url := startServer(t)
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{filepath.Join(t.TempDir(), "missing")}}, &logBuf, false)
+		_, done := startWorkerWithReset(t, workerCtx(t), url, harness, ProfileWorkerConfig{ResetPaths: []string{filepath.Join(t.TempDir(), "missing")}}, &logBuf, false)
 		waitEnd(t, done, "workspace reset (startup)", &logBuf)
 	})
 	t.Run("past its bound", func(t *testing.T) {
@@ -1287,7 +1294,7 @@ echo '{"type":"result","text":"done"}'
 		t.Cleanup(func() { close(release) })
 		hold := func(string) { <-release }
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}, resetTimeout: time.Nanosecond, resetHook: hold}, &logBuf, false)
+		_, done := startWorkerWithReset(t, workerCtx(t), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}, resetTimeout: time.Nanosecond, resetHook: hold}, &logBuf, false)
 		waitEnd(t, done, "took longer", &logBuf)
 	})
 	t.Run("after a task", func(t *testing.T) {
@@ -1299,7 +1306,7 @@ echo '{"type":"result","text":"done"}'
 		}
 		t.Setenv("RESETDIR", dir)
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}}, &logBuf, true)
+		_, done := startWorkerWithReset(t, workerCtx(t), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}}, &logBuf, true)
 		d.offer("task-rm", profileSubmission(t, "task-rm", "RMWORD", nil), 5)
 		d.nextAccept(5 * time.Second)
 		d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: "task-rm"})
