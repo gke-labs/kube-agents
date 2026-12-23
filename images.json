@@ -15,7 +15,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/credential-proxy",
       "tagPolicy": "release",
       "override": "CREDENTIAL_PROXY_IMAGE",
-      "pulledBy": "The credential-proxy Deployment, and the agent-api-auth sidecar in the agent pod.",
+      "pulledBy": "The credential-proxy Deployment, the agent-api-auth sidecar in the agent pod, and the scope publisher's Job.",
       "description": "Envoy, the credential runtime, and the CLIs it wraps, on the Python base with a pinned package set — the only image holding real credentials."
     },
     {

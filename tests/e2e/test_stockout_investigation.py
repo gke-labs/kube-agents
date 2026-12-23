@@ -11,8 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pytest
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-_PLUGIN_DIR = _REPO_ROOT / "agentplugins" / "gke-stockout-investigator"
-_SCENARIOS_DIR = _PLUGIN_DIR / "scenarios"
+_SCENARIOS_DIR = _REPO_ROOT / "tests" / "e2e" / "stockout_scenarios"
 _CLEAN_KANBAN_SCRIPT = _SCENARIOS_DIR / "lib" / "clean_stale_kanban_tasks.py"
 
 # AgentPlugin object name, Helm release, and Hermes plugin module — one identifier, fixed
@@ -968,7 +967,7 @@ def test_stockout_scenario(
         "TARGET_CLUSTER_NAME": gke_cluster_name,
         "GCP_PROJECT_ID": gcp_project_id,
         "TARGET_CLUSTER_LOCATION": gcp_region,
-        # scenarios/lib/common.sh reads AGENT_NAMESPACE; see the note in the smoke test.
+        # stockout_scenarios/lib/common.sh reads AGENT_NAMESPACE; see the note in the smoke test.
         "AGENT_NAMESPACE": agent_namespace,
     }
 

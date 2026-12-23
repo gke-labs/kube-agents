@@ -499,7 +499,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
 {{- $hc := mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (dict
   "description" "Deterministic helper-script runner for one target cluster: each task runs one script from the profile's allowlist against the cluster it names, with no model turn."
   "persona" (dict "image" (dict "repository" "ghcr.io/gke-labs/kube-agents/persona-helpers-cluster"))
-  "lifecycle" (dict "activeDeadlineSeconds" 600) "concurrency" 4) (deepCopy .Values.profiles.helpersCluster) }}
+  "lifecycle" (dict "activeDeadlineSeconds" 600) "concurrency" 4
+  "resources" (dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "500m" "memory" "1Gi"))) (deepCopy .Values.profiles.helpersCluster) }}
 {{ include "kube-agents.helpersProfileHead" (dict "root" . "name" "helpers-cluster" "p" $hc) }}
   allowedTiers:
     - read

@@ -52,6 +52,11 @@ SOURCES = (
     "agents/platform/skills/gce-compute-fleet-audit/scripts/compute_fleet_audit.py",
     "agents/platform/scripts/logging_reads.py",
     "agents/platform/skills/gcp-networking-fabric-audit/scripts/networking_audit.py",
+    # The weekly brief's queue read (#10246), which the brief's turn on
+    # fleet-audit runs first, and the queue module it imports. It reads through
+    # the broker client above and never imports the weekly review.
+    "agents/platform/scripts/upgrade_readiness_brief_queue.py",
+    "agents/platform/scripts/findings_queue.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
