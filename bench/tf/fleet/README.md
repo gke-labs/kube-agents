@@ -586,6 +586,7 @@ the apply. A listed project needs `gkehub.googleapis.com` enabled and the reconc
 `-var 'rollout_sequence_projects=["<project>"]'`. The hourly pool-state scan reads both back
 (`rollout_sequence` in `scripts/verify_ci_pool_project.py`) and warns on a project with no fleet,
 or with `seeded-train` missing or not these stages. Both resources are create-only:
+
 - `deletion_policy = "PREVENT"`;
 - no `reconcile-allow.json` entry lets a plan delete or replace either one.
 
