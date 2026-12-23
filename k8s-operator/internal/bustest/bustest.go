@@ -79,6 +79,14 @@ const (
 	// tcpNetwork and loopbackHost are the network and address FreePorts probes.
 	tcpNetwork   = "tcp"
 	loopbackHost = "127.0.0.1"
+	// rebindWait is how long listenRetry and probePortFree retry net.Listen on
+	// EADDRINUSE while a forked child finishes closing an inherited O_CLOEXEC
+	// listener descriptor (on Linux, do_close_on_exec defers __fput via
+	// task_work after the exec status pipe wakes the parent).
+	rebindWait = 2 * time.Second
+	// rebindPoll is the sleep between EADDRINUSE retries in listenRetry and
+	// probePortFree.
+	rebindPoll = 5 * time.Millisecond
 )
 
 // stopGrace is how long a child gets to exit on SIGINT (its graceful
@@ -360,11 +368,13 @@ func Restart(t testing.TB, o Options, s Server) Server {
 	s.Shutdown()
 	// Another listener can take the port while the server is down; say so
 	// here, rather than leave a failed bind to read as the server's fault.
-	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
+	// Retry on EADDRINUSE up to rebindWait to tolerate the brief window where a
+	// forked child's deferred __fput is still releasing an inherited copy of
+	// the stopped server's or HoldPort's listener.
+	addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
+	if err := probePortFree(addr, rebindWait); err != nil {
 		t.Fatalf("%s: client port %d was taken while the server was down, so it can't restart there: %v", o.Name, port, err)
 	}
-	closeListeners(l)
 	o.Port = port
 	return Start(t, o)
 }
@@ -688,25 +698,71 @@ func startChild(cmd *exec.Cmd) error {
 	return cmd.Start()
 }
 
-// closeListeners closes every listener in ls and waits for any in-flight child
-// fork/exec that could have inherited their descriptors before Close to finish
-// execve and drop its O_CLOEXEC references.
+// listenRetry binds tcpNetwork on addr, retrying on EADDRINUSE up to wait so a
+// caller rebinding a recently closed port tolerates the brief Linux window in
+// which a forked child's execve has woken the parent but its deferred __fput
+// has not finished releasing an inherited O_CLOEXEC copy of the listener.
+func listenRetry(addr string, wait time.Duration) (net.Listener, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		l, err := net.Listen(tcpNetwork, addr)
+		if err == nil || !errors.Is(err, syscall.EADDRINUSE) || !time.Now().Before(deadline) {
+			return l, err
+		}
+		time.Sleep(rebindPoll)
+	}
+}
+
+// probePortFree verifies addr can be bound and immediately closes the probe
+// listener while holding startProcessMu.RLock so no StartProcess child can
+// inherit the probe descriptor. Retries on EADDRINUSE up to wait so callers
+// wait out any child's deferred __fput on a previously closed listener.
+func probePortFree(addr string, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
+	for {
+		startProcessMu.RLock()
+		l, err := net.Listen(tcpNetwork, addr)
+		if err == nil {
+			_ = l.Close()
+			startProcessMu.RUnlock()
+			return nil
+		}
+		startProcessMu.RUnlock()
+		if !errors.Is(err, syscall.EADDRINUSE) || !time.Now().Before(deadline) {
+			return err
+		}
+		time.Sleep(rebindPoll)
+	}
+}
+
+// closeListeners closes every listener in ls and waits until each port is
+// bindable again (probing under startProcessMu.RLock so the probe itself is not
+// inherited by StartProcess).
 //
-// On Linux, Go's syscall.forkExec holds syscall.ForkLock across
-// clone(CLONE_VFORK) until the child execs; acquiring and releasing ForkLock
-// for reading after Close drains concurrent exec.Cmd.Start calls across the
-// process. Acquiring and releasing startProcessMu for reading also covers
-// StartProcess across the exec_mmap-to-do_close_on_exec window on Linux and on
-// non-vfork Unix platforms where ForkLock is released before the child's exec
-// status pipe closes.
+// On Linux, draining syscall.ForkLock and startProcessMu after l.Close() is not
+// sufficient on its own: do_close_on_exec defers __fput via LIFO task_work, so
+// the child's exec status pipe can close and wake cmd.Start() before the child's
+// __fput finishes releasing an inherited O_CLOEXEC listener socket. Probing
+// each address with probePortFree waits out that window before the caller
+// rebinds the port.
 func closeListeners(ls ...net.Listener) {
+	addrs := make([]string, 0, len(ls))
 	for _, l := range ls {
+		if l == nil {
+			continue
+		}
+		if addr := l.Addr(); addr != nil {
+			addrs = append(addrs, addr.String())
+		}
 		_ = l.Close()
 	}
 	syscall.ForkLock.RLock()
 	syscall.ForkLock.RUnlock()
 	startProcessMu.RLock()
 	startProcessMu.RUnlock()
+	for _, addr := range addrs {
+		_ = probePortFree(addr, rebindWait)
+	}
 }
 
 // HoldPort binds a stopped server's loopback TCP port and holds it until
@@ -714,13 +770,14 @@ func closeListeners(ls ...net.Listener) {
 // failed handshake instead of another parallel test process taking the port.
 //
 // Call release right before starting the replacement server on the port; it
-// closes the listener, drains any concurrent child fork/exec that could have
-// inherited its descriptor before execve closes O_CLOEXEC fds, and waits for
-// the accept goroutine to exit. It is also registered as a t.Cleanup and is
-// safe to call more than once.
+// closes the listener, waits until the port is bindable again (tolerating any
+// concurrent child fork/exec still finishing deferred O_CLOEXEC teardown), and
+// waits for the accept goroutine to exit. It is also registered as a t.Cleanup
+// and is safe to call more than once.
 func HoldPort(t testing.TB, port int) (release func()) {
 	t.Helper()
-	l, err := net.Listen(tcpNetwork, net.JoinHostPort(loopbackHost, strconv.Itoa(port)))
+	addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
+	l, err := listenRetry(addr, rebindWait)
 	if err != nil {
 		t.Fatalf("hold port %d while the server is down: %v", port, err)
 	}
