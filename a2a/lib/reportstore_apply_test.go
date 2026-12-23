@@ -76,10 +76,10 @@ func TestTheFirstApplyListReportInAThreadIsItsApplyReport(t *testing.T) {
 		t.Fatal("an apply source as incident source was not marked")
 	}
 	// A writer's own ApplyReport is never taken.
-	forged := applyRow("forged", "", at)
-	forged.ApplyReport = &ApplyReport{Text: "forged"}
-	forged.ApplyRecord = &ApplyRecord{Option: "A", At: at}
-	if got := replaceRow(nil, forged); got.ApplyReport != nil || got.ApplyRecord != nil {
+	supplied := applyRow("supplied", "", at)
+	supplied.ApplyReport = &ApplyReport{Text: "supplied"}
+	supplied.ApplyRecord = &ApplyRecord{Option: "A", At: at}
+	if got := replaceRow(nil, supplied); got.ApplyReport != nil || got.ApplyRecord != nil {
 		t.Fatalf("a writer's own apply fields were kept: %+v %+v", got.ApplyReport, got.ApplyRecord)
 	}
 }
