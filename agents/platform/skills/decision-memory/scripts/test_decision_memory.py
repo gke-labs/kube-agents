@@ -598,6 +598,119 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(dm.yaml_get(doc, "spec.containers[name=app].x"), 2)
         self.assertIsNone(dm.yaml_get(doc, "spec.containers[name=nope].x"))
 
+    def test_evaluate_guard_valueless_text_and_yaml_ops_match_okf_guard(self):
+        import okf_guard  # noqa: PLC0415
+
+        plain_deploy = DEPLOY.format(mem="256Mi")
+        host_net_deploy = plain_deploy.replace(
+            "    spec:\n      containers:",
+            "    spec:\n      hostNetwork: true\n      containers:",
+        )
+        cases = [
+            (
+                "text-present",
+                {"file": "clusters/*/payments/checkout.yaml", "path": "$text", "op": "present"},
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": "<text>", "ok": True}],
+            ),
+            (
+                "text-absent",
+                {"file": "clusters/*/payments/checkout.yaml", "path": "$text", "op": "absent"},
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": "<text>", "ok": False}],
+            ),
+            (
+                "yaml-absent-holds",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "absent",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": None, "ok": True}],
+            ),
+            (
+                "yaml-absent-violated",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "absent",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": host_net_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": True, "ok": False}],
+            ),
+            (
+                "yaml-present-holds",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "present",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": host_net_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": True, "ok": True}],
+            ),
+            (
+                "yaml-present-violated",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "present",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": None, "ok": False}],
+            ),
+        ]
+        for label, expect, files, want in cases:
+            with self.subTest(case=label):
+                got_dm = dm.evaluate_guard(expect, files)
+                got_okf = okf_guard.evaluate_guard(expect, files)
+                self.assertEqual(got_dm, want)
+                self.assertEqual(got_dm, got_okf)
+
+    def test_guard_passes_on_head_accepts_valueless_ops(self):
+        repo = Repo()
+        self.addCleanup(repo.close)
+        self.assertTrue(
+            dm._guard_passes_on_head(
+                repo.path,
+                {"expect": {"file": "clusters/*/payments/checkout.yaml", "path": "$text", "op": "present"}},
+                [],
+            )
+        )
+        self.assertTrue(
+            dm._guard_passes_on_head(
+                repo.path,
+                {
+                    "expect": {
+                        "file": "clusters/*/payments/checkout.yaml",
+                        "path": "spec.template.spec.hostNetwork",
+                        "op": "absent",
+                    }
+                },
+                [],
+            )
+        )
+        self.assertFalse(
+            dm._guard_passes_on_head(
+                repo.path,
+                {
+                    "expect": {
+                        "file": "clusters/*/payments/checkout.yaml",
+                        "path": "spec.template.spec.hostNetwork",
+                        "op": "present",
+                    }
+                },
+                [],
+            )
+        )
+        self.assertFalse(
+            dm._guard_passes_on_head(
+                repo.path,
+                {"expect": {"file": "clusters/*/payments/checkout.yaml", "path": "spec.replicas", "op": "=="}},
+                [],
+            )
+        )
+
 
 class CheckTests(unittest.TestCase):
     def setUp(self):
@@ -672,6 +785,67 @@ class CheckTests(unittest.TestCase):
         self.r.commit("attempt self-supersede on feature branch")
         rc, out = self.r.run("check", "--base", "main")
         self.assertEqual([f["id"] for f in out["findings"]], ["DEC-2026-001"])
+
+    def test_valueless_text_and_yaml_guards_validate_and_check(self):
+        sh(self.r.path, "checkout", "-q", "main")
+        self.r.write(
+            "knowledge/decisions/DEC-2026-004-checkout-text-present.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-004\n"
+            "title: Keep checkout manifest present\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: checkout manifest text must be present.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: \"$text\"\n"
+            "    op: present\n"
+            "---\n\nKeep the checkout manifest.\n",
+        )
+        self.r.write(
+            "knowledge/decisions/DEC-2026-005-no-host-network.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-005\n"
+            "title: Forbid hostNetwork on checkout\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be absent.\n"
+            "  severity: block\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: absent\n"
+            "---\n\nNever enable hostNetwork on checkout.\n",
+        )
+        self.r.commit("knowledge: add valueless text and yaml guards")
+        rc, val = self.r.run("validate")
+        self.assertEqual(rc, 0, val)
+
+        sh(self.r.path, "checkout", "-q", "-b", "enable-host-net")
+        self.r.write(
+            "clusters/prod-eu/payments/checkout.yaml",
+            DEPLOY.format(mem="256Mi").replace(
+                "    spec:\n      containers:",
+                "    spec:\n      hostNetwork: true\n      containers:",
+            ),
+        )
+        self.r.commit("chore: enable hostNetwork on checkout")
+        rc, out = self.r.run("check", "--base", "main")
+        self.assertEqual(rc, 2)
+        self.assertEqual(out["verdict"], "block")
+        by_id = {f["id"]: f for f in out["findings"]}
+        self.assertEqual(by_id["DEC-2026-004"]["verdict"], "consistent")
+        self.assertEqual(by_id["DEC-2026-005"]["verdict"], "violates")
+        self.assertEqual(by_id["DEC-2026-005"]["severity"], "block")
 
 
 class WhyAndOutcomeTests(unittest.TestCase):
@@ -959,6 +1133,108 @@ class DreamTests(unittest.TestCase):
         self.r.commit("payments: quota moved to fleet/ (#90)")
         rc, out = self.r.run("dream")
         self.assertEqual(out["obsolete"][0]["id"], "DEC-2026-001")
+
+    def test_dream_handles_valueless_guards_and_conflicts(self):
+        self.r.write(
+            "knowledge/decisions/DEC-2026-004-checkout-text-present.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-004\n"
+            "title: Keep checkout manifest present\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: checkout manifest text must be present.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: \"$text\"\n"
+            "    op: present\n"
+            "---\n\nKeep checkout manifest.\n",
+        )
+        self.r.write(
+            "knowledge/decisions/DEC-2026-005-no-host-network.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-005\n"
+            "title: Forbid hostNetwork on checkout\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be absent.\n"
+            "  severity: block\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: absent\n"
+            "---\n\nNever enable hostNetwork.\n",
+        )
+        self.r.commit("knowledge: add valueless active guards")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertIn("DEC-2026-004", out["verified"])
+        self.assertIn("DEC-2026-005", out["verified"])
+        self.assertEqual(out["conflicts"], [])
+        self.assertTrue(out["silent"], out)
+
+        # A second active record with op: absent and an explicit value: true has the same semantics.
+        self.r.write(
+            "knowledge/decisions/DEC-2026-006-no-host-network-explicit-val.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-006\n"
+            "title: Forbid hostNetwork with explicit boolean value\n"
+            "status: active\n"
+            "date: 2026-09-13\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be absent.\n"
+            "  severity: block\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: absent\n"
+            "    value: true\n"
+            "---\n\nNever enable hostNetwork.\n",
+        )
+        self.r.commit("knowledge: add equivalent explicit-value absent guard")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["conflicts"], [])
+
+        # A contradicting valueless guard (op: present vs op: absent) is flagged cleanly without KeyError.
+        self.r.write(
+            "knowledge/decisions/DEC-2026-007-require-host-network.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-007\n"
+            "title: Require hostNetwork on checkout\n"
+            "status: active\n"
+            "date: 2026-09-14\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be present.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: present\n"
+            "---\n\nRequire hostNetwork.\n",
+        )
+        self.r.commit("knowledge: add conflicting valueless present guard")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out["conflicts"]), 1)
+        by_id = {r["id"]: r["expect"] for r in out["conflicts"][0]["records"]}
+        self.assertEqual(by_id["DEC-2026-005"], "absent")
+        self.assertEqual(by_id["DEC-2026-007"], "present")
+        self.assertFalse(out["silent"])
 
 
 class FakeHindsight(BaseHTTPRequestHandler):
