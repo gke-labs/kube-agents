@@ -47,11 +47,17 @@ SOURCES = (
     # session it shares with the waste collector.
     "agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py",
     "agents/platform/skills/fleet-audit/scripts/fleet_waste.py",
+    # The security-patch audit's collector (#10244): collect.py's closure and
+    # the readiness modules below, which it imports at load.
+    "agents/platform/skills/fleet-audit/scripts/patch_readiness.py",
     # The weekly brief's queue read (#10246), which the brief's turn on
     # fleet-audit runs first, and the queue module it imports. It reads through
     # the broker client above and never imports the weekly review.
     "agents/platform/scripts/upgrade_readiness_brief_queue.py",
     "agents/platform/scripts/findings_queue.py",
+    # The onboarding task's per-cluster inventory collector (#5623):
+    # collect.py's closure.
+    "agents/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
@@ -68,6 +74,17 @@ def scripts_dir(tmp: str) -> Path:
     d = Path(tmp) / DEST.strip("/")
     d.mkdir(parents=True)
     return d
+
+
+def readiness_dir(tmp: str) -> Path:
+    """The readiness modules at READINESS_DEST under tmp, where the image puts
+    them and collect.py and patch_readiness.py look for them."""
+    readiness = Path(tmp) / READINESS_DEST.strip("/")
+    readiness.mkdir(parents=True)
+    for name in READINESS_FILES:
+        shutil.copy(READINESS_SRC / name, readiness / name)
+    shutil.copytree(READINESS_SRC / "readiness_rules", readiness / "readiness_rules")
+    return readiness
 
 
 def copy_sources(dockerfile: str) -> list[str]:
@@ -155,6 +172,7 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             d = scripts_dir(tmp)
             for src in SOURCES:
                 shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            readiness_dir(tmp)
             env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
             modules = [Path(s).stem for s in SOURCES]
             subprocess.run(
@@ -202,11 +220,7 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             d = scripts_dir(tmp)
             for src in SOURCES:
                 shutil.copy(REPO_ROOT / src, d / Path(src).name)
-            readiness = Path(tmp) / READINESS_DEST.strip("/")
-            readiness.mkdir(parents=True)
-            for name in READINESS_FILES:
-                shutil.copy(READINESS_SRC / name, readiness / name)
-            shutil.copytree(READINESS_SRC / "readiness_rules", readiness / "readiness_rules")
+            readiness_dir(tmp)
             env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
             subprocess.run(
                 [sys.executable, "-c", "import sys; sys.path[:0] = ['.']; import collect; assert collect._upgrade_readiness() is not None"],
@@ -214,6 +228,33 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             )
             out = subprocess.run([sys.executable, "collect.py", "--help"], cwd=d, env=env, check=True, capture_output=True, text=True)
             self.assertIn("compliance-audit", out.stdout)
+
+    def test_the_patch_collector_s_parent_steps_run_from_the_image_layout(self):
+        """patch_readiness.py from the flat directory, with no gcloud: it
+        answers --help, orders a cluster never served first, and merges a
+        child that returned nothing into that cluster's gate-failed row."""
+        target = "acme/us-central1/c0"
+        with tempfile.TemporaryDirectory() as tmp:
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            readiness_dir(tmp)
+            scratch = Path(tmp) / "scratch"
+            scratch.mkdir()
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1", "FLEET_AUDIT_SCRATCH_DIR": str(scratch)}
+            out = subprocess.run([sys.executable, "patch_readiness.py", "--help"], cwd=d, env=env, check=True, capture_output=True, text=True)
+            self.assertIn("--merge-records", out.stdout)
+            out = subprocess.run(
+                [sys.executable, "patch_readiness.py", "--delegation-order", target],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(out.stdout, target + "\n")
+            out = subprocess.run(
+                [sys.executable, "patch_readiness.py", "--scope-projects", "acme", "--merge-records", f"{target}=/dev/null"],
+                cwd=d, env=env, capture_output=True, text=True,
+            )
+        manifest = json.loads(out.stdout)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(target, "gate-failed")])
 
     def test_the_retrospective_hands_out_slices_from_the_image_layout(self):
         """The parent's first step, from the flat directory with no gcloud:
