@@ -2565,7 +2565,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		}
 	}
 
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
 	}
 }
@@ -2664,7 +2664,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 	// Tasks a stop canceled whose terminal never came are ended first,
 	// whatever holds the conversation now (healStoppedTasks).
 	if g.healStoppedTasks(ctx, rec) {
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
 		}
 	}
@@ -2738,7 +2738,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		g.log.Info("healing an active task whose delegate request the relay never delivered",
 			"conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "state", task.State, "grace", g.relayLagGrace())
 		g.relayUnrelayedDelegation(ctx, rec, active.TaskID, addressee, task, terminalSubject)
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 		return
@@ -2946,7 +2946,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// returns early — a cap refusal, on exactly the Delegate that
 		// follows a wedge — would otherwise announce a release it never
 		// wrote and announce it again on the next turn.
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 	}
@@ -5490,7 +5490,7 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	if rec.AddressedToOwnSession() {
 		rec.addSessionAuthor(author)
 	}
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("steer author record write failed; steer not sent", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key, "err", err)
 		g.post(rec.Key, noticeSteerNotSent)
 		return

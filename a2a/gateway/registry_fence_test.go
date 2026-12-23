@@ -172,7 +172,7 @@ func TestAStaleRevisionIsARevisionConflict(t *testing.T) {
 
 func TestWithRetryStopsOnAFencedWrite(t *testing.T) {
 	calls := 0
-	err := withRetry(kvRetryAttempts, func() error {
+	err := withRetry(context.Background(), kvRetryAttempts, func() error {
 		calls++
 		return ErrFenced
 	})

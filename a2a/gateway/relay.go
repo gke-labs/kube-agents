@@ -627,7 +627,7 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 	defer cancel()
 
 	var rec *SessionRecord
-	err := withRetry(kvRetryAttempts, func() error {
+	err := withRetry(ctx, kvRetryAttempts, func() error {
 		var e error
 		rec, e = g.reg.Get(ctx, sessionKey)
 		return e
@@ -802,7 +802,7 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 		return
 	}
 
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		if errors.Is(err, ErrFenced) {
 			// A newer gateway term owns the record: this gateway has been
 			// deposed. Acked, the events would reach neither gateway's
@@ -2234,18 +2234,52 @@ func (g *Gateway) retireTaskRoute(ctx context.Context, taskID, correlationID str
 	}
 }
 
-// withRetry runs f up to n times with a short linear-backoff pause. A
-// refusal another try can't change (ErrFenced, ErrRecordChanged) returns at
-// once.
-func withRetry(n int, f func() error) error {
+// withRetry runs f up to n times with a linear backoff based on kvRetryPause
+// between failed attempts. A refusal another try can't change (ErrFenced,
+// ErrRecordChanged) returns at once, and a canceled ctx stops retries
+// without waiting out the backoff.
+func withRetry(ctx context.Context, n int, f func() error) error {
+	return withRetryWith(ctx, n, kvRetryPause, retrySleep, f)
+}
+
+func withRetryWith(ctx context.Context, n int, pause time.Duration, sleep func(context.Context, time.Duration) error, f func() error) error {
 	var err error
 	for i := 0; i < n; i++ {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if err = f(); err == nil || errors.Is(err, ErrFenced) || errors.Is(err, ErrRecordChanged) {
 			return err
 		}
-		time.Sleep(time.Duration(i+1) * kvRetryPause)
+		if i+1 >= n {
+			return err
+		}
+		cerr := ctx.Err()
+		if cerr == nil {
+			cerr = sleep(ctx, time.Duration(i+1)*pause)
+		}
+		if cerr != nil {
+			if errors.Is(err, cerr) {
+				return err
+			}
+			return cerr
+		}
 	}
 	return err
+}
+
+func retrySleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // dropStoppedBatch records a batch a stopping gateway won't render: the one
