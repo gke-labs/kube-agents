@@ -15,10 +15,14 @@
 """Fire one run of a built-in AgentSchedule with its run-now annotation, and wait it out.
 
 Runs on the runner, with kubectl pointed at the install's cluster (main.tf
-fetches the credentials). Four commands, each after the global flags
+fetches the credentials). Six commands, each after the global flags
 ``--namespace``, ``--deployment`` and ``--container``:
 
   reset <state>                remove a state file an earlier apply left
+  present <schedule> <state>   exit 0 when the schedule is on the install; when it is
+                               not, record ``absent`` in the state file and exit
+                               ABSENT_EXIT, so the apply fires nothing and the case's
+                               checks fail on it (main.tf's absent_schedule_fails_the_case)
   idle <schedule> <seconds>    refuse a schedule that is not built-in, then wait until
                                it has no run in flight or claimed, so the run-now
                                starts a run rather than adopting one
@@ -78,6 +82,12 @@ TOKEN_PREFIX = "bench-run-now-"
 TOKEN_RANDOM_BYTES = 4
 POLL_S = 15
 KUBECTL_TIMEOUT_S = 60
+# `present`'s exit for a schedule the install does not have: main.tf reads it
+# as "fire nothing", and any other non-zero exit fails the apply.
+ABSENT_EXIT = 3
+# The state file's mark for a schedule the install does not have, which a
+# case's checks read as a fail: the run under test does not exist yet.
+ABSENT_KEY = "absent"
 # An AgentSchedule name, checked before it reaches kubectl's argv.
 SCHEDULE_NAME_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 
@@ -152,6 +162,11 @@ class Kubectl:
 
     def schedule(self, name):
         return json.loads(self.run(["get", RESOURCE, name, "-o", "json"]))
+
+    def schedule_or_none(self, name):
+        """The schedule, or None when the install has no schedule of that name; any other failure stops the step."""
+        out = self.run(["get", RESOURCE, name, "--ignore-not-found", "-o", "json"])
+        return json.loads(out) if out.strip() else None
 
     def annotate(self, name, value, key=RUN_NOW_ANNOTATION):
         """Set the annotation ``key`` to ``value``, or remove it when ``value`` is None."""
@@ -240,6 +255,24 @@ def idle(kubectl, name, seconds):
             raise SystemExit(f"AgentSchedule {name}: {reason} after {seconds}s")
         print(f"AgentSchedule {name}: {reason}; waiting for it to settle")
         _sleep(POLL_S)
+
+
+def present(kubectl, name, state_path):
+    """True when the install has the schedule; else record its absence in the state file and return False.
+
+    For a case written before the row it grades ships: its checks read the
+    mark as a fail, a red with a run to link, where a failed apply would be
+    read as infrastructure. A schedule that is there but not built-in is
+    still refused, as `idle` refuses it.
+    """
+    _require_name(name)
+    schedule = kubectl.schedule_or_none(name)
+    if schedule is None:
+        kubectl.write_state(state_path, {"schedule": name, ABSENT_KEY: True})
+        print(f"AgentSchedule {name} is not on the install; nothing is fired and the case's checks fail on it")
+        return False
+    _require_builtin(schedule, name)
+    return True
 
 
 def new_token():
@@ -459,6 +492,9 @@ def main(argv=None):
     command.add_argument("seconds")
     command = commands.add_parser("reset")
     command.add_argument("state")
+    command = commands.add_parser("present")
+    command.add_argument("schedule")
+    command.add_argument("state")
     command = commands.add_parser("fire")
     command.add_argument("--nonce", required=True)
     command.add_argument("schedule")
@@ -479,6 +515,9 @@ def main(argv=None):
         idle(kubectl, args.schedule, args.seconds)
     elif args.command == "reset":
         reset(kubectl, args.state)
+    elif args.command == "present":
+        if not present(kubectl, args.schedule, args.state):
+            sys.exit(ABSENT_EXIT)
     elif args.command == "fire":
         fire(kubectl, args.schedule, args.state, args.nonce)
     elif args.command == "wait":

@@ -659,8 +659,9 @@ SOURCES: dict[str, Source] = {
     # admits for them: the triage profile takes runs from those two alone.
     "operator_triage_watchers": Source(
         "k8s-operator/internal/controller/platformagent_triage_watchers.go",
-        ("triageEventWatcherSource  = ", "triageDriftDetectorSource = ", "triageEventWatcherKind    = ",
-         "triageDriftDetectorKind   = ", "func triageWatchersGatewayEnv("),
+        # Names only: gofmt realigns the const block whenever a longer name joins it.
+        ("\ttriageEventWatcherSource ", "\ttriageDriftDetectorSource ", "\ttriageEventWatcherKind ",
+         "\ttriageDriftDetectorKind ", "func triageWatchersGatewayEnv("),
     ),
     # The cluster persona, which the cluster and triage profiles both run:
     # its parameters are the ones each profile declares.
