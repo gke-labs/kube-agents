@@ -254,15 +254,17 @@ if ! agent_owns_shared_state "$@"; then
         # non-zero only while the managed scope pins `delete` and a governed header
         # still reads WAL; every other answer, including a script that cannot read the
         # config, is "nothing to wait for". Same budget, same proceed-anyway ending.
+        # The Session KV store is named the way step 1.7 names it.
         if [ -f "$SQLITE_JOURNAL_MIGRATE_SCRIPT" ] && [ -x "$INSTALL_DIR/.venv/bin/python3" ]; then
             _waited=0
             while ! "$INSTALL_DIR/.venv/bin/python3" "$SQLITE_JOURNAL_MIGRATE_SCRIPT" --check \
-                    --agent-home "$TARGET_DIR" --managed-config "$HERMES_MANAGED_DIR/config.yaml" 2>/dev/null; do
+                    --agent-home "$TARGET_DIR" --managed-config "$HERMES_MANAGED_DIR/config.yaml" \
+                    ${SESSION_KV_DB_PATH:+--database "$SESSION_KV_DB_PATH"} 2>/dev/null; do
                 if [ "$_waited" -ge "$_wait_secs" ]; then
-                    echo "[ENTRYPOINT] WARN: a database under $TARGET_DIR still reads WAL after ${_wait_secs}s with journal_mode=delete pinned; starting '$*' anyway (the owner converts it at its next start)." >&2
+                    echo "[ENTRYPOINT] WARN: a governed database still reads WAL after ${_wait_secs}s with journal_mode=delete pinned; starting '$*' anyway (the owner converts it at its next start)." >&2
                     break
                 fi
-                [ "$_waited" -gt 0 ] || echo "[ENTRYPOINT] a database under $TARGET_DIR still reads WAL with journal_mode=delete pinned; waiting up to ${_wait_secs}s for the owner's conversion (step 1.7)." >&2
+                [ "$_waited" -gt 0 ] || echo "[ENTRYPOINT] a governed database still reads WAL with journal_mode=delete pinned; waiting up to ${_wait_secs}s for the owner's conversion (step 1.7)." >&2
                 sleep 1
                 _waited=$((_waited + 1))
             done
@@ -454,8 +456,8 @@ if command -v flock >/dev/null 2>&1; then
     fi
 fi
 
-# 1.7 Convert the SQLite databases on this volume out of WAL, once, when the operator
-# has pinned `database.journal_mode: delete` in the managed scope.
+# 1.7 Convert the SQLite databases on this volume, and the Session KV store, out of WAL,
+# once, when the operator has pinned `database.journal_mode: delete` in the managed scope.
 #
 # The operator pins it whenever the agent pod has a runtime class (renderConfigYAML in
 # platformagent_manifests.go): under gVisor the volume is a 9p gofer mount that accepts
@@ -470,6 +472,11 @@ fi
 # board, the session store). The non-owner's wait below the shared-state gate is the
 # other half: a sidecar holds off opening a database until this has run.
 #
+# The Session KV store lives on the system-metadata volume, not this one, so it is named
+# with --database. Its server (step 5) and the gateway's session_store plugin read the
+# same pin and leave the store out of WAL once it is set; before the pin they put it in
+# WAL themselves, so a store from then needs this conversion like Hermes' databases do.
+#
 # The script checkpoints each database with TRUNCATE first and switches only when
 # SQLite reports the switch took. A database another process holds open is left as it
 # is and logged, and the next start retries; nothing here can make a file worse than
@@ -479,6 +486,7 @@ fi
 if [ -n "${HERMES_MANAGED_DIR:-}" ] && [ -f "$SQLITE_JOURNAL_MIGRATE_SCRIPT" ] && [ -x "$INSTALL_DIR/.venv/bin/python3" ]; then
     "$INSTALL_DIR/.venv/bin/python3" "$SQLITE_JOURNAL_MIGRATE_SCRIPT" \
         --agent-home "$TARGET_DIR" --managed-config "$HERMES_MANAGED_DIR/config.yaml" \
+        ${SESSION_KV_DB_PATH:+--database "$SESSION_KV_DB_PATH"} \
         || echo "WARN: the WAL-to-DELETE conversion did not finish (exit $?); a database still in WAL is converted at the next start" >&2
 fi
 

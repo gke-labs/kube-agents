@@ -19,22 +19,24 @@ database: the checkpoint reports busy, or the switch raises `database is locked`
 file is left exactly as it was for the next start to retry.
 
 The governed set is every database the pinned base opens through
-apply_wal_with_fallback, which is the only reader of the pin. Eight of them are resolved
+apply_wal_with_fallback, which is the only Hermes reader of the pin. Eight of them are resolved
 from get_hermes_home() and so exist at the agent home and again under each
 `profiles/<name>/`: `state.db`, `cron/executions.db`, `cron/notepad.db`, `projects.db`,
 `verification_evidence.db`, `response_store.db`, `memory_store.db` and
 `gateway/discord_message_recovery.db`. The ninth, `kanban.db`, is shared across profiles
 (kanban_db.kanban_home anchors at the root) and lives at the agent home and under each
-`kanban/boards/<slug>/`. Databases whose opener sets its own journal mode, such as the
-session KV store this repository runs beside Hermes, are not this script's: the pin never
-reaches them, so a conversion here would be undone at their next open.
+`kanban/boards/<slug>/`. A database outside the agent home is governed when the caller
+names it with `--database`: the entrypoint names the Session KV store
+(`$SESSION_KV_DB_PATH`, on the system-metadata volume), whose server and gateway plugin
+read the same pin and keep it out of WAL. A database whose opener sets WAL whatever the
+pin says is not this script's, because a conversion here would be undone at its next open.
 
 `--check` is the non-owner's side of the same step: exit 1 while the managed config says
 `delete` and any governed header still reads WAL, exit 0 otherwise, so a sidecar can wait
 for the conversion instead of opening a database in the middle of it.
 
 Usage:
-    sqlite_journal_migrate.py --agent-home DIR --managed-config FILE [--check]
+    sqlite_journal_migrate.py --agent-home DIR --managed-config FILE [--database FILE ...] [--check]
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ import argparse
 import pathlib
 import sqlite3
 import sys
+from typing import Sequence
 
 # The journal mode this script converts TO, and the only value of
 # `database.journal_mode` that makes it act. Matches hermes_state.resolve_journal_mode.
@@ -133,15 +136,16 @@ def configured_journal_mode(managed_config: pathlib.Path) -> str | None:
     return mode.strip().lower()
 
 
-def governed_databases(agent_home: pathlib.Path) -> list[pathlib.Path]:
-    """Every governed database that exists under `agent_home`, in a stable order."""
+def governed_databases(agent_home: pathlib.Path, named: Sequence[pathlib.Path] = ()) -> list[pathlib.Path]:
+    """Every governed database that exists under `agent_home`, then each `named` one, in a stable order."""
     homes = [agent_home] + sorted(
         path for path in (agent_home / PROFILES_DIR).glob("*") if path.is_dir()
     )
     candidates = [home / relative for home in homes for relative in HOME_DATABASES]
     candidates.append(agent_home / KANBAN_DB_NAME)
     candidates.extend(sorted((agent_home / BOARDS_DIR).glob(f"*/{KANBAN_DB_NAME}")))
-    return [path for path in candidates if path.is_file()]
+    candidates.extend(named)
+    return [path for path in dict.fromkeys(candidates) if path.is_file()]
 
 
 def header_journal_mode(path: pathlib.Path) -> str | None:
@@ -203,19 +207,20 @@ def convert(path: pathlib.Path) -> tuple[bool, str]:
     return True, f"converted to {JOURNAL_MODE_DELETE} ({frames} WAL frames checkpointed)"
 
 
-def wal_databases(agent_home: pathlib.Path) -> list[pathlib.Path]:
-    return [path for path in governed_databases(agent_home) if header_journal_mode(path) == HEADER_MODE_WAL]
+def wal_databases(agent_home: pathlib.Path, named: Sequence[pathlib.Path] = ()) -> list[pathlib.Path]:
+    return [path for path in governed_databases(agent_home, named) if header_journal_mode(path) == HEADER_MODE_WAL]
 
 
-def migrate(agent_home: pathlib.Path, managed_config: pathlib.Path) -> int:
+def migrate(agent_home: pathlib.Path, managed_config: pathlib.Path, named: Sequence[pathlib.Path] = ()) -> int:
     """Convert every governed WAL database when the managed config pins DELETE."""
     configured = configured_journal_mode(managed_config)
     if configured != JOURNAL_MODE_DELETE:
         log(f"managed config pins journal_mode={configured or 'nothing'}; leaving every database as it is")
         return EXIT_OK
-    pending = wal_databases(agent_home)
+    pending = wal_databases(agent_home, named)
     if not pending:
-        log(f"managed config pins journal_mode={JOURNAL_MODE_DELETE}; no governed database under {agent_home} reads WAL")
+        searched = ", ".join(str(path) for path in (agent_home, *named))
+        log(f"managed config pins journal_mode={JOURNAL_MODE_DELETE}; no governed database reads WAL (searched {searched})")
         return EXIT_OK
     for path in pending:
         converted, detail = convert(path)
@@ -223,11 +228,11 @@ def migrate(agent_home: pathlib.Path, managed_config: pathlib.Path) -> int:
     return EXIT_OK
 
 
-def check(agent_home: pathlib.Path, managed_config: pathlib.Path) -> int:
+def check(agent_home: pathlib.Path, managed_config: pathlib.Path, named: Sequence[pathlib.Path] = ()) -> int:
     """Exit 1 while a conversion is still owed, 0 otherwise."""
     if configured_journal_mode(managed_config) != JOURNAL_MODE_DELETE:
         return EXIT_OK
-    pending = wal_databases(agent_home)
+    pending = wal_databases(agent_home, named)
     if not pending:
         return EXIT_OK
     for path in pending:
@@ -239,11 +244,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--agent-home", required=True, type=pathlib.Path, help="the volume Hermes runs from ($HERMES_HOME)")
     parser.add_argument("--managed-config", required=True, type=pathlib.Path, help="the managed scope's config.yaml")
+    parser.add_argument(
+        "--database",
+        action="append",
+        default=[],
+        type=pathlib.Path,
+        help="a database outside the agent home whose opener reads the pin; repeatable, skipped when absent",
+    )
     parser.add_argument("--check", action="store_true", help="report whether a conversion is still owed instead of running one")
     args = parser.parse_args(argv)
     if args.check:
-        return check(args.agent_home, args.managed_config)
-    return migrate(args.agent_home, args.managed_config)
+        return check(args.agent_home, args.managed_config, args.database)
+    return migrate(args.agent_home, args.managed_config, args.database)
 
 
 if __name__ == "__main__":
