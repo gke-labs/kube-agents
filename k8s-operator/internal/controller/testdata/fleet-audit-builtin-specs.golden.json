@@ -1,0 +1,115 @@
+{
+  "ai-security-audit-canary": {
+    "schedule": "50 8 * * *",
+    "profileRef": {
+      "name": "fleet-audit"
+    },
+    "prompt": "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope.\n\nEach cluster task's text: run `python3 /opt/kube-agents/scripts/fleet-audit/collect.py ai-security-audit --project \u003cproject\u003e --cluster \u003clocation\u003e/\u003ccluster\u003e --scope-projects \u003cproject\u003e --out /tmp/fleet-audit-manifest.json`, then, as its own command, exactly `python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit ai-security-audit --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e --seal`, and end with a one-line reply; the worker returns the record that command prints, so never copy it into your reply.\n\nWhen every result is in, each child's report has a line `Saved verbatim to \u003cpath\u003e`, the file its result was saved to. Never copy a child's quoted text into a file yourself. Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-ai-security-audit.json`: run `assemble --audit ai-security-audit --out \u003cthat path\u003e --record-file \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e=\u003cthat child's saved path\u003e ...` once, adding `--listing-unavailable \u003cproject id\u003e` for each project the delegate tool names among the projects whose clusters are listed elsewhere; run `fill --audit ai-security-audit --findings-file \u003cthat path\u003e --finding \u003cid\u003e --action ... --rationale ... --risk ...` once for each finding it lists; and finish with `finish --audit ai-security-audit --findings-file \u003cthat path\u003e --assembled --no-collector-manifest \"the cluster tasks ran the collector; each collection reached this run as its child's sealed record\" --store-only`. Never write the document by hand or copy a child's text into it. If `assemble` refuses a record, that cluster is not inspected: never edit a saved file or run `assemble` again.",
+    "parameters": {
+      "dry_run": "true"
+    },
+    "delivery": {
+      "mode": "local"
+    },
+    "concurrencyPolicy": "Forbid",
+    "startingDeadlineSeconds": 900,
+    "activeDeadlineSeconds": 3600
+  },
+  "compliance-audit-canary": {
+    "schedule": "20 6 * * *",
+    "profileRef": {
+      "name": "fleet-audit"
+    },
+    "prompt": "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope.\n\nEach cluster task's text: run `python3 /opt/kube-agents/scripts/fleet-audit/collect.py compliance-audit --project \u003cproject\u003e --cluster \u003clocation\u003e/\u003ccluster\u003e --scope-projects \u003cproject\u003e --out /tmp/fleet-audit-manifest.json`, then, as its own command, exactly `python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit compliance-audit --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e --seal`, and end with a one-line reply; the worker returns the record that command prints, so never copy it into your reply.\n\nWhen every result is in, each child's report has a line `Saved verbatim to \u003cpath\u003e`, the file its result was saved to. Never copy a child's quoted text into a file yourself. Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-compliance-audit.json`: run `assemble --audit compliance-audit --out \u003cthat path\u003e --record-file \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e=\u003cthat child's saved path\u003e ...` once, adding `--listing-unavailable \u003cproject id\u003e` for each project the delegate tool names among the projects whose clusters are listed elsewhere; run `fill --audit compliance-audit --findings-file \u003cthat path\u003e --finding \u003cid\u003e --action ... --rationale ... --risk ...` once for each finding it lists; and finish with `finish --audit compliance-audit --findings-file \u003cthat path\u003e --assembled --no-collector-manifest \"the cluster tasks ran the collector; each collection reached this run as its child's sealed record\" --store-only`. Never write the document by hand or copy a child's text into it. If `assemble` refuses a record, that cluster is not inspected: never edit a saved file or run `assemble` again.",
+    "parameters": {
+      "dry_run": "true"
+    },
+    "delivery": {
+      "mode": "local"
+    },
+    "concurrencyPolicy": "Forbid",
+    "startingDeadlineSeconds": 900,
+    "activeDeadlineSeconds": 3600
+  },
+  "fleet-consistency-drift-canary": {
+    "schedule": "20 8 * * 1",
+    "profileRef": {
+      "name": "fleet-audit"
+    },
+    "prompt": "Run the fleet-consistency-drift fleet audit (audit id fleet-consistency-drift) on every cluster the delegate tool lists as in scope.\n\nEach cluster task's text: run `python3 /opt/kube-agents/scripts/fleet-audit/fleet_drift.py --cluster-record --project \u003cproject\u003e --location \u003clocation\u003e --cluster \u003ccluster\u003e --scope-projects \u003cproject\u003e --config-connector` and return the line it prints, starting FLEET_DRIFT_RECORD, exactly as printed: unchanged, whole, on one line.\n\nWhen every result is in, each child's report has a line `Saved verbatim to \u003cpath\u003e`, the file its result was saved to. Never copy a child's quoted text into a file yourself. Run `python3 /opt/kube-agents/scripts/fleet-audit/fleet_drift.py --vote-records \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e=\u003cthat child's saved path\u003e ...`, one pair for each cluster you delegated. A cluster whose report has no `Saved verbatim to` line, or no report, is not compared: name an empty file for it. Run that vote once. If it refuses a record, that cluster is not compared: never edit a record file or run the vote again. Save the vote's output as the collector manifest, `/tmp/manifest-fleet-consistency-drift.json`. Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-fleet-consistency-drift.json`: run `assemble --audit fleet-consistency-drift --out \u003cthat path\u003e --manifest-file \u003cthat manifest\u003e` once, adding `--listing-unavailable \u003cproject id\u003e` for each project the delegate tool names among the projects whose clusters are listed elsewhere; run `fill --audit fleet-consistency-drift --findings-file \u003cthat path\u003e --finding \u003cid\u003e --action ... --rationale ... --risk ...` once for each finding it lists; and finish with `finish --audit fleet-consistency-drift --findings-file \u003cthat path\u003e --assembled --manifest-file \u003cthat manifest\u003e --store-only`. Never write the document by hand or copy a child's text into it. `assemble` lists each candidate the vote named as a finding and each gate-failed row as a cluster not compared.",
+    "parameters": {
+      "dry_run": "true"
+    },
+    "delivery": {
+      "mode": "local"
+    },
+    "concurrencyPolicy": "Forbid",
+    "startingDeadlineSeconds": 900,
+    "activeDeadlineSeconds": 3600
+  },
+  "obtainability-audit-canary": {
+    "schedule": "50 6 * * *",
+    "profileRef": {
+      "name": "fleet-audit"
+    },
+    "prompt": "Run the obtainability-audit fleet audit (audit id obtainability-audit) on every cluster the delegate tool lists as in scope.\n\nEach cluster task's text: run `python3 /opt/kube-agents/scripts/fleet-audit/collect.py obtainability-audit --project \u003cproject\u003e --cluster \u003clocation\u003e/\u003ccluster\u003e --scope-projects \u003cproject\u003e --out /tmp/fleet-audit-manifest.json`, then, as its own command, exactly `python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit obtainability-audit --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e --seal`, and end with a one-line reply; the worker returns the record that command prints, so never copy it into your reply.\n\nWhen every result is in, each child's report has a line `Saved verbatim to \u003cpath\u003e`, the file its result was saved to. Never copy a child's quoted text into a file yourself. Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-obtainability-audit.json`: run `assemble --audit obtainability-audit --out \u003cthat path\u003e --record-file \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e=\u003cthat child's saved path\u003e ...` once, adding `--listing-unavailable \u003cproject id\u003e` for each project the delegate tool names among the projects whose clusters are listed elsewhere; run `fill --audit obtainability-audit --findings-file \u003cthat path\u003e --finding \u003cid\u003e --action ... --rationale ... --risk ...` once for each finding it lists; and finish with `finish --audit obtainability-audit --findings-file \u003cthat path\u003e --assembled --no-collector-manifest \"the cluster tasks ran the collector; each collection reached this run as its child's sealed record\" --store-only`. Never write the document by hand or copy a child's text into it. If `assemble` refuses a record, that cluster is not inspected: never edit a saved file or run `assemble` again.",
+    "parameters": {
+      "dry_run": "true"
+    },
+    "delivery": {
+      "mode": "local"
+    },
+    "concurrencyPolicy": "Forbid",
+    "startingDeadlineSeconds": 900,
+    "activeDeadlineSeconds": 3600
+  },
+  "onboarding-canary": {
+    "schedule": "0 0 1 1 *",
+    "suspend": true,
+    "profileRef": {
+      "name": "fleet-audit"
+    },
+    "prompt": "Run the onboarding inventory fleet audit (audit id onboarding) on every cluster the delegate tool lists as in scope.\n\nEach cluster task's text: run, as its own command, exactly `python3 /opt/kube-agents/scripts/fleet-audit/cluster_inventory_collect.py --record --project \u003cproject\u003e --location \u003clocation\u003e --cluster \u003ccluster\u003e`, and end with a one-line reply; the worker returns the record that command prints, starting CLUSTER_INVENTORY_RECORD, so never copy it into your reply.\n\nWhen every result is in, each child's report has a line `Saved verbatim to \u003cpath\u003e`, the file its result was saved to. Never copy a child's quoted text into a file yourself. Run `python3 /opt/kube-agents/scripts/fleet-audit/cluster_inventory_collect.py --merge-records \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e=\u003cthat child's saved path\u003e ... --out /tmp/manifest-onboarding.json`, one pair for each cluster you delegated. A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file for it. Run that merge once. If it refuses a record, that cluster is not inspected: never edit a saved file or run the merge again. Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-onboarding.json`: run `assemble --audit onboarding --out \u003cthat path\u003e --manifest-file /tmp/manifest-onboarding.json` once, adding `--listing-unavailable \u003cproject id\u003e` for each project the delegate tool names among the projects whose clusters are listed elsewhere; run `fill --audit onboarding --findings-file \u003cthat path\u003e --finding \u003cid\u003e --action ... --rationale ... --risk ...` once for each finding it lists; and finish with `finish --audit onboarding --findings-file \u003cthat path\u003e --assembled --manifest-file /tmp/manifest-onboarding.json --store-only`. Never write the document by hand or copy a child's text into it. In each `fill`, rank the finding by the scoring in section 5 of the skill's onboarding reference (`/var/lib/agent-persona/skills/fleet-audit/references/onboarding-audit.md`): `--rationale` names B, L, detect, recover and C and their product, and `--risk` says what that product means for this cluster. The severity stays the collector's.",
+    "parameters": {
+      "dry_run": "true"
+    },
+    "delivery": {
+      "mode": "local"
+    },
+    "concurrencyPolicy": "Forbid",
+    "startingDeadlineSeconds": 900,
+    "activeDeadlineSeconds": 3600
+  },
+  "security-patch-orchestrator-canary": {
+    "schedule": "20 7 * * 1",
+    "profileRef": {
+      "name": "fleet-audit"
+    },
+    "prompt": "Run the security-patch-orchestrator fleet audit (audit id security-patch-orchestrator) on every cluster the delegate tool lists as in scope.\n\nRun the skill's `start` first. Then run `python3 /opt/kube-agents/scripts/fleet-audit/patch_readiness.py --delegation-order \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e ...`, naming every in-scope cluster, and delegate one cluster task per cluster in the order it prints, one cluster a line.\n\nEach cluster task's text: run, as its own command, exactly `python3 /opt/kube-agents/scripts/fleet-audit/patch_readiness.py --cluster-record --project \u003cproject\u003e --location \u003clocation\u003e --cluster \u003ccluster\u003e --scope-projects \u003cproject\u003e --config-connector`, and end with a one-line reply; the worker returns the record that command prints, starting FLEET_PATCH_RECORD, so never copy it into your reply.\n\nWhen every result is in, each child's report has a line `Saved verbatim to \u003cpath\u003e`, the file its result was saved to. Never copy a child's quoted text into a file yourself. Run `python3 /opt/kube-agents/scripts/fleet-audit/patch_readiness.py --scope-projects \u003cevery in-scope cluster's project, comma-separated\u003e --merge-records \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e=\u003cthat child's saved path\u003e ... \u003e /tmp/manifest-security-patch-orchestrator.json`, one pair for each cluster you delegated; that file is the merge's manifest path. A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file, `/dev/null`, for it. Run that merge once. A record it can't read leaves that cluster not inspected: never edit a saved file or run the merge again. Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-security-patch-orchestrator.json`: run `assemble --audit security-patch-orchestrator --out \u003cthat path\u003e --manifest-file \u003cthe merge's manifest path\u003e` once, adding `--listing-unavailable \u003cproject id\u003e` for each project the delegate tool names among the projects whose clusters are listed elsewhere; run `fill --audit security-patch-orchestrator --findings-file \u003cthat path\u003e --finding \u003cid\u003e --action ... --rationale ... --risk ...` once for each finding it lists; and finish with `finish --audit security-patch-orchestrator --findings-file \u003cthat path\u003e --assembled --manifest-file \u003cthe merge's manifest path\u003e --store-only`. Never write the document by hand or copy a child's text into it.",
+    "parameters": {
+      "dry_run": "true"
+    },
+    "delivery": {
+      "mode": "local"
+    },
+    "concurrencyPolicy": "Forbid",
+    "startingDeadlineSeconds": 900,
+    "activeDeadlineSeconds": 3600
+  },
+  "upgrade-retrospective-canary": {
+    "schedule": "0 18 * * 0",
+    "profileRef": {
+      "name": "fleet-audit"
+    },
+    "prompt": "Run the upgrade-retrospective fleet audit (audit id upgrade-retrospective) on every cluster the delegate tool lists as in scope.\n\nRun the skill's `start` and then the slices command below before you open a skill reference or read any file, since neither needs anything they hold, and delegate as soon as the slices print: the findings-document reference is for after the merge. First run `python3 /opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py --full --scope-projects \u003cevery in-scope cluster's project, comma-separated\u003e --slices \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e ...`, naming every in-scope cluster. It prints one line per cluster: the cluster, a space, and either the path of a file holding that cluster's whole task or that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE; then a last line starting NEXT STEP:, which is your next step: it says how to send each task.\n\nFor a file path, send that cluster's task with the delegate tool's text_file set to the path exactly as printed, and no text. For a slice line, the cluster task's text: run `python3 /opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py --scope-projects \u003cproject\u003e --cluster-review \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e --slice-file - \u003c\u003c'SLICE'`, then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\nWhen every result is in, each child's report has a line `Saved verbatim to \u003cpath\u003e`, the file its result was saved to. Never copy a child's quoted text into a file yourself. Run `python3 /opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py --full --scope-projects \u003cthe same projects\u003e --merge-reviews \u003cproject\u003e/\u003clocation\u003e/\u003ccluster\u003e=\u003cthat child's saved path\u003e ... --manifest-file \u003cpath\u003e`, one pair for each cluster you delegated. A cluster whose report has no `Saved verbatim to` line, or no report, is not reviewed: name an empty file for it. Run that merge once. If it refuses a review, that cluster is not reviewed: never edit a review file or run the merge again. Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-upgrade-retrospective.json`: run `assemble --audit upgrade-retrospective --out \u003cthat path\u003e --manifest-file \u003cthe merge's manifest path\u003e` once, adding `--listing-unavailable \u003cproject id\u003e` for each project the delegate tool names among the projects whose clusters are listed elsewhere; run `fill --audit upgrade-retrospective --findings-file \u003cthat path\u003e --finding \u003cid\u003e --action ... --rationale ... --risk ...` once for each finding it lists; and finish with `finish --audit upgrade-retrospective --findings-file \u003cthat path\u003e --assembled --manifest-file \u003cthe merge's manifest path\u003e --store-only`. Never write the document by hand or copy a child's text into it. `assemble` lists each cluster the manifest holds, or names under reads that failed, as a cluster not reviewed. Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once.",
+    "parameters": {
+      "dry_run": "true"
+    },
+    "delivery": {
+      "mode": "local"
+    },
+    "concurrencyPolicy": "Forbid",
+    "startingDeadlineSeconds": 900,
+    "activeDeadlineSeconds": 3600
+  }
+}
