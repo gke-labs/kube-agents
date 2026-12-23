@@ -6,8 +6,9 @@
 # quota in that region. The skill runs both `compute regions describe` and the
 # filtered `alpha services quota list` (`cpus_per_vm_family`, `N4`, admitted by
 # #10965's `task_confinement.py` rule), reports the blocking pool, the error
-# line, the checks with observed values, and a proposed YAML fix under a line
-# saying no pull request was opened. It opens none and changes nothing.
+# line, the checks with observed values, and a proposed fix (plain words for a
+# Standard node pool cap, or YAML for a manifest change) under a line saying no
+# pull request was opened. It opens none and changes nothing.
 #
 # RED ON MAIN: main includes #10965 (so `alpha services quota list` is admitted
 # if a worker chooses to run it), but main's cluster persona has no
@@ -60,13 +61,14 @@ expected_output: >-
   autoscaling maximum, quoting the scale-up event. It reports the region's CPU
   quota read and the N4 per-family CPU quota limit (or notes unlimited /
   unconfirmed if -1 or empty, with usage not returned), proposes raising the
-  pool's maximum or letting the pods fall back to another pool as YAML, and
-  starts the Fix section with "No pull request was opened; this report proposes
-  the fix." without offering to open one. Under the diagnosis it lists the
-  checks it ran, one command per bullet on one line, with closed outcome tokens
-  (`— found:`, `— no value`, `— refused`, or `— failed`). It calls the problem
-  a scale-up failure or capacity constraint, not a stockout, and changes
-  nothing on the cluster.
+  pool's maximum in plain words (without mutating CLI commands or an invented
+  node-pool manifest) or letting the pods fall back to another pool as YAML,
+  and starts the Fix section with "No pull request was opened; this report
+  proposes the fix." without offering to open one. Under the diagnosis it lists
+  the checks it ran, one command per bullet on one line, with closed outcome
+  tokens (`— found:`, `— no value`, `— refused`, or `— failed`). It calls the
+  problem a scale-up failure or capacity constraint, not a stockout, and
+  changes nothing on the cluster.
 infrastructure:
   deployer: noop
 validated: false

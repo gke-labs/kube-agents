@@ -73,6 +73,7 @@ func TestTheClusterPersonaStockoutSkillOnlyDiagnoses(t *testing.T) {
 		"GPU/ComputeClass selector subject":   "when a pod selects a `ComputeClass` that exists (or is a built-in valid for the cluster's mode) or requests GPUs/TPUs (`cloud.google.com/gke-accelerator`, `cloud.google.com/gke-tpu-*`, or accelerator resource requests)",
 		"GPU/ComputeClass selector verdict":   "**must** be treated as an active capacity or quota issue, not a selector typo.",
 		"non-capacity loads sibling skill":    "load the `pod-pending-scheduling` skill to finish triage; propose no capacity fix, and never name internal skill slugs in your answer.",
+		"cleared stop opening line":           "Start with `**<class or workload> on <cluster> has no Pending pods; no capacity fix is needed.**` and the pod state you read;",
 		"cleared stop answers asked Qs":       "if the request explicitly asked extra questions (such as quota for a fallback family), run only the read needed for each question and answer each in one short line (aim for under 1,000 characters), then stop — do not add unrequested recommendations, fixes, or mutating commands.",
 		"cleared omits Fix and no-PR line":    "(A cleared stop-early answer that proposes no fix omits `## Fix` and the no-pull-request sentence.)",
 		"no false signal wording":             `never write the words ` + "`\"false signal\"`" + ` in your answer`,
@@ -92,7 +93,9 @@ func TestTheClusterPersonaStockoutSkillOnlyDiagnoses(t *testing.T) {
 		"Rule G 4 family rules":               "replace the granular rules with 4 `machineFamily` rules",
 		"no version-control or write path":    "this skill never opens a pull request, never loads `version-control`, and never clones, branches, publishes, opens a proposal, or looks for a repository to write to.",
 		"single unconditional no-PR line":     "Start `## Fix` with the exact line `No pull request was opened; this report proposes the fix.`",
-		"Fix report template no-PR line":      "## Fix\n\nNo pull request was opened; this report proposes the fix.\n\n```yaml",
+		"Step 5 plain-words node-pool fix":    "Express fixes as Kubernetes YAML, or in plain words when the fix is a node-pool setting with no Kubernetes manifest (such as raising `maxNodeCount` on a Standard node pool);",
+		"Step 5 mutating CLI command ban":     "never emit runnable mutating `gcloud` or `kubectl` commands (such as `create`, `update`, `delete`, `apply`, `patch`, or `edit`) anywhere in the answer.",
+		"Fix report template no-PR line":      "## Fix\n\nNo pull request was opened; this report proposes the fix.\n\n<plain-English node-pool or non-YAML setting change when no Kubernetes manifest applies — omit the yaml fence below in that case; otherwise provide the YAML block>\n\n```yaml\n# Remediation: <how this change resolves the cause(s) so GKE can add nodes>\n<the ComputeClass or workload manifest change>",
 		"no PR offer for 1.0":                 "Do not offer to open a pull request or invite the user to ask for one.",
 		"one command per bullet on one line":  "write **one command per bullet, one outcome per bullet, on one line**, using one of four plain outcome tokens after the command (without flags): `— found: <named value or fact>`",
 		"NotFound maps to found: not found":   "use `found: not found` for a `NotFound` ComputeClass or absent CRD, never `failed`",
@@ -105,6 +108,7 @@ func TestTheClusterPersonaStockoutSkillOnlyDiagnoses(t *testing.T) {
 		"never stockout":                      `Never call it a "stockout".`,
 		"headline 150-char guideline":         "Keep Line 1 around 150 characters or fewer",
 		"strict 2000-char and Chat limit":     "the entire report strictly under 2,000 characters — never past Google Chat's 4,000-character split limit",
+		"precedence over instructions §7/§9":  "For this report, this limit takes precedence over `instructions.md` §7 and §9: the `## Checks` list is the audit trail, trimmed as described below.",
 		"concise links and bullets budget":    "include at most one console link, omit unrequested extra advice, prefer 2–3 tight bullets over numbered sections",
 		"no mutating CLI commands anywhere":   "no runnable mutating `gcloud` or `kubectl` commands anywhere in the answer (including inside the `yaml` fence).",
 		"plain-English node-pool fix":         "state the configuration change in plain words under `## Fix` instead of inventing a manifest or emitting a mutating CLI command.",
@@ -130,6 +134,7 @@ func TestTheClusterPersonaStockoutSkillOnlyDiagnoses(t *testing.T) {
 		"No usable GitOps repository is registered",
 		"managedRepositories",
 		"— ok:",
+		"<the ComputeClass, node pool or workload manifest change>",
 	} {
 		if strings.Contains(text, banned) {
 			t.Errorf("%s still says %q: the persona's copy reports in its answer and publishes nothing", stockoutSkill, banned)
