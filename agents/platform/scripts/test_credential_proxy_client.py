@@ -2224,13 +2224,17 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         # The broker decides the pair and the row, which the client can't see,
         # so a report credential goes on each of the two paths.
         trigger = {"name": "schedule/s", "origin": "builtin", "stream": "s"}
-        token = self.jwt_shaped({"type": "task", "tier": "unattended", "trigger": trigger})
-        self.token_path.write_text(token, encoding="utf-8")
-        sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
         writes = ("/v1/findings/expire-snoozes", "/v1/findings/f1/surfaced", "/v1/findings/a.b_c-d0/surfaced")
-        for path in writes:
-            with self.subTest(path=path):
-                self.assertEqual(sent, self.headers_for(path))
+        # The client reads no tier: a tier's mode is the broker's to check
+        # (_is_report_credential), so a trigger at any tier is sent and the
+        # broker refuses one at a tier not in unattended mode.
+        for tier in ("unattended", "read"):
+            token = self.jwt_shaped({"type": "task", "tier": tier, "trigger": trigger})
+            self.token_path.write_text(token, encoding="utf-8")
+            sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
+            for path in writes:
+                with self.subTest(tier=tier, path=path):
+                    self.assertEqual(sent, self.headers_for(path))
         # The other four write verbs, and each other spelling of the two.
         for path in (
             "/v1/findings/f1/verified", "/v1/findings/f1", "/v1/findings/expire-snoozes/", "/v1/findings/f1/surfaced/",
@@ -2243,7 +2247,6 @@ class TestTaskCredential(SubmittedPayloadTestCase):
                 self.assertEqual({}, self.headers_for(path))
         # Only a report credential.
         for nats in (
-            {"type": "task", "tier": "read", "trigger": trigger},
             {"type": "task", "tier": "unattended"},
             self.CLAIMS_ONLY_NATS,
             {"type": "task", "tier": "unattended", "trigger": trigger, "repo_read": True},
