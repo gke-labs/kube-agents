@@ -508,8 +508,9 @@ class ProwCopyParserTest(unittest.TestCase):
 
     def test_prow_copy_dispatch_offline(self):
         escaped = gate.SMOKE_SKIP_RE.pattern.replace("'", "''")
+        before_escaped = PROW_BEFORE.replace("'", "''")
         skip_doc = f"  - name: {PROW_JOB}\n    skip_if_only_changed: '{escaped}'\n"
-        before_doc = f"  - name: {PROW_JOB}\n    skip_if_only_changed: '{PROW_BEFORE.replace(chr(39), chr(39) * 2)}'\n"
+        before_doc = f"  - name: {PROW_JOB}\n    skip_if_only_changed: '{before_escaped}'\n"
         stale_other_doc = f"  - name: {PROW_JOB}\n    skip_if_only_changed: '^docs/'\n"
         on_demand_doc = f"  - name: {PROW_JOB}\n    always_run: false\n"
         missing_doc = "  - name: unrelated-job\n    always_run: false\n"
