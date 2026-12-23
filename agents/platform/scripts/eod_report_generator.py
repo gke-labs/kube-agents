@@ -97,6 +97,13 @@ EVENTS_MAX_PAGES = 1000
 # of that text the recap prints.
 BROKER_ANSWER_MAX_BYTES = 4096
 BROKER_DETAIL_MAX_CHARS = 200
+# Each page read's bound once the broker has the connection
+# (credential_proxy_client.open_broker_request's read_timeout): a broker that
+# takes the request and never answers fails the read with a line saying so,
+# instead of holding the run until its script entry's timeoutSeconds (300)
+# ends it with no card. It bounds each socket operation, not the page or the
+# run, so a broker that trickles bytes is still held only by timeoutSeconds.
+EVENTS_READ_TIMEOUT_SECONDS = 60
 
 
 def excluded_namespaces() -> FrozenSet[str]:
@@ -414,12 +421,19 @@ def _broker_page(url: str, path: str) -> Dict[str, Any]:
     try:
         headers = {**client.authorization_headers(), **client.task_credential_headers(path)}
         request = urllib.request.Request(url.rstrip("/") + path, headers=headers, method="GET")
-        with client.open_broker_request(request) as response:
+        with client.open_broker_request(request, read_timeout=EVENTS_READ_TIMEOUT_SECONDS) as response:
             page = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = _broker_detail(exc)
         raise BrokerReadFailed(f"the broker answered HTTP {exc.code}" + (f": {detail}" if detail else "")) from None
-    except (urllib.error.URLError, http.client.HTTPException, OSError, UnicodeDecodeError, ValueError, RecursionError, client.TokenUnavailable) as exc:
+    except (urllib.error.URLError, OSError) as exc:
+        # A stall raises TimeoutError bare while the answer is read, or as a
+        # URLError's reason while the request is sent (urllib wraps only the
+        # send).
+        if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise BrokerReadFailed(f"the broker did not answer within {EVENTS_READ_TIMEOUT_SECONDS:g}s") from None
+        raise BrokerReadFailed(f"the broker could not be read ({type(exc).__name__})") from None
+    except (http.client.HTTPException, UnicodeDecodeError, ValueError, RecursionError, client.TokenUnavailable) as exc:
         raise BrokerReadFailed(f"the broker could not be read ({type(exc).__name__})") from None
     events = page.get("events") if isinstance(page, dict) else None
     if (
