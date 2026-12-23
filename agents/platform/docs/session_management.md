@@ -298,9 +298,12 @@ cluster, namespace, kind and severity. For drift it is the `insert_id`. For `ccc
 `(project, location, cluster, entity_name)`, which is also its fold key (`object_kind = ComputeClass`,
 empty `namespace`, `reason = CCCStockout`, billed against its own `CCCStockout` daily bucket of 5
 rather than Pod `Warning` or `GitOpsDrift`, and never routed through the Pod/namespace severity or
-open-fix-PR paths). All caller-supplied `ccc-stockout` text fields are scrubbed with the same
-control-character, prompt-token, Markdown-delimiter and bare-broadcast rules as `/closed`
-(`context` bounded to 200 characters).
+open-fix-PR paths). Caller-supplied `ccc-stockout` display text fields (`project`, `location`, `cluster`,
+`entity_name`, `context`) are scrubbed with the same control-character, prompt-token,
+Markdown-delimiter and bare-broadcast rules as `/closed` (`context` bounded to 200 characters),
+while `idempotency_token` is scrubbed via `_ccc_stockout_clean_token` (Unicode category C and
+whitespace collapse only, keeping `_` intact in `object_uid`; omitted tokens fall back to the fold
+key).
 
 The watcher then reports one of three things:
 
@@ -360,8 +363,11 @@ too: `k8s-event` and `gitops-drift` rows are handed to this store's own start (p
 first when the call that allowed the row died before answering), while `ccc-stockout` rows are
 aborted without starting legacy triage (`triage_state = aborted`, `fold_key = ''`, quota kept spent,
 and at most one thread note using the same safe target resolution as `/closed` if the alert has a
-thread of its own). The ledger keeps the route in `triage_route`, the task in `triage_task_id`, and
-what a retry matches on in `gate_fingerprint`.
+thread of its own). A `ccc-stockout` row whose gate call died before answering (or whose queued post
+never finished before a restart) stays silent, records `notified = 0` and
+`delivery_error = 'gate-expired-before-post'` so the daily recap does not count an unposted alert as
+delivered, and requires the sender to offer the alert again. The ledger keeps the route in
+`triage_route`, the task in `triage_task_id`, and what a retry matches on in `gate_fingerprint`.
 
 ### The third producer: `controller-stall`
 
@@ -742,7 +748,7 @@ CREATE TABLE incidents(
 
 #### `intercepted_events`
 
-One row per event the watcher forwards, whether or not it was announced in chat, plus one per drift record the detector sends and one per stall alert the stall watch raises. Drift rows are told apart by `reason = 'OutOfBandChange'` and stall rows by `reason = 'ControllerStall'`, and the daily recap excludes both: every number it prints is labelled as the watcher's. Everything below describes the watcher's rows. `notified` is what
+One row per event the watcher forwards, whether or not it was announced in chat, plus one per ComputeClass stockout alert the event watcher offers on `/v1/triage-gate` (`reason = 'CCCStockout'`, `occurrences = 1`), one per drift record the detector sends and one per stall alert the stall watch raises. Drift rows are told apart by `reason = 'OutOfBandChange'` and stall rows by `reason = 'ControllerStall'`, and the daily recap excludes both while keeping ComputeClass stockout rows (every number it prints is labelled as the watcher's). Everything below describes the watcher's rows. `notified` is what
 lets the `eod-event-watcher-daily-report` cron job report suppressed informational events as a
 number instead of losing them; the watcher's own dedup snapshot cannot substitute, because it is a
 rolling window of _active_ incidents keyed by `(uid, reason)`, carries no namespace or workload

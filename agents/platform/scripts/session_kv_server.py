@@ -9277,7 +9277,8 @@ CCC_STOCKOUT_OBJECT_KIND = "ComputeClass"
 CCC_STOCKOUT_LEDGER_REASON = "CCCStockout"
 CCC_STOCKOUT_SEVERITY_LABEL = "Warning"
 CCC_STOCKOUT_ALERT_EMOJI = "⚠️"
-CCC_STOCKOUT_EXPIRED_REASON = f"No automatic diagnosis started within {TRIAGE_GATE_EXPIRY_SECONDS // SECONDS_PER_MINUTE} minutes."
+CCC_STOCKOUT_EXPIRED_REASON = f"Nothing picked it up within {TRIAGE_GATE_EXPIRY_SECONDS // SECONDS_PER_MINUTE} minutes."
+CCC_STOCKOUT_EXPIRED_BEFORE_POST_ERROR = "gate-expired-before-post"
 CCC_STOCKOUT_INT_FIELDS = ("pending_count", "streak_minutes", "failed_attempts")
 
 
@@ -9409,13 +9410,33 @@ def _gate_fingerprint(payload: Dict[str, Any]) -> str:
     return json.dumps(["event", cluster, payload.get("namespace") or "default", object_kind, workload, severity])
 
 
+def _ccc_stockout_format_wait(minutes: int) -> str:
+    """Format a stockout wait duration in minutes using compact m/h/d units."""
+    if minutes <= 0:
+        return ""
+    if minutes < 60:
+        return f"{minutes}m"
+    if minutes < 1440:
+        hours, rem = divmod(minutes, 60)
+        return f"{hours}h" if rem == 0 else f"{hours}h {rem}m"
+    days, rem = divmod(minutes, 1440)
+    hours, mins = divmod(rem, 60)
+    if hours > 0:
+        return f"{days}d {hours}h"
+    if mins > 0:
+        return f"{days}d {mins}m"
+    return f"{days}d"
+
+
 def _ccc_stockout_alert_message(
     entity_name: str,
     cluster: str,
-    pending_count: int,
+    pending_count: Optional[int],
     streak_minutes: int,
     failed_attempts: int,
     context: str,
+    *,
+    location: str = "",
 ) -> str:
     """Plain-language chat alert for a stuck ComputeClass, following `.agents/rules/chat_ux.md`.
 
@@ -9423,21 +9444,28 @@ def _ccc_stockout_alert_message(
     `_event_alert_fields` and `_drift_alert_message`: no raw JSON, no internal
     ids or slugs, and every caller-supplied field already scrubbed.
     """
-    if pending_count > 0:
-        pod_phrase = f"{pending_count} pending {'pod' if pending_count == 1 else 'pods'}"
+    wait_str = _ccc_stockout_format_wait(streak_minutes)
+    if pending_count is not None and pending_count > 0:
+        pod_word = "pod" if pending_count == 1 else "pods"
+        if wait_str:
+            verb = "has" if pending_count == 1 else "have"
+            lead = f"{pending_count} {pod_word} {verb} waited {wait_str} for a node"
+        else:
+            lead = f"{pending_count} {pod_word} waiting for a node"
+    elif pending_count == 0:
+        lead = f"New nodes can't be created for {wait_str}" if wait_str else "New nodes can't be created"
     else:
-        pod_phrase = "Pending pods"
-    detail_parts = [f"{pod_phrase} unable to provision"]
-    if streak_minutes > 0:
-        detail_parts[0] += f" for {streak_minutes}m"
+        lead = f"Pending pods have waited {wait_str} for a node" if wait_str else "Pending pods waiting for a node"
+    detail_parts = [lead]
     if failed_attempts > 0:
-        detail_parts.append(f"{failed_attempts} failed {'attempt' if failed_attempts == 1 else 'attempts'}")
+        detail_parts.append(f"{failed_attempts} failed scale-up {'attempt' if failed_attempts == 1 else 'attempts'}")
     if context:
         detail_parts.append(context)
     summary = "; ".join(detail_parts)
     summary = summary if summary.endswith(_SENTENCE_END) else f"{summary}."
+    target = f"{cluster} ({location})" if location else cluster
     return (
-        f"{CCC_STOCKOUT_ALERT_EMOJI} **ComputeClass {entity_name} is stuck on {cluster}.** {summary}\n"
+        f"{CCC_STOCKOUT_ALERT_EMOJI} **ComputeClass {entity_name} is stuck on {target}.** {summary}\n"
         "🌱 _Checking capacity and quota options..._"
     )
 
@@ -9465,7 +9493,7 @@ def _admit_ccc_stockout(
     hands admitted alerts to `on_admit`.
     """
     project, location, cluster, entity_name = _ccc_stockout_identity(payload)
-    pending_count = int(payload["pending_count"]) if payload.get("pending_count") is not None else 0
+    pending_count: Optional[int] = int(payload["pending_count"]) if payload.get("pending_count") is not None else None
     streak_minutes = int(payload["streak_minutes"]) if payload.get("streak_minutes") is not None else 0
     failed_attempts = int(payload["failed_attempts"]) if payload.get("failed_attempts") is not None else 0
     raw_context = payload.get("context")
@@ -9474,17 +9502,19 @@ def _admit_ccc_stockout(
     fold_key = _ccc_stockout_fold_key(project, location, cluster, entity_name)
 
     ledger_parts = [f"ComputeClass {entity_name} stuck on {cluster} ({project}/{location})"]
-    if pending_count > 0:
+    if pending_count is not None and pending_count > 0:
         ledger_parts.append(f"{pending_count} pending {'pod' if pending_count == 1 else 'pods'}")
     if streak_minutes > 0:
-        ledger_parts.append(f"for {streak_minutes}m")
+        ledger_parts.append(f"for {_ccc_stockout_format_wait(streak_minutes)}")
     if failed_attempts > 0:
-        ledger_parts.append(f"{failed_attempts} failed {'attempt' if failed_attempts == 1 else 'attempts'}")
+        ledger_parts.append(f"{failed_attempts} failed scale-up {'attempt' if failed_attempts == 1 else 'attempts'}")
     if context:
         ledger_parts.append(context)
     ledger_msg = "; ".join(ledger_parts)
     alert_fields = (
-        _ccc_stockout_alert_message(entity_name, cluster, pending_count, streak_minutes, failed_attempts, context),
+        _ccc_stockout_alert_message(
+            entity_name, cluster, pending_count, streak_minutes, failed_attempts, context, location=location,
+        ),
         None,
         _ccc_stockout_session_title(entity_name, cluster),
         "",
@@ -9504,12 +9534,12 @@ def _admit_ccc_stockout(
             cluster=cluster,
             namespace="",
             workload=entity_name,
-            object_uid=idempotency_token or session_id,
+            object_uid=idempotency_token or fold_key,
             object_kind=CCC_STOCKOUT_OBJECT_KIND,
             reason=CCC_STOCKOUT_LEDGER_REASON,
             message=ledger_msg,
             severity=CCC_STOCKOUT_SEVERITY_LABEL,
-            occurrences=max(pending_count, 1),
+            occurrences=1,
             notified=anchor_id is None and allowed,
             session_id=session_id,
             duplicate_of=anchor_id,
@@ -9867,12 +9897,31 @@ def _expire_no_legacy_gate_row(row_id: int) -> None:
                     TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED,
                 ),
             )
+            state_row = (
+                conn.execute(
+                    "SELECT notified, delivery_error, gate_record FROM intercepted_events WHERE id = ?",
+                    (int(row_id),),
+                ).fetchone()
+                if cur.rowcount == 1
+                else None
+            )
     if cur.rowcount == 1:
         logger.warning(
             f"Gate-allowed ledger row {row_id} (no legacy fallback) saw no /started or /closed in "
             f"{TRIAGE_GATE_EXPIRY_SECONDS}s; aborted it without starting legacy triage"
         )
-        if not _queued_gate_post_present(row_id):
+        queued_running = _queued_gate_post_present(row_id)
+        if state_row and state_row[0] == 1 and not state_row[1] and state_row[2]:
+            try:
+                rec = json.loads(state_row[2])
+            except Exception:
+                rec = None
+            if isinstance(rec, dict):
+                answer = rec.get("answer")
+                alert_status = (answer.get("alert") or {}).get("status") if isinstance(answer, dict) else None
+                if answer is None or (alert_status == "queued" and rec.get("posted_alert") is None and not queued_running):
+                    mark_delivery_failed(row_id, CCC_STOCKOUT_EXPIRED_BEFORE_POST_ERROR)
+        if not queued_running:
             _note_closed_gate_row(row_id)
 
 
@@ -9976,12 +10025,16 @@ def _claim_gate_row(row_id: int, task_id: Optional[str], *, wait: bool = False) 
                 cur = conn.execute(_GATE_CLAIM_STARTED_SQL, (TRIAGE_STATE_STARTED, task_id, *waiting))
             if cur.rowcount == 1:
                 return "ok"
-            row = conn.execute("SELECT gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)).fetchone()
+            row = conn.execute(
+                "SELECT triage_route, triage_state, gate_record FROM intercepted_events WHERE id = ?",
+                (int(row_id),),
+            ).fetchone()
     if row is None:
         return "missing"
-    if (wait or task_id is None) and row[0]:
+    route, state, raw_record = row
+    if (wait or task_id is None) and route == TRIAGE_ROUTE_WATCHER and state == TRIAGE_STATE_GATE_ALLOWED and raw_record:
         try:
-            payload = json.loads(row[0]).get("payload")
+            payload = json.loads(raw_record).get("payload")
         except Exception:
             payload = None
         if isinstance(payload, dict) and payload.get("kind") in TRIAGE_GATE_NO_LEGACY_KINDS:

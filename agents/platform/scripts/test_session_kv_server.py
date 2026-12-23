@@ -19799,8 +19799,8 @@ class TestTriageGate(unittest.TestCase):
         alert_text = self.posts[0][1]
         self.assertEqual(
             alert_text,
-            "⚠️ **ComputeClass gpu-a100 is stuck on prod-1.** "
-            "4 pending pods unable to provision for 12m; 2 failed attempts; capacity pool exhausted in us-central1-a.\n"
+            "⚠️ **ComputeClass gpu-a100 is stuck on prod-1 (us-central1).** "
+            "4 pods have waited 12m for a node; 2 failed scale-up attempts; capacity pool exhausted in us-central1-a.\n"
             "🌱 _Checking capacity and quota options..._",
         )
         row_id = int(body["ledger_row_id"])
@@ -19813,7 +19813,7 @@ class TestTriageGate(unittest.TestCase):
             ).fetchone()
         self.assertEqual(
             row[:10],
-            ("prod-1", "", "gpu-a100", "ComputeClass", "CCCStockout", "Warning", 4, 1, "watcher", "gate-allowed"),
+            ("prod-1", "", "gpu-a100", "ComputeClass", "CCCStockout", "Warning", 1, 1, "watcher", "gate-allowed"),
         )
         expected_key = json.dumps(["ccc-stockout", "my-proj", "us-central1", "prod-1", "gpu-a100"])
         self.assertEqual(row[10], expected_key)
@@ -19832,22 +19832,66 @@ class TestTriageGate(unittest.TestCase):
         matching = [e for e in loaded if e["reason"] == "CCCStockout" and e["workload"] == "gpu-a100"]
         self.assertEqual(len(matching), 1)
         agg = eod_report_generator.filter_and_aggregate_events(matching)
-        report = eod_report_generator.generate_markdown_report(agg, "prod-1", 24)
+        report = eod_report_generator.generate_markdown_report(agg, "prod-1", window_hours=24)
         self.assertIsInstance(report, str)
         self.assertEqual(agg["alerts_posted"], 1)
+        self.assertEqual(agg["total_occurrences"], 1)
 
     def test_ccc_stockout_singular_and_optional_card_phrasing(self):
         S = session_kv_server
+        # Duration formatting boundaries: 0, 1m, 59m, 1h, 1h 30m, 23h 59m, 1d, 1d 5m, 1d 1h, 1d 2h.
+        for mins, expected in (
+            (0, ""),
+            (1, "1m"),
+            (59, "59m"),
+            (60, "1h"),
+            (90, "1h 30m"),
+            (1439, "23h 59m"),
+            (1440, "1d"),
+            (1445, "1d 5m"),
+            (1500, "1d 1h"),
+            (1560, "1d 2h"),
+        ):
+            with self.subTest(minutes=mins):
+                self.assertEqual(S._ccc_stockout_format_wait(mins), expected)
+        # Positive singular/plural counts with and without wait duration, plus location in headline.
         self.assertEqual(
-            S._ccc_stockout_alert_message("scale-out", "c1", 1, 0, 1, ""),
-            "⚠️ **ComputeClass scale-out is stuck on c1.** 1 pending pod unable to provision; 1 failed attempt.\n"
+            S._ccc_stockout_alert_message("scale-out", "c1", 1, 0, 1, "", location="us-central1"),
+            "⚠️ **ComputeClass scale-out is stuck on c1 (us-central1).** 1 pod waiting for a node; 1 failed scale-up attempt.\n"
             "🌱 _Checking capacity and quota options..._",
         )
         self.assertEqual(
-            S._ccc_stockout_alert_message("scale-out", "c1", 0, 5, 0, ""),
-            "⚠️ **ComputeClass scale-out is stuck on c1.** Pending pods unable to provision for 5m.\n"
+            S._ccc_stockout_alert_message("scale-out", "c1", 1, 1, 0, "", location="us-central1"),
+            "⚠️ **ComputeClass scale-out is stuck on c1 (us-central1).** 1 pod has waited 1m for a node.\n"
             "🌱 _Checking capacity and quota options..._",
         )
+        self.assertEqual(
+            S._ccc_stockout_alert_message("scale-out", "c1", 2, 90, 0, ""),
+            "⚠️ **ComputeClass scale-out is stuck on c1.** 2 pods have waited 1h 30m for a node.\n"
+            "🌱 _Checking capacity and quota options..._",
+        )
+        # Omitted pending_count (None) vs explicit pending_count == 0 (never claims pods are pending).
+        self.assertEqual(
+            S._ccc_stockout_alert_message("scale-out", "c1", None, 5, 0, "", location="europe-west4"),
+            "⚠️ **ComputeClass scale-out is stuck on c1 (europe-west4).** Pending pods have waited 5m for a node.\n"
+            "🌱 _Checking capacity and quota options..._",
+        )
+        self.assertEqual(
+            S._ccc_stockout_alert_message("scale-out", "c1", None, 0, 0, ""),
+            "⚠️ **ComputeClass scale-out is stuck on c1.** Pending pods waiting for a node.\n"
+            "🌱 _Checking capacity and quota options..._",
+        )
+        self.assertEqual(
+            S._ccc_stockout_alert_message("scale-out", "c1", 0, 5, 0, "", location="us-central1"),
+            "⚠️ **ComputeClass scale-out is stuck on c1 (us-central1).** New nodes can't be created for 5m.\n"
+            "🌱 _Checking capacity and quota options..._",
+        )
+        self.assertEqual(
+            S._ccc_stockout_alert_message("scale-out", "c1", 0, 0, 0, ""),
+            "⚠️ **ComputeClass scale-out is stuck on c1.** New nodes can't be created.\n"
+            "🌱 _Checking capacity and quota options..._",
+        )
+        self.assertEqual(S.CCC_STOCKOUT_EXPIRED_REASON, "Nothing picked it up within 15 minutes.")
 
     def test_ccc_stockout_accepts_compute_class_alias_and_normalizes_fingerprint(self):
         first_payload = self._ccc(project="p-alias", location="us-west1", cluster="c1", entity_name="gpu-l4")
@@ -19905,7 +19949,7 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(zero_resp.status_code, 200)
         zero_body = zero_resp.json()
         self.assertEqual(zero_body["decision"], "allow")
-        self.assertIn("Pending pods unable to provision.", self.posts[-1][1])
+        self.assertIn("New nodes can't be created.", self.posts[-1][1])
         with closing_db() as conn:
             uid, occ = conn.execute(
                 "SELECT object_uid, occurrences FROM intercepted_events WHERE id = ?",
@@ -19915,12 +19959,15 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(occ, 1)
 
         # Control characters in idempotency_token are stripped while underscores remain intact;
-        # omitted idempotency_token falls back to session_id; omitted pending_count writes occurrences=1.
+        # omitted idempotency_token falls back to fold_key (so refused re-offers of the same
+        # ComputeClass on new session_ids do not over-count in the EOD recap); omitted pending_count
+        # and large pending_count both record occurrences=1.
         ctrl_tok = self._gate(self._ccc(idempotency_token="tok\n\x00_2")).json()
-        omitted = self._ccc()
+        omitted = self._ccc(project="p-omit", location="us-central1", cluster="c-omit", entity_name="gpu-omit")
         del omitted["pending_count"]
         omitted_sid = f"k8s-evt-{uuid.uuid4().hex[:8]}"
         omitted_body = self._gate(omitted, session_id=omitted_sid).json()
+        expected_omit_uid = S._ccc_stockout_fold_key("p-omit", "us-central1", "c-omit", "gpu-omit")
         with closing_db() as conn:
             ctrl_uid = conn.execute(
                 "SELECT object_uid FROM intercepted_events WHERE id = ?",
@@ -19931,8 +19978,28 @@ class TestTriageGate(unittest.TestCase):
                 (int(omitted_body["ledger_row_id"]),),
             ).fetchone()
         self.assertEqual(ctrl_uid, "tok _2")
-        self.assertEqual(omit_uid, omitted_sid)
+        self.assertEqual(omit_uid, expected_omit_uid)
         self.assertEqual(omit_occ, 1)
+        # 3 suppressed re-offers without idempotency_token on distinct session_ids count as 1 withheld alert in EOD.
+        import eod_report_generator
+        refused_payload = self._ccc(
+            project="p-refuse", location="us-central1", cluster="c-refuse", entity_name="gpu-refuse", pending_count=7,
+        )
+        with patch.object(S, "_claim_alert_quota", return_value=(False, 1)):
+            for i in range(3):
+                r = self._gate(refused_payload, session_id=f"k8s-evt-ref-{i}-{uuid.uuid4().hex[:6]}")
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["decision"], "suppressed")
+        loaded = eod_report_generator.load_intercepted_events(
+            db_path=S.SESSION_KV_DB_PATH, window_hours=24,
+        )
+        ref_rows = [e for e in loaded if e["reason"] == "CCCStockout" and e["workload"] == "gpu-refuse"]
+        self.assertEqual(len(ref_rows), 3)
+        ref_agg = eod_report_generator.filter_and_aggregate_events(ref_rows)
+        self.assertEqual(ref_agg["cap_dropped_alerts"], 1)
+        self.assertEqual(ref_agg["cap_dropped_workloads"], 1)
+        self.assertEqual(ref_agg["cap_dropped"], 3)
+        self.assertEqual(ref_agg["total_occurrences"], 3)
 
         # Session title when KAGE_SLACK_UX is enabled vs disabled, including end-to-end _record_alert_title call.
         with patch.object(S.slack_presenter, "enabled", return_value=False):
@@ -19946,9 +20013,9 @@ class TestTriageGate(unittest.TestCase):
             seen_titles = []
             with patch.object(S, "_record_alert_title", side_effect=lambda sid, title, kind="": seen_titles.append((sid, title, kind))):
                 title_sid = f"k8s-evt-{uuid.uuid4().hex[:8]}"
-                r = self._gate(self._ccc(entity_name="gpu-a100", cluster="prod-1"), session_id=title_sid)
+                r = self._gate(self._ccc(entity_name="gpu-a100-title", cluster="prod-title-1"), session_id=title_sid)
                 self.assertEqual(r.status_code, 200)
-            self.assertEqual(seen_titles, [(title_sid, "gpu-a100 stockout in prod-1", "")])
+            self.assertEqual(seen_titles, [(title_sid, "gpu-a100-title stockout in prod-title-1", "")])
 
         # Upper integer bound: SQLITE_INT64_MAX accepted; SQLITE_INT64_MAX + 1 and 10**1000 refused 400
         # BEFORE claiming quota or writing ledger rows.
@@ -20201,8 +20268,10 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(self._record(row)["closed"], S.CCC_STOCKOUT_EXPIRED_REASON)
         self.assertIs(self._record(row)["close_noted"], True)
         self.assertEqual(notes, [self._thread_note(S.CCC_STOCKOUT_EXPIRED_REASON)])
-        # Unanswered row whose gate call died before answering also aborts without legacy or chat note.
-        unanswered = int(self._gate(self._ccc()).json()["ledger_row_id"])
+        # Unanswered row whose gate call died before answering also aborts without legacy or chat note,
+        # and records delivery_error so the daily recap does not count an unposted alert as delivered.
+        unanswered_payload = self._ccc(entity_name="gpu-unanswered")
+        unanswered = int(self._gate(unanswered_payload).json()["ledger_row_id"])
         with closing_db() as conn:
             conn.execute(
                 "UPDATE intercepted_events SET gate_record = json_set(gate_record, '$.answer', json('null')) WHERE id = ?",
@@ -20214,6 +20283,26 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(self._row(unanswered)[:4], ("watcher", "aborted", "", ""))
         self.assertEqual(self.pool.starts, [])
         self.assertEqual(len(notes), 1)
+        with closing_db() as conn:
+            unans_notified, unans_err = conn.execute(
+                "SELECT notified, delivery_error FROM intercepted_events WHERE id = ?",
+                (unanswered,),
+            ).fetchone()
+        self.assertEqual(unans_notified, 0)
+        self.assertEqual(unans_err, S.CCC_STOCKOUT_EXPIRED_BEFORE_POST_ERROR)
+        import eod_report_generator
+        loaded = eod_report_generator.load_intercepted_events(db_path=S.SESSION_KV_DB_PATH, window_hours=24)
+        unans_rows = [e for e in loaded if e["reason"] == "CCCStockout" and e["workload"] == "gpu-unanswered"]
+        unans_agg = eod_report_generator.filter_and_aggregate_events(unans_rows)
+        self.assertEqual(unans_agg["delivery_failed"], 1)
+        self.assertEqual(unans_agg["alerts_posted"], 0)
+        # Meanwhile, the first row (which WAS posted) kept notified=1 and empty delivery_error.
+        with closing_db() as conn:
+            posted_notified, posted_err = conn.execute(
+                "SELECT notified, delivery_error FROM intercepted_events WHERE id = ?",
+                (row,),
+            ).fetchone()
+        self.assertEqual((posted_notified, posted_err), (1, ""))
         # Queued ccc-stockout row whose post is still registered when expiry fires:
         # expiry aborts it without taking close_noted, leaving the note to the post's end.
         self._no_thread_yet()
@@ -20259,6 +20348,12 @@ class TestTriageGate(unittest.TestCase):
         )
         self.assertEqual(self._row(started_row)[:3], ("watcher", "started", "run-ccc-1"))
         self.assertEqual(self._close(started_row).status_code, 409)
+        # /legacy on a terminal (started or aborted) ccc-stockout row returns the ordinary conflict
+        # message rather than misleadingly telling the caller to use /closed.
+        legacy_on_started = self.client.post(f"/v1/triage-gate/{started_row}/legacy")
+        self.assertEqual(legacy_on_started.status_code, 409)
+        self.assertIn("not a gate-allowed row waiting to start", legacy_on_started.json()["detail"])
+        self.assertNotIn("use /closed", legacy_on_started.json()["detail"])
         self._age(started_row, 30)
         S._expire_waiting_gate_rows()
         self.assertEqual(self._row(started_row)[:2], ("watcher", "started"))
@@ -20279,6 +20374,10 @@ class TestTriageGate(unittest.TestCase):
             self.assertEqual(self._close(closed_row, "The triage profile is turned off.").status_code, 200)
             self.assertEqual(self._row(closed_row)[:4], ("watcher", "aborted", "", ""))
             self.assertEqual(self.pool.starts, [])
+            legacy_on_closed = self.client.post(f"/v1/triage-gate/{closed_row}/legacy")
+            self.assertEqual(legacy_on_closed.status_code, 409)
+            self.assertIn("not a gate-allowed row waiting to start", legacy_on_closed.json()["detail"])
+            self.assertNotIn("use /closed", legacy_on_closed.json()["detail"])
             self.assertEqual(
                 notes,
                 [
@@ -20421,7 +20520,28 @@ class TestTriageGate(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertIn(body["decision"], ("allow", "folded"))
 
+    def test_ccc_stockout_expiry_that_lost_the_row_to_started_leaves_it_running(self):
+        # The sweep lists ids first, so a row can be started between the list and the abort.
+        S = session_kv_server
+        notes = self._notes()
+        row = int(self._gate(self._ccc()).json()["ledger_row_id"])
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "run-1"}).status_code, 200)
+        before = self._row(row)
+        S._expire_gate_row(row)
+        self.assertEqual(self._row(row), before)
+        self.assertEqual(notes, [])
 
+    def test_ccc_stockout_folded_and_refused_rows_say_what_became_of_them(self):
+        S = session_kv_server
+        payload = self._ccc()
+        first = self._gate(payload).json()
+        self.client.post(f"/v1/triage-gate/{first['ledger_row_id']}/started", json={"task_id": "run-1"})
+        self.assertEqual(self._gate(payload).json()["decision"], "folded")
+        with patch.object(S, "_claim_alert_quota", return_value=(False, 1)):
+            self.assertEqual(self._gate(self._ccc()).json()["decision"], "suppressed")
+        since = int(first["ledger_row_id"]) - 1
+        events = self.client.get(f"/v1/intercepted-events?since_id={since}&limit=10").json()["events"]
+        self.assertEqual([e["status"] for e in events], ["injected", "folded", "suppressed"])
 
     def test_inject_still_starts_the_triage_whatever_the_watcher_claims(self):
         for features in ("", "policy-filtered,submit-triage"):
