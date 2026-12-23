@@ -1026,55 +1026,6 @@ class CloudTelemetryProvider:
             deadline,
         )
 
-    def _load_trace(
-        self,
-        start: datetime,
-        end: datetime,
-        session_users: dict[str, str],
-    ) -> tuple[list[ActivityEvent], TelemetrySourceState]:
-        cursor = _PageCursor()
-        traces_by_id: dict[str, dict[str, Any]] = {}
-        self._read_trace_pages(
-            start,
-            end,
-            cursor,
-            traces_by_id,
-            self.trace_pages,
-            time.monotonic() + TELEMETRY_LOAD_DEADLINE_SECONDS,
-        )
-        events = [
-            event
-            for trace in traces_by_id.values()
-            for event in normalize_trace(trace, self.project_id, session_users)
-        ]
-        traces = len(traces_by_id)
-        if cursor.error:
-            status = "partial" if traces else "error"
-        else:
-            status = "ready" if traces else "empty"
-        detail = (
-            f"Read {traces} matching trace(s) and {len(events)} span(s) "
-            f"across {cursor.pages_read} page(s)."
-            if traces
-            else "No session-attributed traces were found in this window."
-        )
-        if cursor.error:
-            prefix = (
-                f"Retained {traces} trace(s) from {cursor.pages_read} page(s). "
-                if traces
-                else ""
-            )
-            detail = prefix + cursor.error
-        return events, TelemetrySourceState(
-            "Cloud Trace",
-            status,
-            traces,
-            not cursor.complete,
-            detail,
-            cursor.pages_read,
-            not cursor.complete and cursor.pages_read < MAX_TRACE_PAGES,
-        )
-
     def _build_snapshot(self) -> TelemetrySnapshot:
         assert self._start is not None and self._end is not None
         log_events = [

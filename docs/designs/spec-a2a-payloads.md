@@ -950,7 +950,7 @@ Every request the gateway handles for a task uses a round, minted or refused, ex
 has used its rounds (`roundsMax`, one by default) is refused with the next round, which is `2` today: the
 earlier request's children, if it minted any, are still the task's to wait for, and a waiting parent keeps
 waiting on them. The gateway mints nothing for that request, records nothing, and posts nothing to the room.
-With rounds left (`roundsMax` above one, which this gateway doesn't take yet), a task's next request waits
+With rounds left (`roundsMax` above one, which only a script run's parent takes), a task's next request waits
 for its current round to settle: every child ended and no child still running (a batch child that asked is
 cancelled, and counts until that lands), every end sent to the task, and for a single child, the task
 holding the conversation again. A request before that is refused as busy (`delegation.busy`, #7547): a refusal
@@ -1016,11 +1016,13 @@ unchanged, and a worker that predates the part ignores it.
   more once the release before it reads more; each entry's text has the single shape's 16 KiB cap.
   The `scopeClusters` page's reader still stops at 16 (`lib.ScopeClustersPageMax`), so a release
   that offers more widens that reader first.
-- `roundsMax` is how many `delegate` requests a profile task may make, the gateway's
-  `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
+- `roundsMax` is how many `delegate` requests a profile task may make: a script run's recorded rounds,
+  and for every other profile task the gateway's `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
   absent means one. A gateway offers at most 16 (`lib.DelegateRoundsCeiling`), and a reader takes up
   to 64 (`lib.DelegateRoundsReadCeiling`). The gateway holds the setting to
-  one until a later change lifts it (the worker already takes later rounds), so no list carries it yet.
+  one until a later change lifts it (the worker already takes later rounds), so only a script run's
+  list carries it: the rounds its scope sweep needs at the script width, recorded when the run is
+  published ("Scope clusters sweep", below).
 - `scriptChildren` says the gateway takes a script child from this task (#8282). Only a script
   run's list carries it, set true. There each target lists `scripts`, the names from its card's
   `scripts` that a script child to it passes the delegation's checks with, so a profile whose
@@ -1216,8 +1218,9 @@ can't be read, gets an empty page with a known `count` of 0.
   (`lib.ScopeClustersOf`), and a worker that predates the part ignores it too: it reads text parts
   and its own data keys only.
 
-**Scope clusters sweep.** A script run's parent, which a later change lets take enough delegation rounds
-to cover its scope, can carry the clusters it sweeps beside its page:
+**Scope clusters sweep.** A script run's parent, the one parent the gateway lets take more than one
+delegation round (enough rounds of the script width to cover its scope, under
+`A2A_SCRIPT_DELEGATION_ROUNDS_MAX`), carries the clusters it sweeps beside its page:
 `{"scopeClustersSweep": {"count", "offset", "clusters": [{"project", "location", "cluster"}, …], "truncated", "notListed", "unknown"?}}`.
 `clusters` is a window of at most 1,024 of the clusters its scope accepts, by the page's own checks
 and in the page's order, starting at `offset` and wrapping, so the page is its first entries when
@@ -1227,8 +1230,11 @@ set whenever any is left out, so a reader reports them rather than dropping them
 capped at 256 KiB, which fits a full window of the longest cluster targets the wire admits
 (231 bytes each), so the window keeps a constant width as it moves from run to run. The
 `delegateTargets` part's `leftOut` counts the clusters a run won't reach (`{"count", "clusters"?}`,
-at most 32 named). A reader that predates either skips the part and ignores the field, and its run
-sweeps the page in one round.
+at most 32 named), and is always present when the sweep's count is unknown, its count then a lower
+bound that may be 0. A reader that predates either skips the part and ignores the field, and its run
+sweeps the page in one round. A worker older than the sweep part sees only the page, so its script
+sweeps at most the page and `leftOut` (counted against the window) understates what it leaves out;
+that is harmless while its rounds times the width cover the page.
 
 **Scope cluster set.** Beside the `scopeClusters` page, and only where the page goes (the same
 parents, from the same build), the gateway attaches
@@ -1396,7 +1402,9 @@ bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). `incidentSource` is the incident
 source of the run that posted the report: `a2a-alert` (`lib.IncidentSourceAlert`) on the post of an
 alert route's run, and on a report that the inject door planted with the mark of such a post
-(`alertRun`, `spec-chatops-gateway.md`). It is absent on each other report, from a gateway from
+(`alertRun`, `spec-chatops-gateway.md`); `a2a-triage` (`lib.IncidentSourceTriage`) on a triage run's
+thread delivery under that source that the gateway also keeps as an incident row (a completed run of a
+triage trigger whose report offers options; [`scheduling-on-profiles.md`](scheduling-on-profiles.md#4-where-an-unattended-result-goes) item 5). It is absent on each other report, from a gateway from
 before the field, and on a report that the gateway reads back from a row stored before the field
 (a row lives 14 days). The
 gateway keeps it with the report, in memory and on the stored row, so each turn that carries the

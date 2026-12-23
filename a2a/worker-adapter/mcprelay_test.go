@@ -248,6 +248,9 @@ func TestTheRelaySendsAClaimsOnlyCredentialToTheScheduleServerAlone(t *testing.T
 	repoRead := jwtShaped(t, map[string]any{"type": "task", "tier": "read", "requester": requester, "interactive": true,
 		"repo_read": true})
 	targeted := jwtShaped(t, map[string]any{"type": "task", "target": map[string]string{"cluster": "c"}})
+	// Every claims-only field but the requester: interactive alone is no
+	// person's turn.
+	noRequester := jwtShaped(t, map[string]any{"type": "task", "tier": "read", "interactive": true})
 	for _, tc := range []struct {
 		name, server, token, want string
 	}{
@@ -258,6 +261,7 @@ func TestTheRelaySendsAClaimsOnlyCredentialToTheScheduleServerAlone(t *testing.T
 		{"report to schedule", "schedule", report, ""},
 		{"report to developer_knowledge", "developer_knowledge", report, ""},
 		{"requester without interactive to schedule", "schedule", noInteractive, ""},
+		{"interactive without a requester to schedule", "schedule", noRequester, ""},
 		{"interactive with a trigger to schedule", "schedule", triggered, ""},
 		{"repo_read with requester and interactive to schedule", "schedule", repoRead, ""},
 		{"targeted to schedule", "schedule", targeted, targeted},

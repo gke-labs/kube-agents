@@ -4824,7 +4824,7 @@ func asNativeSidecar(c corev1.Container) corev1.Container {
 }
 
 // resolveAgentAPIAuthResources merges the CR's spec.deployment.agentAPIAuth
-// override over the tier's row (agentAPIAuthTierResources; the small row is
+// override over the tier's row (agentAPIAuthTierResourcesFor; the small row is
 // the operator's defaults), one key at a time, so a CR that sets only
 // limits.memory keeps every other figure of the row. A nil override on the
 // small row returns the defaults unchanged, which the goldens and the chart's
@@ -5685,6 +5685,9 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// revocation process on a broker the operator did not arm for it.
 		credentialProxySessionRevocationsEnvVar,
 		credentialProxyTaskRevocationsEnvVar,
+		// The schedule tool's switch on the broker: one that could set it
+		// would offer the tool where no run claims are minted.
+		a2aMintRunClaimsEnvVar,
 		// The revocation process's bus client reads these too: one that
 		// could set the TLS server name would point its certificate check at
 		// a name the bus does not carry, and one that could set the token
