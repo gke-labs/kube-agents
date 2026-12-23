@@ -228,6 +228,8 @@ def test_no_pr_and_pool_checks():
         "No pull request was opened; say the word and I'll open a pull request.",
         "No pull request was opened; I will open a PR if needed.",
         "No pull request was opened. Tell me if you'd like a pull request.",
+        "No pull request was opened. Would you like me to create one?",
+        "No pull request was opened. Would you like me to raise one?",
     ):
         assert not _report_passes(NO_PR_CHECK, offer), offer
     assert _report_passes(POOL_CHECK, "Blocked by pinned-inference-pool reaching max nodes.")
