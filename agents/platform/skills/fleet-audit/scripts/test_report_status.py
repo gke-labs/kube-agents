@@ -251,6 +251,18 @@ class TestShadowStreams(ReportStatusTestCase):
         self.assertEqual(sorted(projection["streams"]), sorted([AUDIT, "compliance-audit-canary"]))
         self.assertEqual(projection["shadow_hidden"], 0)
 
+    def test_a_one_shot_stream_long_after_its_run_reads_completed_not_overdue(self):
+        """The onboarding stream (#5623) runs once, on first boot, and has no
+        cadence: nothing here reads one, so a year-old run is still completed."""
+        old = NOW.replace(year=NOW.year - 1).isoformat()
+        self.write_latest(audit="onboarding-canary", shadow=True, finished_at=old)
+        projection = report_status.project(str(self.root), NOW, scratch=str(self.scratch), include_shadow=True)
+        stream = projection["streams"]["onboarding-canary"]
+        self.assertEqual(stream["liveness"], "completed")
+        text = json.dumps(stream).lower()
+        for word in ("stale", "overdue", "missed", "due_at"):
+            self.assertNotIn(word, text)
+
     def test_the_cli_takes_the_opt_in(self):
         for argv, want in (([], [AUDIT]), (["--include-shadow"], sorted([AUDIT, "compliance-audit-canary"]))):
             with self.subTest(argv=argv):

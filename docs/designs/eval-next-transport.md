@@ -99,7 +99,7 @@ Service, off by default, rendered by the operator only under the eval flag. Its 
 the gateway spec's "The inject backend" section; this document records what the harness does
 with it. The direct-bus transport survives as a diagnostic, below.
 
-Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when the variable is unset (#10235); `api`, set explicitly, is the agent API transport byte for byte (a legacy door kept until the card-wake replay and the scale tooling move off it; no CI lane uses it). The exchange:
+Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when the variable is unset (#10235); `api`, set explicitly, is the agent API transport byte for byte (a legacy door kept until the card-wake replay moves off it, and for the scale tooling's one comparison night, `SCALE_AGENT_TRANSPORT=api`; no CI lane uses it). The exchange:
 
 1. Port-forward the adapter's Service on `AGENT_CLUSTER_CONTEXT`, through the harness's existing
    forward machinery and its retry classes.
