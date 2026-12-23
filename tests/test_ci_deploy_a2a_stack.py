@@ -1333,8 +1333,11 @@ class BridgeImageBuildTest(unittest.TestCase):
 
     def test_the_inventory_check_pins_its_builder_and_the_inventory_carries_it(self) -> None:
         script = text(_INVENTORY_CHECK)
-        # The go-directive call site is pinned by test_check_image_inventory_go_directive.
-        self.assertIn("check_base_image golang a2a/Dockerfile.hermes-bridge GOLANG_IMAGE GOLANG_VERSION", script)
+        # Base-image FROM pins are enforced across every tracked Dockerfile by
+        # scripts/check_dockerfile_sources.py (not in NOT_READ), and the Go
+        # directive by check_all_go_directives (tested in test_check_image_inventory_go_directive).
+        self.assertNotIn("a2a/Dockerfile.hermes-bridge", text(_REPO_ROOT / "scripts" / "check_dockerfile_sources.py"))
+        self.assertRegex(text(_BRIDGE_DOCKERFILE), r"(?m)^ARG GOLANG_VERSION=")
         # The bridge is release surface: a first-party entry the release
         # workflow publishes, whose override is the one the operator reads
         # when it renders the bridge (#2592), and whose compiled name the
