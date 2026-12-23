@@ -2078,6 +2078,18 @@ class AgentAPIProxyTest(unittest.TestCase):
         self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(prefix_evil_cfg, yaml, profiles_dir=profiles_dir))
         self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(dotdot_cfg, yaml, profiles_dir=profiles_dir))
 
+        # Direct _parse_cluster_identity also refuses symlinks inside or outside profiles_dir.
+        sym_inside_dir = profiles_dir / "cluster-sym-file"
+        sym_inside_dir.mkdir(parents=True)
+        sym_inside_cfg = sym_inside_dir / "config.yaml"
+        sym_inside_cfg.symlink_to(valid_cfg)
+        sym_dir_inside = profiles_dir / "cluster-sym-dir-inside"
+        sym_dir_inside.symlink_to(valid_cfg.parent)
+        self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(sym_inside_cfg, yaml, profiles_dir=profiles_dir))
+        self.assertIsNone(
+            AgentAPIProxyHandler._parse_cluster_identity(sym_dir_inside / "config.yaml", yaml, profiles_dir=profiles_dir)
+        )
+
         # In-cap growth (len(raw) != stat_res.st_size): returns parsed identity without caching stale st_size.
         growth_cfg = root / "in-cap-growth.yaml"
         growth_cfg.write_text(

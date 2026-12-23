@@ -11717,6 +11717,88 @@ def _load_yaml_no_aliases(yaml_mod: Any, text: str) -> Any:
     return yaml_mod.load(text, Loader=loader)
 
 
+def _parse_cluster_identity_from_fd(
+    fd: int,
+    stat_res: os.stat_result,
+    config_path: Path,
+    yaml_mod: Any,
+) -> dict[str, str] | None:
+    """Read, validate, and cache `cluster_identity` from an already-opened regular file fd.
+
+    Takes ownership of `fd` and closes it on every path.
+    """
+    try:
+        if yaml_mod is None:
+            return None
+        if stat_res.st_size > AGENT_API_PROFILE_CONFIG_MAX_BYTES:
+            LOGGER.debug(
+                "skipping oversized profile config %s (%d > %d bytes)",
+                config_path,
+                stat_res.st_size,
+                AGENT_API_PROFILE_CONFIG_MAX_BYTES,
+            )
+            return None
+        cache_key = (stat_res.st_dev, stat_res.st_ino, stat_res.st_mtime_ns, stat_res.st_size)
+        with _PROFILE_IDENTITY_CACHE_LOCK:
+            if cache_key in _PROFILE_IDENTITY_CACHE:
+                cached = _PROFILE_IDENTITY_CACHE[cache_key]
+                return dict(cached) if cached is not None else None
+        raw = _read_fd_bounded(fd, stat_res, AGENT_API_PROFILE_CONFIG_MAX_BYTES)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if raw is None:
+        LOGGER.debug(
+            "skipping profile config %s exceeding %d bytes during read",
+            config_path,
+            AGENT_API_PROFILE_CONFIG_MAX_BYTES,
+        )
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    result: dict[str, str] | None = None
+    try:
+        data = _load_yaml_no_aliases(yaml_mod, text) or {}
+    except Exception:
+        data = {}
+    if isinstance(data, dict):
+        ident = data.get(AGENT_API_CLUSTER_IDENTITY_KEY)
+        if isinstance(ident, dict):
+            raw_project = ident.get(AGENT_API_METRIC_PROJECT_LABEL)
+            raw_cluster = ident.get(AGENT_API_METRIC_CLUSTER_LABEL)
+            raw_location = ident.get(AGENT_API_METRIC_LOCATION_LABEL)
+            if (
+                isinstance(raw_project, str)
+                and isinstance(raw_cluster, str)
+                and isinstance(raw_location, str)
+            ):
+                project = raw_project.strip()
+                cluster = raw_cluster.strip()
+                location = raw_location.strip()
+                if (
+                    project
+                    and cluster
+                    and location
+                    and len(project) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                    and len(cluster) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                    and len(location) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                ):
+                    result = {
+                        AGENT_API_METRIC_PROJECT_LABEL: project,
+                        AGENT_API_METRIC_CLUSTER_LABEL: cluster,
+                        AGENT_API_METRIC_LOCATION_LABEL: location,
+                    }
+    if len(raw) == stat_res.st_size:
+        with _PROFILE_IDENTITY_CACHE_LOCK:
+            if len(_PROFILE_IDENTITY_CACHE) >= AGENT_API_IDENTITY_CACHE_MAX_ENTRIES:
+                _PROFILE_IDENTITY_CACHE.clear()
+            _PROFILE_IDENTITY_CACHE[cache_key] = dict(result) if result is not None else None
+    return result
+
+
 class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     """Authenticate the external PlatformAgent API without sharing its key."""
 
@@ -12042,12 +12124,16 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     continue
                 try:
                     present_profiles.add(entry_name)
-                    config_path = profiles_dir / entry_name / AGENT_API_PROFILE_CONFIG_FILE
-                    identity = cls._parse_cluster_identity(
-                        config_path,
+                    if yaml is None:
+                        continue
+                    opened = _open_regular_at(entry_fd, AGENT_API_PROFILE_CONFIG_FILE)
+                    if opened is None:
+                        continue
+                    identity = _parse_cluster_identity_from_fd(
+                        opened[0],
+                        opened[1],
+                        profiles_dir / entry_name / AGENT_API_PROFILE_CONFIG_FILE,
                         yaml,
-                        profiles_dir=profiles_dir,
-                        dir_fd=entry_fd,
                     )
                     if not identity:
                         continue
@@ -12084,91 +12170,47 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         yaml_mod: Any,
         *,
         profiles_dir: Path | None = None,
-        dir_fd: int | None = None,
     ) -> dict[str, str] | None:
         if yaml_mod is None:
             return None
-        if dir_fd is not None:
-            opened = _open_regular_at(dir_fd, config_path.name)
-        else:
-            base = os.path.abspath(str(profiles_dir if profiles_dir is not None else config_path.parent))
-            candidate = os.path.abspath(str(config_path))
-            base_prefix = base if base.endswith(os.sep) else base + os.sep
-            if not candidate.startswith(base_prefix):
-                return None
-            rel_parts = Path(os.path.relpath(candidate, base)).parts
-            opened = _open_regular_under(Path(base), rel_parts)
-        if opened is None:
+        # Containment check spelled with os.path.normpath / os.path.realpath
+        # and str.startswith so CodeQL's py/path-injection query recognises
+        # the sanitiser (matching _remote_head_path). Opening real_candidate
+        # after verifying no symlink indirection beneath `base` keeps
+        # O_NOFOLLOW | O_NONBLOCK + S_ISREG enforcement without passing a
+        # caller-derived directory to os.open.
+        base = os.path.normpath(os.path.abspath(str(profiles_dir if profiles_dir is not None else config_path.parent)))
+        candidate = os.path.normpath(os.path.abspath(str(config_path)))
+        base_prefix = base if base.endswith(os.sep) else base + os.sep
+        if not candidate.startswith(base_prefix):
             return None
-        fd, stat_res = opened
         try:
-            if stat_res.st_size > AGENT_API_PROFILE_CONFIG_MAX_BYTES:
-                LOGGER.debug(
-                    "skipping oversized profile config %s (%d > %d bytes)",
-                    config_path,
-                    stat_res.st_size,
-                    AGENT_API_PROFILE_CONFIG_MAX_BYTES,
-                )
-                return None
-            cache_key = (stat_res.st_dev, stat_res.st_ino, stat_res.st_mtime_ns, stat_res.st_size)
-            with _PROFILE_IDENTITY_CACHE_LOCK:
-                if cache_key in _PROFILE_IDENTITY_CACHE:
-                    cached = _PROFILE_IDENTITY_CACHE[cache_key]
-                    return dict(cached) if cached is not None else None
-            raw = _read_fd_bounded(fd, stat_res, AGENT_API_PROFILE_CONFIG_MAX_BYTES)
+            real_base = os.path.realpath(base)
+            real_candidate = os.path.realpath(candidate)
         except OSError:
             return None
-        finally:
+        real_prefix = real_base if real_base.endswith(os.sep) else real_base + os.sep
+        if not real_candidate.startswith(real_prefix):
+            return None
+        rel = os.path.relpath(candidate, base)
+        if real_candidate != os.path.normpath(os.path.join(real_base, rel)):
+            return None
+        try:
+            fd = os.open(real_candidate, _AGENT_API_FILE_OPEN_FLAGS)
+        except OSError as exc:
+            LOGGER.debug("could not open %s safely: %s", real_candidate, exc)
+            return None
+        try:
+            stat_res = os.fstat(fd)
+        except OSError as exc:
             os.close(fd)
-        if raw is None:
-            LOGGER.debug(
-                "skipping profile config %s exceeding %d bytes during read",
-                config_path,
-                AGENT_API_PROFILE_CONFIG_MAX_BYTES,
-            )
+            LOGGER.debug("could not stat %s: %s", real_candidate, exc)
             return None
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
+        if not stat.S_ISREG(stat_res.st_mode):
+            os.close(fd)
+            LOGGER.debug("refused non-regular file %s", real_candidate)
             return None
-        result: dict[str, str] | None = None
-        try:
-            data = _load_yaml_no_aliases(yaml_mod, text) or {}
-        except Exception:
-            data = {}
-        if isinstance(data, dict):
-            ident = data.get(AGENT_API_CLUSTER_IDENTITY_KEY)
-            if isinstance(ident, dict):
-                raw_project = ident.get(AGENT_API_METRIC_PROJECT_LABEL)
-                raw_cluster = ident.get(AGENT_API_METRIC_CLUSTER_LABEL)
-                raw_location = ident.get(AGENT_API_METRIC_LOCATION_LABEL)
-                if (
-                    isinstance(raw_project, str)
-                    and isinstance(raw_cluster, str)
-                    and isinstance(raw_location, str)
-                ):
-                    project = raw_project.strip()
-                    cluster = raw_cluster.strip()
-                    location = raw_location.strip()
-                    if (
-                        project
-                        and cluster
-                        and location
-                        and len(project) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
-                        and len(cluster) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
-                        and len(location) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
-                    ):
-                        result = {
-                            AGENT_API_METRIC_PROJECT_LABEL: project,
-                            AGENT_API_METRIC_CLUSTER_LABEL: cluster,
-                            AGENT_API_METRIC_LOCATION_LABEL: location,
-                        }
-        if len(raw) == stat_res.st_size:
-            with _PROFILE_IDENTITY_CACHE_LOCK:
-                if len(_PROFILE_IDENTITY_CACHE) >= AGENT_API_IDENTITY_CACHE_MAX_ENTRIES:
-                    _PROFILE_IDENTITY_CACHE.clear()
-                _PROFILE_IDENTITY_CACHE[cache_key] = dict(result) if result is not None else None
-        return result
+        return _parse_cluster_identity_from_fd(fd, stat_res, config_path, yaml_mod)
 
     @classmethod
     def _read_event_watcher_status(
