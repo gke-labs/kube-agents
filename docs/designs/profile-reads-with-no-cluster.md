@@ -47,7 +47,9 @@ none. Both verifiers hold that rule (`agents/platform/scripts/task_credential.py
   `upgrade-readiness-watch` script on the same profile, its two reads
   (`report_upgrade_readiness_watch_permits`), plus, for a built-in run of the
   `listing-none-watch` script on the same profile, its one read
-  (`report_listing_none_watch_permits`), and no other route. Each other task with no cluster gets no broker
+  (`report_listing_none_watch_permits`), plus, for a built-in run of the
+  `eod-event-watcher-daily-report` script on the same profile, the weekday recap's events
+  read (`report_eod_report_permits`, #10605), and no other route. Each other task with no cluster gets no broker
   credential and runs local commands only.
 
 The platform's fleet-wide work reads many projects in one run, and part of it reads no cluster

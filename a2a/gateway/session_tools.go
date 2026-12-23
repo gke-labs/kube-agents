@@ -342,7 +342,7 @@ func (g *Gateway) authorizeSessionTool(ctx context.Context, pod string, req lib.
 	defer l.Unlock()
 
 	var rec *SessionRecord
-	if err := withRetry(kvRetryAttempts, func() error {
+	if err := withRetry(ctx, kvRetryAttempts, func() error {
 		var e error
 		rec, e = g.reg.Get(ctx, key)
 		return e
