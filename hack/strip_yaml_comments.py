@@ -35,7 +35,7 @@ _LINE_END_CHARS = frozenset({"\n", "\r", "\x85", "\u2028", "\u2029"})
 _BLOCK_SCALAR_STYLES = frozenset({"|", ">"})
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n|\x85|\u2028|\u2029")
 _INLINE_COMMENT_RE = re.compile(r"[ \t]*#[^\r\n\x85\u2028\u2029]*$")
-_BLOCK_HEADER_COMMENT_RE = re.compile(r"[ \t]+#[^\r\n\x85\u2028\u2029]*$")
+_BLOCK_HEADER_COMMENT_RE = re.compile(r"[ \t]*#[^\r\n\x85\u2028\u2029]*$")
 _MISSING_PYYAML = (
     "strip_yaml_comments needs PyYAML: python3 -m pip install pyyaml"
     " (or make test-python-deps)"

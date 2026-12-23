@@ -8,7 +8,12 @@ from __future__ import annotations
 
 import builtins
 import io
+import os
 import pathlib
+import shlex
+import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -22,6 +27,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 ADMISSION_DIR = REPO_ROOT / "k8s-operator" / "config" / "admission"
 CHART_TEMPLATES_DIR = REPO_ROOT / "charts" / "kube-agents" / "templates"
 MODULE_PATH = pathlib.Path(__file__).resolve().with_name("strip_yaml_comments.py")
+SYNC_SCRIPT = REPO_ROOT / "hack" / "sync-chart-manifests.sh"
 
 # Chart-native admission policies that have no source under k8s-operator/config/admission/.
 CHART_NATIVE_POLICIES = frozenset({
@@ -29,17 +35,24 @@ CHART_NATIVE_POLICIES = frozenset({
     "helpers-script-paths-admission-policy.yaml",
 })
 
+# Exercise both the pure-Python SafeLoader fallback and libyaml's CSafeLoader when present.
+LOADERS = [yaml.SafeLoader] + ([yaml.CSafeLoader] if hasattr(yaml, "CSafeLoader") else [])
+
 
 class StripYamlCommentsTest(unittest.TestCase):
     def _assert_same_yaml(self, source: str, expected_text: str | None = None) -> str:
-        stripped = syc.strip_yaml_comments(source)
-        self.assertEqual(
-            list(yaml.safe_load_all(stripped)),
-            list(yaml.safe_load_all(source)),
-            f"parsed YAML changed after stripping comments:\n{stripped}",
-        )
-        if expected_text is not None:
-            self.assertEqual(stripped, expected_text)
+        stripped = ""
+        for loader in LOADERS:
+            with self.subTest(loader=loader.__name__):
+                with unittest.mock.patch.object(syc, "_YAML_LOADER", loader):
+                    stripped = syc.strip_yaml_comments(source)
+                self.assertEqual(
+                    list(yaml.load_all(stripped, Loader=loader)),
+                    list(yaml.load_all(source, Loader=loader)),
+                    f"parsed YAML changed after stripping comments under {loader.__name__}:\n{stripped}",
+                )
+                if expected_text is not None:
+                    self.assertEqual(stripped, expected_text)
         return stripped
 
     def test_strips_full_line_and_inline_comments_while_preserving_formatting(self) -> None:
@@ -162,10 +175,26 @@ class StripYamlCommentsTest(unittest.TestCase):
         )
         self._assert_same_yaml(source, expected)
 
+    def test_strips_zero_space_block_header_comment_under_c_loader(self) -> None:
+        self.assertEqual(syc._strip_block_header_comment("|-#comment\n  hi\n"), "|-\n  hi\n")
+        if hasattr(yaml, "CSafeLoader"):
+            source = "a: |-#comment\n  # keep body hash\n  hi\n"
+            expected = "a: |-\n  # keep body hash\n  hi\n"
+            with unittest.mock.patch.object(syc, "_YAML_LOADER", yaml.CSafeLoader):
+                stripped = syc.strip_yaml_comments(source)
+            self.assertEqual(stripped, expected)
+            self.assertEqual(
+                list(yaml.load_all(stripped, Loader=yaml.CSafeLoader)),
+                list(yaml.load_all(source, Loader=yaml.CSafeLoader)),
+            )
+
     def test_handles_empty_comment_only_crlf_anchors_and_eof_without_newline(self) -> None:
-        self.assertEqual(syc.strip_yaml_comments(""), "")
-        self.assertEqual(syc.strip_yaml_comments("# only a comment\n# two\n"), "")
-        self.assertEqual(syc.strip_yaml_comments("# no newline"), "")
+        for loader in LOADERS:
+            with self.subTest(loader=loader.__name__):
+                with unittest.mock.patch.object(syc, "_YAML_LOADER", loader):
+                    self.assertEqual(syc.strip_yaml_comments(""), "")
+                    self.assertEqual(syc.strip_yaml_comments("# only a comment\n# two\n"), "")
+                    self.assertEqual(syc.strip_yaml_comments("# no newline"), "")
         self._assert_same_yaml("a: 1 # eof without newline", "a: 1")
         self._assert_same_yaml(
             "# crlf\r\na: 1 # inline\r\nb: |-\r\n  # keep\r\n  hi\r\n",
@@ -177,19 +206,28 @@ class StripYamlCommentsTest(unittest.TestCase):
         )
 
     def test_invalid_yaml_raises_yaml_error(self) -> None:
-        with self.assertRaises(yaml.YAMLError):
-            syc.strip_yaml_comments('key: "unterminated string\n')
+        for loader in LOADERS:
+            with self.subTest(loader=loader.__name__):
+                with unittest.mock.patch.object(syc, "_YAML_LOADER", loader):
+                    with self.assertRaises(yaml.YAMLError):
+                        syc.strip_yaml_comments('key: "unterminated string\n')
 
     def test_all_admission_policy_sources_strip_cleanly_without_changing_parsed_yaml(self) -> None:
         sources = sorted(ADMISSION_DIR.rglob("*.yaml"))
         self.assertGreaterEqual(len(sources), 12)
         for path in sources:
-            with self.subTest(policy=str(path.relative_to(REPO_ROOT))):
-                original = path.read_text(encoding="utf-8")
-                stripped = self._assert_same_yaml(original)
-                self.assertLess(len(stripped), len(original))
-                comment_lines = [line for line in stripped.splitlines() if line.lstrip().startswith("#")]
-                self.assertEqual(comment_lines, [])
+            original = path.read_text(encoding="utf-8")
+            for loader in LOADERS:
+                with self.subTest(policy=str(path.relative_to(REPO_ROOT)), loader=loader.__name__):
+                    with unittest.mock.patch.object(syc, "_YAML_LOADER", loader):
+                        stripped = syc.strip_yaml_comments(original)
+                    self.assertEqual(
+                        list(yaml.load_all(stripped, Loader=loader)),
+                        list(yaml.load_all(original, Loader=loader)),
+                    )
+                    self.assertLess(len(stripped), len(original))
+                    comment_lines = [line for line in stripped.splitlines() if line.lstrip().startswith("#")]
+                    self.assertEqual(comment_lines, [])
 
     def test_synced_chart_admission_policies_contain_only_generated_header_comment(self) -> None:
         templates = sorted(
@@ -258,6 +296,72 @@ class StripYamlCommentsTest(unittest.TestCase):
                     )
         self.assertEqual(caught.exception.code, syc._EXIT_CANNOT_RUN)
         self.assertIn("PyYAML", err.getvalue())
+
+
+class SyncScriptStripperFailureTest(unittest.TestCase):
+    """`sync-chart-manifests.sh --check` passes stripper failures through cleanly without temp leaks."""
+
+    SHIM_STDERR = "shim: strip_yaml_comments failure"
+
+    def _run_check_with_stripper_failure(
+        self, exit_code: int, fail_on_arg_suffix: str | None = None
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        with tempfile.TemporaryDirectory() as root:
+            root_path = pathlib.Path(root)
+            shim_dir = root_path / "bin"
+            shim_dir.mkdir()
+            work_tmp = root_path / "tmp"
+            work_tmp.mkdir()
+            match_expr = (
+                f'case "$2" in *{shlex.quote(fail_on_arg_suffix)}) true ;; *) false ;; esac'
+                if fail_on_arg_suffix
+                else "true"
+            )
+            shim = shim_dir / "python3"
+            shim.write_text(
+                "#!/bin/sh\n"
+                f'if [ "$(basename "$1")" = "strip_yaml_comments.py" ] && {match_expr}; then\n'
+                f"  echo '{self.SHIM_STDERR}' >&2\n"
+                f"  exit {exit_code}\n"
+                "fi\n"
+                f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+                encoding="utf-8",
+            )
+            shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+            env = dict(
+                os.environ,
+                PATH=f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                TMPDIR=str(work_tmp),
+            )
+            proc = subprocess.run(
+                [str(SYNC_SCRIPT), "--check"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            leftovers = sorted(p.name for p in work_tmp.iterdir())
+            return proc, leftovers
+
+    def test_stripper_exit_codes_propagate_without_drift_hint_or_leftover_temps(self) -> None:
+        for code in (syc._EXIT_ERROR, syc._EXIT_CANNOT_RUN):
+            with self.subTest(exit_code=code):
+                proc, leftovers = self._run_check_with_stripper_failure(code)
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                self.assertIn(self.SHIM_STDERR, proc.stderr)
+                self.assertNotIn("run 'make chart-sync'", proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertEqual(leftovers, [], f"leaked temp files in TMPDIR: {leftovers}")
+
+    def test_fallback_stripper_failure_cleans_up_prior_stripped_temp_file(self) -> None:
+        proc, leftovers = self._run_check_with_stripper_failure(
+            syc._EXIT_ERROR,
+            fail_on_arg_suffix="agentschedule-creator-policy-paramless.yaml",
+        )
+        self.assertEqual(proc.returncode, syc._EXIT_ERROR, proc.stderr)
+        self.assertIn(self.SHIM_STDERR, proc.stderr)
+        self.assertNotIn("run 'make chart-sync'", proc.stderr)
+        self.assertEqual(leftovers, [], f"leaked temp files in TMPDIR: {leftovers}")
 
 
 if __name__ == "__main__":

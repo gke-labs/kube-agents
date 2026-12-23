@@ -9,11 +9,12 @@
 #   - k8s-operator/config/profiles/role.yaml is the Role document of config/rbac/role.yaml,
 #     copied whole for the profile namespace's kustomization (kustomize refuses a resource
 #     above its own directory). The one destination under k8s-operator/config/.
-#   - templates/*-admission-policy.yaml (the 12 operator-owned policies below) are synced from
-#     config/admission/ with YAML `#` comments stripped via hack/strip_yaml_comments.py so the
-#     Helm release Secret stays under Kubernetes's 1 MiB cap (Helm stores each template once in
-#     the chart archive and once in the rendered manifest; all rationale comments stay in the
-#     source files under k8s-operator/config/admission/).
+#   - templates/*-admission-policy.yaml (the operator-owned policies synced from
+#     config/admission/ below) are copied with YAML `#` comments stripped via
+#     hack/strip_yaml_comments.py so the Helm release Secret stays under Kubernetes's
+#     1 MiB cap (Helm stores each template once in the chart archive and once in the
+#     rendered manifest; all rationale comments stay in the source files under
+#     k8s-operator/config/admission/).
 #   - templates/agent-rbac-admission-policy.yaml is config/admission/agent-rbac-policy.yaml
 #     wrapped in the chart's values gate. The chart is the only thing that installs those
 #     policies, so a drifted copy is a backstop nobody applies.
@@ -24,6 +25,10 @@
 #     wrapped in the kube-agents.webConsoleCRPolicyEnabled helper.
 #   - templates/agentschedule-provenance-admission-policy.yaml is config/admission/agentschedule-provenance-policy.yaml
 #     under the admission values gate, with the chart's operator identity substituted.
+#   - templates/agentschedule-creator-admission-policy.yaml is config/admission/agentschedule-creator-policy.yaml
+#     (with config/admission/fallback/agentschedule-creator-policy-paramless.yaml when ScheduleRunners
+#     is not served) under kube-agents.agentScheduleCreatorPolicyEnabled and A2A_AGENTSCHEDULE_CREATOR_POLICY,
+#     with the chart's operator identity substituted.
 #   - templates/agentschedule-builtin-admission-policy.yaml is config/admission/agentschedule-builtin-policy.yaml
 #     under the admission values gate, with the chart's operator identity substituted for the
 #     second of its operator usernames, as for the agent RBAC policy.
@@ -109,6 +114,14 @@ readonly FOOTPRINT_DST=charts/kube-agents/files/footprint.yaml
 check=false
 [[ "${1:-}" == "--check" ]] && check=true
 
+CLEANUP_FILES=()
+cleanup() {
+  if [[ ${#CLEANUP_FILES[@]} -gt 0 ]]; then
+    rm -f "${CLEANUP_FILES[@]}"
+  fi
+}
+trap cleanup EXIT
+
 fail() {
   echo "ERROR: $1 (run 'make chart-sync' and commit the result)" >&2
   exit 1
@@ -116,9 +129,9 @@ fail() {
 
 strip_policy_to_file() {
   local src=$1 dst=$2 rc=0
+  CLEANUP_FILES+=("$dst")
   python3 "$YAML_COMMENT_STRIPPER" "$src" >"$dst" || rc=$?
   if [[ $rc -ne 0 ]]; then
-    rm -f "$dst"
     exit "$rc"
   fi
 }
