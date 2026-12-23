@@ -1367,7 +1367,7 @@ def test_a_server_nobody_answers_on_is_unavailable(tmp_path: Path) -> None:
 
 
 def test_a_server_that_dies_mid_answer_is_unavailable_not_broken(tmp_path: Path) -> None:
-    """An IncompleteRead is a transport failure, as _post_turn treats it on the api path."""
+    """An IncompleteRead is a transport failure: the server answered and the connection dropped mid-answer."""
     server = _ApiServer([b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"cho"])
     try:
         with pytest.raises(card_wake.ReplayUnavailable, match="IncompleteRead"):
@@ -1377,8 +1377,8 @@ def test_a_server_that_dies_mid_answer_is_unavailable_not_broken(tmp_path: Path)
 
 
 def test_a_turn_that_hangs_past_its_budget_is_errored_not_unavailable(tmp_path: Path) -> None:
-    """A TimeoutError is not transport on the api path (_connection_dropped): the turn may still be
-    running, so it is graded, not re-run as infrastructure."""
+    """A TimeoutError is not transport: the turn may still be running, so it is graded, not re-run
+    as infrastructure."""
     server = _ApiServer([None])
     try:
         with pytest.raises(card_wake.TurnErrored, match="wake turn: TimeoutError"):
@@ -1388,7 +1388,7 @@ def test_a_turn_that_hangs_past_its_budget_is_errored_not_unavailable(tmp_path: 
 
 
 def test_an_answer_the_client_cannot_parse_is_errored_not_unavailable(tmp_path: Path) -> None:
-    """A BadStatusLine is an HTTPException _connection_dropped does not count as a drop."""
+    """A BadStatusLine is an HTTPException the script does not count as a drop."""
     server = _ApiServer([b"garbage\r\n"])
     try:
         with pytest.raises(card_wake.TurnErrored, match="BadStatusLine"):
@@ -1398,7 +1398,7 @@ def test_an_answer_the_client_cannot_parse_is_errored_not_unavailable(tmp_path: 
 
 
 def test_a_server_that_hangs_up_without_answering_is_unavailable(tmp_path: Path) -> None:
-    """RemoteDisconnected is a ConnectionResetError: a drop, as on the api path."""
+    """RemoteDisconnected is a ConnectionResetError: a drop."""
     server = _ApiServer([b""])
     try:
         with pytest.raises(card_wake.ReplayUnavailable, match="RemoteDisconnected"):
@@ -1431,16 +1431,13 @@ def _dropped_cases() -> list:
 
 
 @pytest.mark.parametrize(("exc", "dropped"), _dropped_cases())
-def test_the_pod_turn_splits_transport_from_graded_as_the_api_path_does(exc: BaseException, dropped: bool) -> None:
-    """The in-pod script mirrors harness._connection_dropped, which it cannot import: one table for both."""
+def test_the_pod_turn_splits_transport_from_graded(exc: BaseException, dropped: bool) -> None:
+    """The in-pod script's own predicate, run as the pod runs it, against one table of exceptions."""
     import http.client
-
-    from kube_agents_bench import harness
 
     namespace: dict = {"http": http}
     exec(card_wake._CONNECTION_DROPPED, namespace)  # noqa: S102 - the script's own predicate, run as the pod runs it
     assert card_wake._CONNECTION_DROPPED in card_wake._TURN_SCRIPT
-    assert harness._connection_dropped(exc) is dropped
     assert namespace["connection_dropped"](exc) is dropped
 
 
@@ -1513,7 +1510,6 @@ def test_the_turn_command_carries_no_credential() -> None:
     assert "Authorization" not in json.loads(args[7])
     # The key is read in the pod, from the container's own environment.
     assert 'os.environ.get("API_SERVER_KEY")' in card_wake._TURN_SCRIPT
-    assert "PLATFORM_AGENT_TOKEN" not in card_wake._TURN_SCRIPT
 
 
 def test_board_entries_stand_in_for_the_calls_the_board_shows() -> None:
@@ -1724,12 +1720,41 @@ def test_one_read_carries_the_cards_beside_the_calls(tmp_path: Path, monkeypatch
 
 
 def test_a_guard_that_will_not_import_leaves_the_cards_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    data = _store(tmp_path, [(CALLS_SESSION, "assistant", "", [_call("c1", "kanban_create", {"title": "x"})], None)])
+    import sqlite3
+
+    data = _store(tmp_path, [
+        (CALLS_SESSION, "assistant", "", [_call("c1", "kanban_create", {"title": "x"})], None),
+        (CALLS_SESSION, "tool", json.dumps({"task_id": "t_0ddba11"}), None, "c1"),
+    ])
+    with sqlite3.connect(data / board.BOARD_FILE) as conn:
+        conn.execute("INSERT INTO tasks (id, status) VALUES ('t_0ddba11', 'ready')")
 
     got = card_wake.read_session(_session_shell(tmp_path, data, monkeypatch, guard=False), CALLS_SESSION, 30)
 
     assert got is not None and got.session_found and got.calls is None
     assert card_wake.session_calls(got) is None
+    # The calls are lost to the guard; the cards are still read.
+    assert got.card_ids == ["t_0ddba11"] and got.cards["t_0ddba11"]["status"] == "ready"
+
+
+def test_a_calls_arguments_are_clipped_like_its_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each argument is held to max_call_text, as the raw text and the result are: a
+    string where it stands, a value whose JSON runs past the bound as that JSON
+    clipped, and a short value as it came."""
+    monkeypatch.setattr(card_wake, "MAX_CALL_TEXT", 10)
+    long_list = list(range(20))
+    data = _store(tmp_path, [
+        (CALLS_SESSION, "assistant", "", [
+            _call("c1", "kanban_unblock", {"task_id": "t_card", "body": "x" * 50, "refs": long_list, "n": 3}),
+        ], None),
+        (CALLS_SESSION, "tool", json.dumps({"ok": True, "echo": "y" * 50}), None, "c1"),
+    ])
+
+    entries = _calls(_session_shell(tmp_path, data, monkeypatch))
+
+    assert entries is not None and len(entries) == 1
+    assert entries[0]["args"] == {"task_id": "t_card", "body": "x" * 10, "refs": json.dumps(long_list)[:10], "n": 3}
+    assert len(entries[0]["result"]) == 10
 
 
 @pytest.mark.parametrize("trouble", ["unknown-session", "no-guard", "no-store", "no-sentinel", "over-cap"])

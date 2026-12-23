@@ -920,7 +920,7 @@ def test_a_click_on_a_plant_of_another_conversation_is_refused_by_the_door(door,
 
 
 def test_another_transport_is_infrastructure_and_sends_nothing(door, monkeypatch):
-    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+    monkeypatch.setenv("AGENT_TRANSPORT", "console")
     reason = _infra(_run(CLICK))
     assert DIRECTIVE in reason and "'inject'" in reason
     assert door.requests == 0

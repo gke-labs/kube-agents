@@ -44,8 +44,8 @@ def test_a_directive_with_no_ask_is_refused():
         stop_hook.parse(DIRECTIVE + "\n  ")
 
 
-def test_the_api_transport_refuses_a_stopped_ask(monkeypatch):
-    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+def test_another_transport_refuses_a_stopped_ask(monkeypatch):
+    monkeypatch.setenv("AGENT_TRANSPORT", "console")
     got = harness.KubeAgentsHarness()._execute(f"{DIRECTIVE}\nask")
     assert DIRECTIVE in " ".join(got.errors)
 

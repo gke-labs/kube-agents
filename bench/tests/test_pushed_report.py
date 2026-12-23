@@ -79,8 +79,8 @@ def test_a_near_miss_directive_is_refused_not_sent():
         pushed_report.parse(f"{DIRECTIVE} extra\nopening: a\nreport: b\nreply: c")
 
 
-def test_the_api_transport_refuses_the_replay(monkeypatch):
-    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+def test_another_transport_refuses_the_replay(monkeypatch):
+    monkeypatch.setenv("AGENT_TRANSPORT", "console")
     got = harness.KubeAgentsHarness()._execute(PROMPT)
     assert DIRECTIVE in " ".join(got.errors)
     glued = harness.KubeAgentsHarness()._execute(f"{DIRECTIVE} opening: a report: b reply: c")

@@ -422,7 +422,7 @@ def test_a_failed_setup_is_infrastructure_and_sends_nothing(
     assert seen == []
 
 
-@pytest.mark.parametrize("transport", [harness.TRANSPORT_API, harness.TRANSPORT_SLACK])
+@pytest.mark.parametrize("transport", [harness.TRANSPORT_CONSOLE, harness.TRANSPORT_SLACK])
 def test_another_transport_is_refused_before_anything_is_made(
     wired: FakeCluster, monkeypatch: pytest.MonkeyPatch, transport: str
 ) -> None:

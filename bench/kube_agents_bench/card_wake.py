@@ -479,7 +479,7 @@ print(json.dumps(out))
 # not a Secret (platformagent_manifests.go: "a MARKER RATHER THAN A SECRET on
 # purpose"; it is pinned in the managed .env too). The turn script reads that
 # variable inside the pod exactly as the notifier does, so the harness never
-# holds or sees a key: no PLATFORM_AGENT_TOKEN, no port-forward, no door.
+# holds or sees a key: no port-forward, no door.
 
 # A bridge session id is ``a2a-`` and the conversation's contextId, and the
 # gateway's contextIds are ``ctx-<hex>`` (board.api_session_id), so every
@@ -490,7 +490,7 @@ SESSION_PREFIX = "a2a-ctx-devops-bench-"
 # script imports the image's own (tools.kanban_wake_guard) and sends those.
 WAKE_HEADER = "X-Kube-Agents-Wake-Turn"
 SESSION_ID_HEADER = "X-Hermes-Session-Id"
-# The eval run tag the harness sends on every turn (harness._EVAL_RUN_HEADER).
+# The header carrying the eval run tag every turn sends (harness._eval_run_record).
 _EVAL_RUN_HEADER = "X-Kube-Agents-Eval-Run"
 # The headers the bridge's api executor adds to a person's turn (api.go,
 # apiTurn): the memory scope, the replay guard and the relay mark, which keeps
@@ -505,20 +505,21 @@ FAILURE_REASON_HEADER = "X-Hermes-Failure-Reason"
 # The refusals naming no reason that say no turn ran, retried in the pod: the
 # API server's cap on concurrent runs (429) and a draining gateway (503), as
 # the bridge's sendTurn and the notifier's self-post retry them, and the
-# gateway statuses 502 and 504, so the set is the api path's own
-# (harness._RETRYABLE_STATUSES); the harness records one the retries did not
-# clear as infrastructure, as the api path does. Seconds between tries, all
-# inside the turn's own budget.
+# gateway statuses 502 and 504; the harness records one the retries did not
+# clear as infrastructure. Seconds between tries, all inside the turn's own
+# budget.
 RETRY_STATUSES = (429, 502, 503, 504)
 RETRY_DELAYS_SECONDS = (2, 5, 10, 20)
 # The session row's token columns the script reads back, the ones
 # ``/api/sessions/<id>`` serves (harness._SESSION_TOKEN_KEYS).
 SESSION_TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "output_tokens")
 
-# harness._connection_dropped, which the in-pod turn script cannot import:
-# whether a turn's failure with no HTTP status is a connection lost in flight
-# (transport) rather than a timeout or an unreadable answer. A test pins the
-# two to one table of exceptions.
+# Whether a turn's failure with no HTTP status is a connection lost in flight
+# (transport) rather than a timeout or an unreadable answer. A reset or a
+# half-closed keepalive says the socket went away; a timeout says the turn may
+# still be running, and an unreadable answer says the server answered.
+# ``URLError`` wraps the real ``OSError`` in ``reason``, so it is unwrapped
+# first. A test pins it to a table of exceptions.
 _CONNECTION_DROPPED = r"""
 def connection_dropped(exc):
     reason = getattr(exc, "reason", None)
@@ -538,8 +539,8 @@ def connection_dropped(exc):
 # columns, the failure reason header's name, and the turn's text. The key is read from the container's own
 # environment, as the notifier reads it, and never printed. The opener uses
 # no proxy, so no proxy variable in the container can route the loopback turn
-# and its key elsewhere. A failure with no HTTP status is split as
-# harness._post_turn splits it, by :data:`_CONNECTION_DROPPED`: ``transport``
+# and its key elsewhere. A failure with no HTTP status is split by
+# :data:`_CONNECTION_DROPPED`: ``transport``
 # says the connection was refused or dropped in flight (no answer seen, which
 # the harness records as infrastructure); ``errored`` says the turn hung past
 # its budget or its answer could not be read (``BadStatusLine``), which the
@@ -624,7 +625,7 @@ try:
             out["detail"] = "the API server's answer is not JSON: %s" % exc
             break
         except (OSError, http.client.HTTPException) as exc:
-            # As _post_turn splits them: refused or dropped in flight
+            # Refused or dropped in flight
             # (IncompleteRead, RemoteDisconnected) is transport; hung past the
             # budget (TimeoutError) or garbled (BadStatusLine) is graded.
             out["transport" if connection_dropped(exc) else "errored"] = "%s: %s" % (type(exc).__name__, exc)
@@ -655,8 +656,7 @@ class ReplayBroken(RuntimeError):
 
 
 class TurnErrored(RuntimeError):
-    """A turn reached the API server and hung past its budget or came back unreadable: an agent error,
-    as ``harness._post_turn`` grades a timeout or a garbled answer on the api path."""
+    """A turn reached the API server and hung past its budget or came back unreadable: an agent error."""
 
 
 @dataclass(frozen=True)
@@ -1247,7 +1247,7 @@ def archive(shell: Callable[[str, float], str], key: str, timeout: float) -> Set
 # turn that delegated nothing; the merged run keeps both turns' captures.
 _WORKER_KEYS = ("worker_commands", "worker_trajectory")
 # A turn's own token buckets, kept under ``front_door`` when the other turn's
-# workers are folded in (as ``harness._fold_worker_tokens`` does for one turn).
+# workers are folded in.
 _FRONT_DOOR_BUCKETS = ("input", "cached", "cache_write", "reasoning", "output", "total")
 _TOKENS_CACHED = "cached"
 _TOKENS_FRONT_DOOR = "front_door"
@@ -1364,8 +1364,8 @@ def merge(
             if isinstance(tokens.get(_TOKENS_FRONT_DOOR), dict):
                 tokens[_TOKENS_FRONT_DOOR] = {**tokens[_TOKENS_FRONT_DOOR], _TOKENS_CACHED: None}
     elif isinstance(wake.tokens.get(_TOKENS_WORKERS), dict):
-        # As ``harness._fold_worker_tokens`` folded them into that turn's totals,
-        # keeping the session row's own numbers under ``front_door`` first.
+        # Folded into that turn's totals, keeping the session row's own numbers
+        # under ``front_door`` first.
         # Only for an answer turn that delegated nothing itself: one that did
         # already has its own front_door from the harness's fold.
         if not isinstance(answer.tokens.get(_TOKENS_WORKERS), dict):

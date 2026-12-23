@@ -1501,11 +1501,6 @@ def test_the_inject_port_forward_command_names_the_door(monkeypatch: pytest.Monk
         "-n",
         "kubeagents-system",
     ]
-    # The api path's call shape is unchanged by the two new parameters.
-    assert harness._port_forward_command(4242)[2:4] == [
-        "svc/platform-agent",
-        f"4242:{harness.SERVICE_API_PORT}",
-    ]
 
 
 def _transport_failures(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -1529,10 +1524,10 @@ def test_an_own_tunnel_forwards_the_inject_service_and_respawns_it_on_a_drop(
     established: list[tuple[int, str | None, int]] = []
     respawned: list[tuple[int, str | None, int]] = []
 
-    def _ensure(port: int, *, service: str | None = None, remote_port: int = harness.SERVICE_API_PORT) -> None:
+    def _ensure(port: int, *, service: str | None = None, remote_port: int = 0) -> None:
         established.append((port, service, remote_port))
 
-    def _reset(port: int, *, service: str | None = None, remote_port: int = harness.SERVICE_API_PORT) -> None:
+    def _reset(port: int, *, service: str | None = None, remote_port: int = 0) -> None:
         respawned.append((port, service, remote_port))
 
     monkeypatch.setattr(harness, "_ensure_port_forward", _ensure)
@@ -1585,7 +1580,7 @@ def test_a_respawn_after_a_standbys_503_forwards_to_the_new_holder(
     monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(local_port))
     targets: list[str | None] = []
 
-    def _forward(port: int, *, service: str | None = None, remote_port: int = harness.SERVICE_API_PORT) -> None:
+    def _forward(port: int, *, service: str | None = None, remote_port: int = 0) -> None:
         targets.append(service)
 
     monkeypatch.setattr(harness, "_ensure_port_forward", _forward)
@@ -1634,10 +1629,10 @@ def test_a_first_spawn_replaces_an_owned_tunnel_aimed_at_an_old_holder(
     monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(local_port))
     calls: list[tuple[str, str | None]] = []
 
-    def _ensure(port: int, *, service: str | None = None, remote_port: int = harness.SERVICE_API_PORT) -> None:
+    def _ensure(port: int, *, service: str | None = None, remote_port: int = 0) -> None:
         calls.append(("ensure", service))
 
-    def _reset(port: int, *, service: str | None = None, remote_port: int = harness.SERVICE_API_PORT) -> None:
+    def _reset(port: int, *, service: str | None = None, remote_port: int = 0) -> None:
         calls.append(("reset", service))
 
     monkeypatch.setattr(harness, "_ensure_port_forward", _ensure)
@@ -1730,7 +1725,6 @@ def test_a_listener_named_by_the_inject_url_is_still_used(stub_gateway: _StubGat
     [
         ("AGENT_INJECT_LOCAL_PORT", "AGENT_INJECT_URL", harness._INJECT_REMOTE_PORT),
         ("AGENT_A2A_DOOR_LOCAL_PORT", "AGENT_A2A_DOOR_URL", harness.a2a_door.REMOTE_PORT),
-        ("AGENT_LOCAL_PORT", "AGENT_URL", harness.SERVICE_API_PORT),
     ],
 )
 def test_a_token_doors_port_held_by_another_listener_is_refused(
@@ -1768,83 +1762,6 @@ def test_a_token_doors_port_held_by_this_runs_own_forward_is_kept(monkeypatch: p
                 harness._PF_PROCESSES.pop(port, None)
 
     assert spawned == []
-
-
-class _RecordingApi(http.server.BaseHTTPRequestHandler):
-    """An agent API listener that records each request's bearer and closes
-    the connection unanswered, as a forward to a dead pod does."""
-
-    authorizations: list[str] = []
-
-    def do_POST(self) -> None:  # noqa: N802
-        type(self).authorizations.append(self.headers.get("Authorization", ""))
-        self.close_connection = True
-
-    do_GET = do_POST
-
-    def log_message(self, *args: Any) -> None:
-        pass
-
-
-@pytest.fixture
-def recording_api(monkeypatch: pytest.MonkeyPatch) -> Generator[http.server.HTTPServer, None, None]:
-    _RecordingApi.authorizations = []
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RecordingApi)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setenv("AGENT_TRANSPORT", "api")
-    monkeypatch.delenv("AGENT_URL", raising=False)
-    monkeypatch.setenv("PLATFORM_AGENT_TOKEN", "api-token")
-    try:
-        yield server
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def test_a_listener_this_run_did_not_open_on_the_api_port_never_sees_the_token(
-    recording_api: http.server.HTTPServer, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Another session's port-forward on ``AGENT_LOCAL_PORT`` reaches that
-    session's install. The run refuses it on the first establish, without
-    retrying, and points at ``AGENT_URL``, the way to ride a listener on purpose."""
-    port = recording_api.server_port
-    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
-    spawned = _no_kubectl(monkeypatch)
-    establishes: list[int] = []
-    real_ensure = harness._ensure_port_forward
-
-    def _ensure(local_port: int, **kwargs: Any) -> None:
-        establishes.append(local_port)
-        real_ensure(local_port, **kwargs)
-
-    monkeypatch.setattr(harness, "_ensure_port_forward", _ensure)
-
-    result = KubeAgentsHarness().run("hello")
-
-    assert _RecordingApi.authorizations == []
-    assert infra(result)
-    assert str(port) in result.errors[0]
-    assert "AGENT_URL" in result.errors[0]
-    assert establishes == [port]
-    assert spawned == []
-
-
-def test_an_api_forward_that_dies_mid_run_sends_nothing_to_whoever_took_the_port(
-    recording_api: http.server.HTTPServer, monkeypatch: pytest.MonkeyPatch, fake_kubectl: Callable[..., _FakeKubectl]
-) -> None:
-    """This run's kubectl exits during the opening turn, and another listener
-    holds the port by the retry. The retry must not carry the token there:
-    the run ends infrastructure, not an errored answer."""
-    port = _free_port()
-    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
-    fake_kubectl(port, recording_api.server_port, dead=lambda: bool(_RecordingApi.authorizations))
-
-    result = KubeAgentsHarness().run("hello")
-
-    assert _RecordingApi.authorizations == ["Bearer api-token"]
-    assert infra(result)
-    assert "AGENT_URL" in result.errors[0]
-    assert result.output == ""
 
 
 def test_a_tunnel_replaced_mid_run_by_another_listener_gets_no_further_requests(
@@ -6723,10 +6640,10 @@ def test_a_malformed_profile_directive_errors_and_sends_nothing(stub_gateway: _S
     assert stub_gateway.submissions == []
 
 
-def test_the_api_transport_refuses_a_profile_ask(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only the inject door can address a profile; over api the directive would
-    reach the agent as text and be graded, so the run errors instead."""
-    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)
+def test_another_transport_refuses_a_profile_ask(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the inject door can address a profile; over another transport the
+    directive would reach the agent as text and be graded, so the run errors instead."""
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_CONSOLE)
     result = KubeAgentsHarness().run("[bench:profile name=cluster project=p1 location=l cluster=c] ask")
     assert result.errors and "needs AGENT_TRANSPORT=inject" in result.errors[0]
 

@@ -367,10 +367,11 @@ _MCP_TOKEN_KEY = "token"
 _MCP_TUNNEL_TIMEOUT_SECONDS = 60
 
 # The local end of the MCP server port-forward, and the name this suite reads it under. bench
-# (bench/kube_agents_bench/harness.py) reads AGENT_LOCAL_PORT for the same idea
-# with the opposite default: a fixed 8642, because it dials a URL it builds from
-# the number, where this suite yields the bound URL to its tests and wants an
-# ephemeral port. Sharing one name for two defaults is #971's finding 7 -- the
+# (bench/kube_agents_bench/harness.py) read AGENT_LOCAL_PORT for the same idea
+# until its api transport was removed (#10236), with the opposite default: a
+# fixed 8642, because it dialed a URL it built from the number, where this
+# suite yields the bound URL to its tests and wants an ephemeral port. Sharing
+# one name for two defaults was #971's finding 7 -- the
 # mitigation was a warning in .env.example telling the reader not to set it to
 # 0; two names need no warning. The legacy name is not read, only reported.
 #

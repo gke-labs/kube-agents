@@ -372,7 +372,7 @@ def test_a_door_ask_runs_as_its_caller_and_carries_the_chain_for_delegated_to(do
 
 
 def test_a_door_ask_runs_whatever_the_lanes_transport(door_ask, monkeypatch):
-    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+    monkeypatch.setenv("AGENT_TRANSPORT", "console")
     got, door = door_ask([_ended()])
     assert not got.errors and door.sends
 

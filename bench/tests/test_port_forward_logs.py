@@ -73,11 +73,11 @@ def test_a_temp_directory_is_still_cleaned_up(monkeypatch):
 
 
 def test_each_port_gets_its_own_log(monkeypatch, tmp_path):
-    # Units run concurrently on AGENT_LOCAL_PORT 28642+seq; one shared file
-    # would interleave their stderr and make neither readable.
+    # Units run concurrently on AGENT_INJECT_LOCAL_PORT 29099+seq; one shared
+    # file would interleave their stderr and make neither readable.
     monkeypatch.setenv("ARTIFACTS", str(tmp_path))
-    assert harness._pf_log_path(28642).name == "pf-28642.log"
-    assert harness._pf_log_path(28643).name == "pf-28643.log"
+    assert harness._pf_log_path(29099).name == "pf-29099.log"
+    assert harness._pf_log_path(29100).name == "pf-29100.log"
 
 
 def test_a_respawn_keeps_the_stderr_of_the_tunnel_that_died(monkeypatch, tmp_path):
@@ -114,9 +114,9 @@ def test_a_respawn_keeps_the_stderr_of_the_tunnel_that_died(monkeypatch, tmp_pat
         lambda port, host="127.0.0.1": any(t.returncode is None for t in spawned),
     )
 
-    harness._ensure_port_forward(port)
+    harness._ensure_port_forward(port, service="svc/platform-agent-a2a-inject", remote_port=harness._INJECT_REMOTE_PORT)
     spawned[0].returncode = 1  # the tunnel dies
-    harness._ensure_port_forward(port)
+    harness._ensure_port_forward(port, service="svc/platform-agent-a2a-inject", remote_port=harness._INJECT_REMOTE_PORT)
 
     text = harness._pf_log_path(port).read_text()
     assert text.count(harness._PF_SPAWN_MARKER) == 2
