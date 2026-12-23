@@ -1780,8 +1780,8 @@ entries and other profiles pass, and so does a `helpers` profile in another
 namespace (the broker serves only its own release's profiles). An update that
 leaves `spec` as it was on a profile being deleted passes too, so the
 operator's finalizer removal completes the delete of a profile that no longer
-matches. The chart turns the broker's sa-role-watch and upgrade-readiness watch
-routes on where it renders this policy, and the operator passes them to the
+matches. The chart turns the broker's sa-role-watch, upgrade-readiness watch
+and listing-none watch routes on where it renders this policy, and the operator passes them to the
 broker only while the policy is in force: the policy and its binding are as the
 chart renders them, the live `helpers` profile passes the admission policy's
 pins (scripts, `scriptsOnly`, tools and images), a server-side dry-run of a

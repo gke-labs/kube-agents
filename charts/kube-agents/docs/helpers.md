@@ -138,7 +138,8 @@ kube-agents.profilePins sets the helpers entry's admissionPolicy from it. The
 broker serves its sa-role-watch, upgrade-readiness watch and listing-none watch
 routes only with those variables, and the operator renders sa-role-watch-canary only where that
 admissionPolicy is true, so none of them is on where the profile they trust
-isn't pinned.
+isn't pinned. The operator also passes those variables to the broker only
+while the policy is in force (kube-agents.profilePins).
 ```
 
 ## kube-agents.fleetAuditPinShips
@@ -199,7 +200,13 @@ profile even where the chart ships none. The helpers entry:
   scriptPaths      kube-agents.helpersScriptPaths
 The operator withholds a gated row whose profile has no entry, or whose entry's
 admissionPolicy or profileShips is false, or whose live profile doesn't match the
-entry.
+entry. While the helpers entry's admissionPolicy is true, the operator passes the
+broker's helper route switches, and runs AgentSchedules on the helpers profile,
+only while the kube-agents-helpers-script-paths policy is in force; with no
+document at all, a malformed one or no helpers entry, it passes no switch and
+runs none. Where admissionPolicy is false it passes no switch, and runs those
+schedules as it would without the policy unless spec.deployment.env sets a
+switch.
 "fleet-audit", present always, whether or not profiles.fleetAudit.enabled (its
 admission policy renders either way, and pins a hand-made fleet-audit profile):
   admissionPolicy  true where kube-agents.fleetAuditPinShips holds, else false
