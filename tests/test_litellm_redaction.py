@@ -977,6 +977,29 @@ class TestCallback(unittest.TestCase):
         out = self._run(self._id_request("call_1__thought__" + self._signature()))
         self.assertNotIn(self._KEY_RUN, out["messages"][0]["tool_calls"][0]["id"])
 
+    def test_a_router_that_fails_or_a_model_that_isnt_a_name_means_no_exemption(self) -> None:
+        class Failing:
+            def get_model_list(self, model_name=None):
+                raise RuntimeError("router down")
+
+        saved = self.module._router
+        self.addCleanup(setattr, self.module, "_router", saved)
+        call_id = "call_1__thought__" + self._signature()
+        self.module._router = lambda: Failing()
+        got = self._run(self._id_request(call_id))["messages"][0]["tool_calls"][0]["id"]
+        self.assertNotIn(self._KEY_RUN, got, "a router that raises")
+        class AnyName:
+            # Answers Gemini for any name at all, so only the hook's own check
+            # of the request's model can refuse these.
+            def get_model_list(self, model_name=None):
+                return [{"litellm_params": {"model": "vertex_ai/gemini-3.5-flash"}}]
+
+        self.module._router = lambda: AnyName()
+        for model in (["gemini-alias"], {"m": "gemini-alias"}, 7, None):
+            with self.subTest(model=model):
+                got = self._run(self._id_request(call_id, model=model))["messages"][0]["tool_calls"][0]["id"]
+                self.assertNotIn(self._KEY_RUN, got)
+
     def test_the_alias_is_resolved_only_for_a_request_carrying_such_an_id(self) -> None:
         asked = []
 
@@ -1444,7 +1467,6 @@ class TestCallback(unittest.TestCase):
                 os.environ[_CONFIG_ENV_VAR] = previous
 
 
-@unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class TestLiteLLMSignatureSources(unittest.TestCase):
     """Where the pinned LiteLLM reads a Gemini thought signature back from an
     OpenAI-shaped request (litellm_core_utils/prompt_templates/factory.py
@@ -1471,6 +1493,8 @@ class TestLiteLLMSignatureSources(unittest.TestCase):
         source = _CALLBACK.read_text()
         self.assertIn('CALL_ID_SIGNATURE_SEPARATOR = "__thought__"', source)
 
+
+@unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class TestChartRender(unittest.TestCase):
     @staticmethod
     def _render(values: dict | None = None, extra_args: list[str] | None = None):
