@@ -512,6 +512,106 @@ func TestAPrimedChildsLongAnswerKeepsItsTextAndItsCutMark(t *testing.T) {
 	}
 }
 
+// TestAPrimedChildsLongAnswerKeepsItsCleanOpeningPastAMaskBeyondTheCap: a
+// mask the scrub makes past the primer's cap shortens the window, but takes
+// nothing from the clean opening before the cap: the primer keeps that
+// opening and its cut mark, never just the mark.
+func TestAPrimedChildsLongAnswerKeepsItsCleanOpeningPastAMaskBeyondTheCap(t *testing.T) {
+	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	opening := strings.Repeat("all pods are healthy. ", 200)[:4000]
+	var b strings.Builder
+	b.WriteString(opening)
+	for range 40 {
+		b.WriteString("token: " + childTestJWT + "\n")
+	}
+	for b.Len() < 20<<10 {
+		b.WriteString("checkout-gateway restarted once. ")
+	}
+	for _, c := range []struct {
+		name string
+		cap  int
+	}{{"result", primerTaskResultCap}, {"reason", primerTurnEndCap}} {
+		got := g.scrubPrimerText(b.String(), c.cap, TaskRef{ID: "c"}, lib.StateCompleted)
+		if want := opening[:c.cap-len("…")] + "…"; got != want {
+			t.Errorf("%s: got %d bytes %q..., want the first %d bytes of the opening and the mark", c.name, len(got), got[:min(len(got), 40)], c.cap-len("…"))
+		}
+	}
+}
+
+// windowEdgeHead lays out a window the scrub's edge cuts inside a credential:
+// a clean opening up to maskAt, a run the fake scrub masks (maskLen bytes,
+// before or past the cap), filler, then the head of a credential the
+// edge splits, which a real scrub could not read whole and so leaves as it
+// is. The head is long enough that the mask before the cap shifts its start
+// under the cap. inside puts a mask in the middle of the head. The head is
+// spelled HEAD so a test can find any byte of it.
+func windowEdgeHead(capBytes, maskAt, maskLen int, inside bool) (text string, scrub func(string) string) {
+	margin := childResultScrubMargin
+	head := strings.Repeat("HEAD", 3000)
+	if inside {
+		head = head[:2000] + "MASKME" + head[2000:]
+	}
+	run := "MASKME" + strings.Repeat("M", maskLen-len("MASKME"))
+	var b strings.Builder
+	b.WriteString(strings.Repeat("o", maskAt))
+	b.WriteString(run)
+	for b.Len() < capBytes+margin-len(head) {
+		b.WriteString("f")
+	}
+	b.WriteString(head)
+	text = b.String() + strings.Repeat("HEAD", 50) // the credential goes on past the window
+	scrub = func(s string) string {
+		s = strings.Replace(s, run, "[REDACTED]", 1)
+		return strings.ReplaceAll(s, "MASKME", "[REDACTED]")
+	}
+	return text, scrub
+}
+
+// TestASplitCredentialsHeadNeverComesInsideTheCap: the window's edge splits a
+// credential, whose head the scrub leaves as it is. A mask before the cap
+// shortens the text by more than the head is long, and the head must still
+// not reach the cap, with or without a mask inside the head. With a mask past
+// the cap the clean opening is kept whole.
+func TestASplitCredentialsHeadNeverComesInsideTheCap(t *testing.T) {
+	const capBytes = 2000
+	for _, c := range []struct {
+		name    string
+		maskAt  int
+		maskLen int
+		inside  bool
+	}{
+		{"mask before the cap", 100, 6000, false},
+		{"mask before the cap, a mask inside the head", 100, 6000, true},
+		{"mask past the cap", 2100, 4200, false},
+		{"mask past the cap, a mask inside the head", 2100, 4200, true},
+	} {
+		text, scrub := windowEdgeHead(capBytes, c.maskAt, c.maskLen, c.inside)
+		out, _, cut := scrubWindowWith(text, capBytes, scrub)
+		got := capWithNote(out, cut, capBytes, childResultCutNote)
+		if strings.Contains(got, "HEAD") {
+			t.Errorf("%s: a split credential's head reached the cap: ...%q", c.name, got[max(0, len(got)-60):])
+		}
+		if c.maskAt > capBytes && got != strings.Repeat("o", capBytes-len(childResultCutNote))+childResultCutNote {
+			t.Errorf("%s: got %d bytes, want the clean opening up to the cap and the note", c.name, len(got))
+		}
+	}
+}
+
+// TestASmallMaskBeforeTheCapKeepsTheTextAfterIt: when the scrub changes
+// something before the cap, the window still keeps all but its last margin
+// bytes, so the text after a small mask is kept up to near the cap, not cut
+// at the mask.
+func TestASmallMaskBeforeTheCapKeepsTheTextAfterIt(t *testing.T) {
+	const capBytes = 2000
+	text := strings.Repeat("o", 100) + "MASKMEMASKME" + strings.Repeat("k", capBytes+childResultScrubMargin)
+	scrub := func(s string) string { return strings.Replace(s, "MASKMEMASKME", "[REDACTED]", 1) }
+	out, _, cut := scrubWindowWith(text, capBytes, scrub)
+	got := capWithNote(out, cut, capBytes, childResultCutNote)
+	if kept := strings.Count(got, "k"); kept < capBytes-200 {
+		t.Fatalf("kept %d bytes of the text after the mask, want nearly all of it up to the cap (%d bytes)", kept, len(got))
+	}
+}
+
 // TestAWindowCutFanOutEntryNamesTheBatchsCut: an entry the scrub's window cut
 // ends in the batch's own cut note, for a result and for a question, even when
 // the scrub shortened it below its share.

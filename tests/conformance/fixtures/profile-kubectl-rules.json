@@ -612,6 +612,8 @@
     "table:credential_proxy.LISTING_FILTERED_ROLES": "gcloud's project-wide cluster listings, which stay on the broker",
     "table:credential_proxy.ROUTE_ROLES": "which routes the role reaches; a routed worker's kubectl reaches none of them",
     "refusal:task_confinement._check_embedded: {} names another cluster; a profile task reaches": "a gcloud argument's embedded cluster, not kubectl",
+    "refusal:task_confinement._check_embedded_location: {} names a location in a resource path; a profil": "a gcloud argument's embedded location, not kubectl",
+    "refusal:task_confinement._check_location_policy: f'--location-policy names zone {zone[:64]}; a pr": "a gcloud capacity flag's zones, not kubectl",
     "refusal:task_confinement._check_embedded: {} names projects/{}; a profile task reaches onl": "a gcloud argument's embedded project, not kubectl",
     "call:isinstance": "type tests on the task's target that pick the project-target path; the kubeconfig refusal they lead to is the target-cluster rule, and the exclusion check is the excluded-cluster rule",
     "call:os.getenv": "reads the management project's name from the environment for the project exclusion check, which holds no rule itself",
