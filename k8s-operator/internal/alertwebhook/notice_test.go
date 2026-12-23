@@ -30,8 +30,10 @@ import (
 // page of the sender give. No file is a recorded notice of a sender.
 
 // maxErrorRunes is over the longest error text of a refused notice: the
-// fixed start and the part of the JSON decoder at its limit.
-const maxErrorRunes = maxDecodeErrorRunes + 100
+// fixed start and the part of the JSON decoder at its limit of 200
+// characters. It is a number of its own, so that the test fails when the
+// limit of the source grows.
+const maxErrorRunes = 300
 
 func readNotice(t *testing.T, name string) []byte {
 	t.Helper()
@@ -77,6 +79,27 @@ func TestTheErrorOfARefusedNoticeIsCleanAndShort(t *testing.T) {
 		}
 		if !strings.Contains(text, "no JSON object") {
 			t.Errorf("%s: the error text %q does not say what is wrong", name, text[:min(len(text), 120)])
+		}
+	}
+}
+
+// A notice is one JSON value. A body with a second value behind the first is
+// refused, also when the first value alone is a notice that the parser takes.
+func TestABodyWithASecondJSONValueIsRefused(t *testing.T) {
+	generic := genericNotice(t, nil)
+	cloud := readNotice(t, "cloud_monitoring_open.json")
+	if _, _, err := ParseGeneric(testSender, generic); err != nil {
+		t.Fatalf("the generic notice alone: %v", err)
+	}
+	if _, _, err := ParseCloudMonitoring(testSender, TargetLabels{}, cloud); err != nil {
+		t.Fatalf("the Cloud Monitoring notice alone: %v", err)
+	}
+	for _, second := range []string{`{}`, ` {"state":"resolved"}`, ` x`} {
+		if _, _, err := ParseGeneric(testSender, append(append([]byte{}, generic...), second...)); err == nil {
+			t.Errorf("generic: a body with the second value %q is taken", second)
+		}
+		if _, _, err := ParseCloudMonitoring(testSender, TargetLabels{}, append(append([]byte{}, cloud...), second...)); err == nil {
+			t.Errorf("Cloud Monitoring: a body with the second value %q is taken", second)
 		}
 	}
 }

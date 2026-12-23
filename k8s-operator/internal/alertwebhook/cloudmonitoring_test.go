@@ -278,3 +278,37 @@ func TestParseCloudMonitoringRefuses(t *testing.T) {
 		}
 	}
 }
+
+// The target comes from the labels of the monitored resource and from no
+// other label map of the notice. A resource with no label for a field gives
+// an empty field, also when the user labels of the policy and the labels of
+// the metric have a label of that name: the adapter's own name, or a
+// configured one.
+func TestParseCloudMonitoringReadsNoTargetFromTheOtherLabelMaps(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		labels TargetLabels
+		key    string
+	}{
+		{name: "the adapter's own label name", key: cloudMonitoringClusterLabel},
+		{name: "a configured label name", labels: TargetLabels{Cluster: "team_cluster"}, key: "team_cluster"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := cloudMonitoringNoticeWith(t, func(incident map[string]any) {
+				delete(resourceLabels(incident), tc.key)
+				incident["policy_user_labels"] = map[string]any{tc.key: "from-the-policy"}
+				incident["metric"] = map[string]any{"labels": map[string]any{tc.key: "from-the-metric"}}
+			})
+			got, _, err := ParseCloudMonitoring(testSender, tc.labels, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Target.Cluster != "" {
+				t.Errorf("target.cluster = %q, want no cluster: the resource has no label %q", got.Target.Cluster, tc.key)
+			}
+			if got.Labels[tc.key] == "" {
+				t.Errorf("the record has no label %q, so the notice of the test does not have it in another label map", tc.key)
+			}
+		})
+	}
+}
