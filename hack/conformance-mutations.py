@@ -2464,6 +2464,56 @@ MUTATIONS: list[Mutation] = [
         "since the route gate closes the relay to it anyway",
     ),
     Mutation(
+        "A3-audit-report-read-credential-any-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            and not audit_report_read_credential_permits(self.command, self.path)\n        ):\n",
+         "            and False\n        ):\n"),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "let an audit-report-read credential reach every route, since the "
+        "profile that holds it is read-only -- a credential with no target "
+        "then reaches /v1/exec and the relays, which confine by a target",
+    ),
+    Mutation(
+        "A3-audit-report-read-allowlist-takes-a-write",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n)\n\n\ndef audit_report_read_credential_permits',
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n'
+         '    ("PUT", re.compile(f"{_REPORT_STREAM}/latest")),\n)\n\n\ndef audit_report_read_credential_permits'),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "add the write of a stream's latest report to the read list, so that "
+        "the persona can correct a report -- a profile on the reader list "
+        "then writes each stream with a credential that has no trigger",
+    ),
+    Mutation(
+        "A3-audit-report-read-allowlist-takes-the-run-start-record",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n)\n\n\ndef audit_report_read_credential_permits',
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n'
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_START}")),\n)\n\n\ndef audit_report_read_credential_permits'),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "add one more read of the store to the list, a record that a run "
+        "keeps for itself, without the decision that fixed the list at six",
+    ),
+    Mutation(
+        "A3-audit-report-read-list-drops-the-store-key-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return False\n    return report_credential_permits(method, path)\n",
+         "        return False\n    return True\n"),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "answer from the new list alone, since each of its entries is an "
+        "entry of the report credential's list -- a store key that decodes "
+        "to a traversal then passes the gate",
+    ),
+    Mutation(
+        "A3-profile-mcp-audit-report-read-as-a-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if getattr(principal.task, "audit_report_read_only", False):\n        principal = replace(principal, task=None)\n',
+         ""),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "read an audit-report-read credential as a task on the MCP relay, "
+        "since the route gate closes the relay to it anyway",
+    ),
+    Mutation(
         "A3-namespace-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
         ("        if self.principal.task_namespace is not None and not namespace_credential_permits(self.command, self.path):\n",
@@ -9778,6 +9828,15 @@ Mutation(
         "test_A3_every_step_passes_the_shape_scrub",
         "drop the second scrub, since the executor scrubbed already -- a "
         "credential the executor's rules missed in prose reaches the console",
+    ),
+    Mutation(
+        "A3-run-steps-result-unscrubbed",
+        "a2a/gateway/run_steps.go",
+        ("\t\treturn runResult{text: answerscrub.ScrubInline(result)}\n", "\t\treturn runResult{text: result}\n"),
+        "test_A3_a_kept_runs_result_passes_the_shape_scrub",
+        "keep a short result as the run wrote it, since the report already "
+        "shows it unscrubbed -- a credential shape in the result is then kept "
+        "for 90 days and served to every reader of the run",
     ),
     Mutation(
         "A3-console-run-shows-thinking",

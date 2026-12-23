@@ -1476,8 +1476,8 @@ These knobs need context beyond the chart:
   corrupts on the gofer mount and does not execute model-authored shell
   commands, so keeping it separate lets an install sandbox the untrusted
   execution pods without sandboxing the gateway pod. Set `gvisor` here only if
-  you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
-  databases to `DELETE` journal mode; the session KV store stays in WAL).
+  you also want to isolate `<agent>-gateway` (which pins most of its SQLite
+  databases to `DELETE` journal mode; the CRD reference lists which).
 - `deployment.availability.{nodeSelector,tolerations,affinity}` and the matching
   `{nodeSelector,tolerations,affinity}` blocks under `operator`, `litellm`,
   `litellm.replayShadow`, `hindsight.api`, `hindsight.postgresql`, `githubMinter`,
@@ -2408,7 +2408,10 @@ helm uninstall kube-agents -n kubeagents-system
   first matters when upgrading between two published releases.
 - The CRD, RBAC and admission-policy manifests under this chart are generated
   copies of `k8s-operator/config/` — edit the source and run `make chart-sync`
-  (CI enforces this via `make chart-check`). `make chart-check` also renders
+  (CI enforces this via `make chart-check`; admission-policy copies strip YAML
+  `#` comments via `hack/strip_yaml_comments.py` to stay within Helm's 1 MiB
+  release Secret budget, while full policy comments remain in
+  `k8s-operator/config/admission/`). `make chart-check` also renders
   `templates/operator-webhooks.yaml`, which is hand-maintained, and fails when
   its webhooks or Service `targetPort` differ from `k8s-operator/config/webhook`
   (`hack/check_chart_webhooks.py`); fix that one by editing the template. It
