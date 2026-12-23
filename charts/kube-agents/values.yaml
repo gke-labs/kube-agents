@@ -3152,7 +3152,8 @@ profiles:
   # helpers, for helper scripts that read one target cluster: meant for a
   # helper that reads every cluster in scope, as one task per cluster, each
   # confined to the cluster it names (project, cluster and location, all
-  # required). Nothing sends it those tasks yet.
+  # required). An optional start_namespace lets a split read of one cluster
+  # name the namespace it starts from. Nothing sends it those tasks yet.
   # Its tiers are read and unattended and it is always scriptsOnly, none a
   # value: the gateway refuses a prompt task on it, and no chat session sees
   # it as a delegate target. Unattended is what lets a scheduled run hand it
