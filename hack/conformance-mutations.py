@@ -359,7 +359,8 @@ MUTATIONS: list[Mutation] = [
         ('    if command in GCLOUD_GLOBAL_LOCATION_COMMANDS and value == _GLOBAL_LOCATION:\n',
          '    if value == _GLOBAL_LOCATION:\n'),
         'test_A3_only_the_fleet_rollout_reads_may_name_global',
-        'let every confined read name --location=global, not only the fleet rollout reads',
+        'let every confined read name --location=global, not only the fleet rollout reads. NOISY by '
+        'construction against the recommender containment row, which also refuses global for a recommender read',
     ),
     Mutation(
         'A3-cluster-task-capacity-zone-policy',
