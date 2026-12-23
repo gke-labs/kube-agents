@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -33,7 +34,7 @@ const (
 	ConsoleReadScheduled = "scheduled"
 	ConsoleReadAlerts    = "alerts"
 
-	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
+	// ConsoleReadMaxBytes bounds an ask: a login token, a conversation key or a report cursor.
 	ConsoleReadMaxBytes = 32 << 10
 	// ConsoleTurnReplyTokenLen is the length of a console turn's reply
 	// token: 32 lowercase hex digits, 128 random bits the web console mints
@@ -116,6 +117,15 @@ type ConsoleReadAsk struct {
 	// ConsoleReadListMax is ConsoleReadListMax. For the scheduled and
 	// alerts ops the bound is ConsoleReadReportMax.
 	Limit int `json:"limit,omitempty"`
+	// Before asks the scheduled or alerts op for the page after an earlier
+	// one: the Next that page's answer carried, echoed back unread (#10223).
+	// Any other op with it, or a value that isn't a cursor, is malformed,
+	// never the first page. A console sends it only after an answer that
+	// carried Next, so a gateway that predates it is never sent one. A
+	// gateway rolled back between the two asks answers malformed, which the
+	// console reads as "older reports can't be loaded now" and falls back to
+	// the head.
+	Before string `json:"before,omitempty"`
 }
 
 // ConsoleReadCode classifies a refusal, so the console can say what to do.
@@ -146,9 +156,25 @@ type ConsoleReadAnswer struct {
 	Reports       []ConsoleReport          `json:"reports,omitempty"`
 	// More says a report page stopped with records left unread: at its
 	// limit, or at the gateway's scan bound, so older reports may exist.
-	// There is no next-page cursor yet; the console's paging (#9347) adds
-	// one.
 	More bool `json:"more,omitempty"`
+	// Next is the cursor for the page after this one, set exactly when More
+	// is: the ask's Before for it (#10223). It's opaque to the console.
+	//
+	// Pages follow the order records were last written, newest first, not
+	// the reports' finishedAt. A record rewritten while someone pages (its
+	// post settling, a late terminal) moves to the head: a later page never
+	// repeats it, and doesn't show it either. So a console asking for an
+	// older page also reads the head again (an ask with no Before) and
+	// merges the two by taskId, and nothing drops out of view. A page can be
+	// empty with a Next, when the scan bound passed only records the asker
+	// may not read.
+	//
+	// A cursor is a bucket-wide revision: one past records the asker may not
+	// read shows that writes happened there, as More already does, and
+	// roughly how many. It names no key, schedule or creator. A bucket
+	// recreated since restarts its revisions, so an old cursor then reads
+	// as the head, which the console's merge by taskId absorbs.
+	Next string `json:"next,omitempty"`
 }
 
 // ConsoleReport is one unattended run's report, newest first in a page. It
@@ -185,6 +211,36 @@ type ConsoleTranscriptEntry struct {
 	Answer  string    `json:"answer,omitempty"`
 	State   string    `json:"state,omitempty"`
 	Expired bool      `json:"expired,omitempty"`
+}
+
+// consoleReportCursorPrefix starts a report cursor: its encoding's version,
+// then the KV revision of the last record the page read.
+const consoleReportCursorPrefix = "r1."
+
+// FormatConsoleReportCursor is the cursor for the page after the record at
+// revision.
+func FormatConsoleReportCursor(revision uint64) string {
+	return consoleReportCursorPrefix + strconv.FormatUint(revision, 10)
+}
+
+// ParseConsoleReportCursor is the revision a cursor names. Anything but the
+// prefix and a decimal revision above zero, with no sign or leading zero, is
+// an error.
+func ParseConsoleReportCursor(cursor string) (uint64, error) {
+	digits, ok := strings.CutPrefix(cursor, consoleReportCursorPrefix)
+	if !ok || digits == "" || digits[0] == '0' || len(digits) > 20 {
+		return 0, errors.New("before is not a report cursor")
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, errors.New("before is not a report cursor")
+		}
+	}
+	revision, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil {
+		return 0, errors.New("before is not a report cursor")
+	}
+	return revision, nil
 }
 
 // DecodeConsoleReadAsk decodes an ask strictly.

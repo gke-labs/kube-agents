@@ -32,6 +32,11 @@ func TestAScriptRunGetsItsSettingsFileOnlyWhenItsTaskCarriesThem(t *testing.T) {
 	min := int32(30)
 	sw := lib.StallWatchSettings{ExcludeNamespaces: []string{"payments"}, Kinds: []string{"deployments"}, MinStallAgeMinutes: &min}
 	bad := lib.Part{Kind: "data", Data: json.RawMessage(`{"scheduleSettings":{"v":2,"settings":{}}}`)}
+	raw := func(body string) func(*testing.T) []lib.Part {
+		return func(*testing.T) []lib.Part {
+			return []lib.Part{{Kind: "data", Data: json.RawMessage(`{"scheduleSettings":` + body + `}`)}}
+		}
+	}
 	for _, tc := range []struct {
 		name  string
 		child bool
@@ -44,6 +49,13 @@ func TestAScriptRunGetsItsSettingsFileOnlyWhenItsTaskCarriesThem(t *testing.T) {
 			want: `{"v":1,"settings":{"stallWatch":{"excludeNamespaces":["payments"],"kinds":["deployments"],"minStallAgeMinutes":30}}}`},
 		{name: "an install that set nothing", parts: func(t *testing.T) []lib.Part { return []lib.Part{stallWatchSettingsPart(t, lib.StallWatchSettings{})} },
 			want: `{"v":1,"settings":{"stallWatch":{}}}`},
+		{name: "a recap section that excludes nothing", parts: raw(`{"v":1,"settings":{"eodEventWatcherDailyReport":{"excludeNamespaces":[]}}}`),
+			want: `{"v":1,"settings":{"eodEventWatcherDailyReport":{"excludeNamespaces":[]}}}`},
+		{name: "a recap section that sets nothing", parts: raw(`{"v":1,"settings":{"eodEventWatcherDailyReport":{}}}`),
+			want: `{"v":1,"settings":{"eodEventWatcherDailyReport":{}}}`},
+		{name: "an unknown section and a bad recap section beside stallWatch",
+			parts: raw(`{"v":1,"settings":{"leewayWatch":{"x":1},"stallWatch":{"kinds":["all"]},"eodEventWatcherDailyReport":{"excludeNamespaces":null}}}`),
+			want:  `{"v":1,"settings":{"stallWatch":{"kinds":["all"]}}}`},
 		{name: "no part", parts: func(*testing.T) []lib.Part { return nil }},
 		{name: "a part that doesn't read", parts: func(*testing.T) []lib.Part { return []lib.Part{bad} }},
 	} {
@@ -118,11 +130,11 @@ func TestWriteScheduleSettingsMakesAFreshDirectoryAndEndsOnce(t *testing.T) {
 	}
 	origin := &lib.Envelope{Payload: payload}
 	base := &scriptRun{name: "s", env: []string{"PATH=/bin"}}
-	a, endA, err := writeScheduleSettings(root, origin, base)
+	a, _, endA, err := writeScheduleSettings(root, origin, base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, endB, err := writeScheduleSettings(root, origin, base)
+	b, _, endB, err := writeScheduleSettings(root, origin, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,11 +179,50 @@ func TestAScriptRunWhoseSettingsCantBeWrittenFailsBeforeTheScriptRuns(t *testing
 	wd := t.TempDir()
 	t.Chdir(wd)
 	for _, root := range []string{"", "."} {
-		if _, _, err := writeScheduleSettings(root, &lib.Envelope{Payload: payload}, &scriptRun{}); err == nil {
+		if _, _, _, err := writeScheduleSettings(root, &lib.Envelope{Payload: payload}, &scriptRun{}); err == nil {
 			t.Fatalf("root %q: the write was not refused", root)
 		}
 	}
 	if entries, _ := os.ReadDir(wd); len(entries) != 0 {
 		t.Fatalf("the working directory holds %v", entries)
+	}
+}
+
+// writeScheduleSettings writes the sections that read and names the known
+// ones it dropped, for the caller to log; a section it doesn't know is left
+// out without a name.
+func TestWriteScheduleSettingsNamesTheSectionsItDropped(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, body, want string
+		dropped          []string
+	}{
+		{name: "a bad recap section", body: `{"v":1,"settings":{"stallWatch":{},"eodEventWatcherDailyReport":{"excludeNamespaces":["Bad"]}}}`,
+			want: `{"v":1,"settings":{"stallWatch":{}}}`, dropped: []string{"eodEventWatcherDailyReport"}},
+		{name: "a bad stallWatch", body: `{"v":1,"settings":{"stallWatch":{"kinds":["secrets"]},"eodEventWatcherDailyReport":{"excludeNamespaces":["payments"]}}}`,
+			want: `{"v":1,"settings":{"eodEventWatcherDailyReport":{"excludeNamespaces":["payments"]}}}`, dropped: []string{"stallWatch"}},
+		{name: "an unknown section", body: `{"v":1,"settings":{"leewayWatch":{},"stallWatch":{}}}`, want: `{"v":1,"settings":{"stallWatch":{}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(lib.Message{Role: "user", Parts: []lib.Part{{Kind: "data", Data: json.RawMessage(`{"scheduleSettings":` + tc.body + `}`)}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, dropped, end, err := writeScheduleSettings(t.TempDir(), &lib.Envelope{Payload: payload}, &scriptRun{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = end() }()
+			if fmt.Sprint(dropped) != fmt.Sprint(tc.dropped) || len(dropped) != len(tc.dropped) {
+				t.Fatalf("dropped %v, want %v", dropped, tc.dropped)
+			}
+			got, err := os.ReadFile(strings.TrimPrefix(run.env[len(run.env)-1], lib.EnvScheduleSettingsFile+"="))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("the file holds %s, want %s", got, tc.want)
+			}
+		})
 	}
 }

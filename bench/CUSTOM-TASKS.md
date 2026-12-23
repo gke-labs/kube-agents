@@ -20,7 +20,7 @@ the fixture-sanitization check, the `owner` field and roster admission — see
 
 ## Prerequisites
 
-- Python ≥ 3.12 and [uv](https://docs.astral.sh/uv/)
+- [uv](https://docs.astral.sh/uv/). In `bench/` it uses the Python that `.python-version` pins, and downloads it when the machine does not have it.
 - OpenTofu (`brew install opentofu`)
 - Docker (for local `kind` stacks) or cloud credentials (for cloud stacks)
 - A reachable agent for your `--agent-type`, and an API key for the judge model
@@ -78,7 +78,8 @@ myagent = "your_evals.harness:MyAgentHarness"
 [tool.hatch.metadata]
 allow-direct-references = true
 
-# Pin the index so a machine-wide mirror can never leak into resolution.
+# Pin the index so that resolution uses public PyPI and not a machine-wide default.
+# Some uv settings outside this file can still replace or outrank it.
 [[tool.uv.index]]
 name = "pypi"
 url = "https://pypi.org/simple"

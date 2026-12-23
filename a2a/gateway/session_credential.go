@@ -164,7 +164,7 @@ func (g *Gateway) sessionTurnCredentialFor(ctx context.Context, rec *SessionReco
 		g.log.Error("no session turn credential: the session-signing public key", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		return lib.Part{}, SessionCredentialRef{}, false, false
 	}
-	back, err := taskcred.VerifySession(token, keys, now, maxLifetime, taskcred.Skew)
+	back, err := taskcred.VerifySessionWith(token, keys, now, maxLifetime, taskcred.Skew, func(tier string) bool { return capability.IsUnattendedProfileTier(capability.Tier(tier)) })
 	if err != nil {
 		g.log.Error("no session turn credential: it does not read back", lib.LogKeyTask, taskID, correlationAttr(correlationID), "pod", pod, "err", err)
 		return lib.Part{}, SessionCredentialRef{}, false, false

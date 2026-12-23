@@ -37,9 +37,16 @@ func scrubWindow(text string, capBytes int) (out string, changed, cut bool) {
 }
 
 // scrubWindowWith is scrubWindow with the scrub passed in, for tests. The
-// window is capBytes plus childResultScrubMargin. When it cut the text, the
-// scrubbed window drops its last childResultScrubMargin bytes, so a scrub that shortened it can't
-// bring the window's edge, which may split a credential shape, inside the cap.
+// window is capBytes plus childResultScrubMargin. When it cut the text, its
+// edge may split a credential shape the scrub then could not read whole. The
+// margin is sized for shapes no longer than childResultScrubMargin, whose
+// head then lies past the cap, with or without a mask inside it. The scrubbed
+// window keeps its unchanged opening up to the cap, which is the text's own
+// first bytes and so can't hold that head, or, when the scrub changed
+// something before the cap, all but its last childResultScrubMargin bytes, so
+// a scrub that shortened the text can't bring the head inside the cap. A
+// shape longer than the margin that starts before the cap can keep its part
+// before the cap, as with no trim at all.
 func scrubWindowWith(text string, capBytes int, scrub func(string) string) (out string, changed, cut bool) {
 	margin := childResultScrubMargin
 	window := truncateBytes(text, capBytes+margin)
@@ -47,9 +54,19 @@ func scrubWindowWith(text string, capBytes int, scrub func(string) string) (out 
 	changed = out != window
 	cut = len(window) < len(text)
 	if cut {
-		out = truncateBytes(out, max(0, len(out)-margin))
+		keep := max(len(out)-margin, min(commonPrefixLen(window, out), capBytes))
+		out = truncateBytes(out, max(0, keep))
 	}
 	return out, changed, cut
+}
+
+// commonPrefixLen is how many bytes a and b share at their starts.
+func commonPrefixLen(a, b string) int {
+	n := 0
+	for n < len(a) && n < len(b) && a[n] == b[n] {
+		n++
+	}
+	return n
 }
 
 // capWithNote is out cut to capBytes, ending in note, when the window cut it

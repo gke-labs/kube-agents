@@ -228,9 +228,8 @@ _PROXY_OVERRIDE_CPU_LIMIT_MILLIS = 4000
 _PROXY_OVERRIDE_MEMORY_REQUEST_BYTES = 1536 * 1024**2
 _PROXY_FLOAT_CPU_LIMIT = 2.5
 _PROXY_FLOAT_CPU_LIMIT_MILLIS = 2500
-# The operator renders no ephemeral-storage request on the proxy, so the API server sets it
-# to the limit: footprint.yaml's 8Gi request is that defaulting, and it follows an override
-# of the limit alone.
+# The operator renders the proxy's ephemeral-storage request equal to the limit:
+# footprint.yaml's 8Gi request is that limit, and it follows an override of the limit alone.
 _PROXY_EPHEMERAL_LIMIT_BYTES = 8 * 1024**3
 _PROXY_OVERRIDE_EPHEMERAL_LIMIT_BYTES = 10 * 1024**3
 _PROXY_VALUE = "platformAgent.deployment.credentialProxy.resources"
@@ -1012,8 +1011,7 @@ class PreflightDecisionTest(unittest.TestCase):
     def test_credential_proxy_ephemeral_limit_alone_moves_the_request_with_it(self) -> None:
         """An override of limits.ephemeral-storage alone is counted as a request of the same size.
 
-        The operator renders no ephemeral-storage request, so the API server defaults it to
-        the limit; counting the footprint's 8Gi against a 10Gi limit passes a quota with 8
+        The operator renders the ephemeral-storage request equal to the limit; counting the footprint's 8Gi against a 10Gi limit passes a quota with 8
         to 10Gi of request headroom that then refuses the pod.
         """
         base = self._requirements()

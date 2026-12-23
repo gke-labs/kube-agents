@@ -23,8 +23,8 @@ func TestAMigratedTriggerRoundTripsAtTheUnattendedTier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("refused: %v", err)
 	}
-	if got.Trigger == nil || got.Trigger.Origin != TriggerOriginMigrated || got.ReportOnly() {
-		t.Errorf("trigger = %+v, report-only %v; want the migrated trigger and no report credential", got.Trigger, got.ReportOnly())
+	if got.Trigger == nil || got.Trigger.Origin != TriggerOriginMigrated || got.ReportOnly(nil) {
+		t.Errorf("trigger = %+v, report-only %v; want the migrated trigger and no report credential", got.Trigger, got.ReportOnly(nil))
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -171,8 +172,13 @@ type Config struct {
 	// WarmStatusAddr is the loopback address a warm pod answers
 	// lib.SessionWarmReadyPath on once its watcher is live, for as long as
 	// the process runs (lib.SessionWarmStatusPort in a pod). Empty serves
-	// nothing.
+	// nothing unless WarmStatusListener is set.
 	WarmStatusAddr string
+	// WarmStatusListener, when set, is a pre-bound listener serveWarmStatus
+	// serves lib.SessionWarmReadyPath on instead of binding WarmStatusAddr.
+	// Tests set it so no other listener can claim an ephemeral port between
+	// choosing it and serving. Production leaves it nil.
+	WarmStatusListener net.Listener
 
 	// OriginSeq is the TASKS stream sequence of the submission this process
 	// exists to execute, from the spawner's own PubAck (lib.EnvOriginSeq).

@@ -143,6 +143,7 @@ NAMESPACED_WRITE_KINDS = frozenset({
     (CORE_API_GROUP, "events"),
     (CORE_API_GROUP, "persistentvolumeclaims"),
     (CORE_API_GROUP, "pods"),
+    (CORE_API_GROUP, "pods/eviction"),
     (CORE_API_GROUP, "podtemplates"),
     (CORE_API_GROUP, "resourcequotas"),
     (CORE_API_GROUP, SECRETS_RESOURCE),
@@ -167,11 +168,13 @@ NAMESPACED_WRITE_KINDS = frozenset({
 NAMESPACED_READ_KINDS = frozenset()
 # The verbs each kind carries in the Role document. The four writes unless
 # the kind says otherwise: the Recorder creates and patches Events, the
-# dry run creates PodTemplates. One row per exception; the rest are the
-# four writes, so a verb dropped from any kind is a red row here and not
+# dry run creates PodTemplates, the restart of a proxy replica still on an
+# older profile map creates an eviction. One row per exception; the rest are
+# the four writes, so a verb dropped from any kind is a red row here and not
 # only in the Go parity test.
 NAMESPACED_VERBS_BY_KIND = {
     (CORE_API_GROUP, "events"): frozenset({"create", "patch"}),
+    (CORE_API_GROUP, "pods/eviction"): frozenset({"create"}),
     (CORE_API_GROUP, "podtemplates"): frozenset({"create"}),
 }
 # The custom resources' verbs on the ClusterRole, each write verb with the

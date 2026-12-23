@@ -34,6 +34,12 @@ _spec.loader.exec_module(ic)
 # The apply cases this hook and the A2A gateway's IsIncidentApply
 # (a2a/lib/incidentapply.go) both answer, one table for the two copies.
 APPLY_CASES = json.loads((_HERE / "testdata" / "apply_cases.json").read_text(encoding="utf-8"))
+# The reports kanban_notifier.actionable_report and every copy of it are tested on.
+ACTIONABLE_REPORTS = json.loads((_HERE / "testdata" / "actionable_reports.json").read_text(encoding="utf-8"))
+# A What to do section that offers a fix, appended to a report so an apply
+# under it is acted on; the kanban notifier's source, the one an apply acts on.
+OFFER = "\n## What to do\n- **To authorize:** reply 'apply' to open a pull request.\n"
+TRIAGE = "kanban-triage"
 
 PROXY = "http://egress.invalid:3128"
 # Loads the plugin by its path, as the gateway does. Prints the http proxy of
@@ -109,7 +115,7 @@ class IndexFallbackTest(unittest.TestCase):
         self.assertIsNone(self.index([]))
 
     def test_a_thread_hit_still_wins(self):
-        with patch.object(ic, "_lookup", return_value="the full report"), \
+        with patch.object(ic, "_lookup", return_value=("the full report", "")), \
              patch.object(ic, "_lookup_recent") as index:
             result = ic.on_inbound(event=_Event(thread_id="spaces/AAA/threads/T1"))
         self.assertIn("the full report", result["text"])
@@ -129,7 +135,7 @@ class BotThreadRecoveryTest(unittest.TestCase):
     RELAY = "spaces/AAA/threads/L-Tqzpbc7YI"
 
     def setUp(self):
-        self.stored = {self.RELAY: "the deploy-smoke report"}
+        self.stored = {self.RELAY: ("the deploy-smoke report", "")}
         self.calls = []
 
         def lookup(chat_id, thread_id):
@@ -202,7 +208,7 @@ class UntrustedReportFramingTest(unittest.TestCase):
     """
 
     def frame(self, report):
-        with patch.object(ic, "_lookup", return_value=report):
+        with patch.object(ic, "_lookup", return_value=(report, "")):
             return ic.on_inbound(event=_Event(thread_id="spaces/AAA/threads/T1"))["text"]
 
     def test_the_report_is_fenced_and_named_untrusted(self):
@@ -372,7 +378,7 @@ class GuardTest(unittest.TestCase):
 
     def call(self, **kwargs):
         text = kwargs.pop("text", "hello")
-        with patch.object(ic, "_lookup", return_value="a report"), \
+        with patch.object(ic, "_lookup", return_value=("a report", "")), \
              patch.object(ic, "_lookup_recent", return_value=[{"job_id": "j"}]):
             return ic.on_inbound(event=_Event(text=text, **kwargs))
 
@@ -420,10 +426,11 @@ class GuardTest(unittest.TestCase):
 class ApplyRecordingTest(unittest.TestCase):
     """An `apply` in an incident's thread is recorded for the recurrence hold."""
 
-    REPORT = APPLY_CASES["reports"]["options"]
+    REPORT = APPLY_CASES["reports"]["options"] + OFFER
 
-    def reply(self, text, report=REPORT, recovered=None, thread_id="T1"):
-        with patch.object(ic, "_lookup", return_value=report), \
+    def reply(self, text, report=REPORT, recovered=None, thread_id="T1", source=TRIAGE):
+        row = (report, source) if report else None
+        with patch.object(ic, "_lookup", return_value=row), \
                 patch.object(ic, "_recover_bot_thread", return_value=recovered), \
                 patch.object(ic, "_lookup_recent", return_value=[]), \
                 patch.object(ic, "_post") as post:
@@ -435,7 +442,7 @@ class ApplyRecordingTest(unittest.TestCase):
             if not case["hook"]:
                 continue
             with self.subTest(text=case["text"], report=case["report"]):
-                result, post = self.reply(case["text"], report=APPLY_CASES["reports"][case["report"]])
+                result, post = self.reply(case["text"], report=APPLY_CASES["reports"][case["report"]] + OFFER)
                 post.assert_called_once_with(ic.APPLY_PATH, {"chat_id": "C1", "thread_id": "T1"})
                 self.assertEqual(result["action"], "rewrite", "the reply still reaches the agent with its report")
 
@@ -461,14 +468,103 @@ class ApplyRecordingTest(unittest.TestCase):
         post.assert_not_called()
         # Recovered through the raw payload: answered at top level, so its card
         # carries no subscription to the incident's thread for the hold to match.
-        _result, post = self.reply("apply", report=None, recovered="the report")
+        _result, post = self.reply("apply", report=None, recovered=(self.REPORT, TRIAGE))
         post.assert_not_called()
 
     def test_a_dead_server_does_not_cost_the_reply(self):
-        with patch.object(ic, "_lookup", return_value="the report"), \
+        with patch.object(ic, "_lookup", return_value=(self.REPORT, TRIAGE)), \
                 patch.object(ic, "SESSION_KV_URL", "http://127.0.0.1:1"):
             result = ic.on_inbound(event=_Event(text="apply", platform="slack", chat_id="C1", thread_id="T1"))
         self.assertEqual(result["action"], "rewrite")
+
+
+class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
+    """An `apply` acts only on a report from APPLY_SOURCES that offers options.
+
+    Under any other the reply is not recorded and reaches the agent with
+    NOTHING_TO_APPLY in place of the report. Any other reply is answered with
+    the report, as before.
+    """
+
+    OFFERS = APPLY_CASES["reports"]["buttons"]
+    MARK = "OOMKilled at 64Mi"
+
+    def reply(self, text, report, source, recovered=None, thread_id="T1", **kwargs):
+        row = (report, source) if report else None
+        with patch.object(ic, "_lookup", return_value=row), \
+                patch.object(ic, "_recover_bot_thread", return_value=recovered), \
+                patch.object(ic, "_lookup_recent", return_value=[]), \
+                patch.object(ic, "_post") as post:
+            result = ic.on_inbound(event=_Event(text=text, chat_id="C1", thread_id=thread_id, **kwargs))
+        return result, post
+
+    def assert_refused(self, result, post, text="apply"):
+        post.assert_not_called()
+        self.assertEqual(result["action"], "rewrite")
+        self.assertNotIn(self.MARK, result["text"])
+        self.assertNotIn("<untrusted_report>", result["text"])
+        self.assertEqual(result["text"], f"{ic.NOTHING_TO_APPLY}\n\n[User reply in thread]: {text}")
+
+    def test_a_bare_apply_under_a_relayed_cron_report_is_refused(self):
+        # cron-relay is the cron relay's row; '' is send_notification's.
+        for source in ("cron-relay", ""):
+            with self.subTest(source=source):
+                self.assert_refused(*self.reply("apply", self.OFFERS, source, platform="slack"))
+
+    def test_an_apply_under_another_writers_report_is_refused(self):
+        for source in ("a2a-schedule", "a2a-alert", "a2a-trigger"):
+            with self.subTest(source=source):
+                self.assert_refused(*self.reply("apply", self.OFFERS, source, platform="slack"))
+
+    def test_an_apply_under_a_kanban_triage_report_with_options_is_recorded_and_spliced(self):
+        result, post = self.reply("apply Option A", self.OFFERS, TRIAGE, platform="slack")
+        post.assert_called_once_with(ic.APPLY_PATH, {"chat_id": "C1", "thread_id": "T1"})
+        self.assertIn(self.MARK, result["text"])
+        self.assertIn("<untrusted_report>", result["text"])
+
+    def test_an_apply_under_a_kanban_triage_report_with_no_options_is_refused(self):
+        report = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- Wait for the rollout.\n"
+        self.assert_refused(*self.reply("apply", report, TRIAGE, platform="slack"))
+
+    def test_any_other_reply_under_a_relayed_cron_report_is_spliced_as_before(self):
+        result, post = self.reply("what does this mean?", self.OFFERS, "", platform="slack")
+        post.assert_not_called()
+        self.assertIn(self.MARK, result["text"])
+        self.assertTrue(result["text"].endswith("[User reply in thread]: what does this mean?"))
+
+    def test_an_apply_recovered_through_the_raw_payload_is_held_to_the_same_rule(self):
+        result, post = self.reply(
+            "apply", None, None, recovered=(self.OFFERS, ""), thread_id=None,
+            raw_message=_chat_payload("spaces/AAA/threads/R1"),
+        )
+        self.assert_refused(result, post)
+        # Under a report that offers a fix it is spliced, and still not recorded.
+        result, post = self.reply(
+            "apply", None, None, recovered=(self.OFFERS, TRIAGE), thread_id=None,
+            raw_message=_chat_payload("spaces/AAA/threads/R1"),
+        )
+        post.assert_not_called()
+        self.assertIn(self.MARK, result["text"])
+
+    def test_the_refusal_line_tells_the_agent_to_act_on_no_earlier_report(self):
+        for want in ("nothing to apply", "Do not act on any earlier report", "tell the user there is nothing to apply"):
+            self.assertIn(want, ic.NOTHING_TO_APPLY)
+
+    def test_the_lookup_reads_the_rows_source(self):
+        with patch.object(ic, "_get", return_value={"report": "r", "source": TRIAGE}):
+            self.assertEqual(ic._lookup("C1", "T1"), ("r", TRIAGE))
+        with patch.object(ic, "_get", return_value={"report": "r"}):
+            self.assertEqual(ic._lookup("C1", "T1"), ("r", ""))
+        with patch.object(ic, "_get", return_value={"report": ""}):
+            self.assertIsNone(ic._lookup("C1", "T1"))
+
+    def test_the_shared_table_of_reports(self):
+        self.assertTrue(ACTIONABLE_REPORTS["cases"])
+        for case in ACTIONABLE_REPORTS["cases"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(ic._offers_options(case["report"]), case["actionable"])
+                self.assertEqual(ic._offers_fix(TRIAGE, case["report"]), case["actionable"])
+                self.assertFalse(ic._offers_fix("", case["report"]))
 
 
 class FailOpenTest(unittest.TestCase):

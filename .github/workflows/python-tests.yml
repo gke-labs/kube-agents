@@ -551,12 +551,29 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version-file: ".python-version"
+          python-version-file: "bench/.python-version"
 
       - name: Install bench and its test runner
         run: |
           python3 -m pip install --upgrade pip
           make test-bench-deps
+
+      # The Prow eval jobs install bench/uv.lock. `uv lock --check` fails when the
+      # lock is stale against bench/pyproject.toml, and `uv sync --locked` fails
+      # when the lock names no file this runner (Linux x86_64, the Python of
+      # bench/.python-version) can install. The sync leaves out devops-bench: it
+      # builds from its pinned commit, which the install step above fetches from
+      # GitHub with retries, and uv would fetch it once more with none. The uv is
+      # the version that deploy/docker/Dockerfile pins. The environment goes to
+      # the runner's temp directory, so the step leaves bench/ as checked out.
+      - name: Check that bench/uv.lock is current and installs
+        working-directory: bench
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/bench-lock-venv
+        run: |
+          python3 -m pip install "uv==$(sed -n 's/^ARG UV_VERSION=//p' ../deploy/docker/Dockerfile)"
+          uv lock --check
+          uv sync --locked --no-install-package devops-bench
 
       # The fix recipes: each loads, names an eval case that names it back, and
       # carries no scaffold line. On a pull request it also flags a change that

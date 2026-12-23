@@ -801,7 +801,6 @@ def evaluate(
         return check_failed(exc)
 
     watch = merge_watch(identities, others)
-    emails = set(watch)
     allowed_by_email = {email: w.allowed for email, w in watch.items()}
     # Every account is checked in the management project and the scope; a
     # scoped pool account in the project it is mapped to as well, unless that

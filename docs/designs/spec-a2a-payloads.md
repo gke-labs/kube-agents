@@ -1081,7 +1081,7 @@ when the task ends, however it ends. A warm or restarted worker removes a file l
 it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
 isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
 audit-report routes, or on the version-control read verbs when it claims `repo_read` or is a
-report credential (the `unattended` tier with a `builtin` trigger), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
+report credential (a `builtin` trigger and no `repo_read`; the broker checks that its tier is in unattended mode), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
@@ -1134,7 +1134,9 @@ list. At runtime, the session pod invokes a declared tool with a core-NATS reque
 `tools.session.ask.{pod}` carrying `lib.SessionToolRequest` (`{"taskId", "tool", "args"?}`, capped
 at 32 KiB, `args` a JSON object when set) and receives `lib.SessionToolResponse`
 (`{"result"?}` or `{"error"?}`, never both, capped at 96 KiB with `error` at most 512 bytes) on
-`tools.session.reply.{pod}.{id}`.
+`tools.session.reply.{pod}.{id}`. Use `tools.session.*` for gateway-owned in-process tools that
+authorize against gateway session state without adding an MCP server process or JSON-RPC layer;
+use MCP only when integrating an external MCP server.
 
 **Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
 gate: a card that says it delegates, no `via`, a route set) carries

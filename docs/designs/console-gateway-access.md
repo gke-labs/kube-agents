@@ -1151,7 +1151,20 @@ What a reviewer should weigh, stated without softening:
    reports in the console until a console login is linked to that identity (#9555). A record
    from before the origin field is shown to no one. No answer names a creator or a tier. A page
    holds at most 20 reports, each cut to 6KiB, read newest first by when the record was last
-   written, from at most 500 records; `more` says records were left unread.
+   written (its KV revision), from at most 500 records; `more` says records were left unread.
+   **Paging (#10223).** When `more` is set the answer carries `next`, an opaque cursor naming
+   the last record the page read, and an ask with `before` set to it gets the page after. A
+   cursor pages the two report asks only, and one that doesn't parse as a report cursor is `malformed`,
+   never the first page; a well-formed cursor at any revision just pages below it. A page can be empty with a `next`, when its 500 records were all ones
+   the asker may not read. A cursor grants nothing: every record is checked as before. Pages
+   follow write order, not `finishedAt`, so a record rewritten while someone pages (its post
+   settling, a late terminal) moves to the head: a later page never repeats it, and doesn't
+   show it either. A console asking for an older page therefore also reads the head again (an
+   ask with no `before`) and merges the two by `taskId`, so nothing drops out of view.
+   Rollout is readers first: a gateway that accepts `before` ships a release before any
+   console sends it, and a console sends `before` only after an answer that carried `next`,
+   so a gateway that predates it is never sent one. A rollback mid-page is a `malformed` the
+   console shows as "older reports can't be loaded right now".
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod

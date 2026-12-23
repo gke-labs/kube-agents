@@ -12,9 +12,11 @@ import (
 // (#10787): always the root row's, which rec's key names (one record per
 // schedule, trigger:<source>/<namespace>/<name>), never anything a parent's
 // message held. None when rec isn't a schedule's, the watch hasn't synced, the
-// row is gone, isn't a built-in, has no settings, or has settings that don't
-// read or that pass the part's bound: the script then fails visibly on the
-// missing settings, never reading them as empty. A part over the bound is
+// row is gone, isn't a built-in, has no settings, has a settings field that
+// isn't an object, has no known section that reads, or has settings that pass
+// the part's bound: the script then fails visibly on the missing settings,
+// never reading them as empty. A known section that doesn't read is left out
+// alone and logged by name, the others carried. A part over the bound is
 // omitted, never cut, and only its size is logged.
 func (g *Gateway) scheduleSettingsParts(rec *SessionRecord, taskID, correlationID string) []lib.Part {
 	// Only a schedule's own record in the install's namespace: an event run's
@@ -34,6 +36,9 @@ func (g *Gateway) scheduleSettingsParts(rec *SessionRecord, taskID, correlationI
 	if sched.SettingsUnreadable {
 		g.log.Warn("the schedule's settings don't read; its run carries none", lib.LogKeyTask, taskID, correlationAttr(correlationID), "schedule", name)
 		return nil
+	}
+	for _, section := range sched.SettingsDropped {
+		g.log.Warn("a section of the schedule's settings doesn't read; its run carries the others", lib.LogKeyTask, taskID, correlationAttr(correlationID), "schedule", name, "section", section)
 	}
 	if sched.Settings == nil {
 		return nil

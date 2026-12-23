@@ -50,6 +50,9 @@ const (
 	// minRSAExponent refuses an exponent of 1 or 2, under which a signature
 	// proves nothing.
 	minRSAExponent = 3
+	// minRSABits is the least RSA modulus length a published key may carry,
+	// matching minRSABits in a2a/lib/identitytoken/identitytoken.go.
+	minRSABits = 2048
 	// httpTimeout bounds each fetch of the configuration or the key set.
 	httpTimeout = 10 * time.Second
 	// jwsSegments is the number of dot-separated parts of a compact JWS.
@@ -446,5 +449,9 @@ func rsaKey(n, e string) (*rsa.PublicKey, error) {
 	if !ex.IsInt64() || ex.Int64() > int64(^uint32(0)) || ex.Int64() < minRSAExponent {
 		return nil, errors.New("exponent out of range")
 	}
-	return &rsa.PublicKey{N: new(big.Int).SetBytes(modulus), E: int(ex.Int64())}, nil
+	pub := &rsa.PublicKey{N: new(big.Int).SetBytes(modulus), E: int(ex.Int64())}
+	if pub.N.BitLen() < minRSABits {
+		return nil, errors.New("modulus too short")
+	}
+	return pub, nil
 }

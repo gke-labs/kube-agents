@@ -513,12 +513,15 @@ class CredentialProxyTrackRecordRouteTest(unittest.TestCase):
         handler._handle_track_record_post(principal)
         return replies[0]
 
-    def test_only_chat_role_is_admitted(self):
+    def test_only_the_chat_role_and_session_kvs_role_are_admitted(self):
         self.assertIn(
-            (credential_proxy.TRACK_RECORD_PATH, (credential_proxy.CALLER_ROLE_CHAT,)),
+            (
+                credential_proxy.TRACK_RECORD_PATH,
+                (credential_proxy.CALLER_ROLE_CHAT, credential_proxy.CALLER_ROLE_SESSION_KV),
+            ),
             credential_proxy.ROUTE_ROLES,
         )
-        for role in ("", "shell", "mcp", "profile", "curator"):
+        for role in ("", "shell", "mcp", "profile", "curator", "session"):
             with self.subTest(role=role):
                 status, reply = self._post(role, {"counts": []})
                 self.assertEqual(status, 403)
@@ -534,6 +537,14 @@ class CredentialProxyTrackRecordRouteTest(unittest.TestCase):
 
         bad_status, _ = self._post(credential_proxy.CALLER_ROLE_CHAT, {"counts": "invalid"})
         self.assertEqual(bad_status, 400)
+
+    def test_session_kvs_own_role_stores_valid_counts(self):
+        status, reply = self._post(
+            credential_proxy.CALLER_ROLE_SESSION_KV,
+            {"counts": [{"repo_key": "github.com/acme/fleet", "kind": "no-pdb", "clean": 4, "reverted": 0, "total": 5}]},
+        )
+        self.assertEqual((status, reply), (200, {"entries": 1}))
+        self.assertEqual(vcs_broker.read_track_record(REPO_URL, "no-pdb"), (4, 0, 5))
 
 
 class DialStateReportTrackRecordTest(unittest.TestCase):

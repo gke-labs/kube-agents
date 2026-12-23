@@ -1295,9 +1295,10 @@ def note_suppressed_completion(
 # like an ordinary chat card's, and the assignee and title are model-written.
 # The artifact is the only reliable evidence, and it is the right evidence.
 #
-# Getting this wrong is sticky in one direction. ``POST /v1/incidents`` is
-# ``INSERT OR IGNORE`` and deliberately keeps the FIRST report per thread — the
-# one carrying the options — so a one-line status card stored in a thread that
+# Getting this wrong is sticky in one direction. ``POST /v1/incidents``
+# deliberately keeps the notifier's FIRST report per thread — the one carrying
+# the options; its write takes over only a row that names no source — so a
+# one-line status card stored in a thread that
 # later receives a real report would shadow it for the table's whole retention
 # window. Storing too little costs one reply; storing too much poisons the
 # thread. The gate is set accordingly.
@@ -1318,6 +1319,11 @@ def note_suppressed_completion(
 #: server binds 127.0.0.1 only, so this is reachable from the notifier's process
 #: and from nowhere off the pod.
 SESSION_KV_URL = "http://127.0.0.1:8699"
+
+#: The source the notifier names its ``incidents`` rows with (POST
+#: /v1/incidents ``source``). An ``apply`` acts only on rows whose source is on
+#: session_kv_server.INCIDENT_APPLY_SOURCES, and this is the one on it today.
+INCIDENT_SOURCE = "kanban-triage"
 
 #: Matches the two other callers of this server. The notifier polls every five
 #: seconds and this call happens after the report has already been sent, so a
@@ -1417,7 +1423,12 @@ def _post_incident(chat_id: str, thread_id: str, report: str) -> None:
     request = urllib.request.Request(
         f"{SESSION_KV_URL}/v1/incidents",
         data=json.dumps(
-            {"chat_id": chat_id, "thread_id": thread_id, "report": report}
+            {
+                "chat_id": chat_id,
+                "thread_id": thread_id,
+                "report": report,
+                "source": INCIDENT_SOURCE,
+            }
         ).encode(),
         headers=headers,
         method="POST",

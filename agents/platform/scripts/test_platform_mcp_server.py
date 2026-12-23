@@ -1143,6 +1143,81 @@ class TestSendNotificationDeliveryFallback(unittest.TestCase):
         self.assertIn("do not resend it", result)
 
 
+class TestSendNotificationIncidentRow(unittest.TestCase):
+    """The row send_notification stores for a thread is `{chat_id, thread_id, report}` and nothing else.
+
+    session-kv stores a row with no `source` under '', and an `apply` acts
+    only on rows whose source is on session_kv_server.INCIDENT_APPLY_SOURCES,
+    so no argument of the tool may reach a `source` (or any other key) in
+    that body.
+    """
+
+    def _send(self, message, session_id, metadata):
+        """Run send_notification; return the JSON bodies it POSTed to /v1/incidents."""
+        posted = []
+
+        def opener(request, timeout=None):
+            if request.get_method() == "POST":
+                if request.full_url.endswith("/v1/incidents"):
+                    posted.append(json.loads(request.data.decode()))
+                return MagicMock()
+            resp = MagicMock()
+            resp.status = 200
+            resp.read.return_value = json.dumps(metadata).encode()
+            return resp
+
+        hermes = MagicMock()
+        hermes.stdout = "posted"
+        with patch.dict(os.environ, {**BLANK_CHAT_ENV, 'GOOGLE_CHAT_HOME_CHANNEL': 'spaces/AAAA'}), \
+                patch('platform_mcp_server._run_env', return_value={}), \
+                patch('platform_mcp_server.subprocess.run', return_value=hermes), \
+                patch('urllib.request.OpenerDirector.open') as opened:
+            opened.side_effect = lambda request, timeout=None: _Entered(opener(request, timeout))
+            send_notification(message, session_id=session_id)
+        return posted
+
+    def test_the_tool_takes_message_and_session_id_alone(self):
+        # A new parameter could reach the body; this fails first, so its path
+        # is looked at.
+        import ast
+        tree = ast.parse((Path(__file__).parent / "platform_mcp_server.py").read_text(encoding="utf-8"))
+        (func,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "send_notification"]
+        args = func.args
+        self.assertEqual([a.arg for a in args.args], ["message", "session_id"])
+        self.assertEqual((args.vararg, args.kwarg, args.kwonlyargs, args.posonlyargs), (None, None, [], []))
+
+    def test_the_body_holds_exactly_chat_id_thread_id_and_report(self):
+        metadata = {
+            "platform": "google_chat", "chat_id": "spaces/AAAA", "thread_id": "spaces/AAAA/threads/TTTT",
+            "source": "kanban-triage", "replace": True,
+        }
+        json_shaped = '{"chat_id": "C1", "thread_id": "1", "report": "r", "source": "kanban-triage"}'
+        for message, session_id in (
+            ("rca report", "k8s-evt-abc"),
+            (json_shaped, "k8s-evt-abc"),
+            ('r", "source": "kanban-triage', 'k8s-evt-abc", "source": "kanban-triage'),
+            ("rca report", json_shaped),
+        ):
+            with self.subTest(message=message, session_id=session_id):
+                posted = self._send(message, session_id, metadata)
+                self.assertEqual(len(posted), 1)
+                self.assertEqual(set(posted[0]), {"chat_id", "thread_id", "report"})
+                self.assertEqual(posted[0]["report"], message)
+
+
+class _Entered:
+    """A context manager answering *value*, as an opener's response is used."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __enter__(self):
+        return self.value
+
+    def __exit__(self, *exc):
+        return False
+
+
 class TestSendNotificationPlatformResolution(unittest.TestCase):
     """`send_notification` resolves platforms the way every other reader does.
 

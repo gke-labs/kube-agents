@@ -35,6 +35,10 @@ type boundedEntries[V any] struct {
 	// displaces that group's own entries before another's; nil groups
 	// nothing, and the oldest entry in the map goes.
 	groupOf func(key string) string
+	// evictAt, when set, returns the timestamp eviction compares for an entry
+	// instead of its stored date. Expiry still ages from the stored date; nil
+	// uses the stored date for both.
+	evictAt func(value V, at time.Time) time.Time
 }
 
 type memoEntry[V any] struct {
@@ -119,14 +123,18 @@ func (b *boundedEntries[V]) evictee() string {
 		if b.groupOf != nil {
 			group = b.groupOf(key)
 		}
+		at := e.at
+		if b.evictAt != nil {
+			at = b.evictAt(e.value, e.at)
+		}
 		g, ok := groups[group]
 		if !ok {
-			groups[group] = &groupOldest{key: key, at: e.at, count: 1}
+			groups[group] = &groupOldest{key: key, at: at, count: 1}
 			continue
 		}
 		g.count++
-		if e.at.Before(g.at) || (e.at.Equal(g.at) && key < g.key) {
-			g.key, g.at = key, e.at
+		if at.Before(g.at) || (at.Equal(g.at) && key < g.key) {
+			g.key, g.at = key, at
 		}
 	}
 	var chosenName string
