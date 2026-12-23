@@ -589,7 +589,7 @@ refused or failed record is logged and the turn goes on. A Google Chat quote-rep
 ask the gateway composes around the quoted message (`InboundMessage.Quoted`), the member's words followed by the quote,
 so nothing in it reads as an `apply`. That fails closed: no fix is recorded and the recurrence is announced.
 
-An `apply` acts only on a report that offers a fix (`lib.IncidentOffersFix`): the row's source, or the relayed
+An `apply` acts only on a report that offers a fix (`lib.IncidentOffersFix`), judged in one place (`lib.JudgeIncidentApply`): the row's source, or the relayed
 report's source, is on the apply list (`lib.IncidentApplySources`, today only the kanban notifier's
 `kanban-triage`), and the report carries a "What to do" heading followed by a lettered option or the
 `To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). Under any other

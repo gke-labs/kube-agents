@@ -58,8 +58,17 @@ func MayBeIncidentApply(text string) bool {
 // from (triageTitles). Text of that shape whose label is neither ("yes —
 // apply") is read as typed.
 func IsIncidentApply(text, report string) bool {
+	_, ok := incidentApply(text, report)
+	return ok
+}
+
+// incidentApply is IsIncidentApply, with the option text the reply named
+// when it names one by its text: a button's label, or the text after the
+// colon, as option text (incidentOptionText). It is "" for a bare `apply`,
+// and for `apply Option B` or `apply B`, whose letter no pattern keeps.
+func incidentApply(text, report string) (option string, ok bool) {
 	if label, letter, clipped, ok := triageButton(text); ok && label != "" && triageButtonNamesOption(report, letter, label, clipped) {
-		return true
+		return label, true
 	}
 	cleaned := stripIncidentMarkup(stripStruck(text))
 	lead := incidentApplyLead.FindStringIndex(cleaned)
@@ -69,7 +78,7 @@ func IsIncidentApply(text, report string) bool {
 	}
 	m := incidentApplyRe.FindStringSubmatchIndex(rest)
 	if m == nil {
-		return false
+		return "", false
 	}
 	// Group 1 is the colon text after a letter, group 2 the colon text after
 	// a bare apply: the hook's one group, split by where RE2 spells its \b.
@@ -78,14 +87,17 @@ func IsIncidentApply(text, report string) bool {
 		start, end = m[4], m[5]
 	}
 	if start < 0 {
-		return true
+		return "", true
 	}
-	option := strings.TrimRight(incidentOptionText(rest[start:end]), incidentApplyTextEnd)
+	option = strings.TrimRight(incidentOptionText(rest[start:end]), incidentApplyTextEnd)
 	option = strings.TrimRight(strings.TrimSuffix(option, incidentApplyRecommendedSuffix), incidentApplyTextEnd)
 	if option == "" || strings.HasSuffix(option, incidentApplyQuestionEnd) {
-		return false
+		return "", false
 	}
-	return strings.Contains(incidentOptionText(report), option)
+	if !strings.Contains(incidentOptionText(report), option) {
+		return "", false
+	}
+	return option, true
 }
 
 const (
