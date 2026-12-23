@@ -476,7 +476,9 @@ func (r *PlatformAgentReconciler) busMigrationMetaHolds(ctx context.Context, age
 
 // observeBusMigration reads the current phase's outcome from what runs:
 // the phase's Job or pod, or the StatefulSet's rollout at the count the
-// phase renders. late reports a Job or pod stopped at its deadline.
+// phase renders and, for a multi-server Converting, the JetStream meta
+// group (busMigrationMetaHolds). late reports a Job or pod stopped at its
+// deadline.
 func (r *PlatformAgentReconciler) observeBusMigration(ctx context.Context, agent *agentv1alpha1.PlatformAgent, run *agentv1alpha1.BusMigrationStatus) (busMigrationOutcome, bool, error) {
 	leg, phase := busMigrationLeg(run.Leg), busMigrationPhase(run.Phase)
 	// foreign fails the phase on an object under the run's name that this
