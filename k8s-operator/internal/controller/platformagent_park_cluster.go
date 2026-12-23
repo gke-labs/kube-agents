@@ -42,8 +42,9 @@ import (
 // so it renders without waiting for its requeue.
 
 // reasonAnotherPlatformAgentInCluster is Ready's reason on an agent parked
-// by an older one in another namespace.
-const reasonAnotherPlatformAgentInCluster = "AnotherPlatformAgentInCluster"
+// by an older one in another namespace, one of
+// agentv1alpha1.PlatformAgentParkedReasons().
+const reasonAnotherPlatformAgentInCluster = agentv1alpha1.PlatformAgentParkedInCluster
 
 // parkedInClusterHolds is what a PlatformAgent parked in the cluster does
 // with what it already runs, as its status says it.

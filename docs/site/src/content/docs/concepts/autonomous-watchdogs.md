@@ -237,6 +237,14 @@ While the field is absent but `status.usage.chatMessagesInboundTotal` counts mes
 
 When the field cannot be read (the sandbox is off, or the agent's Role no longer reaches the resource) the last reading stands for a day and then nothing new is held; the dispatcher says so once in its output. A held occurrence leaves no row in the job's history: the hold moves the slot rather than skipping it.
 
+The operator holds `AgentSchedule` resources the same way, so the hold outlasts Hermes cron. It uses the same signal, the same two stages and the same two variables, read from the `PlatformAgent`'s `spec.deployment.env`.
+
+- It holds a schedule that prompts a model: a built-in row, a job migrated from Hermes cron, or a schedule a person created through chat.
+- In the throttle stage a slot is held when the schedule's last scheduled run was within the window. A run-now doesn't restart the window.
+- In the hibernate stage every slot is held.
+- A held slot doesn't run, and counts in the schedule's `status.skipCounts.idleHeld`. The next slot is checked afresh, so a person writing releases it.
+- Scripts and canaries aren't held, and neither is a schedule made directly from a manifest, with no creator.
+
 ### Catch-ups after a pause
 
 An install that was stopped, by `spec.deployment.scaleToZero` or an outage, comes back with every job on the roster past due at the same instant. Hermes collapses each job's backlog into one catch-up run. That is right for one job and wrong for a roster: every whole-estate audit would start in the first tick and contend for the same slots and budget. Before Hermes scans the store, the dispatcher decides each model-run catch-up:
