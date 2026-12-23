@@ -64,6 +64,32 @@ const migratedPausedReason = "it was paused in Hermes; adopt it to run it"
 // ProvenancePolicy=True. A gateway without that origin refuses each run.
 const scheduleTriggerOriginMigrated = "migrated"
 
+// MigratedStoreOnlyUncarriedDelivery is the store-only code of a job whose
+// delivery target a schedule can't post to yet (#10780): it runs, keeping
+// each run's report, and a later release carries the target over.
+const MigratedStoreOnlyUncarriedDelivery = "uncarried-delivery"
+
+// migratedStoreOnlyRunnable is every store-only code whose schedule may run.
+// Default deny: any other code, an unknown one or one a later release adds
+// included, is a record kept from Hermes cron that never runs
+// (MigratedKeptOnlyReason), whatever spec.suspend says and whoever adopts it:
+// a confirm that brings one back makes a new schedule from its kept record.
+var migratedStoreOnlyRunnable = map[string]bool{MigratedStoreOnlyUncarriedDelivery: true}
+
+// MigratedStoreOnlyRuns is whether a store-only schedule with code runs
+// (migratedStoreOnlyRunnable): false for every kept-only record.
+func MigratedStoreOnlyRuns(code string) bool { return migratedStoreOnlyRunnable[code] }
+
+// MigratedKeptOnlyReason starts the reason a kept-only record never runs.
+const MigratedKeptOnlyReason = "it was kept from Hermes cron and never runs"
+
+// migratedKeptOnlyCauses is why a kept-only record was kept rather than
+// imported to run, by its store-only code, for its reason; %s is its
+// spec.profileRef.name. A code with no entry gets the reason alone.
+var migratedKeptOnlyCauses = map[string]string{
+	"unlisted-profile": "its profile %s is not an AgentProfile a user schedule may name",
+}
+
 // provenancePolicyEnforcementLag is how long after the provenance policy and
 // its binding are created that a schedule must have been created to count as
 // created under them: the API server starts enforcing a new policy a moment
@@ -209,6 +235,15 @@ func migratedSchedule(sched *agentv1alpha1.AgentSchedule) bool {
 // unattended tier: so admission keys on the import's annotations, not on
 // spec.suspend.
 func migratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
+	if code, ok := sched.Annotations[MigratedStoreOnlyAnnotation]; ok && !MigratedStoreOnlyRuns(code) {
+		// A record kept from Hermes cron, never run: no adoption lifts it
+		// (migratedStoreOnlyRunnable). The annotation is the operator's,
+		// set on create and immutable (the provenance policy's rule 5).
+		if cause, ok := migratedKeptOnlyCauses[code]; ok {
+			return MigratedKeptOnlyReason + ": " + fmt.Sprintf(cause, sched.Spec.ProfileRef.Name)
+		}
+		return MigratedKeptOnlyReason
+	}
 	switch {
 	case sched.Annotations[MigratedTimezoneAnnotation] != "" && sched.Spec.TimeZone != sched.Annotations[MigratedTimezoneAnnotation]:
 		// Held until spec.timeZone reads the schedule in its Hermes time

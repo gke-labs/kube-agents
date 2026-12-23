@@ -37,8 +37,8 @@ kube-agents/
 │                                                  a2a/lib/persona/: the persona
 │                                                  format (+ cmd/persona);
 │                                                  a2a/memory/: OKF Curator (+ cmd/curator)
-├── agentplugins/                                  AgentPlugin charts (plugin READMEs, the
-│                                                  Pub/Sub adapter's, the stockout scenarios')
+├── agentplugins/                                  AgentPlugin charts (plugin READMEs and
+│                                                  the Pub/Sub adapter's)
 ├── agents/                                        agent blueprints (runtime docs)
 │   ├── chat/                                      Planning Agent front door: persona
 │   │                                              docs, onboarding templates,
@@ -89,7 +89,7 @@ kube-agents/
 │   │   credential-isolation-design.md, eval-gate-roster.md, ci-health.md,
 │   │   testing-map.md, ownership.md, pull-request-workflow.md  standalone docs
 │   ├── chatops/, samples/                         the Teams integration and its
-│   │                                              sample manifests
+│   │                                              sample manifest
 │   ├── prow-jobs/                                 extracted OSS Prow job notes
 │   │                                              (README + per-file docs)
 │   └── site/                                      Astro + Starlight site: README +
@@ -103,8 +103,9 @@ kube-agents/
 │                                                  feedback_form/ and testdata/ READMEs
 ├── terraform/                                     companion Terraform modules +
 │                                                  the full-install composition
-├── tests/                                         conformance/, e2e/, integration/ and
-│                                                  scale/ suite READMEs
+├── tests/                                         conformance/, e2e/ (and its stockout
+│                                                  scenarios'), integration/ and scale/
+│                                                  suite READMEs
 └── third_party/google-skills/                     upstream copies behind the mirrored
                                                    gke-* skills (scripts/skill_overlay.py)
 ```
@@ -216,11 +217,8 @@ CI enforcement: `make docs-check` runs the same checks as
   fenced code, inline code and comments are not read, nor is prose on the line
   a multi-line HTML comment closes on; a number counts once per line, so a
   reference-style link or a link wrapped after its number counts twice;
-  `contributing.md` is exempt). The pages that carried findings when a shape arrived are pinned per
-  page and shape in `scripts/docs_audience_allowlist.txt`, which only shrinks
-  and pins only those shapes: a count that rises fails, and so does one left
-  higher than the page. It also fails when it finds no site page or derives no
-  project ID. The rule is `.agents/rules/documentation.md`.
+  `contributing.md` is exempt). It also fails when it finds no site page or
+  derives no project ID. The rule is `.agents/rules/documentation.md`.
 - `docs-check-prose` — `scripts/check_docs_prose.py`; the prose on each page
   under `docs/site/src/content/docs/` (frontmatter, fences, comments, generated
   regions, component tags, code spans and link URLs set aside) may not carry
@@ -421,7 +419,7 @@ identifier appears, add its source here.
 | Onboarding's filed first-run report: the issue label and body markers, its record and attempt files, the issue-body limit, and the one-day and one-week waits | `agents/chat/scripts/bootstrap_delivery.py` (`REPORT_ISSUE_LABEL`, `REPORT_ISSUE_SWEEP_MARKER`, `REPORT_ATTEMPTS_FILE`, `ISSUE_BODY_MAX_CHARS`, `UNSPOKEN_FILE_AFTER_SECONDS`, `UNDELIVERED_RETIRE_SECONDS`; the record files, the claim marker and its tags are the first-run report row's, `agents/platform/scripts/first_run_report.py`; the week is pinned to the plugin's `SCAN_MAX_AGE_SECONDS`) |
 | Controller stall watch: the `STALL_WATCH_*` environment variables, the opt-out annotation, the default kind list, the per-tick alert ceiling, the ledger path and its entry names, the tick budget and the credential refresh interval | `agents/platform/scripts/stall_watch.py` (`TICK_BUDGET_SECONDS`, `CREDENTIALS_REFRESH_SECONDS`, `EXEMPT_ANNOTATION`, the wildcard discovery cadence and cap `DISCOVERY_*` and `WILDCARD_KINDS_CAP`); the three set from the CR's `spec.harness.stallWatch` are pinned in the managed `.env` by `renderManagedEnv` in `k8s-operator/internal/controller/platformagent_manifests.go` |
 | Daily upgrade readiness watch's chat message: the blocked clusters it lists, the post's byte ceiling, the cut of a name, its log file, the silence marker and the dry-run parameter | `agents/platform/scripts/upgrade_readiness_watch.py` (`MAX_BLOCKED_CLUSTERS_SHOWN`, `CHAT_POST_MAX_BYTES`, `CHAT_NAME_MAX_CHARS`, `WATCH_LOG_FILE`, `SILENT_MARKER`, `DRY_RUN_PARAMETER`, `DRY_RUN_PARAMETER_FALSE`); `agents/platform/scripts/script_log.py` (`LOGS_DIR`); the ceiling is the A2A gateway's notify chunk, `discordChunk` in `a2a/gateway/relay.go` |
-| Weekly upgrade readiness review: the sandbox copy path, the runs kept, the `upgrade-` check family, its queue source and the severity rubric by kind; the batch limit is the queue's; its log file; the brief's pre-run queue read, its page limit and the fields it keeps | `agents/platform/scripts/upgrade_readiness_review.py` (`SANDBOX_COPY_DIR`, `KEEP_RUNS`, `CHECK_PREFIX`, `SOURCE`, `RUBRIC`, `REVIEW_LOG_FILE`); `agents/platform/scripts/script_log.py` (`LOGS_DIR`); `agents/platform/scripts/findings_queue.py` (`MAX_BATCH`); `agents/platform/scripts/upgrade_readiness_brief_queue.py` (`PAGE_LIMIT`, `DETAIL_FIELDS`, `STATE_FIELDS`) |
+| Weekly upgrade readiness review: the sandbox copy path, the runs kept, the `upgrade-` check family, its queue source and the severity rubric by kind; the batch limit is the queue's; its log file; the brief's pre-run queue read, its page limit and the fields it keeps | `agents/platform/scripts/upgrade_readiness_review.py` (`SANDBOX_COPY_DIR`, `KEEP_RUNS`, `CHECK_PREFIX`, `SOURCE`, `RUBRIC`, `REVIEW_LOG_FILE`); `agents/platform/scripts/script_log.py` (`LOGS_DIR`); `agents/platform/scripts/findings_queue.py` (`MAX_BATCH`); `agents/platform/scripts/upgrade_readiness_brief_queue.py` (`PAGE_LIMIT`, `DETAIL_FIELDS`, `STATE_FIELDS`, and `CHECK_PREFIX`, held equal to the review's) |
 | Topology skew daily watch (`leeway-watch`): the `LEEWAY_WATCH_*` environment variables, the `--topology-tier-c-signals --parallelism 2 --timeout` flags, the per-call cluster batch size and the per-cluster read time no call goes below (`CLUSTERS_PER_BATCH`, `CONSERVATIVE_CLUSTER_READ_SECONDS`), the ledger and report paths and the ledger's sweep-order stamps, and the `topology-skew` blackboard topic publish | `agents/platform/scripts/leeway_watch.py` |
 | Helm chart value defaults (KSA/secret names, image repos, tag rules) | `charts/kube-agents/values.yaml`; the accepted key set and types, `charts/kube-agents/values.schema.json` |
 | What a default install reserves (per-workload CPU, memory, pods, claims) | `charts/kube-agents/files/footprint.yaml` for the operator-rendered pods, generated by `scripts/generate_chart_footprint.py`; `charts/kube-agents/files/flagged-pods.yaml` for the ones rendered only behind an operator flag, held to `a2aFlaggedPods` (`k8s-operator/internal/controller/platformagent_a2a_flagged_pods.go`) by a test; `charts/kube-agents/files/transient-pods.yaml` for the scope publisher's Job pod, held to `buildScopePublisherJob` by a test; `charts/kube-agents/values.yaml` for the chart's own; the credential proxy's Autopilot requests: `credentialProxyAutopilot*` in `k8s-operator/internal/controller/credential_proxy_manifests.go` |

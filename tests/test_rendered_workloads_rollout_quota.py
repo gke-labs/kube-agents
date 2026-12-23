@@ -36,6 +36,7 @@ fails on a runner. A skip there would let the chart half of this suite vanish
 from every pull request while the sweep reports green around it.
 """
 
+import copy
 import functools
 import os
 import pathlib
@@ -49,6 +50,7 @@ from test_deployments_rollout_quota import _resolve_max_unavailable
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CHART = _ROOT / "charts" / "kube-agents"
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _GOLDEN_DIR = (
     _ROOT
     / "k8s-operator"
@@ -116,10 +118,10 @@ _SURGE_FIRST_BY_DESIGN = {
 }
 
 
-def _deployments(text):
-    """Every Deployment document in a multi-document YAML string, by name."""
+def _parse_deployments(text):
+    """Parse every Deployment document in a multi-document YAML string, by name."""
     found = {}
-    for doc in yaml.safe_load_all(text):
+    for doc in yaml.load_all(text, Loader=_YAML_LOADER):  # noqa: S506 - CSafeLoader with SafeLoader fallback
         if not isinstance(doc, dict) or doc.get("kind") != "Deployment":
             continue
         spec = doc.get("spec")
@@ -127,6 +129,17 @@ def _deployments(text):
             continue
         found[(doc.get("metadata") or {}).get("name")] = doc
     return found
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_deployments(text):
+    """Cached Deployment index for the most recently parsed multi-document YAML."""
+    return _parse_deployments(text)
+
+
+def _deployments(text):
+    """Every Deployment document in a multi-document YAML string, by name."""
+    return copy.deepcopy(_cached_deployments(text))
 
 
 @functools.lru_cache(maxsize=1)
@@ -150,13 +163,19 @@ def _render_chart():
     return subprocess.run(args, check=True, capture_output=True, text=True).stdout
 
 
-def _golden_deployments():
-    """Every Deployment across the operator's golden files, keyed by file and name."""
+@functools.lru_cache(maxsize=1)
+def _cached_golden_deployments():
+    """Parse every Deployment across the operator's golden files once."""
     found = {}
     for path in sorted(_GOLDEN_DIR.glob("*.yaml")):
-        for name, doc in _deployments(path.read_text()).items():
+        for name, doc in _parse_deployments(path.read_text()).items():
             found[f"{path.name}:{name}"] = doc
     return found
+
+
+def _golden_deployments():
+    """Every Deployment across the operator's golden files, keyed by file and name."""
+    return copy.deepcopy(_cached_golden_deployments())
 
 
 class RenderedDeploymentsRollUnderAFullQuota(unittest.TestCase):
