@@ -43,10 +43,14 @@ Which clusters. Target clusters are resolved on the agent pod:
 5. Run as a profile's script task (#5622), the clusters are the gateway's
    sweep window in the run's delegate targets file (`scopeClustersSweep`),
    and each is read by a `leeway-cluster` script child on the
-   `helpers-cluster` profile (`delegated_sweep`), not in this process. One
-   round of at most the advertised width goes out a tick, least recently
-   checked first by `delegate_client`'s cursor, which the ledger keeps under
-   `delegate_cursor`; the rest are not reached and go first next run. A
+   `helpers-cluster` profile (`delegated_sweep`), not in this process. (The
+   child's entry point and its spec.scripts entry come with the row that
+   enables it; this file holds the parent and the child-side helpers,
+   `part_to_child_text` and the kubectl observer.) Up to the advertised
+   rounds (roundsMax) of at most the advertised width go out a tick, least
+   recently checked first by `delegate_client`'s cursor, which the ledger
+   keeps under `delegate_cursor`; the rest are not reached and go first
+   next run. A
    child prints one compact versioned part for its cluster
    (`part_to_child_text`): a child that did not complete, or whose part is
    missing, cut, unreadable or another version, fails its cluster. A
@@ -62,17 +66,20 @@ Which clusters. Target clusters are resolved on the agent pod:
    `leeway-watch` stream (`run_as_script`), unpacked into a scratch home for
    the tick and saved back held to the ledger's own bounds (`bound_state`).
    A run whose children's ends came back saves as a good run even when no
-   child read anything; one that never reached a round saves as failed,
-   keeping the state it loaded. A full lap of the cursor with no clean read
+   child read anything; one that couldn't start a round (no socket, no
+   sweep part, no children advertised, a refused first round) saves as
+   failed, keeping the state it loaded. A run that started no round for
+   want of time or of clusters is still a good run: nothing failed. A full lap of the cursor with no clean read
    posts one line of its own (`count_outage`). The cutover from the
    roster's job is one bounded lap (`advance_cutover`), started only by a
-   run on a stream with no record at all: in each run of it, the findings on
+   run on a stream with no good run yet: in each run of it, the findings on
    a cluster read clean for the first time in the lap are recorded as
    reported and listed once as already open, not as new
    (`cutover_message`); any other due finding posts as usual, a new one on
    a cluster read earlier in the lap included. A run that reads nothing
    clean neither counts nor labels. The lap's run cap is fixed at its first
-   run: cap_runs = ceil(listed clusters / round width) + 3. The lap ends at
+   run: cap_runs = ceil(listed clusters / clusters a run asks for, rounds x
+   width) + 3. The lap ends at
    the first of: every cluster listed that run has had its first clean
    read; it has counted cap_runs runs; 14 days after it started. From then
    on every finding posts as usual, so one on a cluster never read in the
@@ -2989,19 +2996,22 @@ def script_children_advertised(targets: object) -> bool:
 
 def round_width(targets: object) -> int:
     """How many children one round may ask for: the gateway's advertised
-    widthMax, else its default."""
+    widthMax, at most the batch cap (a larger one is read as the cap, not
+    dropped, so a writer raising its ceiling costs this parent nothing), else
+    its default."""
     width = _delegate_targets_part(targets).get(TARGETS_WIDTH_FIELD)
-    if isinstance(width, int) and not isinstance(width, bool) and 0 < width <= DELEGATE_BATCH_MAX:
-        return width
+    if isinstance(width, int) and not isinstance(width, bool) and width > 0:
+        return min(width, DELEGATE_BATCH_MAX)
     return DEFAULT_ROUND_WIDTH
 
 
 def round_count(targets: object) -> int:
     """How many rounds this tick may ask for: the gateway's advertised
-    roundsMax, else one. The gateway leaves the field out when it is one."""
+    roundsMax, at most the ceiling (a larger one is read as the ceiling), else
+    one. The gateway leaves the field out when it is one."""
     rounds = _delegate_targets_part(targets).get(TARGETS_ROUNDS_FIELD)
-    if isinstance(rounds, int) and not isinstance(rounds, bool) and 0 < rounds <= DELEGATE_ROUNDS_CEILING:
-        return rounds
+    if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 0:
+        return min(rounds, DELEGATE_ROUNDS_CEILING)
     return DEFAULT_ROUNDS
 
 
@@ -3013,8 +3023,13 @@ def delegated_listing(targets: object) -> DelegatedListing:
     if not isinstance(part, dict) or not isinstance(part.get(SWEEP_CLUSTERS_FIELD), list):
         raise DelegateUnavailable(f"the gateway sends no {SWEEP_PART} part, so this run has no clusters to sweep")
     page = targets.get(PAGE_PART)
-    page = page if isinstance(page, dict) else {}
     listing = DelegatedListing()
+    if not isinstance(page, dict):
+        # No page (the gateway attaches it separately and drops it when it
+        # can't be built): nothing names the unlisted projects, so the window
+        # vouches for nothing missing from it.
+        page = {}
+        listing.cut = True
     clusters: set[Cluster] = set()
     for entry in part[SWEEP_CLUSTERS_FIELD]:
         values = [entry.get(k) if isinstance(entry, dict) else None for k in CHILD_TARGET_PARAMS]
@@ -3277,12 +3292,12 @@ def kubectl_refusals(record: Path, clusters: list[str]) -> dict[str, str]:
     return refused
 
 
-def advance_cutover(ledger: dict[str, Any], listed: list[str], clean: set[str], width: int, now: datetime) -> None:
+def advance_cutover(ledger: dict[str, Any], listed: list[str], clean: set[str], reach: int, now: datetime) -> None:
     """Keep the cutover lap in `ledger`, and set `_cutover_clusters` to the
     clusters this run read clean for the first time in it.
 
-    The lap starts on an empty run record (`_cutover_start`), with its run cap
-    fixed then: ceil(listed / width) + CUTOVER_SLACK_RUNS, one turn of the
+    The lap starts on a stream with no good run yet (`_cutover_start`), with its run cap
+    fixed then: ceil(listed / reach) + CUTOVER_SLACK_RUNS, one turn of the
     cursor and some slack. A run that read nothing clean neither counts nor
     labels. The lap ends, and its entry is dropped, when every cluster listed
     this run has had its first clean read, when it has counted cap_runs runs,
@@ -3296,7 +3311,7 @@ def advance_cutover(ledger: dict[str, Any], listed: list[str], clean: set[str], 
         lap = {
             CUTOVER_STARTED_KEY: iso(now),
             CUTOVER_RUNS_KEY: 0,
-            CUTOVER_CAP_RUNS_KEY: -(-len(listed) // max(1, width)) + CUTOVER_SLACK_RUNS,
+            CUTOVER_CAP_RUNS_KEY: -(-len(listed) // max(1, reach)) + CUTOVER_SLACK_RUNS,
             CUTOVER_FIRST_READ_KEY: [],
         }
     if not isinstance(lap, dict):
@@ -3481,7 +3496,7 @@ def delegated_sweep(
         ledger,
         [CLUSTER_KEY_SEPARATOR.join(c) for c in listing.clusters],
         {k for k, r in rows.items() if r.get(STATUS_FIELD) == STATUS_OK},
-        round_width(targets),
+        round_width(targets) * round_count(targets),
         now,
     )
     not_checked = {CLUSTER_KEY_SEPARATOR.join(c) for c in delegate_client.unchecked(listing.clusters, ends)}
@@ -4190,9 +4205,11 @@ def run_as_script(hand_dry_run: bool) -> int:
     The save follows what the run reached. One whose children's ends came
     back is a good run (save_ok), even if every child failed: the cursor
     moved, and the tick's own failure text posts as on the roster's run.
-    One that never reached a round (no socket, no sweep part, no children
+    One that couldn't start a round (no socket, no sweep part, no children
     advertised, a refused first round), or whose state is not this script's,
-    is a failed run (save_failed), keeping the loaded state. The text is
+    is a failed run (save_failed), keeping the loaded state. One the gate
+    or an empty window kept from starting any round failed nothing, and
+    saves as a good run. The text is
     posted after the save, so a retried run that gets RunAlreadySaved posts
     nothing: its first attempt posted.
 
@@ -4248,10 +4265,11 @@ def run_as_script(hand_dry_run: bool) -> int:
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = value
-            # Only a stream with no record at all starts the cutover lap: a
-            # record that loads, even an empty one, does not, and a load that
-            # failed never reaches here.
-            _cutover_start = loaded is None
+            # Only a stream with no good run yet starts the cutover lap: no
+            # record, or only failed runs' records, which carry no ledger (a
+            # failed run saves the state it loaded). A ledger that loads, even
+            # an empty one, does not, and a load that failed never reaches here.
+            _cutover_start = ledger is None
             _cutover_clusters = frozenset()
             with contextlib.redirect_stdout(said):
                 tick(dry_run=preview)

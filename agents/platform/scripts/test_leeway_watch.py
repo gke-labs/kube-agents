@@ -4816,6 +4816,24 @@ class DelegatedSweepTests(unittest.TestCase):
         self.run_tick(FakeDelegate(targets, {C1: ("completed", child_ok(C1))}))
         self.assertEqual({held}, self.finding_clusters())
 
+    def test_no_page_beside_the_window_cuts_it(self) -> None:
+        for page in ("missing", None, "not a page"):
+            with self.subTest(page=page):
+                targets = delegate_targets([C1])
+                if page == "missing":
+                    del targets["scopeClusters"]
+                else:
+                    targets["scopeClusters"] = page
+                self.assertTrue(watch.delegated_listing(targets).cut)
+        self.assertFalse(watch.delegated_listing(delegate_targets([C1])).cut)
+        # A finding on a project the missing page would have named is held.
+        held = "p2/us-central1/c2"
+        self.seed([C1, held])
+        targets = delegate_targets([C1])
+        del targets["scopeClusters"]
+        self.run_tick(FakeDelegate(targets, {C1: ("completed", child_ok(C1))}))
+        self.assertEqual({held}, self.finding_clusters())
+
     def test_a_large_fleet_retires_what_it_read_and_holds_the_rest_quietly(self) -> None:
         outside = "p1/us-central1/outside"
         self.seed([C1, C2, outside])
@@ -4988,7 +5006,7 @@ class ChildPartTests(unittest.TestCase):
         self.assertTrue(all(key.startswith(C1 + "/") for key in findings))
 
     def test_round_width_is_the_advertised_width_within_the_batch_cap(self) -> None:
-        for width, want in ((4, 4), (16, 16), (17, 10), (0, 10), (True, 10), ("8", 10), (None, 10)):
+        for width, want in ((4, 4), (16, 16), (17, 16), (32, 16), (0, 10), (-1, 10), (True, 10), ("8", 10), (None, 10)):
             with self.subTest(width=width):
                 self.assertEqual(want, watch.round_width(delegate_targets([C1], width=width)))
 
@@ -5006,7 +5024,7 @@ class ChildPartTests(unittest.TestCase):
                 self.assertEqual(int(found.group(1)), ours)
 
     def test_round_count_is_the_advertised_rounds_within_the_ceiling(self) -> None:
-        for rounds, want in ((None, 1), (1, 1), (4, 4), (16, 16), (17, 1), (0, 1), (-2, 1), (True, 1), ("3", 1), (2.0, 1)):
+        for rounds, want in ((None, 1), (1, 1), (4, 4), (16, 16), (17, 16), (64, 16), (0, 1), (-2, 1), (True, 1), ("3", 1), (2.0, 1)):
             with self.subTest(rounds=rounds):
                 self.assertEqual(want, watch.round_count(delegate_targets([C1], rounds=rounds)))
 
@@ -5462,13 +5480,13 @@ class ScriptRunStateTests(unittest.TestCase):
         self.assertIn("(1 new, 1 changed)", out)
         self.assertNotIn("already open", out)
 
-    def lap_fleet(self, children: dict[str, object], *, width: int | None = None) -> FakeDelegate:
+    def lap_fleet(self, children: dict[str, object], *, width: int | None = None, rounds: int | None = None) -> FakeDelegate:
         """Clusters, each a list of finding names (read clean) or "fail"."""
         ends = {
             c: ("failed", "") if spec == "fail" else ("completed", child_ok(c, [make_topology_finding(name=n) for n in spec]))
             for c, spec in children.items()
         }
-        return FakeDelegate(delegate_targets(sorted(children), width=width), ends)
+        return FakeDelegate(delegate_targets(sorted(children), width=width, rounds=rounds), ends)
 
     def lap(self) -> dict | None:
         return self.store.state()["ledger"].get(watch.CUTOVER_KEY)
@@ -5518,6 +5536,12 @@ class ScriptRunStateTests(unittest.TestCase):
         out, _ = self.run_main(self.lap_fleet({C1: ["w0"], C2: ["w0"]}, width=2))
         self.assertIn("**1 pod placement problem on cluster c2 (new)**", out)
         self.assertNotIn("already open", out)
+
+    def test_the_run_cap_counts_every_round_a_run_asks_for(self) -> None:
+        # cap_runs = ceil(9 / (2 x 2)) + 3 = 6, not ceil(9 / 2) + 3 = 8.
+        c = [f"p1/us-central1/c{i}" for i in range(9)]
+        self.run_main(self.lap_fleet({k: ["w0"] for k in c}, width=2, rounds=2))
+        self.assertEqual(6, self.lap()["cap_runs"])
 
     def test_the_day_cap_ends_the_lap_even_when_runs_are_skipped(self) -> None:
         c = [f"p1/us-central1/c{i}" for i in range(4)]
@@ -5577,6 +5601,13 @@ class ScriptRunStateTests(unittest.TestCase):
         self.assertIn("(new)", out)
         self.assertNotIn("already open", out)
         self.assertIsNone(self.lap())
+
+    def test_a_first_run_that_failed_still_leaves_the_cutover_to_the_first_good_run(self) -> None:
+        self.run_main(FakeDelegate(real_delegate_client.NoDelegateSocket()))
+        self.assertEqual("failed", self.store.saves[-1][0])
+        out, _ = self.run_main(self.cutover_fleet({C1: 1, C2: 1}))
+        self.assertIn("**2 pod placement problems on 2 clusters (already open, not new)**", out)
+        self.assertNotIn("new)", out.replace("not new)", ""))
 
     def test_a_restored_state_with_findings_is_no_cutover(self) -> None:
         self.run_main(self.cutover_fleet({C1: 1}))
