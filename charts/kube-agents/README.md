@@ -1476,8 +1476,8 @@ These knobs need context beyond the chart:
   corrupts on the gofer mount and does not execute model-authored shell
   commands, so keeping it separate lets an install sandbox the untrusted
   execution pods without sandboxing the gateway pod. Set `gvisor` here only if
-  you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
-  databases to `DELETE` journal mode; the session KV store stays in WAL).
+  you also want to isolate `<agent>-gateway` (which pins most of its SQLite
+  databases to `DELETE` journal mode; the CRD reference lists which).
 - `deployment.availability.{nodeSelector,tolerations,affinity}` and the matching
   `{nodeSelector,tolerations,affinity}` blocks under `operator`, `litellm`,
   `litellm.replayShadow`, `hindsight.api`, `hindsight.postgresql`, `githubMinter`,
