@@ -2258,12 +2258,23 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-vcs-read-table-lists-another-fleet-audit",
         "agents/platform/scripts/credential_proxy.py",
-        ("    \"security-patch-orchestrator\": \"fleet-audit\",\n})\n",
-         "    \"security-patch-orchestrator\": \"fleet-audit\",\n    \"fleet-consistency-drift\": \"fleet-audit\",\n})\n"),
+        ("    \"stockout-prevention\": \"fleet-audit\",\n})\n",
+         "    \"stockout-prevention\": \"fleet-audit\",\n    \"fleet-consistency-drift\": \"fleet-audit\",\n})\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
         "list every fleet audit at once, to save a pull request per flip -- "
         "so an audit whose flip isn't prepared reads every managed repository "
         "a release early",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-keys-the-cost-audit-off-its-gate-row",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"fleet-wide-cost-analysis\": \"fleet-audit\",\n",
+         "    \"fleet-waste\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "key the cost audit on its collector's name rather than its job's -- "
+        "so the flip's built-in run, named for the job, is refused its reads "
+        "(the shipped-table pin catches it; the gate-row check catches the "
+        "same key when the expected table is edited with it)",
     ),
     Mutation(
         "A3-report-vcs-read-table-drops-the-profile-pin",
@@ -2325,6 +2336,26 @@ MUTATIONS: list[Mutation] = [
         "pin the security-patch audit to another profile in the table and not "
         "the schedule -- so the fleet-audit run is refused its reads and "
         "another profile's run of that schedule gets them",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-the-stockout-canary",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"stockout-prevention\": \"fleet-audit\",\n",
+         "    \"stockout-prevention\": \"fleet-audit\",\n    \"stockout-prevention-canary\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list the stockout canary beside its audit, since it runs the same "
+        "checks -- so a shadow run reads every managed repository though no "
+        "flip listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-stockout-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"stockout-prevention\": \"fleet-audit\",\n",
+         "    \"stockout-prevention\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the stockout audit to another profile in the table and not the "
+        "schedule -- so the fleet-audit run is refused its reads and another "
+        "profile's run of that schedule gets them",
     ),
     Mutation(
         "A3-repo-read-credential-any-route",
