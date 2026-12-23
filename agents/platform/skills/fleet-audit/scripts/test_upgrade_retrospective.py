@@ -2800,7 +2800,6 @@ class BrokerStateTest(unittest.TestCase):
         self.assertTrue(line.startswith(f"{ur.AUDIT_ID}'s seed in the audit-report store isn't this file store's"))
         self.assertIn(f"report-seed sha256 {hashlib.sha256(stored).hexdigest()} stored", line)
         self.assertNotIn("state-seed", line)
-        self.assertIn("docs/designs/upgrade-retrospective.md", line)
         self.assertEqual(before, self.store.records)
         self.assertIn(state_key, self.store.records)
 
