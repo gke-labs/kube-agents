@@ -99,8 +99,9 @@ default transport: with `AGENT_TRANSPORT` unset a local run takes the same door,
 namespace (without it every run that would take the door is recorded as infrastructure, and the
 error says so).
 The card-wake replay no longer reads `PLATFORM_AGENT_TOKEN`: its turns run inside the agent pod,
-posted to the pod's own API server through `kubectl exec` (#10235). The token remains only for the
-scale and sized-fleet runs, which still take the agent API, until those move. A case on `hack/eval/inject-lane-exclusions.txt` runs on no CI lane until it is
+posted to the pod's own API server through `kubectl exec` (#10235). The token remains for the
+scale and sized-fleet runs and the gitops pilot, which still take the agent API (#11042 moves the
+pilot to the inject door), and for any run with `AGENT_TRANSPORT=api`. A case on `hack/eval/inject-lane-exclusions.txt` runs on no CI lane until it is
 moved off that list; run it over the agent API with `AGENT_TRANSPORT=api`, and say so in the pull
 request. `bench/README.md`, "Running evals", lists what a run on the default measures differently
 from one on `api` (the answer is what the relay posted; tokens carry no cached split; one task

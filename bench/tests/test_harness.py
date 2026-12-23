@@ -6469,6 +6469,40 @@ def test_a_card_wake_turn_whose_exec_gave_out_is_infrastructure(replay_pod: Call
     assert pod.archived
 
 
+def _turn_unanswered(**field: str) -> dict[str, Any]:
+    """What the in-pod turn script prints for a turn that saw no HTTP status."""
+    return {
+        "status": None, "reply": None, "usage": None, "hermes": None, "failure_reason": None, "detail": None,
+        "tokens": None, "seconds": None, "transport": None, "errored": None, "error": None, **field,
+    }
+
+
+def test_a_card_wake_turn_dropped_in_flight_is_infrastructure(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(turns=[_turn_unanswered(transport="IncompleteRead: IncompleteRead(5 bytes read)")])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "IncompleteRead" in result.errors[0]
+    assert pod.archived
+
+
+@pytest.mark.parametrize("why", ["TimeoutError: timed out", "BadStatusLine: garbage"])
+def test_a_card_wake_turn_that_hung_or_came_back_garbled_is_an_agent_error(
+    replay_pod: Callable[..., _ReplayPod], why: str
+) -> None:
+    """As _post_turn grades a timeout or a garbled answer on the api path: not transport."""
+    pod = replay_pod(turns=[_turn_unanswered(errored=why)])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.has_errors()
+    assert not result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert result.errors[0].endswith(f"no usable answer from the agent's API server: wake turn: {why}")
+    assert len(pod.sent) == 1
+    assert pod.archived
+
+
 def test_a_wake_turn_the_server_marked_incomplete_still_gets_its_answer(replay_pod: Callable[..., _ReplayPod]) -> None:
     partial = {**_turn_ok("[SILENT]"), "hermes": {"completed": False, "partial": True}}
     pod = replay_pod(turns=[partial, _turn_ok(_REPLAY_ANSWER_REPLY)])

@@ -3352,7 +3352,9 @@ def _connection_dropped(exc: BaseException) -> bool:
     one may not; a timeout says the request may still be running on the other
     end, and re-issuing it would spend the whole HTTP budget a second time for
     a turn that could yet return. ``URLError`` wraps the real ``OSError`` in
-    ``reason``, so unwrap before testing.
+    ``reason``, so unwrap before testing. ``card_wake._CONNECTION_DROPPED``
+    mirrors this for the in-pod card-wake turn, which cannot import it; a
+    test pins the two to one table.
     """
     reason = getattr(exc, "reason", None)
     if isinstance(reason, BaseException):
@@ -7857,8 +7859,10 @@ class KubeAgentsHarness(AgentHarness):
     ) -> AgentResult:
         """One card-wake turn sent from inside the agent pod (:func:`card_wake.send_turn`).
 
-        Classified as the api path classifies its turns: no answer seen is
-        infrastructure; a refusal, or a 200 the server marks failed
+        Classified as the api path classifies its turns: no answer seen (the
+        exec gave out, or the connection was refused or dropped in flight, as
+        _connection_dropped reads it) is infrastructure; a turn that hung past
+        its budget or whose answer could not be read is an error; a refusal, or a 200 the server marks failed
         (``hermes.failed``, as the hermes-bridge's apiTurnFailed reads it),
         naming an infrastructure reason (rate limit, billing) is
         infrastructure on the wake turn and an error on the answer turn, whose
@@ -7888,6 +7892,10 @@ class KubeAgentsHarness(AgentHarness):
                 )
             except card_wake.ReplayUnavailable as exc:
                 return _infra_failure(str(exc))
+            except card_wake.TurnErrored as exc:
+                # A turn that hung past its budget or came back unreadable is
+                # graded, as _post_turn's non-retryable transport failures are.
+                return AgentResult.errored(f"no usable answer from the agent's API server: {exc}")
             except card_wake.ReplayBroken as exc:
                 return AgentResult.errored(str(exc))
             failed = turn.status == 200 and turn.hermes is not None and turn.hermes.get("failed") is True

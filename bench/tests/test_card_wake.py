@@ -1192,14 +1192,16 @@ def test_the_wake_turns_headers_are_the_self_posts_and_the_answers_the_bridges()
 class _ApiServer:
     """A stand-in for the pod's API server: answers ``replies`` in order and records each request.
 
-    A reply given as bytes is written as is and the connection closed."""
+    A reply given as bytes is written as is and the connection closed; ``None``
+    answers nothing until the server closes: a turn that hangs."""
 
-    def __init__(self, replies: list[tuple[int, dict, dict] | bytes]) -> None:
+    def __init__(self, replies: list[tuple[int, dict, dict] | bytes | None]) -> None:
         import http.server
         import threading
 
         self.replies = list(replies)
         self.requests: list[tuple[dict, dict]] = []
+        self.closing = threading.Event()
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -1207,6 +1209,9 @@ class _ApiServer:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.requests.append((dict(self.headers), body))
                 reply = outer.replies.pop(0)
+                if reply is None:
+                    outer.closing.wait(60)
+                    return
                 if isinstance(reply, bytes):
                     # Raw bytes, then the connection closed: a server dying mid-answer.
                     self.wfile.write(reply)
@@ -1230,6 +1235,7 @@ class _ApiServer:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self) -> None:
+        self.closing.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -1262,7 +1268,9 @@ def _pod_tree(tmp_path: Path) -> Path:
     return root
 
 
-def _pod_shell(tmp_path: Path, port: int, key: str = POD_KEY, seen: list | None = None):
+def _pod_shell(
+    tmp_path: Path, port: int, key: str = POD_KEY, seen: list | None = None, extra_env: dict[str, str] | None = None
+):
     """Runs a turn command locally, the stand-in tree in place of /opt/hermes and /opt/data."""
     root = _pod_tree(tmp_path)
 
@@ -1276,6 +1284,7 @@ def _pod_shell(tmp_path: Path, port: int, key: str = POD_KEY, seen: list | None 
         env = {"API_SERVER_PORT": str(port), "API_SERVER_HOST": "127.0.0.1"}
         if key:
             env["API_SERVER_KEY"] = key
+        env.update(extra_env or {})
         return _run(card_wake._TURN_SCRIPT, args, tmp_path, **env)
 
     return shell
@@ -1367,6 +1376,93 @@ def test_a_server_that_dies_mid_answer_is_unavailable_not_broken(tmp_path: Path)
         server.close()
 
 
+def test_a_turn_that_hangs_past_its_budget_is_errored_not_unavailable(tmp_path: Path) -> None:
+    """A TimeoutError is not transport on the api path (_connection_dropped): the turn may still be
+    running, so it is graded, not re-run as infrastructure."""
+    server = _ApiServer([None])
+    try:
+        with pytest.raises(card_wake.TurnErrored, match="wake turn: TimeoutError"):
+            _send(_pod_shell(tmp_path, server.port), wake=True, budget=1.0)
+    finally:
+        server.close()
+
+
+def test_an_answer_the_client_cannot_parse_is_errored_not_unavailable(tmp_path: Path) -> None:
+    """A BadStatusLine is an HTTPException _connection_dropped does not count as a drop."""
+    server = _ApiServer([b"garbage\r\n"])
+    try:
+        with pytest.raises(card_wake.TurnErrored, match="BadStatusLine"):
+            _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+
+
+def test_a_server_that_hangs_up_without_answering_is_unavailable(tmp_path: Path) -> None:
+    """RemoteDisconnected is a ConnectionResetError: a drop, as on the api path."""
+    server = _ApiServer([b""])
+    try:
+        with pytest.raises(card_wake.ReplayUnavailable, match="RemoteDisconnected"):
+            _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+
+
+def _dropped_cases() -> list:
+    import http.client
+    import socket
+    import urllib.error
+
+    return [
+        pytest.param(http.client.IncompleteRead(b"{"), True, id="incomplete-read"),
+        pytest.param(http.client.RemoteDisconnected("closed"), True, id="remote-disconnected"),
+        pytest.param(ConnectionRefusedError(111, "refused"), True, id="refused"),
+        pytest.param(ConnectionResetError(104, "reset"), True, id="reset"),
+        pytest.param(BrokenPipeError(32, "pipe"), True, id="broken-pipe"),
+        pytest.param(urllib.error.URLError(ConnectionRefusedError(111, "refused")), True, id="url-refused"),
+        pytest.param(TimeoutError("timed out"), False, id="timeout"),
+        pytest.param(socket.timeout("timed out"), False, id="socket-timeout"),
+        pytest.param(urllib.error.URLError(TimeoutError("timed out")), False, id="url-timeout"),
+        pytest.param(http.client.BadStatusLine("garbage"), False, id="bad-status-line"),
+        pytest.param(http.client.HTTPException("other"), False, id="http-exception"),
+        pytest.param(socket.gaierror(-2, "unknown host"), False, id="dns"),
+        pytest.param(OSError("other"), False, id="os-error"),
+        pytest.param(urllib.error.URLError("no reason exception"), False, id="url-plain"),
+    ]
+
+
+@pytest.mark.parametrize(("exc", "dropped"), _dropped_cases())
+def test_the_pod_turn_splits_transport_from_graded_as_the_api_path_does(exc: BaseException, dropped: bool) -> None:
+    """The in-pod script mirrors harness._connection_dropped, which it cannot import: one table for both."""
+    import http.client
+
+    from kube_agents_bench import harness
+
+    namespace: dict = {"http": http}
+    exec(card_wake._CONNECTION_DROPPED, namespace)  # noqa: S102 - the script's own predicate, run as the pod runs it
+    assert card_wake._CONNECTION_DROPPED in card_wake._TURN_SCRIPT
+    assert harness._connection_dropped(exc) is dropped
+    assert namespace["connection_dropped"](exc) is dropped
+
+
+def test_a_proxy_in_the_container_does_not_carry_the_turn(tmp_path: Path) -> None:
+    """No proxy variable can route the loopback turn, and its key, anywhere but the pod's own server."""
+    import socket
+
+    server = _ApiServer([_answer("ok")])
+    # A proxy bound and never listening: a turn sent through it is refused.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        proxy = f"http://127.0.0.1:{held.getsockname()[1]}"
+        env = {"http_proxy": proxy, "HTTP_PROXY": proxy, "https_proxy": proxy, "ALL_PROXY": proxy}
+        try:
+            turn = _send(_pod_shell(tmp_path, server.port, extra_env=env), wake=True)
+        finally:
+            server.close()
+    assert turn.reply == "ok"
+    [(headers, _body)] = server.requests
+    assert headers["Authorization"] == f"Bearer {POD_KEY}"
+
+
 def test_a_failed_answer_carries_its_reason_on_a_200(tmp_path: Path) -> None:
     """The server answers a failed turn that still has text with a 200, hermes.failed and
     the reason header (apply_api_failure_reason_header.py); the script reads the header there too."""
@@ -1395,11 +1491,12 @@ def test_a_container_without_the_key_is_broken_not_unavailable(tmp_path: Path) -
     ("reply", "error"),
     [
         ("", card_wake.ReplayUnavailable),
-        (f'{card_wake.REPLAY_PRESENT}\n{{"transport": "TimeoutError: timed out"}}', card_wake.ReplayUnavailable),
+        (f'{card_wake.REPLAY_PRESENT}\n{{"transport": "ConnectionResetError: reset"}}', card_wake.ReplayUnavailable),
+        (f'{card_wake.REPLAY_PRESENT}\n{{"errored": "TimeoutError: timed out"}}', card_wake.TurnErrored),
         (f'{card_wake.REPLAY_PRESENT}\n{{"error": "ImportError: no guard"}}', card_wake.ReplayBroken),
         (f'{card_wake.REPLAY_PRESENT}\n{{"status": null}}', card_wake.ReplayBroken),
     ],
-    ids=["exec-gave-out", "no-answer", "script-failed", "no-status"],
+    ids=["exec-gave-out", "no-answer", "hung", "script-failed", "no-status"],
 )
 def test_send_turn_refuses_a_reply_it_cannot_trust(reply: str, error: type) -> None:
     with pytest.raises(error):

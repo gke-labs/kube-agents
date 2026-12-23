@@ -134,6 +134,7 @@ __all__ = [
     "ReplayUnavailable",
     "Settled",
     "Turn",
+    "TurnErrored",
     "archive",
     "board_entries",
     "fresh_answer",
@@ -514,6 +515,20 @@ RETRY_DELAYS_SECONDS = (2, 5, 10, 20)
 # ``/api/sessions/<id>`` serves (harness._SESSION_TOKEN_KEYS).
 SESSION_TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "output_tokens")
 
+# harness._connection_dropped, which the in-pod turn script cannot import:
+# whether a turn's failure with no HTTP status is a connection lost in flight
+# (transport) rather than a timeout or an unreadable answer. A test pins the
+# two to one table of exceptions.
+_CONNECTION_DROPPED = r"""
+def connection_dropped(exc):
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, BaseException):
+        exc = reason
+    if isinstance(exc, TimeoutError):
+        return False
+    return isinstance(exc, (ConnectionError, http.client.IncompleteRead))
+"""
+
 # Runs inside the agent container: one turn on the pod's API server, then the
 # session row's token counts. Positional arguments: the sentinel, the hermes
 # root, the data root, the session store's file, the model, the session id,
@@ -521,16 +536,23 @@ SESSION_TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_token
 # other headers the harness sends (none of them a credential), the turn's
 # budget in seconds, the comma-joined retry statuses and delays, the token
 # columns, the failure reason header's name, and the turn's text. The key is read from the container's own
-# environment, as the notifier reads it, and never printed. ``transport``
-# says the server could not be reached or did not answer in time: no reply
-# was seen, which the harness records as infrastructure.
+# environment, as the notifier reads it, and never printed. The opener uses
+# no proxy, so no proxy variable in the container can route the loopback turn
+# and its key elsewhere. A failure with no HTTP status is split as
+# harness._post_turn splits it, by :data:`_CONNECTION_DROPPED`: ``transport``
+# says the connection was refused or dropped in flight (no answer seen, which
+# the harness records as infrastructure); ``errored`` says the turn hung past
+# its budget or its answer could not be read (``BadStatusLine``), which the
+# harness grades as an agent error.
 _TURN_SCRIPT = r"""
 import http.client, json, os, sqlite3, sys, time, urllib.error, urllib.request
+""" + _CONNECTION_DROPPED + r"""
 
 (SENTINEL, HERMES_ROOT, DATA_ROOT, STORE, MODEL, SESSION, WAKE, EXTRA, BUDGET,
  RETRY_STATUSES, RETRY_DELAYS, COLUMNS, FAILURE_HEADER, TEXT) = sys.argv[1:15]
 out = {"status": None, "reply": None, "usage": None, "hermes": None, "failure_reason": None,
-       "detail": None, "tokens": None, "seconds": None, "transport": None, "error": None}
+       "detail": None, "tokens": None, "seconds": None, "transport": None, "errored": None,
+       "error": None}
 try:
     sys.path.insert(0, HERMES_ROOT)
     from tools.kanban_wake_guard import SESSION_HEADER, WAKE_HEADER
@@ -554,6 +576,7 @@ try:
     delays = [float(d) for d in RETRY_DELAYS.split(",") if d]
     deadline = time.monotonic() + float(BUDGET)
     url = "http://%s:%d/v1/chat/completions" % (host, port)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     attempt = 0
     while True:
         left = deadline - time.monotonic()
@@ -563,7 +586,7 @@ try:
         started = time.monotonic()
         try:
             request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            with urllib.request.urlopen(request, timeout=left) as response:
+            with opener.open(request, timeout=left) as response:
                 payload = json.loads(response.read().decode("utf-8"))
                 if not isinstance(payload, dict):
                     raise ValueError("a %s, not an object" % type(payload).__name__)
@@ -601,9 +624,10 @@ try:
             out["detail"] = "the API server's answer is not JSON: %s" % exc
             break
         except (OSError, http.client.HTTPException) as exc:
-            # Unreached, timed out, or gone mid-answer (IncompleteRead,
-            # BadStatusLine): no answer seen, as _post_turn treats them.
-            out["transport"] = "%s: %s" % (type(exc).__name__, exc)
+            # As _post_turn splits them: refused or dropped in flight
+            # (IncompleteRead, RemoteDisconnected) is transport; hung past the
+            # budget (TimeoutError) or garbled (BadStatusLine) is graded.
+            out["transport" if connection_dropped(exc) else "errored"] = "%s: %s" % (type(exc).__name__, exc)
             break
     if out["status"] is not None:
         try:
@@ -628,6 +652,11 @@ class ReplayUnavailable(RuntimeError):
 
 class ReplayBroken(RuntimeError):
     """The plant script ran in the image and failed there: the image's fault or the case's, not the cluster's."""
+
+
+class TurnErrored(RuntimeError):
+    """A turn reached the API server and hung past its budget or came back unreadable: an agent error,
+    as ``harness._post_turn`` grades a timeout or a garbled answer on the api path."""
 
 
 @dataclass(frozen=True)
@@ -954,14 +983,18 @@ def send_turn(
 
     ``exec_timeout`` bounds the ``kubectl exec`` and must exceed ``budget``,
     the turn's own bound in the pod. Raises :class:`ReplayUnavailable` when no
-    answer was seen (the exec gave out, or the server could not be reached or
-    did not answer within ``budget``) and :class:`ReplayBroken` when the script
-    failed in the image (the wake guard missing, no key in the container).
+    answer was seen (the exec gave out, or the connection was refused or
+    dropped in flight), :class:`TurnErrored` when the turn hung past
+    ``budget`` or its answer could not be read, and :class:`ReplayBroken`
+    when the script failed in the image (the wake guard missing, no key in
+    the container).
     """
     what = "wake turn" if wake else "answer turn"
     payload = _reply(shell(turn_command(text, session, headers, model, budget, wake=wake), exec_timeout), what)
     if payload.get("transport"):
         raise ReplayUnavailable(f"{what}: {payload['transport']}")
+    if payload.get("errored"):
+        raise TurnErrored(f"{what}: {payload['errored']}")
     status = payload.get("status")
     if not isinstance(status, int) or isinstance(status, bool):
         raise ReplayBroken(f"{what}: no HTTP status in {payload!r}")
