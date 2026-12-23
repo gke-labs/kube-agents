@@ -281,6 +281,21 @@ verification_spec:
 Each field is one line, stripped; there are no regex flags (use inline ones such as `(?i)`); a
 quantified group that holds a quantifier (`(?:a+)+`) is refused, against catastrophic backtracking;
 and at most 65536 characters of the transcript are searched. Inject transport only.
+A follow-up message the harness sends on a conversation (a templated or pushed-report reply, a
+confirm, a reply after idle) that the door answers with `no-task` is kept as the turn's answer only
+when it is one of the gateway's known answers to the message itself: a typed `Confirm proposal
+<code>` refused for good or settled. That is a confirm refusal or default commit line from
+`a2a/gateway/confirm.go` (no such open proposal, press the card, not yours, lapsed, cancelled, could
+not be recorded, `✅ Done.`), or a line the conversation was shown both as an edit and as a post,
+which is how the gateway settles a text card (the card is edited to the outcome line and the line is
+posted as the answer). The note, said once, becomes the turn's answer and output, the turn has no
+terminal state and no session pod, `harness_answered_without_task` records it, and it is never
+retried or infrastructure
+([`bench/kube_agents_bench/inject_transport.py`](../../bench/kube_agents_bench/inject_transport.py)).
+Any other `no-task` answer (a steer onto a task the relay still holds, a notice that a task is still
+running, a transient "not started" refusal, "could not be checked just now", or entries that show no
+text) is sent again under a fresh id, and after three tries the run is infrastructure, as before.
+The confirm answers are read from the gateway's Go source by a test, so a reworded one fails CI.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy
@@ -856,7 +871,7 @@ minted no child and whose door trace is whole and empty counts zero calls instea
 And `report_contains` defaults to `scope: final`, the answer the user receives. `full`
 also matches a phrase the agent merely quoted in progress chatter, which passes a
 required phrase that was never reported and false-fails a forbidden one that only appears
-in quoted material. `worker_commands` reads the route a worker took through its terminal
+in quoted material. On the console transport, `scope: turn` reads only the turn's own reply, before any card report folded after it (`turn_reply`, #10581), so a case can tell an answer the turn gave from one a card delivered later; a run with no recorded turn reply, or an empty one, is `status: "error"`. `worker_commands` reads the route a worker took through its terminal
 commands, not its MCP tool calls, and only for cards the run delegated (a card a worker
 filed is read from the trajectory, as far as the capture reached it) — a router that
 answered without delegating leaves it nothing to read, which is `status: "error"`, not a
@@ -1429,7 +1444,10 @@ spent:
 
 A fourth divergence is caught: PyYAML's `safe_load` keeps the last of two equal keys
 silently, where `YAML(typ="safe")` raises `DuplicateKeyError`, so the validator loads with
-a `SafeLoader` subclass that refuses a key written twice in one mapping.
+a `CSafeLoader` subclass (falling back to `SafeLoader` when libyaml is absent) that
+refuses a key written twice in one mapping. `CSafeLoader` is restricted to non-runtime
+repository files and task YAML passed on the CLI, never untrusted runtime agent or cluster
+payloads.
 
 `make bench-case-check` needs PyYAML alone, so it runs in a checkout with no `bench/`
 virtualenv and no harness install, which is what makes it cheap enough to run on every

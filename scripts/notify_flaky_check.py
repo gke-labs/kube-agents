@@ -358,6 +358,7 @@ WATCHED_WORKFLOWS = (
     "Installer tests on bash 3.2",
     "License Check",
     "LiteLLM TLS Check",
+    "Mock Fleet Nightly",
     "Mock Fleet Tests",
     "Operator Tests",
     "Prettier Check",

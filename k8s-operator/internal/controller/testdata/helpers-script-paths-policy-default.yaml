@@ -27,7 +27,8 @@ spec:
     - name: pinned
       expression: >-
         {'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py',
-         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}
+         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py',
+         'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'}
     - name: harnessRepository
       expression: "\"ghcr.io/gke-labs/kube-agents/a2a-worker\""
     - name: personaRepository
@@ -44,7 +45,7 @@ spec:
     - expression: >-
         !has(object.spec.scripts) ||
         object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])
-      message: "each of the helpers AgentProfile's pinned scripts (sa-role-watch, upgrade-readiness-watch) must have its reserved path in the worker image"
+      message: "each of the helpers AgentProfile's pinned scripts (sa-role-watch, upgrade-readiness-watch, listing-none-watch) must have its reserved path in the worker image"
       reason: Forbidden
     - expression: "has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true"
       message: "the helpers AgentProfile must keep spec.scriptsOnly true"

@@ -23,6 +23,8 @@ The render tests need a helm binary, which the agent-startup job lacks.
 Run: python3 -m unittest discover -s tests -p 'test_chart_platform_agent_monitoring.py' -v
 """
 
+import copy
+import functools
 import json
 import pathlib
 import re
@@ -34,6 +36,9 @@ import yaml
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CHART = _REPO_ROOT / "charts" / "kube-agents"
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_RELEASE_NAME = "test-release"
+_HELM_TEMPLATE_CMD = ("helm", "template", _RELEASE_NAME, str(_CHART))
 _TEMPLATE = _CHART / "templates" / "platform-agent-monitoring.yaml"
 _HELPERS = _CHART / "templates" / "_helpers.tpl"
 _GOLDEN = (
@@ -187,10 +192,49 @@ def _scrape_port(scrape):
     return _manifest_port(fixture, scrape["deployment"], scrape["container"], scrape["port_name"])
 
 
+@functools.lru_cache(maxsize=None)
+def _cached_manifest_docs(path: pathlib.Path) -> tuple[dict, ...]:
+    """Parse a committed manifest fixture once; callers must not mutate the result."""
+    return tuple(
+        doc
+        for doc in yaml.load_all(path.read_text(), Loader=_YAML_LOADER)  # noqa: S506 - CSafeLoader with SafeLoader fallback
+        if isinstance(doc, dict)
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _helm_template(*extra: str) -> tuple[int, str, str]:
+    """Run `helm template` once per distinct argument tuple."""
+    proc = subprocess.run(
+        [*_HELM_TEMPLATE_CMD, *_REQUIRED, *extra],
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+@functools.lru_cache(maxsize=None)
+def _cached_helm_docs(*extra: str) -> tuple[dict, ...]:
+    """Parse rendered chart manifests once per distinct helm argument tuple."""
+    returncode, stdout, stderr = _helm_template(*extra)
+    if returncode != 0:
+        raise AssertionError(stderr)
+    return tuple(
+        doc
+        for doc in yaml.load_all(stdout, Loader=_YAML_LOADER)  # noqa: S506 - CSafeLoader with SafeLoader fallback
+        if isinstance(doc, dict)
+    )
+
+
+def _helm_docs(*extra: str) -> list[dict]:
+    """Return a mutable deep copy of rendered chart manifests for `extra` helm args."""
+    return copy.deepcopy(list(_cached_helm_docs(*extra)))
+
+
 def _manifest_port(fixture, deployment, container, port_name):
     """The named containerPort the operator declares, read from the golden or fixture render."""
-    for document in yaml.safe_load_all(fixture.read_text()):
-        if not isinstance(document, dict) or document.get("kind") not in _WORKLOAD_KINDS:
+    for document in _cached_manifest_docs(fixture):
+        if document.get("kind") not in _WORKLOAD_KINDS:
             continue
         if document["metadata"]["name"] != deployment:
             continue
@@ -206,9 +250,9 @@ def _manifest_port(fixture, deployment, container, port_name):
 
 def _manifest_pod_labels(fixture, deployment):
     """The pod-template labels the operator puts on the named Deployment, from the golden or fixture."""
-    for document in yaml.safe_load_all(fixture.read_text()):
-        if isinstance(document, dict) and document.get("kind") in _WORKLOAD_KINDS and document["metadata"]["name"] == deployment:
-            return document["spec"]["template"]["metadata"]["labels"]
+    for document in _cached_manifest_docs(fixture):
+        if document.get("kind") in _WORKLOAD_KINDS and document["metadata"]["name"] == deployment:
+            return dict(document["spec"]["template"]["metadata"]["labels"])
     raise AssertionError(f"no Deployment {deployment} in {fixture}")
 
 
@@ -236,7 +280,7 @@ def _reads_as_non_string(value):
     (true, 1, null), which matchLabels, a map of strings, cannot carry unquoted.
     A value YAML cannot parse at all (a Go template) is a string."""
     try:
-        return not isinstance(yaml.safe_load(value), str)
+        return not isinstance(yaml.load(value, Loader=_YAML_LOADER), str)  # noqa: S506 - CSafeLoader with SafeLoader fallback
     except yaml.YAMLError:
         return False
 
@@ -248,7 +292,7 @@ class MonitoringShapeTest(unittest.TestCase):
         self.template = _TEMPLATE.read_text()
 
     def test_the_value_defaults_to_null_and_the_schema_admits_the_tri_state(self):
-        values = yaml.safe_load((_CHART / "values.yaml").read_text())
+        values = yaml.load((_CHART / "values.yaml").read_text(), Loader=_YAML_LOADER)  # noqa: S506 - CSafeLoader with SafeLoader fallback
         self.assertIsNone(values["platformAgent"]["podMonitoring"])
         self.assertIsNone(values["platformAgent"]["serviceMonitor"])
         self.assertIsNone(values["platformAgent"]["vmPodScrape"])
@@ -334,17 +378,11 @@ class MonitoringShapeTest(unittest.TestCase):
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class MonitoringRenderTest(unittest.TestCase):
     def _monitorings(self, *extra):
-        proc = subprocess.run(
-            ["helm", "template", "test-release", str(_CHART), *_REQUIRED, *extra],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
         suffixes = tuple(scrape["suffix"] for scrape in _POD_MONITORING_SCRAPES)
         return {
             document["metadata"]["name"]: document
-            for document in yaml.safe_load_all(proc.stdout)
-            if isinstance(document, dict)
-            and document.get("kind") == "PodMonitoring"
+            for document in _helm_docs(*extra)
+            if document.get("kind") == "PodMonitoring"
             and document["metadata"]["name"].endswith(suffixes)
         }
 
@@ -392,47 +430,29 @@ class MonitoringRenderTest(unittest.TestCase):
         self.assertEqual(self._monitorings(*_ON_GKE, "--set", "platformAgent.enabled=false"), {})
 
     def _service_monitors(self, *extra):
-        proc = subprocess.run(
-            ["helm", "template", "test-release", str(_CHART), *_REQUIRED, *extra],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
         suffixes = tuple(scrape["sm_suffix"] for scrape in _SCRAPES)
         return {
             document["metadata"]["name"]: document
-            for document in yaml.safe_load_all(proc.stdout)
-            if isinstance(document, dict)
-            and document.get("kind") == "ServiceMonitor"
+            for document in _helm_docs(*extra)
+            if document.get("kind") == "ServiceMonitor"
             and document["metadata"]["name"].endswith(suffixes)
         }
 
     def _headless_services(self, *extra):
-        proc = subprocess.run(
-            ["helm", "template", "test-release", str(_CHART), *_REQUIRED, *extra],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
         suffixes = tuple(scrape["sm_suffix"] for scrape in _SCRAPES)
         return {
             document["metadata"]["name"]: document
-            for document in yaml.safe_load_all(proc.stdout)
-            if isinstance(document, dict)
-            and document.get("kind") == "Service"
+            for document in _helm_docs(*extra)
+            if document.get("kind") == "Service"
             and document["metadata"]["name"].endswith(suffixes)
         }
 
     def _vm_pod_scrapes(self, *extra):
-        proc = subprocess.run(
-            ["helm", "template", "test-release", str(_CHART), *_REQUIRED, *extra],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
         suffixes = tuple(scrape["sm_suffix"] for scrape in _SCRAPES)
         return {
             document["metadata"]["name"]: document
-            for document in yaml.safe_load_all(proc.stdout)
-            if isinstance(document, dict)
-            and document.get("kind") == "VMPodScrape"
+            for document in _helm_docs(*extra)
+            if document.get("kind") == "VMPodScrape"
             and document["metadata"]["name"].endswith(suffixes)
         }
 
@@ -528,19 +548,13 @@ class MonitoringRenderTest(unittest.TestCase):
             self.assertEqual(vm["metadata"]["labels"]["release"], "victoria-metrics")
 
     def test_monitoring_scraper_namespace_renders_network_policy(self):
-        proc = subprocess.run(
-            [
-                "helm", "template", "test-release", str(_CHART),
-                *_REQUIRED, *_ON_PROMETHEUS,
-                "--set", "platformAgent.monitoringScraperNamespace=monitoring",
-            ],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
         netpols = {
             doc["metadata"]["name"]: doc
-            for doc in yaml.safe_load_all(proc.stdout)
-            if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc["metadata"]["name"]
+            for doc in _helm_docs(
+                *_ON_PROMETHEUS,
+                "--set", "platformAgent.monitoringScraperNamespace=monitoring",
+            )
+            if doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc["metadata"]["name"]
         }
         self.assertIn(f"{_AGENT}-gw-mon-netpol", netpols)
         self.assertIn(f"{_AGENT}-cred-mon-netpol", netpols)
@@ -609,55 +623,31 @@ class MonitoringRenderTest(unittest.TestCase):
         self.assertEqual(a2a_np["spec"]["ingress"][0]["ports"][0]["port"], 9096)
 
     def test_monitoring_scraper_namespace_unset_renders_no_network_policy(self):
-        proc = subprocess.run(
-            [
-                "helm", "template", "test-release", str(_CHART),
-                *_REQUIRED, *_ON_PROMETHEUS,
-            ],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
         netpols = [
             doc["metadata"]["name"]
-            for doc in yaml.safe_load_all(proc.stdout)
-            if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc.get("metadata", {}).get("name", "")
+            for doc in _helm_docs(*_ON_PROMETHEUS)
+            if doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc.get("metadata", {}).get("name", "")
         ]
         self.assertEqual(netpols, [])
 
     def test_monitoring_scraper_namespace_renders_even_when_scrape_crds_disabled(self):
-        proc = subprocess.run(
-            [
-                "helm", "template", "test-release", str(_CHART),
-                *_REQUIRED,
+        netpols = {
+            doc["metadata"]["name"]: doc
+            for doc in _helm_docs(
                 "--set", "platformAgent.monitoringScraperNamespace=monitoring",
                 "--set", "platformAgent.serviceMonitor=false",
                 "--set", "platformAgent.vmPodScrape=false",
-            ],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        netpols = {
-            doc["metadata"]["name"]: doc
-            for doc in yaml.safe_load_all(proc.stdout)
-            if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc.get("metadata", {}).get("name", "")
+            )
+            if doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc.get("metadata", {}).get("name", "")
         }
         self.assertEqual(len(netpols), 4)
 
     def test_monitoring_scraper_namespace_quoted_properly_for_yaml_non_strings(self):
         for ns in ["123", "on", "yes", "true"]:
             with self.subTest(ns=ns):
-                proc = subprocess.run(
-                    [
-                        "helm", "template", "test-release", str(_CHART),
-                        *_REQUIRED,
-                        "--set-string", f"platformAgent.monitoringScraperNamespace={ns}",
-                    ],
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
                 netpols = [
-                    doc for doc in yaml.safe_load_all(proc.stdout)
-                    if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc.get("metadata", {}).get("name", "")
+                    doc for doc in _helm_docs("--set-string", f"platformAgent.monitoringScraperNamespace={ns}")
+                    if doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc.get("metadata", {}).get("name", "")
                 ]
                 self.assertEqual(len(netpols), 4)
                 for np in netpols:
@@ -666,20 +656,13 @@ class MonitoringRenderTest(unittest.TestCase):
                     self.assertEqual(val, ns)
 
     def test_gateway_netpol_renders_superset_rules_even_when_operator_network_policy_disabled(self):
-        proc = subprocess.run(
-            [
-                "helm", "template", "test-release", str(_CHART),
-                *_REQUIRED,
-                "--set", "platformAgent.monitoringScraperNamespace=monitoring",
-                "--set", "platformAgent.networkPolicy.enabled=false",
-            ],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
         netpols = {
             doc["metadata"]["name"]: doc
-            for doc in yaml.safe_load_all(proc.stdout)
-            if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc.get("metadata", {}).get("name", "")
+            for doc in _helm_docs(
+                "--set", "platformAgent.monitoringScraperNamespace=monitoring",
+                "--set", "platformAgent.networkPolicy.enabled=false",
+            )
+            if doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc.get("metadata", {}).get("name", "")
         }
         # Gateway policy renders as a superset including agent API, operator metrics, and GMP collector ingress rules
         self.assertIn(f"{_AGENT}-gw-mon-netpol", netpols)
@@ -689,17 +672,11 @@ class MonitoringRenderTest(unittest.TestCase):
         self.assertEqual(len(gw_np["spec"]["ingress"]), 4)
 
     def test_the_agent_api_clients_value_widens_the_door_rule_alone(self):
-        proc = subprocess.run(
-            [
-                "helm", "template", "test-release", str(_CHART),
-                *_REQUIRED, *_ON_PROMETHEUS,
-                "--set", "platformAgent.monitoringScraperNamespace=monitoring",
-                "--set-json", 'platformAgent.networkPolicy={"agentAPIClients":[{"podLabels":{"app":"my-client"}}]}',
-            ],
-            capture_output=True, text=True,
+        docs = _helm_docs(
+            *_ON_PROMETHEUS,
+            "--set", "platformAgent.monitoringScraperNamespace=monitoring",
+            "--set-json", 'platformAgent.networkPolicy={"agentAPIClients":[{"podLabels":{"app":"my-client"}}]}',
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        docs = [d for d in yaml.safe_load_all(proc.stdout) if isinstance(d, dict)]
         gw_np = next(d for d in docs if d.get("kind") == "NetworkPolicy" and d["metadata"]["name"] == f"{_AGENT}-gw-mon-netpol")
         self.assertEqual(
             gw_np["spec"]["ingress"][1]["from"],
@@ -728,63 +705,41 @@ class MonitoringRenderTest(unittest.TestCase):
         # namespace admitted to the agent API.
         for entry in ('{"podLabels":{}}', '{"podLabels":null}', '{"podLabel":{"app":"x"}}', '"app=x"'):
             with self.subTest(entry=entry):
-                proc = subprocess.run(
-                    [
-                        "helm", "template", "test-release", str(_CHART),
-                        *_REQUIRED, *_ON_PROMETHEUS,
-                        "--set", "platformAgent.monitoringScraperNamespace=monitoring",
-                        "--set-json", f'platformAgent.networkPolicy={{"agentAPIClients":[{entry}]}}',
-                    ],
-                    capture_output=True, text=True,
+                returncode, stdout, stderr = _helm_template(
+                    *_ON_PROMETHEUS,
+                    "--set", "platformAgent.monitoringScraperNamespace=monitoring",
+                    "--set-json", f'platformAgent.networkPolicy={{"agentAPIClients":[{entry}]}}',
                 )
-                self.assertNotEqual(proc.returncode, 0, proc.stdout[-500:])
-                self.assertIn("non-empty podLabels", proc.stderr)
+                self.assertNotEqual(returncode, 0, stdout[-500:])
+                self.assertIn("non-empty podLabels", stderr)
 
     def test_monitoring_scraper_namespace_pattern_validation(self):
         # Valid DNS-1123 labels succeed
         for ns in ["monitoring", "openshift-user-workload-monitoring", "vm", "123", "on", "yes", "true"]:
             with self.subTest(ns=ns, valid=True):
-                proc = subprocess.run(
-                    [
-                        "helm", "template", "test-release", str(_CHART),
-                        *_REQUIRED,
-                        "--set-string", f"platformAgent.monitoringScraperNamespace={ns}",
-                    ],
-                    capture_output=True, text=True,
+                returncode, _, stderr = _helm_template(
+                    "--set-string", f"platformAgent.monitoringScraperNamespace={ns}",
                 )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(returncode, 0, stderr)
 
         # Invalid namespace strings fail values schema validation
         for ns in ["Monitoring", "monitoring.svc", "monitoring_ns", "has space", "-starts-hyphen", "ends-hyphen-"]:
             with self.subTest(ns=ns, valid=False):
-                proc = subprocess.run(
-                    [
-                        "helm", "template", "test-release", str(_CHART),
-                        *_REQUIRED,
-                        "--set-string", f"platformAgent.monitoringScraperNamespace={ns}",
-                    ],
-                    capture_output=True, text=True,
+                returncode, _, stderr = _helm_template(
+                    "--set-string", f"platformAgent.monitoringScraperNamespace={ns}",
                 )
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("/platformAgent/monitoringScraperNamespace", proc.stderr)
+                self.assertNotEqual(returncode, 0)
+                self.assertIn("/platformAgent/monitoringScraperNamespace", stderr)
 
     def test_max_supported_agent_name_length_succeeds_under_service_monitor(self):
         # 46 chars is the operator's longest 63-character slot bound (63 - len("-credential-proxy")).
         # With shortened suffixes (<= 16 chars), no resource name or label value overflows 63 chars.
         max_name = "a" * 46
-        proc = subprocess.run(
-            [
-                "helm", "template", "test-release", str(_CHART),
-                *_REQUIRED, *_ON_PROMETHEUS,
-                "--set", f"platformAgent.name={max_name}",
-                "--set", "platformAgent.monitoringScraperNamespace=monitoring",
-            ],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        for doc in yaml.safe_load_all(proc.stdout):
-            if not isinstance(doc, dict):
-                continue
+        for doc in _helm_docs(
+            *_ON_PROMETHEUS,
+            "--set", f"platformAgent.name={max_name}",
+            "--set", "platformAgent.monitoringScraperNamespace=monitoring",
+        ):
             name = doc.get("metadata", {}).get("name", "")
             self.assertLessEqual(
                 len(name), 63,
@@ -812,15 +767,16 @@ class ExecTierMonitoringRenderTest(unittest.TestCase):
     the tier renders, on the operator's exec pod labels and metrics port."""
 
     def _render(self, replicas):
-        proc = subprocess.run(
-            ["helm", "template", "test-release", str(_CHART), *_REQUIRED, *_ON_GKE,
-             "--set", "platformAgent.serviceMonitor=true", "--set", "platformAgent.vmPodScrape=true",
-             "--set", "platformAgent.monitoringScraperNamespace=scrapers",
-             "--set", f"{_EXEC_VALUE}={replicas}"],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        return {(d["kind"], d["metadata"]["name"]): d for d in yaml.safe_load_all(proc.stdout) if isinstance(d, dict)}
+        return {
+            (d["kind"], d["metadata"]["name"]): d
+            for d in _helm_docs(
+                *_ON_GKE,
+                "--set", "platformAgent.serviceMonitor=true",
+                "--set", "platformAgent.vmPodScrape=true",
+                "--set", "platformAgent.monitoringScraperNamespace=scrapers",
+                "--set", f"{_EXEC_VALUE}={replicas}",
+            )
+        }
 
     def test_nothing_for_the_tier_at_zero(self):
         self.assertFalse([key for key in self._render(0) if "exec-tier" in key[1]])

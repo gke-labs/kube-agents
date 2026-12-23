@@ -114,23 +114,21 @@ so a fork keeps the same path.
   `docker pull` of a Docker Hub image, names it as `mirror.gcr.io/<repository>` with the same tag
   and digest.
 - A tool that pulls a Docker Hub image on the runner's own daemon, under a name the workflow
-  doesn't set (kind's node image in `installer-matrix-test.yml`, #10112), runs after a step that
-  adds `https://mirror.gcr.io` to the daemon's `registry-mirrors` and restarts it. A mirror setup
-  that fails restores the daemon's config and warns rather than failing the job. The daemon falls
-  through to Docker Hub only when the mirror can't serve the manifest, not when it fails a layer,
-  so the tool's step is retried once with the mirror removed.
+  doesn't set (for example, kind's default node image; no workflow currently uses one), runs after
+  a step that adds `https://mirror.gcr.io` to the daemon's `registry-mirrors` and restarts it. A
+  mirror setup that fails restores the daemon's config and warns rather than failing the job. The
+  daemon falls through to Docker Hub only when the mirror can't serve the manifest, not when it
+  fails a layer, so the tool's step is retried once with the mirror removed.
 
 `tests/test_workflow_pins_and_fork_guards.py` checks the buildx steps, job containers, service
 images and `docker://` actions of every workflow against this rule, and that the config file holds
 the mirror.
 
 A floating tag resolves to the manifest the mirror last refreshed, which can trail Docker Hub by
-days; pin a digest where that matters. The kind node image the installer matrix starts isn't
-named on the mirror: kind pairs that image with its own release, so naming one would also pin the
-Kubernetes version the matrix tests, and that is a separate decision. The daemon's registry mirror
-(above) covers it instead. `scripts/mirror_images.sh`
-in `mirror-third-party-images.yml` is an exception to naming the image on the mirror: it reads each Docker Hub image from the mirror by
-digest, and from Docker Hub when the mirror does not serve that digest. Cloud Build has no
+days; pin a digest where that matters. `scripts/mirror_images.sh` in
+`mirror-third-party-images.yml` is an exception to naming the image on the mirror: it reads each
+Docker Hub image from the mirror by digest, and from Docker Hub when the mirror does not serve that
+digest. Cloud Build has no
 buildkitd mirror config: the smoke's `deploy/docker/cloudbuild-ci.yaml` passes each Dockerfile's
 Docker Hub base-image ARGs as `$_DOCKER_HUB_MIRROR/...` (#7033), checked by
 `tests/test_cloudbuild_ci_docker_hub_mirror.py`. The publish-side Cloud Build files and literal
