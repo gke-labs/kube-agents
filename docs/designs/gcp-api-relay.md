@@ -770,8 +770,8 @@ for ComputeClass stockout detection:
   unchanged for `container` and `pubsub` (both `/v1/watcher/gcp/` and `/v1/pubsub/gcp/`). Only
   this Monitoring rule admits Monitoring query keys; each key may appear at most once (un-decoded
   exact key names), raw `;` and percent-encoded `%3B`/`%3b` are refused, and the broker rebuilds
-  the upstream query string canonically from validated values rather than forwarding raw caller
-  query bytes:
+  the upstream query string canonically from validated values (refusing any rebuilt query longer
+  than 8 KiB, `API_RELAY_MAX_QUERY_BYTES`) rather than forwarding raw caller query bytes:
   - **Stage 1 (`cluster_pending_pods_per_ccc`):** `filter`, `interval.startTime`,
     `interval.endTime`, `view=FULL`, optional `pageSize` (`1..20000`, integer only), `pageToken`,
     `alt=json`, `prettyPrint` (`true`/`false`); any `aggregation.*` key is refused.
@@ -794,8 +794,8 @@ for ComputeClass stockout detection:
 - **Exclusions, holds and response filtering:** fails closed on unreadable `scope.json`
   (`scope.exclude-unreadable`) and `hold.json` (`scope.hold-unreadable`), enforces
   `exclude.projects`, `spec.hold.all`, and (for Stage 2) single-cluster `exclude.clusters` /
-  `spec.hold` both before calling upstream and before returning a `200` body. Enforces the 8 MiB
-  response cap (`UPSTREAM_UNRELAYABLE`), refuses coded (`Content-Encoding`) or unparseable `200`
+  `spec.hold` both before calling upstream and before returning any `2xx` body. Enforces the 8 MiB
+  response cap (`UPSTREAM_UNRELAYABLE`), refuses coded (`Content-Encoding`) or unparseable `2xx`
   JSON with `502 UPSTREAM_UNRELAYABLE`, drops `executionErrors` (which can name projects of a
   metrics scope, matching `monitoring_exclusion.py`), and filters `timeSeries[]` to drop any
   series with missing cluster labels, `project_id != path_project`, or a cluster matching

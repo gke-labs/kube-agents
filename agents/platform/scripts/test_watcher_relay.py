@@ -30,6 +30,7 @@ import credential_proxy
 import mcp_external_transport
 import mcp_policy
 import scope_exclude
+import scope_policy
 import watcher_policy
 from credential_proxy import CredentialProxyHandler, Policy
 
@@ -2244,6 +2245,10 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
             holds=scope_exclude.Holds(path=lambda: ""),
         )
         CredentialProxyHandler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        # Isolate management-project env from the host so exclude.projects tests are hermetic.
+        mgmt_patcher = mock.patch.dict(os.environ, {scope_policy.MANAGEMENT_PROJECT_ENV: ""})
+        mgmt_patcher.start()
+        self.addCleanup(mgmt_patcher.stop)
 
         authenticator = credential_proxy.ServiceAccountAuthenticator(
             audience_roles={
@@ -2514,12 +2519,24 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
             self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_HELD_CLUSTER)
         self.assertEqual(self.google_requests, [])
 
-        # 3. exclude.projects refuses matching project before upstream.
-        write_files({"exclude": {"projects": [self.PROJECT], "clusters": []}}, {"all": False, "clusters": []})
+        # 3. exclude.projects refuses matching project before upstream, except the
+        #    configured management project (CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT).
+        write_files({"exclude": {"projects": [self.PROJECT, "other-excl"], "clusters": []}}, {"all": False, "clusters": []})
         status, body = self._request("GET", self._stage1_url())
         self.assertEqual(status, 403, body)
         self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_EXCLUDED_CLUSTER)
         self.assertEqual(self.google_requests, [])
+
+        self.upstream_body = json.dumps({"timeSeries": [ok_series]}).encode("utf-8")
+        with mock.patch.dict(os.environ, {scope_policy.MANAGEMENT_PROJECT_ENV: f" {self.PROJECT} "}):
+            status, body = self._request("GET", self._stage1_url())
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body), {"timeSeries": [ok_series]})
+            status, body = self._request("GET", self._stage1_url(project="other-excl"))
+            self.assertEqual(status, 403, body)
+            self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_EXCLUDED_CLUSTER)
+        self.assertEqual(len(self.google_requests), 1)
+        self.google_requests.clear()
 
         # 4. Unreadable scope.json / hold.json fail closed pre-fetch.
         CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
@@ -2641,6 +2658,97 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
         status, body = self._request("GET", self._stage1_url())
         self.assertEqual(status, 403, body)
         self.assertIn(b"roles/monitoring.viewer", body)
+
+        # 5. Non-200 2xx responses (201, 202, 206) still run scope/hold re-check,
+        #    timeSeries[] filtering, executionErrors stripping, and JSON Content-Type;
+        #    empty 204 fails closed with 502 UPSTREAM_UNRELAYABLE.
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        scope_file = os.path.join(tmpdir.name, "scope.json")
+        with open(scope_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {"exclude": {"projects": [], "clusters": [{"projectId": self.PROJECT, "location": "us-central1", "clusterName": "fleet-excl"}]}},
+                f,
+            )
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
+            path=lambda: scope_file,
+            holds=scope_exclude.Holds(path=lambda: ""),
+        )
+        keep_s = self._series(self.PROJECT, "us-central1", "fleet-ok")
+        excl_s = self._series(self.PROJECT, "us-central1", "fleet-excl")
+        foreign_s = self._series("other-proj", "us-central1", "fleet-ok")
+        for status_2xx in (201, 202, 206):
+            with self.subTest(status_2xx=status_2xx):
+                self.upstream_status = status_2xx
+                self.upstream_headers = {"Content-Type": "text/plain"}
+                self.upstream_body = json.dumps(
+                    {"timeSeries": [keep_s, excl_s, foreign_s], "executionErrors": [{"code": 7}]}
+                ).encode("utf-8")
+                resp_headers = {}
+                status, body = self._request("GET", self._stage1_url(), response_headers=resp_headers)
+                self.assertEqual(status, status_2xx, body)
+                self.assertEqual(resp_headers.get("Content-Type"), "application/json")
+                self.assertEqual(json.loads(body), {"timeSeries": [keep_s]})
+
+        self.upstream_status = 204
+        self.upstream_headers = {"Content-Type": "application/json"}
+        self.upstream_body = b""
+        status, body = self._request("GET", self._stage1_url())
+        self.assertEqual(status, 502, body)
+        self.assertEqual(json.loads(body)["code"], credential_proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+
+    def test_rebuilt_query_length_cap_and_expansion_boundary(self):
+        # Raw query under 8192 bytes that expands past API_RELAY_MAX_QUERY_BYTES
+        # after percent-encoding (e.g. raw `/` -> `%2F` and `"` -> `%22`) is refused
+        # with 400 API_RELAY_BAD_QUERY before calling upstream.
+        fifty_long = ",".join(f'"{"c" + str(i).zfill(2) + "-" + "a" * 35}"' for i in range(50))
+        filt = (
+            f'metric.type="{watcher_policy.MONITORING_METRIC_PENDING_PODS}"'
+            f' AND metric.labels.type="user_pod"'
+            f' AND metric.labels.reason="unable_to_provision"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{self.PROJECT}"'
+            f' AND resource.labels.cluster_name=one_of({fifty_long})'
+        )
+        # Keep `/` unencoded in the raw query (admitted by API_RELAY_QUERY_SHAPE) so
+        # raw len <= 8192 while rebuilt_query expands `/` -> `%2F` past 8192 bytes.
+        raw_query = (
+            f"filter={urllib.parse.quote(filt, safe='/:,()\"=')}"
+            f"&interval.startTime={self.START}&interval.endTime={self.END}"
+            f"&view=FULL&pageToken={'/' * 2048}"
+        )
+        self.assertLessEqual(len(raw_query), credential_proxy.API_RELAY_MAX_QUERY_BYTES)
+        parsed = watcher_policy.parse_monitoring_timeseries_request(f"v3/projects/{self.PROJECT}/timeSeries", raw_query)
+        self.assertIsNotNone(parsed)
+        self.assertGreater(len(parsed.rebuilt_query), credential_proxy.API_RELAY_MAX_QUERY_BYTES)
+        status, body = self._request(
+            "GET",
+            f"/v1/watcher/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/{self.PROJECT}/timeSeries?{raw_query}",
+        )
+        self.assertEqual(status, 400, body)
+        self.assertEqual(json.loads(body)["code"], credential_proxy.API_RELAY_BAD_QUERY)
+        self.assertEqual(self.google_requests, [])
+
+        # Exact B / B+1 boundary on rebuilt_query length.
+        base_url = self._stage1_url()
+        base_parsed = watcher_policy.parse_monitoring_timeseries_request(
+            f"v3/projects/{self.PROJECT}/timeSeries", base_url.split("?", 1)[1]
+        )
+        self.assertIsNotNone(base_parsed)
+        rebuilt_len = len(base_parsed.rebuilt_query)
+        self.upstream_status = 200
+        self.upstream_headers = {"Content-Type": "application/json"}
+        self.upstream_body = b'{"timeSeries":[]}'
+        with mock.patch.object(credential_proxy, "API_RELAY_MAX_QUERY_BYTES", rebuilt_len):
+            status, body = self._request("GET", base_url)
+            self.assertEqual(status, 200, body)
+        self.google_requests.clear()
+        with mock.patch.object(credential_proxy, "API_RELAY_MAX_QUERY_BYTES", rebuilt_len - 1):
+            status, body = self._request("GET", base_url)
+            self.assertEqual(status, 400, body)
+            self.assertEqual(json.loads(body)["code"], credential_proxy.API_RELAY_BAD_QUERY)
+        self.assertEqual(self.google_requests, [])
 
     def test_custom_universe_domain_and_caller_role_isolation(self):
         # Non-watcher roles are refused before policy.

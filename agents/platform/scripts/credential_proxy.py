@@ -1256,6 +1256,13 @@ API_RELAY_QUERY_SHAPE = re.compile(
 # `timeSeries` filter with an aggregation and several groupBy fields is well
 # under 2 KiB.
 API_RELAY_MAX_QUERY_BYTES = 8 * 1024
+# Rebuilt watcher Monitoring queries can expand raw query characters (such as
+# `/`) into 3-byte `%XX` sequences; enforce the same 8 KiB request-URL ceiling
+# on the rebuilt query before forwarding upstream.
+WATCHER_GCP_REBUILT_QUERY_TOO_LONG = (
+    f"the rebuilt query is longer than {API_RELAY_MAX_QUERY_BYTES} bytes; "
+    f"use fewer clusters or a shorter pageToken"
+)
 # The `code` a 400 carries, per part of the request that was not in normal
 # form, so a caller can tell which of its own inputs to correct.
 API_RELAY_BAD_HOST = "API_RELAY_BAD_HOST"
@@ -27043,6 +27050,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     },
                 )
                 return
+            if len(monitoring_query.rebuilt_query) > API_RELAY_MAX_QUERY_BYTES:
+                LOGGER.warning("%s rejected request_id=%s code=%s", label, request_id, API_RELAY_BAD_QUERY)
+                self._json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": WATCHER_GCP_REBUILT_QUERY_TOO_LONG, "code": API_RELAY_BAD_QUERY},
+                )
+                return
             if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):
                 return
         if self.api_relay is None:
@@ -27100,7 +27114,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 )
                 return
             relayed = projected
-        elif monitoring_query is not None and upstream.status == HTTPStatus.OK:
+        elif (
+            monitoring_query is not None
+            and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES
+        ):
             # Unlike the profile relay (`monitoring_exclusion.py`), which anchors
             # a single-cluster task's read to its one target, the event watcher
             # polls batches of up to 50 clusters per project. Re-check scope and
@@ -27144,7 +27161,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             len(relayed),
         )
         self.send_response(upstream.status)
-        if monitoring_query is not None and upstream.status == HTTPStatus.OK:
+        if (
+            monitoring_query is not None
+            and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES
+        ):
             self.send_header(WATCHER_GCP_CONTENT_TYPE_HEADER, WATCHER_GCP_CONTENT_TYPE)
         elif upstream.content_type:
             self.send_header(WATCHER_GCP_CONTENT_TYPE_HEADER, sanitize_header(upstream.content_type))

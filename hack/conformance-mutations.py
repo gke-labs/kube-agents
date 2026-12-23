@@ -6337,6 +6337,60 @@ Mutation(
         "series from a metrics scope then pass back to the watcher",
     ),
     Mutation(
+        "C1-watcher-monitoring-drops-include-holds",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        try:\n"
+         "            self.exclusions.check(project, location, cluster, include_holds=True)\n",
+         "        try:\n"
+         "            self.exclusions.check(project, location, cluster, include_holds=False)\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop include_holds=True in _is_excluded_or_held_cluster -- held clusters' "
+        "timeSeries entries then leak past the response filter",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-duplicate-query-key",
+        "agents/platform/scripts/watcher_policy.py",
+        ("        if raw_key not in MONITORING_STAGE2_QUERY_KEYS or raw_key in params:\n",
+         "        if raw_key not in MONITORING_STAGE2_QUERY_KEYS:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the duplicate-key check in parse_monitoring_timeseries_request -- "
+        "repeated filter= or view= parameters can then create parser differentials",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-non200-2xx-filter",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        elif (\n"
+         "            monitoring_query is not None\n"
+         "            and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES\n"
+         "        ):\n",
+         "        elif monitoring_query is not None and upstream.status == HTTPStatus.OK:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "filter only HTTP 200 responses instead of all 2xx -- a 206 Partial Content "
+        "answer then bypasses timeSeries[] filtering and executionErrors stripping",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-post-fetch-scope-check",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):\n"
+         "                return\n"
+         "            try:\n"
+         "                filtered = watcher_policy.filter_monitoring_timeseries(\n",
+         "            try:\n"
+         "                filtered = watcher_policy.filter_monitoring_timeseries(\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the post-fetch scope/hold re-check on the watcher Monitoring route -- "
+        "a hold.json corrupted mid-request then answers 200 on an empty page",
+    ),
+    Mutation(
+        "C2-custom-universe-allows-commercial-monitoring",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    if host == expected_monitoring:\n",
+         "    if host in (expected_monitoring, MONITORING_HOST):\n"),
+        "test_C2_custom_universe_refuses_commercial_googleapis_relays",
+        "admit commercial monitoring.googleapis.com alongside monitoring.<universe_domain> "
+        "-- a custom-universe token then crosses into the commercial universe",
+    ),
+    Mutation(
         "C1-gateway-metadata-dns-rule-widened-to-a-range",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent-egress-allowlist.yaml",
         ("        - port: 53\n          protocol: TCP\n      to:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: kube-system\n          podSelector:\n            matchLabels:\n              k8s-app: kube-dns\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: kube-system\n          podSelector:\n            matchLabels:\n              k8s-app: node-local-dns\n        - ipBlock:\n            cidr: 169.254.20.10/32\n        - ipBlock:\n            cidr: 169.254.169.254/32\n        - ipBlock:\n            cidr: 10.96.0.10/32\n    - ports:\n        - port: 80\n",

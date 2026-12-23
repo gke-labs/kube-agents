@@ -812,7 +812,8 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual(proxy.WATCHER_GCP_QUERY_KEYS, frozenset({"alt", "prettyPrint"}))
         # /v1/pubsub/gcp/ never reaches Monitoring.
         self.assertFalse(policy.evaluate_pubsub("GET", policy.MONITORING_HOST, path, b"", frozenset()).allowed)
-        # Project numbers, sibling paths, non-GET, encoded semicolons, Stage 1 aggregations refused.
+        # Project numbers, sibling paths, non-GET, encoded semicolons, duplicate keys,
+        # Stage 1 aggregations, Stage 2 reducers, and unanchored filters refused.
         num_query = urllib.parse.urlencode(
             [
                 ("view", "FULL"),
@@ -829,17 +830,60 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, f"v3/projects/{project}/alertPolicies", b"", "", query=s1_query).allowed)
         self.assertFalse(policy.evaluate_gcp("POST", policy.MONITORING_HOST, path, b"{}", "", query=s1_query).allowed)
         self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&pageToken=a%3Bb").allowed)
+        self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&view=FULL").allowed)
         self.assertFalse(
             policy.evaluate_gcp(
                 "GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&aggregation.perSeriesAligner=ALIGN_SUM"
             ).allowed
         )
-        # Drive the handler directly to pin rebuilt query forwarding, scope fail-closed,
-        # coded-body 502 refusal, and response filtering.
+        # Unanchored Stage 1 filter (OR / != / foreign project_id) refused.
+        for bad_s1 in (
+            s1_filter.replace(f'project_id="{project}"', 'project_id="other-proj"'),
+            s1_filter + ' OR resource.labels.cluster_name="fleet-c"',
+            s1_filter.replace('cluster_name=', 'cluster_name!='),
+        ):
+            bad_q = urllib.parse.urlencode(
+                [("filter", bad_s1), ("interval.startTime", "2026-12-22T18:00:00Z"), ("interval.endTime", "2026-12-22T18:15:00Z"), ("view", "FULL")]
+            )
+            self.assertEqual(policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=bad_q).rule_id, policy.RULE_GCP_QUERY)
+        # Stage 2 valid passes; Stage 2 reducer / groupByFields refused.
+        s2_filter = (
+            f'metric.type="{policy.MONITORING_METRIC_FAILED_PROVISIONING}"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{project}"'
+            f' AND resource.labels.location="us-central1"'
+            f' AND resource.labels.cluster_name="fleet-a"'
+            f' AND resource.labels.entity_name="Balanced"'
+        )
+        s2_query = urllib.parse.urlencode(
+            [
+                ("filter", s2_filter),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("view", "FULL"),
+                ("aggregation.alignmentPeriod", "86400s"),
+                ("aggregation.perSeriesAligner", "ALIGN_SUM"),
+            ]
+        )
+        self.assertEqual(
+            policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=s2_query).rule_id,
+            policy.RULE_GCP_MONITORING_TIMESERIES,
+        )
+        self.assertEqual(
+            policy.evaluate_gcp(
+                "GET", policy.MONITORING_HOST, path, b"", "", query=s2_query + "&aggregation.crossSeriesReducer=REDUCE_SUM"
+            ).rule_id,
+            policy.RULE_GCP_QUERY,
+        )
+        # Drive the handler directly to pin raw `;`, rebuilt query forwarding, scope/hold
+        # fail-closed (pre-fetch and post-fetch), coded/malformed 2xx 502 refusal, and
+        # series-level exclusion/hold/project filtering across all 2xx statuses.
         def run_handler(
             query_str: str,
             upstream_resp: object | None,
             exclusions: object,
+            on_fetch: object | None = None,
         ) -> tuple[list[tuple[int, dict]], list[str], list[tuple[int, bytes]]]:
             handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
             handler.command = "GET"
@@ -859,6 +903,8 @@ class C1IsolationIsStructural(unittest.TestCase):
 
             def fake_fetch(_label, _req_id, _host, target, _auth, **_kwargs):
                 forwarded_targets.append(target)
+                if on_fetch is not None:
+                    on_fetch()
                 return upstream_resp
 
             handler._relay_fetch = fake_fetch
@@ -881,53 +927,98 @@ class C1IsolationIsStructural(unittest.TestCase):
                     stream,
                 )
             with open(hold_path, "w", encoding="utf-8") as stream:
-                json.dump({"all": False, "clusters": []}, stream)
+                json.dump(
+                    {"all": False, "clusters": [{"projectId": project, "location": "us-central1", "clusterName": "fleet-held"}]},
+                    stream,
+                )
             excl = proxy.scope_exclude.Exclusions(
                 path=lambda: scope_path,
                 holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
             )
+            # Raw `;` on Monitoring is refused with 400 API_RELAY_BAD_QUERY before fetch.
+            json_replies, targets, _ = run_handler(s1_query + ";alt=json", None, excl)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 400)
+            self.assertEqual(json_replies[0][1]["code"], proxy.API_RELAY_BAD_QUERY)
+
             keep_series = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-a"}}}
             drop_excl = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-b"}}}
+            drop_held = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-held"}}}
             drop_foreign = {"resource": {"labels": {"project_id": "other-proj", "location": "us-central1", "cluster_name": "fleet-a"}}}
-            resp = proxy.ApiRelayResponse(
-                200,
-                "application/json",
-                json.dumps(
-                    {
-                        "timeSeries": [keep_series, drop_excl, drop_foreign],
-                        "nextPageToken": "tok-1",
-                        "executionErrors": [{"code": 7, "message": "other-proj"}],
-                    }
-                ).encode("utf-8"),
-            )
-            json_replies, targets, raw_replies = run_handler(s1_query, resp, excl)
-            self.assertEqual(json_replies, [])
-            self.assertEqual(len(targets), 1)
-            # Rebuilt query starts with filter=metric.type=... and has no raw space inside one_of.
-            self.assertTrue(targets[0].startswith(f"/{path}?filter=metric.type%3D"), targets[0])
-            self.assertIn("one_of%28%22fleet-a%22%2C%22fleet-b%22%29", targets[0])
-            self.assertEqual(len(raw_replies), 1)
-            self.assertEqual(raw_replies[0][0], 200)
-            relayed_doc = json.loads(raw_replies[0][1])
-            self.assertEqual(relayed_doc, {"timeSeries": [keep_series], "nextPageToken": "tok-1"})
-            self.assertNotIn("executionErrors", relayed_doc)
+            body_bytes = json.dumps(
+                {
+                    "timeSeries": [keep_series, drop_excl, drop_held, drop_foreign],
+                    "nextPageToken": "tok-1",
+                    "executionErrors": [{"code": 7, "message": "other-proj"}],
+                }
+            ).encode("utf-8")
+            # Both 200 and non-200 2xx (206) drop excluded, held, foreign series, and executionErrors.
+            for status_2xx in (200, 206):
+                resp = proxy.ApiRelayResponse(status_2xx, "application/json", body_bytes)
+                json_replies, targets, raw_replies = run_handler(s1_query, resp, excl)
+                self.assertEqual(json_replies, [])
+                self.assertEqual(len(targets), 1)
+                self.assertTrue(targets[0].startswith(f"/{path}?filter=metric.type%3D"), targets[0])
+                self.assertIn("one_of%28%22fleet-a%22%2C%22fleet-b%22%29", targets[0])
+                self.assertEqual(len(raw_replies), 1)
+                self.assertEqual(raw_replies[0][0], status_2xx)
+                relayed_doc = json.loads(raw_replies[0][1])
+                self.assertEqual(relayed_doc, {"timeSeries": [keep_series], "nextPageToken": "tok-1"})
+                self.assertNotIn("executionErrors", relayed_doc)
 
-            # Coded upstream body -> 502 UPSTREAM_UNRELAYABLE.
-            coded = proxy.ApiRelayResponse(200, "application/json", b'{"timeSeries":[]}', content_coding="gzip")
-            json_replies, _, raw_replies = run_handler(s1_query, coded, excl)
-            self.assertEqual(raw_replies, [])
-            self.assertEqual(json_replies[0][0], 502)
-            self.assertEqual(json_replies[0][1]["code"], proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+            # Malformed 200 JSON and coded upstream body -> 502 UPSTREAM_UNRELAYABLE.
+            for bad_resp in (
+                proxy.ApiRelayResponse(200, "application/json", b"not json"),
+                proxy.ApiRelayResponse(200, "application/json", b'{"timeSeries":"bad"}'),
+                proxy.ApiRelayResponse(200, "application/json", b'{"timeSeries":[]}', content_coding="gzip"),
+            ):
+                json_replies, _, raw_replies = run_handler(s1_query, bad_resp, excl)
+                self.assertEqual(raw_replies, [])
+                self.assertEqual(json_replies[0][0], 502)
+                self.assertEqual(json_replies[0][1]["code"], proxy.WATCHER_K8S_UNRELAYABLE_CODE)
 
             # Unreadable scope.json / hold.json and spec.hold.all fail closed before fetch.
-            unreadable_excl = proxy.scope_exclude.Exclusions(
-                path=lambda: os.path.join(tmp, "missing.json"),
+            unreadable_scope = proxy.scope_exclude.Exclusions(
+                path=lambda: os.path.join(tmp, "missing-scope.json"),
                 holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
             )
-            json_replies, targets, _ = run_handler(s1_query, resp, unreadable_excl)
+            json_replies, targets, _ = run_handler(s1_query, resp, unreadable_scope)
             self.assertEqual(targets, [])
             self.assertEqual(json_replies[0][0], 403)
             self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_EXCLUDE_UNREADABLE)
+
+            unreadable_hold = proxy.scope_exclude.Exclusions(
+                path=lambda: scope_path,
+                holds=proxy.scope_exclude.Holds(path=lambda: os.path.join(tmp, "missing-hold.json")),
+            )
+            json_replies, targets, _ = run_handler(s1_query, resp, unreadable_hold)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_HOLD_UNREADABLE)
+
+            # Direct helper propagation for RULE_HOLD_UNREADABLE fail-closed.
+            probe_handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+            probe_handler.exclusions = unreadable_hold
+            with self.assertRaises(proxy.scope_exclude.ExcludedCluster) as held_ctx:
+                probe_handler._is_excluded_or_held_cluster(project, "us-central1", "fleet-a")
+            self.assertEqual(held_ctx.exception.rule, proxy.scope_exclude.RULE_HOLD_UNREADABLE)
+
+            # Mid-request hold.json corruption on empty `{}` 200 body still fails closed (post-fetch check).
+            def _corrupt_hold() -> None:
+                with open(hold_path, "w", encoding="utf-8") as stream:
+                    stream.write("not json")
+
+            empty_resp = proxy.ApiRelayResponse(200, "application/json", b"{}")
+            json_replies, targets, raw_replies = run_handler(
+                s1_query,
+                empty_resp,
+                excl,
+                on_fetch=_corrupt_hold,
+            )
+            self.assertEqual(len(targets), 1)
+            self.assertEqual(raw_replies, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_HOLD_UNREADABLE)
 
             with open(hold_path, "w", encoding="utf-8") as stream:
                 json.dump({"all": True, "clusters": []}, stream)
@@ -4934,13 +5025,42 @@ class C2FailClosed(unittest.TestCase):
                 universe_domain=custom,
             ).allowed
         )
-        self.assertFalse(
+        mon_query = urllib.parse.urlencode(
+            [
+                (
+                    "filter",
+                    f'metric.type="{h.watcher_policy.MONITORING_METRIC_PENDING_PODS}"'
+                    ' AND metric.labels.type="user_pod"'
+                    ' AND metric.labels.reason="unable_to_provision"'
+                    ' AND resource.type="k8s_entity"'
+                    ' AND resource.labels.entity_type="ComputeClass"'
+                    ' AND resource.labels.project_id="sample-project"'
+                    ' AND resource.labels.cluster_name="host-cluster"',
+                ),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("view", "FULL"),
+            ]
+        )
+        mon_commercial = h.watcher_policy.evaluate_gcp(
+            "GET",
+            "monitoring.googleapis.com",
+            "v3/projects/sample-project/timeSeries",
+            b"",
+            sub,
+            query=mon_query,
+            universe_domain=custom,
+        )
+        self.assertFalse(mon_commercial.allowed)
+        self.assertEqual(mon_commercial.rule_id, h.watcher_policy.RULE_GCP_ROUTE)
+        self.assertTrue(
             h.watcher_policy.evaluate_gcp(
                 "GET",
-                "monitoring.googleapis.com",
+                h.watcher_policy.monitoring_host(custom),
                 "v3/projects/sample-project/timeSeries",
                 b"",
                 sub,
+                query=mon_query,
                 universe_domain=custom,
             ).allowed
         )

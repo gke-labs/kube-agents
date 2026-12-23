@@ -1109,10 +1109,12 @@ class WatcherMonitoringTimeSeriesTest(unittest.TestCase):
             "resource": {"type": "k8s_entity", "labels": {"project_id": "other-proj", "location": "us-central1", "cluster_name": "fleet-a"}},
         }
         missing_labels = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "cluster_name": "fleet-a"}}}
+        empty_location = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "", "cluster_name": "fleet-a"}}}
+        empty_cluster = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "us-central1", "cluster_name": ""}}}
         non_string = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": 1, "cluster_name": "fleet-a"}}}
         raw = json.dumps(
             {
-                "timeSeries": [keep, blocked, foreign, missing_labels, non_string, {"resource": "bad"}],
+                "timeSeries": [keep, blocked, foreign, missing_labels, empty_location, empty_cluster, non_string, {"resource": "bad"}],
                 "nextPageToken": "next-1",
                 "unit": "1",
                 "executionErrors": [{"code": 7, "message": "secret-metrics-scope-project"}],
