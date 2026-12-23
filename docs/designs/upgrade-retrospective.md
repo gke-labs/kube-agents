@@ -957,7 +957,11 @@ store refuses, or one over its 1 MiB cap, is a skipped target in the manifest. S
 publishes the run as partial, never as clean. `--latest-report` reads the newest full report in either place: the records on profile work, the
 files in the shell. `--export-state`, run once from the shell before its
 volume retires, seeds the live stream's `state-seed` and `report-seed` from the files above, under
-the lock. The seed is never pruned. A stream whose runs published without saving a record, and
+the lock. It's the only stream the shell may seed (#10820). A seed the store holds already is compared
+before anything is written: if either record isn't the bytes these files make, the export exits non-zero,
+naming each differing record's stored and local sha256, and writes nothing, not even the half the store
+lacks. No route removes a seed, so a half-written seed whose files have moved on since stays as it is: the
+export can't finish it. Once one of the stream's scheduled runs has completed, the store takes no seed at all. The seed is never pruned. A stream whose runs published without saving a record, and
 that has no seed, stops with nothing written rather than starting from an empty state.
 Once one of the stream's scheduled runs has completed, publishing its ring entry and saving its
 record, the store refuses the seed (#10820). A stream with no scheduled run's record reachable from
