@@ -50,6 +50,8 @@ import time
 import unittest
 import urllib.parse
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _STACK = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "bootstrap-ranking"
 _MODULE = _STACK / "main.tf"
@@ -811,7 +813,7 @@ class ResolveTest(unittest.TestCase):
                 pass
 
         server = http.server.HTTPServer(("127.0.0.1", 0), Queue)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self._endpoint = "http://127.0.0.1:%d" % server.server_port

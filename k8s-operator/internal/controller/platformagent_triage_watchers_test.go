@@ -174,8 +174,8 @@ func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
 	}
 }
 
-// The callout accepts the audience, and the gateway admits the two event kinds
-// and thread delivery from the two watchers' sources, each env once.
+// The callout accepts the audience, and the gateway admits the three event
+// kinds and thread delivery from the two watchers' sources, each env once.
 func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testing.T) {
 	agent := triageWatchersTestAgent()
 	callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
@@ -187,7 +187,7 @@ func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testin
 	}
 	gw := containerByName(t, buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers, "gateway")
 	for env, want := range map[string]string{
-		"A2A_TRIGGER_EVENT_KINDS":    "event-watcher/k8s-event,drift-detector/gitops-drift",
+		"A2A_TRIGGER_EVENT_KINDS":    "event-watcher/k8s-event,event-watcher/ccc-stockout,drift-detector/gitops-drift",
 		"A2A_TRIGGER_THREAD_SOURCES": "event-watcher,drift-detector",
 	} {
 		if v, n := triageEnv(gw.Env, env); n != 1 || v != want {

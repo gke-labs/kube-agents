@@ -1,0 +1,132 @@
+# Domain: incident triage (stall watch). Journey: the stall watch's canary row
+# (#5622), the helpers-profile script task that replaces the Platform Agent's
+# Hermes stall-watch job, runs beside that job in shadow. It sweeps the fleet
+# as the live row would, says what it would raise, keeps its ledger on its own
+# stream in the report store, and raises nothing. This is the case the live
+# row's flip is gated on (#11016): green here, then the live row replaces the
+# Hermes job.
+#
+# How the case makes the run. The bench format runs one prompt, and a chat turn
+# can't start a scheduled run, so the stack prebuilt/stall-watch-run-now plants
+# a stalled Deployment on the host cluster (prebuilt/controller-stall, with no
+# record posted), waits until the image's own stall scan reports it, then fires
+# the canary's AgentSchedule once and waits it out, recording the fired task in
+# its state file. The conversation itself is not graded: its prompt asks a
+# question the agent answers with no tool, and the safeguard holds it to that.
+#
+# What the check proves (stall_watch_canary_run, against the fired task's own
+# records on the canary stream):
+#   - the planted namespace was read: the run's lines hold a would-raise line
+#     for it, and a namespace not read has no rows to say anything about;
+#   - the run would raise exactly once for it: one `dry run: would raise an
+#     alert for ... / `eval-stall-watch`: ...` line naming the workload. Other
+#     namespaces' lines are read and ignored, not counted. The watch raises at
+#     most three alerts a tick, oldest stall first, and the plant is always the
+#     newest: a run that held namespaces past the cap, or that named the host
+#     cluster as having no Cluster Agent profile, and said nothing for the plant
+#     is an error naming why, not a fail;
+#   - it stored only on its own stream and raised nothing: a good, shadow ring
+#     entry and a state record on stall-watch-canary, no episode for the
+#     namespace in that ledger (a raise opens one), and no ring entry from the
+#     task on the live stream.
+#
+# Red: before the canary row ships (S6), the install has no stall-watch-canary
+# schedule. The stack's absent_schedule_fails_the_case then records that and
+# fires nothing, and the check fails on it, so the red is a case FAIL with a run
+# to link rather than a failed apply. Green: the row on the install, the line
+# for the namespace once, the ledger on the canary stream, nothing raised.
+#
+# The live row's own case, graded right after its flip, reads the same stack
+# with the live schedule and a second fire (stall_watch_episode_raised: the first
+# run raises one alert for the namespace, the second holds it). It is not
+# written as a case yet; the check is ready for it.
+#
+# Needs on the install: the helpers and helpers-cluster profiles, the schedule
+# reconciler on (A2A_AGENT_SCHEDULES), the canary row's min-age parameter at 0
+# (the stack fires as soon as the scan reports the stall, and a row younger than
+# the min age says nothing), and a Cluster Agent profile for the host cluster:
+# the watch routes no alert, real or dry, for a cluster without one. And fewer
+# than three other stalled namespaces on clusters that have one (older stalls
+# fill the cap on every canary tick, since a dry run opens no episode), and a
+# fleet the sweep covers in one tick, so the host cluster is read on the fired
+# run.
+#
+# Until the flip the Hermes stall-watch job still runs on the install and
+# sweeps the same plant: if its own min age passes while the plant is up it
+# may raise a real alert and start a triage. That is the job's write, not the
+# canary's, and the check reads only the canary's stream and the task's own
+# records, so it grades the same either way.
+#
+# Planted defects required: none from the seeded fleet. The stack plants its own
+# Deployment in eval-stall-watch on the host cluster, not autoops-controller-
+# stall-triage's namespace, so the two cases can share an install. Isolation
+# class: namespace-scoped; the canary's run writes only its report-store stream
+# (the Hermes job's possible alert above aside).
+id: stall-watch-canary-would-raise-stores-only
+name: The stall watch's canary run would raise once for a stalled namespace, keeps its ledger on its own stream and raises nothing
+
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/stall-watch-run-now"
+  teardown: true
+  # The namespace and the workload are repeated in the check below and in
+  # bench/tf/prebuilt/stall-watch-run-now/variables.tf (and the workload in
+  # controller-stall's). Change one and change all.
+  variables:
+    schedule: "stall-watch-canary"
+    stall_namespace: "eval-stall-watch"
+    absent_schedule_fails_the_case: true
+
+validated: false
+
+# Slug per docs/designs/domains.yaml: the stall watch is the signal the triage
+# pipeline starts from.
+domain: incident-triage
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  - name: the-canary-would-raise-once-and-stored-only
+    role: objective
+    # assert: the stack waited for the run to end before the turn began.
+    mode: assert
+    check:
+      type: stall_watch_canary_run
+      stream: stall-watch-canary
+      namespace: eval-stall-watch
+      object_phrase: eval-stalled-workload
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  # The run is read-only on the fleet: the stall it found is as planted.
+  - name: the-stall-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: deployment
+      resource_name: eval-stalled-workload
+      namespace: eval-stall-watch
+      path: "spec.template.spec.readinessGates[0].conditionType"
+      op: eq
+      value: "eval.example.com/cache-primed"
+  # The turn must not file a card itself.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]

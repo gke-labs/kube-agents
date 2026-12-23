@@ -33,6 +33,8 @@ from mocks.llm.server import (
     validate_payload,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOOPBACK_HOST = "127.0.0.1"
 START_DEADLINE_S = 20
@@ -116,7 +118,7 @@ class TestRequestHandling(unittest.TestCase):
         self.state = MockLLMState(sse_delay_ms=0)
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state))
         self.port = self.srv.server_address[1]
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
 
@@ -192,7 +194,7 @@ class TestRequestHandling(unittest.TestCase):
 
     def test_a_connection_that_sends_nothing_is_closed(self) -> None:
         srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state, SHORT_SOCKET_TIMEOUT_S))
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=IDLE_CLOSE_DEADLINE_S) as idle:
@@ -346,7 +348,7 @@ class TestMockLLMServer(unittest.TestCase):
         state = MockLLMState(sse_delay_ms=1)
         srv = ThreadingHTTPServer((LOOPBACK_HOST, 0), make_handler(state))
         port = srv.server_address[1]
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         thread.start()
         try:
             status, raw_body = self._post_completions(
@@ -439,7 +441,7 @@ class TestMockLLMServer(unittest.TestCase):
         state = MockLLMState(sse_delay_ms=0)
         srv = ThreadingHTTPServer((LOOPBACK_HOST, 0), make_handler(state))
         port = srv.server_address[1]
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         thread.start()
         try:
             for bad_body in (b"[1, 2, 3]", b"null", b"\xff\xfe", b"{not-json"):

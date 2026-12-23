@@ -13,8 +13,7 @@
 > ClusterRole as it was before the move.
 
 **Scope:** which verbs on the operator's ClusterRole (`k8s-operator/config/rbac/role.yaml`,
-rendered from the `+kubebuilder:rbac` markers in
-`k8s-operator/internal/controller/platformagent_controller.go`) can leave it, in what object, bound
+rendered from the `+kubebuilder:rbac` markers in `k8s-operator/internal/controller/`) can leave it, in what object, bound
 where, and what proves the shape on every pull request.
 **Owns:** the shape of the operator's own Kubernetes authority. The agent's RBAC
 (`buildMinimalPlatformRole` and the per-agent Roles) is the site's
@@ -75,6 +74,7 @@ the install namespace on both paths; "profile" is `profileNamespaceName(agent)`;
 | `services`                                          | create update patch delete | render                                                                                                    | `applyManaged` of the agent, broker, gateway, bus, MCP and exec-tier Services; deletes in `platformagent_a2a_mcp.go`, `credential_proxy_exec_tier.go`                                                                                                                                                                          | agent              |
 | `persistentvolumeclaims`                            | create update patch delete | render: the data claims                                                                                   | `platformagent_controller.go` (create, `growDataClaim` merge patch, the A2A claim delete)                                                                                                                                                                                                                                      | agent              |
 | `pods`                                              | create update patch delete | render: session pods (the gateway Role grants `create`/`delete`)                                          | `sizing_profile.go` (a server-side dry-run create), `platformagent_a2a_nats_repair.go` (a stuck NATS pod delete); held so `buildA2AGatewayRole` can grant `create` and `delete`                                                                                                                                                | agent              |
+| `pods/eviction`                                     | create                     | restart: a proxy replica still on an older profile map past the bound, through its PodDisruptionBudget    | `proxy_profile_confirm.go` (`restartProxyProfileMapStraggler`, with the pod's UID as a precondition)                                                                                                                                                                                                                           | agent              |
 | `resourcequotas`                                    | create update patch delete | render: the session-pod quota and the profile quota                                                       | `applyManaged` of the session quota; `agentprofile_namespace.go` (`buildProfileQuota`, `deleteProfileQuota`)                                                                                                                                                                                                                   | agent, profile     |
 | `events`                                            | create patch               | the Recorder                                                                                              | `recordEvent` on the `PlatformAgent`; the leader-election recorder                                                                                                                                                                                                                                                             | agent, operator    |
 | `podtemplates`                                      | create                     | render: the dry run that defaults a Job template                                                          | `agentprofile_job_template.go` (`defaultedJobTemplate`, `DryRunAll`)                                                                                                                                                                                                                                                           | profile            |
@@ -99,7 +99,7 @@ Writes that stay cluster-scoped, and why:
 - `tokenreviews` `create` and `bind` on `system:auth-delegator`: cluster-scoped.
 
 Reads that stay cluster-wide: `get`, `list` and `watch` on every kind above that has them
-(`podtemplates` has no read verb at all); the informers hold the watched kinds' reads, escalation
+(`podtemplates` and `pods/eviction` have no read verb at all); the informers hold the watched kinds' reads, escalation
 prevention holds most of the rest, and the teardown walk holds `dispatchjobtemplates`' (§1); the
 escalation-prevention set `buildMinimalPlatformRole`
 grants (nodes, namespaces, pods, pod logs, services, endpoints, events, PersistentVolumes, PVCs,
@@ -254,7 +254,7 @@ and its `kubectl auth can-i` block gains a `create deployments.apps --all-namesp
 `no`. The CRD reference's `RBACIncomplete` row names the profile namespace. The operator page's
 "An image ahead of its ClusterRole" section and its per-agent-namespace probe paragraph gain the
 profile namespace. The operator README's RBAC section drops "the Secret write verbs are the one such
-marker". The conformance README's C5 row takes the renamed test. The header comment of
+marker". The conformance invariant table's C5 row (tests/conformance/invariants.md) takes the renamed test. The header comment of
 `config/rbac/namespaced_role_binding.yaml` ("carries the operator's Secret write verbs") and the
 marker header in `platformagent_controller.go` describe the whole inventory.
 

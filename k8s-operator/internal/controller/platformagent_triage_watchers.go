@@ -41,12 +41,13 @@ const (
 		"trigger sources (the two watchers' and alert-webhook) and reads the\n" +
 		"answers. Nothing else."
 
-	// The two watchers' trigger sources, one per watcher, and the one event
-	// kind each submits (docs/designs/scheduling-on-profiles.md).
-	triageEventWatcherSource  = "event-watcher"
-	triageDriftDetectorSource = "drift-detector"
-	triageEventWatcherKind    = "k8s-event"
-	triageDriftDetectorKind   = "gitops-drift"
+	// The two watchers' trigger sources, one per watcher, and the event
+	// kinds each submits (docs/designs/scheduling-on-profiles.md).
+	triageEventWatcherSource          = "event-watcher"
+	triageDriftDetectorSource         = "drift-detector"
+	triageEventWatcherKind            = "k8s-event"
+	triageEventWatcherCCCStockoutKind = "ccc-stockout"
+	triageDriftDetectorKind           = "gitops-drift"
 
 	// triageAlertWebhookSource is the alert path's trigger source
 	// (docs/designs/inbound-alert-webhook.md). The principal holds its submit
@@ -178,6 +179,7 @@ func triageWatchersGatewayEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVa
 	}
 	kinds := []string{
 		triageEventWatcherSource + "/" + triageEventWatcherKind,
+		triageEventWatcherSource + "/" + triageEventWatcherCCCStockoutKind,
 		triageDriftDetectorSource + "/" + triageDriftDetectorKind,
 	}
 	return []corev1.EnvVar{
