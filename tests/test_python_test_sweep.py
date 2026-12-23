@@ -88,6 +88,26 @@ class RedTest(unittest.TestCase):
     def test_fails(self):
         self.fail("planted")
 """
+#: Emptying it skips the target's missing-import preflight, which runs a
+#: Python process to import every listed package -- pure cost here.
+NO_PREFLIGHT = "PYTHON_TEST_IMPORTS="
+#: A tiny non-omitted module and test for CoverageStrictTest, so `coverage xml`
+#: and `coverage report` walk a one-file COVERAGE_ROOT instead of the whole
+#: repository.
+COVERAGE_SUBJECT_FILE = "subject.py"
+COVERAGE_SUBJECT_SOURCE = "VALUE = 1\n"
+COVERAGE_COVERED_FILE = "test_covered.py"
+COVERAGE_COVERED_SOURCE = """\
+import unittest
+
+import subject
+
+
+class CoveredTest(unittest.TestCase):
+    def test_passes(self):
+        self.assertEqual(subject.VALUE, 1)
+"""
+COVERAGE_SKIP_REPORT_MESSAGE = "Skipping coverage XML and report (COVERAGE_SKIP_REPORT=1)."
 #: Serial and concurrent are separate paths through sweep_python_test_files.
 JOB_COUNTS = (1, 2)
 #: Printed by the probe target below so the test can read `$failed` back.
@@ -247,7 +267,7 @@ def _refuse_dirs_override(green):
             "test-python",
             DIRS_OVERRIDE,
             f"PYTHON_TEST_FILES={green}",
-            "PYTHON_TEST_IMPORTS=",
+            NO_PREFLIGHT,
         ]
     )
 
@@ -500,12 +520,14 @@ class TestPythonExitStatusTest(unittest.TestCase):
         # The one end-to-end case: `$failed` is only worth setting if the caller
         # acts on it, and a sweep that reports correctly into a target that
         # swallows the result is the same green-on-red as no sweep at all.
+        # ImportPreflightTest covers PYTHON_TEST_IMPORTS separately.
         with fixture_files() as (green, _):
             done = _run_make(
                 [
                     "test-python",
                     f"PYTHON_TEST_FILES={green} {MISSING_FILE}",
                     f"PYTHON_TEST_JOBS={max(JOB_COUNTS)}",
+                    NO_PREFLIGHT,
                 ]
             )
             self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
@@ -519,30 +541,24 @@ class TestPythonExitStatusTest(unittest.TestCase):
 
 @unittest.skipUnless(_has_coverage(), "the coverage package is not installed")
 class CoverageStrictTest(unittest.TestCase):
-    """`make coverage COVERAGE_STRICT=1` turns the same `$failed` into an exit.
+    """`make coverage COVERAGE_STRICT=1` turns the same `$failed` into an exit,
+    and `COVERAGE_SKIP_REPORT=1` skips per-shard XML/text reporting while
+    leaving the combined `.coverage` and `failed-files.txt` intact.
 
     The argument is TestPythonExitStatusTest's, for the other caller of the
-    sweep. It matters more here: `coverage` is the target CI's required job
-    runs, and the target tolerates a failing file by default -- it is the
-    meter, and one red file must not hide the number for the rest. Strict
-    mode is the only thing making a red suite a red check, so an unnoticed
-    regression in it reports success on failing tests.
+    sweep. It matters more here: `coverage` is the target CI's shard jobs run,
+    and the target tolerates a failing file by default -- it is the meter, and
+    one red file must not hide the number for the rest. Strict mode is the only
+    thing making a red suite a red check, so an unnoticed regression in it
+    reports success on failing tests.
 
-    Two cases rather than four, because each one that reaches the end of the
-    target costs about nine seconds -- `coverage xml` and `coverage report`
-    walk the source tree whether or not the sweep produced any data, and
-    tests/ is already one of the slower directories in the sweep these run
-    inside. The pair below pins the gate to the flag in both directions. The
-    third case, strict mode passing on a green sweep, is what every green run
-    of the CI job already demonstrates, so buying it again here is nine
-    seconds for nothing.
+    Each run points `COVERAGE_ROOT` at a temporary one-module fixture directory
+    outside the repository so `coverage xml` and `coverage report` run in full
+    without walking the whole repository.
     """
 
-    #: Emptying it skips the target's missing-import preflight, which runs a
-    #: Python process to import every listed package -- pure cost here.
-    NO_PREFLIGHT = "PYTHON_TEST_IMPORTS="
-
-    def _coverage(self, strict):
+    @contextlib.contextmanager
+    def _coverage(self, strict, skip_report=None):
         # Every output path is redirected into a temp directory. tests/ is a
         # PYTHON_TEST_DIR, so under CI this runs *inside* `make coverage`, and
         # with the defaults the nested run's `rm -rf` would delete the outer
@@ -553,52 +569,94 @@ class CoverageStrictTest(unittest.TestCase):
         # path there is concatenated rather than used, so /tmp/x becomes
         # <repo>/tmp/x and the data lands in the working tree. It does that
         # quietly -- the run still passes.
-        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as out, fixture_files() as (
-            green,
-            _,
-        ):
-            relative = pathlib.Path(out).relative_to(REPO_ROOT)
-            return green, _run_make(
-                [
-                    "coverage",
-                    f"PYTHON_TEST_FILES={green} {MISSING_FILE}",
-                    f"PYTHON_TEST_JOBS={max(JOB_COUNTS)}",
-                    f"COVERAGE_STRICT={strict}",
-                    "COVERAGE_SKIP_GO=1",
-                    self.NO_PREFLIGHT,
-                    f"COVERAGE_DIR={relative}/data",
-                    f"COVERAGE_XML={out}/coverage.xml",
-                    f"COVERAGE_GO_XML={out}/coverage-go.xml",
-                ]
-            )
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as out, tempfile.TemporaryDirectory() as src:
+            subject = pathlib.Path(src, COVERAGE_SUBJECT_FILE)
+            covered = pathlib.Path(src, COVERAGE_COVERED_FILE)
+            subject.write_text(COVERAGE_SUBJECT_SOURCE, encoding="utf-8")
+            covered.write_text(COVERAGE_COVERED_SOURCE, encoding="utf-8")
+            out_path = pathlib.Path(out)
+            relative = out_path.relative_to(REPO_ROOT)
+            args = [
+                "coverage",
+                f"PYTHON_TEST_FILES={covered} {MISSING_FILE}",
+                f"PYTHON_TEST_JOBS={max(JOB_COUNTS)}",
+                f"COVERAGE_ROOT={src}",
+                f"COVERAGE_STRICT={strict}",
+                "COVERAGE_SKIP_GO=1",
+                NO_PREFLIGHT,
+                f"COVERAGE_DIR={relative}/data",
+                f"COVERAGE_XML={out}/coverage.xml",
+                f"COVERAGE_GO_XML={out}/coverage-go.xml",
+            ]
+            if skip_report is not None:
+                args.append(f"COVERAGE_SKIP_REPORT={skip_report}")
+            yield str(covered), out_path, _run_make(args)
 
     def test_strict_fails_when_a_file_fails(self):
-        _, done = self._coverage(1)
-        self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
-        self.assertIn(MISSING_FILE, done.stdout.split("FAIL (COVERAGE_STRICT=1)")[-1])
+        # Matches CI's shard invocation: strict mode with per-shard reporting
+        # skipped. The combined `.coverage` and `failed-files.txt` must still
+        # be written for `coverage-merge`, while `coverage.xml` and `TOTAL` are
+        # omitted.
+        with self._coverage(1, skip_report=1) as (_, out, done):
+            self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
+            self.assertIn(MISSING_FILE, done.stdout.split("FAIL (COVERAGE_STRICT=1)")[-1])
+            self.assertIn(COVERAGE_SKIP_REPORT_MESSAGE, done.stdout)
+            self.assertNotIn("TOTAL", done.stdout)
+            self.assertFalse((out / "coverage.xml").exists())
+            self.assertTrue((out / "data" / ".coverage").is_file())
+            self.assertTrue((out / "data" / "failed-files.txt").is_file())
 
     def test_the_default_still_reports_the_number_on_a_red_file(self):
-        # The other direction. Strict mode is opt-in precisely so a local run
-        # against a tree with known-red files still prints a total.
-        _, done = self._coverage(0)
-        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
-        self.assertIn("TOTAL", done.stdout)
+        # The other direction. Strict mode is opt-in and reporting stays on by
+        # default so a local run against a tree with known-red files still
+        # writes coverage.xml and prints a total.
+        with self._coverage(0) as (_, out, done):
+            self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+            self.assertIn("TOTAL", done.stdout)
+            self.assertTrue((out / "coverage.xml").is_file())
 
     def test_a_value_that_is_neither_0_nor_1_is_refused(self):
         # Not guessed. Every truthy-looking spelling reads as "not 1" to the
         # gate, which turns it off silently -- the one failure the flag exists
         # to prevent. Refusing costs a typo'd run; guessing costs the gate.
-        green, done = self._coverage("true")
-        self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
-        self.assertIn("COVERAGE_STRICT must be 0 or 1", done.stdout)
-        # And before the sweep, not after it: validated at the top of the
-        # target so a typo does not cost the whole suite first.
-        self.assertNotIn(f"==> {green}", done.stdout)
+        with self._coverage("true") as (covered, _, done):
+            self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
+            self.assertIn("COVERAGE_STRICT must be 0 or 1", done.stdout)
+            # And before the sweep, not after it: validated at the top of the
+            # target so a typo does not cost the whole suite first.
+            self.assertNotIn(f"==> {covered}", done.stdout)
+
+    def test_a_skip_report_value_that_is_neither_0_nor_1_is_refused(self):
+        with self._coverage(0, skip_report="true") as (covered, _, done):
+            self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
+            self.assertIn("COVERAGE_SKIP_REPORT must be 0 or 1", done.stdout)
+            self.assertNotIn(f"==> {covered}", done.stdout)
+
+    def test_a_test_the_coverage_sweep_runs_does_not_inherit_skip_report(self):
+        probe = (
+            "include Makefile\n"
+            "sweep-probe:\n"
+            '\t@$(call sweep_python_test_files,sh -c "env | grep -E \\"^(COVERAGE_SKIP_REPORT|MAKEFLAGS)=\\" ; true" probe)\n'
+        )
+        with fixture_files() as (green, _red):
+            done = _with_wrapper(
+                probe,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1"],
+                extra_env={"COVERAGE_SKIP_REPORT": "1"},
+            )
+        self.assertIn(f"==> {green}", done.stdout, done.stdout + done.stderr)
+        self.assertNotIn("COVERAGE_SKIP_REPORT", _block(done.stdout, green))
 
 
 #: Marker and probe for the shard cases: the files one shard runs, as make expands them.
 SHARD_MARKER = "SWEEP-SHARD:"
 SHARD_MAKEFILE = f"""\
+include Makefile
+sweep-shard:
+\t@echo "{SHARD_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
+"""
+DEFAULT_SHARD_MAKEFILE = f"""\
 include Makefile
 sweep-shard:
 \t@echo "{ORDER_MARKER}$(call python_test_shard_files,1/1)"; echo "{SHARD_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
@@ -611,9 +669,9 @@ SHARD_COUNTS = (2, 3, 5)
 
 
 def _shard(value, args=()):
-    """(the whole sweep's order, PYTHON_TEST_SHARD_ORDER) for PYTHON_TEST_SHARD=value."""
+    """PYTHON_TEST_SHARD_ORDER for PYTHON_TEST_SHARD=value."""
     done = _with_wrapper(SHARD_MAKEFILE, "sweep-shard", [f"PYTHON_TEST_SHARD={value}", *args])
-    return _marked(done.stdout, ORDER_MARKER), _marked(done.stdout, SHARD_MARKER)
+    return _marked(done.stdout, SHARD_MARKER)
 
 
 class ShardTest(unittest.TestCase):
@@ -625,15 +683,30 @@ class ShardTest(unittest.TestCase):
     """
 
     def test_the_default_shard_is_the_whole_run_order(self):
-        order, shard = _shard("1/1")
+        done = _with_wrapper(DEFAULT_SHARD_MAKEFILE, "sweep-shard", ["PYTHON_TEST_SHARD=1/1"])
+        order = _marked(done.stdout, ORDER_MARKER)
+        shard = _marked(done.stdout, SHARD_MARKER)
         self.assertTrue(order)
         self.assertEqual(shard, order)
 
     def test_the_shards_hold_every_file_of_the_sweep_once(self):
+        lines = [
+            "include Makefile",
+            "sweep-shards:",
+            f'\t@echo "{ORDER_MARKER}$(call python_test_shard_files,1/1)"',
+        ]
+        for count in SHARD_COUNTS:
+            for index in range(1, count + 1):
+                spec = f"{index}/{count}"
+                lines.append(f'\t@echo "{SHARD_MARKER}{spec}:$(call python_test_shard_files,{spec})"')
+        done = _with_wrapper("\n".join(lines) + "\n", "sweep-shards", [])
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        order = _marked(done.stdout, ORDER_MARKER)
+        self.assertTrue(order)
         for count in SHARD_COUNTS:
             shards = []
             for index in range(1, count + 1):
-                order, shard = _shard(f"{index}/{count}")
+                shard = _marked(done.stdout, f"{SHARD_MARKER}{index}/{count}:")
                 self.assertNotEqual(shard, [SHARD_BAD])
                 # A shard keeps the run order: its long files start first too.
                 members = set(shard)
@@ -645,16 +718,22 @@ class ShardTest(unittest.TestCase):
                 self.assertEqual(len(joined), len(set(joined)), "a file is in two shards")
 
     def test_a_malformed_shard_is_a_word_the_worker_refuses(self):
-        for value in ("0/3", "4/3", "1/0", "x", "1", "2/x", "1/3/9", "1 2/3"):
+        bad_values = ("0/3", "4/3", "1/0", "x", "1", "2/x", "1/3/9", "1 2/3")
+        lines = ["include Makefile", "sweep-bad-shards:"]
+        for index, value in enumerate(bad_values):
+            lines.append(f'\t@echo "{SHARD_MARKER}{index}:$(call python_test_shard_files,{value})"')
+        done = _with_wrapper("\n".join(lines) + "\n", "sweep-bad-shards", [f"PYTHON_TEST_FILES={EXAMPLE_FILES[0]}"])
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        for index, value in enumerate(bad_values):
             with self.subTest(value=value):
-                _, shard = _shard(value)
+                shard = _marked(done.stdout, f"{SHARD_MARKER}{index}:")
                 self.assertEqual(shard, [SHARD_BAD])
 
     def test_a_shard_that_would_get_no_file_is_refused(self):
         # A valid value over a list too short to give this shard a file: the
         # empty shard, not the value check, has to refuse it.
         with fixture_files() as (green, _red):
-            _, shard = _shard("2/3", [f"PYTHON_TEST_FILES={green}"])
+            shard = _shard("2/3", [f"PYTHON_TEST_FILES={green}"])
         self.assertEqual(shard, [SHARD_BAD])
 
     def test_a_shard_runs_and_reports_only_its_own_files(self):
