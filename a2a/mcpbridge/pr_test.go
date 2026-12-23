@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -680,5 +683,256 @@ func TestNormalizeGitHubRepoRefusesDotSegmentsAndOtherHosts(t *testing.T) {
 	}
 	if got, ok := normalizeGitHubRepo("https://github.com/acme/infra.git"); !ok || got != "acme/infra" {
 		t.Errorf("normalizeGitHubRepo(acme/infra.git URL) = %q, %v; want acme/infra", got, ok)
+	}
+}
+
+type prCountingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *prCountingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+type prRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f prRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func paddedPRJSON(total int) string {
+	const prefix = `{"number":42,"title":"`
+	const suffix = `","state":"open"}`
+	return prefix + strings.Repeat("a", total-len(prefix)-len(suffix)) + suffix
+}
+
+func paddedFilesJSON(total int) string {
+	const prefix = `[{"filename":"a.go","status":"modified","patch":"`
+	const suffix = `"}]`
+	return prefix + strings.Repeat("a", total-len(prefix)-len(suffix)) + suffix
+}
+
+func TestFetchPRViaHTTPBoundsJSONResponses(t *testing.T) {
+	const prPath = "/repos/example-org/example-infra/pulls/42"
+	const smallPR = `{"number":42,"title":"ok","state":"open"}`
+	const limit = maxPRJSONReadBytes
+	wantLimitText := strconv.Itoa(limit)
+
+	t.Run("metadata fits at limit", func(t *testing.T) {
+		body := paddedPRJSON(limit)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == prPath && r.Header.Get(acceptHeader) == acceptGitHubDiff:
+				_, _ = w.Write([]byte("diff --git a/a.go b/a.go\n+x\n"))
+			case r.URL.Path == prPath:
+				_, _ = io.WriteString(w, body)
+			case r.URL.Path == prPath+"/files":
+				_, _ = io.WriteString(w, `[]`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		insp, err := fetchPRViaHTTP(context.Background(), srv.URL, testGitHubRepo, testPRNumber, "")
+		if err != nil {
+			t.Fatalf("fetchPRViaHTTP at exact limit: %v", err)
+		}
+		if insp.Number != testPRNumber {
+			t.Fatalf("insp.Number = %d, want %d", insp.Number, testPRNumber)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"metadata over limit", paddedPRJSON(limit + 1)},
+		{"metadata trailing whitespace over limit", smallPR + strings.Repeat(" ", limit+1-len(smallPR))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == prPath && r.Header.Get(acceptHeader) != acceptGitHubDiff {
+					_, _ = io.WriteString(w, tc.body)
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			insp, err := fetchPRViaHTTP(context.Background(), srv.URL, testGitHubRepo, testPRNumber, "")
+			if err == nil {
+				t.Fatalf("expected oversized metadata error, got number=%d len(title)=%d", insp.Number, len(insp.Title))
+			}
+			if !strings.Contains(err.Error(), "exceeds") || !strings.Contains(err.Error(), wantLimitText) {
+				t.Fatalf("err = %q; want it to contain %q and %q", err.Error(), "exceeds", wantLimitText)
+			}
+		})
+	}
+
+	t.Run("files page over limit stops pagination", func(t *testing.T) {
+		body := paddedFilesJSON(limit + 1)
+		var page2Requested atomic.Bool
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == prPath && r.Header.Get(acceptHeader) == acceptGitHubDiff:
+				_, _ = w.Write([]byte("diff --git a/a.go b/a.go\n+x\n"))
+			case r.URL.Path == prPath:
+				_, _ = io.WriteString(w, smallPR)
+			case r.URL.Path == prPath+"/files" && r.URL.Query().Get("page") == "2":
+				page2Requested.Store(true)
+				_, _ = io.WriteString(w, `[]`)
+			case r.URL.Path == prPath+"/files":
+				w.Header().Set(linkHeader, `<`+srv.URL+prPath+`/files?per_page=100&page=2>; rel="next"`)
+				_, _ = io.WriteString(w, body)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		insp, err := fetchPRViaHTTP(context.Background(), srv.URL, testGitHubRepo, testPRNumber, "")
+		if err != nil {
+			t.Fatalf("fetchPRViaHTTP: %v", err)
+		}
+		if len(insp.Files) != 0 {
+			t.Fatalf("expected no files from oversized page, got %d", len(insp.Files))
+		}
+		if !strings.Contains(insp.FilesError, "page 1") || !strings.Contains(insp.FilesError, "exceeds") || !strings.Contains(insp.FilesError, wantLimitText) {
+			t.Fatalf("FilesError = %q; want page 1 size error naming %s", insp.FilesError, wantLimitText)
+		}
+		if page2Requested.Load() {
+			t.Fatal("expected pagination to stop after oversized page 1, but page 2 was requested")
+		}
+	})
+
+	t.Run("metadata error body capped at maxDiffErrorBodyBytes", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, strings.Repeat("x", maxDiffErrorBodyBytes+100))
+		}))
+		t.Cleanup(srv.Close)
+
+		_, err := fetchPRViaHTTP(context.Background(), srv.URL, testGitHubRepo, testPRNumber, "")
+		var ghErr *githubHTTPError
+		if !errors.As(err, &ghErr) {
+			t.Fatalf("expected *githubHTTPError, got %T: %v", err, err)
+		}
+		if len(ghErr.Body) != maxDiffErrorBodyBytes {
+			t.Fatalf("len(ghErr.Body) = %d, want %d", len(ghErr.Body), maxDiffErrorBodyBytes)
+		}
+	})
+}
+
+func TestDecodeJSONBodyBoundsReads(t *testing.T) {
+	const limit = 64
+	type sample struct {
+		Title string `json:"title"`
+	}
+	exact := `{"title":"` + strings.Repeat("a", limit-len(`{"title":""}`)) + `"}`
+
+	t.Run("exact fit", func(t *testing.T) {
+		cr := &prCountingReader{r: strings.NewReader(exact)}
+		var got sample
+		if err := decodeJSONBody(cr, limit, &got); err != nil {
+			t.Fatalf("decodeJSONBody: %v", err)
+		}
+		if len(got.Title) != limit-len(`{"title":""}`) || cr.n != limit {
+			t.Fatalf("len(Title)=%d read=%d, want %d and %d", len(got.Title), cr.n, limit-len(`{"title":""}`), limit)
+		}
+	})
+
+	t.Run("stops at limit plus one", func(t *testing.T) {
+		cr := &prCountingReader{r: strings.NewReader(exact + strings.Repeat(" ", 1<<20))}
+		var got sample
+		err := decodeJSONBody(cr, limit, &got)
+		if err == nil || !strings.Contains(err.Error(), "exceeds 64 bytes") {
+			t.Fatalf("err = %v; want error containing %q", err, "exceeds 64 bytes")
+		}
+		if cr.n != limit+1 {
+			t.Fatalf("read %d bytes, want at most %d", cr.n, limit+1)
+		}
+	})
+
+	t.Run("rejects trailing garbage within limit", func(t *testing.T) {
+		var got sample
+		if err := decodeJSONBody(strings.NewReader(`{"title":"ok"}junk`), limit, &got); err == nil {
+			t.Fatal("expected error for trailing non-JSON tokens")
+		}
+	})
+
+	t.Run("returns underlying read error", func(t *testing.T) {
+		boom := errors.New("connection reset")
+		var got sample
+		err := decodeJSONBody(io.MultiReader(strings.NewReader(`{"title":"`), errReader{err: boom}), limit, &got)
+		if !errors.Is(err, boom) {
+			t.Fatalf("err = %v; want %v", err, boom)
+		}
+	})
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func TestFetchPRViaHTTPUsesDedicatedClient(t *testing.T) {
+	if prHTTPClient == http.DefaultClient {
+		t.Fatal("prHTTPClient must not alias http.DefaultClient")
+	}
+	if prHTTPClient.Timeout != prFetchTimeout {
+		t.Fatalf("prHTTPClient.Timeout = %v, want %v", prHTTPClient.Timeout, prFetchTimeout)
+	}
+	if prHTTPClient.Transport != nil {
+		t.Fatalf("prHTTPClient.Transport = %T, want nil (so http.DefaultTransport stays intact)", prHTTPClient.Transport)
+	}
+
+	origDefault := http.DefaultClient
+	http.DefaultClient = &http.Client{
+		Transport: prRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			t.Errorf("unexpected request via http.DefaultClient: %s", r.URL)
+			return nil, errors.New("http.DefaultClient must not be used")
+		}),
+	}
+	t.Cleanup(func() { http.DefaultClient = origDefault })
+
+	var calls atomic.Int32
+	origPRClient := prHTTPClient
+	prHTTPClient = &http.Client{
+		Timeout: origPRClient.Timeout,
+		Transport: prRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return http.DefaultTransport.RoundTrip(r)
+		}),
+	}
+	t.Cleanup(func() { prHTTPClient = origPRClient })
+
+	const prPath = "/repos/example-org/example-infra/pulls/42"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == prPath && r.Header.Get(acceptHeader) == acceptGitHubDiff:
+			_, _ = io.WriteString(w, "diff --git a/a.go b/a.go\n+x\n")
+		case r.URL.Path == prPath:
+			_, _ = io.WriteString(w, `{"number":42,"title":"ok","state":"open"}`)
+		case r.URL.Path == prPath+"/files":
+			_, _ = io.WriteString(w, `[{"filename":"a.go","status":"modified"}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	insp, err := fetchPRViaHTTP(context.Background(), srv.URL, testGitHubRepo, testPRNumber, "")
+	if err != nil {
+		t.Fatalf("fetchPRViaHTTP: %v", err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("prHTTPClient handled %d requests, want 3 (metadata, files, diff)", calls.Load())
+	}
+	if insp.Number != testPRNumber || len(insp.Files) != 1 || insp.UnifiedDiff == "" {
+		t.Fatalf("unexpected inspection: number=%d files=%d len(diff)=%d", insp.Number, len(insp.Files), len(insp.UnifiedDiff))
 	}
 }
