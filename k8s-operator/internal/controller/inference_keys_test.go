@@ -45,6 +45,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -1928,8 +1929,8 @@ func TestAnUnusedTierCostsNoRead(t *testing.T) {
 // Step 12a's record write moves the stored version on the render copy only.
 // When the pass then fails before the instance takes that version, the
 // condition is still written, against the PlatformAgent read past the
-// cache, with no conflict returned, the record kept, and the instance's
-// version left as it was.
+// cache, with no conflict returned, the record kept, and the instance
+// adopting the stored status and version.
 func TestTheConditionIsWrittenAfterTheRecordMovedTheVersion(t *testing.T) {
 	r, cl, _ := inferenceKeysFixture(t)
 	ctx := context.Background()
@@ -1946,12 +1947,15 @@ func TestTheConditionIsWrittenAfterTheRecordMovedTheVersion(t *testing.T) {
 	if err := r.syncInferenceKeysServed(ctx, instance, out.condition); err != nil {
 		t.Fatalf("the condition write returned %v", err)
 	}
-	if instance.ResourceVersion != staleVersion {
-		t.Error("the instance's version was moved")
-	}
 	stored := &agentv1alpha1.PlatformAgent{}
 	if err := cl.Get(ctx, client.ObjectKeyFromObject(instance), stored); err != nil {
 		t.Fatal(err)
+	}
+	if instance.ResourceVersion == staleVersion || instance.ResourceVersion != stored.ResourceVersion {
+		t.Errorf("instance.ResourceVersion = %q (stale %q), want %q", instance.ResourceVersion, staleVersion, stored.ResourceVersion)
+	}
+	if len(recordedSecretUIDs(instance)) == 0 {
+		t.Error("instance did not adopt the stored record")
 	}
 	c := meta.FindStatusCondition(stored.Status.Conditions, inferenceKeysServedCondition)
 	if c == nil || c.Reason != out.condition.Reason {
@@ -1960,6 +1964,199 @@ func TestTheConditionIsWrittenAfterTheRecordMovedTheVersion(t *testing.T) {
 	if len(recordedSecretUIDs(stored)) == 0 {
 		t.Error("the record was lost")
 	}
+}
+
+func TestSyncInferenceKeysServedRefreshesInstanceOnConflict(t *testing.T) {
+	t.Parallel()
+	newFixture := func(t *testing.T, funcs interceptor.Funcs) (*PlatformAgentReconciler, client.Client, *agentv1alpha1.PlatformAgent) {
+		t.Helper()
+		scheme := setupScheme()
+		agent := a2aTestAgent()
+		agent.Generation = 1
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).
+			WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(funcs).Build()
+		instance := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(t.Context(), client.ObjectKeyFromObject(agent), instance); err != nil {
+			t.Fatal(err)
+		}
+		return &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}, cl, instance
+	}
+
+	t.Run("retry updates and preserves concurrent status for trailing writers", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		r, cl, instance := newFixture(t, interceptor.Funcs{})
+		staleVersion := instance.ResourceVersion
+
+		concurrent := instance.DeepCopy()
+		concurrent.Status.InferenceKeys = &agentv1alpha1.InferenceKeysStatus{
+			SecretUIDs: map[string]string{callerKeysSecretName: "uid-1"},
+		}
+		meta.SetStatusCondition(&concurrent.Status.Conditions, metav1.Condition{
+			Type:    busStreamsPresentConditionType,
+			Status:  metav1.ConditionTrue,
+			Reason:  "Present",
+			Message: "ok",
+		})
+		if err := cl.Status().Update(ctx, concurrent); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate an unpersisted condition left in memory by an earlier failed
+		// exitWrite: adopting live.Status must discard it so trailing writers do
+		// not silently persist it without its event.
+		meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
+			Type:    dispatcherCeilingCondition,
+			Status:  metav1.ConditionTrue,
+			Reason:  dispatcherCeilingReasonNear,
+			Message: "unpersisted",
+		})
+
+		verdict := inferenceKeysCondition(metav1.ConditionTrue, inferenceKeysReasonServed, "served")
+		if err := r.syncInferenceKeysServed(ctx, instance, verdict); err != nil {
+			t.Fatalf("syncInferenceKeysServed: %v", err)
+		}
+		afterKeys := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(instance), afterKeys); err != nil {
+			t.Fatal(err)
+		}
+		if instance.ResourceVersion == staleVersion || instance.ResourceVersion != afterKeys.ResourceVersion {
+			t.Fatalf("instance.ResourceVersion = %q (stale %q), want %q", instance.ResourceVersion, staleVersion, afterKeys.ResourceVersion)
+		}
+
+		if err := r.syncProxyProfileMapLoaded(ctx, instance, &metav1.Condition{
+			Type:    proxyProfileMapLoadedCondition,
+			Status:  metav1.ConditionTrue,
+			Reason:  reasonProxyProfileMapAllReplicas,
+			Message: "loaded",
+		}); err != nil {
+			t.Fatalf("syncProxyProfileMapLoaded: %v", err)
+		}
+		if err := r.syncDispatcherJobMode(ctx, instance, &metav1.Condition{
+			Type:    dispatcherJobModeCondition,
+			Status:  metav1.ConditionTrue,
+			Reason:  "Ready",
+			Message: "ready",
+		}); err != nil {
+			t.Fatalf("syncDispatcherJobMode: %v", err)
+		}
+
+		final := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(instance), final); err != nil {
+			t.Fatal(err)
+		}
+		if instance.ResourceVersion != final.ResourceVersion {
+			t.Errorf("final instance.ResourceVersion = %q, want %q", instance.ResourceVersion, final.ResourceVersion)
+		}
+		if got := recordedSecretUIDs(final)[callerKeysSecretName]; got != "uid-1" {
+			t.Errorf("secret UID = %q, want uid-1", got)
+		}
+		for _, condType := range []string{
+			busStreamsPresentConditionType,
+			inferenceKeysServedCondition,
+			proxyProfileMapLoadedCondition,
+			dispatcherJobModeCondition,
+		} {
+			if meta.FindStatusCondition(final.Status.Conditions, condType) == nil {
+				t.Errorf("missing condition %s after trailing writes", condType)
+			}
+		}
+		if meta.FindStatusCondition(final.Status.Conditions, dispatcherCeilingCondition) != nil {
+			t.Errorf("unpersisted %s condition leaked into stored status", dispatcherCeilingCondition)
+		}
+	})
+
+	t.Run("conflict with already-converged live adopts status without extra write", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		var updates int
+		r, cl, instance := newFixture(t, interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				updates++
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		})
+		staleVersion := instance.ResourceVersion
+
+		concurrent := instance.DeepCopy()
+		concurrent.Status.InferenceKeys = &agentv1alpha1.InferenceKeysStatus{
+			SecretUIDs: map[string]string{callerKeysSecretName: "uid-2"},
+		}
+		meta.SetStatusCondition(&concurrent.Status.Conditions, metav1.Condition{
+			Type:               inferenceKeysServedCondition,
+			Status:             metav1.ConditionTrue,
+			Reason:             inferenceKeysReasonServed,
+			Message:            "served",
+			ObservedGeneration: instance.Generation,
+		})
+		if err := cl.Status().Update(ctx, concurrent); err != nil {
+			t.Fatal(err)
+		}
+		updates = 0
+
+		verdict := inferenceKeysCondition(metav1.ConditionTrue, inferenceKeysReasonServed, "served")
+		if err := r.syncInferenceKeysServed(ctx, instance, verdict); err != nil {
+			t.Fatalf("syncInferenceKeysServed: %v", err)
+		}
+		if updates != 1 {
+			t.Errorf("status updates = %d, want 1 (initial conflict only)", updates)
+		}
+		if instance.ResourceVersion == staleVersion || instance.ResourceVersion != concurrent.ResourceVersion {
+			t.Fatalf("instance.ResourceVersion = %q (stale %q), want %q", instance.ResourceVersion, staleVersion, concurrent.ResourceVersion)
+		}
+		if err := r.syncProxyProfileMapLoaded(ctx, instance, &metav1.Condition{
+			Type:    proxyProfileMapLoadedCondition,
+			Status:  metav1.ConditionTrue,
+			Reason:  reasonProxyProfileMapAllReplicas,
+			Message: "loaded",
+		}); err != nil {
+			t.Fatalf("syncProxyProfileMapLoaded: %v", err)
+		}
+		final := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(instance), final); err != nil {
+			t.Fatal(err)
+		}
+		if got := recordedSecretUIDs(final)[callerKeysSecretName]; got != "uid-2" {
+			t.Errorf("secret UID = %q, want uid-2", got)
+		}
+	})
+
+	t.Run("retry failure leaves instance version unchanged", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		var updates int
+		r, cl, instance := newFixture(t, interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				updates++
+				if updates == 2 {
+					return apierrors.NewInternalError(errors.New("boom"))
+				}
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		})
+		staleVersion := instance.ResourceVersion
+
+		concurrent := instance.DeepCopy()
+		concurrent.Status.InferenceKeys = &agentv1alpha1.InferenceKeysStatus{
+			SecretUIDs: map[string]string{callerKeysSecretName: "uid-3"},
+		}
+		if err := cl.Status().Update(ctx, concurrent); err != nil {
+			t.Fatal(err)
+		}
+		updates = 0
+
+		verdict := inferenceKeysCondition(metav1.ConditionTrue, inferenceKeysReasonServed, "served")
+		if err := r.syncInferenceKeysServed(ctx, instance, verdict); !apierrors.IsInternalError(err) {
+			t.Fatalf("err = %v, want internal error", err)
+		}
+		if instance.ResourceVersion != staleVersion {
+			t.Errorf("instance.ResourceVersion = %q, want unchanged %q", instance.ResourceVersion, staleVersion)
+		}
+		if len(recordedSecretUIDs(instance)) != 0 {
+			t.Errorf("instance adopted concurrent status on failed retry: %v", recordedSecretUIDs(instance))
+		}
+	})
 }
 
 // keyAgentsByAge returns the fixture's agent, created an hour after other,
@@ -2019,5 +2216,31 @@ func TestTheActiveAgentWritesItsKeysBesideAParkedOne(t *testing.T) {
 	out = r.reconcileInferenceKeys(ctx, parked)
 	if out.condition == nil || out.condition.Reason != inferenceKeysReasonNotWritten || !strings.Contains(out.condition.Message, "not the active one") {
 		t.Fatalf("the parked agent's outcome = %+v, want NotWritten as not the active one", out.condition)
+	}
+}
+
+// An agent alone in its namespace writes no caller keys while an older agent
+// in another namespace is the cluster's active one: its gateway's map would
+// speak for a parked agent.
+func TestAnAgentParkedInTheClusterWritesNoKeys(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	older := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{
+		Name: "zzz-older", Namespace: "other-ns", UID: "older-uid", CreationTimestamp: metav1.NewTime(base),
+	}}
+	r, cl, agent := inferenceKeysFixture(t, older)
+	agent.CreationTimestamp = metav1.NewTime(base.Add(time.Hour))
+	setStoredAgentCreated(t, r, agent)
+	if err := r.Get(ctx, client.ObjectKeyFromObject(agent), agent); err != nil {
+		t.Fatal(err)
+	}
+
+	out := r.reconcileInferenceKeys(ctx, agent)
+	if out.condition == nil || out.condition.Reason != inferenceKeysReasonNotWritten || !strings.Contains(out.condition.Message, "not the active one") {
+		t.Fatalf("the agent parked in the cluster: outcome = %+v, want NotWritten as not the active one", out.condition)
+	}
+	var keys corev1.Secret
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: callerKeysSecretName}, &keys); !apierrors.IsNotFound(err) {
+		t.Fatalf("the agent parked in the cluster: caller keys Secret read = %v, want not found", err)
 	}
 }

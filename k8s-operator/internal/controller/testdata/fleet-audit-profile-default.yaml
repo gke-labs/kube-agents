@@ -1,0 +1,39 @@
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: "fleet-audit"
+  namespace: kubeagents-system
+  labels:
+    helm.sh/chart: kube-agents-0.1.0
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/part-of: kube-agents
+    app.kubernetes.io/version: "v0.1.0"
+  annotations:
+    kubeagents.x-k8s.io/image-pin: "persona: by tag (this chart records no release digests); worker: by tag (this chart records no release digests)"
+spec:
+  description: "Fleet-wide audit runner: hands each in-scope cluster's read-only checks to the cluster profile as one delegated task per cluster, collects their results, and composes the audit's findings and report. Never reads or changes a cluster itself."
+  persona:
+    image: "ghcr.io/gke-labs/kube-agents/persona-fleet-audit:v0.1.0"
+  harness:
+    image: "ghcr.io/gke-labs/kube-agents/a2a-worker:v0.1.0"
+    model: "model-default"
+    maxTurns: 120
+  identity: {}
+  allowedTiers:
+    - unattended
+  delegates: true
+  parameters:
+    - name: dry_run
+      required: false
+  lifecycle:
+    activeDeadlineSeconds: 3600
+    ttlSecondsAfterFinished: 600
+  concurrency: 1
+  resources:
+    limits:
+      cpu: "1"
+      memory: 2Gi
+    requests:
+      cpu: 250m
+      memory: 512Mi

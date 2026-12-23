@@ -654,6 +654,18 @@ func TestValidate_ProfilesDirFlagRules(t *testing.T) {
 			wantErr: "--target-session \"gateway:conv@1\" is not a session id the daemon issues",
 		},
 		{
+			// The daemon accepts an id only when it starts with a letter or
+			// digit, so shared mode refuses any other at startup.
+			name: "shared mode refuses a target-session that does not start with a letter or digit",
+			f: flags{
+				mode:          "shared",
+				dryRun:        true,
+				targetSession: "_ops",
+				dedupWindow:   1,
+			},
+			wantErr: "--target-session \"_ops\" is not a session id the daemon issues",
+		},
+		{
 			name: "dry-run still validates dedup-window",
 			f: flags{
 				mode:        "per-incident",

@@ -229,6 +229,43 @@ class InvariantTests(unittest.TestCase):
                 kbh.read_only_connection(missing)
             self.assertFalse(missing.exists())
 
+    def test_connection_uses_explicit_busy_timeout(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = make_board(Path(d))
+            real_connect = sqlite3.connect
+            with unittest.mock.patch.object(kbh.sqlite3, "connect", wraps=real_connect) as spy:
+                with contextlib.closing(kbh.read_only_connection(db)):
+                    pass
+            self.assertTrue(spy.call_args.kwargs.get("uri"))
+            self.assertEqual(spy.call_args.kwargs.get("timeout"), kbh.BOARD_BUSY_TIMEOUT_SECONDS)
+
+    def test_connection_is_closed_if_setup_pragma_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = make_board(Path(d))
+            real_conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            self.addCleanup(real_conn.close)
+
+            class FailingPragmaConn:
+                @property
+                def row_factory(self):
+                    return real_conn.row_factory
+
+                @row_factory.setter
+                def row_factory(self, value):
+                    real_conn.row_factory = value
+
+                def execute(self, sql, *args, **kwargs):
+                    raise sqlite3.OperationalError("pragma failed")
+
+                def close(self):
+                    real_conn.close()
+
+            with unittest.mock.patch.object(kbh.sqlite3, "connect", return_value=FailingPragmaConn()):
+                with self.assertRaises(sqlite3.OperationalError):
+                    kbh.read_only_connection(db)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                real_conn.execute("SELECT 1")
+
 
 class DiagnosticsTests(unittest.TestCase):
     def runner_for(self, code, out, err=""):

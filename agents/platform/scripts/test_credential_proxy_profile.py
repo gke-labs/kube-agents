@@ -20,8 +20,10 @@ import logging
 import os
 import re
 import select
+import shutil
 import socket
 import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -37,10 +39,12 @@ import instance_metadata
 import no_live_kubectl
 import task_confinement
 import task_credential
+import tier_permissions
 import vcs_broker
 from credential_proxy import CredentialProxyHandler, Policy
 from credential_proxy_client import ClusterTarget
 from task_confinement import ConfinementRefusal, confine
+from test_task_credential import resigned
 
 
 def setUpModule():
@@ -143,6 +147,7 @@ class KubectlConfinementTest(unittest.TestCase):
 
     def test_the_server_flag_is_refused(self):
         self.redirect_refused(["kubectl", "get", "pods", "--server", "https://10.0.0.1"], "--server")
+        self.redirect_refused(["kubectl", "get", "pods", "--proxy-url", "http://10.0.0.1:8080"], "--proxy-url")
         self.redirect_refused(["kubectl", "get", "pods", "-s", "https://10.0.0.1"], "-s")
         self.redirect_refused(["kubectl", "get", "pods", "-As", "https://10.0.0.1"], "-s")
 
@@ -249,6 +254,119 @@ class GcloudConfinementTest(unittest.TestCase):
         self.refused(["gcloud", "container", "operations", "list", "--region=europe-west1"])
         self.assertIn("--cluster", self.refused(["gcloud", "container", "node-pools", "list", "--cluster=cluster-b", "--location=us-central1"]))
         confine(["gcloud", "container", "node-pools", "list", "--cluster=cluster-a", "--location=us-central1"], None, TARGET)
+
+    def test_capacity_advice_may_name_a_zonal_clusters_region(self):
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        for verb in ("capacity-history", "capacity", "calendar-mode"):
+            with self.subTest(verb=verb):
+                confine(["gcloud", "beta", "compute", "advice", verb, "--region=us-central1"], None, zonal)
+                # Another region, a sibling zone, and another region's zone stay refused.
+                self.assertIn("or its region, us-central1",
+                              self.refused(["gcloud", "beta", "compute", "advice", verb, "--region=us-east1"], zonal))
+                self.refused(["gcloud", "beta", "compute", "advice", verb, "--zone=us-central1-b"], zonal)
+                self.refused(["gcloud", "beta", "compute", "advice", verb, "--region=us-east1-b"], zonal)
+        # A regional cluster's advice names its own region, as before, and no zone.
+        confine(["gcloud", "beta", "compute", "advice", "capacity-history", "--region=us-central1"], None, TARGET)
+        self.refused(["gcloud", "beta", "compute", "advice", "capacity-history", "--zone=us-central1-a"])
+
+    def test_the_recommender_may_name_a_zone_of_a_regional_clusters_region(self):
+        base = ["gcloud", "recommender", "recommendations", "list", "--recommender=google.compute.instance.IdleResourceRecommender"]
+        confine([*base, "--location=us-central1-a"], None, TARGET)
+        confine([*base, "--location=us-central1-f"], None, TARGET)
+        confine([*base, "--location=us-central1"], None, TARGET)
+        self.assertIn("or a zone of it", self.refused([*base, "--location=us-east1-b"]))
+        self.refused([*base, "--location=us-central10-a"])
+        self.refused([*base, "--location=global"])
+        # Region to zone only: a zonal cluster's task can't name its region.
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        confine([*base, "--location=us-central1-a"], None, zonal)
+        self.refused([*base, "--location=us-central1"], zonal)
+        self.refused([*base, "--location=us-central1-b"], zonal)
+        # The insights read keeps exact equality.
+        self.refused(["gcloud", "recommender", "insights", "list", "--insight-type=x", "--location=us-central1-a"])
+
+    def test_containment_reaches_no_other_read(self):
+        for argv in (
+            ["gcloud", "compute", "instances", "list", "--zone=us-central1-a"],
+            ["gcloud", "compute", "disks", "list", "--zone=us-central1-b"],
+            ["gcloud", "container", "operations", "list", "--location=us-central1-a"],
+            ["gcloud", "compute", "machine-types", "list", "--zone=us-central1-c"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_containment_needs_the_public_location_forms(self):
+        odd = ClusterTarget(project="proj-a", location="u-central-a", cluster="cluster-o")
+        base = ["gcloud", "recommender", "recommendations", "list", "--recommender=r"]
+        confine([*base, "--location=u-central-a"], None, odd)
+        self.refused([*base, "--location=u-central-a-b"], odd)
+        self.refused(["gcloud", "beta", "compute", "advice", "capacity-history", "--region=u-central"], odd)
+        self.refused([*base, "--location=US-CENTRAL1-A"])
+        self.refused([*base, "--location=us-central1-a "])
+        self.refused([*base, "--location=regions/us-central1-a"])
+        # A zone is its region and one letter.
+        self.refused([*base, "--location=us-central1-ab"])
+        self.refused([*base, "--location=us-central1-a-b"])
+
+    def test_a_region_positional_is_the_clusters_region(self):
+        confine(["gcloud", "compute", "regions", "describe", "us-central1", "--format=json(quotas)"], None, TARGET)
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        confine(["gcloud", "compute", "regions", "describe", "us-central1"], None, zonal)
+        for region in ("us-east1", "us-central1-a", "https://compute.googleapis.com/compute/v1/projects/proj-a/regions/us-east1",
+                       "projects/proj-a/regions/us-central1", "US-CENTRAL1"):
+            with self.subTest(region=region):
+                self.assertIn("reaches only its own region", self.refused(["gcloud", "compute", "regions", "describe", region]))
+        odd = ClusterTarget(project="proj-a", location="u-central-a", cluster="cluster-o")
+        self.refused(["gcloud", "compute", "regions", "describe", "u-central-a"], odd)
+        # A project task names any region of its project, as before.
+        project = task_confinement.project_target_from_claims("proj-a")
+        confine(["gcloud", "compute", "regions", "describe", "us-east1"], None, project)
+
+    def test_a_location_in_a_resource_path_is_held_as_a_flag_is(self):
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        own = "https://compute.googleapis.com/compute/v1/projects/proj-a/zones/us-central1-a/instances/vm1"
+        confine(["gcloud", "compute", "instances", "describe", own], None, zonal)
+        for argv in (
+            ["gcloud", "compute", "instances", "describe",
+             "https://compute.googleapis.com/compute/v1/projects/proj-a/zones/us-east1-b/instances/vm1"],
+            ["gcloud", "compute", "instances", "get-serial-port-output", "projects/proj-a/zones/us-east1-b/instances/vm1"],
+            ["gcloud", "compute", "disks", "describe", "zones/us-central1-b/disks/d1"],
+            ["gcloud", "compute", "addresses", "describe", "projects/proj-a/regions/us-east1/addresses/a1"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn("names a location in a resource path", self.refused(argv, zonal))
+        # A regional target holds a zone in a path to itself, as it does a --zone flag.
+        self.refused(["gcloud", "compute", "instances", "describe", "zones/us-central1-a/instances/vm1"])
+        # The recommender's containment holds in a path as in its flag.
+        confine(["gcloud", "recommender", "recommendations", "list", "--recommender=r", "--location=us-central1-a",
+                 "--filter=zones/us-central1-b"], None, TARGET)
+        self.refused(["gcloud", "recommender", "recommendations", "list", "--recommender=r", "--location=us-central1-a",
+                      "--filter=zones/us-east1-b"])
+        # A project task names any location of its project, as before.
+        project = task_confinement.project_target_from_claims("proj-a")
+        confine(["gcloud", "compute", "instances", "get-serial-port-output", "projects/proj-a/zones/us-east1-b/instances/vm1"],
+                None, project)
+
+    def test_the_capacity_location_policy_names_zones_of_the_clusters_region(self):
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        base = ["gcloud", "beta", "compute", "advice", "calendar-mode", "--region=us-central1"]
+        confine([*base, "--location-policy=us-central1-a=ALLOW,us-central1-b=DENY"], None, zonal)
+        confine([*base, "--location-policy=us-central1-f=ALLOW"], None, TARGET)
+        for policy in ("us-east1-b=ALLOW", "us-central1-a=ALLOW,us-east1-b=ALLOW", "us-central1=ALLOW", "=ALLOW"):
+            with self.subTest(policy=policy):
+                self.assertIn("--location-policy names zone", self.refused([*base, f"--location-policy={policy}"], zonal))
+
+    def test_the_plural_location_flags_are_refused_for_a_cluster_task(self):
+        for argv in (
+            ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],
+            ["gcloud", "compute", "machine-types", "list", "--zones", "us-central1-a,us-central1-b"],
+            ["gcloud", "compute", "routers", "list", "--regions=us-central1"],
+            ["gcloud", "compute", "instances", "list", "--zones=us-central1-a"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn("names several locations", self.refused(argv))
+        project = task_confinement.project_target_from_claims("proj-a")
+        confine(["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"], None, project)
 
     def test_project_less_reads_are_refused(self):
         for argv in (
@@ -756,8 +874,10 @@ class _RecordingExecutor:
         )
 
 
-class ProfileRouteTest(unittest.TestCase):
-    """The broker end to end: header in, binding, confinement, executor out."""
+class ProfileRouteHarness(unittest.TestCase):
+    """The broker end to end: header in, binding, confinement, executor out. The
+    server and its helpers alone, with no tests, for a class that needs them
+    without ProfileRouteTest's."""
 
     def setUp(self):
         for attribute in (
@@ -837,6 +957,10 @@ class ProfileRouteTest(unittest.TestCase):
         self.assertEqual("SECURITY_POLICY_BLOCKED", body.get("code"), body)
         self.assertEqual(rule, body["rule"])
         self.assertEqual([], self.executor.calls, "a refused call reached the executor")
+
+
+class ProfileRouteTest(ProfileRouteHarness):
+    """The broker end to end: header in, binding, confinement, executor out."""
 
     # -- a valid credential ------------------------------------------------
 
@@ -2005,8 +2129,11 @@ class ProfileRouteTableTest(unittest.TestCase):
         # (schedule_tool), the Cloud API relay to PROFILE_API_RELAY_RULES
         # on the project of the task, the sa-role-watch reads to that
         # script's report credential (report_sa_role_watch_permits), and the
-        # findings read routes to the findings read rule
-        # (findings_read_permitted); every other route stays closed to the role.
+        # upgrade-readiness watch's reads to its own
+        # (report_upgrade_readiness_watch_permits), the listing-none watch's
+        # read to its own (report_listing_none_watch_permits), and the findings read routes
+        # to the findings read rule (findings_read_permitted); every other route
+        # stays closed to the role.
         reached = {
             "/v1/exec",
             credential_proxy.schedule_tool.SCHEDULE_ROUTE,
@@ -2016,6 +2143,8 @@ class ProfileRouteTableTest(unittest.TestCase):
             credential_proxy.FINDINGS_PREFIX,
             credential_proxy.API_RELAY_PREFIX,
             credential_proxy.SA_ROLE_WATCH_PREFIX,
+            credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
+            credential_proxy.LISTING_NONE_WATCH_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:
             with self.subTest(prefix=prefix):
@@ -2316,7 +2445,7 @@ class ProfileVcsRouteTest(unittest.TestCase):
     }
 
     setUp_base = ProfileRouteTest.setUp
-    _restore = ProfileRouteTest.__dict__["_restore"]
+    _restore = ProfileRouteHarness.__dict__["_restore"]
     set_gate = ProfileRouteTest.set_gate
     post = ProfileRouteTest.post
 
@@ -2395,7 +2524,58 @@ class ProfileVcsRouteTest(unittest.TestCase):
     def assert_ran(self, verb, status, body):
         self.assertEqual(200, status, body)
         self.assertEqual({"ok": verb}, body)
-        self.routes[verb].assert_called_once_with(self.payload_for(verb))
+        route = self.routes[verb]
+        route.assert_called_once()
+        self.assertEqual((self.payload_for(verb),), route.call_args.args)
+        # `clone` and a role-selected `snapshot` get one keyword more: the set
+        # of repository roles that the dispatch admits the caller for.
+        self.assertEqual({"held_to"} if verb in self.VERBS_WITH_A_SET_OF_ROLES else set(), set(route.call_args.kwargs))
+
+    VERBS_WITH_A_SET_OF_ROLES = frozenset({"clone", "snapshot"})
+
+    def test_the_dispatch_hands_clone_the_roles_that_it_admits_the_caller_for(self):
+        # Managed for each caller, and project for the planner's profile alone
+        # (project_read_refusal).
+        managed, with_project = frozenset({"managed"}), frozenset({"managed", "project"})
+        shell = _StubAuthenticator(
+            credential_proxy.Principal(workload="system:serviceaccount:ns:agent", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
+        )
+        for case, planner, authenticator, token, want in (
+            ("the planner's profile", "auditor", None, VALID["token"], with_project),
+            ("another profile", "planner", None, VALID["token"], managed),
+            ("a profile, no planner named", "", None, VALID["token"], managed),
+            ("the shell", "auditor", shell, None, managed),
+        ):
+            with self.subTest(case=case):
+                self.reset()
+                with mock.patch.object(CredentialProxyHandler, "planner_profile", planner):
+                    if authenticator is not None:
+                        with mock.patch.object(CredentialProxyHandler, "authenticator", authenticator):
+                            status, body = self.vcs_post("clone", token)
+                    else:
+                        status, body = self.vcs_post("clone", token)
+                self.assertEqual(200, status, body)
+                self.routes["clone"].assert_called_once_with(self.payload_for("clone"), held_to=want)
+
+    def test_the_dispatch_hands_a_role_selected_snapshot_each_role_but_project(self):
+        shell = _StubAuthenticator(
+            credential_proxy.Principal(workload="system:serviceaccount:ns:agent", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
+        )
+        no_role = credential_proxy.NullAuthenticator()
+        want = frozenset({"managed", "context", "unregistered"})
+        self.assertEqual(want, credential_proxy.ROLE_SELECTED_SNAPSHOT_ROLES)
+        for case, authenticator in (("the shell", shell), ("a caller with no role", no_role)):
+            with self.subTest(case=case):
+                self.reset()
+                with mock.patch.object(CredentialProxyHandler, "authenticator", authenticator):
+                    status, body = self.vcs_post("snapshot", None)
+                self.assertEqual(200, status, body)
+                self.routes["snapshot"].assert_called_once_with(self.payload_for("snapshot"), held_to=want)
+                # The set holds no role that the project gate answers for: the
+                # gate admits no caller of a role-selected `snapshot`.
+                role = authenticator.authenticate({}).role
+                for planner in ("", "auditor"):
+                    self.assertIsNotNone(credential_proxy.project_read_refusal(role, None, planner, "snapshot"))
 
     def assert_permit_refused(self, verb, status, body):
         self.assertEqual(403, status, body)
@@ -3826,19 +4006,31 @@ def broker_route_paths() -> list[str]:
     return sorted(path + "x" if path.endswith("/") else path for path in paths)
 
 
+# request's default: the test class's report credential, where None sends none.
+_REPORT_TOKEN = object()
+
+
 class ReportCredentialTest(unittest.TestCase):
     """A report credential (#5619): no target, admitted to the audit-report routes alone."""
 
     _restore = staticmethod(ProfileRouteTest._restore)
     set_gate = ProfileRouteTest.set_gate
 
+    # The report credential under test, and the tier its identity runs at.
+    report_token = REPORT["token"]
+    report_tier = "unattended"
+
     def setUp(self):
-        # The profile route server, with the identity at the unattended tier.
+        # The profile route server, with the identity at the report tier.
         ProfileRouteTest.setUp(self)
-        self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", "unattended")}
+        # A class that borrows this setUp (RoutePolicyRefusalRecordTest) has no report_tier of its own.
+        tier = getattr(self, "report_tier", ReportCredentialTest.report_tier)
+        self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", tier)}
         self.set_gate()
 
-    def request(self, method, path, token=REPORT["token"]):
+    def request(self, method, path, token=_REPORT_TOKEN):
+        # token=None sends no credential; by default, the class's report credential.
+        token = getattr(self, "report_token", REPORT["token"]) if token is _REPORT_TOKEN else token
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
         self.addCleanup(connection.close)
         headers = {"Content-Type": "application/json"}
@@ -3861,7 +4053,7 @@ class ReportCredentialTest(unittest.TestCase):
     # -- the gate ------------------------------------------------------------
 
     def test_the_gate_admits_a_report_credential_with_no_target(self):
-        principal = CredentialProxyHandler.profile_gate.admit(self.principal, REPORT["token"])
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, self.report_token)
         self.assertTrue(principal.task.report_only)
         self.assertIsNone(principal.task.target)
         self.assertIsNone(principal.task_target)
@@ -3876,11 +4068,11 @@ class ReportCredentialTest(unittest.TestCase):
             with self.subTest(identities=identities):
                 self.set_gate(identities=identities)
                 with self.assertRaises(credential_proxy.TaskCredentialRefused):
-                    CredentialProxyHandler.profile_gate.admit(self.principal, REPORT["token"])
+                    CredentialProxyHandler.profile_gate.admit(self.principal, self.report_token)
         self.set_gate()
         other_pod = dataclasses.replace(self.principal, pod="auditor-unattended-zzzzz")
         with self.assertRaises(credential_proxy.TaskCredentialRefused):
-            CredentialProxyHandler.profile_gate.admit(other_pod, REPORT["token"])
+            CredentialProxyHandler.profile_gate.admit(other_pod, self.report_token)
 
     # -- default deny ----------------------------------------------------------
 
@@ -3891,7 +4083,7 @@ class ReportCredentialTest(unittest.TestCase):
                 self.addCleanup(connection.close)
                 connection.request(
                     "POST", "/v1/exec", body=json.dumps({"argv": argv}).encode("utf-8"),
-                    headers={"Content-Type": "application/json", credential_proxy.TASK_CREDENTIAL_HEADER: REPORT["token"]},
+                    headers={"Content-Type": "application/json", credential_proxy.TASK_CREDENTIAL_HEADER: self.report_token},
                 )
                 response = connection.getresponse()
                 self.assert_report_refused(response.status, json.loads(response.read()))
@@ -3965,7 +4157,7 @@ class ReportCredentialTest(unittest.TestCase):
     def test_the_mcp_relay_treats_a_report_credential_as_no_task(self):
         # Unreachable past the route gate; held here so the relay's own check
         # never reads "has a task" as "is confined".
-        principal = CredentialProxyHandler.profile_gate.admit(self.principal, REPORT["token"])
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, self.report_token)
         decision, offered = credential_proxy.mcp_relay_decision(principal, "developer_knowledge", {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "search_documents", "arguments": {"query": "x"}},
@@ -3979,7 +4171,7 @@ class ReportCredentialTest(unittest.TestCase):
         (message, audit), = audits.of(credential_proxy.AUDIT_REPORT_AUDIT_TOOL)
         self.assertEqual(
             {
-                "task": "task-1", "jti": _token_jti(REPORT["token"]), "profile": "auditor", "tier": "unattended",
+                "task": "task-1", "jti": _token_jti(self.report_token), "profile": "auditor", "tier": self.report_tier,
                 "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
             },
             task_keys_of(audit),
@@ -3992,6 +4184,47 @@ class ReportCredentialTest(unittest.TestCase):
         self.set_gate()
         status, body = self.request("GET", "/v1/a-route-added-later", token=VALID["token"])
         self.assertNotEqual(credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE, body.get("rule"), body)
+
+
+class CustomTierReportCredentialTest(ReportCredentialTest):
+    """A report credential at a custom unattended-mode tier (#6091).
+
+    The tiers file the broker mounts (A2A_TIERS_FILE) defines nightly in
+    unattended mode, so a credential with no target and a trigger at nightly
+    is a report credential: admitted on the audit-report routes and refused
+    on every other, by every test of ReportCredentialTest. The same credential
+    at an interactive-mode tier, or at a tier the file doesn't define, is
+    refused at the gate.
+    """
+
+    report_token = resigned(REPORT["token"], tier="nightly")
+    report_tier = "nightly"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tiers_file = os.path.join(directory.name, "tiers.json")
+        self.define_nightly("unattended")
+        env = mock.patch.dict(os.environ, {"A2A_TIERS_FILE": self.tiers_file})
+        env.start()
+        self.addCleanup(env.stop)
+        super().setUp()
+
+    def define_nightly(self, mode):
+        tmp = self.tiers_file + ".new"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"tiers": [{"name": "nightly", "mode": mode}]}, f)
+        os.replace(tmp, self.tiers_file)
+
+    def test_the_gate_refuses_it_at_a_tier_not_known_to_be_unattended(self):
+        for name, mode in (("an interactive-mode tier", "interactive"), ("a bad mode", "batch")):
+            with self.subTest(tier=name):
+                self.define_nightly(mode)
+                with self.assertRaises(credential_proxy.TaskCredentialRefused):
+                    CredentialProxyHandler.profile_gate.admit(self.principal, self.report_token)
+        os.remove(self.tiers_file)
+        with self.assertRaises(credential_proxy.TaskCredentialRefused):
+            CredentialProxyHandler.profile_gate.admit(self.principal, self.report_token)
 
 
 REPO_READ = CASES["a repository-read credential: repo_read, no target"]
@@ -5807,5 +6040,76 @@ class ReportCredentialRoutesTest(unittest.TestCase):
                 self.assertFalse(credential_proxy.report_credential_permits(method, path))
 
 
+class ProfileTierPermissionsRouteTest(ProfileRouteHarness):
+    """A profile task whose tier has its own permissions runs no kubectl through the broker
+    (tier_permissions, #9367): only kube-proxy can hold its requests to them."""
+
+    def setUp(self):
+        self.addCleanup(
+            self._restore, "tier_permissions", "tier_permissions" in CredentialProxyHandler.__dict__,
+            CredentialProxyHandler.__dict__.get("tier_permissions"),
+        )
+        super().setUp()
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.path = os.path.join(directory, "tier-permissions.json")
+        CredentialProxyHandler.tier_permissions = tier_permissions.TierPermissions(self.path)
+
+    def write(self, text):
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_a_narrowed_tiers_kubectl_is_refused(self):
+        # The fixture's credential is at the read tier.
+        self.write('{"tiers":[{"name":"read","hash":"sha256:11","kubernetes":{"rules":[]}}]}')
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assert_refused(status, body, credential_proxy.RULE_TIER_PERMISSIONS)
+        self.assertIn("kube-proxy", body["message"])
+
+    def test_a_tier_rendered_deny_all_is_refused_too(self):
+        self.write('{"tiers":[{"name":"read","hash":"sha256:00","error":"over budget","kubernetes":{"rules":[]}}]}')
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assert_refused(status, body, credential_proxy.RULE_TIER_PERMISSIONS)
+
+    def test_a_narrowed_tiers_gcloud_still_runs(self):
+        # The tier's rules are Kubernetes rules: gcloud reaches Google Cloud's APIs, not a cluster's.
+        self.write('{"tiers":[{"name":"read","hash":"sha256:11","kubernetes":{"rules":[]}}]}')
+        status, body = self.post({"argv": ["gcloud", "container", "clusters", "list"]})
+        self.assertEqual(200, status, body)
+
+    def test_a_tier_the_file_does_not_list_is_unchanged(self):
+        self.write('{"tiers":[{"name":"oncall","hash":"sha256:11","kubernetes":{"rules":[]}}]}')
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assertEqual(200, status, body)
+
+    def test_no_file_narrows_no_tier(self):
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assertEqual(200, status, body)
+
+    def test_a_narrowed_tiers_kubectl_is_refused_while_the_worker_is_unrouted(self):
+        # When the profile namespace comes back after a blip, the operator's first pass can
+        # render the worker pool without KUBE_PROXY_URL for a few minutes, until kube-proxy
+        # confirms the route again. In that window the worker's kubectl comes here. The
+        # refusal reads only the task's tier and the file, never a route setting, so it holds
+        # with or without any kube-proxy variable in either environment.
+        self.write('{"tiers":[{"name":"read","hash":"sha256:11","kubernetes":{"rules":[]}}]}')
+        for env in (
+            {},
+            {"KUBE_PROXY_URL": "https://platformagent-kube-proxy.kubeagents-system.svc.cluster.local:8443"},
+        ):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                if not env:
+                    os.environ.pop("KUBE_PROXY_URL", None)
+                self.executor.calls.clear()
+                status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+                self.assert_refused(status, body, credential_proxy.RULE_TIER_PERMISSIONS)
+
+    def test_an_unreadable_file_refuses_every_profile_kubectl(self):
+        self.write("{not json")
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assert_refused(status, body, credential_proxy.RULE_TIER_PERMISSIONS)
+
+
 if __name__ == "__main__":
     unittest.main()
+

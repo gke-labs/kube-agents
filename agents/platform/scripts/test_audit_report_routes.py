@@ -51,6 +51,9 @@ LISTENER_PATH = Path(__file__).resolve().parent / "audit_report_store.py"
 REPORT = CASES["a report credential: unattended, a builtin schedule trigger, no target"]
 REPORT_COLLECTOR = CASES["a report credential: unattended, a collector trigger, no target"]
 TARGETED_SCHEDULE = CASES["a builtin schedule trigger"]
+# A built-in schedule's own run on a project-shaped profile (#6667): a project
+# target, unattended, with the schedule's builtin trigger.
+PROJECT_SCHEDULE = CASES["a project target, unattended, a builtin schedule trigger"]
 TARGETED_COLLECTOR = CASES["a collector trigger with no stream"]
 TARGETED_EMPTY_STREAM = CASES["a schedule trigger with an explicit empty stream"]
 CLAIMS_ONLY = CASES["a claims-only credential: a requester, interactive, no target"]
@@ -319,6 +322,16 @@ class PermittedTest(RoutesTestCase):
         # And one with no trigger reads.
         self.assert_relayed("GET", f"{STREAM}/latest", self.request("GET", f"{STREAM}/latest", token=VALID["token"]))
 
+    def test_a_project_target_follows_the_same_rules(self):
+        # A built-in schedule's own run on a project-shaped profile (#6667)
+        # stores its run under its schedule's stream, as a cluster-targeted
+        # run does, and no other stream.
+        path = f"{STREAM}/runs/{RUN}"
+        self.assert_relayed("PUT", path, self.request("PUT", path, token=PROJECT_SCHEDULE["token"]), BODY)
+        other = f"/v1/audit-reports/{OTHER_AUDIT}/{GITOPS_KEY}/runs/{RUN}"
+        self.store.seen.clear()
+        self.assert_refused(self.request("PUT", other, token=PROJECT_SCHEDULE["token"]), credential_proxy.RULE_REPORT_TRIGGER_STREAM)
+
     def test_no_forge_is_the_key_when_no_gitops_repo_is_named(self):
         self.set_gitops([], None)
         path = f"{NO_FORGE_STREAM}/latest"
@@ -565,9 +578,9 @@ class RefusalTest(RoutesTestCase):
         self.assertEqual([f"builtin-schedule:{canary}:task-1"], self.store.seen[-1]["writer"])
 
     def test_a_user_or_unknown_origin(self):
-        # The verifier admits only builtin today (task_credential.TRIGGER_ORIGINS);
-        # this is the route's own check, should it ever admit another.
-        for origin in ("user", "", "Builtin"):
+        # The verifier admits builtin and migrated (task_credential.TRIGGER_ORIGINS);
+        # this is the route's own check, which takes builtin alone.
+        for origin in ("user", "migrated", "", "Builtin"):
             with self.subTest(origin=origin):
                 trigger = task_credential.TaskTrigger(name=f"schedule/{AUDIT}", origin=origin, stream=AUDIT)
                 CredentialProxyHandler.profile_gate = _StandInGate("auditor", trigger)
@@ -1490,7 +1503,11 @@ class StoreKeyTest(unittest.TestCase):
         self.assertEqual(ar.STORE_PATH_SEPARATOR, credential_proxy.REPORT_STORE_PATH_SEPARATOR)
         self.assertEqual(ar.NO_FORGE_REPO, credential_proxy.REPORT_NO_FORGE_REPO)
         self.assertEqual(ar.REPORT_REPO_SEGMENT_RE.pattern, credential_proxy.REPORT_REPO_SEGMENT_RE.pattern)
-        self.assertEqual(task_credential.TRIGGER_ORIGINS, frozenset({credential_proxy.REPORT_TRIGGER_ORIGIN}))
+        # The report store takes the builtin origin alone, one of the origins the
+        # verifier knows; a migrated schedule's trigger (#9880) is never its.
+        self.assertEqual(credential_proxy.REPORT_TRIGGER_ORIGIN, task_credential.TRIGGER_ORIGIN_BUILTIN)
+        self.assertIn(credential_proxy.REPORT_TRIGGER_ORIGIN, task_credential.TRIGGER_ORIGINS)
+        self.assertNotEqual(credential_proxy.REPORT_TRIGGER_ORIGIN, task_credential.TRIGGER_ORIGIN_MIGRATED)
         self.assertEqual(task_credential.TRIGGER_SCHEDULE_SOURCE, credential_proxy.REPORT_TRIGGER_SCHEDULE_SOURCE)
         self.assertEqual("no_forge%2Flocal", credential_proxy.REPORT_NO_FORGE_STORE_KEY)
 
