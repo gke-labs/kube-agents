@@ -46,6 +46,7 @@ func setBaseEnv(t *testing.T) {
 	t.Setenv("A2A_DELEGATION_DEPTH_MAX", "")
 	t.Setenv("A2A_DELEGATION_WIDTH_MAX", "")
 	t.Setenv("A2A_DELEGATION_ROUNDS_MAX", "")
+	t.Setenv("A2A_SCRIPT_DELEGATION_ROUNDS_MAX", "")
 	t.Setenv("A2A_BUSY_NOTICE_AT", "")
 	t.Setenv("A2A_IDLE_TTL", "")
 	t.Setenv("A2A_DM_IDLE_TTL", "")
