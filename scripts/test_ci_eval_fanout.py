@@ -849,6 +849,7 @@ EXEMPT_CASES = (
     "fleet-audit-canary-shadow-run-stores-only",
     "upgrade-retrospective-canary-merges-child-reviews",
     "fleet-drift-canary-votes-over-child-records",
+    "onboarding-canary-merges-sealed-child-records",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
@@ -887,6 +888,8 @@ EXEMPT_STACK_WAITS_BY_CASE = {
     "upgrade-retrospective-canary-merges-child-reviews": ("idle_wait", "run_wait", "delivery_wait"),
     # The drift canary's case (#8845), on the same stack.
     "fleet-drift-canary-votes-over-child-records": ("idle_wait", "run_wait", "delivery_wait"),
+    # The onboarding canary's case (#5623), on the same stack.
+    "onboarding-canary-merges-sealed-child-records": ("idle_wait", "run_wait", "delivery_wait"),
 }
 # The fleet-audit lane's canary stack, whose cases share one state file too.
 BUILTIN_SCHEDULE_RUN_NOW_STACK = "prebuilt/builtin-schedule-run-now"
@@ -990,6 +993,7 @@ class StateLockTest(unittest.TestCase):
         self.assertIn("fleet-audit-canary-shadow-run-stores-only", cases)
         self.assertIn("upgrade-retrospective-canary-merges-child-reviews", cases)
         self.assertIn("fleet-drift-canary-votes-over-child-records", cases)
+        self.assertIn("onboarding-canary-merges-sealed-child-records", cases)
         self.assertIn("ai-security-canary-shadow-run-stores-only", cases)
         for case in cases:
             with self.subTest(case=case):
