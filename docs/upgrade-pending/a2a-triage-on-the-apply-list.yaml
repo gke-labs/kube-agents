@@ -1,0 +1,2 @@
+change: "An `apply` under the A2A gateway's `a2a-triage` report acts on the thread's stored first triage report"
+meets: "Every install with the A2A gateway and session-kv. `a2a-triage` is on the apply list: an `apply` under a relayed `a2a-triage` report acts on the `a2a-triage` row stored at the alert's home thread, the thread's first, and never on a later report's relayed text. A rollback drops it from the list: an `apply` under such a row is refused again, as under any report off the list."
