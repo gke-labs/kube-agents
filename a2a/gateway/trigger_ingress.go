@@ -367,6 +367,13 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
 			return g.triggerRefused(s.Trigger.Name, reason, detail)
 		}
+		// The triage source is held to the standard of one an apply acts
+		// on (lib.IncidentApplySources, once it is added), so only a
+		// triage trigger may name it (triageIncidentRefusal checks it again where
+		// the row is written).
+		if s.Delivery.IncidentSource == lib.IncidentSourceTriage && !lib.TriageIncidentTrigger(s.Trigger.Name) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+s.Trigger.Name+" may not name incident source "+lib.IncidentSourceTriage)
+		}
 	}
 	// The tier the run goes at: for a built-in schedule or an event, the
 	// unattended-mode tier the profile's card lists (the built-in unattended,

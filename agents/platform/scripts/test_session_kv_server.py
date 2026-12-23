@@ -17668,7 +17668,59 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
 
     def test_the_apply_sources_are_the_notifiers_today(self):
-        self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({"kanban-triage"}))
+        self.assertEqual(
+            session_kv_server.INCIDENT_APPLY_SOURCES,
+            frozenset({"kanban-triage"}),
+            "a2a-triage may be added to the apply list only together with the eval case "
+            "remediation-triage-a2a-triage-option-reply-opens-that-option and a producer",
+        )
+
+    def test_a_stored_gateway_triage_report_offering_options_is_not_applied(self):
+        # Stored (the write passes the store gate) but off the apply list,
+        # so an apply under it answers 409 and records nothing.
+        self._store(APPLY_OFFERS_REPORT, "a2a-triage")
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "a2a-triage"))
+        self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
+
+    def test_a_gateway_triage_failure_notice_is_refused(self):
+        # The store refuses to keep it, so an apply under the thread finds no
+        # row and records nothing.
+        body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "source": "a2a-triage",
+                "report": "Triage run did not finish: the run timed out after 600s.\n"}
+        self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 400)
+        self.assertIsNone(self._row())
+        self.assertNotEqual(self._apply().status_code, 200)
+        self.assertEqual(self._applies(), 0)
+
+    def test_a_gateway_triage_report_that_offers_nothing_is_not_stored(self):
+        for report in ("No action needed: the pod is not found.\n", "## What to do\nNothing; it recovered.\n"):
+            body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "report": report, "source": "a2a-triage"}
+            self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 400, report)
+        self.assertIsNone(self._row())
+
+    def test_a_gateway_triage_write_with_replace_is_refused(self):
+        self._store(APPLY_OFFERS_REPORT, "a2a-triage")
+        body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "source": "a2a-triage", "replace": True,
+                "report": "## What to do\n- **Option A (Other):** other.\n"}
+        self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 400)
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "a2a-triage"))
+
+    def test_the_gateways_second_triage_write_keeps_its_first(self):
+        # The hermes-bridge writes a2a-triage without replace: first one kept.
+        self._store(APPLY_OFFERS_REPORT, "a2a-triage")
+        self._store("## What to do\n- **Option A (Other):** other.\n", "a2a-triage")
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "a2a-triage"))
+
+    def test_the_gateways_triage_write_takes_over_no_row_with_no_source(self):
+        # Unlike the notifier's, an a2a-triage write is plain first-wins: a
+        # row from before the notifier named its rows stays as it was.
+        self._store("an earlier post with no source")
+        self._store(APPLY_OFFERS_REPORT, "a2a-triage")
+        self.assertEqual(self._row(), ("an earlier post with no source", ""))
+        self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
+
 
 
 class TestIncidentAppliesMigration(unittest.TestCase):
