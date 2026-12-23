@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
@@ -90,6 +91,20 @@ func migratedYielded(ctx context.Context, c client.Reader, sched *agentv1alpha1.
 	}
 	return slices.Contains(doc.Profiles[sched.Spec.ProfileRef.Name].Yield, sched.Annotations[MigratedJobIDAnnotation]), nil
 }
+
+// The bounds the gateway holds a task's parameters to (a2a/lib
+// TaskParametersMax, TaskParameterValueMaxLen, TaskParameterNameRE and the
+// value pattern), copied since the operator doesn't import a2a/lib; a test
+// reads them from that source.
+const (
+	migratedParamsMax        = 16
+	migratedParamValueMaxLen = 128
+)
+
+var (
+	migratedParamNameRE  = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+	migratedParamValueRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
+)
 
 // The parameter names a run's target is read from, as the gateway's
 // resolveProfile reads them (paramProject, paramLocation, paramCluster).
@@ -168,6 +183,17 @@ func migratedClusterProblem(profile *agentv1alpha1.AgentProfile, params map[stri
 // named. The import names none, so a profile requiring one keeps the job on
 // Hermes cron rather than standing it down for runs that are all refused.
 func migratedParamsProblem(profile *agentv1alpha1.AgentProfile, params map[string]string) string {
+	// The grammar the gateway holds every task's parameters to before it
+	// routes one (a2a/lib ValidateTaskParameters): an empty value, or one
+	// outside it, refuses the run.
+	if len(params) > migratedParamsMax {
+		return fmt.Sprintf("the schedule names %d parameters, and a run takes at most %d", len(params), migratedParamsMax)
+	}
+	for _, name := range slices.Sorted(maps.Keys(params)) {
+		if v := params[name]; !migratedParamNameRE.MatchString(name) || len(v) > migratedParamValueMaxLen || !migratedParamValueRE.MatchString(v) {
+			return fmt.Sprintf("the schedule's parameter %q isn't one the gateway takes (a lower-case name, and a value of one token: a letter or digit, then letters, digits, . _ : -, at most %d characters)", name, migratedParamValueMaxLen)
+		}
+	}
 	declared := map[string]bool{}
 	for _, p := range profile.Spec.Parameters {
 		declared[p.Name] = true
@@ -180,7 +206,14 @@ func migratedParamsProblem(profile *agentv1alpha1.AgentProfile, params map[strin
 			return fmt.Sprintf("AgentProfile %q doesn't declare the schedule's parameter %q", profile.Name, name)
 		}
 	}
+	// On a pinned profile the gateway fills project, location and cluster
+	// from the pin before it checks what's required (profileRouteRunning), so
+	// a run naming none of them still has them.
+	pinFills := profile.Spec.ClusterRef != nil && params[targetParamProject] == "" && params[targetParamLocation] == "" && params[targetParamCluster] == ""
 	for _, p := range profile.Spec.Parameters {
+		if pinFills && (p.Name == targetParamProject || p.Name == targetParamLocation || p.Name == targetParamCluster) {
+			continue
+		}
 		if _, ok := params[p.Name]; p.Required && !ok {
 			return fmt.Sprintf("AgentProfile %q requires parameter %q, which the schedule doesn't name", profile.Name, p.Name)
 		}
