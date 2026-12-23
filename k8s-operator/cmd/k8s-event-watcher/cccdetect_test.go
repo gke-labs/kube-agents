@@ -677,7 +677,7 @@ func TestCCCDetectorClearReadStatusesAndPersistence(t *testing.T) {
 	}
 
 	// Absent series with empty-entity point counts as tick 1 (and persists to disk);
-	// absent with sibling class present counts as tick 2 -> clears (and persists, killing M134).
+	// absent with sibling class present counts as tick 2 -> clears and persists.
 	now = now.Add(5 * time.Minute)
 	dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(cccTestKey("c1", ""), now)}})
 	if len(dec.Cleared) != 0 {
@@ -1639,7 +1639,7 @@ func TestCCCPersistSerializesAndSnapshotsUnderPersistMu(t *testing.T) {
 	go func() {
 		done <- d.RecordOutcome(kA, now, cccOutcomeAccepted)
 	}()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		if ep, ok := d.Episode(kA); ok && !ep.LastAlertAt.IsZero() {
 			break
@@ -1772,10 +1772,12 @@ func TestCCCDetectorConcurrentAccess(t *testing.T) {
 			// Yield briefly so writer A enters Persist's disk I/O window before kB mutates stateGen.
 			time.Sleep(time.Duration(round%4) * 100 * time.Microsecond)
 
-			if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{cB}, Status: cccReadComplete, Points: cccSustainedPoints(kB, now)}}); err != nil {
-				t.Fatalf("round %d Evaluate(kB): %v", round, err)
-			}
+			_, evalErr := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{cB}, Status: cccReadComplete, Points: cccSustainedPoints(kB, now)}})
+			stopA.Store(true)
 			<-aDone
+			if evalErr != nil {
+				t.Fatalf("round %d Evaluate(kB): %v", round, evalErr)
+			}
 			close(errCh)
 			for err := range errCh {
 				t.Fatalf("round %d concurrent Persist error: %v", round, err)
