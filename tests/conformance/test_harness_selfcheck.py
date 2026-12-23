@@ -633,8 +633,9 @@ def _test_cell_problem(cell: str) -> str:
     optional " (docstring)" after them. A cell that cites no test starts with
     a dash and may hold backticked bare names in its prose. Matching the whole
     cell, rather than looking for bad shapes inside it, means nothing in a
-    cell goes unchecked: an unclosed backtick, a qualified name, a call or an
-    unquoted name all fail it.
+    citing cell goes unchecked: an unclosed backtick, a qualified name, a call
+    or an unquoted name all fail it. A dash cell's prose is not a citation, so
+    an unquoted name there (a test that no longer exists, say) passes.
     """
     if cell.count("`") % 2:
         return "has an unclosed backtick"
@@ -661,6 +662,7 @@ class TheInvariantTableMergesCleanly(unittest.TestCase):
             "`test_A3_x` (docstring)",
             "— (keeps the bound above honest)",
             "— covered by `Scenario4` in bucket two",
+            "— (its test, test_C1_x, no longer exists)",
         ]
         bad = {
             "`test_A3_x": "unclosed backtick",
@@ -674,6 +676,9 @@ class TheInvariantTableMergesCleanly(unittest.TestCase):
             "`test_A3_x` (docstring) again": "text after the docstring note",
             "— see `C.test_A3_x`": "a qualified name in a dash cell",
             "— see `test_A3_x": "an unclosed backtick in a dash cell",
+            "— see ``": "an empty span in a dash cell",
+            "`1abc`": "a name that starts with a digit",
+            "- `test_A3_x`": "a hyphen where the dash belongs",
         }
         for cell in good:
             with self.subTest(cell=cell):
