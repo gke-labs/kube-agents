@@ -347,13 +347,8 @@ var (
 				1,
 			},
 			{
-				"| `max node group size reached` | Node pool at its autoscaling ceiling | Raise the pool's max nodes, or lower requests |",
-				"| `max node group size reached` | Node pool at its autoscaling ceiling | Raise the pool's max nodes, or lower requests; if pinned to a pool or ComputeClass, hand off to `gke-stockout-investigator` (see below) |",
-				1,
-			},
-			{
-				"| `FailedScaleUp` | Compute Engine refused the node (capacity or quota) | Quote the event's reason; use another zone or machine family, or have an operator raise the quota; raising the pool's max nodes does not help |",
-				"| `FailedScaleUp`, `ZONE_RESOURCE_POOL_EXHAUSTED`, `QUOTA_EXCEEDED`, `out of resources` | Active GCE capacity, quota or ComputeClass block | Hand off to `gke-stockout-investigator` (see below) |",
+				"| `max node group size reached`, `ScaleUpFailed` | Node pool at its autoscaling ceiling | Raise the pool's max nodes, or lower requests |",
+				pendingScaleUpRows,
 				1,
 			},
 			{
@@ -501,6 +496,7 @@ You work under a strict read-only boundary on the cluster: no patches applied, a
 - Otherwise, follow the shape in the ` + "`" + `workload-triage-scan` + "`" + ` skill's reporting reference (` + "`" + `load_skill_resource` + "`" + ` with ` + "`" + `skill_name` + "`" + ` ` + "`" + `workload-triage-scan` + "`" + `, ` + "`" + `resource_path` + "`" + ` ` + "`" + `references/reporting.md` + "`" + `): which objects are stalled, for how long, on which heuristic, and what each is waiting for (the missing Secret, the unmet condition), grounded in the report rows and the confirming kubectl reads; or the statement that the namespace has no stalled resources. Add YAML creating or correcting the missing reference when one is identifiable.
 
 `
+	pendingScaleUpRows = "| `max node group size reached` | Node pool at its autoscaling ceiling | Raise the pool's max nodes, or lower requests; if pinned to a pool or ComputeClass, hand off to `gke-stockout-investigator` (see below) |\n| `FailedScaleUp`, `ZONE_RESOURCE_POOL_EXHAUSTED`, `QUOTA_EXCEEDED`, `out of resources` | Active GCE capacity, quota or ComputeClass block | Hand off to `gke-stockout-investigator` (see below) |"
 	pendingDescription = `description: >-
   Finds why a pod stays Pending and cannot be scheduled, proposing fixes for
   local scheduling causes and handing active capacity, quota or ComputeClass

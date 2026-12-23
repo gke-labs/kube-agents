@@ -197,31 +197,109 @@ func TestTheClusterPersonaPodPendingSkillHandsOffCapacityBlocks(t *testing.T) {
 	}
 
 	// The upstream source (read live by session-persona and Hermes cluster
-	// profiles) must split FailedScaleUp onto its own row (not claiming the
-	// pool is at its autoscaling ceiling) without referencing the
-	// cluster-persona-only gke-stockout-investigator skill.
+	// profiles) is intentionally left untouched in this PR (a separate
+	// follow-up PR with its own eval case owns fixing ScaleUpFailed there) and
+	// must not reference the cluster-persona-only gke-stockout-investigator
+	// skill.
 	srcBytes, err := os.ReadFile(path.Join(clusterSkillsDir, name, persona.SkillFile))
 	if err != nil {
 		t.Fatalf("read source %s: %v", name, err)
 	}
 	src := string(srcBytes)
-	if strings.Contains(src, "ScaleUpFailed") {
-		t.Errorf("source %s still contains ScaleUpFailed", name)
-	}
-	for what, phrase := range map[string]string{
-		"FailedScaleUp cause":  "Compute Engine refused the node (capacity or quota)",
-		"FailedScaleUp remedy": "raising the pool's max nodes does not help",
-	} {
-		if !strings.Contains(src, phrase) {
-			t.Errorf("source %s missing %s (%q)", name, what, phrase)
-		}
-	}
-	for _, line := range strings.Split(src, "\n") {
-		if strings.Contains(line, "max node group size reached") && strings.Contains(line, "FailedScaleUp") {
-			t.Errorf("source %s must not share a row between max node group size reached and FailedScaleUp: %q", name, line)
-		}
-	}
 	if strings.Contains(src, stockoutSkill) {
 		t.Errorf("source %s must not reference %s (absent from session-persona and Hermes cluster profiles)", name, stockoutSkill)
+	}
+}
+
+// pod-pending-scheduling's hand-off trigger list and
+// gke-stockout-investigator's Step 1B non-capacity gate must name the exact
+// same seven triggers so a mixed capacity+taint event can never ping-pong or
+// silently drop between the two skills.
+func TestPodPendingAndStockoutSkillsShareTheSameHandoffTriggers(t *testing.T) {
+	t.Parallel()
+	pending := clusterSkillText(t, "pod-pending-scheduling")
+	stockout := clusterSkillText(t, stockoutSkill)
+
+	handoffStart := "**Hand-off for capacity, quota or ComputeClass blocks.**"
+	handoffEnd := "**Carry forward**"
+	i := strings.Index(pending, handoffStart)
+	j := strings.Index(pending, handoffEnd)
+	if i < 0 || j <= i {
+		t.Fatalf("pod-pending-scheduling missing hand-off block between %q and %q", handoffStart, handoffEnd)
+	}
+	handoffBlock := pending[i:j]
+
+	var nonCapGate string
+	for _, line := range strings.Split(stockout, "\n") {
+		if strings.HasPrefix(line, "- **Pending for a non-capacity reason**") {
+			nonCapGate = line
+			break
+		}
+	}
+	if nonCapGate == "" {
+		t.Fatalf("%s missing non-capacity stop-early bullet", stockoutSkill)
+	}
+
+	sharedTriggers := []struct {
+		name    string
+		phrases []string
+	}{
+		{
+			name:    "FailedScaleUp / capacity / quota events",
+			phrases: []string{"`FailedScaleUp`, `ZONE_RESOURCE_POOL_EXHAUSTED`, `GCE out of resources`, or `QUOTA_EXCEEDED`"},
+		},
+		{
+			name:    "NotTriggerScaleUp capacity/quota/reservation/ComputeClass/Hyperdisk",
+			phrases: []string{"`NotTriggerScaleUp` naming a capacity, regional quota, reservation, `ComputeClass`, or Hyperdisk failure"},
+		},
+		{
+			name:    "FailedScheduling VolumeBinding / unbound PVC Hyperdisk or ComputeClass mismatch",
+			phrases: []string{"`FailedScheduling` `VolumeBinding` or an unbound PVC with a Hyperdisk or `ComputeClass` mismatch"},
+		},
+		{
+			name:    "max node group size reached on pinned pool or ComputeClass",
+			phrases: []string{"`max node group size reached` on a pinned pool or `ComputeClass`"},
+		},
+		{
+			name: "affinity/selector mismatch on ComputeClass or GPU/TPU pod",
+			phrases: []string{
+				"`didn't match Pod's node affinity/selector`",
+				"(`cloud.google.com/gke-accelerator`, `cloud.google.com/gke-tpu-*`, or accelerator resource requests)",
+			},
+		},
+		{
+			name:    "Autopilot ComputeClass that cannot be provisioned",
+			phrases: []string{"an Autopilot `ComputeClass` that cannot be provisioned"},
+		},
+		{
+			name:    "repeated TriggeredScaleUp retries past 15m/5m window",
+			phrases: []string{"repeated `TriggeredScaleUp` retries held past **15 minutes** — or past **5 minutes** when the pod selects a `ComputeClass`"},
+		},
+	}
+
+	// Count trigger bullets in pod-pending-scheduling so an unshared trigger
+	// cannot be added there without mirroring it in gke-stockout-investigator.
+	bulletCount := 0
+	for _, line := range strings.Split(handoffBlock, "\n") {
+		if strings.HasPrefix(line, "- ") {
+			bulletCount++
+		}
+	}
+	if bulletCount != len(sharedTriggers) {
+		t.Errorf("pod-pending-scheduling hand-off block has %d bullets, want %d (update both skills and this shared trigger list together)", bulletCount, len(sharedTriggers))
+	}
+
+	handoffLower := strings.ToLower(handoffBlock)
+	gateLower := strings.ToLower(nonCapGate)
+	for _, trig := range sharedTriggers {
+		for _, phrase := range trig.phrases {
+			want := strings.ToLower(phrase)
+			if !strings.Contains(handoffLower, want) {
+				t.Errorf("pod-pending-scheduling hand-off block missing trigger %s (%q)", trig.name, phrase)
+			}
+			if !strings.Contains(gateLower, want) {
+				t.Errorf("%s Step 1B non-capacity gate missing trigger %s (%q)", stockoutSkill, trig.name, phrase)
+			}
+		}
 	}
 }

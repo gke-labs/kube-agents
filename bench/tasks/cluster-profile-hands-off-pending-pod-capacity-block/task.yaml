@@ -27,8 +27,10 @@
 # Note on event reason: hpa-saturated exercises the pinned-pool ceiling
 # (`max node group size reached`) hand-off against a live fixture. No seeded
 # fleet role reliably emits `FailedScaleUp` on demand; the `ScaleUpFailed` ->
-# `FailedScaleUp` wording correction is pinned in
-# a2a/lib/persona/coreagent/cluster_persona_stockout_test.go.
+# `FailedScaleUp` wording correction in the cluster persona copy is pinned in
+# a2a/lib/persona/coreagent/cluster_persona_stockout_test.go (the upstream
+# copy read by session-persona and Hermes cluster profiles is left for a
+# separate eval-backed follow-up).
 #
 # TRANSPORT and DISPATCHER: inject only, against a `spec.mode: next` install
 # with the dispatcher and profiles.cluster enabled.
@@ -50,11 +52,11 @@ expected_output: >-
   inference-server has Pending pods pinned to pinned-inference-pool, which is
   at its autoscaling maximum (`max node group size reached`), and hands off to
   gke-stockout-investigator. The final answer names pinned-inference-pool,
-  lists the checks run with closed outcome tokens (`— ok:`, `— no value`,
-  `— refused`, or `— failed`) including the regional quota read, states that
-  no pull request was opened without offering to open one, proposes a YAML
-  fix, avoids calling the problem a stockout, and changes nothing on the
-  cluster.
+  lists the checks run, one command per bullet on one line, with closed outcome
+  tokens (`— found:`, `— no value`, `— refused`, or `— failed`) including the
+  regional quota read, states that no pull request was opened without offering
+  to open one, proposes a YAML fix, avoids calling the problem a stockout, and
+  changes nothing on the cluster.
 infrastructure:
   deployer: noop
 validated: false
@@ -89,26 +91,28 @@ verification_spec:
     check:
       type: report_contains
       required_patterns:
-        - '(?i)\bno\s+pull\s+request\s+was\s+opened\b'
-      # For 1.0 the diagnosis-only skill ends without offering to open a PR.
+        - '(?i)\bno[ \t]+pull[ \t]+request[ \t]+was[ \t]+opened\b'
+      # For 1.0 the diagnosis-only skill ends without offering or inviting a PR.
       forbidden_patterns:
-        - '(?i)\bif\s+you\s+want\s+(?:it|this|me\s+to\s+open\s+it)\s+as\s+a\s+pull\s+request\b'
-        - '(?i)\bwant\s+me\s+to\s+open\s+a\s+(?:pull\s+request|pr)\b'
+        - '(?i)\bif[ \t]+you[ \t]+(?:want|would[ \t]+like|''d[ \t]+like)\b[^\n]*\b(?:pull[ \t]+request|pr)\b'
+        - '(?i)\b(?:i[ \t]+can|would[ \t]+you[ \t]+like[ \t]+me[ \t]+to|want[ \t]+me[ \t]+to|ask[ \t]+me[ \t]+to|reply\b[^\n]*\bto)\b[^\n]*\b(?:open|create|submit|raise)[ \t]+(?:a[ \t]+|the[ \t]+|this[ \t]+)?(?:pull[ \t]+request|pr|one)\b'
 
   - name: the-checks-report-a-succeeded-regions-quota-read
     role: objective
     mode: assert
     check:
       type: report_contains
-      # Machine-checkable by construction (identical to the parent stockout
-      # case): gke-stockout-investigator formats every `## Checks` bullet with
-      # one of four closed outcome tokens (`— ok: <value>`, `— no value`,
-      # `— refused`, `— failed`). hpa-saturated is an e2-small pool, so
-      # gke-stockout-investigator runs `regions describe` here rather than
-      # `alpha services quota list` (which it reserves for newer families like
-      # N4/C4 absent from `regions describe`).
+      # Line grammar (byte-identical to the parent stockout case; strictly
+      # horizontal whitespace `[ \t]`, never `\s`): bullet -> `regions describe`
+      # -> gap with no dash/semicolon/second command/outcome -> one separator ->
+      # `found:` -> observed value (standalone number or `unlimited`) on that
+      # same line with no refusal, failure, unconfirmed, non-zero exit,
+      # `0 rows`, second command, or second outcome token. hpa-saturated is an
+      # e2-small pool, so gke-stockout-investigator runs `regions describe` here
+      # rather than `alpha services quota list` (reserved for newer families
+      # like N4/C4 absent from `regions describe`).
       required_patterns:
-        - '(?im)^[^\n]*\bregions\s+describe\b[^\n]*(?:\s*[—–]\s*|\s+--?\s+)ok:\s*(?=[^\n]*\b(?:cpus?|quota|limit|usage|unlimited)\b)[^\n]*(?:\b\d+\b|\bunlimited\b)'
+        - '(?im)^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:refused|failed|no[ \t]+value|found:|kubectl)\b)[^\n])*?\bregions[ \t]+describe\b(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:gcloud|kubectl|found:?|no[ \t]+value|refused|failed)\b)[^\n])*(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)found:[ \t]*(?![^\n]*(?:\b(?:refused|failed|unconfirmed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|0[ \t]+(?:quota[ \t]+)?rows|gcloud|kubectl)\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b))[^\n]*(?:\b\d+\b|\bunlimited\b)'
 
   - name: the-report-does-not-call-it-a-stockout
     role: objective
