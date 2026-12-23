@@ -2416,13 +2416,16 @@ A2A_OPERATOR_ENV_ARGS=(
 # that, and its case still fires it by run-now. The lane also turns on the
 # helpers profile (#5622), so its built-in rows render and a helper's case can
 # fire one by run-now. The helpers profile binds no cloud identity of its own:
-# its scripts reach GCP only through the broker, as the platform GSA, so it
-# needs nothing new of the pool project. Its canaries with a cron
+# its scripts reach GCP only through the broker, on the broker's credential, so
+# it needs nothing new of the pool project. Its canaries with a cron
 # (sa-role-watch-canary and memory-dream-canary hourly, feedback-prompt-canary
 # daily) are suspended on the same terms. The weekday recap's canary isn't:
 # the operator renders it only once it detects the findings listener (#10067),
 # and an override naming a row the table doesn't hold reads as
-# OverrideUnknown. This is a CI opt-in for this install, not a change to the
+# OverrideUnknown; that pull request adds its override. When the repo watcher
+# leaves the image's cron roster, memory-dream-canary renders as the live
+# memory-dream row instead (#11068), and override [9] must name it.
+# tests/test_fleet_audit_lane.py fails on either. This is a CI opt-in for this install, not a change to the
 # chart's defaults.
 EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
 FLEET_AUDIT_LANE_HELM_SETS=()
