@@ -4711,6 +4711,84 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIn("'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'", pinned)
                     self.assertIn("'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'", pinned)
 
+    def test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator(self) -> None:
+        # The per-script bus pin (#10862's follow-up): a helpers spec.scripts
+        # entry sets bus true exactly when kube-agents.helpersScriptBus lists
+        # its name. A convenience, not a boundary (AgentProfileScript.Bus), so
+        # what this holds is that the three readers of the list agree: the
+        # chart's profile renders each entry's bus from it, the
+        # kube-agents-helpers-script-paths policy refuses any other, and the
+        # operator's pin gate checks every live entry against the document's
+        # scriptBus, withholding silently on an older chart's document with
+        # none. The chart's list starts empty, which can't tell a rendered bus
+        # from a hard-coded absence, so a chart copy that lists names renders
+        # it too.
+        policy_name = "kube-agents-helpers-script-paths"
+        clause = "object.spec.scripts.all(s, (has(s.bus) && s.bus) == (s.name in variables.busScripts))"
+        define = re.compile(r'(\{\{- define "kube-agents\.helpersScriptBus" -\}\}\n)(.*)(\n\{\{- end \}\})')
+        found = define.search(h.text("chart_helpers_tpl"))
+        self.assertIsNotNone(found, "no kube-agents.helpersScriptBus define")
+        chart_list = json.loads(found.group(2))
+
+        def check(docs: tuple[dict, ...], names: list[str]) -> None:
+            policy = [d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == policy_name]
+            self.assertEqual(1, len(policy))
+            variables = {v["name"]: v["expression"] for v in policy[0]["spec"]["variables"]}
+            self.assertEqual("[" + ", ".join(f"'{n}'" for n in names) + "]", variables.get("busScripts"))
+            expressions = [" ".join(v["expression"].split()) for v in policy[0]["spec"]["validations"]]
+            self.assertIn("!has(object.spec.scripts) || " + clause, expressions, "the policy no longer pins spec.scripts[].bus")
+            profile = [d for d in docs if d.get("kind") == "AgentProfile" and d["metadata"]["name"] == "helpers"]
+            self.assertEqual(1, len(profile))
+            bus = {s["name"]: s.get("bus", False) is True for s in profile[0]["spec"]["scripts"]}
+            self.assertEqual({n: n in names for n in bus}, bus, "the chart's helpers entries' bus isn't the list")
+            self.assertEqual(set(names), {n for n, on in bus.items() if on})
+            env = [
+                e for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("controller-manager")
+                for c in d["spec"]["template"]["spec"]["containers"] for e in c.get("env") or []
+                if e["name"] == "KUBE_AGENTS_PROFILE_PINS"
+            ]
+            self.assertEqual(1, len(env))
+            self.assertEqual(names, json.loads(env[0]["value"])["helpers"]["scriptBus"])
+
+        check(h.helm_rendered("profiles.helpers.enabled=true"), chart_list)
+        listed = ["feedback-prompt", "memory-dream", "sa-role-watch"]
+        for names in (["memory-dream"], listed):
+            # A fresh copy, at a fresh path, each time: helm_rendered caches by its arguments.
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
+                copy = Path(tmp) / "kube-agents"
+                shutil.copytree(h.REPO_ROOT / h.HELM_CHART_DIR, copy)
+                text, count = define.subn(lambda m: m.group(1) + json.dumps(names) + m.group(3), h.text("chart_helpers_tpl"))
+                self.assertEqual(1, count)
+                (copy / "templates" / "_helpers.tpl").write_text(text, encoding="utf-8")
+                check(h.helm_rendered("profiles.helpers.enabled=true", chart=copy), names)
+
+        def lines(name: str) -> list[str]:
+            body = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("operator_pin_gate"), name))
+            return ["".join(line.split()) for line in body.splitlines() if line.strip()]
+
+        pin_failures = lines("helpersPinFailures")
+        for line in (
+            "ifpins.ScriptBus==nil{",
+            "returnnil,errOlderPinDocument",
+            "failed=append(failed,helpersScriptBusFailures(profile.Spec.Scripts,*pins.ScriptBus)...)",
+        ):
+            self.assertIn(line, pin_failures, "helpersPinFailures no longer checks every entry's bus, or reads an absent scriptBus as a list")
+        self.assertEqual(
+            [
+                "funchelpersScriptBusFailures(scripts[]agentv1alpha1.AgentProfileScript,listed[]string)[]string{",
+                "varfailed[]string",
+                "for_,s:=rangescripts{",
+                "ifwant:=slices.Contains(listed,s.Name);s.Bus!=want{",
+                'failed=append(failed,fmt.Sprintf("scripts.%s.bus:itsbusis%t,not%t",s.Name,s.Bus,want))',
+                "}",
+                "}",
+                "returnfailed",
+                "}",
+            ],
+            lines("helpersScriptBusFailures"),
+        )
+        self.assertIn("iferrors.Is(err,errOlderPinDocument){", lines("pinVerdict"))
+
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two
         # upgrade-readiness watch reads, but only for a built-in run whose

@@ -2055,6 +2055,57 @@ MUTATIONS: list[Mutation] = [
         "reaches the broker's version reads",
     ),
     Mutation(
+        "A3-helpers-bus-policy-validation-dropped",
+        "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
+        ("    - expression: >-\n"
+         "        !has(object.spec.scripts) ||\n"
+         "        object.spec.scripts.all(s, (has(s.bus) && s.bus) == (s.name in variables.busScripts))\n",
+         "    - expression: >-\n"
+         "        true\n"),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "drop the policy's bus check, since bus is a convenience and the operator "
+        "re-checks it anyway -- until a hand-made helpers profile is admitted with "
+        "bus on a script the chart never meant to hand the pod's connection",
+    ),
+    Mutation(
+        "A3-helpers-bus-operator-check-dropped",
+        "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
+        ("\tfailed = append(failed, helpersScriptBusFailures(profile.Spec.Scripts, *pins.ScriptBus)...)\n", ""),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "leave the bus pin to the admission policy, which already refuses a "
+        "mismatch -- until a profile written before the policy, or where it "
+        "doesn't render, keeps its gated rows with bus on any script",
+    ),
+    Mutation(
+        "A3-helpers-bus-absent-read-as-empty",
+        "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
+        ("\t\treturn nil, errOlderPinDocument\n", "\t\tpins.ScriptBus = &[]string{}\n"),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "read an older chart's document with no scriptBus as an empty list, so "
+        "the canary keeps running through an upgrade -- until a newer operator "
+        "on an older chart passes a profile that chart's policy never held to "
+        "the bus pin",
+    ),
+    Mutation(
+        "A3-helpers-bus-profile-entry-hard-coded",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "memory-dream") }}\n',
+         "      bus: true\n"),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "write memory-dream's bus: true by hand where the script needs it -- "
+        "until the chart's own profile drifts from the list its policy and the "
+        "operator read, and the policy refuses the chart's own write",
+    ),
+    Mutation(
+        "A3-helpers-bus-profile-entry-not-rendered",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "memory-dream") }}\n', ""),
+        "test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator",
+        "drop the bus include from an entry, which renders nothing while the "
+        "list is empty -- until the list names the script and the chart's "
+        "profile leaves bus off where its own policy requires it",
+    ),
+    Mutation(
         "A3-upgrade-readiness-watch-any-refusal-is-api-disabled",
         "agents/platform/scripts/credential_proxy.py",
         ("    return bool(number) and named == {number}\n",

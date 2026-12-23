@@ -1212,6 +1212,18 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
         ("const builtinCanarySuffix = ", "const builtinDryRunParameter = "),
     ),
+    # The operator's pin gate (#10862): the helpers entry's checks against the
+    # live profile, the per-script bus pin's among them, and the older-chart
+    # document it withholds silently.
+    "operator_pin_gate": Source(
+        "k8s-operator/internal/controller/platformagent_builtin_pin_gate.go",
+        ("func helpersPinFailures(", "func helpersScriptBusFailures(", "errOlderPinDocument"),
+    ),
+    # The chart's one list of the helpers scripts that opt in to the bus.
+    "chart_helpers_tpl": Source(
+        "charts/kube-agents/templates/_helpers.tpl",
+        ('{{- define "kube-agents.helpersScriptBus" -}}',),
+    ),
     # The callout's reader of the static principal list and the fixed-name
     # addressee list the operator renders into its Deployment. The operator
     # half is operator_a2a_callout above (a2aCalloutReservedPrincipalsEnvVar,
@@ -1493,15 +1505,16 @@ def helm_documents(name: str) -> tuple[dict, ...]:
 
 
 @functools.lru_cache(maxsize=None)
-def helm_rendered(*sets: str) -> tuple[dict, ...]:
+def helm_rendered(*sets: str, chart: Path | None = None) -> tuple[dict, ...]:
     """Every object `helm template` renders for the chart, with `sets` as extra `--set` values.
 
     The rendered form, where the text reader above cannot see: a Role rendered
     once per namespace from a `range`, or rules that come through an `include`.
     Raises rather than returning () when helm is missing or refuses the values,
-    so a test asserting on the render never passes on nothing.
+    so a test asserting on the render never passes on nothing. `chart` renders
+    another copy of the chart instead, one a test changed.
     """
-    command = ["helm", "template", HELM_RELEASE_NAME, str(REPO_ROOT / HELM_CHART_DIR), "-n", HELM_RENDER_NAMESPACE]
+    command = ["helm", "template", HELM_RELEASE_NAME, str(chart or REPO_ROOT / HELM_CHART_DIR), "-n", HELM_RENDER_NAMESPACE]
     for value in (*HELM_REQUIRED_SETS, *sets):
         command += ["--set", value]
     proc = subprocess.run(command, capture_output=True, text=True, check=False)
