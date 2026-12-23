@@ -8,16 +8,21 @@ name: Docs Deploy
 # tab. After that, every push to main republishes.
 #
 # On the upstream `gke-labs/kube-agents` repo, Pages is enabled and the
-# site is live at https://gke-labs.github.io/kube-agents/.
+# site is live at https://kubeagents.dev/.
 #
-# Published installer scripts (`install.sh`, `uninstall.sh`, `upgrade.sh`) are
-# extracted from the numerically highest published pure-numeric GA GitHub
-# Release (`X.Y.Z`) rather than from `main` (where `BAKED_RELEASE_VERSION` is
-# empty) or raw Git tags (which `release-publish.yml` pushes before promoting
-# GHCR images and the Helm chart). `release-publish.yml` dispatches this
-# workflow on `main` right after `Publish GitHub Release` succeeds so newly cut
-# GA releases update Pages automatically whenever they become the highest
-# published GA version (matching `releases/latest`).
+# Published `uninstall.sh` and `upgrade.sh` are extracted verbatim from the
+# numerically highest published pure-numeric GA GitHub Release (`X.Y.Z`) rather
+# than from `main` (where `BAKED_RELEASE_VERSION` is empty) or raw Git tags
+# (which `release-publish.yml` pushes before promoting GHCR images and the Helm
+# chart). Published `install.sh` is the lightweight bootstrapper from
+# `docs/site/install-bootstrap.sh`, stamped with that GA release tag, the
+# SHA-256 of `refs/tags/<X.Y.Z>:install.sh`, and the source repository slug, so
+# running `install.sh` from the site root defaults to the latest
+# GA release while `KUBE_AGENTS_VERSION` fetches that exact revision's
+# `install.sh`. `release-publish.yml` dispatches this workflow on `main` right
+# after `Publish GitHub Release` succeeds so newly cut GA releases update Pages
+# automatically whenever they become the highest published GA version (matching
+# `releases/latest`).
 
 on:
   push:
@@ -27,6 +32,7 @@ on:
       - "docs/upgrade-pending/**"
       - "scripts/render_upgrade_pending.py"
       - "scripts/check_upgrade_table_releases.py"
+      - "scripts/stage_validated_capabilities.py"
       - ".github/workflows/docs-deploy.yml"
   workflow_dispatch:
 
@@ -76,6 +82,7 @@ jobs:
           upstream_repo="gke-labs/kube-agents"
           upstream_url="${UPSTREAM_REPO_URL:-https://github.com/gke-labs/kube-agents.git}"
           repo_name="${REPO_NAME:-${GITHUB_REPOSITORY:-${upstream_repo}}}"
+          source_repo="$repo_name"
           tag_remote="origin"
 
           # Query only completed, non-draft, non-prerelease GitHub Releases so a
@@ -91,12 +98,17 @@ jobs:
           # gke-labs/kube-agents itself.
           if [ -z "$ga_tag" ] && [ "$repo_name" != "$upstream_repo" ]; then
             echo "No published GA GitHub Release found on ${repo_name}; falling back to ${upstream_repo}."
+            source_repo="$upstream_repo"
             tag_remote="$upstream_url"
             upstream_tags="$(gh api --paginate "repos/${upstream_repo}/releases?per_page=100" --jq '.[] | select((.draft | not) and (.prerelease | not)) | .tag_name')"
             ga_tag="$(printf '%s\n' "$upstream_tags" | awk '/^[0-9]+\.[0-9]+\.[0-9]+$/ { print }' | LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
           fi
           if [ -z "$ga_tag" ]; then
             echo "::error::No published GA release matching ^[0-9]+\\.[0-9]+\\.[0-9]+$ found via GitHub Releases." >&2
+            exit 1
+          fi
+          if [[ ! "$source_repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "$source_repo" == ../* ]] || [[ "$source_repo" == */.. ]] || [[ "$source_repo" == ./* ]] || [[ "$source_repo" == */. ]]; then
+            echo "::error::Invalid source repository slug '${source_repo}'." >&2
             exit 1
           fi
 
@@ -114,14 +126,82 @@ jobs:
 
           git ${fetch_args[@]+"${fetch_args[@]}"} fetch --no-tags --depth=1 "$tag_remote" "+refs/tags/${ga_tag}:refs/tags/${ga_tag}"
           mkdir -p public
-          for script in install.sh uninstall.sh upgrade.sh; do
+          for script in uninstall.sh upgrade.sh; do
             git show "refs/tags/${ga_tag}:${script}" > "public/${script}"
             chmod +x "public/${script}"
           done
-          echo "Staged install.sh, uninstall.sh, and upgrade.sh from published GA release ${ga_tag} (${tag_remote})."
-          if [ -n "${GITHUB_OUTPUT:-}" ]; then
-            echo "ga_tag=${ga_tag}" >> "$GITHUB_OUTPUT"
+
+          # Verify the tagged install.sh itself before stamping its digest into
+          # the Pages bootstrapper (do not drop it into public/).
+          release_installer="$(mktemp)"
+          trap 'rm -f "$release_installer"' EXIT
+          git show "refs/tags/${ga_tag}:install.sh" > "$release_installer"
+          if [ ! -s "$release_installer" ]; then
+            echo "::error::Missing or empty refs/tags/${ga_tag}:install.sh." >&2
+            exit 1
           fi
+          expected_installer_line="BAKED_RELEASE_VERSION=\"${ga_tag}\""
+          stamped_installer="$(grep -E '^BAKED_RELEASE_VERSION=' "$release_installer" || true)"
+          if [ "$stamped_installer" != "$expected_installer_line" ]; then
+            echo "::error::refs/tags/${ga_tag}:install.sh carries '${stamped_installer}', expected '${expected_installer_line}'." >&2
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha_line="$(sha256sum < "$release_installer")"
+          else
+            sha_line="$(shasum -a 256 < "$release_installer")"
+          fi
+          installer_sha256="${sha_line%%[[:space:]]*}"
+          if [[ ! "$installer_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to compute SHA-256 for refs/tags/${ga_tag}:install.sh." >&2
+            exit 1
+          fi
+
+          bootstrap_src="install-bootstrap.sh"
+          if [ ! -s "$bootstrap_src" ]; then
+            echo "::error::Missing or empty ${bootstrap_src}." >&2
+            exit 1
+          fi
+          for placeholder in BAKED_RELEASE_VERSION BAKED_INSTALLER_SHA256 BAKED_RELEASE_REPO; do
+            if [ "$(grep -c -E "^${placeholder}=\"\"\$" "$bootstrap_src" || true)" -ne 1 ]; then
+              echo "::error::${bootstrap_src} must contain exactly one empty ${placeholder}=\"\" placeholder." >&2
+              exit 1
+            fi
+          done
+          sed \
+            -e "s|^BAKED_RELEASE_VERSION=\"\"\$|BAKED_RELEASE_VERSION=\"${ga_tag}\"|" \
+            -e "s|^BAKED_INSTALLER_SHA256=\"\"\$|BAKED_INSTALLER_SHA256=\"${installer_sha256}\"|" \
+            -e "s|^BAKED_RELEASE_REPO=\"\"\$|BAKED_RELEASE_REPO=\"${source_repo}\"|" \
+            "$bootstrap_src" > "public/install.sh"
+          chmod +x "public/install.sh"
+
+          echo "Staged bootstrap install.sh (${installer_sha256:0:12}) and release uninstall.sh/upgrade.sh from published GA release ${ga_tag} (${source_repo})."
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            {
+              echo "ga_tag=${ga_tag}"
+              echo "installer_sha256=${installer_sha256}"
+              echo "release_repo=${source_repo}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+
+      # The Validated Capabilities page shows the list the newest GA release
+      # carries, falling back to the newest release that has one. A release
+      # listing or list download that fails stops the deploy, as the scripts
+      # step above does, rather than publishing a page with a stale or no list.
+      - name: Stage the Validated Capabilities list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --quiet pyyaml
+          python scripts/stage_validated_capabilities.py --repo "${REPO_NAME}" \
+            --out docs/site/src/data/validated-capabilities.json
 
       - name: Build site
         run: npm run build
@@ -132,10 +212,20 @@ jobs:
         working-directory: docs/site
         env:
           EXPECTED_GA_TAG: ${{ steps.stage_scripts.outputs.ga_tag }}
+          EXPECTED_INSTALLER_SHA256: ${{ steps.stage_scripts.outputs.installer_sha256 }}
+          EXPECTED_RELEASE_REPO: ${{ steps.stage_scripts.outputs.release_repo }}
         run: |
           set -euo pipefail
           if [[ ! "${EXPECTED_GA_TAG:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Invalid or empty EXPECTED_GA_TAG='${EXPECTED_GA_TAG:-}'." >&2
+            exit 1
+          fi
+          if [[ ! "${EXPECTED_INSTALLER_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid or empty EXPECTED_INSTALLER_SHA256='${EXPECTED_INSTALLER_SHA256:-}'." >&2
+            exit 1
+          fi
+          if [[ ! "${EXPECTED_RELEASE_REPO:-}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "${EXPECTED_RELEASE_REPO}" == ../* ]] || [[ "${EXPECTED_RELEASE_REPO}" == */.. ]] || [[ "${EXPECTED_RELEASE_REPO}" == ./* ]] || [[ "${EXPECTED_RELEASE_REPO}" == */. ]]; then
+            echo "::error::Invalid or empty EXPECTED_RELEASE_REPO='${EXPECTED_RELEASE_REPO:-}'." >&2
             exit 1
           fi
           expected_line="BAKED_RELEASE_VERSION=\"${EXPECTED_GA_TAG}\""
@@ -150,7 +240,20 @@ jobs:
               exit 1
             fi
           done
-          echo "Verified dist/{install,uninstall,upgrade}.sh carry ${expected_line}."
+          expected_sha_line="BAKED_INSTALLER_SHA256=\"${EXPECTED_INSTALLER_SHA256}\""
+          stamped_sha="$(grep -E '^BAKED_INSTALLER_SHA256=' "dist/install.sh" || true)"
+          if [ "$stamped_sha" != "$expected_sha_line" ]; then
+            echo "::error::dist/install.sh carries '${stamped_sha}', expected '${expected_sha_line}'." >&2
+            exit 1
+          fi
+          expected_repo_line="BAKED_RELEASE_REPO=\"${EXPECTED_RELEASE_REPO}\""
+          stamped_repo="$(grep -E '^BAKED_RELEASE_REPO=' "dist/install.sh" || true)"
+          if [ "$stamped_repo" != "$expected_repo_line" ]; then
+            echo "::error::dist/install.sh carries '${stamped_repo}', expected '${expected_repo_line}'." >&2
+            exit 1
+          fi
+          bash -n "dist/install.sh"
+          echo "Verified dist/{install,uninstall,upgrade}.sh carry ${expected_line} and dist/install.sh carries digest ${EXPECTED_INSTALLER_SHA256:0:12} for ${EXPECTED_RELEASE_REPO}."
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

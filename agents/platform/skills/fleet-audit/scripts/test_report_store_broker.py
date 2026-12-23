@@ -75,6 +75,12 @@ class FakeBroker:
         # False: a broker from before the state and report records (#5619),
         # which answers their routes 404 `not_found`.
         self.run_records = True
+        # False: a listener from before #10820, which serves a stream's seed
+        # whatever runs of the stream completed.
+        self.seed_superseded = True
+        # (audit, key) of the streams one of whose scheduled runs completed:
+        # as the listener's mark, kept once set (#10820).
+        self.marked: set[tuple[str, str]] = set()
         # (audit, key) -> the writer stamp GET latest answers in REPORT_WRITER_HEADER.
         self.latest_writers: dict[tuple[str, str], str] = {}
         # (audit, key, stamp) -> the writer stamp GET runs/<stamp> answers.
@@ -130,6 +136,21 @@ class FakeBroker:
         if method == "GET" and len(parts) == 4 and parts[2] == "runs":
             return self.run_writers.get((parts[0], parts[1], parts[3]))
         return None
+
+    def completed(self, audit: str, key: str) -> bool:
+        """Whether a run of the stream both published (a builtin-stamped entry) and saved a record; marks it if so."""
+        if (audit, key) in self.marked:
+            return True
+        records = self.streams.get(("_records", audit), {}).get(key, {})
+        stamp = f"{report_status.REPORT_WRITER_BUILTIN}:{audit}:"
+        writers = [w for (a, k, _), w in self.run_writers.items() if (a, k) == (audit, key)]
+        writers.append(self.latest_writers.get((audit, key)))
+        for writer in writers:
+            task = writer[len(stamp):] if writer and writer.startswith(stamp) else None
+            if task and any(f"{prefix}{task}" in records for prefix in report_status.RUN_RECORD_PREFIXES):
+                self.marked.add((audit, key))
+                return True
+        return False
 
     def stream(self, audit: str, key: str) -> dict:
         return self.streams.setdefault((audit, key), {"latest": None, "runs": {}})
@@ -189,6 +210,10 @@ class FakeBroker:
                 return 404, {"status": "not_found"}
             records = self.streams.setdefault(("_records", audit), {}).setdefault(key, {})
             if method == "GET":
+                prefix = next(p for p in report_status.RUN_RECORD_PREFIXES if rest[1].startswith(p))
+                if self.seed_superseded and rest[1] == prefix + report_status.SEED_RUN and self.completed(audit, key):
+                    # As the listener (#10820): one of the stream's scheduled runs completed.
+                    return 409, {"error": report_status.SEED_SUPERSEDED}
                 data = records.get(rest[1])
                 return (200, data) if data is not None else (404, {"error": "not found"})
             if method == "PUT":
@@ -196,6 +221,7 @@ class FakeBroker:
                 if rest[1] in records:
                     return (204, None) if records[rest[1]] == body else (409, {"error": "written already"})
                 records[rest[1]] = body
+                self.completed(audit, key)
                 return 204, None
         if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.RUN_START_PREFIX):
             if not self.run_starts:
@@ -602,6 +628,8 @@ class TestRunRecords(BrokerTestCase):
         if latest:
             stream["latest"] = stream["runs"][stamp]
             self.broker.latest_writers[(self.STREAM, KEY)] = writer
+        # As the listener checks on the ring write.
+        self.broker.completed(self.STREAM, KEY)
 
     def current(self):
         return report_status.current_run_record(self.store(), report_status.STATE_RECORD_PREFIX, self.STREAM, REPO)
@@ -643,6 +671,90 @@ class TestRunRecords(BrokerTestCase):
         # A run of this stream that saved nothing: the seed still stands in.
         self.publish(2, "task-9")
         self.assertEqual(("seed", self.record("seed")), self.current())
+
+    def flush(self) -> None:
+        """The shell rewrites the ring and drops latest: no entry is stamped by a run of this stream."""
+        stream = self.broker.stream(self.STREAM, KEY)
+        for stamp in list(stream["runs"]):
+            self.broker.run_writers[(self.STREAM, KEY, stamp)] = "shell"
+        stream["latest"] = None
+        self.broker.latest_writers.pop((self.STREAM, KEY), None)
+
+    def seed_reads(self) -> int:
+        return sum(1 for call in self.broker.calls("GET") if call[1].endswith(f"-{report_status.SEED_RUN}"))
+
+    def test_once_a_run_saved_a_record_a_rewritten_ring_raises_and_never_reads_the_seed(self):
+        for seeded in (True, False):
+            with self.subTest(seeded=seeded):
+                self.broker.streams.clear()
+                self.broker.marked.clear()
+                if seeded:
+                    self.save(report_status.SEED_RUN)
+                self.save("task-1")
+                self.publish(1, "task-1")
+                self.flush()
+                with self.assertRaises(report_status.SeedSuperseded) as raised:
+                    self.current()
+                # The run's report or alert carries this text: the stream, and why.
+                self.assertIn(self.STREAM, str(raised.exception))
+                self.assertIn("no scheduled run's state-record is reachable", str(raised.exception))
+                self.assertIsInstance(raised.exception, report_status.ReportStoreError)
+
+    def test_a_publish_then_failed_save_reads_the_seed_until_a_run_saves_then_reads_its_record(self):
+        # (a) Clears itself: the seed stands in for the run that saved nothing,
+        # the next run saves, and from then its record is current.
+        self.save(report_status.SEED_RUN)
+        self.publish(1, "task-1")  # its save failed
+        self.assertEqual(("seed", self.record("seed")), self.current())
+        self.save("task-2")
+        self.publish(2, "task-2")
+        self.broker.requests.clear()
+        self.assertEqual(("task-2", self.record("task-2")), self.current())
+        self.assertEqual(0, self.seed_reads())
+
+    def test_a_listener_from_before_the_refusal_still_serves_the_seed(self):
+        # A rollback of the listener: the reader is as before, the seed is read.
+        self.broker.seed_superseded = False
+        self.save(report_status.SEED_RUN)
+        self.save("task-1")
+        self.publish(1, "task-1")
+        self.flush()
+        self.assertEqual(("seed", self.record("seed")), self.current())
+
+    def test_a_save_then_failed_publish_reads_the_seed_and_the_next_completed_run_retires_it(self):
+        # A writer that saves before it publishes, and died between the two.
+        self.save(report_status.SEED_RUN)
+        self.save("task-1")
+        self.assertEqual(("seed", self.record("seed")), self.current())
+        self.save("task-2")
+        self.publish(2, "task-2")
+        self.flush()
+        with self.assertRaises(report_status.SeedSuperseded):
+            self.current()
+
+    def test_any_other_refusal_of_the_seed_still_raises_a_store_error(self):
+        # So a reader from before SeedSuperseded fails the run on the new 409 too.
+        self.save("task-1")
+        self.publish(1, "task-1")
+        self.flush()
+        answer = self.broker.answer
+
+        def refusing(method, path, body):
+            if method == "GET" and path.endswith(f"/runs/state-{report_status.SEED_RUN}"):
+                return 409, {"error": "another refusal"}
+            return answer(method, path, body)
+
+        self.broker.answer = refusing
+        with self.assertRaises(report_status.ReportStoreError) as raised:
+            self.current()
+        self.assertNotIsInstance(raised.exception, report_status.SeedSuperseded)
+
+    def test_a_carry_that_cannot_be_reached_is_no_first_run(self):
+        self.save("task-1")
+        self.publish(1, "task-1")
+        self.flush()
+        with self.assertRaises(report_status.SeedSuperseded):
+            report_status.read_carry_record(self.store(), self.STREAM, REPO)
 
     def test_runs_that_published_with_no_record_and_no_seed_fail_closed(self):
         self.publish(1, "task-1")
@@ -697,6 +809,7 @@ class TestRunRecords(BrokerTestCase):
         self.assertEqual(constants[(listener, "STATE_PREFIX")], report_status.STATE_RECORD_PREFIX)
         self.assertEqual(constants[(listener, "REPORT_RECORD_PREFIX")], report_status.REPORT_RECORD_PREFIX)
         self.assertEqual(constants[(broker, "REPORT_SEED_RUN")], report_status.SEED_RUN)
+        self.assertEqual(constants[(listener, "SEED_SUPERSEDED")], report_status.SEED_SUPERSEDED)
         self.assertEqual(constants[(broker, "REPORT_WRITER_HEADER")], report_status.REPORT_WRITER_HEADER)
         self.assertEqual(constants[(broker, "REPORT_WRITER_BUILTIN")], report_status.REPORT_WRITER_BUILTIN)
         listener_text = (scripts / listener).read_text(encoding="utf-8")

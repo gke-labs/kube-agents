@@ -71,8 +71,6 @@ updates:
     ignore:
       - dependency-name: "github.com/nats-io/jwt/v2"
         versions: [">= 2.9.0"]
-      - dependency-name: "google.golang.org/adk/v2"
-        versions: [">= 2.9.0"]
       # deploy/github-token-minter/go.mod: the source it builds is upstream's
       # at one tag, which moves by hand with the ARG lines of the Dockerfile.
       - dependency-name: "github.com/abcxyz/github-token-minter"
@@ -85,8 +83,10 @@ updates:
   # admin_console/requirements.txt -- naming /admin_console as well is what
   # opened #763 and #764 for the same httpx bump. /bench is left out on
   # purpose: bench/pyproject.toml pins devops-bench to a git SHA that its own
-  # comment says to bump deliberately. The replay proxy directory holds the
-  # exact pins its image installs (examples/inference-replay/replay-proxy/Dockerfile).
+  # comment says to bump deliberately. bench/uv.lock is refreshed by hand, in a
+  # change of its own (bench/README.md, "Dependencies"). The replay proxy
+  # directory holds the exact pins its image installs
+  # (examples/inference-replay/replay-proxy/Dockerfile).
   # /deploy/docker also holds python-security-overrides.txt, so this entry
   # proposes its lines too, after the cooldown below. That cooldown is the only
   # age gate on those lines: the image build takes them out of uv's own

@@ -146,12 +146,15 @@ func TestAnIncidentIsStoredWhereItsThreadsReplyLooksForIt(t *testing.T) {
 }
 
 // TestAnIncidentKeepsTheSourceItNames: a request naming one of the
-// gateway's sources is stored under it; one naming none under the scheduled
-// reports'; one naming any other is refused and stores nothing.
+// gateway's sources, a thread delivery's or the alert runs' own, is stored
+// under it; one naming none under the scheduled reports'; one naming any
+// other is refused and stores nothing.
 func TestAnIncidentKeepsTheSourceItNames(t *testing.T) {
 	t.Parallel()
 	keep := lib.IncidentKeep{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100", Report: "Triage report."}
-	for _, tc := range []struct{ source, want string }{{"a2a-triage", "a2a-triage"}, {"", incidentStoreSource}} {
+	for _, tc := range []struct{ source, want string }{
+		{"a2a-watch", "a2a-watch"}, {lib.IncidentSourceAlert, lib.IncidentSourceAlert}, {"", incidentStoreSource},
+	} {
 		kv := &incidentKV{}
 		b := incidentBridge(t, kv)
 		k := keep
@@ -396,5 +399,85 @@ func TestAnotherWritersReportInAThreadIsLeftAndSaidSo(t *testing.T) {
 	defer kv.mu.Unlock()
 	if got := kv.rows["C0HOME|1763100000.000100"]; got != "a triage card's report" {
 		t.Fatalf("stored %q", got)
+	}
+}
+
+// The bridge stores rows only under the gateway's sources (a2a-schedule, or a
+// kept source: a2a-alert or a thread delivery's a2a-*), and an apply acts on
+// none of them: lib.IncidentApplySources holds only the kanban notifier's
+// today. a2a-triage is one the bridge stores (TestATriageReportIsKeptFirstWins)
+// but stays off the apply list until #10588's later PR adds it with its eval
+// case and a producer; this test is to be changed with that, not around it.
+func TestBridgeStoredSourcesStayOffTheApplyListUntil10588AddsA2ATriage(t *testing.T) {
+	if !lib.ValidKeptIncidentSource(lib.IncidentSourceTriage) {
+		t.Errorf("%s is not a source the gateway may ask the bridge to store under", lib.IncidentSourceTriage)
+	}
+	for _, source := range lib.IncidentApplySources() {
+		if source == incidentStoreSource {
+			t.Errorf("the bridge's default source %q is on the apply list", source)
+		}
+		if lib.ValidKeptIncidentSource(source) {
+			t.Errorf("apply source %q is one the gateway may ask the bridge to store under", source)
+		}
+	}
+	for _, source := range lib.IncidentApplySources() {
+		kv := &incidentKV{}
+		b := incidentBridge(t, kv)
+		keep := lib.IncidentKeep{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100", Report: "r", Source: source}
+		if err := b.keepIncident(keepRequest(t, keep)); err == nil {
+			t.Errorf("a keep under apply source %q was stored", source)
+		}
+		if got := kv.writes(); len(got) != 0 {
+			t.Errorf("source %q: writes = %v, want none", source, got)
+		}
+	}
+}
+
+// triageOffers is a triage report that offers options (lib.ActionableReport).
+const triageOffers = "## What's wrong\nOOMKilled.\n\n## What to do\n- **Option A (Raise the limit):** edit it.\n"
+
+// TestATriageReportIsKeptFirstWins: a report under a2a-triage is written
+// without replace, so session-kv keeps the thread's first; every other
+// gateway source still replaces its own row.
+func TestATriageReportIsKeptFirstWins(t *testing.T) {
+	t.Parallel()
+	kv := &incidentKV{}
+	b := incidentBridge(t, kv)
+	keep := lib.IncidentKeep{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100", Report: triageOffers, Source: lib.IncidentSourceTriage}
+	if err := b.keepIncident(keepRequest(t, keep)); err != nil {
+		t.Fatal(err)
+	}
+	later := keep
+	later.Report = "## What to do\n- **Option B (Other):** other.\n"
+	_ = b.keepIncident(keepRequest(t, later))
+	got := kv.writes()
+	if len(got) != 2 || got[0]["replace"] != false || got[1]["replace"] != false || got[0]["source"] != lib.IncidentSourceTriage {
+		t.Fatalf("writes = %v, want two under %s without replace", got, lib.IncidentSourceTriage)
+	}
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if row := kv.rows["C0HOME|1763100000.000100"]; row != triageOffers {
+		t.Fatalf("row = %q, want the first report", row)
+	}
+}
+
+// TestATriageReportThatOffersNothingIsNotKept: the bridge checks a2a-triage
+// as the gateway does, so a failure notice or a report with no options is
+// refused and stores nothing, whatever the gateway that asked.
+func TestATriageReportThatOffersNothingIsNotKept(t *testing.T) {
+	t.Parallel()
+	for _, report := range []string{
+		"Triage run did not finish: the run timed out after 600s.",
+		"## What's wrong\nNothing broke.\n\n## What to do\n- Wait for the rollout.\n",
+	} {
+		kv := &incidentKV{}
+		b := incidentBridge(t, kv)
+		keep := lib.IncidentKeep{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100", Report: report, Source: lib.IncidentSourceTriage}
+		if err := b.keepIncident(keepRequest(t, keep)); err == nil {
+			t.Errorf("%q was kept", report)
+		}
+		if got := kv.writes(); len(got) != 0 {
+			t.Errorf("%q: writes = %v, want none", report, got)
+		}
 	}
 }

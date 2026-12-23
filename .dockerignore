@@ -28,6 +28,8 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+.coverage-data/
+coverage*.xml
 
 # The test modules of the trees the images copy whole. An image imports none,
 # and a scanner of an image reports the sample credentials in them. A pattern
@@ -51,11 +53,16 @@ agents/**/conftest.py
 agents/**/tests
 agents/**/__tests__
 agents/**/testdata
+# Copies of two scripts from the release before the Hermes cron off-switch's
+# mark, which only test_hermes_cron_yield_mark.py (itself not shipped) loads
+# (under testdata/ too, so the line above already leaves them out).
+agents/**/*.py.fixture
 
 node_modules/
 **/node_modules/
 .venv/
 venv/
+k8s-operator/bin/
 # `terraform init` writes provider plugins to `.terraform/`, about 436M on a tree
 # that has run the installer, and an apply writes state files that can hold
 # secrets. Docker does not read `.gitignore`, and its patterns need `**/` to
@@ -75,10 +82,32 @@ venv/
 **/override.tf
 **/override.tf.json
 
-# Local configuration files (except tracked default .env)
+# Repository trees no root-context Dockerfile copies. bench/ and scripts/
+# each contribute one file, so ignore their children and un-ignore parent
+# directories along the path to each kept file (matching .gcloudignore, and
+# working with both BuildKit and the classic Docker daemon).
+# mocks/ stays included because mocks/fleet/Dockerfile and mocks/llm/Dockerfile
+# build from the repository root with no sibling .dockerignore;
+# examples/inference-replay/replay-proxy builds with its own directory as
+# context.
+docs/
+tests/
+charts/
+third_party/
+admin_console/
+terraform/
+.agents/
+examples/
+bench/*
+!bench/kube_agents_bench/
+bench/kube_agents_bench/*
+!bench/kube_agents_bench/shell_words.py
+scripts/*
+!scripts/generate_sop_geography.py
+
+# Local configuration files
 .env
 .env.*
-!agents/shared/defaults/.env
 **/vars.sh
 # The hand-authored install configuration. It holds credentials, and the
 # patterns above do not reach it: they anchor on a leading dot.

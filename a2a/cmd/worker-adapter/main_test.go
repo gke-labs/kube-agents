@@ -654,3 +654,35 @@ func TestSessionActiveSkillFileFollowsTurnCredential(t *testing.T) {
 		t.Fatalf("profileModeConfig left ActiveSkillFile = %q, want empty", cfg.ActiveSkillFile)
 	}
 }
+
+func TestRemoteToolsEnabledOnlyOnCoreAgentSessionPods(t *testing.T) {
+	keepActiveHarness(t)
+	quiet := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{"core-agent session", map[string]string{lib.EnvHarness: string(persona.CoreAgent)}, true},
+		{"profile executor", map[string]string{lib.EnvHarness: string(persona.CoreAgent), lib.EnvProfileExecutor: "true"}, false},
+		{"profile worker", map[string]string{lib.EnvHarness: string(persona.CoreAgent), lib.EnvProfileWorker: "true"}, false},
+		{"agy session", map[string]string{lib.EnvHarness: string(persona.Antigravity), lib.EnvHarnessUnisolated: lib.HarnessUnisolatedAllow, "A2A_HARNESS_PATH": "/bin/agy"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TASK_ID", "task-rt")
+			t.Setenv("PROFILE", "chat")
+			t.Setenv("NATS_URL", "nats://127.0.0.1:1")
+			for _, k := range []string{lib.EnvHarness, lib.EnvProfileWorker, lib.EnvProfileExecutor, lib.EnvHarnessUnisolated, "A2A_HARNESS_PATH"} {
+				t.Setenv(k, tc.env[k])
+			}
+			cfg, ok := configFromEnv(quiet)
+			if !ok || cfg.RemoteToolsEnabled != tc.want {
+				t.Fatalf("ok=%v RemoteToolsEnabled=%v, want %v", ok, cfg.RemoteToolsEnabled, tc.want)
+			}
+		})
+	}
+	pm := profileModeConfig(workeradapter.Config{RemoteToolsEnabled: true, RemoteToolsSocket: "/tmp/x.sock"})
+	if pm.RemoteToolsEnabled || pm.RemoteToolsSocket != "" {
+		t.Fatalf("profileModeConfig kept remote tools: enabled=%v sock=%q", pm.RemoteToolsEnabled, pm.RemoteToolsSocket)
+	}
+}

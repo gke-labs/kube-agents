@@ -17,7 +17,9 @@ package workeradapter
 // (DefaultVerbatimResultsFile): root-owned under lib.ScriptRoot, held to the
 // script mode's file check, so neither the task's prompt nor the agent can
 // add a command to it. Each entry names a script, the flag that makes it print
-// a record, and the record line's prefix. A command qualifies only when it is
+// a record, the record line's prefix and, optionally, an args pattern its
+// arguments must match whole; no two entries share a prefix. A command
+// qualifies only when it is
 // `python3 <script> <args...>`, the flag among the args, every arg a plain
 // token with no quote, expansion, redirect or separator, and nothing after it
 // but, optionally, one quoted-delimiter heredoc that feeds its stdin. Any
@@ -86,10 +88,14 @@ const (
 	// verbatimBashTool is core-agent's shell tool, the one a collector runs
 	// through.
 	verbatimBashTool = "bash"
-	// verbatimTruncatedMark opens the line core-agent appends to a tool
-	// output it cut (core-agent pkg/tools.Truncate). A cut stdout's record
-	// is not the collector's whole line.
-	verbatimTruncatedMark = "\n... [truncated by core-agent:"
+	// verbatimTruncatedMark is in the marker core-agent writes into a tool
+	// output it cut: appended after a kept head (pkg/tools.Truncate), or,
+	// for bash since core-agent v3.3.1, as the first line before a kept
+	// tail (pkg/tools.truncateTail). It is a line of its own in both forms,
+	// so it is matched only at the start of stdout or after a newline: a
+	// record that quotes the text inside its JSON is not a cut output. A cut
+	// stdout's record is not the collector's whole line.
+	verbatimTruncatedMark = "... [truncated by core-agent:"
 
 	// verbatimNote follows the record the worker returns.
 	verbatimNote = "The line above is the collector's record as its command printed it, returned by the worker. The model's own reply follows."
@@ -429,12 +435,12 @@ func (c *verbatimCapture) ended(ev Event) {
 	if json.Unmarshal(ev.ToolResult, &out) != nil || out.ExitCode == nil || out.TimedOut {
 		return
 	}
-	if strings.Contains(out.Stdout, verbatimTruncatedMark) {
+	if strings.HasPrefix(out.Stdout, verbatimTruncatedMark) || strings.Contains(out.Stdout, "\n"+verbatimTruncatedMark) {
 		return
 	}
-	// A record line counts only when a newline ends it: core-agent cuts a
-	// stdout at its byte cap without a marker, which leaves the last line
-	// open.
+	// A record line counts only when a newline ends it, so an output that
+	// ends mid-line (a stream the process left open) gives no record. A
+	// cut output carries core-agent's marker, refused above.
 	var found, digests []string
 	digestPrefix := strings.TrimSuffix(cmd.Prefix, " ") + verbatimFileDigestSuffix
 	lines := strings.Split(out.Stdout, "\n")

@@ -14,11 +14,6 @@ upgrades-retrospective-log-volume-gate
 # first-run-report-on-demand (#4056): one kubectl exec plant, 200s default, into
 # the shortest chain at the time.
 first-run-report-on-demand
-# Added when the case joined the nightly with the image-pull-failing check: the
-# shortest chain then.
-obtainability-image-pull-failing
-# Added when the case joined the nightly (#6110): the shortest chain then.
-fleet-audit-scheduled-run-report-is-read
 # Added 2026-12-02 with #7905's fix. main-c is shorter on main that day, but
 # open pull requests add two stack cases there; here the four chains stay
 # within one case of each other with or without them.
@@ -31,3 +26,7 @@ gitops-drift-client-side-apply-triage
 # security-wildcard-rbac-baseline. main-e, which held the fewest stack cases
 # (12) at d3c919042, after #8776 added a case to main-c.
 security-unbound-sa-broad-group-set-aside
+# console-card-synthesis (#10581): two ConfigMaps planted on the host
+# cluster, one console turn. main-e, the shortest of the four stack chains
+# when it was added.
+console-card-synthesis

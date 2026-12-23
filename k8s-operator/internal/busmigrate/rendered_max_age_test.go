@@ -13,6 +13,7 @@ import (
 // longer than the render's, and keeps none when the snapshot has none (an age
 // not yet set); any other policy, and a shorter snapshot, take the render's.
 func TestWidenedMaxAge(t *testing.T) {
+	t.Parallel()
 	const week = 7 * 24 * time.Hour
 	for _, c := range []struct {
 		name               string
@@ -39,6 +40,7 @@ func TestWidenedMaxAge(t *testing.T) {
 // holding entries older than the render, is restored whole rather than
 // refused, and a bucket whose age was raised above the render keeps it.
 func TestARestoreKeepsAWiderMaxAgeWhenThePolicySaysSo(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name     string
 		snapshot time.Duration
@@ -47,6 +49,7 @@ func TestARestoreKeepsAWiderMaxAgeWhenThePolicySaysSo(t *testing.T) {
 		{"an age above the render's", 10 * time.Minute},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			meta, data := snapshotTasks(t)
 			if meta.State.Msgs == 0 || meta.State.FirstTime.IsZero() {
 				t.Fatal("the seed has no oldest message")
@@ -82,6 +85,7 @@ func TestARestoreKeepsAWiderMaxAgeWhenThePolicySaysSo(t *testing.T) {
 // deleting and restoring it again because the stream's age is not the
 // render's.
 func TestARestoreRunAgainKeepsAStreamItRestoredWithAWiderMaxAge(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	meta, data := snapshotTasks(t)
 	meta.Config.MaxAge = 10 * time.Minute
 	policy := policyOf(meta.Config)
@@ -117,19 +121,25 @@ func TestARestoreRunAgainKeepsAStreamItRestoredWithAWiderMaxAge(t *testing.T) {
 	if info.Config.MaxAge != meta.Config.MaxAge {
 		t.Fatalf("first run restored max_age %s, want the snapshot's %s", info.Config.MaxAge, meta.Config.MaxAge)
 	}
-	sent := 0
-	sub, err := nc.Subscribe("$JS.API.STREAM.RESTORE.>", func(*nats.Msg) { sent++ })
+	sub, err := nc.SubscribeSync("$JS.API.STREAM.RESTORE.>")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sub.Unsubscribe()
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := restoreAll(ctx, nc, []string{"TASKS"}, dir, run, 3); err != nil {
 		t.Fatalf("second run: %v", err)
 	}
 	if err := nc.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if sent != 0 {
-		t.Errorf("the second run sent %d RESTORE requests for a stream already restored with the snapshot's wider max_age", sent)
+	got, _, err := sub.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 0 {
+		t.Errorf("the second run sent %d RESTORE requests for a stream already restored with the snapshot's wider max_age", got)
 	}
 }

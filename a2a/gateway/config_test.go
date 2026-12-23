@@ -46,6 +46,7 @@ func setBaseEnv(t *testing.T) {
 	t.Setenv("A2A_DELEGATION_DEPTH_MAX", "")
 	t.Setenv("A2A_DELEGATION_WIDTH_MAX", "")
 	t.Setenv("A2A_DELEGATION_ROUNDS_MAX", "")
+	t.Setenv("A2A_SCRIPT_DELEGATION_ROUNDS_MAX", "")
 	t.Setenv("A2A_BUSY_NOTICE_AT", "")
 	t.Setenv("A2A_IDLE_TTL", "")
 	t.Setenv("A2A_DM_IDLE_TTL", "")
@@ -1238,6 +1239,55 @@ func TestDelegationRoundsMaxFromEnvAndTheClamp(t *testing.T) {
 	}
 }
 
+// The writers' bounds stay 16 while the readers' ceilings sit above them, so
+// a release that raises a writer's bound finds the readers of the release
+// before already taking the wider shape. An over-rounds refusal carries
+// roundsMax + 1, so the round reader must stay strictly above the writer.
+func TestTheWritersBoundsSitUnderTheReadersCeilings(t *testing.T) {
+	if lib.DelegateBatchMax != 16 || lib.DelegateRoundsCeiling != 16 {
+		t.Fatalf("the writers' bounds are %d and %d, want 16 and 16", lib.DelegateBatchMax, lib.DelegateRoundsCeiling)
+	}
+	if lib.DelegateBatchReadMax <= lib.DelegateBatchMax || lib.DelegateRoundsReadCeiling <= lib.DelegateRoundsCeiling {
+		t.Fatalf("the readers' ceilings %d and %d are not past the writers' 16", lib.DelegateBatchReadMax, lib.DelegateRoundsReadCeiling)
+	}
+}
+
+// A Config built directly, bypassing FromEnv, with a width past the writers'
+// ceiling is clamped to it by New, with a warning, so no delegateTargets part
+// offers a batch the readers of the release before may refuse.
+func TestNewClampsADirectlyBuiltWidthToTheWritersCeiling(t *testing.T) {
+	s := startServer(t)
+	url := s.ClientURL()
+	provision(t, url)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	client, err := lib.Connect(ctx, url, lib.WithName("gateway-test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	for _, tc := range []struct{ set, want int }{
+		{lib.DelegateBatchMax, lib.DelegateBatchMax},
+		{lib.DelegateBatchMax + 1, lib.DelegateBatchMax},
+		{lib.DelegateBatchReadMax, lib.DelegateBatchMax},
+	} {
+		logs := &bytes.Buffer{}
+		cfg := &Config{
+			NATSURL: url, DefaultAddressee: "platform", IdleTTL: 30 * time.Minute,
+			AttributionSalt: []byte("test-salt"), ConsoleDoor: true, DelegationWidthMax: tc.set,
+		}
+		if _, err := New(Options{Client: client, Adapter: newFakeAdapter(), Config: cfg, Logger: slog.New(slog.NewTextHandler(logs, nil))}); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.DelegationWidthMax != tc.want {
+			t.Errorf("width %d kept as %d, want %d", tc.set, cfg.DelegationWidthMax, tc.want)
+		}
+		if warned := strings.Contains(logs.String(), "level=WARN") && strings.Contains(logs.String(), "past the writers' ceiling"); warned != (tc.set != tc.want) {
+			t.Errorf("width %d: warned %t, logs %q", tc.set, warned, logs.String())
+		}
+	}
+}
+
 // The CA file and its ConfigMap come as a pair: the gateway would connect on
 // the file alone while every session pod it spawned got no CA.
 func TestFromEnvRefusesHalfTheBusTrust(t *testing.T) {
@@ -1481,6 +1531,10 @@ func TestFromEnvTriggerEventKinds(t *testing.T) {
 	if cfg, err = FromEnv(); err != nil || !slices.Equal(cfg.TriggerEventKinds, []string{"triage/k8s-event", "triage/gitops-drift"}) {
 		t.Fatalf("listed: %v, %v", cfg.TriggerEventKinds, err)
 	}
+	t.Setenv("A2A_TRIGGER_EVENT_KINDS", "event-watcher/k8s-event,event-watcher/ccc-stockout,drift-detector/gitops-drift")
+	if cfg, err = FromEnv(); err != nil || !slices.Equal(cfg.TriggerEventKinds, []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}) {
+		t.Fatalf("operator triage list: %v, %v", cfg.TriggerEventKinds, err)
+	}
 	for _, bad := range []string{"triage", "schedule/k8s-event", "run-now/kubeagents-system", "Triage/k8s-event", "triage/k8s.event", "triage/a/b", "triage/", "triage/k8s-event,schedule/x"} {
 		t.Setenv("A2A_TRIGGER_EVENT_KINDS", bad)
 		if _, err := FromEnv(); err == nil {
@@ -1514,5 +1568,25 @@ func TestFromEnvReadsSessionRuntimeClass(t *testing.T) {
 	}
 	if cfg.SessionRuntimeClass != gvisorRuntimeClass {
 		t.Fatalf("trimmed %s gave %q, want %q", envSessionRuntimeClass, cfg.SessionRuntimeClass, gvisorRuntimeClass)
+	}
+}
+
+// A2A_SCRIPT_DELEGATION_ROUNDS_MAX: unset is the wire ceiling, a whole
+// number of at least one is taken, anything else names the variable.
+func TestScriptDelegationRoundsMaxFromEnv(t *testing.T) {
+	setBaseEnv(t)
+	cfg, err := FromEnv()
+	if err != nil || cfg.ScriptDelegationRoundsMax != lib.DelegateRoundsCeiling {
+		t.Fatalf("unset: %v, %v; want %d", cfg, err, lib.DelegateRoundsCeiling)
+	}
+	t.Setenv("A2A_SCRIPT_DELEGATION_ROUNDS_MAX", "4")
+	if cfg, err = FromEnv(); err != nil || cfg.ScriptDelegationRoundsMax != 4 {
+		t.Fatalf("=4: %v, %v", cfg, err)
+	}
+	for _, bad := range []string{"junk", "0", "-3", "2.5"} {
+		t.Setenv("A2A_SCRIPT_DELEGATION_ROUNDS_MAX", bad)
+		if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "A2A_SCRIPT_DELEGATION_ROUNDS_MAX") {
+			t.Fatalf("=%q: err %v, want one naming the variable", bad, err)
+		}
 	}
 }

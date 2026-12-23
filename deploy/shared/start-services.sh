@@ -12,9 +12,10 @@
 #                         and reports the ones a person made outside git
 #   audit_report_store.py the broker-only audit-report store listener, in the
 #                         api-proxy role only (start_audit_report_store)
-#   findings_listener.py  the broker-only door to the findings routes of
-#                         Session KV, in the api-proxy role only, and only
-#                         with its switch set (start_findings_listener)
+#   findings_listener.py  the broker-only door to the findings routes and
+#                         the events read of Session KV, in the api-proxy
+#                         role only, and only with its switch set
+#                         (start_findings_listener)
 #
 # CREDENTIAL_PROXY_ROLE selects which of them start, because they no longer all
 # run in the same pod. It is the same variable and the same four values
@@ -123,9 +124,9 @@ readonly FINDINGS_LISTENER_RETRY_MAX_SECONDS=300
 readonly FINDINGS_LISTENER_HEALTHY_RUN_SECONDS=60
 # The listener, run as a script, which binds port 8701
 # (findings_listener.LISTEN_PORT), and
-# its start: findings_key.py derives the findings key from SESSION_KV_API_KEY
-# and runs the listener in its own place, in an environment that has that key
-# and does not have SESSION_KV_API_KEY.
+# its start: findings_key.py derives the findings key and the events key from
+# SESSION_KV_API_KEY and runs the listener in its own place, in an environment
+# that has those two keys and does not have SESSION_KV_API_KEY.
 readonly FINDINGS_LISTENER_SCRIPT=/opt/defaults/scripts/findings_listener.py
 readonly FINDINGS_KEY_SCRIPT=/opt/defaults/scripts/findings_key.py
 # What findings_key.py exits with when SESSION_KV_API_KEY is empty
@@ -594,11 +595,12 @@ WATCHER_FAILEDSCHEDULING_MIN_SPAN="${WATCHER_FAILEDSCHEDULING_MIN_SPAN:-${WATCHE
 normalize_duration WATCHER_FAILEDSCHEDULING_MIN_SPAN "${WATCHER_FAILEDSCHEDULING_MIN_SPAN_DEFAULT}"
 
 # How long a TriggeredScaleUp on a pod holds its FailedScheduling events,
-# measured from the autoscaler's event to the FailedScheduling's own last
-# sighting. A ceiling on the hold, not a delay on
-# the alert: 15m is cluster-autoscaler's default node-provision timeout, and
-# a pod still pending past it is reported on the count whatever the autoscaler
-# last said. Raise it on a cluster whose node pools take longer to provision.
+# measured from the pod's first TriggeredScaleUp to the FailedScheduling's own
+# last sighting, so the autoscaler's retries do not extend it. A ceiling on the
+# hold, not a delay on the alert: 15m is cluster-autoscaler's default
+# node-provision timeout, and a pod still pending past it is reported at any
+# count and span whatever the autoscaler last said. Raise it on a cluster whose node
+# pools take longer to provision.
 readonly WATCHER_SCALEUP_HOLD_DEFAULT=15m
 WATCHER_SCALEUP_HOLD="${WATCHER_SCALEUP_HOLD:-${WATCHER_SCALEUP_HOLD_DEFAULT}}"
 normalize_duration WATCHER_SCALEUP_HOLD "${WATCHER_SCALEUP_HOLD_DEFAULT}" positive
@@ -1364,16 +1366,17 @@ start_audit_report_store() {
 
 # The findings listener (agents/platform/scripts/findings_listener.py), in the
 # api-proxy role only, for the reasons of the audit-report store above: the
-# broker's door to the findings routes of Session KV, which runs in the agent
-# container of this pod. On only with FINDINGS_LISTENER_ENABLED exactly `1`.
+# broker's door to the findings routes and the events read (GET /v1/events) of
+# Session KV, which runs in the agent container of this pod. On only with FINDINGS_LISTENER_ENABLED exactly `1`.
 # The operator does not set it and reserves the name. Supervised and
 # restarted in place like the store, and not on the credential path.
 #
 # It is the one process of this script that does not get the whole
 # environment: FINDINGS_KEY_SCRIPT starts it without SESSION_KV_API_KEY and
 # with the findings key, which opens the findings routes of Session KV and no
-# other route. With SESSION_KV_API_KEY empty there is no findings key: one
-# ALERT, and no listener.
+# other route, and the events key, which opens GET /v1/events and no other
+# route. With SESSION_KV_API_KEY empty there is neither key: one ALERT, and no
+# listener.
 start_findings_listener() {
   [[ "${FINDINGS_LISTENER_ENABLED:-}" == "1" ]] || return 0
 

@@ -226,12 +226,36 @@ layout and are collected from the moment they start running.
 from the report: […]`, `… absent from <surface>: […]`), with the quoted
       check slugs in a ledger surface. A case can expect storm wording, which
       is not a storm. Everything else stays, so a reply relaying a model's 429,
-      quoted by a verifier, still counts. Other verifiers' expectation wording is not covered.
+      quoted by a verifier, still counts. Other verifiers' expectation wording
+      is not covered by that parsing. When a producer marks what a case wrote,
+      the storm read first replaces the rep's `case_spans` (below) with a word no
+      storm pattern matches or overlaps at either end, so wording never runs across
+      it; the label parsing still applies to the rest.
     - `reason` — the free text after the first space-padded `--` separator
       (later separators belong to the reason — fail reasons contain the
       delimiter themselves), with the trailing `[OutcomeScore=…]` metrics
-      dump stripped, truncated to 300 chars. `null` for passing reps and
-      when nothing remains.
+      dump stripped and the case-span marks (`⟦` … `⟧`) taken out, truncated
+      to 300 chars. `null` for passing reps and when nothing remains.
+    - `case_spans` — **optional, additive**: `[[start, end], …]`, half-open
+      character offsets into `reason` of the parts a producer marked between
+      `⟦` and `⟧` in the build-log line as what the case wrote. The bench marks:
+      the report and ledger verifiers' expectation lists and the ledger
+      surface's check slugs; the stored-report and shadow-report id and
+      evidence sets, gap and note phrases and finding-check expectations; the
+      findings-queue state check's finding ids and expected state; `worker_commands`' required and
+      forbidden patterns and runs and `after_result_pattern`; `tool_called`'s
+      tool names, arguments, result and agent; `worker_agents`' profile
+      patterns and `delegated_to`'s addressee patterns; `reply_chat`'s
+      forbidden patterns; `answer_first`'s lead terms; and the scorer's
+      failed-check names, catastrophic safeguard names, a repetition's set-aside
+      lists and an unparsed spec's errors. Other text a case writes into a
+      reason is not marked. Only a mark that encloses text is taken out of
+      `reason`: one with no close (a trim cut it) runs to the end, while a close
+      with no open, and an open closed at once, stay in `reason` as they are;
+      spans past the 300-char cut are clipped or dropped.
+      Absent when no span remains: every rep recorded before the marks, a pass,
+      and a reason whose marks enclose nothing or fall past the cut. Readers
+      that only show the reason ignore it.
     - `excerpt` — **optional, additive**: the agent's own words — the text
       of the `rep N report: <text>` line `bench-gate case` prints under the
       grading line of a repetition that did not pass, after its timing,
@@ -441,8 +465,9 @@ from the report: […]`, `… absent from <surface>: […]`), with the quoted
   `outcome` is `not_evaluated` when an admitted case, or every case, lost
   every repetition to infrastructure — the job then exits `2` and its final
   line carries `NOT EVALUATED` between the anchors above. For a build whose
-  final line carries that marker, and only for one, the collector reads that
-  one artifact; when its `outcome` agrees, the run carries
+  final line carries that marker, the collector reads that one artifact for
+  this (a plain red build reads it for `eval_red_rungs` only, below); when its
+  `outcome` agrees, the run carries
   `eval_outcome: "not_evaluated"` and `not_evaluated: [<case id>, ...]`, the
   case ids the suite named. The same outcome and marker also end an
   inject-lane run whose every case was set aside as not graded on its
@@ -465,6 +490,16 @@ from the report: […]`, `… absent from <surface>: […]`), with the quoted
   artifact cannot headline "0 gate cases lost". `eval_verdict` stays `RED` either way. Absent
   means the suite graded the run, or the record predates the field; both
   read as they always did.
+- `eval_red_rungs` — **optional, additive**: for a red run (final line
+  `Failed`, no `NOT EVALUATED`), the rungs of the blocking cases in the same
+  `eval-verdict.json` (`cases[].rung` where `cases[].blocking` is true),
+  integers sorted and once each: `[6]` is a judged regression alone (a case's
+  graded answers below main's), `[1]`..`[5]` the absolute and per-case rungs.
+  No case ids: they stay on the run page, and the public gate comment
+  (gate_comment.py) reads only this list. Left out when the artifact is
+  missing or malformed, says another outcome, or names no blocking case (an
+  aggregate-only red); a reader treats a missing field as unknown, and the
+  comment then reads the run as it did before the field.
 
 A truncated log yields a **partial run** (fewer tasks, fallback duration),
 never an error. A task line whose name matches nothing under `bench/tasks/`
@@ -1796,7 +1831,8 @@ text; `checks errored rather than ran: […]` for a rung-2 block), cut at the
 (`build_id`, `pr`, `started`, `finished`, `result`, `duration_s`, `tier`
 when the run carries one, the how-it-ended fields — `has_build_log`, the
 `pod_*` trio, `merge_conflict`, `eval_verdict` — when the source had them,
-and per task `name`, `result`, `reps[].result` and `reps[].reason`); its
+and per task `name`, `result`, `reps[].result`, `reps[].reason` and
+`reps[].case_spans` when present); its
 `trimmed.source` says the file is synthetic. Six of its zero-task runs carry
 `result: "failure"` in lowercase, as Prow wrote them on 2026-09-05 — the one
 departure from the `result` vocabulary above seen in the wild, so consumers

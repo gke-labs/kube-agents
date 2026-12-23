@@ -90,7 +90,7 @@ describes both, and marks each step that applies to one of them only.
   that limits egress in the agent's namespace, let the broker pod reach these hosts on 443. For a
   Data Center instance on a private network, the cluster needs a route and DNS to it. The
   requirements are the same as for a self-managed GitLab: see the **Network** and **An HTTPS
-  proxy** items in [GitLab as the GitOps forge](/kube-agents/install/gitlab/#before-you-start),
+  proxy** items in [GitLab as the GitOps forge](/install/gitlab/#before-you-start),
   and [Check the network path](#check-the-network-path) below.
 - **The certificate (Data Center only).** The broker must trust the instance's certificate. A
   certificate from a public CA needs nothing. If a private CA signed it, give the CA with
@@ -150,7 +150,7 @@ kubectl --context <install-context> -n <namespace> run bitbucket-reach --rm -i -
 
 An answer with `version` shows that DNS, the route and TLS work. For an instance behind a private
 CA, and for a cluster that cannot pull `curlimages/curl`, use the variants in
-[Check the network path](/kube-agents/install/gitlab/#check-the-network-path) for GitLab, with this
+[Check the network path](/install/gitlab/#check-the-network-path) for GitLab, with this
 URL.
 
 ## Run the installer
@@ -243,7 +243,7 @@ and store no token. `--generate-only` never creates the token Secret or the CA S
 existing `install.env` it does not change the forge keys (`GITOPS_FORGE`, `GITOPS_HOST`,
 `GITOPS_REPO`, `GITLAB_TOKEN_SECRET`, `GITOPS_CA_SECRET` and `GITOPS_IDENTITY`): set them yourself
 before `lifecycle.sh apply`. See
-[Dry run and generate-only](/kube-agents/install/gitlab/#dry-run-and-generate-only) for GitLab.
+[Dry run and generate-only](/install/gitlab/#dry-run-and-generate-only) for GitLab.
 
 ### Terraform
 
@@ -282,7 +282,7 @@ accepts those URLs, and it reduces them to `PROJECTKEY/repo-slug` first.
 
 The chart refuses what the operator refuses. On a Cloud forge, it refuses another host, a port, a
 CA, and an identity that is not a UUID. On a Data Center forge, it refuses a missing host, a port and
-plain HTTP. On any other provider, it refuses `identity`. `helm upgrade` does not update CRDs: apply
+plain HTTP. On `github`, `gitlab`, and `gitea`, it refuses `identity` (`azure-devops` also accepts `identity`). `helm upgrade` does not update CRDs: apply
 `charts/kube-agents/crds/` first.
 
 ## Check the connection
@@ -437,6 +437,6 @@ kubectl patch configmap platform-agent-gitops-state -n kubeagents-system --type 
 - The token Secret, and the CA Secret if there is one, are not part of the Helm release.
   Deleting the PlatformAgent or uninstalling the release leaves them. A full teardown that deletes
   the cluster deletes them too. On a cluster that the teardown keeps, delete them with the
-  namespace, as [What a teardown leaves](/kube-agents/install/uninstall/#what-a-teardown-leaves)
+  namespace, as [What a teardown leaves](/install/uninstall/#what-a-teardown-leaves)
   shows.
 - After an uninstall, revoke the tokens in Bitbucket, the read token too if you made one.

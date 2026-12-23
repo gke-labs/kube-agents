@@ -359,6 +359,13 @@ stops `install.sh` and `upgrade.sh` rather than write the keys empty. `API_SERVE
 once, when the configuration carries none and none can be recovered — not on every run,
 which used to replace the Secret and restart every pod holding it.
 
+After each fetch of the cluster's credentials, `install.sh`, `upgrade.sh` and `uninstall.sh`
+run `isolate_kubeconfig`, which copies this install's context into a private kubeconfig (mode
+0600, removed on exit) and points `KUBECONFIG` at it for the rest of the run, so switching the
+shared kubeconfig's context mid-run cannot send the run's `kubectl` or `helm` calls to another
+cluster. `upgrade.sh` stops when the context is missing after the fetch. An `upgrade.sh` run
+whose target revision predates the helper warns and follows the current context instead.
+
 ### The GitOps forge
 
 `GITOPS_FORGE` is `github` (the default), `gitlab`, `bitbucket` (Bitbucket Cloud) or
@@ -641,7 +648,8 @@ regenerates.
 `PLATFORM_AGENT_SIZING_PROFILE` is the `PlatformAgent`'s `spec.deployment.sizingProfile` preset
 (`auto`, `small`, `medium`, or `fleet`). Empty takes `DEFAULT_PLATFORM_AGENT_SIZING_PROFILE`
 (`auto`), which lets the operator step the credential proxy, `agent-api-auth` sidecar and
-shell sandbox up at 10 and 25 clusters under `ResourceQuota` and `LimitRange` admission checks.
+shell sandbox up as the fleet grows, under `ResourceQuota` and `LimitRange` admission checks
+(the thresholds are the tier table in `docs/site/src/content/docs/deploy/fleet-sizing.md`).
 Both `install.sh` (`--sizing-profile`; `--menu` refuses `--sizing-profile` and reads
 `PLATFORM_AGENT_SIZING_PROFILE` from `install.env`) and `upgrade.sh` (`--sizing-profile` across
 `--plan`, `full` and `harness`; `--upgrade-mode=operator` refuses `--sizing-profile`) validate it,
@@ -771,7 +779,7 @@ recorded. But each `upgrade.sh` run calls the generator before it selects the mo
 stops the run in every mode. The closing summary of an `install.sh` run that applies prints the
 ceilings as `install.env` sets them. For an empty key it
 prints a copy of the image default that `install.sh` holds for this text only;
-`tests/test_install_script.py` holds the three copies equal to `session_kv_server.py`. The [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
+`tests/test_install_script.py` holds the three copies equal to `session_kv_server.py`. The [chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling)
 gives the buckets, the defaults, when the summary leaves the `GitOpsDrift` ceiling out, and what
 happens to entries added to the CR by hand.
 
@@ -789,7 +797,7 @@ keys in a new `install.env`, empty included. No flag sets them. `uninstall.sh` b
 value cannot stop a teardown. Only `install.sh`, the Day-2 menu and `upgrade.sh --upgrade-mode=full`
 apply these keys; the operator and harness modes of `upgrade.sh` use the values that the release
 recorded, but each run calls the generator before it selects the mode, so a bad value stops the run
-in every mode. The [inference-gateway page](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#setting-a-spend-ceiling)
+in every mode. The [inference-gateway page](https://kubeagents.dev/concepts/inference-gateway/#setting-a-spend-ceiling)
 says how the chart splits the amount and what the gateway does when it is spent.
 
 ### Cluster adoption and component toggles
@@ -868,7 +876,8 @@ is a hand-authored dotenv and a hand may well write `export`.
   `scripts/release/common.sh`, not this file.
 - **[gke_dns_endpoint.sh](gke_dns_endpoint.sh)**: `gke_dns_endpoint_flag`, which decides whether a given cluster should be reached with `get-credentials --dns-endpoint`. The agent's runtime copy also selects `--internal-ip` for a cluster on its own VPC; this helper does not, for the reason its header gives. This is the roster the file's own header defers to: `common.sh`, `installer_common.sh`, `install.sh`, `upgrade.sh`, `hack/ci-env.sh`, `hack/ci_sweep_bench_plants.sh`, `scripts/release/common.sh`, `scripts/release/reconcile_environment.sh`, `terraform/examples/full-install/lifecycle.sh`, and the staging-workload scripts all source it. It is kept out of `common.sh` and free of every helper in this directory so that each of them can take the predicate and nothing else — `hack/ci-env.sh` and `lifecycle.sh` want no part of the state file, and `installer_common.sh` is sourced by front doors that load no other helper. It sets `GKE_DNS_ENDPOINT_FLAG` rather than echoing, so that callers do not run it in a `$(...)` subshell that would discard its memo of whether the local gcloud offers the flag at all. That answer leaves it empty — as do a cluster with no externally reachable DNS endpoint and a describe call that fails — leaving today's IP-endpoint command untouched. `installer_common.sh` and `lifecycle.sh` fall back to a stub setting the same empty value when the file is absent, as `reconcile_environment.sh` does, so a tree without it reaches every cluster with a routable IP endpoint rather than refusing to run.
 - **[min_versions.sh](min_versions.sh)**: minimum tool versions, side-effect-free so
-  `install.sh` can source it standalone before any checkout exists.
+  `install.sh` can source it standalone (without `common.sh`) at startup from a checkout
+  or release archive, or from the clone at step 2 on the piped `curl … | bash` path.
 - **[print_instructions_gchat.sh](print_instructions_gchat.sh)** /
   **[print_instructions_slack.sh](print_instructions_slack.sh)**: post-install manual-step
   instructions, printed by `install.sh` after every apply that leaves the integration on,

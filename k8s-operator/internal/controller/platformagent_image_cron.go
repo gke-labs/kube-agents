@@ -59,6 +59,7 @@ var imageCronJobIDs = []string{
 	"session-retention",
 	"stall-watch",
 	"stockout-prevention",
+	"upgrade-preflight-check",
 	"upgrade-readiness-watch",
 	"upgrade-readiness-weekly-brief",
 	"upgrade-readiness-weekly-review",

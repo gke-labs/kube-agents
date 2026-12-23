@@ -1,6 +1,6 @@
 ---
 name: fleet-audit
-description: Compose a fleet-wide audit's findings document from the per-cluster results your delegated cluster tasks returned, and finish the run with audit_report.py.
+description: Build a fleet-wide audit's findings document with audit_report.py from the per-cluster records your delegated cluster tasks returned (assemble, then fill each finding), and finish the run with finish --assembled.
 ---
 
 # fleet-audit, as a profile task

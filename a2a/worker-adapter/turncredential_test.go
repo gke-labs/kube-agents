@@ -262,13 +262,12 @@ func TestAWarmPodRemovesAStaleTurnCredentialAtStart(t *testing.T) {
 	if err := os.WriteFile(path, []byte("stale.stale.stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	addr := freeLoopbackAddr(t)
-	cfg := warmConfig(url, "chat-warm-k1", credStub(t, dir, path), addr)
+	cfg := warmConfig(t, url, "chat-warm-k1", credStub(t, dir, path))
 	cfg.TurnCredentialFile = path
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := runAdapter(ctx, cfg)
-	waitWarmReady(t, addr)
+	waitWarmReady(t, cfg.WarmStatusAddr)
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Errorf("a warm pod kept a stale credential while waiting: %v", err)
 	}
@@ -306,5 +305,41 @@ func TestASessionTurnNeverCarriesTheProfileTaskTokenVariable(t *testing.T) {
 	}
 	if !slices.Contains(a.cfg.HarnessEnv, EnvCredentialProxySessionToken+"="+path) {
 		t.Errorf("a credentialed session turn doesn't name its credential: %q", a.cfg.HarnessEnv)
+	}
+}
+
+// A pod that starts with a task removes a turn credential file that an
+// earlier process of the pod left, before it fetches the task. The line of a
+// remove that fails is on that task's logger: it carries the task id, and no
+// correlationId yet, which the envelope gives after the fetch.
+func TestTheLineOfAFailedTurnCredentialRemoveAtAPodsStartCarriesTheTask(t *testing.T) {
+	url := startServer(t)
+	c := testClient(t, url)
+	const session, taskID = "chat-otter-rm5t", "task-rm-1"
+	submit(t, c, session, taskID, "a question")
+	// A folder with an entry is no file that the adapter can remove.
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.MkdirAll(filepath.Join(path, "kept"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var logBuf syncBuffer
+	cfg := adapterConfig(url, taskID, session, recordingStub(t, t.TempDir(), ""))
+	cfg.Logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+	cfg.TurnCredentialFile = path
+	waitOutcome(t, runAdapter(context.Background(), cfg), 30*time.Second)
+
+	const failed = "could not remove the turn credential file"
+	var lines []map[string]any
+	for _, line := range jsonLogLines(logBuf.String()) {
+		if keys := lineKeys(t, line); keys["msg"] == failed {
+			lines = append(lines, keys)
+		}
+	}
+	if len(lines) == 0 {
+		t.Fatalf("no line %q:\n%s", failed, logBuf.String())
+	}
+	// The first line is the one of the pod's start.
+	if lines[0][lib.LogKeyTask] != taskID || lines[0][lib.LogKeyCorrelationID] != nil {
+		t.Errorf("the line of the pod's start = %v, want %s %s and no %s", lines[0], lib.LogKeyTask, taskID, lib.LogKeyCorrelationID)
 	}
 }

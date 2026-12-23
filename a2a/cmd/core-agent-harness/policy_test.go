@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"reflect"
@@ -341,6 +342,51 @@ func TestAPersonaShellIsInEffectUnrestricted(t *testing.T) {
 	}
 }
 
+// TestAPersonaShellCannotWriteAControlPlaneFileAndTheRefusalIsLogged: since
+// core-agent 3.3.1 the gate refuses, even in the persona shell's yolo mode, a
+// bash command that writes a control-plane file, as no prompter can approve
+// it. git itself still runs. The refusal logs one line naming the reason and
+// not the path.
+func TestAPersonaShellCannotWriteAControlPlaneFileAndTheRefusalIsLogged(t *testing.T) {
+	g, err := toolgrant.Policy{Shell: true}.CoreAgent("/scratch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, opts, _, err := policySetup(coreagentwire.Policy{Tools: g.Builtins, Allow: g.Allow, Deny: g.Deny, AnyShellCommand: g.AnyShellCommand}, nil, "/scratch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.Mode != permissions.ModeYolo {
+		t.Fatalf("the persona shell gate runs in mode %v, want yolo", opts.Mode)
+	}
+	gate := permissions.New(opts)
+	for _, cmd := range []string{
+		"cp /scratch/x /scratch/.git/config",
+		"bash -c 'echo x > /scratch/.git/hooks/pre-commit'",
+		"rm /scratch/AGENTS.md",
+		"mv /scratch/x /scratch/mcp.json",
+	} {
+		err := gate.CheckBash(context.Background(), cmd)
+		if !errors.Is(err, permissions.ErrControlPlaneWrite) {
+			t.Errorf("CheckBash(%q) = %v, want a control-plane refusal", cmd, err)
+			continue
+		}
+		var b strings.Builder
+		logRefusal(&b, "bash", "", err)
+		if got, want := strings.TrimSuffix(b.String(), "\n"), `tool refused: "bash" (writes a control-plane file)`; got != want {
+			t.Errorf("logged %q, want %q", got, want)
+		}
+		if strings.Contains(b.String(), "/scratch") {
+			t.Errorf("the line carries the path: %q", b.String())
+		}
+	}
+	for _, cmd := range []string{"git status", "git log -1", "cp /scratch/a /scratch/b"} {
+		if err := gate.CheckBash(context.Background(), cmd); err != nil {
+			t.Errorf("CheckBash(%q) = %v, want allowed", cmd, err)
+		}
+	}
+}
+
 // TestAGrantedMCPToolPassesTheGateAndNoOtherDoes: through core-agent's real
 // gate in allow mode, as it checks an MCP call (namespace "mcp", key
 // "<server>_<tool>" plus a space and its JSON arguments), a granted MCP tool
@@ -657,3 +703,6 @@ func TestAnyShellCommandNeedsTheShellAndNoWrite(t *testing.T) {
 		t.Errorf("a prefix-limited shell runs in mode %q, want allow", opts.Mode)
 	}
 }
+
+// Capabilities is model.LLM's (adk v2.9): the zero value, no optional capabilities.
+func (*fakeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }

@@ -39,7 +39,14 @@ is its `agents/cluster/skills` source with only the edits
 `a2a/lib/persona/coreagent/cluster_persona_test.go` lists, except
 `version-control`, which has no cluster source: its `SKILL.md` is written for a
 profile, which reaches a narrower set of the broker's verbs than the platform
-agent, and `cluster_persona_vcs_test.go` holds it to that set. Every other file
+agent, and `cluster_persona_vcs_test.go` holds it to that set, and
+`gke-stockout-investigator`, whose source is the platform agent's
+`agentplugins/gke-stockout-investigator` plugin skill: the persona's copy only
+diagnoses and reports. `cluster_persona_stockout_test.go` pins its rules and
+clauses, and `tests/test_stockout_persona_skill_commands.py` (alongside
+`TestAShippedPersonasCommandsGetPastTheGatesOwnChecks`) checks its fenced and
+inline commands against `session_kubectl_flag_refusal`, `command_policy`, and
+`task_confinement`. Every other file
 is a byte-identical copy: the assets of the same path under
 `agents/cluster/skills`, and the four scripts of
 `agents/platform/scripts/stall_report.py`,
@@ -48,8 +55,9 @@ is a byte-identical copy: the assets of the same path under
 `agents/platform/skills/version-control/scripts/vcs.py`. The same test checks
 both. `vcs.py` imports its client from the `a2a-worker` image
 (`a2a/Dockerfile.worker`), which also carries a git that holds no credential;
-the profile namespace's NetworkPolicy bounds the worker's egress. The skills run their scripts by skill-relative paths
-(`scripts/...`), from the skill's directory. A skill names its `references/`
+the profile namespace's NetworkPolicy bounds the worker's egress. `gke-workload-security` runs its script by the path
+the rendering writes it to (`/var/lib/agent-persona/skills/...`, #10225); `gke-stall-detection` and
+`workload-triage-scan` still run theirs by skill-relative paths (`scripts/...`) from the skill's directory (#10414). A skill names its `references/`
 and `assets/` files, and another skill's, for `load_skill_resource` with the
 skill's name, since a profile worker reads a relative path against its own
 directory, not the skill's; `persona_file_refs_test.go` in
@@ -69,6 +77,7 @@ What it holds:
   [`gke-observability`](skills/gke-observability/SKILL.md),
   [`gke-reliability`](skills/gke-reliability/SKILL.md),
   [`gke-stall-detection`](skills/gke-stall-detection/SKILL.md),
+  [`gke-stockout-investigator`](skills/gke-stockout-investigator/SKILL.md),
   [`gke-storage`](skills/gke-storage/SKILL.md),
   [`gke-workload-scaling`](skills/gke-workload-scaling/SKILL.md),
   [`gke-workload-security`](skills/gke-workload-security/SKILL.md),

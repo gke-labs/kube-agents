@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
-	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -19,6 +18,11 @@ const (
 	// and reasoning as the orphan sweep's pair in spawn.go.
 	reapInterval    = time.Minute
 	reapPassTimeout = time.Minute
+	// primerTaskAskCap bounds one task's user ask in the rehydration primer.
+	// Delegation wakes read the full wakeAskCap ask directly; the primer caps
+	// each turn's ask so multi-turn history and the opening turn still fit
+	// inside primerCap.
+	primerTaskAskCap = 1024
 	// primerTaskResultCap bounds one task's result text in the rehydration
 	// primer, so one giant artifact cannot crowd every other task out of a
 	// fresh pod's first input.
@@ -31,6 +35,10 @@ const (
 // message will do. Nothing is released here (noticeNoFirstEvent says why),
 // so the line hedges on a start that is merely late.
 const noFirstEventNotice = "⚠️ task `%s` has produced nothing on its event stream in %s; unless it starts first, your next message here starts a new task instead of going to it"
+
+// lineNotStartedMark is a session turn's line beside the no-first-event
+// notice (markSessionLineNotStarted): the notice's glyph alone.
+const lineNotStartedMark = "⚠️"
 
 // reapLoop enforces the idle TTL — a session nobody has written to for the
 // TTL loses its pod — the overdue bound on a reused pod's running task
@@ -373,8 +381,8 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 			continue
 		}
 		var said, answered, ended string
-		if ref.Role == "" && strings.TrimSpace(ref.Request) != "" {
-			said = ref.Request
+		if req := strings.TrimSpace(ref.Request); ref.Role == "" && req != "" {
+			said = truncateRunes(req, primerTaskAskCap)
 		}
 		task, err := g.client.TasksGet(ctx, ref.Addressee, ref.ID)
 		if err != nil && !isTaskNotFound(err) {
@@ -392,14 +400,14 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 				// lands mid-transcript and survives it.
 				text := joinTextParts(art.Parts)
 				if ref.Role == taskRoleChild {
-					text = g.scrubPrimerText(text, primerTaskResultCap, ref)
+					text = g.scrubPrimerText(text, primerTaskResultCap, ref, task.State)
 				}
 				answered = truncateRunes(text, primerTaskResultCap)
 			}
 			ended = primerTurnEnd(task)
 			if ref.Role == taskRoleChild && task.FinalMessage != nil {
 				ended = primerTurnEndWith(task, func(reason string) string {
-					return g.scrubPrimerText(reason, primerTurnEndCap, ref)
+					return g.scrubPrimerText(reason, primerTurnEndCap, ref, task.State)
 				})
 			}
 			// A turn that asked to delegate ended with the hand-off line
@@ -559,24 +567,16 @@ func primerTurnEndWith(task *lib.Task, prepare func(string) string) string {
 }
 
 // scrubPrimerText is a child's words as a re-spawned parent's rehydration
-// primer replays them, before the primer's cut to limit bytes: scrubbed over
-// limit plus childResultScrubMargin, as a wake scrubs them (#9807), so the
-// cut can't split a credential shape the scrub would have masked whole. A
-// text the window cut loses the window's last childResultScrubMargin bytes,
-// so a scrub that shortened it can't pull the window's edge into the part
-// kept. A change logs the Warn and counts on the primer path.
-func (g *Gateway) scrubPrimerText(text string, limit int, child TaskRef) string {
-	window := truncateBytes(text, limit+childResultScrubMargin)
-	out := answerscrub.ScrubInline(window)
-	if out != window {
-		g.log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
-			"child", child.ID, "profile", child.Addressee, "parent", child.ParentTaskID, "path", scrubPathPrimer)
-		g.metrics.childResultScrubbed(scrubPathPrimer)
+// primer replays them, cut to limit bytes: scrubbed over the part of them
+// that can survive the cut (scrubWindow), as a wake scrubs them (#9807), and
+// ending in "…" when cut, as truncateRunes marks the primer's own cuts. A
+// change logs the Warn and counts on the primer route.
+func (g *Gateway) scrubPrimerText(text string, limit int, child TaskRef, state lib.TaskState) string {
+	out, changed, cut := scrubWindow(text, limit)
+	if changed {
+		g.noteChildScrubbed(scrubPathPrimer, child, child.ParentTaskID, state)
 	}
-	if len(window) < len(text) {
-		out = truncateBytes(out, max(0, len(out)-childResultScrubMargin))
-	}
-	return out
+	return capWithNote(out, cut, limit, "…")
 }
 
 // primerTurnEndCap bounds the reason quoted for a turn that didn't finish:
@@ -826,7 +826,7 @@ func (g *Gateway) noticeNoFirstEvent(ctx context.Context, rec *SessionRecord) {
 	}
 	fresh.ActiveTask.NoFirstEventNoticeAt = time.Now().UTC()
 	if err := g.reg.Put(ctx, fresh); err != nil {
-		g.log.Error("no-first-event notice: record write failed", "conversation", fresh.Key, "err", err)
+		g.log.Error("no-first-event notice: record write failed", "conversation", fresh.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	g.log.Info("no first event inside the grace; told the conversation",
@@ -837,5 +837,29 @@ func (g *Gateway) noticeNoFirstEvent(ctx context.Context, rec *SessionRecord) {
 	if g.closeWaitingLine(fresh) {
 		return
 	}
+	g.markSessionLineNotStarted(fresh)
 	g.post(fresh.Key, fmt.Sprintf(noFirstEventNotice, active.TaskID, g.cfg.FirstEventGrace))
+}
+
+// markSessionLineNotStarted edits the active task's line to lineNotStartedMark
+// beside the no-first-event notice, which posts on its own so it notifies,
+// when that line is a session turn's on a backend that shows task status
+// itself (fixedStatusLine) and still reads submitted: no ⏳ is left above
+// the notice, and the line doesn't repeat it. As closeWaitingLine does, it
+// marks the line shown, so the relay's own submitted render doesn't replace
+// it, and the task's first event does. Callers hold the conversation's
+// session lock.
+func (g *Gateway) markSessionLineNotStarted(rec *SessionRecord) {
+	active := rec.ActiveTask
+	if active == nil || active.StatusMsgID == "" || active.Detached || active.LineClosed || !g.fixedStatusLine(rec, active.TaskID) {
+		return
+	}
+	rs, still := g.lineStillWaiting(active.TaskID)
+	if !still {
+		return
+	}
+	if g.editLine(rec.Key, active.StatusMsgID, lineNotStartedMark, active.TaskID) {
+		rs.lastLine = lineNotStartedMark
+		rs.busyShown = true
+	}
 }

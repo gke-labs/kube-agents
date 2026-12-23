@@ -54,6 +54,8 @@ from credential_proxy_test_support import (
     _drip,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 # A drain deadline short enough to expire inside a test. The handler reads this
 # from the module at call time, so patching it reaches the same timeout branch a
 # stalled client hits in production without waiting out the shipped ten seconds.
@@ -140,13 +142,13 @@ class AgentAPIProxyTest(unittest.TestCase):
 
             def do_POST(self):  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
-                if length:
-                    self.rfile.read(length)
+                owner.received_bodies.append(self.rfile.read(length) if length else b"")
                 self.do_GET()
 
             def log_message(self, _message, *_args):
                 return
 
+        self.received_bodies = []
         self.release_second_chunk = threading.Event()
         self.second_chunk_released = False
         self.workspace_dir = tempfile.TemporaryDirectory()
@@ -157,7 +159,7 @@ class AgentAPIProxyTest(unittest.TestCase):
         AgentAPIProxyHandler.workspace_root = self.workspace_dir.name
         self.proxy = ThreadingHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler)
         for server in (self.upstream, self.proxy):
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def tearDown(self):
         self.proxy.shutdown()
@@ -175,7 +177,7 @@ class AgentAPIProxyTest(unittest.TestCase):
         # and must do so while the silent one is still inside its window.
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _DOOR_IDLE_SECONDS):
             door = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler, max_threads=1)
-            threading.Thread(target=door.serve_forever, daemon=True).start()
+            threading.Thread(target=door.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
             self.addCleanup(door.server_close)
             self.addCleanup(door.shutdown)
             silent = socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS)
@@ -202,7 +204,7 @@ class AgentAPIProxyTest(unittest.TestCase):
         # door for every other pod in the namespace.
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _DOOR_IDLE_SECONDS):
             door = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler, max_threads=1)
-            threading.Thread(target=door.serve_forever, daemon=True).start()
+            threading.Thread(target=door.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
             self.addCleanup(door.server_close)
             self.addCleanup(door.shutdown)
             # The close is waited for, not timed: the bound only has to tell the
@@ -817,6 +819,98 @@ class AgentAPIProxyTest(unittest.TestCase):
         self.assertIn(b"401", status)
         self.assertEqual("", self.received_authorization)
 
+    def _post_and_end(self, sent, announced, framing=None):
+        """POST the bytes `sent` with the external key under a Content-Length of `announced`, then end the send side.
+
+        `framing` gives the header lines for the body in place of that one Content-Length.
+        Returns (status, reply body).
+        """
+        lines = framing or (f"Content-Length: {announced}",)
+        request = (
+            b"POST /v1/responses HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Authorization: Bearer external-secret\r\n"
+            b"Content-Type: application/json\r\n"
+            + "\r\n".join(lines).encode("ascii") + b"\r\n\r\n"
+        ) + sent
+        with socket.create_connection(("127.0.0.1", self.proxy.server_port), timeout=10) as client:
+            client.sendall(request)
+            client.shutdown(socket.SHUT_WR)
+            response = http.client.HTTPResponse(client)
+            response.begin()
+            return response.status, response.read()
+
+    def test_a_body_shorter_than_its_content_length_is_400_and_is_not_forwarded(self):
+        for name, sent in (
+            ("no bytes", b""),
+            ("bytes that are no JSON object", b'{"input": '),
+            ("a complete JSON object", b'{"input": "hello"}'),
+        ):
+            with self.subTest(name):
+                with mock.patch.object(
+                    AgentAPIProxyHandler,
+                    "_bridge_session_body_candidates",
+                    wraps=AgentAPIProxyHandler._bridge_session_body_candidates,
+                ) as body_candidates:
+                    status, _ = self._post_and_end(sent, len(sent) + 100)
+                body_candidates.assert_not_called()
+                self.assertEqual(400, status)
+                self.assertEqual("", self.received_authorization)
+                self.assertEqual([], self.received_bodies)
+
+    def test_a_body_of_its_whole_content_length_is_forwarded_as_before(self):
+        whole = b'{"input": "hello"}'
+        with mock.patch.object(
+            AgentAPIProxyHandler,
+            "_bridge_session_body_candidates",
+            wraps=AgentAPIProxyHandler._bridge_session_body_candidates,
+        ) as body_candidates:
+            status, body = self._post_and_end(whole, len(whole))
+        body_candidates.assert_called_once_with(whole)
+        self.assertEqual(200, status)
+        self.assertEqual(b"proxied", body)
+        self.assertEqual("Bearer internal-sentinel", self.received_authorization)
+        self.assertEqual([whole], self.received_bodies)
+
+    def test_content_length_values_that_are_not_one_number_are_400_and_are_not_forwarded(self):
+        whole = b'{"input": "hello"}'
+        length = f"Content-Length: {len(whole)}"
+        for name, framing in (
+            ("two values that disagree", (length, f"Content-Length: {len(whole) + 100}")),
+            ("a later value that is no number", (length, "Content-Length: abc")),
+        ):
+            with self.subTest(name):
+                with mock.patch.object(
+                    AgentAPIProxyHandler,
+                    "_bridge_session_body_candidates",
+                    wraps=AgentAPIProxyHandler._bridge_session_body_candidates,
+                ) as body_candidates:
+                    status, _ = self._post_and_end(whole, None, framing=framing)
+                body_candidates.assert_not_called()
+                self.assertEqual(400, status)
+                self.assertEqual("", self.received_authorization)
+                self.assertEqual([], self.received_bodies)
+
+    def test_the_same_content_length_two_times_is_forwarded_as_before(self):
+        whole = b'{"input": "hello"}'
+        length = f"Content-Length: {len(whole)}"
+        status, body = self._post_and_end(whole, None, framing=(length, length))
+        self.assertEqual(200, status)
+        self.assertEqual(b"proxied", body)
+        self.assertEqual([whole], self.received_bodies)
+
+    def test_a_first_content_length_that_was_refused_before_keeps_its_answer_with_a_second_one(self):
+        whole = b'{"input": "hello"}'
+        length = f"Content-Length: {len(whole)}"
+        for name, first, expected_status in (
+            ("no number", "Content-Length: abc", 400),
+            ("a negative number", "Content-Length: -1", 413),
+        ):
+            with self.subTest(name):
+                status, _ = self._post_and_end(whole, None, framing=(first, length))
+                self.assertEqual(expected_status, status)
+                self.assertEqual([], self.received_bodies)
+
     def test_rejection_reaches_a_client_that_closed_mid_body(self):
         # Announce a body, send a fraction of it, then half-close. The drain
         # reads to EOF and stops rather than blocking on bytes that will never
@@ -1086,7 +1180,7 @@ class AgentAPIProxyTest(unittest.TestCase):
                 return
 
         metrics_srv = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=metrics_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=metrics_srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(metrics_srv.server_close)
         self.addCleanup(metrics_srv.shutdown)
 
@@ -1320,7 +1414,7 @@ class AgentAPIProxyTest(unittest.TestCase):
                 return
 
         metrics_srv = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=metrics_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=metrics_srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(metrics_srv.server_close)
         self.addCleanup(metrics_srv.shutdown)
 
@@ -1559,7 +1653,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
                 return
 
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.upstream.server_close)
         self.addCleanup(self.upstream.shutdown)
 
@@ -1625,7 +1719,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         CredentialProxyHandler.authenticator = authenticator
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -2389,9 +2483,10 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual("application/jsonX-Injected: 1Set-Cookie: a=b", headers["Content-Type"])
 
     def test_the_tls_context_is_built_once_per_relay(self):
-        relay = credential_proxy.GoogleApiRelay()
-        first = relay.connection("monitoring.googleapis.com")
-        second = relay.connection("monitoring.googleapis.com")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            first = relay.connection("monitoring.googleapis.com")
+            second = relay.connection("monitoring.googleapis.com")
         self.assertIs(first._context, second._context)
 
     def test_a_credential_the_broker_cannot_obtain_is_503_and_names_only_the_type(self):
@@ -3204,7 +3299,8 @@ class GoogleApiRelayCredentialTest(unittest.TestCase):
                 relay.authorization_header()
 
     def test_the_upstream_connection_is_tls_on_443_with_a_bounded_connect(self):
-        connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
         self.assertIsInstance(connection, http.client.HTTPSConnection)
         self.assertEqual("monitoring.googleapis.com", connection.host)
         self.assertEqual(credential_proxy.API_RELAY_UPSTREAM_PORT, connection.port)

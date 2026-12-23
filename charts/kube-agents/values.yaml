@@ -35,10 +35,24 @@
 # And templates/tier-permissions-admission-policy.yaml: setting, changing or removing a
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
+# And templates/helpers-script-paths-admission-policy.yaml, written in the chart: the helpers
+# AgentProfile must keep its sa-role-watch, upgrade-readiness-watch and listing-none-watch script entries at the
+# paths reserved for them in the worker image, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
+# repositories this chart renders for it from profiles.helpers and global.imageRegistry (any tag
+# or digest).
+# And templates/fleet-audit-admission-policy.yaml, written in the chart: the fleet-audit
+# AgentProfile must keep dry_run (and may add report_only) as its only parameters, neither
+# required, no clusterRef, targetShape or yieldToPinned, no repositoryReads, scriptsOnly, tools,
+# scripts, bus topics or ServiceAccount of its own, tiers within read and unattended, and its harness and persona images
+# in the repositories this chart renders for it from profiles.fleetAudit and global.imageRegistry
+# (any tag or digest). The profile still renders where this policy doesn't ship.
 # And templates/unattended-writes-admission-policy.yaml: a new or changed entry of the
 # PlatformAgent's spec.schedules.unattendedWrites carries the requester's user name in
 # setBy, and the web console changes no entry. The operator uses an entry of that list
 # only when it saw the entry arrive while this policy was in the cluster as it ships.
+# And templates/unattended-writes-record-admission-policy.yaml: only the operator's
+# ServiceAccount adds, changes or removes the PlatformAgent's status.unattendedWrites, the
+# operator's record of that list.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -184,7 +198,9 @@ operator:
   # A2A bus images from global.thirdPartyImageRegistry) and the image values
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
-  # appended afterwards and therefore still wins.
+  # appended afterwards and therefore still wins. The exceptions are
+  # KUBE_AGENTS_PROFILE_PINS and the HELPERS_PROFILE_IMAGE_REPOSITORIES it
+  # replaced: an entry of either name fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator
@@ -272,8 +288,8 @@ operator:
     enabled: true
   # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
   # runs, submitting them to the A2A gateway as unattended tasks, and renders
-  # the built-in schedules (today only the compliance-audit canary, where
-  # profiles.fleetAudit is enabled). false sets
+  # the built-in schedules (shadow canaries, each where its profile is
+  # enabled: profiles.fleetAudit or profiles.helpers). false sets
   # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
   # stored and nothing fires, and the operator holds no trigger grant on the
   # bus. An A2A_AGENT_SCHEDULES entry in extraEnv wins.
@@ -296,7 +312,9 @@ operator:
   # gateway; an A2A_SLACK_TEST_USERS entry in extraEnv wins.
   slackTestUsers: []
   # How many delegate requests one AgentProfile task may make, each minted or
-  # refused using one up (the A2A gateway's delegation.rounds rule). 1, the
+  # refused using one up (the A2A gateway's delegation.rounds rule), except a
+  # scheduled script run, which gets the rounds its scope sweep needs
+  # (A2A_SCRIPT_DELEGATION_ROUNDS_MAX on the gateway, 16 by default). 1, the
   # only value supported for now (lifting it is a later change): the schema
   # and the render refuse anything else. Rendered onto the gateway as
   # A2A_DELEGATION_ROUNDS_MAX by the controller manager, which renders 1 for
@@ -548,8 +566,10 @@ litellm:
   # router_settings.fallbacks entry for every primary alias. A fallback is
   # visible in the x-litellm-attempted-fallbacks response header. The fallback
   # alias carries this reasoning_effort and never the Gemini thinking key, which
-  # the primary aliases keep. Chart-only; the kustomize dev base carries no such
-  # key.
+  # the primary aliases keep. It always serves the primary's model: no value
+  # here renders a fallback to another model, which the agent cannot see, or
+  # to a smaller one, a degraded mode (site: inference-gateway page, "Fallback
+  # alias and parameter dropping"). Chart-only; the kustomize dev base carries no such key.
   fallback:
     modelName: ""
     reasoningEffort: ""
@@ -676,11 +696,27 @@ litellm:
     # them, because a NetworkPolicy cannot name a DNS name.
     egressCIDRs: []
     # Optional Secret holding a CA bundle (PEM) that signs the server's TLS
-    # certificate. Trusted for this endpoint only; every other upstream keeps
-    # the public roots.
+    # certificate. Trusted for this endpoint only (ssl_verify on its entries)
+    # and the OAuth2 token URL; every other upstream keeps the public roots.
+    # core-agent's requests (AgentProfile workers, chat sessions) use LiteLLM's
+    # Gemini-native route, which ignores ssl_verify, so they need
+    # trustCAProcessWide below.
     caBundleSecretRef:
       name: ""
       key: "ca.crt"
+    # Opt-in, openai_compatible only: also append caBundleSecretRef's bundle
+    # to the gateway's combined trust file beside the public roots, which
+    # LiteLLM's Gemini-native routes read. Needed for core-agent to reach a
+    # server behind a private CA. Turned on, every upstream the gateway calls
+    # trusts this CA, not only the server.
+    # The gateway's egress rule for HTTPS to public addresses is not narrowed
+    # for this provider, and with litellm.networkPolicy: false there is no
+    # egress limit at all, so the CA can vouch for any host the gateway
+    # reaches. Use a dedicated issuing CA whose certificate carries X.509
+    # nameConstraints limited to the server's names, which OpenSSL enforces,
+    # rather than a broad corporate root. Restart the gateway after changing
+    # the Secret. Needs caBundleSecretRef.name.
+    trustCAProcessWide: false
   # Keep in step with the kustomize base
   # (k8s-operator/config/integrations/litellm/base/deployment.yaml), which is
   # the dev copy of this gateway.
@@ -690,7 +726,7 @@ litellm:
     # copies: a chart pinned to a version the mirror was never populated with
     # is an ImagePullBackOff. This pin sat a release behind the kustomize base
     # for exactly that reason.
-    tag: "v1.108.18@sha256:1b20db644161125f239a8ed50b8c5f7a337ffdea730260099861190cc6bb8080"
+    tag: "v1.108.33@sha256:3cb4df70b7ef8029c6b8cbf7421b11b96e4eee9636bb8e49bdf47f4737eef35c"
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Rollout strategy — the canonical home for this argument. The chart template
@@ -958,7 +994,7 @@ hindsight:
     # tag, because that is what mirror-images pushes.
     image:
       repository: ghcr.io/vectorize-io/hindsight-api
-      tag: "1.3.2@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a"
+      tag: "1.3.3@sha256:531b56f3d7085e26c7616f5a8fe17694a3e154f09b55dfba59ee2991ae2a2774"
       pullPolicy: IfNotPresent
     # Rollout strategy for the hindsight-api Deployment.
     #
@@ -1157,7 +1193,7 @@ githubMinter:
 fluentBit:
   image:
     repository: docker.io/fluent/fluent-bit
-    tag: "5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d"
+    tag: "5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa"
 
 # The A2A NATS bus the operator renders for every install: the nats-server
 # StatefulSet, the nats-box provision Job it runs against it, and the config
@@ -1179,7 +1215,7 @@ a2aBus:
   images:
     nats:
       repository: docker.io/library/nats
-      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+      tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
     natsBox:
       repository: docker.io/natsio/nats-box
       tag: "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
@@ -1212,10 +1248,10 @@ a2aBus:
       name: nats-hop-2-12-15
       repository: docker.io/library/nats
       tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
-    - version: "2.14.10"
-      name: nats-hop-2-14-10
+    - version: "2.14.11"
+      name: nats-hop-2-14-11
       repository: docker.io/library/nats
-      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+      tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
 
 # The shell sandbox StatefulSet the operator renders beside every agent pod.
 # Same shape as fluentBit above and for the same reason: the chart never renders
@@ -1995,8 +2031,10 @@ platformAgent:
     # The preset the credential proxy, the agent-api-auth sidecar and the shell
     # container start from, forwarded to the CR as spec.deployment.sizingProfile
     # when set: small (the operator's defaults, and what an unset value means),
-    # medium, fleet, or auto, which sets a cluster-count floor (medium at 10
-    # clusters, fleet at 25) and steps up on sustained utilization (>= 75% for 5m)
+    # medium, fleet, or auto, which sets a floor from the fleet's shape
+    # (clusters, nodes, node pools, controllers, pods and open remediation pull
+    # requests; the sizing guide's tier table has the thresholds) and steps up on
+    # sustained utilization (>= 75% for 5m)
     # or steps down one tier at a time to the floor (<= 55% for 25m after a
     # 30m cooldown). Only auto enables active-standby RollingUpdate on
     # credential-proxy (default and fixed profiles keep Recreate). Under auto the
@@ -2157,11 +2195,12 @@ platformAgent:
     # `Disabled` (the default) or `Enabled`. Enabled gives the chart's built-in
     # `read` and `unattended` Tiers their read rules
     # (files/builtin-tier-read-rules.yaml) and sets the PlatformAgent's
-    # spec.security.tierIdentity. The operator turns tier identity on only in a
-    # release that carries every piece it needs (#9520, #9521, #9693), and only
-    # once the TierIdentityReady condition is True; until then the condition
-    # says what is missing and nothing changes. Once tier identity is on, a
-    # task at a built-in tier reads only the resources those rules name:
+    # spec.security.tierIdentity. The rules apply at once: the operator renders
+    # them, and kube-proxy holds a task at either built-in tier to them, while
+    # the broker runs no kubectl for those tasks. The per-tier mint waits: the
+    # operator turns it on only in a release that carries every piece it needs
+    # (#9520, #9521, #9693), and only once the TierIdentityReady condition is
+    # True. A task at a built-in tier reads only the resources those rules name:
     # every built-in Kubernetes resource but Secrets, plus metrics,
     # kube-agents' own resources and the Argo CD, Flux and Config Sync
     # resources; a cluster's other CustomResourceDefinitions only once added
@@ -2245,15 +2284,22 @@ platformAgent:
     # Convenience for dev installs: create the Secret from `data` below.
     # Prefer a pre-created Secret (external secret management) in production.
     #
-    # Two further keys are read from this Secret and generated rather than
+    # Three keys are read from this Secret and generated rather than
     # required, because nobody has to choose their value:
+    #   API_SERVER_KEY      bearer key for the agent API door (agent-api-auth),
+    #                       which the web console presents
     #   SESSION_KV_API_KEY  bearer token for the pod-local Session KV server
     #   SESSION_KV_SALT     HMAC salt for pseudonymising chat identities
     # With create=true they are generated on install and carried forward on
-    # upgrade. With create=false (the production path) they come from whatever
-    # created the Secret — the terraform/examples/full-install composition
-    # generates them.
-    # If they are absent the pod still starts, but not everything in it does:
+    # upgrade (a value in `data` wins). With create=false (the production
+    # path) they come from whatever created the Secret. (The
+    # terraform/examples/full-install composition uses create=true and
+    # supplies all three through `data`.) Under
+    # `helm template` or `--dry-run` there is no cluster to carry a value from,
+    # so a rendered-only manifest shows a fresh one; a client-side render that
+    # is applied (Argo CD) uses create=false instead.
+    # If the Session KV pair is absent the pod still starts, but not
+    # everything in it does:
     #   - the in-pod k8s-event-watcher treats an empty SESSION_KV_API_KEY as
     #     fatal and exits on every start, so NO cluster events are watched.
     #     The container stays Ready, so its log is the only place this shows.
@@ -2325,12 +2371,31 @@ platformAgent:
   # caBundleRef is for a proxy that re-signs HTTPS with a private CA: it names
   # a Secret key, in the release namespace, holding that CA's certificates in
   # PEM (key defaults to ca.crt). The same pods trust them beside the
-  # public CAs for every request they make out of the cluster, so whoever
-  # holds that CA's private key can read and change those requests. It needs
-  # httpsProxy. A pod reads the bundle when it starts: restart the credential
-  # broker and its exec tier, the A2A gateway, the Teams inbound receiver,
-  # kube-proxy, LiteLLM and the token minter after creating or changing the
-  # Secret.
+  # public CAs for every request they make out of the cluster except the
+  # credential broker's Google API relays (Cloud API /v1/gcp/, remote MCP
+  # /v1/mcp/, watcher GCP /v1/watcher/gcp/, Pub/Sub platform /v1/pubsub/gcp/,
+  # and /v1/k8s/ endpoint discovery), which verify against the public roots
+  # only by default: exempt *.googleapis.com (or your custom universe domain)
+  # from TLS inspection at the proxy, or set trustCABundleForCloudAPIRelay:
+  # true (which lets the proxy terminate TLS for those relays and read the
+  # relay's Google access token). The fleet-Kubernetes watcher relay to a
+  # cluster reached by its DNS endpoint carries the same token and follows the
+  # same rule: public roots only (exempt *.gke.goog at the proxy) unless
+  # trustCABundleForCloudAPIRelay is true. Those broker relays and the
+  # fleet-Kubernetes watcher relay also require an http:// CONNECT proxy URL
+  # (not https://). trustCABundleForCloudAPIRelay governs those relays' own
+  # connections only: the broker's token refresh uses the Google auth library,
+  # which trusts caBundleRef and follows the proxy (with
+  # security.workloadIdentityFederation set; with Workload Identity alone the
+  # token comes from the metadata server, which never goes to the proxy), and
+  # gcloud and kubectl that the broker runs for the agent trust caBundleRef by
+  # design.
+  # Whoever holds the CA's private key can read and change requests from pods
+  # that trust it. caBundleRef needs httpsProxy, and
+  # trustCABundleForCloudAPIRelay needs caBundleRef. A pod reads the bundle
+  # when it starts: restart the credential broker and its exec tier, the A2A
+  # gateway, the Teams inbound receiver, kube-proxy, LiteLLM and the token
+  # minter after creating or changing the Secret.
   #
   #   proxy:
   #     httpsProxy: http://proxy.corp.example:3128
@@ -2341,6 +2406,7 @@ platformAgent:
   #         ports: [{ protocol: TCP, port: 3128 }]
   #     caBundleRef:
   #       name: corp-proxy-ca
+  #     trustCABundleForCloudAPIRelay: false
   proxy: {}
   # PlatformAgent.spec.schedules, passed through as written: which built-in
   # scheduled jobs run. Unset, every built-in follows its shipped default.
@@ -2380,13 +2446,25 @@ platformAgent:
   # later). An entry set here at a first install is in the list before the
   # operator's first pass, so the operator does not use it: remove it, wait
   # until the BuiltinSchedules condition does not name it and
-  # status.unattendedWrites.settled is true, and set it again.
+  # status.unattendedWrites.settled is true, and set it again. repositories
+  # lists the repositories the schedule's unattended runs reach, each with the
+  # name of its forge, its host and its path. The name is the one in the
+  # rendered PlatformAgent: the name of an entry of integration.forges, or
+  # github where the chart renders the one forge as the github alias (one
+  # plain GitHub forge at github.com; see integration below), whatever name
+  # the values give that forge. An entry with no list reaches no repository.
+  # The list is one value: a
+  # change of an item or of the order of the items is a change of the entry.
   #
   #   schedules:
   #     unattendedWrites:
   #       - name: <built-in AgentSchedule>
   #         families: [proposal]
   #         setBy: admin@example.com
+  #         repositories:
+  #           - forge: github
+  #             host: github.com
+  #             path: <organisation>/<repository>
   #
   # hermesCron: Disabled turns the agent image's Hermes cron off job by job: each
   # job a live built-in AgentSchedule replaces yields to it, and every other
@@ -2413,8 +2491,8 @@ platformAgent:
     #
     # forges:
     #   - name: github            # what repositories[].forge refers to
-    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud) or
-    #                             # bitbucket-datacenter; required when host is not github.com
+    #     provider: github        # github (default), gitlab, gitea, bitbucket (Cloud),
+    #                             # bitbucket-datacenter or azure-devops; required when host is not github.com
     #     host: ""                # empty is the provider's default (github.com), or a GitHub Enterprise
     #                             # Server hostname; required for gitea, which has none
     #     scheme: https           # https (default); http only for gitea on an
@@ -2450,6 +2528,11 @@ platformAgent:
     #       name: bitbucket-dc-token
     #     caBundleRef:            # optional: the private CA that signed the instance's certificate
     #       name: bitbucket-dc-ca
+    #   - name: azure-devops
+    #     provider: azure-devops  # Azure DevOps Services (dev.azure.com); Server is not usable until PAT Basic auth is added
+    #     namespace: my-org/my-project # organization or organization/project
+    #     credentialsRef:         # required: a Secret with a Microsoft Entra bearer token under `token`
+    #       name: azure-devops-token
     forges: []
     # repositories:
     #   - forge: github
@@ -2465,7 +2548,7 @@ platformAgent:
     #     role: context           # read-only reference material
     #
     # role is what the agent does with the repository. The list holds up to
-    # 64 entries.
+    # 2,000 entries.
     #   gitops   At most one. Read-write. By default, the fleet audit puts its
     #            ledger issue and its fix pull requests here.
     #   managed  Any number. Read-write, with the same access as the gitops
@@ -2718,6 +2801,29 @@ plugins:
 # docs/site/src/content/docs/deploy/web-console.mdx.
 webConsole:
   enabled: false
+  # Send the console's turns to the A2A gateway on the bus instead of the
+  # agent API door (#9346), with each person's login token. Off by default.
+  # On, the web console pod gets the bus's address and CA, and the
+  # PlatformAgent's spec.integration.console.webConsoleBus, which admits pods
+  # in this namespace with the web console's name and release labels to the
+  # bus's client port; what one may do there is its bus identity's grants,
+  # and only the web console's ServiceAccount holds that identity. A turn
+  # then goes on chat.console.<id>.in and its answer comes back on a reply
+  # subject the turn names, which needs a gateway that answers there: an
+  # older one still runs the turn but answers where the console can't read,
+  # so the page says the gateway isn't answering and to check the
+  # conversation before sending again. Roll the gateway before turning this
+  # on. The console's reads move too (#9347): its conversation list, a
+  # thread's history, and #alerts and #scheduled, which show each run's
+  # report, come from the gateway's console read route. They need the
+  # ingress login (webConsole.gateway.identityToken); without it the page
+  # says history needs the login, and turns still work. Conversations older
+  # than 72 hours expire, and threads started before this was turned on
+  # show no history while it is on. Chat sessions aren't listed, report posts show no
+  # step transcript and take no reply, and only the newest reports show
+  # (#10221, #10222, #10223). Replies into the agent's own sessions (event
+  # triage, scheduled checks) stay on the agent API door.
+  gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
   # for feedback reports, the PlatformAgent's status.usage block (counters,
@@ -2731,7 +2837,10 @@ webConsole:
   # creates. The console discards the counted list items; the only names
   # GET /api/environment returns are the install's AgentProfile entries and
   # the kube-agents Helm release, its namespace and the owning Argo CD
-  # Application.
+  # Application. The console also reads its repository list from the
+  # PlatformAgent. With false it cannot, so the chart passes it the list under
+  # platformAgent.integration in one environment variable, and refuses to
+  # render a list over 131000 bytes of JSON, which that variable cannot hold.
   environment:
     enabled: true
   # "Polish with Gemini" in the feedback form: POST /api/assist sends the
@@ -2949,9 +3058,11 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary, ai-security-audit-canary,
-  # fleet-consistency-drift-canary and upgrade-retrospective-canary built-ins
-  # (shadow runs) on it.
+  # operator runs the compliance-audit-canary, obtainability-audit-canary,
+  # ai-security-audit-canary, fleet-consistency-drift-canary,
+  # upgrade-retrospective-canary and security-patch-orchestrator-canary
+  # built-ins (shadow runs) on it. It also renders
+  # onboarding-canary, which doesn't run yet: its first-boot run-now ships off.
   fleetAudit:
     enabled: false
     description: >-
@@ -2997,10 +3108,16 @@ profiles:
   # allowlist is the chart's, not a value: each entry is a ported Hermes job's
   # script, run by a built-in schedule: feedback-prompt, by the
   # feedback-prompt-canary built-in (13:00 UTC daily, a shadow run that posts
-  # nothing). It always sets scriptsOnly (not a value), so the gateway refuses
-  # a prompt task on it.
+  # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
+  # shadow run that runs no curator command). It also holds sa-role-watch, run
+  # hourly by the sa-role-watch-canary built-in (a shadow run that posts
+  # nothing) only where the policy below ships and the live profile passes its
+  # pins. The kube-agents-helpers-script-paths admission policy pins that entry,
+  # scriptsOnly, an empty spec.tools and its harness and persona image
+  # repositories. It always sets scriptsOnly (not a value), so the gateway
+  # refuses a prompt task on it.
   # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
-  # helm upgrade doesn't. Off until the first helper schedule runs on it.
+  # helm upgrade doesn't. Off by default.
   helpers:
     enabled: false
     description: >-
@@ -3042,7 +3159,8 @@ profiles:
   # helpers, for helper scripts that read one target cluster: meant for a
   # helper that reads every cluster in scope, as one task per cluster, each
   # confined to the cluster it names (project, cluster and location, all
-  # required). Nothing sends it those tasks yet.
+  # required). An optional start_namespace lets a split read of one cluster
+  # name the namespace it starts from. Nothing sends it those tasks yet.
   # Its tiers are read and unattended and it is always scriptsOnly, none a
   # value: the gateway refuses a prompt task on it, and no chat session sees
   # it as a delegate target. Unattended is what lets a scheduled run hand it
@@ -3075,26 +3193,32 @@ profiles:
       ttlSecondsAfterFinished: 600
     # Tasks for different clusters run side by side.
     concurrency: 4
+    # The limit, not the request, is 1Gi: the worker's kubectl admission
+    # (deploy/sandbox/kubectl-admit.py) lets one cluster-wide read take the
+    # memory guard's watermark less a 256 MiB floor, less 3 MiB a process on
+    # gVisor. At 512Mi that is 128 MiB (about 38 MiB on gVisor at 30
+    # processes), under the 256 MiB the cost table charges a kind it doesn't
+    # list (a CRD), so such a read is refused there. At 1Gi it is 512 MiB
+    # (about 422 MiB on gVisor at 30 processes). The request, which
+    # scheduling reserves, is unchanged.
     resources:
       requests:
         cpu: 100m
         memory: 256Mi
       limits:
         cpu: 500m
-        memory: 512Mi
-  # Project planner (`agents/project-planner/persona`): answers questions about
-  # the install's own history (is anyone already on this, what happened last
-  # time, who owns it) from the managed repositories' issues and pull requests
-  # and the reviewed records in the GitOps repository. Reads no cluster and
-  # never writes. The AgentProfile is named `project-planner`.
+        memory: 1Gi
+  # Project planner (`agents/project-planner/persona`): reads the managed
+  # repositories' issues, PRs, and reviewed decision/lesson records (owners,
+  # active work, decisions). Read-only; not for clusters, alert history,
+  # onboarding, or fleet-audit reports. The AgentProfile is named
+  # `project-planner`.
   projectPlanner:
     enabled: false
     description: >-
-      Answers questions about the install's own history, read-only: is anyone
-      already working on this, what happened last time, who owns it, what did
-      we decide. Reads the managed repositories' issues and pull requests and
-      the reviewed decision and lesson records, cites every finding, and never
-      reads a cluster or writes.
+      Reads managed repositories' issues, PRs, and reviewed decision/lesson
+      records (owners, active work, decisions). Read-only; not for clusters,
+      alert history, onboarding, or fleet-audit reports.
     persona:
       image:
         repository: ghcr.io/gke-labs/kube-agents/persona-project-planner

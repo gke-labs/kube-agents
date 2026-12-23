@@ -314,6 +314,12 @@ LATEST_REPORT_WITH_OTHERS_TEXT = "--latest-report takes no other mode, path or s
 EXPORT_WITH_OTHERS_TEXT = "--export-state takes no other mode flag: it seeds the audit-report store and does nothing else"
 EXPORT_NOTHING_TEXT = "no ledger at {path}: nothing to seed"
 EXPORT_UNAVAILABLE_TEXT = "the audit-report store could not take the seed: {error}"
+EXPORT_DIFFERS_TEXT = (
+    "{stream}'s seed in the audit-report store isn't this file store's: {records}. A seed is written once, so "
+    "nothing written; export from the file store the stored seed came from, or leave it"
+)
+EXPORT_DIFFERS_RECORD_TEXT = "{run} sha256 {stored} stored, {local} here"
+EXPORT_SUPERSEDED_TEXT = "{stream} has had a completed scheduled run, so the audit-report store no longer takes or serves its seed; nothing written"
 REPORT_IS_LINK_TEXT = "--report must not be named {name}: that is the link a full run points at the newest report"
 LOCK_HELD_TEXT = "another retrospective run holds {path} since {since}; waited {minutes} min for it; nothing written"
 # `--probe-lock`, the SOP's probe before `start`: a non-blocking flock attempt
@@ -1434,12 +1440,17 @@ MONITORING_PAGES_MAX = 10
 HTTP_OK = 200
 LOG_BYTES_METRIC = "logging.googleapis.com/byte_count"
 LOG_BYTES_RESOURCE_TYPE = "k8s_container"
-LOG_VOLUME_FILTER_FORMAT = 'metric.type="{metric}" AND resource.type="{resource}" AND resource.labels.cluster_name="{cluster}" AND resource.labels.location="{location}"'
+LOG_VOLUME_FILTER_FORMAT = 'metric.type="{metric}" AND resource.type="{resource}" AND resource.labels.project_id="{project}" AND resource.labels.cluster_name="{cluster}" AND resource.labels.location="{location}"'
 LOG_VOLUME_WINDOW = timedelta(days=7)
 LOG_VOLUME_ALIGNMENT = f"{int(LOG_VOLUME_WINDOW.total_seconds())}s"
 LOG_VOLUME_ALIGNER = "ALIGN_SUM"
 LOG_VOLUME_REDUCER = "REDUCE_SUM"
-LOG_VOLUME_GROUP_BY = ("resource.labels.namespace_name", "resource.labels.container_name")
+# The three cluster labels too: while the install excludes a cluster, the
+# broker passes a series only when its labels name the task's cluster.
+LOG_VOLUME_GROUP_BY = (
+    "resource.labels.namespace_name", "resource.labels.container_name",
+    "resource.labels.project_id", "resource.labels.location", "resource.labels.cluster_name",
+)
 LOG_VOLUME_NAMESPACE_LABEL = "namespace_name"
 LOG_VOLUME_CONTAINER_LABEL = "container_name"
 # Both must hold for a breach: at least this many times the week before, and
@@ -1942,8 +1953,12 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
     `report-seed`, which a profile run reads until a run of its own saves a
     record. The file store is read as a run reads it: under the lock, and
     refused where a run would refuse it (a crash record, guards absent beside
-    a ledger, a reset pending its baseline). Safe to retry: each record the
-    store lacks is written, and one already there is left as it is.
+    a ledger, a reset pending its baseline). Safe to retry from the same
+    files: each record the store lacks is written, and one already there with
+    these bytes is left as it is. A stored seed with other bytes (the files
+    moved on since, or another store) stops the export with both digests and
+    nothing written (#10820), and once one of the stream's scheduled runs has
+    completed the store takes no seed at all.
     """
     _sibling_scripts()
     import audit_report  # noqa: PLC0415
@@ -1974,11 +1989,28 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
         store = report_status.BrokerReportStore(os.environ.get(report_status.BROKER_URL_ENV, ""))
         repo = audit_report.shadow_store_repo(AUDIT_ID)
         records = run_records(report_status.SEED_RUN, ledger, guards, markdown, index)
+        # Every stored seed is compared before anything is written (#10820): a
+        # retry whose files moved on since would otherwise report the seed as
+        # done while the store holds another one, and write half of a pair.
+        stored = {prefix: store.read_run_record(prefix, stream, repo, report_status.SEED_RUN) for prefix, _ in records}
+        differs = [
+            EXPORT_DIFFERS_RECORD_TEXT.format(
+                run=f"{prefix}{report_status.SEED_RUN}",
+                stored=hashlib.sha256(stored[prefix]).hexdigest(),
+                local=hashlib.sha256(data).hexdigest(),
+            )
+            for prefix, data in records
+            if stored[prefix] is not None and stored[prefix] != data
+        ]
+        if differs:
+            return EXIT_USAGE, EXPORT_DIFFERS_TEXT.format(stream=stream, records="; ".join(differs))
         written = []
         for prefix, data in records:
-            if store.read_run_record(prefix, stream, repo, report_status.SEED_RUN) is None:
+            if stored[prefix] is None:
                 store.write_run_record(prefix, stream, repo, report_status.SEED_RUN, data)
                 written.append(prefix)
+    except report_status.SeedSuperseded:
+        return EXIT_USAGE, EXPORT_SUPERSEDED_TEXT.format(stream=stream)
     except (StateUnreadable, PermissionError, OSError, ValueError, report_status.ReportStoreError) as exc:
         return EXIT_USAGE, EXPORT_UNAVAILABLE_TEXT.format(error=exc)
     except Exception as exc:  # noqa: BLE001 -- the install's key unreadable: one line, never a traceback
@@ -5253,11 +5285,11 @@ def bytes_text(count: float | int) -> str:
     return f"{int(value)} {unit}" if unit == BYTES_UNITS[0] else f"{value:.1f} {unit}"
 
 
-def log_volume_params(cluster_name: str, location: str, start: datetime, end: datetime) -> dict:
+def log_volume_params(project: str, cluster_name: str, location: str, start: datetime, end: datetime) -> dict:
     """The timeSeries.list query for one week of ingestion bytes per
     namespace and container: one point per series over the whole interval."""
     return {
-        "filter": LOG_VOLUME_FILTER_FORMAT.format(metric=LOG_BYTES_METRIC, resource=LOG_BYTES_RESOURCE_TYPE, cluster=cluster_name, location=location),
+        "filter": LOG_VOLUME_FILTER_FORMAT.format(metric=LOG_BYTES_METRIC, resource=LOG_BYTES_RESOURCE_TYPE, project=project, cluster=cluster_name, location=location),
         "interval.startTime": fmt_ts(start),
         "interval.endTime": fmt_ts(end),
         "aggregation.alignmentPeriod": LOG_VOLUME_ALIGNMENT,
@@ -5320,8 +5352,8 @@ def fetch_log_volume(session: SessionFn | None, project: str, cluster_name: str,
     once now has passed its end. `error` is set when either read failed."""
     after_end = last_end + LOG_VOLUME_WINDOW
     complete = now >= after_end
-    before_params = log_volume_params(cluster_name, location, first_start - LOG_VOLUME_WINDOW, first_start)
-    after_params = log_volume_params(cluster_name, location, last_end, min(after_end, now))
+    before_params = log_volume_params(project, cluster_name, location, first_start - LOG_VOLUME_WINDOW, first_start)
+    after_params = log_volume_params(project, cluster_name, location, last_end, min(after_end, now))
     out = {"before_start": fmt_ts(first_start - LOG_VOLUME_WINDOW), "first_start": fmt_ts(first_start), "last_end": fmt_ts(last_end), "after_end": fmt_ts(after_end), "after_complete": complete, "before_total": 0, "after_total": 0, "rows": [], "error": None, "requests": [before_params, after_params]}
     if session is None:
         out["error"] = NO_MONITORING_SESSION_TEXT

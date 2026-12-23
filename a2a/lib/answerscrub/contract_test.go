@@ -133,3 +133,30 @@ func TestScrubInlineIsAFixedPointAndScrubAgreesWithIt(t *testing.T) {
 		t.Fatalf("%d of %d texts changed, want at least %d", changed, len(corpus), floor)
 	}
 }
+
+// TestTheExecutorsOutputPassesTheGatewaysScrub: the executors publish
+// ScrubMarkerBracketRuns(ScrubKeySeparatorForms(Scrub(text, seen))), and the
+// gateway scrubs what a child publishes with the same three steps on its way
+// to a parent (#9807).
+// Over the seeded corpus the gateway's pass leaves the executors' output as
+// it is. The class that was the known exception, a word right after a run
+// the bracket step took, passes too since the bracket step settles (#9847),
+// and is kept here as a case.
+func TestTheExecutorsOutputPassesTheGatewaysScrub(t *testing.T) {
+	gateway := func(s string) string { return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(ScrubInline(s))) }
+	executor := func(s string) string { return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(Scrub(s, nil))) }
+	for i, text := range contractCorpus(9807, 400) {
+		e := executor(text)
+		if g := gateway(e); g != e {
+			t.Errorf("text %d: the gateway's scrub changed the executors' output:\n executor %q\n  gateway %q", i, e, g)
+		}
+	}
+	settledCases := map[string]string{
+		"a word after a run the bracket step took": "token=v1.[REDACTED]" + "a1B2c3D4e5" + " " + "f6G7h8J9k0",
+	}
+	for class, text := range settledCases {
+		if e := executor(text); gateway(e) != e {
+			t.Errorf("%s: the gateway's scrub changed the executors' output:\n executor %q\n  gateway %q", class, e, gateway(e))
+		}
+	}
+}
