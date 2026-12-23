@@ -3075,7 +3075,7 @@ func TestMemoryCacheStoreMutationIsolationAndEdgeCases(t *testing.T) {
 		t.Fatalf("Get nilval = (%#v, %v, %v), want nil slice", got, ok, err)
 	}
 
-	// 3. Oversized Set removes existing entry, updates occupancy once, and ignores missing key.
+	// 3. Oversized Set and setOwned remove existing entries, update occupancy once, and ignore missing keys.
 	var occCalls int
 	store.onOccupancy = func(int64, int) { occCalls++ }
 	oversized := make([]byte, (128<<10)+1)
@@ -3093,6 +3093,26 @@ func TestMemoryCacheStoreMutationIsolationAndEdgeCases(t *testing.T) {
 	}
 	if _, ok, _ := store.Get(ctx, "large"); ok {
 		t.Fatalf("existing key was not removed when overwritten by oversized value")
+	}
+
+	if err := store.setOwned(ctx, "owned-target", []byte("present"), time.Minute); err != nil {
+		t.Fatalf("setOwned owned-target: %v", err)
+	}
+	occCalls = 0
+	if err := store.setOwned(ctx, "owned-missing", oversized, time.Minute); err != nil {
+		t.Fatalf("setOwned oversized missing: %v", err)
+	}
+	if occCalls != 0 {
+		t.Fatalf("oversized setOwned on missing key fired onOccupancy %d times, want 0", occCalls)
+	}
+	if err := store.setOwned(ctx, "owned-target", oversized, time.Minute); err != nil {
+		t.Fatalf("setOwned oversized existing: %v", err)
+	}
+	if occCalls != 1 {
+		t.Fatalf("oversized setOwned on existing key fired onOccupancy %d times, want 1", occCalls)
+	}
+	if _, ok, _ := store.Get(ctx, "owned-target"); ok {
+		t.Fatalf("existing key was not removed when setOwned received oversized value")
 	}
 
 	// 4. Zero/negative TTL removes existing entry without storing.
@@ -3466,6 +3486,73 @@ func TestResponseCacheStaleKeySkipsStoreGetBeforeMiss(t *testing.T) {
 	custom.mu.Unlock()
 	if getsAfter != getsBefore {
 		t.Errorf("stale key called store.Get %d times, want 0", getsAfter-getsBefore)
+	}
+
+	// The recovered miss refilled the cache and cleared the stale marker via setStale(key, false),
+	// so staleCount drops back to 0 and the next GET hits the store.
+	rc := h.(*handler).cache
+	if got := rc.staleCount.Load(); got != 0 {
+		t.Fatalf("staleCount after recovered fill = %d, want 0", got)
+	}
+	recHit := serve(h, newClusterRequest(http.MethodGet, target, nil))
+	if recHit.Header().Get(headerCacheStatus) != cacheStatusHit {
+		t.Fatalf("follow-up GET after recovery status = %q, want %q", recHit.Header().Get(headerCacheStatus), cacheStatusHit)
+	}
+}
+
+func TestResponseCacheStaleKeyConcurrentToggleRace(t *testing.T) {
+	t.Parallel()
+
+	const (
+		keyCount   = 4
+		togglers   = 4
+		readers    = 4
+		iterations = 200
+	)
+	rc := newResponseCache(&CacheConfig{DefaultResourceTTL: time.Minute}, NewMetrics())
+	keys := make([]string, keyCount)
+	for i := range keyCount {
+		keys[i] = fmt.Sprintf("k8s:%s:stale-toggle-%d", InClusterID, i)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := range togglers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := range iterations {
+				k := keys[(id+i)%keyCount]
+				rc.setStale(k, true)
+				rc.setStale(k, false)
+			}
+		}(g)
+	}
+	for g := range readers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := range iterations {
+				_ = rc.isStale(keys[(id+i)%keyCount])
+			}
+		}(g)
+	}
+
+	close(start)
+	wg.Wait()
+
+	for _, k := range keys {
+		rc.setStale(k, false)
+	}
+	if got := rc.staleCount.Load(); got != 0 {
+		t.Fatalf("staleCount after clearing all keys = %d, want 0", got)
+	}
+	for _, k := range keys {
+		if rc.isStale(k) {
+			t.Fatalf("isStale(%q) = true after clearing all keys", k)
+		}
 	}
 }
 

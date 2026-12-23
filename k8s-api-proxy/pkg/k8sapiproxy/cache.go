@@ -232,23 +232,10 @@ func (s *MemoryCacheStore) Set(ctx context.Context, key string, value []byte, tt
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if ttl <= 0 {
-		return s.setOwned(ctx, key, nil, ttl)
+	// maxBytes is immutable after NewMemoryCacheStore, so capacity can be checked before cloning.
+	if ttl <= 0 || int64(len(value)) > s.maxBytes {
+		return s.setOwned(ctx, key, nil, 0)
 	}
-	// Check capacity under mu so an oversized value is never cloned before rejection.
-	s.mu.Lock()
-	if int64(len(value)) > s.maxBytes {
-		if existing, ok := s.items[key]; ok {
-			s.removeEntryLocked(existing)
-			if s.onOccupancy != nil {
-				s.onOccupancy(s.usedBytes, len(s.items))
-			}
-		}
-		s.mu.Unlock()
-		return nil
-	}
-	s.mu.Unlock()
-
 	return s.setOwned(ctx, key, bytes.Clone(value), ttl)
 }
 
