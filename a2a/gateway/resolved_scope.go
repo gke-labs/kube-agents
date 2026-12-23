@@ -380,6 +380,13 @@ type resolvedListingCache interface {
 	listedFromConfigMap(doc *resolvedScope) bool
 }
 
+// resolvedListingCacheContext is an optional extension of resolvedListingCache
+// that bounds the listing ConfigMap read by the caller's context.
+type resolvedListingCacheContext interface {
+	resolvedListingCache
+	clustersOfContext(ctx context.Context, doc *resolvedScope) (map[string]resolvedClusters, bool)
+}
+
 // resolvedScopeSource reads the resolved scope document.
 type resolvedScopeSource interface {
 	load(ctx context.Context) (*resolvedScope, error)
@@ -426,10 +433,15 @@ type configMapResolvedScope struct {
 // clustersOf is doc's cluster listing (listingFor), read and parsed once per
 // document read.
 func (s *configMapResolvedScope) clustersOf(doc *resolvedScope) (map[string]resolvedClusters, bool) {
+	return s.clustersOfContext(context.Background(), doc)
+}
+
+// clustersOfContext is clustersOf bounded by ctx (and resolvedScopeReadTimeout).
+func (s *configMapResolvedScope) clustersOfContext(ctx context.Context, doc *resolvedScope) (map[string]resolvedClusters, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if doc == nil || doc != s.listingDoc {
-		listing, known, served := s.listingFor(doc)
+		listing, known, served := s.listingFor(ctx, doc)
 		if doc == nil {
 			return listing, known
 		}
@@ -451,7 +463,7 @@ func (s *configMapResolvedScope) listedFromConfigMap(doc *resolvedScope) bool {
 // object or run, or a listing that can't be read, is refused, is missing or
 // doesn't match. None of these errors; a failed read is logged here, and
 // warnNoListing reports a document marked as having no listing.
-func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (listing map[string]resolvedClusters, known, served bool) {
+func (s *configMapResolvedScope) listingFor(ctx context.Context, doc *resolvedScope) (listing map[string]resolvedClusters, known, served bool) {
 	if doc == nil || s.clustersName == "" || len(doc.ClustersRef) == 0 || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
 		return nil, false, false
 	}
@@ -469,9 +481,9 @@ func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (listing map[str
 		listing, known = resolvedClustersOf(&listed)
 		return listing, known, true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), resolvedScopeReadTimeout)
+	rctx, cancel := context.WithTimeout(ctx, resolvedScopeReadTimeout)
 	defer cancel()
-	raw, err := s.readListing(ctx, ref.SHA256)
+	raw, err := s.readListing(rctx, ref.SHA256)
 	if err != nil {
 		if s.log != nil && s.warnedFor != doc.ResolvedAt {
 			s.warnedFor = doc.ResolvedAt
@@ -585,12 +597,18 @@ func (g *Gateway) checkScope(decl *scopeDeclaration, t clusterTarget) error {
 // resolvedScopeReadTimeout: nil with the error when it can't be read, and nil
 // when the gateway reads none.
 func (g *Gateway) loadResolvedScope() (*resolvedScope, error) {
+	return g.loadResolvedScopeContext(context.Background())
+}
+
+// loadResolvedScopeContext is loadResolvedScope bounded by ctx (and
+// resolvedScopeReadTimeout).
+func (g *Gateway) loadResolvedScopeContext(ctx context.Context) (*resolvedScope, error) {
 	if g.resolvedScope == nil {
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), resolvedScopeReadTimeout)
+	rctx, cancel := context.WithTimeout(ctx, resolvedScopeReadTimeout)
 	defer cancel()
-	doc, err := g.resolvedScope.load(ctx)
+	doc, err := g.resolvedScope.load(rctx)
 	if err != nil {
 		return nil, err
 	}
@@ -618,6 +636,16 @@ func (g *Gateway) scopeVerdict(decl *scopeDeclaration, idx *resolvedIndex, armed
 // served it (#9662). A source that keeps none (a test fake) serves the
 // listing it attached to doc.Clusters.
 func (g *Gateway) resolvedClusters(doc *resolvedScope) (map[string]resolvedClusters, bool, bool) {
+	return g.resolvedClustersContext(context.Background(), doc)
+}
+
+// resolvedClustersContext is resolvedClusters bounded by ctx when the listing
+// cache supports it.
+func (g *Gateway) resolvedClustersContext(ctx context.Context, doc *resolvedScope) (map[string]resolvedClusters, bool, bool) {
+	if c, ok := g.resolvedScope.(resolvedListingCacheContext); ok {
+		listing, known := c.clustersOfContext(ctx, doc)
+		return listing, known, c.listedFromConfigMap(doc)
+	}
 	if c, ok := g.resolvedScope.(resolvedListingCache); ok {
 		listing, known := c.clustersOf(doc)
 		return listing, known, c.listedFromConfigMap(doc)

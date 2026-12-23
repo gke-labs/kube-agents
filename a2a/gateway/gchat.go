@@ -1516,7 +1516,7 @@ func (a *GoogleChatAdapter) classify(ev *gchatEvent) (InboundMessage, string) {
 		Text:         text,
 	}
 	if text != "" {
-		a.noteTypedAnswer(msg, sender)
+		msg.Answer = a.noteTypedAnswer(msg, sender)
 	}
 	a.noteHomeCandidate(ev, msg)
 	return msg, ""

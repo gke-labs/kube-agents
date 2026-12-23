@@ -94,8 +94,10 @@ const (
 // The reply's bounds: at most cardStopNamed titles per list, each at most
 // cardStopTitleRunes runes with its "…".
 const (
-	cardStopNamed      = 5
-	cardStopTitleRunes = 80
+	cardStopNamed        = 5
+	cardStopTitleRunes   = 80
+	cardStopUntitled     = "(untitled card)"
+	sanitizeEllipsisRune = '…'
 )
 
 // cardStopRetiredKept is how many ended controls a record remembers
@@ -711,12 +713,37 @@ var (
 )
 
 func cardStopTitle(s string) string {
-	var b strings.Builder
+	out := sanitizeInlineText(s, cardStopTitleRunes)
+	if out == "" {
+		return cardStopUntitled
+	}
+	return out
+}
+
+// sanitizeInlineText neutralizes model-authored text into one safe inline line
+// of at most maxRunes Unicode runes (ending in '…' when truncated): runs of
+// whitespace, control, format, and emphasis characters become a single space,
+// angle brackets and '@' become look-alikes so mentions cannot ping, markdown
+// delimiters are neutralized so links cannot render, and dots/colons become
+// look-alikes so bare URLs and domains are not autolinked.
+func sanitizeInlineText(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	buf := make([]rune, 0, min(len(s), maxRunes))
 	space := false
+	appendRune := func(r rune) bool {
+		if len(buf) == maxRunes {
+			buf[maxRunes-1] = sanitizeEllipsisRune
+			return false
+		}
+		buf = append(buf, r)
+		return true
+	}
 	for _, r := range s {
 		switch {
 		case unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError:
-			space = b.Len() > 0
+			space = len(buf) > 0
 			continue
 		case r == '<':
 			r = '‹'
@@ -739,23 +766,20 @@ func cardStopTitle(s string) string {
 		case titleColons[r]:
 			r = '꞉'
 		case r == '*' || r == '_':
-			space = b.Len() > 0
+			space = len(buf) > 0
 			continue
 		}
 		if space {
-			b.WriteByte(' ')
+			if !appendRune(' ') {
+				return string(buf)
+			}
 			space = false
 		}
-		b.WriteRune(r)
+		if !appendRune(r) {
+			return string(buf)
+		}
 	}
-	out := b.String()
-	if out == "" {
-		return "(untitled card)"
-	}
-	if utf8.RuneCountInString(out) > cardStopTitleRunes {
-		out = string([]rune(out)[:cardStopTitleRunes-1]) + "…"
-	}
-	return out
+	return string(buf)
 }
 
 // cardCount is n with the noun "card".

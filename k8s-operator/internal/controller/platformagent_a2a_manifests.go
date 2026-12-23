@@ -802,6 +802,11 @@ const (
 	// renders nothing, which leaves the marks on. An operator switch: the
 	// marks have no field on the CR.
 	a2aTeamsMessageMarksEnvVar = "A2A_TEAMS_MESSAGE_MARKS"
+	// a2aFastPathEnvVar turns the gateway's deterministic fast-path off when
+	// "false" on the controller-manager Deployment (through operator.extraEnv);
+	// anything else renders nothing, leaving the fast-path on with zero diff
+	// on existing installs.
+	a2aFastPathEnvVar = "A2A_FAST_PATH"
 	// The gateway's rule for a Teams home conversation id
 	// (a2a/gateway/teams.go, teamsIsHomeConversationID): one of the two shapes
 	// Teams issues, "19:…" (a channel, group or meeting chat) or "a:…" (a
@@ -8587,6 +8592,12 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// configured. Matches <agent>-shell and AgentProfile worker pods.
 	if rc := shellSandboxRuntimeClassName(agent); rc != nil {
 		env = append(env, corev1.EnvVar{Name: a2aSessionRuntimeClassEnvVar, Value: *rc})
+	}
+	// Deterministic fast-path (a2a/gateway/fastpath.go): on by default; only an
+	// explicit "false" on the operator environment is forwarded so existing
+	// installs render unchanged.
+	if os.Getenv(a2aFastPathEnvVar) == strconv.FormatBool(false) {
+		env = append(env, corev1.EnvVar{Name: a2aFastPathEnvVar, Value: strconv.FormatBool(false)})
 	}
 	// The election (a2a/gateway/election.go): the Lease the gateway
 	// campaigns for and its identity there, with the election on.

@@ -70,6 +70,7 @@ const (
 	teamsRateLimitedName    = "teams_api_rate_limited_total"
 	teamsIngressLagName     = "teams_ingress_lag_seconds"
 	chatMessagesName        = "chat_messages_total"
+	fastPathAnswersName     = "fast_path_answers_total"
 	notifyMarksDroppedName  = "notify_marks_dropped_total"
 	// runStepsWriteFailuresName counts the run steps records (#10231) the
 	// gateway could not write, by reason (run_steps.go).
@@ -252,6 +253,11 @@ const (
 	chatRefused  = "refused"
 	chatInvalid  = "invalid"
 
+	// Fast-path answer outcomes for fast_path_answers_total.
+	fastPathOutcomeAnswered = "answered"
+	fastPathOutcomeFallback = "fallback"
+	fastPathOutcomeRefused  = "refused"
+
 	// metricsMaxConnections is the broker's METRICS_MAX_CONNECTIONS: at
 	// most this many connections are open at once, so a peer that reaches
 	// the port cannot spend the gateway's memory one idle connection at a
@@ -292,6 +298,8 @@ var (
 	metricsGchatOutcomes   = []string{gchatPullEvents, gchatPullEmpty, gchatPullFailed}
 	metricsTeamsOutcomes   = []string{teamsPullEvents, teamsPullEmpty, teamsPullFailed}
 	metricsChatOutcomes    = []string{chatRendered, chatTextOnly, chatRefused, chatInvalid}
+	metricsFastPathKinds   = []string{fastPathVersion, fastPathModel, fastPathClusters, fastPathSchedules, fastPathOvernight, fastPathOvernightCrons}
+	metricsFastPathResults = []string{fastPathOutcomeAnswered, fastPathOutcomeFallback, fastPathOutcomeRefused}
 	metricsPlatforms       = []string{platformGoogleChat, platformSlack, platformTeams, platformDiscord, platformConsole}
 	metricsRatings         = []string{FeedbackUp, FeedbackDown}
 	metricsAnswers         = []string{answerReply, answerCard}
@@ -363,6 +371,7 @@ type Metrics struct {
 	teamsRateLimited     *prometheus.CounterVec
 	teamsIngressLag      *prometheus.HistogramVec
 	chatMessages         *prometheus.CounterVec
+	fastPathAnswers      *prometheus.CounterVec
 	notifyMarksDropped   prometheus.Counter
 	childResultsScrubbed *prometheus.CounterVec
 	runStepsFailures     *prometheus.CounterVec
@@ -600,6 +609,12 @@ func NewMetrics() *Metrics {
 			Name:      chatMessagesName,
 			Help:      "kube-agents.chat/v1 messages the gateway handed a chat adapter or dropped, counted per hand-over, by outcome: rendered (laid out by the backend), text_only (a backend that renders none posted the fallback), refused (the backend could not hold it or its API refused it; the fallback posted), invalid (it broke a rule and was dropped; the fallback posted, or for a bad mark alone the mark was dropped).",
 		}, []string{labelOutcome}),
+		fastPathAnswers: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      fastPathAnswersName,
+			Help:      "Deterministic gateway fast-path checks, by kind (version, model, clusters, schedules, overnight, overnight_crons) and outcome (answered, fallback, refused).",
+		}, []string{labelKind, labelOutcome}),
 		notifyMarksDropped: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
@@ -698,9 +713,14 @@ func NewMetrics() *Metrics {
 		desc: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, capEntriesSignedName), "1 when every capability entry this gateway mints is signed (the capability signing seed is configured; a mint that can't sign fails), 0 when its mints are unsigned.", nil, nil),
 	}
 	m.registry.MustRegister(capSigned)
-	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.childResultsScrubbed, m.runStepsFailures, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
+	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.fastPathAnswers, m.notifyMarksDropped, m.childResultsScrubbed, m.runStepsFailures, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
 	for _, outcome := range metricsChatOutcomes {
 		m.chatMessages.WithLabelValues(outcome)
+	}
+	for _, kind := range metricsFastPathKinds {
+		for _, outcome := range metricsFastPathResults {
+			m.fastPathAnswers.WithLabelValues(kind, outcome)
+		}
 	}
 	for _, path := range metricsScrubPaths {
 		m.childResultsScrubbed.WithLabelValues(path)
@@ -873,6 +893,21 @@ func (m *Metrics) chatMessage(outcome string) {
 		return
 	}
 	m.chatMessages.WithLabelValues(outcome).Inc()
+}
+
+// fastPathAnswer counts one deterministic fast-path check under its kind and
+// outcome (answered, fallback, refused).
+func (m *Metrics) fastPathAnswer(kind, outcome string) {
+	if m == nil {
+		return
+	}
+	if !slices.Contains(metricsFastPathKinds, kind) {
+		kind = metricsLabelOther
+	}
+	if !slices.Contains(metricsFastPathResults, outcome) {
+		outcome = metricsLabelOther
+	}
+	m.fastPathAnswers.WithLabelValues(kind, outcome).Inc()
 }
 
 // notifyMarkDropped counts one conversation notify mark dropped for want of

@@ -208,3 +208,33 @@ func TestIsNewCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestIsFastPathCommand(t *testing.T) {
+	yes := map[string]string{
+		"/version":     "version",
+		"  /VERSION  ": "version",
+		"/model":       "model",
+		"/clusters":    "clusters",
+		"/schedules":   "schedules",
+		"/overnight":   "overnight",
+		"/Overnight\n": "overnight",
+	}
+	for in, want := range yes {
+		got, ok := IsFastPathCommand(in)
+		if !ok || got != want {
+			t.Errorf("IsFastPathCommand(%q) = (%q, %v), want (%q, true)", in, got, ok, want)
+		}
+		if !IsCommand(in) {
+			t.Errorf("IsCommand(%q) = false: a button must never carry a bare fast-path slash command", in)
+		}
+	}
+	no := []string{
+		"/version upgrade", "/model switch", "/clusters prod", "/schedules pause foo",
+		"/overnight alerts", "/versions", "/cluster", "/schedule", "/help", "version", "",
+	}
+	for _, in := range no {
+		if got, ok := IsFastPathCommand(in); ok {
+			t.Errorf("IsFastPathCommand(%q) = (%q, true), want false", in, got)
+		}
+	}
+}

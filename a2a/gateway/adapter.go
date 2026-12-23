@@ -155,8 +155,8 @@ type InboundMessage struct {
 	// has open (one the adapter laid out with choices). Like a click, it
 	// continues that ask's work rather than starting an ask of its own, so
 	// its chain marks the previous ask: otherwise the card that asked
-	// settles on the answer, and the ask keeps ⏸️. False on every backend
-	// but Slack.
+	// settles on the answer, and the ask keeps ⏸️. Set by the Slack, Google
+	// Chat, and Microsoft Teams adapters.
 	Answer bool
 	// ArrivedAt is when the adapter received the message, set by the Slack
 	// adapter only: the start of slack_first_ack_seconds, which ends when the

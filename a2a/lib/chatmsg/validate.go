@@ -16,15 +16,15 @@ import (
 // presenter's (slack_presenter.py, slack_status.py); the fold text cap is
 // the Slack answer fold's; the rest sit inside Slack's own limits.
 const (
-	headlineMax    = 150
+	HeadlineMax    = 150
 	noteMax        = 300
-	detailMax      = 2000
+	DetailMax      = 2000
 	rowsMax        = 20
 	rowTextMax     = 300
 	afterMax       = 5
 	afterLineMax   = 300
 	foldTitleMax   = 40
-	foldTextMax    = 12000
+	FoldTextMax    = 12000
 	columnsMax     = 10
 	columnMax      = 40
 	tableRowsMax   = 50
@@ -121,13 +121,13 @@ func Validate(m Message, c Carrier) (layout, mark error) {
 }
 
 func validateLayout(m Message) error {
-	if err := oneLine("headline", m.Headline, headlineMax); err != nil {
+	if err := oneLine("headline", m.Headline, HeadlineMax); err != nil {
 		return err
 	}
 	if err := oneLine("note", m.Note, noteMax); err != nil {
 		return err
 	}
-	if err := capped("detail", m.Detail, detailMax); err != nil {
+	if err := capped("detail", m.Detail, DetailMax); err != nil {
 		return err
 	}
 	if m.Tone != "" && !tones[m.Tone] {
@@ -229,7 +229,7 @@ func validateFold(f Fold) error {
 	if err := capped("fold.title", f.Title, foldTitleMax); err != nil {
 		return err
 	}
-	if err := capped("fold.text", f.Text, foldTextMax); err != nil {
+	if err := capped("fold.text", f.Text, FoldTextMax); err != nil {
 		return err
 	}
 	if f.Table == nil {

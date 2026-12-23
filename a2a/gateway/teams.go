@@ -558,13 +558,14 @@ func (a *TeamsAdapter) classify(act *teamsActivity) (InboundMessage, string) {
 	if dup {
 		return InboundMessage{}, "duplicate delivery of " + act.ID
 	}
-	a.noteTypedAnswer(teamsConversationID(conversation), act.ID, text, act.From.Name)
+	answer := a.noteTypedAnswer(teamsConversationID(conversation), act.ID, text, act.From.Name)
 	return InboundMessage{
 		Conversation: teamsConversationID(conversation),
 		Kind:         kind,
 		AuthorID:     author,
 		MessageID:    act.ID,
 		Text:         text,
+		Answer:       answer,
 	}, ""
 }
 

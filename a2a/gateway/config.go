@@ -214,6 +214,11 @@ const (
 // (people.go); the operator renders it only from
 // spec.telemetry.peopleSeen=false.
 const envPeopleSeen = "A2A_PEOPLE_SEEN"
+
+// envFastPath turns the gateway's deterministic fast-path answers off when
+// "false" (fastpath.go); on by default. The operator forwards "false" from its
+// own environment (operator.extraEnv) onto the gateway Deployment.
+const envFastPath = "A2A_FAST_PATH"
 const envGoogleCloudUniverseDomain = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
 
 // envKubectlCostTier is the variable the kubectl admission
@@ -451,6 +456,9 @@ type Config struct {
 	// PeopleSeenOff is the install's spec.telemetry.peopleSeen=false: the
 	// gateway records no one it sees in the people bucket.
 	PeopleSeenOff bool
+	// FastPathOff disables the gateway's deterministic fast-path answers
+	// (A2A_FAST_PATH=false, fastpath.go). Unset leaves the fast-path on.
+	FastPathOff bool
 	// SlackAllowedUsers is the Slack backend's ingress allowlist, carried
 	// from spec.integration.slack.allowedUsers the way GchatAllowedUsers is
 	// from Chat's: the gate the legacy path enforces as SLACK_ALLOWED_USERS.
@@ -1377,6 +1385,7 @@ func FromEnv() (*Config, error) {
 		strings.TrimSpace(os.Getenv(envGchatAnswerFeedback)) == strconv.FormatBool(false) ||
 		strings.TrimSpace(os.Getenv(envTeamsAnswerFeedback)) == strconv.FormatBool(false)
 	cfg.PeopleSeenOff = strings.TrimSpace(os.Getenv(envPeopleSeen)) == strconv.FormatBool(false)
+	cfg.FastPathOff = strings.EqualFold(strings.TrimSpace(os.Getenv(envFastPath)), strconv.FormatBool(false))
 	cfg.TargetAllowedUsers = map[string]map[string][]string{}
 	platformLists := map[string][]string{}
 	// Set is a list, even set empty: the operator renders the var empty for

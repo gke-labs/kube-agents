@@ -557,6 +557,12 @@ type Gateway struct {
 	// through the broker (report_store.go); nil reads nothing, and every
 	// report is the run's result.
 	reportStore reportStoreReader
+	// fastPathReports overrides the report bucket reader for fast-path
+	// overnight queries in tests (fastpath.go); nil uses gatewayReportSource.
+	fastPathReports consoleReportSource
+	// fastPathClock overrides time.Now for fast-path freshness and window
+	// calculations in tests (fastpath.go); nil uses time.Now.
+	fastPathClock func() time.Time
 	// reports keeps the notify route's posts into conversations for the
 	// replies under them (reports.go).
 	reports pushedReports
@@ -2438,6 +2444,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		default:
 			g.post(rec.Key, nothingRunningNotice)
 		}
+	case g.tryFastPath(ctx, rec, msg, backend, active):
+		// Answered deterministically from gateway-local authoritative state
+		// (fastpath.go); no task started and ActiveTask unchanged.
 	case active != nil && !active.Detached && msg.Profile != "":
 		// A turn naming an AgentProfile is a new task for it, never a
 		// follow-up to whatever runs here; steering it in would drop the

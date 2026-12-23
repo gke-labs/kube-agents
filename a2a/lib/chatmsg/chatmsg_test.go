@@ -83,14 +83,14 @@ func TestEveryRule(t *testing.T) {
 		{"schema absent", func(m *Message) { m.Schema = "" }, "schema"},
 		{"schema of another version", func(m *Message) { m.Schema = "kube-agents.chat/v2" }, "schema"},
 
-		{"headline at cap", func(m *Message) { m.Headline = wide(headlineMax) }, ""},
-		{"headline over cap", func(m *Message) { m.Headline = wide(headlineMax + 1) }, "headline"},
+		{"headline at cap", func(m *Message) { m.Headline = wide(HeadlineMax) }, ""},
+		{"headline over cap", func(m *Message) { m.Headline = wide(HeadlineMax + 1) }, "headline"},
 		{"headline two lines", func(m *Message) { m.Headline = "one\ntwo" }, "headline"},
 		{"note at cap", func(m *Message) { m.Note = long(noteMax) }, ""},
 		{"note over cap", func(m *Message) { m.Note = long(noteMax + 1) }, "note"},
 		{"note two lines", func(m *Message) { m.Note = "one\r\ntwo" }, "note"},
-		{"detail at cap, many lines", func(m *Message) { m.Detail = long(detailMax-2) + "\n\n" }, ""},
-		{"detail over cap", func(m *Message) { m.Detail = long(detailMax + 1) }, "detail"},
+		{"detail at cap, many lines", func(m *Message) { m.Detail = long(DetailMax-2) + "\n\n" }, ""},
+		{"detail over cap", func(m *Message) { m.Detail = long(DetailMax + 1) }, "detail"},
 
 		{"tone success", func(m *Message) { m.Tone = ToneSuccess }, ""},
 		{"tone critical", func(m *Message) { m.Tone = ToneCritical }, ""},
@@ -145,8 +145,8 @@ func TestEveryRule(t *testing.T) {
 		{"after line two lines", func(m *Message) { m.After = []string{"a\nb"} }, "after[0]"},
 
 		{"fold title over cap", func(m *Message) { m.Fold.Title = long(foldTitleMax + 1) }, "fold.title"},
-		{"fold text at cap", func(m *Message) { m.Fold.Text = long(foldTextMax) }, ""},
-		{"fold text over cap", func(m *Message) { m.Fold.Text = long(foldTextMax + 1) }, "fold.text"},
+		{"fold text at cap", func(m *Message) { m.Fold.Text = long(FoldTextMax) }, ""},
+		{"fold text over cap", func(m *Message) { m.Fold.Text = long(FoldTextMax + 1) }, "fold.text"},
 		{"fold without a table", func(m *Message) { m.Fold.Table = nil }, ""},
 		{"table with no columns", func(m *Message) { m.Fold.Table = &Table{} }, "fold.table.columns"},
 		{"table over column cap", func(m *Message) {
@@ -590,7 +590,7 @@ func TestAssertion27(t *testing.T) {
 		// Only the mark is read and validated: a layout field over its cap
 		// is not looked at, a bad mark is.
 		m := full()
-		m.Headline = strings.Repeat("a", headlineMax+1)
+		m.Headline = strings.Repeat("a", HeadlineMax+1)
 		if r := Read(Terminal, []lib.Part{dataPart(t, m)}); r.Mark == nil || len(r.Problems) != 0 || r.Message != nil {
 			t.Errorf("Read(terminal) read past the mark: %+v", r)
 		}
@@ -662,7 +662,7 @@ func TestAssertion27(t *testing.T) {
 func TestAssertion28(t *testing.T) {
 	const fallback = "3 of 12 clusters are behind the GKE stable channel."
 	breaks := map[string]func(*Message){
-		"a cap":              func(m *Message) { m.Headline = strings.Repeat("a", headlineMax+1) },
+		"a cap":              func(m *Message) { m.Headline = strings.Repeat("a", HeadlineMax+1) },
 		"a tone":             func(m *Message) { m.Tone = "blue" },
 		"a status":           func(m *Message) { m.Plan.Items[0].Status = "done" },
 		"an unsafe url":      func(m *Message) { m.Links[0].URL = "javascript:alert(1)" },

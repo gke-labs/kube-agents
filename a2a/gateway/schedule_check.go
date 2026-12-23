@@ -403,6 +403,12 @@ func (s *informerScheduleSource) settled(name, key string, now time.Time) bool {
 	return !last.IsZero() && now.Sub(last) >= scheduleCheckGrace
 }
 
+// scheduleLister is an optional scheduleSource capability returning every
+// cached AgentSchedule object in the namespace without an API round-trip.
+type scheduleLister interface {
+	list() []*unstructured.Unstructured
+}
+
 func (s *informerScheduleSource) get(name string) (scheduleView, bool) {
 	for _, obj := range s.informer.GetStore().List() {
 		u, ok := obj.(*unstructured.Unstructured)
@@ -411,6 +417,17 @@ func (s *informerScheduleSource) get(name string) (scheduleView, bool) {
 		}
 	}
 	return scheduleView{}, false
+}
+
+func (s *informerScheduleSource) list() []*unstructured.Unstructured {
+	raw := s.informer.GetStore().List()
+	out := make([]*unstructured.Unstructured, 0, len(raw))
+	for _, obj := range raw {
+		if u, ok := obj.(*unstructured.Unstructured); ok {
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 // agentScheduleObject is the part of an AgentSchedule the check reads.

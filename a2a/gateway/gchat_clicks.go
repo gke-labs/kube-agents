@@ -328,20 +328,21 @@ func (ux *gchatUX) forgetClicksLocked(name string) {
 }
 
 // noteTypedAnswer reads a typed message against the conversation's open
-// question: when one is open and the text is not a command, the message is
-// a pending answer to it, keyed by the message's own id, settled when the
-// gateway says whether the sender is verified (InboundVerified). It has no
-// effect on the turn itself, which the gateway handles as typed.
-func (a *GoogleChatAdapter) noteTypedAnswer(msg InboundMessage, sender gchatSender) {
+// question: when one is open, unanswered, and the text is not a command, the
+// message is a pending answer to it, keyed by the message's own id, settled
+// when the gateway says whether the sender is verified (InboundVerified).
+// Returns true when the message answers an open question so the caller can
+// mark InboundMessage.Answer.
+func (a *GoogleChatAdapter) noteTypedAnswer(msg InboundMessage, sender gchatSender) bool {
 	if chattext.IsCommand(msg.Text) {
-		return
+		return false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	ux := a.uxLocked()
 	name := ux.open[msg.Conversation]
-	if _, ok := ux.questions[name]; name == "" || !ok {
-		return
+	if _, ok := ux.questions[name]; name == "" || !ok || ux.answered[name] {
+		return false
 	}
 	clicker := sender.DisplayName
 	if clicker == "" {
@@ -351,6 +352,7 @@ func (a *GoogleChatAdapter) noteTypedAnswer(msg InboundMessage, sender gchatSend
 	// typer awaits verification is still a turn, and whichever the gateway
 	// verifies first answers (InboundVerified).
 	ux.pending[msg.MessageID] = gchatPendingClick{message: name, clicker: clicker, label: slackTypedWords(msg.Text)}
+	return true
 }
 
 // classifyClick normalizes one button click to an InboundMessage, or names
