@@ -445,3 +445,23 @@ func TestRunClaimsOnIgnoresTheConditionsGeneration(t *testing.T) {
 		t.Error("no agent reads on")
 	}
 }
+
+// An admitted user schedule whose place under the cap counted migrated
+// schedules by the provenance policy is still retried once run claims are on
+// and it takes the fire path, as the deferred path retries it: nothing
+// watches the policy, and its return would push the schedule past the cap.
+func TestAnAdmittedScheduleCappedByMigratedNeighboursIsRetriedWithRunClaims(t *testing.T) {
+	f, mk := capFixture(t)
+	for i := range maxUserSchedules {
+		mk(fmt.Sprintf("m%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), migratedMut)
+	}
+	f.setRunClaims(t, metav1.ConditionTrue)
+	deleteProvenanceBinding(t, f)
+	res := f.at(t, hourAt(1, 47))
+	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != agentScheduleReasonUserAdmitted {
+		t.Fatalf("policy gone, run claims on: Accepted = %+v, want True/%s", cond, agentScheduleReasonUserAdmitted)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > creatorPolicyRetry {
+		t.Fatalf("admitted on a policy-read cap verdict: RequeueAfter = %s, want within %s", res.RequeueAfter, creatorPolicyRetry)
+	}
+}

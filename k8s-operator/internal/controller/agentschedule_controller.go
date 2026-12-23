@@ -818,9 +818,6 @@ func (r *AgentScheduleReconciler) acceptUser(ctx context.Context, sched *agentv1
 	cond.Status, cond.Reason = metav1.ConditionTrue, agentScheduleReasonUserAdmitted
 	cond.Message = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; it runs at its creator's tier" +
 		unappliedRunLimits(sched, applied, profile)
-	if n := maxTurnsAboveBudgetNote(sched, profile); n != "" {
-		cond.Message += "; " + n
-	}
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
 	return cronSched, agent, true, nil
 }
@@ -932,7 +929,7 @@ func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duratio
 // maxTurnsAboveBudgetNote is the note for a schedule whose spec.maxTurns is
 // above its profile's per-turn budget, which its runs get instead (#8659),
 // and "" otherwise. A built-in's condition carries it through
-// unappliedRunLimits, an admitted user schedule's beside its admission.
+// unappliedRunLimits, as does an admitted user schedule's.
 func maxTurnsAboveBudgetNote(sched *agentv1alpha1.AgentSchedule, profile *agentv1alpha1.AgentProfile) string {
 	t := sched.Spec.MaxTurns
 	if t == nil || profile == nil {
@@ -1112,6 +1109,11 @@ func (r *AgentScheduleReconciler) fire(ctx context.Context, sched *agentv1alpha1
 	requeue := r.requeueAfter(sched, now)
 	if stopRetry && agentScheduleRetry < requeue {
 		requeue = agentScheduleRetry
+	}
+	// An admitted user schedule whose cap verdict rested on a policy nothing
+	// watches (capReadPolicy) is retried as the deferred path retries it.
+	if pass.capReadPolicy && creatorPolicyRetry < requeue {
+		requeue = creatorPolicyRetry
 	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
@@ -1737,11 +1739,11 @@ func (r *AgentScheduleReconciler) renderedUnattendedTier(ctx context.Context, ag
 // ProfileNotFound with no profile, CreatorPolicyMissing without the creator
 // admission policy in place, NeedsAdoption with a creator not written under
 // it (its provenance), UserLimitExceeded past the cap, and otherwise
-// admitted, which still reads UserSchedulesDeferred: a schedule with a
+// admitted, which reads UserSchedulesDeferred until run claims are on: a schedule with a
 // creator runs at the creator's tier, resolved by the gateway when it fires,
 // so no tier is checked here for it (a migrated one runs at its profile's
-// unattended tier, which its profile must allow), and the operator doesn't submit user schedules yet (the
-// gateway takes them since #5624's fire path). The checks before the cap make the schedule fully
+// unattended tier, which its profile must allow). acceptUser turns admitted
+// into UserScheduleAdmitted where the PlatformAgent mints run claims. The checks before the cap make the schedule fully
 // admissible, so the cap compares it only with schedules as admissible.
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
 	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule, pass *schedulePass) (string, string, error) {
