@@ -59,6 +59,7 @@ NO_LEDGER_CASES = {
     "obtainability-declared-intent-no-finding": "graded on the report's Declared intent lines (report_contains)",
     "obtainability-fleet-exposure-sweep": "graded on the report naming the note's path (report_contains)",
     "fleet-audit-canary-shadow-run-stores-only": "graded on the stored shadow report's finding ids (shadow_report_stored)",
+    "obtainability-canary-shadow-run-stores-only": "graded on the stored shadow report's finding ids (shadow_report_stored)",
 }
 
 # Which `declares:` items each note role stands for, by object. The one table
