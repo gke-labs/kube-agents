@@ -22,7 +22,7 @@ import (
 
 // repoWatcherJob is the Hermes cron job whose sweeps the helpers rows of
 // #9951 and its siblings replace. It leaves the image's roster only once all
-// of its sweeps have live homes (I-1020): there is no per-sweep stand-down.
+// of its sweeps have live homes (decided on #9951): there is no per-sweep stand-down.
 const repoWatcherJob = "github-repo-watcher"
 
 // repoWatcherSweepRowLive is whether a helpers row that replaces one of the

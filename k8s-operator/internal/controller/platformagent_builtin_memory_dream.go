@@ -32,7 +32,7 @@ import (
 // decides which managed repository a live run would dream for and records it
 // in its own report stream, runs no curator command and posts nothing. The
 // watcher leaves the roster only once all of its sweeps have live homes
-// (I-1020), so the row goes live in the release whose roster no longer ships
+// (decided on #9951), so the row goes live in the release whose roster no longer ships
 // the watcher: it dreams through the curator and posts the sweep's diary
 // (repoWatcherSweepRowLive). Until then the live row is never rendered.
 const (

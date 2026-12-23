@@ -169,7 +169,7 @@ func withoutTheWatcher(t *testing.T) {
 	imageCronJobIDs = kept
 }
 
-// TestMemoryDreamStaysACanaryWhileTheWatcherShips (#9951, I-1020): while this
+// TestMemoryDreamStaysACanaryWhileTheWatcherShips (#9951): while this
 // release's image still ships the watcher, whose memory_dream sweep does the
 // work, the row is the canary, whatever the agent image.
 func TestMemoryDreamStaysACanaryWhileTheWatcherShips(t *testing.T) {
