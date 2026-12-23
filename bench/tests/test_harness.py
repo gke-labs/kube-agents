@@ -2326,8 +2326,10 @@ def test_delegation_budget_exhaustion_is_an_error_not_a_crash(
     # Paced so the deadline, not the silent-turn ceiling, ends the wait: the
     # stub repeats its last turn under the same call id, which reads as an
     # agent that stopped reporting after three instant polls.
-    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0.05")
-    monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "0.03")
+    # Ten times the old 0.05/0.03, same ratio, so a loaded machine can't
+    # push the one status turn past the deadline and leave the card unknown.
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0.5")
+    monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "0.3")
     stub_agent.turns = [_create_turn(), _show_turn("running")]
 
     result = KubeAgentsHarness().run("Find the root cause.")
