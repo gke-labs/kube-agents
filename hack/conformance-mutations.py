@@ -9455,8 +9455,8 @@ Mutation(
     Mutation(
         "A3-console-bad-cursor-is-the-first-page",
         "a2a/gateway/console_read.go",
-        ("\t\tif before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {\n\t\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: err.Error()}\n\t\t}\n",
-         "\t\tbefore, _ = lib.ParseConsoleReportCursor(ask.Before)\n"),
+        ("\t\t\tif before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {\n\t\t\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: err.Error()}\n\t\t\t}\n",
+         "\t\t\tbefore, _ = lib.ParseConsoleReportCursor(ask.Before)\n"),
         "test_A3_the_report_reads_take_the_routes_token_check",
         "read a cursor that doesn't parse as the first page, since the console "
         "can always ask again -- a broken or tampered cursor then reads as fresh "
