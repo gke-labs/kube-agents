@@ -14086,5 +14086,34 @@ class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
             self.assertNotIn("Tier", body)
 
 
+class A3SessionUserMemoryGatesRecallAndTools(unittest.TestCase):
+    """Session-route conversational user memory recall and gateway tool gates."""
+
+    _GATEWAY = "a2a/gateway/gateway.go"
+    _MEMORY_TOOLS = "a2a/gateway/usermemory_tools.go"
+
+    def test_A3_session_user_memory_gates_recall_and_tools(self) -> None:
+        gateway = (h.REPO_ROOT / self._GATEWAY).read_text()
+        start = h.go_function_body(gateway, "startTaskWith")
+        self.assertIn("if ownHumanTurn && !ts.ChangeRequested {\n\t\tif part, ok := g.userMemoryRecallPart(", start)
+        self.assertIn("ChangeRequested: ts.ChangeRequested,", start)
+
+        mem_tools = (h.REPO_ROOT / self._MEMORY_TOOLS).read_text()
+        tools = h.go_function_body(mem_tools, "Tools")
+        self.assertIn("ref.ChangeRequested {\n\t\treturn nil\n\t}", tools)
+        self.assertIn("AuthorityFromAttribution(ref.Attribution)", tools)
+        self.assertIn("scope := usermemory.Classify(g.userMemoryTurnFromTaskRef(rec, ref, auth))", tools)
+        self.assertLess(tools.index("if scope.Personal() {"), tools.index("p.rememberTool("))
+        self.assertIn(
+            "if scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID)}\n\t}",
+            tools,
+        )
+        list_tool = h.go_function_body(mem_tools, "listTool")
+        self.assertLess(
+            list_tool.index('case usermemory.NoteScopePersonal:\n\t\t\t\tif !scope.Personal() {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}'),
+            list_tool.index("ListScoped(ctx, scope, target)"),
+        )
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

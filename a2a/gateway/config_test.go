@@ -1590,3 +1590,30 @@ func TestScriptDelegationRoundsMaxFromEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestFromEnvMemoryMode(t *testing.T) {
+	setBaseEnv(t)
+	cfg, err := FromEnv()
+	if err != nil || cfg.MemoryMode != MemoryModeOff || cfg.HindsightAPIURL != "" {
+		t.Fatalf("default = (%q, %q, %v), want (%q, \"\", nil)", cfg.MemoryMode, cfg.HindsightAPIURL, err, MemoryModeOff)
+	}
+	for _, tc := range []struct {
+		raw, url, wantMode, wantURL string
+		wantErr                     bool
+	}{
+		{" FILE ", "", MemoryModeFile, "", false},
+		{"Hindsight", " http://hindsight.local:8888 ", MemoryModeHindsight, "http://hindsight.local:8888", false},
+		{"off", "", MemoryModeOff, "", false},
+		{"bogus", "", "", "", true},
+	} {
+		t.Setenv(envMemoryMode, tc.raw)
+		t.Setenv(envHindsightAPIURL, tc.url)
+		got, err := FromEnv()
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("%q: err=%v, wantErr=%v", tc.raw, err, tc.wantErr)
+		}
+		if err == nil && (got.MemoryMode != tc.wantMode || got.HindsightAPIURL != tc.wantURL) {
+			t.Fatalf("%q: got (%q, %q), want (%q, %q)", tc.raw, got.MemoryMode, got.HindsightAPIURL, tc.wantMode, tc.wantURL)
+		}
+	}
+}

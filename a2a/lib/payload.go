@@ -48,6 +48,26 @@ const (
 	// 24 bytes each in JSON, so 2048 of them are about 48 KiB of a session
 	// record that one 1 MiB bus message holds.
 	DelegateRoundsReadCeiling = 64
+
+	// UserMemoryMaxEntries bounds recalled entries per turn's userMemory part.
+	UserMemoryMaxEntries = 50
+	// UserMemoryMaxEntryBytes bounds one entry's UTF-8 text length in bytes.
+	UserMemoryMaxEntryBytes = 2000
+	// UserMemoryMaxTotalBytes bounds summed entry text bytes per userMemory part.
+	UserMemoryMaxTotalBytes = 16 * 1024
+	// UserMemoryMaxEncodedBytes bounds JSON-encoded UserMemoryPayload bytes.
+	UserMemoryMaxEncodedBytes = 32 * 1024
+
+	userMemoryKey      = "userMemory"
+	userMemoryPartKind = "data"
+
+	UserMemoryStateAttributed     = "attributed"
+	UserMemoryStateSharedSpace    = "shared-space"
+	UserMemoryStateUnattributable = "unattributable"
+	UserMemoryStateUnattended     = "unattended"
+
+	UserMemoryScopePersonal = "personal"
+	UserMemoryScopeShared   = "shared"
 )
 
 // TaskState is the A2A task state machine, plus rejected. auth-required is
@@ -1554,6 +1574,108 @@ func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 	}
 	if found == nil {
 		return PushedReport{}, false, nil
+	}
+	return *found, true, nil
+}
+
+// UserMemoryEntry is one recalled conversational memory note carried on a
+// session turn's submission.
+type UserMemoryEntry struct {
+	Scope string `json:"scope"`
+	Text  string `json:"text"`
+}
+
+// UserMemoryPayload is the userMemory data part attached by the gateway on a
+// human session turn's submission. Older workers ignore unknown data parts;
+// current workers frame entries as untrusted data ahead of the user prompt.
+type UserMemoryPayload struct {
+	State   string            `json:"state"`
+	Entries []UserMemoryEntry `json:"entries,omitempty"`
+}
+
+func validateUserMemory(p UserMemoryPayload) error {
+	switch p.State {
+	case UserMemoryStateAttributed, UserMemoryStateSharedSpace, UserMemoryStateUnattributable, UserMemoryStateUnattended:
+	default:
+		return fmt.Errorf("user memory: unknown state %q", p.State)
+	}
+	if len(p.Entries) > UserMemoryMaxEntries {
+		return fmt.Errorf("user memory: %d entries, at most %d", len(p.Entries), UserMemoryMaxEntries)
+	}
+	totalBytes := 0
+	for i, e := range p.Entries {
+		if e.Scope != UserMemoryScopePersonal && e.Scope != UserMemoryScopeShared {
+			return fmt.Errorf("user memory: entry %d: unknown scope %q", i, e.Scope)
+		}
+		if e.Scope == UserMemoryScopePersonal && p.State != UserMemoryStateAttributed {
+			return fmt.Errorf("user memory: entry %d carries personal scope in state %q", i, p.State)
+		}
+		if strings.TrimSpace(e.Text) == "" || len(e.Text) > UserMemoryMaxEntryBytes || !utf8.ValidString(e.Text) {
+			return fmt.Errorf("user memory: entry %d: invalid text", i)
+		}
+		totalBytes += len(e.Text)
+		if totalBytes > UserMemoryMaxTotalBytes {
+			return fmt.Errorf("user memory: total text %d bytes exceeds %d", totalBytes, UserMemoryMaxTotalBytes)
+		}
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("user memory: %w", err)
+	}
+	if len(raw) > UserMemoryMaxEncodedBytes {
+		return fmt.Errorf("user memory: encoded %d bytes exceeds %d", len(raw), UserMemoryMaxEncodedBytes)
+	}
+	return nil
+}
+
+// UserMemoryPart is p as a data part, refused when p breaks state, scope, or size bounds.
+func UserMemoryPart(p UserMemoryPayload) (Part, error) {
+	if err := validateUserMemory(p); err != nil {
+		return Part{}, err
+	}
+	data, err := json.Marshal(map[string]UserMemoryPayload{userMemoryKey: p})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: userMemoryPartKind, Data: data}, nil
+}
+
+// UserMemoryOf finds the userMemory part among parts, checking raw size before
+// decoding and rejecting duplicate, extra-key, unknown-field, or invalid parts.
+func UserMemoryOf(parts []Part) (UserMemoryPayload, bool, error) {
+	var found *UserMemoryPayload
+	for _, p := range parts {
+		if p.Kind != userMemoryPartKind || len(p.Data) == 0 {
+			continue
+		}
+		var wrap map[string]json.RawMessage
+		if json.Unmarshal(p.Data, &wrap) != nil {
+			continue
+		}
+		raw, ok := wrap[userMemoryKey]
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return UserMemoryPayload{}, true, errors.New("user memory: more than one userMemory part")
+		}
+		if len(wrap) != 1 {
+			return UserMemoryPayload{}, true, errors.New("user memory: unexpected extra wrapper keys")
+		}
+		if len(raw) > UserMemoryMaxEncodedBytes {
+			return UserMemoryPayload{}, true, fmt.Errorf("user memory: encoded %d bytes exceeds %d", len(raw), UserMemoryMaxEncodedBytes)
+		}
+		var um UserMemoryPayload
+		if err := decodeStrictJSONObject(raw, &um); err != nil {
+			return UserMemoryPayload{}, true, fmt.Errorf("user memory: %w", err)
+		}
+		if err := validateUserMemory(um); err != nil {
+			return UserMemoryPayload{}, true, err
+		}
+		found = &um
+	}
+	if found == nil {
+		return UserMemoryPayload{}, false, nil
 	}
 	return *found, true, nil
 }
