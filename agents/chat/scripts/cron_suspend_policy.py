@@ -105,20 +105,23 @@ def run_pending(job: dict, now: datetime) -> bool:
     return claimed_at is not None and timedelta(0) <= now - claimed_at < FIRE_CLAIM_TTL
 
 
-def to_suspend(store: object, image: object, setting: dict, now: datetime, scaffold) -> list[dict]:
+def to_suspend(
+    store: object, image: object, setting: dict, now: datetime, scaffold, profile: str | None = None
+) -> list[dict]:
     """The jobs of ``store`` to turn off: enabled, held off by the setting, no run pending.
 
     ``suspend_cron_jobs`` decides which shipped jobs the setting holds off. It
     is asked with every shipped job read as enabled, so its answer is the
     setting's alone: a job the image ships disabled and the setting leaves on
     is the image's to hold off at the next start, not this policy's.
+    ``profile`` is the store's profile, for the Hermes cron off-switch's mark.
     """
     jobs = _jobs_of(store)
     image_jobs = _jobs_of(image)
     if not isinstance(store, dict) or jobs is None or image_jobs is None:
         return []
     shipped_on = {"jobs": [{**job, ENABLED_FIELD: True} for job in image_jobs]}
-    ruled = scaffold.suspend_cron_jobs({"jobs": jobs}, shipped_on, setting)
+    ruled = scaffold.suspend_cron_jobs({"jobs": jobs}, shipped_on, setting, profile)
     return [
         job
         for job, after in zip(jobs, _jobs_of(ruled) or [])
@@ -149,21 +152,28 @@ def apply(
         setting = scaffold.parse_cron_suspend(text)
     except SystemExit as exc:  # how the parser refuses a document it cannot read
         return [f"{label}: cron suspend policy cannot read {SETTING_ENV} ({_excerpt(str(exc))}); nothing changed"]
-    if setting is None or not (
-        setting[scaffold.CRON_SUSPEND_ALL_KEY] or any(setting[scaffold.CRON_SUSPEND_OVERRIDES_KEY].values())
-    ):
+    if setting is None:
         return []
+    has_suspensions = setting[scaffold.CRON_SUSPEND_ALL_KEY] or any(
+        setting[scaffold.CRON_SUSPEND_OVERRIDES_KEY].values()
+    )
 
     store_path = home / PROFILES_DIR / PLATFORM_PROFILE / CRON_DIR / JOBS_FILE_NAME
     if not store_path.is_file():
         return []
     image_path = IMAGE_ROSTER if image_roster is None else image_roster
     image = scaffold.read_json(image_path)
-    if _jobs_of(image) is None:
+    image_jobs = _jobs_of(image)
+    if image_jobs is None:
+        if not has_suspensions:
+            return []
         # Said, not skipped: without the image's roster nothing can be held off, which is the
         # fault this policy exists to close.
         return [f"{label}: cron suspend policy cannot read the image roster {image_path}; nothing changed"]
-    if not to_suspend(scaffold.read_json(store_path), image, setting, now, scaffold):
+    has_opt_in = any(isinstance(job, dict) and job.get("opt_in") is True for job in image_jobs)
+    if not has_suspensions and not has_opt_in:
+        return []
+    if not to_suspend(scaffold.read_json(store_path), image, setting, now, scaffold, PLATFORM_PROFILE):
         return []  # a quiet minute costs no lock and no write
 
     watch = _LockWatch()
@@ -171,7 +181,7 @@ def apply(
         if watch.fell_open:
             return [f"{label}: cron suspend policy skipped this tick, the store lock is held ({watch.message})"]
         store = scaffold.read_json(store_path)
-        jobs = to_suspend(store, image, setting, now, scaffold)
+        jobs = to_suspend(store, image, setting, now, scaffold, PLATFORM_PROFILE)
         if not jobs:
             return []
         for job in jobs:

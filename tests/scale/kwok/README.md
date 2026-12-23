@@ -44,8 +44,9 @@ processes (no container engine), so a cluster of 2,000 nodes and 60,000 pods fit
 - `.github/workflows/scale-lane.yml`: the `smoke` profile on pull requests that touch this lane; the
   `large-cluster` profile nightly; on dispatch, the profile chosen from the input's list, `smoke` by
   default. A second job runs the saturation sweep, the small one on pull requests and the full one
-  nightly and on dispatch, in two legs: behind a `smoke` KWOK cluster of its own, and behind the
-  fake upstream serving the `smoke` counts, with no cluster.
+  nightly and on dispatch, in three legs: behind a `smoke` KWOK cluster of its own, behind the
+  fake upstream serving the `smoke` counts, with no cluster, and behind the fake upstream reading
+  Secret lists ([Secret lists](#secret-lists)).
 
 ## Prerequisites
 
@@ -110,8 +111,8 @@ run has read one: a `smoke` pods page was about 3 MiB in the lane's calibration 
 text of hash output, which gzip can shrink by a quarter at most; in that run the three reads
 together weighed about 18.9 MiB in gzip against 28.3 MiB in identity bytes.
 
-In the workflow only a dispatch that names `smoke-heavy` runs it, in the baseline job; the
-workflow's sweep stays on `smoke` on both legs. It has not been run there yet, so what it costs the
+In the workflow only a dispatch that names `smoke-heavy` runs it, in the baseline job; no leg of
+the workflow's sweep runs it. It has not been run there yet, so what it costs the
 kwok API server and etcd in memory is unknown; its 3,000 pods come to an estimated 170 MiB. By
 hand, a sweep behind the fake upstream takes it with no cluster ([Memory axis](#memory-axis)).
 
@@ -119,7 +120,8 @@ hand, a sweep behind the fake upstream takes it with no cluster ([Memory axis](#
 `fake/<name>`. They add two keys: `secrets`, how many Secrets the fake serves, and
 `secret_payload_bytes`, the bytes of annotation values on each, at most 131,072. The seeder
 creates no Secrets and refuses a profile that sets either key, by name, so these files sit in a
-directory of their own and are not dispatch choices ([Secret lists](#secret-lists)). A record and
+directory of their own and are not dispatch choices; the workflow's sweep runs
+`fake/smoke-secrets` in a leg of its own ([Secret lists](#secret-lists)). A record and
 its files are named by the profile's file name without the directory, so a name here must not be
 one of `profiles/`.
 
@@ -177,7 +179,7 @@ The sweep reports and does not gate.
   TLS between the proxy and its upstream, and the `kubectl` caller. Its limit is that the API
   server shares the runner: where it is busy before the proxy is, every cell shows the API server's
   rate.
-- `fake`, the other leg on every event: one [`kwok-fake-upstream`](#fake-upstream) process, which
+- `fake`, the other two legs on every event: one [`kwok-fake-upstream`](#fake-upstream) process, which
   the script builds, starts once
   and stops when it ends, and which every cell's proxy is given as a static upstream
   (`--upstream-url=http://127.0.0.1:18445`). Use it to load the proxy with an upstream that
@@ -289,7 +291,7 @@ reads; behind the fake upstream each is one `curl` request through the proxy, th
 single node. If a read fails, or is still running after a cell's length, the run stops
 there with the reason and writes no table: on a cluster that large no caller could finish a read inside a cell. The sweep is for a
 `smoke`-sized cluster: the `kwok` leg of the workflow's `saturation` job always seeds one of its
-own, and the `fake` leg serves that profile's counts.
+own, and the `fake` legs serve that profile's counts.
 
 A `kubectl` read in flight when a cell ends has 15 more seconds to finish; the generator cuts
 its requests off at the cell's end and has those 15 seconds to end by itself. Meanwhile the
@@ -397,7 +399,7 @@ reaches the limit is OOM-killed, the row says so (`memory.events`), and the swee
 limit. `SATURATION_MEMORY_LIMIT_MODE` is `auto` by default: `cgroup` when a group can be made,
 else `none` with the reason printed. The workflow demands `cgroup` on a pull request, so a runner
 that cannot apply the limit fails the step in its first seconds, and uses `auto` on the nightly
-and on dispatch, so that night still yields rows, on both legs: the limit is on the proxy,
+and on dispatch, so that night still yields rows, on every leg: the limit is on the proxy,
 whatever is behind it. The script prints the mode it used, and every row carries it.
 
 Two sweeps. The durations are estimates, not bounds: about 40 seconds a cell with the generator (30
@@ -407,10 +409,12 @@ warm-up read that does not return (up to a cell's length, or up to 10 seconds be
 upstream), a cell stopped the hard way (up to 70) or
 a proxy slow to stop (up to 30) takes longer. The job's `kwok` leg adds about three minutes to
 create and seed the cluster and build the proxy and the generator; its `fake` leg creates no
-cluster and adds an estimated two, to build those and the fake upstream. Each leg is a job with
-its own time limit (60 minutes for `kwok`, 45 for `fake`) and its own artifact
-(`scale-saturation-<sweep>-<run id>` and `scale-saturation-fake-<sweep>-<run id>`), and a leg
-that fails does not cancel the other. The `Runs` column holds for both legs.
+cluster and adds an estimated two, to build those and the fake upstream; the
+[Secret lists](#secret-lists) leg is built the same way and runs the same cells. Each leg is a job
+with its own time limit (60 minutes for `kwok`, 45 for each of the other two) and its own artifact
+(`scale-saturation-<sweep>-<run id>`, `scale-saturation-fake-<sweep>-<run id>` and
+`scale-saturation-secrets-<sweep>-<run id>`), and a leg that fails does not cancel the others. The
+`Runs` column holds for every leg.
 
 | Sweep   | Caps           | N                  | Cells | Estimate, `generator` | Estimate, `kubectl` | Runs              |
 | ------- | -------------- | ------------------ | ----: | --------------------- | ------------------- | ----------------- |
@@ -444,10 +448,10 @@ What it loads the proxy with. A `smoke-heavy` pods page of 500 is the generator'
 24.2 MiB of padding: 27.0 MiB of JSON as the one run below read it. The padding is base64 text of
 hash output, six bits of entropy a byte, which gzip cannot take under three quarters. The Go tests
 hold less than that, on smaller pages: a padded page stays at two thirds or more in gzip
-(`pkg/fakeapiserver`), and a page of 100 padded pods stays over the 2 MiB an entry of the proxy's
+(`pkg/fakeapiserver`), and a page of 100 padded pods stays over the 4 MiB an entry of the proxy's
 response cache may hold (the fake upstream's). The events and nodes pages are the `smoke` ones,
 and a worker makes the three reads in turn. Every worker's request is its own, so the proxy
-fetches each from the fake and shares none. A body over that 2 MiB is not kept whole: as
+fetches each from the fake and shares none. A body over that 4 MiB is not kept whole: as
 `cache.go` in `k8s-api-proxy` reads, the proxy buffers up to that size and streams the rest to the
 caller.
 
@@ -510,7 +514,8 @@ What it does not show:
   reaches the other case, and none has been run.
 - A slow caller. The generator reads a body at loopback speed and discards it, so a slot is held
   for as long as the bytes take to move, not for as long as a client takes to decode them.
-- The workflow does not run it.
+- The workflow's sweep runs no profile with `pod_payload_bytes`; its
+  [Secret lists](#secret-lists) leg is the one that loads the proxy's memory.
 
 #### Secret lists
 
@@ -542,6 +547,15 @@ SATURATION_UPSTREAM=fake SATURATION_SWEEP=small SATURATION_READS=secrets \
 buffering path; `pods events nodes secrets` has a worker take the four in turn. The script refuses
 the `secrets` read behind a kwok cluster and on a profile without Secrets.
 
+The workflow runs that command's reads and profile as the third leg of its sweep job, on every
+event, in the sweep and the limit mode the event gives every leg
+([Proxy saturation sweep](#proxy-saturation-sweep), the paragraph on the memory limit). Under
+`cgroup` the proxy cannot take more than its limit from the runner, the fake keeps one copy of
+the page and the generator discards each body as it arrives, so the full sweep's 250 workers do
+not need the runner's memory. Where `auto` falls back to `none` the proxy is unlimited, its rows
+are not under a limit, and the host's memory floor, which stops a cell's callers and skips that
+caller count and larger ones at every cap, is what protects the runner.
+
 One run by hand, the small sweep on 8 CPUs, with no limit on the proxy (`none` mode: the machine
 had no cgroup v2, so no `memory.max` and no `GOMEMLIMIT`). The calibration read was 14,691,440
 bytes of redacted Secrets in 0.356 s; every row had 14.01 MiB on the wire per 2xx, identity bytes,
@@ -569,6 +583,27 @@ host's available memory fell under the script's floor 4 s in, and the callers we
 the cell's outcome says. They are two runs, of four cells, without the limit, and nothing has been
 sized from them.
 
+One run of the workflow's leg, the small sweep on a pull request, on a runner with 4 CPUs, in
+`cgroup` mode: `memory.max` at 1024 MiB, no swap, `GOMEMLIMIT` at 85% of it. The first three rows
+had 14.01 MiB on the wire per 2xx and no errors.
+
+|   N | cap | peak slots in use | 2xx requests per second | 2xx p99 ms | peak RSS MiB | RSS growth MiB per slot used | outcome                              |
+| --: | --: | ----------------: | ----------------------: | ---------: | -----------: | ---------------------------: | ------------------------------------ |
+|  16 |  24 |                16 |                    18.3 |       1343 |        896.2 |                         53.8 | ok                                   |
+|  64 |  24 |                24 |                    15.5 |       2385 |        894.7 |                         35.8 | ok                                   |
+|  16 |  64 |                16 |                    18.8 |     1240.7 |        914.3 |                         54.9 | ok                                   |
+|  64 |  64 |                64 |                       0 |        n/a |        896.5 |                         13.5 | proxy OOM-killed at its memory limit |
+
+The N 64, cap 24 row had 1199 shared-cap refusals, and 48 requests ran out of retries. With up to
+24 Secret lists in flight the proxy stayed under the limit, its `VmHWM` between 917.5 and 938.6
+MiB, and kept answering; with the cap at 64 and 64 in flight it was killed. The proxy used 3.4 of
+the 4 cores in the first three rows, with the host 96 to 98% busy, and the fake peaked at 113.6
+MiB. At 16 in flight that is 18 answers a second on 3.4 cores of 4, against 27 on 6.8 of 8 in the
+first run by hand, on another machine and without the limit, so the two rates do not compare. It
+is one run, of four cells, on one runner, and within a cell the peaks are within about a tenth of
+the limit, so nothing has been sized from it. A proxy alive after the callers that does not
+answer its metrics port, below, did not happen in it.
+
 How to read it:
 
 - The `secrets` line of the reads above the table is the redacted page as the proxy answered it,
@@ -581,13 +616,38 @@ How to read it:
   held with that many Secret lists in flight.
 - `outcome` in `cgroup` mode says whether the proxy was OOM-killed. In `none` mode the peak is
   what the proxy took with no limit and no `GOMEMLIMIT`, as above.
-- `errors and non-2xx` must be 0. A profile whose page exceeds 16 MiB ends the run at the
-  calibration read instead, with the `502`; no run has exercised that.
+- `errors and non-2xx` must be 0 in a row whose proxy lived. A profile whose page exceeds 16 MiB
+  ends the run at the calibration read instead, with the `502`; no run has exercised that.
+
+A cell whose proxy is OOM-killed is a row, and does not fail the step. Its `outcome` opens with
+`proxy OOM-killed at its memory limit (exit 137); the counters are its last sample`, and the
+record has `proxy.oom_kills` above 0 (from the group's `memory.events`), where the kernel reports
+it `proxy.cgroup_peak_bytes` at the limit, and usually `proxy.exited_during_cell` true: a proxy
+killed while it was being stopped has it false. The killed row above is what one looks like: no
+answer, 256 errors, and the outcome going on with `generator: still running 15s past the cell,
+ended there (exit 124); its counts are up to then`. Read such a row this way:
+
+- `peak slots in use` and `peak RSS MiB` are the highest a sample saw and `VmHWM MiB` the last
+  reading; the refusals are those of the last metrics read that answered, and
+  `metrics.failed_samples` in the record counts the reads that did not. All are lower bounds.
+- The callers are told to stop as soon as the script sees the proxy gone. `cell_seconds` in the
+  record is how long they ran, which is the proxy's time only when they ended at once; in the row
+  above the generator outlasted the cell.
+- The generator's columns count up to its end. Requests in flight when the proxy died failed, and
+  so did every one after it, so `errors and non-2xx` is not 0 there.
+- The sweep goes on: the next cell starts a fresh proxy in a group of its own.
+
+A cell that ends `ok` under `cgroup` held that many Secret lists inside the limit; its
+`proxy CPU, average cores used` and 2xx rate, beside a row with fewer in flight, may show what
+staying inside it cost. A cell that could not be measured ends the sweep with the rows it has and
+fails the step, so the leg is red, as on any leg. Under memory pressure the likely one is a proxy
+still alive after the callers that does not answer its metrics port in five attempts.
 
 What it does not show: the answer of a real cluster, which carries no padding the redaction
 keeps; a Secret's `data` on the wire; a `Table`, which is what `kubectl get secrets` asks for and
 the fake does not serve; `managedFields`, from which the proxy reads a Secret's keys and which the
-fake writes none of; a get or a watch; a kwok cluster; and the proxy under its limit.
+fake writes none of; a get or a watch; and a kwok cluster. The runs by hand do not show the
+proxy under its limit; the one run of the workflow's leg does, for four cells.
 
 What the sweep does not say:
 
@@ -670,10 +730,12 @@ What the sweep does not say:
   names no payload in its code; that `smoke-heavy` is the `smoke` counts with a payload whose pods
   page stays over the proxy's cache entry size in gzip; this page's command; and that the
   workflow's sweep does not name the profile. For the [Secret read](#secret-lists): the pins
-  that test's docstring lists (`test_secret_read_is_chosen_in_one_place_and_served_by_the_fake_alone`). For the workflow's two legs: that they are
-  the script's two upstreams, on every event; the one place the upstream is set, from the job's
-  matrix; each leg's artifact, that the names differ, the `kwok` leg's time limit, and each limit
-  against the full sweep's estimate; the job's keys; the steps that may run on both legs, by name,
+  that test's docstring lists (`test_secret_read_is_chosen_in_one_place_and_served_by_the_fake_alone`). For the workflow's three legs: each one's
+  upstream, of the script's two, profile and reads, in order, on every event; the one place each
+  of the three is set, from the job's matrix; that every leg's profile holds the `smoke` counts
+  and its reads are the script's; each leg's artifact, that the names differ, the `kwok` leg's
+  time limit, and each limit
+  against the full sweep's estimate; the job's keys; the steps that may run on every leg, by name,
   with every other step, whatever it does, on the `kwok` leg alone, and those found by what marks
   a cluster step among them; every mention of the matrix, in any spelling, counted against its
   dotted references and the one `matrix:` key, and no reference to `strategy`; the fork guard on

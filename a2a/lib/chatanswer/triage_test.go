@@ -423,6 +423,62 @@ func TestFromTriageGivesNoCardForAnIndentedFenceLineInTheOptionPart(t *testing.T
 	}
 }
 
+// A report gives a card only when the lines outside a fenced block by
+// nextFence and the lines outside one by nextBlockKitFence give the same
+// result. The first check fails when the second reading refuses a report that
+// both rules read alike. Each report of the loop has a line that is code for
+// one rule and prose for the other: the one with only a links line fails when
+// the links of the two readings are not compared, the one with only a
+// recommendation line fails when their choices are not, the one whose link
+// has parentheses in its address fails when triageLink does not read such an
+// address, and the one with a code-span line in front of the first heading
+// fails when the second reading starts at the first heading. The report
+// behind the loop keeps its card: its link mark is behind a word, so the line
+// is no links line (linksLine).
+func TestFromTriageGivesNoCardWhenTheTwoFenceRulesGiveTwoResults(t *testing.T) {
+	t.Parallel()
+	plain := sharedPlainTriageReport(t)
+	alike := strings.Replace(plain, "- ✅ **Recommended", "```\nkubectl -n payments get pods\n```\n- ✅ **Recommended", 1)
+	if _, _, ok := FromTriage(alike); !ok || alike == plain {
+		t.Fatal("a report with a block that both rules read alike gives no card")
+	}
+	options := triageReport(triageOptionA + triageOptionB + triageRecommendsB)
+	if _, _, ok := FromTriage(options); !ok {
+		t.Fatal("the report with two options gives no card")
+	}
+	span := "```kubectl get pods``` shows it.\n"
+	link := "🔗 [Runbook](https://example.com/runbook)\n"
+	for name, report := range map[string]string{
+		"only a links line behind a code-span line":          plain + "\n" + span + link + "```\n",
+		"only a link with parentheses in its address":        plain + "\n" + span + "🔗 [Logs](https://example.com/logs_(prod))\n" + "```\n",
+		"only a recommendation line behind a code-span line": triageReport(triageOptionA + triageOptionB + span + triageRecommendsB),
+		"a line that starts with the opener inside a block":  strings.Replace(plain, "- ✅ **Recommended", "```\nkubectl get pods\n```text\nmore output\n```\n"+link+"```\n- ✅ **Recommended", 1),
+		"a code-span line in front of the first heading":     "```x``` intro\n" + plain,
+	} {
+		if report == plain {
+			t.Fatalf("%s: the report is the plain report", name)
+		}
+		if _, _, ok := FromTriage(report); ok {
+			t.Errorf("%s: a card, want none", name)
+		}
+	}
+	inProse := plain + "\n" + span + "See the " + link + "```\n"
+	if _, _, ok := FromTriage(inProse); !ok {
+		t.Error("a link mark behind a word, behind a code-span line: no card, want the card")
+	}
+	// A report with a code-span line in its first part gives no card. With a
+	// second such line in "Why" its two readings give the same result, and it
+	// has its card, with the sentence of the first line as its headline.
+	first := strings.Replace(plain, "## What's wrong\n", "## What's wrong\n```payments-api``` is crashlooping on OOM.\n\n", 1)
+	if _, _, ok := FromTriage(first); ok || first == plain {
+		t.Error("a code-span line in the first part: a card, want none")
+	}
+	second := strings.Replace(first, "## Why\n", "## Why\n```kubectl logs``` shows the exit.\n", 1)
+	if got, _, ok := FromTriage(second); !ok || second == first || got.Headline != "payments-api is crashlooping on OOM." {
+		t.Errorf("a second code-span line in \"Why\": ok %v, headline %q, want the card of the first line's sentence", ok, got.Headline)
+	}
+}
+
 // The choices are read from the "What to do" heading on. A marker behind at
 // most three spaces is a fence by both rules. The report with a block behind
 // four spaces is that of the shared case incident-indented-block.
@@ -532,6 +588,32 @@ func TestFromTriageNamesAnOptionByItsButtonText(t *testing.T) {
 	if want := triageHeadlineOfTests + "\n" + triageChoiceA.Text + triageOfferJoin + triageChoiceA.Reply + "\n" +
 		triageChoiceB.Text + triageOfferJoin + triageChoiceB.Reply; head != want {
 		t.Errorf("the head of the text fallback is %+q, want %+q", head, want)
+	}
+}
+
+// The headline line of the text fallback is on one line and holds no Unicode
+// format character; the option lines follow it. A headline that is empty
+// then gives no line. The limit of the headline counts the characters that
+// the line keeps.
+func TestFromTriageTextHeadlineHasNoFormatCharacter(t *testing.T) {
+	t.Parallel()
+	report := strings.Replace(triageReport(triageOptionA+triageOptionB), triageHeadlineOfTests, "The checkout \u200b service is \u202edown.", 1)
+	_, text, ok := FromTriage(report)
+	if !ok {
+		t.Fatal("the report gives no card")
+	}
+	head, _, _ := strings.Cut(text, "\n\n")
+	if want := triageHeadlineOfTests + "\n" + triageChoiceA.Text + triageOfferJoin + triageChoiceA.Reply + "\n" +
+		triageChoiceB.Text + triageOfferJoin + triageChoiceB.Reply; head != want {
+		t.Errorf("the head of the text fallback is %+q, want %+q", head, want)
+	}
+	parsed := triage{headline: "\u202e", choices: []triageChoice{{label: triageChoiceA.Text, reply: triageChoiceA.Reply}}}
+	if got, want := triageText(parsed, report), triageChoiceA.Text+triageOfferJoin+triageChoiceA.Reply+"\n\n"+report; got != want {
+		t.Errorf("the text fallback with no headline line is %+q, want %+q", got, want)
+	}
+	parsed.headline = strings.Repeat("\u200b", chatHeadlineMax) + "Checkout is down."
+	if got, want := triageText(parsed, report), "Checkout is down.\n"+triageChoiceA.Text+triageOfferJoin+triageChoiceA.Reply+"\n\n"+report; got != want {
+		t.Errorf("the text fallback of a long headline is %+q, want %+q", got, want)
 	}
 }
 

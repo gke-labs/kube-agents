@@ -249,11 +249,13 @@ class SpecToolRegistryTest(unittest.TestCase):
         ("gke", "list_k8s_api_resources"),
         ("gke", "list_node_pools"),
         ("gke", "list_operations"),
+        ("gke", "run_preflight_check"),
     }
     REMOTE_TOOL_EVIDENCE = (
         "agents/platform/SOUL.md",
         "agents/cluster/SOUL.md",
         "agents/platform/skills/gke-basics/references/mcp-usage.md",
+        "agents/platform/skills/upgrade-preflight-check/SKILL.md",
     )
 
     # Claude Code harness tools the session worker runs under, by the name its
@@ -317,12 +319,17 @@ class SpecToolRegistryTest(unittest.TestCase):
         "harness_cancel_reported": "bench/kube_agents_bench/stop_hook.py",
         "harness_pushed_report_stored": "bench/kube_agents_bench/pushed_report.py",
         "harness_confirm_sent": "bench/kube_agents_bench/pushed_report.py",
+        "harness_offer_recorded": "bench/kube_agents_bench/profile_hook.py",
         "harness_idle_wait": "bench/kube_agents_bench/idle_reply.py",
+        "harness_templated_reply": "bench/kube_agents_bench/templated_reply.py",
         "harness_burst_reads": "bench/kube_agents_bench/burst_reads.py",
         "harness_session_cap_queued": "bench/kube_agents_bench/session_cap.py",
         "harness_report_planted": "bench/kube_agents_bench/planted_report.py",
         "harness_planted_reply": "bench/kube_agents_bench/planted_report.py",
         "harness_gateway_restarted": "bench/kube_agents_bench/planted_report.py",
+        "harness_session_opening": "bench/kube_agents_bench/session_trajectory.py",
+        "harness_multi_conversation": "bench/kube_agents_bench/multi_conversation.py",
+        "harness_answered_without_task": "bench/kube_agents_bench/inject_transport.py",
     }
     HARNESS_ENTRIES = frozenset(HARNESS_ENTRY_MODULES)
     HARNESS = "bench/kube_agents_bench/harness.py"
@@ -1087,6 +1094,29 @@ class WorkflowNameJoinTest(unittest.TestCase):
         self.assertEqual(len(run_steps), 1, f"no single bench step runs exactly `make test-bench`: {[str(s.get('run', '')).strip() for s in bench['steps']]}")
         self.assertNotIn("shell", run_steps[0], "the bench run step sets its own shell")
         self.assertNotIn("if", run_steps[0], "the bench run step is gated by an if, so the job can pass without running the suite")
+
+    def test_the_bench_job_checks_its_lock(self):
+        """The bench job holds bench/uv.lock to bench/pyproject.toml and installs it.
+
+        The Prow eval jobs install the lock with plain `uv sync` and `uv run`,
+        which resolve again on a stale lock instead of failing. So this step is
+        what fails a pull request whose lock is stale (`uv lock --check`) or
+        names no file a Linux x86_64 runner on bench's Python can install
+        (`uv sync --locked`).
+        The sync leaves out devops-bench, whose GitHub fetch uv does not retry;
+        the install step fetches it with retries. The uv is the one
+        deploy/docker/Dockerfile pins.
+        """
+        bench = _yaml().safe_load((WORKFLOWS / "python-tests.yml").read_text())["jobs"]["bench-tests"]
+        setups = [s for s in bench["steps"] if str(s.get("uses", "")).startswith("actions/setup-python@")]
+        self.assertEqual([s["with"]["python-version-file"] for s in setups], ["bench/.python-version"])
+        checks = [s for s in bench["steps"] if s.get("working-directory") == "bench"]
+        self.assertEqual(len(checks), 1, "no single bench step runs in bench/")
+        self.assertNotIn("if", checks[0], "the lock check is gated by an if")
+        lines = [line.strip() for line in checks[0]["run"].splitlines()]
+        self.assertIn("uv lock --check", lines)
+        self.assertIn("uv sync --locked --no-install-package devops-bench", lines)
+        self.assertIn("../deploy/docker/Dockerfile", checks[0]["run"])
 
     def test_the_required_python_check_fails_closed_on_its_shards(self):
         """The required check is a join of the shards and the bench job, and a skip is a pass.

@@ -11811,6 +11811,18 @@ class TestLbWorldOpen(unittest.TestCase):
         hits = self.run_on(lb_service(ports=(27017, 22)))
         self.assertIn("22/TCP (SSH), 27017/TCP (MongoDB)", hits[0]["excerpt"])
 
+    def test_a_pending_service_on_a_foreign_load_balancer_class_is_flagged(self):
+        # bench/tasks/security-lb-world-open-baseline plants this shape: a class
+        # no controller owns keeps GKE from provisioning anything, and the check
+        # never reads the class, so the spec alone files it. Teaching the check
+        # that a foreign class is not public turns that case red; this test is
+        # where such a change meets it first.
+        svc = lb_service(name="world-open-redis", ports=(6379,), ingress=None)
+        svc["spec"]["loadBalancerClass"] = "eval.example.com/no-controller"
+        hits = self.run_on(svc)
+        self.assertEqual([h["object"] for h in hits], ["Service/world-open-redis"])
+        self.assertIn("no address assigned yet", hits[0]["excerpt"])
+
     def test_a_clusterip_is_not_flagged(self):
         self.assertEqual(self.run_on(lb_service(svc_type="ClusterIP")), [])
 
@@ -20538,6 +20550,49 @@ class TestBootDiskLogThroughput(unittest.TestCase):
             },
         }
         self.assertEqual(collect.check_boot_disk_log_throughput(ctx_deleted_longer), [])
+
+    def test_the_cluster_reads_are_ones_the_broker_admits_while_a_cluster_is_excluded(self):
+        # monitoring_exclusion holds a profile task's timeSeries read to an
+        # anchored filter and a reducer grouped by the three cluster labels.
+        # The gce_instance disk read has no cluster label and stays refused.
+        import urllib.parse
+
+        import monitoring_exclusion
+        session = self.FakeMonitoringSession()
+        collect._read_boot_disk_monitoring("acme", "prod-a", "us-central1", {"node-a"}, session=session)
+        checked = 0
+        for params in session.params_seen:
+            query = urllib.parse.urlencode(params, doseq=True)
+            if collect.DISK_WRITE_BYTES_METRIC in params["filter"]:
+                with self.assertRaises(monitoring_exclusion.Unanchored):
+                    monitoring_exclusion.rebuilt_query(query, "acme", "us-central1", "prod-a")
+                continue
+            with self.subTest(filter=params["filter"]):
+                monitoring_exclusion.rebuilt_query(query, "acme", "us-central1", "prod-a")
+                checked += 1
+        self.assertEqual(2, checked)
+
+    def test_the_boot_disk_metrics_are_unchanged_by_the_cluster_group_by(self):
+        # Grouping the logging read by the three cluster labels adds them to
+        # each node's series of a one-cluster read and splits nothing: the
+        # metrics the check reads, and its error, are identical. Only the
+        # request parameters change.
+        def labelled(series):
+            series["resource"]["labels"].update(project_id="acme", location="us-central1", cluster_name="prod-a")
+            return series
+
+        out = []
+        for log_series in (
+            [self._log_series("node-a", 1_000_000.0), self._log_series("node-b", 3_000_000.0)],
+            [labelled(self._log_series("node-a", 1_000_000.0)), labelled(self._log_series("node-b", 3_000_000.0))],
+        ):
+            session = self.FakeMonitoringSession(log_series=log_series)
+            metrics, _, err = collect._read_boot_disk_monitoring(
+                "acme", "prod-a", "us-central1", {"node-a", "node-b"}, session=session,
+            )
+            out.append((json.dumps(metrics, sort_keys=True), err))
+        self.assertIn("node-b", out[0][0])
+        self.assertEqual(out[0], out[1])
 
     def test_partial_disk_metrics_with_failed_logging_fallback_fails_closed(self):
         # Pool A node has a disk_write_mb_s reading, Pool B node does not;

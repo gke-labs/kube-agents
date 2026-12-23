@@ -2435,6 +2435,9 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 			// The probe was about this task: the one that the request names, or the active one.
 			a.log.Warn("the read route could not probe a conversation", "conversation", key, lib.LogKeyTask, state.TaskID, "err", err)
 		} else {
+			// No record says a task: the probe is about none, or the read
+			// of the conversation failed. The id that the request names is
+			// the caller's word, and the line does not carry it.
 			a.log.Warn("the read route could not probe a conversation", "conversation", key, "err", err)
 		}
 		report.Error = err.Error()

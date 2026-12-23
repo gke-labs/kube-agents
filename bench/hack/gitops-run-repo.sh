@@ -10,7 +10,7 @@
 # it when the campaign is done.
 #
 # Actions:
-#   minter-mount      one-time: mount the minter's whole ConfigMap at
+#   minter-mount      one-time: mount the minter's policy ConfigMap (shard 0) at
 #                     /etc/minty/<org>/ (keys <repo>.yaml) instead of one file
 #                     by subPath, so adding a repository is a ConfigMap key.
 #   create <name>     create <org>/<name>, push the root commit, add the
@@ -26,7 +26,9 @@
 #                     github alias's gitRepo, or a repositories[] entry with
 #                     role gitops; the wrapper's AGENT_STATE_RESET writes one
 #                     or the other before calling it).
-#   archive <name>    mark the repository read-only and drop its minter entry.
+#   archive <name>    mark the repository read-only and drop its minter entry
+#                     from shard 0 (a registered repository's hashed-shard copy
+#                     goes when the operator prunes it).
 #
 # Env. Required, with no defaults, because each names an install or an
 # organisation of yours:

@@ -220,6 +220,14 @@ class ComposeTest(unittest.TestCase):
         fleet = [{"project": "example-project", "cluster": "orphan", "location": "us-east1"}]
         text = h.compose(self._state(_all_done(), {"fleet": fleet}), timed_out=False, now=NOW)
         self.assertIn("orphan (example-project, us-east1): listed in the fleet but no audit reported on it", text)
+        # The ranking stage reads it back, so a same-named cluster with no audit still holds a complete mark.
+        self.assertIn(
+            {"project": "example-project", "location": "us-east1", "cluster": "orphan", "scanned_in_full": False},
+            inventory_findings.unaudited_fleet(text),
+        )
+        # And every audited cluster from the Coverage table, with its location.
+        self.assertTrue(inventory_findings.parse_coverage(text))
+        self.assertTrue(all(row["location"] for row in inventory_findings.parse_coverage(text)))
 
     def test_clusters_the_sweep_audited_itself_are_included(self):
         own = dict(_metadata()["t_ccbfda55"], cluster="no-agent-cluster")

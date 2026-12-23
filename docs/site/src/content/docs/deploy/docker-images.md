@@ -63,7 +63,7 @@ mirrored copy.
 runs `/prometheus-nats-exporter` under the image's `/bin/sh`, in a loop that restarts the exporter
 if it exits.
 
-The bases those images are built from are inventory entries too. `golang`, `debian` and
+The bases those images are built from are inventory entries too. `golang`, `ubuntu` and
 `distroless-static` in the build-time table below carry `a2a/Dockerfile.authcallout`,
 `a2a/Dockerfile.tools`, `a2a/Dockerfile.dispatcher`, `a2a/Dockerfile.gateway`, `a2a/Dockerfile.verifier`,
 `a2a/Dockerfile.worker`, `a2a/Dockerfile.hermes-bridge`, `a2a/Dockerfile.teams-inbound` and `a2a/Dockerfile.web-console` alongside
@@ -85,7 +85,7 @@ Tagged with the release version; `:latest` is the newest release.
 | Image | Upstream reference | Pin | Override | Pulled by |
 | ----- | ------------------ | --- | -------- | --------- |
 | `platform-agent` | `ghcr.io/gke-labs/kube-agents/platform-agent` | release tag | `PLATFORM_AGENT_IMAGE` | The agent Deployment the operator renders, and its sandbox init container. |
-| `credential-proxy` | `ghcr.io/gke-labs/kube-agents/credential-proxy` | release tag | `CREDENTIAL_PROXY_IMAGE` | The credential-proxy Deployment, and the agent-api-auth sidecar in the agent pod. |
+| `credential-proxy` | `ghcr.io/gke-labs/kube-agents/credential-proxy` | release tag | `CREDENTIAL_PROXY_IMAGE` | The credential-proxy Deployment, the agent-api-auth sidecar in the agent pod, and the scope publisher's Job. |
 | `kube-proxy` | `ghcr.io/gke-labs/kube-agents/kube-proxy` | release tag | `KUBE_PROXY_IMAGE` | The kube-proxy Deployment the operator renders beside every agent pod. |
 | `agent-sandbox` | `ghcr.io/gke-labs/kube-agents/agent-sandbox` | release tag | `AGENT_SANDBOX_IMAGE` | The shell sandbox StatefulSet the operator renders beside every agent pod. |
 | `k8s-operator` | `ghcr.io/gke-labs/kube-agents/k8s-operator` | release tag | `OPERATOR_IMAGE` | The controller-manager Deployment. Where image volumes are unavailable, also the kube-agents-stager init container of the agent Pod with an AgentPlugin attached and of every profile worker pod that stages a persona or tools image. |
@@ -93,7 +93,7 @@ Tagged with the release version; `:latest` is the newest release.
 | `pubsub-platform` | `ghcr.io/gke-labs/kube-agents/pubsub-platform` | release tag | — | The pubsub-platform AgentPlugin. |
 | `gke-stockout-investigator` | `ghcr.io/gke-labs/kube-agents/gke-stockout-investigator` | release tag | — | The gke-stockout-investigator AgentPlugin. |
 | `a2a-gateway` | `ghcr.io/gke-labs/kube-agents/a2a-gateway` | release tag | `A2A_GATEWAY_IMAGE` | The A2A gateway Deployment the operator renders. The operator derives it from its own image, else from the agent image it resolves (registry and tag), unless the override is set; the worker, the callout and the other a2a images resolve the same way. |
-| `a2a-worker` | `ghcr.io/gke-labs/kube-agents/a2a-worker` | release tag | `A2A_WORKER_IMAGE` | The session pods the A2A gateway spawns; the operator passes its resolution to the gateway as A2A_WORKER_IMAGE. Also the chart's pre-delete cleanup hook Job, which runs the image's stock `kubectl` under `/bin/sh` (`platformAgent.cleanupHook.image`). The image carries stock `kubectl` (wired to `&lt;name&gt;-kube-proxy` on session pods under their cluster view, on by default on the session route or with A2A_SESSION_CLUSTER_VIEW, and on AgentProfile workers once that proxy admits them; a worker not routed there falls back to the credential broker shim) plus the credential broker's shim as `gcloud`. Under that view, and on a routed worker, its kubectl uses the kubectl memory admission, its guard library, the kubectl cost table and the session fast-path figures the image carries. |
+| `a2a-worker` | `ghcr.io/gke-labs/kube-agents/a2a-worker` | release tag | `A2A_WORKER_IMAGE` | The session pods the A2A gateway spawns; the operator passes its resolution to the gateway as A2A_WORKER_IMAGE. Also the chart's pre-delete cleanup hook Job, which runs the image's stock `kubectl` under `/bin/sh` (`platformAgent.cleanupHook.image`). The image carries stock `kubectl` (wired to `&lt;name&gt;-kube-proxy` on session pods under their cluster view, on by default on the session route or with A2A_SESSION_CLUSTER_VIEW, and on AgentProfile workers once that proxy admits them; a worker not routed there falls back to the credential broker shim) plus the credential broker's shim as `gcloud`, and the decision-memory curator's client at `/usr/local/bin/curator`, for a helpers script whose entry opts in to the bus. Under that view, and on a routed worker, its kubectl uses the kubectl memory admission, its guard library, the kubectl cost table and the session fast-path figures the image carries. |
 | `persona-cluster` | `ghcr.io/gke-labs/kube-agents/persona-cluster` | release tag | — | The worker pods of the cluster AgentProfile, when the chart's profiles.cluster.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `persona-tse` | `ghcr.io/gke-labs/kube-agents/persona-tse` | release tag | — | The worker pods of the tse AgentProfile, when the chart's profiles.tse.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `persona-fleet-audit` | `ghcr.io/gke-labs/kube-agents/persona-fleet-audit` | release tag | — | The worker pods of the fleet-audit AgentProfile, when the chart's profiles.fleetAudit.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
@@ -115,42 +115,43 @@ Pinned here so `make mirror-images` and the install ask for the same version. Ea
 
 | Image | Upstream reference | Pin | Override | Pulled by |
 | ----- | ------------------ | --- | -------- | --------- |
-| `litellm` | `ghcr.io/berriai/litellm` | `v1.108.18@sha256:1b20db644161125f239a8ed50b8c5f7a337ffdea730260099861190cc6bb8080` | `LITELLM_IMAGE` | The LiteLLM gateway, from either the chart or the kustomize integration. |
-| `fluent-bit` | `docker.io/fluent/fluent-bit` | `5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d` | `FLUENT_BIT_IMAGE` | The logging sidecar the operator injects into every agent pod. |
-| `nats` | `docker.io/library/nats` | `2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e` | `A2A_NATS_IMAGE` | The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`&lt;repository&gt;:&lt;version&gt;-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin. |
+| `litellm` | `ghcr.io/berriai/litellm` | `v1.108.33@sha256:3cb4df70b7ef8029c6b8cbf7421b11b96e4eee9636bb8e49bdf47f4737eef35c` | `LITELLM_IMAGE` | The LiteLLM gateway, from either the chart or the kustomize integration. |
+| `fluent-bit` | `docker.io/fluent/fluent-bit` | `5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa` | `FLUENT_BIT_IMAGE` | The logging sidecar the operator injects into every agent pod. |
+| `nats` | `docker.io/library/nats` | `2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055` | `A2A_NATS_IMAGE` | The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`&lt;repository&gt;:&lt;version&gt;-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin. |
 | `nats-hop-2-11-17` | `docker.io/library/nats` | `2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
 | `nats-hop-2-12-15` | `docker.io/library/nats` | `2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
-| `nats-hop-2-14-10` | `docker.io/library/nats` | `2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
+| `nats-hop-2-14-11` | `docker.io/library/nats` | `2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
 | `nats-box` | `docker.io/natsio/nats-box` | `0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f` | `A2A_PROVISION_IMAGE` | The provision Job the operator runs against that NATS. |
 | `nats-server-config-reloader` | `docker.io/natsio/nats-server-config-reloader` | `0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c` | `A2A_NATS_RELOADER_IMAGE` | A sidecar in the NATS pod the operator renders. |
 | `prometheus-nats-exporter` | `docker.io/natsio/prometheus-nats-exporter` | `0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255` | `A2A_NATS_EXPORTER_IMAGE` | The metrics sidecar in each pod of that NATS StatefulSet. |
-| `hindsight-api` | `ghcr.io/vectorize-io/hindsight-api` | `1.3.2@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a` | `HINDSIGHT_API_IMAGE` | The chart, when the memory provider uses Hindsight (make deploy-hindsight for the kustomize dev path). |
+| `hindsight-api` | `ghcr.io/vectorize-io/hindsight-api` | `1.3.3@sha256:531b56f3d7085e26c7616f5a8fe17694a3e154f09b55dfba59ee2991ae2a2774` | `HINDSIGHT_API_IMAGE` | The chart, when the memory provider uses Hindsight (make deploy-hindsight for the kustomize dev path). |
 | `hindsight-postgresql` | `docker.io/pgvector/pgvector` | `1.0.0-pg15@sha256:a5d6858530e7969de86f546e075b1abb7fb875d002a7b3053154576ab7811a1a` | `HINDSIGHT_POSTGRES_IMAGE` | The chart, alongside the Hindsight API. |
-| `cert-manager-controller` | `quay.io/jetstack/cert-manager-controller` | `v1.21.3@sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
-| `cert-manager-cainjector` | `quay.io/jetstack/cert-manager-cainjector` | `v1.21.3@sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
-| `cert-manager-webhook` | `quay.io/jetstack/cert-manager-webhook` | `v1.21.3@sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
-| `cert-manager-acmesolver` | `quay.io/jetstack/cert-manager-acmesolver` | `v1.21.3@sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7` | — | cert-manager's controller, via its --acme-http01-solver-image flag. Never pulled by kube-agents itself; the copy exists so a mirrored cert-manager install can point the flag at it. |
-| `cert-manager-startupapicheck` | `quay.io/jetstack/cert-manager-startupapicheck` | `v1.21.3@sha256:1c519d4afca1413d1e4ccd78bdc756184418ab55a34569a3b3de39d32f9974e1` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. Runs once per install as a post-install hook Job. |
+| `cert-manager-controller` | `quay.io/jetstack/cert-manager-controller` | `v1.21.4@sha256:797e6681925f16de9db1661c1aa59404ee47588e0a0a2ab2223a5747bc81a287` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
+| `cert-manager-cainjector` | `quay.io/jetstack/cert-manager-cainjector` | `v1.21.4@sha256:453ca3e493397081a3331ae22109eda02c37cda0f6798d6117c2645f3127f520` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
+| `cert-manager-webhook` | `quay.io/jetstack/cert-manager-webhook` | `v1.21.4@sha256:28d1af89de94754473c10924624a9089cf6eaaf5881e119ec2ea89a53ce71924` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
+| `cert-manager-acmesolver` | `quay.io/jetstack/cert-manager-acmesolver` | `v1.21.4@sha256:f057492e8473fdb09018bd534fa293dfe554356a90a0e753b3bdd3b680a7c3fa` | — | cert-manager's controller, via its --acme-http01-solver-image flag. Never pulled by kube-agents itself; the copy exists so a mirrored cert-manager install can point the flag at it. |
+| `cert-manager-startupapicheck` | `quay.io/jetstack/cert-manager-startupapicheck` | `v1.21.4@sha256:a8da9ba6a5c154c29c63d3724958ca59a08f450b04fbc6d6dbe770b451644e4b` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. Runs once per install as a post-install hook Job. |
 
 ### Base images
 
-Needed only to rebuild the images above from source, not to run an install. Each is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference. Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), the digest of the multi-platform index, so a rebuild starts from the image the pin names even if upstream builds the tag again.
+Needed only to rebuild the images above from source, not to run an install. Each entry with an Override is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference. Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), the digest of the multi-platform index, so a rebuild starts from the image the pin names even if upstream builds the tag again.
 
 | Image | Upstream reference | Pin | Override | Pulled by |
 | ----- | ------------------ | --- | -------- | --------- |
 | `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
 | `golang` | `docker.io/library/golang` | `1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, hack/ghes-proxy/Dockerfile and mocks/fleet/Dockerfile builder stages, deploy/sandbox/Dockerfile (yq-builder, helm-builder, leeway-builder, and tofu-builder stages), and deploy/github-token-minter/Dockerfile (licenses-tool and minty-builder stages). |
-| `python` | `docker.io/library/python` | `3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, mocks/llm/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage). |
+| `python` | `docker.io/library/python` | `3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e` | `PYTHON_IMAGE` | hack/replay-proxy/Dockerfile and mocks/llm/Dockerfile. |
 | `distroless-static` | `gcr.io/distroless/static` | `nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, deploy/github-token-minter/Dockerfile and mocks/fleet/Dockerfile runtime stages. |
-| `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | `DEBIAN_IMAGE` | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage. |
+| `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | — | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images. |
+| `ubuntu` | `docker.io/library/ubuntu` | `resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd` | `UBUNTU_IMAGE` | a2a/Dockerfile.worker, deploy/docker/Dockerfile (proxy-tools stage), deploy/sandbox/Dockerfile and examples/inference-replay/replay-proxy/Dockerfile. |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: container-images -->
 
 ## Published images
 
-Every image below is published to `ghcr.io/gke-labs/kube-agents/<image>` by each release, tagged with the release version; `:latest` is the newest release. The [image inventory](#built-and-published-by-this-repo) above lists every first-party image an install pulls; [`k8s-api-proxy`](#k8s-api-proxy) is published as well, from the first release that ships it, and is not in the inventory. A release retags the images built for its commit without rebuilding — see [Release versioning](/kube-agents/deploy/release-versioning/).
+Every image below is published to `ghcr.io/gke-labs/kube-agents/<image>` by each release, tagged with the release version; `:latest` is the newest release. The [image inventory](#built-and-published-by-this-repo) above lists every first-party image an install pulls; [`k8s-api-proxy`](#k8s-api-proxy) is published as well, from the first release that ships it, and is not in the inventory. A release retags the images built for its commit without rebuilding — see [Release versioning](/deploy/release-versioning/).
 
 ### `platform-agent`
 
@@ -174,11 +175,11 @@ A late build step precompiles the Python tree — `/opt/hermes`, its venv, and t
 
 ### `credential-proxy`
 
-The Envoy-based credential broker runtime, which runs as the `envoy-credential-proxy` container in its own `<name>-credential-proxy` Deployment. The same image also runs the gateway pod's `agent-api-auth` sidecar, with `CREDENTIAL_PROXY_ROLE=api-proxy` starting neither Envoy nor the executor there. Built from the `credential-proxy` target of the same [`deploy/docker/Dockerfile`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/Dockerfile), on the `python` base image and not on the Hermes image.
+The Envoy-based credential broker runtime, which runs as the `envoy-credential-proxy` container in its own `<name>-credential-proxy` Deployment. The same image also runs the gateway pod's `agent-api-auth` sidecar, with `CREDENTIAL_PROXY_ROLE=api-proxy` starting neither Envoy nor the executor there. The operator also starts the scope publisher's Job from this image. Built from the `credential-proxy` target of the same [`deploy/docker/Dockerfile`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/Dockerfile), on the `ubuntu` base image and not on the Hermes image.
 
 It holds the Python packages the runtime imports, pinned by hash in `deploy/docker/credential-proxy-requirements.txt`. It holds the real `gcloud`, `kubectl`, `gh` and `git` that the sandbox image deliberately lacks, the first three at versions the Dockerfile states. It holds the `envoy` binary and its config, the `k8s-event-watcher`, `drift-detector` and `a2a` binaries, and `/opt/defaults/scripts`, which is where `start-services.sh` finds `credential_proxy.py`. It carries nothing of Hermes and none of what the `platform` stage adds: no personas, skills, cron entries or profile templates.
 
-The build upgrades the Debian packages of the Python base to the newest versions the Debian archive has when that step runs. They are not held to the `DEBIAN_SNAPSHOT` day. A build that reuses cached layers runs that step again when `DEBIAN_SNAPSHOT` moves.
+The build restricts the Ubuntu base's apt sources to `main` and `universe` and upgrades its Ubuntu packages to the newest versions the Ubuntu archive has when that step runs. They are not held to the `DEBIAN_SNAPSHOT` day. A build that reuses cached layers runs that step again when `DEBIAN_SNAPSHOT` moves.
 
 `gsutil` comes without its test directories, test modules, vendored `requirements*.txt` manifests, and `test` command, which runs the tests. Three libraries that `gsutil` vendors keep a single module named `test.py`. `gsutil version -l` therefore reports a checksum that differs from the release's.
 
@@ -204,7 +205,7 @@ The Kubebuilder-generated operator manager image. Built from `k8s-operator/Docke
 
 `platform-agent` runs [`deploy/shared/docker-entrypoint.sh`](https://github.com/gke-labs/kube-agents/blob/main/deploy/shared/docker-entrypoint.sh) as its `ENTRYPOINT`, with `CMD ["hermes", "gateway", "run"]`. `credential-proxy` has `/usr/local/bin/start-services` as its own `ENTRYPOINT`, and for both `envoy-credential-proxy` and `agent-api-auth` the operator also sets `command` to it.
 
-Before it `exec`s whatever command it was handed, the entrypoint does its setup. It converts Hermes' SQLite databases out of WAL when the managed config pins `database.journal_mode: delete` (see `availability.runtimeClassName` on the [CRD reference](/kube-agents/operator/platformagent-crd/#specdeployment)). It pins every session another session names as its parent, so the gateway's start-up prune keeps it, and seeds `$HERMES_HOME` from `/opt/defaults`. It then scaffolds the `platform` profile, reconciles optional built-in profiles (`KUBE_AGENTS_ENABLED_PROFILES`), links profile-targeted plugin volumes, merges the operator-rendered config overlays, copies the managed terminal settings into every profile's `.env`, and starts the Session KV server.
+Before it `exec`s whatever command it was handed, the entrypoint does its setup. It converts Hermes' SQLite databases out of WAL when the managed config pins `database.journal_mode: delete` (see `availability.runtimeClassName` on the [CRD reference](/operator/platformagent-crd/#specdeployment)). It pins every session another session names as its parent, so the gateway's start-up prune keeps it, and seeds `$HERMES_HOME` from `/opt/defaults`. It then scaffolds the `platform` profile, reconciles optional built-in profiles (`KUBE_AGENTS_ENABLED_PROFILES`), links profile-targeted plugin volumes, merges the operator-rendered config overlays, copies the managed terminal settings into every profile's `.env`, and starts the Session KV server.
 
 Every one of those writes to the data volume, and a Pod runs this image in more than one container against a single copy of it. Exactly one container may do the setup. A second pass from a container that lacks the plugin volumes and the overlay ConfigMap does worse than duplicate the work. It reads the first container's fresh plugin links as dangling and unlinks them, and reverts the overlay whose source it cannot see. `AGENT_SHARED_STATE_SETUP` decides which container that is:
 
@@ -231,7 +232,7 @@ Three things the entrypoint does can stop the container rather than warn: the sk
 
 The first runs before the setup copies anything to the data volume, in the container that owns the shared state, since a `skip` container has already `exec`ed the command by this point. It checks each skill tree baked into the image (`/opt/hermes/skills`, `/opt/platform-template/skills`, `/opt/cluster-template/skills`, `/opt/tse-template/skills`, `/opt/a2a-template/skills`) against the SHA-256 manifest the build wrote into it. If a tree no longer matches it exits non-zero, naming the offending file on stderr, with both digests when its content is what changed.
 
-Almost every other step here degrades with a `WARN`; the exceptions are step 1, which runs upstream's `stage2-hook.sh` and inherits `set -e` from the script, and the three named above. The manifest check is a deliberate exception, for the reason [Security &amp; IAM](/kube-agents/reference/security-and-iam/#change-control--safety) gives. A pod crash-looping with `does not match the manifest baked beside it at build time` is reporting a corrupted or altered image, not a misconfiguration: reinstate the image the manifest belongs to rather than looking for a setting to change.
+Almost every other step here degrades with a `WARN`; the exceptions are step 1, which runs upstream's `stage2-hook.sh` and inherits `set -e` from the script, and the three named above. The manifest check is a deliberate exception, for the reason [Security &amp; IAM](/reference/security-and-iam/#change-control--safety) gives. A pod crash-looping with `does not match the manifest baked beside it at build time` is reporting a corrupted or altered image, not a misconfiguration: reinstate the image the manifest belongs to rather than looking for a setting to change.
 
 The manifest, not the checker, is what makes the check mandatory: a tree carrying one is verified or the container refuses to start. Both sides of that pairing are root-owned in the image: the manifest inside the tree it describes, the verifier in `/opt/defaults/scripts`. So `carries a build-time manifest but nothing here can check it` is not something the agent's own uid can arrange, and it is read the same way as a mismatch: an altered or truncated image, not a setting. A tree with no manifest inside it is skipped, which is how the same entrypoint stays a no-op in images that never reached the stage where manifests are written.
 
@@ -279,9 +280,9 @@ Before the copy, the build upgrades every Debian package in the Hermes files to 
 
 The same step replaces the Node.js binary of the Hermes files, `/usr/local/bin/node`, with the one of a pinned release from `nodejs.org` (`NODE_VERSION` in the Dockerfile). The build checks the download against a SHA-256 digest that the Dockerfile pins for each platform. The pin is a floor: when the Hermes files hold that release or a newer one, the build keeps their binary and does not reach `nodejs.org`. It then stops at the license notices, because it has no license file for that binary. Move `NODE_VERSION` and the two digests in the Dockerfile to take a newer Node.js release.
 
-The build also downloads license files that the images ship, and checks each download against a SHA-256 digest that the Dockerfile pins. No build argument points these downloads at a mirror, so the build must reach `dl.k8s.io`, `raw.githubusercontent.com`, `proxy.golang.org` and `static.crates.io`:
+The build also downloads license files that the images ship, and checks each download against a SHA-256 digest that the Dockerfile pins. No build argument points these downloads at a mirror, so the build must reach `dl.k8s.io`, `raw.githubusercontent.com`, `proxy.golang.org`, `sum.golang.org` and `static.crates.io`:
 
-- `credential-proxy`: the license files of kubectl, in the `kubernetes.tar.gz` of its release on `dl.k8s.io`, and the license files of the GitHub CLI and of Envoy on `raw.githubusercontent.com`. For transitive `gh` notices, the build fetches `gh` and its Go modules from `proxy.golang.org`, checked against `GH_MODULE_SUM` and `go.sum` with `GOSUMDB=off`. For Envoy, it fetches `Cargo.lock` from `raw.githubusercontent.com` (checked against `ENVOY_CARGO_LOCK_SHA256`) and its reachable `.crate` archives from `static.crates.io`, then removes `Cargo.lock`. It also verifies Envoy's committed C++, API proto, and Rust standard library notices under `hack/licenses/envoy/` against `ENVOY_VERSION` and `/usr/local/bin/envoy`.
+- `credential-proxy`: the license files of kubectl, in the `kubernetes.tar.gz` of its release on `dl.k8s.io`, and the license files of the GitHub CLI and of Envoy on `raw.githubusercontent.com`. To build `gh`, the stage fetches its pinned Go module from `proxy.golang.org` and checks it against `GH_MODULE_SUM` and its `go.mod` with `GOSUMDB=off`. It then resolves dependencies and security-floor overrides via `proxy.golang.org` and `sum.golang.org`, and collects notices offline with `GOPROXY=off`. For Envoy, it fetches `Cargo.lock` from `raw.githubusercontent.com` (checked against `ENVOY_CARGO_LOCK_SHA256`) and its reachable `.crate` archives from `static.crates.io`, then removes `Cargo.lock`. It also verifies Envoy's committed C++, API proto, and Rust standard library notices under `hack/licenses/envoy/` against `ENVOY_VERSION` and `/usr/local/bin/envoy`.
 - `agent-sandbox`: the license files of kubectl, from the same archive on `dl.k8s.io`.
 - `platform-agent`: `uv`'s two license files, `Cargo.lock`, and the pinned third-party workspace crate licenses listed in `hack/licenses/uv-workspace-licenses.txt` on `raw.githubusercontent.com`, at the installed `uv` tag. The build also fetches each reachable external `.crate` archive from `static.crates.io`, verified against its `Cargo.lock` SHA-256, and removes temporary files in the same step.
 - `a2a-worker`: the license files of kubectl, from the same archive on `dl.k8s.io`.
@@ -313,7 +314,7 @@ A bump can fail the build at the license notices, and each failure names its cau
 - A Rust crate in `uv`'s `Cargo.lock` carries no license text and has no line in [`hack/licenses/cargo-notice-exceptions.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/cargo-notice-exceptions.txt), or leaves a line of that file stale (`--strict`): add, move, or remove the line. A crate with a missing or disallowed SPDX license fails the build unconditionally.
 - The new Hermes image has a Node.js at `NODE_VERSION` or newer. The build keeps that binary and has no license file for it. Move `NODE_VERSION` and its two digests to a release that is newer than the Node.js of the Hermes image.
 
-The tool-call audit trail does not depend on Hermes' log line format: the `tool_call_audit` plugin and the `chat_message_audit` hook write their records to a file of their own that the `fluent-bit` sidecar tails as JSON ([Concepts → Observability](/kube-agents/concepts/observability/#tool-call-audit)). What a bump can still change is the plugin and hook interfaces the two emitters are loaded through. Once a bumped `platform-agent` is running, has made a tool call and has answered a chat turn, query `jsonPayload.audit_event:*` in Logs Explorer. A `tool_call_start` record with a `jsonPayload.file_path` ending in `audit.jsonl` means the plugin still loads and writes, and a `chat_message_start` record means the hook does. None means the plugin or the hook no longer registers, which the agent container's startup output and `agent.log` name.
+The tool-call audit trail does not depend on Hermes' log line format: the `tool_call_audit` plugin and the `chat_message_audit` hook write their records to a file of their own that the `fluent-bit` sidecar tails as JSON ([Concepts → Observability](/concepts/observability/#tool-call-audit)). What a bump can still change is the plugin and hook interfaces the two emitters are loaded through. Once a bumped `platform-agent` is running, has made a tool call and has answered a chat turn, query `jsonPayload.audit_event:*` in Logs Explorer. A `tool_call_start` record with a `jsonPayload.file_path` ending in `audit.jsonl` means the plugin still loads and writes, and a `chat_message_start` record means the hook does. None means the plugin or the hook no longer registers, which the agent container's startup output and `agent.log` name.
 
 ## Private / custom registry
 
@@ -347,8 +348,8 @@ The [chart README](https://github.com/gke-labs/kube-agents/blob/main/charts/kube
 has the conditions.
 
 Destinations are flat, named after the inventory entry's `name`, so
-`quay.io/jetstack/cert-manager-webhook:v1.21.3@sha256:<digest>` lands as
-`<prefix>/cert-manager-webhook:v1.21.3`. The `name`, not the repository's trailing segment —
+`quay.io/jetstack/cert-manager-webhook:v1.21.4@sha256:<digest>` lands as
+`<prefix>/cert-manager-webhook:v1.21.4`. The `name`, not the repository's trailing segment —
 they are the same word for almost every entry, but where they differ the name wins, and
 `docker.io/pgvector/pgvector` lands as `<prefix>/hindsight-postgresql`. Every consumer below
 assumes that flat layout.
@@ -371,7 +372,7 @@ The rows are one path in three coats: `install.sh` generates the Terraform compo
 `global.*` keys. So "third party" covers the same set everywhere: LiteLLM, fluent-bit, the
 NATS bus's four images, and Hindsight. The GitHub token minter is not in that set: this project
 compiles it from upstream's source and publishes it as `github-token-minter`, so it follows the
-first-party prefix ([The minter image](/kube-agents/deploy/token-minter/#the-minter-image)).
+first-party prefix ([The minter image](/deploy/token-minter/#the-minter-image)).
 
 The chart row's exception is cert-manager: the chart never renders it, and expects one to be
 present already. The composition installs it as a separate
@@ -433,13 +434,13 @@ Terraform install, pass the keys through `TF_VAR_extra_helm_values`.
 Per-agent, `spec.deployment.image` / `spec.deployment.tag` on a `PlatformAgent` override all of
 the above for that agent's containers, except these two pins, which the operator reads before the
 CR — see the
-[PlatformAgent CRD reference](/kube-agents/operator/platformagent-crd/). The sandbox has
+[PlatformAgent CRD reference](/operator/platformagent-crd/). The sandbox has
 `spec.harness.experimental.shellSandbox.image`, which overrides `AGENT_SANDBOX_IMAGE` for that
 agent. The fluent-bit sidecar has no CR-level equivalent; `FLUENT_BIT_IMAGE` is its only override.
 
 ### Rebuilding rather than copying
 
-Every base image is a build arg, so the images can be rebuilt where the public registries are
+Base images with an Override are build args, so the images can be rebuilt where the public registries are
 unreachable. Each takes a full reference rather than a shared prefix, because the flat mirror
 layout does not preserve the original paths:
 
@@ -456,12 +457,12 @@ images first with `INCLUDE=build-time`, and use `crane` or `skopeo` rather than 
 base pin is by digest, and a `docker pull`/`push` round trip changes it. The build asks the mirror
 for that digest, so run the copy again after a release moves a base pin.
 
-Upstream builds `python:3.14-slim`, `distroless/static:nonroot` and each `golang` tag again when
+Upstream builds `ubuntu:resolute`, `python:3.14-slim`, `distroless/static:nonroot` and each `golang` tag again when
 their operating system packages get fixes, and the digest holds a rebuild to the build that the
 pin names. The pin moves when the project refreshes it. To take a newer build before that, pass the tag alone, or a newer `<tag>@sha256:<digest>`: `GOLANG_VERSION` on the `make`
-command, and `PYTHON_VERSION`, `DISTROLESS_VERSION` or `ENVOY_VERSION` as a `--build-arg` of
-`docker build`. The credential-proxy and sandbox builds also upgrade the Debian packages of the
-`python` base when they run.
+command, and `UBUNTU_VERSION`, `PYTHON_VERSION`, `DISTROLESS_VERSION` or `ENVOY_VERSION` as a `--build-arg` of
+`docker build`. The credential-proxy, worker, sandbox and inference replay proxy builds also upgrade the Ubuntu packages of the
+`ubuntu` base when they run.
 
 A mirrored `golang` copy is frozen at whichever patch it was copied at, and the builder stages run
 with `GOTOOLCHAIN=local`. A later bump of the `go` directive in `k8s-operator/go.mod` past that
@@ -471,7 +472,7 @@ builder tag names a Go patch, so run `make mirror-images INCLUDE=build-time` aga
 the mirror does not hold the new tag until then. A build with an older `GOLANG_VERSION` does not
 have the fixes of that patch.
 
-`make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
+`make docker-build-sandbox` takes `UBUNTU_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
 The sandbox build compiles `yq`, `helm`, `leeway` and `tofu` from source, each in a builder stage
 of its own, so that each binary has the Go of the builder image and not the Go of an upstream
 release. Each binary records its module and its version in its Go build information, so a scanner
@@ -488,10 +489,12 @@ vulnerability. They download the linked modules from the same host and check the
 checksum database (`sum.golang.org`).
 
 The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION`,
-`HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION` or `OPENTOFU_MIN_GO_VERSION` in the Dockerfile. A
+`HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION` or `OPENTOFU_MIN_GO_VERSION` in the Dockerfile. The
+`credential-proxy` build similarly fails when the builder image's Go is older than
+`GH_MIN_GO_VERSION` in `deploy/docker/Dockerfile`. A
 mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
 `GOLANG_VERSION` at or above it. One tool of the image is a release download: `kubectl` from
-`dl.k8s.io`. The build also reads the Debian package archive and PyPI. The build needs BuildKit,
+`dl.k8s.io`. The build also reads the Ubuntu package archive and PyPI. The build needs BuildKit,
 which is the default builder of current Docker.
 
 The sandbox build also collects the license files of the Go modules that `yq`, `helm`, `leeway` and
@@ -527,7 +530,7 @@ A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same regis
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge
 image, which is the bridge binary on the distroless base; otherwise set `A2A_BRIDGE_IMAGE` on the
 operator to a bridge image built another way. The operator takes the `credential-proxy` image from the agent image in
-the same way: build it with `make docker-build-credential-proxy` and the same variables, or set
+the same way: build it with `make docker-build-credential-proxy` (passing `UBUNTU_IMAGE` alongside those variables), or set
 `CREDENTIAL_PROXY_IMAGE` on the operator.
 
 ### Registry authentication

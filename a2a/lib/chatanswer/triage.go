@@ -6,7 +6,7 @@ package chatanswer
 // over chat (chat_triage and parse_triage in
 // deploy/docker/patches/slack_ux_incident.py, triage_message and triage_text
 // in agents/platform/scripts/chat_message.py), tested on the same shared
-// cases (tests/conformance/chat/). It differs from that side in five ways.
+// cases (tests/conformance/chat/). It differs from that side in six ways.
 // The first, the second and the fourth are the design's:
 //
 //   - an option is a bullet of the "What to do" part, up to the next heading.
@@ -18,12 +18,21 @@ package chatanswer
 //     there that says that the pull request is opened automatically, gives
 //     no card, outside a fenced block: text behind the heading chooses no
 //     primary choice and takes no choice away;
-//   - the card has no link button, so the parser reads no link. A thematic
+//   - the card has no link button, and no link is a part of it. A thematic
 //     break that cuts only links off the fold so keeps its card, where the
 //     Python side gives none;
 //   - the builder asks the validator (chatmsg.Validate), so a card that the
 //     gateway would drop is no card here: a title that reads as the answer of
-//     a confirm card, for one.
+//     a confirm card, for one;
+//   - parseTriage reads the links of a links line only for the compare of
+//     its two readings, and it compares them as written, where the Python
+//     side compares them as parse_triage keeps them: the label as the
+//     presenter's plain text, and the address behind the presenter's escapes
+//     and checks. A report whose two readings differ only in a link that
+//     those checks drop gives a card there and none here.
+//
+// The first three hold for each of the two readings of parseTriage: a line
+// that is outside a fenced block by one of its two fence rules counts.
 //
 // Where both sides give a card, the headline, the fold and the choices are
 // equal. Three of the Python patterns use a look-around or a back reference,
@@ -34,6 +43,7 @@ package chatanswer
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -86,6 +96,11 @@ const (
 	// pyI is the letter i as Python's IGNORECASE reads it: U+0130 and U+0131
 	// match it there, and Go's case folding does not fold them.
 	pyI = "[iİı]"
+	// triageLinkMark starts a report's links line (LINKS_LINE), and
+	// triageLinkJoin sits between a link's label and its address in
+	// triage.links: a character that neither can hold.
+	triageLinkMark = '🔗'
+	triageLinkJoin = "\n"
 )
 
 var (
@@ -112,6 +127,9 @@ var (
 	// blockKitFence is a line that opens a fence for the fold's cut: any
 	// indent (BLOCK_KIT_FENCE).
 	blockKitFence = regexp.MustCompile(`^` + pySpace + "*(`{3,}|~{3,})")
+	// triageLink is a markdown link, its label and its address; the address
+	// can hold balanced parentheses (MD_LINK).
+	triageLink = regexp.MustCompile(`\[([^\]\n]+)\]\((https?://` + pyURLRun + `+(?:\(` + pyURLRun + `*\)` + pyURLRun + `*)*)\)`)
 )
 
 // FromTriage is an alert run's triage report as its chat card, with the
@@ -146,12 +164,16 @@ type triageChoice struct {
 	recommended         bool
 }
 
-// triage is what the card needs of a report (parse_triage's result, less
-// the links, which the card does not show).
+// triage is the result of one reading of a report: what the card needs
+// (parse_triage's result, less its links, which the card does not show),
+// and links, the label and the address of each markdown link on a links
+// line, as written. parseTriage compares links between its two readings,
+// and equal does not.
 type triage struct {
 	headline  string
 	choices   []triageChoice
 	foldTitle string
+	links     []string
 }
 
 func (t triage) equal(o triage) bool {
@@ -234,13 +256,19 @@ func triagePart(heading string, rows []triageRow) triageSection {
 
 // triageSections is each heading of report outside a fenced block, in order,
 // with its body and its prose (_parts).
-func triageSections(report string) []triageSection {
+func triageSections(report string) []triageSection { return triageSectionsBy(report, false) }
+
+// triageSectionsBy is triageSections. With plugin, a line is outside a fenced
+// block by nextBlockKitFence, read from the start of the report; the headings
+// are the same.
+func triageSectionsBy(report string, plugin bool) []triageSection {
 	var out []triageSection
 	var rows []triageRow
-	heading, open, fence := "", false, ""
+	heading, open, fence, drawn := "", false, "", ""
 	for _, line := range strings.Split(report, "\n") {
-		was := fence
+		was, wasDrawn := fence, drawn
 		fence = nextFence(line, fence)
+		drawn = nextBlockKitFence(line, drawn)
 		outside := was == "" && fence == ""
 		var m []string
 		if outside {
@@ -253,6 +281,9 @@ func triageSections(report string) []triageSection {
 			}
 			heading, rows, open = pyStrip(m[1]), nil, true
 		case open:
+			if plugin {
+				outside = wasDrawn == "" && drawn == ""
+			}
 			rows = append(rows, triageRow{line, outside})
 		}
 	}
@@ -264,9 +295,25 @@ func triageSections(report string) []triageSection {
 
 // parseTriage is the headline and the choices of a triage report, or false
 // when the report gives no card (parse_triage, with the bounds on what a
-// part behind the next heading can do, and the cap).
+// part behind the next heading can do, and the cap). False too when the
+// lines outside a fenced block by the presenter's rule and the lines outside
+// one by the Slack plugin's rule give two results: such a report posts as
+// text.
 func parseTriage(report string) (triage, bool) {
-	sections := triageSections(report)
+	parsed, ok := triageOf(triageSections(report))
+	if !ok {
+		return triage{}, false
+	}
+	drawn, ok := triageOf(triageSectionsBy(report, true))
+	if !ok || !drawn.equal(parsed) || !slices.Equal(drawn.links, parsed.links) {
+		return triage{}, false
+	}
+	return parsed, true
+}
+
+// triageOf is parseTriage for one reading of the report's lines
+// (triageSections).
+func triageOf(sections []triageSection) (triage, bool) {
 	start := -1
 	for i, s := range sections {
 		if !whatToDo.MatchString(s.heading) {
@@ -411,7 +458,30 @@ func parseTriage(report string) (triage, bool) {
 		}
 		choices = kept
 	}
-	return triage{headline: headline, choices: choices, foldTitle: foldTitle}, true
+	var links []string
+	for _, line := range lines {
+		if !linksLine(line) {
+			continue
+		}
+		for _, m := range triageLink.FindAllStringSubmatch(line, -1) {
+			links = append(links, m[1]+triageLinkJoin+m[2])
+		}
+	}
+	return triage{headline: headline, choices: choices, foldTitle: foldTitle, links: links}, true
+}
+
+// linksLine is whether line is a links line of a report: the link mark
+// behind characters that are no word characters (LINKS_LINE).
+func linksLine(line string) bool {
+	for _, r := range line {
+		if r == triageLinkMark {
+			return true
+		}
+		if pyWord(r) {
+			return false
+		}
+	}
+	return false
 }
 
 // ownTitle is title without a recommended suffix of its own (_own_title).
@@ -739,8 +809,8 @@ func triageButtonText(label string) string {
 	return clipRunes(pyLine(chatmsg.ButtonText(triageLabel(label))), buttonTextMax)
 }
 
-// triageHeadline is the headline as the card and the fallback show it
-// (_headline).
+// triageHeadline is a headline as the card and the fallback show it: plain
+// text on one line, clipped (_headline).
 func triageHeadline(headline string) string {
 	return clipRunes(pyLine(plainLine(headline)), chatHeadlineMax)
 }
@@ -783,9 +853,13 @@ func triageMessage(t triage, shown string) (chatmsg.Message, bool) {
 
 // triageText is the card's text fallback: the headline, each option by its
 // button's text with the reply that asks for it, then the report
-// (triage_text).
+// (triage_text; a parsed report has no detail). The headline is read without
+// its Unicode format characters; a headline that is empty then is left out.
 func triageText(t triage, report string) string {
-	head := []string{triageHeadline(t.headline)}
+	var head []string
+	if line := triageHeadline(chatmsg.ButtonText(t.headline)); line != "" {
+		head = append(head, line)
+	}
 	for _, c := range t.choices {
 		head = append(head, triageButtonText(c.label)+triageOfferJoin+c.reply)
 	}
