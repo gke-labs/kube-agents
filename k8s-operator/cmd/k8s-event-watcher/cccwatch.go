@@ -500,9 +500,6 @@ func (w *cccWatcher) poll(ctx context.Context) {
 			log.Printf("k8s-event-watcher: ccc watch: held-tick persist failed: %v", herr)
 		} else {
 			w.flushPendingClears()
-			if d := w.getDetector(); d != nil {
-				w.pruneDryRunCounted(d)
-			}
 		}
 		return
 	}
@@ -512,9 +509,6 @@ func (w *cccWatcher) poll(ctx context.Context) {
 			log.Printf("k8s-event-watcher: ccc watch: held-tick persist failed: %v", herr)
 		} else {
 			w.flushPendingClears()
-			if d := w.getDetector(); d != nil {
-				w.pruneDryRunCounted(d)
-			}
 		}
 		return
 	}
@@ -668,7 +662,6 @@ func (w *cccWatcher) poll(ctx context.Context) {
 					return
 				}
 				w.flushPendingClears()
-				w.pruneDryRunCounted(d)
 			}
 		}
 		return
@@ -676,15 +669,14 @@ func (w *cccWatcher) poll(ctx context.Context) {
 
 	detector := w.ensureDetector()
 	decision, err := detector.Evaluate(evalBatches)
+	w.deferCountedClears(decision.Cleared)
+	w.pruneDryRunCounted(detector)
 	if err != nil {
-		w.deferCountedClears(decision.Cleared)
 		w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()
 		log.Printf("k8s-event-watcher: ccc watch: episode state persist failed (skipping candidate emission): %v", err)
 		return
 	}
-	w.deferCountedClears(decision.Cleared)
 	w.flushPendingClears()
-	w.pruneDryRunCounted(detector)
 
 	// Count alert-excluded sustained series without passing them to cccDetector.
 	if len(excludedPoints) > 0 {
