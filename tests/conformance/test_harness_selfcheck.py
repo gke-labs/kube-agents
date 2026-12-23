@@ -651,6 +651,37 @@ def _test_cell_problem(cell: str) -> str:
 class TheInvariantTableMergesCleanly(unittest.TestCase):
     """invariants.md stays one well-formed, sorted row per case, each naming a test that exists."""
 
+    def test_the_test_cell_grammar_refuses_each_bad_shape(self) -> None:
+        """Each shape a cell can take that the checks can't look up fails the
+        grammar, including the ones a search for bad spans let through."""
+        good = [
+            "`test_A3_x`",
+            "`test_A3_x`, `test_A3_y`",
+            "`Scenario1`, `Scenario2`",
+            "`test_A3_x` (docstring)",
+            "— (keeps the bound above honest)",
+            "— covered by `Scenario4` in bucket two",
+        ]
+        bad = {
+            "`test_A3_x": "unclosed backtick",
+            "`test_A3_x` and `test_A3_y`": "a separator other than a comma",
+            "`test_A3_x`,`test_A3_y`": "a comma with no space",
+            "`test_A3_x` plus prose": "prose after the names",
+            "see `test_A3_x`": "prose before the names",
+            "`C.test_A3_x`": "a qualified name",
+            "`test_A3_x()`": "a call",
+            "test_A3_x": "a bare name with no backticks",
+            "`test_A3_x` (docstring) again": "text after the docstring note",
+            "— see `C.test_A3_x`": "a qualified name in a dash cell",
+            "— see `test_A3_x": "an unclosed backtick in a dash cell",
+        }
+        for cell in good:
+            with self.subTest(cell=cell):
+                self.assertEqual(_test_cell_problem(cell), "")
+        for cell, shape in bad.items():
+            with self.subTest(cell=cell, shape=shape):
+                self.assertNotEqual(_test_cell_problem(cell), "", shape)
+
     def test_every_row_is_one_well_formed_line(self) -> None:
         lines = _INVARIANTS_FILE.read_text().splitlines()
         at = _invariant_header()
