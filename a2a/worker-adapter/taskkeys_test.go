@@ -1057,7 +1057,7 @@ func TestOnlyAPodOfOneTaskWritesTheLinesOfItsBusConnectionWithItsTask(t *testing
 			}},
 		{name: "a warm pod",
 			cfg: func(t *testing.T, url, session, _ string) Config {
-				return warmConfig(url, session, recordingStub(t, t.TempDir(), ""), freeLoopbackAddr(t))
+				return warmConfig(t, url, session, recordingStub(t, t.TempDir(), ""))
 			},
 			serving: func(t *testing.T, _ *lib.Client, cfg Config) {
 				waitWarmReady(t, cfg.WarmStatusAddr)

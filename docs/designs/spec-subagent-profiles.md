@@ -505,7 +505,8 @@ What the operator renders per profile, as built (amended 10/6):
     call naming none gets the target, not the host cluster; `--cluster`, `--server`, `--user`
     and `--insecure-skip-tls-verify` are refused. `gcloud --project` must be the target's, and
     a missing one is set to it, not the broker's default; `--cluster`, `--location`,
-    `--region` and `--zone` must be the target's; `get-credentials` must name the target
+    `--region`, `--zone` and `-z` must be the target's, past the containment cases under
+    Known limits; `--zones` and `--regions` are refused; `get-credentials` must name the target
     exactly; `--impersonate-service-account`, `--account` and the other identity flags are
     refused; reads with no project scope (`projects list`, `organizations`, `billing`,
     org-scoped `asset` searches, `storage`) are refused; and a `projects/<id>/...` name in any
@@ -539,8 +540,10 @@ What the operator renders per profile, as built (amended 10/6):
   - Known limits. It is a confinement layer over the broker's IAM, not a sandbox. A project
     named by number is refused; one inside a `--filter` or `--format` expression, or in a form
     the allowlist doesn't parse for a command it admits as flag-named, is bounded by IAM
-    alone. A zonal read
-    under a regional target is refused rather than matched. A warm pod's credential stays
+    alone. A zonal read under a regional target, or a regional read under a zonal one, is
+    refused rather than matched, except that capacity advice may name a zonal target's region,
+    a `compute regions describe` names the target's region, and the recommender may name a zone
+    of a regional target's region. A warm pod's credential stays
     valid until its task's deadline plus the skew: the adapter removes the file at task end,
     and a broker check that a newer credential supersedes an older one would need per-pod
     state across replicas. A change to the identity map re-renders the broker's environment

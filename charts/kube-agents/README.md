@@ -312,7 +312,7 @@ operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
 image rendered like the four above but under the mirror as
 `<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
 list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
-`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list set in values names the same versions as the chart's pins, so when a release moves a pin, move the list's entry to the new version. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
 
 ### LiteLLM gateway
 
@@ -1111,7 +1111,7 @@ what it renders and how a client connects.
 
 The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
 it submits each due run to the A2A gateway as an unattended task and renders the built-in
-schedules. The one built-in row is the compliance-audit canary, which renders only where the fleet-audit profile is enabled (`profiles.fleetAudit.enabled`, off by default) and runs that audit daily in shadow. A user-created schedule is admitted but doesn't fire yet. Setting
+schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. Setting
 `operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
 manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
 on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
@@ -1891,8 +1891,8 @@ the operator's Autopilot requests, 2 CPU and 2Gi, with a CPU request the overrid
 held to at most one CPU per GiB of the memory request. A cpu or memory limit set alone below the default
 request lowers the counted request to that limit, as the operator does. An override setting only
 `limits.ephemeral-storage` is counted
-as a request of that size too, because the operator renders no ephemeral-storage request and
-the API server defaults it to the limit. A proxy override the operator refuses against the row
+as a request of that size too, because the operator renders the ephemeral-storage request
+equal to the limit where the override sets none. A proxy override the operator refuses against the row
 the preflight counts (a zero limit, a request above that row's limit) is counted at the row; under
 `auto` that is a request set alone between the small row's limit and the fleet row's, which the
 CR template admits and the small tier refuses. The shell sandbox is counted the same way with
@@ -2139,7 +2139,7 @@ control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
-`compliance-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
+`compliance-audit-canary`, `obtainability-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
 `fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
 weekly, shadow runs that keep their reports in the report store (and the
 retrospective its ledger and guards) and post nothing. It also renders `onboarding-canary`,

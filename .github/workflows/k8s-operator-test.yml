@@ -69,7 +69,7 @@ on:
       - "a2a/lib/testdata/**"
       - "a2a/dispatch/testdata/**"
       # The tier tests hold the operator's tiers.json and tier-permissions.json to these fixtures:
-      # a2a/capability reads the first, and kube-proxy and the broker will read the second.
+      # a2a/capability reads the first, and kube-proxy and the broker read the second.
       - "a2a/capability/testdata/**"
       - "agents/platform/scripts/testdata/operator-tier-permissions.json"
       # platformagent_a2a_cap_bucket_setting_test.go holds the operator's cap
@@ -305,9 +305,15 @@ jobs:
           cd "$link"
           go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
 
+      # Earlier steps in this job already verified gofmt and ran `make manifests`
+      # and `make generate` against the committed files. Skip those prerequisites
+      # here instead of running controller-gen, CRD doc/trim generation,
+      # prettier, and go fmt a second time, while keeping `vet`, `test-python`,
+      # `envtest-path`, `GO_TEST_TIMEOUT`, and the `go test` recipe in
+      # k8s-operator/Makefile as the single source of truth.
       - name: Run Tests
         if: steps.filter.outputs.operator == 'true'
-        run: make -C k8s-operator test
+        run: make -C k8s-operator --assume-old=manifests --assume-old=generate --assume-old=fmt test
 
       # The one writer, per the restore step's note. Gated on the restore having
       # missed as well as on main, because actions/cache/save is unconditional

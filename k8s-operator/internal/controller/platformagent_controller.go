@@ -6117,55 +6117,47 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	noChatMsg := noChatPlatformMsg(agent)
 	// So does the sandbox pin: an old sandbox is a likely cause of the park.
 	sandboxPinnedMsg := shellSandboxImagePinnedMsg(agent)
-	if a2aGatewayConditionCurrent(agent, gatewayMsg) && busProvisionedConditionCurrent(agent, want) &&
-		profileSupervisorFormConditionCurrent(agent, a2a.profileSupervisorFormLatch, a2a.profileSupervisorFormHeldBy) &&
-		a2aVerifierConditionCurrent(agent, verifierNotReady, verifierKnown) &&
-		homeChannelUnsetConditionCurrent(agent, homeMsg) &&
-		noChatPlatformConditionCurrent(agent, noChatMsg) &&
-		shellSandboxImagePinnedConditionCurrent(agent, sandboxPinnedMsg) &&
-		a2aMCPIdentityConditionCurrent(agent, a2a.mcpNotRendered) &&
-		retiredConversionRefusedAbsent(agent) &&
-		busMigratingConditionCurrent(agent) && busMigrationStatusCurrent(agent, a2a) &&
-		a2aCalloutStalledConditionCurrent(agent, a2a.calloutStalled) &&
-		a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld) &&
-		a2aBusVersionConditionCurrent(agent, a2a.busVersion) &&
-		a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying) &&
-		a2aKeyRotatingConditionCurrent(agent, a2a.keyRotation) &&
-		a2aBusMetaConditionCurrent(agent, a2a.busMeta) &&
-		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
-		scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
-		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition) &&
-		tierPermissionsConditionCurrent(agent, a2a.tierPermissions) &&
-		builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
-		r.onboardingStatusCurrent(agent, a2a.onboarding) &&
-		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
-		gatewayElectedConditionCurrent(agent, gatewayElectedImage(agent, a2a.gatewayElected)) {
+	// Shared across the cached check and the liveAgentSatisfies re-read so a
+	// condition cannot be checked in one and omitted from the other.
+	// BusMigration and BusReplicas are mutated in place on agent during
+	// reconcileA2A, so they compare against a2a.*Persisted on agent and
+	// against agent on live.
+	conditionsCurrent := func(a *agentv1alpha1.PlatformAgent, wantProvisioned bool, home, noChat, sandboxPinned string) bool {
+		return a2aGatewayConditionCurrent(a, gatewayMsg) && busProvisionedConditionCurrent(a, wantProvisioned) &&
+			profileSupervisorFormConditionCurrent(a, a2a.profileSupervisorFormLatch, a2a.profileSupervisorFormHeldBy) &&
+			a2aVerifierConditionCurrent(a, verifierNotReady, verifierKnown) &&
+			homeChannelUnsetConditionCurrent(a, home) &&
+			noChatPlatformConditionCurrent(a, noChat) &&
+			shellSandboxImagePinnedConditionCurrent(a, sandboxPinned) &&
+			a2aMCPIdentityConditionCurrent(a, a2a.mcpNotRendered) &&
+			retiredConversionRefusedAbsent(a) &&
+			busMigratingConditionCurrent(a) &&
+			a2aCalloutStalledConditionCurrent(a, a2a.calloutStalled) &&
+			a2aBusImageHeldConditionCurrent(a, a2a.busImageHeld) &&
+			a2aBusVersionConditionCurrent(a, a2a.busVersion) &&
+			a2aProvisionRetryingConditionCurrent(a, a2a.provisionRetrying) &&
+			a2aKeyRotatingConditionCurrent(a, a2a.keyRotation) &&
+			a2aBusMetaConditionCurrent(a, a2a.busMeta) &&
+			a2aIdentityMapAppliedConditionCurrent(a, a2a.calloutMap) &&
+			scopeResolvedConditionCurrent(a, a2a.scopeCondition) &&
+			scopeClustersListedConditionCurrent(a, a2a.scopeClustersCondition) &&
+			tierPermissionsConditionCurrent(a, a2a.tierPermissions) &&
+			builtinSchedulesConditionCurrent(a, a2a.builtinSchedulesCondition) &&
+			r.onboardingStatusCurrent(a, a2a.onboarding) &&
+			gatewayElectedConditionCurrent(a, gatewayElectedImage(a, a2a.gatewayElected))
+	}
+	if conditionsCurrent(agent, want, homeMsg, noChatMsg, sandboxPinnedMsg) &&
+		busMigrationStatusCurrent(agent, a2a) &&
+		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) {
 		return nil
 	}
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
-		wantLive := wantBusProvisioned(live, a2a)
-		return a2aGatewayConditionCurrent(live, gatewayMsg) && busProvisionedConditionCurrent(live, wantLive) &&
-			profileSupervisorFormConditionCurrent(live, a2a.profileSupervisorFormLatch, a2a.profileSupervisorFormHeldBy) &&
-			homeChannelUnsetConditionCurrent(live, homeChannelUnsetMessage(live, a2a.homeRecord)) &&
-			noChatPlatformConditionCurrent(live, noChatPlatformMsg(live)) &&
-			shellSandboxImagePinnedConditionCurrent(live, shellSandboxImagePinnedMsg(live)) &&
-			a2aMCPIdentityConditionCurrent(live, a2a.mcpNotRendered) &&
-			retiredConversionRefusedAbsent(live) &&
-			reflect.DeepEqual(live.Status.BusMigration, agent.Status.BusMigration) && busMigratingConditionCurrent(live) &&
-			a2aCalloutStalledConditionCurrent(live, a2a.calloutStalled) &&
-			a2aBusImageHeldConditionCurrent(live, a2a.busImageHeld) &&
-			a2aBusVersionConditionCurrent(live, a2a.busVersion) &&
-			a2aProvisionRetryingConditionCurrent(live, a2a.provisionRetrying) &&
-			a2aKeyRotatingConditionCurrent(live, a2a.keyRotation) &&
-			a2aBusMetaConditionCurrent(live, a2a.busMeta) &&
-			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
-			scopeResolvedConditionCurrent(live, a2a.scopeCondition) &&
-			scopeClustersListedConditionCurrent(live, a2a.scopeClustersCondition) &&
-			tierPermissionsConditionCurrent(live, a2a.tierPermissions) &&
-			builtinSchedulesConditionCurrent(live, a2a.builtinSchedulesCondition) &&
-			r.onboardingStatusCurrent(live, a2a.onboarding) &&
-			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas) &&
-			gatewayElectedConditionCurrent(live, gatewayElectedImage(live, a2a.gatewayElected))
+		return conditionsCurrent(live, wantBusProvisioned(live, a2a),
+			homeChannelUnsetMessage(live, a2a.homeRecord),
+			noChatPlatformMsg(live),
+			shellSandboxImagePinnedMsg(live)) &&
+			reflect.DeepEqual(live.Status.BusMigration, agent.Status.BusMigration) &&
+			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas)
 	}) {
 		return nil
 	}

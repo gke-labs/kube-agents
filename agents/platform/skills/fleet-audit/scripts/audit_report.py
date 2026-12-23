@@ -24423,7 +24423,7 @@ def _draft_refusal(path: Path, fresh: str) -> str | None:
 # document they did not produce. This generalises the upgrade retrospective's
 # sealed reviews (`upgrade_retrospective.py --cluster-review`,
 # `--merge-reviews`) to the findings document itself. The fleet-audit persona
-# and the compliance, ai-security, drift and upgrade canaries use them.
+# and the compliance, ai-security, obtainability, drift and upgrade canaries use them.
 RECORD_KIND = "fleet-audit-findings-record"
 RECORD_VERSION = 1
 RECORD_PREFIX = "FLEET_AUDIT_RECORD "
@@ -28909,6 +28909,11 @@ def _restore_carry(audit_id: str) -> None:
     status = _report_status()
     try:
         current_run, carry = status.read_carry_record(client, stream, repo)
+    except status.SeedSuperseded as exc:
+        # A carry an earlier run saved and none reachable (#10820): a full
+        # run, which suppresses nothing; the save below writes none over it.
+        log(f"WARNING: {stream}'s carry could not be read ({exc}); this run starts as a first run, and saves none.")
+        return
     except status.ReportStoreUnavailable as exc:
         log(f"NOTE: {stream}'s carry could not be read ({exc}); this run starts as a first run.")
         return
@@ -28955,7 +28960,7 @@ def _save_carry(audit_id: str, stored: dict | None) -> None:
     else:
         try:
             current_run, carry = status.read_carry_record(client, stream, repo)
-        except status.ReportStoreUnavailable as exc:
+        except (status.ReportStoreUnavailable, status.SeedSuperseded) as exc:
             # An outage is not an empty carry: writing now would drop every
             # project this run didn't serve. The record before stays current.
             log(f"WARNING: {stream}'s carry could not be read ({exc}); this run saves none, and the next starts from the one before.")
