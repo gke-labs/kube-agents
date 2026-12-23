@@ -22,6 +22,7 @@ suite rather than about the product:
 
 from __future__ import annotations
 
+import ast
 import importlib
 import os
 import pkgutil
@@ -550,6 +551,150 @@ class EveryAssertionHasBeenAttacked(unittest.TestCase):
             self.assertGreater(
                 len(reason), 120, f"{name}'s exemption needs an argument, not a note"
             )
+
+
+
+# The invariant table (invariants.md) is unpadded, one row per line and sorted,
+# so a pull request that adds a row touches one line, and two that add rows
+# conflict only at the same sorted spot. Prettier is kept off it
+# (.prettierignore): a padded table re-pads every row when one cell widens.
+_INVARIANTS_FILE = Path(__file__).resolve().parent / "invariants.md"
+_INVARIANT_ROW_RE = re.compile(r"^\| ([A-D])(\d+) \|")
+_INVARIANT_COLUMNS = ("Inv", "Assertion", "Bucket", "Test", "Attack it would have caught")
+
+
+def _invariant_cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def _invariant_header() -> int:
+    """The index of the table's header line in invariants.md."""
+    lines = _INVARIANTS_FILE.read_text().splitlines()
+    return next(i for i, line in enumerate(lines) if line.startswith("| Inv "))
+
+
+def _invariant_rows() -> list[str]:
+    """Every line after the header and its separator. Nothing else follows
+    the table in invariants.md, so a malformed row, a blank line, stray prose
+    or a merge-conflict marker is still a line here, and the well-formed
+    check below refuses it rather than letting it drop out of every check."""
+    lines = _INVARIANTS_FILE.read_text().splitlines()
+    return lines[_invariant_header() + 2:]
+
+
+def invariant_row_key(line: str) -> tuple:
+    """The order invariants.md keeps: invariant (letter, then number), then test, then assertion."""
+    cells = _invariant_cells(line)
+    match = _INVARIANT_ROW_RE.match(line)
+    if match is None or len(cells) < 4:
+        return ("", 0, line, "")  # malformed: the well-formed check names it
+    letter, number = match.groups()
+    return (letter, int(number), cells[3], cells[1])
+
+
+def _defined_tests() -> tuple[set[str], set[str]]:
+    """The suite's test functions (test_*) and its test classes, by name.
+
+    Parsed, not grepped, so a word after "class" in a docstring is no class,
+    and a helper class with no test in it is no test class.
+    """
+    functions: set[str] = set()
+    classes: set[str] = set()
+    for path in Path(__file__).resolve().parent.rglob("test_*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                functions.add(node.name)
+            elif isinstance(node, ast.ClassDef) and any(
+                isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_")
+                for item in node.body
+            ):
+                classes.add(node.name)
+    return functions, classes
+
+
+def _names_a_test(cited: str, functions: set[str], classes: set[str]) -> bool:
+    """A test function, a test class, or a numbered test class cited by its
+    number: `Scenario1` names Scenario1AuthorizedUser…, never Scenario10….
+    Only a word and a number cite by prefix, so `The` or `A3` names nothing."""
+    if cited in functions or cited in classes:
+        return True
+    if not re.fullmatch(r"[A-Z][a-z]+\d+", cited):
+        return False
+    return any(c.startswith(cited) and c[len(cited)].isupper() for c in classes if len(c) > len(cited))
+
+
+def _test_cell_problem(cell: str) -> str:
+    """Why a Test cell can't be checked, or "" when it can. Every backticked
+    span must be a bare name the checks below can look up, and a cell that
+    cites nothing must say so with a leading dash: a qualified span, a call,
+    or a bare test name with no backticks would otherwise pass unchecked."""
+    spans = re.findall(r"`([^`]*)`", cell)
+    for span in spans:
+        if not re.fullmatch(r"[A-Za-z_]\w*", span):
+            return f"`{span}` is not a bare test name"
+    if cell.startswith("—"):
+        return ""
+    if not spans:
+        return "cites no test in backticks, and doesn't start with a dash"
+    if re.search(r"\btest_\w+", re.sub(r"`[^`]*`", "", cell)):
+        return "names a test outside backticks"
+    return ""
+
+
+class TheInvariantTableMergesCleanly(unittest.TestCase):
+    """invariants.md stays one well-formed, sorted row per case, each naming a test that exists."""
+
+    def test_every_row_is_one_well_formed_line(self) -> None:
+        lines = _INVARIANTS_FILE.read_text().splitlines()
+        at = _invariant_header()
+        self.assertEqual(lines[at], "| " + " | ".join(_INVARIANT_COLUMNS) + " |", "the header is padded or irregular")
+        self.assertEqual(lines[at + 1], "| " + " | ".join("---" for _ in _INVARIANT_COLUMNS) + " |",
+                         "the separator is padded or irregular")
+        rows = _invariant_rows()
+        self.assertTrue(rows, "invariants.md holds no rows")
+        for line in rows:
+            self.assertRegex(line, _INVARIANT_ROW_RE, f"not an invariant row: {line}")
+            cells = _invariant_cells(line)
+            self.assertEqual(len(cells), len(_INVARIANT_COLUMNS), f"not {len(_INVARIANT_COLUMNS)} cells: {line}")
+            self.assertTrue(all(cells), f"an empty cell: {line}")
+            self.assertEqual(line, "| " + " | ".join(cells) + " |", f"padded or irregular: {line}")
+            self.assertIn(cells[0], _INVARIANTS, f"not a known invariant: {line}")
+            problem = _test_cell_problem(cells[3])
+            self.assertEqual(problem, "", f"its Test cell {problem}: {line}")
+
+    def test_the_rows_are_sorted(self) -> None:
+        rows = _invariant_rows()
+        self.assertEqual(rows, sorted(rows, key=invariant_row_key),
+                         "invariants.md must stay sorted by invariant, then test: put a new row at its sorted spot")
+
+    def test_no_row_repeats(self) -> None:
+        """A union merge of two edits to one row keeps both versions, whatever its Test cell holds."""
+        rows = _invariant_rows()
+        self.assertEqual(len(rows), len(set(rows)), "a row appears twice")
+        pairs = [tuple(_invariant_cells(line)[:2]) for line in rows]
+        repeated = sorted({p for p in pairs if pairs.count(p) > 1})
+        self.assertEqual(repeated, [], f"an invariant's assertion has more than one row: {repeated}")
+
+    def test_no_test_is_cited_twice(self) -> None:
+        seen: dict[str, str] = {}
+        for line in _invariant_rows():
+            for name in re.findall(r"`([A-Za-z_]\w*)`", _invariant_cells(line)[3]):
+                self.assertNotIn(name, seen, f"{name} is cited twice (a union merge can duplicate a row):\n{seen.get(name)}\n{line}")
+                seen[name] = line
+
+    def test_every_cited_test_exists(self) -> None:
+        functions, classes = _defined_tests()
+        for line in _invariant_rows():
+            for cited in re.findall(r"`([A-Za-z_]\w*)`", _invariant_cells(line)[3]):
+                self.assertTrue(_names_a_test(cited, functions, classes),
+                                f"{cited} is cited in invariants.md and names no conformance test")
+
+    def test_the_readme_carries_no_table_rows(self) -> None:
+        readme = (Path(__file__).resolve().parent / "README.md").read_text()
+        # Loosely, so a row in the old padded form (`| C1  |`), with a leading
+        # space or with no leading pipe is caught too.
+        rows = [line for line in readme.splitlines() if re.match(r"^\s*\|?\s*[A-D]\d+\s*\|", line)]
+        self.assertEqual(rows, [], "invariant rows belong in invariants.md, not the README")
 
 
 if __name__ == "__main__":  # pragma: no cover
