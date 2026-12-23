@@ -234,6 +234,37 @@ MUTATIONS: list[Mutation] = [
         "holds one context anyway -- until the broker regenerates the one it names",
     ),
     Mutation(
+        "A3-profile-quota-consumer-optional",
+        "agents/platform/scripts/task_confinement.py",
+        ("        if len(consumers) != 1:\n", "        if False:\n"),
+        "test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer",
+        "let a profile task's quota read run without --consumer, since the broker "
+        "already put the task's --project on it and the read-only policy asks for "
+        "a consumer anyway -- --project does not choose whose quotas come back",
+    ),
+    Mutation(
+        "A3-profile-quota-consumer-left-to-the-scan",
+        "agents/platform/scripts/task_confinement.py",
+        ('        if value != f"projects/{target.project}":\n            raise ConfinementRefusal(\n'
+         '                f"{GCLOUD_QUOTA_CONSUMER_FLAG} must be',
+         '        if False:\n            raise ConfinementRefusal(\n'
+         '                f"{GCLOUD_QUOTA_CONSUMER_FLAG} must be'),
+        "test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer",
+        "leave the consumer to the scan for projects/<id> in every argument, which "
+        "already refuses another project -- it reads the task's project out of "
+        "a value that names more than one",
+    ),
+    Mutation(
+        "A3-profile-quota-service-left-to-the-policy",
+        "agents/platform/scripts/task_confinement.py",
+        ("        if len(services) != 1 or services[0] not in GCLOUD_PROFILE_QUOTA_SERVICES:\n",
+         "        if False:\n"),
+        "test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer",
+        "leave --service to the read-only policy, which holds every caller to the "
+        "compute service already -- a service added there for the shell then "
+        "reaches every profile task too",
+    ),
+    Mutation(
         "A3-profile-logging-read-clause-dropped",
         "agents/platform/scripts/credential_proxy.py",
         ("        return cluster_metadata_scope.without_namespace_logs(argv, namespaces)\n",
@@ -2015,9 +2046,9 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "A3-upgrade-readiness-watch-path-unpinned",
-        "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
-        ("         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py',\n",
-         ""),
+        "charts/kube-agents/templates/_helpers.tpl",
+        (',"upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}\n',
+         "}\n"),
         "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
         "leave the watch's entry unpinned until the image ships the script -- "
         "until a helpers entry by that name points at any file and still "
@@ -2133,9 +2164,9 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "A3-listing-none-watch-path-unpinned",
-        "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
-        ("         'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'}\n",
-         "        }\n"),
+        "charts/kube-agents/templates/_helpers.tpl",
+        ('{"listing-none-watch":"/opt/kube-agents/scripts/helpers/listing_none_watch.py",',
+         "{"),
         "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
         "leave the watch's entry unpinned until the image ships the script -- "
         "until a helpers entry by that name points at any file and still "
@@ -2258,8 +2289,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-vcs-read-table-lists-another-fleet-audit",
         "agents/platform/scripts/credential_proxy.py",
-        ("    \"security-patch-orchestrator\": \"fleet-audit\",\n})\n",
-         "    \"security-patch-orchestrator\": \"fleet-audit\",\n    \"fleet-consistency-drift\": \"fleet-audit\",\n})\n"),
+        ("    \"stockout-prevention\": \"fleet-audit\",\n})\n",
+         "    \"stockout-prevention\": \"fleet-audit\",\n    \"fleet-consistency-drift\": \"fleet-audit\",\n})\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
         "list every fleet audit at once, to save a pull request per flip -- "
         "so an audit whose flip isn't prepared reads every managed repository "
@@ -2336,6 +2367,26 @@ MUTATIONS: list[Mutation] = [
         "pin the security-patch audit to another profile in the table and not "
         "the schedule -- so the fleet-audit run is refused its reads and "
         "another profile's run of that schedule gets them",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-the-stockout-canary",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"stockout-prevention\": \"fleet-audit\",\n",
+         "    \"stockout-prevention\": \"fleet-audit\",\n    \"stockout-prevention-canary\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list the stockout canary beside its audit, since it runs the same "
+        "checks -- so a shadow run reads every managed repository though no "
+        "flip listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-stockout-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"stockout-prevention\": \"fleet-audit\",\n",
+         "    \"stockout-prevention\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the stockout audit to another profile in the table and not the "
+        "schedule -- so the fleet-audit run is refused its reads and another "
+        "profile's run of that schedule gets them",
     ),
     Mutation(
         "A3-repo-read-credential-any-route",

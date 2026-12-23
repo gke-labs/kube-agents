@@ -873,12 +873,45 @@ func scrubMarkerTails(s string) string {
 // ScrubMarkerBracketRuns reads out, the output of Scrub or ScrubInline, for
 // this package's marker with a "]" straight after it (markerWithBracket).
 // Where a token-shaped run of letters and digits is glued onto that "]",
-// the marker takes the "]" and the run. The step changes nothing else.
+// the marker takes the "]" and the run, and any further "]" and run glued
+// on after it. Then it settles the text: with a run gone, ScrubInline can
+// read words or punctuation the run had hidden, the separator step can read
+// a pair it moved, and one scrub pass can leave a value a second pass takes,
+// so it runs ScrubInline, ScrubKeySeparatorForms and the step again until
+// nothing changes, at most markerBracketRounds times. A caller that passes
+// Scrub's output gets ScrubInline, with no seen set, on the later rounds;
+// the seen values are masked by then.
+// When it settles within the bound, its output is a fixed point of the whole
+// chain after a last scrub (ScrubInline, ScrubKeySeparatorForms, this step),
+// which both executors and the gateway's pass over a child's result
+// (a2a/gateway/child_scrub.go, #9860) run: running the chain over it again
+// changes nothing, so a record sealed over an executor's output survives
+// that pass (#9847). A text that needs more rounds stops at the bound, having masked
+// no less than any earlier round; a caller that needs a settled text runs
+// the chain once more and refuses a text it changes.
 //
 // It is a step for a text that is not scrubbed again: a caller that scrubs
 // a text, changes it and scrubs it again calls the step after its last
-// scrub only. Each byte is read a bounded number of times.
+// scrub only. Each round reads each byte a bounded number of times, and a
+// text that changes nothing costs one extra ScrubInline pass.
 func ScrubMarkerBracketRuns(out string) string {
+	out = scrubMarkerBracketRunsOnce(out)
+	for range markerBracketRounds {
+		next := scrubMarkerBracketRunsOnce(ScrubKeySeparatorForms(ScrubInline(out)))
+		if next == out {
+			break
+		}
+		out = next
+	}
+	return out
+}
+
+// markerBracketRounds bounds ScrubMarkerBracketRuns' rounds. Each round only
+// adds markers, so a text cut off at the bound masks no less than one that
+// settled; a seal over it is refused instead (#9847).
+const markerBracketRounds = 8
+
+func scrubMarkerBracketRunsOnce(out string) string {
 	var b strings.Builder
 	last := 0
 	for i := 0; i < len(out); {
@@ -896,7 +929,20 @@ func ScrubMarkerBracketRuns(out string) string {
 			continue
 		}
 		b.WriteString(out[last:bracket])
+		// With the run gone, a "]" and another run after it are glued onto
+		// the same marker: take them too, so a chain settles in one round.
+		for end < len(out) && out[end] == ']' {
+			next := end + 1
+			for next < len(out) && isWordByte(out[next]) {
+				next++
+			}
+			if !valueTokenShaped(out[end+1 : next]) {
+				break
+			}
+			end = next
+		}
 		last = end
+		i = end
 	}
 	if last == 0 {
 		return out

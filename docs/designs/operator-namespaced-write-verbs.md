@@ -254,7 +254,7 @@ and its `kubectl auth can-i` block gains a `create deployments.apps --all-namesp
 `no`. The CRD reference's `RBACIncomplete` row names the profile namespace. The operator page's
 "An image ahead of its ClusterRole" section and its per-agent-namespace probe paragraph gain the
 profile namespace. The operator README's RBAC section drops "the Secret write verbs are the one such
-marker". The conformance README's C5 row takes the renamed test. The header comment of
+marker". The conformance invariant table's C5 row (tests/conformance/invariants.md) takes the renamed test. The header comment of
 `config/rbac/namespaced_role_binding.yaml` ("carries the operator's Secret write verbs") and the
 marker header in `platformagent_controller.go` describe the whole inventory.
 
