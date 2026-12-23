@@ -84,6 +84,12 @@ readonly AR_REGISTRY_HOST_PATTERN='^[a-z0-9-]+-docker\.pkg\.dev$'
 readonly CURL_HEADER_FROM_STDIN="@-"
 # The reference a registry reads into an image named with no tag and no digest.
 readonly DEFAULT_IMAGE_REFERENCE="latest"
+# Bounds on each registry HTTP probe, in seconds, so a stalled TCP connection
+# or silent registry cannot hang a release job indefinitely. Matches
+# IMAGE_CHECK_CONNECT_TIMEOUT / IMAGE_CHECK_REQUEST_TIMEOUT in
+# scripts/installer/installer_common.sh.
+readonly REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS=10
+readonly REGISTRY_PROBE_MAX_TIME_SECONDS=30
 
 # Declarative registry of all required release container images
 export REQUIRED_RELEASE_IMAGES=(
@@ -763,35 +769,10 @@ registry_image_exists() {
       ;;
   esac
 
-  # Split the reference the way the registry API does, so this branch accepts
-  # what the docker branch above accepts. A digest reference separates on `@`,
-  # a tag on the last `:` — but only when that colon comes after the last `/`,
-  # since a registry host may carry a port. Anything else is the whole path with
-  # no reference, which the API spells `latest`.
-  local path="${img#"${GHCR_REGISTRY_HOST}"/}"
-  local last_segment="${path##*/}"
-  local repo reference
-  if [ "${path}" != "${path#*@}" ]; then
-    repo="${path%%@*}"
-    reference="${path#*@}"
-  elif [ "${last_segment}" != "${last_segment%:*}" ]; then
-    repo="${path%:*}"
-    reference="${path##*:}"
-  else
-    repo="${path}"
-    reference="latest"
+  if [ "$(ghcr_image_status "${img}")" = "present" ]; then
+    return 0
   fi
-
-  local token
-  token="$(curl -fsSL "https://${GHCR_REGISTRY_HOST}/token?scope=repository:${repo}:pull&service=${GHCR_REGISTRY_HOST}" 2>/dev/null |
-    sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
-  if [ -z "${token}" ]; then
-    return 1
-  fi
-  curl -fsSL -o /dev/null -I \
-    -H "Authorization: Bearer ${token}" \
-    -H "Accept: ${GHCR_MANIFEST_ACCEPT}" \
-    "https://${GHCR_REGISTRY_HOST}/v2/${repo}/manifests/${reference}" >/dev/null 2>&1
+  return 1
 }
 
 # Whether a GHCR image is there, with the answer the boolean probe above
@@ -813,30 +794,28 @@ ghcr_image_status() {
       ;;
   esac
 
-  local path="${img#"${GHCR_REGISTRY_HOST}"/}"
-  local last_segment="${path##*/}"
   local repo reference
-  if [ "${path}" != "${path#*@}" ]; then
-    repo="${path%%@*}"
-    reference="${path#*@}"
-  elif [ "${last_segment}" != "${last_segment%:*}" ]; then
-    repo="${path%:*}"
-    reference="${path##*:}"
-  else
-    repo="${path}"
-    reference="latest"
-  fi
+  {
+    IFS= read -r repo
+    IFS= read -r reference
+  } < <(image_repository_and_reference "${img#*/}")
 
   local token
-  token="$(curl -fsSL "https://${GHCR_REGISTRY_HOST}/token?scope=repository:${repo}:pull&service=${GHCR_REGISTRY_HOST}" 2>/dev/null |
-    sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+  token="$(curl -fsSL \
+    --connect-timeout "${REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS}" \
+    --max-time "${REGISTRY_PROBE_MAX_TIME_SECONDS}" \
+    "https://${GHCR_REGISTRY_HOST}/token?scope=repository:${repo}:pull&service=${GHCR_REGISTRY_HOST}" 2>/dev/null |
+    sed -n 's/.*"token":"\([^"]*\)".*/\1/p' || true)"
   if [ -z "${token}" ]; then
     echo "error"
     return 0
   fi
 
   local http_code
-  if ! http_code="$(curl -sS -o /dev/null -I -w '%{http_code}' \
+  if ! http_code="$(curl -sS \
+    --connect-timeout "${REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS}" \
+    --max-time "${REGISTRY_PROBE_MAX_TIME_SECONDS}" \
+    -o /dev/null -I -w '%{http_code}' \
     -H "Authorization: Bearer ${token}" \
     -H "Accept: ${GHCR_MANIFEST_ACCEPT}" \
     "https://${GHCR_REGISTRY_HOST}/v2/${repo}/manifests/${reference}" 2>/dev/null)"; then
@@ -902,7 +881,10 @@ ar_image_status() {
   fi
 
   local http_code
-  if ! http_code="$(curl -sS -o /dev/null -I -w '%{http_code}' \
+  if ! http_code="$(curl -sS \
+    --connect-timeout "${REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS}" \
+    --max-time "${REGISTRY_PROBE_MAX_TIME_SECONDS}" \
+    -o /dev/null -I -w '%{http_code}' \
     -H "${CURL_HEADER_FROM_STDIN}" \
     -H "Accept: ${GHCR_MANIFEST_ACCEPT}" \
     "https://${host}/v2/${repo}/manifests/${reference}" 2>/dev/null <<<"Authorization: Bearer ${token}")"; then

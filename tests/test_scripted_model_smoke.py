@@ -1,7 +1,7 @@
 """Unit tests for the zero-token scripted model server, the install smoke wiring, and the openai_compatible endpoint settings of hack/ci-deploy.sh."""
 from __future__ import annotations
 
-import http.server, importlib.util, json, os, pathlib, re, socket, stat, subprocess, tempfile, threading, unittest, urllib.error, urllib.request
+import base64, http.server, importlib.util, json, os, pathlib, re, shutil, socket, stat, subprocess, sys, tempfile, threading, unittest, urllib.error, urllib.request
 from typing import Any
 
 SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
@@ -178,6 +178,89 @@ class CiDeployOpenAICompatibleTest(unittest.TestCase):
                 self.assertNotIn("pod/rogue-pod", targets)
         finally:
             srv.shutdown(); srv.server_close()
+
+    def test_verify_does_not_pass_inject_token_on_python_argv(self) -> None:
+        bearer_value = "smoke-bearer-value-9f3a"
+        bearer_b64 = base64.b64encode(bearer_value.encode()).decode()
+        received_auth: list[str] = []
+
+        class _InjectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None: return
+            def do_POST(self) -> None:
+                received_auth.append(self.headers.get("Authorization", ""))
+                n = int(self.headers.get("Content-Length", "0"))
+                if n > 0: self.rfile.read(n)
+                raw = b'{"taskId":"t_smoke"}'
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InjectHandler)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = pathlib.Path(tmp)
+                argv_log = tmp_path / "python_argv.jsonl"
+                real_python = shutil.which("python3") or sys.executable
+                fake_python = tmp_path / "python3"
+                fake_python.write_text(
+                    f"#!{real_python}\n"
+                    "import json, os, sys\n"
+                    f"with open({str(argv_log)!r}, 'a', encoding='utf-8') as fh:\n"
+                    "    fh.write(json.dumps(sys.argv) + '\\n')\n"
+                    f"os.execv({real_python!r}, [{real_python!r}, *sys.argv[1:]])\n"
+                )
+                fake_python.chmod(fake_python.stat().st_mode | stat.S_IXUSR)
+
+                fake_kubectl = tmp_path / "kubectl"
+                fake_kubectl.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'case "$*" in\n'
+                    f'  *"get secret"*) printf "{bearer_b64}" ;;\n'
+                    '  *"get svc"*) printf "app=platform-agent," ;;\n'
+                    '  *"get pods"*) printf "pod/platform-agent-gateway-0\\n" ;;\n'
+                    '  *"get statefulset"*) exit 1 ;;\n'
+                    '  *"port-forward"*) exec sleep 30 ;;\n'
+                    '  *"-- date +%s"*) date +%s ;;\n'
+                    '  *"kanban.db"*) printf \'{"id":"c_1","status":"done","block_kind":null,"result":"SMOKE_WORKER_OK","summary":""}\' ;;\n'
+                    '  *) exit 0 ;;\n'
+                    "esac\n"
+                )
+                fake_kubectl.chmod(fake_kubectl.stat().st_mode | stat.S_IXUSR)
+                env = {
+                    "PATH": f"{tmp}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "SMOKE_INJECT_LOCAL_PORT": str(srv.server_address[1]),
+                    "SMOKE_TIMEOUT_SECONDS": "15",
+                }
+                res = subprocess.run(["bash", str(CI_SMOKE), "verify"], env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+                self.assertEqual(received_auth, [f"Bearer {bearer_value}"])
+                logged_invocations = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertGreater(len(logged_invocations), 0)
+                for argv in logged_invocations:
+                    for arg in argv:
+                        self.assertNotIn(bearer_value, arg, msg=f"inject bearer token leaked in python3 argv: {argv}")
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_verify_fails_fast_when_inject_token_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            pf_log = tmp_path / "pf.log"
+            fake_kubectl = tmp_path / "kubectl"
+            fake_kubectl.write_text(
+                "#!/usr/bin/env bash\n"
+                'case "$*" in\n'
+                '  *"get secret"*) printf "" ;;\n'
+                '  *"get statefulset"*) exit 1 ;;\n'
+                f'  *"port-forward"*) printf "started\\n" >> "{pf_log}"; exit 0 ;;\n'
+                '  *) exit 0 ;;\n'
+                "esac\n"
+            )
+            fake_kubectl.chmod(fake_kubectl.stat().st_mode | stat.S_IXUSR)
+            env = {"PATH": f"{tmp}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+            res = subprocess.run(["bash", str(CI_SMOKE), "verify"], env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("token is empty", res.stderr)
+            self.assertFalse(pf_log.exists(), "port-forward should not start when inject token is empty")
 
 if __name__ == "__main__":
     unittest.main()
