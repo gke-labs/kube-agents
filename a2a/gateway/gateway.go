@@ -4600,7 +4600,7 @@ func (g *Gateway) mintSession(ctx context.Context, msg InboundMessage) (*Session
 		return nil, fmt.Errorf("lost the mint race but cannot read the winner: %w", gerr)
 	}
 	if winner == nil {
-		return nil, errors.New("lost the mint race but winner record not found")
+		return nil, errors.New("lost the mint race but no record for this conversation could be read")
 	}
 	return winner, nil
 }

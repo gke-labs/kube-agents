@@ -1775,7 +1775,8 @@ func NewRegistry(c *lib.Client) *Registry {
 // token for the "sessions.>" listing filter to see every session. Characters
 // outside the token charset become '_', with a short content hash appended
 // so distinct keys cannot collide through the substitution. The record
-// stores the original key, so the mapping never needs inverting.
+// stores the original key, so the mapping never needs inverting. Get reads a
+// record whose stored key is not the requested one as absent.
 func kvKey(sessionKey string) string {
 	sanitized := strings.Map(func(r rune) rune {
 		switch {
@@ -1855,7 +1856,7 @@ func (r *Registry) Get(ctx context.Context, sessionKey string) (*SessionRecord, 
 		if rec.Key == "" || rec.Key != sessionKey {
 			// The record at this bucket key names another session key, or
 			// none: it is not this session's record, and reads as absent.
-			slog.Warn("session record names a different session key; read as absent", "session", sessionKey)
+			slog.Warn("session record names a different session key; read as absent", "conversation", sessionKey)
 			return nil, nil
 		}
 		rec.rev, rec.revEpoch = rev, rec.Epoch
