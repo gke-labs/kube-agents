@@ -405,8 +405,9 @@ def handle_poll(args) -> int:
         deferred_requests = 0
         # Pull requests whose conversation could not be read, with the reason.
         # Per pull request rather than per poll, the way `sweep_pr_comments`
-        # files them: `list_comments` refuses a conversation past one page, and
-        # that is a permanent property of one busy thread rather than a fault
+        # files them: `list_comments` refuses a conversation past
+        # `MAX_CONVERSATION_SIZE`, and that is a permanent property of one busy
+        # thread rather than a fault
         # -- letting it out of this loop would end the poll for every other
         # pull request, which is the failure `refused` above already exists to
         # prevent one repository causing. The watcher skips such a thread and

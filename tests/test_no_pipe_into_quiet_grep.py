@@ -126,7 +126,7 @@ ALLOWED = {
         _ONE_LINE + ": `git remote get-url` prints one URL",
     ("scripts/pr_evidence_screenshot.sh", """git remote get-url "$remote" | grep -q 'gke-labs/kube-agents'"""):
         _ONE_LINE + ": `git remote get-url` prints one URL",
-    ("agentplugins/gke-stockout-investigator/scenarios/lib/common.sh", """-o jsonpath='{.status.phase}' 2>/dev/null | grep -q Terminating"""):
+    ("tests/e2e/stockout_scenarios/lib/common.sh", """-o jsonpath='{.status.phase}' 2>/dev/null | grep -q Terminating"""):
         _ONE_LINE + ": a namespace's phase is one word",
     ("scripts/dev/dev_rebuild_agent.sh", """echo "$container_names" | grep -Fxq "${proxy_container}\""""):
         _NO_PIPEFAIL + ": the script sets only -e, and `make dev-rebuild-agent` executes it",

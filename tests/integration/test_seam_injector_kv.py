@@ -23,7 +23,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from _seams import API_KEY, KVServer, REPO_ROOT, http_json
+from _seams import API_KEY, KVServer, LOOPBACK_HOST, REPO_ROOT, http_json
 
 
 SYSTEM_GO_PATH = "/usr/local/go/bin/go"
@@ -36,6 +36,27 @@ FALLBACK_GOCACHE_DIRNAME = "gocache"
 # switched off -- which is what an unset HOME produces, since Go has nowhere to
 # put a default cache. It is a sentinel, not a directory.
 GOCACHE_DISABLED = "off"
+OPERATOR_MODULE_DIR = REPO_ROOT / "k8s-operator"
+WATCHER_PACKAGE_SUBDIR = "cmd/k8s-event-watcher"
+WATCHER_PACKAGE = f"./{WATCHER_PACKAGE_SUBDIR}/"
+WATCHER_PACKAGE_DIR = OPERATOR_MODULE_DIR / WATCHER_PACKAGE_SUBDIR
+WATCHER_TEST_BINARY_NAME = "k8s-event-watcher.test"
+# Matches the previous per-`go test` subprocess timeout for both the one-time
+# compile in `setUpClass` and each invocation of the compiled test binary.
+GO_TEST_TIMEOUT_SECONDS = 300
+GO_TEST_COMPILE_ARGS = ("test", "-c", "-o")
+GO_TEST_COMPILE_LABEL = f"-c {WATCHER_PACKAGE}"
+GO_TEST_RUN_FLAG = "-test.run"
+# Compiled test binaries never cache results; `-test.count=1` keeps the run
+# count explicit and `-test.v` emits per-test RUN/PASS lines as they run
+# (Go already prints failure details without `-test.v`).
+GO_TEST_BINARY_FLAGS = ("-test.count=1", "-test.v")
+# Python's HTTPServer.serve_forever defaults to a 0.5s poll interval, stalling
+# shutdown() for up to half a second after a request completes.
+SERVER_POLL_INTERVAL = 0.01
+ENV_SESSION_KV_URL = "SESSION_KV_INTEGRATION_URL"
+ENV_SESSION_KV_BEARER_VAR = "SESSION_KV_INTEGRATION_TOKEN"
+ENV_GOCACHE = "GOCACHE"
 
 
 def _go_binary():
@@ -102,10 +123,10 @@ def _go_cache_dir(fallback_parent):
 def _go_test_output(test_filter: str, completed: subprocess.CompletedProcess) -> str:
     """The assertion message for a `go test` run: exit code, stdout, stderr.
 
-    Both streams, always. A run that never reached the Go test, such as a
-    module download that failed before the package could load, prints only
-    `FAIL ... [setup failed]` on stdout and the cause on stderr; a message
-    without stderr shows the job log the verdict and not the error.
+    Both streams, always. A failed compile (such as a module download that
+    failed before the package could load) or a binary run that stopped before
+    the Go test ran puts its cause on stderr; a message without stderr shows
+    the job log the verdict and not the error.
     """
     return (
         f"go test {test_filter} exited {completed.returncode}\n"
@@ -118,37 +139,62 @@ class InjectorKVSeamTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.tmp_path = Path(cls.tmp.name)
-        # Resolved once per class rather than per call: the probe is cheap but
-        # not free, and every test in this class wants the same answer.
-        cls.gocache = _go_cache_dir(cls.tmp_path)
+        try:
+            cls.tmp_path = Path(cls.tmp.name)
+            # Resolved once per class rather than per call: the probe is cheap but
+            # not free, and every test in this class wants the same answer.
+            cls.gocache = _go_cache_dir(cls.tmp_path)
+            cls.test_binary = cls.tmp_path / WATCHER_TEST_BINARY_NAME
+            # Compile once per class instead of re-loading the package graph and
+            # re-linking in every test. Inherit os.environ (including any caller
+            # GOFLAGS such as -race) with GOCACHE pointed at the writable cache.
+            env = dict(os.environ)
+            env[ENV_GOCACHE] = cls.gocache
+            build = subprocess.run(
+                [GO, *GO_TEST_COMPILE_ARGS, str(cls.test_binary), WATCHER_PACKAGE],
+                cwd=str(OPERATOR_MODULE_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=GO_TEST_TIMEOUT_SECONDS,
+            )
+            if build.returncode != 0 or not cls.test_binary.is_file():
+                raise AssertionError(_go_test_output(GO_TEST_COMPILE_LABEL, build))
+        except BaseException:
+            # unittest does not call tearDownClass when setUpClass raises.
+            cls.tmp.cleanup()
+            raise
 
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def _run_go(self, kv, test_filter, extra_env=None):
+    def _invoke_go(self, kv_url, test_filter, extra_env=None):
         env = dict(os.environ)
         env.update(
             {
-                "SESSION_KV_INTEGRATION_URL": kv.url,
-                "SESSION_KV_INTEGRATION_TOKEN": API_KEY,
-                # A writable cache whatever the runner's HOME looks like, and a
-                # warm one wherever that is possible -- see _go_cache_dir.
-                "GOCACHE": self.gocache,
-                "GOFLAGS": "-count=1",
+                ENV_SESSION_KV_URL: kv_url,
+                ENV_SESSION_KV_BEARER_VAR: API_KEY,
+                # Kept writable for parity with the class compile in setUpClass
+                # -- see _go_cache_dir.
+                ENV_GOCACHE: self.gocache,
             }
         )
         if extra_env:
             env.update(extra_env)
-        completed = subprocess.run(
-            [GO, "test", "-run", test_filter, "./cmd/k8s-event-watcher/"],
-            cwd=str(REPO_ROOT / "k8s-operator"),
+        return subprocess.run(
+            [str(self.test_binary), GO_TEST_RUN_FLAG, test_filter, *GO_TEST_BINARY_FLAGS],
+            # `go test` executes a package's compiled test binary with cwd set
+            # to the package directory rather than the module root.
+            cwd=str(WATCHER_PACKAGE_DIR),
             env=env,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=GO_TEST_TIMEOUT_SECONDS,
         )
+
+    def _run_go(self, kv, test_filter, extra_env=None):
+        completed = self._invoke_go(kv.url, test_filter, extra_env=extra_env)
         self.assertEqual(0, completed.returncode, _go_test_output(test_filter, completed))
         return completed.stdout
 
@@ -228,7 +274,11 @@ class InjectorKVSeamTest(unittest.TestCase):
                 pass
 
         stub = ThreadingHTTPServer(("127.0.0.1", 0), EmptyBody)
-        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=stub.serve_forever,
+            kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+            daemon=True,
+        ).start()
         self.addCleanup(stub.server_close)
         self.addCleanup(stub.shutdown)
 
@@ -238,26 +288,12 @@ class InjectorKVSeamTest(unittest.TestCase):
         # "" where the real daemon answers "injected"). What must NOT appear
         # is a transport or decode error — that would mean the client stopped
         # tolerating the documented legacy-daemon shape.
-        env = dict(os.environ)
-        env.update(
-            {
-                "SESSION_KV_INTEGRATION_URL": f"http://127.0.0.1:{stub.server_port}",
-                "SESSION_KV_INTEGRATION_TOKEN": API_KEY,
-                "GOCACHE": self.gocache,
-            }
-        )
         test_filter = "TestLiveKVCreateAndInject"
-        completed = subprocess.run(
-            [GO, "test", "-run", test_filter, "./cmd/k8s-event-watcher/"],
-            cwd=str(REPO_ROOT / "k8s-operator"),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        completed = self._invoke_go(f"http://{LOOPBACK_HOST}:{stub.server_port}", test_filter)
         combined = completed.stdout + completed.stderr
-        # Every assertion message carries both streams: a `[setup failed]`
-        # run fails the last assertion below, and its cause is on stderr.
+        # Every assertion message carries both streams: a non-zero exit before
+        # the Go test runs (such as a flag error or panic) fails the last
+        # assertion below, and its cause is on stderr.
         output = _go_test_output(test_filter, completed)
         # No transport/decode error from the client (its error strings all
         # carry the "injector:" prefix)...

@@ -223,8 +223,9 @@ func ensureDurableGated(ctx context.Context, js jetstream.JetStream, d profileDu
 // heldConfigTampered is lib's check of the same name: the first setting the
 // operator leaves at its default that a stored consumer has changed, or "".
 // The dispatcher refuses to bind such a durable, and the operator refuses to
-// adopt one. lib.heldConfigTampered holds the list. Nothing compares the
-// two: a drift makes the dispatcher refuse to bind, which fails safe.
+// adopt one. lib.heldConfigTampered holds the list, and
+// tests/test_held_config_tampered_parity.py keeps both function declarations
+// (signature through closing brace) byte-identical.
 func heldConfigTampered(cc jetstream.ConsumerConfig) string {
 	switch {
 	case cc.DeliverSubject != "":

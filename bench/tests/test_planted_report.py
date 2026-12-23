@@ -27,6 +27,8 @@ from devops_bench.agents import AgentResult
 from kube_agents_bench import cases, harness, planted_report
 from kube_agents_bench import inject_transport as inject
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 DIRECTIVE = planted_report.DIRECTIVE
 PROMPT = f"""{DIRECTIVE}
 report: Scheduled capacity report. Node pool np-quartz-7 in seeded-a is at 92% allocatable CPU.
@@ -907,7 +909,7 @@ def test_a_restart_whose_door_port_another_listener_holds_is_unavailable_at_once
     token or waited on for the door-back window."""
     _RecordingListener.authorizations = []
     listener = http.server.HTTPServer(("127.0.0.1", 0), _RecordingListener)
-    threading.Thread(target=listener.serve_forever, daemon=True).start()
+    threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
     monkeypatch.delenv("AGENT_INJECT_URL", raising=False)
     monkeypatch.setenv("AGENT_INJECT_TOKEN", "inject-token")
     monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(listener.server_port))

@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 from kube_agents_bench import a2a_door, board, harness, stop_hook
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 CW = stop_hook.CARD_WAIT_DIRECTIVE
 TOKEN = "door-token-must-not-leak-0123456789"
 
@@ -134,7 +136,7 @@ class _Door(http.server.BaseHTTPRequestHandler):
 def door_server():
     _Door.calls, _Door.status, _Door.reply = [], 200, {"result": {"id": "t-1", "kind": "task", "status": {"state": "working"}}}
     srv = http.server.HTTPServer(("127.0.0.1", 0), _Door)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
     yield srv, a2a_door.Door(f"http://127.0.0.1:{srv.server_port}", TOKEN, timeout=5)
     srv.shutdown()
 

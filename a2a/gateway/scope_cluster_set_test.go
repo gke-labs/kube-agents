@@ -19,7 +19,8 @@ func scBuildView(decl *scopeDeclaration, doc *resolvedScope, now time.Time, pare
 	if parentScope == "" {
 		parentScope = capability.NamespaceScope("kubeagents-system")
 	}
-	return scGateway(doc).buildScopeViewFor(decl, doc, parentScope, now)
+	g := scGateway(doc)
+	return g.buildScopeViewFor(decl, doc, parentScope, g.cfg.DelegationWidthMax, now)
 }
 
 // setEntry is a set entry for project at at, complete or not, with clusters
@@ -235,7 +236,7 @@ func TestScopeClusterSetEqualsThePageOrIsASupersetWhenItIsCut(t *testing.T) {
 
 	g := scGateway(doc)
 	g.cfg.DelegationWidthMax = 2
-	cut := g.buildScopeViewFor(decl, doc, capability.NamespaceScope("kubeagents-system"), now)
+	cut := g.buildScopeViewFor(decl, doc, capability.NamespaceScope("kubeagents-system"), g.cfg.DelegationWidthMax, now)
 	if !cut.page.Truncated || len(cut.page.Clusters) != 2 {
 		t.Fatalf("test setup: a page of width 2: %+v", cut.page)
 	}

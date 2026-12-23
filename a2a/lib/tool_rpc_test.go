@@ -2,6 +2,7 @@ package lib
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -268,5 +269,37 @@ func TestSessionToolResponseCodec(t *testing.T) {
 	}
 	if _, err := MarshalSessionToolResponse(SessionToolResponse{Result: strings.Repeat("r", SessionToolResponseMaxBytes)}); err == nil {
 		t.Error("marshal accepted oversized response")
+	}
+}
+
+func TestSessionToolCallAndValidate(t *testing.T) {
+	t.Parallel()
+
+	got, err := ParseSessionToolCall([]byte(`{"tool":"search_notes","args":{"q":"hi"}}`))
+	if err != nil || got.Tool != "search_notes" || string(got.Args) != `{"q":"hi"}` {
+		t.Fatalf("ParseSessionToolCall = (%+v, %v)", got, err)
+	}
+	for name, bad := range map[string]string{
+		"spoofed taskId": `{"taskId":"t1","tool":"ok"}`,
+		"bad tool":       `{"tool":"Bad"}`,
+		"args array":     `{"tool":"ok","args":[]}`,
+		"trailing":       `{"tool":"ok"}{}`,
+	} {
+		if _, err := ParseSessionToolCall([]byte(bad)); err == nil {
+			t.Errorf("%s: ParseSessionToolCall accepted %q", name, bad)
+		}
+	}
+	oversize := []byte(`{"tool":"ok","args":{"x":"` + strings.Repeat("a", SessionToolRequestMaxBytes) + `"}}`)
+	if _, err := ParseSessionToolCall(oversize); !errors.Is(err, ErrSessionToolTooLarge) {
+		t.Fatalf("oversize call err = %v, want ErrSessionToolTooLarge", err)
+	}
+	if _, err := MarshalSessionToolRequest(SessionToolRequest{TaskID: "t1", Tool: "ok", Args: json.RawMessage(`{"x":"` + strings.Repeat("a", SessionToolRequestMaxBytes) + `"}`)}); !errors.Is(err, ErrSessionToolTooLarge) {
+		t.Fatalf("oversize request err = %v, want ErrSessionToolTooLarge", err)
+	}
+	if err := ValidateSessionTools(nil); err != nil {
+		t.Fatalf("ValidateSessionTools(nil) = %v", err)
+	}
+	if err := ValidateSessionTools([]SessionToolDecl{{Name: "Bad", Description: "d"}}); err == nil {
+		t.Fatal("ValidateSessionTools accepted invalid name")
 	}
 }
