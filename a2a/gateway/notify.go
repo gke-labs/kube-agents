@@ -1828,7 +1828,8 @@ func (c gatewayConversations) KeepReportMemory(conversation, root, message, text
 // under the root it minted, in the plant route's own cache (ReportKeeper).
 // A plant that the door marked as the post of an alert route's run
 // (alertRun) is kept with the alert runs' incident source, and each other
-// plant with none. That cache has no stored rows, so the source of a plant
+// plant with none. That cache has no stored rows (a durable plant's row is
+// written apart from it, KeepDurablePlantedReport), so the source of a plant
 // stays in memory with its text.
 func (c gatewayConversations) KeepPlantedReport(conversation, root, text string, alertRun bool) {
 	incidentSource := ""

@@ -1813,8 +1813,9 @@ not be silent about it.
   alert runs' for `"alertRun": true`, else the optional `"source"`, which must be one an `apply`
   acts on (`lib.IncidentApplySources`) and is refused beside `alertRun`. The write the door calls
   refuses a row whose chat id or conversation lacks the `inject:` prefix, whatever the door
-  checked first. The door answers 400 for any other conversation or source, and 404 when the
-  gateway's keeper stores no plants; the answer has `"durable": true` and the `"source"`, and a
+  checked first. The door answers 400 for any other conversation or source, 404 when the
+  gateway's keeper stores no plants, 409 when the thread's row belongs to another writer, and 500
+  when the store is missing or the write fails; a refused durable plant keeps nothing; the answer has `"durable": true` and the `"source"`, and a
   door from before the option answers without them, having stored nothing. A turn naming the
   durable plant's root carries it from the plant cache with the same source. The row outlives a
   restart and is pruned as any report row is.
@@ -2593,10 +2594,12 @@ incident addresses): a thread's newest report at the thread's address, a console
 carries it (`incidentSource`, `spec-a2a-payloads.md`), also for a report read back from the bucket; a card's report's source is stored as `card_source` and goes out as `cardSource`, which a gateway or a reader from before the field ignores, so it reads the report with no source. A gateway from before `a2a notify --source` drops the request's `source` (the request decodes with `encoding/json`, which ignores a key it does not know) and an older notifier sends none: either way the card's report is kept and relayed with no source. A read memory has nothing for falls back to the bucket, so a reply after a restart
 or a failover still carries its report, and the first opening turn in a thread after one carries the
 thread's newest report once (memory's note of what it forgot does not survive the process). Writes
-are fenced by the gateway term as session records are and replace only the relay's own rows; the
+are fenced by the gateway term as session records are, and each writer (the relay, the inject door's
+`inject-plant`) replaces only its own rows; the
 active gateway prunes rows past 14 days (session-kv's incident retention) and the oldest past
 4096 rows or 32 MiB. A report the inject door's plant route planted stays in its own in-memory cache
-and is never stored: it is an eval's test plant, and must not outlive the run. A bucket error leaves
+and is never stored, unless the plant asked to be durable: that one is also stored, but only at its
+`inject:thread/<id>` address, under the writer `inject-plant` (the plant route). A bucket error leaves
 the turn on memory alone, but for the check of a click with the `newestOnly` mark, which a failed
 read refuses (above), and a reply memory and the bucket miss falls back to the executor's own
 lookup (`a2a/docs/hermes-bridge.md`).

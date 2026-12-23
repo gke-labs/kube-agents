@@ -624,7 +624,7 @@ def test_the_kept_report_fields_parse():
         f"{DIRECTIVE}\nreport: np-quartz-7 92%\nopening: file a card\nreply: which?\nfact1: np-quartz-7\nfact2: 92%",
         # A misspelt restart value is refused, not run with no restart.
         f"{DIRECTIVE}\nopening: file a card\nrestart: gatway\nreply: which?\nfact1: np-quartz-7\nfact2: 92%",
-        # A planted report is never stored, so it can't outlive a restart.
+        # The directive's plant is not durable, so it can't outlive a restart.
         f"{DIRECTIVE}\nreport: np-quartz-7 92%\nrestart: gateway\nreply: which?\nfact1: np-quartz-7\nfact2: 92%",
         # The reply already states a fact, with an opening too.
         f"{DIRECTIVE}\nopening: file a card\nreply: /session is np-quartz-7 full?\nfact1: np-quartz-7\nfact2: 92%",
