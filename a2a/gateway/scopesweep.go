@@ -11,6 +11,10 @@ import (
 // cluster an install could hold.
 const scopeSweepAllMax = 1 << 20
 
+// scopeSweepDay is the period of the sweep's window rotation: a window per
+// UTC day (scopeSweepWindow).
+const scopeSweepDay = 24 * time.Hour
+
 // scopeSweepWindow is a script run's sweep from the ordered accepted list
 // (all, Count of count, unknown when count is a lower bound): every cluster
 // when they fit the window, else a window of the constant width
@@ -31,7 +35,7 @@ func scopeSweepWindow(all []lib.ScopeCluster, count int, unknown bool, at time.T
 	}
 	w := min(n, lib.ScopeClustersSweepMaxNames)
 	if w > 0 {
-		k := int(at.Unix() / 86400)
+		k := int(at.Unix() / int64(scopeSweepDay/time.Second))
 		if w < n {
 			out.Offset = int((int64(k) * int64(w)) % int64(n))
 		}
