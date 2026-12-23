@@ -39,7 +39,7 @@ it under coverage on `.python-version`, as five shard jobs whose results the req
 two files differ. The credential broker and the scope publisher's Job are the exception: they run the same scripts in the
 `credential-proxy` image, on that image's own Python and pinned packages
 (`deploy/docker/credential-proxy-requirements.txt`), and no sweep runs on that interpreter. The five shards run on the
-self-hosted runner pool, as do the k8s-api-proxy tests; `.agents/rules/github_actions.md` says what
+self-hosted runner pool, as do the k8s-api-proxy tests and the A2A module tests; `.agents/rules/github_actions.md` says what
 to do when the pool is down.
 
 **The installer test files also run on bash 3.2.** `installer-tests-bash-floor.yml` runs
