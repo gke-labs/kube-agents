@@ -336,10 +336,9 @@ class WorkerHelperStateTest(unittest.TestCase):
         check = re.search(r"RUN cd /opt/kube-agents/scripts/helpers .*?\]; import ([^\"]+)\"", joined)
         self.assertIsNotNone(check)
         self.assertIn("helper_state", [name.strip() for name in check.group(1).split(",")])
-        lines = joined.splitlines()
-        copy_at = next(i for i, line in enumerate(lines) if HELPER_STATE in line)
-        run_at = next(i for i, line in enumerate(lines) if line.startswith("RUN cd /opt/kube-agents/scripts/helpers "))
-        self.assertLess(copy_at, run_at)
+        # The import check's own line, not the first RUN in that directory:
+        # other steps cd there too.
+        self.assertLess(joined.index(HELPER_STATE), check.start())
 
     def test_it_imports_from_one_directory_with_a_cleared_environment(self):
         with tempfile.TemporaryDirectory() as tmp:
