@@ -7318,7 +7318,7 @@ def set_track_record(counts: list[dict[str, Any]]) -> dict[tuple[str, str], tupl
     return parsed
 
 
-_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/")
+_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/", "/pullrequest/")
 
 
 def _proposal_repo_url(url: Any) -> str:

@@ -105,8 +105,8 @@ match.
 
 An operation's `kind` says what a run does:
 
-- `prompt` sends the operation's `prompt` through the agent API, and at a `concurrent` value of N
-  sends N − 1 copies of its `follow_up` beside it;
+- `prompt` sends the operation's `prompt` through the gateway's inject door (below), and at a
+  `concurrent` value of N sends N − 1 copies of its `follow_up` beside it;
 - `soak` waits `window_seconds`; `restart_soak` restarts the gateway pod first; `reset_soak` resets
   the install's state volumes first;
 - `proxy_load` runs the operation's `command` through `credential-proxy-exec` in the sandbox shell,
@@ -149,9 +149,27 @@ Settings with no default: `churn_pod_lifetime_seconds`, `fixture_machine_type`, 
   spec (`cpu: "2"`, `memory: 2Gi`); `run` and `apply` refuse to start while the live pods differ.
 - `trigger_drain_seconds`: how long the run after a `trigger_soak` waits for its jobs to finish.
 
-The agent API is reached through the repository's `kubectl exec` relay
-(`scripts/hermes-dashboard-tunnel.py`), because the agent pod runs under gVisor
-([`bench/README.md`](../README.md#sandboxed-installs)); the runner starts and stops it.
+Prompts take the eval harness's default transport, the gateway's inject door
+([`bench/README.md`](../README.md#transports)): each prompt process port-forwards to the gateway's
+Lease holder on a local port of its own, with the door's token read at run time from the
+`platform-agent-a2a-inject` object. The operator renders the door only when it runs with
+`A2A_INJECT_BACKEND=true`, so the experiment install must carry it: `hack/sized_fleet.py install`
+sets it on the scale host's release. `run` reads the token once before it applies any level, when
+its runs include a prompt, and stops there with that reason on an install without it (and
+`hack/sized_fleet.py run --eval-cases` does the same before it takes the host's lease), rather than
+failing each prompt run hours apart. Set it on a measured install only; a customer install never
+carries it.
+
+`SCALE_AGENT_TRANSPORT=api` sends the prompts through the legacy agent API door instead, over the
+repository's `kubectl exec` relay (`scripts/hermes-dashboard-tunnel.py`), because the agent pod runs
+under gVisor ([`bench/README.md`](../README.md#sandboxed-installs)); the runner starts and stops it.
+That is kept for the one night that measures the change of door, and goes with the API
+door. The two doors measure different paths: on the inject door a prompt's time and tokens include
+the gateway, the bus and the hermes-bridge, its tokens come from the gateway's usage summary (input
+includes cached reads; there is no cached split, so `run_tokens_cached` is absent), and a prompt
+past the bridge's concurrency queues rather than meeting the API server's run-slot refusal. Each
+record's `transport` says which door it took, and the key of an inject record ends in `|inject`, so
+one build measured on both doors keeps both.
 
 ## `harness-limits.json`
 
@@ -172,6 +190,7 @@ The agent API is reached through the repository's `kubectl exec` relay
       "ended": "2026-10-23T01:31:40Z",
       "image": "ghcr.io/gke-labs/kube-agents/platform-agent:eeb8a95ceb0a9efd66434161f87820b35b65360c",
       "runner": "537d72b571cc",
+      "transport": "api",
       "values": {
         "clusters": 8,
         "nodes": 2,
@@ -216,8 +235,11 @@ The agent API is reached through the repository's `kubectl exec` relay
 }
 ```
 
-`key` is `commit[:8]|mode|factor|level|operation|run`; a record with the same key replaces the old
-one. `commit` is the commit the agent image's tag pins (the tag itself when it is not a commit), read
+`key` is `commit[:8]|mode|factor|level|operation|run`, with `|<transport>` after it for a record
+whose prompts did not take the agent API door; a record with the same key replaces the old one.
+`transport` is `inject` or `api`, and empty on a record written before the field, every one of which
+took the agent API door. The console fits each door apart: an inject run is its own choice on the
+mode axis (`next|inject`), so one build measured on both doors never mixes the two in a line. `commit` is the commit the agent image's tag pins (the tag itself when it is not a commit), read
 from the install. The key holds the commit's first 8 characters, or the whole tag when the tag is not a commit, so a new build is a new set of keys. A base record has `factor` `base` and `level`
 0; `values` holds every factor's planned value at the point, base records included. `totals` holds
 what the test clusters really had, summed over the fleet; fits use the totals for the factors the totals count (clusters, nodes, objects), the achieved rate for churn (`churn_achieved_per_minute`), and `values` for the rest. `limits`, `requests` and
@@ -257,8 +279,10 @@ Metric names:
 - tokens: `tokens_input`, `tokens_output`, `tokens_cached` (LiteLLM's counters over the run's window,
   every caller included; `tokens_input` counts the whole prompt, cached tokens included) and
   `run_tokens_input`, `run_tokens_output`, `run_tokens_cached` (the run's own prompts, as the harness
-  reports them; `run_tokens_input` is the non-cached part of the prompt, so the run's share of the
-  window is `run_tokens_input + run_tokens_cached` against `tokens_input`);
+  reports them; on the api door `run_tokens_input` is the non-cached part of the prompt, so the
+  run's share of the window is `run_tokens_input + run_tokens_cached` against `tokens_input`; on the
+  inject door `run_tokens_input` already includes the cached reads and `run_tokens_cached` is
+  absent, so the run's share is `run_tokens_input` alone);
 - the fixtures: `churn_achieved_per_minute`.
 - the jobs a triggered window started, read after the drain: `job_seconds` (the slowest completed job's run
   time) and `jobs_completed`.

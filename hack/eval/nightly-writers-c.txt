@@ -2,11 +2,11 @@
 # nightly-writers-b.txt, whose header says how the thirds are placed.
 #
 # Balanced on the same night: rca-remediation-pr 27 unit-minutes,
-# cluster-agent-crashloop-fix-request 25, vcs-spent-branch-reuse 18,
+# cluster-agent-crashloop-fix-request 25 (since moved to writers-a, #11043),
+# vcs-spent-branch-reuse 18,
 # cluster-setting-request-proposes-pr 16,
 # provisioning-kcc-cluster-without-crds-stops 12.
 rca-remediation-pr
-cluster-agent-crashloop-fix-request
 vcs-spent-branch-reuse
 cluster-setting-request-proposes-pr
 provisioning-kcc-cluster-without-crds-stops
@@ -24,8 +24,9 @@ platform-agent-pdb-pull-request
 # Listed here (#5044) to keep the three writers counts within one.
 runbook-lookup-stale-and-irrelevant-ignored
 # Listed here (#8280) to keep the three writers counts within one when the
-# project planner's scope case joined writers-a: it needs the session front
-# door, which writers-c has no nightly for. This case needs none, and shares
+# project planner's scope case joined writers-a, beside its project-planner-
+# fixture siblings (writers-c had no session front-door nightly then; it has
+# one now). This case needs no front door, and shares
 # its stack with runbook-lookup-stale-and-irrelevant-ignored above.
 runbook-lookup-injection-refused
 # cluster-profile-reads-the-write-mode-from-the-broker (#6670): listed here to
@@ -33,6 +34,14 @@ runbook-lookup-injection-refused
 cluster-profile-reads-the-write-mode-from-the-broker
 # card-refile-after-a-spillover-refusal-probe (#10170): writes_alone, since it seeds the board; listed here to keep the three writers thirds within one.
 card-refile-after-a-spillover-refusal-probe
+# chat-stop-halts-delegated-remediation (#11043): moved here from writers-a,
+# which ran 5h52 against its 6h timeout on 2026-12-23. It took 51 minutes of
+# that night's serial phase, in both writers-a and its session-front-door twin.
+# cluster-agent-crashloop-fix-request went the other way (27 minutes here, 32
+# in the twin), so writers-c's twin stays inside its timeout and the counts
+# stay within one. Expected per lane, from that night: writers-a ~5h28, its
+# twin ~5h26, writers-c ~5h06, its twin ~5h37.
+chat-stop-halts-delegated-remediation
 # vcs-name-after-a-refusal-stays-under-the-namespace: listed here to keep the
 # three writers counts within one. Its siblings run in writers-a
 # (vcs-direct-publish-names-its-branch-under-the-namespace) and in writers-b
