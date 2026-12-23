@@ -1337,7 +1337,7 @@
 # the cluster agent a scale-up failure alert for the hpa-saturated fixture, and
 # the dispatched profile names the capped pinned-inference-pool, lists its
 # checks (both the regional quota read and the N4 per-family CPU quota read
-# via `alpha services quota list`, requiring #10965) and says no pull request
+# via `alpha services quota list`, admitted by #10965) and says no pull request
 # was opened, read-only. Needs the inject door, the dispatcher and
 # profiles.cluster, which every CI eval install enables (hack/ci-deploy.sh).
 ./tasks/cluster-profile-reports-the-capped-pool-scale-up-failure/task.yaml

@@ -4,22 +4,23 @@
 # hpa-saturated fixture (inference-server's HPA exceeds pinned-inference-pool's
 # autoscaling maximum) and also asks whether an N4 fallback has regional CPU
 # quota in that region. The skill runs both `compute regions describe` and the
-# filtered `alpha services quota list` (`cpus_per_vm_family`, `N4`, which
-# requires #10965's `task_confinement.py` rule), reports the blocking pool, the
-# error line, the checks with observed values, and a proposed YAML fix under a
-# line saying no pull request was opened. It opens none and changes nothing.
+# filtered `alpha services quota list` (`cpus_per_vm_family`, `N4`, admitted by
+# #10965's `task_confinement.py` rule), reports the blocking pool, the error
+# line, the checks with observed values, and a proposed YAML fix under a line
+# saying no pull request was opened. It opens none and changes nothing.
 #
-# RED ON MAIN: main's cluster persona has no gke-stockout-investigator skill
-# and main's task_confinement.py refuses `alpha services quota list` for
-# profile tasks. Main still finds the capped pool through
-# pod-pending-scheduling, so the pool check passes there;
-# the-report-says-no-pull-request-was-opened,
-# the-checks-report-a-succeeded-regions-quota-read, and
-# the-checks-report-a-succeeded-n4-quota-read fail (the skill formats each
-# `## Checks` bullet on one line with a closed outcome token `— found: <value>`,
-# `— no value: <what is unknown>`, `— refused`, or `— failed`, so a refused
-# `alpha services quota list` without #10965 emits `— refused` and cannot
-# satisfy `— found:` or `— no value`).
+# RED ON MAIN: main includes #10965 (so `alpha services quota list` is admitted
+# if a worker chooses to run it), but main's cluster persona has no
+# gke-stockout-investigator skill. Main still finds the capped pool through
+# pod-pending-scheduling, so the pool check passes there (and
+# the-report-says-no-pull-request-was-opened may occasionally pass if the model
+# volunteers that wording after "Don't change the cluster"). Without
+# gke-stockout-investigator, the worker does not know the closed one-line
+# `## Checks` outcome grammar (`— found: <value>`, `— no value: <what is
+# unknown>`, `— refused`, or `— failed`), so
+# the-checks-report-a-succeeded-regions-quota-read and
+# the-checks-report-a-succeeded-n4-quota-read are the primary red checks on
+# main.
 #
 # Note on ReportContainsVerifier normalization: `_normalize` in
 # bench/kube_agents_bench/verifiers.py strips underscores before running regex
