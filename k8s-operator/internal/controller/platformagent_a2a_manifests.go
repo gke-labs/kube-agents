@@ -6165,12 +6165,12 @@ func a2aSpecDefaultRoute(agent *agentv1alpha1.PlatformAgent) string {
 // (a2aSessionCapWaiting: a pass on a provisioned bus that could not read its
 // width and has no earlier reading), while resolveA2ASessionCap holds the
 // provision Job, and a switch refused because TASKS is narrower than
-// maxSessions needs (a2aSessionRouteRefused). A bus never provisioned does
-// not wait: its TASKS will be created at maxSessions' width. With no cap and
-// neither, which the reconcile never renders on the session route
-// (resolveA2ASessionCap sets one or the other first), the route is the
-// spec's at maxSessions. An install already on the session route keeps its
-// stored cap, so neither takes a live route away.
+// maxSessions needs (a2aSessionRouteRefused), and any other pass on a
+// provisioned bus with no cap stored (a2aBusExisted), such as one whose bus
+// answers without TASKS. Only a bus never provisioned renders session with
+// no cap stored: its TASKS will be created at maxSessions' width, and its
+// first pass stores maxSessions. An install already on the session route
+// keeps its stored cap, so none of these takes a live route away.
 //
 // The gateway's A2A_DEFAULT_ADDRESSEE and the platform agent container's
 // (which the hermes-bridge sidecar copies) all come from here, so the two

@@ -986,7 +986,7 @@ func TestTheBusWidthReadingIsCachedOnlyBehindAStoredCap(t *testing.T) {
 		return tasksAt(110)(ctx, a)
 	}
 	ctx := context.Background()
-	r, cl, _, agent := sessionCapRig(t, nil, counting)
+	r, cl, _, agent := sessionCapRig(t, onTheSessionRoute, counting)
 	r.resolveA2ASessionCap(ctx, agent, nil)
 	for i := 0; i < 3; i++ {
 		r.resolveA2ASessionCap(ctx, storedCapAgent(t, cl, agent), nil)
@@ -1094,13 +1094,16 @@ func TestTheClusterViewDoesNotHoldTheSessionRouteOff(t *testing.T) {
 // returns reads the bus again rather than refitting to the old reading.
 func TestAClearedCapReadsTheBusAgain(t *testing.T) {
 	ctx := context.Background()
-	r, cl, _, agent := sessionCapRig(t, nil, tasksAt(110))
+	r, cl, _, agent := sessionCapRig(t, onTheSessionRoute, tasksAt(110))
 	r.resolveA2ASessionCap(ctx, agent, nil)
 	optOut := storedCapAgent(t, cl, agent)
 	optOut.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{DefaultRoute: ptr.To(agentv1alpha1.DefaultRoutePlatform)}}
 	r.resolveA2ASessionCap(ctx, optOut, nil)
 	r.busStreamState = tasksAt(150) // widened meanwhile
 	back := storedCapAgent(t, cl, agent)
+	// The cap the platform pass would clear, left as it was (a clear that
+	// didn't land), so the return is engaged and would reuse a kept reading.
+	back.Status.EffectiveSessionCap = ptr.To(4)
 	r.resolveA2ASessionCap(ctx, back, nil)
 	if back.Status.EffectiveSessionCap == nil || *back.Status.EffectiveSessionCap != 10 {
 		t.Errorf("effectiveSessionCap = %v back on the session route, want 10 from a fresh reading of the widened stream", back.Status.EffectiveSessionCap)
