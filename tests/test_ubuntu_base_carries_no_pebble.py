@@ -7,9 +7,11 @@ the binary and its state directory in that stage's first apt RUN. The build fail
 a package owns the file (a file removal does not take a package out of dpkg's database), and
 after the removal if a `pebble` is still on PATH.
 
-The Dockerfiles are found, not listed: each FROM is resolved through the ARG defaults of its
-Dockerfile, and a stage is on the Ubuntu base when the repository of its image is `ubuntu`.
-A new Dockerfile on the Ubuntu base fails this test until it has the removal. Each check
+The Dockerfiles are found, not listed: each FROM is resolved through the ARG defaults before
+the first FROM of its Dockerfile, and a stage is on the Ubuntu base when the repository of
+its image is `ubuntu`. A new Dockerfile whose base resolves to that repository fails this
+test until it has the removal. A base that only a build argument on the command line names
+is not found. Each check
 also runs against changed copies that break it, so a matcher that reads nothing cannot pass.
 """
 
@@ -47,8 +49,9 @@ FROM_RE = re.compile(
 )
 RUN_RE = re.compile(r"^RUN (?:.*\\\n)*.*$", re.MULTILINE)
 COMMENT_LINE_RE = re.compile(r"^\s*#.*\n", re.MULTILINE)
-ARG_RE = re.compile(r"^ARG\s+(\w+)=(\S+)\s*$", re.MULTILINE)
-VARIABLE_RE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
+ARG_LINE_RE = re.compile(r"^ARG\s+(.+)$", re.MULTILINE | re.IGNORECASE)
+ARG_PAIR_RE = re.compile(r"(\w+)=(\S+)")
+VARIABLE_RE = re.compile(r"\$\{(\w+)(?::?[-+]([^}]*))?\}|\$(\w+)")
 CONTINUATION = "\\\n"
 NOT_FOUND = -1
 
@@ -68,7 +71,8 @@ def _dockerfiles() -> list[str]:
 def _repository(image: str, defaults: dict[str, str]) -> str:
     """The repository of a FROM image: ARG defaults filled in, quotes, registry, tag and digest dropped."""
     resolved = VARIABLE_RE.sub(
-        lambda match: defaults.get(match.group(1) or match.group(2), ""), image
+        lambda match: defaults.get(match.group(1) or match.group(3)) or match.group(2) or "",
+        image,
     ).strip(QUOTES)
     for prefix in REGISTRY_PREFIXES:
         if resolved.startswith(prefix):
@@ -79,8 +83,14 @@ def _repository(image: str, defaults: dict[str, str]) -> str:
 
 def _ubuntu_stages(text: str) -> list[tuple[int, int]]:
     """The span of each stage whose FROM resolves to the Ubuntu base, up to the next FROM."""
-    defaults = {name: value.strip(QUOTES) for name, value in ARG_RE.findall(text)}
     starts = [(match.start(), match.group(1)) for match in FROM_RE.finditer(text)]
+    # Docker resolves a FROM only with the ARG lines before the first FROM.
+    before_first_from = text[: starts[0][0]] if starts else ""
+    defaults = {
+        name: value.strip(QUOTES)
+        for line in ARG_LINE_RE.findall(before_first_from)
+        for name, value in ARG_PAIR_RE.findall(line)
+    }
     spans = []
     for index, (start, image) in enumerate(starts):
         if _repository(image, defaults) == UBUNTU_REPOSITORY:
@@ -221,6 +231,11 @@ class UbuntuBaseCarriesNoPebbleTest(unittest.TestCase):
             "literal": "FROM ubuntu:%s AS runtime\n" % pin,
             "literal with a registry": "FROM docker.io/library/ubuntu:%s\n" % pin,
             "one argument": "ARG BASE=ubuntu:%s\nFROM ${BASE}\n" % pin,
+            "an argument that a later stage sets again": "ARG BASE=ubuntu:%s\nFROM ${BASE} AS a\nARG BASE=alpine:3.25\n" % pin,
+            "a lowercase arg": "arg UBUNTU_IMAGE=ubuntu\nARG UBUNTU_VERSION=%s\nFROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION}\n" % pin,
+            "two arguments on one line": "ARG UBUNTU_IMAGE=ubuntu UBUNTU_VERSION=%s\nFROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION}\n" % pin,
+            "a default in the FROM": "FROM ${UBUNTU_IMAGE:-ubuntu}:${UBUNTU_VERSION:-%s}\n" % pin,
+            "a default in the FROM, argument with no value": "ARG UBUNTU_IMAGE\nFROM ${UBUNTU_IMAGE:-ubuntu}:%s\n" % pin,
             "a mirror default": "ARG UBUNTU_IMAGE=docker.io/library/ubuntu\nARG UBUNTU_VERSION=%s\nFROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION}\n" % pin,
         }
         for case, text in spellings.items():
