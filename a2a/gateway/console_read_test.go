@@ -95,6 +95,10 @@ type fakeConsoleReader struct {
 	reportErr  error
 	readErr    error
 	readErrKey string
+	// runs holds each run's events by addressee/taskID for the run op;
+	// runErr fails every run read.
+	runs   map[string][]*lib.Envelope
+	runErr error
 }
 
 func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]reportKey, error) {
