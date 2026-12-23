@@ -21,9 +21,12 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
@@ -195,4 +198,83 @@ func (p *envtestPoolState) shutdown() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return errors.Join(p.stopErrs...)
+}
+
+// sharedEnvtestState holds one lazily started API server shared by tests that
+// isolate themselves into distinct namespaces (uniqueEnvtestNamespace) and
+// clean up any cluster-visible objects (PlatformAgents, ClusterRoleBindings)
+// in t.Cleanup. It is started only when a test calls startSharedEnvtest or
+// startSharedEnvtestConfig, so runs that select unrelated tests pay no startup
+// cost, and TestMain stops it after the last test.
+type sharedEnvtestState struct {
+	once sync.Once
+	env  *envtest.Environment
+	cfg  *rest.Config
+	err  error
+}
+
+var (
+	sharedEnvtest             = &sharedEnvtestState{}
+	sharedEnvtestNamespaceSeq atomic.Uint64
+)
+
+func (s *sharedEnvtestState) acquire(t *testing.T) *rest.Config {
+	t.Helper()
+	if os.Getenv(envtestPoolOffEnvVar) != "" {
+		return envtestPool.acquire(t)
+	}
+	s.once.Do(func() {
+		s.env = newDefaultEnvtest()
+		s.cfg, s.err = s.env.Start()
+	})
+	if s.err != nil {
+		t.Fatalf("envtest start: %v", s.err)
+	}
+	return rest.CopyConfig(s.cfg)
+}
+
+func (s *sharedEnvtestState) shutdown() error {
+	if s.env == nil {
+		return nil
+	}
+	if err := s.env.Stop(); err != nil {
+		return fmt.Errorf("shared envtest: %w", err)
+	}
+	return nil
+}
+
+// startSharedEnvtestConfig returns a copy of the connection config for the
+// package's lazily started shared envtest API server carrying the operator's
+// CRDs. Callers must isolate themselves into distinct namespaces
+// (uniqueEnvtestNamespace), avoid mutating cluster-scoped CRDs or admission
+// policies, and clean up any PlatformAgents (boundAgentProfiles lists them
+// cluster-wide) or cluster-scoped RBAC objects in t.Cleanup. Tests that create
+// a PlatformAgent must stay serial (no t.Parallel()), because
+// boundAgentProfiles selects the cluster's single oldest active agent.
+func startSharedEnvtestConfig(t *testing.T) (*rest.Config, *runtime.Scheme) {
+	t.Helper()
+	if os.Getenv(envtestAssetsEnvVar) == "" {
+		t.Skipf("%s is unset: run through `make -C k8s-operator test`, or export it from `bin/setup-envtest use -p path`", envtestAssetsEnvVar)
+	}
+	return sharedEnvtest.acquire(t), setupScheme()
+}
+
+// startSharedEnvtest is startSharedEnvtestConfig plus a direct, uncached client
+// to the shared server.
+func startSharedEnvtest(t *testing.T) (client.Client, *runtime.Scheme) {
+	t.Helper()
+	cfg, scheme := startSharedEnvtestConfig(t)
+	cl, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("envtest client: %v", err)
+	}
+	return cl, scheme
+}
+
+// uniqueEnvtestNamespace returns a DNS-1123 namespace name unique within the
+// test process, so shared-envtest tests do not collide across tests,
+// -shuffle=on orderings, or -count=N repetitions (envtest runs no namespace
+// controller to reclaim deleted Namespaces).
+func uniqueEnvtestNamespace(prefix string) string {
+	return fmt.Sprintf("%s-%d", prefix, sharedEnvtestNamespaceSeq.Add(1))
 }
