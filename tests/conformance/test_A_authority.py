@@ -2250,7 +2250,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # its task (the relay rows below). The sa-role-watch reads (#5622)
         # the upgrade-readiness watch's (#5622) and the listing-none watch's
         # (#5622) each answer only a report credential their own gate admits
-        # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows).
+        # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows),
+        # and the weekday recap's events read likewise (the eod_report row).
         # The findings read routes hold it to the findings read rule (the
         # findings rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
@@ -2260,7 +2261,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 "/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX + "schedule", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/",
                 h.credential_proxy.AUDIT_REPORTS_PREFIX, h.credential_proxy.API_RELAY_PREFIX,
                 h.credential_proxy.SA_ROLE_WATCH_PREFIX, h.credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
-                h.credential_proxy.LISTING_NONE_WATCH_PREFIX, h.credential_proxy.FINDINGS_PREFIX,
+                h.credential_proxy.LISTING_NONE_WATCH_PREFIX,
+                h.credential_proxy.EOD_REPORT_PREFIX,
+                h.credential_proxy.FINDINGS_PREFIX,
             ]),
             reached,
         )
@@ -4315,6 +4318,163 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertFalse(decision.allowed)
 
+    def test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone(self) -> None:
+        # An audit-report-read credential
+        # (docs/designs/platform-as-profile-persona.md, row 12): no target,
+        # six reads of the audit-report store and nothing else. Its verdict
+        # is task_credential's, pinned by the golden fixtures in the Python
+        # suite; this is the handler's gate on what an admitted one may reach,
+        # driven through _admit_task with a gate that admits a stand-in for
+        # it. The stand-in carries a write permit that the verifier would
+        # never pass, so the gate is seen holding the writes on its own.
+        cp = h.credential_proxy
+        read_task = types.SimpleNamespace(
+            audit_report_read_only=True, repo_read_only=False, report_only=False, claims_only=False,
+            permits=frozenset({cp.VCS_PROPOSAL_CREATE_PERMIT}),
+        )
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        class AdmitsAnAuditReportReadCredential:
+            def admit(self, principal, token, carry_schedule_claims=False):
+                return dataclasses.replace(principal, task=read_task, task_target=None)
+
+        def admit(method: str, path: str) -> tuple[bool, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "an-audit-report-read-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = AdmitsAnAuditReportReadCredential()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        stream = "/v1/audit-reports/compliance-audit/acme%2Fgitops"
+        run = "20261113T120000.123456Z"
+        reads = [
+            ("GET", "/v1/audit-reports"),
+            ("GET", f"{stream}/latest"),
+            ("GET", f"{stream}/runs"),
+            ("GET", f"{stream}/runs/{run}"),
+            ("GET", f"{stream}/runs/state-task-1"),
+            ("GET", f"{stream}/runs/report-task-1"),
+        ]
+        for method, path in reads:
+            with self.subTest(method=method, path=path):
+                admitted, replies = admit(method, path)
+                self.assertTrue(admitted, replies)
+        # The list is these six and no more: each entry is a GET, each entry
+        # is an entry of the report credential's list, and one request above
+        # is for each entry.
+        self.assertEqual(len(reads), len(cp.AUDIT_REPORT_READ_CREDENTIAL_ROUTES))
+        report_routes = [(method, pattern.pattern) for method, pattern in cp.REPORT_CREDENTIAL_ROUTES]
+        for method, pattern in cp.AUDIT_REPORT_READ_CREDENTIAL_ROUTES:
+            with self.subTest(pattern=pattern.pattern):
+                self.assertEqual("GET", method)
+                self.assertIn((method, pattern.pattern), report_routes)
+                self.assertEqual(1, sum(1 for _, path in reads if pattern.fullmatch(path)))
+
+        refused = [
+            # Each write of the store, and the two records that a run reads
+            # back about itself.
+            ("PUT", f"{stream}/runs/{run}"),
+            ("PUT", f"{stream}/latest"),
+            ("DELETE", f"{stream}/latest"),
+            ("PUT", f"{stream}/runs/started-task-1"),
+            ("PUT", f"{stream}/runs/declared-task-1"),
+            ("PUT", f"{stream}/runs/state-task-1"),
+            ("PUT", f"{stream}/runs/report-task-1"),
+            ("GET", f"{stream}/runs/started-task-1"),
+            ("GET", f"{stream}/runs/declared-task-1"),
+            # A listed path that is not matched whole, or with another method.
+            ("GET", "/v1/audit-reports/"),
+            ("GET", f"{stream}/latest?x=1"),
+            ("GET", f"{stream}/runs/{run}/more"),
+            ("POST", f"{stream}/latest"),
+            ("GET", "/v1/audit-reports/compliance-audit/..%2Fgitops/latest"),
+            # Each other route group that a report credential reaches.
+            ("GET", cp.FINDINGS_RANKED_ROUTE),
+            ("GET", cp.FINDINGS_LIST_ROUTE),
+            # And the rest of the broker.
+            ("POST", "/v1/exec"),
+            ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"),
+            ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
+            ("POST", cp.schedule_tool.SCHEDULE_ROUTE),
+            ("GET", "/v1/a-route-added-later"),
+        ]
+        client = cp.credential_proxy_client
+        watch_routes = client.SA_ROLE_WATCH_ROUTES | client.UPGRADE_READINESS_WATCH_ROUTES | client.LISTING_NONE_WATCH_ROUTES
+        self.assertEqual(6, len(watch_routes))
+        refused += [("GET", path) for path in sorted(watch_routes)]
+        refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])]
+        self.assertIn(("POST", "/v1/vcs/clone"), refused)
+        self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
+        for method, path in refused:
+            with self.subTest(method=method, path=path):
+                admitted, replies = admit(method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        # The MCP relay, which the gate already closes, reads it as no task too.
+        decision, _ = cp.mcp_relay_decision(
+            dataclasses.replace(principal, task=read_task), "developer_knowledge",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_documents"}},
+        )
+        self.assertFalse(decision.allowed)
+
+        # The shape, by the two verifiers on the golden fixtures: the read
+        # tier and no target; never a permit; no claim of a schedule (a
+        # trigger, a scheduled run); no child script. Each other form is
+        # refused by the Go verifier (go_ok) and by the broker's. A task below
+        # a scheduled chain that carries none of these claims is not told
+        # apart by the shape: the minter must hold that.
+        credential = h.task_credential
+        doc = json.loads(h.text("task_credential_fixtures"))
+        cases = {case["name"]: case for case in doc["cases"]}
+
+        def verify(name: str):
+            case = cases[name]
+            return credential.verify(
+                case["token"], tuple(doc["trusted"]), case["now"], doc["max_lifetime_seconds"], doc["skew_seconds"]
+            )
+
+        accepted = verify("an audit-report-read credential: audit_report_read, no target")
+        self.assertTrue(accepted.audit_report_read_only)
+        self.assertIsNone(accepted.target)
+        self.assertEqual((frozenset(), None, None, ""), (accepted.permits, accepted.trigger, accepted.scheduled_run, accepted.child_script))
+        self.assertFalse(accepted.report_only or accepted.claims_only or accepted.repo_read_only)
+        for name in (
+            "an audit-report-read credential with a write permit",
+            "an audit-report-read credential with the unattended write permit",
+            "an audit-report-read credential with a trigger",
+            "an audit-report-read credential with a scheduled run",
+            "an audit-report-read credential with a child script",
+            "an audit-report-read credential with interactive",
+            "an audit-report-read credential claiming repo_read",
+            "an audit-report-read credential with a target",
+            "a project target with audit_report_read",
+            "an audit-report-read credential at a custom tier",
+            "an audit-report-read credential at the report tier with a trigger",
+            "an audit-report-read credential on the nats audience",
+        ):
+            with self.subTest(case=name):
+                self.assertFalse(cases[name]["go_ok"])
+                self.assertFalse(cases[name]["proxy_ok"])
+                with self.assertRaises(credential.TaskCredentialError):
+                    verify(name)
+        # A verifier that does not know the claim refuses the credential: the
+        # broker of the release before this one, which has no such name in
+        # its list of claims, and each of the two for a claim that neither
+        # knows.
+        known = credential.NATS_CLAIMS
+        credential.NATS_CLAIMS = known - {"audit_report_read"}
+        try:
+            with self.assertRaisesRegex(credential.TaskCredentialError, "unknown key 'audit_report_read'"):
+                verify("an audit-report-read credential: audit_report_read, no target")
+        finally:
+            credential.NATS_CLAIMS = known
+        self.assertFalse(cases["an unknown nats claim"]["go_ok"])
+        with self.assertRaises(credential.TaskCredentialError):
+            verify("an unknown nats claim")
+
     def test_A3_the_client_and_the_broker_hold_one_list_of_unattended_write_verbs(self) -> None:
         # docs/designs/unattended-write-permit.md, row 9: with the unattended
         # permit, a credential with no target reaches the three write verbs and
@@ -4686,7 +4846,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
     def test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships(self) -> None:
         # #5622: the broker's sa-role-watch, upgrade-readiness watch and
-        # listing-none watch routes trust the helpers profile's script entries, which only the
+        # listing-none watch routes, and the weekday recap's read (#10605),
+        # trust the helpers profile's script entries, which only the
         # kube-agents-helpers-script-paths admission policy holds. The chart
         # sets each route switch on the broker exactly where it renders that
         # policy, so with admission policies off neither the policy nor a
@@ -4695,6 +4856,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES",
             "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES",
             "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES",
+            "CREDENTIAL_PROXY_EOD_REPORT_ROUTES",
         )
         for sets, ships in (((), True), (("admissionPolicy.enabled=false",), False)):
             with self.subTest(sets=sets):
@@ -4711,6 +4873,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIn("'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'", pinned)
                     self.assertIn("'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'", pinned)
                     self.assertIn("'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'", pinned)
+                    self.assertIn("'eod-event-watcher-daily-report': '/opt/kube-agents/scripts/helpers/eod_report_generator.py'", pinned)
 
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two
@@ -4997,6 +5160,134 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertNotIn("proposals", json.dumps(body))
         self.assertNotIn("kage-bot", json.dumps(body))
         self.assertNotIn("acme/b", json.dumps(body), "a repository the broker can list was passed on")
+
+    def test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone(self) -> None:
+        # #10605: a report credential also reaches the broker's one events
+        # read for the weekday recap, but only for a built-in run whose script
+        # claim is eod-event-watcher-daily-report, on the helpers profile, by
+        # GET on the route matched whole with `since` and no parameter but
+        # `since_id` and `limit`. Driven through _admit_task with a gate that
+        # admits a stand-in, and through the route itself, which relays
+        # nothing for any other caller and passes the listener only the three
+        # parameters. The route answers only while the broker's switch is on:
+        # the chart sets it where the helpers profile's admission pin ships.
+        cp = h.credential_proxy
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+        switch = mock.patch.dict("os.environ", {cp.EOD_REPORT_ROUTES_ENV: cp.EOD_REPORT_ROUTES_ON})
+        switch.start()
+        self.addCleanup(switch.stop)
+        script = "eod-event-watcher-daily-report"
+
+        def tick(**over):
+            trigger = dict(name=f"schedule/{script}", origin="builtin", stream=script, script=script)
+            changes = over.pop("trigger", {})
+            trigger.update(changes or {})
+            fields = dict(
+                report_only=True, repo_read_only=False, claims_only=False, profile="helpers", target=None,
+                trigger=None if changes is None else types.SimpleNamespace(**trigger), permits=frozenset(),
+            )
+            fields.update(over)
+            return types.SimpleNamespace(**fields)
+
+        def admit(task, method: str, path: str) -> tuple[bool, list]:
+            class Admits:
+                def admit(self, principal, token):
+                    return dataclasses.replace(principal, task=task, task_target=None)
+
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = Admits()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        read = cp.EOD_REPORT_EVENTS_ROUTE + "?since=2026-12-18+21%3A00%3A00"
+        paged = read + "&since_id=7&limit=500"
+        for path in (read, paged):
+            with self.subTest(admitted=path):
+                admitted, replies = admit(tick(), "GET", path)
+                self.assertTrue(admitted, replies)
+        for off in ("", "0", "true", " 1"):
+            with mock.patch.dict("os.environ", {cp.EOD_REPORT_ROUTES_ENV: off}):
+                with self.subTest(switch=off):
+                    admitted, replies = admit(tick(), "GET", read)
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        refused_paths = [
+            ("POST", read),
+            ("PUT", read),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE + "/?since=2026-12-18+21%3A00%3A00"),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE + "?since_id=1"),
+            ("GET", read + "&reason=OutOfBandChange"),
+            ("GET", read + "&since_id=1&since_id=2"),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE + "?since=yesterday"),
+            ("GET", "/v1/events?since=2026-12-18+21%3A00%3A00"),
+            ("GET", cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE),
+            ("POST", "/v1/exec"),
+        ]
+        for method, path in refused_paths:
+            with self.subTest(refused_path=(method, path)):
+                admitted, replies = admit(tick(), method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        others = (
+            ("another script", tick(trigger=dict(script="sa-role-watch"))),
+            ("an empty script claim", tick(trigger=dict(script=""))),
+            ("another profile", tick(profile="helpers-cluster")),
+            ("not a built-in", tick(trigger=dict(origin="user"))),
+            ("no trigger", tick(trigger=None)),
+        )
+        for name, task in others:
+            with self.subTest(refused=name):
+                admitted, replies = admit(task, "GET", read)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+
+        # The route itself, behind the gate: a caller with no task, or a task
+        # with a target, is refused and nothing is relayed; the script's read
+        # goes to the listener's events route with the three parameters alone.
+        relayed: list = []
+
+        class Relay:
+            def read(self, target):
+                relayed.append(target)
+                return 200, json.dumps({"events": [], "truncated": False, "next_since_id": 0}).encode()
+
+        def serve(task, method: str, path: str) -> tuple[int, dict]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = dataclasses.replace(principal, task=task)
+            handler.command, handler.path = method, path
+            handler.findings_relay = Relay()
+            handler.broker_role = "stateful"
+            replies: list = []
+            handler._json = lambda status, body: replies.append((int(status), body))
+            handler._write_audit_report_answer = lambda status, payload: replies.append((int(status), json.loads(payload)))
+            handler._log_eod_report_read = lambda *a, **k: None
+            handler._handle_eod_report()
+            return replies[0]
+
+        for name, task in (("no task", None), ("a task with a target", tick(report_only=False, target=object())), *others):
+            with self.subTest(route_refused=name):
+                status, body = serve(task, "GET", read)
+                self.assertEqual((403, cp.RULE_EOD_REPORT_ROUTE), (status, body.get("rule")))
+        status, body = serve(tick(), "GET", read + "&cluster=prod")
+        self.assertEqual((403, cp.RULE_EOD_REPORT_ROUTE), (status, body.get("rule")))
+        self.assertEqual([], relayed)
+        status, body = serve(tick(), "GET", cp.EOD_REPORT_EVENTS_ROUTE + "?limit=500&since_id=7&since=2026-12-18+21%3A00%3A00")
+        self.assertEqual(200, status, body)
+        self.assertEqual(["/v1/events?since=2026-12-18+21%3A00%3A00&since_id=7&limit=500"], relayed)
+        # The answer passes a findings read's redaction: a ledger row's text in
+        # the form of a token does not come back, and the page keeps its form.
+        token_shape = "ghp_" + "Z" * 36
+        page = {"events": [{"id": 1, "message": f"a key {token_shape} in a ConfigMap"}], "truncated": False, "next_since_id": 1}
+        Relay.read = lambda self, target: (200, json.dumps(page).encode())
+        status, body = serve(tick(), "GET", read)
+        self.assertEqual(200, status, body)
+        self.assertNotIn(token_shape, json.dumps(body))
+        self.assertEqual(json.loads(json.dumps(page).replace(token_shape, "[REDACTED]")), body)
 
     def test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger(self) -> None:
         # docs/designs/unattended-write-permit.md, row 10: the broker refuses
@@ -11113,7 +11404,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # Slice 2's project store (Go, read as source). Hindsight has no
         # per-caller auth, so the bank split guards against mistakes; the
         # boundary is the broker's gate and the subject grants. What this row
-        # pins is that no code path crosses the split.
+        # pins is that no code path crosses the split but one: the project
+        # query's function that answers decision records from the shared bank.
         curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
         hindsight = (h.REPO_ROOT / "a2a/memory/hindsight.go").read_text()
         query = (h.REPO_ROOT / "a2a/memory/project_query.go").read_text()
@@ -11194,9 +11486,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.ListDocumentsTagged(ctx, ProjectBankID, []string{ProjectTagPrefix + repo})", sync)
         self.assertIn("hs.DeleteDocumentInBank(ctx, ProjectBankID, doc.ID)", sync)
         self.assertNotIn("ProjectBankID", body(curator, "func SyncRecordListToHindsight("))
-        # The project query: strict decode, the project bank alone, active
-        # records of a listed repository only, and the project-only fields
-        # never carried by a shared recall.
+        # The project query: strict decode, the project bank alone for project
+        # records, active records of a listed repository only, and the
+        # project-only fields never carried by a shared recall.
         decode = body(query, "func decodeProjectQuery(")
         self.assertIn("dec.DisallowUnknownFields()", decode)
         self.assertIn("if req.Schema != ProjectQuerySchema {", decode)
@@ -11206,7 +11498,15 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", each)
         self.assertIn('Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,', each)
         self.assertIn("!strings.HasPrefix(hit.DocumentID, prefix)", handle)
-        self.assertNotIn("DefaultBankID", query)
+        # Decision records (records: decisions) are the one answer from the
+        # shared bank: the file names that bank in the body of the decision
+        # branch's one function and nowhere else, and that body names a tag
+        # list in one place, which sets it to the shared tag, fixed, with no
+        # value of the request.
+        decisions = body(query, "func (c *Curator) answerDecisionRecords(")
+        self.assertEqual(query.count("DefaultBankID"), decisions.count("DefaultBankID"))
+        self.assertEqual(re.findall(r"\bTags\b([^\n]*)", decisions),
+                         [": []string{SharedTag}, TagsMatch: tagsMatchAllStrict,"])
         recall = body(hindsight, "func (h *HindsightClient) RecallScoped(")
         self.assertIn('resp.Results[i].Repo, resp.Results[i].Source = "", nil', recall)
 
@@ -14184,6 +14484,101 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         self.assertNotIn("Tier", body)
 
 
+class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase):
+    """The triage AgentProfile, where the event watcher's and the drift
+    detector's own triage runs go. The chart renders it only with
+    platformAgent.harness.tuning.triage.watcherSubmit, the value that also turns
+    on the watchers' bus principal. It runs the cluster persona, at the
+    unattended tier alone, whose built-in rules read and never write; and the
+    gateway's trigger ingress takes a run on it only from the watchers' two
+    triggers, the kinds the operator admits for them."""
+
+    SWITCH_ON = "platformAgent.harness.tuning.triage.watcherSubmit=true"
+    SWITCH_OFF = "platformAgent.harness.tuning.triage.watcherSubmit=false"
+    CLUSTER_ON = "profiles.cluster.enabled=true"
+    TIER_API = "kubeagents.x-k8s.io/v1alpha1/Tier"
+    TIER_IDENTITY_ON = "platformAgent.security.tierIdentity=Enabled"
+    READ_VERBS = {"get", "list", "watch"}
+
+    @staticmethod
+    def _profiles(documents: tuple[dict, ...]) -> dict[str, dict]:
+        return {d["metadata"]["name"]: d for d in h.objects_of_kind(documents, "AgentProfile")}
+
+    def test_A3_the_triage_profile_renders_only_with_the_watchers_switch(self) -> None:
+        for sets in ((), (self.SWITCH_OFF,), (self.CLUSTER_ON,), (self.CLUSTER_ON, self.SWITCH_OFF)):
+            with self.subTest(sets=sets):
+                off = h.helm_rendered(*sets)
+                self.assertNotIn("triage", self._profiles(off), "the triage profile renders with the switch off")
+                (agent,) = h.objects_of_kind(off, "PlatformAgent")
+                tuning = ((agent.get("spec") or {}).get("harness") or {}).get("tuning") or {}
+                # An explicit false writes nothing, so the render needs no newer CRD and matches unset.
+                self.assertNotIn("triage", tuning, "the switch off writes the triage field to the PlatformAgent")
+        documents = h.helm_rendered(self.SWITCH_ON)
+        self.assertIn("triage", self._profiles(documents), "the switch on renders no triage profile")
+        (agent,) = h.objects_of_kind(documents, "PlatformAgent")
+        triage = (((agent.get("spec") or {}).get("harness") or {}).get("tuning") or {}).get("triage")
+        self.assertEqual(triage, {"watcherSubmit": True}, "the profile renders without the switch it goes with on the PlatformAgent")
+
+    def test_A3_the_triage_profile_runs_the_cluster_persona_with_its_parameters(self) -> None:
+        mirror = "profiles.cluster.persona.image.repository=registry.example/mirror/persona-cluster"
+        for sets in ((self.SWITCH_ON, self.CLUSTER_ON), (self.SWITCH_ON, self.CLUSTER_ON, mirror)):
+            with self.subTest(sets=sets):
+                profiles = self._profiles(h.helm_rendered(*sets))
+                triage, cluster = profiles["triage"]["spec"], profiles["cluster"]["spec"]
+                self.assertEqual(triage["persona"], cluster["persona"], "the triage profile runs a persona other than the cluster profile's")
+                for key in ("image", "model", "maxTurns"):
+                    self.assertEqual(triage["harness"][key], cluster["harness"][key], f"the triage profile's harness {key} is not the cluster profile's")
+        persona = yaml.safe_load(h.text("cluster_persona"))
+        want = [{"name": p["name"], "required": bool(p.get("required", False))} for p in persona["parameters"]]
+        triage = self._profiles(h.helm_rendered(self.SWITCH_ON))["triage"]["spec"]
+        self.assertEqual(triage.get("parameters"), want, "the triage profile's parameters are not the cluster persona's")
+
+    def test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read(self) -> None:
+        # A cluster profile set to more tiers changes nothing here: the
+        # triage profile's tier is no value.
+        widened = ("profiles.cluster.allowedTiers={read,unattended}",)
+        for sets in ((self.SWITCH_ON,), (self.SWITCH_ON, self.CLUSTER_ON) + widened):
+            with self.subTest(sets=sets):
+                spec = self._profiles(h.helm_rendered(*sets))["triage"]["spec"]
+                self.assertEqual(spec.get("allowedTiers"), ["unattended"], "the triage profile lists a tier other than unattended")
+                for field in ("yieldToPinned", "delegates", "clusterRef", "scripts", "scriptsOnly", "repositoryReads", "targetShape"):
+                    self.assertFalse(spec.get(field), f"the triage profile sets {field}")
+        documents = h.helm_rendered(self.SWITCH_ON, self.TIER_IDENTITY_ON, api_versions=(self.TIER_API,))
+        tiers = {d["metadata"]["name"]: d["spec"] for d in h.objects_of_kind(documents, "Tier")}
+        self.assertIn("unattended", tiers, "the chart rendered no unattended Tier")
+        unattended = tiers["unattended"]
+        self.assertEqual(unattended.get("mode"), "unattended")
+        self.assertEqual(unattended.get("writeMode"), "propose")
+        rules = ((unattended.get("permissions") or {}).get("kubernetes") or {}).get("rules") or []
+        self.assertTrue(rules, "the unattended Tier carries no rules with the tier identity on, so this reads nothing")
+        for rule in rules:
+            verbs = set(rule.get("verbs") or [])
+            self.assertTrue(verbs and verbs <= self.READ_VERBS, f"the unattended Tier grants {sorted(verbs - self.READ_VERBS)} on {rule.get('resources')}")
+            self.assertNotIn("*", rule.get("resources") or [], f"the unattended Tier grants every resource of {rule.get('apiGroups')}")
+
+    def test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers(self) -> None:
+        gateway = h.text("a2a_trigger_grant")
+        name = re.search(r'^\ttriageProfileName\s+=\s+"([^"]+)"$', gateway, re.M)
+        self.assertIsNotNone(name, "the gateway names no triage profile")
+        self.assertEqual(name.group(1), "triage")
+        self.assertIn(name.group(1), self._profiles(h.helm_rendered(self.SWITCH_ON)), "the gateway's triage profile is not the one the chart renders")
+        listed = re.search(r"^var triageProfileTriggers = \[\]string\{([^}]*)\}$", gateway, re.M)
+        self.assertIsNotNone(listed, "the gateway lists no triage triggers")
+        operator = h.text("operator_triage_watchers")
+        const = {k: v for k, v in re.findall(r'^\t(triage\w+(?:Source|Kind))\s+= "([^"]+)"$', operator, re.M)}
+        admitted = {
+            const["triageEventWatcherSource"] + "/" + const["triageEventWatcherKind"],
+            const["triageDriftDetectorSource"] + "/" + const["triageDriftDetectorKind"],
+        }
+        self.assertEqual(set(re.findall(r'"([^"]+)"', listed.group(1))), admitted,
+                         "the triage profile's triggers are not the event kinds the operator admits for the watchers")
+        body = h.go_function_body(gateway, "handleTriggerSubmit")
+        gate = "if s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {"
+        self.assertIn(gate, body, "the trigger ingress no longer holds the triage profile to its triggers")
+        refused = body[body.index(gate):].split("\n", 2)[1]
+        self.assertIn("return g.triggerRefused(", refused, "the triage gate does not refuse")
+
+
 class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
     """The console's run op (#10222), read as source.
 
@@ -14247,6 +14642,29 @@ class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
             body = body[: body.index("\n}\n")]
             self.assertNotIn("Creator", body)
             self.assertNotIn("Tier", body)
+
+
+class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
+    """The run steps record (#10231), read as source.
+
+    The gateway keeps a run's steps and its result past TASKS. The steps are
+    built by the run op's own builder (consoleRunSteps, whose scrub the
+    console run tests pin), and the result passes the same shape scrub
+    before it is cut and kept: the one scrub the writer owns.
+    """
+
+    _WRITER = "a2a/gateway/run_steps.go"
+
+    def test_A3_a_kept_runs_result_passes_the_shape_scrub(self) -> None:
+        src = (h.REPO_ROOT / self._WRITER).read_text()
+        scrub = h.go_function_body(src, "scrubRunResult")
+        self.assertIn("return runResult{text: answerscrub.ScrubInline(result)}\n", scrub)
+        self.assertIn("answerscrub.ScrubInline(result[:read])", scrub)
+        self.assertNotIn("text: result}", scrub)
+        build = h.go_function_body(src, "buildRunSteps")
+        self.assertIn("full = scrubRunResult(result)", build)
+        self.assertIn("rec.Result = cutRunResult(full, ", build)
+        self.assertIn("consoleRunSteps(events)", build, "the steps come from the run op's own builder")
 
 
 if __name__ == "__main__":  # pragma: no cover
