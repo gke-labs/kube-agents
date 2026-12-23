@@ -184,6 +184,13 @@
     },
     {
       "type": "gitlab",
+      "url": "a:b@gitlab.example.com:acme/app.git",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.example.com/acme/app",
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
       "url": "ssh://git@gitlab.example.com/acme/app.git",
       "github_host": "github.com",
       "broker": "gitlab:gitlab.example.com/acme/app",

@@ -33,6 +33,7 @@ rules:
   - apiGroups:
       - ""
     resources:
+      - pods/eviction
       - podtemplates
     verbs:
       - create

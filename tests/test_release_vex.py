@@ -64,9 +64,9 @@ def _refs(*pairs):
     return [f"{name}={registry}/{name}@sha256:{digest}" for name, registry, digest in pairs]
 
 
-def _pairs(*entries):
-    """What a release commit states when its copy of the source holds `entries`."""
-    return release_vex.statement_pairs({"statements": list(entries)})
+def _windows(*entries):
+    """The (vulnerability, image) windows stated when a release commit holds `entries`."""
+    return release_vex.statement_windows({"statements": list(entries)})
 
 
 def _problems(source, known_images=None):
@@ -137,6 +137,10 @@ class ValidateSourceTest(unittest.TestCase):
             "applies_from as a line": _one(AFFECTED, applies_from="0.3"),
             "applies_from as a number": _one(AFFECTED, applies_from=0.3),
             "applies_from with a newline": _one(AFFECTED, applies_from="0.3.0\n"),
+            "applies_before with a prefix": _one(AFFECTED, applies_before="v0.4.0"),
+            "applies_before as a number": _one(AFFECTED, applies_before=0.4),
+            "applies_before equal to applies_from": _one(AFFECTED, applies_from="0.3.0", applies_before="0.3.0"),
+            "applies_before earlier than applies_from": _one(AFFECTED, applies_from="0.3.0", applies_before="0.2.9"),
             "vulnerability with a newline": _one(NOT_AFFECTED, vulnerability="CVE-2026-11111\n"),
             "image with a newline": _one(NOT_AFFECTED, images=["platform-agent\n"]),
             "date with a newline": _one(AFFECTED, assessed="2026-12-02\n"),
@@ -166,6 +170,13 @@ class ValidateSourceTest(unittest.TestCase):
         problems = _problems({"statements": [NOT_AFFECTED, again]})
         self.assertEqual(len(problems), 1)
         self.assertIn("already assessed for 'platform-agent'", problems[0])
+
+    def test_disjoint_applies_before_windows_for_same_vulnerability_and_image_are_valid(self):
+        older = dict(NOT_AFFECTED, applies_from="0.1.0", applies_before="0.3.0")
+        newer = dict(NOT_AFFECTED, applies_from="0.3.0")
+        self.assertEqual(_problems({"statements": [older, newer]}), [])
+        overlapping = dict(NOT_AFFECTED, applies_from="0.2.0")
+        self.assertEqual(len(_problems({"statements": [older, overlapping]})), 1)
 
     def test_image_outside_the_known_set_is_refused(self):
         problems = _problems(_one(NOT_AFFECTED, images=["platfrom-agent"]), set(RELEASE_IMAGES))
@@ -211,14 +222,14 @@ class CheckedInStatementsTest(unittest.TestCase):
 class SelectForReleaseTest(unittest.TestCase):
     def test_entries_are_cut_to_the_release_images_and_sorted(self):
         selected = release_vex.select_for_release(
-            [NOT_AFFECTED, AFFECTED], ["k8s-operator", "platform-agent"], VERSION, _pairs(NOT_AFFECTED, AFFECTED)
+            [NOT_AFFECTED, AFFECTED], ["k8s-operator", "platform-agent"], VERSION, _windows(NOT_AFFECTED, AFFECTED)
         )
         self.assertEqual([entry["vulnerability"] for entry in selected], ["CVE-2026-11111", "GHSA-2c3f-4g5h-6j7m"])
         self.assertEqual(selected[1]["images"], ["k8s-operator"])
         self.assertEqual(release_vex.affected_images(selected), ["k8s-operator", "platform-agent"])
 
     def test_entry_for_an_image_the_release_does_not_ship_is_dropped(self):
-        self.assertEqual(release_vex.select_for_release([NOT_AFFECTED], ["k8s-operator"], VERSION, _pairs(NOT_AFFECTED)), [])
+        self.assertEqual(release_vex.select_for_release([NOT_AFFECTED], ["k8s-operator"], VERSION, _windows(NOT_AFFECTED)), [])
 
 
 class AppliesFromTest(unittest.TestCase):
@@ -226,7 +237,7 @@ class AppliesFromTest(unittest.TestCase):
 
     def _selected(self, version, applies_from):
         entry = dict(NOT_AFFECTED, applies_from=applies_from)
-        return release_vex.select_for_release([entry], RELEASE_IMAGES, version, _pairs(entry))
+        return release_vex.select_for_release([entry], RELEASE_IMAGES, version, _windows(entry))
 
     def test_a_line_patch_below_the_bound_gets_no_statement(self):
         self.assertEqual(self._selected("0.2.7", "0.3.0"), [])
@@ -243,6 +254,15 @@ class AppliesFromTest(unittest.TestCase):
         self.assertEqual(self._selected("0.9.0", "0.10.0"), [])
         self.assertEqual(len(self._selected("0.3.10", "0.3.9")), 1)
 
+    def test_applies_before_excludes_release_at_or_above_upper_bound(self):
+        entry = dict(NOT_AFFECTED, applies_from="0.3.0", applies_before="0.5.0")
+        for version in ("0.3.0", "0.4.9"):
+            with self.subTest(version=version):
+                self.assertEqual(len(release_vex.select_for_release([entry], RELEASE_IMAGES, version, _windows(entry))), 1)
+        for version in ("0.5.0", "0.5.1", "0.10.0"):
+            with self.subTest(version=version):
+                self.assertEqual(release_vex.select_for_release([entry], RELEASE_IMAGES, version, _windows(entry)), [])
+
 
 class ReleaseCommitTest(unittest.TestCase):
     """The checkout can be ahead of the commit the images were built from.
@@ -253,7 +273,7 @@ class ReleaseCommitTest(unittest.TestCase):
     """
 
     def _selected(self, checkout, committed, version=VERSION):
-        return release_vex.select_for_release(checkout, RELEASE_IMAGES, version, _pairs(*committed))
+        return release_vex.select_for_release(checkout, RELEASE_IMAGES, version, _windows(*committed))
 
     def test_candidate_older_than_the_statement_gets_none(self):
         self.assertEqual(self._selected([NOT_AFFECTED], []), [])
@@ -282,18 +302,47 @@ class ReleaseCommitTest(unittest.TestCase):
 
     def test_backport_reaches_only_the_lines_that_carry_the_entry(self):
         # The change is on main from 0.5.0 and backported to 0.3.5; 0.4.2 has no backport.
-        entry = dict(NOT_AFFECTED, applies_from="0.3.5")
-        self.assertEqual(self._selected([entry], [], "0.3.4"), [])
-        self.assertEqual(len(self._selected([entry], [entry], "0.3.5")), 1)
-        self.assertEqual(self._selected([entry], [], "0.4.2"), [])
-        self.assertEqual(len(self._selected([entry], [entry], "0.5.0")), 1)
+        checkout = dict(NOT_AFFECTED, applies_from="0.3.5")
+        main_commit = dict(NOT_AFFECTED, applies_from="0.5.0")
+        self.assertEqual(self._selected([checkout], [], "0.3.4"), [])
+        self.assertEqual(len(self._selected([checkout], [checkout], "0.3.5")), 1)
+        self.assertEqual(self._selected([checkout], [], "0.4.2"), [])
+        self.assertEqual(len(self._selected([checkout], [main_commit], "0.5.0")), 1)
+        # Even when main widens applies_from to 0.3.5, a 0.4.2 commit carrying 0.5.0 does not confirm 0.4.2.
+        self.assertEqual(self._selected([checkout], [main_commit], "0.4.2"), [])
+
+    def test_single_window_replacement_is_not_confirmed_by_earlier_commit_window(self):
+        older = dict(AFFECTED, images=["platform-agent"], applies_from="0.2.0")
+        replacement = dict(NOT_AFFECTED, vulnerability=AFFECTED["vulnerability"], applies_from="0.3.0")
+        self.assertEqual(self._selected([replacement], [older], "0.3.0"), [])
+
+    def test_older_window_at_release_commit_does_not_confirm_newer_superseding_window(self):
+        # Commit C1 precedes the superseding window added on main at 0.3.0; it carries
+        # only the older 0.1.0 window (bounded, unbounded, or lacking applies_from).
+        older_bounded = dict(AFFECTED, images=["platform-agent"], applies_from="0.1.0", applies_before="0.3.0")
+        older_unbounded = dict(AFFECTED, images=["platform-agent"], applies_from="0.1.0")
+        older_unversioned = {"vulnerability": AFFECTED["vulnerability"], "images": ["platform-agent"]}
+        newer = dict(NOT_AFFECTED, vulnerability=AFFECTED["vulnerability"], applies_from="0.3.0")
+        checkout = [older_bounded, newer]
+        for committed in ([older_bounded], [older_unbounded]):
+            windows = release_vex.statement_windows({"statements": committed})
+            self.assertEqual(release_vex.select_for_release(checkout, RELEASE_IMAGES, "0.3.0", windows), [])
+            self.assertEqual(len(release_vex.select_for_release(checkout, RELEASE_IMAGES, "0.2.5", windows)), 1)
+        unversioned = release_vex.statement_windows({"statements": [older_unversioned]})
+        self.assertEqual(release_vex.select_for_release(checkout, RELEASE_IMAGES, "0.3.0", unversioned), [])
+        self.assertEqual(release_vex.select_for_release(checkout, RELEASE_IMAGES, "0.2.5", unversioned), [])
+        both = release_vex.statement_windows({"statements": checkout})
+        (selected,) = release_vex.select_for_release(checkout, RELEASE_IMAGES, "0.3.0", both)
+        self.assertEqual(selected["status"], "not_affected")
 
     def test_a_commit_copy_of_an_older_shape_still_states_its_entries(self):
         old_shape = {"vulnerability": NOT_AFFECTED["vulnerability"], "images": ["platform-agent"], "state": "x"}
         source = {"statements": [old_shape, "not an entry", {"vulnerability": 7, "images": ["a"]}, {"images": "a"}]}
-        self.assertEqual(release_vex.statement_pairs(source), {(NOT_AFFECTED["vulnerability"], "platform-agent")})
+        self.assertEqual(
+            release_vex.statement_windows(source), {(NOT_AFFECTED["vulnerability"], "platform-agent"): [(None, None)]}
+        )
         for not_a_source in ([], {}, {"statements": {}}, "text", None):
-            self.assertEqual(release_vex.statement_pairs(not_a_source), set())
+            self.assertEqual(release_vex.statement_windows(not_a_source), {})
 
     def test_commit_without_a_readable_source_states_nothing(self):
         text = json.dumps({"statements": [NOT_AFFECTED]})
@@ -305,7 +354,7 @@ class ReleaseCommitTest(unittest.TestCase):
         }
         for name, (commit, git_show) in cases.items():
             with self.subTest(case=name), contextlib.redirect_stderr(io.StringIO()) as stderr:
-                self.assertEqual(release_vex.release_commit_pairs(commit, git_show), set())
+                self.assertEqual(release_vex.release_commit_windows(commit, git_show), {})
                 self.assertIn("NOTE:", stderr.getvalue())
 
     def test_the_source_is_read_at_the_commit_from_its_path_in_the_tree(self):
@@ -315,7 +364,7 @@ class ReleaseCommitTest(unittest.TestCase):
             asked.append((commit, path))
             return json.dumps({"statements": [NOT_AFFECTED]})
 
-        self.assertEqual(release_vex.release_commit_pairs("abc123", git_show), _pairs(NOT_AFFECTED))
+        self.assertEqual(release_vex.release_commit_windows("abc123", git_show), _windows(NOT_AFFECTED))
         self.assertEqual(asked, [("abc123", "scripts/release/openvex_statements.json")])
         self.assertTrue((_REPO_ROOT / asked[0][1]).is_file())
 
@@ -334,16 +383,16 @@ class ReleaseCommitTest(unittest.TestCase):
         os.chdir(repo_dir)
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(release_vex.release_commit_pairs(before), set())
-                self.assertEqual(release_vex.release_commit_pairs(after), _pairs(NOT_AFFECTED))
-                self.assertEqual(release_vex.release_commit_pairs("0" * 40), set())
+                self.assertEqual(release_vex.release_commit_windows(before), {})
+                self.assertEqual(release_vex.release_commit_windows(after), _windows(NOT_AFFECTED))
+                self.assertEqual(release_vex.release_commit_windows("0" * 40), {})
         finally:
             os.chdir(cwd)
 
 
 class BuildDocumentTest(unittest.TestCase):
     def _document(self, entries, refs):
-        selected = release_vex.select_for_release(entries, RELEASE_IMAGES, VERSION, _pairs(*entries))
+        selected = release_vex.select_for_release(entries, RELEASE_IMAGES, VERSION, _windows(*entries))
         return release_vex.build_document(selected, VERSION, REPO, TIMESTAMP, release_vex.parse_image_refs(refs))
 
     def test_no_entry_gives_no_document(self):
@@ -466,7 +515,7 @@ class RenderNotesTest(unittest.TestCase):
     ]
 
     def _notes(self, entries, refs, assets=None):
-        selected = release_vex.select_for_release(entries, RELEASE_IMAGES, VERSION, _pairs(*entries))
+        selected = release_vex.select_for_release(entries, RELEASE_IMAGES, VERSION, _windows(*entries))
         document = release_vex.build_document(selected, VERSION, REPO, TIMESTAMP, release_vex.parse_image_refs(refs))
         assets = list(self.ASSETS if assets is None else assets)
         if document is not None:
@@ -680,6 +729,16 @@ class CommandLineTest(unittest.TestCase):
         code, stdout, _ = self._run("notes", *self._notes_args())
         self.assertEqual(code, 0)
         self.assertIn("No OpenVEX statement applies", stdout)
+
+    def test_cli_does_not_promote_older_commit_window_into_newer_superseding_window(self):
+        older = dict(AFFECTED, images=["platform-agent"], applies_from="0.1.0", applies_before=VERSION)
+        newer = dict(NOT_AFFECTED, vulnerability=AFFECTED["vulnerability"], applies_from=VERSION)
+        self._write(older, newer, committed=[older])
+        code, stdout, _ = self._run("images", "--version", VERSION, *self._release_args())
+        self.assertEqual((code, stdout), (0, ""))
+        code, stdout, _ = self._run("document", *self._document_args())
+        self.assertEqual(code, 0)
+        self.assertIn("no OpenVEX document written", stdout)
 
     def test_release_commit_with_no_source_gets_no_statement(self):
         self._write(NOT_AFFECTED)

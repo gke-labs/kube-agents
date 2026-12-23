@@ -289,8 +289,8 @@ func credentialProxyExecTierResources(broker corev1.ResourceRequirements) corev1
 		list[corev1.ResourceCPU] = resource.MustParse(credentialProxyExecTierCPU)
 		list[corev1.ResourceMemory] = resource.MustParse(credentialProxyExecTierMemory)
 	}
-	// Declared on the limit, as the broker's is, so the API server defaults
-	// the request to it; a request the broker's override set follows it.
+	// The broker's request (withEphemeralStorageRequest, or its override's)
+	// follows the tier's limit.
 	out.Limits[corev1.ResourceEphemeralStorage] = resource.MustParse(credentialProxyExecTierEphemeralStorageLimit)
 	if _, ok := out.Requests[corev1.ResourceEphemeralStorage]; ok {
 		out.Requests[corev1.ResourceEphemeralStorage] = resource.MustParse(credentialProxyExecTierEphemeralStorageLimit)

@@ -275,6 +275,70 @@ MUTATIONS: list[Mutation] = [
         "the host cluster, so a task the dispatcher gave no target still works",
     ),
     Mutation(
+        'A3-cluster-task-plural-location-flag',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if name in GCLOUD_PLURAL_LOCATION_FLAGS:\n',
+         '        if False and name in GCLOUD_PLURAL_LOCATION_FLAGS:\n'),
+        'test_A3_a_cluster_task_names_one_location_at_a_time',
+        'let --zones or --regions through under a cluster target, parsed for arity only, so one read names every location of the project',
+    ),
+    Mutation(
+        'A3-cluster-task-region-positional',
+        'agents/platform/scripts/task_confinement.py',
+        ('    if not project_task and command in GCLOUD_REGION_POSITIONAL_COMMANDS:\n',
+         '    if False and not project_task and command in GCLOUD_REGION_POSITIONAL_COMMANDS:\n'),
+        'test_A3_a_cluster_tasks_region_positional_is_its_own_region',
+        "read a region positional as free text, so a regions describe names any region of the project",
+    ),
+    Mutation(
+        'A3-cluster-task-location-in-a-path',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if location != target.location and not _location_contained(command, location, target):\n',
+         '        if False and location != target.location and not _location_contained(command, location, target):\n'),
+        'test_A3_a_location_in_a_resource_path_is_held_as_a_flag_is',
+        'read a zones/ or regions/ segment of a resource path as free text, so a self-link names any location',
+    ),
+    Mutation(
+        'A3-cluster-task-capacity-zone-policy',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if region is None or match is None or match.group(1) != region:\n',
+         '        if False and (region is None or match is None or match.group(1) != region):\n'),
+        'test_A3_capacity_advice_zone_policy_names_only_zones_of_the_tasks_region',
+        "let capacity advice's zone policy name zones of any region",
+    ),
+    Mutation(
+        'A3-cluster-task-capacity-contains-any-region',
+        'agents/platform/scripts/task_confinement.py',
+        ('        return bool(_ZONE_FORM.match(target.location)) and bool(_REGION_FORM.match(value)) and value == _region_of(target.location)\n',
+         '        return bool(_REGION_FORM.match(value))\n'),
+        'test_A3_capacity_advice_may_name_a_zonal_clusters_region_and_nothing_wider',
+        'let capacity advice name any region, not only the zonal cluster\'s own',
+    ),
+    Mutation(
+        'A3-cluster-task-capacity-no-form-check',
+        'agents/platform/scripts/task_confinement.py',
+        ('_REGION_FORM = re.compile(r"\\A[a-z]+-[a-z]+[0-9]+\\Z")\n',
+         '_REGION_FORM = re.compile(r"\\A.*\\Z")\n'),
+        'test_A3_capacity_advice_may_name_a_zonal_clusters_region_and_nothing_wider',
+        'contain a location of any form, not only the public region form',
+    ),
+    Mutation(
+        'A3-cluster-task-recommender-contains-any-zone',
+        'agents/platform/scripts/task_confinement.py',
+        ('        return bool(_REGION_FORM.match(target.location)) and zone is not None and zone.group(1) == target.location\n',
+         '        return zone is not None\n'),
+        'test_A3_recommender_results_may_name_a_zone_of_a_regional_clusters_region_and_nothing_wider',
+        "let recommender results name a zone of any region, or one under a zonal target",
+    ),
+    Mutation(
+        'A3-cluster-task-containment-for-every-read',
+        'agents/platform/scripts/task_confinement.py',
+        ('    if command in GCLOUD_ZONE_OF_REGION_COMMANDS:\n        zone = _ZONE_FORM.match(value)\n',
+         '    if True:\n        zone = _ZONE_FORM.match(value)\n'),
+        'test_A3_every_other_read_holds_its_location_to_the_targets_exactly',
+        'contain a zone of the region for every confined read, not only the recommender',
+    ),
+    Mutation(
         'A3-project-task-other-project-in-a-path',
         'agents/platform/scripts/task_confinement.py',
         ('    for project in _EMBEDDED_PROJECT.findall(value):\n        if project != target.project:',
@@ -1671,29 +1735,139 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-profile-reports-the-dial",
         "agents/platform/scripts/credential_proxy.py",
-        ('    (DIAL_PATH, (CALLER_ROLE_CHAT,)),\n',
-         '    (DIAL_PATH, (CALLER_ROLE_CHAT, CALLER_ROLE_PROFILE)),\n'),
-        "test_A3_only_the_chat_role_reports_the_dial",
+        ('    (DIAL_PATH, SESSION_KV_REPORT_ROLES),\n',
+         '    (DIAL_PATH, SESSION_KV_REPORT_ROLES + (CALLER_ROLE_PROFILE,)),\n'),
+        "test_A3_only_the_chat_role_and_session_kv_report_the_dial",
         "let a profile task report the dial's level, so a scheduled run that "
         "watches the dial can also set it",
     ),
     Mutation(
         "A3-shell-reports-the-dial",
         "agents/platform/scripts/credential_proxy.py",
-        ('    (DIAL_PATH, (CALLER_ROLE_CHAT,)),\n',
-         '    (DIAL_PATH, (CALLER_ROLE_CHAT, CALLER_ROLE_SHELL)),\n'),
-        "test_A3_only_the_chat_role_reports_the_dial",
+        ('    (DIAL_PATH, SESSION_KV_REPORT_ROLES),\n',
+         '    (DIAL_PATH, SESSION_KV_REPORT_ROLES + (CALLER_ROLE_SHELL,)),\n'),
+        "test_A3_only_the_chat_role_and_session_kv_report_the_dial",
         "let the shell report the dial's level too, so a helper script can "
         "set it when the gateway's own report is late",
     ),
     Mutation(
         "A3-dial-handler-asks-no-role",
         "agents/platform/scripts/credential_proxy.py",
-        ('        if getattr(principal, "role", "") != CALLER_ROLE_CHAT:\n',
-         '        if False:\n'),
-        "test_A3_only_the_chat_role_reports_the_dial",
+        ('        if getattr(principal, "role", "") not in SESSION_KV_REPORT_ROLES:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a dial report from role=%s",',
+         '        if False:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a dial report from role=%s",'),
+        "test_A3_only_the_chat_role_and_session_kv_report_the_dial",
         "drop the dial handler's own role check as a copy of the role table, "
         "which admits a caller with no role on every route",
+    ),
+    Mutation(
+        "A3-session-kv-any-method-or-path",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if principal.role == CALLER_ROLE_SESSION_KV and (\n',
+         '        if False and (\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "leave Session KV's role to the role table as the other roles are, "
+        "since the table names it on two entries -- the role then reads both "
+        "entries by any method, and each path that the table does not name",
+    ),
+    Mutation(
+        "A3-session-kv-reaches-the-chat-relays",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("/v1/chat/", (CALLER_ROLE_CHAT,)),\n',
+         '    ("/v1/chat/", (CALLER_ROLE_CHAT, CALLER_ROLE_SESSION_KV)),\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "name Session KV's role on the chat relays too, since its token took "
+        "the place of the chat token -- the narrower role is then one guard "
+        "away from the routes that it was made to leave",
+    ),
+    Mutation(
+        "A3-session-kv-route-list-gains-the-chat-api",
+        "agents/platform/scripts/credential_proxy.py",
+        ('SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH})\n',
+         'SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH, "/v1/chat/api"})\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "add the chat API passthrough to the role's own route list, for a "
+        "report card that Session KV could post -- the list is the two routes "
+        "that Session KV calls, and a third is a new grant",
+    ),
+    Mutation(
+        "A3-shell-reports-the-track-record",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    (TRACK_RECORD_PATH, SESSION_KV_REPORT_ROLES),\n',
+         '    (TRACK_RECORD_PATH, SESSION_KV_REPORT_ROLES + (CALLER_ROLE_SHELL,)),\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "let the shell report the post-merge counts too, so a script in the "
+        "sandbox can refresh them -- a command of the model then writes the "
+        "track record that the broker stamps on a fix pull request",
+    ),
+    Mutation(
+        "A3-track-record-handler-asks-no-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if getattr(principal, "role", "") not in SESSION_KV_REPORT_ROLES:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a track-record report from role=%s",',
+         '        if False:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a track-record report from role=%s",'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "drop the track-record handler's own role check as a copy of the role "
+        "table, which admits a caller with no role on every route",
+    ),
+    Mutation(
+        "A3-session-kv-audience-from-a-variable",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV\n',
+         '            audience_roles[\n'
+         '                os.getenv("CREDENTIAL_PROXY_SESSION_KV_AUDIENCE", "").strip()\n'
+         '                or DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE\n'
+         '            ] = CALLER_ROLE_SESSION_KV\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "read the audience from a variable in the form of the other audiences, "
+        "so an operator can render another value -- no operator reserves that "
+        "name, so a CR entry then chooses the audience that holds the role",
+    ),
+    Mutation(
+        "A3-session-kv-audience-may-repeat-another",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE in audience_roles:\n',
+         '        if False:\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "confer the role on the fixed audience whatever the operator rendered "
+        "-- an operator audience of the same value then loses its role to "
+        "this one, and its callers are refused on their own routes",
+    ),
+    Mutation(
+        "A3-session-kv-audience-confers-the-chat-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV\n',
+         '            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_CHAT\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "give Session KV's audience the chat role until its routes are "
+        "settled -- the new token then reaches the chat relays, the MCP relay "
+        "and the Pub/Sub relay, which the role exists to leave",
+    ),
+    Mutation(
+        "A3-session-kv-audience-not-accepted",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV\n',
+         '            pass\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "confer the role only once an operator renders its token -- the "
+        "broker then refuses that token for one release, while a pod with the "
+        "new token meets a broker of the release before",
+    ),
+    Mutation(
+        "A3-session-pod-presents-the-session-kv-audience",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if username in self.session_callers and role != CALLER_ROLE_SESSION:\n',
+         '        if username in self.session_callers and role not in (CALLER_ROLE_SESSION, CALLER_ROLE_SESSION_KV):\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "let a session pod present Session KV's audience as well, since the "
+        "two names share a word -- a pod that runs model output then reports "
+        "the dial's level",
     ),
     Mutation(
         "A3-session-reaches-the-api-relay",
@@ -1735,7 +1909,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not findings_write_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not findings_write_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
@@ -1832,8 +2006,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-upgrade-readiness-watch-switch-always-rendered",
         "charts/kube-agents/templates/platform-agent-cr.yaml",
-        ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- end }}\n',
-         '    {{- end }}\n    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n'),
+        ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n    {{- end }}\n',
+         '    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n    {{- end }}\n    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n'),
         "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
         "set the watch's switch on every install, since the gate checks the "
         "claim anyway -- until an install with no admission pin lets a "
@@ -1842,8 +2016,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-upgrade-readiness-watch-path-unpinned",
         "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
-        ("         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}\n",
-         "        }\n"),
+        ("         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py',\n",
+         ""),
         "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
         "leave the watch's entry unpinned until the image ships the script -- "
         "until a helpers entry by that name points at any file and still "
@@ -1948,6 +2122,84 @@ MUTATIONS: list[Mutation] = [
         "carries a credential",
     ),
     Mutation(
+        "A3-listing-none-watch-switch-always-rendered",
+        "charts/kube-agents/templates/platform-agent-cr.yaml",
+        ('    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n    {{- end }}\n',
+         '    {{- end }}\n    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}\n'),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "set the watch's switch on every install, since the gate checks the "
+        "claim anyway -- until an install with no admission pin lets a "
+        "repointed helpers entry read the broker's listing",
+    ),
+    Mutation(
+        "A3-listing-none-watch-path-unpinned",
+        "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
+        ("         'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'}\n",
+         "        }\n"),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "leave the watch's entry unpinned until the image ships the script -- "
+        "until a helpers entry by that name points at any file and still "
+        "reaches the broker's listing",
+    ),
+    Mutation(
+        "A3-listing-none-watch-switch-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not listing_none_watch_routes_on():\n        return False\n",
+         "    if False:\n        return False\n"),
+        "test_A3_the_listing_none_watch_read_admits_that_scripts_report_credential_alone",
+        "serve the read whatever the switch says, since the claim is checked "
+        "anyway -- until an install with no admission pin on the helpers "
+        "profile lets a repointed entry carry the grant",
+    ),
+    Mutation(
+        "A3-listing-none-watch-any-script",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != LISTING_NONE_WATCH_SCRIPT:\n',
+         '    if origin != REPORT_TRIGGER_ORIGIN:\n'),
+        "test_A3_the_listing_none_watch_read_admits_that_scripts_report_credential_alone",
+        "let any built-in helper run on the profile read the listing, since it "
+        "is only repository names -- until another script entry learns which "
+        "repositories the install manages and which it can't reach",
+    ),
+    Mutation(
+        "A3-listing-none-watch-any-origin",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != LISTING_NONE_WATCH_SCRIPT:\n',
+         '    if getattr(trigger, "script", "") != LISTING_NONE_WATCH_SCRIPT:\n'),
+        "test_A3_the_listing_none_watch_read_admits_that_scripts_report_credential_alone",
+        "key the read on the script claim alone -- until a user-made "
+        "schedule naming that script reaches the broker's listing",
+    ),
+    Mutation(
+        "A3-listing-none-watch-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if (getattr(task, "profile", None) or "") != LISTING_NONE_WATCH_PROFILE:\n        return False\n',
+         '    if False:\n        return False\n'),
+        "test_A3_the_listing_none_watch_read_admits_that_scripts_report_credential_alone",
+        "key the read on the script name alone, since names are unique -- "
+        "until a profile an admin wrote carries a script of that name",
+    ),
+    Mutation(
+        "A3-listing-none-watch-listed-passed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            answer.get(proposal_listing.REPOSITORIES_FIELD), LISTING_NONE_WATCH_REPOSITORY_FIELDS, LISTING_NONE_WATCH_STATES\n",
+         "            answer.get(proposal_listing.REPOSITORIES_FIELD), LISTING_NONE_WATCH_REPOSITORY_FIELDS\n"),
+        "test_A3_the_listing_none_watch_read_admits_that_scripts_report_credential_alone",
+        "pass on every managed repository's state and path, since it is only "
+        "names -- until the read approved as the listing's none side tells a "
+        "helper script every repository the install manages",
+    ),
+    Mutation(
+        "A3-listing-none-watch-uncut",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        self._json(HTTPStatus.OK, listing_none_watch_view(answer))\n",
+         "        self._json(HTTPStatus.OK, answer)\n"),
+        "test_A3_the_listing_none_watch_read_admits_that_scripts_report_credential_alone",
+        "hand the script the whole listing, since it reads only the none side "
+        "-- until every managed repository's open pull requests and the bot's "
+        "login reach a task that only needed which repositories are unlistable",
+    ),
+    Mutation(
         "A3-report-vcs-read-any-schedule",
         "agents/platform/scripts/credential_proxy.py",
         ("    profile = REPORT_VCS_READ_SCHEDULES.get(stream)\n",
@@ -1994,14 +2246,116 @@ MUTATIONS: list[Mutation] = [
         "reviewed -- until its model output publishes a branch or calls /v1/exec",
     ),
     Mutation(
-        "A3-report-vcs-read-table-ships-a-schedule",
+        "A3-report-vcs-read-table-lists-the-canary",
         "agents/platform/scripts/credential_proxy.py",
-        ("REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})\n",
-         "REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({\"project-review\": \"project-planner\"})\n"),
+        ("    \"compliance-audit\": \"fleet-audit\",\n",
+         "    \"compliance-audit\": \"fleet-audit\",\n    \"compliance-audit-canary\": \"fleet-audit\",\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
-        "list the schedule in the same release as the readers, to save one -- "
-        "so a rollback of the broker alone leaves a table entry the older "
-        "client and verifiers never shipped beside",
+        "list the canary beside its audit, since it runs the same checks -- "
+        "so a shadow run reads every managed repository though no flip "
+        "listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-another-fleet-audit",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"stockout-prevention\": \"fleet-audit\",\n})\n",
+         "    \"stockout-prevention\": \"fleet-audit\",\n    \"fleet-consistency-drift\": \"fleet-audit\",\n})\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list every fleet audit at once, to save a pull request per flip -- "
+        "so an audit whose flip isn't prepared reads every managed repository "
+        "a release early",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-keys-the-cost-audit-off-its-gate-row",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"fleet-wide-cost-analysis\": \"fleet-audit\",\n",
+         "    \"fleet-waste\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "key the cost audit on its collector's name rather than its job's -- "
+        "so the flip's built-in run, named for the job, is refused its reads "
+        "(the shipped-table pin catches it; the gate-row check catches the "
+        "same key when the expected table is edited with it)",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"compliance-audit\": \"fleet-audit\",\n",
+         "    \"compliance-audit\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the audit to another profile in the table and not the schedule "
+        "-- so the fleet-audit run is refused its reads and another "
+        "profile's run of that schedule gets them",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-the-ai-security-canary",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"ai-security-audit\": \"fleet-audit\",\n",
+         "    \"ai-security-audit\": \"fleet-audit\",\n    \"ai-security-audit-canary\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list the AI security canary beside its audit, since it runs the same "
+        "checks -- so a shadow run reads every managed repository though no "
+        "flip listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-ai-security-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"ai-security-audit\": \"fleet-audit\",\n",
+         "    \"ai-security-audit\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the audit to another profile in the table and not the schedule "
+        "-- so the fleet-audit run is refused its reads and another "
+        "profile's run of that schedule gets them",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-the-patch-canary",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"security-patch-orchestrator\": \"fleet-audit\",\n",
+         "    \"security-patch-orchestrator\": \"fleet-audit\",\n    \"security-patch-orchestrator-canary\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list the security-patch canary beside its audit, since it runs the "
+        "same checks -- so a shadow run reads every managed repository though "
+        "no flip listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-the-patch-audit-under-another-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"security-patch-orchestrator\": \"fleet-audit\",\n",
+         "    \"security-patch-audit\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "key the security-patch audit on a shorter audit name and not its "
+        "schedule's -- so its built-in run, whose trigger is "
+        "schedule/security-patch-orchestrator, is refused its reads, and a "
+        "schedule of the other name gets them",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-patch-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"security-patch-orchestrator\": \"fleet-audit\",\n",
+         "    \"security-patch-orchestrator\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the security-patch audit to another profile in the table and not "
+        "the schedule -- so the fleet-audit run is refused its reads and "
+        "another profile's run of that schedule gets them",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-the-stockout-canary",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"stockout-prevention\": \"fleet-audit\",\n",
+         "    \"stockout-prevention\": \"fleet-audit\",\n    \"stockout-prevention-canary\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list the stockout canary beside its audit, since it runs the same "
+        "checks -- so a shadow run reads every managed repository though no "
+        "flip listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-stockout-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"stockout-prevention\": \"fleet-audit\",\n",
+         "    \"stockout-prevention\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the stockout audit to another profile in the table and not the "
+        "schedule -- so the fleet-audit run is refused its reads and another "
+        "profile's run of that schedule gets them",
     ),
     Mutation(
         "A3-repo-read-credential-any-route",
@@ -2234,9 +2588,9 @@ MUTATIONS: list[Mutation] = [
         ("    if getattr(trigger, \"origin\", None) != REPORT_TRIGGER_ORIGIN:\n",
          "    if False:\n"),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
-        "leave the origin to the verifier, which admits only builtin today -- "
-        "until user schedules land and a user's schedule named like a builtin "
-        "audit writes its baseline",
+        "leave the origin to the verifier and the stream check -- so a later "
+        "origin that binds a stream, named like a builtin audit, then writes "
+        "its baseline",
     ),
     Mutation(
         "A3-report-any-profile",
@@ -2604,6 +2958,15 @@ MUTATIONS: list[Mutation] = [
         "test_A3_app_exports_one_service_the_project_query",
         "export a second service from APP -- its requesters' replies land under "
         "_R_. too, where the curator's grant reaches them",
+    ),
+    Mutation(
+        "A3-app-exports-a-service-through-an-agent-helper",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('fmt.Fprintf(&b, "      { stream: %q, accounts: [ TRUSTED ] }\\n", subject)\n\t}\n\treturn b.String()\n}\n\nfunc triageWatchersTrustedImportLines(',
+         'fmt.Fprintf(&b, "      { service: %q, accounts: [ TRUSTED ] }\\n", subject)\n\t}\n\treturn b.String()\n}\n\nfunc triageWatchersTrustedImportLines('),
+        "test_A3_app_exports_one_service_the_project_query",
+        "export the watchers' submit subjects from APP as services, from a helper "
+        "that takes the agent -- the row must read those helpers too",
     ),
     Mutation(
         "A3-curator-publishes-a-chat-subject",
@@ -3030,13 +3393,74 @@ MUTATIONS: list[Mutation] = [
         "let any profile task read the store, since reads change nothing -- every "
         "profile's model output then reads the fleet's audit findings",
     ),
+    # A stream's seed once one of its scheduled runs completed (#10820).
+    Mutation(
+        "A3-seed-read-served-after-a-completed-run",
+        "agents/platform/scripts/audit_report_store.py",
+        ("        if run_id in kind.kept_runs and _stream_had_builtin_run(root, audit_id, store):\n"
+         "            raise Refused(409, SEED_SUPERSEDED)\n", ""),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "drop the seed refusal, since the seed is written once anyway -- a "
+        "rewrite of the ring then sends a stream with runs behind it back to "
+        "its seed",
+    ),
+    Mutation(
+        "A3-mark-on-a-ring-entry-alone",
+        "agents/platform/scripts/audit_report_store.py",
+        ("                if task is not None and _saved_record(root, store, task):\n",
+         "                if task is not None:\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "mark the stream on its first scheduled ring entry, the simpler test -- "
+        "a run that published and failed its save then leaves the next run no "
+        "seed and no record",
+    ),
+    Mutation(
+        "A3-mark-on-a-record-alone",
+        "agents/platform/scripts/audit_report_store.py",
+        ("        if not _has_builtin_run_mark(chain.fd) and run_id in _builtin_tasks(chain.fd, audit_id):\n",
+         "        if not _has_builtin_run_mark(chain.fd):\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "mark the stream when a run saves its record, since only the stream's "
+        "task can -- a run that saved and died before publishing then leaves "
+        "every later run stopped",
+    ),
+    Mutation(
+        "A3-first-read-marks-from-any-entry",
+        "agents/platform/scripts/audit_report_store.py",
+        ("        for task in _builtin_tasks(chain.fd, audit_id):\n            if _saved_record(root, store, task):\n",
+         "        for task in _builtin_tasks(chain.fd, audit_id):\n            if True:\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "let the first seed read mark a stream with any scheduled entry, to "
+        "cover old history quickly -- a run that published and saved nothing "
+        "then retires the seed",
+    ),
+    Mutation(
+        "A3-reader-reads-a-refused-seed-as-a-first-run",
+        "agents/platform/skills/fleet-audit/scripts/report_status.py",
+        ("    except SeedSuperseded:\n        raise SeedSuperseded(\n",
+         "    except SeedSuperseded:\n        return None\n        raise SeedSuperseded(\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "read a refused seed as no seed, as a 404 reads -- a rewritten ring "
+        "then starts the stream from an empty state, every held finding "
+        "resolved",
+    ),
+    Mutation(
+        "A3-reader-misses-the-listeners-refusal",
+        "agents/platform/skills/fleet-audit/scripts/report_status.py",
+        ("        if status == 409 and answer == LISTENER_SEED_SUPERSEDED:\n",
+         "        if False:\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "leave the refusal to the generic store error, which fails the read "
+        "too -- the carry then reads it as no carry and writes over the one "
+        "it can't reach",
+    ),
     # The findings read (docs/designs/platform-as-profile-state-homes.md, "How
     # the broker holds a read").
     Mutation(
         "A3-findings-full-read-stopped-at-the-gate",
         "agents/platform/scripts/credential_proxy.py",
-        (" and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
-         " and not report_upgrade_readiness_watch_permits(task, self.command, self.path):\n"),
+        (" and not report_listing_none_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+         " and not report_listing_none_watch_permits(task, self.command, self.path):\n"),
         "test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue",
         "hold a report credential to the audit-report routes and the listed "
         "version-control reads again -- a built-in scheduled run of a listed "
@@ -5985,6 +6409,19 @@ Mutation(
         "agent-api-auth's own bus principal",
     ),
     Mutation(
+        "C1-agent-api-auth-bus-token-mounted-in-platform-agent",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-triage-watchers.yaml",
+        ('              name: agent-credential-proxy-token\n              readOnly: true\n',
+         '              name: agent-credential-proxy-token\n              readOnly: true\n'
+         '            - mountPath: /var/run/secrets/a2a-bus-agent-api-auth\n'
+         '              name: a2a-bus-agent-api-auth-token\n'
+         '              readOnly: true\n'),
+        "test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container",
+        "mount the watchers' bus token beside the chat token in platform-agent so "
+        "a skill can submit a triage run itself -- the model's container then "
+        "authenticates as triage-watchers",
+    ),
+    Mutation(
         "C1-rendered-role-grants-token-create",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
@@ -6552,6 +6989,15 @@ Mutation(
          'return ("gcloud", "kubectl", "git", "sh", *providers.Registry().executables)'),
         "test_C1_the_executor_refuses_an_executable_it_does_not_ship",
         "add sh to the allowlist, giving a compound command somewhere to land",
+    ),
+    Mutation(
+        "C1-executor-fixture-leaks-its-directory",
+        "tests/conformance/test_C_enforcement.py",
+        ("    test.addCleanup(shutil.rmtree, directory, ignore_errors=True)\n", ""),
+        "test_C1_the_executor_state_directory_is_removed_by_the_test_cleanup",
+        "drop the fixture's cleanup, since a temp directory is harmless -- every "
+        "run then leaves the broker's state tree behind and a shared host's "
+        "temp directory fills (#10961)",
     ),
     # C1-share-process-namespace and C1-uid-collapse are retired WITH their
     # tests, not orphaned. Both attacked same-Pod mitigations the split-broker
@@ -9103,6 +9549,71 @@ Mutation(
         "-- it then reads any stream, KV_session-state included, past the tier",
     ),
     Mutation(
+        "A3-mint-project-target-any-trigger",
+        "a2a/taskcred/taskcred.go",
+        ('\t\tif c.Trigger == nil || c.Trigger.Origin != TriggerOriginBuiltin || !strings.HasPrefix(c.Trigger.Name, lib.TriggerSourceSchedule+"/") {\n',
+         '\t\tif false {\n'),
+        "test_A3_a_project_target_is_minted_only_for_a_builtin_schedule_run",
+        "mint a project target under any trigger, since the gateway already "
+        "resolved it -- a caller that skips the gateway then mints a project "
+        "credential for a person's turn or a child",
+    ),
+    Mutation(
+        "A3-dispatch-project-target-any-source",
+        "a2a/dispatch/admission.go",
+        ("\tif cluster != nil && cluster.IsProject() && (hk.kind != lib.SubmitKindTop || trigger == nil ||\n",
+         "\tif false && (hk.kind != lib.SubmitKindTop || trigger == nil ||\n"),
+        "test_A3_the_dispatcher_admits_a_project_target_for_a_builtin_schedule_run_alone",
+        "admit a project target from any source, since Mint refuses the wrong "
+        "ones -- the task then fails at the mint instead of being refused, and "
+        "the dispatcher's own rule is gone",
+    ),
+    Mutation(
+        "A3-gateway-project-task-delegates",
+        "a2a/gateway/delegation_chain.go",
+        ("\tif capability.Scope(parent.Scope).IsProject() {\n", "\tif false {\n"),
+        "test_A3_the_gateway_refuses_every_child_of_a_project_task",
+        "let a project task delegate at the gateway, since the dispatcher refuses "
+        "the child -- its delegate list and cluster page then offer its "
+        "project's clusters",
+    ),
+    Mutation(
+        "A3-delegation-assigns-builtin-schedule-run",
+        "a2a/gateway/delegation.go",
+        ("\t\tvar routed routeAuthors\n",
+         "\t\tvar routed routeAuthors\n\t\trouted.BuiltinScheduleRun = true\n"),
+        "test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run",
+        "set the flag by assignment on a delegation's route -- a keyed-literal "
+        "search misses it, and the child resolves a project target",
+    ),
+    Mutation(
+        "A3-gateway-turn-unkeyed-route-authors",
+        "a2a/gateway/gateway.go",
+        ("\t\t\t\t\trouteAuthors{Authors: authors, Unknown: unknown, Approximate: approximate})\n",
+         "\t\t\t\t\trouteAuthors{authors, unknown, approximate, true})\n"),
+        "test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run",
+        "write the turn's route as an unkeyed literal -- the flag is set by "
+        "position without being named",
+    ),
+    Mutation(
+        "A3-gateway-turn-marked-builtin-schedule-run",
+        "a2a/gateway/gateway.go",
+        ("\t\t\t\t\trouteAuthors{Authors: authors, Unknown: unknown, Approximate: approximate})\n",
+         "\t\t\t\t\trouteAuthors{Authors: authors, Unknown: unknown, Approximate: approximate, BuiltinScheduleRun: true})\n"),
+        "test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run",
+        "mark a person's turn as a built-in schedule's run, since the turn is "
+        "the install's own -- the turn then resolves a project target",
+    ),
+    Mutation(
+        "A3-gateway-project-target-any-source",
+        "a2a/gateway/profiles.go",
+        ("\t\tif !authors.BuiltinScheduleRun {\n\t\t\treturn \"\", nil, refused(noticeProjectTargetSource, addressee)\n\t\t}\n", ""),
+        "test_A3_the_gateway_resolves_a_project_target_for_a_builtin_schedule_run_alone",
+        "resolve a project target for any route, since the dispatcher and Mint "
+        "refuse the wrong ones -- a person's turn or a child is then granted a "
+        "project scope",
+    ),
+    Mutation(
         "A3-console-read-route-visible-to-a2a-readers",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ('a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', 'a2aDispatchStopPrefix + ">"}'),
@@ -9146,6 +9657,31 @@ Mutation(
         "post the refusal and let the turn carry on, since the person was told "
         "-- the non-owner's text then reaches the agent and the owner's "
         "transcript",
+    ),
+    Mutation(
+        "A3-console-person-before-the-check",
+        "a2a/gateway/console.go",
+        ("\t\tsubject, err := a.identity.Verify(ctx, f.Token)\n",
+         "\t\tsubject, err := a.identity.Verify(ctx, f.Token)\n\t\tmsg.ConsolePerson = consolePersonID(a.identity.Issuer(), subject)\n"),
+        "test_A3_a_console_person_is_named_only_after_the_gateway_verifies_the_token",
+        "name the person as soon as the token is read, since a refused one returns "
+        "anyway -- until a code path between the two uses the unverified subject",
+    ),
+    Mutation(
+        "A3-console-member-keyed-without-a-check",
+        "a2a/gateway/tier_membership.go",
+        ("\t\t\tif consoleIssuer == \"\" {\n\t\t\t\tcontinue\n\t\t\t}\n", ""),
+        "test_A3_a_console_member_is_keyed_under_the_login_checks_issuer_or_not_at_all",
+        "key console members with no login check, since no turn verifies anyway "
+        "-- the key then names an issuer-less person a later check could match",
+    ),
+    Mutation(
+        "A3-console-member-keyed-on-sub-alone",
+        "a2a/gateway/tier_membership.go",
+        ("id = consolePersonPrefix + consolePersonID(consoleIssuer, strings.TrimSpace(id))", "id = consolePersonPrefix + strings.TrimSpace(id)"),
+        "test_A3_a_console_member_is_keyed_under_the_login_checks_issuer_or_not_at_all",
+        "key a console member by subject alone, since one issuer is configured "
+        "-- the same subject from another issuer is then the same person",
     ),
     Mutation(
         "A3-web-console-bus-peer-always",
@@ -9208,10 +9744,20 @@ Mutation(
         "A3-console-alerts-before-the-token-check",
         "a2a/gateway/console_read.go",
         ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",
-         "\tif op == lib.ConsoleReadAlerts {\n\t\treturn consoleReports(ctx, r, TaskRequester{}, op, ask.Limit)\n\t}\n\tsubject, err := identity.Verify(ctx, ask.Token)\n"),
+         "\tif op == lib.ConsoleReadAlerts {\n\t\treturn consoleReports(ctx, r, TaskRequester{}, op, ask.Limit, 0)\n\t}\n\tsubject, err := identity.Verify(ctx, ask.Token)\n"),
         "test_A3_the_report_reads_take_the_routes_token_check",
         "answer #alerts before checking the login, since every admitted person "
         "reads it anyway -- anyone on the bus then reads every event run's report",
+    ),
+    Mutation(
+        "A3-console-bad-cursor-is-the-first-page",
+        "a2a/gateway/console_read.go",
+        ("\t\tif before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {\n\t\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: err.Error()}\n\t\t}\n",
+         "\t\tbefore, _ = lib.ParseConsoleReportCursor(ask.Before)\n"),
+        "test_A3_the_report_reads_take_the_routes_token_check",
+        "read a cursor that doesn't parse as the first page, since the console "
+        "can always ask again -- a broken or tampered cursor then reads as fresh "
+        "data and hides that paging failed",
     ),
     Mutation(
         "A3-console-reports-any-user-schedule",
@@ -10567,6 +11113,44 @@ Mutation(
         "names the cluster, and the rule is about the namespace. The Go tests "
         "beside the gate go red on this edit too; this suite runs no Go, so "
         "the row is what holds the call here",
+    ),
+    Mutation(
+        "A3-kube-proxy-tier-permission-rule-unwired",
+        "kube-proxy/taskgate/taskgate.go",
+        ("\tif err := checkTierPermissions(attrs, g.cfg.TierPermissions, identity.Tier); err != nil {\n\t\treturn err\n\t}\n",
+         ""),
+        "test_A3_kube_proxy_holds_a_profile_workers_requests_to_its_tiers_permissions",
+        "drop the gate's call to the tier permission rule, since the proxy's "
+        "read-only policy already holds every worker to reads -- a tier's "
+        "rules only narrow that, so nothing a worker reads is wider without "
+        "them. The narrowing is what the tier asked for, and the broker's "
+        "refusal assumes kube-proxy applies it",
+    ),
+    Mutation(
+        "A3-kube-proxy-tier-permission-reason-renamed",
+        "kube-proxy/taskgate/tierrule.go",
+        ('ReasonTierPermissions k8sapiproxy.RejectionReason = "caller.tier-permissions"',
+         'ReasonTierPermissions k8sapiproxy.RejectionReason = "caller.tier-rules"'),
+        "test_A3_kube_proxy_holds_a_profile_workers_requests_to_its_tiers_permissions",
+        "give the gate's tier refusal a reason of its own, since the gate's "
+        "reasons are its own audit vocabulary -- the broker refuses the same "
+        "tier's kubectl under caller.tier-permissions, and a log search for "
+        "one would miss the other",
+    ),
+    Mutation(
+        # The exec tier's copy of the variable is the only one followed by
+        # the reports callers; the main broker's is followed by the audience.
+        "A3-broker-exec-tier-drops-the-tier-permissions-file",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-external-mcp.yaml",
+        ("            - name: CREDENTIAL_PROXY_TIER_PERMISSIONS_FILE\n"
+         "              value: /etc/a2a-tier-permissions/tier-permissions.json\n"
+         "            - name: CREDENTIAL_PROXY_A2A_REPORTS_CALLERS\n",
+         "            - name: CREDENTIAL_PROXY_A2A_REPORTS_CALLERS\n"),
+        "test_A3_kube_proxy_holds_a_profile_workers_requests_to_its_tiers_permissions",
+        "drop the tier permissions file from the broker's exec tier, as one "
+        "more broker variable the exec tier has no use for -- its copies of "
+        "the broker would then run a narrowed tier's kubectl the main broker "
+        "refuses",
     ),
     Mutation(
         "A3-profile-kubectl-rule-on-the-broker-alone",
