@@ -128,7 +128,7 @@ The receiver runs as one replica, and a restart empties the state. The cost has 
 
 ## 6. The door
 
-This section describes the receiver, which is step 4 and step 5 of [§8](#8-order-of-the-work). In steps 1 to 3 the Pub/Sub platform plugin is the door: its adapter pulls, and a route of the plugin is one sender. A decision of 2026-12-16 puts the rules of the door of steps 1 to 3 into the `agent-api-auth` sidecar, and a decision of 2026-12-22 puts the pull there too ([§7](#how-the-adapter-reaches-the-trigger-ingress-in-steps-1-to-3)).
+This section describes the receiver, which is step 4 and step 5 of [§8](#8-order-of-the-work). In steps 1 to 3 a route of the Pub/Sub platform plugin is one sender. A decision of 2026-12-16 puts the rules of the door of steps 1 to 3 into the `agent-api-auth` sidecar, and a decision of 2026-12-22 puts the pull there too ([§7](#how-the-adapter-reaches-the-trigger-ingress-in-steps-1-to-3)).
 
 ### Where the receiver runs
 
