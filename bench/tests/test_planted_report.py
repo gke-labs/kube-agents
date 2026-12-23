@@ -166,6 +166,55 @@ def test_the_inject_plant_posts_the_report_and_returns_the_root(monkeypatch):
     assert payload == {"text": "the report"}
 
 
+def test_a_durable_plant_asks_the_door_to_store_it_with_its_source(monkeypatch):
+    sent: list[dict] = []
+    conversation = inject.INJECT_THREAD_KEY_PREFIX + "c"
+
+    def _request(url, timeout, token, payload=None):
+        sent.append(payload)
+        return {"conversation": conversation, "root": "planted-9", "durable": True, "source": "kanban-triage"}
+
+    monkeypatch.setattr(inject, "_request", _request)
+    root = harness._plant_on_inject_door(
+        "http://door", "tok", conversation, "the report", durable=True, source="kanban-triage"
+    )
+    assert root == "planted-9"
+    assert sent == [
+        {"text": "the report", inject.PLANT_DURABLE_FIELD: True, inject.PLANT_SOURCE_FIELD: "kanban-triage"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"root": "planted-9"},
+        {"root": "planted-9", "durable": False, "source": "kanban-triage"},
+        {"root": "planted-9", "durable": True},
+        {"root": "planted-9", "durable": True, "source": "other"},
+    ],
+)
+def test_a_durable_plant_the_door_did_not_store_with_its_source_is_unavailable(monkeypatch, answer):
+    """A door from before the option plants the report in memory alone and
+    answers without the field: a run on it would grade a thread with no stored
+    report, so the plant is unavailable."""
+    monkeypatch.setattr(inject, "_request", lambda *a, **k: dict(answer))
+    with pytest.raises(planted_report.PlantUnavailable):
+        harness._plant_on_inject_door(
+            "http://door", "tok", inject.INJECT_THREAD_KEY_PREFIX + "c", "r", durable=True, source="kanban-triage"
+        )
+
+
+def test_a_durable_plant_with_no_source_needs_only_the_durable_answer(monkeypatch):
+    monkeypatch.setattr(inject, "_request", lambda *a, **k: {"root": "planted-9", "durable": True})
+    assert harness._plant_on_inject_door("http://door", "tok", "inject:thread/c", "r", durable=True) == "planted-9"
+
+
+def test_a_source_without_a_durable_plant_is_refused_before_any_request(monkeypatch):
+    monkeypatch.setattr(inject, "_request", lambda *a, **k: pytest.fail("the plant was sent"))
+    with pytest.raises(ValueError):
+        harness._plant_on_inject_door("http://door", "tok", "inject:c", "r", source="kanban-triage")
+
+
 @pytest.mark.parametrize("code", [400, 404, 405])
 def test_a_door_that_refuses_the_plant_shape_is_unavailable(monkeypatch, code):
     """An older door, or an install without the eval route, answers the shape
