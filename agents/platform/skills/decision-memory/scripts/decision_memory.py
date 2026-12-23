@@ -137,6 +137,31 @@ _HINDSIGHT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DEFAULT_PAGE_SIZE = 100
 DEFAULT_RECALL_MAX_TOKENS = 2048
 DEFAULT_RUNBOOK_LIMIT = 3
+DEFAULT_WHY_HISTORY_LIMIT = 10
+WHY_NO_MATCH_HISTORY_CAP = 3
+WHY_NO_MATCH_SUBJECT_MAX_CHARS = 120
+WHY_TRUNCATION_SUFFIX = "..."
+WHY_INCLUDE_HISTORY_FLAG = "--include-history"
+WHY_STATUS_FOUND = "found"
+WHY_STATUS_NO_MATCH = "no_match"
+WHY_FOUND_NOTE = (
+    "Recorded rationale exists; you MUST cite the record IDs (e.g. LES-..., DEC-...) "
+    "and their PR / rejected_proposals links in your answer and kanban_complete result."
+)
+WHY_NO_MATCH_NOTE = (
+    "No recorded decision governs this path. The history is evidence of what changed, "
+    "not of why — say so, and offer to draft a decision record from it."
+)
+WHY_NO_MATCH_COMPACT_NOTE = (
+    "No recorded decision governs this path. History is summarized (evidence of what changed, "
+    "not of why — say so, and offer to draft a decision record from it); "
+    "pass " + WHY_INCLUDE_HISTORY_FLAG + " for full history."
+)
+WHY_MULTI_NO_MATCH_NOTE = "No recorded decision governs these paths."
+WHY_MULTI_NO_MATCH_COMPACT_NOTE = (
+    "No recorded decision governs these paths. History is summarized; "
+    "pass " + WHY_INCLUDE_HISTORY_FLAG + " for full history."
+)
 MAX_CONTEXT_LENGTH = 200
 MAX_SEMANTIC_TEXT_SNIPPET = 160
 MAX_COMMIT_BODY_SNIPPET = 600
@@ -2113,7 +2138,7 @@ def _match_pr_num(text: str) -> Optional[str]:
     return next((g for g in m.groups() if g), None)
 
 
-def history(repo: Path, path: str, limit: int = 10) -> List[Dict[str, Any]]:
+def history(repo: Path, path: str, limit: int = DEFAULT_WHY_HISTORY_LIMIT) -> List[Dict[str, Any]]:
     if not (repo / ".git").exists():
         return []
     fmt = "%H%x1f%an%x1f%aI%x1f%s%x1f%b%x1e"
@@ -2689,7 +2714,29 @@ def _format_citation(rec_summary: Dict[str, Any]) -> str:
     return " — ".join(parts)
 
 
-def _why_single_path(repo: Path, target: str, records: List[Record], limit: int) -> Dict[str, Any]:
+def _compact_history_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a concise history summary entry without commit body text."""
+    subject = str(entry.get("subject") or "").strip()
+    if len(subject) > WHY_NO_MATCH_SUBJECT_MAX_CHARS:
+        cutoff = WHY_NO_MATCH_SUBJECT_MAX_CHARS - len(WHY_TRUNCATION_SUFFIX)
+        subject = subject[:cutoff] + WHY_TRUNCATION_SUFFIX
+    compact: Dict[str, Any] = {
+        "commit": str(entry.get("commit") or ""),
+        "date": str(entry.get("date") or "")[:ISO_DATE_LENGTH],
+        "subject": subject,
+    }
+    if entry.get("pull_request"):
+        compact["pull_request"] = entry["pull_request"]
+    return compact
+
+
+def _why_single_path(
+    repo: Path,
+    target: str,
+    records: List[Record],
+    limit: int,
+    include_history: bool = False,
+) -> Dict[str, Any]:
     content = (repo / target).read_text(encoding="utf-8", errors="replace") if (repo / target).is_file() else None
     resources = _resources_in(content) if content else []
     governing = []
@@ -2698,19 +2745,35 @@ def _why_single_path(repo: Path, target: str, records: List[Record], limit: int)
         if any(_match_glob(g, target) for g in s["paths"]) or \
                 any(_match_glob(g, r) for r in resources for g in s["resources"]):
             governing.append(rec.summary() | {"date": str(rec.meta.get("date", ""))})
-    governing.sort(key=lambda r: (r["status"] != "active", r["date"]), reverse=False)
+    governing.sort(key=lambda r: (r["status"] != STATUS_ACTIVE, r["date"]), reverse=False)
     hist = history(repo, target, limit)
     uncovered = [h for h in hist if h["pull_request"] and not any(
         bool(re.search(rf"(?:[#!/]|^){re.escape(h['pull_request'])}(?:\b|\)|$)", str(g.get("pull_request") or "")))
         for g in governing)]
-    return {"status": "found" if governing else "no_match",
-            "path": target, "resources": resources,
+    if governing or include_history:
+        return {
+            "status": WHY_STATUS_FOUND if governing else WHY_STATUS_NO_MATCH,
+            "path": target,
+            "resources": resources,
             "citations": [_format_citation(g) for g in governing],
-            "records": governing, "history": hist,
+            "records": governing,
+            "history": hist,
             "history_without_record": uncovered,
-            "note": ("Recorded rationale exists; you MUST cite the record IDs (e.g. LES-..., DEC-...) and their PR / rejected_proposals links in your answer and kanban_complete result." if governing else
-                     "No recorded decision governs this path. The history is evidence of what changed, "
-                     "not of why — say so, and offer to draft a decision record from it.")}
+            "note": WHY_FOUND_NOTE if governing else WHY_NO_MATCH_NOTE,
+        }
+    compact_hist = [_compact_history_entry(h) for h in hist[:WHY_NO_MATCH_HISTORY_CAP]]
+    return {
+        "status": WHY_STATUS_NO_MATCH,
+        "path": target,
+        "resources": resources,
+        "citations": [],
+        "records": [],
+        "history": compact_hist,
+        "history_count": len(hist),
+        "history_omitted": len(hist) - len(compact_hist),
+        "history_without_record_count": len(uncovered),
+        "note": WHY_NO_MATCH_COMPACT_NOTE,
+    }
 
 
 def cmd_why(a) -> Dict[str, Any]:
@@ -2722,10 +2785,11 @@ def cmd_why(a) -> Dict[str, Any]:
     if not targets:
         raise ValueError("why requires at least one path")
     records = [r for r in load_records(repo) if not validate_record(r)]
-    limit = getattr(a, "limit", 10)
+    limit = getattr(a, "limit", DEFAULT_WHY_HISTORY_LIMIT)
+    include_history = bool(getattr(a, "include_history", False))
     if len(targets) == 1:
-        return _why_single_path(repo, targets[0], records, limit)
-    per_path = [_why_single_path(repo, t, records, limit) for t in targets]
+        return _why_single_path(repo, targets[0], records, limit, include_history=include_history)
+    per_path = [_why_single_path(repo, t, records, limit, include_history=include_history) for t in targets]
     combined_records = []
     seen_ids = set()
     for item in per_path:
@@ -2733,17 +2797,17 @@ def cmd_why(a) -> Dict[str, Any]:
             if rec["id"] not in seen_ids:
                 seen_ids.add(rec["id"])
                 combined_records.append(rec)
-    any_found = any(item["status"] == "found" for item in per_path)
+    any_found = any(item["status"] == WHY_STATUS_FOUND for item in per_path)
     return {
-        "status": "found" if any_found else "no_match",
+        "status": WHY_STATUS_FOUND if any_found else WHY_STATUS_NO_MATCH,
         "paths": targets,
         "citations": [_format_citation(g) for g in combined_records],
         "records": combined_records,
         "results": per_path,
         "note": (
-            "Recorded rationale exists; you MUST cite the record IDs (e.g. LES-..., DEC-...) and their PR / rejected_proposals links in your answer and kanban_complete result."
+            WHY_FOUND_NOTE
             if any_found
-            else "No recorded decision governs these paths."
+            else (WHY_MULTI_NO_MATCH_NOTE if include_history else WHY_MULTI_NO_MATCH_COMPACT_NOTE)
         ),
     }
 
@@ -4213,7 +4277,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("path", nargs="*", help="One or more repository-relative file paths")
     p.add_argument("--path", "--file", dest="flag_paths", action="append", default=[],
                    help="Repository-relative file path (may be repeated)")
-    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--limit", type=int, default=DEFAULT_WHY_HISTORY_LIMIT)
+    p.add_argument(
+        WHY_INCLUDE_HISTORY_FLAG,
+        action="store_true",
+        help="Include full commit history and history_without_record on no_match results",
+    )
     p = sub.add_parser("runbook")
     p.add_argument("query_terms", nargs="*", help="Optional query terms")
     p.add_argument("--query", default="", help="Request, symptom, or action description")
