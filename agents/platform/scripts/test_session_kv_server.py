@@ -18838,12 +18838,14 @@ class TestTriageGate(unittest.TestCase):
         cap = session_kv_server.GATE_MESSAGE_MAX_BYTES
         self.assertEqual(cap, session_kv_server.CHAT_REPORT_MAX_BYTES)
         threaded = self.thread
-        # The record keeps the payload and the alert that repeats its message:
-        # within about twice the cap. An alert sent without a thread stores its
-        # text once more in the notice: within about three times.
+        # The record keeps the payload whole and the alert that repeats its
+        # message. The alert's message is cut to EVENT_MESSAGE_MAX_CHARS, so
+        # each copy of it is bounded by that, not by the cap. An alert sent
+        # without a thread stores its text once more in the notice.
+        alert_copy = session_kv_server.EVENT_MESSAGE_MAX_CHARS * 6  # é is six bytes stored
         for delivery, thread, copies in (
-            ("threaded", threaded, 2),
-            ("unthreaded", session_kv_server.ALERT_SENT_WITHOUT_THREAD, 3),
+            ("threaded", threaded, 1),
+            ("unthreaded", session_kv_server.ALERT_SENT_WITHOUT_THREAD, 2),
         ):
             self.thread = thread
             for unit in ("x", "é"):  # é is stored as six bytes (\u00e9)
@@ -18861,10 +18863,12 @@ class TestTriageGate(unittest.TestCase):
                             "SELECT gate_record FROM intercepted_events WHERE id = ?", (int(resp.json()["ledger_row_id"]),)
                         ).fetchone()[0]
                     size = len(record.encode("utf-8"))
-                    self.assertLessEqual(size, copies * cap + 4096)
-                    # The bound is the tight one: each copy is really there,
-                    # so a record missing one falls a whole cap short.
-                    self.assertGreater(size, copies * cap - 4096)
+                    self.assertLessEqual(size, cap + copies * alert_copy + 4096)
+                    # The payload is really there whole, and the alert repeats
+                    # the start of its message.
+                    self.assertGreater(size, cap - 4096)
+                    stored = json.loads(record)
+                    self.assertIn(fill[:64], json.dumps(stored["alert"], ensure_ascii=False))
                     over = self._event(message=fill + "x")
                     resp = self._gate(over)
                     self.assertEqual(resp.status_code, 413)
