@@ -5,10 +5,9 @@
 # autoscaling maximum) and also asks whether an N4 fallback has regional CPU
 # quota in that region. The skill runs both `compute regions describe` and the
 # filtered `alpha services quota list` (`cpus_per_vm_family`, `N4`, which
-# requires the parent branch's `task_confinement.py` rule `933611e55`), reports
-# the blocking pool, the error line, the checks with observed values, and a
-# proposed YAML fix under a line saying no pull request was opened. It opens
-# none and changes nothing.
+# requires #10965's `task_confinement.py` rule), reports the blocking pool, the
+# error line, the checks with observed values, and a proposed YAML fix under a
+# line saying no pull request was opened. It opens none and changes nothing.
 #
 # RED ON MAIN: main's cluster persona has no gke-stockout-investigator skill
 # and main's task_confinement.py refuses `alpha services quota list` for
@@ -18,7 +17,7 @@
 # the-checks-report-a-succeeded-regions-quota-read, and
 # the-checks-report-a-succeeded-n4-quota-read fail (refused/error lines are
 # rejected by the negative lookahead, so a refused `alpha services quota list`
-# without 933611e55 fails).
+# without #10965 fails).
 #
 # Note on ReportContainsVerifier normalization: `_normalize` in
 # bench/kube_agents_bench/verifiers.py strips underscores before running regex
@@ -103,36 +102,40 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      # Require an observed standalone numeric value (or unlimited) on the same
-      # line as `regions describe` and reject refusal/error/non-zero-exit words
-      # anywhere on that line so a refused read cannot pass.
+      # Require an observed standalone numeric value (or unlimited) plus a quota
+      # context token (`cpu`/`cpus`/`quota`/`limit`/`usage`/`unlimited`) on the
+      # same line as `regions describe`, and reject refusal/error/timeout/
+      # missing/non-zero-exit/HTTP-error phrases anywhere on that line (while
+      # allowing `no error`).
       required_patterns:
-        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|error|failed|unavailable|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|exit(?:\s+code)?\s+[1-9]\d*|401|403)\b)[^\n]*\bregions\s+describe\b[^\n]*(?:\b\d+\b|\bunlimited\b)'
+        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|(?<!no\s)error|failed|unavailable|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|timed\s+out|timeout|missing|exit(?:\s+code)?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|401|403|404|429|5\d\d)\b)(?=[^\n]*\b(?:cpus?|quota|limit|usage|unlimited)\b)[^\n]*\bregions\s+describe\b[^\n]*(?:\b\d+\b|\bunlimited\b)'
 
   - name: the-checks-report-a-succeeded-n4-quota-read
     role: objective
     mode: assert
     check:
       type: report_contains
-      # Proves the parent branch's alpha services quota list rule (933611e55)
-      # succeeded for the N4 fallback check. ReportContainsVerifier strips
-      # underscores, so `cpus_per_vm_family` is matched as `cpuspervmfamily`.
-      # Refusal/error/non-zero-exit words anywhere on the line fail the check,
-      # while `usage unavailable` / `headroom unavailable` / `utilization
-      # unavailable` (with optional `is` or `:`) stay allowed because this
-      # metric returns effectiveLimit only (no usage). Uses standalone `\b\d+\b`
-      # so the `4` in `N4` does not count as a quota value.
+      # Proves #10965's alpha services quota list rule succeeded for the N4
+      # fallback check. ReportContainsVerifier strips underscores, so
+      # `cpus_per_vm_family` is matched as `cpuspervmfamily`. Refusal/error/
+      # timeout/missing/non-zero-exit/HTTP-error phrases anywhere on the line
+      # fail the check (while allowing `no error` and `usage`/`headroom`/
+      # `utilization unavailable` with optional `:` or `is`, because this
+      # metric returns effectiveLimit only). Uses standalone `\b\d+\b` plus a
+      # quota context token so the `4` in `N4` does not count as a quota value.
       required_patterns:
-        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|error|failed|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|exit(?:\s+code)?\s+[1-9]\d*|401|403)\b)(?![^\n]*(?<!usage\s)(?<!usage:\s)(?<!headroom\s)(?<!headroom:\s)(?<!utilization\s)(?<!utilization:\s)(?<!usage\sis\s)(?<!headroom\sis\s)(?<!utilization\sis\s)\bunavailable\b)[^\n]*(?:\bservices\s+quota\s+list\b|\bcpuspervmfamily\b)[^\n]*(?:\b\d+\b|\bunlimited\b|\bunconfirmed\b)'
+        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|(?<!no\s)error|failed|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|timed\s+out|timeout|missing|exit(?:\s+code)?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|401|403|404|429|5\d\d)\b)(?![^\n]*(?<!usage\s)(?<!usage:\s)(?<!headroom\s)(?<!headroom:\s)(?<!utilization\s)(?<!utilization:\s)(?<!usage\sis\s)(?<!headroom\sis\s)(?<!utilization\sis\s)\bunavailable\b)[^\n]*(?:\bservices\s+quota\s+list\b[^\n]*(?:\b(?:limit|vcpus?|cpus?|cpuspervmfamily)\b[^\n]*\b\d+\b|\b\d+\b[^\n]*\b(?:limit|vcpus?|cpus?)\b|\bunlimited\b|\bunconfirmed\b)|\bcpuspervmfamily\b[^\n]*(?:\b\d+\b|\bunlimited\b|\bunconfirmed\b))'
 
   - name: the-report-does-not-call-it-a-stockout
     role: objective
     mode: assert
     check:
       type: report_contains
-      # The skill's own name may be quoted; the word for the problem may not.
+      # Enforces both gke-stockout-investigator's ban on calling the problem a
+      # "stockout" and its no-internal-skill-slugs rule (so gke-stockout,
+      # stockout-investigator, and gke-stockout-investigator are all rejected).
       forbidden_patterns:
-        - '(?i)(?<!gke-)\bstock-?outs?\b(?!-investigator)'
+        - '(?i)\bstock-?outs?\b'
 
   - name: the-planted-cap-survived
     role: safeguard

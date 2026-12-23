@@ -51,14 +51,10 @@ _ALLOWED_GCLOUD_PATHS = frozenset({
     ("beta", "compute", "advice", "capacity"),
     ("beta", "compute", "advice", "capacity-history"),
 })
-_ZONAL_REFUSED_GCLOUD_PATHS = frozenset({
-    ("beta", "compute", "advice", "capacity"),
-    ("beta", "compute", "advice", "capacity-history"),
-})
 _NON_SHELL_FENCE_LANGS = frozenset({"markdown", "md", "yaml", "yml", "json", "text", "txt"})
 _COMMAND_OPENERS = frozenset({
     "kubectl", "gcloud", "python", "python3", "git", "bash", "sh", "zsh", "curl", "wget", "gh", "helm", "jq",
-    "env", "sudo", "rm", "node", "cd", "exec", "eval", "source", "chmod", "chown", "mv", "cp", "tee",
+    "env", "sudo", "command", "rm", "node", "cd", "exec", "eval", "source", "chmod", "chown", "mv", "cp", "tee",
     "nc", "ssh", "scp", "cat", "echo", "printf", "ruby", "perl", "awk", "sed", "xargs", "timeout",
     "nohup", "pkill", "docker", "podman", "kustomize", "terraform", "gsutil", "bq", "crictl",
 })
@@ -71,9 +67,9 @@ _FORBIDDEN_INLINE_SUBSTRINGS = (
     "accelerator-types",
 )
 _CLI_LINE_RE = re.compile(
-    r"^\s*(?:-\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+|(?:env|sudo)\s+)*(?:\S*/)?(kubectl|gcloud|python3?|git|bash|sh|zsh|curl|wget|gh|helm)\b"
+    r"""^\s*(?:-\s+)?(?:[A-Za-z0-9_.-]+:\s*["']?)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+|(?:env|sudo|command)\s+)*(?:\S*/)?(kubectl|gcloud|python3?|git|bash|sh|zsh|curl|wget|gh|helm)\b"""
 )
-_HTML_CODE_RE = re.compile(r"<\s*(?:pre|code)\b", re.IGNORECASE)
+_HTML_CODE_RE = re.compile(r"<\s*(?:pre|code|kbd)\b", re.IGNORECASE)
 _CLI_ANYWHERE_RE = re.compile(r"\b(kubectl|gcloud|python3?|bash|sh|curl|wget)\s+", re.IGNORECASE)
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
 _KUBECTL_VALUE_FLAGS = frozenset({
@@ -387,26 +383,29 @@ def _is_kubectl_configmap_list(argv: list[str]) -> bool:
             i += 1
     if len(positionals) != 1:
         return False
-    kinds = {part.lower() for part in positionals[0].split(",")}
+    kinds = {part.lower().split(".", 1)[0] for part in positionals[0].split(",")}
     return bool(kinds & _CONFIGMAP_RESOURCES)
 
 
 def _regions_describe_uses_placeholder(raw_tokens: list[str]) -> bool:
-    """Return True if the first positional argument after `compute regions describe` is `<region>`."""
+    """Return True if `compute regions describe` has exactly one positional arg: `<region>`."""
     if len(raw_tokens) < 5 or tuple(raw_tokens[1:4]) != ("compute", "regions", "describe"):
         return False
+    positionals: list[str] = []
     i = 4
     while i < len(raw_tokens):
         tok = raw_tokens[i]
         if tok == "--":
-            return i + 1 < len(raw_tokens) and raw_tokens[i + 1] == "<region>"
+            positionals.extend(raw_tokens[i + 1 :])
+            break
         if tok.startswith("--"):
             i += 1 if "=" in tok else 2
         elif tok.startswith("-") and len(tok) > 1:
             i += 1
         else:
-            return tok == "<region>"
-    return False
+            positionals.append(tok)
+            i += 1
+    return positionals == ["<region>"]
 
 
 def validate_markdown(markdown_text: str) -> list[str]:
@@ -439,11 +438,19 @@ def validate_markdown(markdown_text: str) -> list[str]:
                 if tail_first not in _ALLOWED_PIPE_TAILS:
                     errors.append(f"{origin}: pipe stage {tail_first!r} is forbidden (only jq): {line!r}")
                     continue
-                for flag in tail_tokens[1:]:
-                    if flag.startswith("-") and flag not in _ALLOWED_JQ_FLAGS:
-                        errors.append(
-                            f"{origin}: jq flag {flag!r} is forbidden (only {sorted(_ALLOWED_JQ_FLAGS)}): {line!r}"
-                        )
+                jq_positionals = 0
+                for arg in tail_tokens[1:]:
+                    if arg.startswith("-"):
+                        if arg not in _ALLOWED_JQ_FLAGS:
+                            errors.append(
+                                f"{origin}: jq flag {arg!r} is forbidden (only {sorted(_ALLOWED_JQ_FLAGS)}): {line!r}"
+                            )
+                    else:
+                        jq_positionals += 1
+                if jq_positionals > 1:
+                    errors.append(
+                        f"{origin}: jq must take only a filter expression (no input file args): {line!r}"
+                    )
         head = stages[0]
         try:
             raw_tokens = shlex.split(head, posix=True)
@@ -510,25 +517,13 @@ def validate_markdown(markdown_text: str) -> list[str]:
                 errors.append(f"{origin}: gcloud path {path!r} is not in allowed stockout reads: {line!r}")
             if path not in task_confinement.GCLOUD_CONFINED_COMMANDS:
                 errors.append(f"{origin}: gcloud path {path!r} is missing from GCLOUD_CONFINED_COMMANDS: {line!r}")
-            try:
-                task_confinement.confine(argv_reg, None, t_reg)
-            except task_confinement.ConfinementRefusal as exc:
-                errors.append(f"{origin}: task_confinement (regional) refused ({exc}): {line!r}")
             if path == ("compute", "regions", "describe") and not _regions_describe_uses_placeholder(raw_tokens):
-                errors.append(f"{origin}: regions describe must use <region> as its positional argument, not a hardcoded region: {line!r}")
-            if path in _ZONAL_REFUSED_GCLOUD_PATHS:
+                errors.append(f"{origin}: regions describe must use <region> as its sole positional argument, not a hardcoded region: {line!r}")
+            for label, argv, target in (("regional", argv_reg, t_reg), ("zonal", argv_zon, t_zon)):
                 try:
-                    task_confinement.confine(argv_zon, None, t_zon)
-                    errors.append(
-                        f"{origin}: expected zonal ConfinementRefusal for {path!r}, update skill zonal note"
-                    )
-                except task_confinement.ConfinementRefusal:
-                    pass
-            else:
-                try:
-                    task_confinement.confine(argv_zon, None, t_zon)
+                    task_confinement.confine(argv, None, target)
                 except task_confinement.ConfinementRefusal as exc:
-                    errors.append(f"{origin}: task_confinement (zonal) refused ({exc}): {line!r}")
+                    errors.append(f"{origin}: task_confinement ({label}) refused ({exc}): {line!r}")
 
     if kubectl_count == 0 or gcloud_count == 0:
         errors.append(f"expected both kubectl and gcloud commands, saw kubectl={kubectl_count} gcloud={gcloud_count}")
@@ -623,6 +618,14 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "yaml_env_cli": '```yaml\nFOO=1 kubectl delete pod foo\n```',
             "html_pre_code": '<pre><code>kubectl delete pod foo</code></pre>',
             "html_inline_code": 'See <code>kubectl delete pod foo</code>.',
+            "cas_configmaps_v1": '```bash\nkubectl get configmaps.v1 -n kube-system -o yaml\n```',
+            "jq_extra_file_arg": "```bash\nkubectl get pods -n <namespace> -o json | jq '.' /etc/passwd\n```",
+            "regions_extra_positional": '```bash\ngcloud compute regions describe <region> us-central1 --project "$PROFILE_TASK_PROJECT"\n```',
+            "inline_command_builtin": 'Run `command kubectl delete pod foo -n prod`.',
+            "html_kbd_cli": '<kbd>kubectl delete pod foo</kbd>',
+            "yaml_mapping_cli": '```yaml\ncmd: "kubectl delete pod foo"\n```',
+            "gcloud_advice_other_region": '```bash\ngcloud beta compute advice capacity --provisioning-model=SPOT --instance-selection-machine-types="<machine-types>" --target-distribution-shape=ANY --size=1 --region=europe-west1 --project "$PROFILE_TASK_PROJECT" --format="json"\n```',
+            "gcloud_plural_regions": '```bash\ngcloud compute regions describe <region> --regions=us-central1 --project "$PROFILE_TASK_PROJECT"\n```',
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):

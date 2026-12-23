@@ -112,7 +112,7 @@ gcloud beta compute advice capacity --provisioning-model=SPOT --instance-selecti
 gcloud beta compute advice capacity-history --provisioning-model=SPOT --machine-type=<machine-type> --types=PREEMPTION,PRICE --region=<region> --project "$PROFILE_TASK_PROJECT" --format="json"
 ```
 
-On a zonal cluster the credential broker refuses a `--region` read today, because it holds profile reads to the cluster's exact location. Run the advice reads once anyway; when they are refused, write `capacity advice: refused for a zonal cluster's region` in the checks and diagnose from the other reads. Do not try another region, a zone or another spelling.
+The credential broker admits these `--region=<region>` reads for both regional and standard zonal clusters (matching the cluster's region). If either read is refused or unavailable (for example on an older broker, a non-standard zone name, or missing IAM permissions), record that in the checks and diagnose from the other reads; do not try another region, a zone, or another spelling.
 
 ## 4. Match the rules
 
