@@ -17,12 +17,12 @@ that cannot run on the pool as the hosted job writes them:
 Each of those differences is held to its exact form, so the hosted job
 dropping `sudo` or its cache fails here until the copy drops the difference.
 It also holds the triggers, so the copies stay out of the merge queue and off
-main. The helpers are `tests/test_go_tests_pool_copy.py`'s.
+main. The helpers are in `tests/_pool_copy.py`.
 """
 
 import unittest
 
-from tests import test_go_tests_pool_copy as go_copy
+from tests import _pool_copy as go_copy
 
 _HOSTED_FILE = "bus-nats-server-versions.yml"
 _COPY_FILE = "bus-nats-server-versions-pool.yml"

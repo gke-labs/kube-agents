@@ -12,8 +12,7 @@ steps of the same names. It also holds that no step of the copy can write a
 cache, since a pool job writes no cache a required check restores, and the
 triggers, so the copy stays out of the merge queue and off main. The copy is
 in no required check's workflow, so `tests/test_merge_group_triggers.py` does
-not refuse its pool label. `tests/test_go_tests_pool_copy.py` is the same
-guard for the Go jobs' copies.
+not refuse its pool label.
 """
 
 import pathlib

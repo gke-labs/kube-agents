@@ -125,7 +125,13 @@ env:
 jobs:
   test:
     name: Run Controller Tests
-    runs-on: ubuntu-latest
+    # On the self-hosted runner pool (.agents/rules/github_actions.md, "What
+    # may run on the self-hosted runner pool"). This is a required check, so
+    # a pool that is down holds every merge until the pool is back or this
+    # line names a GitHub-hosted runner again; the rule says how. A fork has
+    # no pool, so there the job runs on `ubuntu-24.04`, the release the pool's
+    # image has.
+    runs-on: ${{ github.repository == 'gke-labs/kube-agents' && 'kube-agents-ubuntu-latest' || 'ubuntu-24.04' }}
     # Twelve green runs on main on 12-05 took 16 to 23 minutes, so 25 left about
     # two minutes of headroom. On a busy runner the job hit the limit mid-suite
     # with no test failing (#6585, run 47524678835, 13:22-13:48Z). 35 gives a
