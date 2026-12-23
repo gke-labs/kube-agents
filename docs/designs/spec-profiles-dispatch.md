@@ -471,6 +471,16 @@ leave open:
   `requester`, if any, and logs a dropped `interactive` by name: a person's turn of such a profile
   gets this credential in place of a claims-only one. A task that names a cluster, carries a
   trigger or runs at another tier is minted as before, and a profile without the opt-in mints none.
+  The two verifiers and the broker read a fourth `proxyToken` with no cluster, an
+  audit-report-read credential: `audit_report_read` true at the `read` tier, no permit, trigger,
+  `interactive`, scheduled run, child script or `repo_read`; a `requester` may come with it
+  (#10882). The broker binds it as any other and then admits it to six reads of the audit-report
+  store alone (the stream list, one stream's latest run, its run index, one run, and one run's
+  state and report records), refusing it on every other route; the kube-proxy gate refuses it for
+  naming no cluster. Behind those six routes the store's reader list still decides the read: a
+  credential whose profile is not on that list reads nothing. Nothing mints it yet:
+  `taskcred.Mint` refuses the claim, so the broker knows the shape a release before anything
+  issues one.
   A person's own turn on a session pod will get the same claims-only shape, signed with the
   session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
   task-signing key whose seed the gateway mounts. The broker trusts its public half

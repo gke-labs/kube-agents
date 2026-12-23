@@ -2464,6 +2464,56 @@ MUTATIONS: list[Mutation] = [
         "since the route gate closes the relay to it anyway",
     ),
     Mutation(
+        "A3-audit-report-read-credential-any-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            and not audit_report_read_credential_permits(self.command, self.path)\n        ):\n",
+         "            and False\n        ):\n"),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "let an audit-report-read credential reach every route, since the "
+        "profile that holds it is read-only -- a credential with no target "
+        "then reaches /v1/exec and the relays, which confine by a target",
+    ),
+    Mutation(
+        "A3-audit-report-read-allowlist-takes-a-write",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n)\n\n\ndef audit_report_read_credential_permits',
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n'
+         '    ("PUT", re.compile(f"{_REPORT_STREAM}/latest")),\n)\n\n\ndef audit_report_read_credential_permits'),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "add the write of a stream's latest report to the read list, so that "
+        "the persona can correct a report -- a profile on the reader list "
+        "then writes each stream with a credential that has no trigger",
+    ),
+    Mutation(
+        "A3-audit-report-read-allowlist-takes-the-run-start-record",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n)\n\n\ndef audit_report_read_credential_permits',
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),\n'
+         '    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_START}")),\n)\n\n\ndef audit_report_read_credential_permits'),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "add one more read of the store to the list, a record that a run "
+        "keeps for itself, without the decision that fixed the list at six",
+    ),
+    Mutation(
+        "A3-audit-report-read-list-drops-the-store-key-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return False\n    return report_credential_permits(method, path)\n",
+         "        return False\n    return True\n"),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "answer from the new list alone, since each of its entries is an "
+        "entry of the report credential's list -- a store key that decodes "
+        "to a traversal then passes the gate",
+    ),
+    Mutation(
+        "A3-profile-mcp-audit-report-read-as-a-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if getattr(principal.task, "audit_report_read_only", False):\n        principal = replace(principal, task=None)\n',
+         ""),
+        "test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone",
+        "read an audit-report-read credential as a task on the MCP relay, "
+        "since the route gate closes the relay to it anyway",
+    ),
+    Mutation(
         "A3-namespace-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
         ("        if self.principal.task_namespace is not None and not namespace_credential_permits(self.command, self.path):\n",
@@ -12075,6 +12125,59 @@ Mutation(
          "    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"),
         "test_A3_every_gitlab_text_write_is_covered",
         "add a verb that edits a note, posting the caller's text as written",
+    ),
+    Mutation(
+        "A3-triage-profile-renders-without-the-switch",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('{{- if and .Values.platformAgent.enabled (eq ($triageTuning.watcherSubmit | toString) "true") }}',
+         "{{- if .Values.platformAgent.enabled }}"),
+        "test_A3_the_triage_profile_renders_only_with_the_watchers_switch",
+        "ship the triage profile on every install, since nothing submits to it "
+        "until the watchers do",
+    ),
+    Mutation(
+        "A3-triage-profile-forks-the-persona",
+        "charts/kube-agents/templates/profiles.yaml",
+        # Anchored on the triage block's own required line: the image line alone also
+        # matches the cluster block above it, and the first match is the one replaced.
+        ('which these values don\'t carry" (.Values.profiles | default dict).cluster -}}\n'
+         '{{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $cluster.persona.image.repository "tag" $cluster.persona.image.tag "name" "persona-cluster"',
+         'which these values don\'t carry" (.Values.profiles | default dict).cluster -}}\n'
+         '{{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" "ghcr.io/gke-labs/kube-agents/persona-triage" "tag" $cluster.persona.image.tag "name" "persona-triage"'),
+        "test_A3_the_triage_profile_runs_the_cluster_persona_with_its_parameters",
+        "give the triage profile a persona image of its own",
+    ),
+    Mutation(
+        "A3-triage-profile-takes-the-read-tier",
+        "charts/kube-agents/templates/profiles.yaml",
+        ("  allowedTiers:\n    - unattended\n  parameters:\n",
+         "  allowedTiers:\n    - read\n    - unattended\n  parameters:\n"),
+        "test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read",
+        "let a person ask the triage profile for a triage too",
+    ),
+    Mutation(
+        "A3-unattended-tier-rules-patch",
+        "charts/kube-agents/files/builtin-tier-read-rules.yaml",
+        ("    verbs: [get, list, watch]\n", "    verbs: [get, list, watch, patch]\n"),
+        "test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read",
+        "let the built-in tiers patch the core resources a triage most often "
+        "finds wrong",
+    ),
+    Mutation(
+        "A3-triage-gate-removed",
+        "a2a/gateway/trigger_ingress.go",
+        ("\tif s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {\n",
+         "\tif false && s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {\n"),
+        "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
+        "leave the triage profile to its card's tiers, as every other profile is",
+    ),
+    Mutation(
+        "A3-triage-triggers-take-an-alert-route",
+        "a2a/gateway/trigger_ingress.go",
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
+        "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
+        "let an alert route's triage run on the triage profile as well",
     ),
 ]
 

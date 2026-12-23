@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -105,6 +107,19 @@ func TestTheIdleHoldFollowsTheHermesPolicy(t *testing.T) {
 		{"a huge hibernate never holds an active install", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(0), 3, 60, env(idleHibernateDaysEnv, "999999")), ""},
 		{"a huge hibernate leaves the throttle", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleHibernateDaysEnv, "999999")), idleStageThrottle},
 		{"a huge throttle never holds", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(1), 3, 60, env(idleThrottleDaysEnv, "213504"), env(idleHibernateDaysEnv, "0")), ""},
+		// Past math.MaxInt64: Python's int() reads it so the stage never fires,
+		// rather than falling back to the 7- or 14-day default.
+		{"a throttle past MaxInt64 never holds", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(30), 3, 60, env(idleThrottleDaysEnv, "99999999999999999999"), env(idleHibernateDaysEnv, "0")), ""},
+		{"a hibernate past MaxInt64 leaves the throttle", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(30), 3, 60, env(idleHibernateDaysEnv, "99999999999999999999")), idleStageThrottle},
+		{"a negative value past MinInt64 is the default", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleThrottleDaysEnv, "-99999999999999999999")), idleStageThrottle},
+		// Underscore digit separators match Python's base-10 int().
+		{"underscore digit separators are read as in Python", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleThrottleDaysEnv, "1_000"), env(idleHibernateDaysEnv, "0")), ""},
+		{"underscore in zero opts out of both", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(30), 3, 60, env(idleThrottleDaysEnv, "0_0")), ""},
+		{"a leading underscore is the default", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleThrottleDaysEnv, "_100"), env(idleHibernateDaysEnv, "0")), idleStageThrottle},
+		{"a trailing underscore is the default", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleThrottleDaysEnv, "100_"), env(idleHibernateDaysEnv, "0")), idleStageThrottle},
+		{"consecutive underscores are the default", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleThrottleDaysEnv, "1__000"), env(idleHibernateDaysEnv, "0")), idleStageThrottle},
+		{"a hex prefix is the default", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleThrottleDaysEnv, "0x10"), env(idleHibernateDaysEnv, "0")), idleStageThrottle},
+		{"an octal prefix is the default", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleThrottleDaysEnv, "0o10"), env(idleHibernateDaysEnv, "0")), idleStageThrottle},
 		{"a negative value is the default", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleThrottleDaysEnv, "-1")), idleStageThrottle},
 		{"a built-in script row runs", idleBuiltin("b", ranDaysAgo(1), func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt, s.Spec.Script = "", "collect" }), idleAgent(idleDaysAgo(30), 3, 60), ""},
 		{"a canary runs", idleBuiltin("compliance-audit"+builtinCanarySuffix, ranDaysAgo(1)), idleAgent(idleDaysAgo(30), 3, 60), ""},
@@ -238,5 +253,57 @@ func TestAThrottledInstallRunsOnceAWindow(t *testing.T) {
 	}
 	if got := f.get(t).Status.SkipCounts.IdleHeld; got != 2 || len(f.gw.sends) != 1 {
 		t.Fatalf("throttled after a run: idleHeld %d, sends %d; want 2 and 1 (skips %+v)", got, len(f.gw.sends), f.get(t).Status.SkipCounts)
+	}
+}
+
+func TestParseIdleDays(t *testing.T) {
+	maxStr := strconv.Itoa(math.MaxInt)
+	for _, tc := range []struct {
+		raw    string
+		want   int
+		wantOK bool
+	}{
+		{"0", 0, true},
+		{"+0", 0, true},
+		{"-0", 0, true},
+		{"-0_0", 0, true},
+		{"0_0", 0, true},
+		{" 7 ", 7, true},
+		{"+14", 14, true},
+		{"1_000", 1000, true},
+		{"+1_000", 1000, true},
+		{"1_0_0", 100, true},
+		{maxStr, math.MaxInt, true},
+		{"99999999999999999999", math.MaxInt, true},
+		{"+99999999999999999999", math.MaxInt, true},
+		{"99999999999999999999_000", math.MaxInt, true},
+		{"", 0, false},
+		{"   ", 0, false},
+		{"+", 0, false},
+		{"-", 0, false},
+		{"-1", 0, false},
+		{"-1_000", 0, false},
+		{"-99999999999999999999", 0, false},
+		{"_1", 0, false},
+		{"1_", 0, false},
+		{"1__0", 0, false},
+		{"+_1", 0, false},
+		{"-_1", 0, false},
+		{"99999999999999999999_", 0, false},
+		{"99999999999999999999a", 0, false},
+		{"0x10", 0, false},
+		{"0o10", 0, false},
+		{"0b10", 0, false},
+		{"1e5", 0, false},
+		{"1.0", 0, false},
+		{"1 000", 0, false},
+		{"two", 0, false},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			got, ok := parseIdleDays(tc.raw)
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("parseIdleDays(%q) = (%d, %v), want (%d, %v)", tc.raw, got, ok, tc.want, tc.wantOK)
+			}
+		})
 	}
 }
