@@ -11,7 +11,7 @@ import (
 // session_kv_server.INCIDENT_APPLY_SOURCES and
 // incident_context.APPLY_SOURCES; TestIncidentApplySourcesMatchThePythonCopies
 // holds the three in step.
-var incidentApplySources = []string{IncidentSourceKanbanTriage, IncidentSourceTriage}
+var incidentApplySources = []string{IncidentSourceKanbanTriage}
 
 // IncidentApplySources are the incident sources an `apply` acts on.
 func IncidentApplySources() []string {
