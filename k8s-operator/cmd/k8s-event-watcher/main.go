@@ -214,8 +214,8 @@ type flags struct {
 	managementProject string
 	clusterLocation   string
 	// scopeReader supplies validated scope snapshots when scope discovery is
-	// enabled. Populated once at startup via NewFileScopeReader in run() when
-	// the three scope file flags are set, or injected directly in tests.
+	// enabled. Populated once at startup via NewFileScopeReader in realMain()
+	// when the three scope file flags are set, or injected directly in tests.
 	scopeReader clusterprofiles.ScopeReader
 	// profilesRescan is how often --profiles-dir (and the scope ConfigMap
 	// files, when set) are read again after boot, to start watchers for

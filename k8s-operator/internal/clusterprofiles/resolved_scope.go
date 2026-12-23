@@ -120,11 +120,15 @@ type ScopeFiles struct {
 // ScopeRevision identifies one version of the mounted scope ConfigMaps for
 // downstream caches (#3658 comment 2, part 4b). ScopeSHA256 hashes the raw
 // scope.json bytes so changes to explicit projects or exclusions alter the
-// revision even when resolved-scope.json carries no rows for them.
+// revision even when resolved-scope.json carries no rows for them;
+// ClustersSHA256 carries the verified scope-clusters.json.gz SHA-256 once the
+// listing matches clustersRef, so a lagged or modified listing never shares a
+// revision with a verified snapshot.
 type ScopeRevision struct {
-	MemberHash  string
-	ResolvedAt  string
-	ScopeSHA256 string
+	MemberHash     string
+	ResolvedAt     string
+	ScopeSHA256    string
+	ClustersSHA256 string
 }
 
 // ScopeReader supplies validated scope snapshots for operator-side watchers
@@ -421,6 +425,7 @@ func ReadScopeSnapshot(files ScopeFiles) ScopeSnapshot {
 
 	idx := newResolvedIndex(doc, decl)
 	snap.Usable = true
+	snap.Revision.ClustersSHA256 = ref.SHA256
 	snap.index = idx
 	snap.listing = make(map[string]scopeProjectListing, len(entries))
 	snap.admittedSet = make(map[string]bool)

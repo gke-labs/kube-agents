@@ -582,7 +582,11 @@ func (s *clusterSet) reconcileWatchSet(ctx context.Context) {
 
 	// Start/absorb newly discovered clusters from --profiles-dir (if present
 	// and readable), enforcing scope.json admission rules (exclusions and
-	// fail-closed malformed globs). Track excluded profiles matching
+	// fail-closed malformed globs). When scope.json itself cannot be read
+	// (!snap.ScopeReadable), do not start new profiles on rescan so an excluded
+	// cluster on disk cannot be admitted during a transient scope fault; boot
+	// still admits profiles when scope.json is unreadable so a boot-time fault
+	// does not leave the fleet unwatched. Track excluded profiles matching
 	// --cluster-name so bare-name direct matching applies the same ambiguity
 	// rule as boot.
 	excludedProfileNamed := false
@@ -591,7 +595,7 @@ func (s *clusterSet) reconcileWatchSet(ctx context.Context) {
 	if s.f.managementProject != "" && !isAllDigits(s.f.managementProject) {
 		filterProject = s.f.managementProject
 	}
-	if s.f.profilesDir != "" && profilesDirPresent && profilesDirOK {
+	if snap.ScopeReadable && s.f.profilesDir != "" && profilesDirPresent && profilesDirOK {
 		s.reportClaimedDuplicates(s.f.profilesDir)
 		watched := s.watchedIdentities()
 		discovered, err := discoverClusterProfilesWanting(ctx, s.f.profilesDir, s.m, func(id clusterprofiles.Identity) bool {

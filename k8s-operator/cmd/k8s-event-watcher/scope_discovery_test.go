@@ -2072,3 +2072,44 @@ func TestScopeDiscovery_FakeInMemoryScopeReader(t *testing.T) {
 		t.Fatalf("degraded fake ScopeReader dropped running watches: %v", runs)
 	}
 }
+
+func TestReconcileWatchSet_UnreadableScopeStartsNoNewProfiles(t *testing.T) {
+	fx, sd, _ := newScopeReloadFixture(t, true)
+	at := scopeTestNow.Add(-2 * time.Minute).Format(time.RFC3339)
+
+	// Tick 1: valid scope with p1/c1 running.
+	writeClusterProfile(t, fx.dir, "cluster-c1", "p1", "c1", "us-central1")
+	sd.writeAll(
+		`{"present":true,"projects":["p1","p2"],"exclude":{"clusters":[{"projectId":"p2","location":"us-central1","clusterName":"excluded"}]}}`,
+		`{"p1":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/c1" {
+		t.Fatalf("tick 1 running = %v, want [p1/us-central1/c1]", got)
+	}
+
+	// Tick 2: scope.json becomes corrupt (ScopeReadable=false) while BOTH an
+	// excluded profile AND an allowed new profile appear on disk.
+	// Running p1/c1 must be retained, and NEITHER new profile may start.
+	if err := os.WriteFile(sd.scopePath, []byte("{corrupt json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeClusterProfile(t, fx.dir, "cluster-excluded", "p2", "excluded", "us-central1")
+	writeClusterProfile(t, fx.dir, "cluster-allowed", "p2", "allowed", "us-central1")
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/c1" {
+		t.Fatalf("unreadable scope.json widened watch set on rescan: %v, want only [p1/us-central1/c1]", got)
+	}
+
+	// Tick 3: scope.json recovers -> allowed starts, excluded stays refused.
+	sd.writeAll(
+		`{"present":true,"projects":["p1","p2"],"exclude":{"clusters":[{"projectId":"p2","location":"us-central1","clusterName":"excluded"}]}}`,
+		`{"p1":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true}}`,
+		nil, nil, at,
+	)
+	fx.set.reconcileWatchSet(fx.ctx)
+	if got := runningIdentities(fx.set); strings.Join(got, ",") != "p1/us-central1/c1,p2/us-central1/allowed" {
+		t.Fatalf("after scope.json recovery = %v, want [p1/us-central1/c1 p2/us-central1/allowed]", got)
+	}
+}

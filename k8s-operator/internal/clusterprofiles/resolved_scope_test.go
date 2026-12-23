@@ -778,9 +778,54 @@ func TestFileScopeReader_RevisionStateAndCanceledContext(t *testing.T) {
 		if snapA.Revision.ResolvedAt != at {
 			t.Fatalf("snapA.Revision.ResolvedAt = %q, want %q", snapA.Revision.ResolvedAt, at)
 		}
+		if snapA.Revision.ClustersSHA256 != shaA {
+			t.Fatalf("snapA.Revision.ClustersSHA256 = %q, want %q", snapA.Revision.ClustersSHA256, shaA)
+		}
 		wantSumA := sha256.Sum256([]byte(scopeA))
 		if wantHexA := hex.EncodeToString(wantSumA[:]); snapA.Revision.ScopeSHA256 != wantHexA {
 			t.Fatalf("snapA.Revision.ScopeSHA256 = %q, want %q", snapA.Revision.ScopeSHA256, wantHexA)
+		}
+
+		// Lagged scope-clusters.json.gz (resolved-scope points at a new digest
+		// while the old listing file is still on disk) must leave ClustersSHA256
+		// empty so the lagged unusable snapshot never shares a cache key with
+		// the verified snapshot once the listing catches up.
+		fxLag := newScopeFixture(t, "mgmt")
+		hashLag := fxLag.writeScope(t, scopeA)
+		_ = fxLag.writeListing(t, `{"p1":{"at":"`+at+`","clusters":[["us-central1","c1"]],"complete":true}}`)
+		wantListing2 := `{"p1":{"at":"` + at + `","clusters":[["us-central1","c1"],["us-central1","c2"]],"complete":true}}`
+		var gzBuf bytes.Buffer
+		zw := gzip.NewWriter(&gzBuf)
+		_, _ = zw.Write([]byte(wantListing2))
+		_ = zw.Close()
+		sha2Sum := sha256.Sum256(gzBuf.Bytes())
+		sha2 := hex.EncodeToString(sha2Sum[:])
+		fxLag.writeResolved(t, validDoc(at, hashLag, sha2, nil, nil))
+
+		lagged := NewFileScopeReader(fxLag.files()).Read(context.Background())
+		if lagged.Usable {
+			t.Fatal("lagged snapshot must not be Usable")
+		}
+		if lagged.Revision.ClustersSHA256 != "" {
+			t.Fatalf("lagged Revision.ClustersSHA256 = %q, want empty until verified", lagged.Revision.ClustersSHA256)
+		}
+		// Now the listing catches up under the same MemberHash, ResolvedAt, and ScopeSHA256.
+		gotSha2 := fxLag.writeListing(t, wantListing2)
+		if gotSha2 != sha2 {
+			t.Fatalf("listing sha2 mismatch: %q vs %q", gotSha2, sha2)
+		}
+		caughtUp := NewFileScopeReader(fxLag.files()).Read(context.Background())
+		if !caughtUp.Usable {
+			t.Fatalf("caughtUp Usable=false (%s)", caughtUp.DegradedReason)
+		}
+		if caughtUp.Revision.ClustersSHA256 != sha2 {
+			t.Fatalf("caughtUp Revision.ClustersSHA256 = %q, want %q", caughtUp.Revision.ClustersSHA256, sha2)
+		}
+		if caughtUp.Revision == lagged.Revision {
+			t.Fatalf("lagged and caught-up snapshots collided on Revision: %+v", caughtUp.Revision)
+		}
+		if caughtUp.Revision == snapA.Revision {
+			t.Fatalf("different scope-clusters listings under identical scope/resolvedAt collided on Revision: %+v", caughtUp.Revision)
 		}
 
 		// Adding a cluster exclusion changes scope.json bytes (and therefore
