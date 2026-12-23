@@ -29,25 +29,43 @@ import (
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/clusterprofiles"
 )
 
+const (
+	// reloadLoopShards spreads periodic Sweep and Snapshot runs across 30
+	// staggered buckets so a large fleet does not spawn per-cluster ticker
+	// goroutines or spike CPU and disk writes on a single tick.
+	reloadLoopShards = 30
+	// reloadLoopMinStep floors the inter-shard tick period when a test
+	// configures a very small interval.
+	reloadLoopMinStep = time.Millisecond
+)
+
 // clusterRun is one watched cluster's running state: what stop needs to end
 // it and snapshot what it leaves behind.
 type clusterRun struct {
 	cluster targetCluster
 	cache   *dedupCache
+	disp    *dispatcher
 	// excluded is the dispatcher's alert-exclude recorder, flushed when the
 	// cluster stops; nil in a dry run.
 	excluded *excludedRecorder
-	cancel   context.CancelFunc
+	// ctx is the cluster's cancellation context passed to Sweep so stop aborts
+	// in-flight daemon calls promptly instead of waiting for a full timeout.
+	ctx    context.Context
+	cancel context.CancelFunc
 	// done is closed once the cluster's watcher goroutine has returned.
-	done chan struct{}
+	done    chan struct{}
+	opMu    sync.Mutex
+	stopped bool
+	bucket  int
 }
 
 // clusterSet is every cluster this process is watching, with the shared
 // pieces each one is started from. main builds it once, starts the boot watch
 // set through it, and the reload loop (runProfileReload) adds and removes
 // clusters through the same two calls, so a cluster started on a rescan runs
-// exactly as one started at boot: its own dedup cache and dispatcher, its
-// snapshot and sweep loops, the shared filter, injector, metrics and gate.
+// exactly as one started at boot: its own dedup cache and dispatcher, the
+// shared paced snapshot and sweep loops, the shared filter, injector, metrics
+// and gate.
 type clusterSet struct {
 	f      *flags
 	filter *filter
@@ -57,6 +75,10 @@ type clusterSet struct {
 	// synced counts clusters whose initial list has completed at least once;
 	// main's no-cluster-synced exit reads it.
 	synced atomic.Int64
+
+	reconcileMu   sync.Mutex
+	scratchOwners map[clusterprofiles.Identity]string
+	scratchRuns   []*clusterRun
 
 	mu      sync.Mutex
 	running map[string]*clusterRun // keyed by targetCluster.Profile
@@ -78,9 +100,13 @@ type clusterSet struct {
 	// stopping counts stops in progress, which wait joins through stopped
 	// before it snapshots; closed is set by wait once ctx is done, after which
 	// stop leaves a run to the shutdown snapshot rather than racing it.
-	stopping int
-	stopped  *sync.Cond
-	closed   bool
+	stopping     int
+	stopped      *sync.Cond
+	closed       bool
+	nextBucket   int
+	loopsStarted bool
+	loopCancel   context.CancelFunc
+	loopWG       sync.WaitGroup
 }
 
 func newClusterSet(f *flags, filter *filter, inj *injector, m *metrics, gate *listGate) *clusterSet {
@@ -89,13 +115,106 @@ func newClusterSet(f *flags, filter *filter, inj *injector, m *metrics, gate *li
 	return s
 }
 
+// ensureSharedLoopsLocked starts the two process-wide paced loops (sweep and,
+// when persistence is configured, snapshot) on the first started cluster.
+// Caller must hold s.mu.
+func (s *clusterSet) ensureSharedLoopsLocked(ctx context.Context) {
+	if s.loopsStarted || s.closed {
+		return
+	}
+	s.loopsStarted = true
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	s.loopCancel = loopCancel
+	s.loopWG.Add(1)
+	go func() {
+		defer s.loopWG.Done()
+		s.runPacedClusterLoop(loopCtx, sweepInterval, func(run *clusterRun) {
+			run.disp.Sweep(run.ctx)
+		})
+	}()
+	if s.f.dedupPersist != "" && s.f.snapshotInterval > 0 {
+		snapInterval := s.f.snapshotInterval
+		s.loopWG.Add(1)
+		go func() {
+			defer s.loopWG.Done()
+			s.runPacedClusterLoop(loopCtx, snapInterval, func(run *clusterRun) {
+				if err := run.cache.Snapshot(); err != nil {
+					log.Printf("dedup snapshot: %v", err)
+				}
+			})
+		}()
+	}
+}
+
+func (s *clusterSet) collectBucketRuns(shard int, dst []*clusterRun) []*clusterRun {
+	s.mu.Lock()
+	dst = dst[:0]
+	for _, run := range s.running {
+		if run.bucket == shard {
+			dst = append(dst, run)
+		}
+	}
+	s.mu.Unlock()
+	return dst
+}
+
+// runPacedClusterLoop visits one of reloadLoopShards buckets every
+// interval/reloadLoopShards, executing fn for each running cluster in that
+// bucket while holding run.opMu so stop waits for any in-flight operation.
+func (s *clusterSet) runPacedClusterLoop(ctx context.Context, interval time.Duration, fn func(*clusterRun)) {
+	step := interval / reloadLoopShards
+	if step < reloadLoopMinStep {
+		step = reloadLoopMinStep
+	}
+	// Delay the initial tick by interval - step so boot-time clusters first run
+	// across [interval, 2*interval - step] (shard 0 at t = interval) instead of
+	// firing immediately during startup sync bursts. Clusters added later via
+	// reconcileProfiles join the active ring on their bucket's next turn.
+	if initialDelay := interval - step; initialDelay > 0 {
+		initTimer := time.NewTimer(initialDelay)
+		select {
+		case <-ctx.Done():
+			initTimer.Stop()
+			return
+		case <-initTimer.C:
+		}
+	}
+	t := time.NewTicker(step)
+	defer t.Stop()
+	shard := 0
+	var runs []*clusterRun
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			runs = s.collectBucketRuns(shard, runs)
+			for i, run := range runs {
+				runs[i] = nil
+				if ctx.Err() != nil {
+					return
+				}
+				run.opMu.Lock()
+				if !run.stopped && run.ctx.Err() == nil {
+					fn(run)
+				}
+				run.opMu.Unlock()
+			}
+			shard++
+			if shard >= reloadLoopShards {
+				shard = 0
+			}
+		}
+	}
+}
+
 // start begins watching tc: a dedup cache of its own (restored from its
-// snapshot when --dedup-persist is set), a dispatcher around it, the snapshot
-// and sweep loops, and the watcher goroutine. The error is a dedup cache that
-// could not be built, which is the one per-cluster failure before the
-// informer; everything after it is reported through cluster_up, never
-// returned, because an informer that cannot reach its cluster waits rather
-// than fails (see watcher.Run).
+// snapshot when --dedup-persist is set), a dispatcher around it, registration
+// into the shared paced snapshot and sweep loops, and the watcher goroutine.
+// The error is a dedup cache that could not be built, which is the one
+// per-cluster failure before the informer; everything after it is reported
+// through cluster_up, never returned, because an informer that cannot reach
+// its cluster waits rather than fails (see watcher.Run).
 func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 	// Suffixed with the profile, not the cluster name: two clusters can share
 	// a name across locations, and they must not share a snapshot.
@@ -107,23 +226,7 @@ func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 	disp.cluster = tc
 	disp.owners = newOwnerResolver(tc.Client)
 	cctx, cancel := context.WithCancel(ctx)
-	run := &clusterRun{cluster: tc, cache: cache, excluded: disp.excluded, cancel: cancel, done: make(chan struct{})}
-	// done closes once the watcher and both loops have returned, so a stop
-	// that waits on it deletes the cluster's gauge series after the last
-	// goroutine that could write one. Local to this start, so the group is
-	// never reused.
-	var loops sync.WaitGroup
-	loops.Add(2)
-	go func() {
-		defer loops.Done()
-		if s.f.dedupPersist != "" && s.f.snapshotInterval > 0 {
-			runSnapshotLoop(cctx, cache, s.f.snapshotInterval)
-		}
-	}()
-	go func() {
-		defer loops.Done()
-		runSweepLoop(cctx, disp, sweepInterval)
-	}()
+	run := &clusterRun{cluster: tc, cache: cache, disp: disp, excluded: disp.excluded, ctx: cctx, cancel: cancel, done: make(chan struct{})}
 
 	// Registered under the lock that wait takes once ctx is done, so a start
 	// racing shutdown either lands in wait's snapshot or is refused here.
@@ -133,6 +236,14 @@ func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 		cancel()
 		return fmt.Errorf("not started: %w", ctx.Err())
 	}
+	if s.closed {
+		s.mu.Unlock()
+		cancel()
+		return errors.New("not started: cluster set closed")
+	}
+	run.bucket = s.nextBucket
+	s.nextBucket = (s.nextBucket + 1) % reloadLoopShards
+	s.ensureSharedLoopsLocked(ctx)
 	s.running[tc.Profile] = run
 	if tc.Profile == directProfile && tc.ProjectID != "" {
 		s.directIdentity = clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}
@@ -146,13 +257,8 @@ func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 	// plane was unreachable — those block inside Run forever rather than
 	// failing, so liveness of the goroutine proves nothing.
 	s.m.clusterUp.WithLabelValues(tc.Name, tc.ProjectID, tc.Location).Set(0)
-	loops.Add(1)
 	go func() {
-		loops.Wait()
-		close(run.done)
-	}()
-	go func() {
-		defer loops.Done()
+		defer close(run.done)
 		defer s.m.clusterUp.WithLabelValues(tc.Name, tc.ProjectID, tc.Location).Set(0)
 		var delivery eventDispatcher = disp
 		if s.wrapDispatcher != nil {
@@ -202,12 +308,13 @@ func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 	return nil
 }
 
-// stop ends the watcher started for profile, waits for its goroutine to
-// return, writes the cluster's dedup snapshot (the restore a restart would
-// read, had the profile come back) and deletes its two gauge series
-// (deleteClusterGauges), so a torn-down cluster does not read as a cluster at
-// cluster_up=0 for the life of the process; its counter series stay, so the
-// pod's summed counters never fall. A profile that is not running is a no-op.
+// stop ends the watcher started for profile, waits for its goroutine and any
+// in-flight paced sweep or snapshot to return, writes the cluster's dedup
+// snapshot (the restore a restart would read, had the profile come back) and
+// deletes its two gauge series (deleteClusterGauges), so a torn-down cluster
+// does not read as a cluster at cluster_up=0 for the life of the process; its
+// counter series stay, so the pod's summed counters never fall. A profile that
+// is not running is a no-op.
 //
 // Once wait has begun shutting the set down (closed), a stop is a no-op: the
 // run stays in the set, wait joins it and the shutdown snapshot writes it,
@@ -235,6 +342,9 @@ func (s *clusterSet) stop(profile string) {
 	}()
 	run.cancel()
 	<-run.done
+	run.opMu.Lock()
+	run.stopped = true
+	run.opMu.Unlock()
 	if err := run.cache.Snapshot(); err != nil {
 		log.Printf("k8s-event-watcher: [%s] dedup snapshot on removal: %v", run.cluster.Name, err)
 	}
@@ -242,16 +352,20 @@ func (s *clusterSet) stop(profile string) {
 	s.m.deleteClusterGauges(run.cluster.Name, run.cluster.ProjectID, run.cluster.Location)
 }
 
-// wait blocks until ctx is done and every watcher goroutine has returned.
-// Watchers return only once their context, derived from ctx, ends (see
-// watcher.Run), so there is nothing to wait for before then; and once ctx is
-// done start refuses, under the same lock, so the snapshot taken here is
-// every watcher there will be. A stop in progress is joined first, and a
-// stop that arrives later finds the set closed and leaves its run here.
+// wait blocks until ctx is done and both the shared paced loops and every
+// watcher goroutine have returned. Watchers return only once their context,
+// derived from ctx, ends (see watcher.Run), so there is nothing to wait for
+// before then; and once ctx is done start refuses, under the same lock, so the
+// snapshot taken here is every watcher there will be. A stop in progress is
+// joined first, and a stop that arrives later finds the set closed and leaves
+// its run here.
 func (s *clusterSet) wait(ctx context.Context) {
 	<-ctx.Done()
 	s.mu.Lock()
 	s.closed = true
+	if s.loopCancel != nil {
+		s.loopCancel()
+	}
 	for s.stopping > 0 {
 		s.stopped.Wait()
 	}
@@ -260,6 +374,7 @@ func (s *clusterSet) wait(ctx context.Context) {
 		runs = append(runs, run)
 	}
 	s.mu.Unlock()
+	s.loopWG.Wait()
 	for _, run := range runs {
 		<-run.done
 	}
@@ -329,27 +444,6 @@ func (s *clusterSet) clusters() []targetCluster {
 	return out
 }
 
-// watchedIdentities is the set of identity triples the running clusters
-// stand for, by Identity.String(): every profile cluster's, and the direct
-// cluster's once a profile has named it. The rescan's Want excludes these,
-// so a cluster already watched costs no describe and is never started twice.
-func (s *clusterSet) watchedIdentities() map[string]bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ids := make(map[string]bool, len(s.running)+1)
-	for profile, run := range s.running {
-		if profile == directProfile {
-			continue
-		}
-		tc := run.cluster
-		ids[clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}.String()] = true
-	}
-	if s.directIdentity != (clusterprofiles.Identity{}) {
-		ids[s.directIdentity.String()] = true
-	}
-	return ids
-}
-
 // runProfileReload reads the profiles directory again every interval until
 // ctx ends (see reconcileProfiles).
 func runProfileReload(ctx context.Context, s *clusterSet, dir string, interval time.Duration) {
@@ -387,6 +481,9 @@ func runProfileReload(ctx context.Context, s *clusterSet, dir string, interval t
 // unreachable) is logged and the running set is left as it is, never an exit:
 // the boot already proved the set could be built, and the next tick asks again.
 func (s *clusterSet) reconcileProfiles(ctx context.Context, dir string) {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+
 	// The directory itself gone is not every profile removed: a volume that
 	// has come unmounted says nothing about the clusters, and Discover would
 	// refuse it anyway. Keep the set and ask again next tick.
@@ -395,25 +492,51 @@ func (s *clusterSet) reconcileProfiles(ctx context.Context, dir string) {
 		return
 	}
 	s.mu.Lock()
-	var removed []*clusterRun
+	s.scratchRuns = s.scratchRuns[:0]
 	for profile, run := range s.running {
 		if profile == directProfile {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(dir, profile)); errors.Is(err, os.ErrNotExist) {
-			removed = append(removed, run)
-		}
+		s.scratchRuns = append(s.scratchRuns, run)
 	}
 	s.mu.Unlock()
-	for _, run := range removed {
-		log.Printf("k8s-event-watcher: profile %s is gone; no longer watching %s", run.cluster.Profile, run.cluster.identity())
-		s.stop(run.cluster.Profile)
+	for i, run := range s.scratchRuns {
+		s.scratchRuns[i] = nil
+		if _, err := os.Stat(filepath.Join(dir, run.cluster.Profile)); errors.Is(err, os.ErrNotExist) {
+			log.Printf("k8s-event-watcher: profile %s is gone; no longer watching %s", run.cluster.Profile, run.cluster.identity())
+			s.stop(run.cluster.Profile)
+		}
 	}
+	s.scratchRuns = s.scratchRuns[:0]
 
-	s.reportClaimedDuplicates(dir)
-	watched := s.watchedIdentities()
+	s.mu.Lock()
+	if s.scratchOwners == nil {
+		s.scratchOwners = make(map[clusterprofiles.Identity]string, len(s.running))
+	} else {
+		clear(s.scratchOwners)
+	}
+	defer clear(s.scratchOwners)
+	for profile, run := range s.running {
+		if profile == directProfile {
+			continue
+		}
+		tc := run.cluster
+		id := clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}
+		s.scratchOwners[id] = profile
+	}
+	directID := s.directIdentity
+	directSrc := s.directSource
+	s.mu.Unlock()
+
+	if ids, err := clusterprofiles.ReadIdentities(dir, nil); err == nil {
+		s.reportClaimedDuplicates(ids, s.scratchOwners, directID, directSrc)
+	}
 	discovered, err := discoverClusterProfilesWanting(ctx, dir, s.m, func(id clusterprofiles.Identity) bool {
-		return !watched[id.String()]
+		if directID != (clusterprofiles.Identity{}) && id == directID {
+			return false
+		}
+		_, watched := s.scratchOwners[id]
+		return !watched
 	})
 	if err != nil {
 		log.Printf("k8s-event-watcher: profile rescan of %s failed, keeping the current watch set: %v", dir, err)
@@ -563,32 +686,18 @@ func (s *clusterSet) restartDirect(ctx context.Context, absorbed targetCluster) 
 // whose describe was refused on the boot read is skipped there, and the later
 // one is absorbed. A directory named directProfile is left out:
 // discoverClusterProfilesWanting refuses it with a skip of its own.
-func (s *clusterSet) reportClaimedDuplicates(dir string) {
-	ids, err := clusterprofiles.ReadIdentities(dir, nil)
-	if err != nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	owners := make(map[string]string, len(s.running))
-	for profile, run := range s.running {
-		if profile == directProfile {
-			continue
-		}
-		tc := run.cluster
-		owners[clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}.String()] = profile
-	}
+func (s *clusterSet) reportClaimedDuplicates(ids []clusterprofiles.ProfileIdentity, owners map[clusterprofiles.Identity]string, directID clusterprofiles.Identity, directSrc string) {
 	for _, pi := range ids {
 		if pi.Profile == directProfile {
 			continue
 		}
-		if s.directIdentity != (clusterprofiles.Identity{}) && pi.Identity == s.directIdentity {
-			if pi.Profile != s.directSource {
-				s.reportSkip(pi.Profile, fmt.Errorf("cluster %s is already claimed by profile %s, which the direct client watches as %s", pi.Identity, s.directSource, s.f.clusterName))
+		if directID != (clusterprofiles.Identity{}) && pi.Identity == directID {
+			if pi.Profile != directSrc {
+				s.reportSkip(pi.Profile, fmt.Errorf("cluster %s is already claimed by profile %s, which the direct client watches as %s", pi.Identity, directSrc, s.f.clusterName))
 			}
 			continue
 		}
-		if owner, claimed := owners[pi.Identity.String()]; claimed && owner != pi.Profile {
+		if owner, claimed := owners[pi.Identity]; claimed && owner != pi.Profile {
 			s.reportSkip(pi.Profile, fmt.Errorf("cluster %s is already claimed by profile %s", pi.Identity, owner))
 		}
 	}
