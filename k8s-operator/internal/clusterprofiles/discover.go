@@ -427,61 +427,97 @@ func (d Discoverer) Discover(ctx context.Context, dir string) ([]Cluster, error)
 		if identity == nil {
 			continue // not a cluster profile
 		}
-		// Before the token and the describe below, which is the whole point of
-		// the field. Also before the duplicate check: two profiles claiming a
-		// cluster nobody wants is not a collision worth reporting.
-		if !d.want(*identity) {
-			continue
-		}
-		if prev, dup := seen[identity.String()]; dup {
-			d.skip(e.Name(), fmt.Errorf("cluster %s is already claimed by profile %s", identity, prev))
-			continue
-		}
-
-		if d.Broker == nil && tokenSource == nil {
-			tokenSource, err = d.tokenSource(ctx)
-			if err != nil {
-				d.skip(e.Name(), fmt.Errorf("this pod has no Google credentials, so its control plane cannot be reached: %w", err))
-				continue
-			}
-		}
-		described, err := d.describe(ctx, *identity)
+		c, ok, err := d.discoverOne(ctx, ProfileIdentity{Profile: e.Name(), Identity: *identity}, seen, &tokenSource)
 		if err != nil {
-			// A broker that cannot be reached at all is not this cluster's
-			// refusal: it would skip every profile, and discovery runs once,
-			// so the process would watch none of the fleet until a restart. The
-			// broker is a sibling pod that a Recreate rollout leaves without
-			// endpoints for a moment, and the supervisor in start-services.sh
-			// restarts a process that exits, with backoff, so exiting is what
-			// makes the gap self-healing. The same holds for an answer the broker
-			// wrote about itself rather than relayed; see brokerOwnFailure. A
-			// relayed Google answer, a 5xx included, is this cluster's, and is
-			// skipped as before.
-			var transport *url.Error
-			if d.Broker != nil && errors.As(err, &transport) {
-				return nil, fmt.Errorf("the credential proxy at %s could not be reached while asking where %s is, so no profile cluster can be: %w", d.Broker.URL, identity, err)
-			}
-			if why, own := brokerOwnFailure(err); d.Broker != nil && own {
-				return nil, fmt.Errorf("the credential proxy at %s answered %s while asking where %s is, which is its own state rather than this cluster's, so no profile cluster can be: %w", d.Broker.URL, why, identity, err)
-			}
-			d.skip(e.Name(), fmt.Errorf("asking %s where %s is: %w", d.describedBy(), identity, err))
-			continue
+			return nil, err
 		}
-		cfg, err := d.clientConfig(*identity, described, tokenSource)
-		if err != nil {
-			d.skip(e.Name(), err)
-			continue
+		if ok {
+			clusters = append(clusters, c)
 		}
-
-		seen[identity.String()] = e.Name()
-		clusters = append(clusters, Cluster{
-			Identity:  *identity,
-			Profile:   e.Name(),
-			Config:    cfg,
-			Autopilot: described.Autopilot != nil && described.Autopilot.Enabled,
-		})
 	}
 	return clusters, nil
+}
+
+// DiscoverIdentities turns a pre-resolved slice of ProfileIdentity entries
+// (for example, clusters read from the scope ConfigMaps by ReadScopeSnapshot)
+// into addressable Cluster values through the exact same Want, deduplication,
+// GKE describe, broker fatal-error, and ClientConfig pipeline as Discover.
+func (d Discoverer) DiscoverIdentities(ctx context.Context, candidates []ProfileIdentity) ([]Cluster, error) {
+	var clusters []Cluster
+	var tokenSource oauth2.TokenSource
+	seen := make(map[string]string, len(candidates))
+	for _, pi := range candidates {
+		if !pi.Identity.complete() {
+			d.skip(pi.Profile, fmt.Errorf("cluster identity is incomplete: %q", pi.Identity.String()))
+			continue
+		}
+		c, ok, err := d.discoverOne(ctx, pi, seen, &tokenSource)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			clusters = append(clusters, c)
+		}
+	}
+	return clusters, nil
+}
+
+func (d Discoverer) discoverOne(ctx context.Context, pi ProfileIdentity, seen map[string]string, tokenSource *oauth2.TokenSource) (Cluster, bool, error) {
+	identity := pi.Identity
+	// Before the token and the describe below, which is the whole point of
+	// the field. Also before the duplicate check: two entries claiming a
+	// cluster nobody wants is not a collision worth reporting.
+	if !d.want(identity) {
+		return Cluster{}, false, nil
+	}
+	if prev, dup := seen[identity.String()]; dup {
+		d.skip(pi.Profile, fmt.Errorf("cluster %s is already claimed by profile %s", identity, prev))
+		return Cluster{}, false, nil
+	}
+
+	if d.Broker == nil && *tokenSource == nil {
+		ts, err := d.tokenSource(ctx)
+		if err != nil {
+			d.skip(pi.Profile, fmt.Errorf("this pod has no Google credentials, so its control plane cannot be reached: %w", err))
+			return Cluster{}, false, nil
+		}
+		*tokenSource = ts
+	}
+	described, err := d.describe(ctx, identity)
+	if err != nil {
+		// A broker that cannot be reached at all is not this cluster's
+		// refusal: it would skip every entry, and discovery runs once at boot,
+		// so the process would watch none of the fleet until a restart. The
+		// broker is a sibling pod that a Recreate rollout leaves without
+		// endpoints for a moment, and the supervisor in start-services.sh
+		// restarts a process that exits, with backoff, so exiting is what
+		// makes the gap self-healing. The same holds for an answer the broker
+		// wrote about itself rather than relayed; see brokerOwnFailure. A
+		// relayed Google answer, a 5xx included, is this cluster's, and is
+		// skipped as before.
+		var transport *url.Error
+		if d.Broker != nil && errors.As(err, &transport) {
+			return Cluster{}, false, fmt.Errorf("the credential proxy at %s could not be reached while asking where %s is, so no profile cluster can be: %w", d.Broker.URL, identity, err)
+		}
+		if why, own := brokerOwnFailure(err); d.Broker != nil && own {
+			return Cluster{}, false, fmt.Errorf("the credential proxy at %s answered %s while asking where %s is, which is its own state rather than this cluster's, so no profile cluster can be: %w", d.Broker.URL, why, identity, err)
+		}
+		d.skip(pi.Profile, fmt.Errorf("asking %s where %s is: %w", d.describedBy(), identity, err))
+		return Cluster{}, false, nil
+	}
+	cfg, err := d.clientConfig(identity, described, *tokenSource)
+	if err != nil {
+		d.skip(pi.Profile, err)
+		return Cluster{}, false, nil
+	}
+
+	seen[identity.String()] = pi.Profile
+	return Cluster{
+		Identity:  identity,
+		Profile:   pi.Profile,
+		Config:    cfg,
+		Autopilot: described.Autopilot != nil && described.Autopilot.Enabled,
+	}, true, nil
 }
 
 // brokerFatalCodes are the codes the credential proxy writes into its own error

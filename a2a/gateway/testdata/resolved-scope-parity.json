@@ -1,0 +1,347 @@
+{
+  "comment": "Shared validation parity vectors verified against both a2a/gateway and k8s-operator/internal/clusterprofiles so the two Go modules never drift on scope.json / resolved-scope.json / scope-clusters.json.gz semantics.",
+  "now": "2026-11-02T14:30:00Z",
+  "bound_cases": [
+    {"maxProjects": 0, "boundSeconds": 2400},
+    {"maxProjects": 1, "boundSeconds": 2400},
+    {"maxProjects": 99, "boundSeconds": 2400},
+    {"maxProjects": 100, "boundSeconds": 2400},
+    {"maxProjects": 101, "boundSeconds": 3000},
+    {"maxProjects": 200, "boundSeconds": 3000},
+    {"maxProjects": 201, "boundSeconds": 3600},
+    {"maxProjects": 1000, "boundSeconds": 7800}
+  ],
+  "fresh_cases": [
+    {"name": "inside bound by 1s", "stamp": "2026-11-02T13:50:01Z", "boundSeconds": 2400, "fresh": true},
+    {"name": "exact bound boundary", "stamp": "2026-11-02T13:50:00Z", "boundSeconds": 2400, "fresh": true},
+    {"name": "past bound by 1s", "stamp": "2026-11-02T13:49:59Z", "boundSeconds": 2400, "fresh": false},
+    {"name": "ahead within skew by 59s", "stamp": "2026-11-02T14:30:59Z", "boundSeconds": 2400, "fresh": true},
+    {"name": "ahead at exact 60s skew", "stamp": "2026-11-02T14:31:00Z", "boundSeconds": 2400, "fresh": true},
+    {"name": "ahead past skew by 1s", "stamp": "2026-11-02T14:31:01Z", "boundSeconds": 2400, "fresh": false},
+    {"name": "unparseable stamp", "stamp": "yesterday", "boundSeconds": 2400, "fresh": false},
+    {"name": "empty stamp", "stamp": "", "boundSeconds": 2400, "fresh": false}
+  ],
+  "fnmatch_cases": [
+    {"project": "legacy", "patterns": ["legacy"], "excluded": true},
+    {"project": "legacy-prod", "patterns": ["legacy-*"], "excluded": true},
+    {"project": "prod-legacy", "patterns": ["legacy-*"], "excluded": false},
+    {"project": "team-a", "patterns": ["team-?"], "excluded": true},
+    {"project": "team-ab", "patterns": ["team-?"], "excluded": false},
+    {"project": "team-b", "patterns": ["team-[a-c]"], "excluded": true},
+    {"project": "team-d", "patterns": ["team-[a-c]"], "excluded": false},
+    {"project": "team-d", "patterns": ["team-[!a-c]"], "excluded": true},
+    {"project": "team-a", "patterns": ["team-[!a-c]"], "excluded": false},
+    {"project": "a]b", "patterns": ["a[]]b"], "excluded": true},
+    {"project": "a[b", "patterns": ["a[b"], "excluded": true},
+    {"project": "x", "patterns": ["[]"], "excluded": false},
+    {"project": "x", "patterns": ["[!]"], "excluded": false},
+    {"project": "[!]", "patterns": ["[!]"], "excluded": true},
+    {"project": "x", "patterns": ["[!]]"], "excluded": true},
+    {"project": "]", "patterns": ["[!]]"], "excluded": false},
+    {"project": "proj.1+2", "patterns": ["proj.1+2"], "excluded": true},
+    {"project": "projX1+2", "patterns": ["proj.1+2"], "excluded": false},
+    {"project": "123456789012", "patterns": ["123*"], "excluded": false},
+    {"project": "123456789012", "patterns": ["123456789012"], "excluded": true}
+  ],
+  "listing_entry_cases": [
+    {
+      "name": "complete true with no missingLocations",
+      "raw": {"at": "2026-11-02T14:25:00Z", "clusters": [["us-central1", "c1"]], "complete": true},
+      "valid": true,
+      "at": "2026-11-02T14:25:00Z",
+      "clusters": [["us-central1", "c1"]],
+      "complete": true
+    },
+    {
+      "name": "complete true with empty clusters",
+      "raw": {"at": "2026-11-02T14:25:00Z", "clusters": [], "complete": true},
+      "valid": true,
+      "at": "2026-11-02T14:25:00Z",
+      "clusters": [],
+      "complete": true
+    },
+    {
+      "name": "complete false with missingLocations",
+      "raw": {"at": "2026-11-02T14:25:00Z", "clusters": [["us-central1", "c1"]], "complete": false, "missingLocations": ["us-east1"]},
+      "valid": true,
+      "at": "2026-11-02T14:25:00Z",
+      "clusters": [["us-central1", "c1"]],
+      "complete": false,
+      "missingLocations": ["us-east1"]
+    },
+    {
+      "name": "complete true with empty missingLocations array is not complete",
+      "raw": {"at": "2026-11-02T14:25:00Z", "clusters": [["us-central1", "c1"]], "complete": true, "missingLocations": []},
+      "valid": true,
+      "at": "2026-11-02T14:25:00Z",
+      "clusters": [["us-central1", "c1"]],
+      "complete": false
+    },
+    {
+      "name": "complete true with null missingLocations is not complete",
+      "raw": {"at": "2026-11-02T14:25:00Z", "clusters": [["us-central1", "c1"]], "complete": true, "missingLocations": null},
+      "valid": true,
+      "at": "2026-11-02T14:25:00Z",
+      "clusters": [["us-central1", "c1"]],
+      "complete": false
+    },
+    {
+      "name": "complete omitted reads not complete",
+      "raw": {"at": "2026-11-02T14:25:00Z", "clusters": [["us-central1", "c1"]]},
+      "valid": true,
+      "at": "2026-11-02T14:25:00Z",
+      "clusters": [["us-central1", "c1"]],
+      "complete": false
+    },
+    {
+      "name": "complete string true reads not complete",
+      "raw": {"at": "2026-11-02T14:25:00Z", "clusters": [["us-central1", "c1"]], "complete": "true"},
+      "valid": true,
+      "at": "2026-11-02T14:25:00Z",
+      "clusters": [["us-central1", "c1"]],
+      "complete": false
+    },
+    {
+      "name": "bad timestamp rejected",
+      "raw": {"at": "not-a-time", "clusters": []},
+      "valid": false
+    },
+    {
+      "name": "null timestamp rejected",
+      "raw": {"at": null, "clusters": []},
+      "valid": false
+    },
+    {
+      "name": "missing clusters rejected",
+      "raw": {"at": "2026-11-02T14:25:00Z"},
+      "valid": false
+    },
+    {
+      "name": "single-element pair rejected",
+      "raw": {"at": "2026-11-02T14:25:00Z", "clusters": [["us-central1"]]},
+      "valid": false
+    },
+    {
+      "name": "three-element pair rejected",
+      "raw": {"at": "2026-11-02T14:25:00Z", "clusters": [["us-central1", "c1", "extra"]]},
+      "valid": false
+    },
+    {
+      "name": "null cluster name rejected",
+      "raw": {"at": "2026-11-02T14:25:00Z", "clusters": [["us-central1", null]]},
+      "valid": false
+    }
+  ],
+  "verdict_cases": [
+    {
+      "name": "no scope block admits arbitrary non-excluded cluster",
+      "scope": {"present": false},
+      "management": "mgmt",
+      "target": {"project": "any-proj", "location": "us-central1", "cluster": "c1"},
+      "admitted": true
+    },
+    {
+      "name": "no scope block refuses excluded cluster",
+      "scope": {"present": false, "exclude": {"clusters": [{"projectId": "mgmt", "location": "us-central1", "clusterName": "drop"}]}},
+      "management": "mgmt",
+      "target": {"project": "mgmt", "location": "us-central1", "cluster": "drop"},
+      "admitted": false
+    },
+    {
+      "name": "management project exempt from exclude.projects glob",
+      "scope": {"present": true, "projects": ["p1"], "exclude": {"projects": ["mgmt*"]}},
+      "management": "mgmt",
+      "target": {"project": "mgmt", "location": "us-central1", "cluster": "c1"},
+      "admitted": true
+    },
+    {
+      "name": "explicit project admitted without resolved doc",
+      "scope": {"present": true, "projects": ["p1"]},
+      "management": "mgmt",
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": true
+    },
+    {
+      "name": "explicit-only scope refuses unlisted project even with ok row in doc",
+      "scope": {"present": true, "projects": ["p1"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "projects": [{"id": "rogue", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "rogue", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "explicit-only scope with project-number exclusion refuses explicit project",
+      "scope": {"present": true, "projects": ["p1"], "exclude": {"projects": ["123456789012"]}},
+      "management": "mgmt",
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member with fresh ok row admitted",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "projects": [{"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": true
+    },
+    {
+      "name": "folder member with v=0 refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 0, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "projects": [{"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member with v=2 refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 2, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "projects": [{"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member with state too-large refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "too-large", "projects": [{"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member with state error refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "error", "projects": [{"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member with memberHash mismatch refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": false,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "memberHash": "sha256:0000", "state": "ok", "projects": [{"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member with resolvedAt at exact bound admitted",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T13:50:00Z", "state": "ok", "projects": [{"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T13:50:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": true
+    },
+    {
+      "name": "folder member with resolvedAt 1s past bound refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T13:49:59Z", "state": "ok", "projects": [{"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member with confirmedAt 1s past bound refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "projects": [{"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T13:49:59Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member in excludedProjects refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "excludedProjects": ["p1"], "projects": [{"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member with denied row refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "projects": [{"id": "p1", "outcome": "denied", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member with unreachable row refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "projects": [{"id": "p1", "outcome": "unreachable", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "duplicate row first ok wins",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "projects": [
+        {"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"},
+        {"id": "p1", "outcome": "denied", "confirmedAt": "2026-11-02T14:25:00Z"}
+      ]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": true
+    },
+    {
+      "name": "duplicate row first denied wins",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "projects": [
+        {"id": "p1", "outcome": "denied", "confirmedAt": "2026-11-02T14:25:00Z"},
+        {"id": "p1", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}
+      ]},
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "selector with project-number exclusion admits non-excluded ok member",
+      "scope": {"present": true, "metricsScopes": ["hub"], "exclude": {"projects": ["123456789012"]}},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "excludedProjects": ["p-drop"], "projects": [{"id": "p-keep", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p-keep", "location": "us-central1", "cluster": "c1"},
+      "admitted": true
+    },
+    {
+      "name": "selector with project-number exclusion refuses resolved excluded member",
+      "scope": {"present": true, "metricsScopes": ["hub"], "exclude": {"projects": ["123456789012"]}},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "excludedProjects": ["p-drop"], "projects": [{"id": "p-keep", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p-drop", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "selector with project-number exclusion still refuses explicit project",
+      "scope": {"present": true, "metricsScopes": ["hub"], "projects": ["p-explicit"], "exclude": {"projects": ["123456789012"]}},
+      "management": "mgmt",
+      "useMatchingHash": true,
+      "doc": {"v": 1, "resolvedAt": "2026-11-02T14:25:00Z", "state": "ok", "projects": [{"id": "p-explicit", "outcome": "ok", "confirmedAt": "2026-11-02T14:25:00Z"}]},
+      "target": {"project": "p-explicit", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    },
+    {
+      "name": "folder member without doc refused",
+      "scope": {"present": true, "folders": ["123"]},
+      "management": "mgmt",
+      "target": {"project": "p1", "location": "us-central1", "cluster": "c1"},
+      "admitted": false
+    }
+  ]
+}
