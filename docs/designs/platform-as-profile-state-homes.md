@@ -577,8 +577,9 @@ For the security approver:
    Recommendation: that issue carries the recap. A reader that runs on a profile (the recap, the
    `get_alert_history` tool) gets the `events.read` endpoint of O3, in the form of the findings
    read. The track that moves the first such reader builds it. That endpoint is a new read for a
-   profile and needs the approver's decision; this design still builds no broker events route
-   (Session KV has the read, `GET /v1/events`, which the findings listener forwards). #10605
+   profile, so it was the approver's decision. On 2026-12-15 the approver chose to port the
+   recap now, under the helper track, with that read. This design builds no broker events route
+   (Session KV has the read, `GET /v1/events`, which the findings listener forwards); #10605
    builds one for the recap alone, held to a built-in run of its script on the helpers profile. No
    recommendation for the stall-watch row: the text of the issue does not name it.
 

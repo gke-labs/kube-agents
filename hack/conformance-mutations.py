@@ -2300,6 +2300,16 @@ MUTATIONS: list[Mutation] = [
         "with a target, reads the ledger through the route",
     ),
     Mutation(
+        "A3-eod-report-unredacted",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            payload, redacted = redact_reply_body(payload, principal.role, REDACTED_REPORT_READ_ROLES)\n",
+         "            redacted = 0\n"),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "relay the ledger page as the listener sent it, since Session KV wrote "
+        "it -- until a row whose message carries a token reaches the profile "
+        "caller as tool output",
+    ),
+    Mutation(
         "A3-report-vcs-read-any-schedule",
         "agents/platform/scripts/credential_proxy.py",
         ("    profile = REPORT_VCS_READ_SCHEDULES.get(stream)\n",

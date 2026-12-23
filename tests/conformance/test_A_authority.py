@@ -5120,6 +5120,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         status, body = serve(tick(), "GET", cp.EOD_REPORT_EVENTS_ROUTE + "?limit=500&since_id=7&since=2026-12-18+21%3A00%3A00")
         self.assertEqual(200, status, body)
         self.assertEqual(["/v1/events?since=2026-12-18+21%3A00%3A00&since_id=7&limit=500"], relayed)
+        # The answer passes a findings read's redaction: a ledger row's text in
+        # the form of a token does not come back, and the page keeps its form.
+        token_shape = "ghp_" + "Z" * 36
+        page = {"events": [{"id": 1, "message": f"a key {token_shape} in a ConfigMap"}], "truncated": False, "next_since_id": 1}
+        Relay.read = lambda self, target: (200, json.dumps(page).encode())
+        status, body = serve(tick(), "GET", read)
+        self.assertEqual(200, status, body)
+        self.assertNotIn(token_shape, json.dumps(body))
+        self.assertEqual(json.loads(json.dumps(page).replace(token_shape, "[REDACTED]")), body)
 
     def test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger(self) -> None:
         # docs/designs/unattended-write-permit.md, row 10: the broker refuses

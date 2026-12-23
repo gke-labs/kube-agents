@@ -777,7 +777,8 @@ def task_mode() -> bool:
 # except the version-control read verbs (report_vcs_read_permits), the
 # sa-role-watch reads (report_sa_role_watch_permits, SA_ROLE_WATCH_ROUTES), the
 # upgrade-readiness watch's (report_upgrade_readiness_watch_permits,
-# UPGRADE_READINESS_WATCH_ROUTES) and the weekday recap's events read
+# UPGRADE_READINESS_WATCH_ROUTES), the listing-none watch's
+# (report_listing_none_watch_permits) and the weekday recap's events read
 # (report_eod_report_permits, EOD_REPORT_EVENTS_ROUTE). A claims-only
 # credential (#5624) names no target either, and is withheld the same way,
 # except on the schedule tool's route: the broker treats it as no task

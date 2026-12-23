@@ -366,9 +366,11 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   Hermes job, copied into the worker image under /opt/kube-agents/scripts/
   (a2a/Dockerfile.worker) and run by a built-in schedule. Not a value: the
   operator's rows name these. The credential broker gives a run of
-  sa-role-watch, upgrade-readiness-watch or eod-event-watcher-daily-report on
-  this profile reads of its own, and the kube-agents-helpers-script-paths admission policy refuses
-  any such entry at any other path, scriptsOnly other than true, any spec.tools, and an image
+  sa-role-watch or eod-event-watcher-daily-report on this profile reads of its
+  own, as it does upgrade-readiness-watch and listing-none-watch, which aren't
+  listed here yet. The kube-agents-helpers-script-paths admission policy pins
+  all four paths (kube-agents.helpersScriptPaths) and refuses any such entry at
+  any other path, scriptsOnly other than true, any spec.tools, and an image
   outside the repositories rendered here. */}}
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scripts") }}
   scripts:

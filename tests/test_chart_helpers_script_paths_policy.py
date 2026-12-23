@@ -1,8 +1,8 @@
 """The chart's helpers profile admission policy pins what the chart's helpers profile is (#5622).
 
 charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml refuses an
-AgentProfile named helpers whose sa-role-watch or eod-event-watcher-daily-report entry
-names another path than the worker image's, whose spec.scriptsOnly is not true, that lists spec.tools, or whose harness or persona
+AgentProfile named helpers whose entry for a pinned script (sa-role-watch,
+upgrade-readiness-watch, listing-none-watch or eod-event-watcher-daily-report) names another path than the worker image's, whose spec.scriptsOnly is not true, that lists spec.tools, or whose harness or persona
 image is outside the repository the chart renders for the profile. It is chart-native:
 the repositories come from the profile's own values. This renders the chart under
 default, registry-overridden and customized values and holds, for each, the policy's
