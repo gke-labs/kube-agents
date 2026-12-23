@@ -1471,18 +1471,24 @@ class AgentAPIProxyTest(unittest.TestCase):
         blocked = root / "profiles" / "cluster-proj-host-blocked-us-east1"
         blocked.mkdir(parents=True)
         blocked_cfg = blocked / "config.yaml"
-        blocked_cfg.write_text("cluster_identity:\n  project: proj-host\n", encoding="utf-8")
+        blocked_cfg.write_text(
+            "cluster_identity:\n  project: proj-host\n  cluster: blocked\n  location: us-east1\n",
+            encoding="utf-8",
+        )
 
-        orig_is_file = Path.is_file
+        orig_open = os.open
+        flaky_hits = 0
 
-        def flaky_is_file(self_path):
-            if self_path == blocked_cfg:
+        def flaky_open(path, flags, *args, **kwargs):
+            nonlocal flaky_hits
+            if path == blocked.name:
+                flaky_hits += 1
                 raise PermissionError("simulated EACCES on profile directory")
-            return orig_is_file(self_path)
+            return orig_open(path, flags, *args, **kwargs)
 
         with (
             mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False),
-            mock.patch.object(Path, "is_file", flaky_is_file),
+            mock.patch.object(os, "open", flaky_open),
         ):
             request = urllib.request.Request(
                 f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
@@ -1491,6 +1497,7 @@ class AgentAPIProxyTest(unittest.TestCase):
             with urllib.request.urlopen(request) as response:
                 data = json.loads(response.read())
 
+        self.assertGreaterEqual(flaky_hits, 1)
         self.assertEqual(0, data["max_projects"])
         self.assertEqual(["cluster-proj-host-good-us-central1"], [p["profile"] for p in data["profile_identities"]])
 
@@ -1563,6 +1570,311 @@ class AgentAPIProxyTest(unittest.TestCase):
             ["cluster-proj-good-us-central1"],
             [p["profile"] for p in data["profile_identities"]],
         )
+
+    def test_scope_route_rejects_oversized_fleet_scope_and_profile_config(self):
+        root = Path(self.workspace_dir.name)
+        scope_cap = credential_proxy.AGENT_API_FLEET_SCOPE_MAX_BYTES
+        cfg_cap = credential_proxy.AGENT_API_PROFILE_CONFIG_MAX_BYTES
+
+        # Oversized fleet_scope.json (1 byte past cap) must be skipped without reading its body.
+        prefix = '{"projects":[{"id":"proj-oversized","via":["explicit"],"outcome":"ok","state":"in-scope"}],"pad":"'
+        suffix = '"}'
+        oversized_scope = prefix + ("a" * (scope_cap + 1 - len(prefix) - len(suffix))) + suffix
+        self.assertEqual(scope_cap + 1, len(oversized_scope.encode("utf-8")))
+        scope_path = root / "fleet_scope.json"
+        scope_path.write_text(oversized_scope, encoding="utf-8")
+        self.addCleanup(lambda: scope_path.unlink(missing_ok=True))
+
+        profiles_dir = root / "profiles"
+        # Profile config at exact cap must be accepted.
+        at_limit_dir = profiles_dir / "cluster-proj-limit-us-central1"
+        at_limit_dir.mkdir(parents=True)
+        at_limit_head = "cluster_identity:\n  project: proj-limit\n  cluster: at-limit\n  location: us-central1\n#"
+        at_limit_text = at_limit_head + ("x" * (cfg_cap - len(at_limit_head)))
+        self.assertEqual(cfg_cap, len(at_limit_text.encode("utf-8")))
+        (at_limit_dir / "config.yaml").write_text(at_limit_text, encoding="utf-8")
+        (at_limit_dir / "profile.yaml").write_text("name: at-limit\n", encoding="utf-8")
+        (at_limit_dir / "USER.md").write_text("# user\n", encoding="utf-8")
+
+        # Profile config 1 byte past cap must be rejected without reading its body.
+        over_dir = profiles_dir / "cluster-proj-over-us-east1"
+        over_dir.mkdir(parents=True)
+        over_head = "cluster_identity:\n  project: proj-over\n  cluster: oversized\n  location: us-east1\n#"
+        over_text = over_head + ("y" * (cfg_cap + 1 - len(over_head)))
+        self.assertEqual(cfg_cap + 1, len(over_text.encode("utf-8")))
+        over_cfg = over_dir / "config.yaml"
+        over_cfg.write_text(over_text, encoding="utf-8")
+        (over_dir / "profile.yaml").write_text("name: oversized\n", encoding="utf-8")
+        (over_dir / "USER.md").write_text("# user\n", encoding="utf-8")
+
+        oversized_inodes = {
+            (st.st_dev, st.st_ino) for st in (scope_path.stat(), over_cfg.stat())
+        }
+        bytes_read_from_oversized = 0
+        orig_os_read = os.read
+
+        def counting_read(fd, n):
+            nonlocal bytes_read_from_oversized
+            chunk = orig_os_read(fd, n)
+            try:
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) in oversized_inodes:
+                    bytes_read_from_oversized += len(chunk)
+            except OSError:
+                pass
+            return chunk
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        with (
+            mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False),
+            mock.patch.object(os, "read", counting_read),
+        ):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(200, response.status)
+                data = json.loads(response.read())
+
+        self.assertEqual([], data["projects"])
+        self.assertEqual(
+            ["cluster-proj-limit-us-central1"],
+            [p["profile"] for p in data["profile_identities"]],
+        )
+        self.assertEqual(0, bytes_read_from_oversized)
+
+    def test_scope_route_bounds_read_when_file_grows_past_reported_st_size(self):
+        root = Path(self.workspace_dir.name)
+        small_cap = 256
+        chunk_bytes = 64
+
+        # Valid JSON and YAML payloads larger than small_cap (1024 bytes each).
+        scope_prefix = '{"projects":[{"id":"proj-grow","via":["explicit"],"outcome":"ok","state":"in-scope"}],"pad":"'
+        scope_suffix = '"}'
+        scope_path = root / "fleet_scope.json"
+        scope_path.write_text(
+            scope_prefix + ("a" * (1024 - len(scope_prefix) - len(scope_suffix))) + scope_suffix,
+            encoding="utf-8",
+        )
+        # Also test exact-cap acceptance for fleet_scope.json below.
+        prof_dir = root / "profiles" / "cluster-proj-grow-us-central1"
+        prof_dir.mkdir(parents=True)
+        cfg_head = "cluster_identity:\n  project: proj-grow\n  cluster: grow\n  location: us-central1\n#"
+        cfg_path = prof_dir / "config.yaml"
+        cfg_path.write_text(cfg_head + ("b" * (1024 - len(cfg_head))), encoding="utf-8")
+
+        watched_inodes = {
+            (st.st_dev, st.st_ino): name
+            for name, st in (("scope", scope_path.stat()), ("cfg", cfg_path.stat()))
+        }
+        bytes_read = {"scope": 0, "cfg": 0}
+        orig_fstat = os.fstat
+        orig_read = os.read
+
+        def lying_fstat(fd):
+            st = orig_fstat(fd)
+            if (st.st_dev, st.st_ino) in watched_inodes:
+                fields = list(st)
+                fields[6] = 10  # st_size reports 10 bytes even though the file holds 1024 bytes
+                return os.stat_result(fields)
+            return st
+
+        def counting_read(fd, n):
+            chunk = orig_read(fd, n)
+            try:
+                st = orig_fstat(fd)
+                label = watched_inodes.get((st.st_dev, st.st_ino))
+                if label is not None:
+                    bytes_read[label] += len(chunk)
+            except OSError:
+                pass
+            return chunk
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        with (
+            mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False),
+            mock.patch.object(credential_proxy, "AGENT_API_FLEET_SCOPE_MAX_BYTES", small_cap),
+            mock.patch.object(credential_proxy, "AGENT_API_PROFILE_CONFIG_MAX_BYTES", small_cap),
+            mock.patch.object(credential_proxy, "AGENT_API_FILE_READ_CHUNK_BYTES", chunk_bytes),
+            mock.patch.object(os, "fstat", lying_fstat),
+            mock.patch.object(os, "read", counting_read),
+        ):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(200, response.status)
+                data = json.loads(response.read())
+
+        self.assertEqual([], data["projects"])
+        self.assertEqual([], data["profile_identities"])
+        self.assertEqual(small_cap + 1, bytes_read["scope"])
+        self.assertEqual(small_cap + 1, bytes_read["cfg"])
+
+        # Exact-cap fleet_scope.json is still accepted.
+        exact_scope = scope_prefix + ("c" * (small_cap - len(scope_prefix) - len(scope_suffix))) + scope_suffix
+        self.assertEqual(small_cap, len(exact_scope.encode("utf-8")))
+        scope_path.write_text(exact_scope, encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False),
+            mock.patch.object(credential_proxy, "AGENT_API_FLEET_SCOPE_MAX_BYTES", small_cap),
+        ):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                exact_data = json.loads(response.read())
+        self.assertEqual(["proj-grow"], [p["id"] for p in exact_data["projects"]])
+
+    def test_scope_route_rejects_symlinks_on_fleet_scope_profiles_dir_and_profile_entry(self):
+        root = Path(self.workspace_dir.name)
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(outside, ignore_errors=True))
+
+        outside_scope = outside / "outside-scope.json"
+        outside_scope.write_text(
+            json.dumps({"projects": [{"id": "proj-outside", "via": ["explicit"], "outcome": "ok", "state": "in-scope"}]}),
+            encoding="utf-8",
+        )
+        inside_scope = root / "inside-scope.json"
+        inside_scope.write_text(
+            json.dumps({"projects": [{"id": "proj-inside", "via": ["explicit"], "outcome": "ok", "state": "in-scope"}]}),
+            encoding="utf-8",
+        )
+
+        # Symlinked fleet_scope.json pointing outside or inside workspace_root must be rejected.
+        scope_link = root / "fleet_scope.json"
+        for target in (outside_scope, inside_scope):
+            scope_link.unlink(missing_ok=True)
+            scope_link.symlink_to(target)
+            with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                    headers={"Authorization": "Bearer external-secret"},
+                )
+                with urllib.request.urlopen(request) as response:
+                    self.assertEqual(200, response.status)
+                    data = json.loads(response.read())
+            self.assertEqual([], data["projects"], f"symlink to {target} should be rejected")
+
+        # Regular profile alongside symlinked profile dir (outside) and symlinked config (inside).
+        profiles_dir = root / "profiles"
+        good_dir = profiles_dir / "cluster-proj-good-us-central1"
+        good_dir.mkdir(parents=True)
+        (good_dir / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-good\n  cluster: good\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        (good_dir / "profile.yaml").write_text("name: good\n", encoding="utf-8")
+        (good_dir / "USER.md").write_text("# user\n", encoding="utf-8")
+
+        outside_prof = outside / "cluster-proj-outside-dir"
+        outside_prof.mkdir(parents=True)
+        (outside_prof / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-outside\n  cluster: escaped-dir\n  location: us-east1\n",
+            encoding="utf-8",
+        )
+        (profiles_dir / "cluster-proj-symlink-dir").symlink_to(outside_prof)
+
+        inside_sym_cfg_dir = profiles_dir / "cluster-proj-symlink-cfg"
+        inside_sym_cfg_dir.mkdir(parents=True)
+        (inside_sym_cfg_dir / "config.yaml").symlink_to(good_dir / "config.yaml")
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                data = json.loads(response.read())
+        self.assertEqual(
+            ["cluster-proj-good-us-central1"],
+            [p["profile"] for p in data["profile_identities"]],
+        )
+
+        # Symlinked profiles/ directory pointing outside workspace_root must be rejected entirely.
+        shutil.rmtree(profiles_dir)
+        outside_profiles = outside / "outside-profiles"
+        leaked_prof = outside_profiles / "cluster-proj-leaked-us-west1"
+        leaked_prof.mkdir(parents=True)
+        (leaked_prof / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-leaked\n  cluster: leaked\n  location: us-west1\n",
+            encoding="utf-8",
+        )
+        profiles_dir.symlink_to(outside_profiles)
+
+        entries, present, unreadable = AgentAPIProxyHandler._inspect_profiles(root)
+        self.assertEqual([], entries)
+        self.assertEqual(set(), present)
+        self.assertTrue(unreadable)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX mkfifo")
+    def test_scope_route_skips_fifo_and_directory_without_blocking(self):
+        import yaml
+
+        root = Path(self.workspace_dir.name)
+        fifo_scope = root / "fleet_scope.json"
+        os.mkfifo(fifo_scope)
+        fifo_prof = root / "profiles" / "cluster-proj-fifo-us-central1"
+        fifo_prof.mkdir(parents=True)
+        fifo_cfg = fifo_prof / "config.yaml"
+        os.mkfifo(fifo_cfg)
+
+        dir_prof = root / "profiles" / "cluster-proj-dircfg-us-central1"
+        (dir_prof / "config.yaml").mkdir(parents=True)
+
+        result: dict[str, object] = {}
+
+        def exercise():
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                result["status"] = response.status
+                result["data"] = json.loads(response.read())
+            result["direct"] = AgentAPIProxyHandler._parse_cluster_identity(fifo_cfg, yaml)
+
+        def unblock_fifos():
+            for path in (fifo_scope, fifo_cfg):
+                with contextlib.suppress(OSError):
+                    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                    os.close(fd)
+
+        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+            worker = threading.Thread(target=exercise, daemon=True)
+            worker.start()
+            worker.join(timeout=30)
+            if worker.is_alive():
+                unblock_fifos()
+                self.fail("GET /api/scope or _parse_cluster_identity blocked on a FIFO")
+
+        self.assertEqual(200, result["status"])
+        self.assertEqual([], result["data"]["projects"])
+        self.assertEqual([], result["data"]["profile_identities"])
+        self.assertIsNone(result["direct"])
+
+        # Directory at fleet_scope.json must also be skipped cleanly.
+        fifo_scope.unlink()
+        fifo_scope.mkdir()
+        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                dir_data = json.loads(response.read())
+        self.assertEqual([], dir_data["projects"])
 
 
 # The idle timeout the door's slot test arms. That test connects a second peer

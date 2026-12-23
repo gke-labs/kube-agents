@@ -15,6 +15,7 @@ import collections
 import contextlib
 import copy
 import ctypes
+import errno
 import hashlib
 import hmac
 import http.client
@@ -2241,15 +2242,48 @@ LOG_MSEC_FORMAT = "%s.%03dZ"
 # k8s-event-watcher readiness from its metrics port on loopback.
 AGENT_API_SCOPE_PATH = "/api/scope"
 AGENT_API_FLEET_SCOPE_FILE = "fleet_scope.json"
+# Match fleet_scope_targets.LISTING_MAX_JSON_BYTES so any real fleet scope
+# snapshot is accepted while an agent-written multi-GiB file on /opt/data
+# cannot OOM the agent-api-auth container.
+AGENT_API_FLEET_SCOPE_MAX_BYTES = 16 * 1024 * 1024
 AGENT_API_WORKSPACE_ROOT_ENV = "CREDENTIAL_PROXY_WORKSPACE_ROOT"
 AGENT_API_HERMES_HOME_ENV = "HERMES_HOME"
 AGENT_API_DEFAULT_WORKSPACE_ROOT = "/opt/data"
 AGENT_API_PROFILES_DIR = "profiles"
 AGENT_API_RESERVED_PROFILES = frozenset({"default", "platform", "tse"})
 AGENT_API_PROFILE_CONFIG_FILE = "config.yaml"
+# Cluster profile config.yaml files are a few KiB; 1 MiB matches the broker's
+# single-file cap (GIT_CONFIG_MAX_BYTES / AUDIT_REPORT_MAX_BYTES).
+AGENT_API_PROFILE_CONFIG_MAX_BYTES = 1 << 20
 AGENT_API_PROFILE_SCAFFOLD_FILE = "profile.yaml"
 AGENT_API_PROFILE_USER_MD_FILE = "USER.md"
 AGENT_API_CLUSTER_IDENTITY_KEY = "cluster_identity"
+AGENT_API_FILE_READ_CHUNK_BYTES = 64 * 1024
+# O_NOFOLLOW refuses symlinks on each component beneath workspace_root;
+# O_DIRECTORY refuses non-directory traversal steps; O_NONBLOCK keeps a FIFO
+# planted under an agent-writable name from blocking open() before fstat can
+# reject non-regular files.
+_AGENT_API_ROOT_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AGENT_API_DIR_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AGENT_API_FILE_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AGENT_API_SKIP_PROFILE_ERRNOS = frozenset({errno.ENOTDIR, errno.ENOENT, errno.ELOOP, errno.EMLINK})
+_AGENT_API_INVALID_PATH_COMPONENTS = frozenset({"", ".", ".."})
 AGENT_API_EVENT_WATCHER_ENABLED_ENV = "EVENT_WATCHER_ENABLED"
 AGENT_API_EVENT_WATCHER_ENABLED_DEFAULT = "true"
 AGENT_API_EVENT_WATCHER_METRICS_PORT_ENV = "EVENT_WATCHER_METRICS_PORT"
@@ -2278,7 +2312,7 @@ AGENT_API_FALSEY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 AGENT_API_IDENTITY_CACHE_MAX_ENTRIES = 1024
 _PROMETHEUS_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 _PROFILE_IDENTITY_CACHE_LOCK = threading.Lock()
-_PROFILE_IDENTITY_CACHE: dict[tuple[str, int, int], dict[str, str] | None] = {}
+_PROFILE_IDENTITY_CACHE: dict[tuple[int, int, int, int], dict[str, str] | None] = {}
 
 
 def probe_gce_universe_domain_answer(
@@ -11512,6 +11546,112 @@ class _RequestReadDeadline:
             self.connection.settimeout(KEEPALIVE_IDLE_SECONDS)
 
 
+def _open_regular_at(dir_fd: int, name: str) -> tuple[int, os.stat_result] | None:
+    """Open `name` directly under `dir_fd` only if it is a non-symlink regular file.
+
+    Uses O_NOFOLLOW and O_NONBLOCK so neither a symlink nor a FIFO can escape
+    `dir_fd` or block open() before fstat verifies S_ISREG. Returns `(fd, stat)`
+    (caller owns closing `fd`), or None when absent, non-regular, or unreadable.
+    """
+    if name in _AGENT_API_INVALID_PATH_COMPONENTS or os.sep in name or (os.altsep and os.altsep in name):
+        return None
+    try:
+        fd = os.open(name, _AGENT_API_FILE_OPEN_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        LOGGER.debug("could not open %s safely: %s", name, exc)
+        return None
+    try:
+        stat_res = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        LOGGER.debug("could not stat %s: %s", name, exc)
+        return None
+    if not stat.S_ISREG(stat_res.st_mode):
+        os.close(fd)
+        LOGGER.debug("refused non-regular file %s", name)
+        return None
+    return fd, stat_res
+
+
+def _open_regular_under(base_dir: Path, parts: Sequence[str]) -> tuple[int, os.stat_result] | None:
+    """Open `base_dir / parts...` without following any symlink below `base_dir`."""
+    if not parts:
+        return None
+    for part in parts:
+        if part in _AGENT_API_INVALID_PATH_COMPONENTS or os.sep in part or (os.altsep and os.altsep in part):
+            return None
+    try:
+        dir_fd = os.open(base_dir, _AGENT_API_ROOT_OPEN_FLAGS)
+    except OSError as exc:
+        LOGGER.debug("could not open base directory %s: %s", base_dir, exc)
+        return None
+    try:
+        for component in parts[:-1]:
+            try:
+                next_fd = os.open(component, _AGENT_API_DIR_OPEN_FLAGS, dir_fd=dir_fd)
+            except OSError as exc:
+                LOGGER.debug("could not traverse %s under %s: %s", component, base_dir, exc)
+                return None
+            old_fd, dir_fd = dir_fd, next_fd
+            os.close(old_fd)
+        return _open_regular_at(dir_fd, parts[-1])
+    finally:
+        os.close(dir_fd)
+
+
+def _read_fd_bounded(fd: int, stat_res: os.stat_result, max_bytes: int) -> bytes | None:
+    """Read at most `max_bytes` from an already-opened regular file fd.
+
+    Rejects immediately when `stat_res.st_size` already exceeds `max_bytes`,
+    and still reads in bounded chunks up to `max_bytes + 1` so a concurrently
+    growing file or misleading `st_size` can never cause an unbounded read.
+    """
+    if stat_res.st_size > max_bytes:
+        return None
+    chunks: list[bytes] = []
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = os.read(fd, min(remaining, AGENT_API_FILE_READ_CHUNK_BYTES))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > max_bytes:
+        return None
+    return data
+
+
+def _read_regular_file_under(
+    base_dir: Path,
+    parts: Sequence[str],
+    max_bytes: int,
+) -> bytes | None:
+    """Open and read a bounded regular file beneath `base_dir` without following symlinks."""
+    opened = _open_regular_under(base_dir, parts)
+    if opened is None:
+        return None
+    fd, stat_res = opened
+    try:
+        data = _read_fd_bounded(fd, stat_res, max_bytes)
+        if data is None:
+            LOGGER.debug("skipping %s under %s exceeding %d bytes", "/".join(parts), base_dir, max_bytes)
+        return data
+    except OSError as exc:
+        LOGGER.debug("could not read %s under %s: %s", "/".join(parts), base_dir, exc)
+        return None
+    finally:
+        os.close(fd)
+
+
+def _is_regular_file_at(dir_fd: int, name: str) -> bool:
+    """Return True when `name` directly under `dir_fd` is a non-symlink regular file."""
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
 class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     """Authenticate the external PlatformAgent API without sharing its key."""
 
@@ -11735,8 +11875,13 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         snapshot: dict[str, Any] = {}
         snapshot_path = root / AGENT_API_FLEET_SCOPE_FILE
         try:
-            if snapshot_path.is_file():
-                parsed = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            raw_snapshot = _read_regular_file_under(
+                root,
+                (AGENT_API_FLEET_SCOPE_FILE,),
+                AGENT_API_FLEET_SCOPE_MAX_BYTES,
+            )
+            if raw_snapshot is not None:
+                parsed = json.loads(raw_snapshot.decode("utf-8"))
                 if isinstance(parsed, dict) and isinstance(parsed.get("projects"), list):
                     snapshot = parsed
         except Exception as exc:
@@ -11780,57 +11925,77 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         """
         profiles_dir = root / AGENT_API_PROFILES_DIR
         try:
-            if not profiles_dir.exists():
-                return [], set(), False
-            if not profiles_dir.is_dir():
-                return [], set(), True
-            dir_entries = sorted(profiles_dir.iterdir(), key=lambda p: p.name)
+            root_fd = os.open(root, _AGENT_API_ROOT_OPEN_FLAGS)
         except FileNotFoundError:
             return [], set(), False
         except OSError as exc:
-            LOGGER.debug("could not list %s: %s", profiles_dir, exc)
+            LOGGER.debug("could not open workspace root %s: %s", root, exc)
             return [], set(), True
         try:
-            import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
-        except ImportError:
-            yaml = None
-        entries: list[dict[str, Any]] = []
-        present_profiles: set[str] = set()
-        for entry in dir_entries:
-            if entry.name.startswith(".") or entry.name in AGENT_API_RESERVED_PROFILES:
-                continue
             try:
-                if not entry.is_dir():
-                    continue
+                profiles_fd = os.open(AGENT_API_PROFILES_DIR, _AGENT_API_DIR_OPEN_FLAGS, dir_fd=root_fd)
+            except FileNotFoundError:
+                return [], set(), False
             except OSError as exc:
-                LOGGER.debug("could not inspect profile %s: %s", entry, exc)
-                present_profiles.add(entry.name)
-                continue
-            present_profiles.add(entry.name)
+                LOGGER.debug("could not open %s: %s", profiles_dir, exc)
+                return [], set(), True
+        finally:
+            os.close(root_fd)
+        try:
             try:
-                config_path = entry / AGENT_API_PROFILE_CONFIG_FILE
-                if not config_path.is_file():
+                entry_names = sorted(os.listdir(profiles_fd))
+            except OSError as exc:
+                LOGGER.debug("could not list %s: %s", profiles_dir, exc)
+                return [], set(), True
+            try:
+                import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+            except ImportError:
+                yaml = None
+            entries: list[dict[str, Any]] = []
+            present_profiles: set[str] = set()
+            for entry_name in entry_names:
+                if entry_name.startswith(".") or entry_name in AGENT_API_RESERVED_PROFILES:
                     continue
-                identity = cls._parse_cluster_identity(config_path, yaml, profiles_dir=profiles_dir)
-                if not identity:
+                try:
+                    entry_fd = os.open(entry_name, _AGENT_API_DIR_OPEN_FLAGS, dir_fd=profiles_fd)
+                except OSError as exc:
+                    if exc.errno in _AGENT_API_SKIP_PROFILE_ERRNOS:
+                        continue
+                    LOGGER.debug("could not inspect profile %s: %s", profiles_dir / entry_name, exc)
+                    present_profiles.add(entry_name)
                     continue
-                is_ready = (
-                    (entry / AGENT_API_PROFILE_SCAFFOLD_FILE).is_file()
-                    and (entry / AGENT_API_PROFILE_USER_MD_FILE).is_file()
+                try:
+                    present_profiles.add(entry_name)
+                    config_path = profiles_dir / entry_name / AGENT_API_PROFILE_CONFIG_FILE
+                    identity = cls._parse_cluster_identity(
+                        config_path,
+                        yaml,
+                        profiles_dir=profiles_dir,
+                        dir_fd=entry_fd,
+                    )
+                    if not identity:
+                        continue
+                    is_ready = (
+                        _is_regular_file_at(entry_fd, AGENT_API_PROFILE_SCAFFOLD_FILE)
+                        and _is_regular_file_at(entry_fd, AGENT_API_PROFILE_USER_MD_FILE)
+                    )
+                except (OSError, ValueError) as exc:
+                    LOGGER.debug("could not inspect profile %s: %s", profiles_dir / entry_name, exc)
+                    continue
+                finally:
+                    os.close(entry_fd)
+                entries.append(
+                    {
+                        "profile": entry_name,
+                        "project": identity[AGENT_API_METRIC_PROJECT_LABEL],
+                        "cluster": identity[AGENT_API_METRIC_CLUSTER_LABEL],
+                        "location": identity[AGENT_API_METRIC_LOCATION_LABEL],
+                        "ready": is_ready,
+                    }
                 )
-            except (OSError, ValueError) as exc:
-                LOGGER.debug("could not inspect profile %s: %s", entry, exc)
-                continue
-            entries.append(
-                {
-                    "profile": entry.name,
-                    "project": identity[AGENT_API_METRIC_PROJECT_LABEL],
-                    "cluster": identity[AGENT_API_METRIC_CLUSTER_LABEL],
-                    "location": identity[AGENT_API_METRIC_LOCATION_LABEL],
-                    "ready": is_ready,
-                }
-            )
-        return entries, present_profiles, False
+            return entries, present_profiles, False
+        finally:
+            os.close(profiles_fd)
 
     @classmethod
     def _read_profile_identities(cls, root: Path) -> list[dict[str, Any]]:
@@ -11843,30 +12008,52 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         yaml_mod: Any,
         *,
         profiles_dir: Path | None = None,
+        dir_fd: int | None = None,
     ) -> dict[str, str] | None:
         if yaml_mod is None:
             return None
-        base = os.path.normpath(str(profiles_dir if profiles_dir is not None else config_path.parent))
-        candidate = os.path.normpath(str(config_path))
-        if not candidate.startswith(base + os.sep):
-            return None
-        try:
-            real_base = os.path.realpath(base)
-            real_candidate = os.path.realpath(candidate)
-            if not real_candidate.startswith(real_base + os.sep):
+        if dir_fd is not None:
+            opened = _open_regular_at(dir_fd, config_path.name)
+        else:
+            base = os.path.abspath(str(profiles_dir if profiles_dir is not None else config_path.parent))
+            candidate = os.path.abspath(str(config_path))
+            base_prefix = base if base.endswith(os.sep) else base + os.sep
+            if not candidate.startswith(base_prefix):
                 return None
-            stat_res = os.stat(real_candidate)
+            rel_parts = Path(os.path.relpath(candidate, base)).parts
+            opened = _open_regular_under(Path(base), rel_parts)
+        if opened is None:
+            return None
+        fd, stat_res = opened
+        try:
+            if stat_res.st_size > AGENT_API_PROFILE_CONFIG_MAX_BYTES:
+                LOGGER.debug(
+                    "skipping oversized profile config %s (%d > %d bytes)",
+                    config_path,
+                    stat_res.st_size,
+                    AGENT_API_PROFILE_CONFIG_MAX_BYTES,
+                )
+                return None
+            cache_key = (stat_res.st_dev, stat_res.st_ino, stat_res.st_mtime_ns, stat_res.st_size)
+            with _PROFILE_IDENTITY_CACHE_LOCK:
+                if cache_key in _PROFILE_IDENTITY_CACHE:
+                    cached = _PROFILE_IDENTITY_CACHE[cache_key]
+                    return dict(cached) if cached is not None else None
+            raw = _read_fd_bounded(fd, stat_res, AGENT_API_PROFILE_CONFIG_MAX_BYTES)
         except OSError:
             return None
-        cache_key = (real_candidate, stat_res.st_mtime_ns, stat_res.st_size)
-        with _PROFILE_IDENTITY_CACHE_LOCK:
-            if cache_key in _PROFILE_IDENTITY_CACHE:
-                cached = _PROFILE_IDENTITY_CACHE[cache_key]
-                return dict(cached) if cached is not None else None
+        finally:
+            os.close(fd)
+        if raw is None:
+            LOGGER.debug(
+                "skipping profile config %s exceeding %d bytes during read",
+                config_path,
+                AGENT_API_PROFILE_CONFIG_MAX_BYTES,
+            )
+            return None
         try:
-            with open(real_candidate, encoding="utf-8") as handle:
-                text = handle.read()
-        except (OSError, ValueError):
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
             return None
         result: dict[str, str] | None = None
         loader = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
@@ -11886,10 +12073,11 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         AGENT_API_METRIC_CLUSTER_LABEL: cluster,
                         AGENT_API_METRIC_LOCATION_LABEL: location,
                     }
-        with _PROFILE_IDENTITY_CACHE_LOCK:
-            if len(_PROFILE_IDENTITY_CACHE) >= AGENT_API_IDENTITY_CACHE_MAX_ENTRIES:
-                _PROFILE_IDENTITY_CACHE.clear()
-            _PROFILE_IDENTITY_CACHE[cache_key] = dict(result) if result is not None else None
+        if len(raw) == stat_res.st_size:
+            with _PROFILE_IDENTITY_CACHE_LOCK:
+                if len(_PROFILE_IDENTITY_CACHE) >= AGENT_API_IDENTITY_CACHE_MAX_ENTRIES:
+                    _PROFILE_IDENTITY_CACHE.clear()
+                _PROFILE_IDENTITY_CACHE[cache_key] = dict(result) if result is not None else None
         return result
 
     @classmethod
