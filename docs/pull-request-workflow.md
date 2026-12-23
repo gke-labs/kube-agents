@@ -535,7 +535,7 @@ new. The header of `image-scan.yml` says what a run reports and where.
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
 `terraform/modules/` and `terraform/examples/` that has a `tftests/`, against mocked providers, so it
-needs no credentials and makes no cloud call (without a committed `.terraform.lock.hcl`, `terraform init` still queries `registry.terraform.io` on every run and fetches the providers on a cold plugin cache, retrying up to `TERRAFORM_TEST_INIT_ATTEMPTS` times from `TERRAFORM_TEST_RETRY_DELAY_SECONDS`); it needs Terraform 1.15 or newer (the Makefile's `TERRAFORM_TEST_MIN_VERSION` says
+needs no credentials and makes no cloud call (without a committed `.terraform.lock.hcl`, `terraform init` still queries `registry.terraform.io` on every run and downloads providers unless `TF_PLUGIN_CACHE_DIR` is populated and `TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true` is set, as the `validate` job does, retrying up to `TERRAFORM_TEST_INIT_ATTEMPTS` times from `TERRAFORM_TEST_RETRY_DELAY_SECONDS`); it needs Terraform 1.15 or newer (the Makefile's `TERRAFORM_TEST_MIN_VERSION` says
 why), above the 1.5 floor the modules and the installer declare, and the `validate` job runs it on
 the version it pins. Suites go in `tftests/`, for the reason
 [`testing-map.md`](testing-map.md#the-trap-that-spans-every-tier) gives. `make verify` below includes it.
@@ -550,8 +550,10 @@ exception (`make gosec`, below). The per-area targets, for a faster loop while y
   live under `agents/*/defaults/skills/` instead of `agents/*/skills/`.
 - `make -C k8s-operator test` — manifests, generate, fmt, vet, the Python suite under
   `k8s-operator/internal/controller` (the gateway's leader-election wrapper; `make test-python`
-  runs it too), then the envtest download and `go test`; what the `Operator Tests` job runs
-  after its gosec step, which the target does not include (`make gosec`, below, does).
+  runs it too), then the envtest download and `go test`. The `Operator Tests` job runs it after
+  its gosec step (which the target does not include; `make gosec`, below, does) with
+  `--assume-old=manifests --assume-old=generate --assume-old=fmt` because earlier steps in that
+  job already run `gofmt`, `make manifests`, and `make generate`.
 - `make test-integration` — the seam tier only, for a component another one talks to across a
   process or protocol boundary. Install a Go toolchain first: the injector seam compiles the real
   Go event-watcher client, and without `go` on `PATH` its tests skip and the run still prints

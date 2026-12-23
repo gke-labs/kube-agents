@@ -20,6 +20,7 @@ from coming back.
 
 import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -35,7 +36,7 @@ from test_gateway_rollout_budgets import _rollout_gate_seconds
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _FIXTURE = _ROOT / "tests" / "e2e" / "test_stockout_investigation.py"
-_CLEAN_SCRIPT = _ROOT / "agentplugins" / "gke-stockout-investigator" / "scenarios" / "lib" / "clean_stale_kanban_tasks.py"
+_CLEAN_SCRIPT = _ROOT / "tests" / "e2e" / "stockout_scenarios" / "lib" / "clean_stale_kanban_tasks.py"
 _UPGRADE_SCRIPT = _ROOT / "upgrade.sh"
 _E2E_RUN_WORKFLOW = _ROOT / ".github" / "workflows" / "e2e-run.yml"
 _E2E_CONFIG = _ROOT / "tests" / "e2e" / "e2e_config.yaml"
@@ -591,6 +592,57 @@ class PluginSkillPathTest(unittest.TestCase):
             path,
             "/opt/data/profiles/platform/plugins/gkestockoutinvestigator/skills/gke-stockout-investigator/SKILL.md",
         )
+
+
+class ScenarioScriptsTest(unittest.TestCase):
+    """Every scenario the suite parametrizes resolves to an executable script.
+
+    test_stockout_scenario runs `_SCENARIOS_DIR / "<slug>.sh"` directly on a live cluster,
+    so a missing or non-executable scenario script, a missing `lib/common.sh`, or a bad
+    path lookup inside test_stockout_scenario itself would otherwise fail only in E2E.
+    """
+
+    def test_every_parametrized_scenario_has_an_executable_script(self):
+        slugs = [slug for slug, _, _ in sof.STOCKOUT_SCENARIO_DEFINITIONS]
+        self.assertTrue(slugs)
+        for slug in slugs:
+            with self.subTest(slug=slug):
+                script = sof._SCENARIOS_DIR / f"{slug}.sh"
+                self.assertTrue(script.is_file(), f"{script} is missing")
+                self.assertTrue(os.access(script, os.X_OK), f"{script} is not executable")
+
+    def test_stockout_scenario_invokes_each_executable_scenario_script(self):
+        env = {"STOCKOUT_SCENARIOS": "all", "SKIP_STOCKOUT": "0"}
+        for slug, rule, description in sof.STOCKOUT_SCENARIO_DEFINITIONS:
+            with self.subTest(slug=slug):
+                recorded = []
+
+                def fake_run(cmd, **kwargs):
+                    recorded.append(cmd)
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=0, stdout="investigation started: ok\n", stderr=""
+                    )
+
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(sof, "_kubectl", return_value=_completed(stdout='{"nvidia.com/gpu":"1"}')), \
+                        mock.patch.object(sof, "_wait_for_agent_available", return_value="gw-pod"), \
+                        mock.patch.object(sof, "_clean_stale_kanban_tasks", return_value=0), \
+                        mock.patch.object(sof.subprocess, "run", side_effect=fake_run):
+                    sof.test_stockout_scenario(
+                        None, "proj-a", "cluster-1", "us-central1", "kubeagents-system",
+                        slug, rule, description,
+                    )
+                self.assertEqual(len(recorded), 1)
+                invoked = pathlib.Path(recorded[0][0])
+                self.assertEqual(invoked, sof._SCENARIOS_DIR / f"{slug}.sh")
+                self.assertTrue(invoked.is_file(), f"{invoked} is missing")
+                self.assertTrue(os.access(invoked, os.X_OK), f"{invoked} is not executable")
+
+    def test_the_harness_the_scenarios_source_sits_beside_them(self):
+        self.assertTrue((sof._SCENARIOS_DIR / "lib" / "common.sh").is_file())
+
+    def test_this_file_and_the_suite_load_the_same_cleanup_script(self):
+        self.assertEqual(_CLEAN_SCRIPT, sof._CLEAN_KANBAN_SCRIPT)
 
 
 class CleanStaleKanbanTasksTest(unittest.TestCase):

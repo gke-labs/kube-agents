@@ -48,7 +48,9 @@ const (
 	// token would resolve to; mounted into agent-api-auth alone, it makes
 	// that container a principal apart from its neighbours. Reserved like A2ABusTokenAudience
 	// (BusCredentialRoutes below) so no CR volume projects it into another
-	// container. Nothing projects or maps it yet.
+	// container. The operator projects and maps it only with
+	// spec.harness.tuning.triage.watcherSubmit on, for the triage-watchers
+	// principal.
 	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth" // #nosec G101 -- Token audience name, not a credential
 
 	// WatcherTokenAudience is the audience the gateway's watchers present to
@@ -1439,6 +1441,37 @@ type TuningSpec struct {
 	// the verdict.
 	// +optional
 	RunClaims *bool `json:"runClaims,omitempty"`
+
+	// Triage holds the switches for how event triage is started.
+	// +optional
+	Triage *TriageTuning `json:"triage,omitempty"`
+}
+
+// TriageTuning carries the event-triage switches on the PlatformAgent.
+type TriageTuning struct {
+	// WatcherSubmit provisions what the k8s-event-watcher and the
+	// drift-detector, in the gateway pod's agent-api-auth container, need to
+	// submit their triage runs to the A2A gateway's trigger ingress under a bus
+	// principal of their own, triage-watchers. The watchers in this release do
+	// not submit yet, so turning it on changes no triage behaviour. Off when
+	// unset or false, which renders the install as before.
+	//
+	// On, the operator projects a ServiceAccount token for the bus audience
+	// a2a-bus-agent-api-auth into agent-api-auth and no other container, maps
+	// it in the auth callout to triage-watchers (publish on the two watchers'
+	// trigger submit subjects, subscribe on their reply subjects, nothing
+	// else), has the callout accept that audience, admits the event kinds
+	// event-watcher/k8s-event and drift-detector/gitops-drift and thread
+	// delivery from both sources on the gateway, and sets TRIAGE_SUBMIT on
+	// agent-api-auth. A change rolls the gateway pod, the A2A gateway, the
+	// auth callout and the A2A bus (its nats.conf gains or loses the
+	// watchers' stream crossings).
+	//
+	// The auth callout must be at the release that keys its identity map on
+	// audience before this is turned on: an older one refuses the map. Turn
+	// it off before rolling the operator back past that release.
+	// +optional
+	WatcherSubmit *bool `json:"watcherSubmit,omitempty"`
 }
 
 // ProfileTuning carries the AgentProfile knobs on the PlatformAgent.
@@ -2588,7 +2621,7 @@ type IntegrationSpec struct {
 	// context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
 	// ConfigMap until an administrator removes it there too.
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=2000
 	// +kubebuilder:validation:XValidation:rule="self.filter(r, r.role == 'gitops').size() <= 1",message="at most one repository may have role gitops"
 	// +optional
 	Repositories []RepositorySpec `json:"repositories,omitempty"`
@@ -3473,6 +3506,15 @@ type AgentStatus struct {
 	// +optional
 	BusMigration *BusMigrationStatus `json:"busMigration,omitempty"`
 
+	// Onboarding is the onboarding built-in's first-boot run (#5623): set once
+	// the operator sets the onboarding-canary schedule's first-boot run-now,
+	// and kept after it ends, so a schedule deleted and created again on this
+	// PlatformAgent doesn't onboard it a second time. It follows that run
+	// only; a run-now someone sets by hand isn't onboarding. Unset on an
+	// install that hasn't onboarded through the operator.
+	// +optional
+	Onboarding *PlatformAgentOnboardingStatus `json:"onboarding,omitempty"`
+
 	// Note, deliberately not a doc comment — the blank line below keeps it out of the
 	// CRD description that `kubectl explain` prints. As on the three status structs
 	// above, omitempty does nothing here: encoding/json has no notion of an empty
@@ -3671,6 +3713,37 @@ type BusMigrationRetry struct {
 	// Cause is why the retried attempt failed.
 	// +optional
 	Cause string `json:"cause,omitempty"`
+}
+
+// PlatformAgentOnboardingStatus is the onboarding built-in's first-boot run.
+type PlatformAgentOnboardingStatus struct {
+	// Phase is where the run is: Requested (the run-now is set and the
+	// schedule hasn't started it), Running, Succeeded or Failed. A run that
+	// was cancelled or lost reads Failed, with Reason saying which, and so
+	// does a run-now the schedule dropped without starting a task (Reason
+	// NotStarted), which nothing tries again, and one a person's run-now
+	// replaced before this record saw its task (Reason Superseded).
+	// +kubebuilder:validation:Enum=Requested;Running;Succeeded;Failed
+	Phase string `json:"phase"`
+
+	// RequestedAt is when the operator first recorded the first-boot run-now:
+	// the pass that set it, or a later pass when the field couldn't be
+	// written then (an older CRD that pruned it).
+	RequestedAt metav1.Time `json:"requestedAt"`
+
+	// TaskID is the run's task, once the schedule has started it.
+	// +optional
+	TaskID string `json:"taskID,omitempty"`
+
+	// CompletedAt is when the run ended.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
+	// Reason is how the run ended when it didn't succeed: the schedule's
+	// lastOutcome (Cancelled, Lost) or lastReason, NotStarted or Superseded.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{0,64}$`
+	// +optional
+	Reason string `json:"reason,omitempty"`
 }
 
 // BusMigrationStatus is one migration of the A2A bus between one NATS server

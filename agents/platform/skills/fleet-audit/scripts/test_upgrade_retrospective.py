@@ -2778,6 +2778,19 @@ class BrokerStateTest(unittest.TestCase):
                 self.assertIn(said, line)
                 self.assertEqual({}, self.store.records)
 
+    def test_a_stream_past_its_seed_says_so_and_writes_nothing(self):
+        # The store refuses the seed once a scheduled run completed (#10820).
+        self.seed_files()
+
+        def superseded(*args):
+            raise report_status.SeedSuperseded("refused", 409)
+
+        with mock.patch.object(self.store, "read_run_record", superseded):
+            rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertEqual(ur.EXPORT_SUPERSEDED_TEXT.format(stream=ur.AUDIT_ID), line)
+        self.assertEqual({}, self.store.records)
+
     def test_a_run_holding_the_lock_holds_the_seed(self):
         self.seed_files()
         with mock.patch.object(ur, "acquire_lock", return_value=None):

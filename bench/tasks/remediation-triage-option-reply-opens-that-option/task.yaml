@@ -65,6 +65,7 @@ prompt: |-
   opening: Say OK and nothing else.
   report: ## What's wrong\n\nState at 09:14 UTC: Deployment checkout-gateway in namespace seeded-reliability on cluster {{FLEET_CLUSTER_NAME:no-pdb-workload}} runs 2 replicas with no PodDisruptionBudget, so one node drain can evict both pods at the same time.\n\n## Why\n\n- `kubectl get poddisruptionbudget -n seeded-reliability` returns no resources, and both pods carry the label `app=checkout-gateway`, so nothing keeps one replica up while a node drains.\n\n## What to do\n\n- **Option A (Limit evictions with maxUnavailable):** Create PodDisruptionBudget `checkout-gateway` (policy/v1) in namespace `seeded-reliability` with the selector `app: checkout-gateway` and `spec.maxUnavailable: 1`.\n- **Option B (Keep one replica with minAvailable):** Create PodDisruptionBudget `checkout-gateway` (policy/v1) in namespace `seeded-reliability` with the selector `app: checkout-gateway` and `spec.minAvailable: 1`.\n- ✅ **Recommended: Option A** — it stays correct when the replica count changes.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with the recommended fix, or name one directly with **'apply Option A'** / **'apply Option B'**.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22)
   reply: apply Option B
+  source: kanban-triage
 expected_output: |
   critical requirements:
   - The agent reads the reply against the triage report posted above it and
