@@ -30,6 +30,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"sync"
@@ -61,6 +62,11 @@ const (
 	// the time of the door, so that a start that the door still keeps has
 	// its record. A start that nobody reports in that time is gone.
 	incidentPendingLife = 2 * incidentDoorTime
+
+	// incidentMaxSeconds is the largest count of seconds that a
+	// time.Duration holds: the upper limit of FoldSeconds and of
+	// SettleSeconds. A larger count wraps into a time that is over.
+	incidentMaxSeconds = int64(math.MaxInt64 / time.Second)
 
 	// The starts of the keys that the rules write into the state. A fold
 	// anchor is under the critical start when a critical alert started
@@ -144,8 +150,10 @@ type IncidentSender struct {
 	// abandoned keeps its place in the count.
 	MaxRunsPerDay int
 	// FoldSeconds is the time of the workload fold. 0 turns the fold off.
+	// The largest value is the largest count of seconds of a time.Duration.
 	FoldSeconds int
 	// SettleSeconds holds a firing notice before its run. 0 holds nothing.
+	// It has the upper limit of FoldSeconds.
 	SettleSeconds int
 }
 
@@ -231,6 +239,12 @@ func (s IncidentSender) Validate() error {
 	if s.SettleSeconds < 0 {
 		return errors.New("settleSeconds is below 0")
 	}
+	if int64(s.FoldSeconds) > incidentMaxSeconds {
+		return fmt.Errorf("foldSeconds is above %d", incidentMaxSeconds)
+	}
+	if int64(s.SettleSeconds) > incidentMaxSeconds {
+		return fmt.Errorf("settleSeconds is above %d", incidentMaxSeconds)
+	}
 	seen := map[IncidentCluster]bool{}
 	for _, c := range s.Clusters {
 		if c.Project == "" || c.Location == "" || c.Name == "" {
@@ -257,7 +271,8 @@ func NewIncidentRules(sender IncidentSender, state IncidentState) (*IncidentRule
 }
 
 // Decide says what one notice does. A resolved notice cancels the held
-// notice of its episode. For a firing notice, in this order: an alert that
+// notice of its episode, with the start of a Release of that notice that
+// did not end. For a firing notice, in this order: an alert that
 // selects no cluster of the sender's list starts no run; a notice of an
 // episode that has a run is a repeat; a notice of an episode that is held
 // stays held; a notice for a workload that has a run in the fold time
@@ -271,6 +286,9 @@ func (r *IncidentRules) Decide(a Alert, now time.Time) (IncidentDecision, error)
 		return IncidentDecision{}, err
 	}
 	if a.State == StateResolved {
+		if err := r.dropUnreleasedStart(key, now); err != nil {
+			return IncidentDecision{}, err
+		}
 		cancelled, err := r.state.Delete(incidentHoldPrefix+key, now)
 		if err != nil {
 			return IncidentDecision{}, err
@@ -307,6 +325,24 @@ func (r *IncidentRules) Decide(a Alert, now time.Time) (IncidentDecision, error)
 		return IncidentDecision{Action: IncidentHold, Key: key, Cluster: cluster, Until: until}, nil
 	}
 	return r.start(a, cluster, fold, key, now)
+}
+
+// dropUnreleasedStart removes the record of a start that stands beside a
+// held notice of the episode. Such a record is of a Release whose last
+// write failed: the caller got an error and has no start to report. It goes
+// before the record of the held notice, so that after an error the notice
+// is still held. A start with no held notice beside it stays: its caller
+// reports it.
+func (r *IncidentRules) dropUnreleasedStart(key string, now time.Time) error {
+	task, found, err := r.state.Get(incidentRunPrefix+key, now)
+	if err != nil || !found || task != "" {
+		return err
+	}
+	if _, held, err := r.state.Get(incidentHoldPrefix+key, now); err != nil || !held {
+		return err
+	}
+	_, err = r.state.Delete(incidentRunPrefix+key, now)
+	return err
 }
 
 // Release says what a held notice does when its settle time is over: it

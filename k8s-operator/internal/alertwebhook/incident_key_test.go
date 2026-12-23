@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -248,12 +249,27 @@ func TestIncidentSenderValidate(t *testing.T) {
 	if err := incidentTestSenderRules(func(s *IncidentSender) { s.FoldSeconds, s.SettleSeconds, s.MaxRunsPerDay = 0, 0, 1 }).Validate(); err != nil {
 		t.Errorf("the smallest values: %v", err)
 	}
+	// The largest count of seconds that a duration holds is taken, and a
+	// fold of that time is one: its anchor ends behind now.
+	largest := int(math.MaxInt64 / int64(time.Second))
+	long, err := NewIncidentRules(incidentTestSenderRules(func(s *IncidentSender) { s.FoldSeconds, s.SettleSeconds = largest, largest }), newIncidentMemory())
+	if err != nil {
+		t.Fatalf("the largest values: %v", err)
+	}
+	incidentWantAction(t, incidentDecide(t, long, incidentPodAlert("p1", "abcde"), incidentT0), IncidentHold)
+	incidentWantAction(t, incidentDecide(t, long, incidentPodAlert("p1", "abcde"), incidentT0.Add(time.Hour)), IncidentHeld)
 	bad := map[string]func(*IncidentSender){
-		"a name that is no label":    func(s *IncidentSender) { s.Name = "Example Sender" },
-		"a name of 41 characters":    func(s *IncidentSender) { s.Name = strings.Repeat("s", MaxSenderLen+1) },
-		"no cap":                     func(s *IncidentSender) { s.MaxRunsPerDay = 0 },
-		"a fold time below 0":        func(s *IncidentSender) { s.FoldSeconds = -1 },
-		"a settle time below 0":      func(s *IncidentSender) { s.SettleSeconds = -1 },
+		"a name that is no label": func(s *IncidentSender) { s.Name = "Example Sender" },
+		"a name of 41 characters": func(s *IncidentSender) { s.Name = strings.Repeat("s", MaxSenderLen+1) },
+		"no cap":                  func(s *IncidentSender) { s.MaxRunsPerDay = 0 },
+		"a fold time below 0":     func(s *IncidentSender) { s.FoldSeconds = -1 },
+		"a settle time below 0":   func(s *IncidentSender) { s.SettleSeconds = -1 },
+		"a fold time above a duration": func(s *IncidentSender) {
+			s.FoldSeconds = int(math.MaxInt64/int64(time.Second)) + 1
+		},
+		"a settle time above a duration": func(s *IncidentSender) {
+			s.SettleSeconds = int(math.MaxInt64/int64(time.Second)) + 1
+		},
 		"a cluster with no project":  func(s *IncidentSender) { s.Clusters[0].Project = "" },
 		"a cluster with no location": func(s *IncidentSender) { s.Clusters[0].Location = "" },
 		"a cluster with no name":     func(s *IncidentSender) { s.Clusters[0].Name = "" },
@@ -1011,7 +1027,16 @@ func TestIncidentAnErrorOfTheStateIsReturned(t *testing.T) {
 		}, 3},
 		{"a resolved notice", settle, nil, func(r *IncidentRules, _ IncidentDecision) (IncidentDecision, error) {
 			return r.Decide(resolved, incidentT0)
-		}, 1},
+		}, 2},
+		{"a resolved notice behind a release that did not end", settle, func(r *IncidentRules) IncidentDecision {
+			// The state of a Release whose last write failed: the held
+			// notice and the record of its start.
+			held, _ := r.Decide(incidentAlert("e1", nil), incidentT0)
+			_ = r.state.Put(incidentRunPrefix+held.Key, "", until.Add(incidentPendingLife))
+			return held
+		}, func(r *IncidentRules, _ IncidentDecision) (IncidentDecision, error) {
+			return r.Decide(resolved, until)
+		}, 4},
 		{"a release", settle, func(r *IncidentRules) IncidentDecision {
 			d, _ := r.Decide(incidentPodAlert("p1", "abcde"), incidentT0)
 			return d
@@ -1128,6 +1153,72 @@ func TestIncidentAReleaseThatFailsAtItsLastWrite(t *testing.T) {
 		t.Fatalf("Release of the next episode: %v", err)
 	}
 	incidentWantAction(t, over, IncidentOverCap)
+}
+
+// The last write of Release fails, and the resolved notice of the episode
+// comes before a second Release: it cancels the held notice and removes the
+// record of the start, which no caller has. The next notice of the episode
+// is a new one, and the workload folds into no run.
+func TestIncidentAResolvedNoticeBehindAReleaseThatFailedAtItsLastWrite(t *testing.T) {
+	state := &incidentFailingState{inner: newIncidentMemory()}
+	sender := incidentTestSenderRules(func(s *IncidentSender) { s.SettleSeconds = 60 })
+	rules, err := NewIncidentRules(sender, state)
+	if err != nil {
+		t.Fatalf("NewIncidentRules: %v", err)
+	}
+	a := incidentPodAlert("p1", "abcde")
+	other := incidentPodAlert("p2", "fghij")
+	resolved := incidentPodAlert("p1", "abcde")
+	resolved.State = StateResolved
+	until := incidentT0.Add(60 * time.Second)
+	incidentWantAction(t, incidentDecide(t, rules, a, incidentT0), IncidentHold)
+	// The calls of this Release: the read of the hold, the read of the run,
+	// the two fold anchors, the day count, the anchor, the record of the
+	// run, and the delete of the hold.
+	const lastWrite = 8
+	state.calls, state.failAt = 0, lastWrite
+	if d, err := rules.Release(a, until); !errors.Is(err, errIncidentTestFail) || d != (IncidentDecision{}) {
+		t.Fatalf("Release with a fault at its last write: %+v and the error %v", d, err)
+	}
+	if state.calls != lastWrite {
+		t.Fatalf("Release made %d calls, want %d: the fault was not at the last write", state.calls, lastWrite)
+	}
+	state.failAt = 0
+	d := incidentDecide(t, rules, resolved, until.Add(time.Second))
+	incidentWantAction(t, d, IncidentResolved)
+	if !d.Cancelled {
+		t.Errorf("the resolved notice cancelled no held notice")
+	}
+	// The record of the start is gone with the hold: a notice of another pod
+	// of the workload does not fold, and a notice of the episode is held as
+	// a new one.
+	incidentWantAction(t, incidentDecide(t, rules, other, until.Add(2*time.Second)), IncidentHold)
+	incidentWantAction(t, incidentDecide(t, rules, a, until.Add(3*time.Second)), IncidentHold)
+	if released, err := rules.Release(a, until.Add(4*time.Second)); err != nil || released.Action != IncidentHeld {
+		t.Errorf("Release of the new notice before its settle time: %+v and the error %v", released, err)
+	}
+}
+
+// A resolved notice leaves the record of a start that has no held notice
+// beside it: the caller has that start and reports it.
+func TestIncidentAResolvedNoticeLeavesAStartThatTheCallerHas(t *testing.T) {
+	rules := newIncidentTestRules(t, nil)
+	a := incidentAlert("e1", nil)
+	start := incidentDecide(t, rules, a, incidentT0)
+	incidentWantAction(t, start, IncidentStart)
+	resolved := incidentAlert("e1", func(a *Alert) { a.State = StateResolved })
+	d := incidentDecide(t, rules, resolved, incidentT0.Add(time.Second))
+	incidentWantAction(t, d, IncidentResolved)
+	if d.Cancelled {
+		t.Errorf("the resolved notice cancelled a held notice, and none was held")
+	}
+	incidentWantAction(t, incidentDecide(t, rules, a, incidentT0.Add(2*time.Second)), IncidentRepeat)
+	if err := rules.Started(start, "task-1", incidentT0.Add(3*time.Second)); err != nil {
+		t.Fatalf("Started: %v", err)
+	}
+	if repeat := incidentDecide(t, rules, a, incidentT0.Add(4*time.Second)); repeat.Action != IncidentRepeat || repeat.Task != "task-1" {
+		t.Errorf("the repeat behind the report: %+v", repeat)
+	}
 }
 
 // The pattern of a Deployment's pod name is the one of the event watcher:
