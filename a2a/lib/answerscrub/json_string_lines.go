@@ -457,27 +457,46 @@ func oddBackslashesBefore(s string, at int) bool {
 // restoreEscapedQuotes puts a backslash in front of each bare quote that
 // stands straight after a marker in out where in, the text out was scrubbed
 // from, has the text after it only behind an escaped quote: first to last,
-// while out holds more than want bare quotes.
+// while out holds more than want bare quotes. It tries at most
+// restoreQuoteBudget markers, each a scan of in, so a piece costs a bounded
+// number of passes over it; a piece that needs more is left unrepaired, and
+// coreFramed masks it with its quotes kept, which masks no less.
 func restoreEscapedQuotes(in, out string, want int) string {
-	from := 0
-	for bareQuotes(out) > want {
+	excess := bareQuotes(out) - want
+	if excess <= 0 {
+		return out
+	}
+	var b strings.Builder
+	b.Grow(len(out) + excess)
+	copied, from := 0, 0
+	for tries := 0; excess > 0; tries++ {
+		if tries == restoreQuoteBudget {
+			return out
+		}
 		i := strings.Index(out[from:], Redacted+`"`)
 		if i < 0 {
-			return out
+			break
 		}
 		at := from + i + len(Redacted)
 		from = at + 1
-		rest := out[at+1:]
+		rest := out[from:]
 		if j := strings.Index(rest, Redacted); j >= 0 {
 			rest = rest[:j]
 		}
 		if escaped, bare := quoteBefore(in, rest); escaped && !bare {
-			out = out[:at] + `\` + out[at:]
-			from++
+			b.WriteString(out[copied:at])
+			b.WriteByte('\\')
+			copied = at
+			excess--
 		}
 	}
-	return out
+	b.WriteString(out[copied:])
+	return b.String()
 }
+
+// restoreQuoteBudget is how many markers restoreEscapedQuotes looks at in a
+// piece before it leaves the piece to maskKeepingQuotes.
+const restoreQuoteBudget = 16
 
 // quoteBefore says whether rest stands in s behind an escaped quote, and
 // whether it stands behind a bare one.
@@ -489,7 +508,7 @@ func quoteBefore(s, rest string) (escaped, bare bool) {
 			return escaped, bare
 		}
 		at := from + i
-		if at > 0 && s[at-1] == '\\' {
+		if oddBackslashesBefore(s, at) {
 			escaped = true
 		} else {
 			bare = true

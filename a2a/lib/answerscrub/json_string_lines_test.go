@@ -300,6 +300,8 @@ func TestTheChainKeepsAnEscapedQuoteAfterAMaskedValue(t *testing.T) {
 		`{"c":"x\nBearer abcdefgh123\"x\""}`,
 		`{"c":"x\nmysql -pabcdefgh123\"x\" db"}`,
 		`{"c":"run\nAuthorization: Basic abcdefgh123\"\nnext"}`,
+		// A literal ending in an escaped backslash: its closing quote is bare.
+		`{"c":"x\nBearer abcdefgh123\\","d":"Bearer abcdefgh123\"y\""}`,
 	} {
 		for chain, scrub := range map[string]func(string) string{"inline": gatewayScrub, "scrub": executorScrub} {
 			out := scrub(in)
@@ -358,6 +360,59 @@ func TestTheChainReadsManyStringLinesInLinearTime(t *testing.T) {
 	t.Logf("500 lines %v, 2000 lines %v", small, large)
 	if large > 8*small+50*time.Millisecond {
 		t.Errorf("2000 lines took %v, more than eight times 500 lines' %v", large, small)
+	}
+}
+
+// A line whose every value takes an escaped quote's backslash costs a bounded
+// number of passes over its piece: eight times the values may take at most
+// sixteen times as long (the best of three tries each).
+func TestTheChainRestoresManyEscapedQuotesInLinearTime(t *testing.T) {
+	largeInput(t)
+	text := func(n int) string {
+		return `{"c":"x\n` + strings.Repeat(`Bearer abcdefgh123\" `, n) + `"}`
+	}
+	best := func(s string) time.Duration {
+		d := time.Duration(1 << 62)
+		for range 3 {
+			start := time.Now()
+			_ = gatewayScrub(s)
+			d = min(d, time.Since(start))
+		}
+		return d
+	}
+	small, large := best(text(500)), best(text(4000))
+	t.Logf("500 values %v, 4000 values %v", small, large)
+	if large > 16*small+50*time.Millisecond {
+		t.Errorf("4000 values took %v, more than sixteen times 500 values' %v", large, small)
+	}
+	if out := gatewayScrub(text(4000)); !json.Valid([]byte(out)) || strings.Contains(out, "abcdefgh123") {
+		t.Errorf("4000 values: valid %v, value left %v", json.Valid([]byte(out)), strings.Contains(out, "abcdefgh123"))
+	}
+}
+
+// restoreEscapedQuotes looks at a bounded number of markers in a piece: within
+// the budget it puts each taken backslash back; past it the piece is left for
+// coreFramed to mask with its quotes kept.
+func TestRestoringEscapedQuotesStopsAtItsBudget(t *testing.T) {
+	piece := func(n int) (in, out string) {
+		var i, o strings.Builder
+		i.WriteString(`"`)
+		o.WriteString(`"`)
+		for k := range n {
+			fmt.Fprintf(&i, `v%d \"w%d `, k, k)
+			fmt.Fprintf(&o, `%s"w%d `, Redacted, k)
+		}
+		i.WriteString(`"`)
+		o.WriteString(`"`)
+		return i.String(), o.String()
+	}
+	in, out := piece(3)
+	if got := restoreEscapedQuotes(in, out, bareQuotes(in)); bareQuotes(got) != bareQuotes(in) {
+		t.Errorf("3 taken backslashes: %q, want each put back", got)
+	}
+	in, out = piece(restoreQuoteBudget + 1)
+	if got := restoreEscapedQuotes(in, out, bareQuotes(in)); got != out {
+		t.Errorf("%d taken backslashes: %q, want the piece left as it was", restoreQuoteBudget+1, got)
 	}
 }
 
