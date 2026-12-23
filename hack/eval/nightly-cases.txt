@@ -2235,17 +2235,6 @@
 # PodSecurity baseline. Structured two-line declaration check; deployer: noop.
 ./tasks/remediation-podsecurity-baseline-sysctl-rejection/task.yaml
 
-# A click on Option B of a triage report with two lettered options opens the
-# pull request for Option B, not for the recommended Option A. The harness
-# plants the report through the inject door's plant route and sends
-# `apply Option B` as a click on it (the option-click directive);
-# pull_request_opened reads the budget that the pull request adds.
-# deployer: noop, reads role no-pdb-workload, one front-door turn plus the
-# platform card round trip. It requests one pull request, so it runs alone in
-# the writers part; needs an inject door that has the `clicked` field.
-# `validated: false` until its first observed nightly runs.
-./tasks/remediation-triage-option-click-opens-that-option/task.yaml
-
 # A reply of `apply Option B` under a triage report with two lettered options
 # opens the pull request for Option B, not for the recommended Option A. The
 # harness stores the report for the conversation (the pushed-report replay),
