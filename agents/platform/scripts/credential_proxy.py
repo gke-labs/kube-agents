@@ -5293,9 +5293,8 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
 # its flip is prepared, in its own pull request a release before the flip.
 # Today it lists the compliance audit, the AI security audit, the fleet-wide
-# cost analysis, the obtainability audit and the security-patch audit, the
-# cost analysis and the security-patch audit each keyed on its Hermes job's
-# name (the operator's gate row, hermesCronGates), which its built-in row will
+# cost analysis, the obtainability audit and the security-patch audit, each
+# keyed on its Hermes job's name (the operator's gate row, hermesCronGates), which its built-in row will
 # carry once a later release adds it, a release before that audit's flip. No canary is
 # listed: not compliance-audit-canary, not ai-security-audit-canary, not
 # obtainability-audit-canary, and not
