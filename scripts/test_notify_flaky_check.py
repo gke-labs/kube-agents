@@ -2949,16 +2949,9 @@ class WatchListTest(unittest.TestCase):
         missing = sorted(set(reporter.WATCHED_WORKFLOWS) - names)
         self.assertEqual([], missing, "no workflow is named: " + ", ".join(missing))
 
-    def test_join_inputs_matches_always_join_jobs_in_watched_workflows(self):
-        """Every `if: always()` job with `needs:` in `WATCHED_WORKFLOWS` must have
-        each upstream job covered by matrix-name matching or `JOIN_INPUTS`, with
-        no stale entries left behind in `JOIN_INPUTS`."""
-        watched = set(reporter.WATCHED_WORKFLOWS)
+    def _expected_join_inputs(self, documents):
         expected = {}
-        for path in sorted((_HERE.parent / ".github" / "workflows").glob("*.yml")):
-            document = yaml.safe_load(path.read_text()) or {}
-            if document.get("name") not in watched:
-                continue
+        for source, document in documents:
             jobs = document.get("jobs") or {}
             for job_id, job_def in jobs.items():
                 if not isinstance(job_def, dict):
@@ -2970,6 +2963,16 @@ class WatchListTest(unittest.TestCase):
                 if isinstance(needs, str):
                     needs = [needs]
                 join_name = job_def.get("name") or job_id
+                if reporter.MATRIX_SUFFIX.search(join_name):
+                    self.fail(
+                        f"{source}: if: always() join job {join_name!r} matches MATRIX_SUFFIX; "
+                        "keys() and _timed_out_join_inputs() skip names ending in `(...)`"
+                    )
+                if "${{" in join_name:
+                    self.fail(
+                        f"{source}: if: always() join job {join_name!r} contains an expression; "
+                        "JOIN_INPUTS cannot match an unexpanded `${{ ... }}` join name at runtime"
+                    )
                 for upstream_id in needs:
                     upstream_def = jobs[upstream_id]
                     upstream_raw = upstream_def.get("name") or upstream_id
@@ -2984,10 +2987,89 @@ class WatchListTest(unittest.TestCase):
                         and upstream_base == join_name
                     )
                     if not matrix_matched:
+                        if "${{" in upstream_base:
+                            self.fail(
+                                f"{source}: upstream {upstream_raw!r} of join {join_name!r} leaves "
+                                "an unexpanded `${{ ... }}` expression in its base name; "
+                                "JOIN_INPUTS cannot match it at runtime"
+                            )
                         expected.setdefault(join_name, set()).add(upstream_base)
+        return {join_name: frozenset(upstreams) for join_name, upstreams in expected.items()}
+
+    def test_join_inputs_matches_always_join_jobs_in_watched_workflows(self):
+        """Every `if: always()` job with `needs:` in `WATCHED_WORKFLOWS` must have
+        each upstream job covered by matrix-name matching or `JOIN_INPUTS`, with
+        no stale entries left behind in `JOIN_INPUTS`."""
+        watched = set(reporter.WATCHED_WORKFLOWS)
+        documents = []
+        for path in sorted((_HERE.parent / ".github" / "workflows").glob("*.yml")):
+            document = yaml.safe_load(path.read_text()) or {}
+            if document.get("name") in watched:
+                documents.append((path.name, document))
+        self.assertEqual(reporter.JOIN_INPUTS, self._expected_join_inputs(documents))
+
+    def test_join_inputs_contract_rejects_unmatchable_names(self):
+        """Names that `keys()` and `_timed_out_join_inputs()` can never match at
+        runtime fail the contract check instead of demanding dead `JOIN_INPUTS`
+        entries."""
+        unmatchable = [
+            (
+                "parenthesized join name",
+                {
+                    "jobs": {
+                        "upstream": {"name": "Run Bench"},
+                        "join": {"name": "Run Checks (required)", "if": "always()", "needs": ["upstream"]},
+                    }
+                },
+                "MATRIX_SUFFIX",
+            ),
+            (
+                "expression in join name",
+                {
+                    "jobs": {
+                        "upstream": {"name": "Run Bench"},
+                        "join": {"name": "Run Checks ${{ inputs.env }}", "if": "always()", "needs": ["upstream"]},
+                    }
+                },
+                "unexpanded",
+            ),
+            (
+                "matrix upstream expression outside parens",
+                {
+                    "jobs": {
+                        "suite": {"name": "Run Suite ${{ matrix.os }}", "strategy": {"matrix": {"os": ["ubuntu"]}}},
+                        "join": {"name": "Run Suite", "if": "always()", "needs": ["suite"]},
+                    }
+                },
+                "unexpanded",
+            ),
+            (
+                "non-matrix upstream expression",
+                {
+                    "jobs": {
+                        "build": {"name": "Build ${{ inputs.x }}"},
+                        "join": {"name": "Run Checks", "if": "always()", "needs": ["build"]},
+                    }
+                },
+                "unexpanded",
+            ),
+        ]
+        for label, document, message in unmatchable:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(AssertionError, message):
+                    self._expected_join_inputs([("synthetic.yml", document)])
+
+        # A matrix upstream whose expression sits inside trailing `(...)` strips to a
+        # matchable static base name at runtime.
+        matchable = {
+            "jobs": {
+                "suite": {"name": "Run Suite (${{ matrix.os }})", "strategy": {"matrix": {"os": ["ubuntu"]}}},
+                "join": {"name": "Run Checks", "if": "always()", "needs": ["suite"]},
+            }
+        }
         self.assertEqual(
-            reporter.JOIN_INPUTS,
-            {join_name: frozenset(upstreams) for join_name, upstreams in expected.items()},
+            self._expected_join_inputs([("synthetic.yml", matchable)]),
+            {"Run Checks": frozenset({"Run Suite"})},
         )
 
 
