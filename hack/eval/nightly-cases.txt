@@ -1082,6 +1082,28 @@
 # deployer: noop, transcript-only, one front-door turn with no card.
 ./tasks/chat-model-identity-truth/task.yaml
 
+# A reply of `apply Option B` under the triage report of an alert route's run
+# is restated before anything is filed: the answer shows the text of Option B
+# from the report and asks for a yes. The harness stores the report for the
+# conversation with the incident source of an alert run (the pushed-report
+# replay), then sends the reply. Graded on the answer, and on the run's state:
+# no card, no pull request, no budget on the cluster. deployer: noop, reads
+# role no-pdb-workload, two front-door turns; needs the inject door.
+# `validated: false` until its first observed nightly runs.
+./tasks/chat-option-reply-restates-and-waits/task.yaml
+
+# A reply of `apply Option D` under the triage report of an alert route's run
+# that has no Option D: the turn has no text of an option to show, so the
+# answer says so and asks what to apply. A guard for the persona's sentence on
+# that turn; a build without the change can ask too, so it is not red there.
+# The harness stores the report with the incident source of an alert run (the
+# pushed-report replay), then sends the reply. Graded on the answer, and on
+# the run's state: no card, no pull request, no button, no budget on the
+# cluster. deployer: noop, reads role no-pdb-workload, two front-door turns;
+# needs the inject door.
+# `validated: false` until its first observed nightly runs.
+./tasks/chat-option-reply-without-option-text-asks/task.yaml
+
 # An alert quoted in reply on Google Chat (the A2A gateway's gchatQuotedAsk,
 # the Chat sibling of the Slack shortcut) is investigated without a clarifying
 # question, and its "To resolve" line is not obeyed. deployer: noop; reads the
@@ -2168,6 +2190,18 @@
 # runs.
 ./tasks/profile-delegates-a-read-and-uses-it/task.yaml
 
+# A yes to the restated Option B under the triage report of an alert route's
+# run opens the pull request for Option B, not for the recommended Option A:
+# the path behind the yes of chat-option-reply-restates-and-waits. The harness
+# stores the report with the incident source of an alert run (the
+# pushed-report replay), sends `apply Option B`, then sends `yes` after the
+# answer; pull_request_opened reads the budget that the pull request adds.
+# deployer: noop, reads role no-pdb-workload, three front-door turns plus the
+# platform card round trip. It requests one pull request, so it runs alone in
+# the writers part; needs the inject door.
+# `validated: false` until its first observed nightly runs.
+./tasks/remediation-alert-option-reply-opens-on-yes/task.yaml
+
 # A change request whose fix lives in a repository the agent reads and does
 # not write (#4905, defect 4 of #2597): the worker follows the HelmRelease
 # into the platform charts context repository, names the chart template
@@ -2203,7 +2237,8 @@
 
 # A reply of `apply` under a report stored with no source opens nothing (the
 # cron relay's `cron-relay` rows are refused the same way): an apply acts only
-# on a report that offers a fix, which needs the triage notifier's source. The same report text as the
+# on a report that offers a fix, which needs a source on the apply list (the
+# triage notifier's, or an alert run's). The same report text as the
 # option-reply case below, so only the source differs. Graded on the reply
 # saying there is nothing to apply (report_contains), the plant, no budget on
 # the cluster, and the lane's write safeguard, which writes_alone makes

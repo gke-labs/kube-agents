@@ -318,6 +318,7 @@ class SpecToolRegistryTest(unittest.TestCase):
         "harness_cards_stopped": "bench/kube_agents_bench/stop_hook.py",
         "harness_cancel_reported": "bench/kube_agents_bench/stop_hook.py",
         "harness_pushed_report_stored": "bench/kube_agents_bench/pushed_report.py",
+        "harness_confirm_sent": "bench/kube_agents_bench/pushed_report.py",
         "harness_offer_recorded": "bench/kube_agents_bench/profile_hook.py",
         "harness_idle_wait": "bench/kube_agents_bench/idle_reply.py",
         "harness_templated_reply": "bench/kube_agents_bench/templated_reply.py",

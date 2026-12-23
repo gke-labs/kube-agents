@@ -520,13 +520,16 @@ func TestTriageSectionsGiveTheProseOfEachPart(t *testing.T) {
 		// The body has no blank line at its ends, no lead of its first line
 		// and no tail of its last. The prose is the same lines without the
 		// fence and what it holds; an indented marker inside a fence is none
-		// of them.
-		{heading: "One", body: "first\n```\ninside\n    ```\n```\nlast", prose: []string{"first", "last"}},
-		// A part with no line has one empty line of prose.
+		// of them. The rows are each line of the body, with whether it is
+		// prose.
+		{heading: "One", body: "first\n```\ninside\n    ```\n```\nlast", prose: []string{"first", "last"},
+			rows: []triageRow{{"first", true}, {"```", false}, {"inside", false}, {"    ```", false}, {"```", false}, {"last", true}}},
+		// A part with no line has one empty line of prose and no row.
 		{heading: "Two", prose: []string{""}},
 		// A marker behind four spaces opens no fence: the two lines are
 		// prose, and the part is marked.
-		{heading: "Three", body: "```\nkept", prose: []string{"```", "kept"}, indented: true},
+		{heading: "Three", body: "```\nkept", prose: []string{"```", "kept"}, indented: true,
+			rows: []triageRow{{"```", true}, {"kept", true}}},
 	}
 	if got := triageSections(report); !reflect.DeepEqual(got, want) {
 		t.Errorf("triageSections = %+v, want %+v", got, want)

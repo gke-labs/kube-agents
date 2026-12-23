@@ -403,20 +403,37 @@ func TestAnotherWritersReportInAThreadIsLeftAndSaidSo(t *testing.T) {
 }
 
 // The bridge stores rows only under the gateway's sources (a2a-schedule, or a
-// kept source: a2a-alert or a thread delivery's a2a-*), and an apply acts on
-// none of them: lib.IncidentApplySources holds only the kanban notifier's
-// today. Issue #10588 adds a2a-triage to the apply list deliberately; this
-// test is to be changed with it, not around it.
-func TestBridgeStoredSourcesStayOffTheApplyListUntil10588AddsA2ATriage(t *testing.T) {
+// kept source: a2a-alert or a thread delivery's a2a-*). Of the apply list
+// (lib.IncidentApplySources) that is a2a-alert alone, the source the gateway
+// itself gives the post of an alert route's run and no thread delivery can
+// name (lib.ValidIncidentSource): the kanban notifier's source is never one
+// the gateway may ask the bridge to store under. Issue #10588 adds a2a-triage
+// to the apply list deliberately; this test is to be changed with it, not
+// around it.
+func TestTheOneApplySourceTheBridgeStoresIsTheAlertRuns(t *testing.T) {
+	var stored []string
 	for _, source := range lib.IncidentApplySources() {
 		if source == incidentStoreSource {
 			t.Errorf("the bridge's default source %q is on the apply list", source)
 		}
+		if lib.ValidIncidentSource(source) {
+			t.Errorf("apply source %q is one a thread delivery may name", source)
+		}
 		if lib.ValidKeptIncidentSource(source) {
-			t.Errorf("apply source %q is one the gateway may ask the bridge to store under", source)
+			stored = append(stored, source)
 		}
 	}
+	if len(stored) != 1 || stored[0] != lib.IncidentSourceAlert {
+		t.Errorf("apply sources the bridge may store under = %v, want [%s]", stored, lib.IncidentSourceAlert)
+	}
+	// A keep under each other apply source is refused: today that is the
+	// kanban notifier's.
+	others := 0
 	for _, source := range lib.IncidentApplySources() {
+		if source == lib.IncidentSourceAlert {
+			continue
+		}
+		others++
 		kv := &incidentKV{}
 		b := incidentBridge(t, kv)
 		keep := lib.IncidentKeep{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100", Report: "r", Source: source}
@@ -426,5 +443,8 @@ func TestBridgeStoredSourcesStayOffTheApplyListUntil10588AddsA2ATriage(t *testin
 		if got := kv.writes(); len(got) != 0 {
 			t.Errorf("source %q: writes = %v, want none", source, got)
 		}
+	}
+	if others == 0 {
+		t.Error("no apply source but the alert runs': the keep check ran for none")
 	}
 }

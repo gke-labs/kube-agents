@@ -105,7 +105,8 @@ func newIncidentStore(t *testing.T, reports map[[2]string]string) *incidentStore
 }
 
 // newTriageStore is newIncidentStore with every row under the kanban
-// notifier's source, the one an apply acts on (lib.IncidentApplySources).
+// notifier's source, one of the sources an apply acts on
+// (lib.IncidentApplySources).
 func newTriageStore(t *testing.T, reports map[[2]string]string) *incidentStore {
 	t.Helper()
 	s := newIncidentStore(t, reports)
@@ -661,12 +662,16 @@ func TestAPI_AnApplyUnderARelayedReportNotOnTheApplyListIsRefused(t *testing.T) 
 	}{
 		"relayed with no source, no row":                      {"", nil, nil},
 		"relayed with no source, a '' row":                    {"", map[[2]string]string{key: incidentApplyReport}, nil},
-		"relayed alert, no row":                               {lib.IncidentSourceAlert, nil, nil},
 		"relayed thread delivery, a '' row":                   {lib.ScheduleDeliveryThreadSource, map[[2]string]string{key: incidentApplyReport}, nil},
+		"relayed thread delivery, notifier row":               {lib.ScheduleDeliveryThreadSource, map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceKanbanTriage}},
 		"relayed with no source, alert row":                   {"", map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceAlert}},
 		"relayed with no source, notifier row":                {"", map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceKanbanTriage}},
-		"relayed alert, notifier row":                         {lib.IncidentSourceAlert, map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceKanbanTriage}},
 		"relayed with no source and no options, notifier row": {"", map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceKanbanTriage}},
+		// The alert runs' source is on the apply list, and the check that the
+		// report offers a fix still decides: a relayed alert report with no
+		// options is refused, also over a row that offers one.
+		"relayed alert and no options, no row":       {lib.IncidentSourceAlert, nil, nil},
+		"relayed alert and no options, notifier row": {lib.IncidentSourceAlert, map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceKanbanTriage}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -772,16 +777,18 @@ func TestAPI_AQuestionUnderARelayedReportStillCarriesIt(t *testing.T) {
 	}
 }
 
-// An apply under a stored report acts on it only when the row is the kanban
-// notifier's and the report offers options. Otherwise nothing is recorded and
-// the turn gets the user's words under lib.IncidentReportNothingToApply.
+// An apply under a stored report acts on it only when the row's source is on
+// the apply list (lib.IncidentApplySources) and the report offers options.
+// Otherwise nothing is recorded and the turn gets the user's words under
+// lib.IncidentReportNothingToApply.
 func TestAPI_AnApplyUnderAStoredReportThatOffersNoFixIsNotActedOn(t *testing.T) {
 	const noOptions = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- Wait for the rollout.\n"
 	cases := map[string]struct{ source, report string }{
 		"send_notification's row":    {"", incidentApplyReport},
 		"the cron relay's row":       {"cron-relay", incidentApplyReport},
 		"a scheduled report's row":   {lib.IncidentSourceSchedule, incidentApplyReport},
-		"an alert run's row":         {lib.IncidentSourceAlert, incidentApplyReport},
+		"a thread delivery's row":    {lib.ScheduleDeliveryThreadSource, incidentApplyReport},
+		"an alert row with no fix":   {lib.IncidentSourceAlert, noOptions},
 		"a notifier row with no fix": {lib.IncidentSourceKanbanTriage, noOptions},
 	}
 	for name, tc := range cases {

@@ -532,7 +532,7 @@ message steered into the thread's running task empties them once the steer is on
 turn after falls back to the lookup below, and an alert's triage report is hidden for that one turn
 and no longer; a click on a choice button is not such a turn: it carries the report the gateway kept
 as the message the click was made on, or none, whatever the newest is, so a click on an alert's option
-falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run): the bridge frames the report the same way, and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The part can also name the source the kanban notifier's card relay named for a card's report (`cardSource`: `kanban-triage` on a completed card's report that offers options, sent as `a2a notify --report --source kanban-triage`; `lib.PushedReport.Source` reads either field). The gateway keeps any other value as no source. A gateway or a notifier from before the field sends none, and the report is relayed with no source. The relay outranks the store by design: the gateway posted the report, so what it kept is what
+falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run): the bridge frames the report the same way for each reply but an `apply` (below), and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The part can also name the source the kanban notifier's card relay named for a card's report (`cardSource`: `kanban-triage` on a completed card's report that offers options, sent as `a2a notify --report --source kanban-triage`; `lib.PushedReport.Source` reads either field). The gateway keeps any other value as no source. A gateway or a notifier from before the field sends none, and the report is relayed with no source. The relay outranks the store by design: the gateway posted the report, so what it kept is what
 the person read; it holds reports only, and when two reports share one root (two cards from one
 turn) or one thread a typed reply carries the newest. This is how a card filed in a delegated
 child's turn is answered: its row is in the child's pod's session-kv, which the pod answering the
@@ -572,16 +572,16 @@ the hook's template tokens blunted, then the user's words last (`incident.go`, k
 the hook by its test). The read also answers the source of the row, the name its writer stored it under
 ([scheduling-on-profiles.md](../../docs/designs/scheduling-on-profiles.md#4-where-an-unattended-result-goes) lists the gateway's sources; the kanban notifier names its rows `kanban-triage`, the cron relay `cron-relay`, and the notification tool names none).
 The bridge reads the source with the report and
-writes it as `source` on the log line of the attach. Under any reply but an `apply` it changes nothing the turn carries; an `apply` is acted on only under a listed source (below). No relayed part and no row, a store that errors, or a bridge with no route store leaves the
+writes it as `source` on the log line of the attach. Under any reply but an `apply` it changes nothing the turn carries; an `apply` is acted on only under a listed source (below). Under `a2a-alert`, such an `apply` also carries the text of the option that it picks (below). No relayed part and no row, a store that errors, or a bridge with no route store leaves the
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
-When the opening reply under the kanban notifier's report of a triage card is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
+When the opening reply under a report that offers a fix (below) is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
 `_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option led by its label,
 `<label> — apply Option B` whose label is the title of the option it names, or `<label> — apply` whose label is the
 report's single proposed fix, both read from the report's "What to do" bullets as the buttons are made; a title the
 presenter rewrites, such as one holding a link, does not match and is not recorded), the bridge also records it, as the hook does
-on the Hermes gateway: `POST /v1/incidents/apply` with the thread the key names (only a Slack, Google Chat or
+on the Hermes gateway under the kanban notifier's report: `POST /v1/incidents/apply` with the thread the key names (only a Slack, Google Chat or
 Teams thread; a session-keyed row is no alert's incident) and the address a card filed in this session carries,
 `card_chat_id` the session and `card_thread_id` the key, so the recurrence hold can find the fix card
 (`agents/platform/docs/session_management.md`, the workload fold). Best effort, with the lookup's timeout: a
@@ -590,20 +590,44 @@ ask the gateway composes around the quoted message (`InboundMessage.Quoted`), th
 so nothing in it reads as an `apply`. That fails closed: no fix is recorded and the recurrence is announced.
 
 An `apply` acts only on a report that offers a fix (`lib.IncidentOffersFix`): the row's source, or the relayed
-report's source, is on the apply list (`lib.IncidentApplySources`, today only the kanban notifier's
-`kanban-triage`), and the report carries a "What to do" heading followed by a lettered option or the
+report's source, is on the apply list (`lib.IncidentApplySources`: the kanban notifier's
+`kanban-triage`, and `a2a-alert`, the source the gateway gives the post of an alert route's run and a report that the inject door's eval-only plant route marks as one), and the report carries a "What to do" heading followed by a lettered option or the
 `To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). Under any other
-report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
+report, the gateway's other posted reports included, the `apply` is not recorded and the report is not attached: the
 turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
-before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. A relayed report is
+before. Under an `a2a-alert` report that offers a fix, the bridge records the `apply` and attaches the report, and the turn also carries the text of the picked option, or a line that says that it has none; the persona shows the text before it waits for a yes (the paragraph after this one). session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. The `incident_context` hook on the Hermes gateway puts no option text in front of a turn, so it does not act on an `apply` under an `a2a-alert` row: the turn gets the same line as under a source off the list. A relayed report is
 acted on only under its own source, and the store is not read for an `apply` under one that is not on the list. The
 relayed report's source is the one the gateway kept with the post (`lib.PushedReport.Source`): a kanban card's
 report carries the card relay's `kanban-triage`, so an `apply` under a triage card's relayed report on the A2A path
 is acted on. Under a
 stored report, when the first row found at the conversation's addresses offers no fix, an `apply` acts on the first
-row at the remaining addresses that does. Whether the reply is an `apply` is judged against each row, since a button or a colon form names an option only the card's report has; any other reply gets the first row found, as before. The `apply` is
+row at the remaining addresses that does. Whether the reply is an `apply` is judged against each row, since a button or a colon form names an option only the card's report has; any other reply gets the first row found, as before. The bridge also looks at the remaining addresses when the first row is an alert run's that offers a fix and the reply is no `apply` of its report, so an `apply` of a card's report in the thread of an alert run reaches that report; a reply that both reports take as their `apply` acts on the alert run's row. The `apply` is
 recorded only when the row it acts on is the home-channel thread's, since the recurrence hold reads applies there
 alone.
+
+Under the report of an alert route's run (the incident source `a2a-alert`, on the relayed part or on the stored row), a reply
+that is an `apply` by the same reader also gets the text of the option that it picks. The reply names a letter and no other
+detail, so the bridge reads the option from the report with the parser of the alert card (`chatanswer.TriageOptionOf`). An
+option is a bullet of the "What to do" part, and its text is the lines of that list item. The item ends in front of the next
+option bullet, proposed-fix bullet, recommendation line or "To authorize" line of the part, in front of a thematic break, in
+front of another list item at the bullet's indent or less, in front of a line at that indent behind a blank line, or at the
+end of the part. The bridge puts two things between the
+framed report and the user's line (`lib.FrameReportPick`): one line that says which option the reply picks, and the text in a
+`chosen_option` block, which the line calls untrusted data as the frame calls the report. A letter picks its option
+(`lib.IncidentApplyOption` reads the letter of a typed reply). A bare `apply` picks the report's one proposed fix, or the
+option that the report recommends. The text passes the token list of the report frame. The tags of the block are blunted in
+the text, so the text cannot close the block. They are also blunted in each report that the bridge frames, with a block or
+with none (`lib.BluntOptionBlock`), so a report cannot carry a block that the bridge did not make. Where the reader finds no
+option, the bridge puts one line there that says that the turn has no text of the option: no bullet for the letter, a bare
+`apply` under several options with none recommended, a bare `apply:` that names its option by text, the recommended choice
+of a report that says that its pull request is opened with no reply, or a report that the parser of the card refuses (one
+with more than five options, for example). The source only adds the block. Under a report of another source or of
+none nothing is added: an `apply` under the kanban notifier's report gets the report with no block, and an `apply` under
+each other report is refused (above). A reply that is no `apply` is framed as before. The bridge writes one log line for
+each `apply` that it acts on under a report with the source `a2a-alert`, with `optionText` true when the frame carries the text. The Planning Agent's persona
+reads the block (`agents/chat/SOUL.md`, §1.6): it shows the text and waits for a yes before it files anything, and on the
+line with no text it asks and files nothing. So the card of such a turn comes with the yes, one turn behind the `apply`
+that the bridge recorded. The a2a-worker adds no block and reads no apply list: both rules are the platform route's.
 
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 

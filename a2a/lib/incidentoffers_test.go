@@ -120,7 +120,10 @@ func TestIncidentOffersFix(t *testing.T) {
 		{IncidentSourceKanbanTriage, none, false},
 		{"", offers, false},
 		{IncidentSourceSchedule, offers, false},
-		{IncidentSourceAlert, offers, false},
+		// The alert runs' source is on the list, and the check that the
+		// report offers a fix still decides.
+		{IncidentSourceAlert, offers, true},
+		{IncidentSourceAlert, none, false},
 		{ScheduleDeliveryThreadSource, offers, false},
 	}
 	for _, c := range cases {

@@ -37,7 +37,8 @@ APPLY_CASES = json.loads((_HERE / "testdata" / "apply_cases.json").read_text(enc
 # The reports kanban_notifier.actionable_report and every copy of it are tested on.
 ACTIONABLE_REPORTS = json.loads((_HERE / "testdata" / "actionable_reports.json").read_text(encoding="utf-8"))
 # A What to do section that offers a fix, appended to a report so an apply
-# under it is acted on; the kanban notifier's source, the one an apply acts on.
+# under it is acted on; the kanban notifier's source, the one this hook acts
+# on an apply under.
 OFFER = "\n## What to do\n- **To authorize:** reply 'apply' to open a pull request.\n"
 TRIAGE = "kanban-triage"
 
@@ -479,7 +480,8 @@ class ApplyRecordingTest(unittest.TestCase):
 
 
 class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
-    """An `apply` acts only on a report from APPLY_SOURCES that offers options.
+    """This hook acts on an `apply` only under a report that offers options,
+    from a source on APPLY_SOURCES and not on CONFIRM_STEP_SOURCES.
 
     Under any other the reply is not recorded and reaches the agent with
     NOTHING_TO_APPLY in place of the report. Any other reply is answered with
@@ -515,6 +517,25 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
         for source in ("a2a-schedule", "a2a-alert", "a2a-trigger"):
             with self.subTest(source=source):
                 self.assert_refused(*self.reply("apply", self.OFFERS, source, platform="slack"))
+
+    def test_an_apply_under_an_alert_runs_report_is_refused_without_the_confirm_step(self):
+        # a2a-alert is on the apply list, and an apply under it acts only
+        # through the hermes-bridge's confirm step (CONFIRM_STEP_SOURCES). This
+        # hook has no such step, so it does not act: nothing is recorded, and
+        # the turn gets the user's words under NOTHING_TO_APPLY.
+        self.assertIn("a2a-alert", ic.APPLY_SOURCES)
+        self.assertEqual(ic.CONFIRM_STEP_SOURCES, frozenset({"a2a-alert"}))
+        self.assertLessEqual(ic.CONFIRM_STEP_SOURCES, ic.APPLY_SOURCES)
+        for text in ("apply", "apply Option A"):
+            for platform in ("slack", "google_chat"):
+                with self.subTest(text=text, platform=platform):
+                    self.assert_refused(*self.reply(text, self.OFFERS, "a2a-alert", platform=platform), text=text)
+        # The same under a row that the hook recovers through the raw payload.
+        result, post = self.reply(
+            "apply", None, None, recovered=(self.OFFERS, "a2a-alert"), thread_id=None,
+            raw_message=_chat_payload("spaces/AAA/threads/R1"),
+        )
+        self.assert_refused(result, post)
 
     def test_an_apply_under_a_kanban_triage_report_with_options_is_recorded_and_spliced(self):
         result, post = self.reply("apply Option A", self.OFFERS, TRIAGE, platform="slack")

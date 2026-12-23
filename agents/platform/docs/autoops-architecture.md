@@ -195,7 +195,7 @@ that gates on the report's shape rather than on where the write came from — th
 event-triage card from an ordinary one by the time it runs, so the artifact is the test.
 
 The remote writers go through `POST /v1/incidents`, which keeps the first report per thread by default: later chatter in the
-thread cannot overwrite the decision record. The one exception is the kanban notifier's write (source `kanban-triage`, the only source an `apply` acts on), which takes over a row whose source is '' (a `send_notification` post, or a row from before the sources); its own rows and every other named row stay first-write-wins. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
+thread cannot overwrite the decision record. The one exception is the kanban notifier's write (source `kanban-triage`), which takes over a row whose source is '' (a `send_notification` post, or a row from before the sources); its own rows and every other named row stay first-write-wins. No other source's write takes a row over, the other source an `apply` acts on, `a2a-alert`, included. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
 every report of its UTC day into one thread and a reply there is answered with the newest; `a2a-alert` for the report of an alert route's run; and a thread delivery's own source (`a2a-trigger` when it names none). A replaced row's age
 restarts. A replace updates only a row the same source wrote, so a report another writer stored in that thread
 (the relay, the notifier, a triage card, every row from before the `source` column) stays first-write-wins, and

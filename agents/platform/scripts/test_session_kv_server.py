@@ -17570,10 +17570,42 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self.assertEqual(response.json()["detail"], "report has nothing to apply")
         self.assertEqual(self._applies(), 0)
 
+    def test_an_alert_runs_report_offering_options_is_recorded(self):
+        # The hermes-bridge stores the report of an alert route's run with
+        # replace, under the alert runs' source.
+        body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "report": APPLY_OFFERS_REPORT, "source": "a2a-alert", "replace": True}
+        self.assertEqual(self.client.post("/v1/incidents", json=body).json(), {"status": "stored"})
+        response = self._apply()
+        self.assertEqual((response.status_code, response.json()), (200, {"status": "recorded"}))
+        self.assertEqual(self._applies(), 1)
+
+    def test_an_alert_runs_report_offering_no_options_is_refused(self):
+        self._store("## What's wrong\nNothing broke.\n\n## What to do\n- Nothing.\n", "a2a-alert")
+        response = self._apply()
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"], "report has nothing to apply")
+        self.assertEqual(self._applies(), 0)
+
+    def test_an_alert_runs_write_takes_over_no_row(self):
+        # The take-over of a row with no source is the kanban notifier's alone:
+        # a write under the alert runs' source leaves such a row as it was, with
+        # replace and without it, so an apply under it stays refused. Each case
+        # starts from its own row.
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                self.setUp()
+                self._store("an earlier post with no source")
+                body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "report": APPLY_OFFERS_REPORT, "source": "a2a-alert", "replace": replace}
+                self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 200)
+                self.assertEqual(self._row(), ("an earlier post with no source", ""))
+                self.assertEqual(self._apply().status_code, 409)
+                self.assertEqual(self._applies(), 0)
+
     def test_a_report_from_any_other_source_is_refused_whatever_it_offers(self):
         # cron-relay is the cron relay's in-process row, '' send_notification's; the
-        # a2a-* sources are the A2A gateway's posted reports.
-        for source in ("", "cron-relay", "a2a-schedule", "a2a-alert", "a2a-trigger"):
+        # a2a-* sources are the A2A gateway's posted reports that are off the
+        # apply list.
+        for source in ("", "cron-relay", "a2a-schedule", "a2a-trigger"):
             with self.subTest(source=source):
                 self.setUp()
                 if source == "cron-relay":
@@ -17658,8 +17690,9 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self._store("## What to do\n- **Option A (Other):** other.\n", "kanban-triage")
         self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
 
-    def test_the_apply_sources_are_the_notifiers_today(self):
-        self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({"kanban-triage"}))
+    def test_the_apply_sources_are_the_notifiers_and_the_alert_runs(self):
+        self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({"kanban-triage", "a2a-alert"}))
+        self.assertEqual(session_kv_server.INCIDENT_NOTIFIER_SOURCE, "kanban-triage")
 
 
 class TestIncidentAppliesMigration(unittest.TestCase):

@@ -11,7 +11,15 @@ import (
 // session_kv_server.INCIDENT_APPLY_SOURCES and
 // incident_context.APPLY_SOURCES; TestIncidentApplySourcesMatchThePythonCopies
 // holds the three in step.
-var incidentApplySources = []string{IncidentSourceKanbanTriage}
+//
+// IncidentSourceAlert is the source the gateway itself gives the post of an
+// alert route's run, and a report that the inject door's eval-only plant
+// route marks as one; no thread delivery can name it (ValidIncidentSource). On
+// the platform route an `apply` under such a report does not act by itself:
+// the hermes-bridge puts the text of the picked option in front of the turn,
+// and the persona shows it and waits for a yes (replyUnderReport). The
+// a2a-worker's route reads no apply list.
+var incidentApplySources = []string{IncidentSourceKanbanTriage, IncidentSourceAlert}
 
 // IncidentApplySources are the incident sources an `apply` acts on.
 func IncidentApplySources() []string {

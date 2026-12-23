@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
 )
 
 // A pushed report, attached to the reply under it. The relay
@@ -36,6 +37,9 @@ const (
 	// or the one the gateway relayed (lib.PushedReport.IncidentSource). One
 	// key, so a reader of the log finds the source on either path.
 	incidentSourceLogKey = "source"
+	// optionTextLogKey is the key of the log line for an option reply under
+	// the report of an alert run: whether the frame carries the option's text.
+	optionTextLogKey = "optionText"
 	// incidentPath is session-kv's lookup, by the chat and thread a report
 	// was stored against.
 	incidentPath = "/v1/incidents/by-thread"
@@ -196,7 +200,9 @@ func incidentThread(key string) (incidentAddress, bool) {
 //     the post (lib.PushedReport.Source): a kanban card's report carries the
 //     card relay's source, so an apply under it is acted on.
 //   - Under a stored report, when the first row found offers no fix, the
-//     apply acts on the first row at the remaining addresses that does.
+//     apply acts on the first row at the remaining addresses that does. So
+//     it does when the first row is an alert run's that offers a fix and
+//     the reply is no apply of its report.
 //
 // A refused apply gets lib.IncidentApplyRefusedReply and records nothing.
 // Any other reply gets the relayed report, or the first row found, as
@@ -226,7 +232,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 			if apply {
 				b.recordIncidentApply(ctx, env, sessionID, key)
 			}
-			return incidentReply(report.Text, prompt)
+			return b.replyUnderReport(env, report.Text, report.Source(), prompt)
 		}
 		return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt)
 	}
@@ -234,13 +240,20 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	if !ok {
 		return prompt
 	}
-	if lib.MayBeIncidentApply(prompt) && !lib.IncidentOffersFix(first.source, first.report) {
+	firstOffers := lib.IncidentOffersFix(first.source, first.report)
+	// An alert run's row that offers a fix takes only a reply that applies
+	// its own report. A reply that may apply another row's report is looked
+	// for at the remaining addresses, as under a first row that offers no
+	// fix: a card filed in the alert's thread has its report there.
+	alertRowNotApplied := firstOffers && first.source == lib.IncidentSourceAlert && !lib.IsIncidentApply(prompt, first.report)
+	if lib.MayBeIncidentApply(prompt) && (!firstOffers || alertRowNotApplied) {
 		// Whether the reply is an apply depends on the report: a button or
 		// colon form names an option only the card's report has. So look
 		// for a row that offers a fix and takes this reply as its apply
 		// before deciding from the first row alone.
 		// The scan resumes after the first row's address: every address
-		// before it held no row, and its own row offers no fix.
+		// before it held no row, and its own row takes no apply of this
+		// reply.
 		if incident, at, found := b.findIncident(ctx, env, sessionID, addrsAfter(addrs, addr), offersFix); found {
 			first, addr = incident, at
 		} else if lib.IsIncidentApply(prompt, first.report) {
@@ -253,7 +266,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	if lib.IsIncidentApply(prompt, first.report) && hasHome && addr == home {
 		b.recordIncidentApply(ctx, env, sessionID, key)
 	}
-	return incidentReply(first.report, prompt)
+	return b.replyUnderReport(env, first.report, first.source, prompt)
 }
 
 // refuseIncidentApply is the prompt of an `apply` under a report that
@@ -298,6 +311,32 @@ func (b *Bridge) findIncident(ctx context.Context, env *lib.Envelope, sessionID 
 		}
 	}
 	return storedIncident{}, incidentAddress{}, false
+}
+
+// replyUnderReport is prompt with report framed ahead of it (incidentReply).
+// When the report is the post of an alert route's run (source is
+// lib.IncidentSourceAlert) and prompt applies one of its options
+// (lib.IsIncidentApply), the frame also carries the text of that option
+// (lib.FrameReportPick): the reply names a letter and no other detail, and
+// the persona shows the person the text and waits for a yes
+// (agents/chat/SOUL.md). A fixed reader takes the text
+// (chatanswer.TriageOptionOf); where it finds no option for the reply, the
+// frame says that the turn has no text of the option. The source only adds
+// this: a report of any other source, and an absent source, is framed as
+// before.
+func (b *Bridge) replyUnderReport(env *lib.Envelope, report, source, prompt string) string {
+	if source != lib.IncidentSourceAlert || !lib.IsIncidentApply(prompt, report) {
+		return incidentReply(report, prompt)
+	}
+	var pick *lib.OptionPick
+	if letter, ok := lib.IncidentApplyOption(prompt, report); ok {
+		if option, ok := chatanswer.TriageOptionOf(report, letter); ok {
+			pick = &lib.OptionPick{Letter: option.Letter, Text: option.Text, Recommended: letter == "" && option.Letter != ""}
+		}
+	}
+	b.cfg.Logger.Info("option reply framed under the report of an alert run",
+		"task", env.TaskID, optionTextLogKey, pick != nil)
+	return lib.FrameReportPick(report, pick, prompt)
 }
 
 // relayedReport is the report the gateway put on the submission, when it
@@ -444,9 +483,11 @@ func (b *Bridge) getIncident(ctx context.Context, addr incidentAddress) (storedI
 
 // incidentReply is incident_context._reply_text (lib.FrameReport): the
 // report, blunted, fenced and labelled untrusted, then the user's words,
-// which have the last say.
+// which have the last say. The tags of the option block are blunted in the
+// report too (lib.BluntOptionBlock): the persona reads a block as the text of
+// a picked option, and only replyUnderReport makes one.
 func incidentReply(report, userText string) string {
-	return lib.FrameReport(report, userText)
+	return lib.FrameReport(lib.BluntOptionBlock(report), userText)
 }
 
 // neutralizeIncident blunts every token in incidentTokens, whatever case it
