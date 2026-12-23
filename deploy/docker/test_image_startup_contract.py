@@ -20,8 +20,11 @@ exec with no image present — which makes the honest test available, and a
 regex over the file the weaker substitute.
 """
 
+import fnmatch
 import importlib.util
+import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -35,6 +38,9 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT = REPO_ROOT / "deploy" / "shared" / "docker-entrypoint.sh"
+CLUSTER_AGENT_PROFILE = (
+    REPO_ROOT / "agents" / "platform" / "scripts" / "cluster_agent_profile.py"
+)
 START_SERVICES = REPO_ROOT / "deploy" / "shared" / "start-services.sh"
 ENVOY_CONFIG = REPO_ROOT / "deploy" / "shared" / "envoy-credential-proxy.yaml"
 DOCKERFILE = REPO_ROOT / "deploy" / "docker" / "Dockerfile"
@@ -59,6 +65,51 @@ DEFAULT_AGENT_HOME = "/opt/data"
 # back to compiling from source on every import. Matches both separated (-o 1,
 # --optimize 1, --optimize=1) and attached (-o1, -qo1) flag forms.
 OPTIMIZE_FLAG_RE = r"\s-[a-z]*o\d*|\s--optimize\b"
+
+# Stages that build the shipped platform-agent image, and Dockerfile
+# instructions that can pull files from the repository build context.
+PLATFORM_CHAIN_STAGES = ("agent-base", "platform")
+PLATFORM_STAGE_NAME = "platform"
+BUILD_CONTEXT_COPY_KEYWORDS = frozenset({"COPY", "ADD"})
+COPY_HEREDOC_MARKER = "<<"
+COPY_OPTION_PREFIX = "--"
+COPY_FROM_PREFIX = "--from="
+COPY_CHMOD_PREFIX = "--chmod="
+COPY_JSON_OPEN = "["
+COPY_LEADING_OPTION_RE = re.compile(r"^(--\S+)(?:\s+(.*))?$", re.DOTALL)
+MIN_COPY_OPERANDS = 2
+PATH_SEP = "/"
+CURRENT_DIR = "."
+GLOBSTAR_SEGMENT = "**"
+GLOB_CLASS_OPEN = "["
+GLOB_CLASS_CLOSE = "]"
+GLOB_GO_NEGATE = "^"
+GLOB_FNMATCH_NEGATE = "!"
+GLOB_CLASS_NEGATORS = (GLOB_GO_NEGATE, GLOB_FNMATCH_NEGATE)
+
+# Specialist templates baked into platform-agent: (profile, source tree,
+# in-image template dir, sibling AgentProfile persona tree left out of the
+# platform-agent image because it ships in its own persona-* image).
+EXCLUDED_PERSONA_SUBDIR = "persona"
+SKILLS_SUBDIR = "skills"
+IGNORED_DISK_ENTRIES = frozenset({"__pycache__"})
+OVERLAY_ITEMS_RE = re.compile(r"OVERLAY_ITEMS\s*=\s*\(([^)]*)\)")
+QUOTED_ITEM_RE = re.compile(r'"([^"]+)"')
+OPTIONAL_SYNC_ITEMS_RE = re.compile(r'OPTIONAL_SYNC_ITEMS="([^"]+)"')
+SPECIALIST_TEMPLATE_SPECS = (
+    (
+        "cluster",
+        "agents/cluster",
+        "/opt/cluster-template",
+        "agents/cluster/persona",
+    ),
+    (
+        "tse",
+        "agents/tse",
+        "/opt/tse-template",
+        "agents/tse/persona",
+    ),
+)
 
 
 def stage_body(dockerfile_text: str, target: str) -> str:
@@ -1271,26 +1322,74 @@ def grants_world_read(mode: str) -> bool:
     )
 
 
-def copy_destination_and_mode(argument: str):
-    """(destination, --chmod value or None) for a COPY, or (None, None).
+def _parse_copy(argument: str):
+    """(sources, destination, --chmod value or None, --from value or None), or None.
 
-    Heredoc COPYs are skipped — the repository has none, and guessing at one
-    would be a false failure rather than a caught bug.
+    Supports both shell-form arguments and Docker JSON exec-form lists
+    (``COPY --chown=... ["src", "/dst"]``). Raises ValueError on malformed
+    JSON lists so a broken JSON-form COPY/ADD cannot silently bypass a guard.
+    Heredoc COPY/ADD instructions are skipped — the repository has none, and
+    guessing at one would be a false failure rather than a caught bug.
     """
-    if "<<" in argument:
-        return None, None
-    try:
-        tokens = shlex.split(argument)
-    except ValueError:
-        return None, None
+    rest = argument.strip()
     mode = None
-    while tokens and tokens[0].startswith("--"):
-        flag = tokens.pop(0)
-        if flag.startswith("--chmod="):
-            mode = flag.split("=", 1)[1]
-    if len(tokens) < 2:
+    from_stage = None
+    while rest.startswith(COPY_OPTION_PREFIX):
+        match = COPY_LEADING_OPTION_RE.match(rest)
+        if match is None:
+            break
+        flag = match.group(1)
+        rest = (match.group(2) or "").lstrip()
+        if flag.startswith(COPY_CHMOD_PREFIX):
+            mode = flag[len(COPY_CHMOD_PREFIX) :]
+        elif flag.startswith(COPY_FROM_PREFIX):
+            from_stage = flag[len(COPY_FROM_PREFIX) :]
+    if rest.startswith(COPY_JSON_OPEN):
+        try:
+            items = json.loads(rest)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"malformed JSON-form COPY/ADD arguments: {rest!r}"
+            ) from exc
+        if (
+            not isinstance(items, list)
+            or len(items) < MIN_COPY_OPERANDS
+            or not all(isinstance(item, str) for item in items)
+        ):
+            raise ValueError(
+                f"JSON-form COPY/ADD must be a list of at least "
+                f"{MIN_COPY_OPERANDS} strings: {rest!r}"
+            )
+        return items[:-1], items[-1], mode, from_stage
+    if COPY_HEREDOC_MARKER in rest:
+        return None
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        return None
+    if len(tokens) < MIN_COPY_OPERANDS:
+        return None
+    return tokens[:-1], tokens[-1], mode, from_stage
+
+
+def copy_destination_and_mode(argument: str):
+    """(destination, --chmod value or None) for a COPY, or (None, None)."""
+    parsed = _parse_copy(argument)
+    if parsed is None:
         return None, None
-    return tokens[-1], mode
+    _, destination, mode, _ = parsed
+    return destination, mode
+
+
+def copy_sources_and_destination(argument: str):
+    """(sources, destination) for a build-context COPY/ADD, or ([], None)."""
+    parsed = _parse_copy(argument)
+    if parsed is None:
+        return [], None
+    sources, destination, _, from_stage = parsed
+    if from_stage is not None:
+        return [], None
+    return sources, destination
 
 
 def install_mode(tokens):
@@ -1451,6 +1550,268 @@ class HermesCliPatchesShipWorldReadableTest(unittest.TestCase):
                 f"{tree} is written by COPY instructions that set no mode, so it has to "
                 "stay in the platform stage's normalization loop",
             )
+
+
+def _top_level_template_entries(source_dir: str) -> set[str]:
+    """Top-level entries under `source_dir` excluding the AgentProfile persona subdir."""
+    prefix = f"{source_dir}{PATH_SEP}"
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "--", source_dir],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        listed = []
+    if listed:
+        entries = {
+            path[len(prefix) :].split(PATH_SEP, 1)[0]
+            for path in listed
+            if path.startswith(prefix)
+        }
+    else:
+        entries = {
+            child.name
+            for child in (REPO_ROOT / source_dir).iterdir()
+            if not child.name.startswith(CURRENT_DIR)
+            and child.name not in IGNORED_DISK_ENTRIES
+        }
+    return entries - {EXCLUDED_PERSONA_SUBDIR}
+
+
+def _translate_go_glob_segment(segment: str) -> str:
+    """Translate BuildKit/Go `[^...]` character classes to fnmatch `[!...]`."""
+    out: list[str] = []
+    index = 0
+    length = len(segment)
+    while index < length:
+        if segment[index] != GLOB_CLASS_OPEN:
+            out.append(segment[index])
+            index += 1
+            continue
+        cursor = index + 1
+        negated_caret = False
+        if cursor < length and segment[cursor] in GLOB_CLASS_NEGATORS:
+            negated_caret = segment[cursor] == GLOB_GO_NEGATE
+            cursor += 1
+        if cursor < length and segment[cursor] == GLOB_CLASS_CLOSE:
+            cursor += 1
+        while cursor < length and segment[cursor] != GLOB_CLASS_CLOSE:
+            cursor += 1
+        if cursor >= length:
+            out.append(segment[index])
+            index += 1
+            continue
+        if negated_caret:
+            out.append(
+                GLOB_CLASS_OPEN
+                + GLOB_FNMATCH_NEGATE
+                + segment[index + 2 : cursor + 1]
+            )
+        else:
+            out.append(segment[index : cursor + 1])
+        index = cursor + 1
+    return "".join(out)
+
+
+def _source_reaches_path(src: str, target: str) -> bool:
+    """Whether build-context source `src` can copy any file at or under `target`."""
+    norm_src = posixpath.normpath(src).lstrip(PATH_SEP)
+    norm_target = posixpath.normpath(target).lstrip(PATH_SEP)
+    if not norm_src or norm_src == CURRENT_DIR:
+        return True
+    src_parts = norm_src.split(PATH_SEP)
+    tgt_parts = norm_target.split(PATH_SEP)
+    for tgt_part, src_part in zip(tgt_parts, src_parts):
+        if src_part == GLOBSTAR_SEGMENT:
+            return True
+        if not fnmatch.fnmatchcase(tgt_part, _translate_go_glob_segment(src_part)):
+            return False
+    return True
+
+
+def _runtime_template_items(profile_name: str) -> set[str]:
+    """Derive the Hermes template item names the runtime actually scaffolds."""
+    if profile_name == "cluster":
+        text = CLUSTER_AGENT_PROFILE.read_text(encoding="utf-8")
+        match = OVERLAY_ITEMS_RE.search(text)
+        if match is None:
+            raise AssertionError("OVERLAY_ITEMS not found in cluster_agent_profile.py")
+        return set(QUOTED_ITEM_RE.findall(match.group(1)))
+    if profile_name == "tse":
+        text = ENTRYPOINT.read_text(encoding="utf-8")
+        match = OPTIONAL_SYNC_ITEMS_RE.search(text)
+        if match is None:
+            raise AssertionError("OPTIONAL_SYNC_ITEMS not found in docker-entrypoint.sh")
+        return set(match.group(1).split()) | {SKILLS_SUBDIR}
+    raise AssertionError(f"unsupported specialist profile: {profile_name!r}")
+
+
+class SpecialistTemplateCopyScopeTest(unittest.TestCase):
+    """The platform-agent image copies only Hermes template items, not persona/.
+
+    agents/cluster/persona/ and agents/tse/persona/ ship in their own
+    persona-cluster and persona-tse images. Copying agents/cluster/ or
+    agents/tse/ whole into /opt/{cluster,tse}-template bakes ~344 KB of unused
+    files into platform-agent, lets persona-only edits bust the platform-agent
+    layer cache and cluster boot stamp, and dumps persona/ onto a freshly
+    scaffolded tse profile home.
+    """
+
+    def setUp(self):
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        self.stage_copies: dict[str, list[tuple[list[str], str]]] = {}
+        for stage in PLATFORM_CHAIN_STAGES:
+            entries = [
+                copy_sources_and_destination(argument)
+                for keyword, argument in keyed_instructions(stage_body(text, stage))
+                if keyword in BUILD_CONTEXT_COPY_KEYWORDS
+            ]
+            self.stage_copies[stage] = [
+                (srcs, dst) for srcs, dst in entries if dst is not None
+            ]
+        self.assertTrue(
+            self.stage_copies[PLATFORM_STAGE_NAME],
+            "the platform stage has no build-context COPY/ADD",
+        )
+
+    def test_hermes_template_entries_match_disk_and_runtime_item_lists(self):
+        platform_copies = self.stage_copies[PLATFORM_STAGE_NAME]
+        for profile_name, source_dir, template_dir, _ in SPECIALIST_TEMPLATE_SPECS:
+            copied_entries: set[str] = set()
+            source_prefix = f"{source_dir}{PATH_SEP}"
+            template_prefix = f"{template_dir}{PATH_SEP}"
+            for sources, destination in platform_copies:
+                norm_dest = posixpath.normpath(destination)
+                for src in sources:
+                    norm_src = posixpath.normpath(src)
+                    if norm_dest == template_dir and norm_src.startswith(source_prefix):
+                        rel = norm_src[len(source_prefix) :]
+                        if PATH_SEP not in rel:
+                            copied_entries.add(rel)
+                    elif norm_dest.startswith(template_prefix):
+                        dest_entry = norm_dest[len(template_prefix) :]
+                        if (
+                            PATH_SEP not in dest_entry
+                            and norm_src == f"{source_prefix}{dest_entry}"
+                        ):
+                            copied_entries.add(dest_entry)
+            with self.subTest(template=template_dir):
+                expected_disk = _top_level_template_entries(source_dir)
+                self.assertTrue(expected_disk, f"no entries found under {source_dir}")
+                self.assertEqual(
+                    copied_entries,
+                    expected_disk,
+                    f"{template_dir} COPY list drifted from non-{EXCLUDED_PERSONA_SUBDIR} "
+                    f"entries in {source_dir}/",
+                )
+                self.assertEqual(
+                    copied_entries,
+                    _runtime_template_items(profile_name),
+                    f"{template_dir} COPY list drifted from runtime scaffold items for "
+                    f"{profile_name}",
+                )
+
+    def test_unused_persona_trees_are_not_copied_into_platform_image(self):
+        for _, _, _, persona_dir in SPECIALIST_TEMPLATE_SPECS:
+            with self.subTest(persona=persona_dir):
+                for stage, copies in self.stage_copies.items():
+                    for sources, destination in copies:
+                        for src in sources:
+                            self.assertFalse(
+                                _source_reaches_path(src, persona_dir),
+                                f"{stage} stage COPY/ADD of {src} into {destination} "
+                                f"reaches unused {persona_dir}/",
+                            )
+
+    def test_source_reaches_path_catches_ancestors_prefixes_and_globs(self):
+        target = "agents/cluster/persona"
+        for reaching in (
+            ".",
+            "./",
+            "agents",
+            "agents/",
+            "agents/cluster",
+            "agents/cluster/",
+            "agents/cluster/./",
+            "agents/cluster/persona",
+            "agents/cluster/persona/",
+            "agents/cluster/persona/skills/",
+            "agents/cluster/*",
+            "agents/*/persona",
+            "agents/cluster/per*/*",
+            "agents/**/persona",
+            "agents/cluster/[^x]ersona",
+            "agents/cluster/[^]x]ersona",
+            "agents/cluster/[^^]ersona",
+            "agents/cluster/[!x]ersona",
+        ):
+            with self.subTest(reaching=reaching):
+                self.assertTrue(_source_reaches_path(reaching, target))
+        for disjoint in (
+            "agents/cluster/SOUL.md",
+            "agents/cluster/skills/",
+            "agents/cluster/persona-other",
+            "agents/cluster/[^p]ersona",
+            "agents/cluster/[a^b]ersona",
+            "agents/cluster/[^x",
+            "agents/tse/persona",
+            "agents/platform/skills/",
+            "https://example.com/agents/cluster/persona.tar.gz",
+        ):
+            with self.subTest(disjoint=disjoint):
+                self.assertFalse(_source_reaches_path(disjoint, target))
+
+    def test_parse_copy_handles_json_form_and_rejects_malformed_json(self):
+        cases = (
+            (
+                '["agents/cluster/persona", "/opt/cluster-template/persona"]',
+                (["agents/cluster/persona"], "/opt/cluster-template/persona"),
+            ),
+            (
+                '["agents/cluster/","/opt/cluster-template/"]',
+                (["agents/cluster/"], "/opt/cluster-template/"),
+            ),
+            (
+                '--chown=hermes:hermes ["agents/cluster/persona", "/opt/cluster-template/persona"]',
+                (["agents/cluster/persona"], "/opt/cluster-template/persona"),
+            ),
+            (
+                '--chmod=0644 --chown=hermes:hermes ["agents/cluster/SOUL.md","agents/cluster/config.yaml","/opt/cluster-template/"]',
+                (
+                    ["agents/cluster/SOUL.md", "agents/cluster/config.yaml"],
+                    "/opt/cluster-template/",
+                ),
+            ),
+        )
+        for argument, expected in cases:
+            with self.subTest(argument=argument):
+                self.assertEqual(copy_sources_and_destination(argument), expected)
+
+        self.assertEqual(
+            copy_destination_and_mode(
+                '--chmod=0644 ["agents/cluster/SOUL.md","/opt/hermes/hermes_cli/x.py"]'
+            ),
+            ("/opt/hermes/hermes_cli/x.py", "0644"),
+        )
+        self.assertEqual(
+            copy_sources_and_destination('--from=builder ["/out/a", "/dst/a"]'),
+            ([], None),
+        )
+
+        for malformed in (
+            '["agents/cluster/persona", "/opt/cluster-template/persona"',
+            '--chown=hermes:hermes ["only-one"]',
+            "[]",
+            '[123, "/opt/cluster-template/"]',
+            '["agents/cluster/persona", "/opt/cluster-template/"] trailing',
+        ):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(ValueError):
+                    copy_sources_and_destination(malformed)
+                with self.assertRaises(ValueError):
+                    copy_destination_and_mode(malformed)
 
 
 if __name__ == "__main__":
