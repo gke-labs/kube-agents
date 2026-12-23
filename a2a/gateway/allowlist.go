@@ -7,11 +7,12 @@ import (
 
 // The platform agent's trusted-human allowlists, rendered by the operator from
 // the PlatformAgent CR's integration.{googleChat,slack,teams}.allowedUsers
-// (Teams only while the gateway's Teams backend is armed). They
-// gate the one thing the ingress allowlist does not: a session asking the
-// gateway to mint a child task to the platform agent on a human's behalf
-// (spec-chatops-gateway.md, "Sessions by default"). The names are spelled
-// here and in the operator; the conformance suite pins them equal.
+// (Teams only while the gateway's Teams backend is armed). They gate what the
+// ingress allowlist does not: a session asking the gateway to mint a child
+// task to the platform agent on a human's behalf, and the session pod's
+// temporary read-only cluster view (spec-chatops-gateway.md, "Sessions by
+// default"). The names are spelled here and in the operator; the conformance
+// suite pins them equal.
 const (
 	EnvTargetAllowedUsersGchat = "A2A_TARGET_ALLOWED_USERS_GCHAT"
 	EnvTargetAllowedUsersSlack = "A2A_TARGET_ALLOWED_USERS_SLACK"
