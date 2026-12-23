@@ -182,18 +182,37 @@ MAX_SESSION_IDS_SCANNED = 1024
 # bound the pinned hermes' own get_compression_chain uses
 # (hermes_state_compression.py); a chain this deep is pathological.
 MAX_CHAIN_STEPS = 100
+# Where the image keeps hermes, whose tools.kanban_wake_guard the session read
+# imports when it is asked for a session's calls (``calls``).
+HERMES_ROOT = "/opt/hermes"
 
 
 # Runs inside the agent container, read-only like the status read. Positional
 # arguments: data root, board file, store file, sentinel, session id, the
 # create tool's name, the id scan bound, the caller's cap on ``want``, the
-# chain bound, then the ``want`` ids whose deliverables to read.
+# chain bound, the hermes root, the comma-joined tool names whose calls to
+# report (none: no calls are read), the call cap, the call text cap, then the
+# ``want`` ids whose deliverables to read.
+#
+# The calls come off the same chain walk and the same message rows as the
+# cards, so both accounts of a session read the same sessions. Each call under
+# a wanted name carries its arguments, its result, and whether that result is
+# kanban_wake_guard's refusal, by the texts imported from the image's own guard
+# (tools.kanban_wake_guard.WAKE_REFUSAL, UNBLOCK_REFUSAL), which
+# tools/kanban_tools.py returns through tool_error as {"error": <text>}
+# (apply_kanban_wake_guard.py). A guard that cannot be imported, or a tool_calls
+# column that is not a JSON list, sets ``calls_error`` and leaves ``calls``
+# None: a refusal could then not be told from a call. The cards are read either
+# way.
 _SESSION_CARDS_SCRIPT = r"""
 import json, sqlite3, sys
 
 ROOT, BOARD, STORE, SENTINEL, SID, CREATE = sys.argv[1:7]
 MAX_IDS, MAX_WANT, MAX_CHAIN_STEPS = (int(a) for a in sys.argv[7:10])
-WANT = [a for a in sys.argv[10:] if a][:MAX_WANT]
+HERMES_ROOT, CALL_NAMES = sys.argv[10:12]
+MAX_CALLS, MAX_CALL_TEXT = (int(a) for a in sys.argv[12:14])
+WANT = [a for a in sys.argv[14:] if a][:MAX_WANT]
+CALLS_WANTED = set(n for n in CALL_NAMES.split(",") if n)
 SQLITE_BUSY_TIMEOUT = 10
 # Rows per IN (...) query, under every sqlite's bound-parameter limit.
 CHUNK = 500
@@ -205,7 +224,8 @@ BLOCKED = "blocked"
 STOP_KINDS = ("blocked", "unblocked", "gave_up")
 JSON_PREFIX = "\x00json:"
 out = {"session": False, "sessions": [], "created": [], "created_total": 0,
-       "subscribed": [], "subscribed_total": 0, "cards": {}, "error": None}
+       "subscribed": [], "subscribed_total": 0, "cards": {}, "error": None,
+       "calls": None, "calls_total": 0, "calls_error": None}
 
 
 def ro(name):
@@ -232,6 +252,57 @@ def created_id(content):
     except ValueError:
         return None
     return parsed.get("task_id") if isinstance(parsed, dict) else None
+
+
+def call_text(value):
+    if value is None:
+        return None
+    value = value if isinstance(value, str) else json.dumps(value)
+    return value[:MAX_CALL_TEXT]
+
+
+def read_calls(rows):
+    # The session's calls under CALLS_WANTED, in order, with their results.
+    sys.path.insert(0, HERMES_ROOT)
+    from tools.kanban_wake_guard import UNBLOCK_REFUSAL, WAKE_REFUSAL
+    refusals = (WAKE_REFUSAL, UNBLOCK_REFUSAL)
+    calls, total, by_id = [], 0, {}
+    for role, content, tool_calls, call_id, _ in rows:
+        if role == "assistant" and tool_calls:
+            try:
+                parsed = json.loads(tool_calls) if isinstance(tool_calls, str) else tool_calls
+            except ValueError:
+                parsed = None
+            if not isinstance(parsed, list):
+                raise ValueError("an assistant message's tool_calls is not a JSON list")
+            for tc in parsed:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                name = fn.get("name")
+                if name not in CALLS_WANTED:
+                    continue
+                total += 1
+                if len(calls) >= MAX_CALLS:
+                    continue
+                raw = fn.get("arguments")
+                try:
+                    args = json.loads(raw) if isinstance(raw, str) else raw
+                except ValueError:
+                    args = None
+                if not isinstance(args, dict):
+                    args = {"raw": call_text(raw)}
+                call = {"name": name, "args": args, "result": None, "refused": False}
+                calls.append(call)
+                cid = tc.get("id") or tc.get("call_id")
+                if cid:
+                    by_id[cid] = call
+        elif role == "tool" and call_id in by_id:
+            call = by_id[call_id]
+            body = content if isinstance(content, str) else json.dumps(content)
+            call["result"] = call_text(body)
+            call["refused"] = any(r in body for r in refusals)
+    return calls, total
 
 
 def marks(values):
@@ -312,6 +383,11 @@ try:
             out["created_total"] += 1
             if len(out["created"]) < MAX_IDS:
                 out["created"].append(tid)
+    if CALLS_WANTED:
+        try:
+            out["calls"], out["calls_total"] = read_calls(rows)
+        except Exception as exc:
+            out["calls_error"] = "%s: %s" % (type(exc).__name__, exc)
 except sqlite3.Error as exc:
     out["error"] = "session store: %s" % exc
 
@@ -678,6 +754,15 @@ class SessionCards:
     #: How many cards the source names in all, past :data:`MAX_SESSION_IDS_SCANNED`
     #: included; ``card_ids`` is at most that many.
     total: int = 0
+    #: The session's calls under the names the read was asked for (``calls``),
+    #: in order, each ``{name, args, result, refused}`` as the in-pod script
+    #: reported it, off the same chain walk as the cards. ``None`` when no
+    #: names were asked for, or the calls could not be read (the image's guard
+    #: would not import, a ``tool_calls`` column was not a list).
+    calls: list[dict[str, Any]] | None = None
+    #: How many calls under those names the session made, past the read's call
+    #: cap included; ``calls`` is at most that many.
+    calls_total: int = 0
 
     def as_shown(self, task_id: str) -> dict[str, Any] | None:
         """``task_id`` as one ``kanban_show`` tool entry, or ``None`` if unknown.
@@ -707,8 +792,15 @@ class SessionCards:
         }
 
 
-def session_cards_command(session_id: str, want: Sequence[str] = (), max_want: int = 0) -> str:
-    """The ``sh -c`` line that reads ``session_id``'s cards in the pod."""
+def session_cards_command(
+    session_id: str,
+    want: Sequence[str] = (),
+    max_want: int = 0,
+    calls: Sequence[str] = (),
+    max_calls: int = 0,
+    max_call_text: int = 0,
+) -> str:
+    """The ``sh -c`` line that reads ``session_id``'s cards, and its ``calls``, in the pod."""
     args = " ".join(
         shlex.quote(a)
         for a in [
@@ -721,6 +813,10 @@ def session_cards_command(session_id: str, want: Sequence[str] = (), max_want: i
             str(MAX_SESSION_IDS_SCANNED),
             str(max_want),
             str(MAX_CHAIN_STEPS),
+            HERMES_ROOT,
+            ",".join(calls),
+            str(max_calls),
+            str(max_call_text),
             *want,
         ]
     )
@@ -755,8 +851,15 @@ def read_session_cards(
     *,
     want: Sequence[str] = (),
     max_want: int = 0,
+    calls: Sequence[str] = (),
+    max_calls: int = 0,
+    max_call_text: int = 0,
 ) -> SessionCards | None:
     """The cards ``session_id`` filed and their board state, or ``None``.
+
+    With ``calls``, the same read also reports the session's tool calls under
+    those names (:attr:`SessionCards.calls`), at most ``max_calls`` of them,
+    each argument and result clipped to ``max_call_text`` characters.
 
     Every scanned card comes back with its status. Deliverables are read only
     for ``want``, at most ``max_want`` of them: the caller's cap over the
@@ -769,7 +872,7 @@ def read_session_cards(
     """
     if not session_id:
         return None
-    reply = shell(session_cards_command(session_id, want, max_want), timeout)
+    reply = shell(session_cards_command(session_id, want, max_want, calls, max_calls, max_call_text), timeout)
     marker = reply.find(SESSION_CARDS_PRESENT)
     if marker < 0:
         _log.debug("the session store could not be read for %s", session_id)
@@ -815,12 +918,20 @@ def read_session_cards(
                     "block": _block(card.get("block")),
                     "created_at": _epoch(card.get("created_at")),
                 }
+    raw_calls = payload.get("calls")
+    if payload.get("calls_error"):
+        _log.warning("session calls: %s", payload["calls_error"])
+    calls_total = payload.get("calls_total")
     return SessionCards(
         session_found=bool(payload.get("session")),
         card_ids=ids,
         source=source,
         cards=cards,
         total=max(total, len(ids)),
+        calls=[c for c in raw_calls if isinstance(c, dict)]
+        if calls and not payload.get("calls_error") and isinstance(raw_calls, list)
+        else None,
+        calls_total=calls_total if isinstance(calls_total, int) and not isinstance(calls_total, bool) else 0,
     )
 
 

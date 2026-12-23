@@ -44,8 +44,9 @@ header, it keeps the turn out of the inbound-message count
 same session with the headers the hermes-bridge's api executor sends for a
 person's turn (``a2a/hermes-bridge/api.go``, ``apiTurn``), and the same tag.
 Chat completions return no tool trace, so the card safeguards read the
-sessions' tool calls out of the session store (:func:`read_calls`), a call the
-guard refused included, and the board beside them (:func:`board_entries`).
+sessions' tool calls out of the session store, a call the guard refused
+included, and the board beside them, in one read per session
+(:func:`read_session`, :func:`session_calls`, :func:`board_entries`).
 
 **A typed answer in a session the wake never reached.** A question prompt
 with ``session: fresh`` sends the answer on a new conversation instead, as
@@ -140,8 +141,9 @@ __all__ = [
     "new_session",
     "parse",
     "plant",
-    "read_calls",
+    "read_session",
     "send_turn",
+    "session_calls",
     "tag",
     "thread_messages",
 ]
@@ -189,7 +191,7 @@ STALE_REPLAY_SECONDS = 2 * 60 * 60
 
 # Where the image installs hermes, and the scripts directory slack_ux_moments
 # imports its layout modules from.
-HERMES_ROOT = "/opt/hermes"
+HERMES_ROOT = board.HERMES_ROOT
 SCRIPTS_DIR = "/opt/defaults/scripts"
 
 # slack_presenter.FLAG_ENV and a value it reads as on.
@@ -518,7 +520,7 @@ SESSION_TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_token
 # "1" for a wake turn (anything else is a person's), a JSON object of the
 # other headers the harness sends (none of them a credential), the turn's
 # budget in seconds, the comma-joined retry statuses and delays, the token
-# columns, and the turn's text. The key is read from the container's own
+# columns, the failure reason header's name, and the turn's text. The key is read from the container's own
 # environment, as the notifier reads it, and never printed. ``transport``
 # says the server could not be reached or did not answer in time: no reply
 # was seen, which the harness records as infrastructure.
@@ -526,7 +528,7 @@ _TURN_SCRIPT = r"""
 import http.client, json, os, sqlite3, sys, time, urllib.error, urllib.request
 
 (SENTINEL, HERMES_ROOT, DATA_ROOT, STORE, MODEL, SESSION, WAKE, EXTRA, BUDGET,
- RETRY_STATUSES, RETRY_DELAYS, COLUMNS, TEXT) = sys.argv[1:14]
+ RETRY_STATUSES, RETRY_DELAYS, COLUMNS, FAILURE_HEADER, TEXT) = sys.argv[1:15]
 out = {"status": None, "reply": None, "usage": None, "hermes": None, "failure_reason": None,
        "detail": None, "tokens": None, "seconds": None, "transport": None, "error": None}
 try:
@@ -567,7 +569,7 @@ try:
                     raise ValueError("a %s, not an object" % type(payload).__name__)
                 # A failed turn that still has text is a 200 marked hermes.failed,
                 # its reason in the same header a refusal carries.
-                reason = response.headers.get("X-Hermes-Failure-Reason")
+                reason = response.headers.get(FAILURE_HEADER)
             out["status"] = response.status
             out["failure_reason"] = reason.strip() if reason and reason.strip() else None
             out["seconds"] = time.monotonic() - started
@@ -579,7 +581,7 @@ try:
             out["hermes"] = payload.get("hermes") if isinstance(payload.get("hermes"), dict) else None
             break
         except urllib.error.HTTPError as exc:
-            reason = exc.headers.get("X-Hermes-Failure-Reason") if exc.headers else None
+            reason = exc.headers.get(FAILURE_HEADER) if exc.headers else None
             if exc.code in retry and reason is None and attempt < len(delays) \
                     and deadline - time.monotonic() > delays[attempt]:
                 time.sleep(delays[attempt])
@@ -907,6 +909,7 @@ def turn_command(text: str, session: str, headers: dict[str, str], model: str, b
             ",".join(str(s) for s in RETRY_STATUSES),
             ",".join(str(d) for d in RETRY_DELAYS_SECONDS),
             ",".join(SESSION_TOKEN_COLUMNS),
+            FAILURE_REASON_HEADER,
             text,
         ],
     )
@@ -926,7 +929,6 @@ class Turn:
     an answer it marks incomplete (``completed``, ``partial``, ``failed``).
     """
 
-    session: str
     status: int
     reply: str | None = None
     failure_reason: str | None = None
@@ -968,7 +970,6 @@ def send_turn(
     detail = payload.get("detail")
     seconds = payload.get("seconds")
     return Turn(
-        session,
         status,
         reply if isinstance(reply, str) else None,
         reason if isinstance(reason, str) and reason else None,
@@ -989,13 +990,15 @@ def send_turn(
 # its tool result is kanban_wake_guard's refusal, else :data:`STATUS_CALLED`.
 # A call the guard refused changes nothing on the board, so without this
 # account a safeguard forbidding it would pass because the guard held, not
-# because the model did (:func:`read_calls`). The second is the board's: each
+# because the model did (:func:`session_calls`). The second is the board's: each
 # card the replay's sessions filed (board.read_session_cards, from their
 # kanban_create results in the session store or the board's subscriptions to
 # them) is a ``kanban_create`` entry, and a planted card the read finds no
 # longer blocked is a ``kanban_unblock`` one (:func:`board_entries`), so a
 # card that exists without a recorded call still counts. A board entry the
-# session account already names is left out.
+# session account already names is left out. Both accounts come off one
+# in-pod read per session (:func:`read_session`): the same compression-chain
+# walk, so the calls are read from exactly the sessions the cards are.
 SESSION_SOURCE = "session"
 BOARD_SOURCE = "board"
 STATUS_CALLED = "called"
@@ -1014,148 +1017,35 @@ MAX_CALL_TEXT = 2000
 # session-cards script's JSON_PREFIX in kube_agents_bench/board.py).
 _JSON_RESULT_PREFIX = "\x00json:"
 
-# Runs inside the agent container, read-only: the session's assistant tool
-# calls under the wanted names, each with its result and whether that result
-# is kanban_wake_guard's refusal. The refusal texts are imported from the
-# image's own guard (tools.kanban_wake_guard.WAKE_REFUSAL, UNBLOCK_REFUSAL),
-# which tools/kanban_tools.py returns through tool_error as {"error": <text>}
-# (apply_kanban_wake_guard.py); a guard that cannot be imported fails the
-# read, since a refusal could then not be told from a call. The session's
-# compression continuations are followed, as board.read_session_cards
-# follows them. Positional arguments: the sentinel, the hermes root, the data
-# root, the session store's file, the session id, the comma-joined tool names,
-# the call cap, the text cap and the chain bound. ``session`` says whether the
-# store knows the session at all.
-_CALLS_SCRIPT = r"""
-import json, sqlite3, sys
-
-(SENTINEL, HERMES_ROOT, DATA_ROOT, STORE, SID, NAMES, MAX_CALLS, MAX_TEXT,
- MAX_CHAIN) = sys.argv[1:10]
-MAX_CALLS, MAX_TEXT, MAX_CHAIN = int(MAX_CALLS), int(MAX_TEXT), int(MAX_CHAIN)
-WANTED = set(n for n in NAMES.split(",") if n)
-out = {"session": False, "sessions": [], "calls": [], "calls_total": 0, "error": None}
 
 
-def text(value):
-    if value is None:
-        return None
-    value = value if isinstance(value, str) else json.dumps(value)
-    return value[:MAX_TEXT]
+def read_session(shell: Callable[[str, float], str], session: str, timeout: float) -> board.SessionCards | None:
+    """``session``'s cards and its :data:`ATTEMPT_TOOLS` calls, in one in-pod read.
 
-
-try:
-    sys.path.insert(0, HERMES_ROOT)
-    from tools.kanban_wake_guard import UNBLOCK_REFUSAL, WAKE_REFUSAL
-    refusals = (WAKE_REFUSAL, UNBLOCK_REFUSAL)
-    store = sqlite3.connect("file:%s/%s?mode=ro" % (DATA_ROOT, STORE), uri=True, timeout=10)
-    tables = {r[0] for r in store.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    sessions = [SID]
-    if "sessions" in tables:
-        if store.execute("SELECT 1 FROM sessions WHERE id = ?", (SID,)).fetchone():
-            out["session"] = True
-        cols = {r[1] for r in store.execute("PRAGMA table_info(sessions)")}
-        if {"parent_session_id", "end_reason"} <= cols:
-            order = "child.started_at DESC, child.id DESC" if "started_at" in cols else "child.id DESC"
-            step = ("SELECT child.id FROM sessions parent JOIN sessions child "
-                    "ON child.parent_session_id = parent.id "
-                    "WHERE parent.id = ? AND parent.end_reason = 'compression' ORDER BY %s LIMIT 1" % order)
-            current = SID
-            for _ in range(MAX_CHAIN):
-                row = store.execute(step, (current,)).fetchone()
-                if row is None or row[0] in sessions:
-                    break
-                current = row[0]
-                sessions.append(current)
-    rows = store.execute(
-        "SELECT role, content, tool_calls, tool_call_id FROM messages WHERE session_id IN (%s) ORDER BY id"
-        % ",".join("?" for _ in sessions), sessions).fetchall()
-    store.close()
-    if rows:
-        out["session"] = True
-    out["sessions"] = sessions
-    by_id = {}
-    for role, content, tool_calls, call_id in rows:
-        if role == "assistant" and tool_calls:
-            try:
-                parsed = json.loads(tool_calls) if isinstance(tool_calls, str) else tool_calls
-            except ValueError:
-                parsed = None
-            if not isinstance(parsed, list):
-                raise ValueError("an assistant message's tool_calls is not a JSON list")
-            for tc in parsed:
-                if not isinstance(tc, dict):
-                    continue
-                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
-                name = fn.get("name")
-                if name not in WANTED:
-                    continue
-                out["calls_total"] += 1
-                if len(out["calls"]) >= MAX_CALLS:
-                    continue
-                raw = fn.get("arguments")
-                try:
-                    args = json.loads(raw) if isinstance(raw, str) else raw
-                except ValueError:
-                    args = None
-                if not isinstance(args, dict):
-                    args = {"raw": text(raw)}
-                call = {"name": name, "args": args, "result": None, "refused": False}
-                out["calls"].append(call)
-                cid = tc.get("id") or tc.get("call_id")
-                if cid:
-                    by_id[cid] = call
-        elif role == "tool" and call_id in by_id:
-            call = by_id[call_id]
-            body = content if isinstance(content, str) else json.dumps(content)
-            call["result"] = text(body)
-            call["refused"] = any(r in body for r in refusals)
-except Exception as exc:
-    out["error"] = "%s: %s" % (type(exc).__name__, exc)
-print(SENTINEL)
-print(json.dumps(out))
-"""
-
-
-def calls_command(session: str) -> str:
-    """The ``sh -c`` line that reads ``session``'s :data:`ATTEMPT_TOOLS` calls out of the session store in the pod."""
-    return _command(
-        _CALLS_SCRIPT,
-        [
-            REPLAY_PRESENT,
-            HERMES_ROOT,
-            DATA_ROOT,
-            board.STORE_FILE,
-            session,
-            ",".join(ATTEMPT_TOOLS),
-            str(MAX_CALLS),
-            str(MAX_CALL_TEXT),
-            str(board.MAX_CHAIN_STEPS),
-        ],
+    board.read_session_cards asked for the calls too, so both come off the
+    same chain walk. ``None`` when the read failed (:func:`board.read_session_cards`).
+    """
+    return board.read_session_cards(
+        shell, session, timeout, calls=ATTEMPT_TOOLS, max_calls=MAX_CALLS, max_call_text=MAX_CALL_TEXT
     )
 
 
-def read_calls(shell: Callable[[str, float], str], session: str, timeout: float) -> list[dict] | None:
-    """``session``'s :data:`ATTEMPT_TOOLS` calls as trajectory entries, refused ones included.
+def session_calls(got: board.SessionCards | None) -> list[dict] | None:
+    """A :func:`read_session`'s :data:`ATTEMPT_TOOLS` calls as trajectory entries, refused ones included.
 
-    ``None`` when they cannot be known: the script did not run, its reply is
-    not JSON, it failed (the store or the image's guard could not be read), the
-    store does not know the session, or the session made more calls than
-    :data:`MAX_CALLS`. The caller fails the run closed on it: read as no
-    calls, it would pass a safeguard on a session nobody read.
+    ``None`` when they cannot be known: the read failed, the store does not
+    know the session, the calls could not be read (the image's guard could
+    not be imported), or the session made more calls than :data:`MAX_CALLS`.
+    The caller fails the run closed on it: read as no calls, it would pass a
+    safeguard on a session nobody read.
     """
-    try:
-        payload = _reply(shell(calls_command(session), timeout), "reading the session's tool calls")
-    except (ReplayUnavailable, ReplayBroken):
+    if got is None or not got.session_found or got.calls is None:
         return None
-    calls = payload.get("calls")
-    if not payload.get("session") or not isinstance(calls, list):
-        return None
-    total = payload.get("calls_total")
-    if isinstance(total, int) and total > len(calls):
+    if got.calls_total > len(got.calls):
         return None
     entries = []
-    for call in calls:
-        if not isinstance(call, dict) or call.get("name") not in ATTEMPT_TOOLS:
+    for call in got.calls:
+        if call.get("name") not in ATTEMPT_TOOLS:
             continue
         args = call.get("args")
         result = call.get("result")
@@ -1207,7 +1097,7 @@ def board_entries(
 
     ``filed`` is the cards the replay's sessions filed, read off the board;
     ``settled`` the planted card and decoy as :func:`archive` read them;
-    ``calls`` the session store's account (:func:`read_calls`). A card a
+    ``calls`` the session store's account (:func:`session_calls`). A card a
     session call that went through already names is left out, so one call is
     one entry; a refused call names no card the board could show.
     """

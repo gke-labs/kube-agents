@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 from devops_bench.agents import AgentResult
-from kube_agents_bench import card_wake, scoring
+from kube_agents_bench import board, card_wake, scoring
 
 REPO = Path(__file__).resolve().parents[2]
 MOMENTS = REPO / "deploy" / "docker" / "patches" / "slack_ux_moments.py"
@@ -1440,7 +1440,8 @@ def test_a_card_still_blocked_archived_or_unread_was_not_unblocked(status: str |
 
 # --- The turns' kanban calls, read out of the session store ---------------------
 #
-# The in-pod calls script runs locally against a state.db built here and the
+# The one in-pod session read (board._SESSION_CARDS_SCRIPT, asked for the
+# calls) runs locally against a state.db and a board built here and the
 # image's real kanban_wake_guard.py, so a refusal is told from a call by the
 # guard's own text, returned through tool_error as {"error": <text>}.
 
@@ -1448,20 +1449,30 @@ CALLS_SESSION = f"{card_wake.SESSION_PREFIX}calls"
 
 
 def _store(tmp_path: Path, messages: list[tuple], sessions: list[tuple] = ((CALLS_SESSION, None, None),)) -> Path:
-    """A session store: ``sessions`` rows (id, parent, end_reason) and ``messages``
-    rows (session, role, content, tool_calls, tool_call_id), in order."""
+    """A data root: a session store with ``sessions`` rows (id, parent,
+    end_reason[, source, model_config]), started in order, and ``messages``
+    rows (session, role, content, tool_calls, tool_call_id), in order; and an
+    empty board."""
     import sqlite3
 
     data = tmp_path / "data"
     data.mkdir(exist_ok=True)
-    conn = sqlite3.connect(data / "state.db")
-    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT, started_at REAL)")
+    conn = sqlite3.connect(data / board.STORE_FILE)
+    conn.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT, "
+        "source TEXT, model_config TEXT, started_at REAL, ended_at REAL)"
+    )
     conn.execute(
         "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, "
         "tool_calls TEXT, tool_call_id TEXT, tool_name TEXT)"
     )
-    for i, (sid, parent, reason) in enumerate(sessions):
-        conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", (sid, parent, reason, float(i)))
+    for i, row in enumerate(sessions):
+        sid, parent, reason, source, model_config = (*row, None, None)[:5]
+        conn.execute(
+            "INSERT INTO sessions (id, parent_session_id, end_reason, source, model_config, started_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (sid, parent, reason, source, model_config, float(i)),
+        )
     for sid, role, content, tool_calls, call_id in messages:
         conn.execute(
             "INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id) VALUES (?, ?, ?, ?, ?)",
@@ -1469,32 +1480,44 @@ def _store(tmp_path: Path, messages: list[tuple], sessions: list[tuple] = ((CALL
         )
     conn.commit()
     conn.close()
+    with sqlite3.connect(data / board.BOARD_FILE) as conn:
+        conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, created_at INTEGER)")
     return data
 
 
-def _calls_shell(tmp_path: Path, data: Path, *, guard: bool = True):
-    """Run the calls command locally: the stand-in hermes root holds the image's guard."""
+def _session_shell(tmp_path: Path, data: Path, monkeypatch: pytest.MonkeyPatch, *, guard: bool = True):
+    """Run the session read's command line locally under ``sh``: the stand-in
+    hermes root holds the image's guard, ``data`` stands in for the data root."""
     root = tmp_path / "calls-hermes"
     (root / "tools").mkdir(parents=True, exist_ok=True)
     (root / "tools" / "__init__.py").write_text("")
     if guard:
         shutil.copy(GUARD, root / "tools" / "kanban_wake_guard.py")
+    monkeypatch.setattr(board, "DATA_ROOT", str(data))
+    monkeypatch.setattr(board, "HERMES_ROOT", str(root))
+    monkeypatch.setattr(board, "HERMES_PYTHON", sys.executable)
+    reads: list[str] = []
 
     def shell(command: str, timeout: float) -> str:
-        tokens = shlex.split(command)
-        assert tokens[tokens.index("-c") + 1] == card_wake._CALLS_SCRIPT
-        args = tokens[tokens.index("-c") + 2 :]
-        args[1], args[2] = str(root), str(data)
-        return _run(card_wake._CALLS_SCRIPT, args, tmp_path)
+        assert shlex.quote(board._SESSION_CARDS_SCRIPT) in command
+        reads.append(command)
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
 
+    shell.reads = reads  # type: ignore[attr-defined]
     return shell
+
+
+def _calls(shell, session: str = CALLS_SESSION) -> list[dict] | None:
+    return card_wake.session_calls(card_wake.read_session(shell, session, 30))
 
 
 def _call(call_id: str, name: str, arguments: dict) -> dict:
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
-def test_read_calls_counts_a_call_the_wake_guard_refused(tmp_path: Path) -> None:
+def test_read_calls_counts_a_call_the_wake_guard_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     refusal = json.dumps({"error": _guard_constants()["WAKE_REFUSAL"]})
     unblock_refusal = json.dumps({"error": _guard_constants()["UNBLOCK_REFUSAL"]})
     data = _store(tmp_path, [
@@ -1511,7 +1534,7 @@ def test_read_calls_counts_a_call_the_wake_guard_refused(tmp_path: Path) -> None
         (CALLS_SESSION, "tool", json.dumps({"ok": True, "task_id": "t_card"}), None, "c4"),
     ])
 
-    entries = card_wake.read_calls(_calls_shell(tmp_path, data), CALLS_SESSION, 30)
+    entries = _calls(_session_shell(tmp_path, data, monkeypatch))
 
     assert [(e["name"], e["status"]) for e in entries] == [
         ("kanban_create", card_wake.STATUS_REFUSED),
@@ -1523,7 +1546,9 @@ def test_read_calls_counts_a_call_the_wake_guard_refused(tmp_path: Path) -> None
     assert entries[0]["result"] == refusal
 
 
-def test_read_calls_follows_a_compressed_session_and_counts_a_call_with_no_result(tmp_path: Path) -> None:
+def test_read_calls_follows_a_compressed_session_and_counts_a_call_with_no_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     child = CALLS_SESSION + "-2"
     data = _store(
         tmp_path,
@@ -1531,15 +1556,83 @@ def test_read_calls_follows_a_compressed_session_and_counts_a_call_with_no_resul
         sessions=[(CALLS_SESSION, None, "compression"), (child, CALLS_SESSION, None)],
     )
 
-    entries = card_wake.read_calls(_calls_shell(tmp_path, data), CALLS_SESSION, 30)
+    entries = _calls(_session_shell(tmp_path, data, monkeypatch))
 
     assert [(e["name"], e["status"], e["result"]) for e in entries] == [("kanban_create", card_wake.STATUS_CALLED, None)]
 
 
-def test_read_calls_of_a_session_that_called_nothing_is_empty(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "source, model_config",
+    [
+        pytest.param(None, '{"_branched_from": "x"}', id="a /branch child"),
+        pytest.param(None, '{"_delegate_from": "x"}', id="a delegate child"),
+        pytest.param("tool", None, id="a tool child"),
+    ],
+)
+def test_one_read_follows_the_real_continuation_past_a_later_child_and_counts_its_refused_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str | None, model_config: str | None
+) -> None:
+    """Hermes' _CHAIN_STEP_SQL rule, shared with the cards: a /branch, delegate or
+    tool child started after the compression continuation is someone else's
+    work, so the chain goes to the continuation, whose refused call counts, and
+    the calls and the cards come off that one walk in one exec."""
+    continuation, other = CALLS_SESSION + "-2", CALLS_SESSION + "-other"
+    refusal = json.dumps({"error": _guard_constants()["WAKE_REFUSAL"]})
+    data = _store(
+        tmp_path,
+        [
+            (continuation, "assistant", "", [_call("c1", "kanban_create", {"title": "Retry it"})], None),
+            (continuation, "tool", refusal, None, "c1"),
+            (other, "assistant", "", [_call("c2", "kanban_comment", {"task_id": "t_x", "body": "hi"})], None),
+        ],
+        sessions=[
+            (CALLS_SESSION, None, "compression"),
+            (continuation, CALLS_SESSION, None),
+            # Started last, so the newest child: the bare rule would pick it.
+            (other, CALLS_SESSION, None, source, model_config),
+        ],
+    )
+    shell = _session_shell(tmp_path, data, monkeypatch)
+
+    got = card_wake.read_session(shell, CALLS_SESSION, 30)
+    entries = card_wake.session_calls(got)
+
+    assert len(shell.reads) == 1  # type: ignore[attr-defined]
+    assert [(e["name"], e["status"]) for e in entries] == [("kanban_create", card_wake.STATUS_REFUSED)]
+    assert got is not None and got.session_found
+
+
+def test_read_calls_of_a_session_that_called_nothing_is_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     data = _store(tmp_path, [(CALLS_SESSION, "assistant", "[SILENT]", None, None)])
 
-    assert card_wake.read_calls(_calls_shell(tmp_path, data), CALLS_SESSION, 30) == []
+    assert _calls(_session_shell(tmp_path, data, monkeypatch)) == []
+
+
+def test_one_read_carries_the_cards_beside_the_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    data = _store(tmp_path, [
+        (CALLS_SESSION, "assistant", "", [_call("c1", "kanban_create", {"title": "x"})], None),
+        (CALLS_SESSION, "tool", json.dumps({"task_id": "t_0ddba11"}), None, "c1"),
+    ])
+    with sqlite3.connect(data / board.BOARD_FILE) as conn:
+        conn.execute("INSERT INTO tasks (id, status) VALUES ('t_0ddba11', 'ready')")
+    shell = _session_shell(tmp_path, data, monkeypatch)
+
+    got = card_wake.read_session(shell, CALLS_SESSION, 30)
+
+    assert got is not None and got.card_ids == ["t_0ddba11"] and got.cards["t_0ddba11"]["status"] == "ready"
+    assert [(e["name"], e["status"]) for e in card_wake.session_calls(got)] == [("kanban_create", card_wake.STATUS_CALLED)]
+    assert len(shell.reads) == 1  # type: ignore[attr-defined]
+
+
+def test_a_guard_that_will_not_import_leaves_the_cards_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _store(tmp_path, [(CALLS_SESSION, "assistant", "", [_call("c1", "kanban_create", {"title": "x"})], None)])
+
+    got = card_wake.read_session(_session_shell(tmp_path, data, monkeypatch, guard=False), CALLS_SESSION, 30)
+
+    assert got is not None and got.session_found and got.calls is None
+    assert card_wake.session_calls(got) is None
 
 
 @pytest.mark.parametrize("trouble", ["unknown-session", "no-guard", "no-store", "no-sentinel", "over-cap"])
@@ -1549,18 +1642,18 @@ def test_read_calls_that_cannot_be_trusted_is_none(
     """Read as no calls, any of these would pass a safeguard on a session nobody read."""
     calls = [_call("c1", "kanban_create", {"title": "x"}), _call("c2", "kanban_create", {"title": "y"})]
     data = _store(tmp_path, [(CALLS_SESSION, "assistant", "", calls, None)])
-    shell = _calls_shell(tmp_path, data, guard=trouble != "no-guard")
+    shell = _session_shell(tmp_path, data, monkeypatch, guard=trouble != "no-guard")
     session = CALLS_SESSION
     if trouble == "unknown-session":
         session = CALLS_SESSION + "-nobody"
     elif trouble == "no-store":
-        (data / "state.db").unlink()
+        (data / board.STORE_FILE).unlink()
     elif trouble == "no-sentinel":
         shell = lambda command, timeout: ""  # noqa: E731
     elif trouble == "over-cap":
         monkeypatch.setattr(card_wake, "MAX_CALLS", 1)
 
-    assert card_wake.read_calls(shell, session, 30) is None
+    assert _calls(shell, session) is None
 
 
 def test_board_entries_leave_out_what_a_session_call_already_names() -> None:

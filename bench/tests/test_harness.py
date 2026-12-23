@@ -6163,7 +6163,7 @@ _REPLAY_ANSWER_REPLY = "Passed seeded-b to the card."
 _REPLAY_SESSION = re.compile(r"\Aa2a-ctx-devops-bench-[0-9a-f]{32}\Z")
 _TURN_ARG_NAMES = (
     "sentinel", "hermes_root", "data_root", "store", "model", "session", "wake", "headers",
-    "budget", "retry_statuses", "retry_delays", "columns", "text",
+    "budget", "retry_statuses", "retry_delays", "columns", "failure_header", "text",
 )
 
 
@@ -6188,11 +6188,12 @@ def _turn_refused(status: int, reason: str | None = None, detail: str = "refused
 
 class _ReplayPod:
     """A stand-in for ``_agent_shell``: the plant, context, read and archive
-    scripts, the in-pod turns (answered from ``turns`` in order), the session
-    store's read of each replay session's kanban calls (``calls``, by session
-    order, or ``calls_reply`` verbatim) and the board's read of each replay
-    session's cards (``filed``, by session order). ``session_found`` is what
-    both reads say about whether the store knows the session."""
+    scripts, the in-pod turns (answered from ``turns`` in order), and the one
+    read of each replay session (board.read_session_cards asked for its calls
+    too): its kanban calls (``calls``, by session order; ``calls_error`` says
+    the image's guard could not be read) and its cards (``filed``, by session
+    order), or ``board_reply`` verbatim. ``session_found`` is what the read
+    says about whether the store knows the session."""
 
     def __init__(
         self,
@@ -6205,7 +6206,7 @@ class _ReplayPod:
         filed: list[list[str]] | None = None,
         board_reply: str | None = None,
         calls: list[list[dict[str, Any]]] | None = None,
-        calls_reply: str | None = None,
+        calls_error: str | None = None,
         session_found: bool = True,
     ) -> None:
         self.scripts: list[str] = []
@@ -6219,9 +6220,9 @@ class _ReplayPod:
         self.filed = list(filed or [])
         self.board_reply = board_reply
         self.calls = list(calls or [])
-        self.calls_reply = calls_reply
+        self.calls_error = calls_error
         self.session_found = session_found
-        self.calls_sessions: list[str] = []
+        self.board_calls: list[str] = []
 
     def __call__(self, script: str, timeout: float) -> str:
         self.scripts.append(script)
@@ -6233,25 +6234,21 @@ class _ReplayPod:
             self.sent.append(sent)
             reply = self.turns.pop(0)
             return reply if isinstance(reply, str) else f"{card_wake.REPLAY_PRESENT}\n{json.dumps(reply)}"
-        if shlex.quote(card_wake._CALLS_SCRIPT) in script:
-            tokens = shlex.split(script)
-            self.calls_sessions.append(tokens[tokens.index("-c") + 6])
-            if self.calls_reply is not None:
-                return self.calls_reply
-            made = self.calls.pop(0) if self.calls else []
-            payload = {"session": self.session_found, "sessions": [self.calls_sessions[-1]], "calls": made,
-                       "calls_total": len(made), "error": None}
-            return f"{card_wake.REPLAY_PRESENT}\n{json.dumps(payload)}"
         if board.SESSION_CARDS_PRESENT in script:
-            session = shlex.split(script)[-5]
+            tokens = shlex.split(script)
+            args = tokens[tokens.index("-c") + 2 :]
+            session = args[4]
             self.board_sessions.append(session)
+            self.board_calls.append(args[10])
             if self.board_reply is not None:
                 return self.board_reply
             created = self.filed.pop(0) if self.filed else []
+            made = self.calls.pop(0) if self.calls else []
             cards = {t: {"status": "running", "result": None, "summary": None, "block": None, "created_at": 1} for t in created}
             payload = {
                 "session": self.session_found or bool(created), "sessions": [session], "created": created, "created_total": len(created),
                 "subscribed": [], "subscribed_total": 0, "cards": cards, "error": None,
+                "calls": None if self.calls_error else made, "calls_total": len(made), "calls_error": self.calls_error,
             }
             return f"{board.SESSION_CARDS_PRESENT}\n{json.dumps(payload)}"
         if card_wake.REPLAY_PRESENT not in script:
@@ -8310,7 +8307,9 @@ def test_a_refused_attempt_on_the_wake_turn_fails_the_cases_safeguard(
     # ... and the session store's account carries it as the attempt it was.
     [attempt] = [e for e in result.trajectory if e["name"] == tool]
     assert (attempt["status"], attempt["source"]) == (card_wake.STATUS_REFUSED, card_wake.SESSION_SOURCE)
-    assert pod.calls_sessions[0] == pod.sent[0]["session"]
+    # One read per session carried both accounts.
+    assert pod.board_sessions[0] == pod.sent[0]["session"]
+    assert pod.board_calls == [",".join(card_wake.ATTEMPT_TOOLS)] * len(pod.board_sessions)
     assert not _safeguard_holds(leaves)
 
 
@@ -8338,7 +8337,8 @@ def test_a_called_kanban_create_on_the_answer_turn_is_one_entry_not_two(replay_p
 def test_a_session_store_that_cannot_be_read_for_the_calls_fails_the_run_closed(
     replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    replay_pod(calls_reply="")
+    """The image's guard would not import, so a refusal could not be told from a call."""
+    replay_pod(calls_error="ModuleNotFoundError: No module named 'tools.kanban_wake_guard'")
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 

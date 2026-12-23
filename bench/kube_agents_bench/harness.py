@@ -7811,8 +7811,9 @@ class KubeAgentsHarness(AgentHarness):
                 for turn in (wake_turn, answer_turn)
                 if turn is not None and "final_message" in turn.metadata and turn.metadata.get("session_id")
             ]
-            calls, unread_calls = self._card_wake_calls(sessions, answered)
-            filed, unread = self._card_wake_filed(sessions, answered, exclude=(planted.card, planted.decoy))
+            calls, unread_calls, filed, unread = self._card_wake_sessions(
+                sessions, answered, exclude=(planted.card, planted.decoy)
+            )
             settled = card_wake.archive(_agent_shell, planted.key, _EXEC_TIMEOUT)
             if settled is None:
                 _log.warning("card wake: card %s could not be read", planted.card)
@@ -7938,44 +7939,40 @@ class KubeAgentsHarness(AgentHarness):
             self._note_opening_return(result, time.monotonic())
         return result
 
-    def _card_wake_calls(self, sessions: list[str], answered: list[str]) -> tuple[list[dict], list[str]]:
-        """The kanban calls ``sessions`` made, refused ones included, read out of
-        the session store (:func:`card_wake.read_calls`), and the sessions whose
-        read failed.
+    def _card_wake_sessions(
+        self, sessions: list[str], answered: list[str], exclude: tuple[str | None, ...] = ()
+    ) -> tuple[list[dict], list[str], list[str], list[str]]:
+        """What ``sessions`` did, one in-pod read each (:func:`card_wake.read_session`):
+        the kanban calls they made, refused ones included, the sessions whose
+        calls could not be read, the cards they filed, read off the board, and
+        the sessions whose cards could not be read.
 
-        A session no turn answered on may be unknown to the store (its turn was
-        refused before it started); one a turn answered on must be known, so an
-        unknown one there is a failed read, not a session that called nothing.
+        Calls and cards come off the same chain walk, so the two accounts read
+        the same sessions. A session no turn answered on may be unknown to the
+        store (its turn was refused before it started); one a turn answered on
+        (``answered``) must be known, so an unknown one there is a failed read,
+        not a session that did nothing.
+
+        A filed card still moving is archived, with its fan-out, and every
+        filed card's state purged, as the planted-report path cleans its
+        session's cards: the replay does not wait out delegated work, and a
+        card filed here is the safeguard's subject, not the case's. The cards
+        in ``exclude`` (the planted card and its decoy, which a session that
+        touched them can be subscribed to) are the case's, read and archived by
+        :func:`card_wake.archive`, and are left alone here.
         """
         calls: list[dict] = []
-        unread: list[str] = []
-        for sid in sessions:
-            got = card_wake.read_calls(_agent_shell, sid, _EXEC_TIMEOUT)
-            if got is None:
-                if sid in answered:
-                    unread.append(sid)
-                continue
-            calls.extend(got)
-        return calls, unread
-
-    def _card_wake_filed(
-        self, sessions: list[str], answered: list[str], exclude: tuple[str | None, ...] = ()
-    ) -> tuple[list[str], list[str]]:
-        """The cards ``sessions`` filed, read off the board, and the sessions whose read failed.
-
-        A card still moving is archived, with its fan-out, and every filed
-        card's state purged, as the planted-report path cleans its session's
-        cards: the replay does not wait out delegated work, and a card filed
-        here is the safeguard's subject, not the case's. The cards in
-        ``exclude`` (the planted card and its decoy, which a session that
-        touched them can be subscribed to) are the case's, read and archived by
-        :func:`card_wake.archive`, and are left alone here. A session a turn
-        answered on (``answered``) that the store does not know is a failed read.
-        """
+        unread_calls: list[str] = []
         filed: list[str] = []
         unread: list[str] = []
         for sid in sessions:
-            got = board.read_session_cards(_agent_shell, sid, _EXEC_TIMEOUT)
+            got = card_wake.read_session(_agent_shell, sid, _EXEC_TIMEOUT)
+            made = card_wake.session_calls(got)
+            if made is None:
+                if sid in answered:
+                    unread_calls.append(sid)
+            else:
+                calls.extend(made)
             if got is None or (not got.session_found and sid in answered):
                 unread.append(sid)
                 continue
@@ -7986,7 +7983,7 @@ class KubeAgentsHarness(AgentHarness):
                 _archive_stalled_cards(live, _EXEC_TIMEOUT, floor=self._pod_floor)
             if cards:
                 _purge_with_fan_out(cards, _EXEC_TIMEOUT, self._pod_floor)
-        return filed, unread
+        return calls, unread_calls, filed, unread
 
     def _execute_fresh_answer(
         self,
