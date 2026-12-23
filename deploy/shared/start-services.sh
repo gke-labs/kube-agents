@@ -12,10 +12,10 @@
 #                         and reports the ones a person made outside git
 #   audit_report_store.py the broker-only audit-report store listener, in the
 #                         api-proxy role only (start_audit_report_store)
-#   findings_listener.py  the broker-only door to the findings routes and
-#                         the events read of Session KV, in the api-proxy
-#                         role only, and only with its switch set
-#                         (start_findings_listener)
+#   findings_listener.py  the broker-only door to the findings routes, the
+#                         events read and the record insert of Session KV,
+#                         in the api-proxy role only, and only with its
+#                         switch set (start_findings_listener)
 #
 # CREDENTIAL_PROXY_ROLE selects which of them start, because they no longer all
 # run in the same pod. It is the same variable and the same four values

@@ -6,7 +6,8 @@ that forwards the broker's findings requests to Session KV, on the condition
 that the listener's path check is not the only limit of the key it forwards
 with. This key is that limit: Session KV takes it on the findings routes alone
 (``session_kv_server.verify_findings_key``), and the listener sends it on
-those routes and no other (the events read gets the events key, below).
+those routes and no other (the events read and the record insert each get a
+key of their own, below).
 
 The key is derived from the Session KV key (``SESSION_KV_API_KEY``) and stored
 nowhere. Session KV derives it for a request on a findings route that does not

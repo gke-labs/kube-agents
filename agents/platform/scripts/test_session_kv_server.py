@@ -17380,7 +17380,11 @@ class TestProposalOrigin(unittest.TestCase):
         }
         with patch.object(session_kv_server.board_snapshot, "PROFILES_DIR", profiles):
             first = self.client.post("/v1/post-merge/records", json=body)
-            second = self.client.post("/v1/post-merge/records", json=dict(body, thread_chat_id="C2"))
+            # Another workload and another thread: the first record stands in each field.
+            second = self.client.post(
+                "/v1/post-merge/records",
+                json=dict(body, thread_chat_id="C2", cluster="staging", object="Deployment/cart"),
+            )
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual(first.json(), {"recorded": True})
         self.assertEqual(second.json(), {"recorded": False})

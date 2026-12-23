@@ -1694,7 +1694,8 @@ class C1IsolationIsStructural(unittest.TestCase):
     def test_C1_the_findings_listener_is_off_and_its_names_are_reserved(self) -> None:
         """The operator leaves the findings listener off and reserves its names.
 
-        The listener forwards to the findings routes of Session KV for a
+        The listener forwards to the findings routes, the events read and the
+        record insert of Session KV, each with the key of its family, for a
         caller whose subject and pod-name prefix come from its environment.
         The row has three parts. The start function tests the switch first:
         it starts nothing unless FINDINGS_LISTENER_ENABLED is exactly 1, and

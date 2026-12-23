@@ -575,6 +575,24 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         for other_key in ("_is_findings_key(", "findings_key.matches(", "findings_key.matches_events("):
             with self.subTest(other_key=other_key):
                 self.assertNotIn(other_key, record_check)
+        # Its code, statement by statement, behind the docstring: a refusal stands
+        # unless it is the 401 of a wrong key and the key is the record insert key.
+        record_function = ast.parse("def verify_record_insert_key(" + record_check).body[0]
+        self.assertEqual(
+            [
+                ast.unparse(statement) for statement in record_function.body
+                if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
+            ],
+            [
+                "try:\n"
+                "    verify_api_key(authorization, x_api_key)\n"
+                "except HTTPException as refused:\n"
+                "    if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_record_insert_key(authorization, x_api_key):\n"
+                "        raise\n"
+                "    return True",
+                "return False",
+            ],
+        )
         is_record_insert_key = source.split("def _is_record_insert_key(", 1)[1].split("\ndef ", 1)[0]
         self.assertEqual(
             [line.strip() for line in is_record_insert_key.splitlines()[1:] if line.strip()],
@@ -648,7 +666,8 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
     def test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone(self) -> None:
         """The findings listener's allowlist is the ten findings routes, the events read and the record insert of Session KV, no other.
 
-        The listener forwards with the findings key. Its allowlist (`ROUTES`)
+        The listener forwards each family of routes with the key of that
+        family, the findings routes with the findings key. Its allowlist (`ROUTES`)
         is the second limit of a forward, beside the key: the listener
         refuses a pair of method and path that is not in it. The suite does
         not import the listener, so this reads the two sources: each
@@ -730,6 +749,15 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             assigned.get("RECORD_INSERT"), "Family('record insert', RECORD_INSERT_PREFIX, RECORD_INSERT_ROUTES)"
         )
         self.assertEqual(assigned.get("RECORD_INSERT_PREFIX"), "'/v1/post-merge/records'")
+        # `assigned` holds plain assignments at the margin. A second value of
+        # another form, such as `+=`, is a second Store of the name.
+        for name in ("RECORD_INSERT_ROUTES", "FAMILIES"):
+            with self.subTest(name=name):
+                stores = [
+                    node for node in ast.walk(tree)
+                    if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Store)
+                ]
+                self.assertEqual(len(stores), 1, f"{name} gets a value in more than one place")
 
         self.assertIn('\nFINDINGS_PREFIX = "/v1/findings"\n', source)
         functions = {
@@ -748,6 +776,21 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertIn(
             "if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, '').strip()",
             family_key,
+        )
+        # The whole function, statement by statement, behind the docstring: one
+        # branch for each family, and no branch in front of another.
+        self.assertEqual(ast.unparse(functions["_family_key"].args), "family: Family")
+        self.assertEqual(
+            [
+                ast.unparse(statement) for statement in functions["_family_key"].body
+                if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
+            ],
+            [
+                "if family is FINDINGS:\n    return os.environ.get(LISTENER_KEY_ENV, '').strip()",
+                "if family is EVENTS:\n    return os.environ.get(LISTENER_EVENTS_KEY_ENV, '').strip()",
+                "if family is RECORD_INSERT:\n    return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, '').strip()",
+                "raise store.Refused(404, 'no such route')",
+            ],
         )
         relay = functions["relay"]
         stored = [node.id for node in ast.walk(relay) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)]
@@ -771,6 +814,7 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         r"\s+post_merge_records\b"
     )
     _SQL_CALLS = ("execute", "executemany", "executescript")
+    _RECORD_CONNECTION = "conn"
 
     def test_A3_the_record_route_of_session_kv_only_inserts(self) -> None:
         """The record route of Session KV has one method, and its handler runs one `INSERT OR IGNORE` and no other statement.
@@ -780,10 +824,11 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         the first record of a pull request url. So the route has no second
         method and no path below it, its handler makes one database call, and
         that call is an `INSERT OR IGNORE` of one row with no clause that
-        changes a row that is there. No statement of the server updates,
-        replaces or deletes a row of `post_merge_records`. The post-merge
-        check changes its records in the database file and not through the
-        server, so it is not in this row.
+        changes a row that is there. The handler uses its connection for
+        that call alone and gives it to no helper. No statement of the
+        server updates, replaces or deletes a row of `post_merge_records`.
+        The post-merge check changes its records in the database file and
+        not through the server, so it is not in this row.
 
         Read from the source: the suite does not import the server.
         """
@@ -799,6 +844,28 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in self._SQL_CALLS
         ]
         self.assertEqual([call.func.attr for call in calls], ["execute"], "the handler makes another database call")
+        # The connection has two uses in the handler: `with conn:`, and the one
+        # call above, which is the whole body of that block. A helper that got
+        # the connection could run a statement that this row does not read.
+        transactions = [
+            node for node in ast.walk(handler)
+            if isinstance(node, ast.With) and [ast.unparse(item) for item in node.items] == [self._RECORD_CONNECTION]
+        ]
+        self.assertEqual(len(transactions), 1, "the handler does not have one `with conn:` block")
+        block = transactions[0].body
+        self.assertTrue(
+            len(block) == 1 and getattr(block[0], "value", None) is calls[0],
+            "the `with conn:` block of the handler runs more than its one insert",
+        )
+        uses = [
+            node for node in ast.walk(handler)
+            if isinstance(node, ast.Name) and node.id == self._RECORD_CONNECTION and isinstance(node.ctx, ast.Load)
+        ]
+        self.assertEqual(
+            sorted(id(use) for use in uses),
+            sorted((id(transactions[0].items[0].context_expr), id(calls[0].func.value))),
+            "the handler uses the connection outside `with conn:` and its one insert",
+        )
         statement = calls[0].args[0]
         self.assertIsInstance(statement, ast.Constant, "the statement of the record route is not one string literal")
         self.assertRegex(" ".join(statement.value.split()), self._RECORD_INSERT_RE)

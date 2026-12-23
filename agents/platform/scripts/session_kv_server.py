@@ -1013,10 +1013,11 @@ def verify_events_key(
 
     The events key (``findings_key.derive_events``) is the second key the
     findings listener forwards with, and this route is the only one that takes
-    it. Neither the session-KV key nor the findings key passes here: the
-    listener holds no session-KV key, and the findings key opens the findings
-    routes alone. Fails closed as :func:`verify_api_key` does: with the
-    session-KV key unset there is no events key, and every request is refused.
+    it. No other key passes here, not the session-KV key, not the findings key
+    and not the record insert key: the listener holds no session-KV key, and
+    each of the two other derived keys opens its own routes alone. Fails
+    closed as :func:`verify_api_key` does: with the session-KV key unset there
+    is no events key, and every request is refused.
     """
     expected = _expected_api_key()
     if not expected:

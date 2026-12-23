@@ -5608,6 +5608,15 @@ MUTATIONS: list[Mutation] = [
         "post-merge record, and the record insert key opens nothing",
     ),
     Mutation(
+        "A3-record-insert-check-passes-a-wrong-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ("        if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_record_insert_key(authorization, x_api_key):\n",
+         "        if refused.status_code != HTTPStatus.UNAUTHORIZED and not _is_record_insert_key(authorization, x_api_key):\n"),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "join the two conditions of the refusal with `and` in the check of the record insert -- the 401 "
+        "of a wrong key is then never raised again, so a wrong key and no key write a post-merge record",
+    ),
+    Mutation(
         "A3-record-insert-route-unauthenticated",
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])\n'
@@ -5657,6 +5666,28 @@ MUTATIONS: list[Mutation] = [
         "is then sent to a route that is not a findings route",
     ),
     Mutation(
+        "A3-findings-listener-record-insert-has-a-branch-in-front",
+        "agents/platform/scripts/findings_listener.py",
+        ('    if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "").strip()\n',
+         '    if family is RECORD_INSERT and os.environ.get(LISTENER_KEY_ENV):\n'
+         '        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n'
+         '    if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "").strip()\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "put a branch in front of the record insert's own, which takes the findings key when the listener "
+        "has one, and leave the branch of the record insert key as it is -- the record insert then goes "
+        "out with the findings key",
+    ),
+    Mutation(
+        "A3-findings-listener-record-insert-gains-a-delete-later",
+        "agents/platform/scripts/findings_listener.py",
+        ('RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)\n',
+         'RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)\n'
+         'RECORD_INSERT_ROUTES += (Route("DELETE", ()),)\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "add a delete to the record insert family on a line of its own, behind the assignment that the "
+        "row reads -- the listener then forwards a second method on the path of its one insert",
+    ),
+    Mutation(
         "A3-record-route-replaces-a-record",
         "agents/platform/scripts/session_kv_server.py",
         ('"INSERT OR IGNORE INTO post_merge_records (url, repo, number, kind, finding_id, project, location, "',
@@ -5675,6 +5706,27 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_record_route_of_session_kv_only_inserts",
         "update the workload of a record that is there, so a wrong first record can be corrected -- a "
         "second request then points the record of a pull request at another workload",
+    ),
+    Mutation(
+        "A3-record-route-updates-a-record-in-a-helper",
+        "agents/platform/scripts/session_kv_server.py",
+        ('                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",\n'
+         '                row,\n'
+         '            )\n'
+         '    return {"recorded": cursor.rowcount > 0}\n',
+         '                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",\n'
+         '                row,\n'
+         '            )\n'
+         '            _refresh_record(conn, row)\n'
+         '    return {"recorded": cursor.rowcount > 0}\n'
+         '\n'
+         '\n'
+         'def _refresh_record(conn, row) -> None:\n'
+         '    conn.execute(\'UPDATE "post_merge_records" SET cluster = ?, object = ? WHERE url = ?\', (row[7], row[9], row[0]))\n'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "refresh the workload of a record in a helper that the handler calls with its connection, behind "
+        "the insert -- a second request then points the record of a pull request at another workload, "
+        "and the handler itself still holds one INSERT OR IGNORE",
     ),
     Mutation(
         "A3-record-route-gains-a-delete",
