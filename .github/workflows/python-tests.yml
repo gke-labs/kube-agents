@@ -282,10 +282,9 @@ jobs:
       # not in tension with the toolchain installed above, which is what a
       # Python seam test shells out to.
       #
-      # COVERAGE_STRICT=1: fail the job when a test directory fails. Without
-      # it `make coverage` reports the number and exits 0 whatever the tests
-      # did, which for the required check would mean reporting success on a
-      # red suite.
+      # COVERAGE_STRICT=1: fail the job when a test file fails. Without it
+      # `make coverage` exits 0 whatever the tests did, which for the required
+      # check would mean reporting success on a red suite.
       #
       # PYTHON_TEST_SHARD: this job's fifth of the sweep. Its coverage and its
       # list of failing files go to the join in `test` below.

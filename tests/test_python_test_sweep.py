@@ -65,6 +65,10 @@ EXAMPLE_PATTERN = re.compile(r'PYTHON_TEST_FILES="[^"]*"')
 #: that broke needs the glob to expand to more than one path to show itself.
 EXAMPLE_DIR = "tests"
 EXAMPLE_FILES = ("test_a.py", "test_b.py")
+#: Three dummy paths for malformed-shard tests: at least as many files as the
+#: largest shard denominator (`3`) in those cases so `"0/3"` cannot be masked
+#: by an empty trailing shard.
+MALFORMED_SHARD_FILES = "test_a.py test_b.py test_c.py"
 #: Expands a shell assignment and prints the value it assigned.
 EXPAND_ASSIGNMENT = 'eval "$1" && printf %s "$PYTHON_TEST_FILES"'
 #: The two fixture files `fixture_files` writes: one test that passes and one
@@ -215,8 +219,8 @@ sweep-probe:
 """
 
 
-def _run_make(args, cwd=None):
-    return run_make(args, timeout=SWEEP_TIMEOUT_SECONDS, cwd=cwd)
+def _run_make(args, cwd=None, extra_env=None):
+    return run_make(args, timeout=SWEEP_TIMEOUT_SECONDS, cwd=cwd, extra_env=extra_env)
 
 
 def _with_wrapper(makefile, target, args, cwd=None, extra_env=None):
@@ -558,7 +562,7 @@ class CoverageStrictTest(unittest.TestCase):
     """
 
     @contextlib.contextmanager
-    def _coverage(self, strict, skip_report=None):
+    def _coverage(self, strict, skip_report=None, extra_env=None):
         # Every output path is redirected into a temp directory. tests/ is a
         # PYTHON_TEST_DIR, so under CI this runs *inside* `make coverage`, and
         # with the defaults the nested run's `rm -rf` would delete the outer
@@ -590,14 +594,15 @@ class CoverageStrictTest(unittest.TestCase):
             ]
             if skip_report is not None:
                 args.append(f"COVERAGE_SKIP_REPORT={skip_report}")
-            yield str(covered), out_path, _run_make(args)
+            yield str(covered), out_path, _run_make(args, extra_env=extra_env)
 
     def test_strict_fails_when_a_file_fails(self):
-        # Matches CI's shard invocation: strict mode with per-shard reporting
-        # skipped. The combined `.coverage` and `failed-files.txt` must still
-        # be written for `coverage-merge`, while `coverage.xml` and `TOTAL` are
-        # omitted.
-        with self._coverage(1, skip_report=1) as (_, out, done):
+        # Matches CI's shard invocation: strict mode with COVERAGE_SKIP_REPORT
+        # set in the process environment (so a regression from `?=` to `:=` in
+        # the Makefile is caught). The combined `.coverage` and
+        # `failed-files.txt` must still be written for `coverage-merge`, while
+        # `coverage.xml` and `TOTAL` are omitted.
+        with self._coverage(1, extra_env={"COVERAGE_SKIP_REPORT": "1"}) as (_, out, done):
             self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
             self.assertIn(MISSING_FILE, done.stdout.split("FAIL (COVERAGE_STRICT=1)")[-1])
             self.assertIn(COVERAGE_SKIP_REPORT_MESSAGE, done.stdout)
@@ -631,22 +636,6 @@ class CoverageStrictTest(unittest.TestCase):
             self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
             self.assertIn("COVERAGE_SKIP_REPORT must be 0 or 1", done.stdout)
             self.assertNotIn(f"==> {covered}", done.stdout)
-
-    def test_a_test_the_coverage_sweep_runs_does_not_inherit_skip_report(self):
-        probe = (
-            "include Makefile\n"
-            "sweep-probe:\n"
-            '\t@$(call sweep_python_test_files,sh -c "env | grep -E \\"^(COVERAGE_SKIP_REPORT|MAKEFLAGS)=\\" ; true" probe)\n'
-        )
-        with fixture_files() as (green, _red):
-            done = _with_wrapper(
-                probe,
-                "sweep-probe",
-                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1"],
-                extra_env={"COVERAGE_SKIP_REPORT": "1"},
-            )
-        self.assertIn(f"==> {green}", done.stdout, done.stdout + done.stderr)
-        self.assertNotIn("COVERAGE_SKIP_REPORT", _block(done.stdout, green))
 
 
 #: Marker and probe for the shard cases: the files one shard runs, as make expands them.
@@ -722,7 +711,7 @@ class ShardTest(unittest.TestCase):
         lines = ["include Makefile", "sweep-bad-shards:"]
         for index, value in enumerate(bad_values):
             lines.append(f'\t@echo "{SHARD_MARKER}{index}:$(call python_test_shard_files,{value})"')
-        done = _with_wrapper("\n".join(lines) + "\n", "sweep-bad-shards", [f"PYTHON_TEST_FILES={EXAMPLE_FILES[0]}"])
+        done = _with_wrapper("\n".join(lines) + "\n", "sweep-bad-shards", [f"PYTHON_TEST_FILES={MALFORMED_SHARD_FILES}"])
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
         for index, value in enumerate(bad_values):
             with self.subTest(value=value):
@@ -771,6 +760,25 @@ class ShardTest(unittest.TestCase):
             )
         self.assertIn(f"==> {green}", done.stdout, done.stdout + done.stderr)
         self.assertNotIn("PYTHON_TEST_SHARD", _block(done.stdout, green))
+
+    def test_a_test_the_coverage_sweep_runs_does_not_inherit_skip_report(self):
+        """CI sets COVERAGE_SKIP_REPORT in the environment, as it does
+        PYTHON_TEST_SHARD. Without `unexport`, swept tests that drive `make
+        coverage` would skip reporting by default."""
+        probe = (
+            "include Makefile\n"
+            "sweep-probe:\n"
+            '\t@$(call sweep_python_test_files,sh -c "env | grep -E \\"^(COVERAGE_SKIP_REPORT|MAKEFLAGS)=\\" ; true" probe)\n'
+        )
+        with fixture_files() as (green, _red):
+            done = _with_wrapper(
+                probe,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1"],
+                extra_env={"COVERAGE_SKIP_REPORT": "1"},
+            )
+        self.assertIn(f"==> {green}", done.stdout, done.stdout + done.stderr)
+        self.assertNotIn("COVERAGE_SKIP_REPORT", _block(done.stdout, green))
 
     def test_coverage_merge_refuses_a_strict_value_that_is_neither_0_nor_1(self):
         merge = "include Makefile\nmerge-probe: coverage-merge\n"
