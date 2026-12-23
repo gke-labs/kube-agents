@@ -24,6 +24,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -377,4 +378,90 @@ func conditionText(c *metav1.Condition) string {
 		return "none"
 	}
 	return string(c.Status) + " " + c.Reason + ": " + c.Message
+}
+
+// On an install where the helpers admission policy doesn't ship, the pin
+// document absent or its helpers entry's admissionPolicy false, the
+// sa-role-watch row, a built-in whose script reaches broker routes that trust
+// the helpers profile, still doesn't run, even with the helper route switches
+// set by hand in spec.deployment.env: a rendered row is refused at fire time
+// (nothing submitted, its run-now marked handled), the next PlatformAgent
+// pass withdraws it and renders it no more, and the broker gets none of the
+// route switches.
+func TestACredentialedBuiltinRowDoesNotRunWhereThePolicyDoesNotShipEnvtest(t *testing.T) {
+	for name, noPolicy := range map[string]func(t *testing.T){
+		"pin document absent":   func(t *testing.T) { t.Setenv(profilePinsEnv, "") },
+		"admissionPolicy false": func(t *testing.T) { pinRepositories(t, pinAdmissionPolicy(helpersProfileName, false)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			pinRepositories(t)
+			cfg, scheme := startEnvtestConfig(t)
+			admin, err := client.New(cfg, client.Options{Scheme: scheme})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: pinTestNS}})
+			profile := pinnedHelpersProfileFor(t)
+			profile.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierUnattended}
+			mustCreate(ctx, t, admin, profile)
+			agent := &agentv1alpha1.PlatformAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: pinTestNS},
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					Harness:    &agentv1alpha1.HarnessSpec{ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster},
+					Deployment: &agentv1alpha1.DeploymentSpec{Env: pinRoutes()},
+				},
+			}
+			mustCreate(ctx, t, admin, agent)
+			r := &PlatformAgentReconciler{Client: admin, APIReader: admin, Scheme: scheme, Recorder: record.NewFakeRecorder(pinTestEventBuffer),
+				BuiltinSchedules: saRoleWatchOnly, OperatorNamespace: pinTestNS}
+			// With the document saying the policy ships, the row renders under
+			// its own rule: the setup reaches it.
+			if _, _, err := r.reconcileBuiltinSchedules(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			var row agentv1alpha1.AgentSchedule
+			if err := admin.Get(ctx, types.NamespacedName{Namespace: pinTestNS, Name: saRoleWatchCanaryName}, &row); err != nil {
+				t.Fatalf("the sa-role-watch row was not rendered with the policy shipping: %v", err)
+			}
+
+			noPolicy(t)
+			clock := time.Now()
+			scheds, gw := pinScheduleReconciler(admin, &clock, saRoleWatchCanaryName)
+			row.Annotations = map[string]string{agentv1alpha1.AgentScheduleRunNowAnnotation: pinEnvtestToken}
+			if err := admin.Update(ctx, &row); err != nil {
+				t.Fatal(err)
+			}
+			accepted, _, stored := pinScheduleAccepted(t, scheds, pinTestNS, saRoleWatchCanaryName)
+			if accepted == nil || accepted.Status != metav1.ConditionFalse || accepted.Reason != agentScheduleReasonProfilePinNotInForce ||
+				stored.Status.LastHandledRunNow != pinEnvtestToken || len(gw.sends) != 0 {
+				t.Fatalf("at fire time: Accepted = %s, run-now handled %q, sends %v; want refused, handled, none", conditionText(accepted), stored.Status.LastHandledRunNow, gw.sends)
+			}
+			clock = nextSlotAfter(t, stored, clock).Add(time.Minute)
+			if accepted, _, _ = pinScheduleAccepted(t, scheds, pinTestNS, saRoleWatchCanaryName); accepted.Reason != agentScheduleReasonProfilePinNotInForce || len(gw.sends) != 0 {
+				t.Fatalf("a slot due: Accepted = %s, sends %v; want refused, none", conditionText(accepted), gw.sends)
+			}
+
+			r.withdrawPinGateRows(ctx, agent)
+			if _, _, err := r.reconcileBuiltinSchedules(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			var gone agentv1alpha1.AgentSchedule
+			err = admin.Get(ctx, types.NamespacedName{Namespace: pinTestNS, Name: saRoleWatchCanaryName}, &gone)
+			if err == nil && gone.DeletionTimestamp == nil {
+				t.Fatal("the sa-role-watch row is still rendered")
+			}
+			if err != nil && !apierrors.IsNotFound(err) {
+				t.Fatal(err)
+			}
+
+			read := r.helpersPinForBroker(ctx, agent)
+			env := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{HelpersPin: read})
+			for _, route := range helperRoutesEnv {
+				if _, count := envValueCount(env, route); count != 0 {
+					t.Errorf("the broker has %s (pin read %+v)", route, read)
+				}
+			}
+		})
+	}
 }
