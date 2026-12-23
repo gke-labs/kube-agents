@@ -364,7 +364,7 @@ var platformAgentConditionDocs = []conditionDoc{
 	},
 	{
 		Type:    reportSeedGrantedConditionType,
-		Written: "From the first `kubeagents.x-k8s.io/report-seed-request` annotation the operator reads (`upgrade-retrospective@<nonce>`, a nonce of 8 to 32 lowercase letters and digits)",
+		Written: "From the first `kubeagents.x-k8s.io/report-seed-request` annotation the operator reads (`upgrade-retrospective@<nonce>`, a nonce of 8 to 32 lowercase letters and digits), or while a Secret named `<agent>-report-seed-grant` is not this PlatformAgent's",
 		Meaning: "The audit-report store's seed grant. `Reason` is one of {reasons}. `status: True`, `Reason: Granted`: the operator digested the shell sandbox's `upgrade-retrospective` export files with a one-shot pod and wrote the Secret `<agent>-report-seed-grant`, valid until an hour after the pod finished; the message carries both digests and each file's size@mtime, to compare before running the export. `status: Unknown`, `Reason: Hashing`: the pod is running. Any other reason is `status: False` and no grant was written. Each request is handled once: its nonce is recorded in `status.reportSeedHandledNonce`, and a new request needs a new nonce. The grant's key is removed when it expires (`GrantExpired`). `ObjectNotOwned` also reads on every pass while a Secret at the grant's name is not this PlatformAgent's; no request is handled until it is removed.",
 		Reasons: reportSeedGrantedConditionReasons,
 	},

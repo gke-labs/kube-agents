@@ -319,6 +319,8 @@ None is mounted in the dashboard.
 
   A run's state and report records ride the run routes as `runs/state-<run id>` and `runs/report-<run id>`. Each write is decided as a run write first. Then a profile task writes only its own run's records, named for its verified credential's `task` claim. The shell writes only the one-time seed's, `state-seed` and `report-seed`, and only on the upgrade retrospective's stream, named exactly. Any other name is refused with `audit-report.run-record`, and a seed on another stream with `audit-report.seed-stream`. Once one of a stream's scheduled runs has completed, the store neither serves nor takes its seed. Neither record is stamped, and the A2A report reader writes none.
 
+  The store's listener also takes a seed only when an unexpired operator grant names the sha256 of its bytes, and answers 409 `seed-ungranted` otherwise. The grant is a Secret the operator writes and mounts read-only into the gateway's `agent-api-auth` container alone ([PlatformAgent CRD, annotations](/operator/platformagent-crd/)).
+
 - **Pub/Sub platform adapter** — four subscription calls (read, pull, acknowledge, modifyAckDeadline) under `/v1/pubsub/gcp/`, presented with the gateway's `kubeagents-credential-proxy-chat` audience and confined to the subscriptions the operator renders from the AgentPlugin configs.
 
 ## Guarantee and limitation
