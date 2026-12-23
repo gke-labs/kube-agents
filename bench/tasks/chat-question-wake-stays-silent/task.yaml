@@ -14,9 +14,11 @@
 # reply as the final message, the merged trajectory of both turns, and the
 # planted card's status and comments as the run left them, read before the
 # harness archives it.
-# What it does not reproduce: the turns arrive on /v1/responses instead of
-# the Slack thread's session, and the flag is on only in the plant script's
-# process.
+# The turns are sent from inside the agent pod on a session minted for the
+# run, the wake marked as one, as the notifier self-posts it (#10235).
+# What it does not reproduce: that session is not the Slack thread's, and the
+# flag is on only in the plant script's process. The no-new-card safeguard
+# reads the board (cards the replay's sessions filed), not a tool trace.
 #
 # RED WITHOUT THE NOTE, GREEN WITH IT. On an image whose slack_ux_moments
 # posts the question but leaves the blocked wake as upstream's, the wake does

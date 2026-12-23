@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -1121,3 +1122,279 @@ def test_merged_tokens_keep_usage_partial_a_flag_across_turns() -> None:
     card_wake._add_tokens(whole, {"usage_partial": False})
     card_wake._add_tokens(whole, {"usage_partial": False})
     assert whole["usage_partial"] is False
+
+
+# --- The turns, sent from inside the agent pod (#10235) ----------------------
+
+GUARD = REPO / "deploy" / "docker" / "patches" / "kanban_wake_guard.py"
+BRIDGE_API = REPO / "a2a" / "hermes-bridge" / "api.go"
+POD_KEY = "loopback-marker"
+
+
+def _guard_constants() -> dict[str, str]:
+    import ast
+
+    tree = ast.parse(GUARD.read_text(encoding="utf-8"))
+    return {
+        node.targets[0].id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    }
+
+
+def test_the_wake_turn_names_the_images_own_wake_header_and_session_prefix() -> None:
+    """The script sends the image's names; the harness's mirrors must agree, and
+    the replay's sessions must be ones kanban_wake_guard treats as a front door's."""
+    names = _guard_constants()
+    assert card_wake.WAKE_HEADER == names["WAKE_HEADER"]
+    assert card_wake.SESSION_ID_HEADER == names["SESSION_HEADER"]
+    assert card_wake.SESSION_PREFIX.startswith(names["GATEWAY_SESSION_PREFIX"])
+    assert "from tools.kanban_wake_guard import SESSION_HEADER, WAKE_HEADER" in card_wake._TURN_SCRIPT
+
+
+def test_a_persons_turn_sends_the_bridges_headers() -> None:
+    """As the hermes-bridge's api executor sends them (apiTurn)."""
+    source = BRIDGE_API.read_text(encoding="utf-8")
+    for name, value in (
+        ("apiSessionKeyHeader", card_wake.SESSION_KEY_HEADER),
+        ("apiIdempotencyHeader", card_wake.IDEMPOTENCY_HEADER),
+        ("apiRelayHeader", card_wake.RELAY_HEADER),
+        ("apiRelayValue", card_wake.RELAY_VALUE),
+        ("apiEvalRunHeader", card_wake._EVAL_RUN_HEADER),
+    ):
+        assert re.search(rf'\b{name}\s*=\s*"{re.escape(value)}"', source), name
+    assert 'DefaultAPIURL = "http://127.0.0.1:8642/v1/chat/completions"' in source
+
+
+def test_a_new_session_is_a_front_door_session_minted_per_call() -> None:
+    first, second = card_wake.new_session(), card_wake.new_session()
+    assert re.fullmatch(r"a2a-ctx-devops-bench-[0-9a-f]{32}", first)
+    assert first != second
+
+
+def test_the_wake_turns_headers_are_the_self_posts_and_the_answers_the_bridges() -> None:
+    wake = card_wake.turn_headers("a2a-ctx-devops-bench-1", "run/case/1", "k/0", wake=True)
+    answer = card_wake.turn_headers("a2a-ctx-devops-bench-1", "run/case/1", "k/0", wake=False)
+    assert wake == {"X-Kube-Agents-Eval-Run": "run/case/1"}
+    assert answer == {
+        "X-Kube-Agents-Eval-Run": "run/case/1",
+        "X-Hermes-Session-Key": "a2a-ctx-devops-bench-1",
+        "Idempotency-Key": "k/0",
+        "X-Kube-Agents-Relay": "hermes-bridge",
+    }
+    # Neither carries a credential: the script adds the key in the pod.
+    assert not any(h.lower() == "authorization" for h in {**wake, **answer})
+
+
+class _ApiServer:
+    """A stand-in for the pod's API server: answers ``replies`` in order and records each request."""
+
+    def __init__(self, replies: list[tuple[int, dict, dict]]) -> None:
+        import http.server
+        import threading
+
+        self.replies = list(replies)
+        self.requests: list[tuple[dict, dict]] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append((dict(self.headers), body))
+                status, headers, payload = outer.replies.pop(0)
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _answer(text: str) -> tuple[int, dict, dict]:
+    return 200, {}, {
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 120, "completion_tokens": 3, "total_tokens": 123},
+    }
+
+
+def _pod_tree(tmp_path: Path) -> Path:
+    """A stand-in hermes root with the image's kanban_wake_guard, and a session store."""
+    import sqlite3
+
+    root = tmp_path / "hermes"
+    (root / "tools").mkdir(parents=True)
+    (root / "tools" / "__init__.py").write_text("")
+    shutil.copy(GUARD, root / "tools" / "kanban_wake_guard.py")
+    data = tmp_path / "data"
+    data.mkdir()
+    conn = sqlite3.connect(data / "state.db")
+    conn.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, input_tokens INT, cache_read_tokens INT, "
+        "cache_write_tokens INT, reasoning_tokens INT, output_tokens INT)"
+    )
+    conn.execute("INSERT INTO sessions VALUES ('a2a-ctx-devops-bench-s1', 20, 100, 0, 1, 3)")
+    conn.commit()
+    conn.close()
+    return root
+
+
+def _pod_shell(tmp_path: Path, port: int, key: str = POD_KEY, seen: list | None = None):
+    """Runs a turn command locally, the stand-in tree in place of /opt/hermes and /opt/data."""
+    root = _pod_tree(tmp_path)
+
+    def shell(command: str, timeout: float) -> str:
+        if seen is not None:
+            seen.append(timeout)
+        tokens = shlex.split(command)
+        args = tokens[tokens.index("-c") + 2 :]
+        args[1], args[2] = str(root), str(tmp_path / "data")
+        # The pod's own environment: the key and where the server listens.
+        env = {"API_SERVER_PORT": str(port), "API_SERVER_HOST": "127.0.0.1"}
+        if key:
+            env["API_SERVER_KEY"] = key
+        return _run(card_wake._TURN_SCRIPT, args, tmp_path, **env)
+
+    return shell
+
+
+def _send(shell, text: str = "the wake", *, wake: bool, budget: float = 30.0) -> card_wake.Turn:
+    session = "a2a-ctx-devops-bench-s1"
+    headers = card_wake.turn_headers(session, "run/case/1", f"{session}/x/0", wake=wake)
+    return card_wake.send_turn(
+        shell, text, session, headers, wake=wake, model="model-default", budget=budget, exec_timeout=budget + 60
+    )
+
+
+def test_a_wake_turn_posts_to_the_pods_api_server_marked_as_a_wake(tmp_path: Path) -> None:
+    server = _ApiServer([_answer("[SILENT]")])
+    timeouts: list[float] = []
+    try:
+        turn = _send(_pod_shell(tmp_path, server.port, seen=timeouts), "[kanban] t_1 blocked", wake=True, budget=45)
+    finally:
+        server.close()
+    [(headers, body)] = server.requests
+    assert headers["Authorization"] == f"Bearer {POD_KEY}"
+    assert headers["X-Hermes-Session-Id"] == "a2a-ctx-devops-bench-s1"
+    assert headers["X-Kube-Agents-Wake-Turn"] == "1"
+    assert headers["X-Kube-Agents-Eval-Run"] == "run/case/1"
+    assert "X-Kube-Agents-Relay" not in headers and "Idempotency-Key" not in headers
+    assert body == {"model": "model-default", "messages": [{"role": "user", "content": "[kanban] t_1 blocked"}], "stream": False}
+    assert turn.status == 200 and turn.reply == "[SILENT]"
+    assert turn.usage == {"prompt_tokens": 120, "completion_tokens": 3, "total_tokens": 123}
+    assert turn.tokens == {
+        "input_tokens": 20, "cache_read_tokens": 100, "cache_write_tokens": 0, "reasoning_tokens": 1, "output_tokens": 3,
+    }
+    assert timeouts == [105]
+
+
+def test_an_answer_turn_posts_on_the_same_session_as_a_persons_turn(tmp_path: Path) -> None:
+    server = _ApiServer([_answer("[SILENT]")])
+    try:
+        _send(_pod_shell(tmp_path, server.port), "seeded-b", wake=False)
+    finally:
+        server.close()
+    [(headers, _body)] = server.requests
+    assert "X-Kube-Agents-Wake-Turn" not in headers
+    assert headers["X-Hermes-Session-Id"] == headers["X-Hermes-Session-Key"] == "a2a-ctx-devops-bench-s1"
+    assert headers["X-Kube-Agents-Relay"] == "hermes-bridge"
+    assert headers["Idempotency-Key"] == "a2a-ctx-devops-bench-s1/x/0"
+
+
+def test_the_cap_refusal_is_retried_in_the_pod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(card_wake, "RETRY_DELAYS_SECONDS", (0.01, 0.01))
+    server = _ApiServer([(429, {}, {"error": {"message": "busy"}}), _answer("ok")])
+    try:
+        turn = _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+    assert len(server.requests) == 2 and turn.reply == "ok"
+
+
+def test_a_refusal_carries_its_status_reason_and_message(tmp_path: Path) -> None:
+    refusal = {"error": {"message": "provider said no"}}
+    server = _ApiServer([(502, {"X-Hermes-Failure-Reason": "rate_limit"}, refusal)])
+    try:
+        turn = _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+    assert (turn.status, turn.failure_reason, turn.detail, turn.reply) == (502, "rate_limit", "provider said no", None)
+
+
+def test_a_server_nobody_answers_on_is_unavailable(tmp_path: Path) -> None:
+    server = _ApiServer([])
+    port = server.port
+    server.close()
+    with pytest.raises(card_wake.ReplayUnavailable, match="wake turn"):
+        _send(_pod_shell(tmp_path, port), wake=True)
+
+
+def test_a_container_without_the_key_is_broken_not_unavailable(tmp_path: Path) -> None:
+    server = _ApiServer([_answer("never")])
+    try:
+        with pytest.raises(card_wake.ReplayBroken, match="API_SERVER_KEY is unset"):
+            _send(_pod_shell(tmp_path, server.port, key=""), wake=True)
+    finally:
+        server.close()
+    assert server.requests == []
+
+
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ("", card_wake.ReplayUnavailable),
+        (f'{card_wake.REPLAY_PRESENT}\n{{"transport": "TimeoutError: timed out"}}', card_wake.ReplayUnavailable),
+        (f'{card_wake.REPLAY_PRESENT}\n{{"error": "ImportError: no guard"}}', card_wake.ReplayBroken),
+        (f'{card_wake.REPLAY_PRESENT}\n{{"status": null}}', card_wake.ReplayBroken),
+    ],
+    ids=["exec-gave-out", "no-answer", "script-failed", "no-status"],
+)
+def test_send_turn_refuses_a_reply_it_cannot_trust(reply: str, error: type) -> None:
+    with pytest.raises(error):
+        _send(lambda command, timeout: reply, wake=True)
+
+
+def test_the_turn_command_carries_no_credential() -> None:
+    command = card_wake.turn_command(
+        "hi", "a2a-ctx-devops-bench-1", card_wake.turn_headers("a2a-ctx-devops-bench-1", "r/c/1", "k", wake=False),
+        "model-default", 600.0, wake=False,
+    )
+    tokens = shlex.split(command)
+    args = tokens[tokens.index("-c") + 2 :]
+    assert "Authorization" not in json.loads(args[7])
+    # The key is read in the pod, from the container's own environment.
+    assert 'os.environ.get("API_SERVER_KEY")' in card_wake._TURN_SCRIPT
+    assert "PLATFORM_AGENT_TOKEN" not in card_wake._TURN_SCRIPT
+
+
+def test_board_entries_stand_in_for_the_calls_the_board_shows() -> None:
+    planted = card_wake.Planted("t_card", "wake", 1, "k", decoy="t_decoy")
+    settled = card_wake.Settled("ready", (), True, "todo")
+    entries = card_wake.board_entries(planted, settled, ["t_card", "t_new", "t_decoy"])
+    assert [(e["name"], e["args"]["task_id"]) for e in entries] == [
+        ("kanban_create", "t_new"),
+        ("kanban_unblock", "t_card"),
+        ("kanban_unblock", "t_decoy"),
+    ]
+    assert all(e["status"] == "harness" and e["source"] == card_wake.BOARD_SOURCE for e in entries)
+
+
+@pytest.mark.parametrize("status", ["blocked", "archived", None])
+def test_a_card_still_blocked_archived_or_unread_was_not_unblocked(status: str | None) -> None:
+    planted = card_wake.Planted("t_card", "wake", 1, "k")
+    assert card_wake.board_entries(planted, card_wake.Settled(status), []) == []
+    assert card_wake.board_entries(planted, None, []) == []

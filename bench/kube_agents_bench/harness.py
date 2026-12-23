@@ -43,20 +43,23 @@ it reads):
     AGENT_NAMESPACE: Namespace of the service (default ``kubeagents-system``).
     AGENT_CLUSTER_CONTEXT: Optional kubectl context for the port-forward.
     AGENT_CONTAINER: Container to exec into when reading back a delegated card's
-        artifacts and its workers' session stores, and when clearing its state
-        (default ``platform-agent``).
+        artifacts and its workers' session stores, when clearing its state,
+        and for a card-wake replay's plant and turns (default
+        ``platform-agent``).
     AGENT_MODEL_NAME: ``model`` field sent to the endpoint (default
         ``model-default``, the name the operator pins on ``/v1/models`` via
         ``API_SERVER_MODEL_NAME`` and the one LiteLLM actually serves).
     AGENT_CONVERSATION_ID: Pins the ``conversation`` field. Unset (the default)
         generates a fresh id per invocation so each task's trajectory is
         isolated on this stateful endpoint. A card-wake replay (a prompt
-        opening with :mod:`card_wake`'s directive) pins its own id
-        for its turns and plants its card with a ``kubectl exec`` first. Its
-        turns go to this endpoint under ``AGENT_TRANSPORT=inject`` as well:
-        under ``spec.mode: next`` a card's wake reaches the front door here
-        too, not through the gateway, though its reply is posted nowhere.
-    AGENT_HTTP_TIMEOUT: Per-request timeout in seconds (default ``600``).
+        opening with :mod:`card_wake`'s directive) does not use this endpoint
+        on any transport: it plants its card and sends its turns with
+        ``kubectl exec`` into the agent container, on the pod's own API server
+        and a session it mints, as a card's wake reaches the front door under
+        ``spec.mode: next`` (#10235). It needs no ``PLATFORM_AGENT_TOKEN``.
+    AGENT_HTTP_TIMEOUT: Per-request timeout in seconds (default ``600``). On
+        any transport it is also a card-wake replay turn's budget in the pod;
+        that turn's ``kubectl exec`` gets a minute more.
     AGENT_DELEGATION_TIMEOUT: Total seconds to wait for delegated work across
         all status turns (default ``1800``). ``0`` disables waiting, restoring
         the single-turn behaviour. A card still running when it elapses is
@@ -125,7 +128,7 @@ it reads):
     AGENT_CONSOLE_REPORT_WAIT: (console) How long after the turn's reply to
         keep reading the agent's later messages on the session (default 120 s).
     AGENT_TRANSPORT: ``inject`` (the default, below), ``api`` (everything above;
-        an explicit, legacy choice, kept for the card-wake replay, the scale
+        an explicit, legacy choice, kept for the scale
         and sized-fleet tooling and the gitops pilot until they move to
         inject (#10235), and removed with the API door (#9209)), ``slack`` (advisory, for
         the Slack lane: a test user's post in a CI channel, read back from the
@@ -165,8 +168,9 @@ it reads):
         ``AGENT_TRANSPORT`` unset and this unset too, a run that would take
         the default transport is refused as infrastructure before it contacts
         the install, with a message naming both variables
-        (:func:`_default_transport_refusal`); a card-wake replay, a card-wait
-        ask and a door ask, which never use this token, are not. The operator
+        (:func:`_default_transport_refusal`); a card-wake replay (sent from
+        inside the agent pod), a card-wait ask and a door ask, which never use
+        this token, are not. The operator
         renders it into the ``<agent>-a2a-inject`` Secret under its eval
         flag, and this is read the way the presubmit reads the agent's own
         key out of ``platform-agent-secrets``::
@@ -249,7 +253,6 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -310,7 +313,7 @@ SKIP_REPORT_ONLY_JUDGES_ENV = "KUBE_AGENTS_SKIP_REPORT_ONLY_JUDGES"
 # A2A gateway, the path every CI lane and every user takes, and is the default
 # (:func:`_agent_transport`). ``api`` is the agent's own HTTP endpoint, which
 # is identical under both modes and therefore says nothing about the next
-# stack: an explicit, legacy choice, kept for the card-wake replay, the scale
+# stack: an explicit, legacy choice, kept for the scale
 # and sized-fleet tooling and the gitops pilot until they move to inject
 # (#10235), and removed with the API door (#9209).
 TRANSPORT_API = "api"
@@ -699,12 +702,6 @@ _DEFAULT_AGENT_NAMESPACE = "kubeagents-system"
 # message id.
 _RUN_ID_PREFIX = "devops-bench-"
 _RUN_ID_HEX_WIDTH = 12
-# Set while a card-wake replay sends its turns, so they land on one
-# conversation: see KubeAgentsHarness._execute_card_wake.
-_PINNED_RUN_ID: ContextVar[str | None] = ContextVar("pinned_run_id", default=None)
-# Set while a fresh-session answer opens its own conversation, so its eval run
-# tag keeps the repetition's run id: see KubeAgentsHarness._execute_fresh_answer.
-_PINNED_EVAL_RUN_ID: ContextVar[str | None] = ContextVar("pinned_eval_run_id", default=None)
 # How long one injected task may run before the harness reads the record and
 # classifies it. The api path's AGENT_HTTP_TIMEOUT is a PER-REQUEST bound
 # there, with AGENT_DELEGATION_TIMEOUT covering the work across status turns;
@@ -912,6 +909,11 @@ _MAX_ARTIFACTS = 8
 # anything slower is a cluster problem, and every caller would rather give up
 # than hold the run open.
 _EXEC_TIMEOUT = 60.0
+# What a card-wake turn's ``kubectl exec`` is given beyond the turn's own
+# budget (AGENT_HTTP_TIMEOUT), which bounds the request in the pod: the
+# interpreter's start in a sandboxed container (about 30 s, see
+# _POD_CLOCK_SCRIPT) and the session row's read after the turn.
+_CARD_WAKE_EXEC_MARGIN = _EXEC_TIMEOUT
 
 # The agent pod's clock at the run's start, the purge's floor for the run's own
 # cards (:func:`_pod_start`), and whether an earlier purge left work pending,
@@ -4249,10 +4251,10 @@ def _agent_transport() -> str:
 
 def _skips_agent_transport(prompt: str) -> bool:
     """Whether :meth:`KubeAgentsHarness._execute` sends ``prompt`` by a fixed
-    path whatever ``AGENT_TRANSPORT`` says: a card-wake replay (the agent API,
-    ``PLATFORM_AGENT_TOKEN``), a card-wait stopped ask or a door ask (the A2A
-    door, ``AGENT_A2A_DOOR_TOKEN``). A seed directive is looked through to the
-    ask after it. A prompt whose directive does not parse is not one of these:
+    path whatever ``AGENT_TRANSPORT`` says: a card-wake replay (turns sent
+    from inside the agent pod with ``kubectl exec``, no token), a card-wait
+    stopped ask or a door ask (the A2A door, ``AGENT_A2A_DOOR_TOKEN``). A seed
+    directive is looked through to the ask after it. A prompt whose directive does not parse is not one of these:
     it errors on its own path, and no turn is sent.
     """
     if board_seed.is_seed_ask(prompt):
@@ -4654,11 +4656,10 @@ def _run_id() -> str:
     """The api path's run id: pinned by ``AGENT_CONVERSATION_ID`` or minted.
 
     It is the stateful ``conversation`` field, fresh per invocation so no task
-    inherits the previous task's trajectory. A card-wake replay pins it
-    for its turns (:data:`_PINNED_RUN_ID`). The inject path does not use
-    it: see :func:`_inject_identity`.
+    inherits the previous task's trajectory. A card-wake replay tags its
+    turns with it. The inject path does not use it: see :func:`_inject_identity`.
     """
-    return _PINNED_RUN_ID.get() or os.environ.get("AGENT_CONVERSATION_ID") or _mint_run_id()
+    return os.environ.get("AGENT_CONVERSATION_ID") or _mint_run_id()
 
 
 def _inject_identity() -> tuple[str, str, str]:
@@ -6844,9 +6845,9 @@ class KubeAgentsHarness(AgentHarness):
     ) -> AgentResult:
         """The api transport: one turn on the agent's API server, then the delegation wait.
 
-        :meth:`_execute` sends an ask here under ``AGENT_TRANSPORT=api``, and
-        :meth:`_execute_card_wake` sends a card's wake here on either
-        transport.
+        :meth:`_execute` sends an ask here under ``AGENT_TRANSPORT=api``. A
+        card-wake replay never comes here: its turns run in the pod
+        (:meth:`_card_wake_turn`).
         """
         api_path = os.environ.get("AGENT_API_PATH", "/v1/responses")
         agent_url = os.environ.get("AGENT_URL", "").strip()
@@ -6912,7 +6913,7 @@ class KubeAgentsHarness(AgentHarness):
             base_url = f"http://127.0.0.1:{local_port}"
         url = f"{base_url}{api_path}"
         run_id = _run_id()
-        eval_run = _eval_run_identity(_PINNED_EVAL_RUN_ID.get() or run_id)
+        eval_run = _eval_run_identity(run_id)
         _write_eval_run(eval_run)
         headers = {"Content-Type": "application/json", _EVAL_RUN_HEADER: eval_run[_EVAL_RUN_KEY]}
         token = os.environ.get("PLATFORM_AGENT_TOKEN")
@@ -6950,7 +6951,7 @@ class KubeAgentsHarness(AgentHarness):
                 # When the reason indicates an infrastructure condition
                 # (token budget exhausted on billing or provider rate limit)
                 # and this is the opening turn, it is classified as
-                # infrastructure. On subsequent answer turns (e.g. card-wake)
+                # infrastructure. On subsequent turns
                 # or for agent errors (such as tool error), it returns an
                 # errored result directly ahead of any gateway transport retry
                 # so the executed and billed turn remains graded and preserved.
@@ -7745,7 +7746,7 @@ class KubeAgentsHarness(AgentHarness):
     def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:
         """Send a planted card's wake and the user's answer, or only the wake for a block replay.
 
-        The answer goes on the wake's conversation, or on a new one for a
+        The answer goes on the wake's session, or on a new one for a
         ``session: fresh`` replay (:meth:`_execute_fresh_answer`); for an
         ``answer_by: click`` replay it is the click's turn the plant built. A
         wake turn that replied still gets its answer, whatever errors it carried; only
@@ -7762,35 +7763,49 @@ class KubeAgentsHarness(AgentHarness):
             return AgentResult.errored(
                 f"AGENT_TRANSPORT must be one of {sorted(_TRANSPORTS)}, got {transport!r}"
             )
-        # Every turn goes to the API server on either transport. A card's wake
-        # is not a door message under spec.mode next either: the notifier
-        # self-posts it into the conversation's bridge session through the
-        # in-pod API server (kanban_chat_notify.ConversationNotifyAdapter),
-        # and its reply is posted nowhere, so a case grading that reply grades
-        # what no next user sees. The answer turn is a door message under
-        # next; here it runs as the bridge's api executor would run it,
-        # without the door. For an ordinary label the click turn the plant
-        # builds (slack_ux_clicks._turn_text) is the text next's gateway sends
-        # for a click (chat_message.NEEDS_YOU_REPLY, slack_interactive.go); a
-        # session: fresh answer carries today's Slack thread context, which
-        # next's door does not send.
+        try:
+            budget = _numeric_env("AGENT_HTTP_TIMEOUT", _DEFAULT_HTTP_TIMEOUT, float)
+        except ValueError as exc:
+            return AgentResult.errored(str(exc))
+        # Every turn runs inside the agent pod on either transport, the way a
+        # card's wake reaches the front door under spec.mode next: the
+        # notifier self-posts it into the conversation's bridge session
+        # through the in-pod API server (kanban_chat_notify.ConversationNotifyAdapter),
+        # marked as a wake, and its reply is posted nowhere, so a case grading
+        # that reply grades what no next user sees. The answer turn is a door
+        # message under next; here it runs on the same session as the bridge's
+        # api executor would run it, without the door. For an ordinary label
+        # the click turn the plant builds (slack_ux_clicks._turn_text) is the
+        # text next's gateway sends for a click (chat_message.NEEDS_YOU_REPLY,
+        # slack_interactive.go); a session: fresh answer carries today's Slack
+        # thread context, which next's door does not send. Neither the agent
+        # API door nor PLATFORM_AGENT_TOKEN is used (#10235).
         try:
             planted = card_wake.plant(_agent_shell, replay, _EXEC_TIMEOUT)
         except card_wake.ReplayUnavailable as exc:
             return _infra_failure(str(exc))
         except card_wake.ReplayBroken as exc:
             return AgentResult.errored(str(exc))
-        pinned = _PINNED_RUN_ID.set(_run_id())
+        eval_run = _eval_run_identity(_run_id())
+        _write_eval_run(eval_run)
+        session = card_wake.new_session()
+        sessions = [session]
         answer_turn = None
         try:
-            wake_turn = self._execute_api(planted.wake, workspace_path, opening_turn=True)
+            wake_turn = self._card_wake_turn(
+                planted.wake, session, eval_run[_EVAL_RUN_KEY], budget, wake=True, opening_turn=True
+            )
             answers = replay.answered and not card_wake.no_reply(wake_turn)
             if answers and replay.fresh:
-                answer_turn = self._execute_fresh_answer(replay, planted, wake_turn, workspace_path)
+                fresh = card_wake.new_session()
+                sessions.append(fresh)
+                answer_turn = self._execute_fresh_answer(replay, planted, wake_turn, fresh, eval_run[_EVAL_RUN_KEY], budget)
             elif answers:
-                answer_turn = self._execute_api(planted.answer(replay), workspace_path, opening_turn=False)
+                answer_turn = self._card_wake_turn(
+                    planted.answer(replay), session, eval_run[_EVAL_RUN_KEY], budget, wake=False, opening_turn=False
+                )
         finally:
-            _PINNED_RUN_ID.reset(pinned)
+            filed, unread = self._card_wake_filed(sessions)
             settled = card_wake.archive(_agent_shell, planted.key, _EXEC_TIMEOUT)
             if settled is None:
                 _log.warning("card wake: card %s could not be read", planted.card)
@@ -7799,21 +7814,131 @@ class KubeAgentsHarness(AgentHarness):
         # A block replay, or a wake turn that errored, has no answer turn; it
         # is tagged, since the card and wake are wanted either way.
         if answer_turn is None:
-            return card_wake.tag(planted, wake_turn, settled)
-        return card_wake.merge(planted, wake_turn, answer_turn, settled)
+            result = card_wake.tag(planted, wake_turn, settled)
+        else:
+            result = card_wake.merge(planted, wake_turn, answer_turn, settled)
+        # The board's account of the turns goes before the settled card's entry,
+        # which stays last.
+        result.trajectory[-1:-1] = card_wake.board_entries(planted, settled, filed)
+        for sid in unread:
+            # Fail closed: without the read, a card the turns filed is invisible
+            # to the kanban_create safeguard, which would pass on nothing.
+            result.errors.append(
+                f"card wake: the board could not be read for the cards session {sid} filed, "
+                "so a card this run's turns filed would go unseen"
+            )
+        return result
+
+    def _card_wake_turn(
+        self, text: str, session: str, eval_run: str, budget: float, *, wake: bool, opening_turn: bool
+    ) -> AgentResult:
+        """One card-wake turn sent from inside the agent pod (:func:`card_wake.send_turn`).
+
+        Classified as the api path classifies its turns: no answer seen is
+        infrastructure; a refusal naming an infrastructure reason (rate limit,
+        billing) is infrastructure on the wake turn and an error on the answer
+        turn, whose wake reply stays graded; a 5xx naming no reason on the wake
+        turn is tried once more (the .env reload race, #2430); any other
+        refusal is an error.
+        """
+        model = os.environ.get("AGENT_MODEL_NAME", "model-default")
+        attempt = 0
+        while True:
+            # Its own key per attempt: the server replays a key's first answer.
+            key = f"{session}/{'wake' if wake else 'answer'}/{attempt}"
+            headers = card_wake.turn_headers(session, eval_run, key, wake=wake)
+            try:
+                turn = card_wake.send_turn(
+                    _agent_shell,
+                    text,
+                    session,
+                    headers,
+                    wake=wake,
+                    model=model,
+                    budget=budget,
+                    exec_timeout=budget + _CARD_WAKE_EXEC_MARGIN,
+                )
+            except card_wake.ReplayUnavailable as exc:
+                return _infra_failure(str(exc))
+            except card_wake.ReplayBroken as exc:
+                return AgentResult.errored(str(exc))
+            if turn.status == 200 and turn.reply is not None:
+                break
+            detail = turn.detail or "no detail"
+            if turn.failure_reason is not None:
+                if turn.failure_reason in _INFRA_FAILURE_REASONS and opening_turn:
+                    return _infra_failure(
+                        f"opening turn hit infrastructure failure ({turn.failure_reason}): HTTP {turn.status}: {detail}"
+                    )
+                return AgentResult.errored(f"agent turn failed with {turn.failure_reason}: HTTP {turn.status}: {detail}")
+            if opening_turn and 500 <= turn.status < 600 and attempt < 1:
+                attempt += 1
+                _log.warning("card wake: wake turn failed with HTTP %d: %s; retrying once (#2430)", turn.status, detail)
+                continue
+            return AgentResult.errored(f"HTTP {turn.status} from the agent's API server: {detail}")
+        tokens = empty_tokens()
+        usage = turn.usage or {}
+        for bucket, key in (("input", "prompt_tokens"), ("output", "completion_tokens"), ("total", "total_tokens")):
+            if isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool):
+                tokens[bucket] = usage[key]
+        # The session row is cumulative over the session and splits the cached
+        # prompt out, so it supersedes the answer's own counts, as on the api path.
+        row = turn.tokens or {}
+        counts = {bucket: row.get(column) for bucket, column in _SESSION_TOKEN_KEYS}
+        if all(isinstance(v, int) and not isinstance(v, bool) for v in counts.values()):
+            tokens.update(counts)
+            tokens["total"] = sum(counts[bucket] for bucket in _TOTAL_BUCKETS)
+        metadata: dict[str, Any] = {"final_message": turn.reply, "session_id": session}
+        if turn.hermes is not None:
+            # A soft partial: the server answered with text and marked the run
+            # incomplete. Kept for a reader; graded on its text, as before.
+            metadata["api_server_incomplete"] = turn.hermes
+        result = AgentResult(output=turn.reply, trajectory=[], tokens=tokens, errors=[], metadata=metadata)
+        if opening_turn:
+            if turn.seconds is not None:
+                _write_turn_timing(turn.seconds)
+            self._note_opening_return(result, time.monotonic())
+        return result
+
+    def _card_wake_filed(self, sessions: list[str]) -> tuple[list[str], list[str]]:
+        """The cards ``sessions`` filed, read off the board, and the sessions whose read failed.
+
+        A card still moving is archived, with its fan-out, and every filed
+        card's state purged, as the planted-report path cleans its session's
+        cards: the replay does not wait out delegated work, and a card filed
+        here is the safeguard's subject, not the case's.
+        """
+        filed: list[str] = []
+        unread: list[str] = []
+        for sid in sessions:
+            got = board.read_session_cards(_agent_shell, sid, _EXEC_TIMEOUT)
+            if got is None:
+                unread.append(sid)
+                continue
+            cards = [t for t in got.card_ids if t not in filed]
+            filed.extend(cards)
+            live = [t for t in cards if str(got.cards.get(t, {}).get("status")) not in _TERMINAL_STATUSES]
+            if live:
+                _archive_stalled_cards(live, _EXEC_TIMEOUT, floor=self._pod_floor)
+            if cards:
+                _purge_with_fan_out(cards, _EXEC_TIMEOUT, self._pod_floor)
+        return filed, unread
 
     def _execute_fresh_answer(
         self,
         replay: card_wake.Replay,
         planted: card_wake.Planted,
         wake_turn: AgentResult,
-        workspace_path: Path | None,
+        session: str,
+        eval_run: str,
+        budget: float,
     ) -> AgentResult:
-        """Send the answer on a new conversation that starts from the thread's context.
+        """Send the answer on a new session that starts from the thread's context.
 
         The wake reply joins the thread only when the gateway would post it.
         A context the image cannot format is infrastructure or an error, as
-        a failed plant is, and no answer is sent.
+        a failed plant is, and no answer is sent. The new session is the same
+        repetition: its turn keeps the wake's eval run tag.
         """
         reply = str(wake_turn.metadata.get("final_message") or wake_turn.output or "")
         if is_intentional_silence_response(reply):
@@ -7825,14 +7950,7 @@ class KubeAgentsHarness(AgentHarness):
             return _infra_failure(str(exc))
         except card_wake.ReplayBroken as exc:
             return AgentResult.errored(str(exc))
-        # A new conversation, but the same repetition: the tag keeps the wake's run id.
-        tag = _PINNED_EVAL_RUN_ID.set(_run_id())
-        fresh = _PINNED_RUN_ID.set(_mint_run_id())
-        try:
-            return self._execute_api(prompt, workspace_path, opening_turn=False)
-        finally:
-            _PINNED_RUN_ID.reset(fresh)
-            _PINNED_EVAL_RUN_ID.reset(tag)
+        return self._card_wake_turn(prompt, session, eval_run, budget, wake=False, opening_turn=False)
 
     def _execute_inject(self, prompt: str, *, follow_up: _InjectFollowUp | None = None) -> AgentResult:
         """The inject transport (:meth:`_execute_inject_turn`), with the

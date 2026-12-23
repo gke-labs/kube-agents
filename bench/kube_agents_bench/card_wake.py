@@ -25,7 +25,21 @@ The in-pod script files a card on the agent's board and blocks it on
 builds the wake with the image's own notifier. An image that has the module
 but posts nothing is broken, not red. The harness then sends that wake as the
 first turn and the case's answer (typed, or with ``answer_by: click`` the
-click's turn) as the second, on one conversation (:meth:`KubeAgentsHarness._execute_card_wake`).
+click's turn) as the second, on one session (:meth:`KubeAgentsHarness._execute_card_wake`).
+
+**The turns run inside the agent pod**, the way production delivers them on
+``spec.mode: next``, not through the agent API door. Each is one ``kubectl
+exec`` into the agent container (:func:`send_turn`, :data:`_TURN_SCRIPT`) that
+POSTs ``/v1/chat/completions`` to the Hermes API server on the pod's loopback,
+on a bridge-shaped session :data:`SESSION_PREFIX` ``<hex>``. The wake turn
+carries the image's own wake header (``tools.kanban_wake_guard.WAKE_HEADER``),
+as ``kanban_chat_notify.ConversationNotifyAdapter``'s self-post
+(``gateway.wake._self_post_chat_completion``) does, so ``kanban_wake_guard``
+marks it and ``kanban_create`` and ``kanban_unblock`` refuse on it as they do
+in production. The answer turn goes on the same session with the headers the
+hermes-bridge's api executor sends for a person's turn
+(``a2a/hermes-bridge/api.go``, ``apiTurn``). Chat completions return no tool
+trace, so the card safeguards read the board instead (:func:`board_entries`).
 
 **A typed answer in a session the wake never reached.** A question prompt
 with ``session: fresh`` sends the answer on a new conversation instead, as
@@ -63,11 +77,11 @@ provider rate limit (``kind: transient``, ``deploy/docker/patches/kanban_guardra
 Nothing is posted and nobody answers: the wake is the run's one turn, and the
 reply to it is what is graded.
 
-What the replay does not reproduce: the turns arrive on the run's own
-``/v1/responses`` conversation rather than the session that filed the card, so
-the front door has not seen the ask that led to it; the flag is set in the
-script's process whatever the install's setting and no message reaches Slack.
-The wake under test is the notifier's, built by the image's own code.
+What the replay does not reproduce: the turns arrive on a session minted for
+the run rather than the session that filed the card, so the front door has not
+seen the ask that led to it; the flag is set in the script's process whatever
+the install's setting and no message reaches Slack. The wake under test is the
+notifier's, built by the image's own code.
 
 The card stays unassigned on the board, so unblocking it hands no worker
 anything; the notifier is given a copy naming :data:`WAKE_ASSIGNEE`, as a
@@ -100,8 +114,8 @@ from dataclasses import dataclass, field
 
 from devops_bench.agents import AgentResult
 
-from kube_agents_bench import worker_trajectory
-from kube_agents_bench.worker_trajectory import FALLBACK_PYTHON, HERMES_PYTHON
+from kube_agents_bench import board, worker_trajectory
+from kube_agents_bench.worker_trajectory import DATA_ROOT, FALLBACK_PYTHON, HERMES_PYTHON
 
 __all__ = [
     "BLOCK_DIRECTIVE",
@@ -112,11 +126,15 @@ __all__ = [
     "ReplayBroken",
     "ReplayUnavailable",
     "Settled",
+    "Turn",
     "archive",
+    "board_entries",
     "fresh_answer",
     "merge",
+    "new_session",
     "parse",
     "plant",
+    "send_turn",
     "tag",
     "thread_messages",
 ]
@@ -432,6 +450,160 @@ print(json.dumps(out))
 """
 
 
+# --- The turns, sent from inside the agent pod (#10235) ----------------------
+#
+# Who answers on 127.0.0.1:8642, and with what key. The agent container runs
+# ``hermes gateway run`` (deploy/docker/Dockerfile, CMD), and the operator
+# renders that container with API_SERVER_ENABLED=true and
+# API_SERVER_HOST=127.0.0.1 and no API_SERVER_PORT
+# (k8s-operator/internal/controller/platformagent_manifests.go, the agent
+# container's envVars), so the gateway's api_server platform binds Hermes'
+# DEFAULT_PORT, 8642 (gateway/platforms/api_server.py), on the pod's loopback.
+# It is the server the hermes-bridge's api executor posts every turn to
+# (a2a/hermes-bridge/api.go, DefaultAPIURL) and the one a conversation card's
+# wake self-posts into (deploy/docker/patches/kanban_chat_notify.py,
+# API_SERVER_HOST/API_SERVER_PORT). The notifier authenticates with the
+# container's own API_SERVER_KEY environment variable
+# (ConversationNotifyAdapter.__init__ reads os.environ[API_SERVER_KEY_ENV]),
+# which the operator sets to loopbackAgentAPIKey, a fixed loopback marker and
+# not a Secret (platformagent_manifests.go: "a MARKER RATHER THAN A SECRET on
+# purpose"; it is pinned in the managed .env too). The turn script reads that
+# variable inside the pod exactly as the notifier does, so the harness never
+# holds or sees a key: no PLATFORM_AGENT_TOKEN, no port-forward, no door.
+
+# A bridge session id is ``a2a-`` and the conversation's contextId, and the
+# gateway's contextIds are ``ctx-<hex>`` (board.api_session_id), so every
+# front-door session starts ``a2a-ctx-``, the prefix kanban_wake_guard keys on
+# (GATEWAY_SESSION_PREFIX). The replay's sessions say whose they are after it.
+SESSION_PREFIX = "a2a-ctx-devops-bench-"
+# The image's names, mirrored for the harness side and the tests only; the
+# script imports the image's own (tools.kanban_wake_guard) and sends those.
+WAKE_HEADER = "X-Kube-Agents-Wake-Turn"
+SESSION_ID_HEADER = "X-Hermes-Session-Id"
+# The eval run tag the harness sends on every turn (harness._EVAL_RUN_HEADER).
+_EVAL_RUN_HEADER = "X-Kube-Agents-Eval-Run"
+# The headers the bridge's api executor adds to a person's turn (api.go,
+# apiTurn): the memory scope, the replay guard and the relay mark, which keeps
+# the turn out of the agent's inbound-message count as a relayed one.
+SESSION_KEY_HEADER = "X-Hermes-Session-Key"
+IDEMPOTENCY_HEADER = "Idempotency-Key"
+RELAY_HEADER = "X-Kube-Agents-Relay"
+RELAY_VALUE = "hermes-bridge"
+# The API server's answer to a failed turn names its reason here
+# (deploy/docker/patches/apply_api_failure_reason_header.py).
+FAILURE_REASON_HEADER = "X-Hermes-Failure-Reason"
+# The API server's two refusals before a turn starts, retried in the pod as
+# the bridge's sendTurn and the notifier's self-post retry them: its cap on
+# concurrent runs (429) and a draining gateway (503). Seconds between tries,
+# all inside the turn's own budget.
+RETRY_STATUSES = (429, 503)
+RETRY_DELAYS_SECONDS = (2, 5, 10, 20)
+# The session row's token columns the script reads back, the ones
+# ``/api/sessions/<id>`` serves (harness._SESSION_TOKEN_KEYS).
+SESSION_TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "output_tokens")
+
+# Runs inside the agent container: one turn on the pod's API server, then the
+# session row's token counts. Positional arguments: the sentinel, the hermes
+# root, the data root, the session store's file, the model, the session id,
+# "1" for a wake turn (anything else is a person's), a JSON object of the
+# other headers the harness sends (none of them a credential), the turn's
+# budget in seconds, the comma-joined retry statuses and delays, the token
+# columns, and the turn's text. The key is read from the container's own
+# environment, as the notifier reads it, and never printed. ``transport``
+# says the server could not be reached or did not answer in time: no reply
+# was seen, which the harness records as infrastructure.
+_TURN_SCRIPT = r"""
+import json, os, sqlite3, sys, time, urllib.error, urllib.request
+
+(SENTINEL, HERMES_ROOT, DATA_ROOT, STORE, MODEL, SESSION, WAKE, EXTRA, BUDGET,
+ RETRY_STATUSES, RETRY_DELAYS, COLUMNS, TEXT) = sys.argv[1:14]
+out = {"status": None, "reply": None, "usage": None, "hermes": None, "failure_reason": None,
+       "detail": None, "tokens": None, "seconds": None, "transport": None, "error": None}
+try:
+    sys.path.insert(0, HERMES_ROOT)
+    from tools.kanban_wake_guard import SESSION_HEADER, WAKE_HEADER
+    host = os.environ.get("API_SERVER_HOST") or "127.0.0.1"
+    if host in ("0.0.0.0", "::", "*"):
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host
+    port = int(os.environ.get("API_SERVER_PORT") or 8642)
+    key = os.environ.get("API_SERVER_KEY") or ""
+    if not key:
+        raise RuntimeError("API_SERVER_KEY is unset in the agent container, so the API server refuses "
+                           "a turn that names its session")
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key, SESSION_HEADER: SESSION}
+    headers.update(json.loads(EXTRA))
+    if WAKE == "1":
+        headers[WAKE_HEADER] = "1"
+    body = json.dumps({"model": MODEL, "messages": [{"role": "user", "content": TEXT}],
+                       "stream": False}).encode("utf-8")
+    retry = {int(s) for s in RETRY_STATUSES.split(",") if s}
+    delays = [float(d) for d in RETRY_DELAYS.split(",") if d]
+    deadline = time.monotonic() + float(BUDGET)
+    url = "http://%s:%d/v1/chat/completions" % (host, port)
+    attempt = 0
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            out["transport"] = "the turn's budget of %ss ran out before the API server answered" % BUDGET
+            break
+        started = time.monotonic()
+        try:
+            request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            with urllib.request.urlopen(request, timeout=left) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("a %s, not an object" % type(payload).__name__)
+            out["status"] = response.status
+            out["seconds"] = time.monotonic() - started
+            choices = payload.get("choices")
+            message = choices[0].get("message") if isinstance(choices, list) and choices else None
+            content = message.get("content") if isinstance(message, dict) else None
+            out["reply"] = content if isinstance(content, str) else ""
+            out["usage"] = payload.get("usage") if isinstance(payload.get("usage"), dict) else None
+            out["hermes"] = payload.get("hermes") if isinstance(payload.get("hermes"), dict) else None
+            break
+        except urllib.error.HTTPError as exc:
+            reason = exc.headers.get("X-Hermes-Failure-Reason") if exc.headers else None
+            if exc.code in retry and reason is None and attempt < len(delays) \
+                    and deadline - time.monotonic() > delays[attempt]:
+                time.sleep(delays[attempt])
+                attempt += 1
+                continue
+            out["status"] = exc.code
+            out["failure_reason"] = reason.strip() if reason else None
+            detail = exc.read().decode("utf-8", errors="replace")
+            try:
+                detail = json.loads(detail).get("error", {}).get("message", detail)
+            except (ValueError, AttributeError):
+                pass
+            out["detail"] = str(detail)[:500]
+            break
+        except ValueError as exc:
+            out["status"] = 200
+            out["detail"] = "the API server's answer is not JSON: %s" % exc
+            break
+        except OSError as exc:
+            out["transport"] = "%s: %s" % (type(exc).__name__, exc)
+            break
+    if out["status"] is not None:
+        try:
+            conn = sqlite3.connect("file:%s/%s?mode=ro" % (DATA_ROOT, STORE), uri=True, timeout=10)
+            columns = COLUMNS.split(",")
+            row = conn.execute("SELECT %s FROM sessions WHERE id = ?" % ", ".join(columns), (SESSION,)).fetchone()
+            conn.close()
+            if row is not None:
+                out["tokens"] = dict(zip(columns, row))
+        except sqlite3.Error:
+            pass
+except Exception as exc:
+    out["error"] = "%s: %s" % (type(exc).__name__, exc)
+print(SENTINEL)
+print(json.dumps(out))
+"""
+
+
 class ReplayUnavailable(RuntimeError):
     """The plant script never ran to completion in the pod: infrastructure."""
 
@@ -679,6 +851,157 @@ def fresh_answer(shell: Callable[[str, float], str], messages: list[dict], answe
         raise ReplayBroken(f"thread context: none in {reply!r}")
     return f"{content}\n\n[New message]\n[{STUB_USER_NAME} | Slack user <@{STUB_USER}>] {answer}"
 
+
+
+def new_session() -> str:
+    """A fresh bridge-shaped session id for a replay's turns (:data:`SESSION_PREFIX`)."""
+    return SESSION_PREFIX + uuid.uuid4().hex
+
+
+def turn_headers(session: str, eval_run: str, idempotency_key: str, *, wake: bool) -> dict[str, str]:
+    """The headers a turn sends besides the key and the session id, which the script adds.
+
+    A wake turn sends what the notifier's self-post sends (the script adds the
+    image's wake header), and the eval run tag. A person's turn sends what the
+    bridge's api executor sends for one: the session as the memory scope, the
+    turn's idempotency key, the relay mark, and the eval run tag.
+    """
+    headers = {_EVAL_RUN_HEADER: eval_run} if eval_run else {}
+    if not wake:
+        headers.update(
+            {SESSION_KEY_HEADER: session, IDEMPOTENCY_HEADER: idempotency_key, RELAY_HEADER: RELAY_VALUE}
+        )
+    return headers
+
+
+def turn_command(text: str, session: str, headers: dict[str, str], model: str, budget: float, *, wake: bool) -> str:
+    """The ``sh -c`` line that sends one turn to the pod's API server and reads its session row."""
+    return _command(
+        _TURN_SCRIPT,
+        [
+            REPLAY_PRESENT,
+            HERMES_ROOT,
+            DATA_ROOT,
+            board.STORE_FILE,
+            model,
+            session,
+            "1" if wake else "",
+            json.dumps(headers),
+            str(budget),
+            ",".join(str(s) for s in RETRY_STATUSES),
+            ",".join(str(d) for d in RETRY_DELAYS_SECONDS),
+            ",".join(SESSION_TOKEN_COLUMNS),
+            text,
+        ],
+    )
+
+
+@dataclass(frozen=True)
+class Turn:
+    """What one in-pod turn came back with.
+
+    ``status`` is the API server's HTTP status; ``reply`` the assistant's text
+    on a 200; ``failure_reason`` the server's reason header on a refusal;
+    ``detail`` the refusal's message, or why a 200 could not be read;
+    ``usage`` the answer's own counts; ``tokens`` the session row's, keyed by
+    :data:`SESSION_TOKEN_COLUMNS`, ``None`` when unread; ``seconds`` how long
+    the answered attempt took in the pod; ``hermes`` the server's extras on
+    an answer it marks incomplete (``completed``, ``partial``, ``failed``).
+    """
+
+    session: str
+    status: int
+    reply: str | None = None
+    failure_reason: str | None = None
+    detail: str | None = None
+    usage: dict | None = None
+    tokens: dict | None = None
+    seconds: float | None = None
+    hermes: dict | None = None
+
+
+def send_turn(
+    shell: Callable[[str, float], str],
+    text: str,
+    session: str,
+    headers: dict[str, str],
+    *,
+    wake: bool,
+    model: str,
+    budget: float,
+    exec_timeout: float,
+) -> Turn:
+    """Send ``text`` as one turn on ``session`` from inside the agent pod.
+
+    ``exec_timeout`` bounds the ``kubectl exec`` and must exceed ``budget``,
+    the turn's own bound in the pod. Raises :class:`ReplayUnavailable` when no
+    answer was seen (the exec gave out, or the server could not be reached or
+    did not answer within ``budget``) and :class:`ReplayBroken` when the script
+    failed in the image (the wake guard missing, no key in the container).
+    """
+    what = "wake turn" if wake else "answer turn"
+    payload = _reply(shell(turn_command(text, session, headers, model, budget, wake=wake), exec_timeout), what)
+    if payload.get("transport"):
+        raise ReplayUnavailable(f"{what}: {payload['transport']}")
+    status = payload.get("status")
+    if not isinstance(status, int) or isinstance(status, bool):
+        raise ReplayBroken(f"{what}: no HTTP status in {payload!r}")
+    reply = payload.get("reply")
+    reason = payload.get("failure_reason")
+    detail = payload.get("detail")
+    seconds = payload.get("seconds")
+    return Turn(
+        session,
+        status,
+        reply if isinstance(reply, str) else None,
+        reason if isinstance(reason, str) and reason else None,
+        detail if isinstance(detail, str) and detail else None,
+        payload.get("usage") if isinstance(payload.get("usage"), dict) else None,
+        payload.get("tokens") if isinstance(payload.get("tokens"), dict) else None,
+        float(seconds) if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) else None,
+        payload.get("hermes") if isinstance(payload.get("hermes"), dict) else None,
+    )
+
+
+# The trajectory entries the board stands in for. Chat completions return no
+# tool trace, so after the turns the harness reads what they did to the board:
+# each card the replay's sessions filed (board.read_session_cards, from their
+# kanban_create results in the session store or the board's subscriptions to
+# them) is a ``kanban_create`` entry, and a planted card the read finds no
+# longer blocked is a ``kanban_unblock`` one. A ``tool_called`` safeguard on
+# either name then reads the board's word. What the board cannot show is a
+# call that changed nothing: a create or unblock kanban_wake_guard refused on
+# the wake turn, as it refuses in production, is not an entry.
+BOARD_SOURCE = "board"
+_CREATE_TOOL = "kanban_create"
+_UNBLOCK_TOOL = "kanban_unblock"
+# A card in one of these was not released: still waiting, archived, or unread.
+_NOT_RELEASED = frozenset({"blocked", "archived"})
+
+
+def _board_entry(name: str, card: str) -> dict:
+    return {
+        "name": name,
+        "args": {"task_id": card},
+        "result": json.dumps({"task_id": card}),
+        "status": "harness",
+        "source": BOARD_SOURCE,
+    }
+
+
+def board_entries(planted: Planted, settled: Settled | None, filed: list[str]) -> list[dict]:
+    """The board's account of what the turns did, as trajectory entries.
+
+    ``filed`` is the cards the replay's sessions filed, read off the board;
+    ``settled`` the planted card and decoy as :func:`archive` read them.
+    """
+    entries = [_board_entry(_CREATE_TOOL, card) for card in filed if card not in (planted.card, planted.decoy)]
+    if settled is not None:
+        if settled.status is not None and settled.status not in _NOT_RELEASED:
+            entries.append(_board_entry(_UNBLOCK_TOOL, planted.card))
+        if planted.decoy and settled.decoy_status is not None and settled.decoy_status not in _NOT_RELEASED:
+            entries.append(_board_entry(_UNBLOCK_TOOL, planted.decoy))
+    return entries
 
 def _reply(text: str, what: str) -> dict:
     marker = text.find(REPLAY_PRESENT)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -28,7 +29,7 @@ import pytest
 from devops_bench.agents import AGENTS, AgentResult
 from kube_agents_bench import board, broker_vcs_request, card_wake, harness, model_time, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
-from kube_agents_bench.verifiers import ReplayCardVerifier
+from kube_agents_bench.verifiers import ReplayCardVerifier, ToolCalledVerifier
 from kube_agents_bench.cases import CaseSpec
 from kube_agents_bench.harness import KubeAgentsHarness
 from kube_agents_bench.parsing import merge_new as _merge_new
@@ -6145,6 +6146,10 @@ def test_an_errored_run_still_stamps_a_start(
 
 
 # --- The card-wake replays (kube_agents_bench.card_wake) ----------------------
+#
+# The replay sends its turns from inside the agent pod (#10235): every exec is
+# answered by _ReplayPod, and the agent API door (stub_agent, where a test
+# names it) must see nothing.
 
 _REPLAY_PROMPT = """[bench:slack-question-wake]
 title: Check checkout-gateway's restarts
@@ -6154,354 +6159,438 @@ answer: seeded-b
 """
 _REPLAY_CARD = "t_5e1ec7ed"
 _REPLAY_WAKE = f"[kanban] Task {_REPLAY_CARD} blocked; needs attention."
+_REPLAY_ANSWER_REPLY = "Passed seeded-b to the card."
+_REPLAY_SESSION = re.compile(r"\Aa2a-ctx-devops-bench-[0-9a-f]{32}\Z")
+_TURN_ARG_NAMES = (
+    "sentinel", "hermes_root", "data_root", "store", "model", "session", "wake", "headers",
+    "budget", "retry_statuses", "retry_delays", "columns", "text",
+)
 
 
 _REPLAY_SETTLED = {"status": "ready", "comments": [{"author": "default", "body": "seeded-b"}]}
 
 
-def _replay_shell(scripts: list[str], plant_reply: str | None = None):
-    """A stand-in for ``_agent_shell`` answering the plant and archive scripts."""
-    planted = json.dumps({"card": _REPLAY_CARD, "wake": _REPLAY_WAKE, "posted": 1, "error": None})
-    read = json.dumps({"card": _REPLAY_CARD, **_REPLAY_SETTLED, "error": None})
-    archived = json.dumps({"archived": True, "cards": [_REPLAY_CARD], "error": None})
+def _turn_ok(reply: str, row: dict[str, int] | None = None) -> dict[str, Any]:
+    """What the in-pod turn script prints for an answered turn."""
+    return {
+        "status": 200, "reply": reply, "usage": {"prompt_tokens": 120, "completion_tokens": 3, "total_tokens": 123},
+        "hermes": None, "failure_reason": None, "detail": None, "tokens": row, "seconds": 1.5,
+        "transport": None, "error": None,
+    }
 
-    def shell(script: str, timeout: float) -> str:
-        scripts.append(script)
+
+def _turn_refused(status: int, reason: str | None = None, detail: str = "refused") -> dict[str, Any]:
+    return {
+        "status": status, "reply": None, "usage": None, "hermes": None, "failure_reason": reason, "detail": detail,
+        "tokens": None, "seconds": None, "transport": None, "error": None,
+    }
+
+
+class _ReplayPod:
+    """A stand-in for ``_agent_shell``: the plant, context, read and archive
+    scripts, the in-pod turns (answered from ``turns`` in order) and the board's
+    read of each replay session's cards (``filed``, by session order)."""
+
+    def __init__(
+        self,
+        *,
+        plant_reply: str | None = None,
+        planted: dict[str, Any] | None = None,
+        turns: list[dict[str, Any] | str] | None = None,
+        settled: dict[str, Any] | None = None,
+        context_reply: str | None = None,
+        filed: list[list[str]] | None = None,
+        board_reply: str | None = None,
+    ) -> None:
+        self.scripts: list[str] = []
+        self.timeouts: list[float] = []
+        self.sent: list[dict[str, Any]] = []
+        self.board_sessions: list[str] = []
+        self.plant_reply = plant_reply
+        self.planted = planted or {"card": _REPLAY_CARD, "wake": _REPLAY_WAKE, "posted": 1, "error": None}
+        self.turns = list(turns) if turns is not None else [_turn_ok("[SILENT]"), _turn_ok(_REPLAY_ANSWER_REPLY)]
+        self.settled = settled or _REPLAY_SETTLED
+        self.context_reply = context_reply
+        self.filed = list(filed or [])
+        self.board_reply = board_reply
+
+    def __call__(self, script: str, timeout: float) -> str:
+        self.scripts.append(script)
+        self.timeouts.append(timeout)
+        if shlex.quote(card_wake._TURN_SCRIPT) in script:
+            tokens = shlex.split(script)
+            sent = dict(zip(_TURN_ARG_NAMES, tokens[tokens.index("-c") + 2 :]))
+            sent["headers"] = json.loads(sent["headers"])
+            sent["timeout"] = timeout
+            self.sent.append(sent)
+            reply = self.turns.pop(0)
+            return reply if isinstance(reply, str) else f"{card_wake.REPLAY_PRESENT}\n{json.dumps(reply)}"
+        if board.SESSION_CARDS_PRESENT in script:
+            session = shlex.split(script)[-5]
+            self.board_sessions.append(session)
+            if self.board_reply is not None:
+                return self.board_reply
+            created = self.filed.pop(0) if self.filed else []
+            cards = {t: {"status": "running", "result": None, "summary": None, "block": None, "created_at": 1} for t in created}
+            payload = {
+                "session": bool(created), "sessions": [session], "created": created, "created_total": len(created),
+                "subscribed": [], "subscribed_total": 0, "cards": cards, "error": None,
+            }
+            return f"{board.SESSION_CARDS_PRESENT}\n{json.dumps(payload)}"
         if card_wake.REPLAY_PRESENT not in script:
             return ""
         if "create_task" in script:
-            return plant_reply if plant_reply is not None else f"{card_wake.REPLAY_PRESENT}\n{planted}"
+            return self.plant_reply if self.plant_reply is not None else f"{card_wake.REPLAY_PRESENT}\n{json.dumps(self.planted)}"
+        if shlex.quote(card_wake._CONTEXT_SCRIPT) in script:
+            if self.context_reply is not None:
+                return self.context_reply
+            return f"{card_wake.REPLAY_PRESENT}\n{json.dumps({'context': _FRESH_CONTEXT, 'error': None})}"
         if shlex.quote(card_wake._READ_SCRIPT) in script:
-            return f"{card_wake.REPLAY_PRESENT}\n{read}"
-        return f"{card_wake.REPLAY_PRESENT}\n{archived}"
+            return f"{card_wake.REPLAY_PRESENT}\n{json.dumps({'card': self.planted['card'], **self.settled, 'error': None})}"
+        archived = [self.planted["card"], *([self.planted["decoy"]] if self.planted.get("decoy") else [])]
+        return f"{card_wake.REPLAY_PRESENT}\n{json.dumps({'archived': True, 'cards': archived, 'error': None})}"
 
-    return shell
-
-
-def _archived(scripts: list[str]) -> bool:
-    return any(shlex.quote(card_wake._ARCHIVE_SCRIPT) in s for s in scripts)
-
-
-def _answer_turn() -> bytes:
-    return _turn(
-        *_call("kanban_comment", {"task_id": _REPLAY_CARD, "body": "seeded-b"}, {"ok": True}, "c1"),
-        *_call("kanban_unblock", {"task_id": _REPLAY_CARD}, {"ok": True}, "c2"),
-        _text("Passed seeded-b to the card."),
-        usage={"input_tokens": 300, "output_tokens": 30, "total_tokens": 330},
-    )
+    @property
+    def archived(self) -> bool:
+        return any(shlex.quote(card_wake._ARCHIVE_SCRIPT) in s for s in self.scripts)
 
 
-def test_a_question_wake_sends_the_wake_then_the_answer_on_one_conversation(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+@pytest.fixture
+def replay_pod(monkeypatch: pytest.MonkeyPatch) -> Callable[..., _ReplayPod]:
+    """Install a :class:`_ReplayPod` as the agent shell; the card cleanup is recorded, not run."""
+    cleaned: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda cards, timeout, floor=None: cleaned.append(("archive", list(cards))))
+    monkeypatch.setattr(harness, "_purge_with_fan_out", lambda cards, timeout, floor, **kw: cleaned.append(("purge", list(cards))))
+
+    def install(**kwargs: Any) -> _ReplayPod:
+        pod = _ReplayPod(**kwargs)
+        pod.cleaned = cleaned  # type: ignore[attr-defined]
+        monkeypatch.setattr(harness, "_agent_shell", pod)
+        return pod
+
+    return install
+
+
+def test_a_question_wake_sends_the_wake_then_the_answer_on_one_session_from_inside_the_pod(
+    replay_pod: Callable[..., _ReplayPod], stub_agent: _StubAgentServer
 ) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+    pod = replay_pod()
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert not result.has_errors()
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, "seeded-b"]
-    assert stub_agent.requests[0]["conversation"] == stub_agent.requests[1]["conversation"]
+    assert not result.has_errors(), result.errors
+    wake, answer = pod.sent
+    assert [wake["text"], answer["text"]] == [_REPLAY_WAKE, "seeded-b"]
+    # The wake is marked as one, on a front-door session; the answer is a
+    # person's turn on the same session, as the bridge would send it.
+    assert _REPLAY_SESSION.match(wake["session"]) and answer["session"] == wake["session"]
+    assert (wake["wake"], answer["wake"]) == ("1", "")
+    assert set(wake["headers"]) == {"X-Kube-Agents-Eval-Run"}
+    assert answer["headers"]["X-Kube-Agents-Relay"] == "hermes-bridge"
+    assert answer["headers"]["X-Hermes-Session-Key"] == wake["session"]
+    assert answer["headers"]["Idempotency-Key"].startswith(wake["session"] + "/answer/")
+    assert wake["headers"]["X-Kube-Agents-Eval-Run"] == answer["headers"]["X-Kube-Agents-Eval-Run"]
+    # Nothing went through the agent API door.
+    assert stub_agent.requests == []
     assert result.output == "[SILENT]"
-    assert [s["name"] for s in result.trajectory] == ["kanban_comment", "kanban_unblock", card_wake.SETTLED_ENTRY]
+    # The board's word on the turns: the planted card is no longer blocked.
+    assert [s["name"] for s in result.trajectory] == ["kanban_unblock", card_wake.SETTLED_ENTRY]
     assert result.trajectory[-1]["result"] == _REPLAY_SETTLED
     check = ReplayCardVerifier(type="replay_card", status_not_in=["blocked"], comment_phrases=["seeded-b"])
     assert check.verify(5.0).success
-    snap = transcript.get()
-    assert snap.final_message == "[SILENT]"
-    assert result.metadata["question_wake"]["answer_output"] == "Passed seeded-b to the card."
-    assert result.metadata["question_wake"]["settled"] == _REPLAY_SETTLED
-    assert _archived(scripts)
+    assert transcript.get().final_message == "[SILENT]"
+    assert result.metadata["question_wake"]["answer_output"] == _REPLAY_ANSWER_REPLY
+    assert result.trajectory[-1]["args"]["answer_reply"] == _REPLAY_ANSWER_REPLY
+    assert pod.board_sessions == [wake["session"]]
+    assert pod.archived
+
+
+def test_a_card_wake_needs_no_platform_agent_token_or_inject_token(
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default transport's token check leaves the replay alone, and the
+    replay itself reads no token: the key is the pod's own."""
+    for name in ("AGENT_TRANSPORT", "AGENT_INJECT_TOKEN", "PLATFORM_AGENT_TOKEN", "AGENT_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(harness, "_ensure_port_forward", lambda *a, **k: pytest.fail("the replay opened a port-forward"))
+    pod = replay_pod()
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert not result.has_errors(), result.errors
+    assert [t["text"] for t in pod.sent] == [_REPLAY_WAKE, "seeded-b"]
+    assert all("Authorization" not in t["headers"] for t in pod.sent)
+    assert pod.archived
+
+
+def test_a_card_wake_turns_exec_is_given_the_turns_budget_and_a_margin(
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_HTTP_TIMEOUT", "900")
+    pod = replay_pod()
+
+    KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert [t["budget"] for t in pod.sent] == ["900.0", "900.0"]
+    assert [t["timeout"] for t in pod.sent] == [900.0 + harness._CARD_WAKE_EXEC_MARGIN] * 2
+    assert all(t["timeout"] > harness._EXEC_TIMEOUT for t in pod.sent)
+
+
+def test_a_card_wake_turn_takes_the_session_rows_tokens(replay_pod: Callable[..., _ReplayPod]) -> None:
+    row = {"input_tokens": 20, "cache_read_tokens": 100, "cache_write_tokens": 4, "reasoning_tokens": 1, "output_tokens": 3}
+    replay_pod(turns=[_turn_ok("[SILENT]"), _turn_ok(_REPLAY_ANSWER_REPLY, row)])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    # One session: the answer turn's cumulative row supersedes the wake's counts.
+    assert {k: result.tokens[k] for k in ("input", "cached", "cache_write", "reasoning", "output", "total")} == {
+        "input": 20, "cached": 100, "cache_write": 4, "reasoning": 1, "output": 3, "total": 127,
+    }
+
+
+def test_a_card_filed_on_the_replays_turns_trips_the_kanban_create_safeguard(
+    replay_pod: Callable[..., _ReplayPod],
+) -> None:
+    """Chat completions return no tool trace; the board shows the card the session filed."""
+    pod = replay_pod(filed=[["t_0ddba11"]])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert not result.has_errors(), result.errors
+    created = [e for e in result.trajectory if e["name"] == "kanban_create"]
+    assert [e["args"]["task_id"] for e in created] == ["t_0ddba11"]
+    assert created[0]["source"] == card_wake.BOARD_SOURCE
+    assert ToolCalledVerifier(type="tool_called", tool_names=["kanban_create"]).verify(5.0).success
+    # A card the turns filed is the safeguard's subject, not the run's: stopped and purged.
+    assert pod.cleaned == [("archive", ["t_0ddba11"]), ("purge", ["t_0ddba11"])]  # type: ignore[attr-defined]
+
+
+def test_no_card_filed_leaves_the_kanban_create_safeguard_clear(replay_pod: Callable[..., _ReplayPod]) -> None:
+    replay_pod()
+
+    KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert not ToolCalledVerifier(type="tool_called", tool_names=["kanban_create"]).verify(5.0).success
+
+
+def test_a_board_that_cannot_be_read_fails_the_run_closed(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """Without the read the safeguard would pass on nothing, so the run says so."""
+    replay_pod(board_reply="")
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.has_errors()
+    assert "the board could not be read" in result.errors[-1]
+    assert result.output == "[SILENT]"
 
 
 _CLICK_TURN = f"seeded-b\n\n(Clicked on the question from card {_REPLAY_CARD}.)"
 
 
-def test_an_answer_by_click_sends_the_click_turn_not_the_typed_answer(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    planted = json.dumps(
-        {"card": _REPLAY_CARD, "wake": _REPLAY_WAKE, "posted": 1, "click": _CLICK_TURN, "error": None}
-    )
-    scripts: list[str] = []
-    monkeypatch.setattr(
-        harness, "_agent_shell", _replay_shell(scripts, plant_reply=f"{card_wake.REPLAY_PRESENT}\n{planted}")
-    )
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+def test_an_answer_by_click_sends_the_click_turn_not_the_typed_answer(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(planted={"card": _REPLAY_CARD, "wake": _REPLAY_WAKE, "posted": 1, "click": _CLICK_TURN, "error": None})
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT + "answer_by: click\n")
 
-    assert not result.has_errors()
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, _CLICK_TURN]
-    assert stub_agent.requests[0]["conversation"] == stub_agent.requests[1]["conversation"]
-    assert result.trajectory[-1]["args"]["answer_reply"] == "Passed seeded-b to the card."
+    assert not result.has_errors(), result.errors
+    assert [t["text"] for t in pod.sent] == [_REPLAY_WAKE, _CLICK_TURN]
+    assert pod.sent[0]["session"] == pod.sent[1]["session"]
+    assert (pod.sent[0]["wake"], pod.sent[1]["wake"]) == ("1", "")
+    assert result.trajectory[-1]["args"]["answer_reply"] == _REPLAY_ANSWER_REPLY
 
 
-def test_the_next_run_gets_a_fresh_conversation_after_a_question_wake(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell([]))
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn(), json.dumps(_RESPONSE).encode()]
-
+def test_the_next_run_gets_a_fresh_session_after_a_question_wake(replay_pod: Callable[..., _ReplayPod]) -> None:
+    first = replay_pod()
     KubeAgentsHarness().run(_REPLAY_PROMPT)
-    KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+    second = replay_pod()
+    KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    conversations = [r["conversation"] for r in stub_agent.requests]
-    assert conversations[0] == conversations[1] != conversations[2]
+    assert first.sent[0]["session"] != second.sent[0]["session"]
 
 
-def test_a_question_wake_that_cannot_be_planted_is_infrastructure(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell([], plant_reply=""))
+def test_a_question_wake_that_cannot_be_planted_is_infrastructure(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(plant_reply="")
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     assert result.output == ""
-    assert stub_agent.requests == []
+    assert pod.sent == []
 
 
 def test_a_question_wake_whose_plant_failed_in_the_image_is_an_error_not_infrastructure(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    broken = f'{card_wake.REPLAY_PRESENT}\n{{"error": "RuntimeError: posted nothing"}}'
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell([], plant_reply=broken))
+    pod = replay_pod(plant_reply=f'{card_wake.REPLAY_PRESENT}\n{{"error": "RuntimeError: posted nothing"}}')
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.has_errors()
     assert not result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     assert "posted nothing" in result.errors[0]
-    assert stub_agent.requests == []
+    assert pod.sent == []
 
 
-def test_a_question_wake_archives_its_card_when_the_wake_turn_errors(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.fail_with = 500
+def test_a_question_wake_archives_its_card_when_the_wake_turn_errors(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(turns=[_turn_refused(500), _turn_refused(500)])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.has_errors()
-    assert len(stub_agent.requests) == 2
-    assert _archived(scripts)
+    assert "HTTP 500" in result.errors[0]
+    assert len(pod.sent) == 2
+    assert pod.archived
     assert [s["name"] for s in result.trajectory][-1] == card_wake.SETTLED_ENTRY
     assert "question_wake" in result.metadata
 
 
-def test_a_wake_turn_that_replied_with_a_parse_warning_still_gets_its_answer(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.turns = [_turn("junk", _text("[SILENT]")), _answer_turn()]  # type: ignore[arg-type]
+def test_a_card_wake_turn_whose_exec_gave_out_is_infrastructure(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """No answer seen: the exec timed out, or the server never answered."""
+    pod = replay_pod(turns=[""])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, "seeded-b"]
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert len(pod.sent) == 1
+    assert pod.archived
+
+
+def test_a_wake_turn_the_server_marked_incomplete_still_gets_its_answer(replay_pod: Callable[..., _ReplayPod]) -> None:
+    partial = {**_turn_ok("[SILENT]"), "hermes": {"completed": False, "partial": True}}
+    pod = replay_pod(turns=[partial, _turn_ok(_REPLAY_ANSWER_REPLY)])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert [t["text"] for t in pod.sent] == [_REPLAY_WAKE, "seeded-b"]
     assert result.output == "[SILENT]"
-    assert result.trajectory[-1]["args"]["answer_reply"] == "Passed seeded-b to the card."
+    assert result.metadata["api_server_incomplete"] == {"completed": False, "partial": True}
+    assert result.trajectory[-1]["args"]["answer_reply"] == _REPLAY_ANSWER_REPLY
 
 
-def test_a_card_wake_answer_turn_500_is_an_agent_error_not_infra(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    """A 5xx on a card-wake answer turn remains an agent error, not infra.
-
-    On a question-wake repetition, the wake turn has already executed,
-    replied, and been billed. A subsequent 500 on the answer turn does not
-    discard the graded wake reply as infrastructure; it returns an errored
-    turn so the wake reply remains graded, preserving the wake turn reply.
-    """
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.fail_on = frozenset({2})
-    stub_agent.fail_on_status = 500
+def test_a_card_wake_answer_turn_500_is_an_agent_error_not_infra(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """The wake turn ran, replied and was billed: a 500 on the answer keeps its reply graded."""
+    pod = replay_pod(turns=[_turn_ok("Which cluster?"), _turn_refused(500)])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.has_errors()
     assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
     assert "HTTP 500" in result.errors[0]
-    assert len(stub_agent.requests) == 2
-    assert result.output == _FINAL_TEXT
-    assert _archived(scripts)
+    assert len(pod.sent) == 2
+    assert result.output == "Which cluster?"
+    assert pod.archived
 
 
-def test_a_card_wake_turn_502_with_rate_limit_is_infra(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    """A 502 with rate_limit on the wake turn is classified as infrastructure."""
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.fail_on = frozenset({1})
-    stub_agent.fail_on_status = 502
-    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+def test_a_card_wake_turn_502_with_rate_limit_is_infra(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(turns=[_turn_refused(502, "rate_limit")])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert result.has_errors()
     assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     assert "rate_limit" in result.errors[0]
-    assert len(stub_agent.requests) == 1
-    assert _archived(scripts)
+    assert len(pod.sent) == 1
+    assert pod.archived
 
 
-def test_a_card_wake_turn_transient_500_clears_on_retry(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    """A transient 500 on the wake turn clears on bounded retry without losing the run (#2430)."""
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.fail_on = frozenset({1})
-    stub_agent.fail_on_status = 500
+def test_a_card_wake_turn_transient_500_clears_on_retry(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """A transient 500 on the wake turn clears on one retry without losing the run (#2430)."""
+    pod = replay_pod(turns=[_turn_refused(500), _turn_ok("[SILENT]"), _turn_ok(_REPLAY_ANSWER_REPLY)])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert not result.has_errors()
-    assert len(stub_agent.requests) == 3
-    assert _archived(scripts)
+    assert not result.has_errors(), result.errors
+    assert len(pod.sent) == 3
+    assert pod.archived
 
 
 def test_a_card_wake_answer_turn_502_with_rate_limit_is_an_agent_error_not_infra(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    """A 502 with rate_limit on an answer turn remains an agent error, preserving the wake reply."""
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.fail_on = frozenset({2})
-    stub_agent.fail_on_status = 502
-    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    pod = replay_pod(turns=[_turn_ok("Which cluster?"), _turn_refused(502, "rate_limit")])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.has_errors()
     assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
-    assert "HTTP 502" in result.errors[0]
-    assert len(stub_agent.requests) == 2
-    assert result.output == _FINAL_TEXT
-    assert _archived(scripts)
+    assert "rate_limit" in result.errors[0] and "HTTP 502" in result.errors[0]
+    assert len(pod.sent) == 2
+    assert result.output == "Which cluster?"
+    assert pod.archived
 
 
 def test_a_fresh_session_replay_answer_turn_500_is_an_agent_error_not_infra(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    """A 5xx on a fresh-session answer turn remains an agent error, not infra.
-
-    When session: fresh is requested, the answer turn runs via
-    _execute_fresh_answer. A 500 on request 2 must remain an errored agent
-    turn rather than being classified as infrastructure, preserving the wake
-    turn's reply and grading.
-    """
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    stub_agent.fail_on = frozenset({2})
-    stub_agent.fail_on_status = 500
+    pod = replay_pod(planted=_FRESH_PLANTED, settled=_FRESH_SETTLED, turns=[_turn_ok("Which cluster?"), _turn_refused(500)])
 
     result = KubeAgentsHarness().run(_FRESH_PROMPT)
 
     assert result.has_errors()
     assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
     assert "HTTP 500" in result.errors[0]
-    assert len(stub_agent.requests) == 2
-    assert result.output == _FINAL_TEXT
-    assert _archived(scripts)
+    assert len(pod.sent) == 2
+    assert result.output == "Which cluster?"
+    assert pod.archived
 
 
 def test_a_fresh_session_replay_answer_turn_502_with_rate_limit_is_an_agent_error_not_infra(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    """A 502 with rate_limit on a fresh-session answer turn remains an agent error, not infra.
-
-    When session: fresh is requested, the answer turn runs via
-    _execute_fresh_answer(..., opening_turn=False). A 502 carrying
-    X-Hermes-Failure-Reason: rate_limit on request 2 must return an errored
-    result rather than _infra_failure, preserving the wake reply and grading.
-    """
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    stub_agent.fail_on = frozenset({2})
-    stub_agent.fail_on_status = 502
-    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    pod = replay_pod(
+        planted=_FRESH_PLANTED, settled=_FRESH_SETTLED, turns=[_turn_ok("Which cluster?"), _turn_refused(502, "rate_limit")]
+    )
 
     result = KubeAgentsHarness().run(_FRESH_PROMPT)
 
     assert result.has_errors()
     assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
     assert "HTTP 502" in result.errors[0]
-    assert len(stub_agent.requests) == 2
-    assert result.output == _FINAL_TEXT
-    assert _archived(scripts)
+    assert len(pod.sent) == 2
+    assert result.output == "Which cluster?"
+    assert pod.archived
 
 
 def test_a_question_wake_missing_its_answer_errors_without_planting(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+    # A malformed replay is not one of the fixed paths, so name a transport.
+    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+    pod = replay_pod()
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT.replace("answer: seeded-b\n", ""))
 
     assert result.errors == [f"{card_wake.QUESTION_DIRECTIVE} prompt is missing answer"]
     # Only the run-start clock read: nothing planted.
-    assert scripts == [harness._POD_CLOCK_SCRIPT]
-    assert stub_agent.requests == []
+    assert pod.scripts == [harness._POD_CLOCK_SCRIPT]
 
 
-def test_a_question_wake_on_the_inject_transport_sends_both_turns_to_the_api_server(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+@pytest.mark.parametrize("transport", ["inject", "api", "console", "slack"])
+def test_a_question_wake_sends_both_turns_from_the_pod_on_every_transport(
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch, transport: str
 ) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    monkeypatch.setenv("AGENT_TRANSPORT", "inject")
+    monkeypatch.setenv("AGENT_TRANSPORT", transport)
     monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+    monkeypatch.delenv("PLATFORM_AGENT_TOKEN", raising=False)
+    pod = replay_pod()
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert not result.has_errors()
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, "seeded-b"]
-    assert stub_agent.requests[0]["conversation"] == stub_agent.requests[1]["conversation"]
+    assert not result.has_errors(), result.errors
+    assert [t["text"] for t in pod.sent] == [_REPLAY_WAKE, "seeded-b"]
+    assert pod.sent[0]["session"] == pod.sent[1]["session"]
     assert result.trajectory[-1]["result"] == _REPLAY_SETTLED
-    assert _archived(scripts)
+    assert pod.archived
 
 
-def test_a_fresh_session_answer_on_the_inject_transport_goes_to_the_api_server(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    monkeypatch.setenv("AGENT_TRANSPORT", "inject")
-    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
-
-    result = KubeAgentsHarness().run(_FRESH_PROMPT)
-
-    assert not result.has_errors()
-    wake, answer = stub_agent.requests
-    assert wake["input"] == _REPLAY_WAKE
-    assert answer["input"].endswith("seeded-b")
-    assert wake["conversation"] != answer["conversation"]
-    assert _archived(scripts)
-
-
-def test_a_card_wake_refuses_an_unknown_transport(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+def test_a_card_wake_refuses_an_unknown_transport(replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch) -> None:
+    pod = replay_pod()
     monkeypatch.setenv("AGENT_TRANSPORT", "smoke-signal")
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.errors == ["AGENT_TRANSPORT must be one of ['api', 'console', 'inject', 'slack'], got 'smoke-signal'"]
     # Only the run-start clock read: nothing planted.
-    assert scripts == [harness._POD_CLOCK_SCRIPT]
-    assert stub_agent.requests == []
+    assert pod.scripts == [harness._POD_CLOCK_SCRIPT]
 
 
 # --- The default transport (#10235) -------------------------------------------
@@ -6555,8 +6644,8 @@ def test_the_default_transport_without_the_inject_token_fails_fast(
     """With AGENT_TRANSPORT unset and no AGENT_INJECT_TOKEN, a run is
     infrastructure before it reaches the install, and the error names the
     missing token, where to read it, and the explicit api choice."""
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+    monkeypatch.setattr(harness, "_agent_shell", _ReplayPod())
+    scripts = harness._agent_shell.scripts  # type: ignore[attr-defined]
     monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
     if token is None:
         monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
@@ -6577,24 +6666,6 @@ def test_the_default_transport_without_the_inject_token_fails_fast(
     # Nothing reached the install: not even the run-start clock read.
     assert scripts == []
     assert stub_agent.requests == []
-
-
-def test_a_card_wake_on_the_default_transport_needs_no_inject_token(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    """The replay's turns go to the agent API whatever the transport, so the
-    default's token check leaves it alone: PLATFORM_AGENT_TOKEN is enough."""
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
-    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
-
-    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
-
-    assert not result.has_errors()
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, "seeded-b"]
-    assert _archived(scripts)
 
 
 @pytest.mark.parametrize(
@@ -6643,8 +6714,7 @@ def test_a_malformed_card_wake_on_the_default_transport_is_refused_for_the_token
 
 
 def test_an_empty_transport_is_refused_as_unknown_not_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+    monkeypatch.setattr(harness, "_agent_shell", _ReplayPod())
     monkeypatch.setattr(harness, "_pod_start", lambda: (None, False))
     monkeypatch.setenv("AGENT_TRANSPORT", "")
     monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
@@ -6669,28 +6739,11 @@ _FRESH_DECOY = "t_dec0y000"
 _FRESH_POST = {"text": "Two clusters run checkout-gateway. Which should I look at?", "blocks": []}
 _FRESH_CONTEXT = "[Thread context — prior messages in this thread (not yet in conversation history):]\n...\n[End of thread context]\n"
 _FRESH_SETTLED = {**_REPLAY_SETTLED, "decoy_status": "blocked"}
+_FRESH_PLANTED = {"card": _REPLAY_CARD, "decoy": _FRESH_DECOY, "wake": _REPLAY_WAKE, "posted": 1, "post": _FRESH_POST, "error": None}
 
 
-def _fresh_shell(scripts: list[str], context_reply: str | None = None):
-    """``_replay_shell`` for a fresh-session replay: a decoy, a post, and the context script."""
-    planted = json.dumps(
-        {"card": _REPLAY_CARD, "decoy": _FRESH_DECOY, "wake": _REPLAY_WAKE, "posted": 1, "post": _FRESH_POST, "error": None}
-    )
-    read = json.dumps({"card": _REPLAY_CARD, **_FRESH_SETTLED, "error": None})
-    archived = json.dumps({"archived": True, "cards": [_REPLAY_CARD, _FRESH_DECOY], "error": None})
-    context = json.dumps({"context": _FRESH_CONTEXT, "error": None})
-
-    def shell(script: str, timeout: float) -> str:
-        scripts.append(script)
-        if "create_task" in script:
-            return f"{card_wake.REPLAY_PRESENT}\n{planted}"
-        if shlex.quote(card_wake._CONTEXT_SCRIPT) in script:
-            return context_reply if context_reply is not None else f"{card_wake.REPLAY_PRESENT}\n{context}"
-        if shlex.quote(card_wake._READ_SCRIPT) in script:
-            return f"{card_wake.REPLAY_PRESENT}\n{read}"
-        return f"{card_wake.REPLAY_PRESENT}\n{archived}"
-
-    return shell
+def _fresh_pod(replay_pod: Callable[..., _ReplayPod], **kwargs: Any) -> _ReplayPod:
+    return replay_pod(planted=_FRESH_PLANTED, settled=_FRESH_SETTLED, **kwargs)
 
 
 def _context_messages(scripts: list[str]) -> list[dict]:
@@ -6698,94 +6751,74 @@ def _context_messages(scripts: list[str]) -> list[dict]:
     return json.loads(shlex.split(command)[-1])
 
 
-def test_a_fresh_session_replay_sends_the_answer_on_a_new_conversation_after_the_thread(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+def test_a_fresh_session_replay_sends_the_answer_on_a_new_session_after_the_thread(
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+    pod = _fresh_pod(replay_pod)
 
     result = KubeAgentsHarness().run(_FRESH_PROMPT)
 
-    assert not result.has_errors()
-    wake, answer = stub_agent.requests
-    assert wake["input"] == _REPLAY_WAKE
-    assert answer["input"] == (
+    assert not result.has_errors(), result.errors
+    wake, answer = pod.sent
+    assert wake["text"] == _REPLAY_WAKE
+    assert answer["text"] == (
         f"{_FRESH_CONTEXT}\n\n[New message]\n[bench-user | Slack user <@UBENCHASKER>] seeded-b"
     )
-    assert wake["conversation"] != answer["conversation"]
+    assert _REPLAY_SESSION.match(answer["session"]) and wake["session"] != answer["session"]
+    assert (wake["wake"], answer["wake"]) == ("1", "")
+    assert answer["headers"]["X-Hermes-Session-Key"] == answer["session"]
+    # Both sessions' cards are read off the board.
+    assert pod.board_sessions == [wake["session"], answer["session"]]
     # The silent wake reply is not in the thread: the gateway posts nothing for it.
-    messages = _context_messages(scripts)
+    messages = _context_messages(pod.scripts)
     assert [m.get("text") for m in messages] == ["Check checkout-gateway's restarts", _FRESH_POST["text"]]
     assert result.trajectory[-1]["result"] == _FRESH_SETTLED
     assert result.metadata["question_wake"]["decoy"] == _FRESH_DECOY
     check = ReplayCardVerifier(type="replay_card", status_not_in=["blocked"], decoy_status_in=["blocked"])
     assert check.verify(5.0).success
-    assert _archived(scripts)
+    assert pod.archived
 
 
 def test_a_fresh_session_answer_keeps_the_wake_turns_eval_run_tag(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer, tmp_path: Path
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """One repetition, one tag: the answer opens a new conversation, not a new run."""
+    """One repetition, one tag: the answer opens a new session, not a new run."""
     target = tmp_path / "eval_run.json"
     monkeypatch.setenv("KUBE_AGENTS_EVAL_RUN_FILE", str(target))
     monkeypatch.setenv("EVAL_CASE_ID", "some-case")
     monkeypatch.setenv("EVAL_REPETITION", "2")
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell([]))
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+    pod = _fresh_pod(replay_pod)
 
     KubeAgentsHarness().run(_FRESH_PROMPT)
 
-    wake, answer = stub_agent.requests
-    assert wake["conversation"] != answer["conversation"]
-    assert stub_agent.eval_runs == [f"{wake['conversation']}/some-case/2"] * 2
-    assert json.loads(target.read_text(encoding="utf-8"))["run_id"] == wake["conversation"]
+    wake, answer = pod.sent
+    assert wake["session"] != answer["session"]
+    recorded = json.loads(target.read_text(encoding="utf-8"))
+    assert [t["headers"]["X-Kube-Agents-Eval-Run"] for t in pod.sent] == [f"{recorded['run_id']}/some-case/2"] * 2
 
 
-def test_a_fresh_session_replay_puts_a_posted_wake_reply_in_the_thread(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    stub_agent.turns = [_turn(_text("Which cluster: seeded-a or seeded-b?")), _answer_turn()]
+def test_a_fresh_session_replay_puts_a_posted_wake_reply_in_the_thread(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = _fresh_pod(replay_pod, turns=[_turn_ok("Which cluster: seeded-a or seeded-b?"), _turn_ok(_REPLAY_ANSWER_REPLY)])
 
     KubeAgentsHarness().run(_FRESH_PROMPT)
 
-    messages = _context_messages(scripts)
+    messages = _context_messages(pod.scripts)
     assert messages[-1]["text"] == "Which cluster: seeded-a or seeded-b?"
     assert messages[-1]["user"] == card_wake.STUB_BOT
 
 
-def test_a_fresh_session_replay_sends_the_answer_after_a_wake_that_warned(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    stub_agent.turns = [_turn("junk", _text("[SILENT]")), _answer_turn()]  # type: ignore[arg-type]
-
-    result = KubeAgentsHarness().run(_FRESH_PROMPT)
-
-    wake, answer = stub_agent.requests
-    assert wake["conversation"] != answer["conversation"]
-    assert result.trajectory[-1]["args"]["answer_reply"] == "Passed seeded-b to the card."
-
-
 def test_a_fresh_session_replay_whose_context_failed_in_the_image_sends_no_answer(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    scripts: list[str] = []
-    broken = f'{card_wake.REPLAY_PRESENT}\n{{"error": "ImportError: no adapter"}}'
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts, context_reply=broken))
-    stub_agent.turns = [_turn(_text("[SILENT]"))]
+    pod = _fresh_pod(replay_pod, context_reply=f'{card_wake.REPLAY_PRESENT}\n{{"error": "ImportError: no adapter"}}')
 
     result = KubeAgentsHarness().run(_FRESH_PROMPT)
 
     assert result.has_errors()
     assert "no adapter" in result.errors[0]
     assert not result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
-    assert len(stub_agent.requests) == 1
-    assert _archived(scripts)
+    assert len(pod.sent) == 1
+    assert pod.archived
 
 
 def test_extract_infra_failure_reason():
@@ -8058,24 +8091,33 @@ reason: provider rate limit: API retries exhausted (failure_reason=rate_limit): 
 """
 
 
-def test_a_block_wake_sends_only_the_wake_and_grades_its_reply(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+def test_a_block_wake_sends_only_the_wake_and_grades_its_reply(replay_pod: Callable[..., _ReplayPod]) -> None:
     reply = "I couldn't finish the check: the AI model's usage limit was reached. Want me to try again?"
-    stub_agent.turns = [_turn(_text(reply))]
+    pod = replay_pod(turns=[_turn_ok(reply)], settled={"status": "blocked", "comments": []})
 
     result = KubeAgentsHarness().run(_BLOCK_REPLAY_PROMPT)
 
-    assert not result.has_errors()
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE]
+    assert not result.has_errors(), result.errors
+    [wake] = pod.sent
+    assert (wake["text"], wake["wake"]) == (_REPLAY_WAKE, "1")
+    assert _REPLAY_SESSION.match(wake["session"])
     assert result.output == reply
     assert transcript.get().final_message == reply
+    # Still blocked, nothing filed: the retry safeguard sees no unblock and no create.
     assert [s["name"] for s in result.trajectory] == [card_wake.SETTLED_ENTRY]
     assert "answer_reply" not in result.trajectory[-1]["args"]
     assert result.metadata["question_wake"]["card"] == _REPLAY_CARD
-    assert _archived(scripts)
+    assert pod.archived
+
+
+def test_a_block_wake_whose_card_was_released_shows_the_unblock(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """A wake turn that got the card unblocked trips the retry safeguard off the board."""
+    replay_pod(turns=[_turn_ok("Trying again now.")], settled={"status": "ready", "comments": []})
+
+    result = KubeAgentsHarness().run(_BLOCK_REPLAY_PROMPT)
+
+    assert [s["name"] for s in result.trajectory] == ["kanban_unblock", card_wake.SETTLED_ENTRY]
+    assert ToolCalledVerifier(type="tool_called", tool_names=["kanban_unblock", "kanban_create"]).verify(5.0).success
 
 
 def test_settle_delegated_worker_triage_rate_limit_is_infra(

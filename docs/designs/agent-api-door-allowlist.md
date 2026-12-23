@@ -98,7 +98,9 @@ The callers that do cross the door fall into three classes:
 
 The bench's inject transport goes to the gateway's `:8099`, and its board, worker-session and
 triage reads use `kubectl exec` and sqlite, so none of those cross the door
-(`inject_transport.py:122-125`, `harness.py:54-58`).
+(`inject_transport.py:122-125`, `harness.py:54-58`). Nor does a card-wake replay on any
+transport: its turns run in the agent pod with `kubectl exec`, on `127.0.0.1:8642` with the
+loopback sentinel, as the kanban notifier's wake self-post does (`card_wake.py`, #10235).
 
 ### 3.2 Loopback callers
 
