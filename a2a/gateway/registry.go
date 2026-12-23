@@ -1071,6 +1071,23 @@ func (rec *SessionRecord) trimHistory() []string {
 	live := map[string]bool{}
 	if rec.ActiveTask != nil {
 		live[rec.ActiveTask.TaskID] = true
+		// The active task's ancestors too: a one-child round hands the active
+		// slot to the child, and its parent, which a script run's earlier
+		// rounds can leave as the oldest entry, takes the child's end back.
+		for id, seen := rec.ActiveTask.TaskID, 0; seen <= len(rec.Tasks); seen++ {
+			ref, ok := rec.TaskRefFor(id)
+			if !ok {
+				break
+			}
+			if ref.RootTaskID != "" {
+				live[ref.RootTaskID] = true
+			}
+			if ref.ParentTaskID == "" {
+				break
+			}
+			live[ref.ParentTaskID] = true
+			id = ref.ParentTaskID
+		}
 	}
 	for _, ref := range rec.Tasks {
 		// A stopped task not yet seen to end may still run: its cancel to
