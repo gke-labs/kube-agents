@@ -1180,6 +1180,80 @@ class RecordsTest(unittest.TestCase):
         names = [c["name"] for c in json.loads(out.read_text())["scope"]["clusters"]]
         self.assertEqual(names, ["acme-prod/us-east1/prod-a", "project/acme-dev"])
 
+    def test_listing_unavailable_for_a_project_already_skipped_adds_no_second_entry(self):
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        own = self.dir / "own.json"
+        self.record(own, "skipped", {"cluster": "project/acme-dev", "reason": "its project's listing failed: PERMISSION_DENIED"})
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--own-records", str(own),
+                                   "--record-file", f"acme-prod/us-east1/prod-a={a}", "--listing-unavailable", "acme-dev"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["acme-prod/us-east1/prod-a"])
+        self.assertEqual([s["cluster"] for s in document["scope"]["skipped"]], ["project/acme-dev"])
+
+    def test_the_folded_count_rides_on_a_skipped_project_when_every_listed_one_is_skipped(self):
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        own = self.dir / "own.json"
+        self.record(own, "skipped", {"cluster": "project/acme-dev", "reason": "its project's listing failed: PERMISSION_DENIED"})
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--own-records", str(own),
+                                   "--record-file", f"acme-prod/us-east1/prod-a={a}",
+                                   "--listing-unavailable", "acme-dev", "--listing-unavailable-more", "7"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["acme-prod/us-east1/prod-a"])
+        (skipped,) = document["scope"]["skipped"]
+        self.assertTrue(skipped["reason"].startswith("its project's listing failed: PERMISSION_DENIED"), skipped["reason"])
+        self.assertIn("plus 7 more projects not listed by name", skipped["reason"])
+        self.assertTrue(any("plus 7 more projects" in g for g in audit_report.coverage_gaps(document)),
+                        audit_report.coverage_gaps(document))
+
+    def test_the_folded_count_goes_on_the_first_entry_added_when_an_earlier_project_is_skipped(self):
+        own = self.dir / "own.json"
+        self.record(own, "skipped", {"cluster": "project/acme-dev", "reason": "its project's listing failed: PERMISSION_DENIED"})
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--own-records", str(own),
+                                   "--record-file", f"acme-prod/us-east1/prod-a={a}", "--listing-unavailable", "acme-dev",
+                                   "--listing-unavailable", "acme-ops", "--listing-unavailable-more", "unknown"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        added = [c for c in document["scope"]["clusters"] if c["name"] == "project/acme-ops"]
+        self.assertEqual(len(added), 1)
+        self.assertIn("plus an unknown number of more projects", added[0]["limitations"])
+        self.assertNotIn("more projects", document["scope"]["skipped"][0]["reason"])
+
+    def test_the_folded_count_rides_on_a_scope_entry_when_every_listed_project_already_has_one(self):
+        path, _ = self.manifest_file()
+        manifest = json.loads(path.read_text())
+        manifest["clusters"].append({
+            "name": "project/acme-dev", "outcome": "collected", "candidates": [],
+            "commands": [{"check": c, "command": f"kubectl get {c} -A -o json", "rc": 0} for c in audit_report.audit_checks(AUDIT)],
+        })
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--manifest-file", str(path), "--out", str(out),
+                                   "--listing-unavailable", "acme-dev", "--listing-unavailable-more", "7"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        entries = [c for c in document["scope"]["clusters"] if c["name"] == "project/acme-dev"]
+        self.assertEqual(len(entries), 1)
+        self.assertIn("plus 7 more projects not listed by name", entries[0]["limitations"])
+
+    def test_listing_unavailable_for_a_project_the_manifest_gate_failed_adds_no_second_entry(self):
+        path, _ = self.manifest_file()
+        manifest = json.loads(path.read_text())
+        manifest["clusters"].append({"name": "project/acme-dev", "outcome": "gate-failed", "error": "clusters list failed: PERMISSION_DENIED"})
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--manifest-file", str(path), "--out", str(out),
+                                   "--listing-unavailable", "acme-dev"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        names = [c["name"] for c in document["scope"]["clusters"]] + [s["cluster"] for s in document["scope"].get("skipped") or []]
+        self.assertEqual(names.count("project/acme-dev"), 1, names)
+
     def test_the_folded_count_is_a_plain_positive_number_or_unknown(self):
         for more in ("0", "00005", "²", "١", "-3", "12345678901", "1" * 5000):
             with self.subTest(more=more[:12]):
@@ -1463,6 +1537,48 @@ class RecordsTest(unittest.TestCase):
         reserved = audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT)
         self.assertLess(len(record["findings"]), len(reserved["findings"]))
 
+    def test_the_collection_stamp_counts_while_the_record_is_packed(self):
+        # The collecting seal's stamp is part of the sealed record, so a record
+        # packed to the cap without it would be refused once stamped: the
+        # packer counts it and leaves a finding out instead.
+        name = "acme-prod/us-east1/prod-a"
+        manifest = json.loads(self.child_manifest(candidates=self.candidates(3)).read_text())
+        stamp = {"collected_by": "record --collect", "collected_at": "2026-12-22T00:00:00Z"}
+        whole = {**audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT), **stamp}
+        cap = audit_report._sealed_size(whole) - 5
+        out = self.dir / "rec.json"
+        args = argparse.Namespace(file=str(out), cluster=name)
+        with mock.patch.object(audit_report, "RECORD_MAX_BYTES", cap), \
+                mock.patch.object(audit_report, "RECORD_LEFT_OUT_RESERVE", 0), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            audit_report._seal_from_manifest(args, AUDIT, manifest, collected_at=stamp["collected_at"])
+            line = printed.getvalue().strip()
+            self.assertTrue(line, "no record was printed")
+        body = json.loads(out.read_text())
+        self.assertEqual(body["collected_by"], "record --collect")
+        self.assertEqual(len(body["findings"]) + self.left_out_count(body["clusters"][0]), 3)
+        self.assertLess(len(body["findings"]), 3)
+
+    def test_a_stamped_record_at_the_cap_seals_whole_and_one_byte_over_is_packed(self):
+        name = "acme-prod/us-east1/prod-a"
+        manifest = json.loads(self.child_manifest(candidates=self.candidates(3)).read_text())
+        stamp = {"collected_by": "record --collect", "collected_at": "2026-12-22T00:00:00Z"}
+        whole = {**audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT), **stamp}
+        at_cap = audit_report._sealed_size(whole)
+        for cap, kept_all in ((at_cap, True), (at_cap - 1, False)):
+            with self.subTest(cap=cap - at_cap):
+                out = self.dir / f"rec{cap}.json"
+                args = argparse.Namespace(file=str(out), cluster=name)
+                with mock.patch.object(audit_report, "RECORD_MAX_BYTES", cap), \
+                        mock.patch.object(audit_report, "RECORD_LEFT_OUT_RESERVE", 0), \
+                        contextlib.redirect_stdout(io.StringIO()) as printed:
+                    audit_report._seal_from_manifest(args, AUDIT, manifest, collected_at=stamp["collected_at"])
+                self.assertTrue(printed.getvalue().strip(), "no record was printed")
+                body = json.loads(out.read_text())
+                self.assertLessEqual(audit_report._sealed_size(body), cap)
+                self.assertEqual(len(body["findings"]) == 3, kept_all)
+                self.assertEqual(len(body["findings"]) + self.left_out_count(body["clusters"][0]), 3)
+
     def test_a_scope_entry_that_cant_carry_its_left_out_count_is_refused(self):
         # Nothing kept and the count still doesn't fit: refused with a reason,
         # never looped and never sealed without the count.
@@ -1668,6 +1784,478 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("--from-manifest and --cluster go together", err)
 
+
+    # assemble --manifest-out (#10252)
+
+    def assemble_with_manifest(self, pairs, manifest_out=None):
+        out = self.dir / "findings-m.json"
+        manifest_out = manifest_out or self.dir / "manifest-out.json"
+        argv = ["assemble", "--audit", AUDIT, "--out", str(out), "--manifest-out", str(manifest_out)]
+        for name, f in pairs:
+            argv += ["--record-file", f"{name}={f}"]
+        rc, _, err = self.run_cmd(argv)
+        return rc, out, manifest_out, err
+
+    def sealed_result(self, name, candidates, tag, collect=True, manifest=None):
+        """A child's saved result: by default the collecting seal's (stamped),
+        else `--from-manifest`'s over the same collection (unstamped)."""
+        rec = self.dir / f"rec-{tag}.json"
+        manifest = manifest or self.child_manifest(name=name, candidates=candidates)
+        if collect:
+            _, patch = self.fake_collector(manifest)
+            with patch:
+                rc, out, err = self.collect_seal(rec, cluster=name)
+        else:
+            rc, out, err = self.seal_from_manifest(rec, manifest, cluster=name)
+        self.assertEqual(rc, 0, err)
+        saved = self.dir / f"saved-{tag}.txt"
+        saved.write_text(out, encoding="utf-8")
+        return saved
+
+    def two_cluster_run(self, tag, excerpt="zero NetworkPolicies", impact="unrestricted", severity="critical", drop_b=False):
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        cand = {"check": "netpol-missing", "cluster": a, "namespace": "payments", "object": "Namespace/payments",
+                "severity": severity, "excerpt": excerpt, "impact": impact, "command": "kubectl get networkpolicy -A -o json"}
+        sa = self.sealed_result(a, [cand], f"{tag}-a")
+        sb = self.sealed_result(b, [], f"{tag}-b")
+        if drop_b:
+            sb.write_text("Reviewed prod-b.\n[a record line in the model's reply, dropped: only the worker returns a record]\n", encoding="utf-8")
+        mout = self.dir / f"manifest-{tag}.json"
+        rc, out, mout, err = self.assemble_with_manifest([(a, sa), (b, sb)], mout)
+        self.assertEqual(rc, 0, err)
+        return json.loads(out.read_text()), mout
+
+    def test_manifest_out_writes_the_collected_and_gate_failed_clusters(self):
+        document, mout = self.two_cluster_run("rt", drop_b=True)
+        with mock.patch.object(audit_report, "manifest_predates_run", return_value=None):
+            manifest = audit_report.load_manifest(str(mout), AUDIT)
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        a = by_name["acme-prod/us-east1/prod-a"]
+        self.assertEqual(a["outcome"], "collected")
+        self.assertEqual(sorted(c["check"] for c in a["commands"]), sorted(audit_report.audit_checks(AUDIT)))
+        self.assertTrue(all(c["rc"] == 0 for c in a["commands"]))
+        self.assertEqual([(c["check"], c["object"], c["severity"]) for c in a["candidates"]],
+                         [("netpol-missing", "Namespace/payments", "critical")])
+        self.assertNotIn("checks_unevaluated", a)
+        # A child whose result holds no worker-returned record (here, only the
+        # worker's note that it dropped the model's) is a gap, never checked.
+        b = by_name["acme-prod/us-east1/prod-b"]
+        self.assertEqual(b["outcome"], "gate-failed")
+        self.assertEqual(b["error"], audit_report.RECORD_MISSING_REASON)
+        self.assertNotIn("commands", b)
+        self.assertEqual(document["scope"]["skipped"], [{"cluster": "acme-prod/us-east1/prod-b", "reason": audit_report.RECORD_MISSING_REASON}])
+        self.assertEqual(manifest["audit"], AUDIT)
+        self.assertEqual(oct(mout.stat().st_mode & 0o777), oct(0o600))
+
+    def test_the_assembled_document_passes_the_cross_check_against_its_manifest(self):
+        document, mout = self.two_cluster_run("xc", drop_b=True)
+        manifest = json.loads(mout.read_text())
+        audit_report.cross_check_manifest(document, manifest)
+        # Leaving a collected cluster out of the document is refused, as on any collector route.
+        edited = json.loads(json.dumps(document))
+        edited["scope"]["clusters"] = []
+        edited["findings"] = []
+        with self.assertRaisesRegex(audit_report.ValidationError, "omits 'acme-prod/us-east1/prod-a'"):
+            audit_report.cross_check_manifest(edited, manifest)
+        # Every candidate joins its finding by id, so the full document leaves
+        # none unpublished; a finding dropped from it is disclosed, as on any
+        # collector route.
+        self.assertEqual(audit_report.unpublished_candidates(document["findings"], manifest), [])
+        self.assertEqual([r["object"] for r in audit_report.unpublished_candidates([], manifest)], ["Namespace/payments"])
+
+    def test_a_check_the_record_did_not_run_is_unevaluated_in_the_manifest(self):
+        name = "acme-prod/us-east1/prod-a"
+        checks = list(audit_report.audit_checks(AUDIT))
+        manifest = self.child_manifest()
+        body = json.loads(manifest.read_text())
+        body["clusters"][0]["commands"] = [c for c in body["clusters"][0]["commands"] if c["check"] != checks[-1]]
+        body["clusters"][0]["commands"].append({"check": checks[-1], "command": "kubectl get x", "rc": 1})
+        manifest.write_text(json.dumps(body))
+        saved = self.sealed_result(name, [], "partial", manifest=manifest)
+        rc, doc, mout, err = self.assemble_with_manifest([(name, saved)])
+        self.assertEqual(rc, 0, err)
+        (entry,) = json.loads(mout.read_text())["clusters"]
+        self.assertEqual(entry["outcome"], "collected")
+        self.assertEqual([c["check"] for c in entry["checks_unevaluated"]], [checks[-1]])
+        # The document names the gap the manifest holds it to, so finish passes and reports it.
+        document = json.loads(doc.read_text())
+        self.assertIn(checks[-1], document["scope"]["clusters"][0]["limitations"])
+        audit_report.cross_check_manifest(document, json.loads(mout.read_text()))
+
+    def test_a_record_not_stamped_by_the_collecting_seal_vouches_for_nothing(self):
+        # A record sealed by hand, or by --from-manifest over a file the
+        # child placed, is the child's word: the cluster is not collected,
+        # the document names why, and the run reports it as a gap.
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        cand = {"check": "netpol-missing", "cluster": b, "namespace": "payments", "object": "Namespace/payments",
+                "severity": "critical", "excerpt": "e", "impact": "i"}
+        sa = self.sealed_result(a, [], "st-a")
+        sb = self.sealed_result(b, [cand], "st-b", collect=False)
+        rc, out, mout, err = self.assemble_with_manifest([(a, sa), (b, sb)])
+        self.assertEqual(rc, 0, err)
+        manifest, document = json.loads(mout.read_text()), json.loads(out.read_text())
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        self.assertEqual(by_name[a]["outcome"], "collected")
+        entry = by_name[b]
+        self.assertEqual(entry["outcome"], audit_report.ASSEMBLED_MANIFEST_UNCOLLECTED)
+        self.assertNotIn("commands", entry)
+        self.assertNotIn("candidates", entry)
+        self.assertEqual([f["object"] for f in entry["attested"]["findings"]], ["Namespace/payments"])
+        doc_b = next(c for c in document["scope"]["clusters"] if c["name"] == b)
+        self.assertIn(audit_report.ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION, doc_b["limitations"])
+        audit_report.cross_check_manifest(document, manifest)
+        self.assertTrue(any(b in gap for gap in audit_report.coverage_gaps(document)))
+        # Its finding is not corroborated by the manifest.
+        self.assertNotIn(audit_report.derive_finding_id(document["findings"][0]), audit_report._flagged_identities(manifest))
+        # Without --manifest-out the document is as before: no limitation added.
+        out2 = self.dir / "plain.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out2), "--record-file", f"{b}={sb}"])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("limitations", json.loads(out2.read_text())["scope"]["clusters"][0])
+
+    def test_a_record_collected_before_the_run_started_is_refused(self):
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        fresh = self.sealed_result(a, [], "fresh")
+        record, _ = audit_report.parse_record(self.sealed_result(b, [], "old").read_text(), AUDIT)
+        record["collected_at"] = "2020-01-01T00:00:00Z"
+        old = self.dir / "old.txt"
+        old.write_text(audit_report.seal_record(record))
+        started = {audit_report.RUN_RECORD_STARTED_KEY: "2026-01-01T00:00:00Z"}
+        with mock.patch.object(audit_report, "read_run_record", return_value=started):
+            rc, out, mout, err = self.assemble_with_manifest([(a, fresh), (b, old)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("collected before this run started", err)
+        by_name = {e["name"]: e for e in json.loads(mout.read_text())["clusters"]}
+        self.assertEqual((by_name[a]["outcome"], by_name[b]["outcome"]), ("collected", "gate-failed"))
+
+    def test_only_the_collecting_seal_writes_the_stamp(self):
+        name = "acme-prod/us-east1/prod-a"
+        rec = self.dir / "hand.json"
+        self.assertEqual(self.record(rec, "scope", scope(name))[0], 0)
+        body = json.loads(rec.read_text())
+        body.update(collected_by="record --collect", collected_at="2026-12-17T00:00:00Z")
+        rec.write_text(json.dumps(body))
+        rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--seal"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("collection stamp", err)
+        # A stamp naming another writer is refused at assemble.
+        forged = dict(body, collected_by="me")
+        saved = self.dir / "forged.txt"
+        saved.write_text(audit_report.seal_record(forged))
+        rc, out, mout, err = self.assemble_with_manifest([(name, saved)])
+        self.assertIn("collection stamp", err)
+
+    def test_the_manifest_digest_ignores_the_excerpt_and_counts_identity_and_impact(self):
+        import manifest_delta
+        digest = lambda mout: manifest_delta.manifest_digest(json.loads(mout.read_text()))
+        base = digest(self.two_cluster_run("d1")[1])
+        self.assertEqual(base, digest(self.two_cluster_run("d2", excerpt="no policies found")[1]))
+        # An impact counts: a record keeps no mark of which impact names the arm.
+        self.assertNotEqual(base, digest(self.two_cluster_run("d2i", impact="open traffic")[1]))
+        self.assertNotEqual(base, digest(self.two_cluster_run("d3", severity="major")[1]))
+        self.assertNotEqual(base, digest(self.two_cluster_run("d4", drop_b=True)[1]))
+        # A finding the fleet no longer shows.
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        sa, sb = self.sealed_result(a, [], "d5-a"), self.sealed_result(b, [], "d5-b")
+        rc, _, mout, err = self.assemble_with_manifest([(a, sa), (b, sb)], self.dir / "manifest-d5.json")
+        self.assertEqual(rc, 0, err)
+        self.assertNotEqual(base, digest(mout))
+
+    def test_manifest_out_refuses_an_existing_path_or_symlink_and_writes_no_document(self):
+        name = "acme-prod/us-east1/prod-a"
+        saved = self.sealed_result(name, [], "ex")
+        planted = self.dir / "planted.json"
+        planted.write_text("x")
+        rc, out, _, err = self.assemble_with_manifest([(name, saved)], planted)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("already exists", err)
+        self.assertEqual(planted.read_text(), "x")
+        self.assertFalse(out.exists())
+        elsewhere, link = self.dir / "elsewhere.json", self.dir / "link.json"
+        link.symlink_to(elsewhere)
+        rc, out, _, err = self.assemble_with_manifest([(name, saved)], link)
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(elsewhere.exists())
+        self.assertFalse(out.exists())
+
+    def test_manifest_out_is_refused_beside_a_manifest_file(self):
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json"),
+                                   "--manifest-file", str(self.child_manifest()), "--manifest-out", str(self.dir / "m.json")])
+        self.assertEqual(rc, 2)
+        self.assertIn("only with --record-file", err)
+        self.assertFalse((self.dir / "m.json").exists())
+
+
+    def test_a_project_not_listed_is_a_gate_failed_entry_the_cross_check_accepts(self):
+        name = "acme-prod/us-east1/prod-a"
+        saved = self.sealed_result(name, [], "lu")
+        out, mout = self.dir / "findings-lu.json", self.dir / "manifest-lu.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--manifest-out", str(mout),
+                                   "--record-file", f"{name}={saved}", "--listing-unavailable", "acme-dev"])
+        self.assertEqual(rc, 0, err)
+        by_name = {e["name"]: e for e in json.loads(mout.read_text())["clusters"]}
+        self.assertEqual(by_name["project/acme-dev"]["outcome"], "gate-failed")
+        self.assertTrue(by_name["project/acme-dev"]["error"].startswith(audit_report.CLUSTER_LISTING_UNAVAILABLE))
+        audit_report.cross_check_manifest(json.loads(out.read_text()), json.loads(mout.read_text()))
+
+    # record --collect --seal (#10252): collect and seal in one process
+
+    def fake_collector(self, manifest_path, rc=0, write=True, chatter="collect.py: 1 cluster collected"):
+        """A stand-in for collect.py: writes `manifest_path`'s content to --out and prints a summary."""
+        calls = []
+
+        def run(argv, **kw):
+            calls.append((list(argv), kw))
+            out = Path(argv[argv.index("--out") + 1])
+            if write:
+                out.write_text(manifest_path.read_text())
+            return __import__("subprocess").CompletedProcess(argv, rc, stdout=chatter.encode(), stderr=None)
+
+        return calls, mock.patch.object(audit_report.subprocess, "run", side_effect=run)
+
+    def collect_seal(self, rec, cluster="acme-prod/us-east1/prod-a"):
+        return self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--collect", "--cluster", cluster, "--seal"])
+
+    def test_collect_seal_runs_the_collector_into_its_own_file_and_prints_only_the_record(self):
+        manifest = self.child_manifest(candidates=self.candidates(2))
+        calls, patch = self.fake_collector(manifest)
+        rec = self.dir / "rec.json"
+        with patch:
+            rc, out, err = self.collect_seal(rec)
+        self.assertEqual(rc, 0, err)
+        (argv, kw), = calls
+        out_path = Path(argv[argv.index("--out") + 1])
+        self.assertEqual(argv[2:], [AUDIT, "--project", "acme-prod", "--cluster", "us-east1/prod-a",
+                                    "--scope-projects", "acme-prod", "--out", str(out_path)])
+        self.assertTrue(argv[1].endswith("/collect.py"))
+        self.assertEqual(kw["stdout"], audit_report.subprocess.PIPE)
+        # The collector's file lived in a directory of this call's own, now gone.
+        self.assertTrue(out_path.parent.name.startswith("fleet-audit-collect-"))
+        self.assertFalse(out_path.parent.exists())
+        # stdout is the one record line; the collector's summary went to stderr.
+        self.assertEqual(out.count("\n"), 1)
+        self.assertTrue(out.startswith(audit_report.RECORD_PREFIX))
+        self.assertIn("1 cluster collected", err)
+        # The record --from-manifest seals over the same collection, stamped.
+        two = self.dir / "two.json"
+        plain, _ = audit_report.parse_record(self.seal_from_manifest(two, manifest)[1], AUDIT)
+        stamped, reason = audit_report.parse_record(out, AUDIT)
+        self.assertEqual(reason, "")
+        self.assertEqual(stamped.pop("collected_by"), "record --collect")
+        self.assertIsNotNone(audit_report.parse_gh_timestamp(stamped.pop("collected_at")))
+        self.assertEqual(stamped, plain)
+        saved = self.dir / "saved.txt"
+        saved.write_text(out)
+        self.assertEqual(self.assemble([("acme-prod/us-east1/prod-a", saved)])[0], 0)
+
+    def test_collect_seal_with_no_manifest_written_seals_nothing(self):
+        calls, patch = self.fake_collector(self.child_manifest(), rc=2, write=False)
+        rec = self.dir / "rec.json"
+        with patch:
+            rc, out, err = self.collect_seal(rec)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("wrote no manifest", err)
+        self.assertFalse(rec.exists())
+
+    def test_collect_seal_on_a_cluster_not_read_records_it_skipped(self):
+        calls, patch = self.fake_collector(self.child_manifest(outcome="gate-failed"), rc=1)
+        rec = self.dir / "rec.json"
+        with patch:
+            rc, out, err = self.collect_seal(rec)
+        self.assertEqual(rc, 0, err)
+        record, reason = audit_report.parse_record(out, AUDIT)
+        self.assertEqual(reason, "")
+        self.assertEqual([s["cluster"] for s in record["skipped"]], ["acme-prod/us-east1/prod-a"])
+
+    def test_collect_needs_cluster_and_seal_and_takes_no_manifest(self):
+        calls, patch = self.fake_collector(self.child_manifest())
+        with patch:
+            for argv, want in (
+                (["--collect", "--cluster", "acme-prod/us-east1/prod-a"], "--collect goes with --cluster and --seal"),
+                (["--collect", "--seal"], "--collect goes with --cluster and --seal"),
+                (["--collect", "--cluster", "acme-prod/us-east1", "--seal"], "--cluster takes"),
+            ):
+                rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(self.dir / "r.json"), *argv])
+                self.assertNotEqual(rc, 0, argv)
+                self.assertIn(want, err)
+            with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()):
+                self.run_cmd(["record", "--audit", AUDIT, "--file", str(self.dir / "r.json"), "--collect",
+                              "--from-manifest", str(self.child_manifest()), "--cluster", "acme-prod/us-east1/prod-a", "--seal"])
+            self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(calls, [])
+
+    def test_collect_seal_run_again_replaces_the_file_and_prints_the_new_collection(self):
+        # Last seal wins: a re-run collects again, removes what is at the
+        # path unread and prints its own record, stamped with its own
+        # collection. The earlier file's content appears nowhere.
+        calls, patch = self.fake_collector(self.child_manifest())
+        rec = self.dir / "rec.json"
+        earlier = audit_report.empty_record(AUDIT)
+        earlier.update(collected_by="record --collect", collected_at="2020-01-01T00:00:00Z")
+        earlier["skipped"].append({"cluster": "acme-prod/us-east1/prod-a", "reason": "earlier-file-marker"})
+        rec.write_text(json.dumps(earlier))
+        with patch:
+            rc, out, err = self.collect_seal(rec)
+        self.assertEqual(rc, 0, err)
+        record, reason = audit_report.parse_record(out, AUDIT)
+        self.assertEqual(reason, "")
+        self.assertNotEqual(record["collected_at"], "2020-01-01T00:00:00Z")
+        self.assertNotIn("earlier-file-marker", out + rec.read_text())
+        self.assertEqual(json.loads(rec.read_text()), record | {})
+        # And again: each run prints the record it collected.
+        with patch, mock.patch.object(audit_report, "datetime", wraps=audit_report.datetime) as clock:
+            clock.now.return_value = audit_report.datetime(2031, 1, 1, tzinfo=audit_report.timezone.utc)
+            rc, again, err = self.collect_seal(rec)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(audit_report.parse_record(again, AUDIT)[0]["collected_at"], "2031-01-01T00:00:00Z")
+        self.assertEqual(len(calls), 2)
+
+    def test_collect_seal_removes_a_symlink_at_the_path_and_leaves_its_target(self):
+        calls, patch = self.fake_collector(self.child_manifest())
+        target, link = self.dir / "elsewhere.json", self.dir / "rec.json"
+        target.write_text("untouched")
+        link.symlink_to(target)
+        with patch:
+            rc, out, err = self.collect_seal(link)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(target.read_text(), "untouched")
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(audit_report.parse_record(out, AUDIT)[0], json.loads(link.read_text()))
+
+    def test_collect_seal_that_loses_the_race_to_recreate_refuses_and_prints_nothing(self):
+        calls, patch = self.fake_collector(self.child_manifest())
+        rec = self.dir / "rec.json"
+        rec.write_text("x")
+        real_open = os.open
+        opens = []
+
+        def racing_open(path, flags, *rest, **kw):
+            if str(path) == str(rec) and flags & os.O_EXCL:
+                opens.append(path)
+                Path(path).write_text("appeared")
+                raise FileExistsError(path)
+            return real_open(path, flags, *rest, **kw)
+
+        with patch, mock.patch.object(audit_report.os, "open", side_effect=racing_open):
+            rc, out, err = self.collect_seal(rec)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("appeared again", err)
+        self.assertEqual(len(opens), 1)
+        self.assertEqual(rec.read_text(), "appeared")
+
+    def test_collect_seal_refuses_a_path_it_cannot_remove(self):
+        calls, patch = self.fake_collector(self.child_manifest())
+        rec = self.dir / "rec.json"
+        rec.mkdir()
+        with patch:
+            rc, out, err = self.collect_seal(rec)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("could not be replaced", err)
+        self.assertTrue(rec.is_dir())
+
+    # The item route's seal (allowlist entry a1): `record --audit <id>
+    # --file /tmp/fleet-audit-record.json --seal` over a record built item by
+    # item. It keeps direct submissions and onboarding's first inventory
+    # producing records, and what it seals is the child's word, never a
+    # collection.
+
+    def item_sealed(self, name, tag, audit=AUDIT):
+        rec = self.dir / f"item-{tag}.json"
+        self.assertEqual(self.record(rec, "scope", scope(name))[0], 0)
+        self.assertEqual(self.record(rec, "finding", finding(name))[0], 0)
+        return rec, self.run_cmd(["record", "--audit", audit, "--file", str(rec), "--seal"])
+
+    def test_the_item_seal_is_checked_against_the_records_own_audit(self):
+        rec, (rc, out, err) = self.item_sealed("acme-prod/us-east1/prod-a", "wrong-id", audit="ai-security-audit")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("not 'ai-security-audit'", err)
+
+    def test_the_item_seals_record_is_never_collected_or_corroborated(self):
+        a = "acme-prod/us-east1/prod-a"
+        rec, (rc, out, err) = self.item_sealed(a, "plain")
+        self.assertEqual(rc, 0, err)
+        record, _ = audit_report.parse_record(out, AUDIT)
+        self.assertFalse(audit_report.RECORD_PROVENANCE_KEYS & set(record))
+        saved = self.dir / "item-saved.txt"
+        saved.write_text(out)
+        rc, doc, mout, err = self.assemble_with_manifest([(a, saved)])
+        self.assertEqual(rc, 0, err)
+        (entry,) = json.loads(mout.read_text())["clusters"]
+        self.assertEqual(entry["outcome"], audit_report.ASSEMBLED_MANIFEST_UNCOLLECTED)
+        self.assertNotIn("commands", entry)
+        self.assertNotIn("candidates", entry)
+        document = json.loads(doc.read_text())
+        self.assertNotIn(audit_report.derive_finding_id(document["findings"][0]), audit_report._flagged_identities(json.loads(mout.read_text())))
+
+    def test_no_stamp_or_corroboration_gets_through_the_item_seal(self):
+        # Mutations: each tries to have the item route's seal carry a
+        # collection stamp or rc-0 reads; none does.
+        a = "acme-prod/us-east1/prod-a"
+        # A stamp written into the working file, then the item seal: refused.
+        rec = self.dir / "mut.json"
+        self.assertEqual(self.record(rec, "scope", scope(a))[0], 0)
+        body = json.loads(rec.read_text())
+        body.update(collected_by="record --collect", collected_at="2030-01-01T00:00:00Z")
+        rec.write_text(json.dumps(body))
+        rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--seal"])
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("collection stamp", err)
+        # A stamp inside the scope item, and rc 0 on its reads: what seals is
+        # still the child's word, and assemble vouches for none of it.
+        for tag, item in (
+            ("stamp-in-item", scope(a) | {"collected_by": "record --collect", "collected_at": "2030-01-01T00:00:00Z"}),
+            ("rc-0", scope(a) | {"checks_run": [c | {"rc": 0} for c in scope(a)["checks_run"]]}),
+        ):
+            with self.subTest(tag):
+                rec = self.dir / f"{tag}.json"
+                self.assertEqual(self.record(rec, "scope", item)[0], 0)
+                rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--seal"])
+                self.assertEqual(rc, 0, err)
+                self.assertFalse(audit_report.RECORD_PROVENANCE_KEYS & set(audit_report.parse_record(out, AUDIT)[0]))
+                saved = self.dir / f"{tag}.txt"
+                saved.write_text(out)
+                rc, _, mout, err = self.assemble_with_manifest([(a, saved)], self.dir / f"{tag}-manifest.json")
+                self.assertEqual(rc, 0, err)
+                (entry,) = json.loads(mout.read_text())["clusters"]
+                self.assertEqual(entry["outcome"], audit_report.ASSEMBLED_MANIFEST_UNCOLLECTED)
+                self.assertNotIn("commands", entry)
+
+    def test_the_collect_argv_is_one_the_real_collector_takes(self):
+        import collect
+        # collect.main sets these module globals; reset them as test_collect does.
+        self.addCleanup(setattr, collect, "only_cluster", collect.only_cluster)
+        self.addCleanup(collect.declared_scope.set, None, None)
+        out = self.dir / "m.json"
+        argv = audit_report._collector_argv(AUDIT, "acme-prod/us-east1/prod-a", out)
+        seen = {}
+
+        def fake_fleet(audit, project, workspace=None):
+            seen.update(audit=audit, project=project, cluster=collect.only_cluster)
+            return {"version": 1, "audit": audit, "clusters": []}
+
+        with mock.patch.object(collect, "collect_fleet", side_effect=fake_fleet), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            collect.main(argv[2:])
+        self.assertEqual((seen["audit"], seen["project"], seen["cluster"]), (AUDIT, "acme-prod", ("us-east1", "prod-a")))
+        self.assertTrue(out.is_file())
+
+    def test_manifest_out_takes_a_path_and_leaves_none_behind_when_the_document_fails(self):
+        name = "acme-prod/us-east1/prod-a"
+        saved = self.sealed_result(name, [], "mo")
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json"),
+                                   "--manifest-out", " ", "--record-file", f"{name}={saved}"])
+        self.assertEqual(rc, 2)
+        self.assertIn("give the path", err)
+        mout = self.dir / "m-fail.json"
+        with mock.patch.object(audit_report, "_write_assembled", side_effect=OSError(28, "No space left on device")):
+            rc, _, _, _ = self.assemble_with_manifest([(name, saved)], mout)
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(mout.exists())
 
 
 def git_checkout(root, files):

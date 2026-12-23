@@ -241,6 +241,7 @@ func seedBusCountingRetries(t *testing.T, url string, replicas int) int {
 // step that reports itself unfinished on success costs every caller a retry's
 // sleep, and on the last attempt fails the seed.
 func TestASeedOnOneServerNeedsNoRetry(t *testing.T) {
+	t.Parallel()
 	s := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	defer shutdown(s)
 	if n := seedBusCountingRetries(t, s.ClientURL(), 1); n != 0 {
@@ -271,6 +272,7 @@ func streamConfigs(t *testing.T, url string, names ...string) map[string]nats.St
 // server 0 restarted alone keeps every message at its sequence, the KV key
 // at its revision and the consumer at its ack floor.
 func TestThreeToOneKeepsTheBus(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	base := t.TempDir()
 	d0 := filepath.Join(base, "0")
@@ -338,6 +340,7 @@ func TestThreeToOneKeepsTheBus(t *testing.T) {
 // A three-to-one run that fails before the bus shrinks is undone: streams the
 // run pinned to R1 go back to R3 with three peers, the data intact.
 func TestAFailedThreeToOneRunIsUndone(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	base := t.TempDir()
 	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)

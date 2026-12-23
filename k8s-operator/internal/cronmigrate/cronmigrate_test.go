@@ -3,6 +3,8 @@ package cronmigrate
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -146,7 +148,7 @@ func aBuiltinID(t *testing.T) string {
 }
 
 // Each job the import must not create is skipped with its reason.
-func TestJobsTheImportCannotCreateAreSkipped(t *testing.T) {
+func TestJobsTheImportCannotRunAreKeptOrSkipped(t *testing.T) {
 	builtinByID := withField(userJob, "id", fmt.Sprintf("%q", aBuiltinID(t)))
 	long := strings.Repeat("x", promptMaxBytes+1)
 	var manySkills []string
@@ -159,40 +161,48 @@ func TestJobsTheImportCannotCreateAreSkipped(t *testing.T) {
 		bigSkills = append(bigSkills, fmt.Sprintf("%02d", i)+strings.Repeat("k", 2000))
 	}
 	big, _ := json.Marshal(bigSkills)
+	// kept is the store-only code of a job now kept as a never-run record
+	// (#10783); "" is one the import still skips, until its path family
+	// keeps it too.
 	for name, tc := range map[string]struct {
 		job, profile, why string
+		kept              StoreOnlyReason
 	}{
-		"built-in id":          {builtinByID, "ops", "built-in"},
-		"retired built-in":     {withField(userJob, "id", `"blueprint-sync"`), "ops", "built-in"},
-		"duplicate skill":      {withField(userJob, "skills", `["x","y","x"]`), "ops", "twice"},
-		"never fires":          {withField(userJob, "schedule", `"0 0 30 2 *"`), "ops", "its schedule matches no date"},
-		"script":               {withField(userJob, "script", `"report.py"`), "ops", "script"},
-		"no agent":             {withField(userJob, "no_agent", `true`), "ops", "script"},
-		"one-shot that ran":    {withField(userJob, "state", `"completed"`), "ops", "already ran"},
-		"interval":             {withField(userJob, "schedule", `{"kind":"interval","minutes":30}`), "ops", "interval"},
-		"no schedule":          {withField(userJob, "schedule", ""), "ops", "no schedule"},
-		"six fields":           {withField(userJob, "schedule", `"0 0 3 * * *"`), "ops", "5-field"},
-		"time zone prefix":     {withField(userJob, "schedule", `"TZ=UTC 0 3 * *"`), "ops", "cron expression"},
-		"too often":            {withField(userJob, "schedule", `"*/1 * * * *"`), "ops", "more often"},
-		"unknown profile":      {userJob, "gone", "profile"},
-		"no prompt":            {withField(userJob, "prompt", `"   "`), "ops", "no prompt"},
-		"prompt too big":       {withField(userJob, "prompt", `"`+long+`"`), "ops", "prompt is over"},
-		"too many skills":      {withField(userJob, "skills", string(many)), "ops", "more than"},
-		"skills not names":     {withField(userJob, "skills", `{"a":1}`), "ops", "skills"},
-		"max_turns zero":       {withField(userJob, "max_turns", `0`), "ops", "max_turns"},
-		"max_turns fraction":   {withField(userJob, "max_turns", `1.5`), "ops", "max_turns"},
-		"max_turns over":       {withField(userJob, "max_turns", `1001`), "ops", "max_turns"},
-		"annotation too big":   {withField(userJob, "name", `"`+strings.Repeat("n", annotationValueMax+1)+`"`), "ops", "over"},
-		"object too big":       {withField(userJob, "skills", string(big)), "ops", "bytes"},
-		"no id":                {withField(userJob, "id", ""), "ops", "no id"},
-		"not an object":        {`"just a string"`, "ops", "not a job"},
-		"cron kind, bad field": {withField(userJob, "schedule", `{"kind":"once","at":"2026-12-25T00:00:00Z"}`), "ops", "\"once\""},
+		"built-in id":          {builtinByID, "ops", "built-in", ReasonEditedBuiltin},
+		"retired built-in":     {withField(userJob, "id", `"blueprint-sync"`), "ops", "built-in", ""},
+		"duplicate skill":      {withField(userJob, "skills", `["x","y","x"]`), "ops", "twice", ReasonOutOfBounds},
+		"never fires":          {withField(userJob, "schedule", `"0 0 30 2 *"`), "ops", "its schedule matches no date", ReasonOutOfBounds},
+		"script":               {withField(userJob, "script", `"report.py"`), "ops", "script", ReasonScript},
+		"no agent":             {withField(userJob, "no_agent", `true`), "ops", "script", ReasonScript},
+		"one-shot that ran":    {withField(userJob, "state", `"completed"`), "ops", "already ran", ""},
+		"interval":             {withField(userJob, "schedule", `{"kind":"interval","minutes":30}`), "ops", "interval", ReasonNotCron},
+		"no schedule":          {withField(userJob, "schedule", ""), "ops", "no schedule", ReasonNotCron},
+		"six fields":           {withField(userJob, "schedule", `"0 0 3 * * *"`), "ops", "5-field", ReasonNotCron},
+		"time zone prefix":     {withField(userJob, "schedule", `"TZ=UTC 0 3 * *"`), "ops", "cron expression", ReasonOutOfBounds},
+		"too often":            {withField(userJob, "schedule", `"*/1 * * * *"`), "ops", "more often", ReasonOutOfBounds},
+		"unknown profile":      {userJob, "gone", "profile", ReasonUnlistedProfile},
+		"no prompt":            {withField(userJob, "prompt", `"   "`), "ops", "no prompt", ReasonOutOfBounds},
+		"prompt too big":       {withField(userJob, "prompt", `"`+long+`"`), "ops", "prompt is over", ReasonOutOfBounds},
+		"too many skills":      {withField(userJob, "skills", string(many)), "ops", "more than", ReasonOutOfBounds},
+		"skills not names":     {withField(userJob, "skills", `{"a":1}`), "ops", "skills", ReasonInvalid},
+		"max_turns zero":       {withField(userJob, "max_turns", `0`), "ops", "max_turns", ReasonOutOfBounds},
+		"max_turns fraction":   {withField(userJob, "max_turns", `1.5`), "ops", "max_turns", ReasonOutOfBounds},
+		"max_turns over":       {withField(userJob, "max_turns", `1001`), "ops", "max_turns", ReasonOutOfBounds},
+		"annotation too big":   {withField(userJob, "name", `"`+strings.Repeat("n", annotationValueMax+1)+`"`), "ops", "over", ReasonOutOfBounds},
+		"object too big":       {withField(userJob, "skills", string(big)), "ops", "bytes", ReasonOutOfBounds},
+		"no id":                {withField(userJob, "id", ""), "ops", "no id", ReasonInvalid},
+		"not an object":        {`"just a string"`, "ops", "not a job", ReasonInvalid},
+		"cron kind, bad field": {withField(userJob, "schedule", `{"kind":"once","at":"2026-12-25T00:00:00Z"}`), "ops", "\"once\"", ReasonNotCron},
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := onlyOutcome(t, []File{{Profile: tc.profile, Data: jobsFileOf(tc.job)}}, Inputs{Namespace: "ns", Profiles: []string{"ops"}})
-			if o.Schedule != nil || !strings.Contains(o.Skipped, tc.why) {
-				t.Errorf("outcome = %+v, want skipped for %q", o, tc.why)
+			if tc.kept == "" {
+				if o.Schedule != nil || !strings.Contains(o.Skipped, tc.why) {
+					t.Errorf("outcome = %+v, want skipped for %q", o, tc.why)
+				}
+				return
 			}
+			assertKeptOnly(t, o, tc.kept, tc.why)
 		})
 	}
 }
@@ -210,16 +220,17 @@ func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
 		`""`:              {agentv1alpha1.AgentScheduleDeliveryLocal, true},
 		`" , "`:           {agentv1alpha1.AgentScheduleDeliveryLocal, true},
 		`[""]`:            {agentv1alpha1.AgentScheduleDeliveryLocal, true},
-		`"all"`:           {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`"origin"`:        {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`"slack:C123:T9"`: {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"all"`:           {agentv1alpha1.AgentScheduleDeliveryLocal, false},
+		`"origin"`:        {agentv1alpha1.AgentScheduleDeliveryLocal, false},
+		`"slack:C123:T9"`: {agentv1alpha1.AgentScheduleDeliveryLocal, false},
 		// chat keeps the run's report as local does and also posts it, so
 		// local alongside chat adds nothing.
 		`["local","chat"]`: {agentv1alpha1.AgentScheduleDeliveryChat, true},
 		`"chat, local"`:    {agentv1alpha1.AgentScheduleDeliveryChat, true},
 		// With the install's platforms unknown, a platform named bare could
-		// be any of several, so it is noted.
-		`"google_chat,local"`: {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		// be any of several, so it is noted, and with no home channel among
+		// its targets the job runs store-only.
+		`"google_chat,local"`: {agentv1alpha1.AgentScheduleDeliveryLocal, false},
 	} {
 		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(withField(userJob, "deliver", deliver))}}, inputs(0))
 		if o.Schedule == nil {
@@ -234,51 +245,88 @@ func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
 
 // On an install with one chat platform, a job that delivered to that platform
 // by name delivered to its home channel, which `chat` posts to: nothing is
-// lost, nothing is noted and the schedule is not suspended. Any target the
-// CRD still can't name is noted and suspends it, and so does a bare platform
-// name on an install with two, where it could be either.
+// lost and nothing is noted. Any target the CRD still can't name is noted and
+// its record kept, and so is a bare platform name on an install with two,
+// where it could be either. Such a job still runs, never suspended: to the
+// home channel when that was one of its targets, else store-only (#10780).
 func TestTheInstallsOnlyPlatformNamedBareIsTheHomeChannel(t *testing.T) {
+	const lossless, home, storeOnly = "lossless", "home", "store-only"
 	for _, tc := range []struct {
 		platforms []string
 		deliver   string
-		lossless  bool
+		want      string
 	}{
-		{[]string{"google_chat"}, `"google_chat"`, true},
-		{[]string{"google_chat"}, `"google_chat,local"`, true},
-		{[]string{"google_chat"}, `["chat","google_chat"]`, true},
-		{[]string{"google_chat"}, `"slack"`, false},
-		{[]string{"google_chat"}, `"google_chat:spaces/AAA"`, false},
+		{[]string{"google_chat"}, `"google_chat"`, lossless},
+		{[]string{"google_chat"}, `"google_chat,local"`, lossless},
+		{[]string{"google_chat"}, `["chat","google_chat"]`, lossless},
+		{[]string{"google_chat"}, `"slack"`, storeOnly},
+		{[]string{"google_chat"}, `"google_chat:spaces/AAA"`, storeOnly},
 		// `all` is every connected platform's home channel: with one platform,
 		// that is `chat`; with several or none, it can't be said.
-		{[]string{"google_chat"}, `"all"`, true},
-		{[]string{"google_chat"}, `"all,local"`, true},
-		{[]string{"slack", "google_chat"}, `"all"`, false},
-		{nil, `"all"`, false},
-		{[]string{"google_chat"}, `"origin"`, false},
-		{[]string{"google_chat"}, `"google_chat,origin"`, false},
-		{[]string{"slack", "google_chat"}, `"slack"`, false},
-		{nil, `"slack"`, false},
+		{[]string{"google_chat"}, `"all"`, lossless},
+		{[]string{"google_chat"}, `"all,local"`, lossless},
+		{[]string{"slack", "google_chat"}, `"all"`, storeOnly},
+		{nil, `"all"`, storeOnly},
+		{[]string{"google_chat"}, `"origin"`, storeOnly},
+		{[]string{"google_chat"}, `"origin,local"`, storeOnly},
+		// The home channel was one of its targets: it keeps posting there.
+		{[]string{"google_chat"}, `"google_chat,origin"`, home},
+		{[]string{"google_chat"}, `"chat,slack:C123"`, home},
+		{nil, `"chat,origin"`, home},
+		{[]string{"slack", "google_chat"}, `"slack"`, storeOnly},
+		{nil, `"slack"`, storeOnly},
 		// A repeated platform is two, so neither reads as the only one.
-		{[]string{"google_chat", "google_chat"}, `"google_chat"`, false},
+		{[]string{"google_chat", "google_chat"}, `"google_chat"`, storeOnly},
 	} {
 		in := inputs(0)
 		in.ChatPlatforms = tc.platforms
-		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(withField(userJob, "deliver", tc.deliver))}}, in)
+		raw := withField(userJob, "deliver", tc.deliver)
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(raw)}}, in)
 		if o.Schedule == nil {
 			t.Fatalf("%v %s: skipped: %s", tc.platforms, tc.deliver, o.Skipped)
 		}
-		_, noted := o.Schedule.Annotations[DeliverAnnotation]
-		if mode := o.Schedule.Spec.Delivery.Mode; mode != agentv1alpha1.AgentScheduleDeliveryChat || noted == tc.lossless || o.Schedule.Spec.Suspend == tc.lossless {
-			t.Errorf("platforms %v, deliver %s: mode %s, annotated %v, suspended %v; want chat, annotated and suspended %v",
-				tc.platforms, tc.deliver, mode, noted, o.Schedule.Spec.Suspend, !tc.lossless)
+		a := o.Schedule.Annotations
+		wantMode := agentv1alpha1.AgentScheduleDeliveryChat
+		if tc.want == storeOnly {
+			wantMode = agentv1alpha1.AgentScheduleDeliveryLocal
 		}
+		_, noted := a[DeliverAnnotation]
+		kept := o.Original != nil && string(o.Original.Record) == raw && o.Original.Key == o.Schedule.Name && a[OriginalSHA256Annotation] == sha256Hex(raw)
+		if mode := o.Schedule.Spec.Delivery.Mode; mode != wantMode || noted != (tc.want != lossless) || kept != (tc.want != lossless) ||
+			(a[StoreOnlyAnnotation] == string(ReasonUncarriedDelivery)) != (tc.want == storeOnly) || o.Schedule.Spec.Suspend {
+			t.Errorf("platforms %v, deliver %s: mode %s, annotated %v, record kept %v, store-only %q, suspended %v; want %s",
+				tc.platforms, tc.deliver, mode, noted, kept, a[StoreOnlyAnnotation], o.Schedule.Spec.Suspend, tc.want)
+		}
+		if _, ok := a[OriginalAnnotation]; ok {
+			t.Errorf("%s: names a kept record before Run stored it", tc.deliver)
+		}
+	}
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// A record over OriginalMaxBytes keeps only its sha256, with a note; the
+// job still imports.
+func TestAnOversizedRecordKeepsOnlyItsHash(t *testing.T) {
+	raw := withField(withField(userJob, "deliver", `"origin"`), "origin", `{"platform":"slack","chat_id":"C1","pad":"`+strings.Repeat("x", OriginalMaxBytes)+`"}`)
+	o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(raw)}}, inputs(0))
+	if o.Schedule == nil {
+		t.Fatalf("skipped: %s", o.Skipped)
+	}
+	if o.Original == nil || o.Original.Record != nil || o.Schedule.Annotations[OriginalSHA256Annotation] != sha256Hex(raw) ||
+		!strings.Contains(strings.Join(o.Notes, "; "), "only its sha256 is kept") {
+		t.Errorf("original %+v, sha %q, notes %v", o.Original != nil, o.Schedule.Annotations[OriginalSHA256Annotation], o.Notes)
 	}
 }
 
 // Hermes posts a bare platform to the job's origin when the platform has no
 // home channel and the origin is on it, so for such a job, or one whose
 // origin can't be read, the bare platform may not be the home channel and is
-// noted. `all` has no such fallback: it is every platform with a home channel.
+// noted, and runs store-only. `all` has no such fallback: it is every
+// platform with a home channel.
 func TestABarePlatformTheJobsOriginIsOnIsNoted(t *testing.T) {
 	for _, tc := range []struct {
 		deliver, origin string
@@ -300,10 +348,16 @@ func TestABarePlatformTheJobsOriginIsOnIsNoted(t *testing.T) {
 		if o.Schedule == nil {
 			t.Fatalf("%s from %s: skipped: %s", tc.deliver, tc.origin, o.Skipped)
 		}
+		// Noted, it runs store-only (#10780): its only target may not be the
+		// home channel.
 		_, noted := o.Schedule.Annotations[DeliverAnnotation]
-		if o.Schedule.Spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryChat || noted == tc.lossless || o.Schedule.Spec.Suspend == tc.lossless {
-			t.Errorf("deliver %s, origin %s: mode %s, annotated %v, suspended %v; want annotated and suspended %v",
-				tc.deliver, tc.origin, o.Schedule.Spec.Delivery.Mode, noted, o.Schedule.Spec.Suspend, !tc.lossless)
+		want := agentv1alpha1.AgentScheduleDeliveryChat
+		if !tc.lossless {
+			want = agentv1alpha1.AgentScheduleDeliveryLocal
+		}
+		if o.Schedule.Spec.Delivery.Mode != want || noted == tc.lossless || o.Schedule.Spec.Suspend {
+			t.Errorf("deliver %s, origin %s: mode %s, annotated %v, suspended %v; want %s, annotated %v, not suspended",
+				tc.deliver, tc.origin, o.Schedule.Spec.Delivery.Mode, noted, o.Schedule.Spec.Suspend, want, !tc.lossless)
 		}
 	}
 }
@@ -341,7 +395,8 @@ func TestAPausedOrOtherTimeZoneJobIsSuspended(t *testing.T) {
 		{"state paused", withField(userJob, "state", `"paused"`), "", true},
 		{"paused_at set", withField(userJob, "paused_at", `"2026-12-01T00:00:00Z"`), "", true},
 		{"another time zone", userJob, "America/Toronto", true},
-		{"a delivery the CRD can't carry", withField(userJob, "deliver", `"telegram:12345"`), "", true},
+		// It runs store-only rather than wait (#10780).
+		{"a delivery the CRD can't carry", withField(userJob, "deliver", `"telegram:12345"`), "", false},
 		{"delivery to the home channel", withField(userJob, "deliver", `"chat"`), "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -372,7 +427,9 @@ func TestFilesAndDuplicates(t *testing.T) {
 	var got []string
 	names := map[string]bool{}
 	for _, o := range out {
-		if o.Schedule != nil {
+		if o.Schedule != nil && o.Schedule.Annotations[StoreOnlyAnnotation] != "" {
+			got = append(got, "kept "+o.Profile+": "+o.Schedule.Annotations[StoreOnlyAnnotation])
+		} else if o.Schedule != nil {
 			got = append(got, "created "+o.Profile)
 			names[o.Schedule.Name] = true
 		} else {
@@ -383,12 +440,13 @@ func TestFilesAndDuplicates(t *testing.T) {
 		"skipped broken: the profile's cron/jobs.json is unreadable: not a jobs object or list",
 		"created cluster",
 		"created ops",
-		"skipped ops: a second job with this id in the same file (the first was taken)",
+		"kept ops: invalid",
 		"skipped unread: the profile's cron/jobs.json is unreadable: unread.json is not a regular file",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("outcomes:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
+	// The second job with ops' id is kept under a name of its own.
 	if len(names) != 2 {
 		t.Errorf("the same id in two profiles made %d names", len(names))
 	}
@@ -407,8 +465,10 @@ func TestTheCapLimitsWhatIsCreated(t *testing.T) {
 	for live, want := range map[int]int{0: 5, controller.MaxUserSchedules - 2: 2, controller.MaxUserSchedules: 0, controller.MaxUserSchedules + 3: 0} {
 		cr := &fakeCreator{made: map[string]bool{}}
 		var out bytes.Buffer
-		if code, res := Run(context.Background(), dir, inputs(live), "", cr, &out); code != 0 || res.Created != want || res.Skipped != 5-want {
-			t.Errorf("live %d: code %d, %+v, want %d created:\n%s", live, code, res, want, out.String())
+		// Past the cap a job is kept, never run (#10783), not lost: every
+		// job is made, the extras as kept-only records.
+		if code, res := Run(context.Background(), dir, inputs(live), "", cr, &out); code != 0 || res.Created != 5 || res.Skipped != 0 || len(res.StoreOnly) != 5-want {
+			t.Errorf("live %d: code %d, %+v, want %d running and %d kept:\n%s", live, code, res, want, 5-want, out.String())
 		}
 		for i := 0; i < want; i++ {
 			if !cr.made[scheduleName("ops", fmt.Sprintf("job-%d", i))] {
@@ -424,7 +484,9 @@ func TestTheCapLimitsWhatIsCreated(t *testing.T) {
 	cr := &fakeCreator{made: map[string]bool{}, invalid: scheduleName("ops", "job-0")}
 	var out bytes.Buffer
 	_, res := Run(context.Background(), dir, inputs(controller.MaxUserSchedules-1), "", cr, &out)
-	if res.Created != 1 || !cr.made[scheduleName("ops", "job-1")] {
+	// job-0's kept record has its name, so the API server refuses that too:
+	// a skip. job-1 runs; the rest are kept past the cap.
+	if res.Created != 4 || res.Skipped != 1 || !cr.made[scheduleName("ops", "job-1")] || len(res.StoreOnly) != 3 {
 		t.Errorf("a refused object kept its place: %+v:\n%s", res, out.String())
 	}
 }
@@ -446,19 +508,77 @@ type fakeCreator struct {
 	made    map[string]bool
 	fail    string
 	invalid string
+	// invalidRunning refuses, as Invalid, every schedule that isn't a
+	// kept-only record.
+	invalidRunning bool
+	// kept is each Secret's records; full refuses every new key (the
+	// Secret's budget spent), keepErr fails every keep, and order logs
+	// each keep and create, to check a record is kept before its schedule.
+	kept    map[string]map[string][]byte
+	full    bool
+	keepErr error
+	order   []string
+	// objs, when set, keeps each created schedule.
+	objs map[string]*agentv1alpha1.AgentSchedule
+	// all keeps every created schedule, for Existing; foreign is objects
+	// that hold names already, made by someone else.
+	all     map[string]*agentv1alpha1.AgentSchedule
+	foreign map[string]*agentv1alpha1.AgentSchedule
+}
+
+func (f *fakeCreator) Existing(_ context.Context, _, name string) (*agentv1alpha1.AgentSchedule, error) {
+	if s, ok := f.foreign[name]; ok {
+		return s.DeepCopy(), nil
+	}
+	if s, ok := f.all[name]; ok {
+		return s.DeepCopy(), nil
+	}
+	return nil, apierrors.NewNotFound(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, name)
+}
+
+func (f *fakeCreator) KeepOriginal(_ context.Context, _, name, key string, record []byte) (bool, error) {
+	f.order = append(f.order, "keep "+key)
+	if f.keepErr != nil {
+		return false, f.keepErr
+	}
+	if have, ok := f.kept[name][key]; ok {
+		if !bytes.Equal(have, record) {
+			return false, ErrOriginalDiffers
+		}
+		return true, nil
+	}
+	if f.full {
+		return false, nil
+	}
+	if f.kept == nil {
+		f.kept = map[string]map[string][]byte{}
+	}
+	if f.kept[name] == nil {
+		f.kept[name] = map[string][]byte{}
+	}
+	f.kept[name][key] = record
+	return true, nil
 }
 
 func (f *fakeCreator) Create(_ context.Context, s *agentv1alpha1.AgentSchedule) error {
+	f.order = append(f.order, "create "+s.Name)
 	if s.Name == f.fail {
 		return errors.New("the API server is unavailable")
 	}
-	if s.Name == f.invalid {
+	if s.Name == f.invalid || (f.invalidRunning && keptOnlyCode(s) == "") {
 		return apierrors.NewInvalid(schema.GroupKind{Group: "kubeagents.x-k8s.io", Kind: "AgentSchedule"}, s.Name, nil)
 	}
-	if f.made[s.Name] {
+	if f.made[s.Name] || f.foreign[s.Name] != nil {
 		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, s.Name)
 	}
 	f.made[s.Name] = true
+	if f.all == nil {
+		f.all = map[string]*agentv1alpha1.AgentSchedule{}
+	}
+	f.all[s.Name] = s.DeepCopy()
+	if f.objs != nil {
+		f.objs[s.Name] = s.DeepCopy()
+	}
 	return nil
 }
 
@@ -628,7 +748,10 @@ func TestADifferingBuiltinIsNamedInTheResult(t *testing.T) {
 	writeProfile(t, dir, "cluster", string(jobsFileOf(append([]string{jobs[1]}, jobs[2:]...)...)))
 	var out bytes.Buffer
 	code, res := Run(context.Background(), dir, inputs(0), "", &fakeCreator{made: map[string]bool{}}, &out)
-	if code != 0 || res.Created != 0 || !slices.Equal(res.DifferingBuiltins, []string{"cluster/" + plain.ID, "skills/" + plain.ID}) {
+	// Each edited copy is kept, never run (#10783), and named; the unedited
+	// ones are dropped, as the built-in row covers them.
+	if code != 0 || res.Created != 2 || !slices.Equal(res.DifferingBuiltins, []string{"cluster/" + plain.ID, "skills/" + plain.ID}) ||
+		!slices.Equal(res.StoreOnly, res.DifferingBuiltins) {
 		t.Fatalf("code %d, result %+v:\n%s", code, res, out.String())
 	}
 	if !strings.Contains(out.String(), "differs from this release's template") {
@@ -678,12 +801,13 @@ func TestTheResultNamesJobsSuspendedForTheirTimeZone(t *testing.T) {
 	}
 }
 
-// Both name lists shrink to fit, the longer first, and count what they drop.
+// Every name list shrinks to fit, the longest first, and counts what it drops.
 func TestTheResultFitsWithBothLists(t *testing.T) {
 	r := Result{Created: 1}
 	for i := 0; i < 300; i++ {
 		r.DifferingBuiltins = append(r.DifferingBuiltins, fmt.Sprintf("profile-%03d/some-long-built-in-job-id", i))
 		r.SuspendedNonUTC = append(r.SuspendedNonUTC, fmt.Sprintf("profile-%03d/some-long-local-job-id", i))
+		r.StoreOnly = append(r.StoreOnly, fmt.Sprintf("profile-%03d/some-long-store-only-id", i))
 	}
 	b := r.JSON()
 	var back Result
@@ -691,8 +815,9 @@ func TestTheResultFitsWithBothLists(t *testing.T) {
 		t.Fatalf("%d bytes: %v", len(b), err)
 	}
 	if len(back.DifferingBuiltins)+back.DifferingBuiltinsOmitted != 300 || len(back.SuspendedNonUTC)+back.SuspendedNonUTCOmitted != 300 ||
-		len(back.SuspendedNonUTC) == 0 || len(back.DifferingBuiltins) == 0 {
-		t.Errorf("result: %d+%d differing, %d+%d suspended", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted, len(back.SuspendedNonUTC), back.SuspendedNonUTCOmitted)
+		len(back.StoreOnly)+back.StoreOnlyOmitted != 300 || len(back.SuspendedNonUTC) == 0 || len(back.DifferingBuiltins) == 0 || len(back.StoreOnly) == 0 {
+		t.Errorf("result: %d+%d differing, %d+%d suspended, %d+%d store-only", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted,
+			len(back.SuspendedNonUTC), back.SuspendedNonUTCOmitted, len(back.StoreOnly), back.StoreOnlyOmitted)
 	}
 }
 

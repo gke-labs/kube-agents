@@ -26,6 +26,8 @@ from unittest.mock import patch
 
 import adapter as mod
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 
 class RecordingRelay:
     """A stdlib HTTP server standing in for the Session KV server."""
@@ -57,7 +59,7 @@ class RecordingRelay:
                 """Keep the test output clean."""
 
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
 
     def __enter__(self) -> "RecordingRelay":
         self._thread.start()
@@ -775,7 +777,7 @@ class TestRelayRefusesRedirect(unittest.TestCase):
     def _serve(self, handler) -> str:
         server = HTTPServer(("127.0.0.1", 0), handler)
         self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}/v1/cron-reports"
 

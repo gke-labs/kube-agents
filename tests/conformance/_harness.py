@@ -264,6 +264,12 @@ SOURCES: dict[str, Source] = {
         "kube-proxy/taskgate/logrule.go",
         ("func checkLogRead(", "PlatformNamespaceEnv", "ReasonProfileLogRead"),
     ),
+    # A3 reads the tier permission rule's wiring the same way; its behaviour is
+    # in kube-proxy/taskgate/tierrule_test.go.
+    "kube_proxy_tierrule_go": Source(
+        "kube-proxy/taskgate/tierrule.go",
+        ("func checkTierPermissions(", "TierPermissionsFileEnv", "ReasonTierPermissions"),
+    ),
     # A3 holds each rule the broker applies to a profile caller's kubectl to an
     # entry of this file: its kube-proxy counterpart, an exemption or a gap.
     # The row derives the broker's side from the three policy modules; the
@@ -649,6 +655,24 @@ SOURCES: dict[str, Source] = {
         ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant(", "func triggerScript(",
          "func (g *Gateway) publishTriggerRun("),
     ),
+    # A project target (#6667, P5): minted only for a built-in schedule's own
+    # run (Mint), resolved only for one (resolveProfile, builtinScheduleRun).
+    "a2a_taskcred_mint": Source(
+        "a2a/taskcred/taskcred.go",
+        ("func Mint(kp nkeys.KeyPair, c Claims) (string, error) {",),
+    ),
+    "a2a_project_target_gate": Source(
+        "a2a/gateway/profiles.go",
+        ("func resolveProfile(", "func takesProjectTarget("),
+    ),
+    "a2a_project_parent_gate": Source(
+        "a2a/gateway/delegation_chain.go",
+        ("func profileParentRefusal(parent TaskRef) (rule, notice string) {",),
+    ),
+    "a2a_project_target_source": Source(
+        "a2a/gateway/trigger_ingress.go",
+        ("func builtinScheduleRun(",),
+    ),
     "a2a_plain_root": Source(
         "a2a/gateway/authority.go",
         ("func (g *Gateway) mintCapability(", "func (a Authority) Attribution("),
@@ -896,14 +920,6 @@ SOURCES: dict[str, Source] = {
     # file also holds one half of a contract neither module can import: the
     # operator renders an env var naming the agent's principal, and the `a2a`
     # CLI reads it back to pin its inbox prefix.
-    # The AgentProfile dispatcher's identity is built in its own file. It
-    # authenticates through the callout, so it is in no served config, and
-    # its publish list is appended to a per-profile slice that the identity
-    # reader above can't parse; the writer tests read its body directly.
-    "a2a_sessionrevoke_server_go": Source(
-        "a2a/sessionrevoke/server.go",
-        ("const BusUser =", "func InboxOwner("),
-    ),
     "a2a_identities": Source(
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         (
@@ -931,10 +947,19 @@ SOURCES: dict[str, Source] = {
             "a2aScheduleReplyWildcard",
         ),
     ),
+    # The revocation process's half of that identity, in the `a2a` module: the
+    # bus user, and the inbox owner that falls back to it.
+    "a2a_sessionrevoke_server_go": Source(
+        "a2a/sessionrevoke/server.go",
+        ("const BusUser =", "func InboxOwner("),
+    ),
     # The AgentProfile dispatcher's identity is built in its own file, from the
     # profiles and durables the authmap lists, and joins the identity map
     # beside the rows above. A writer set read from the identities file alone
-    # leaves it out of every one-writer assertion.
+    # leaves it out of every one-writer assertion. It authenticates through the
+    # callout, so it is in no served config, and its publish list is appended
+    # to a per-profile slice that the identity reader can't parse; the writer
+    # tests read its body directly.
     "a2a_dispatcher": Source(
         "k8s-operator/internal/controller/platformagent_a2a_dispatcher.go",
         (
