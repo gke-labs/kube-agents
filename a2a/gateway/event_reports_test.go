@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -334,8 +336,17 @@ func TestEventReportsCounterInRecordEventReport(t *testing.T) {
 		if got := metricsEventReportCount(t, m, trigger, scheduledLocal); got != 1 {
 			t.Fatalf("%s local count = %v, want 1", trigger, got)
 		}
-		// Redelivery with identical text and frozen clock must NOT double-count.
+		// Redelivery with identical text and frozen clock must NOT double-count,
+		// and eventStore's single-try putChecked must return ErrKeyExists directly
+		// without reading back identical bytes as success.
 		r.g.recordEventReport(ctx, rec, ref, taskID, s, "Diagnosis report.")
+		saved := readEventReport(t, r, "job", taskID)
+		estore, ecancel := r.g.eventStore(ctx)
+		if _, created, perr := estore.putChecked(scheduledReportKey("job", taskID), *saved, 0); !errors.Is(perr, jetstream.ErrKeyExists) || created {
+			ecancel()
+			t.Fatalf("%s eventStore identical-bytes retry = (created=%v, err=%v), want (false, ErrKeyExists)", trigger, created, perr)
+		}
+		ecancel()
 		// Redelivery with different text (ErrKeyExists) must NOT double-count.
 		r.g.recordEventReport(ctx, rec, ref, taskID, s, "Different text.")
 		if got := metricsEventReportCount(t, m, trigger, scheduledLocal); got != 1 {
@@ -597,9 +608,11 @@ func TestEventReportsCounterInDeliverScheduledReport(t *testing.T) {
 	}
 }
 
-// scheduledRecordFailed transitions a posting record to post_failed or
-// post_unknown when record writes fail past retries: for an event conversation,
-// a successful best-effort put counts once; a failed put counts 0.
+// scheduledRecordFailed transitions a posting record to post_failed (zero
+// PostStartedAt) or post_unknown (non-zero PostStartedAt) when record writes
+// fail past retries: for an event conversation, a successful best-effort put
+// counts once under the matching status; retries before exhaustion, schedule
+// records, and failed best-effort puts count 0.
 func TestEventReportsCounterInScheduledRecordFailed(t *testing.T) {
 	t.Parallel()
 	r := startRig(t)
@@ -609,21 +622,50 @@ func TestEventReportsCounterInScheduledRecordFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := scheduledReportKey("ccc-stockout", "task-rec-fail-1")
-	if _, err := putScheduledReport(ctx, kv, key, ScheduledReport{
-		JobKey: "ccc-stockout", TriggerName: eventTriggerCCCStockout, TaskID: "task-rec-fail-1",
+	store := r.g.scheduledStore(ctx)
+
+	// 1. Retryable call below scheduledRecordAttempts returns redeliver=true and counts 0.
+	retryKey := scheduledReportKey("ccc-stockout", "task-rec-fail-retry")
+	if _, err := putScheduledReport(ctx, kv, retryKey, ScheduledReport{
+		JobKey: "ccc-stockout", TriggerName: eventTriggerCCCStockout, TaskID: "task-rec-fail-retry",
 		Status: scheduledPosting, Text: "In flight.",
 	}, 0); err != nil {
 		t.Fatal(err)
 	}
-	store := r.g.scheduledStore(ctx)
-	if r.g.scheduledRecordFailed(store, key, terminalTry{redeliverable: false, delivery: 1}, errors.New("kv down"), nil, scheduledPosting, true) {
+	if !r.g.scheduledRecordFailed(store, retryKey, terminalTry{redeliverable: true, delivery: scheduledRecordAttempts - 1}, errors.New("kv down"), nil, scheduledPosting, true) {
+		t.Fatal("retry below scheduledRecordAttempts returned redeliver=false")
+	}
+	if got := metricsEventReportTotal(t, m); got != 0 {
+		t.Fatalf("retry below scheduledRecordAttempts incremented event_reports_total to %v, want 0", got)
+	}
+
+	// 2. Exhausted retry (delivery == scheduledRecordAttempts) with zero PostStartedAt -> post_failed (+1).
+	if r.g.scheduledRecordFailed(store, retryKey, terminalTry{redeliverable: true, delivery: scheduledRecordAttempts}, errors.New("kv down"), nil, scheduledPosting, true) {
 		t.Fatal("exhausted try returned redeliver=true")
 	}
 	if got := metricsEventReportCount(t, m, eventTriggerCCCStockout, scheduledPostFailed); got != 1 {
 		t.Fatalf("scheduledRecordFailed post_failed = %v, want 1", got)
 	}
-	// A schedule record (isEvent=false) must NOT count.
+
+	// 3. Exhausted try with non-zero PostStartedAt -> post_unknown (+1), post_failed unchanged.
+	unknownKey := scheduledReportKey("ccc-stockout", "task-rec-fail-unknown")
+	if _, err := putScheduledReport(ctx, kv, unknownKey, ScheduledReport{
+		JobKey: "ccc-stockout", TriggerName: eventTriggerCCCStockout, TaskID: "task-rec-fail-unknown",
+		Status: scheduledPosting, Text: "In flight.", PostStartedAt: time.Now().Add(-time.Second),
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if r.g.scheduledRecordFailed(store, unknownKey, terminalTry{redeliverable: false, delivery: 1}, errors.New("kv down"), nil, scheduledPosting, true) {
+		t.Fatal("exhausted post_unknown try returned redeliver=true")
+	}
+	if got := metricsEventReportCount(t, m, eventTriggerCCCStockout, scheduledPostUnknown); got != 1 {
+		t.Fatalf("scheduledRecordFailed post_unknown = %v, want 1", got)
+	}
+	if got := metricsEventReportCount(t, m, eventTriggerCCCStockout, scheduledPostFailed); got != 1 {
+		t.Fatalf("scheduledRecordFailed post_unknown moved post_failed to %v, want 1", got)
+	}
+
+	// 4. Schedule record (isEvent=false) must NOT count.
 	schedKey := scheduledReportKey("compliance-audit", "task-rec-fail-sched")
 	if _, err := putScheduledReport(ctx, kv, schedKey, ScheduledReport{
 		JobKey: "compliance-audit", TriggerName: "schedule/compliance-audit", TaskID: "task-rec-fail-sched",
@@ -632,9 +674,446 @@ func TestEventReportsCounterInScheduledRecordFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.g.scheduledRecordFailed(store, schedKey, terminalTry{redeliverable: false, delivery: 1}, errors.New("kv down"), nil, scheduledPosting, false)
-	if got := metricsEventReportTotal(t, m); got != 1 {
-		t.Fatalf("schedule scheduledRecordFailed moved event_reports_total to %v, want 1", got)
+	if got := metricsEventReportTotal(t, m); got != 2 {
+		t.Fatalf("schedule scheduledRecordFailed moved event_reports_total to %v, want 2", got)
 	}
+
+	// 5. Failed best-effort store.put inside scheduledRecordFailed must count 0.
+	failKey := scheduledReportKey("ccc-stockout", "task-rec-fail-puterr")
+	if _, err := putScheduledReport(ctx, kv, failKey, ScheduledReport{
+		JobKey: "ccc-stockout", TriggerName: eventTriggerCCCStockout, TaskID: "task-rec-fail-puterr",
+		Status: scheduledPosting, Text: "In flight.",
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	r.g.scheduledKVHook = func(hctx context.Context, bucket string) {
+		if bucket == lib.ScheduledReportsBucket && calls.Add(1) == 2 {
+			_ = r.client.JetStream().DeleteKeyValue(ctx, lib.ScheduledReportsBucket)
+		}
+	}
+	r.g.scheduledRecordFailed(store, failKey, terminalTry{redeliverable: false, delivery: 1}, errors.New("kv down"), nil, scheduledPosting, true)
+	r.g.scheduledKVHook = nil
+	if got := metricsEventReportTotal(t, m); got != 2 {
+		t.Fatalf("failed best-effort put in scheduledRecordFailed moved event_reports_total to %v, want 2", got)
+	}
+}
+
+// Every settled write site in deliverScheduledReport and scheduledRecordFailed
+// must increment event_reports_total only after store.putChecked succeeds:
+// deleting the bucket between store.get and store.putChecked keeps every
+// counter at 0.
+func TestEventReportsCounterSkipsFailedPutAtEverySettledSite(t *testing.T) {
+	t.Parallel()
+	dropOnSecondKVCall := func(ctx context.Context, r *rig) {
+		var calls atomic.Int32
+		r.g.scheduledKVHook = func(_ context.Context, bucket string) {
+			if bucket == lib.ScheduledReportsBucket && calls.Add(1) == 2 {
+				_ = r.client.JetStream().DeleteKeyValue(ctx, lib.ScheduledReportsBucket)
+			}
+		}
+	}
+
+	t.Run("stale_post_unknown", func(t *testing.T) {
+		t.Parallel()
+		r := startRig(t)
+		ctx := context.Background()
+		kv, err := r.client.KV(ctx, lib.ScheduledReportsBucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-fail-stale")
+		if _, err := putScheduledReport(ctx, kv, scheduledReportKey("ccc-stockout", ref.ID), ScheduledReport{
+			JobKey: "ccc-stockout", TriggerName: eventTriggerCCCStockout, TaskID: ref.ID,
+			Status: scheduledPosting, Text: "In flight.", PostStartedAt: time.Now().Add(-2 * scheduledPostStale),
+		}, 0); err != nil {
+			t.Fatal(err)
+		}
+		dropOnSecondKVCall(ctx, r)
+		r.g.deliverScheduledReport(ctx, rec, ref, ref.ID, s, "In flight.", terminalTry{redeliverable: true, delivery: 2})
+		if got := metricsEventReportTotal(t, r.g.Metrics()); got != 0 {
+			t.Fatalf("failed stale-post put incremented event_reports_total to %v, want 0", got)
+		}
+	})
+
+	t.Run("stored_no_home", func(t *testing.T) {
+		t.Parallel()
+		r := startRig(t)
+		ctx := context.Background()
+		r.g.setHomeReporters(&fakeHomeReporter{home: ""})
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-fail-nohome")
+		dropOnSecondKVCall(ctx, r)
+		if !r.g.deliverScheduledReport(ctx, rec, ref, ref.ID, s, "No home.", terminalTry{redeliverable: true, delivery: 1}) {
+			t.Fatal("failed stored_no_home put did not return redeliver=true")
+		}
+		if got := metricsEventReportTotal(t, r.g.Metrics()); got != 0 {
+			t.Fatalf("failed stored_no_home put incremented event_reports_total to %v, want 0", got)
+		}
+	})
+
+	t.Run("no_time_post_failed", func(t *testing.T) {
+		t.Parallel()
+		r := startRig(t)
+		ctx := context.Background()
+		r.g.setHomeReporters(&fakeHomeReporter{home: "C0HOME"})
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-fail-notime")
+		shortCtx, cancel := context.WithDeadline(ctx, time.Now().Add(scheduledKVReserve/2))
+		defer cancel()
+		dropOnSecondKVCall(ctx, r)
+		r.g.deliverScheduledReport(shortCtx, rec, ref, ref.ID, s, "No time.", terminalTry{redeliverable: false, delivery: 1})
+		if got := metricsEventReportTotal(t, r.g.Metrics()); got != 0 {
+			t.Fatalf("failed postTimeout<=0 put incremented event_reports_total to %v, want 0", got)
+		}
+	})
+
+	t.Run("post_outcome_posted", func(t *testing.T) {
+		t.Parallel()
+		r := startRig(t)
+		ctx := context.Background()
+		r.g.setHomeReporters(&fakeHomeReporter{
+			home: "C0HOME",
+			fail: func(int) bool {
+				_ = r.client.JetStream().DeleteKeyValue(ctx, lib.ScheduledReportsBucket)
+				return false
+			},
+		})
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-fail-post-outcome")
+		r.g.deliverScheduledReport(ctx, rec, ref, ref.ID, s, "Posted.", terminalTry{redeliverable: false, delivery: 1})
+		if got := metricsEventReportTotal(t, r.g.Metrics()); got != 0 {
+			t.Fatalf("failed post-outcome put incremented event_reports_total to %v, want 0", got)
+		}
+	})
+
+	t.Run("scheduled_record_failed", func(t *testing.T) {
+		t.Parallel()
+		r := startRig(t)
+		ctx := context.Background()
+		kv, err := r.client.KV(ctx, lib.ScheduledReportsBucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := scheduledReportKey("ccc-stockout", "task-fail-recfailed")
+		if _, err := putScheduledReport(ctx, kv, key, ScheduledReport{
+			JobKey: "ccc-stockout", TriggerName: eventTriggerCCCStockout, TaskID: "task-fail-recfailed",
+			Status: scheduledPosting, Text: "In flight.", PostStartedAt: time.Now().Add(-time.Second),
+		}, 0); err != nil {
+			t.Fatal(err)
+		}
+		dropOnSecondKVCall(ctx, r)
+		r.g.scheduledRecordFailed(r.g.scheduledStore(ctx), key, terminalTry{redeliverable: false, delivery: 1}, errors.New("kv down"), nil, scheduledPosting, true)
+		if got := metricsEventReportTotal(t, r.g.Metrics()); got != 0 {
+			t.Fatalf("failed scheduledRecordFailed put incremented event_reports_total to %v, want 0", got)
+		}
+	})
+}
+
+// Two gateway replicas settling the same event task concurrently on the same
+// NATS JetStream cluster (synchronized via a channel barrier right before the
+// settled write, with identical frozen clocks so serialized bytes match) must
+// count at most once across both replicas for every counted settled status,
+// while leaving delivery behavior (redeliver == false) unchanged for the loser.
+func TestEventReportsCounterCountsAtMostOnceAcrossConcurrentReplicas(t *testing.T) {
+	t.Parallel()
+	srv := startServer(t)
+	url := srv.ClientURL()
+	frozen := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+
+	newBarrier := func() func() {
+		var ready sync.WaitGroup
+		ready.Add(2)
+		release := make(chan struct{})
+		var once sync.Once
+		return func() {
+			ready.Done()
+			ready.Wait()
+			once.Do(func() { close(release) })
+			<-release
+		}
+	}
+
+	// hookBeforeCall blocks both replicas at their Nth KV call against bucket
+	// so both enter store.putChecked together after reading the same revision.
+	hookBeforeCall := func(r1, r2 *rig, bucket string, targetCall int32) {
+		wait := newBarrier()
+		for _, r := range []*rig{r1, r2} {
+			var calls atomic.Int32
+			r.g.scheduledKVHook = func(_ context.Context, b string) {
+				if b == bucket && calls.Add(1) == targetCall {
+					wait()
+				}
+			}
+		}
+	}
+
+	runPair := func(t *testing.T, fn func(r *rig) bool) (r1, r2 *rig, redel1, redel2 bool) {
+		t.Helper()
+		r1 = startRigOn(t, url, nil, nil)
+		r2 = startRigOn(t, url, nil, nil)
+		r1.g.scheduleClock = func() time.Time { return frozen }
+		r2.g.scheduleClock = func() time.Time { return frozen }
+		return r1, r2, false, false
+	}
+
+	execBoth := func(r1, r2 *rig, fn func(r *rig) bool) (redel1, redel2 bool) {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			redel1 = fn(r1)
+		}()
+		go func() {
+			defer wg.Done()
+			redel2 = fn(r2)
+		}()
+		wg.Wait()
+		return redel1, redel2
+	}
+
+	assertSumOne := func(t *testing.T, r1, r2 *rig, status string) {
+		t.Helper()
+		c1 := metricsEventReportCount(t, r1.g.Metrics(), eventTriggerCCCStockout, status)
+		c2 := metricsEventReportCount(t, r2.g.Metrics(), eventTriggerCCCStockout, status)
+		if c1+c2 != 1 {
+			t.Fatalf("%s sum across 2 replicas = %v + %v = %v, want 1", status, c1, c2, c1+c2)
+		}
+		tot1 := metricsEventReportTotal(t, r1.g.Metrics())
+		tot2 := metricsEventReportTotal(t, r2.g.Metrics())
+		if tot1+tot2 != 1 {
+			t.Fatalf("total across 2 replicas = %v + %v = %v, want 1", tot1, tot2, tot1+tot2)
+		}
+	}
+
+	seedPosting := func(t *testing.T, r *rig, taskID string, started time.Time) {
+		t.Helper()
+		kv, err := r.client.KV(context.Background(), lib.ScheduledReportsBucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := putScheduledReport(context.Background(), kv, scheduledReportKey("ccc-stockout", taskID), ScheduledReport{
+			JobKey: "ccc-stockout", TriggerName: eventTriggerCCCStockout, TaskID: taskID,
+			FinishedAt: frozen, State: lib.StateCompleted, Status: scheduledPosting,
+			Text: "Diagnosis report.", PostStartedAt: started,
+		}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("local", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		hookBeforeCall(r1, r2, lib.EventReportsBucket, 1)
+		rec := &SessionRecord{
+			Key:      "trigger:" + eventTriggerCCCStockout + "/evt-race-local",
+			Delivery: &lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryLocal, JobKey: "ccc-stockout"},
+		}
+		ref := TaskRef{
+			ID: "task-race-local", Addressee: "cluster", Delivery: rec.Delivery,
+			TriggerOrigin: lib.TriggerOriginBuiltin,
+			Requester:     &TaskRequester{Backend: triggerRequesterBackend, Subject: eventTriggerCCCStockout},
+		}
+		s := lib.StatusUpdate{TaskID: ref.ID, Status: lib.TaskStatus{State: lib.StateCompleted}, Final: true}
+		execBoth(r1, r2, func(r *rig) bool {
+			r.g.recordEventReport(context.Background(), rec, ref, ref.ID, s, "Diagnosis report.")
+			return false
+		})
+		assertSumOne(t, r1, r2, scheduledLocal)
+	})
+
+	t.Run("posted", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		postBarrier := newBarrier()
+		var reached atomic.Int32
+		for _, r := range []*rig{r1, r2} {
+			r.g.setHomeReporters(&fakeHomeReporter{
+				home: "C0HOME",
+				fail: func(int) bool {
+					reached.Add(1)
+					postBarrier()
+					return false
+				},
+			})
+		}
+		// Synchronize before the pre-post put so both win/read-back rev 1 under
+		// the frozen clock and then race on the post-outcome putChecked.
+		hookBeforeCall(r1, r2, lib.ScheduledReportsBucket, 2)
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-race-posted")
+		redel1, redel2 := execBoth(r1, r2, func(r *rig) bool {
+			return r.g.deliverScheduledReport(context.Background(), rec, ref, ref.ID, s, "Diagnosis posted.", terminalTry{redeliverable: true, delivery: 1})
+		})
+		if reached.Load() != 2 {
+			t.Fatalf("both replicas should have raced into post outcome put; reached = %d", reached.Load())
+		}
+		if redel1 || redel2 {
+			t.Fatalf("loser or winner returned redeliver=true: (%v, %v)", redel1, redel2)
+		}
+		assertSumOne(t, r1, r2, scheduledPosted)
+	})
+
+	t.Run("stored_no_home", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		r1.g.setHomeReporters(&fakeHomeReporter{home: ""})
+		r2.g.setHomeReporters(&fakeHomeReporter{home: ""})
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-race-nohome")
+		seedPosting(t, r1, ref.ID, time.Time{})
+		hookBeforeCall(r1, r2, lib.ScheduledReportsBucket, 2)
+		redel1, redel2 := execBoth(r1, r2, func(r *rig) bool {
+			return r.g.deliverScheduledReport(context.Background(), rec, ref, ref.ID, s, "Diagnosis report.", terminalTry{redeliverable: true, delivery: 2})
+		})
+		if redel1 || redel2 {
+			t.Fatalf("stored_no_home returned redeliver=true: (%v, %v)", redel1, redel2)
+		}
+		assertSumOne(t, r1, r2, scheduledStoredNoHome)
+	})
+
+	t.Run("silent", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		r1.g.setHomeReporters(&fakeHomeReporter{home: "C0HOME"})
+		r2.g.setHomeReporters(&fakeHomeReporter{home: "C0HOME"})
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-race-silent")
+		ref.Delivery.SilentWhenClean = true
+		hookBeforeCall(r1, r2, lib.ScheduledReportsBucket, 2)
+		redel1, redel2 := execBoth(r1, r2, func(r *rig) bool {
+			return r.g.deliverScheduledReport(context.Background(), rec, ref, ref.ID, s, scheduledSilentMarker, terminalTry{redeliverable: true, delivery: 1})
+		})
+		if redel1 || redel2 {
+			t.Fatalf("silent returned redeliver=true: (%v, %v)", redel1, redel2)
+		}
+		assertSumOne(t, r1, r2, scheduledSilent)
+	})
+
+	t.Run("no_delivery", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		rec := &SessionRecord{Key: "trigger:" + eventTriggerCCCStockout + "/evt-race-nodelivery"}
+		ref := TaskRef{
+			ID: "task-race-nodelivery", Addressee: "cluster",
+			TriggerOrigin: lib.TriggerOriginBuiltin,
+			Requester:     &TaskRequester{Backend: triggerRequesterBackend, Subject: eventTriggerCCCStockout},
+		}
+		s := lib.StatusUpdate{TaskID: ref.ID, Status: lib.TaskStatus{State: lib.StateCompleted}, Final: true}
+		hookBeforeCall(r1, r2, lib.ScheduledReportsBucket, 2)
+		redel1, redel2 := execBoth(r1, r2, func(r *rig) bool {
+			return r.g.deliverScheduledReport(context.Background(), rec, ref, ref.ID, s, "No delivery.", terminalTry{redeliverable: true, delivery: 1})
+		})
+		if redel1 || redel2 {
+			t.Fatalf("no_delivery returned redeliver=true: (%v, %v)", redel1, redel2)
+		}
+		assertSumOne(t, r1, r2, scheduledNoDelivery)
+	})
+
+	t.Run("post_failed_no_time", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		r1.g.setHomeReporters(&fakeHomeReporter{home: "C0HOME"})
+		r2.g.setHomeReporters(&fakeHomeReporter{home: "C0HOME"})
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-race-notime")
+		seedPosting(t, r1, ref.ID, time.Time{})
+		hookBeforeCall(r1, r2, lib.ScheduledReportsBucket, 2)
+		shortCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(scheduledKVReserve/2))
+		defer cancel()
+		redel1, redel2 := execBoth(r1, r2, func(r *rig) bool {
+			return r.g.deliverScheduledReport(shortCtx, rec, ref, ref.ID, s, "No time.", terminalTry{redeliverable: false, delivery: 1})
+		})
+		if redel1 || redel2 {
+			t.Fatalf("non-redeliverable no_time returned redeliver=true: (%v, %v)", redel1, redel2)
+		}
+		assertSumOne(t, r1, r2, scheduledPostFailed)
+	})
+
+	t.Run("post_failed_terminal_post", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		postBarrier := newBarrier()
+		for _, r := range []*rig{r1, r2} {
+			r.g.setHomeReporters(&fakeHomeReporter{
+				home: "C0HOME",
+				fail: func(int) bool {
+					postBarrier()
+					return true
+				},
+			})
+		}
+		hookBeforeCall(r1, r2, lib.ScheduledReportsBucket, 2)
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-race-postfail")
+		redel1, redel2 := execBoth(r1, r2, func(r *rig) bool {
+			return r.g.deliverScheduledReport(context.Background(), rec, ref, ref.ID, s, "Failed.", terminalTry{redeliverable: false, delivery: 1})
+		})
+		if redel1 || redel2 {
+			t.Fatalf("terminal post_failed returned redeliver=true: (%v, %v)", redel1, redel2)
+		}
+		assertSumOne(t, r1, r2, scheduledPostFailed)
+	})
+
+	t.Run("post_unknown_stale", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-race-stale")
+		seedPosting(t, r1, ref.ID, frozen.Add(-2*scheduledPostStale))
+		hookBeforeCall(r1, r2, lib.ScheduledReportsBucket, 2)
+		redel1, redel2 := execBoth(r1, r2, func(r *rig) bool {
+			return r.g.deliverScheduledReport(context.Background(), rec, ref, ref.ID, s, "In flight.", terminalTry{redeliverable: true, delivery: 2})
+		})
+		if redel1 || redel2 {
+			t.Fatalf("stale post_unknown returned redeliver=true: (%v, %v)", redel1, redel2)
+		}
+		assertSumOne(t, r1, r2, scheduledPostUnknown)
+	})
+
+	t.Run("post_unknown_err", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		postBarrier := newBarrier()
+		for _, r := range []*rig{r1, r2} {
+			r.g.setHomeReporters(&fakeHomeReporter{
+				home: "C0HOME",
+				err:  errPostOutcomeUnknown,
+				fail: func(int) bool {
+					postBarrier()
+					return true
+				},
+			})
+		}
+		hookBeforeCall(r1, r2, lib.ScheduledReportsBucket, 2)
+		rec, ref, s := eventThreadRun(eventTriggerCCCStockout, "ccc-stockout", "task-race-postunk")
+		redel1, redel2 := execBoth(r1, r2, func(r *rig) bool {
+			return r.g.deliverScheduledReport(context.Background(), rec, ref, ref.ID, s, "Unknown.", terminalTry{redeliverable: true, delivery: 1})
+		})
+		if redel1 || redel2 {
+			t.Fatalf("post_unknown returned redeliver=true: (%v, %v)", redel1, redel2)
+		}
+		assertSumOne(t, r1, r2, scheduledPostUnknown)
+	})
+
+	t.Run("scheduled_record_failed_post_failed", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		taskID := "task-race-recfail-pf"
+		seedPosting(t, r1, taskID, time.Time{})
+		hookBeforeCall(r1, r2, lib.ScheduledReportsBucket, 2)
+		key := scheduledReportKey("ccc-stockout", taskID)
+		errDown := errors.New("kv down")
+		execBoth(r1, r2, func(r *rig) bool {
+			return r.g.scheduledRecordFailed(r.g.scheduledStore(context.Background()), key, terminalTry{redeliverable: false, delivery: 1}, errDown, nil, scheduledPosting, true)
+		})
+		assertSumOne(t, r1, r2, scheduledPostFailed)
+	})
+
+	t.Run("scheduled_record_failed_post_unknown", func(t *testing.T) {
+		t.Parallel()
+		r1, r2, _, _ := runPair(t, nil)
+		taskID := "task-race-recfail-pu"
+		seedPosting(t, r1, taskID, frozen.Add(-time.Second))
+		hookBeforeCall(r1, r2, lib.ScheduledReportsBucket, 2)
+		key := scheduledReportKey("ccc-stockout", taskID)
+		errDown := errors.New("kv down")
+		execBoth(r1, r2, func(r *rig) bool {
+			return r.g.scheduledRecordFailed(r.g.scheduledStore(context.Background()), key, terminalTry{redeliverable: false, delivery: 1}, errDown, nil, scheduledPosting, true)
+		})
+		assertSumOne(t, r1, r2, scheduledPostUnknown)
+	})
 }
 
 // Both labels of kubeagents_a2a_gateway_event_reports_total are closed

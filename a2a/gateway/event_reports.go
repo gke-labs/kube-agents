@@ -97,10 +97,10 @@ func (g *Gateway) recordEventReport(ctx context.Context, rec *SessionRecord, ref
 	key := scheduledReportKey(report.JobKey, taskID)
 	store, cancel := g.eventStore(ctx)
 	defer cancel()
-	_, err := store.put(key, report, 0)
+	_, created, err := store.putChecked(key, report, 0)
 	switch {
 	case err == nil:
-		if report.Status == scheduledLocal {
+		if report.Status == scheduledLocal && created {
 			g.metrics.eventReportSettled(report.TriggerName, report.Status)
 		}
 	case errors.Is(err, jetstream.ErrKeyExists) || isMintedAlready(err):

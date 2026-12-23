@@ -110,12 +110,14 @@ const (
 	// session_store plugin's count for the Hermes-side ingress
 	// (docs/designs/usage-counters-producer.md).
 	sessionsName = "sessions_total"
-	// eventReportsName counts every event trigger report settled by the
-	// gateway, by trigger and status, once per settled outcome after its
-	// record write succeeds; the operator's usage poller folds
-	// trigger="event-watcher/ccc-stockout" into status.usage's
-	// stockoutReportsPostedTotal and stockoutReportsStoredNoHomeTotal
-	// (docs/designs/usage-counters-producer.md).
+	// eventReportsName counts event trigger reports settled by the gateway, by
+	// trigger and status, at most once per settled outcome after this process
+	// wins its record write (a gateway that stops between the store write and
+	// the increment, or recovers a lost write ack via read-back, does not count
+	// that outcome, so totals can undercount slightly and never overcount);
+	// the operator's usage poller folds trigger="event-watcher/ccc-stockout"
+	// into status.usage's stockoutReportsPostedTotal and
+	// stockoutReportsStoredNoHomeTotal (docs/designs/usage-counters-producer.md).
 	eventReportsName = "event_reports_total"
 	// processStartTimeName is the gauge the operator's usage poller reads to
 	// tell a gateway that restarted in place from a counter that fell for
@@ -661,7 +663,7 @@ func NewMetrics() *Metrics {
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
 			Name:      eventReportsName,
-			Help:      "Event trigger reports settled by the gateway, counted once per settled outcome after its record write succeeds, by trigger (event-watcher/ccc-stockout, event-watcher/k8s-event, drift-detector/gitops-drift, other) and status (posted, local, stored_no_home, post_failed, post_unknown, silent, no_delivery, other).",
+			Help:      "Event trigger reports settled by the gateway, counted at most once per settled outcome after this process wins its record write (a stop between write and increment or a lost write ack can undercount slightly, never overcount), by trigger (event-watcher/ccc-stockout, event-watcher/k8s-event, drift-detector/gitops-drift, other) and status (posted, local, stored_no_home, post_failed, post_unknown, silent, no_delivery, other).",
 		}, []string{labelTrigger, labelStatus}),
 		slackIngressLag: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: metricsNamespace,
@@ -1105,10 +1107,11 @@ func (m *Metrics) postRated(platform, rating, kind string) {
 	m.postFeedback.WithLabelValues(platform, rating, kind).Inc()
 }
 
-// eventReportSettled counts one event trigger report after its settled outcome
-// has been written to its store. Both labels come from closed lists; anything
-// outside them lands under other so no cluster, ComputeClass, sender or
-// session value can become a label value.
+// eventReportSettled counts one event trigger report after this process wins
+// the store write for its settled outcome (at most once; a stop before the
+// increment or a lost write ack undercounts rather than overcounts). Both
+// labels come from closed lists; anything outside them lands under other so no
+// cluster, ComputeClass, sender or session value can become a label value.
 func (m *Metrics) eventReportSettled(trigger, status string) {
 	if m == nil {
 		return
