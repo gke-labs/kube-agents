@@ -41,8 +41,8 @@ const (
 //     being deleted, and it has room left for a whole task. A failed read is
 //     a no: spawning fresh is always safe, and routing to a pod nothing
 //     vouched for is the one way to lose a turn.
-func (g *Gateway) reuseLivePod(ctx context.Context, rec *SessionRecord) bool {
-	if !g.livePodReusable(ctx, rec) {
+func (g *Gateway) reuseLivePod(ctx context.Context, rec *SessionRecord, wantClusterView bool) bool {
+	if !g.livePodReusable(ctx, rec, wantClusterView) {
 		return false
 	}
 	g.pointAtLivePod(rec)
@@ -57,13 +57,17 @@ func (g *Gateway) pointAtLivePod(rec *SessionRecord) {
 }
 
 // livePodReusable is reuseLivePod's answer without the reuse: whether the
-// conversation's live pod can take its next task. It changes nothing.
-func (g *Gateway) livePodReusable(ctx context.Context, rec *SessionRecord) bool {
+// conversation's live pod can take its next task with wantClusterView. It
+// changes nothing.
+func (g *Gateway) livePodReusable(ctx context.Context, rec *SessionRecord, wantClusterView bool) bool {
 	if g.spawner == nil || !g.cfg.SessionReuse || !rec.PodReuse || rec.PodName == "" || rec.BusSession == "" ||
 		rec.PodName != rec.BusSession || rec.ActiveTask != nil {
 		return false
 	}
-	ok, err := g.spawner.Reusable(ctx, rec.PodName)
+	if !g.sessionPodClusterViewFits(rec, wantClusterView) {
+		return false
+	}
+	ok, err := g.spawner.Reusable(ctx, rec.PodName, wantClusterView)
 	if err != nil {
 		g.log.Warn("session pod liveness read failed; starting a fresh pod", "conversation", rec.Key, "pod", rec.PodName, "err", err)
 		return false
@@ -84,20 +88,30 @@ func (g *Gateway) livePodReusable(ctx context.Context, rec *SessionRecord) bool 
 // nextIncarnation readies the record for a new task on the session route: the
 // live pod when it can take it (reuseLivePod), a fresh incarnation otherwise
 // (freshIncarnation, which holds the cap and retires the old pod). gate,
-// when set, is the person's turn: the live pod is reused only at the tier
-// it is stamped with (podFits), and the turn may be refused, given whether
-// it is bound for a fresh pod, before anything changes (refused). False
-// means the turn was refused and a post has said so.
+// when set, is the person's turn: the live pod is reused only when its cluster
+// view and tier fit (livePodReusable, podFits), and the turn may be refused,
+// given whether it is bound for a fresh pod, before anything changes
+// (refused). False means the turn was refused and a post has said so.
 func (g *Gateway) nextIncarnation(ctx context.Context, rec *SessionRecord, gate *sessionTurnGate) bool {
-	reuse := g.livePodReusable(ctx, rec) && (gate == nil || gate.podFits())
-	if gate != nil && gate.refused(!reuse) {
+	wantLiveView, wantFreshView := false, false
+	if gate != nil {
+		wantLiveView = gate.clusterView(false)
+		wantFreshView = gate.clusterView(true)
+	}
+	reuseView := g.liveReuseClusterView(rec, wantLiveView, wantFreshView)
+	reuse := g.livePodReusable(ctx, rec, reuseView) && (gate == nil || gate.podFits(reuseView))
+	targetView := wantFreshView
+	if reuse {
+		targetView = reuseView
+	}
+	if gate != nil && gate.refused(!reuse, targetView) {
 		return false
 	}
 	if reuse {
 		g.pointAtLivePod(rec)
 		return true
 	}
-	return g.freshIncarnation(ctx, rec)
+	return g.freshIncarnation(ctx, rec, wantFreshView)
 }
 
 // evictIdleSessions frees up to n slots at the session cap by retiring the

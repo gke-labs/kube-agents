@@ -808,7 +808,7 @@ func TestAClaimedWarmPodsReuseWindowCountsFromItsClaim(t *testing.T) {
 		{"spawned for the conversation", time.Time{}, true},
 	} {
 		rec := &SessionRecord{Key: "discord:g1/t-life", BusSession: pod, PodName: pod, PodReuse: true, SessionRouted: true, PodClaimedAt: tc.claimed}
-		if got := r.g.reuseLivePod(context.Background(), rec); got != tc.want {
+		if got := r.g.reuseLivePod(context.Background(), rec, false); got != tc.want {
 			t.Errorf("%s: reuseLivePod = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -1057,7 +1057,7 @@ func TestAClaimReleasesTheTurnsCapHold(t *testing.T) {
 	conv := "discord:g1/t-claim-hold"
 	r.g.holdCapSlot(conv, "")
 	rec := &SessionRecord{Key: conv, Profile: sessionProfile, SessionRouted: true}
-	r.g.claimOrMint(context.Background(), rec)
+	r.g.claimOrMint(context.Background(), rec, false)
 	if rec.warmClaim == "" {
 		t.Fatal("no warm pod was claimed")
 	}
@@ -1211,7 +1211,7 @@ func TestAClaimsPassRespectsTheSessionCap(t *testing.T) {
 			runWarmLoop(t, g)
 			waitFor(t, "the start pass", func() bool { return spawn.warmListCount() == 1 })
 			rec := firstTurnRecord("discord:g1/t-kick-cap")
-			g.claimOrMint(context.Background(), rec)
+			g.claimOrMint(context.Background(), rec, false)
 			if rec.warmClaim != pod {
 				t.Fatalf("claimed %q, want %s", rec.warmClaim, pod)
 			}
@@ -1237,7 +1237,7 @@ func TestWarmSessionsZeroClaimsNothingSoQueuesNoPass(t *testing.T) {
 	g.cfg.WarmSessions = 0
 	spawn.setWarm(readyWarm("chat-otter-wzero"))
 	rec := firstTurnRecord("discord:g1/t-kick-zero")
-	g.claimOrMint(context.Background(), rec)
+	g.claimOrMint(context.Background(), rec, false)
 	if rec.warmClaim != "" {
 		t.Fatalf("claimed %s at warmSessions 0", rec.warmClaim)
 	}
@@ -1268,7 +1268,7 @@ func TestADeposedLeadersClaimPassCreatesNoWarmPod(t *testing.T) {
 	runWarmLoop(t, g)
 	waitFor(t, "the start pass", func() bool { return spawn.warmListCount() == 1 })
 	rec := firstTurnRecord("discord:g1/t-kick-deposed")
-	g.claimOrMint(ctx, rec)
+	g.claimOrMint(ctx, rec, false)
 	if rec.warmClaim != "" {
 		t.Fatalf("a deposed leader claimed %s", rec.warmClaim)
 	}

@@ -448,7 +448,7 @@ func TestSpawnSetsSeccompRuntimeDefault(t *testing.T) {
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1",
 		BusSession: "chat-otter-seccomp", Addressee: "chat-otter-seccomp"}
-	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1, false); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-seccomp", metav1.GetOptions{})
@@ -480,7 +480,7 @@ func TestSpawnHandsTheSessionThePodTheBusCA(t *testing.T) {
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1",
 		BusSession: "chat-otter-tls", Addressee: "chat-otter-tls"}
-	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1, false); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-tls", metav1.GetOptions{})
@@ -567,7 +567,7 @@ func TestEverySecretSourcedSessionVariableIsNamedForTheWorker(t *testing.T) {
 		TaskDeadline: 15 * time.Minute, KubeProxyURL: "https://kp", UniverseDomain: "example.com"}
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-secrets", Addressee: "chat-otter-secrets"}
-	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1, false); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-secrets", metav1.GetOptions{})

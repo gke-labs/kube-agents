@@ -1043,21 +1043,24 @@ credential (`requester` and `interactive`, no target, permit, trigger or schedul
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
 requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
-moment. The tier is the turn's own author's (`tierOf`): the claim the credential broker and kube-proxy will select the tier's ServiceAccount from once tiers have their own identities (#9489). With that switch on (`A2A_TIER_IDENTITY=true`), a session thread runs at one tier, as a profile task's does: a turn by a person at a different tier from the thread's other authors is refused before it is minted, with the profile rule's notice (#9519). A reused session pod keeps its earlier turns' working state, so it takes a turn only at the tier its incarnation is stamped with. A turn at any other tier, or on an incarnation with no stamp, starts a fresh pod. So does a turn without a session turn credential on a tier's pod, or a tier's turn on a pod such a turn used. A wake keeps its parent turn's stamp (#9693). It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
+moment. The tier is the turn's own author's (`tierOf`): the claim the credential broker and kube-proxy will select the tier's ServiceAccount from once tiers have their own identities (#9489). With that switch on (`A2A_TIER_IDENTITY=true`), a session thread runs at one tier, as a profile task's does: a turn permitted the session cluster view by a person at a different tier from the thread's other authors is refused before it is minted, with the profile rule's notice (#9519); a turn without the cluster view carries no session turn credential or tier-scoped access and is stamped uncredentialed. A reused session pod keeps its earlier turns' working state, so it takes a turn only at the tier its incarnation is stamped with. A turn at any other tier, or on an incarnation with no stamp, starts a fresh pod. So does a turn without a session turn credential on a tier's pod, or a tier's turn on a pod such a turn used. A wake keeps its parent turn's stamp when its pod carries the cluster view, and stamps uncredentialed when spawned without the cluster view (#9693). It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
 skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
 operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
 (never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
 (Discord, Slack, Google Chat, Teams, inject; never the console or the A2A doors) with a verified
-requester, on an install whose session pods have the cluster view, and it is minted against a
-running session pod. At submission that is a reused pod, or a warm pod the turn claimed; the gateway
+requester, on an install whose session pods have the cluster view when this turn and pod are
+permitted the cluster view under `platform`'s `AllowedUsers` and A2A-door gate, and it is minted
+against a running session pod. At submission that is a reused pod, or a warm pod the turn claimed; the gateway
 reads the pod and mints nothing for one that isn't in the Running phase or is being deleted. A
 conversation's first turn on a pod spawned for it has no UID to bind when its submission goes on
 the bus, so it carries `{"sessionTurnCredentialDue": {}}` instead (#7878), and so does any turn
 when pod reuse is off. Once the pod runs, its worker asks for the turn's credential on
 `credential.session.turn.<pod>` and reads the answer on `credential.session.turnreply.<pod>.<id>`.
 The gateway mints it with the same code, against the pod that asked, once per turn: only for a
-turn its conversation runs on that pod, that carried the marker and has no credential yet, and that
-is still the conversation's active turn (not detached by a stop, terminal or canceled). Its expiry
+turn its conversation runs on that pod, that carried the marker and has no credential yet, that
+is still the conversation's active turn (not detached by a stop, terminal or canceled), and only
+when that pod carries the cluster view and the turn's requester and incarnation authors still pass
+`platform`'s cluster-view gate (otherwise the ask is refused without retry). Its expiry
 counts from the turn's start, not the ask. It records the credential on the turn before it
 answers, so the turn's end revokes it; a record that can't be written answers no token. Both
 subjects are outside `a2a.*`, beyond every `a2a.>` grant. The callout grants each session pod its

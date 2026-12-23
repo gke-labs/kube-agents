@@ -122,10 +122,10 @@ func warmClaimEligible(cfg *Config, rec *SessionRecord) bool {
 }
 
 // claimOrMint names rec's next incarnation: a claimed warm pod when one is
-// Ready (claimWarm), a freshly minted name otherwise, which ensureSessionPod
-// then spawns as it always did.
-func (g *Gateway) claimOrMint(ctx context.Context, rec *SessionRecord) {
-	if pod := g.claimWarm(ctx, rec); pod != "" {
+// Ready and permitted for wantClusterView (claimWarm), a freshly minted name
+// otherwise, which ensureSessionPod then spawns as it always did.
+func (g *Gateway) claimOrMint(ctx context.Context, rec *SessionRecord, wantClusterView bool) {
+	if pod := g.claimWarm(ctx, rec, wantClusterView); pod != "" {
 		rec.BusSession, rec.Addressee, rec.warmClaim = pod, pod, pod
 		// The claim is in the index, so the cap now counts the pod as this
 		// conversation's live session (sessionPods). The slot the cap check
@@ -144,13 +144,19 @@ func (g *Gateway) claimOrMint(ctx context.Context, rec *SessionRecord) {
 }
 
 // claimWarm claims a Ready warm pod for rec, oldest first, and returns its
-// name, or "" when rec may not have one or none is Ready. Any failure is a
-// cold spawn, never a refused turn. The pods and the claim index are read
-// with no lock held; a candidate is then marked as being claimed
-// (beginWarmClaim), checked for any task TASKS holds for it, and claimed
-// with a create in the index, which fails for a pod already claimed.
-func (g *Gateway) claimWarm(ctx context.Context, rec *SessionRecord) string {
+// name, or "" when rec may not have one or none is Ready. When the gateway's
+// warm pods carry the cluster view (Config.SessionClusterView) and this turn
+// is not allowed it (!wantClusterView), no warm pod is claimed so the turn
+// spawns cold without cluster-view credentials. Any failure is a cold spawn,
+// never a refused turn. The pods and the claim index are read with no lock
+// held; a candidate is then marked as being claimed (beginWarmClaim), checked
+// for any task TASKS holds for it, and claimed with a create in the index,
+// which fails for a pod already claimed.
+func (g *Gateway) claimWarm(ctx context.Context, rec *SessionRecord, wantClusterView bool) string {
 	if !g.warmPoolOn() || !warmClaimEligible(g.cfg, rec) {
+		return ""
+	}
+	if g.cfg.SessionClusterView && !wantClusterView {
 		return ""
 	}
 	pods, err := g.spawner.WarmPods(ctx)

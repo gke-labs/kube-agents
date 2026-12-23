@@ -219,16 +219,16 @@ either state; `kubectl` routes through `<agent>-kube-proxy` under its `read-only
 [credential isolation](../site/src/content/docs/reference/credential-isolation.md#pod-anatomy)
 describes. A session holds at most `CREDENTIAL_PROXY_SESSION_MAX_CONCURRENT_COMMANDS` broker commands at once (default 2; the operator's `spec.deployment.env` reaches it), so a conversation cannot take the whole command pool from the platform agent's shell. Who controls the view changed with the default. Before 2026-11-20 it was operator-level, for the reason above: the pod executes model output, and widening its fence was left to whoever deployed the operator. Now whoever can set `spec.harness.tuning.defaultRoute: session` on the PlatformAgent turns the view on with the route, and whoever runs the operator can still turn it off for every install with `A2A_SESSION_CLUSTER_VIEW=false`. bnaylor made that call on 2026-11-20 (#6538), so that the session route answers cluster questions as the platform route does.
 
-Under the view a session reads clusters with the platform agent's broker scope, and the only gate between a person and that read is the gateway's ingress allowlist. That differs from the design of record ([architecture 02](../architecture/02-agent-personas.md) §2.4, [03](../architecture/03-security-model.md) §4a, and "Sessions by default" in `spec-chatops-gateway.md`), where a session reaches cluster data only through a gateway-minted child task and the gateway checks the target agent's `AllowedUsers` against the requester first. That is built now: a delegation to `platform` is checked against its `AllowedUsers`, but the view skips that check, so on an install whose CR narrows the platform agent's allowlist the two gates no longer admit the same people. With the view on, a person the gateway refuses a delegation to `platform` can still read its clusters through a session.
-
-Skipping that check is accepted, for now, because what it opens is bounded:
+Under the view a session reads clusters with the platform agent's broker scope, and the gateway holds that view to the same `platform` `AllowedUsers` and A2A-door gate that a delegation to `platform` enforces ([architecture 02](../architecture/02-agent-personas.md) §2.4, [03](../architecture/03-security-model.md) §4a, and "Sessions by default" in `spec-chatops-gateway.md`). A session pod mounts the cluster view (`A2A_CLUSTER_VIEW`, kube-proxy CA and URL, broker URL and session-audience token, and the session turn-credential tmpfs) only when `A2A_SESSION_CLUSTER_VIEW` is active and every author whose text reaches the pod passes `platform`'s gate:
 
 - every `kubectl` call goes through `<agent>-kube-proxy`'s `read-only-dry-run` policy with `Secret` and Config Connector node metadata values redacted;
 - `gcloud` goes through the broker's `session` role, reads only;
-- the gateway's ingress allowlist still decides who reaches a session at all;
-- where the CR sets no allowlist for the platform agent, which is the default, a chat requester the ingress admits is admitted to a `platform` delegation too, so the two gates already agree.
+- a turn whose requester, rehydration primer authors, or child steer authors include anyone refused by `platform`'s gate spawns without cluster-view credentials or env, never claims a cluster-view warm pod, retires any live cluster-view pod on the thread first, and receives no session turn credential;
+- a steer from a disallowed author into a running task on a cluster-view pod is refused before recording or publishing;
+- where the CR sets no allowlist for the platform agent, which is the default, every ingress-admitted chat requester passes `platform`'s gate, preserving existing behavior;
+- `A2A_SESSION_CLUSTER_VIEW=false` still turns the view off for every user regardless of `AllowedUsers`.
 
-An install whose CR narrows the platform agent's allowlist below the gateway's ingress should set `A2A_SESSION_CLUSTER_VIEW=false` until the view is replaced by the profile path (#6483), which restores the per-agent check by reading clusters through a child task. The flag doesn't change the route: `defaultRoute: session` routes plain turns to session pods with the view on or off.
+The view remains a temporary bridge until replaced by the profile path (#6483). The flag doesn't change the route: `defaultRoute: session` routes plain turns to session pods with the view on or off.
 
 ## Per-feature overrides - sketched, not built
 

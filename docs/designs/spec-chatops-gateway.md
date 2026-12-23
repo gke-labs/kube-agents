@@ -321,7 +321,12 @@ after the restart. Each earlier turn's answer posts as it completes; the result 
 last turn's answer and the only deliverable a program behind a door receives. A steer into a delegated
 child is checked against the target's list first (rule `delegation.child-steer`);
 refused, it is not published, its author is not recorded, and the room is told the
-target is not reachable from here. A steer into a running task that holds `ChangeRequested` (one a
+target is not reachable from here. A steer into a running task on a session pod
+carrying the cluster view is checked against `platform`'s gate before it is recorded
+or published (rule `steer-cluster-view`, or `delegation.door-unlisted` for a door
+`platform` does not list); refused, it is not published, its author is not recorded,
+and the room is told the running task has cluster access that the sender is not
+permitted to use (`"⚠️ not sent: the running task has cluster access that you aren't permitted to use. Ask in a new thread, or wait for this task to finish."`). A steer into a running task that holds `ChangeRequested` (one a
 structured confirm started, or its child or wake) is refused from every door (rule
 `steer-change-requested`): it is not published, its author is not recorded, and the room is
 told to stop the task and confirm again. That covers an `input-required` answer and a choice
@@ -661,14 +666,17 @@ child still running is left active. A known limit: a child that hangs without en
 further delegation in its conversation until its terminal arrives (from its executor or the
 supervisor) or the record is reaped.
 
-One exception stands while the view is on (the session route's default, or the operator's
-`A2A_SESSION_CLUSTER_VIEW=true`): the session pod's temporary read-only cluster view
+While the view is on (the session route's default, or the operator's
+`A2A_SESSION_CLUSTER_VIEW=true`), the session pod's temporary read-only cluster view
 (`spec-mode-switch.md`, "Switches inside `next`") lets a session read clusters through the
-credential broker directly, with the platform agent's scope and no child task, so the only gate
-between the requester and that read is the gateway's ingress allowlist, not the target's
-`AllowedUsers`. Its replacement by the profile path is tracked in #6483. The flag doesn't change the route: `defaultRoute: session` routes plain turns to session pods with it on (#6538, 2026-11-20). Until it is replaced, on an install with the
-view on whose CR narrows the platform agent's allowlist, a person the
-gateway refuses a delegation to `platform` can still read its clusters through a session's view.
+credential broker directly, with the platform agent's scope and no child task. The gateway holds
+that view to the same `platform` `AllowedUsers` and A2A-door gate as delegation: a session pod
+mounts the view only when every author whose text reaches it passes `platform`'s gate, disallowed
+turns skip cluster-view warm pods and retire any live cluster-view pod on the thread before
+spawning without the view, and steers from disallowed authors into a running cluster-view task are
+refused (rule `steer-cluster-view`, or `delegation.door-unlisted` for a door `platform` does not
+list). Its replacement by the profile path is tracked in #6483. The flag doesn't change the
+route: `defaultRoute: session` routes plain turns to session pods with it on (#6538, 2026-11-20).
 
 Delegation ends the turn. A session's turn is a conversation turn, bounded at thirty minutes
 by the `chat` profile's own deadline, and the executors it delegates to run to two hours; the
@@ -903,7 +911,10 @@ record's bus session and addressee to the pod's name instead of minting one. Not
 re-bound: the capability names the pod, and its grants are what a fresh spawn under that
 name gets, so an unclaimed pod can run nothing. Only a session-routed conversation with no
 earlier turn claims one (a warm pod has no primer, which is read once at start), never a
-one-shot Delegate, and with none ready the turn spawns cold. A pod `TASKS` holds anything for
+one-shot Delegate, and with none ready the turn spawns cold. Warm pods follow
+`Config.SessionClusterView`: when the cluster view is on, warm pods carry it, and a turn not
+allowed the cluster view under `platform`'s `AllowedUsers` and A2A-door gate skips claiming
+cluster-view warm pods and spawns cold without the view. A pod `TASKS` holds anything for
 on its subjects (anything published within the stream's retention) is never claimed, whatever
 the claim index says, and counts as a live session. The gateway cannot patch the
 pod, so the claim goes in the session-state bucket (`warm.<pod>` naming the conversation),
@@ -1138,7 +1149,13 @@ died), the pod was spawned without the flag (an older gateway's, which exits aft
 one-shot Delegate's off the session route), a stopped task is still finishing on it, its last task
 never started, its lifetime has no room left for a whole task, it runs another harness than the
 gateway's (its `a2a.kubeagents.dev/session-harness` stamp; a pod with none counts as
-`claude-code`), the read that checks all this fails, or, with `A2A_TIER_IDENTITY=true`, the turn
+`claude-code`), its cluster-view state does not fit the turn (a live cluster-view pod is retired
+whenever the turn or its live authors are not allowed the view under `platform`'s `AllowedUsers`
+and A2A-door gate; a live no-view pod is retired to upgrade when a fresh pod would mount the view,
+and reused without the view when a fresh pod would also lack it; an unstamped pre-upgrade pod fails
+closed and is never reused for a disallowed turn while `A2A_SESSION_CLUSTER_VIEW` is on, and
+`podReusable` also checks the live pod spec for cluster-view env or session-audience token mounts),
+the read that checks all this fails, or, with `A2A_TIER_IDENTITY=true`, the turn
 would run at another tier than the one the pod's turns ran at, or the pod has no such stamp (#9693).
 The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
 for running pods too, and every turn spawns.

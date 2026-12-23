@@ -54,6 +54,14 @@ const logKeyOtherTask = "otherTask"
 // already in the right place.
 const topLevelNothingRunningNotice = "🤷 nothing is running here — each question runs in its own thread, so reply in that question's thread"
 
+// ruleSteerClusterView and noticeSteerClusterView name the refusal of a steer
+// from an author not allowed the platform cluster view into a running task on
+// a cluster-view session pod (steerTask).
+const (
+	ruleSteerClusterView   = "steer-cluster-view"
+	noticeSteerClusterView = "⚠️ not sent: the running task has cluster access that you aren't permitted to use. Ask in a new thread, or wait for this task to finish."
+)
+
 // feedbackCommandNotice answers a bare "/feedback", the gateway's second slash
 // command (docs/designs/chat-feedback-command.md; a typed "/sethome" on Slack
 // is the Slack adapter's own, answered before the turn reaches here): where a report about
@@ -2512,7 +2520,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			// default route, no task): the early return skips the Put below,
 			// so nothing the refused turn did persists. The tier check
 			// comes first: a delegate always gets a fresh pod.
-			if gate.refused(true) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
+			if gate.refused(true, gate.clusterView(true)) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
 				return
 			}
 			// A lingering previous incarnation is not this task's executor,
@@ -2558,7 +2566,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				// config guard describes). The upgrade spawns, so it pays
 				// the same cap toll as first contact, after the tier check
 				// a fresh pod's turn meets.
-				if gate.refused(true) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
+				if gate.refused(true, gate.clusterView(true)) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
 					return
 				}
 				// A lingering pre-flip incarnation gets the Delegate
@@ -2573,7 +2581,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				}
 				rec.SessionRouted = true
 				rec.Profile = sessionProfile
-				g.claimOrMint(ctx, rec)
+				g.claimOrMint(ctx, rec, gate.clusterView(true))
 			}
 		}
 		// An option click that reaches here opens its own turn: the adapter
@@ -3579,7 +3587,7 @@ func (g *Gateway) retireIncarnation(ctx context.Context, rec *SessionRecord, why
 // task could not be closed on the bus - and a post has already said so.
 // Nothing below the last refusal has run, so the caller returns without a
 // Put and whatever it set in memory beforehand never persists.
-func (g *Gateway) freshIncarnation(ctx context.Context, rec *SessionRecord) bool {
+func (g *Gateway) freshIncarnation(ctx context.Context, rec *SessionRecord, wantClusterView bool) bool {
 	if g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
 		return false
 	}
@@ -3588,7 +3596,7 @@ func (g *Gateway) freshIncarnation(ctx context.Context, rec *SessionRecord) bool
 	}
 	// A new conversation's first turn may be handed a warm pod instead of a
 	// fresh name (warm_pool.go); everything else mints, as before.
-	g.claimOrMint(ctx, rec)
+	g.claimOrMint(ctx, rec, wantClusterView)
 	return true
 }
 
@@ -3721,8 +3729,9 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 }
 
 // sessionTurnGate is what a person's own session turn from one message is
-// checked against, by tier, before the route moves: whether it may reuse
-// the live pod (podFits) and whether it is refused (refused).
+// checked against, by cluster view and tier, before the route moves: whether
+// the turn is allowed the cluster view (clusterView), whether it may reuse the
+// live pod (podFits), and whether it is refused (refused).
 type sessionTurnGate struct {
 	g         *Gateway
 	rec       *SessionRecord
@@ -3733,20 +3742,28 @@ func (g *Gateway) sessionTurnGateFor(rec *SessionRecord, msg InboundMessage, bac
 	return &sessionTurnGate{g: g, rec: rec, requester: TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}}
 }
 
+// clusterView reports whether this turn may run with the temporary session
+// cluster view on a fresh pod (fresh=true) or on the live incarnation
+// (fresh=false).
+func (s *sessionTurnGate) clusterView(fresh bool) bool {
+	return s.g.clusterViewAllowedForTurn(s.rec, s.requester, nil, false, fresh)
+}
+
 // podFits is whether the turn may reuse the live pod at its tier
 // (sessionPodTierFits).
-func (s *sessionTurnGate) podFits() bool {
-	return s.g.sessionPodTierFits(s.rec, s.requester)
+func (s *sessionTurnGate) podFits(wantClusterView bool) bool {
+	return s.g.sessionPodTierFits(s.rec, s.requester, wantClusterView)
 }
 
 // refused is the tier check the turn meets before the route moves
-// (sessionTierRefusalAhead), given whether it is bound for a fresh pod:
-// true, with the refusal posted and logged, refuses the turn.
-func (s *sessionTurnGate) refused(fresh bool) bool {
+// (sessionTierRefusalAhead), given whether it is bound for a fresh pod and
+// whether the target pod carries the cluster view: true, with the refusal
+// posted and logged, refuses the turn.
+func (s *sessionTurnGate) refused(fresh, clusterView bool) bool {
 	if s.g.spawner == nil {
 		return false
 	}
-	notice := s.g.sessionTierRefusalAhead(s.rec, s.requester, fresh)
+	notice := s.g.sessionTierRefusalAhead(s.rec, s.requester, fresh, clusterView)
 	if notice == "" {
 		return false
 	}
@@ -4835,11 +4852,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		addressee = ts.Addressee
 	}
 	ownSession := rec.BusSession != "" && addressee == rec.BusSession
+	turnClusterView := ownSession && g.turnClusterViewAllowed(rec, ts)
 	// A session thread runs at one tier once tiers have their own identities
 	// (sessionTierRefusal). routeTurn refuses a plain turn before the route
 	// moves; this holds every other way into a credentialed session turn to
 	// the same rule, before anything is minted or published.
-	if notice := g.sessionTierRefusal(rec, ts, ownSession); notice != "" {
+	if notice := g.sessionTierRefusal(rec, ts, ownSession, turnClusterView); notice != "" {
 		g.log.Info("session turn refused: the thread's authors are at different tiers", "conversation", rec.Key)
 		g.post(rec.Key, noticeTurnNotStarted+notice)
 		return "", false
@@ -4974,7 +4992,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// unreadable seed).
 	credentialed := false
 	var sessionCredential *SessionCredentialRef
-	if g.credentialsSessionTurn(ts, ownSession) {
+	if turnClusterView && g.credentialsSessionTurn(ts, ownSession) {
 		credentialed = true
 		if part, cred, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, correlationID, addressee, time.Now()); ok {
 			extra = append(extra, part)
@@ -5215,9 +5233,14 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		}
 	}
 	// Text published to the conversation's own incarnation joins its author
-	// set; a child to platform does not reach the incarnation.
+	// set; a child to platform does not reach the incarnation. For a fresh
+	// incarnation not yet spawned, stamp its cluster-view decision before the
+	// record write so a steer arriving before the turn's final write sees it.
 	if ownSession {
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
+		if rec.PodName == "" || rec.PodClusterViewFor != rec.BusSession {
+			rec.stampPodClusterView(turnClusterView)
+		}
 	}
 	rec.LastTaskActivity = time.Now().UTC()
 	held := sessionCredentialsHeld(rec)
@@ -5347,7 +5370,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// exists because the message is already durable") is now load-bearing
 	// rather than an optimisation.
 	if g.spawner != nil && ownSession {
-		g.ensureSessionPod(ctx, rec, taskID, originSeq)
+		g.ensureSessionPod(ctx, rec, taskID, originSeq, turnClusterView)
 	}
 	// The ask's reaction, drawn now rather than at the executor's first
 	// heartbeat (mark.go, drawArrivalMark), after the pod is asked for so a
@@ -5469,6 +5492,18 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 			g.log.Warn("steer refused", "rule", rule, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key,
 				"addressee", rec.Addressee, "steerBackend", author.Backend, "steerAuthor", author.Subject)
 			g.post(rec.Key, fmt.Sprintf(noticeDelegationNotAllowed, rec.Addressee))
+			return
+		}
+	}
+	// A session pod carrying the cluster view reads clusters under the
+	// platform agent's broker scope, so a steer from someone not admitted to
+	// platform is refused before the author is recorded or published: a
+	// disallowed user cannot inject input into a cluster-view pod.
+	if rec.AddressedToOwnSession() && g.recordPodHasClusterView(rec) {
+		if rule := g.authorRefusal(targetPlatform, author, ruleSteerClusterView); rule != "" {
+			g.log.Warn("steer refused", "rule", rule, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key,
+				"addressee", rec.Addressee, "steerBackend", author.Backend, "steerAuthor", author.Subject)
+			g.post(rec.Key, noticeSteerClusterView)
 			return
 		}
 	}

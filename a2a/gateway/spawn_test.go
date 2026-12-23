@@ -34,7 +34,7 @@ func TestSpawnSetsPodDeadlineMirroringTheAdapters(t *testing.T) {
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-abcd", Addressee: "chat-otter-abcd"}
-	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1, cfg.SessionClusterView); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-abcd", metav1.GetOptions{})
@@ -69,7 +69,7 @@ func TestSpawnedSessionPodsSetNdots3(t *testing.T) {
 		TaskDeadline: 15 * time.Minute}
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-abcd", Addressee: "chat-otter-abcd"}
-	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1, cfg.SessionClusterView); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-abcd", metav1.GetOptions{})
@@ -150,7 +150,7 @@ func TestSpawnCarriesTheOriginSequence(t *testing.T) {
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-3", BusSession: "chat-otter-4242", Addressee: "chat-otter-4242"}
-	if _, err := s.Spawn(context.Background(), rec, "task-3", "", 4242); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-3", "", 4242, false); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-4242", metav1.GetOptions{})
@@ -180,7 +180,7 @@ func TestSpawnStatesAnUnknownOriginSequence(t *testing.T) {
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-4", BusSession: "chat-otter-0000", Addressee: "chat-otter-0000"}
-	if _, err := s.Spawn(context.Background(), rec, "task-4", "", 0); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-4", "", 0, false); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-0000", metav1.GetOptions{})
@@ -217,7 +217,7 @@ func TestSpawnCarriesOwnerReference(t *testing.T) {
 	}
 
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-2", BusSession: "chat-lynx-ef01", Addressee: "chat-lynx-ef01"}
-	if _, err := s.Spawn(context.Background(), rec, "task-2", "", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-2", "", 1, false); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-lynx-ef01", metav1.GetOptions{})
@@ -266,7 +266,7 @@ func TestSpawnedSessionsCarryNoBusPasswordAndAPodBoundTokenInstead(t *testing.T)
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: "chat-otter-1a2b", Addressee: "chat-otter-1a2b"}
-	if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1, cfg.SessionClusterView); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-1a2b", metav1.GetOptions{})
@@ -405,7 +405,7 @@ func TestClusterViewProjectsOnlyTheSessionAudience(t *testing.T) {
 		KubeProxyMode:        "read-only-dry-run"}
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: "chat-otter-1a2b", Addressee: "chat-otter-1a2b"}
-	if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1, cfg.SessionClusterView); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-1a2b", metav1.GetOptions{})
@@ -483,7 +483,7 @@ func TestClusterViewPassesTheExecTierURLWhenSet(t *testing.T) {
 				CredentialProxyURL: "http://agent-credential-proxy.test-ns.svc.cluster.local:8765", CredentialProxyExecURL: tc.execURL}
 			s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 			rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: "chat-otter-1a2b", Addressee: "chat-otter-1a2b"}
-			if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
+			if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1, cfg.SessionClusterView); err != nil {
 				t.Fatal(err)
 			}
 			pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-1a2b", metav1.GetOptions{})
@@ -528,7 +528,7 @@ func TestClusterViewPassesTheKubectlCostTier(t *testing.T) {
 				KubeProxyURL:       tc.proxy, KubectlCostTier: tc.tier}
 			s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 			rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: "chat-otter-1a2b", Addressee: "chat-otter-1a2b"}
-			if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
+			if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1, cfg.SessionClusterView); err != nil {
 				t.Fatal(err)
 			}
 			pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-1a2b", metav1.GetOptions{})
@@ -576,7 +576,7 @@ func TestNoClusterViewSpawnsTodaysPod(t *testing.T) {
 		TaskDeadline: 15 * time.Minute, NATSURL: "nats://bus:4222"}
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: "chat-otter-1a2b", Addressee: "chat-otter-1a2b"}
-	if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1, cfg.SessionClusterView); err != nil {
 		t.Fatal(err)
 	}
 	pod, _ := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-1a2b", metav1.GetOptions{})
@@ -667,7 +667,7 @@ func TestSpawnRendersTheCapabilityContractFromTheGatewaysOwnConfig(t *testing.T)
 
 			rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1",
 				BusSession: "chat-otter-abcd", Addressee: "chat-otter-abcd"}
-			if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+			if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1, cfg.SessionClusterView); err != nil {
 				t.Fatal(err)
 			}
 			pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-abcd", metav1.GetOptions{})
@@ -722,7 +722,7 @@ func TestAWakePodHasNoDelegateToolUnlessTheGatewayLetsItDelegate(t *testing.T) {
 			s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 			rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-wake", Addressee: "chat-otter-wake",
 				Tasks: []TaskRef{{ID: "task-1", Addressee: "chat-otter-wake", Role: tc.role, WakeDelegate: tc.wakeDelegate}}}
-			if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+			if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1, cfg.SessionClusterView); err != nil {
 				t.Fatal(err)
 			}
 			pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-wake", metav1.GetOptions{})
@@ -751,7 +751,7 @@ func TestSpawnMountsTheTranscriptPrimerForTheWorker(t *testing.T) {
 	cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session", TaskDeadline: time.Minute}
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-prim", Addressee: "chat-otter-prim"}
-	if _, err := s.Spawn(context.Background(), rec, "task-1", "User: hi\n\nYou: hello\n", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-1", "User: hi\n\nYou: hello\n", 1, false); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-prim", metav1.GetOptions{})
@@ -840,7 +840,7 @@ func TestSpawnPropagatesImagePullRefsAndUniverseDomain(t *testing.T) {
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-pull", Addressee: "chat-otter-pull"}
-	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1, cfg.SessionClusterView); err != nil {
 		t.Fatal(err)
 	}
 	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-pull", metav1.GetOptions{})
@@ -886,7 +886,7 @@ func TestSpawnSetsSessionRuntimeClass(t *testing.T) {
 
 	plainSpawner, plainCS := newSpawner("")
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: coldPodName, Addressee: coldPodName, SessionRouted: true}
-	if _, err := plainSpawner.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+	if _, err := plainSpawner.Spawn(context.Background(), rec, "task-1", "", 1, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := plainSpawner.SpawnWarm(context.Background(), warmPodName); err != nil {
@@ -903,7 +903,7 @@ func TestSpawnSetsSessionRuntimeClass(t *testing.T) {
 	}
 
 	gvisorSpawner, gvisorCS := newSpawner(gvisorRuntimeClass)
-	if _, err := gvisorSpawner.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+	if _, err := gvisorSpawner.Spawn(context.Background(), rec, "task-1", "", 1, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := gvisorSpawner.SpawnWarm(context.Background(), warmPodName); err != nil {

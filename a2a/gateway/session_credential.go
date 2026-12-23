@@ -76,6 +76,9 @@ func (g *Gateway) mintsSessionTurnCredential(ts taskStart, ownSession bool) bool
 	if ts.Role != "" || ts.Authority.Via != nil || ts.Scheduled {
 		return false
 	}
+	if !g.platformAllowsRequester(ts.Requester) {
+		return false
+	}
 	return mintsRunClaims(ts.Requester.Backend) && lib.ValidateRequester(ts.Requester.Backend, ts.Requester.Subject) == nil
 }
 

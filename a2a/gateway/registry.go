@@ -42,6 +42,10 @@ const (
 	// re-reads and re-checks the epoch, and only a write landing every time
 	// in between exhausts it.
 	fencedWriteAttempts = 5
+	// podClusterViewOn and podClusterViewOff are SessionRecord.PodClusterView's
+	// two explicit states for the incarnation named by PodClusterViewFor.
+	podClusterViewOn  = "on"
+	podClusterViewOff = "off"
 )
 
 // ActiveTask is the task currently serializing a session's conversation.
@@ -216,6 +220,14 @@ type SessionRecord struct {
 	// Older gateways ignore both fields.
 	SessionTier    string `json:"sessionTier,omitempty"`
 	SessionTierFor string `json:"sessionTierFor,omitempty"`
+	// PodClusterView records whether the incarnation named by PodClusterViewFor
+	// carries the temporary session cluster view (podClusterViewOn or
+	// podClusterViewOff). Empty (or naming another incarnation) means unknown —
+	// e.g. a record written by a gateway older than this field — which fails
+	// closed when Config.SessionClusterView is on, so disallowed users cannot
+	// reuse or steer an unstamped pod. Older gateways ignore both fields.
+	PodClusterView    string `json:"podClusterView,omitempty"`
+	PodClusterViewFor string `json:"podClusterViewFor,omitempty"`
 	// CardStop is the card-stop control in flight on this conversation, nil
 	// when there is none (cardstop.go). Not ActiveTask and not in Tasks: the
 	// control is the gateway's own errand for a stop, not a turn, so it
@@ -442,6 +454,21 @@ func (rec *SessionRecord) seedSessionAuthors(authors []TaskRequester, unknown bo
 	if !since.IsZero() && (rec.SessionAuthorsSince.IsZero() || since.Before(rec.SessionAuthorsSince)) {
 		rec.SessionAuthorsSince = since
 	}
+}
+
+// stampPodClusterView records whether the current BusSession incarnation
+// carries the temporary session cluster view.
+func (rec *SessionRecord) stampPodClusterView(on bool) {
+	if rec.BusSession == "" {
+		rec.PodClusterView, rec.PodClusterViewFor = "", ""
+		return
+	}
+	if on {
+		rec.PodClusterView = podClusterViewOn
+	} else {
+		rec.PodClusterView = podClusterViewOff
+	}
+	rec.PodClusterViewFor = rec.BusSession
 }
 
 // TaskRequester is the turn's requester as the target's allowlist is checked

@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,13 @@ const sessionCredentialAskTimeout = 10 * time.Second
 // its window, and a pod flooding its own subject costs one slot, not a
 // goroutine per message.
 const sessionCredentialAsksInFlight = 32
+
+// askNoClusterView and askClusterViewNotAllowed refuse credential asks for
+// session pods or requesters without the cluster view.
+const (
+	askNoClusterView         = "the session pod does not have the cluster view"
+	askClusterViewNotAllowed = "the requester is not allowed the cluster view"
+)
 
 // sessionCredentialAsks is the in-flight bound: one slot per ask being
 // handled, and the pods that hold one.
@@ -279,6 +287,16 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 		return refusedAsk("the turn is not due a credential")
 	case rec.Tasks[i].Requester == nil:
 		return refusedAsk("the turn has no requester")
+	case !g.recordPodHasClusterView(rec):
+		return refusedAsk(askNoClusterView)
+	}
+	sessionAuthors, sessionUnknown, _ := rec.sessionAuthorsOf()
+	askAuthors := slices.Clone(sessionAuthors)
+	if !slices.Contains(askAuthors, *rec.Tasks[i].Requester) {
+		askAuthors = append(askAuthors, *rec.Tasks[i].Requester)
+	}
+	if !g.clusterViewAllowed(askAuthors, sessionUnknown) {
+		return refusedAsk(askClusterViewNotAllowed)
 	}
 	// The expiry runs from the turn's own start, as it would have from its
 	// submission, so a slow pod start does not lengthen the credential past

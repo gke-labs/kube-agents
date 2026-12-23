@@ -263,6 +263,12 @@ const (
 	turnCredentialFile      = "token"
 	turnCredentialSizeLimit = "1Mi"
 	envTurnCredentialFile   = "CREDENTIAL_PROXY_SESSION_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
+
+	// envClusterViewTrue, envCredentialProxyURL, and envKubeProxyURL are the
+	// pod-spec signals podHasClusterView inspects on a live session pod.
+	envClusterViewTrue    = "true"
+	envCredentialProxyURL = "CREDENTIAL_PROXY_URL" // #nosec G101 -- an env var name, not a credential
+	envKubeProxyURL       = "KUBE_PROXY_URL"
 )
 
 // sessionNameAnimals seeds minted session names. W5 owns the canonical
@@ -280,7 +286,10 @@ type spawner interface {
 	// Spawn creates the session pod for a task and returns the pod name.
 	// originSeq is the TASKS sequence of the submission the pod is being
 	// spawned to execute; 0 means the caller could not determine one.
-	Spawn(ctx context.Context, rec *SessionRecord, taskID, primer string, originSeq uint64) (string, error)
+	// clusterView enables mounting the temporary read-only cluster view on this
+	// pod when Config.SessionClusterView is also enabled; false withholds all
+	// broker/kube-proxy credentials and env regardless of Config.SessionClusterView.
+	Spawn(ctx context.Context, rec *SessionRecord, taskID, primer string, originSeq uint64, clusterView bool) (string, error)
 	// Delete removes a pod (reap).
 	Delete(ctx context.Context, podName string) error
 	// TerminalOrphans lists pods in a terminal phase, with the task identity
@@ -288,9 +297,11 @@ type spawner interface {
 	TerminalOrphans(ctx context.Context) ([]orphanPod, error)
 	// Reusable reports whether a pod can take its conversation's next task:
 	// spawned for reuse, running, not being deleted, its worker not exited,
-	// and with room left in its lifetime for a whole task. A pod that is
-	// gone is not reusable and not an error.
-	Reusable(ctx context.Context, podName string) (bool, error)
+	// with room left in its lifetime for a whole task, and matching
+	// wantClusterView (a pod carrying cluster-view credentials is never reused
+	// for a turn that is not allowed them, and vice versa). A pod that is gone
+	// is not reusable and not an error.
+	Reusable(ctx context.Context, podName string, wantClusterView bool) (bool, error)
 	// SessionPods lists the session pods that are live and not being
 	// deleted, with the conversation each belongs to: the session cap's
 	// count, and its eviction's candidates.
@@ -456,8 +467,8 @@ func (s *podSpawner) resolveOwner(ctx context.Context) error {
 // plane -- the static `worker` user that did is retired, and what replaced it
 // on the agent side is two narrower principals, neither of them reachable
 // from a session pod.
-func (s *podSpawner) Spawn(ctx context.Context, rec *SessionRecord, taskID, primer string, originSeq uint64) (string, error) {
-	created, err := s.client.CoreV1().Pods(s.cfg.Namespace).Create(ctx, s.sessionPodSpec(rec, taskID, primer, originSeq, false), metav1.CreateOptions{})
+func (s *podSpawner) Spawn(ctx context.Context, rec *SessionRecord, taskID, primer string, originSeq uint64, clusterView bool) (string, error) {
+	created, err := s.client.CoreV1().Pods(s.cfg.Namespace).Create(ctx, s.sessionPodSpec(rec, taskID, primer, originSeq, false, clusterView), metav1.CreateOptions{})
 	if err != nil {
 		// AlreadyExists included: session names are minted per incarnation,
 		// so a name collision means the mint raced a terminating predecessor
@@ -484,7 +495,7 @@ func (s *podSpawner) Spawn(ctx context.Context, rec *SessionRecord, taskID, prim
 // task reaches it only with a capability whose delegate is this name.
 func (s *podSpawner) SpawnWarm(ctx context.Context, name string) error {
 	rec := &SessionRecord{BusSession: name, Addressee: name, Profile: sessionProfile, SessionRouted: true}
-	pod := s.sessionPodSpec(rec, "", "", 0, true)
+	pod := s.sessionPodSpec(rec, "", "", 0, true, s.cfg.SessionClusterView)
 	pod.Annotations[annoWarmShape] = s.warmShape()
 	_, err := s.client.CoreV1().Pods(s.cfg.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	return err
@@ -494,7 +505,7 @@ func (s *podSpawner) SpawnWarm(ctx context.Context, name string) error {
 // gateway would create now, under a placeholder name.
 func (s *podSpawner) warmShape() string {
 	rec := &SessionRecord{BusSession: warmShapeName, Addressee: warmShapeName, Profile: sessionProfile, SessionRouted: true}
-	spec, err := json.Marshal(s.sessionPodSpec(rec, "", "", 0, true).Spec)
+	spec, err := json.Marshal(s.sessionPodSpec(rec, "", "", 0, true, s.cfg.SessionClusterView).Spec)
 	if err != nil {
 		// A PodSpec always marshals; an empty stamp matches no pod, so the
 		// failure is a pool that spawns cold rather than one that claims a
@@ -512,8 +523,9 @@ func warmPodLifetime(cfg *Config) time.Duration {
 }
 
 // sessionPodSpec is the session pod Spawn and SpawnWarm create; warm builds
-// the warm shape SpawnWarm describes.
-func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, originSeq uint64, warm bool) *corev1.Pod {
+// the warm shape SpawnWarm describes, and clusterView arms the temporary
+// cluster view when Config.SessionClusterView is also enabled.
+func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, originSeq uint64, warm, clusterView bool) *corev1.Pod {
 	name := rec.BusSession
 	// The gateway Deployment owns its sessions: when it goes — the CR's
 	// deletion, or any other — Kubernetes GC reaps the pods it
@@ -741,7 +753,7 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 		}
 		c.Env = append(c.Env, corev1.EnvVar{Name: envHarnessUnisolated, Value: ""})
 	}
-	if s.cfg.SessionClusterView {
+	if s.cfg.SessionClusterView && clusterView {
 		c := &pod.Spec.Containers[0]
 		c.Env = append(c.Env,
 			corev1.EnvVar{Name: "CREDENTIAL_PROXY_URL", Value: s.cfg.CredentialProxyURL},
@@ -971,7 +983,7 @@ func sessionPodUID(p *corev1.Pod) (string, error) {
 // Running only, not Pending: a pod that has not started yet has no task
 // behind it to have proved it can, and the heal that released its first task
 // may have done so because it never will.
-func (s *podSpawner) Reusable(ctx context.Context, podName string) (bool, error) {
+func (s *podSpawner) Reusable(ctx context.Context, podName string, wantClusterView bool) (bool, error) {
 	p, err := s.client.CoreV1().Pods(s.cfg.Namespace).Get(ctx, podName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return false, nil
@@ -979,7 +991,7 @@ func (s *podSpawner) Reusable(ctx context.Context, podName string) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	return podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.sessionHarness(), s.cfg.TaskDeadline, time.Now()), nil
+	return podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.sessionHarness(), s.cfg.TaskDeadline, wantClusterView, time.Now()), nil
 }
 
 // sessionHarness is the harness this gateway's session pods run, the stamp
@@ -1017,13 +1029,41 @@ func (s *podSpawner) busTransport() string {
 	return hex.EncodeToString(sum[:])[:busTransportLength]
 }
 
+// podHasClusterView reports whether p carries the temporary session cluster
+// view: A2A_CLUSTER_VIEW=true, broker/kube-proxy URL env vars, or a projected
+// token for credentialProxySessionAudience. Inspecting the pod spec itself
+// catches pods spawned by older gateways as well as current ones.
+func podHasClusterView(p *corev1.Pod) bool {
+	for _, c := range p.Spec.Containers {
+		for _, e := range c.Env {
+			if (e.Name == lib.EnvClusterView && e.Value == envClusterViewTrue) ||
+				e.Name == envCredentialProxyURL || e.Name == envKubeProxyURL {
+				return true
+			}
+		}
+	}
+	for _, v := range p.Spec.Volumes {
+		if v.Projected == nil {
+			continue
+		}
+		for _, src := range v.Projected.Sources {
+			if src.ServiceAccountToken != nil && src.ServiceAccountToken.Audience == credentialProxySessionAudience {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // podReusable is Reusable's judgement on a pod already read. The runtimeClass
 // check ensures an existing pod spawned on another runtime (for example an
 // unsandboxed pre-upgrade pod after gVisor is enabled) is never reused. The
+// cluster-view check ensures a pod carrying broker/kube-proxy credentials is
+// never reused for a turn that is not permitted them (and vice versa). The
 // lifetime check keeps a task off a pod the kubelet will end before the task's
 // own bound: the pod's age plus the task deadline and twice its grace (the
 // overdue check's point and a margin past it) has to fit in what is left.
-func podReusable(p *corev1.Pod, transport, runtimeClass, harness string, taskDeadline time.Duration, now time.Time) bool {
+func podReusable(p *corev1.Pod, transport, runtimeClass, harness string, taskDeadline time.Duration, wantClusterView bool, now time.Time) bool {
 	if p.Annotations[annoReuse] != reuseValue || p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
 		return false
 	}
@@ -1034,6 +1074,9 @@ func podReusable(p *corev1.Pod, transport, runtimeClass, harness string, taskDea
 		return false
 	}
 	if podHarness(p) != harness {
+		return false
+	}
+	if podHasClusterView(p) != wantClusterView {
 		return false
 	}
 	running := false
@@ -1126,7 +1169,7 @@ func (s *podSpawner) WarmPods(ctx context.Context) ([]warmPod, error) {
 		out = append(out, warmPod{
 			Name:    p.Name,
 			Created: p.CreationTimestamp.Time,
-			Ready:   podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.sessionHarness(), s.cfg.TaskDeadline, now) && podReady(p),
+			Ready:   podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.sessionHarness(), s.cfg.TaskDeadline, s.cfg.SessionClusterView, now) && podReady(p),
 			Gone:    p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || p.DeletionTimestamp != nil,
 			// The harness stamp is metadata, not spec, so warmShape doesn't
 			// see it: a warm pod running another harness is not current, and
@@ -1412,8 +1455,11 @@ func (s *podSpawner) workerResources() corev1.ResourceRequirements {
 }
 
 // ensureSessionPod spawns (or rehydrates) the session's incarnation for a
-// new task. Only called on session-addressed routes.
-func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, taskID string, originSeq uint64) {
+// new task. Only called on session-addressed routes. turnClusterView is the
+// pre-publish cluster-view decision for this turn; once buildRehydrationPrimer
+// adds earlier turns' authors to SessionAuthors, ensureSessionPod re-checks
+// clusterViewAllowed and can only narrow (never widen) the cluster view.
+func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, taskID string, originSeq uint64, turnClusterView bool) {
 	// The cap's slot for this turn ends here whichever way it goes: a pod
 	// created is listed by SessionPods (a direct list), one that failed
 	// never will be.
@@ -1425,11 +1471,14 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 	// The pod reads the earlier turns, so their people count for a
 	// delegation from it, as the delegating turn's own do.
 	rec.seedSessionAuthors(authors, unknown, since)
+	sessionAuthors, sessionUnknown, _ := rec.sessionAuthorsOf()
+	clusterView := turnClusterView && g.clusterViewAllowed(sessionAuthors, sessionUnknown)
 	if pod := rec.warmClaim; pod != "" && pod == rec.BusSession {
 		// A warm pod this turn claimed (claimOrMint) is already running and
 		// takes the task off its own subjects; it only needs recording. The
 		// claim is made only for a conversation with no earlier turn, so
-		// there is no primer for it to have missed.
+		// there is no primer for it to have missed, and claimWarm only hands
+		// out a cluster-view warm pod when clusterView is allowed.
 		rec.warmClaim = ""
 		if primer != "" {
 			g.log.Warn("a claimed warm pod has no primer, and this turn built one", "session", rec.Key, "pod", pod, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)))
@@ -1437,10 +1486,11 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 		rec.PodName = pod
 		rec.PodReuse = true
 		rec.PodClaimedAt = time.Now()
+		rec.stampPodClusterView(g.cfg.SessionClusterView)
 		g.log.Info("handed the conversation a warm session pod", "session", rec.Key, "pod", pod, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)))
 		return
 	}
-	podName, err := g.spawner.Spawn(ctx, rec, taskID, primer, originSeq)
+	podName, err := g.spawner.Spawn(ctx, rec, taskID, primer, originSeq, clusterView)
 	if err != nil {
 		g.log.Error("session pod spawn failed", "session", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", err)
 		// The task is already on the stream and no pod will ever run it.
@@ -1465,7 +1515,8 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 	rec.PodName = podName
 	rec.PodReuse = g.cfg.reusePod(rec)
 	rec.PodClaimedAt = time.Time{}
-	g.log.Info("spawned session pod", "session", rec.Key, "pod", podName, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "reuse", rec.PodReuse)
+	rec.stampPodClusterView(clusterView)
+	g.log.Info("spawned session pod", "session", rec.Key, "pod", podName, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "reuse", rec.PodReuse, "clusterView", clusterView)
 }
 
 // sweepLoop is the gateway's half of the orphaned-task answer: it is the
