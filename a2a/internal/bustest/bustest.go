@@ -93,6 +93,11 @@ var (
 
 	leasedPortsMu sync.Mutex
 	leasedPorts   = map[int]struct{}{}
+
+	// startProcessMu serializes StartProcess's cmd.Start against closeListeners
+	// so a listener closed in the parent is not rebound while a child forked by
+	// StartProcess still holds its O_CLOEXEC descriptor before execve completes.
+	startProcessMu sync.RWMutex
 )
 
 // Server is one running nats-server. The embedded and the child-process
@@ -237,9 +242,7 @@ func FreePorts(t testing.TB, n int) []int {
 		leasedPortsMu.Unlock()
 	})
 	defer func() {
-		for _, l := range held {
-			_ = l.Close()
-		}
+		closeListeners(held...)
 	}()
 	for tries := 0; len(ports) < n; tries++ {
 		if tries > maxFreePortTries {
@@ -361,7 +364,7 @@ func Restart(t testing.TB, o Options, s Server) Server {
 	if err != nil {
 		t.Fatalf("%s: client port %d was taken while the server was down, so it can't restart there: %v", o.Name, port, err)
 	}
-	_ = l.Close()
+	closeListeners(l)
 	o.Port = port
 	return Start(t, o)
 }
@@ -475,7 +478,7 @@ func StartProcess(t testing.TB, bin, conf string, ready time.Duration) (*Process
 	p.cmd = exec.Command(bin, "-c", confPath) // #nosec G204 -- test helper: the version-checked binary and the test's own config
 	p.cmd.Stdout, p.cmd.Stderr = logFile, logFile
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := p.cmd.Start(); err != nil {
+	if err := startChild(p.cmd); err != nil {
 		_ = logFile.Close()
 		return nil, err
 	}
@@ -676,14 +679,45 @@ func (p *Process) LogTail() string {
 	return strings.Join(lines, "\n")
 }
 
+// startChild runs cmd.Start under startProcessMu so closeListeners can wait for
+// any in-flight child fork/exec to finish execve and drop inherited O_CLOEXEC
+// listener descriptors.
+func startChild(cmd *exec.Cmd) error {
+	startProcessMu.Lock()
+	defer startProcessMu.Unlock()
+	return cmd.Start()
+}
+
+// closeListeners closes every listener in ls and waits for any in-flight child
+// fork/exec that could have inherited their descriptors before Close to finish
+// execve and drop its O_CLOEXEC references.
+//
+// On Linux, Go's syscall.forkExec holds syscall.ForkLock across
+// clone(CLONE_VFORK) until the child execs; acquiring and releasing ForkLock
+// for reading after Close drains concurrent exec.Cmd.Start calls across the
+// process. Acquiring and releasing startProcessMu for reading also covers
+// StartProcess across the exec_mmap-to-do_close_on_exec window on Linux and on
+// non-vfork Unix platforms where ForkLock is released before the child's exec
+// status pipe closes.
+func closeListeners(ls ...net.Listener) {
+	for _, l := range ls {
+		_ = l.Close()
+	}
+	syscall.ForkLock.RLock()
+	syscall.ForkLock.RUnlock()
+	startProcessMu.RLock()
+	startProcessMu.RUnlock()
+}
+
 // HoldPort binds a stopped server's loopback TCP port and holds it until
 // release, closing every connection it accepts so reconnecting clients see a
 // failed handshake instead of another parallel test process taking the port.
 //
 // Call release right before starting the replacement server on the port; it
-// closes the listener and waits for the accept goroutine to exit so the kernel
-// socket is closed and the port is free on return. It is also registered as a
-// t.Cleanup and is safe to call more than once.
+// closes the listener, drains any concurrent child fork/exec that could have
+// inherited its descriptor before execve closes O_CLOEXEC fds, and waits for
+// the accept goroutine to exit. It is also registered as a t.Cleanup and is
+// safe to call more than once.
 func HoldPort(t testing.TB, port int) (release func()) {
 	t.Helper()
 	l, err := net.Listen(tcpNetwork, net.JoinHostPort(loopbackHost, strconv.Itoa(port)))
@@ -704,7 +738,7 @@ func HoldPort(t testing.TB, port int) (release func()) {
 	var once sync.Once
 	release = func() {
 		once.Do(func() {
-			_ = l.Close()
+			closeListeners(l)
 			<-done
 		})
 	}

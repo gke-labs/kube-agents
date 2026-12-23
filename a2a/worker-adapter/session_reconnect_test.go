@@ -28,8 +28,9 @@ type restartableBus struct {
 	opts server.Options
 	s    *server.Server
 	url  string
-	// releaseHold closes the port-holding listener and waits for its accept
-	// goroutine to exit so the port is free before start binds it (see stop).
+	// releaseHold closes the port-holding listener, drains any concurrent child
+	// fork/exec that could hold its descriptor before execve, and joins the
+	// accept goroutine so the port is free before start binds it (see stop).
 	releaseHold func()
 }
 

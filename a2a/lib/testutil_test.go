@@ -159,12 +159,12 @@ func testCtx(t *testing.T) context.Context {
 // (#8931). The same hold as the worker adapter's restartableBus.stop.
 //
 // Call release right before starting the replacement server on the port; it
-// waits for the accept goroutine to exit so the socket is closed and the port
-// is free on return. It is also registered as a cleanup and is safe to call
-// twice. Call holdPort right after the server's WaitForShutdown: the port is
-// free for the microseconds between them, and a server that takes it in that
-// gap fails this bind with a clear message rather than leaving the test to
-// time out.
+// closes the listener, drains any concurrent child fork/exec that could have
+// inherited its descriptor before execve, and waits for the accept goroutine
+// to exit. It is also registered as a cleanup and is safe to call twice. Call
+// holdPort right after the server's WaitForShutdown: the port is free for the
+// microseconds between them, and a server that takes it in that gap fails this
+// bind with a clear message rather than leaving the test to time out.
 func holdPort(t *testing.T, port int) (release func()) {
 	t.Helper()
 	return bustest.HoldPort(t, port)

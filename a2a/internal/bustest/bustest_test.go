@@ -9,9 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -26,9 +29,12 @@ const (
 	leaseExclusionChecks = 20
 	// holdPortReleaseIterations is the number of hold/release/rebind cycles run
 	// by TestHoldPortReleasesSocketBeforeReturn to exercise listener-close
-	// synchronization with the accept goroutine.
+	// synchronization against concurrent child fork/exec.
 	holdPortReleaseIterations = 200
+	holdPortForkers           = 4
 	holdPortDialTimeout       = 5 * time.Second
+	trueBinaryName            = "true"
+	noTestsFlag               = "-test.run=^$"
 )
 
 // Three servers form a JetStream cluster through Start, in whichever mode
@@ -495,15 +501,44 @@ func TestFreePortsLeaseExclusion(t *testing.T) {
 	})
 }
 
-// Serial: frees and immediately rebinds a loopback port on every iteration.
+// Serial: frees and immediately rebinds a loopback port while sibling
+// goroutines fork/exec child processes, reproducing the descriptor-inheritance
+// EADDRINUSE race seen when parallel tests start nats-server subprocesses.
 func TestHoldPortReleasesSocketBeforeReturn(t *testing.T) {
+	bin, err := exec.LookPath(trueBinaryName)
+	var args []string
+	if err != nil {
+		bin = os.Args[0]
+		args = []string{noTestsFlag}
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range holdPortForkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				cmd := exec.Command(bin, args...) // #nosec G204 -- test helper: true binary or test self-exec
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				if err := startChild(cmd); err != nil {
+					return
+				}
+				_ = cmd.Wait()
+			}
+		}()
+	}
+	defer func() {
+		stop.Store(true)
+		wg.Wait()
+	}()
+
 	port := FreePorts(t, 1)[0]
 	addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
 	for i := range holdPortReleaseIterations {
 		release := HoldPort(t, port)
 		// Dial once and wait for the held listener to close the connection so
-		// the accept goroutine is running and re-entering Accept when release
-		// closes the listener.
+		// the accept goroutine is running when release closes the listener.
 		c, err := net.DialTimeout(tcpNetwork, addr, holdPortDialTimeout)
 		if err != nil {
 			t.Fatalf("iteration %d: dial held port %s: %v", i, addr, err)
@@ -520,8 +555,6 @@ func TestHoldPortReleasesSocketBeforeReturn(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iteration %d: listen %s immediately after release: %v", i, addr, err)
 		}
-		if err := l.Close(); err != nil {
-			t.Fatalf("iteration %d: close %s: %v", i, addr, err)
-		}
+		closeListeners(l)
 	}
 }
