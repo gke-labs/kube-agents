@@ -62,12 +62,17 @@ const (
 	memoryDreamEnabledEnv       = "DECISION_MEMORY_DREAM"
 )
 
+// Both rows set PinGate, as sa-role-watch-canary does: the row's trigger stream carries its
+// grants (its state record and report writes, and the live row's curator calls and chat
+// post), so it renders only while the live helpers profile maps memory-dream to the pinned
+// path (kube-agents.helpersScriptPaths), read on every pass (pinGateVerdict).
 func memoryDreamRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 	if repoWatcherSweepRowLive(agent) {
 		// Not a canary: chat delivery (the diary, or "[SILENT]") and no
 		// dry_run, which the script reads as a live run.
 		return builtinSchedule{
-			Name: memoryDreamName,
+			Name:    memoryDreamName,
+			PinGate: true,
 			Spec: agentv1alpha1.AgentScheduleSpec{
 				Schedule:   memoryDreamSchedule,
 				ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName},
@@ -77,8 +82,9 @@ func memoryDreamRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 		}
 	}
 	return builtinSchedule{
-		Name:   memoryDreamCanaryName,
-		Canary: true,
+		Name:    memoryDreamCanaryName,
+		Canary:  true,
+		PinGate: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:   memoryDreamSchedule,
 			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName},

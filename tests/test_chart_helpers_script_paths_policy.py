@@ -56,6 +56,7 @@ TESTDATA = CONTROLLER / "testdata"
 SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
 UR_SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
 LN_SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/listing_none_watch.py"
+MD_SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/memory_dream_row.py"
 DEFAULT_WORKER = "ghcr.io/gke-labs/kube-agents/a2a-worker"
 DEFAULT_PERSONA = "ghcr.io/gke-labs/kube-agents/persona-helpers"
 # Each case: its values, and the repositories the policy and the profile must both name.
@@ -122,7 +123,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 self.assertEqual(1, len(named(docs, "ValidatingAdmissionPolicyBinding", POLICY)))
                 found = variables(policies[0])
                 pinned = pinned_map(policies[0])
-                self.assertEqual({"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH, "listing-none-watch": LN_SCRIPT_PATH}, pinned)
+                self.assertEqual({"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH, "listing-none-watch": LN_SCRIPT_PATH, "memory-dream": MD_SCRIPT_PATH}, pinned)
                 self.assertEqual((worker, persona), (json.loads(found["harnessRepository"]), json.loads(found["personaRepository"])))
                 profile = named(docs, "AgentProfile", "helpers")
                 self.assertEqual(1, len(profile))
@@ -233,7 +234,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                     helpers["images"],
                 )
                 self.assertEqual(pinned_map(policy), helpers["scriptPaths"])
-                self.assertEqual({"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH, "listing-none-watch": LN_SCRIPT_PATH}, helpers["scriptPaths"])
+                self.assertEqual({"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH, "listing-none-watch": LN_SCRIPT_PATH, "memory-dream": MD_SCRIPT_PATH}, helpers["scriptPaths"])
                 self.assertIs(True, helpers["admissionPolicy"])
                 self.assertIs(True, helpers["scriptsOnly"])
                 self.assertEqual("none", helpers["tools"])
