@@ -42,3 +42,7 @@ card-refile-after-a-spillover-refusal-probe
 # stay within one. Expected per lane, from that night: writers-a ~5h28, its
 # twin ~5h26, writers-c ~5h06, its twin ~5h37.
 chat-stop-halts-delegated-remediation
+# cluster-profile-offer-then-confirm-pr (#4429): listed here to keep the three
+# writers counts within one, beside the other confirm cases on the same
+# fixture (cluster-profile-confirmed-pdb-pull-request above).
+cluster-profile-offer-then-confirm-pr
