@@ -599,10 +599,12 @@ spec:
                             RuntimeClassName refers to a RuntimeClass object in the cluster. When set,
                             the operator also pins `database.journal_mode: delete` in the agent pod's
                             managed config and the entrypoint converts Hermes' existing databases
-                            (state.db, kanban.db and the stores Hermes opens the same way) out of WAL
-                            once, because a sandboxed runtime such as gVisor serves the data volume
-                            over a gofer mount that corrupts SQLite's WAL mode (#610). The session KV
-                            store this repository runs beside Hermes is not covered by the pin.
+                            (state.db, kanban.db and the stores Hermes opens the same way) and the
+                            session KV store this repository runs beside Hermes out of WAL once,
+                            because a sandboxed runtime such as gVisor serves the pod's volumes over a
+                            gofer mount that corrupts SQLite's WAL mode (#610). The session KV server
+                            reads the same pin. The OpenTelemetry plugin's live span store sets WAL
+                            itself and is not covered.
                           type: string
                         tolerations:
                           description: Tolerations are tolerations for pod scheduling
@@ -4214,13 +4216,22 @@ spec:
                         Autopilot) with 2 CPU and 4Gi limits, and the sidecar's memory limit to
                         4Gi. "fleet" raises the broker to 4 CPU and 8Gi requests with 8 CPU and
                         8Gi limits and the 8Gi ephemeral-storage limit, the sidecar's memory
-                        limit to 8Gi and the shell's to 4Gi. "auto" promotes the tier from the
-                        cluster count the operator polls into status.usage (the larger of
-                        clustersRegistered and clustersMonitored: medium at 10 clusters, fleet
-                        at 25) and proactively from sustained utilization (>= 75% of the current
+                        limit to 8Gi and the shell's to 4Gi. On GKE Autopilot, "medium" and
+                        "fleet" also raise the sidecar's and the shell's requests, to 500m CPU
+                        and 2Gi on medium and 1 CPU and 4Gi on fleet. "auto" promotes the tier
+                        from the fleet's shape as the operator polls it into status.usage, the
+                        highest tier any of these readings earns: the cluster count (the larger
+                        of clustersRegistered and clustersMonitored: medium at 10, fleet at 25),
+                        fleetNodes (1000, 15000), fleetNodePools (100, 500), fleetControllers
+                        (500, 3000), fleetPods (5000, 30000), fleetMaxClusterPods (2500, 7500)
+                        and remediationsOpen (25, 100). A reading other than the cluster count
+                        keeps a tier the install already runs at until it falls below 80% of
+                        that tier's threshold, so a reading that hovers at a threshold does not
+                        move the tier each way. It also promotes
+                        proactively from sustained utilization (>= 75% of the current
                         tier's capacity for 5m across PodMetrics CPU/memory or credential-proxy
                         slot/budget/cgroup metrics). Under "auto" the tier can also step down one
-                        tier at a time (never below the cluster-count floor) when all scaled
+                        tier at a time (never below the fleet-shape floor) when all scaled
                         dimensions stay <= 55% of the lower tier's capacity for 25m after a 30m
                         transition cooldown. It continues from the tier
                         status.effectiveSizingTier holds, which is small on a CR that never named
@@ -4242,7 +4253,7 @@ spec:
                         credential-proxy in-cluster with active-standby maxSurge 1 / maxUnavailable 0
                         handoff (after one Recreate hop on upgrade from a pre-standby pod) and
                         restarts the gateway (every tier change) and the shell pod (on fleet
-                        transitions only), while fixed-2Gi credential-proxy-exec pods keep their
+                        transitions only; on GKE Autopilot on every tier change), while fixed-2Gi credential-proxy-exec pods keep their
                         8-slot cap unchanged.
                       enum:
                         - small
@@ -4627,9 +4638,9 @@ spec:
                                 agent pod, because the two pods do not want the same answer. The agent pod
                                 holds SQLite databases whose WAL mode gVisor corrupts on the gofer-backed
                                 mount (#610). Setting the agent pod's field pins Hermes' own databases
-                                (state.db, kanban.db and the stores Hermes opens the same way) to the
-                                DELETE journal mode; the session KV store this repository runs beside
-                                Hermes stays in WAL and is not covered. The sandbox pod holds none.
+                                (state.db, kanban.db and the stores Hermes opens the same way) and the
+                                session KV store this repository runs beside Hermes to the DELETE
+                                journal mode. The sandbox pod holds none.
                                 Splitting the field is what lets an install sandbox the untrusted pod
                                 without sandboxing, or slowing, the trusted one.
 
@@ -5506,6 +5517,46 @@ spec:
                                 || k == 'memory')"
                             - message: sessionResources may not set claims
                               rule: "!has(self.claims) || size(self.claims) == 0"
+                        triage:
+                          description:
+                            Triage holds the switches for how event triage
+                            is started.
+                          properties:
+                            watcherSubmit:
+                              description: |-
+                                WatcherSubmit provisions what the k8s-event-watcher and the
+                                drift-detector, in the gateway pod's agent-api-auth container, need to
+                                submit their triage runs to the A2A gateway's trigger ingress under a bus
+                                principal of their own, triage-watchers. The watchers in this release do
+                                not submit yet, so turning it on changes no triage behaviour. Set
+                                through the chart, the same value also renders the triage AgentProfile
+                                those runs go to. Off when unset or false, which renders the install as
+                                before.
+
+                                On, the operator projects a ServiceAccount token for the bus audience
+                                a2a-bus-agent-api-auth into agent-api-auth and no other container, maps
+                                it in the auth callout to triage-watchers (publish on the two watchers'
+                                trigger submit subjects, subscribe on their reply subjects, nothing
+                                else), has the callout accept that audience, admits the event kinds
+                                event-watcher/k8s-event, event-watcher/ccc-stockout and
+                                drift-detector/gitops-drift and thread
+                                delivery from both sources on the gateway, and sets TRIAGE_SUBMIT on
+                                agent-api-auth. A change rolls the gateway pod, the A2A gateway, the
+                                auth callout and the A2A bus (its nats.conf gains or loses the
+                                watchers' stream crossings).
+
+                                The chart's triage profile (platformAgent.harness.tuning.triage.watcherSubmit)
+                                runs the cluster profile's persona at the unattended tier alone, and
+                                the gateway takes a run on it only from the event-watcher/k8s-event and
+                                drift-detector/gitops-drift triggers. The operator renders no
+                                AgentProfile, so the field set on the PlatformAgent outside the chart
+                                provisions the principal and no profile.
+
+                                The auth callout must be at the release that keys its identity map on
+                                audience before this is turned on: an older one refuses the map. Turn
+                                it off before rolling the operator back past that release.
+                              type: boolean
+                          type: object
                         warmSessions:
                           description: |-
                             WarmSessions is how many warm A2A session pods the gateway keeps ready
@@ -5925,6 +5976,27 @@ spec:
                           x-kubernetes-validations:
                             - message: set exactly one of jwksUri and jwks
                               rule: has(self.jwksUri) != has(self.jwks)
+                        webConsoleBus:
+                          description: |-
+                            WebConsoleBus, set, admits the chart's web console pod to the A2A bus
+                            (#9346): the bus NetworkPolicy gains one ingress peer on the client
+                            port, the pod labelled app.kubernetes.io/name=web-console and
+                            app.kubernetes.io/instance=instance, in this namespace. What it may do
+                            there is its bus identity's grants alone. The chart sets it while a
+                            web console feature that uses the bus is on
+                            (webConsole.gatewayTurns); unset, the NetworkPolicy is as before.
+                          properties:
+                            instance:
+                              description: |-
+                                Instance is the web console pod's app.kubernetes.io/instance label:
+                                the Helm release it belongs to.
+                              maxLength: 63
+                              minLength: 1
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                              type: string
+                          required:
+                            - instance
+                          type: object
                       type: object
                     forges:
                       description: |-
@@ -5958,9 +6030,12 @@ spec:
                               its API client and in git. On a GitHub Enterprise Server forge, the
                               chart also gives them to the token minter, which trusts them for all of
                               its outbound calls. It is
-                              for a forge at a self-managed host, GitLab, GitHub Enterprise Server or
-                              Bitbucket Data Center: it is refused when host is empty, gitlab.com,
-                              github.com or bitbucket.org, whose certificates the public CAs sign.
+                              for a forge at a self-managed host, GitLab, GitHub Enterprise Server,
+                              Bitbucket Data Center, or a custom Azure DevOps Server host (accepted
+                              by the schema, though on-premises Server cannot authenticate until PAT
+                              Basic authentication is added): it is refused when host
+                              is empty, gitlab.com, github.com, bitbucket.org, or dev.azure.com, whose
+                              certificates the public CAs sign.
 
                               The operator mounts the one key into the credential broker's pod only.
                               The mount is optional: a missing Secret does not stop the broker, and
@@ -6016,6 +6091,10 @@ spec:
                               HTTP access token. The broker sends it as `Authorization: Bearer`. Git
                               gets it with the username `x-token-auth` on Cloud, and as a bearer on
                               Data Center.
+                              For Azure DevOps the Secret holds a pre-minted Microsoft Entra bearer
+                              token under the key `token`, with an optional read-only bearer token
+                              under `read-token` for context repositories. The broker sends it as
+                              `Authorization: Bearer` to the API and via `authtype=Bearer` to git.
                             properties:
                               name:
                                 description:
@@ -6032,14 +6111,18 @@ spec:
                             description: |-
                               Host is the forge hostname. Omit it for the provider's default
                               ("github.com" for GitHub, "gitlab.com" for GitLab, "bitbucket.org" for
-                              Bitbucket Cloud); a bitbucket-datacenter forge has no default and must
-                              set it. It is the hostname alone: a port or a path is refused here; a
+                              Bitbucket Cloud, "dev.azure.com" for Azure DevOps Services); a gitea or
+                              bitbucket-datacenter forge has no default and must set it. It is the
+                              hostname alone: a port or a path is refused here; a
                               provider that supports another port takes it in `port`, and an instance
                               at a context path is not supported. A host the declared
                               provider does not serve is rejected, and an alternative spelling of one
                               it does serve resolves to the provider's canonical host. It may also be a
                               self-managed instance's hostname: a GitLab instance, a Gitea instance, a
-                              GitHub Enterprise Server instance, or a Bitbucket Data Center instance.
+                              GitHub Enterprise Server instance, a Bitbucket Data Center instance, or
+                              a custom Azure DevOps Server host (accepted by the schema, though
+                              on-premises Server does not accept Microsoft Entra bearer tokens and is
+                              not usable until PAT Basic authentication is added).
                               Every repository on the forge must then name that host or leave it
                               implied. A self-managed provider such as "gitea" or
                               "bitbucket-datacenter" has no default, so the host is required there. A
@@ -6066,14 +6149,16 @@ spec:
                               the forge's current-user call refuses, every such check is refused with
                               FORGE_IDENTITY_UNKNOWN.
 
-                              It is for bitbucket and bitbucket-datacenter forges only. On Bitbucket
-                              Cloud it is the account UUID, such as `{0f3b2c1d-...}`, with or without
-                              its braces, and any other value is refused: an access token has a bot
-                              account, which the current-user call refuses. On Bitbucket Data Center it
-                              is the username of the account the token acts as; a project or repository
-                              token needs none, because the instance names its user in every answer.
-                              GitHub, GitLab and Gitea name the account through their own API, so they
-                              refuse the field.
+                              It is for bitbucket, bitbucket-datacenter, and azure-devops forges only.
+                              On Bitbucket Cloud it is the account UUID, such as `{0f3b2c1d-...}`, with
+                              or without its braces, and any other value is refused: an access token has
+                              a bot account, which the current-user call refuses. On Bitbucket Data
+                              Center it is the username of the account the token acts as; a project or
+                              repository token needs none, because the instance names its user in every
+                              answer. On Azure DevOps it is the account ID or unique name (email) the
+                              token acts as, when the token cannot read connectionData. GitHub, GitLab
+                              and Gitea name the account through their own API, so they refuse the
+                              field.
                             maxLength: 255
                             pattern: ^$|^[A-Za-z0-9._@+{}-]+$
                             type: string
@@ -6101,7 +6186,8 @@ spec:
                               on the forge, is the set of groups the credential broker serves, so a
                               token that reaches further is still refused there. On Bitbucket it is
                               the same set: workspaces on Bitbucket Cloud, project keys on Bitbucket
-                              Data Center.
+                              Data Center. On Azure DevOps it is the organization (`<org>`) or
+                              organization and project (`<org>/<project>`).
 
                               The schema pattern is every forge's grammar at once, not GitHub's: the
                               tight rule depends on Provider and a CRD pattern cannot dispatch on a
@@ -6129,9 +6215,13 @@ spec:
                               URL's text.
 
                               "github", "gitlab", "gitea", "bitbucket" (Bitbucket Cloud, at
-                              bitbucket.org) and "bitbucket-datacenter" (a Bitbucket Data Center
-                              instance at the declared host) are registered; the enum grows with each
-                              agent-side provider. Omitted, it is "github".
+                              bitbucket.org), "bitbucket-datacenter" (a Bitbucket Data Center
+                              instance at the declared host), and "azure-devops" (Azure DevOps
+                              Services at dev.azure.com; the schema also accepts a custom Azure
+                              DevOps Server host, though on-premises Server does not accept
+                              Microsoft Entra bearer tokens and is not usable until Personal Access
+                              Token Basic authentication is added) are registered; the enum grows
+                              with each agent-side provider. Omitted, it is "github".
 
                               A forge at a host other than a spelling of github.com must name it, so
                               a forge written for another instance is never read as a GitHub
@@ -6142,6 +6232,7 @@ spec:
                               - gitea
                               - bitbucket
                               - bitbucket-datacenter
+                              - azure-devops
                             type: string
                           scheme:
                             description: |-
@@ -6162,7 +6253,8 @@ spec:
                               "a forge at a host other than github.com names its
                               provider: github for a GitHub Enterprise Server, gitlab
                               for a GitLab instance, gitea for a Gitea instance, bitbucket-datacenter
-                              for a Bitbucket Data Center instance"
+                              for a Bitbucket Data Center instance, azure-devops for an
+                              Azure DevOps Server instance"
                             rule:
                               has(self.provider) || !has(self.host) || size(self.host)
                               == 0 || self.host.lowerAscii() in ['github.com', 'www.github.com',
@@ -6197,27 +6289,34 @@ spec:
                               "!has(self.provider) || self.provider != 'bitbucket-datacenter'
                               || (has(self.host) && size(self.host) > 0)"
                           - message:
+                              "an azure-devops forge needs credentialsRef.name:
+                              the Secret holding its access token under the key token"
+                            rule:
+                              "!has(self.provider) || self.provider != 'azure-devops'
+                              || has(self.credentialsRef)"
+                          - message:
                               "host is the hostname alone, with no port and no
                               path: a provider that supports another port takes it in
                               port, and an instance at a context path is not supported"
                             rule: "!has(self.host) || !(self.host.contains(':') || self.host.contains('/'))"
                           - message:
-                              "identity is for a bitbucket or bitbucket-datacenter
-                              forge: GitHub, GitLab and Gitea name the account their credential
-                              acts as"
+                              "identity is for a bitbucket, bitbucket-datacenter,
+                              or azure-devops forge: GitHub, GitLab and Gitea name the
+                              account their credential acts as"
                             rule:
                               "!has(self.identity) || size(self.identity) == 0 ||
                               (has(self.provider) && self.provider in ['bitbucket',
-                              'bitbucket-datacenter'])"
+                              'bitbucket-datacenter', 'azure-devops'])"
                           - message:
                               "caBundleRef is for a self-managed host: gitlab.com,
-                              github.com and bitbucket.org present a certificate the public
-                              CAs sign, and a private CA must never vouch for it"
+                              github.com, bitbucket.org and dev.azure.com present a certificate
+                              the public CAs sign, and a private CA must never vouch for
+                              it"
                             rule:
                               "!has(self.caBundleRef) || (has(self.host) && size(self.host)
                               > 0 && !(self.host.lowerAscii() in ['gitlab.com', 'www.gitlab.com',
                               'github.com', 'www.github.com', 'ssh.github.com',
-                              'bitbucket.org', 'www.bitbucket.org']))"
+                              'bitbucket.org', 'www.bitbucket.org', 'dev.azure.com']))"
                           - message: caBundleRef cannot be set when scheme is http
                             rule:
                               "!has(self.caBundleRef) || !has(self.scheme) || self.scheme
@@ -6554,7 +6653,7 @@ spec:
                             rule:
                               "!has(self.baseBranch) || size(self.baseBranch) == 0
                               || (self.role != 'context' && self.role != 'project')"
-                      maxItems: 64
+                      maxItems: 2000
                       type: array
                       x-kubernetes-list-type: atomic
                       x-kubernetes-validations:
@@ -7062,9 +7161,13 @@ spec:
                         CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
                         The credential broker, the A2A gateway, the Teams inbound receiver and
                         kube-proxy trust them beside the public CAs for every request they make
-                        out of the cluster, and the chart does the same for LiteLLM and the
-                        GitHub token minter. The agent container gets nothing. It needs
-                        httpsProxy.
+                        out of the cluster except the credential broker's Google API relays
+                        (Cloud API, remote MCP, watcher GCP, Pub/Sub platform, and fleet cluster
+                        endpoint discovery) and its fleet Kubernetes relay to a cluster reached
+                        by its DNS endpoint, which verify against the public roots only unless
+                        trustCABundleForCloudAPIRelay is true. The chart does the same for
+                        LiteLLM and the GitHub token minter. The agent container gets nothing.
+                        It needs httpsProxy.
                       properties:
                         key:
                           default: ca.crt
@@ -7217,6 +7320,31 @@ spec:
                         type: string
                       maxItems: 64
                       type: array
+                    trustCABundleForCloudAPIRelay:
+                      description: |-
+                        TrustCABundleForCloudAPIRelay lets the credential broker's Google API
+                        relays (Cloud API /v1/gcp/, remote MCP /v1/mcp/, watcher GCP
+                        /v1/watcher/gcp/, Pub/Sub platform /v1/pubsub/gcp/, and /v1/k8s/ endpoint
+                        discovery) verify upstream Google API certificates against CABundleRef
+                        beside the public CAs. Off by default: those relays verify against the
+                        public roots only, so a re-signing proxy must exempt *.googleapis.com
+                        (or the install's custom universe domain) from TLS inspection unless this
+                        field is true. Turning this on means the proxy terminates TLS for those
+                        relays and the relay's Google access token passes through the proxy.
+                        The fleet Kubernetes relay (/v1/k8s/) to a cluster reached by its DNS
+                        endpoint carries the same token and has no cluster CA to pin, so it
+                        follows this field too: public roots only when false, and exempt
+                        *.gke.goog at the proxy. A cluster reached by IP address keeps its own
+                        CA whatever this field says.
+                        This field governs the relays' own connections only. The broker's token
+                        refresh uses the Google auth library, which trusts CABundleRef and
+                        follows the proxy variables: with spec.security.workloadIdentityFederation
+                        set, the refresh goes through the proxy whatever this field says. With
+                        Workload Identity alone, the token comes from the metadata server, which
+                        never goes to the proxy. gcloud and kubectl that the broker runs for the
+                        agent trust CABundleRef by design.
+                        Needs caBundleRef.
+                      type: boolean
                   type: object
                   x-kubernetes-validations:
                     - message:
@@ -7227,6 +7355,12 @@ spec:
                         "spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the
                         bundle is for a proxy that re-signs HTTPS"
                       rule: "!has(self.caBundleRef) || has(self.httpsProxy)"
+                    - message:
+                        "spec.proxy.trustCABundleForCloudAPIRelay needs spec.proxy.caBundleRef:
+                        there is no proxy CA bundle to trust"
+                      rule:
+                        "!has(self.trustCABundleForCloudAPIRelay) || !self.trustCABundleForCloudAPIRelay
+                        || has(self.caBundleRef)"
                 schedules:
                   description: |-
                     Schedules suspends built-in schedules: the built-in AgentSchedules the
@@ -7504,8 +7638,8 @@ spec:
                             MCP server's in-cluster tools. Spell entries by project ID: one spelled
                             by project number refuses its location and name in any project. A GCP
                             metadata read that names it is refused too (a cluster describe, a
-                            node-pool read, the gke MCP server's get_cluster, get_node_pool and
-                            list_node_pools), and a logging read leaves out its entries. Its nodes'
+                            node-pool read, the gke MCP server's get_cluster, get_node_pool,
+                            list_node_pools and run_preflight_check), and a logging read leaves out its entries. Its nodes'
                             own entries (serial console logs, audit entries about the node) carry no
                             cluster name and are matched by the node's instance name, which starts
                             with the cluster's name, or its first 16 characters when longer: the
@@ -8214,8 +8348,11 @@ spec:
                     membership:
                       description: |-
                         Membership lists the people whose profile tasks run at a tier other
-                        than read. Anyone not listed runs at read, and the console runs at
-                        read whatever this says, since everyone on it shares one principal. A
+                        than read. Anyone not listed runs at read. On the console, an entry
+                        names a person by the subject of the login token the gateway verifies
+                        (spec.integration.console.identityToken), under that setting's
+                        issuer; a console turn without a verified token shares one principal
+                        and runs at read whatever this says. A
                         thread whose authors are at different tiers can't start a profile task,
                         and a steer from an author at another tier than the running task's is
                         refused. A member whose tier no Tier defines is refused profile tasks
@@ -8233,13 +8370,16 @@ spec:
                               Backend is the surface the person writes from: one whose requester is
                               one verified person. The a2a door's eval class isn't one: its callers
                               name themselves under a shared token; its Google and Entra sign-in
-                              classes are.
+                              classes are. The console is one only for a turn whose login token the
+                              gateway verified.
                             enum:
                               - gchat
                               - slack
+                              - teams
                               - discord
                               - a2a-google
                               - a2a-entra
+                              - console
                             type: string
                           tier:
                             description: Tier is the name of an interactive-mode Tier.
@@ -8251,7 +8391,16 @@ spec:
                               User is the person's id on that backend: their email on Google Chat
                               (compared without case) and on a2a-google (as their Google token
                               carries it), their Entra object id on a2a-entra (as their Entra token
-                              carries it), their user id on Slack or Discord.
+                              carries it) and on Microsoft Teams (compared without case), their user
+                              id on Slack or Discord, and on the console the login token's subject
+                              (sub) under the console setting's issuer: the same subject from another
+                              issuer is someone else. A console entry is rendered only while that
+                              setting is set, and changing its issuer re-points every console entry
+                              at the new issuer's subjects. A Teams entry covers Teams chat only: a
+                              person who also calls the a2a door needs an a2a-entra entry too. It
+                              matches the id the Teams turn is attributed to: the Entra object id,
+                              unless the Teams allowlist names the person by Bot Framework user id.
+                              List the object id.
                             maxLength: 128
                             minLength: 1
                             pattern: ^[^,=\s\v\x85\p{Z}]+$
@@ -8532,9 +8681,11 @@ spec:
                     credential proxy, the agent-api-auth sidecar and the shell container at:
                     "small", "medium" or "fleet". Under spec.deployment.sizingProfile "auto"
                     it holds the current live tier: promoted proactively by sustained
-                    utilization (>= 75% for 5m) or cluster count (10 / 25), stepped down one
-                    tier when all dimensions stay <= 55% of the lower tier for 25m (never
-                    below the cluster-count floor, subject to a 30m cooldown), and rolled
+                    utilization (>= 75% for 5m) or by the fleet-shape floor (the cluster
+                    count and the other status.usage readings spec.deployment.sizingProfile
+                    lists), stepped down one tier when all dimensions stay <= 55% of the
+                    lower tier for 25m (never below that floor, subject to a 30m cooldown),
+                    and rolled
                     back when admission or node capacity cannot schedule the replacement pod
                     (the SizingCappedByQuota condition beside it says why). Under an explicit
                     profile it repeats that profile. Absent before the first pass that
@@ -8711,6 +8862,55 @@ spec:
                     workload's platform-agent container (for example, "v0.12.3", "sha-abc1234",
                     or "sha256:..."), stripped of any registry host and repository path.
                   type: string
+                onboarding:
+                  description: |-
+                    Onboarding is the onboarding built-in's first-boot run (#5623): set once
+                    the operator sets the onboarding-canary schedule's first-boot run-now,
+                    and kept after it ends, so a schedule deleted and created again on this
+                    PlatformAgent doesn't onboard it a second time. It follows that run
+                    only; a run-now someone sets by hand isn't onboarding. Unset on an
+                    install that hasn't onboarded through the operator.
+                  properties:
+                    completedAt:
+                      description: CompletedAt is when the run ended.
+                      format: date-time
+                      type: string
+                    phase:
+                      description: |-
+                        Phase is where the run is: Requested (the run-now is set and the
+                        schedule hasn't started it), Running, Succeeded or Failed. A run that
+                        was cancelled or lost reads Failed, with Reason saying which, and so
+                        does a run-now the schedule dropped without starting a task (Reason
+                        NotStarted), which nothing tries again, and one a person's run-now
+                        replaced before this record saw its task (Reason Superseded).
+                      enum:
+                        - Requested
+                        - Running
+                        - Succeeded
+                        - Failed
+                      type: string
+                    reason:
+                      description: |-
+                        Reason is how the run ended when it didn't succeed: the schedule's
+                        lastOutcome (Cancelled, Lost) or lastReason, NotStarted or Superseded.
+                      pattern: ^[A-Za-z0-9._-]{0,64}$
+                      type: string
+                    requestedAt:
+                      description: |-
+                        RequestedAt is when the operator first recorded the first-boot run-now:
+                        the pass that set it, or a later pass when the field couldn't be
+                        written then (an older CRD that pruned it).
+                      format: date-time
+                      type: string
+                    taskID:
+                      description:
+                        TaskID is the run's task, once the schedule has started
+                        it.
+                      type: string
+                  required:
+                    - phase
+                    - requestedAt
+                  type: object
                 phase:
                   description: |-
                     Phase is the overall state (Pending, Provisioning, Ready, Paused, Degraded, Failed).
@@ -8763,8 +8963,8 @@ spec:
                       type: string
                     desiredTier:
                       description: |-
-                        DesiredTier is the tier currently justified by cluster count and
-                        sustained utilization before any ResourceQuota, LimitRange, or surge
+                        DesiredTier is the tier currently justified by the fleet-shape floor
+                        and sustained utilization before any ResourceQuota, LimitRange, or surge
                         capacity cap.
                       type: string
                     lastObservedDimension:
@@ -8795,7 +8995,7 @@ spec:
                         ScaleDownSustainedSince records when all dimensions that shrink in the
                         lower tier first remained at or below the step-down threshold (<= 55%
                         of the lower tier's capacity). Cleared when utilization rises above the
-                        threshold, at the cluster-count floor, or after demotion.
+                        threshold, at the fleet-shape floor, or after demotion.
                       format: date-time
                       type: string
                     scaleUpSustainedSince:
@@ -8810,6 +9010,10 @@ spec:
                       description: |-
                         Trigger identifies what drove the current ActiveTier or DesiredTier
                         decision: "manual", "cluster-count", "utilization", or "both".
+                        "cluster-count" is the fleet-shape floor: the cluster count or any other
+                        reading the floor takes, including one that holds the running tier from
+                        inside the 80% retain band. The value predates the other readings and is
+                        kept so that existing readers of the field do not break.
                       type: string
                   type: object
                 storageStatus:
@@ -9177,6 +9381,47 @@ spec:
                         replicas counted once rather than once per replica; it under-counts
                         rather than over-counts when a listener cannot be read. Events the
                         watcher merely observed are not counted.
+                      format: int64
+                      type: integer
+                    fleetControllers:
+                      description: |-
+                        FleetControllers is the total count of Deployments, StatefulSets, DaemonSets
+                        and CronJobs across watched clusters from the event watcher's latest
+                        fleet-shape probe (k8s_event_watcher_fleet_controllers). Absent and
+                        cleared on FleetNodes' terms.
+                      format: int64
+                      type: integer
+                    fleetMaxClusterPods:
+                      description: |-
+                        FleetMaxClusterPods is the pod count of the largest single watched cluster
+                        from the event watcher's latest fleet-shape probe
+                        (k8s_event_watcher_fleet_max_cluster_pods). Absent and cleared on
+                        FleetNodes' terms.
+                      format: int64
+                      type: integer
+                    fleetNodePools:
+                      description: |-
+                        FleetNodePools is the total node pool count across watched clusters from the
+                        event watcher's latest fleet-shape probe (k8s_event_watcher_fleet_node_pools).
+                        Absent and cleared on FleetNodes' terms, and absent while the watcher
+                        that runs does not export that series.
+                      format: int64
+                      type: integer
+                    fleetNodes:
+                      description: |-
+                        FleetNodes is the total node count across watched clusters from the event
+                        watcher's latest fleet-shape probe (k8s_event_watcher_fleet_nodes).
+                        Absent until the first probe counts at least one cluster and while the
+                        watcher is off. One poll without a counted probe leaves the field where
+                        it was; two in a row clear it, as does a watcher that reports no
+                        registered cluster.
+                      format: int64
+                      type: integer
+                    fleetPods:
+                      description: |-
+                        FleetPods is the total pod count across watched clusters from the event
+                        watcher's latest fleet-shape probe (k8s_event_watcher_fleet_pods). Absent
+                        and cleared on FleetNodes' terms.
                       format: int64
                       type: integer
                     inputTokensTotal:

@@ -50,9 +50,6 @@ STS_TOKEN_URL = STS_TOKEN_URL_TEMPLATE.format(universe_domain=DEFAULT_UNIVERSE_D
 IMPERSONATION_URL = IMPERSONATION_URL_TEMPLATE.format(
     universe_domain=DEFAULT_UNIVERSE_DOMAIN, email="{email}"
 )
-ID_TOKEN_URL = ID_TOKEN_URL_TEMPLATE.format(
-    universe_domain=DEFAULT_UNIVERSE_DOMAIN, email="{email}"
-)
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 # The segment of an impersonation URL that the service account's email follows.
 # fetch_identity_token splits on it to recover that email.

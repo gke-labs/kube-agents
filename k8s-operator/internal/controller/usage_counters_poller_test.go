@@ -52,8 +52,8 @@ import (
 
 const (
 	usageTestNamespace = "usage-test"
-	// usageTestNamespaceB holds a second CR: one PlatformAgent per namespace
-	// is polled (#9261), and "usage-testz/" sorts after "usage-test/".
+	// usageTestNamespaceB holds a second CR: only the cluster's active
+	// PlatformAgent is polled, and "usage-testz/" sorts after "usage-test/".
 	usageTestNamespaceB = "usage-testz"
 	usageTestAgentName  = "agent"
 	usageTestAgentUID   = "agent-uid-1"
@@ -236,7 +236,7 @@ func (s *stubUsageSource) Scrape(ctx context.Context, addr, path string, counter
 		return usageReading{}, &usageScrapeError{Kind: usageScrapeKindConnect}
 	}
 	// set's sample is the pod group's first counter; setSample names the rest.
-	out := usageReading{Samples: map[string]int64{}, StartTime: reading.StartTime, Clusters: reading.Clusters, DataVolume: reading.DataVolume, Dispatcher: reading.Dispatcher, SlackConnected: reading.SlackConnected, Forges: reading.Forges}
+	out := usageReading{Samples: map[string]int64{}, StartTime: reading.StartTime, Clusters: reading.Clusters, FleetShape: reading.FleetShape, DataVolume: reading.DataVolume, Dispatcher: reading.Dispatcher, SlackConnected: reading.SlackConnected, Forges: reading.Forges, Pace: reading.Pace}
 	out.Readings, out.ReadingsPresent = stubReadingsOf(reading, kinds)
 	if slices.Contains(kinds, usageReadingTopTools) {
 		out.ToolPairs = reading.ToolPairs
@@ -378,6 +378,16 @@ func (s *stubUsageSource) setClusters(addr string, registered, monitored int64) 
 	defer s.mu.Unlock()
 	reading := s.readings[addr]
 	reading.Clusters = &usageClusterGauges{Registered: registered, Monitored: monitored}
+	s.readings[addr] = reading
+}
+
+// setFleetShape gives addr's reading the watcher's fleet-shape totals, which
+// set leaves in place; nil is a body whose probe counted no cluster.
+func (s *stubUsageSource) setFleetShape(addr string, shape *usageFleetShape) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reading := s.readings[addr]
+	reading.FleetShape = shape
 	s.readings[addr] = reading
 }
 
@@ -1398,6 +1408,7 @@ func TestUsagePoller_APollIsBoundedByItsBudget(t *testing.T) {
 	bGateway.Namespace = usageTestNamespaceB
 	bGateway.Labels = map[string]string{"app": "agent-zzz-gateway"}
 	h := newUsageHarness(t, a, append(usageDefaultObjects(created), b, bGateway)...)
+	h.p.polled = everyAgentKey
 	const budget = 50 * time.Millisecond
 	h.p.pollBudget = func() time.Duration { return budget }
 	h.stub.block(gatewayAddr())
@@ -3574,6 +3585,7 @@ func TestUsagePoller_StreaksSurviveAnotherCRsPoll(t *testing.T) {
 	secondGateway := usageGatewayPod("second-gateway-aaa", "gw-second", "10.0.1.10", created)
 	secondGateway.Namespace, secondGateway.Labels = second.Namespace, map[string]string{"app": second.Name + "-gateway"}
 	h := newUsageHarness(t, first, append(usageDefaultObjects(created), second, secondGateway)...)
+	h.p.polled = everyAgentKey
 	h.stub.set(brokerAddr(), 1, nil)
 	h.stub.fail(gatewayAddr(), usageScrapeKindConnect)
 	h.stub.fail("10.0.1.10:9095", usageScrapeKindConnect)
@@ -4123,6 +4135,7 @@ func TestUsagePoller_ABudgetCutResumesAtTheCutCRNextPoll(t *testing.T) {
 	bGateway.Namespace = usageTestNamespaceB
 	bGateway.Labels = map[string]string{"app": "agent-zzz-gateway"}
 	h := newUsageHarness(t, a, append(usageDefaultObjects(created), b, bGateway)...)
+	h.p.polled = everyAgentKey
 	const budget = 50 * time.Millisecond
 	h.p.pollBudget = func() time.Duration { return budget }
 	bAddr := "10.0.2.10:9095"
@@ -4202,6 +4215,7 @@ func TestUsagePoller_AStreakSurvivesASweepThatCompletesWithoutRevisitingTheCR(t 
 	zGateway.Namespace = usageTestNamespaceB
 	zGateway.Labels = map[string]string{"app": "agent-zzz-gateway"}
 	h := newUsageHarness(t, a, append(usageDefaultObjects(created), z, zGateway)...)
+	h.p.polled = everyAgentKey
 	const budget = 50 * time.Millisecond
 	h.p.pollBudget = func() time.Duration { return budget }
 
@@ -5717,4 +5731,15 @@ func TestUsagePoller_PrunedReadingRecordIsNotCarriedOrRefreshedByUnrelatedCounte
 			}
 		})
 	}
+}
+
+// everyAgentKey polls every CR in the list, for the tests of the cursor, the
+// budget and the per-CR streaks: one PlatformAgent per cluster polls one, the
+// active agent (activeAgentKeys), so those paths need more than one CR polled.
+func everyAgentKey(agents []agentv1alpha1.PlatformAgent) map[types.NamespacedName]bool {
+	keys := map[types.NamespacedName]bool{}
+	for i := range agents {
+		keys[client.ObjectKeyFromObject(&agents[i])] = true
+	}
+	return keys
 }

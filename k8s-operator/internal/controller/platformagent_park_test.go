@@ -137,8 +137,8 @@ func TestTheOldestPlatformAgentIsActiveByTimestampThenName(t *testing.T) {
 	}
 	other := agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "elsewhere", Namespace: "team-b", CreationTimestamp: metav1.NewTime(parkT0.Add(time.Hour))}}
 	keys := activeAgentKeys([]agentv1alpha1.PlatformAgent{a, b, other})
-	if len(keys) != 2 || !keys[types.NamespacedName{Name: "zeta"}] || !keys[types.NamespacedName{Namespace: "team-b", Name: "elsewhere"}] {
-		t.Errorf("one active agent per namespace: %v", keys)
+	if len(keys) != 1 || !keys[types.NamespacedName{Name: "zeta"}] {
+		t.Errorf("one active agent per cluster, the oldest across namespaces: %v", keys)
 	}
 }
 
@@ -828,44 +828,52 @@ func TestAParkedAgentWaitsForItsSessionAndJobPods(t *testing.T) {
 // The bus stream poller and the usage poller skip a parked agent: its status
 // is never written by them.
 func TestThePollersSkipAParkedAgent(t *testing.T) {
-	older, newer := parkPair("b-agent")
-	stale := metav1.Condition{Type: busStreamsPresentConditionType, Status: metav1.ConditionTrue, Reason: "Present", LastTransitionTime: metav1.NewTime(parkT0)}
-	older.Status.Conditions = []metav1.Condition{stale}
-	newer.Status.Conditions = []metav1.Condition{stale}
-	r, cl := newSplitReconciler(t, newer, older)
-	p := &BusStreamPoller{r: r, now: func() time.Time { return parkT0 }, streaks: map[types.UID]*busStreamStreak{}}
-	p.pollOnce(context.Background())
-	got := func(a *agentv1alpha1.PlatformAgent) *metav1.Condition {
-		live := &agentv1alpha1.PlatformAgent{}
-		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(a), live); err != nil {
-			t.Fatal(err)
-		}
-		return meta.FindStatusCondition(live.Status.Conditions, busStreamsPresentConditionType)
-	}
-	if got(older) != nil {
-		t.Fatal("precondition: the poller didn't reach the active agent (its unprovisioned bus's condition stayed)")
-	}
-	if got(newer) == nil {
-		t.Error("the bus stream poller wrote the parked agent's status")
-	}
-	// The usage poller itself: a poll writes each polled agent's usage
-	// ConfigMap, so the parked agent must end up with none.
-	up := &UsageCounterPoller{
-		r:          r,
-		source:     &stubUsageSource{},
-		now:        func() time.Time { return parkT0 },
-		pollBudget: func() time.Duration { return usageCountersPollInterval },
-		streaks:    map[usageStreakKey]*usageScrapeStreak{},
-	}
-	up.pollOnce(context.Background())
-	usageCM := func(a *agentv1alpha1.PlatformAgent) bool {
-		return parkObjExists(t, cl, types.NamespacedName{Namespace: a.Namespace, Name: a.Name + usageCountersConfigMapSuffix}, &corev1.ConfigMap{})
-	}
-	if !usageCM(older) {
-		t.Fatal("precondition: the usage poller didn't write the active agent's ConfigMap")
-	}
-	if usageCM(newer) {
-		t.Error("the usage poller polled the parked agent")
+	// Parked by an older agent in its own namespace, or in another.
+	for name, elsewhere := range map[string]string{"in its namespace": "", "in another": "team-b"} {
+		t.Run(name, func(t *testing.T) {
+			older, newer := parkPair("b-agent")
+			if elsewhere != "" {
+				newer.Namespace = elsewhere
+			}
+			stale := metav1.Condition{Type: busStreamsPresentConditionType, Status: metav1.ConditionTrue, Reason: "Present", LastTransitionTime: metav1.NewTime(parkT0)}
+			older.Status.Conditions = []metav1.Condition{stale}
+			newer.Status.Conditions = []metav1.Condition{stale}
+			r, cl := newSplitReconciler(t, newer, older)
+			p := &BusStreamPoller{r: r, now: func() time.Time { return parkT0 }, streaks: map[types.UID]*busStreamStreak{}}
+			p.pollOnce(context.Background())
+			got := func(a *agentv1alpha1.PlatformAgent) *metav1.Condition {
+				live := &agentv1alpha1.PlatformAgent{}
+				if err := cl.Get(context.Background(), client.ObjectKeyFromObject(a), live); err != nil {
+					t.Fatal(err)
+				}
+				return meta.FindStatusCondition(live.Status.Conditions, busStreamsPresentConditionType)
+			}
+			if got(older) != nil {
+				t.Fatal("precondition: the poller didn't reach the active agent (its unprovisioned bus's condition stayed)")
+			}
+			if got(newer) == nil {
+				t.Error("the bus stream poller wrote the parked agent's status")
+			}
+			// The usage poller itself: a poll writes each polled agent's usage
+			// ConfigMap, so the parked agent must end up with none.
+			up := &UsageCounterPoller{
+				r:          r,
+				source:     &stubUsageSource{},
+				now:        func() time.Time { return parkT0 },
+				pollBudget: func() time.Duration { return usageCountersPollInterval },
+				streaks:    map[usageStreakKey]*usageScrapeStreak{},
+			}
+			up.pollOnce(context.Background())
+			usageCM := func(a *agentv1alpha1.PlatformAgent) bool {
+				return parkObjExists(t, cl, types.NamespacedName{Namespace: a.Namespace, Name: a.Name + usageCountersConfigMapSuffix}, &corev1.ConfigMap{})
+			}
+			if !usageCM(older) {
+				t.Fatal("precondition: the usage poller didn't write the active agent's ConfigMap")
+			}
+			if usageCM(newer) {
+				t.Error("the usage poller polled the parked agent")
+			}
+		})
 	}
 }
 

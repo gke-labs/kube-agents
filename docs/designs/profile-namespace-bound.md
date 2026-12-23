@@ -274,8 +274,8 @@ Six lines of these steps are choices, each with its other way:
   author of the task can steer it.
 
 A requester that is no person gets no namespace target: no binding can list the A2A console's
-shared principal, the inject door, the MCP server, the shared-token class of the A2A door, a
-Teams user, an AgentSchedule or a trigger. The membership of a tier has the same limit today.
+shared principal, the inject door, the MCP server, the shared-token class of the A2A door, an
+AgentSchedule or a trigger. The membership of a tier has the same limit today.
 
 Why one profile and a binding, and not a profile for each team:
 

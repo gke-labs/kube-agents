@@ -17,6 +17,14 @@ one broker pod serves at a time, and after a restart the next answer of the
 forge says how much quota is left.
 
 Git transfers (clone, publish, snapshot) are not API calls and are not counted.
+
+Where a forge reports no quota the budget paces against a figure it assumes
+(`CALLS_PER_HOUR_ENV`). It watches two ways that figure can be wrong, raises
+each as a warning with one log line, and changes no decision for either: the
+jobs are held at it for most of an hour (too low for the repository list), or
+the forge keeps refusing calls for rate limit while no more than the figure
+is sent (too high for the forge). Section 5 of the design, "When the assumed
+figure is wrong".
 """
 
 from __future__ import annotations
@@ -110,6 +118,63 @@ CALLS_PER_HOUR_MAX = 1_000_000
 # A value longer than this is not a figure in the bounds.
 _CALLS_PER_HOUR_MAX_CHARS = 7
 
+# Where the figure in force came from, as the pace series and log lines say it.
+PACE_SOURCE_DEFAULT = "default"
+PACE_SOURCE_CONFIGURED = "configured"
+# The two warnings on that figure.
+PACE_BEHIND = "behind"
+PACE_REFUSED = "refused"
+# How far back a warning looks: a quiet hour clears it, and a budget that has
+# watched for less cannot say a warning is over.
+PACE_WINDOW_SECONDS = 3600.0
+# "Behind" counts the 10-minute periods (the walking jobs' timer, on the
+# budget's own clock) in which a call was held for allowance at the assumed
+# figure: raised at this many of the six kept, cleared at none, which is 50
+# to 60 minutes after the last hold. One period is a first pass spending what
+# a start saved; three is three runs that met a hold, and can be a little
+# over 10 minutes apart.
+PACE_SLOT_SECONDS = 600.0
+PACE_BEHIND_SLOTS = 3
+# "Refused" counts the forge's own rate-limit refusals in the last hour, by
+# the minute: raised once this many different minutes held a refusal,
+# cleared at none (59 to 60 minutes after the last). Minutes, not refusals:
+# a call that names no job is never held, so one pass over many
+# repositories can be refused many times in a second, and that is one
+# burst, a forge's passing trouble. Three minutes is a forge that went on
+# refusing: for a held priority the second and third come after the 60- and
+# 120-second holds; calls that are never held bring them with the next
+# passes that meet the forge, of one job or of several.
+PACE_REFUSAL_BUCKET_SECONDS = 60.0
+PACE_REFUSALS = 3
+# What a job that walks the list asks of one repository in an hour at its
+# 10-minute timer, on the per-repository path: the design's figures (section
+# 6.5: the issue poll's one listing a run and the open proposal listing's
+# one), where a listing is one request: GitHub, GitLab, Bitbucket. A
+# repository with 100 open issues or more takes two calls a run of
+# the poll, and the readings listing asks only when a repository's proposals
+# change: neither is counted, so the figure is a floor. Arithmetic for the
+# "needed" figure a warning names, never for a decision. The change that
+# moves a job onto the budget, or onto a combined request, sets its figure
+# here. The figure is an hour's average,
+# so it holds only where the allowance a quota saves (SAVED_WINDOW_PART of
+# its window) carries one timer period: a run sends its calls in a burst,
+# and on a shorter window (GitLab's minute) the burst is held at a figure
+# whose average would do. No figure is named there (`_needed`).
+JOB_CALLS_PER_REPOSITORY_HOUR: Mapping[str, int] = {
+    JOB_ISSUE_POLL: 6,
+    JOB_PROPOSAL_LISTING: 6,
+}
+# A forge whose listings cost more requests than that, by the provider name
+# the budget is told (`Forge.name`). Gitea's adapter reads a listing in pages
+# of 50 until an empty page ends it, whatever the caller asks: two requests a
+# listing for a repository with 1 to 50 open issues (the poll) or open pull
+# requests (the shared listing), so 12 an hour each. One with none takes one
+# request and one with 51 or more takes three or more: still a floor.
+PROVIDER_GITEA = "gitea"
+PROVIDER_JOB_CALLS_PER_REPOSITORY_HOUR: Mapping[str, Mapping[str, int]] = {
+    PROVIDER_GITEA: {JOB_ISSUE_POLL: 12, JOB_PROPOSAL_LISTING: 12},
+}
+
 # The forge refused a call for rate limit and gave no time: hold for this
 # long, twice as long on each refusal that follows, and never past the cap.
 REFUSAL_HOLD_SECONDS = 60.0
@@ -123,6 +188,8 @@ MAX_QUOTA_CALLS = 1_000_000_000
 MAX_RESET_AHEAD_SECONDS = 7 * 24 * 3600.0
 # What `_stamp` writes for a time it has none of, or cannot write.
 UNKNOWN_TIME = "unknown"
+# What a pace log line writes for a count nobody could give it.
+UNKNOWN_COUNT = "unknown"
 
 # The answer a held call gets: the code a forge's own refusal has, with the
 # time to try again and who held it.
@@ -220,17 +287,86 @@ class _Scope:
     refused_until: float = 0.0
     refusals: int = 0
     holding: dict[int, str] = field(default_factory=dict)
+    # What the pace warnings read, and no decision does. Whether a forge
+    # answer came back, and whether one ever reported a count: the assumed
+    # figure is in force from the first until the second.
+    answered: bool = False
+    quota_reported: bool = False
+    # The jobs of priorities 2 to 4 that asked, the 10-minute periods with a
+    # call held for allowance, and the forge's refusals and the calls sent.
+    paced_jobs: set[str] = field(default_factory=set)
+    short: "_Tally" = field(default_factory=lambda: _Tally(PACE_SLOT_SECONDS, PACE_WINDOW_SECONDS))
+    refused_calls: "_Tally" = field(default_factory=lambda: _Tally(PACE_REFUSAL_BUCKET_SECONDS, PACE_WINDOW_SECONDS))
+    sent: "_Tally" = field(default_factory=lambda: _Tally(PACE_REFUSAL_BUCKET_SECONDS, PACE_WINDOW_SECONDS))
+    warned: set[str] = field(default_factory=set)
+
+
+class _Tally:
+    """Events counted in buckets of `width` seconds, kept for `span` seconds."""
+
+    def __init__(self, width: float, span: float) -> None:
+        self._width = width
+        self._keep = int(math.ceil(span / width))
+        self._buckets: dict[int, int] = {}
+
+    def add(self, tick: float) -> None:
+        bucket = int(tick // self._width)
+        self._buckets[bucket] = self._buckets.get(bucket, 0) + 1
+        self._drop(tick)
+
+    def total(self, tick: float) -> int:
+        """The events of the span that ends at `tick`."""
+        self._drop(tick)
+        return sum(self._buckets.values())
+
+    def buckets(self, tick: float) -> int:
+        """The buckets of that span with an event in them."""
+        self._drop(tick)
+        return len(self._buckets)
+
+    def _drop(self, tick: float) -> None:
+        oldest = int(tick // self._width) - self._keep
+        for bucket in [bucket for bucket in self._buckets if bucket <= oldest]:
+            del self._buckets[bucket]
+
+
+@dataclass(frozen=True)
+class Pace:
+    """The assumed figure on one host that reports no quota, and its warnings."""
+
+    host: str
+    provider: str
+    calls_per_hour: int
+    source: str
+    # The managed repositories that spend one quota of the host and the
+    # figure they need, when the list could be read and a job whose cost is
+    # known walks it. A forge keeps a quota per scope (per repository owner
+    # on GitHub, the whole host elsewhere), and the figure is each quota's
+    # own, so these are of the scope that needs the largest figure.
+    repositories: int | None
+    needed: int | None
+    behind: bool
+    refusals: int
+    refused: bool
+
+
+def _configured_calls(environ: Mapping[str, str] | None) -> tuple[str, int | None]:
+    """`CALLS_PER_HOUR_ENV` as written, and the figure it names when it names one in the bounds."""
+    raw = str((os.environ if environ is None else environ).get(CALLS_PER_HOUR_ENV) or "").strip()
+    if raw and len(raw) <= _CALLS_PER_HOUR_MAX_CHARS and raw.isascii() and raw.isdigit():
+        value = int(raw)
+        if CALLS_PER_HOUR_MIN <= value <= CALLS_PER_HOUR_MAX:
+            return raw, value
+    return raw, None
 
 
 def calls_per_hour_setting(environ: Mapping[str, str] | None = None) -> int:
     """The calls an hour assumed of a forge that reports no quota (`CALLS_PER_HOUR_ENV`)."""
-    raw = str((os.environ if environ is None else environ).get(CALLS_PER_HOUR_ENV) or "").strip()
+    raw, value = _configured_calls(environ)
     if not raw:
         return DEFAULT_CALLS_PER_WINDOW
-    if len(raw) <= _CALLS_PER_HOUR_MAX_CHARS and raw.isascii() and raw.isdigit():
-        value = int(raw)
-        if CALLS_PER_HOUR_MIN <= value <= CALLS_PER_HOUR_MAX:
-            return value
+    if value is not None:
+        return value
     LOGGER.warning(
         "forge budget: %s is not a whole number from %d to %d; using %d",
         CALLS_PER_HOUR_ENV,
@@ -241,6 +377,38 @@ def calls_per_hour_setting(environ: Mapping[str, str] | None = None) -> int:
     return DEFAULT_CALLS_PER_WINDOW
 
 
+def calls_per_hour_configured(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether the figure in force is the install's own (`CALLS_PER_HOUR_ENV`), not the default."""
+    return _configured_calls(environ)[1] is not None
+
+
+def allowance_per_hour(calls_per_hour: int, window: float = DEFAULT_WINDOW_SECONDS) -> float:
+    """The calls an hour priorities 2 to 4 get of an assumed figure, on a quota counted over `window`."""
+    length = window if window and window > 0 else DEFAULT_WINDOW_SECONDS
+    assumed = max(1, round(calls_per_hour * length / DEFAULT_WINDOW_SECONDS))
+    return float(max(0, assumed - reserve(assumed))) * DEFAULT_WINDOW_SECONDS / length
+
+
+def job_calls_per_repository_hour(provider: str, job: str) -> int:
+    """What `job` asks of one repository in an hour on `provider`'s forge, 0 for a job with no figure."""
+    figures = PROVIDER_JOB_CALLS_PER_REPOSITORY_HOUR.get(provider, {})
+    return figures.get(job, JOB_CALLS_PER_REPOSITORY_HOUR.get(job, 0))
+
+
+def calls_per_hour_for(demand: float, window: float = DEFAULT_WINDOW_SECONDS) -> int | None:
+    """The smallest figure whose allowance carries `demand` calls an hour, or None when none in the bounds does."""
+    if demand <= 0 or allowance_per_hour(CALLS_PER_HOUR_MAX, window) < demand:
+        return None
+    low, high = CALLS_PER_HOUR_MIN, CALLS_PER_HOUR_MAX
+    while low < high:
+        middle = (low + high) // 2
+        if allowance_per_hour(middle, window) >= demand:
+            high = middle
+        else:
+            low = middle + 1
+    return low
+
+
 class ForgeBudget:
     """The broker's one count of forge calls, and the decision to hold one."""
 
@@ -249,6 +417,7 @@ class ForgeBudget:
         clock: Callable[[], float] = time.time,
         calls_per_window: int = DEFAULT_CALLS_PER_WINDOW,
         monotonic: Callable[[], float] = time.monotonic,
+        calls_configured: bool = False,
     ) -> None:
         # `clock` is epoch time, read only against the reset time a forge
         # reports and for the `retry_at` a caller is told. `monotonic`
@@ -263,6 +432,19 @@ class ForgeBudget:
         self._calls: dict[tuple[int, str], int] = {}
         self._held: dict[int, int] = {}
         self._request = threading.local()
+        # For the pace warnings: where the figure came from, when the budget
+        # began to watch, and who counts the managed repositories by the
+        # (host, scope) their quota is kept under (set by the broker; the
+        # budget itself knows no repository).
+        self._source = PACE_SOURCE_CONFIGURED if calls_configured else PACE_SOURCE_DEFAULT
+        self._since = self._monotonic()
+        self.repositories: Callable[[], Mapping[tuple[str, str], int]] | None = None
+        self._changes: list[_PaceChange] = []
+        # The hosts any quota of which has reported a count: such a forge
+        # reports its quota, and a call of its that answers with no reading
+        # (an identity lookup the CLI makes with no headers) is not paced at
+        # the assumed figure for the warnings.
+        self._reporting: set[str] = set()
 
     # ---- which job is asking ---------------------------------------------
 
@@ -286,6 +468,7 @@ class ForgeBudget:
         job = self.current_job()
         priority = job_priority(job)
         now, tick = self._clock(), self._monotonic()
+        self._announce()
         with self._lock:
             scope = self._scope(key, provider, window, tick)
             if priority != PRIORITY_WAITING:
@@ -295,10 +478,12 @@ class ForgeBudget:
                 if reason:
                     self._held[priority] = self._held.get(priority, 0) + 1
                     self._note_holding(key, scope, priority, reason, retry_at)
+                    self._note_pace(key, scope, job, tick, reason)
                     raise held(retry_at)
                 self._note_released(key, scope, priority)
             counted = (priority, provider)
             self._calls[counted] = self._calls.get(counted, 0) + 1
+            self._note_pace(key, scope, job, tick)
 
     def observe(
         self,
@@ -324,6 +509,10 @@ class ForgeBudget:
         reset = _reset(getattr(reading, "reset_at", None), now)
         with self._lock:
             scope = self._scope(key, provider, window, tick)
+            # The forge reports a count: the assumed figure is not what paces.
+            scope.quota_reported = True
+            self._reporting.add(key.host)
+            self._judge(key, scope, tick)
             self._expire(scope, now, tick)
             known = scope.reset_at if scope.remaining is not None else None
             if reset is None and known is not None:
@@ -366,6 +555,20 @@ class ForgeBudget:
             else:
                 wait = REFUSAL_HOLD_SECONDS * REFUSAL_HOLD_GROWTH ** min(scope.refusals - 1, _GROWTH_STEPS_MAX)
             scope.refused_until = max(scope.refused_until, tick + min(wait, MAX_HOLD_SECONDS))
+            # A refusal is the forge answering.
+            scope.answered = True
+            scope.refused_calls.add(tick)
+            self._judge(key, scope, tick)
+        self._announce()
+
+    def answered(self, key: QuotaKey, provider: str, window: float | None = None) -> None:
+        """The forge answered a call on `key`: from here its silence on a quota is its own."""
+        tick = self._monotonic()
+        with self._lock:
+            scope = self._scope(key, provider, window, tick)
+            scope.answered = True
+            self._judge(key, scope, tick)
+        self._announce()
 
     def above_reserve(self, key: QuotaKey) -> bool:
         """Whether the forge reports more left of `key` than the reserve kept for priority 1.
@@ -413,6 +616,179 @@ class ForgeBudget:
                 if known is None or scope.remaining < known[1]:
                     least[pair] = (scope.limit, scope.remaining)
         return least
+
+    def watched_seconds(self) -> float:
+        """How long the budget has watched: under PACE_WINDOW_SECONDS it cannot say a warning is over."""
+        return max(0.0, self._monotonic() - self._since)
+
+    def pace(self) -> list[Pace]:
+        """The assumed figure and its warnings, one entry a host that reports no quota, in host order.
+
+        A host is here from its first answer until an answer on any of its
+        quotas reports a count.
+        Its quotas are read together: a warning on one is the host's. The
+        figure needed is worked out per scope, from the repositories that
+        spend that scope's quota, and the largest is the host's: the setting
+        is one figure, assumed of every quota alike.
+        """
+        tick = self._monotonic()
+        hosts: dict[str, list[tuple[str, _Scope]]] = {}
+        with self._lock:
+            for key, scope in self._scopes.items():
+                self._judge(key, scope, tick)
+                if self._assumed(key, scope):
+                    hosts.setdefault(key.host, []).append((key.scope, scope))
+            found = [
+                (
+                    host,
+                    scopes[0][1].provider,
+                    [(name, self._demand_per_repository(scope), scope.window) for name, scope in scopes],
+                    any(PACE_BEHIND in scope.warned for _, scope in scopes),
+                    max(scope.refused_calls.total(tick) for _, scope in scopes),
+                    any(PACE_REFUSED in scope.warned for _, scope in scopes),
+                )
+                for host, scopes in sorted(hosts.items())
+            ]
+        self._announce()
+        counts = self._repository_counts() if found else None
+        out = []
+        for host, provider, demands, behind, refusals, refused in found:
+            # Per scope: its own repositories against its own quotas. The
+            # scope that needs the largest figure is the one reported, then
+            # the one with the most repositories.
+            repositories, needed = None, None
+            for name in sorted({name for name, _, _ in demands}):
+                count = counts.get((host, name)) if counts is not None else None
+                if count is None:
+                    continue
+                figure = self._needed(count, [(per, window) for scope, per, window in demands if scope == name])
+                if repositories is None or (figure or 0, count) > (needed or 0, repositories):
+                    repositories, needed = count, figure
+            # A host that refuses on one quota is not asked for more on another:
+            # "refused" takes "behind" down for the whole host, as for one quota.
+            out.append(
+                Pace(
+                    host, provider, self._calls_per_window, self._source, repositories, needed,
+                    behind and not refused, refusals, refused,
+                )
+            )
+        return out
+
+    # ---- the pace warnings -------------------------------------------------
+
+    def _assumed(self, key: QuotaKey, scope: _Scope) -> bool:
+        """Whether the assumed figure is what paces this quota: the forge answered on it, and no quota of the host has reported a count."""
+        return scope.answered and not scope.quota_reported and key.host not in self._reporting
+
+    @staticmethod
+    def _demand_per_repository(scope: _Scope) -> int:
+        """Calls an hour the jobs that asked on this quota make for one repository."""
+        return sum(job_calls_per_repository_hour(scope.provider, job) for job in scope.paced_jobs)
+
+    @staticmethod
+    def _needed(repositories: int | None, demands: Iterable[tuple[int, float]]) -> int | None:
+        """The figure the repositories of one quota scope need, or None where none can be named (JOB_CALLS_PER_REPOSITORY_HOUR)."""
+        demands = [(per_repository, window) for per_repository, window in demands if per_repository > 0]
+        if not repositories or any(window * SAVED_WINDOW_PART < PACE_SLOT_SECONDS for _, window in demands):
+            return None
+        figures = [calls_per_hour_for(per_repository * repositories, window) for per_repository, window in demands]
+        known = [figure for figure in figures if figure is not None]
+        return max(known) if known else None
+
+    def _repository_counts(self) -> Mapping[str, int] | None:
+        """The managed repositories by (host, scope), or None when nobody counts them or the list cannot be read."""
+        if self.repositories is None:
+            return None
+        try:
+            counts = self.repositories()
+        except Exception as exc:  # noqa: BLE001 -- a count for a message never fails the caller
+            LOGGER.warning("forge budget: the repositories of a host were not counted type=%s", type(exc).__name__)
+            return None
+        return counts if isinstance(counts, Mapping) else None
+
+    def _note_pace(self, key: QuotaKey, scope: _Scope, job: str, tick: float, reason: str = "") -> None:
+        """Keep what the warnings read of one decision already made: a call sent, or held for `reason`."""
+        if job:
+            scope.paced_jobs.add(job if job in JOBS else JOB_OTHER)
+        if not reason:
+            scope.sent.add(tick)
+        elif reason == REASON_ALLOWANCE and not scope.quota_reported:
+            scope.short.add(tick)
+        self._judge(key, scope, tick)
+
+    def _judge(self, key: QuotaKey, scope: _Scope, tick: float) -> None:
+        """Raise or clear this quota's warnings, under the lock; what changed is said outside it (`_announce`).
+
+        Two thresholds each, so neither flaps: "refused" is raised once
+        PACE_REFUSALS different minutes of the last hour held a refusal while
+        no more calls went out than the figure allows (more than that is not
+        the figure's doing),
+        and "behind" at PACE_BEHIND_SLOTS periods with a call held for
+        allowance; each is cleared by an hour with none. A forge that refuses
+        is not asked for more, so "refused" takes "behind" down with it.
+        """
+        in_force = self._assumed(key, scope)
+        refusals = scope.refused_calls.total(tick)
+        if PACE_REFUSED in scope.warned:
+            refused = in_force and refusals > 0
+        else:
+            minutes = scope.refused_calls.buckets(tick)
+            refused = in_force and minutes >= PACE_REFUSALS and scope.sent.total(tick) <= self._calls_per_window
+        short = scope.short.buckets(tick)
+        if PACE_BEHIND in scope.warned:
+            behind = in_force and not refused and short > 0
+        else:
+            behind = in_force and not refused and short >= PACE_BEHIND_SLOTS
+        for warning, raised in ((PACE_REFUSED, refused), (PACE_BEHIND, behind)):
+            if raised == (warning in scope.warned):
+                continue
+            if raised:
+                scope.warned.add(warning)
+            else:
+                scope.warned.discard(warning)
+            self._changes.append(
+                _PaceChange(warning, raised, key, scope.provider, refusals, self._demand_per_repository(scope), scope.window)
+            )
+
+    def _announce(self) -> None:
+        """One log line a change: a warning is said when it starts and when it ends, never per call.
+
+        Outside the lock, because the line for "behind" counts the managed
+        repositories. A change a held call made is said by the next call.
+        """
+        if not self._changes:
+            return
+        with self._lock:
+            changes, self._changes = self._changes, []
+        counts = self._repository_counts() if any(c.raised and c.warning == PACE_BEHIND for c in changes) else None
+        for change in changes:
+            key = change.key
+            if not change.raised:
+                LOGGER.info(
+                    "forge budget: pace warning over warning=%s provider=%s host=%s scope=%s resource=%s",
+                    change.warning, change.provider, key.host, key.scope, key.resource,
+                )
+            elif change.warning == PACE_BEHIND:
+                repositories = counts.get((key.host, key.scope)) if counts is not None else None
+                needed = self._needed(repositories, [(change.per_repository, change.window)])
+                LOGGER.warning(
+                    "forge budget: pace behind provider=%s host=%s scope=%s resource=%s calls_per_hour=%d source=%s "
+                    "repositories=%s needed_calls_per_hour=%s: the forge reports no request quota and priorities 2 "
+                    "to 4 are held at this figure, so background work runs behind; set %s in spec.deployment.env "
+                    "to what the forge allows",
+                    change.provider, key.host, key.scope, key.resource, self._calls_per_window, self._source,
+                    UNKNOWN_COUNT if repositories is None else repositories,
+                    UNKNOWN_COUNT if needed is None else needed, CALLS_PER_HOUR_ENV,
+                )
+            else:
+                LOGGER.warning(
+                    "forge budget: pace refused provider=%s host=%s scope=%s resource=%s calls_per_hour=%d source=%s "
+                    "refusals_last_hour=%d: the forge reports no request quota and refused calls for rate limit "
+                    "while no more than this figure was sent; set %s in spec.deployment.env to what the forge "
+                    "allows, lower than this",
+                    change.provider, key.host, key.scope, key.resource, self._calls_per_window, self._source,
+                    change.refusals, CALLS_PER_HOUR_ENV,
+                )
 
     # ---- arithmetic, under the lock ----------------------------------------
 
@@ -547,6 +923,19 @@ class ForgeBudget:
         )
 
 
+@dataclass(frozen=True)
+class _PaceChange:
+    """One warning of one quota that started or ended, with what its log line says."""
+
+    warning: str
+    raised: bool
+    key: QuotaKey
+    provider: str
+    refusals: int
+    per_repository: int
+    window: float
+
+
 def _stamp(epoch: float | None) -> str:
     if not epoch:
         return UNKNOWN_TIME
@@ -672,6 +1061,7 @@ class MeteredTransport:
                 self._budget.refused(key, self._provider, self._retry_after(), window)
             raise
         self._note_quota(key, before)
+        self._budget.answered(key, self._provider, window)
         return answer
 
     def _reading(self) -> tuple[str | None, Any]:

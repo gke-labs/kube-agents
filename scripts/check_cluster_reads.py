@@ -102,10 +102,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import itertools
 import re
 import shlex
 import sys
+from collections import deque
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
@@ -192,7 +194,7 @@ FLAGS_WITH_VALUE = frozenset(
         "--as-uid", "--cache-dir", "--certificate-authority", "--client-certificate", "--client-key",
         "--tls-server-name", "--subresource", "--raw", "-f", "--filename",
         "-k", "--kustomize", "-v", "--v", "--field-manager", "--profile", "--profile-output",
-        OUTPUT_SHORT_FLAG, OUTPUT_LONG_FLAG,
+        "--proxy-url", OUTPUT_SHORT_FLAG, OUTPUT_LONG_FLAG,
     }
 )
 
@@ -228,6 +230,18 @@ ENV_COMMAND = "env"
 # `< in > out` has blanks inside the brackets and is left alone.
 PLACEHOLDER_RE = re.compile(r"<(?=\S)([^<>\n]+?)(?<=\S)>")
 PLACEHOLDER_JOIN = "_"
+# Characters that `PLACEHOLDER_RE` or `shlex` (POSIX mode) can drop without
+# splitting a token, allowing adjacent fragments to join into `kubectl`
+# (`k"u"bectl`, `k\ubectl`, `<k>ubectl`). Stripping them before searching for
+# `KUBECTL` keeps `may_mention_kubectl` a sound necessary condition.
+SHELL_JOINER_CHARS = "'\"\\<>"
+SHELL_JOINER_TABLE = str.maketrans("", "", SHELL_JOINER_CHARS)
+# AST node field inspected for leading docstrings (same contract as `ast.walk`
+# checking `getattr(node, "body", None)`).
+AST_BODY_FIELD = "body"
+# Field values whose subtrees can never hold a string expression, sequence,
+# `for` loop, or `body` list (zero-field AST nodes are also skipped via `_fields`).
+AST_SKIP_TYPES = frozenset((str, int, bool, float, bytes, type(None), ast.Name, ast.alias, ast.Import, ast.ImportFrom))
 SHELL_COMMENT_PREFIX = "#"
 SHELL_CONTINUATION = "\\"
 # What a Python f-string resolves to where a value goes; a kinds token that
@@ -489,15 +503,21 @@ class ModuleConstants:
         self.resolving: set[str] = set()
         # A loop variable bound to each element of a literal sequence in turn
         # (`for kind in KINDS:`), so the body is judged once per element: the
-        # loop's first and last line, its variable and the elements. The
-        # element in force while a literal is resolved sits in `bound`.
-        self.loops: list[tuple[int, int, str, list[str]]] = []
+        # loop's first and last line, its variable and the elements, indexed by
+        # variable name and populated via `register_loop` during `python_findings`'s
+        # breadth-first walk (every enclosing `for` is visited before its descendants).
+        # The element in force while a literal is resolved sits in `bound`.
+        self.loops_by_name: dict[str, list[tuple[int, int, str, list[str]]]] = {}
         self.bound: dict[str, str] = {}
-        for node in ast.walk(module):
-            if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-                values = self.sequence(node.iter)
-                if values and all(isinstance(value, str) for value in values):
-                    self.loops.append((node.lineno, node.end_lineno or node.lineno, node.target.id, values))
+
+    def register_loop(self, node: ast.For) -> None:
+        """Record a `for` loop over a literal string sequence unless it shadows a module constant."""
+        if isinstance(node.target, ast.Name) and node.target.id not in self.nodes:
+            values = self.sequence(node.iter)
+            if values and all(isinstance(value, str) for value in values):
+                self.loops_by_name.setdefault(node.target.id, []).append(
+                    (node.lineno, node.end_lineno or node.lineno, node.target.id, values)
+                )
 
     def string(self, node: ast.expr) -> Token:
         """The string a node resolves to, or None."""
@@ -579,11 +599,21 @@ class ModuleConstants:
         loop's is read from the inner loop. A list or tuple names its
         elements; an f-string the values it formats.
         """
-        names = {element.id for element in direct_names(node) if element.id not in self.nodes}
+        if not self.loops_by_name:
+            yield {}
+            return
+        names = {element.id for element in direct_names(node) if element.id in self.loops_by_name}
+        if not names:
+            yield {}
+            return
+        lineno = node.lineno
         enclosing = sorted(
-            (loop for loop in self.loops if loop[2] in names and loop[0] <= node.lineno <= loop[1]),
+            (loop for name in names for loop in self.loops_by_name[name] if loop[0] <= lineno <= loop[1]),
             key=lambda loop: loop[0],
         )
+        if not enclosing:
+            yield {}
+            return
         for combination in itertools.product(*(loop[3] for loop in enclosing)):
             yield {loop[2]: value for loop, value in zip(enclosing, combination)}
 
@@ -610,14 +640,38 @@ def is_string_expression(node: ast.AST) -> bool:
     return isinstance(node, ast.JoinedStr)
 
 
-def docstring_ids(module: ast.Module) -> set[int]:
-    """The ids of the string constants that are docstrings."""
-    ids = set()
-    for node in ast.walk(module):
-        body = getattr(node, "body", None)
-        if isinstance(body, list) and body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
-            ids.add(id(body[0].value))
-    return ids
+def _append_shell_text_findings(findings: list[Finding], path: Path, lineno: int, text: str) -> None:
+    for offset, line in enumerate(text.splitlines()):
+        if not may_mention_kubectl(line):
+            continue
+        for argv in commands(line):
+            rule = judge(argv, python_argv=False)
+            if rule is not None:
+                findings.append(Finding(path, lineno + offset, rule, render(argv)))
+
+
+def _append_string_expr_findings(
+    findings: list[Finding], path: Path, constants: ModuleConstants, node: ast.expr
+) -> None:
+    for binding in constants.bindings(node):
+        constants.bound = binding
+        resolved = constants.string(node)
+        constants.bound = {}
+        if resolved is not None and KUBECTL in resolved:
+            _append_shell_text_findings(findings, path, node.lineno, resolved)
+
+
+def _append_sequence_findings(
+    findings: list[Finding], path: Path, constants: ModuleConstants, node: ast.expr
+) -> None:
+    for binding in constants.bindings(node):
+        constants.bound = binding
+        tokens = constants.sequence(node)
+        constants.bound = {}
+        if tokens is not None:
+            rule = judge(tokens, python_argv=True)
+            if rule is not None:
+                findings.append(Finding(path, node.lineno, rule, render(tokens)))
 
 
 def python_findings(path: Path, text: str) -> list[Finding]:
@@ -626,43 +680,67 @@ def python_findings(path: Path, text: str) -> list[Finding]:
     except SyntaxError:
         return []
     constants = ModuleConstants(module)
-    docstrings = docstring_ids(module)
-    # The fragments of an f-string or a concatenation already read as one
-    # text, and the operands of a `+` of sequences already judged as one argv,
-    # are not read again on their own.
-    read_as_part: set[int] = set()
-    findings = []
-    for node in ast.walk(module):
-        if id(node) in read_as_part:
+    docstrings: set[int] = set()
+    findings: list[Finding] = []
+    # Single breadth-first pass matching `ast.walk`: every `for` loop, `body`
+    # docstring, and enclosing expression is popped before its descendants, and
+    # same-line findings keep their breadth-first order. Handled string
+    # expressions simply omit their children from the queue; `skip_seq_and_binop`
+    # is True beneath a non-string `+` so nested lists, tuples, and `+`
+    # expressions are not judged again on their own (while leaf strings and
+    # f-strings beneath it still are).
+    queue: deque[tuple[ast.AST, bool]] = deque(((module, False),))
+    popleft = queue.popleft
+    append = queue.append
+    while queue:
+        node, skip_seq_and_binop = popleft()
+        node_type = type(node)
+        if node_type is ast.Constant:
+            if id(node) not in docstrings:
+                _append_shell_text_findings(findings, path, node.lineno, node.value)
             continue
-        if is_string_expression(node) and id(node) not in docstrings:
-            read_as_part.update(id(inner) for inner in ast.walk(node))
-            for binding in constants.bindings(node):
-                constants.bound = binding
-                text = constants.string(node)
-                constants.bound = {}
-                if text is None or KUBECTL not in text:
-                    continue
-                for offset, line in enumerate(text.splitlines()):
-                    for argv in commands(line):
-                        rule = judge(argv, python_argv=False)
-                        if rule is not None:
-                            findings.append(Finding(path, node.lineno + offset, rule, render(argv)))
+        if node_type is ast.JoinedStr:
+            _append_string_expr_findings(findings, path, constants, node)
             continue
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            read_as_part.update(id(inner) for inner in ast.walk(node) if isinstance(inner, (ast.List, ast.Tuple, ast.BinOp)))
-        elif not isinstance(node, (ast.List, ast.Tuple)):
-            continue
-        for binding in constants.bindings(node):
-            constants.bound = binding
-            tokens = constants.sequence(node)
-            constants.bound = {}
-            if tokens is None:
+        if not skip_seq_and_binop and node_type is ast.BinOp and type(node.op) is ast.Add:
+            if is_string_expression(node):
+                _append_string_expr_findings(findings, path, constants, node)
                 continue
-            rule = judge(tokens, python_argv=True)
-            if rule is not None:
-                findings.append(Finding(path, node.lineno, rule, render(tokens)))
-    # `ast.walk` is breadth-first; the report reads in line order.
+            _append_sequence_findings(findings, path, constants, node)
+            skip_seq_and_binop = True
+        elif not skip_seq_and_binop and (node_type is ast.List or node_type is ast.Tuple):
+            _append_sequence_findings(findings, path, constants, node)
+        elif node_type is ast.For:
+            constants.register_loop(node)
+        node_dict = node.__dict__
+        if AST_BODY_FIELD in node_dict:
+            body = node_dict[AST_BODY_FIELD]
+            if (
+                type(body) is list
+                and body
+                and type(body[0]) is ast.Expr
+                and type(body[0].value) is ast.Constant
+                and type(body[0].value.value) is str
+                and KUBECTL in body[0].value.value
+            ):
+                docstrings.add(id(body[0].value))
+        for field in node._fields:
+            child = node_dict.get(field)
+            child_type = type(child)
+            if child_type is list:
+                for item in child:
+                    item_type = type(item)
+                    if item_type is ast.Constant:
+                        if type(item.value) is str and KUBECTL in item.value:
+                            append((item, skip_seq_and_binop))
+                    elif item_type not in AST_SKIP_TYPES and isinstance(item, ast.AST) and item._fields:
+                        append((item, skip_seq_and_binop))
+            elif child_type is ast.Constant:
+                if type(child.value) is str and KUBECTL in child.value:
+                    append((child, skip_seq_and_binop))
+            elif child_type not in AST_SKIP_TYPES and isinstance(child, ast.AST) and child._fields:
+                append((child, skip_seq_and_binop))
+    # The walk is breadth-first; the report reads in line order.
     return sorted(findings, key=lambda finding: finding.line)
 
 
@@ -733,10 +811,16 @@ def joined_lines(lines: Iterable[tuple[int, str]]) -> Iterator[tuple[int, str]]:
         yield start, SPACE.join(buffer)
 
 
+def may_mention_kubectl(text: str) -> bool:
+    """True when `text` can yield a token containing `kubectl` after placeholder and shell lexing."""
+    lower = text.lower()
+    return KUBECTL in lower or KUBECTL in lower.translate(SHELL_JOINER_TABLE)
+
+
 def shell_line_findings(path: Path, lines: Iterable[tuple[int, str]]) -> list[Finding]:
     findings = []
     for number, line in joined_lines(lines):
-        if line.lstrip().startswith(SHELL_COMMENT_PREFIX):
+        if line.lstrip().startswith(SHELL_COMMENT_PREFIX) or not may_mention_kubectl(line):
             continue
         for argv in commands(line):
             rule = judge(argv, python_argv=False)
@@ -746,6 +830,8 @@ def shell_line_findings(path: Path, lines: Iterable[tuple[int, str]]) -> list[Fi
 
 
 def shell_findings(path: Path, text: str) -> list[Finding]:
+    if not may_mention_kubectl(text):
+        return []
     return shell_line_findings(path, enumerate(text.splitlines(), start=1))
 
 
@@ -771,7 +857,7 @@ def markdown_code(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str
     for _, line in prose:
         offsets.append(offsets[-1] + len(line) + len(LINE_BREAK))
     for match in CODE_SPAN_RE.finditer(joined):
-        index = max(i for i, offset in enumerate(offsets) if offset <= match.start())
+        index = bisect.bisect_right(offsets, match.start()) - 1
         if WARNING_MARKER in prose[index][1]:
             continue
         spans.append((prose[index][0], match.group("code").replace(LINE_BREAK, SPACE)))
@@ -779,6 +865,8 @@ def markdown_code(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str
 
 
 def markdown_findings(path: Path, text: str) -> list[Finding]:
+    if not may_mention_kubectl(text):
+        return []
     fenced, spans = markdown_code(text)
     return shell_line_findings(path, fenced) + shell_line_findings(path, spans)
 

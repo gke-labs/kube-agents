@@ -329,7 +329,7 @@ func (g *Gateway) spendOffer(ctx context.Context, rec *SessionRecord, msg Inboun
 		return false
 	}
 	offer.Used, offer.UsedBy = true, msg.MessageID
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		// Not spent: the press is refused and the presser told to press
 		// again, so the record the turn writes at its end must not carry
 		// the offer as used.
@@ -354,7 +354,7 @@ func (g *Gateway) unspendOffer(ctx context.Context, rec *SessionRecord, msg Inbo
 		return
 	}
 	offer.Used, offer.UsedBy = false, ""
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		offer.Used, offer.UsedBy = true, msg.MessageID
 		g.log.Error("confirm offer left spent: its task did not start and the record did not take the put-back", "conversation", rec.Key, "offer", offer.ID, "err", err)
 		return

@@ -189,7 +189,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 # One tick at a time, and one scan at a time -- set per job below rather than
 # here: a slow tick overlapping the next would race on the published
@@ -344,9 +343,9 @@ jobs:
     concurrency:
       group: ci-health
       cancel-in-progress: false
-    # The workflow-level grant plus the writes the header explains: the
-    # gate comment on a pull request (a red run, a lost build node, or a
-    # deadline kill), the tracking issue (an OUTAGE, or a lost_pods
+    # Read-only contents, OIDC for Google Cloud WIF, plus the writes the header
+    # explains: the gate comment on a pull request (a red run, a lost build
+    # node, or a deadline kill), the tracking issue (an OUTAGE, or a lost_pods
     # condition) and, once armed, the nightly bug and the coverage-gap issue.
     permissions:
       contents: read

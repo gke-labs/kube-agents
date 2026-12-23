@@ -38,6 +38,8 @@ from credential_proxy import (
     Rule,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 _TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 _ENVELOPE = ("severity", "timestamp", "logger", "message")
 _TOOL_AUDIT = (
@@ -177,7 +179,7 @@ class _BrokerWithJsonLog(unittest.TestCase):
 
         # The class `serve` opens on TCP, so its error hook is under test too.
         self.server = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
@@ -601,7 +603,7 @@ class ListenerFaultsAreJsonTest(_BrokerWithJsonLog):
         # without its own guard a client reset would be logged as a fault.
         credential_proxy.LOGGER.setLevel(logging.DEBUG)
         proxy = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), credential_proxy.AgentAPIProxyHandler)
-        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(proxy.server_close)
         self.addCleanup(proxy.shutdown)
         stderr = io.StringIO()
@@ -667,7 +669,7 @@ class HostileInputUnderTheJsonFormatterTest(unittest.TestCase):
 
         self.server = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 

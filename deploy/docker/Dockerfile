@@ -60,10 +60,10 @@ ARG ENVOY_IMAGE=envoyproxy/envoy
 ARG GH_VERSION=2.108.0
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
-# The credential-proxy image's base: the Python the inventory already pins for
-# the shell sandbox, not the Hermes image. See the proxy-tools stage.
-ARG PYTHON_IMAGE=python
-ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
+# The credential-proxy image's base: Ubuntu 26.04 LTS pinned by digest in
+# images.json, not the Hermes image. See the proxy-tools stage.
+ARG UBUNTU_IMAGE=ubuntu
+ARG UBUNTU_VERSION=resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 # Declared here as well as in the `platform` stage that consumes it, so the
 # credential-proxy build -- which shares deploy/docker/cloudbuild.yaml and is
 # therefore handed the same --build-arg -- does not warn about an argument no
@@ -187,26 +187,32 @@ RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICEN
     GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
     /licenses/notices.sh save . /workspace/licenses-a2a ./cmd/a2a
 
-# Transitive Go module license notices and reciprocal (MPL-2.0) module source
-# archives for the gh CLI binary shipped in credential-proxy. gh itself is
-# installed from upstream's .deb in proxy-tools; this stage resolves
-# github.com/cli/cli/v2 at the same GH_VERSION, checks its module zip and
-# go.mod against GH_MODULE_SUM with GOSUMDB=off, verifies every transitive
-# dependency against gh's checked go.sum, and runs hack/licenses/go_tool_notices.sh
-# over ./cmd/gh for the target platform.
-FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS gh-notices
+# Compile the gh CLI from its pinned Go module for credential-proxy and collect
+# its transitive Go module license notices and reciprocal (MPL-2.0) module
+# source archives in one stage. Mirrors the wrapper-module `go get` floor
+# pattern in deploy/sandbox/Dockerfile (helm-builder, leeway-builder,
+# tofu-builder): verifies github.com/cli/cli/v2@v${GH_VERSION} against
+# GH_MODULE_SUM and its proxy go.mod with GOSUMDB=off, then builds inside a
+# temporary wrapper module with floor-guarded `go get` bumps verified via
+# sum.golang.org (currently github.com/go-openapi/swag/yamlutils@v0.30.1 for
+# CVE-2026-85280). Building via the wrapper module records the pinned module
+# and its h1: sum in `go version -m` instead of (devel), and running
+# hack/licenses/go_tool_notices.sh against that wrapper module with GOPROXY=off
+# covers the exact linked dependency versions (including any bumped module).
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS gh-builder
 ENV GOTOOLCHAIN=local
-ENV GOSUMDB=off
 ARG TARGETOS
 ARG TARGETARCH
 ARG GH_VERSION
 ARG GH_MODULE_SUM=h1:/ED1Ho3Yoc5dLgV23Me8G4KSsFOhIp0wovLgR7GyAng=
+ARG GH_MIN_GO_VERSION=1.27.5
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     set -eu; \
     GH_MODULE=github.com/cli/cli/v2; \
     export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}"; \
-    MODULE_SUM="$(go mod download -json "${GH_MODULE}@v${GH_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')"; \
+    MODULE_SUM="$(GOSUMDB=off go-fetch-retry go mod download -json "${GH_MODULE}@v${GH_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')"; \
     if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${GH_MODULE_SUM}" ]; then \
       echo "the module ${GH_MODULE}@v${GH_VERSION} has sum '${MODULE_SUM}', not GH_MODULE_SUM (${GH_MODULE_SUM})" >&2; \
       exit 1; \
@@ -216,11 +222,35 @@ RUN --mount=type=bind,source=hack/licenses,target=/mnt \
       echo "the proxy go.mod for ${GH_MODULE}@v${GH_VERSION} does not match the checked module zip" >&2; \
       exit 1; \
     fi; \
-    (cd "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" && GOFLAGS=-mod=readonly go list -deps ./cmd/gh >/dev/null); \
-    GO_LICENSES_BIN=/usr/local/bin/go-licenses \
+    mkdir -p /tmp/gh-build /out; \
+    (cd /tmp/gh-build && \
+      go mod init build && \
+      awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}/go.mod" >> go.mod && \
+      go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}" && \
+      for req in github.com/go-openapi/swag/yamlutils@v0.30.1; do \
+        pkg="${req%@*}"; floor="${req#*@}"; \
+        cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
+        if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
+          go-fetch-retry go get "${req}" || exit 1; \
+        fi; \
+      done && \
+      go build -trimpath -ldflags="-s -w -X github.com/cli/cli/v2/internal/build.Version=${GH_VERSION}" -o /out/gh "${GH_MODULE}/cmd/gh"); \
+    go version -m /out/gh; \
+    BUILT_MODULE="$(go version -m /out/gh | awk '$1 == "mod" { print $2 "@" $3 " " $4 }')"; \
+    if [ "${BUILT_MODULE}" != "${GH_MODULE}@v${GH_VERSION} ${GH_MODULE_SUM}" ]; then \
+      echo "the Go build information of gh names its module '${BUILT_MODULE}', not ${GH_MODULE}@v${GH_VERSION} ${GH_MODULE_SUM}" >&2; \
+      exit 1; \
+    fi; \
+    BUILT_GO="$(go version /out/gh | sed -n 's/^.*: go\([0-9][0-9.]*\)$/\1/p')"; \
+    if [ -z "${BUILT_GO}" ] || [ "$(printf '%s\n%s\n' "${GH_MIN_GO_VERSION}" "${BUILT_GO}" | sort -V | head -n1)" != "${GH_MIN_GO_VERSION}" ]; then \
+      echo "gh was built with Go '${BUILT_GO}', below the floor ${GH_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \
+      exit 1; \
+    fi; \
+    GOPROXY=off GOSUMDB=off GO_LICENSES_BIN=/usr/local/bin/go-licenses \
       IDENTIFY_LICENSE_BIN=/usr/local/bin/identify_license \
-      /mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh; \
-    test -s /out/licenses/README && test -s /out/licenses/third_party/go/LICENSE && test -s /out/src/README
+      /mnt/go_tool_notices.sh save /tmp/gh-build /out/licenses /out/src gh "${GH_MODULE}" "${GH_MODULE}/cmd/gh"; \
+    rm -rf /tmp/gh-build; \
+    test -x /out/gh && test -s /out/licenses/README && test -s /out/licenses/third_party/go/LICENSE && test -s /out/src/README
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
 # files instead, because the copy leaves things out: three packages for their
@@ -315,7 +345,7 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # copies this tree in as its one base layer: a file an upgrade replaces in a
 # later layer stays in the layer under it, and here the old file is never in a
 # pushed image. The credential-proxy image is not built on this tree: it is
-# built on the python base, and its proxy-tools stage upgrades its own Debian
+# built on the Ubuntu base, and its proxy-tools stage upgrades its own Ubuntu
 # packages from the live archive. The archive is the pinned snapshot only for
 # this RUN; the
 # image keeps Hermes' own sources, so agent-base's later installs read the live
@@ -2175,6 +2205,20 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # that adds a fourth such site gets read. See the module
 # docstring in deploy/docker/patches/apply_reasoning_not_reply.py.
 #
+# content_filter_retry rides it too: a provider can answer a call with finish
+# reason content_filter and no reply text, and Hermes ends the turn failed
+# without a second try. A task card's worker is started again by the
+# dispatcher; a cron run is not, so a first-run audit that hit one such call
+# filed no report. The call is now sent once more, once per model call, when
+# the answer has no text and no fallback provider is waiting; a second such
+# answer fails the turn as before. A block by a guardrail the deployer
+# configured, or a refusal with no text, reaches Hermes as the same finish and
+# gets the same one retry: the same filter runs again, the cost is one extra
+# call, and a second block shows the same failure. The rule is hermes_cli/content_filter_retry.py,
+# copied in below. See the module docstrings in
+# deploy/docker/patches/content_filter_retry.py and
+# deploy/docker/patches/apply_content_filter_retry.py.
+#
 # unstructured_reasoning_replay rides it too (#3206): Gemini through LiteLLM
 # sometimes writes its reasoning as plain assistant content under a first line
 # `thought` or `thought:`, with reasoning_content empty, and once a session's
@@ -2193,6 +2237,7 @@ COPY --chmod=0644 deploy/docker/patches/kanban_guardrail_exit.py \
      deploy/docker/patches/rate_limit_retry_delay.py \
      deploy/docker/patches/rate_limit_backoff_floor.py \
      deploy/docker/patches/permission_refusal_stop.py \
+     deploy/docker/patches/content_filter_retry.py \
      deploy/docker/patches/unstructured_reasoning.py \
      /opt/hermes/hermes_cli/
 COPY deploy/docker/patches/apply_kanban_guardrail_exit.py \
@@ -2226,6 +2271,8 @@ COPY deploy/docker/patches/apply_kanban_guardrail_exit.py \
      deploy/docker/patches/verify_permission_refusal_stop.py \
      deploy/docker/patches/apply_reasoning_not_reply.py \
      deploy/docker/patches/verify_reasoning_not_reply.py \
+     deploy/docker/patches/apply_content_filter_retry.py \
+     deploy/docker/patches/verify_content_filter_retry.py \
      deploy/docker/patches/apply_unstructured_reasoning_replay.py \
      deploy/docker/patches/verify_unstructured_reasoning_replay.py \
      deploy/docker/patches/patchlib.py \
@@ -2245,6 +2292,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_cgroup_memory_sample.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_permission_refusal_stop.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_reasoning_not_reply.py /opt/hermes && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_content_filter_retry.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_unstructured_reasoning_replay.py /opt/hermes && \
     grep -q 'if sys.platform == "linux":  # kube-agents patch: state-db-synchronous-full' /opt/hermes/hermes_state_wal.py && \
     grep -q "if _kanban_halt_nudge:" /opt/hermes/agent/turn_tool_round.py && \
@@ -2268,6 +2316,8 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     grep -q 'kube-agents patch: cluster-dns-not-local' /opt/hermes/agent/model_metadata.py && \
     grep -q 'kube-agents patch: cgroup-memory-sample' /opt/hermes/gateway/lifecycle_ledger.py && \
     grep -q 'kube-agents patch: reasoning_not_reply' /opt/hermes/agent/turn_final_response.py && \
+    grep -q 'kube-agents patch: content_filter_retry' /opt/hermes/agent/turn_truncation.py && \
+    grep -q 'kube-agents patch: content_filter_retry' /opt/hermes/agent/turn_response_check.py && \
     grep -q 'kube-agents patch: unstructured_reasoning_replay' /opt/hermes/agent/turn_context.py && \
     grep -q 'kube-agents patch: unstructured_reasoning_replay' /opt/hermes/agent/chat_completion_helpers.py && \
     cd /opt/hermes && /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_state_db_synchronous_full.py && \
@@ -2286,6 +2336,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_policy_refusal_hint.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_permission_refusal_stop.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_reasoning_not_reply.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_content_filter_retry.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_unstructured_reasoning_replay.py && \
     rm -rf /tmp/kanban-guardrail-exit
 
@@ -3225,13 +3276,14 @@ COPY agents/chat/scripts/ agents/platform/scripts/ bench/kube_agents_bench/shell
 #                              side — see tests/test_sandbox_mirror.py.
 #   sqlite_journal_migrate.py  converts the databases Hermes opens through
 #                              apply_wal_with_fallback (state.db, kanban.db, the cron,
-#                              project, evidence, response, memory and Discord stores)
-#                              out of WAL once the operator pins database.journal_mode:
-#                              delete (entrypoint step 1.7 in the owner, --check in the
-#                              non-owner's wait). Hermes never downgrades a database that
-#                              is already WAL, so without this the pin reaches only
-#                              databases created after it — see
-#                              tests/test_sqlite_journal_migrate.py.
+#                              project, evidence, response, memory and Discord stores),
+#                              and the Session KV store the entrypoint names with
+#                              --database, out of WAL once the operator pins
+#                              database.journal_mode: delete (entrypoint step 1.7 in the
+#                              owner, --check in the non-owner's wait). Hermes never
+#                              downgrades a database that is already WAL, so without
+#                              this the pin reaches only databases created after it —
+#                              see tests/test_sqlite_journal_migrate.py.
 #   terminal_env_pin.py        copies the managed terminal settings into every profile's
 #                              .env and checks with Hermes that scheduled runs resolve the
 #                              ssh backend (entrypoint step 4b, fatal; cluster_agent_profile.py
@@ -3281,15 +3333,29 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/generate_sop_geography.py --fill \
 # reason in step 2a.
 COPY --chown=hermes:hermes agents/platform/hindsight/ /opt/platform-template/hindsight/
 
-# Copy the Cluster Agent profile TEMPLATE (SOUL, config, skills), scaffolded
-# into per-cluster Hermes profiles at runtime by scripts/cluster_agent_profile.py,
-# plus persona/, copied but not scaffolded.
-COPY --chown=hermes:hermes agents/cluster/ /opt/cluster-template/
+# Copy the Cluster Agent profile TEMPLATE (SOUL, AGENTS, CAPABILITIES, config,
+# skills), scaffolded into per-cluster Hermes profiles at runtime by
+# scripts/cluster_agent_profile.py. Kept to the Hermes template items so
+# agents/cluster/persona/ (shipped in its own persona-cluster image by
+# a2a/Dockerfile.persona-cluster) stays out of this image and its build cache.
+COPY --chown=hermes:hermes agents/cluster/SOUL.md \
+     agents/cluster/AGENTS.md \
+     agents/cluster/CAPABILITIES.md \
+     agents/cluster/config.yaml \
+     /opt/cluster-template/
+COPY --chown=hermes:hermes agents/cluster/skills/ /opt/cluster-template/skills/
 
-# Copy the GKE Support Agent (tse) profile TEMPLATE (SOUL, config, skills),
-# scaffolded into the optional `tse` Hermes profile at runtime when enabled,
-# plus persona/, copied but not scaffolded.
-COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/
+# Copy the GKE Support Agent (tse) profile TEMPLATE (SOUL, AGENTS,
+# CAPABILITIES, config, skills), scaffolded into the optional `tse` Hermes
+# profile at runtime when enabled. Kept to the Hermes template items so
+# agents/tse/persona/ (shipped in its own persona-tse image by
+# a2a/Dockerfile.persona-tse) stays out of this image and its build cache.
+COPY --chown=hermes:hermes agents/tse/SOUL.md \
+     agents/tse/AGENTS.md \
+     agents/tse/CAPABILITIES.md \
+     agents/tse/config.yaml \
+     /opt/tse-template/
+COPY --chown=hermes:hermes agents/tse/skills/ /opt/tse-template/skills/
 
 # Platform config is self-contained (scaffold does not merge again): build it by
 # merging the shared defaults base with the platform overrides and bake it into
@@ -3745,7 +3811,7 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 # binary and its config, the two Go binaries start-services supervises, and the
 # container's entrypoint.
 #
-# FROM the python base, not FROM agent-base. This is the one image that holds
+# FROM the Ubuntu base, not FROM agent-base. This is the one image that holds
 # real credentials, and nothing it runs is Hermes: start-services launches
 # Python scripts from /opt/defaults/scripts, Envoy and two static Go
 # binaries, and the scripts' only reference to a Hermes module is a guarded
@@ -3756,8 +3822,8 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 # Here the package set is declared: the apt list below, the pinned CLIs, and
 # deploy/docker/credential-proxy-requirements.txt.
 #
-# The base is the python image the inventory already pins for the shell
-# sandbox, so the change adds no upstream to mirror. gcloud does not use it: the
+# The base is the Ubuntu 26.04 LTS image pinned in images.json (restricted to
+# main and universe components). gcloud does not use the system Python: the
 # google-cloud-cli package carries its own interpreter.
 #
 # What the stage keeps from the image it replaces, because something outside
@@ -3770,6 +3836,8 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 #     in the image uses it (start-services names /usr/local/bin/python3). The
 #     end-to-end tests, scripts/exec_tunnel.py and the bench tools `kubectl
 #     exec` that path in a running container, on installs of either lineage.
+#     The operator names it as the command of the scope publisher's Job, which
+#     runs from this image.
 #   - procps: start-services signals its supervisors' children with pkill.
 #     curl is not kept: the build downloads with it, and the last RUN of
 #     this stage removes it. feedback_summary.py reads the broker's /metrics
@@ -3785,7 +3853,7 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 # /etc/envoy and the other directories are made in the RUNs rather than by a
 # COPY, because a `--chmod`ed COPY propagates its file mode to the parents it
 # creates and 0644 on a directory is not traversable by the runtime uid.
-FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS proxy-tools
+FROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION} AS proxy-tools
 
 # The two the Hermes image set and the processes here ran under: unbuffered
 # output, so a log line reaches the container log when it is written, and no
@@ -3796,7 +3864,7 @@ ENV PYTHONUNBUFFERED=1 \
 # The credential-aware CLIs, each at a stated version. Dependabot maintains the
 # Python lock below and has no view of an ARG: gcloud and kubectl stay a bump by
 # hand in this block, while gh's pins (global GH_VERSION, GH_MODULE_SUM in
-# gh-notices, and the .deb/license digests below) are reported weekly by
+# gh-builder, and GH_LICENSE_SHA256 below) are reported weekly by
 # scripts/tool_pin_report.py.
 #
 # gcloud and its GKE auth plugin come from Google's apt repository at one
@@ -3810,12 +3878,13 @@ ENV PYTHONUNBUFFERED=1 \
 # every supported minor, about 400MB installed, at whatever version the day's
 # build resolved.
 #
-# gh is the release .deb, checked against the checksum its release publishes.
-# The broker passes `gh api` one flag an older gh rejects, on the read of a pull
-# request's diff (`cli_raw_read_args` on the forge in agents/platform/scripts/
-# providers/github/forge.py says why). The code and the binary ship in this one
-# image, so the check after the install is what keeps a pin moved back below
-# that flag from shipping: the build fails instead of every diff read.
+# gh is compiled from its pinned Go module in gh-builder and copied to
+# /usr/bin/gh below. The broker passes `gh api` one flag an older gh rejects,
+# on the read of a pull request's diff (`cli_raw_read_args` on the forge in
+# agents/platform/scripts/providers/github/forge.py says why). The code and the
+# binary ship in this one image, so the check after the COPY is what keeps a
+# pin moved back below that flag from shipping: the build fails instead of
+# every diff read.
 #
 # gsutil's tests come out of Google's package in the layer that installs it, so
 # no layer holds them: the tests of gsutil and of each library it vendors, about
@@ -3831,41 +3900,40 @@ ENV PYTHONUNBUFFERED=1 \
 # vendored library's single module named `test.py` (chardet, crcmod, fasteners)
 # stays, because no name here is `test.py`.
 ARG GCLOUD_VERSION=595.0.0
-ARG KUBECTL_VERSION=1.36.8
-ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
-ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
+ARG KUBECTL_VERSION=1.38.0
+ARG KUBECTL_SHA256_AMD64=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+ARG KUBECTL_SHA256_ARM64=221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0
 ARG GH_VERSION
-ARG GH_SHA256_AMD64=76a64c047e63e296c7dc193ec56918dd852b6da8f1dbeeab5e60eb1faed01b7f
-ARG GH_SHA256_ARM64=dc79baf37de1cd59e48ea51176ab2e2f86822da14fc1f7aec7a9c5f6792843ac
-# The license files of the software here that no Debian package brings, under
+# The license files of the software here that no OS package brings, under
 # /usr/share/licenses/<name>. kubectl's are the LICENSES tree of
 # kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, as in
 # the shell sandbox (tests/test_image_tool_notices.py holds the images' digests
-# equal). gh's .deb has no copyright file and the envoy image has no license
+# equal). gh is copied from gh-builder and the envoy image has no license
 # file, so each project's own files come from its release tag checked against a
 # digest here (gh's LICENSE, Envoy's LICENSE and NOTICE). Transitive notices for
 # gh's Go modules (and the verified MPL-2.0 source zip for hashicorp/go-version)
-# are built in gh-notices; transitive notices for Envoy's compiled-in C++,
+# are built in gh-builder; transitive notices for Envoy's compiled-in C++,
 # API proto, and Rust standard library dependencies are generated by
 # hack/licenses/envoy_notices.py, committed under hack/licenses/envoy/, and
 # verified against ENVOY_VERSION and /usr/local/bin/envoy below. Rust crates
 # for Envoy's builtin dynamic-module extensions are fetched from Envoy's pinned
 # Cargo.lock into /usr/share/licenses/envoy/rust/ via cargo_notices.py.
-# google-cloud-cli is a Debian package with its own copyright file, and carries
+# google-cloud-cli is a .deb package with its own copyright file, and carries
 # the license files of what it bundles inside /usr/lib/google-cloud-sdk.
 # ENVOY_VERSION pins the image by tag and digest (v1.2.3@sha256:...); the tag
 # half is the release the two files are read from.
 ARG ENVOY_VERSION
-ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
+ARG KUBERNETES_TAR_SHA256=b6ce0b9ed3e26ef809c057b5397e43370cf163d0d2f042d5e0790042d3a98b76
 ARG GH_LICENSE_SHA256=6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f
 ARG ENVOY_LICENSE_SHA256=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 ARG ENVOY_NOTICE_SHA256=329d90738f1ee3633da8e7439ea6f9624ec6274a9cbd72437aafa0e8df9de32e
 ARG ENVOY_CARGO_LOCK_SHA256=5d56bce0f6c04ebf961e2b23405b61920b778a1e1ac5413be2c733e5fb75aac1
-# `apt-get upgrade` because `install` leaves a package the python base already
-# holds at the base's version, even when Debian has published a security
+# `apt-get upgrade` because `install` leaves a package the Ubuntu base already
+# holds at the base's version, even when Ubuntu has published a security
 # update for it (openssl, for one). It runs on the same `apt-get update` as the
-# install, so both take the newest version the base's sources (trixie,
-# trixie-updates and trixie-security) offer when the layer is built.
+# install, so both take the newest version the restricted `main` and `universe`
+# Ubuntu sources (resolute, resolute-updates and resolute-security) offer when
+# the layer is built.
 # `upgrade` installs no new package, so it says nothing about an update that
 # needs one and leaves it out: the commands after it fail the build if a
 # package is on hold or kept back, as hermes-cleaned does. The simulation is
@@ -3878,19 +3946,34 @@ ARG ENVOY_CARGO_LOCK_SHA256=5d56bce0f6c04ebf961e2b23405b61920b778a1e1ac5413be2c7
 # the agent image takes them into this image too. The first command only
 # puts the date in the build log.
 ARG DEBIAN_SNAPSHOT
-RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSHOT (${DEBIAN_SNAPSHOT}) moves" && \
+# The Ubuntu base image carries /usr/bin/pebble, a Go binary that no package
+# owns and that nothing in this image starts. The first commands remove it and
+# its state directory, so a scan of the image's file system reports none of
+# its findings. The base layer keeps the bytes, so the image is no smaller.
+# The build fails if a later base has a package that owns the file, which
+# needs a purge and not a file removal, or if a `pebble` is still on PATH.
+RUN : "Ubuntu packages as the archive has them, layer rebuilt when DEBIAN_SNAPSHOT (${DEBIAN_SNAPSHOT}) moves" && \
+    ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 && \
+    rm -f /usr/bin/pebble && \
+    rm -rf /var/lib/pebble && \
+    ! command -v pebble && \
+    sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources && \
+    ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources && \
     apt-get update && \
-    apt-get upgrade -y --no-install-recommends && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
     test -z "$(apt-mark showhold)" && \
     simulated="$(apt-get -s dist-upgrade)" && \
     if printf '%s\n' "${simulated}" | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi && \
-    apt-get install -y --no-install-recommends \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
       curl \
       git \
-      procps && \
+      procps \
+      python3 && \
+    ln -sf /usr/bin/python3 /usr/local/bin/python3 && \
     curl -fsSL --retry 8 --retry-all-errors -o /usr/share/keyrings/cloud.google.asc https://packages.cloud.google.com/apt/doc/apt-key.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt cloud-sdk main" > /etc/apt/sources.list.d/google-cloud-sdk.list && \
-    apt-get update && apt-get install -y --no-install-recommends \
+    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       "google-cloud-cli=${GCLOUD_VERSION}-0" \
       "google-cloud-cli-gke-gcloud-auth-plugin=${GCLOUD_VERSION}-0" && \
     GSUTIL=/usr/lib/google-cloud-sdk/platform/gsutil && \
@@ -3904,18 +3987,13 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
     rm -rf "${scratch}" && \
     ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
-      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; GH_SHA256="${GH_SHA256_AMD64}" ;; \
-      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; GH_SHA256="${GH_SHA256_ARM64}" ;; \
-      *) echo "no kubectl or gh checksum pinned for ${ARCH}" >&2; exit 1 ;; \
+      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}" ;; \
+      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}" ;; \
+      *) echo "no kubectl checksum pinned for ${ARCH}" >&2; exit 1 ;; \
     esac && \
     curl -fsSL --retry 8 --retry-all-errors -o /usr/local/bin/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
     echo "${KUBECTL_SHA256}  /usr/local/bin/kubectl" | sha256sum -c - && \
     chmod 0755 /usr/local/bin/kubectl && \
-    curl -fL --retry 8 --retry-all-errors -o /tmp/gh.deb "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${ARCH}.deb" && \
-    echo "${GH_SHA256}  /tmp/gh.deb" | sha256sum -c - && \
-    dpkg -i /tmp/gh.deb && \
-    rm -f /tmp/gh.deb && \
-    gh api --help | grep -q -- --allow-escape-sequences && \
     install -d -m 0755 /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src /usr/share/src/gh && \
     curl -fsSL --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" && \
     echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - && \
@@ -3954,13 +4032,12 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
 #
 # pip goes once it has checked what it installed: nothing here installs a
 # package at run time, and the installer and the libraries it vendors are not
-# something the credential container needs to hold. That is two removals: the
-# installed package, and the wheel the standard library's ensurepip bundles,
-# which `python3 <wheel>/pip` runs as it stands and /tmp is writable. Nothing
-# here calls ensurepip or makes a venv. The base image's layer still carries
-# the files; this interpreter's tree under /usr/local does not, and the checks
-# after the removal fail the build if a pip wheel is left there, if pip
-# imports, or if ensurepip can still install one. That is this interpreter
+# something the credential container needs to hold. python3-pip is installed
+# transiently in this RUN and purged right after `pip check` with
+# `apt-get purge -y --auto-remove` so no pip files remain in an earlier layer;
+# Ubuntu's apt python3 ships no ensurepip bundle. The checks after the purge
+# fail the build if a pip wheel is left under /usr (outside google-cloud-sdk),
+# if pip imports, or if ensurepip can still install one. That is this interpreter
 # only: the google-cloud-cli package ships an interpreter of its own under
 # /usr/lib/google-cloud-sdk/platform, with its own pip, and this stage leaves
 # that as Google ships it.
@@ -3975,13 +4052,15 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
 # /mnt, a directory the base image has, so nothing of it is in the layer.
 COPY deploy/docker/credential-proxy-requirements.txt /tmp/credential-proxy-requirements.txt
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
-    python3 -m pip install --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
+    DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pip && \
+    python3 -m pip install --break-system-packages --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
       -r /tmp/credential-proxy-requirements.txt && \
     rm -f /tmp/credential-proxy-requirements.txt && \
     python3 -m pip check && \
-    python3 -m pip uninstall --yes --disable-pip-version-check --root-user-action ignore pip && \
-    rm -rf "$(python3 -c 'import ensurepip, os; print(os.path.join(os.path.dirname(ensurepip.__file__), "_bundled"))')" && \
-    test -z "$(find /usr/local -xdev -iname 'pip-*.whl' -print -quit)" && \
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove python3-pip && \
+    rm -rf /var/lib/apt/lists/* && \
+    test -z "$(find /usr -xdev -path /usr/lib/google-cloud-sdk -prune -o -iname 'pip-*.whl' -print -quit)" && \
     ! python3 -c "import pip" 2>/dev/null && \
     ! python3 -m ensurepip >/dev/null 2>&1 && \
     python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages && \
@@ -3991,7 +4070,7 @@ assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128)
     STDLIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')" && \
     PURELIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
     [ -d "$STDLIB" ] && [ -d "$PURELIB" ] && \
-    { python3 -m compileall -q -j 0 "$STDLIB" || true; } && \
+    { python3 -m compileall -q -j 0 "$STDLIB" "$PURELIB" || true; } && \
     [ "$(find "$STDLIB" -name '*.pyc' -not -path "$PURELIB/*" | head -500 | wc -l)" -ge 500 ] && \
     [ "$(find "$PURELIB" -name '*.pyc' | head -1000 | wc -l)" -ge 1000 ] && \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
@@ -4021,7 +4100,7 @@ RUN groupadd --gid 10000 hermes && \
     mkdir -p -m 0755 /opt/defaults /usr/local/share/kube-agents /opt/hermes/.venv/bin && \
     chmod 0755 /opt/defaults && \
     ln -s /usr/local/bin/python3 /opt/hermes/.venv/bin/python3 && \
-    /opt/hermes/.venv/bin/python3 -c "import sys, yaml; assert sys.prefix == '/usr/local', sys.prefix"
+    /opt/hermes/.venv/bin/python3 -c "import sys, yaml; assert sys.prefix == '/usr', sys.prefix"
 
 COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy
 # The event watcher and the drift detector, which start-services supervises in
@@ -4039,11 +4118,13 @@ COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents
 # one here: its README names the one binary this image has.
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /usr/local/bin/a2a
 COPY --from=a2a-builder /workspace/licenses-a2a/ /usr/share/licenses/kube-agents/a2a/
-COPY --from=gh-notices /out/licenses/ /usr/share/licenses/gh/
-COPY --from=gh-notices /out/src/ /usr/share/src/gh/
+COPY --from=gh-builder --chmod=0755 /out/gh /usr/bin/gh
+COPY --from=gh-builder /out/licenses/ /usr/share/licenses/gh/
+COPY --from=gh-builder /out/src/ /usr/share/src/gh/
 COPY hack/licenses/envoy/third_party/ /usr/share/licenses/envoy/third_party/
 COPY hack/licenses/envoy/README /usr/share/licenses/envoy/README
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    gh api --help | grep -q -- --allow-escape-sequences && \
     curl -fsSL --retry 8 --retry-all-errors -o /tmp/envoy-Cargo.lock "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/Cargo.lock" && \
     echo "${ENVOY_CARGO_LOCK_SHA256}  /tmp/envoy-Cargo.lock" | sha256sum -c - && \
     python3 -B /mnt/cargo_notices.py save /tmp/envoy-Cargo.lock /usr/share/licenses/envoy/rust --root-package envoy-dynamic-modules-builtin-extensions --exceptions /mnt/envoy-cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/envoy && \
@@ -4112,7 +4193,8 @@ FROM proxy-tools AS credential-proxy
 # audit_report_store.py, findings_key.py and findings_listener.py from this
 # path, and the broker runs
 # github_token_refresh.py and git_credential_token_file.py from it and imports
-# some three dozen modules from beside them. The rest of the directory is not
+# some three dozen modules from beside them. The operator's scope publisher
+# Job runs scope_publisher.py from this path. The rest of the directory is not
 # read here; the sidecar has always carried all of it and narrowing it is a
 # separate argument from this one.
 #
@@ -4137,6 +4219,19 @@ COPY --chown=root:root --chmod=0755 \
      deploy/shared/sqlite_journal_migrate.py \
      deploy/shared/terminal_env_pin.py \
      /opt/defaults/scripts/
+
+# The command policy above knows each global flag of the kubectl proxy-tools
+# installs. The broker reads every kubectl command line with the tables of
+# command_policy.py: a global flag in none of them is one it cannot read, and
+# one that changes where the request goes (`--proxy-url`, new in kubectl 1.37)
+# would not be refused. deploy/sandbox/check_kubectl_global_flags.py runs
+# `kubectl options` on the installed binary and fails the build, with the names
+# of the flags, for one no table has, so a kubectl version change that brings a
+# flag stops here. -B, so the check writes no bytecode into
+# /opt/defaults/scripts; the script is mounted for the RUN and is in no layer,
+# which the RUN leaves empty.
+RUN --mount=type=bind,source=deploy/sandbox/check_kubectl_global_flags.py,target=/tmp/check_kubectl_global_flags.py \
+    python3 -I -B /tmp/check_kubectl_global_flags.py /usr/local/bin/kubectl /opt/defaults/scripts/command_policy.py
 
 # No lockfile ships, and no test of this repository or test/`requirements*.txt`
 # of gsutil, as in the agent image (the comment above hermes-cleaned says why).

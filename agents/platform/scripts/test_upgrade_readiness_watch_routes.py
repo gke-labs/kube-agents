@@ -16,6 +16,7 @@ import os
 import tempfile
 import types
 import unittest
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -97,8 +98,10 @@ def table(*, agent=None, resolved_scope=None, clusters=None, configs=None) -> di
 class FakeExecutor:
     """execute_helper_read on an argv table: records each argv and bound; an argv not in the table exits 1."""
 
-    def __init__(self, rows: dict, *, stderr: str = "", timed_out: bool = False, truncated: bool = False):
+    def __init__(self, rows: dict, *, stderr: str = "", timed_out: bool = False, truncated: bool = False, refusals: dict | None = None):
         self.rows = rows
+        self.refusals = refusals or {}
+        self.refusal_flags: dict = {}
         self.calls: list[tuple[list[str], int]] = []
         self.stderr = stderr
         self.timed_out = timed_out
@@ -107,6 +110,11 @@ class FakeExecutor:
     def execute_helper_read(self, argv, bound, caller=None):
         self.calls.append((list(argv), bound))
         key = tuple(argv)
+        if key in self.refusals:
+            # The flags apply to the refused read alone, so a test reaches it.
+            refused = dict(exit_code=1, stdout="", stderr=self.refusals[key], duration_ms=1, truncated=False, timed_out=False)
+            refused.update(self.refusal_flags)
+            return cp.ExecutionResult(**refused)
         if key not in self.rows:
             return cp.ExecutionResult(exit_code=1, stdout="", stderr="NotFound" + self.stderr, duration_ms=1, truncated=False, timed_out=False)
         answer = self.rows[key]
@@ -786,6 +794,141 @@ class TheHandler(unittest.TestCase):
             source,
         )
 
+
+
+
+class AProjectWithItsApiDisabled(unittest.TestCase):
+    """#10654: the versions route answers a project whose own GKE API is off as a
+    project with no clusters, as the report script reads that refusal; any other
+    failure stays the 502 it was."""
+
+    LISTING = ("gcloud", "container", "clusters", "list", f"--project={MANAGEMENT}", "--format=json")
+    BY_ID = (
+        "ERROR: (gcloud.container.clusters.list) PERMISSION_DENIED: Kubernetes Engine API has not been used "
+        f"in project {MANAGEMENT} before or it is disabled. reason: SERVICE_DISABLED"
+    )
+
+    def by_number(self, number):
+        return (
+            "ERROR: (gcloud.container.clusters.list) PERMISSION_DENIED: Kubernetes Engine API has not been used "
+            f"in project {number} before or it is disabled. reason: SERVICE_DISABLED"
+        )
+
+    def versions(self, refusal, resolved_scope=None, project=MANAGEMENT, **flags):
+        rows = table(resolved_scope=resolved_scope, clusters={project: [cluster()]})
+        listing = ("gcloud", "container", "clusters", "list", f"--project={project}", "--format=json")
+        del rows[listing]
+        executor = FakeExecutor(rows, refusals={listing: refusal})
+        executor.refusal_flags = flags
+        status, body = serve(tick(), "GET", versions(project), executor)
+        return status, body, executor
+
+    def test_the_markers_and_pattern_are_the_report_scripts(self):
+        sys.path.insert(0, str(Path(cp.__file__).resolve().parents[1] / "skills" / "fleet-upgrade-verification" / "scripts"))
+        import fleet_upgrade_report as fur
+
+        self.assertEqual(tuple(fur.API_DISABLED_MARKERS), cp.UPGRADE_READINESS_WATCH_API_DISABLED_MARKERS)
+        self.assertEqual(fur.REFUSED_PROJECT_NUMBER_RE.pattern, cp.UPGRADE_READINESS_WATCH_REFUSED_NUMBER_RE.pattern)
+        self.assertEqual(fur.REFUSED_PROJECT_ID_PATTERN, cp.UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN)
+        self.assertEqual(scope_publisher.DOC_NUMBERS, cp.UPGRADE_READINESS_WATCH_DOC_NUMBERS_KEY)
+
+    def test_a_refusal_naming_the_project_by_id_is_no_clusters(self):
+        status, body, executor = self.versions(self.BY_ID)
+        self.assertEqual((200, {"project": MANAGEMENT, "clusters": [], "locations": {}, "apiDisabled": True}), (status, body))
+        self.assertEqual([], [argv for argv, _ in executor.calls if argv[2] == "get-server-config"])
+        self.assertNotIn("PERMISSION_DENIED", json.dumps(body), "the refusal's text is never answered")
+
+    def member_scope(self, number="123456789012", project="member-proj", numbers=None):
+        # The publisher's shape: rows carry no number; the document's numbers map
+        # gives number -> project id.
+        rows = [{"id": project, "via": ["metricsScopes/scope-project"], "outcome": "ok"}]
+        document = {"v": 1, "state": "ok", "projects": rows, "excludedProjects": [],
+                    "numbers": {number: project} if numbers is None else numbers}
+        return {"data": {"resolved-scope.json": json.dumps(document)}}
+
+    def test_a_refusal_naming_a_members_resolved_number_is_no_clusters(self):
+        status, body, _ = self.versions(self.by_number("123456789012"), resolved_scope=self.member_scope(), project="member-proj")
+        self.assertEqual((200, True), (status, body.get("apiDisabled")))
+
+    def test_the_number_comes_from_a_document_the_publisher_built(self):
+        # The scope publisher's own build of a member reached by number (a metrics
+        # scope naming 123456789012, which resolves to foo-project): the route reads
+        # its number from that document as written, not from a hand-built shape.
+        import test_scope_publisher as tsp
+
+        broker = tsp.FakeBroker(assets={}, scopes={"scope-project": ["123456789012"]}, names={"123456789012": "foo-project"})
+        with mock.patch.object(tsp.rec, "COMMAND_RUNNER", broker):
+            document = scope_publisher.build_document(tsp._scope(metricsScopes=["scope-project"]), tsp.MANAGEMENT, None)
+        self.assertEqual({"123456789012": "foo-project"}, document.get(scope_publisher.DOC_NUMBERS), "setup: the publisher records the number")
+        self.assertNotIn(scope_publisher.ROW_NUMBER, document["projects"][0], "setup: the publisher's rows carry no number")
+        scope = {"data": {"resolved-scope.json": json.dumps(document)}}
+        status, body, _ = self.versions(self.by_number("123456789012"), resolved_scope=scope, project="foo-project")
+        self.assertEqual((200, True), (status, body.get("apiDisabled")))
+
+    def test_a_project_the_numbers_map_gives_two_numbers_is_not_matched(self):
+        scope = self.member_scope(numbers={"123456789012": "member-proj", "210987654321": "member-proj"})
+        for number in ("123456789012", "210987654321"):
+            with self.subTest(number=number):
+                status, _, _ = self.versions(self.by_number(number), resolved_scope=scope, project="member-proj")
+                self.assertEqual(502, status)
+
+    def test_the_numbers_map_inverts_to_one_number_per_project(self):
+        self.assertEqual({"a-proj": "1"}, cp.upgrade_readiness_watch_numbers({"1": "a-proj", "2": "b-proj", "3": "b-proj"}))
+        self.assertEqual({}, cp.upgrade_readiness_watch_numbers({"12x": "a-proj", "4": "", "5": 7}))
+        for raw in (None, [], "numbers"):
+            with self.subTest(raw=raw):
+                self.assertEqual({}, cp.upgrade_readiness_watch_numbers(raw))
+
+    def test_a_number_the_scope_gives_the_management_project_is_not_used(self):
+        # The publisher writes no row for the management project, so a number there
+        # is not one it vouches for: the refusal stays unread.
+        scope = self.member_scope(project=MANAGEMENT)
+        status, _, _ = self.versions(self.by_number("123456789012"), resolved_scope=scope)
+        self.assertEqual(502, status)
+
+    def test_every_other_failure_stays_unread(self):
+        document = {"v": 1, "state": "ok", "projects": [{"id": MANAGEMENT}], "excludedProjects": [], "numbers": {"123456789012": MANAGEMENT}}
+        scope = {"data": {"resolved-scope.json": json.dumps(document)}}
+        for name, refusal, resolved_scope in (
+            ("a number the broker doesn't hold", self.by_number("123456789012"), None),
+            ("another project's number (a quota project)", self.by_number("999999999999"), scope),
+            ("another project by id", self.BY_ID.replace(MANAGEMENT, "quota-proj"), None),
+            ("no disabled-API marker", f"ERROR: PERMISSION_DENIED: caller lacks container.clusters.list on project {MANAGEMENT}", None),
+            ("no output", "", None),
+            ("an id that has this one as a prefix", self.BY_ID.replace(f"project {MANAGEMENT} ", f"project {MANAGEMENT}-2 "), None),
+        ):
+            with self.subTest(case=name):
+                status, body, _ = self.versions(refusal, resolved_scope=resolved_scope)
+                self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body))
+        both = self.by_number("123456789012") + " also project 999999999999"
+        status, _, _ = self.versions(both, resolved_scope=self.member_scope(), project="member-proj")
+        self.assertEqual(502, status, "a refusal naming another number too isn't this project's alone")
+        status, body, executor = self.versions(self.BY_ID, timed_out=True)
+        self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_TIMED_OUT}), (status, body), "a timeout is a timeout")
+        self.assertIn(list(self.LISTING), [argv for argv, _ in executor.calls], "the timeout was the cluster list's")
+        status, body, _ = self.versions(self.BY_ID, truncated=True)
+        self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body), "a cut answer's refusal isn't read")
+        status, body, _ = self.versions(self.BY_ID, exit_code=cp.DRAINED_COMMAND_EXIT_CODE)
+        self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body), "a drained command's stderr is cut")
+
+    def test_a_hang_up_on_the_list_gets_no_answer(self):
+        rows = table()
+        del rows[self.LISTING]
+        executor = FakeExecutor(rows, refusals={self.LISTING: self.BY_ID})
+        executor.refusal_flags = {"abandoned": True}
+        handler, replies = handler_for(tick(), "GET", versions(MANAGEMENT), executor)
+        with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: NAMESPACE}):
+            handler._handle_upgrade_readiness_watch()
+        self.assertEqual([], replies)
+
+    def test_the_reader_carries_the_refusal_and_never_answers_it(self):
+        def run(argv, bound):
+            return cp.ExecutionResult(exit_code=1, stdout="", stderr="the refusal", duration_ms=1, truncated=False, timed_out=False)
+
+        read = cp.helper_reader(run, lambda argv: True)
+        with self.assertRaises(cp.HelperReadFailed) as caught:
+            read(["gcloud", "x"])
+        self.assertEqual(("the refusal", cp.SA_ROLE_WATCH_READ_FAILED), (caught.exception.refusal, str(caught.exception)))
 
 if __name__ == "__main__":
     unittest.main()
