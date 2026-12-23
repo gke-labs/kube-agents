@@ -197,7 +197,8 @@ HELM_BINARY = install_footprint.HELM_BINARY
 # tables leave out: standard metadata, the inside of upstream Kubernetes
 # types (which the CRD itself leaves undescribed: k8s-operator/cmd/crd-trim),
 # every paragraph of a field's documentation after the first other than its
-# deprecation notice, and the CEL rules the Constraints column does not carry.
+# deprecation notice, what the trimmed CRD itself keeps for kubectl explain,
+# and the CEL rules the Constraints column does not carry.
 CRD_GROUP = "kubeagents.x-k8s.io"
 CRD_INTRO = (
     "Every field of the `{kind}` resource's `spec` and `status`, generated from the "
@@ -211,9 +212,11 @@ CRD_INTRO = (
     "`parent.child`, with `[]` for each item of a list and `{{}}` for each value of a "
     "map. Each description is the opening paragraph of the field's documentation, "
     "plus its deprecation notice when it has one, and names other fields in their Go "
-    "spelling (`MaxSessions` for `maxSessions`); `kubectl explain "
+    "spelling (`MaxSessions` for `maxSessions`). To keep the CRD and Helm release "
+    "record under Kubernetes' size limits, `kubectl explain "
     "{resource}.spec.<field>` (`{resource}.status.<field>` for a row of the Status "
-    "table) prints the whole text. The Constraints column lists the "
+    "table) prints a one-sentence summary plus any deprecation notice rather than "
+    "the full Go doc comment. The Constraints column lists the "
     "schema bounds on a field: allowed values, ranges, lengths and patterns. The API "
     "server also enforces CEL rules on these fields and on whole sections, which the "
     "column does not show; `kubectl get crd {plural}.{group} -o yaml` lists them "
