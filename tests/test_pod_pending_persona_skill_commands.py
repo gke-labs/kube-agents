@@ -47,12 +47,8 @@ _ALLOWED_PROJECT_VALUES = frozenset({"<project_id>", "$PROFILE_TASK_PROJECT"})
 
 
 def _has_project_flag(raw_tokens: list[str]) -> bool:
-    for i, tok in enumerate(raw_tokens):
-        if tok == "--project" and i + 1 < len(raw_tokens) and raw_tokens[i + 1] in _ALLOWED_PROJECT_VALUES:
-            return True
-        if tok.startswith("--project=") and tok.split("=", 1)[1] in _ALLOWED_PROJECT_VALUES:
-            return True
-    return False
+    vals = _stockout._flag_values(raw_tokens, "--project")
+    return len(vals) == 1 and vals[0] in _ALLOWED_PROJECT_VALUES
 
 
 def _substitute(stage: str, location: str) -> tuple[str, str | None]:
@@ -72,7 +68,7 @@ def _substitute(stage: str, location: str) -> tuple[str, str | None]:
     leftover = _PLACEHOLDER_RE.search(out)
     if leftover:
         return "", f"unknown placeholder {leftover.group(0)}"
-    unquoted = re.sub(r"'[^']*'", "", out)
+    unquoted = _stockout._strip_single_quoted_outside_double(out)
     var = _UNEXPANDED_VAR_RE.search(unquoted)
     if var:
         return "", f"unexpanded variable near {var.group(0)!r}"
@@ -206,6 +202,9 @@ class PodPendingPersonaSkillCommandsTest(unittest.TestCase):
             "sh_fence": "```sh\nkubectl get pods -n <namespace>\n```",
             "indented_code_block": "    kubectl delete pod foo -n prod",
             "inline_delete": "Run `kubectl delete pod foo -n default`.",
+            "escaped_single_quote_chain": "```bash\nkubectl get pods -n <namespace> \\' ; kubectl delete pod foo \\'\n```",
+            "double_quoted_single_var": "```bash\nkubectl get pods -n \"'$EVIL_NS'\"\n```",
+            "gcloud_project_filter_spoof": "```bash\ngcloud container clusters describe <cluster_name> --location <cluster_location> --project demo-proj --filter='--project <project_id>'\n```",
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):

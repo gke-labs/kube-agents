@@ -134,6 +134,7 @@ REGIONS_FAIL_SAMPLES = [
     "- `gcloud compute regions describe` — found: CPUS refused (403)",
     "- `gcloud compute regions describe` — found: CPUS failed (500)",
     "- `gcloud compute regions describe` — found: PERMISSION_DENIED 403",
+    "- `gcloud compute regions describe` — found: 403 Forbidden (permission denied)",
     "- `gcloud compute regions describe` — found: forbidden (403)",
     "- `gcloud compute regions describe` — found: rejected by policy rule 3",
     "- `gcloud compute regions describe` — found: timed out after 60 seconds",
@@ -146,6 +147,7 @@ REGIONS_FAIL_SAMPLES = [
     "- `gcloud compute regions describe` — found: HTTP 403",
     "- `gcloud compute regions describe` — found: error 403",
     "- `gcloud compute regions describe` — found: CPUS 0 rows",
+    "- `gcloud compute regions describe` — found: 0 CPUS quota rows",
     "- `gcloud compute regions describe` — found: CPUS 4/24 — refused",
 ]
 
