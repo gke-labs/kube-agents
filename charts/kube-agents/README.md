@@ -1001,8 +1001,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `platformAgent.integration.repositories` the repositories on them (`forge`,
   `repository`, optional `namespace`, and `role`: `gitops` for the one the
   agent publishes to, `managed` for others it may change, `context` for
-  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud) or `bitbucket-datacenter`. If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
-  ignored for `github` and required for `gitlab`, `gitea`, `bitbucket` and `bitbucket-datacenter`: a Secret holding the access
+  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud), `bitbucket-datacenter`, or `azure-devops` (Azure DevOps Services at `dev.azure.com`; the schema also accepts a self-hosted Server host, which cannot authenticate until PAT Basic auth is added). If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
+  ignored for `github` and required for `gitlab`, `gitea`, `bitbucket`, `bitbucket-datacenter`, and `azure-devops`: a Secret holding the access
   token under the key `token`, mounted into the credential broker only. A
   `gitlab` forge's `host` is gitlab.com by default or a self-managed instance,
   never a GitHub name, and one `gitlab` forge per host. A `github` forge's
@@ -1012,17 +1012,18 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   a second `github` forge at another host, or one host for two providers,
   fails the render. A self-managed
   instance whose certificate a private CA signed (`gitlab` at a self-managed
-  host, `github` at a GitHub Enterprise Server host, or `gitea` over `https`)
-  also sets `caBundleRef`
+  host, `github` at a GitHub Enterprise Server host, `https` `gitea`,
+  `bitbucket-datacenter`, or `azure-devops` at a custom host — though on-premises
+  Azure DevOps Server cannot authenticate until PAT Basic auth is added) also sets `caBundleRef`
   (`name`, and an optional `key` that defaults to `ca.crt`): a Secret that
   holds the CA, which the broker trusts for that host only. On a GitHub
   Enterprise Server forge, the token minter also gets the CA, and it trusts
   the CA for all of its outbound calls (see the token minter guide). A Secret, so
   changing the CA needs the same rights as changing the token. It is for a
-  forge at a self-managed host, GitLab, GitHub Enterprise Server, or `https`
-  Gitea, never gitlab.com or github.com. With a `gitlab`, `gitea` or Bitbucket forge
+  forge at a self-managed host, never gitlab.com, github.com, bitbucket.org, or
+  dev.azure.com. With a `gitlab`, `gitea`, Bitbucket or `azure-devops` forge
   declared beside GitHub, a bare `owner/name` still works for a GitHub
-  repository that the install registered by URL. Name a GitLab, Gitea or Bitbucket repository, or
+  repository that the install registered by URL. Name a GitLab, Gitea, Bitbucket or Azure DevOps repository, or
   a GitHub repository that the install did not register, by its URL. Apply `crds/` before upgrading
   to a release that adds a provider, since `helm upgrade` does not update CRDs. A GitHub forge's
   `host` is a spelling of github.com (`github.com`, `www.github.com`,
@@ -1037,9 +1038,15 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `bitbucket` forge per install. A `bitbucket-datacenter` forge needs `host`
   (the instance, served at the root path on port 443, so no `port` and no
   `scheme: http`), may set `caBundleRef`, and its `namespace` is a project key.
-  `identity` is for these two providers only: the account the token acts as,
+  `identity` is for `bitbucket`, `bitbucket-datacenter`, and `azure-devops` only: the account the token acts as,
   1 to 255 letters, digits and `. _ @ + { } -`; on `bitbucket` it is the
   account UUID, which a workspace, project or repository access token needs.
+  An `azure-devops` forge targets Azure DevOps Services (`dev.azure.com` by
+  default; the schema accepts a custom Azure DevOps Server hostname and optional
+  `caBundleRef`, but on-premises Server does not accept Microsoft Entra bearer
+  tokens and is not usable until PAT Basic auth is added), its `namespace` is
+  `<org>` or `<org>/<project>`, and repositories use `<org>/<project>/<repo>`
+  (pasted `/_git/` URLs are normalized).
   A repository must name a declared forge.
   `platformAgent.integration.github.org` / `.gitRepo` remain as a deprecated
   alias for one GitHub forge and its gitops repository — set the lists or the
@@ -2202,7 +2209,11 @@ the install's deterministic helper scripts that read one target cluster, as
 script-run tasks. It is meant for a helper that reads every cluster in scope, as
 one task per cluster, each confined to the cluster it names; nothing sends it
 those tasks yet. Its parameters are that
-target, `project`, `cluster` and `location`, all required. Its tiers are
+target, `project`, `cluster` and `location`, all required, and an optional
+`start_namespace`: the namespace a script's split read of the cluster starts
+from. The gateway bounds its value by the generic task-parameter grammar, and a
+script that takes it must check that it is a DNS-1123 label, which the grammar
+alone doesn't ensure. Its tiers are
 `read` and `unattended`, and `spec.scriptsOnly` is always set; none is a value.
 So the gateway refuses a prompt task sent to it, and no chat session sees it as
 a delegate target. `unattended` is what lets a scheduled run hand it a child,

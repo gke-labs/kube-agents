@@ -522,9 +522,11 @@ LISTING_KEY_HOST_SEPARATOR = "/"
 
 # Decision Memory proposal sweep constants (declared above the first function per
 # .agents/rules/core_engineering.md).
-_PR_NUM_RE = re.compile(r"(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|#)(\d+)")
+_PR_NUM_RE = re.compile(
+    r"(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/|#)(\d+)"
+)
 _PR_URL_REPO_RE = re.compile(
-    r"^(https?://[^/\s]+/\S+?)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/)\d+"
+    r"^(https?://[^/\s]+/\S+?)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/)\d+"
 )
 DEFAULT_CURATOR_BIN = "/usr/local/bin/curator"
 # Set to "true" on the agent container by the operator only when it renders the curator
