@@ -796,10 +796,12 @@ for ComputeClass stockout detection:
   `exclude.projects`, `spec.hold.all`, and (for Stage 2) single-cluster `exclude.clusters` /
   `spec.hold` both before calling upstream and before returning any `2xx` body. Enforces the 8 MiB
   response cap (`UPSTREAM_UNRELAYABLE`), refuses coded (`Content-Encoding`) or unparseable `2xx`
-  JSON with `502 UPSTREAM_UNRELAYABLE`, drops `executionErrors` (which can name projects of a
-  metrics scope, matching `monitoring_exclusion.py`), and filters `timeSeries[]` to drop any
-  series with missing cluster labels, `project_id != path_project`, or a cluster matching
-  `exclude.clusters` or `spec.hold`.
+  JSON with `502 UPSTREAM_UNRELAYABLE`, fails closed with `502 MONITORING_EXECUTION_ERRORS` (with
+  no upstream error text or partial series relayed) whenever `executionErrors` is present and
+  neither `null` nor `[]` (so partial Monitoring reads cannot masquerade as healthy empty pages and
+  error text that can name projects of a metrics scope never leaks), omits empty `executionErrors`
+  (`[]`/`null`) on `2xx`, and filters `timeSeries[]` to drop any series with missing cluster
+  labels, `project_id != path_project`, or a cluster matching `exclude.clusters` or `spec.hold`.
 - **Why this differs from the profile relay's refuse-all/single-cluster rule:** the profile relay
   (`agents/platform/scripts/monitoring_exclusion.py`, `#10271`/`#10500`) serves single-cluster
   profile tasks and refuses unanchored Monitoring reads while any cluster is excluded, admitting

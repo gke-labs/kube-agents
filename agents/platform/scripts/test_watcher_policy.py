@@ -1132,7 +1132,7 @@ class WatcherMonitoringTimeSeriesTest(unittest.TestCase):
                 ],
                 "nextPageToken": "next-1",
                 "unit": "1",
-                "executionErrors": [{"code": 7, "message": "secret-metrics-scope-project"}],
+                "executionErrors": [],
                 "unexpected": True,
             }
         ).encode("utf-8")
@@ -1140,9 +1140,45 @@ class WatcherMonitoringTimeSeriesTest(unittest.TestCase):
         self.assertIsNotNone(out)
         self.assertEqual(json.loads(out), {"timeSeries": [keep], "nextPageToken": "next-1", "unit": "1"})
 
-        # Empty object and empty timeSeries list both pass cleanly.
-        self.assertEqual(w.filter_monitoring_timeseries(b"{}", self.PROJECT, lambda *_: False), b"{}")
-        self.assertEqual(w.filter_monitoring_timeseries(b'{"timeSeries":[]}', self.PROJECT, lambda *_: False), b'{"timeSeries":[]}')
+        # Empty object, empty timeSeries list, absent executionErrors, empty [] and null executionErrors pass cleanly.
+        for clean_payload, expected_doc in (
+            ({}, {}),
+            ({"timeSeries": []}, {"timeSeries": []}),
+            ({"timeSeries": [keep]}, {"timeSeries": [keep]}),
+            ({"timeSeries": [keep], "executionErrors": []}, {"timeSeries": [keep]}),
+            ({"timeSeries": [keep], "executionErrors": None}, {"timeSeries": [keep]}),
+        ):
+            with self.subTest(clean=clean_payload):
+                res = w.filter_monitoring_timeseries(
+                    json.dumps(clean_payload).encode("utf-8"), self.PROJECT, lambda *_: False
+                )
+                self.assertIsNotNone(res)
+                parsed_res = json.loads(res)
+                self.assertEqual(parsed_res, expected_doc)
+                self.assertNotIn("executionErrors", parsed_res)
+
+        # Non-empty or malformed executionErrors raises MonitoringExecutionErrors with zero upstream text.
+        for bad_exec_errors in (
+            [{"code": 13, "message": "secret-metrics-scope-project"}],
+            [{}],
+            [None],
+            {"code": 13, "message": "secret-metrics-scope-project"},
+            "secret-metrics-scope-project",
+            1,
+            True,
+            {},
+            "",
+            0,
+            False,
+        ):
+            for series_field in ([], [keep]):
+                with self.subTest(execution_errors=bad_exec_errors, has_series=bool(series_field)):
+                    partial = json.dumps(
+                        {"timeSeries": series_field, "executionErrors": bad_exec_errors}
+                    ).encode("utf-8")
+                    with self.assertRaises(w.MonitoringExecutionErrors) as exc_ctx:
+                        w.filter_monitoring_timeseries(partial, self.PROJECT, lambda *_: False)
+                    self.assertNotIn("secret-metrics-scope-project", str(exc_ctx.exception))
 
         # Malformed JSON or wrong types return None (-> 502).
         for bad in (b"\xff", b"not json", b"[]", b'"x"', b"null", b'{"timeSeries":"bad"}', b'{"timeSeries":null}', b'{"timeSeries":["bad"]}'):

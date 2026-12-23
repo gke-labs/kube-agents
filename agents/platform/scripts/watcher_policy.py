@@ -250,8 +250,12 @@ _MONITORING_PAGE_SIZE_RE = re.compile(r"[1-9][0-9]{0,4}")
 # Printable non-space ASCII; raw and percent-encoded `;` are refused at query entry.
 _MONITORING_PAGE_TOKEN_RE = re.compile(rf"[\x21-\x7e]{{1,{MONITORING_PAGE_TOKEN_MAX_LENGTH}}}")
 MONITORING_RESPONSE_SERIES_KEY = "timeSeries"
-# Matches monitoring_exclusion.ANSWER_KEYS: executionErrors is dropped because
-# its text can name other projects in a metrics scope.
+MONITORING_RESPONSE_EXECUTION_ERRORS_KEY = "executionErrors"
+# Matches monitoring_exclusion.ANSWER_KEYS: empty executionErrors ([] or null)
+# is omitted, and non-empty or malformed executionErrors fails closed with
+# MonitoringExecutionErrors (-> 502) so partial reads never look empty and
+# upstream error text (which can name projects in a metrics scope) is never
+# relayed.
 MONITORING_RESPONSE_EXTRA_FIELDS = ("nextPageToken", "unit")
 MONITORING_SERIES_RESOURCE_KEY = "resource"
 MONITORING_SERIES_LABELS_KEY = "labels"
@@ -849,12 +853,16 @@ def parse_monitoring_timeseries_request(path: str, query: str) -> MonitoringTime
     )
 
 
+class MonitoringExecutionErrors(ValueError):
+    """Upstream Monitoring `timeSeries` response reported non-empty or malformed `executionErrors`."""
+
+
 def filter_monitoring_timeseries(
     body: bytes,
     project: str,
     is_blocked: Callable[[str, str, str], bool],
 ) -> bytes | None:
-    """Drop out-of-project, excluded, or held series from a Monitoring 200 JSON body.
+    """Drop out-of-project, excluded, or held series from a Monitoring 2xx JSON body.
 
     This response filter differs deliberately from the profile Cloud API relay
     (`monitoring_exclusion.py`), which anchors a single-cluster profile task's
@@ -865,9 +873,12 @@ def filter_monitoring_timeseries(
     project exclusions, `spec.hold.all`, and scope/hold readability.
 
     Returns None if `body` is not a JSON object or if `timeSeries` (when
-    present) is not a list of JSON objects, so the broker answers 502. Keeps
-    only `timeSeries` plus MONITORING_RESPONSE_EXTRA_FIELDS (dropping
-    `executionErrors`, whose text can name other projects in a metrics scope).
+    present) is not a list of JSON objects, so the broker answers 502. Raises
+    MonitoringExecutionErrors (carrying no upstream text) if `executionErrors`
+    is present and neither null nor `[]`, so partial reads fail closed with 502
+    and upstream error messages (which can name projects in a metrics scope)
+    are never relayed. Keeps only `timeSeries` plus
+    MONITORING_RESPONSE_EXTRA_FIELDS (omitting empty `executionErrors`).
     Any exception from `is_blocked` (such as unreadable scope/hold files)
     propagates fail-closed.
     """
@@ -877,6 +888,10 @@ def filter_monitoring_timeseries(
         return None
     if not isinstance(payload, dict):
         return None
+    if MONITORING_RESPONSE_EXECUTION_ERRORS_KEY in payload:
+        execution_errors = payload[MONITORING_RESPONSE_EXECUTION_ERRORS_KEY]
+        if execution_errors is not None and execution_errors != []:
+            raise MonitoringExecutionErrors()
     filtered: dict[str, Any] = {}
     if MONITORING_RESPONSE_SERIES_KEY in payload:
         raw_series = payload[MONITORING_RESPONSE_SERIES_KEY]

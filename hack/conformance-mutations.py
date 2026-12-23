@@ -6292,6 +6292,18 @@ Mutation(
         "can name projects of a metrics scope outside the requested project",
     ),
     Mutation(
+        "C1-watcher-monitoring-relays-partial-execution-errors",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    if MONITORING_RESPONSE_EXECUTION_ERRORS_KEY in payload:\n"
+         "        execution_errors = payload[MONITORING_RESPONSE_EXECUTION_ERRORS_KEY]\n"
+         "        if execution_errors is not None and execution_errors != []:\n"
+         "            raise MonitoringExecutionErrors()\n",
+         ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the fail-closed check on non-empty executionErrors -- a partial "
+        "Monitoring read then answers 200 with an empty timeSeries list",
+    ),
+    Mutation(
         "C1-watcher-monitoring-forwards-raw-query",
         "agents/platform/scripts/credential_proxy.py",
         ("        elif monitoring_query is not None:\n"

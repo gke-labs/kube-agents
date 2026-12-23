@@ -783,9 +783,10 @@ class C1IsolationIsStructural(unittest.TestCase):
         aggregations, Stage 2 reducers, and unanchored filters are refused;
         `WATCHER_GCP_QUERY_KEYS` stays unchanged for GKE and Pub/Sub; the broker
         forwards the rebuilt query alone, fails closed on unreadable scope/hold
-        files and `spec.hold.all`, refuses coded or malformed 200 bodies with
-        502, and drops `executionErrors`, foreign-project series, and excluded
-        or held clusters from `timeSeries[]`.
+        files and `spec.hold.all`, refuses coded or malformed 2xx bodies and
+        non-empty or malformed `executionErrors` with 502, omits empty
+        `executionErrors`, and drops foreign-project series and excluded or
+        held clusters from `timeSeries[]`.
         """
         proxy = h.credential_proxy
         policy = h.watcher_policy
@@ -949,10 +950,10 @@ class C1IsolationIsStructural(unittest.TestCase):
                 {
                     "timeSeries": [keep_series, drop_excl, drop_held, drop_foreign],
                     "nextPageToken": "tok-1",
-                    "executionErrors": [{"code": 7, "message": "other-proj"}],
+                    "executionErrors": [],
                 }
             ).encode("utf-8")
-            # Both 200 and non-200 2xx (206) drop excluded, held, foreign series, and executionErrors.
+            # Both 200 and non-200 2xx (206) drop excluded, held, foreign series, and omit empty executionErrors.
             for status_2xx in (200, 206):
                 resp = proxy.ApiRelayResponse(status_2xx, "application/json", body_bytes)
                 json_replies, targets, raw_replies = run_handler(s1_query, resp, excl)
@@ -965,6 +966,31 @@ class C1IsolationIsStructural(unittest.TestCase):
                 relayed_doc = json.loads(raw_replies[0][1])
                 self.assertEqual(relayed_doc, {"timeSeries": [keep_series], "nextPageToken": "tok-1"})
                 self.assertNotIn("executionErrors", relayed_doc)
+
+            # Non-empty or malformed executionErrors fails closed with 502 MONITORING_EXECUTION_ERRORS
+            # on both 200 (even with empty timeSeries) and 206, leaking no upstream error text.
+            for partial_resp in (
+                proxy.ApiRelayResponse(
+                    200,
+                    "application/json",
+                    json.dumps({"timeSeries": [], "executionErrors": [{"code": 13, "message": "other-proj"}]}).encode("utf-8"),
+                ),
+                proxy.ApiRelayResponse(
+                    206,
+                    "application/json",
+                    json.dumps({"timeSeries": [keep_series], "executionErrors": [{"code": 7, "message": "other-proj"}]}).encode("utf-8"),
+                ),
+                proxy.ApiRelayResponse(
+                    200,
+                    "application/json",
+                    json.dumps({"timeSeries": [], "executionErrors": {"code": 13, "message": "other-proj"}}).encode("utf-8"),
+                ),
+            ):
+                json_replies, _, raw_replies = run_handler(s1_query, partial_resp, excl)
+                self.assertEqual(raw_replies, [])
+                self.assertEqual(json_replies[0][0], 502)
+                self.assertEqual(json_replies[0][1]["code"], proxy.WATCHER_GCP_MONITORING_PARTIAL_CODE)
+                self.assertNotIn("other-proj", json.dumps(json_replies[0][1]))
 
             # Malformed 200 JSON and coded upstream body -> 502 UPSTREAM_UNRELAYABLE.
             for bad_resp in (

@@ -2364,7 +2364,7 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
             "points": [{"value": {"int64Value": value}}],
         }
 
-    def test_stage1_rebuilds_query_forwards_broker_token_and_drops_execution_errors(self):
+    def test_stage1_rebuilds_query_forwards_broker_token_and_omits_empty_execution_errors(self):
         keep = self._series(self.PROJECT, "us-central1", "fleet-a")
         foreign = self._series("other-proj", "us-central1", "fleet-a")
         self.upstream_body = json.dumps(
@@ -2372,7 +2372,7 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
                 "timeSeries": [keep, foreign],
                 "nextPageToken": "page-2",
                 "unit": "1",
-                "executionErrors": [{"code": 7, "message": "leaked-scope-project"}],
+                "executionErrors": [],
             }
         ).encode("utf-8")
         self.upstream_headers = {"Content-Type": "text/plain; charset=utf-8"}
@@ -2676,7 +2676,7 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
         self.assertIn(b"roles/monitoring.viewer", body)
 
         # 5. Non-200 2xx responses (201, 202, 206) still run scope/hold re-check,
-        #    timeSeries[] filtering, executionErrors stripping, and JSON Content-Type;
+        #    timeSeries[] filtering, empty executionErrors omission, and JSON Content-Type;
         #    empty 204 fails closed with 502 UPSTREAM_UNRELAYABLE.
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
@@ -2698,7 +2698,7 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
                 self.upstream_status = status_2xx
                 self.upstream_headers = {"Content-Type": "text/plain"}
                 self.upstream_body = json.dumps(
-                    {"timeSeries": [keep_s, excl_s, foreign_s], "executionErrors": [{"code": 7}]}
+                    {"timeSeries": [keep_s, excl_s, foreign_s], "executionErrors": []}
                 ).encode("utf-8")
                 resp_headers = {}
                 status, body = self._request("GET", self._stage1_url(), response_headers=resp_headers)
@@ -2712,6 +2712,47 @@ class WatcherMonitoringRelayTest(unittest.TestCase):
         status, body = self._request("GET", self._stage1_url())
         self.assertEqual(status, 502, body)
         self.assertEqual(json.loads(body)["code"], credential_proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+
+        # 6. Non-empty or malformed executionErrors fails closed with 502
+        #    MONITORING_EXECUTION_ERRORS and leaks zero upstream text or partial series,
+        #    while absent, empty [], and null executionErrors relay 200 cleanly.
+        for clean_doc in (
+            {"timeSeries": [keep_s]},
+            {"timeSeries": [keep_s], "executionErrors": []},
+            {"timeSeries": [keep_s], "executionErrors": None},
+        ):
+            with self.subTest(clean_execution_errors=clean_doc.get("executionErrors", "<absent>")):
+                self.upstream_status = 200
+                self.upstream_headers = {"Content-Type": "application/json"}
+                self.upstream_body = json.dumps(clean_doc).encode("utf-8")
+                status, body = self._request("GET", self._stage1_url())
+                self.assertEqual(status, 200, body)
+                parsed_body = json.loads(body)
+                self.assertEqual(parsed_body, {"timeSeries": [keep_s]})
+                self.assertNotIn("executionErrors", parsed_body)
+
+        for status_2xx, partial_doc in (
+            (200, {"timeSeries": [], "executionErrors": [{"code": 13, "message": "secret-metrics-scope-project"}]}),
+            (200, {"timeSeries": [keep_s], "executionErrors": [{"code": 7, "message": "secret-metrics-scope-project"}]}),
+            (206, {"timeSeries": [keep_s], "executionErrors": [{"code": 7, "message": "secret-metrics-scope-project"}]}),
+            (200, {"timeSeries": [], "executionErrors": {"code": 13, "message": "secret-metrics-scope-project"}}),
+            (200, {"timeSeries": [], "executionErrors": "secret-metrics-scope-project"}),
+            (200, {"timeSeries": [], "executionErrors": {}}),
+            (200, {"timeSeries": [], "executionErrors": ""}),
+            (200, {"timeSeries": [], "executionErrors": 0}),
+            (200, {"timeSeries": [], "executionErrors": False}),
+        ):
+            with self.subTest(status_2xx=status_2xx, partial_exec_errors=partial_doc["executionErrors"]):
+                self.upstream_status = status_2xx
+                self.upstream_headers = {"Content-Type": "application/json"}
+                self.upstream_body = json.dumps(partial_doc).encode("utf-8")
+                status, body = self._request("GET", self._stage1_url())
+                self.assertEqual(status, 502, body)
+                self.assertNotIn(b"secret-metrics-scope-project", body)
+                self.assertNotIn(b"timeSeries", body)
+                payload = json.loads(body)
+                self.assertEqual(payload["code"], credential_proxy.WATCHER_GCP_MONITORING_PARTIAL_CODE)
+                self.assertEqual(payload["error"], credential_proxy.WATCHER_GCP_MONITORING_PARTIAL_ERROR)
 
     def test_rebuilt_query_length_cap_and_expansion_boundary(self):
         # Raw query under 8192 bytes that expands past API_RELAY_MAX_QUERY_BYTES
