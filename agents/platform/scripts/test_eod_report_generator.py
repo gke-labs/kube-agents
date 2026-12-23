@@ -2357,6 +2357,22 @@ class TestScriptMode(unittest.TestCase):
         self.assertEqual([], events)
         self.assertIn("HTTP 503: busy", problems[0])
 
+    def test_a_cursor_that_does_not_advance_is_no_window(self):
+        row = {"id": 5, "created_at": "2026-12-18 22:00:00", "reason": "BackOff", "severity": "Info"}
+        page = {"events": [row], "truncated": True, "next_since_id": 5}
+        events, problems = self.through_broker(self.broker([(200, page), (200, page)]))
+        self.assertEqual([], events)
+        self.assertIn("the broker's cursor did not advance", problems[0])
+
+    def test_a_window_past_the_page_cap_is_no_window(self):
+        def page(n):
+            return (200, {"events": [{"id": n, "created_at": "2026-12-18 22:00:00", "reason": "BackOff", "severity": "Info"}],
+                          "truncated": True, "next_since_id": n})
+        with mock.patch.object(eod_report_generator, "EVENTS_MAX_PAGES", 2):
+            events, problems = self.through_broker(self.broker([page(1), page(2), page(3)]))
+        self.assertEqual([], events)
+        self.assertIn("more than 2 pages", problems[0])
+
     def test_no_broker_is_the_read_failure_card(self):
         broker = self.broker()
         url = broker.url
