@@ -38,6 +38,18 @@ KUBE_AGENTS_INSTALLER_COMMON_MARKER="scripts/installer/installer_common.sh"
 # shallow (one an earlier install left) keeps; a complete clone is fetched
 # without it so it does not become shallow.
 KUBE_AGENTS_FETCH_DEPTH_OPT="--depth=1"
+# The file an unpacked release bundle carries to say which release it is.
+# package_release_bundle.sh writes it into every bundle it produces, with
+# `version=` and `tag=` both set to the release tag.
+readonly KUBE_AGENTS_RELEASE_BUNDLE_MARKER=".release-bundle"
+readonly RELEASE_BUNDLE_VERSION_KEY_RE='^version='
+readonly RELEASE_BUNDLE_TAG_KEY_RE='^tag='
+readonly BAKED_RELEASE_VERSION_LINE_RE='^BAKED_RELEASE_VERSION='
+# Root scripts stamped by package_release_bundle.sh, ordered with install.sh
+# last so `curl -o install.sh …/<new>/install.sh` inside an older unpacked
+# bundle reads the untouched siblings' stamp instead of the downloaded file's.
+KUBE_AGENTS_STAMPED_SCRIPTS=("upgrade.sh" "uninstall.sh" "install.sh")
+readonly KUBE_AGENTS_STAMPED_SCRIPTS
 # The github-token-minter release whose CLI imports the App key
 # (import_github_pem): the repository the CLI is cloned from, its tag, and the
 # directory the manual recipe names. A git tag, not an image, so it is not in
@@ -1577,14 +1589,17 @@ EOF
 # numbers live in exactly one place. This installer is also downloaded and run
 # on its own, before any checkout exists, so the source is guarded: in that
 # case source_provisioning_helpers re-sources this file out of the clone at
-# step 2, which is what the Go floor at step 12 relies on.
+# step 2, main enforces the gcloud and terraform floors immediately after, and
+# import_github_pem enforces the Go floor at step 12.
 _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || echo "")"
 _min_versions="${_script_dir}/scripts/installer/min_versions.sh"
+MIN_VERSIONS_LOADED="false"
 if [ -r "$_min_versions" ]; then
   # CI runs shellcheck without -x, so the source= hint alone still raises
   # SC1091 for a file it was not handed as input.
   # shellcheck source=scripts/installer/min_versions.sh disable=SC1091
   source "$_min_versions"
+  MIN_VERSIONS_LOADED="true"
 else
   # Reached when install.sh runs without the repository beside it, which is
   # the documented `curl … | bash` path. Every require_min_* the script calls
@@ -1592,11 +1607,11 @@ else
   # skipped check but an undefined command, and `set -u`/`|| return 1` turns
   # that 127 into a failure of whatever was being attempted.
   #
-  # These stubs hold only until the clone arrives. The gcloud and terraform
-  # floors run at step 1 and so are genuinely unenforceable on this path --
-  # there is no checkout yet to state a number. The Go floor is not: it runs
-  # at step 12, and source_provisioning_helpers has replaced this stub with
-  # the clone's copy by then.
+  # These stubs hold only until the clone arrives at step 2. Once
+  # source_provisioning_helpers sources the clone's min_versions.sh, main
+  # enforces the gcloud and terraform floors immediately afterwards (because
+  # MIN_VERSIONS_LOADED is still false), and step 12 enforces the Go floor on
+  # the real check as well.
   require_min_gcloud_version() { return 0; }
   require_min_terraform_version() { return 0; }
   require_min_go_version() { return 0; }
@@ -1798,13 +1813,56 @@ script_checkout_dir() {
   fi
 }
 
-# The release a tree's own install.sh is stamped with, read the way
-# upgrade.sh's release_version_of_source_tree reads it (quotes and whitespace
-# stripped), so the two front doors agree on which trees carry a version.
-# Empty for the plain repository content.
-baked_version_of_tree() {
+# What release a source tree says it is, or "" when it says nothing.
+#
+# Two statements are consulted, because the bundle marker is not the only shape
+# a stale tree arrives in. A bundle this repository packaged carries the marker.
+# A copy of one with the marker removed, a tree from a release predating the
+# marker, or a release-line Git checkout still carries the version
+# package_release_bundle.sh stamps into every root script, so the tree's own
+# root scripts answer where the marker cannot.
+#
+# The order among those scripts matters, and install.sh is deliberately last.
+# The way an operator runs a newer installer against an older unpacked tree is
+# `curl -o install.sh …/<new>/install.sh` inside it — which overwrites the one
+# file being consulted, so it would report the new version and the tree would
+# pass as matching while carrying the old release's Terraform, charts and CRDs.
+# The packager stamps upgrade.sh and uninstall.sh with the same version, and
+# neither is in the way of that download, so they answer for the tree rather
+# than for the script that happens to be running.
+#
+# What this still cannot see: a tree that was never stamped at all -- GitHub's
+# auto-generated "Source code" archive of a tag is the plain repository content,
+# where BAKED_RELEASE_VERSION is empty. Such a directory is indistinguishable
+# from any other unversioned directory, and verify_local_source_ref accepts it
+# on the running script's baked version, which is what
+# tests/test_install_script.py's
+# test_verify_local_source_ref_accepts_baked_release_in_non_git_dir pins.
+release_version_of_source_tree() {
   local repo_dir="${1:-.}"
-  grep -m1 -E '^BAKED_RELEASE_VERSION=' "${repo_dir}/${KUBE_AGENTS_CLONE_MARKER}" 2>/dev/null | cut -d'=' -f2- | tr -d '"'"'"'[:space:]' || echo ""
+  local marker="${repo_dir}/${KUBE_AGENTS_RELEASE_BUNDLE_MARKER}"
+  local declared=""
+
+  if [ -f "$marker" ]; then
+    declared="$(grep -E "$RELEASE_BUNDLE_VERSION_KEY_RE" "$marker" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
+    if [ -z "$declared" ]; then
+      declared="$(grep -E "$RELEASE_BUNDLE_TAG_KEY_RE" "$marker" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
+    fi
+  fi
+  if [ -z "$declared" ]; then
+    local stamped_script
+    for stamped_script in "${KUBE_AGENTS_STAMPED_SCRIPTS[@]}"; do
+      [ -f "${repo_dir}/${stamped_script}" ] || continue
+      declared="$(grep -m1 -E "$BAKED_RELEASE_VERSION_LINE_RE" "${repo_dir}/${stamped_script}" 2>/dev/null | cut -d'=' -f2- | tr -d '"'"'"'[:space:]' || echo "")"
+      # An empty stamp is the plain repository content, not an answer; keep
+      # asking, so a tree carrying one unstamped script and one stamped one
+      # still reports the release it came from.
+      if [ -n "$declared" ]; then
+        break
+      fi
+    done
+  fi
+  echo "$declared"
 }
 
 # What stands between such a tree and being recognised, for the refusals that
@@ -1813,8 +1871,8 @@ baked_version_of_tree() {
 # `--depth 1` clone of the line, which `git fetch --tags` alone does not mend);
 # else a running install.sh that is not the tree's own (piped, or run from
 # elsewhere); else a HEAD that does not descend from the release, which no
-# fetch mends. Printed only for a tree whose own install.sh carries the
-# version; the caller checks that.
+# fetch mends. Printed only for a tree whose own scripts carry the version;
+# the caller checks that.
 release_line_recognition_hint() {
   local repo_dir="${1:-.}" head_commit tag_commit remedies="" script_dir="" descends="false" line="${BAKED_RELEASE_VERSION%.*}"
   head_commit="$(git -C "$repo_dir" rev-parse HEAD 2>/dev/null || echo "")"
@@ -1858,7 +1916,7 @@ checkout_is_past_baked_release() {
   [ -n "${BAKED_RELEASE_VERSION:-}" ] || return 1
   own_dir="$(script_checkout_dir)"
   [ -n "$own_dir" ] && [ "$own_dir" = "$(cd "$repo_dir" 2>/dev/null && pwd -P)" ] || return 1
-  [ "$(baked_version_of_tree "$repo_dir")" = "$BAKED_RELEASE_VERSION" ] || return 1
+  [ "$(release_version_of_source_tree "$repo_dir")" = "$BAKED_RELEASE_VERSION" ] || return 1
   tag_commit="$(git -C "$repo_dir" rev-parse --verify --quiet "refs/tags/${BAKED_RELEASE_VERSION}^{commit}" 2>/dev/null)" || return 1
   head_commit="$(git -C "$repo_dir" rev-parse --verify --quiet HEAD 2>/dev/null)" || return 1
   [ "$tag_commit" != "$head_commit" ] || return 1
@@ -3435,14 +3493,18 @@ bootstrap_install_env_file() {
 matches_release_bundle_ref() {
   local repo_dir="$1"
   local expected_ref="$2"
-  local bundle_file="${repo_dir}/.release-bundle"
+  local bundle_file="${repo_dir}/${KUBE_AGENTS_RELEASE_BUNDLE_MARKER}"
 
   if [ -f "$bundle_file" ]; then
     local bundle_version bundle_tag
-    bundle_version="$(grep -E "^version=" "$bundle_file" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
-    bundle_tag="$(grep -E "^tag=" "$bundle_file" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
-    if [ -n "$bundle_version" ] && { [ "$bundle_version" = "$expected_ref" ] || [ "$bundle_tag" = "$expected_ref" ]; }; then
-      echo "$bundle_version"
+    bundle_version="$(grep -E "$RELEASE_BUNDLE_VERSION_KEY_RE" "$bundle_file" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
+    bundle_tag="$(grep -E "$RELEASE_BUNDLE_TAG_KEY_RE" "$bundle_file" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
+    # Either field answers the question. This repository's packager writes both,
+    # but deploy/release-versioning.md documents a match on "version or tag",
+    # and requiring version= first turned a marker carrying only tag= into a
+    # refusal of the very release it names.
+    if [ -n "$expected_ref" ] && { [ "$bundle_version" = "$expected_ref" ] || [ "$bundle_tag" = "$expected_ref" ]; }; then
+      echo "${bundle_version:-$bundle_tag}"
       return 0
     fi
   fi
@@ -3476,6 +3538,24 @@ verify_local_source_ref() {
         print_success "Verified install sources match official release bundle ${bundle_version}."
         return 0
       fi
+      # BAKED_RELEASE_VERSION belongs to the script that is RUNNING, not to the
+      # directory it was handed: a piped release one-liner carries its own
+      # version wherever it is run. So when the directory says which release it
+      # is and disagrees, that is the answer -- without this, standing in an
+      # unpacked older bundle and piping a newer install.sh applied the old
+      # tree's Terraform and charts at the new tag and called it verified.
+      local tree_release=""
+      tree_release="$(release_version_of_source_tree "$repo_dir")"
+      if [ -n "$tree_release" ] && [ "$tree_release" != "$expected_ref" ]; then
+        if [ "$lenient" = "true" ]; then
+          print_warning "Source/image version mismatch: '${repo_dir}' is release '${tree_release}', not '${expected_ref}'."
+          SOURCE_REF_VERIFIED="${repo_dir}@${expected_ref}"
+          return 0
+        fi
+        print_error "Refusing to provision from '${repo_dir}': it is release '${tree_release}', not '${expected_ref}'."
+        print_info "Pass --allow-unverified-source to provision anyway."
+        return 1
+      fi
       SOURCE_REF_VERIFIED="${repo_dir}@${expected_ref}"
       print_success "Verified install sources match baked official release ${BAKED_RELEASE_VERSION}."
       return 0
@@ -3498,12 +3578,12 @@ verify_local_source_ref() {
       return 0
     fi
     print_error "The requested image/source ref '$expected_ref' is not present in the current checkout. Check out that exact revision first."
-    # Only when the checkout's own install.sh carries the version, the line
-    # checkout_is_past_baked_release draws: the baked version belongs to the
-    # running script, and a release's piped installer standing in some other
-    # checkout that lacks the tag is not a line checkout to be told to fetch.
+    # Only when the tree's own scripts carry the version (the line
+    # checkout_is_past_baked_release draws): a piped release install.sh
+    # standing in some other checkout that lacks the tag is not a line checkout
+    # to be told to fetch.
     if [ -n "${BAKED_RELEASE_VERSION:-}" ] && [ "${BAKED_RELEASE_VERSION}" = "${expected_ref}" ] &&
-      [ "$(baked_version_of_tree "$repo_dir")" = "${BAKED_RELEASE_VERSION}" ]; then
+      [ "$(release_version_of_source_tree "$repo_dir")" = "${BAKED_RELEASE_VERSION}" ]; then
       release_line_recognition_hint "$repo_dir"
     fi
     print_info "Pass --allow-unverified-source to provision anyway."
@@ -3520,7 +3600,7 @@ verify_local_source_ref() {
       # by name (--image-tag with the baked version), one the predicate could not
       # walk (a shallow clone), or an unrelated commit. Same gate as above.
       if [ -n "${BAKED_RELEASE_VERSION:-}" ] && [ "${BAKED_RELEASE_VERSION}" = "${expected_ref}" ] &&
-        [ "$(baked_version_of_tree "$repo_dir")" = "${BAKED_RELEASE_VERSION}" ]; then
+        [ "$(release_version_of_source_tree "$repo_dir")" = "${BAKED_RELEASE_VERSION}" ]; then
         release_line_recognition_hint "$repo_dir"
       fi
       print_info "Pass --allow-unverified-source to provision anyway."
@@ -3692,11 +3772,10 @@ source_provisioning_helpers() {
   source "${SCRIPT_DIR}/gke_dns_endpoint.sh"
   # The version floors. On the `curl … | bash` path the guard near the top of
   # this file had no file to read them from and armed no-op stubs instead; the
-  # clone has the file, so the real checks replace those stubs here. This is
-  # what makes the Go floor at import_github_pem an actual check on that path
-  # rather than an unconditional `return 0` — it runs at step 12, long after
-  # this step 2. (The gcloud and terraform floors are already past by now:
-  # they run at step 1, before any checkout exists to read a number from.)
+  # clone has the file, so the real checks replace those stubs here. main then
+  # enforces the gcloud and terraform floors immediately afterwards (because
+  # MIN_VERSIONS_LOADED is still false), and import_github_pem enforces the Go
+  # floor at step 12.
   # shellcheck source=/dev/null
   source "${SCRIPT_DIR}/min_versions.sh"
   print_success "Loaded installer defaults from scripts/installer/installer_common.sh"
@@ -7786,14 +7865,21 @@ main() {
       auto_install_tool "$tool"
     fi
   done
-  require_min_gcloud_version || exit 1
-  require_min_terraform_version || exit 1
+  if [ "$MIN_VERSIONS_LOADED" = "true" ]; then
+    require_min_gcloud_version || exit 1
+    require_min_terraform_version || exit 1
+  fi
 
   # 3. Provisioning Sources & Shared Defaults
   print_step "2. Setting up Workspace Repository"
   local repo_dir=""
   acquire_source_repo repo_dir "$image_tag"
   source_provisioning_helpers "$repo_dir"
+  if [ "$MIN_VERSIONS_LOADED" != "true" ]; then
+    require_min_gcloud_version || exit 1
+    require_min_terraform_version || exit 1
+    MIN_VERSIONS_LOADED="true"
+  fi
   resolve_shared_defaults
   # An install.env that still assigns PLATFORM_AGENT_MODE is told once that
   # the key is not read; bootstrap_install_env unset the value already.
