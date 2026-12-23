@@ -117,6 +117,27 @@ records, or the shell write the one-time seed's
 (credential_proxy.report_run_record_permitted). Which record is current is the
 reader's to decide (report_status.current_run_record).
 
+A stream's seed stops applying once one of its scheduled runs has completed
+(#10820): published a ring entry stamped `builtin-schedule:<audit>:<task>`
+and saved a state or report record named for the same task, in either order.
+Whichever of the two writes lands second leaves HAD_BUILTIN_RUN_NAME in the
+stream's store directory, under the store's lock, with the same temp-file
+and rename as every write; a stream with older history gets it on the first
+seed read that finds such a pair (_stream_had_builtin_run). From then a GET
+of `state-seed` or `report-seed` is refused 409 SEED_SUPERSEDED, whether or
+not a seed is stored, and the reader raises rather than start from the seed
+or from nothing (report_status.current_run_record). The file is no route's
+name, and nothing here removes it: the ring prune works in `runs/`, the
+record prune in `_state/` and `_report/`, and `DELETE latest` names
+`latest` alone. So no rewrite of the ring or `latest` brings the stream back
+to its seed. A run that published and failed its save, or saved and failed
+to publish, completed nothing, so the seed still applies to the run after
+it. An operator removes the file, with the listener stopped, to let one run
+read the seed again; the project review's bench fixture moves the whole
+store directory aside, the file with it. Where the shell runs in the
+`platform-agent` container itself (no shell sandbox), it writes this volume
+directly, and none of this holds against it.
+
 The path is read from the raw request path, not the decoded one, because the
 key's `%2F` is what keeps it one segment. The token is never logged.
 """
@@ -256,6 +277,13 @@ REPORT_RECORD_MAX_BYTES = 1 << 20
 # The one-time seed's run id (credential_proxy.REPORT_SEED_RUN): never pruned,
 # so a stream whose runs never saved a record still has it to start from.
 SEED_RUN = "seed"
+# Left in a stream's store directory once one of its scheduled runs completed
+# (#10820, the module docstring): no route's name, so no caller writes or
+# removes it.
+HAD_BUILTIN_RUN_NAME = "had-builtin-run"
+# The refusal of a GET of a stream's seed once the stream has that file;
+# report_status.SEED_SUPERSEDED restates it, and a test holds the two equal.
+SEED_SUPERSEDED = "seed-superseded"
 
 AUDIT_REPORTS_PREFIX = "/v1/audit-reports"
 AUDIT_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -1311,6 +1339,9 @@ def _handle_store(
                 _write_at(runs_fd, f"{stamp}.json", data)
                 if sidecar is not None:
                     _write_at(runs_fd, stamp + REPORT_WRITER_SUFFIX, sidecar)
+                task = _builtin_task(stamp_writer, audit_id)
+                if task is not None and _saved_record(root, store, task):
+                    _mark_builtin_run(chain.fd)
                 try:
                     _prune(runs_fd)
                 except Exception as exc:  # noqa: BLE001 - the entry is written; a long ring costs disk only
@@ -1372,6 +1403,100 @@ def _validated_kept(kind: _KeptRecord, body: bytes, run_id: str) -> bytes:
     return body
 
 
+def _builtin_task(writer: str | None, audit_id: str) -> str | None:
+    """The task id a `builtin-schedule:<audit>:<task>` writer names for this audit, or None for any other writer."""
+    if writer is None or not REPORT_WRITER_RE.match(writer):
+        return None
+    kind, _, rest = writer.partition(":")
+    audit, _, task = rest.partition(":")
+    return task if kind == REPORT_WRITER_BUILTIN and audit == audit_id else None
+
+
+def _saved_record(root: str, store: list[str], run_id: str) -> bool:
+    """Whether the run `run_id` of the stream `store` saved a state or report record.
+
+    A record lands whole (temp file and rename), so a stat needs no lock.
+    """
+    for kind in (STATE_RECORD, REPORT_RECORD):
+        try:
+            with _DirChain(root, [kind.dir, *store], create=False) as chain:
+                if stat.S_ISREG(os.stat(f"{run_id}.json", dir_fd=chain.fd, follow_symlinks=False).st_mode):
+                    return True
+        except (_Missing, FileNotFoundError):
+            continue
+    return False
+
+
+def _builtin_tasks(store_fd: int, audit_id: str) -> list[str]:
+    """The tasks of this audit that `latest` and the ring entries name, by a writer bound to the entry's bytes."""
+    tasks = []
+    try:
+        data = _read_at(store_fd, REPORT_LATEST_NAME)
+    except Refused:
+        data = None
+    if data is not None:
+        tasks.append(_builtin_task(_bound_writer(store_fd, REPORT_WRITER_LATEST_NAME, data), audit_id))
+    try:
+        runs_fd = _open_child_dir(store_fd, REPORT_RUNS_DIR, create=False)
+    except _Missing:
+        return [t for t in tasks if t is not None]
+    try:
+        for entry in _ring_names(runs_fd):
+            try:
+                data = _read_at(runs_fd, entry)
+            except (Refused, OSError):
+                continue
+            tasks.append(_builtin_task(_bound_writer(runs_fd, entry[: -len(".json")] + REPORT_WRITER_SUFFIX, data), audit_id))
+    finally:
+        os.close(runs_fd)
+    return [t for t in tasks if t is not None]
+
+
+def _has_builtin_run_mark(store_fd: int) -> bool:
+    """Whether the store directory holds HAD_BUILTIN_RUN_NAME. Anything at the name counts: a stray there fails closed."""
+    try:
+        os.stat(HAD_BUILTIN_RUN_NAME, dir_fd=store_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _mark_builtin_run(store_fd: int) -> None:
+    """Leave HAD_BUILTIN_RUN_NAME in the store directory, once. The caller holds the store's lock."""
+    if not _has_builtin_run_mark(store_fd):
+        _write_at(store_fd, HAD_BUILTIN_RUN_NAME, b"")
+
+
+def _mark_if_published(root: str, audit_id: str, store: list[str], run_id: str) -> None:
+    """After run `run_id` saved a record: mark the stream if the run's ring entry or `latest` is there already.
+
+    Never creates the store directory: a stream with none has published nothing.
+    """
+    try:
+        chain = _DirChain(root, store, create=False)
+    except _Missing:
+        return
+    with chain, _locked(chain.fd):
+        if not _has_builtin_run_mark(chain.fd) and run_id in _builtin_tasks(chain.fd, audit_id):
+            _mark_builtin_run(chain.fd)
+
+
+def _stream_had_builtin_run(root: str, audit_id: str, store: list[str]) -> bool:
+    """Whether one of the stream's scheduled runs completed (#10820): the mark, or a pair found now, which leaves it."""
+    try:
+        chain = _DirChain(root, store, create=False)
+    except _Missing:
+        return False
+    with chain, _locked(chain.fd):
+        if _has_builtin_run_mark(chain.fd):
+            return True
+        for task in _builtin_tasks(chain.fd, audit_id):
+            if _saved_record(root, store, task):
+                _mark_builtin_run(chain.fd)
+                return True
+    return False
+
+
 def _handle_kept(
     kind: _KeptRecord, root: str, method: str, audit_id: str, store: list[str], run_id: str, body: bytes, writer: str | None
 ) -> tuple[int, bytes | list | None, str | None]:
@@ -1379,6 +1504,8 @@ def _handle_kept(
     parts = [kind.dir, *store]
     name = f"{run_id}.json"
     if method == "GET":
+        if run_id in kind.kept_runs and _stream_had_builtin_run(root, audit_id, store):
+            raise Refused(409, SEED_SUPERSEDED)
         with _DirChain(root, parts, create=False) as chain, _locked(chain.fd):
             data = _read_at(chain.fd, name)
         if len(data) > kind.max_bytes:
@@ -1400,12 +1527,17 @@ def _handle_kept(
             if existing is not None:
                 if existing != data:
                     raise Refused(409, f"this run's {kind.label} is written already")
-                return 204, None, None
-            _write_at(chain.fd, name, data)
-            try:
-                _prune_kept(kind, chain.fd)
-            except Exception as exc:  # noqa: BLE001 - the record is written; extra records cost disk only
-                LOGGER.warning("%s prune failed for %s: %s", kind.label, audit_id, exc)
+            else:
+                _write_at(chain.fd, name, data)
+                try:
+                    _prune_kept(kind, chain.fd)
+                except Exception as exc:  # noqa: BLE001 - the record is written; extra records cost disk only
+                    LOGGER.warning("%s prune failed for %s: %s", kind.label, audit_id, exc)
+        if kind in (STATE_RECORD, REPORT_RECORD) and run_id not in kind.kept_runs:
+            # After the record's own lock is let go: the store's is taken alone.
+            # A retry of the same bytes marks too, so a crash between the two
+            # steps is mended by the write's own retry.
+            _mark_if_published(root, audit_id, store, run_id)
         return 204, None, None
     raise Refused(405, "method not allowed")
 

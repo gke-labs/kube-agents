@@ -1,259 +1,353 @@
-"""Tests for hack/mock_fleet_collect.py, with kubectl replaced by canned output."""
+"""Unit tests for hack/mock_fleet_collect.py."""
 
 from __future__ import annotations
 
 import json
+import ssl
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import mock_fleet_collect as collect  # noqa: E402
-
-NAMESPACE = "kubeagents-system"
-GATEWAY = "platform-agent-gateway-abc-1"
+import mock_fleet  # noqa: E402
+import mock_fleet_collect  # noqa: E402
 
 
-def _pod(name, phase="Running", restarts=(0,), init_restarts=()):
-    return {
-        "metadata": {"name": name},
-        "status": {
-            "phase": phase,
-            "containerStatuses": [{"restartCount": n} for n in restarts],
-            "initContainerStatuses": [{"restartCount": n} for n in init_restarts],
-        },
-    }
+class _FakeProc:
+    def __init__(self, pid: int = 12345, returncode: int | None = None) -> None:
+        self.pid = pid
+        self.returncode = returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
 
 
-PODS = {
-    "items": [
-        _pod(GATEWAY, restarts=(1, 0), init_restarts=(2,)),
-        _pod("platform-agent-shell-0"),
-        _pod("platform-agent-kube-proxy-x", restarts=(3,)),
-        _pod("a-finished-job", phase="Succeeded", restarts=(9,)),
-        _pod("an-evicted-pod", phase="Failed", restarts=(4,)),
-    ]
-}
-TOP = """\
-platform-agent-kube-proxy-x   kube-proxy   3m   20Mi
-platform-agent-kube-proxy-y   kube-proxy   2m   31Mi
-platform-agent-gateway-abc-1  agent-api-auth  9m  900Mi
-"""
-WATCHER_LOG = """\
-start-services: k8s-event-watcher /metrics listener on :9095
-2026/12/21 21:30:10 k8s-event-watcher: /metrics listening on [::]:9095
-2026/12/21 21:32:52 k8s-event-watcher: agent gateway at http://127.0.0.1:8642 answered; watching events
-2026/12/21 21:32:52 k8s-event-watcher: watching 2 cluster(s) → daemon http://127.0.0.1:8699 (mode=per-incident, owner=platform)
-2026/12/21 21:32:52 k8s-event-watcher: [c-0004] informer synced, now watching
-2026/12/21 21:33:02 k8s-event-watcher: [c-0055] informer synced, now watching
-"""
-PEAK = "VmHWM:\t   75571 kB\n"
+class MockFleetCollectTests(unittest.TestCase):
+    def test_parse_watcher_sync_metrics(self) -> None:
+        sample = "\n".join([
+            "# TYPE k8s_event_watcher_watch_set_ready gauge",
+            "k8s_event_watcher_watch_set_ready 1",
+            'k8s_event_watcher_cluster_up{cluster="c-0001",location="us-central1",project="mock-fleet-project"} 1',
+            'k8s_event_watcher_cluster_up{cluster="c-0002",location="us-central1",project="mock-fleet-project"} 1',
+            'k8s_event_watcher_cluster_up{cluster="c-0003",location="us-central1",project="mock-fleet-project"} 0',
+        ])
+        ready, up = mock_fleet_collect.parse_watcher_sync_metrics(sample)
+        self.assertTrue(ready)
+        self.assertEqual(up, 2)
 
+    def test_parse_watcher_sync_metrics_not_ready(self) -> None:
+        sample = "\n".join([
+            "k8s_event_watcher_watch_set_ready 0",
+            'k8s_event_watcher_cluster_up{cluster="c-0001",location="us-central1",project="mock-fleet-project"} 1',
+        ])
+        ready, up = mock_fleet_collect.parse_watcher_sync_metrics(sample)
+        self.assertFalse(ready)
+        self.assertEqual(up, 1)
 
-class FakeKubectl:
-    """Answers each kubectl call by its verb, and records the calls."""
+    def test_write_cluster_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profiles_dir = Path(tmp) / "profiles"
+            mock_fleet_collect.write_cluster_profiles(
+                profiles_dir,
+                project_id="mock-fleet-project",
+                location="us-central1",
+                clusters=3,
+            )
+            dirs = sorted(p.name for p in profiles_dir.iterdir())
+            self.assertEqual(
+                dirs,
+                [
+                    "cluster-mock-fleet-project-us-central1-c-0001",
+                    "cluster-mock-fleet-project-us-central1-c-0002",
+                    "cluster-mock-fleet-project-us-central1-c-0003",
+                ],
+            )
+            cfg = yaml.safe_load((profiles_dir / dirs[1] / "config.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(
+                cfg,
+                {
+                    "cluster_identity": {
+                        "project": "mock-fleet-project",
+                        "location": "us-central1",
+                        "cluster": "c-0002",
+                    }
+                },
+            )
 
-    def __init__(self, **answers):
-        self.answers = {"pods": json.dumps(PODS), "top": TOP, "logs": WATCHER_LOG, "peak": PEAK, "walk": ["500 10.0 13.5"]}
-        self.answers.update(answers)
-        self.calls = []
+    def test_read_proc_rss_mib_and_threads_from_proc_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp)
+            pid_dir = proc_root / "4242"
+            (pid_dir / "fd").mkdir(parents=True)
+            (pid_dir / "status").write_text(
+                "Name:\twatcher\nVmHWM:\t  102400 kB\nVmRSS:\t   51200 kB\nThreads:\t12\n",
+                encoding="utf-8",
+            )
+            for idx in range(5):
+                (pid_dir / "fd" / str(idx)).write_text("", encoding="utf-8")
 
-    def __call__(self, args):
-        self.calls.append(args)
-        verb = args[2]
-        if verb == "exec":
-            verb = "walk" if "-c" in args and args[args.index("-c") + 1] == collect.SHELL_CONTAINER else "peak"
-        if verb == "get":
-            verb = "pods"
-        answer = self.answers[verb]
-        if isinstance(answer, list):
-            answer = answer.pop(0) if len(answer) > 1 else answer[0]
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
+            self.assertEqual(mock_fleet_collect.read_proc_rss_mib(4242, proc_root=proc_root), (100.0, 50.0))
+            self.assertEqual(mock_fleet_collect.read_proc_threads_and_fds(4242, proc_root=proc_root), (12, 5))
 
+    def test_read_proc_rss_mib_missing_pid(self) -> None:
+        self.assertEqual(mock_fleet_collect.read_proc_rss_mib(999999999), (None, None))
+        self.assertIsNone(mock_fleet_collect._max_mib(None, None))
+        self.assertEqual(mock_fleet_collect._max_mib(None, 42.5, 10.0), 42.5)
 
-def _collect(kubectl, walk="/home/hermes/.kubeconfigs/one.yaml", count=1):
-    return collect.collect(kubectl, NAMESPACE, "platform-agent", walk, count)
+    def test_parse_retry_after(self) -> None:
+        self.assertEqual(mock_fleet_collect._parse_retry_after(None), mock_fleet_collect.DEFAULT_RETRY_AFTER_SECONDS)
+        self.assertEqual(mock_fleet_collect._parse_retry_after("not-a-number"), mock_fleet_collect.DEFAULT_RETRY_AFTER_SECONDS)
+        self.assertEqual(mock_fleet_collect._parse_retry_after("nan"), mock_fleet_collect.DEFAULT_RETRY_AFTER_SECONDS)
+        self.assertEqual(mock_fleet_collect._parse_retry_after("-2"), mock_fleet_collect.DEFAULT_RETRY_AFTER_SECONDS)
+        self.assertEqual(mock_fleet_collect._parse_retry_after("0.25"), 0.25)
+        self.assertEqual(mock_fleet_collect._parse_retry_after("999"), mock_fleet_collect.MAX_RETRY_AFTER_SECONDS)
 
-
-class CollectTest(unittest.TestCase):
-    def test_every_measurement_is_read(self):
-        measurements, missing = _collect(FakeKubectl())
-        self.assertEqual(missing, [])
-        self.assertEqual(
-            measurements,
-            {
-                "restarts": 10,
-                "watcher_rss_mib": 73.8,
-                "kube_proxy_rss_mib": 31.0,
-                "watcher_sync_seconds": 10.0,
-                "paged_pod_walk_seconds": 3.5,
+    def test_format_summary_includes_tier_and_metrics(self) -> None:
+        verdict = {
+            "profile": "l3-enterprise",
+            "overall": "PASS",
+            "tier1_stability": {"status": "PASS", "failures": [], "unmeasured": []},
+            "tier2_latency": {"status": "PASS", "warnings": [], "unmeasured": []},
+            "measurements": {
+                "restarts": 0,
+                "unmocked_egress": 0,
+                "watcher_rss_mib": 61.1,
+                "kube_proxy_rss_mib": 70.8,
+                "watcher_sync_seconds": 5.8,
+                "watcher_resync_seconds": 4.9,
+                "paged_pod_walk_seconds": 11.1,
+                "paged_pod_walk_pods": 30000,
+                "broker_threads_before_restart": 67,
+                "broker_threads_after_stop": 65,
+                "broker_threads_after_restart": 127,
+                "broker_fds_before_restart": 127,
+                "broker_fds_after_stop": 125,
+                "broker_fds_after_restart": 247,
             },
-        )
-
-    def test_a_completed_pod_adds_no_restart_and_a_failed_pod_does(self):
-        self.assertEqual(collect.restarts(collect.live_pods(FakeKubectl(), NAMESPACE)), 10)
-
-    def test_each_exit_of_the_watcher_process_is_a_restart(self):
-        log = (
-            "start-services: k8s-event-watcher exited after 400s (consecutive short exits: 0); retrying in 5s\n"
-            + WATCHER_LOG
-            + "start-services: k8s-event-watcher exited after 12s (consecutive short exits: 1); retrying in 5s\n"
-        )
-        measurements, _ = _collect(FakeKubectl(logs=log))
-        self.assertEqual(measurements["restarts"], 12)
-
-    def test_the_slowest_walk_is_kept(self):
-        kubectl = FakeKubectl(walk=["500 0.0 2.0", "500 0.0 7.25", "500 0.0 1.0"])
-        measurements, _ = _collect(kubectl, count=3)
-        self.assertEqual(measurements["paged_pod_walk_seconds"], 7.25)
-
-    def test_the_walk_runs_in_the_shell_with_the_named_kubeconfig(self):
-        kubectl = FakeKubectl()
-        _collect(kubectl, walk="/k/one.yaml")
-        walk = [call for call in kubectl.calls if collect.SHELL_CONTAINER in call][0]
-        self.assertEqual(walk[3], "platform-agent-shell-0")
-        self.assertEqual(walk[-1], "/k/one.yaml")
-
-    def test_a_walk_that_lists_nothing_is_not_a_measurement(self):
-        measurements, missing = _collect(FakeKubectl(walk=["0 0.0 0.2"]))
-        self.assertNotIn("paged_pod_walk_seconds", measurements)
-        self.assertEqual(len(missing), 1)
-        self.assertIn("listed no pod", missing[0])
-
-    def test_no_walk_kubeconfig_leaves_the_walk_out_and_says_so(self):
-        measurements, missing = _collect(FakeKubectl(), walk=None)
-        self.assertNotIn("paged_pod_walk_seconds", measurements)
-        self.assertEqual(missing, ["paged_pod_walk_seconds: no --walk-kubeconfig"])
-
-    def test_a_failed_read_is_left_out_and_the_others_stay(self):
-        kubectl = FakeKubectl(top=collect.CollectError("metrics API not available"))
-        measurements, missing = _collect(kubectl)
-        self.assertNotIn("kube_proxy_rss_mib", measurements)
-        self.assertEqual(measurements["watcher_rss_mib"], 73.8)
-        self.assertIn("metrics API not available", missing[0])
-
-    def test_no_watcher_process_is_not_zero(self):
-        measurements, missing = _collect(FakeKubectl(peak=""))
-        self.assertNotIn("watcher_rss_mib", measurements)
-        self.assertIn("k8s-event-watcher", missing[0])
-
-    def test_two_gateway_pods_leave_the_watcher_figures_and_the_restarts_out(self):
-        pods = {"items": PODS["items"] + [_pod("platform-agent-gateway-abc-2")]}
-        measurements, missing = _collect(FakeKubectl(pods=json.dumps(pods)))
-        for name in ("restarts", "watcher_rss_mib", "watcher_sync_seconds"):
-            self.assertNotIn(name, measurements)
-        self.assertEqual(len(missing), 3)
-
-    def test_a_gateway_pod_that_does_not_run_is_not_the_gateway(self):
-        pods = {"items": PODS["items"] + [_pod("platform-agent-gateway-abc-2", phase="Pending")]}
-        measurements, missing = _collect(FakeKubectl(pods=json.dumps(pods)))
-        self.assertEqual(missing, [])
-        self.assertEqual(measurements["watcher_rss_mib"], 73.8)
-
-    def test_no_running_pod_is_an_error(self):
-        with self.assertRaises(collect.CollectError):
-            _collect(FakeKubectl(pods=json.dumps({"items": []})))
-
-
-class WatcherSyncTest(unittest.TestCase):
-    def test_a_log_with_no_start_line_is_refused(self):
-        with self.assertRaises(collect.CollectError):
-            collect.watcher_sync_seconds("2026/12/21 21:33:02 k8s-event-watcher: [c-1] informer synced, now watching\n")
-
-    def test_a_fleet_that_has_not_all_synced_is_refused(self):
-        log = (
-            "2026/12/21 21:32:52 k8s-event-watcher: watching 2500 cluster(s) → daemon http://127.0.0.1:8699\n"
-            "2026/12/21 21:32:55 k8s-event-watcher: [c-0001] informer synced, now watching\n"
-        )
-        with self.assertRaisesRegex(collect.CollectError, "1 of 2500"):
-            collect.watcher_sync_seconds(log)
-
-    def test_a_cluster_that_syncs_twice_counts_once(self):
-        log = (
-            "2026/12/21 21:32:52 k8s-event-watcher: watching 2 cluster(s) → daemon http://127.0.0.1:8699\n"
-            "2026/12/21 21:32:55 k8s-event-watcher: [c-0001] informer synced, now watching\n"
-            "2026/12/21 21:40:00 k8s-event-watcher: [c-0001] informer synced, now watching\n"
-        )
-        with self.assertRaisesRegex(collect.CollectError, "1 of 2"):
-            collect.watcher_sync_seconds(log)
-
-    def test_a_cluster_that_a_rescan_started_gives_no_figure(self):
-        start = "2026/12/21 21:32:52 k8s-event-watcher: watching 2 cluster(s) → daemon http://127.0.0.1:8699\n"
-        late = "2026/12/21 22:33:00 k8s-event-watcher: [c-0003] informer synced, now watching\n"
-        # The three lines of reload.go that come before a start after the start line.
-        restarts = {
-            "found on rescan": "2026/12/21 22:32:52 k8s-event-watcher: profile cluster-p-c-0003-r found on rescan; "
-            "starting a watcher for p/r/c-0003\n",
-            "now names": "2026/12/21 22:32:52 k8s-event-watcher: profile cluster-p-c-0002-r now names p/r/c-0003; "
-            "restarting its watcher\n",
-            "direct watcher": "2026/12/21 22:32:52 k8s-event-watcher: restarting the direct watcher as p/r/c-0003, "
-            "so its payloads and series carry the project and location profile cluster-p-c-0003-r names\n",
         }
-        first = "2026/12/21 21:32:55 k8s-event-watcher: [c-0001] informer synced, now watching\n"
-        second = "2026/12/21 21:32:56 k8s-event-watcher: [c-0002] informer synced, now watching\n"
-        for path, line in restarts.items():
-            for name, log in (
-                ("late cluster after a full start", start + first + second + line + late),
-                ("late cluster in place of one that never synced", start + first + line + late),
-            ):
-                with self.subTest(path=path, case=name), self.assertRaisesRegex(collect.CollectError, "rescan"):
-                    collect.watcher_sync_seconds(log)
+        summary = mock_fleet_collect.format_summary(verdict)
+        self.assertIn("`l3-enterprise` — **PASS**", summary)
+        self.assertIn("| Watcher peak RSS (MiB) | 61.1 |", summary)
+        self.assertIn("| Paged pod walk (30000 pods) (s) | 11.1 |", summary)
 
-    def test_more_synced_clusters_than_the_start_line_names_give_no_figure(self):
-        log = (
-            "2026/12/21 21:32:52 k8s-event-watcher: watching 1 cluster(s) → daemon http://127.0.0.1:8699\n"
-            "2026/12/21 21:32:55 k8s-event-watcher: [c-0001] informer synced, now watching\n"
-            "2026/12/21 21:32:56 k8s-event-watcher: [c-0002] informer synced, now watching\n"
-        )
-        with self.assertRaisesRegex(collect.CollectError, "2 clusters have synced"):
-            collect.watcher_sync_seconds(log)
+    def test_main_rejects_invalid_numeric_flags(self) -> None:
+        self.assertEqual(mock_fleet_collect.main(["--restart-cycles", "-1"]), mock_fleet.EXIT_USAGE)
+        self.assertEqual(mock_fleet_collect.main(["--pod-page-limit", "0"]), mock_fleet.EXIT_USAGE)
+        self.assertEqual(mock_fleet_collect.main(["--pod-walk-workers", "0"]), mock_fleet.EXIT_USAGE)
+        for bad_timeout in ("0", "-1", "nan", "inf", "-inf"):
+            with self.subTest(sync_timeout=bad_timeout):
+                self.assertEqual(
+                    mock_fleet_collect.main([f"--sync-timeout={bad_timeout}"]),
+                    mock_fleet.EXIT_USAGE,
+                )
 
-    def test_a_watcher_with_no_cluster_is_refused(self):
-        with self.assertRaises(collect.CollectError):
-            collect.watcher_sync_seconds("2026/12/21 21:32:52 k8s-event-watcher: watching 0 cluster(s) → daemon x\n")
+    def test_main_exit_codes_follow_verdict(self) -> None:
+        pass_verdict = {"overall": mock_fleet.VERDICT_PASS}
+        fail_verdict = {"overall": mock_fleet.VERDICT_FAIL}
+        unmeasured_verdict = {"overall": mock_fleet.VERDICT_UNMEASURED}
+        with mock.patch.object(mock_fleet_collect, "collect", return_value=pass_verdict):
+            self.assertEqual(mock_fleet_collect.main([]), mock_fleet.EXIT_VERDICT_PASS)
+        with mock.patch.object(mock_fleet_collect, "collect", return_value=fail_verdict):
+            self.assertEqual(mock_fleet_collect.main([]), mock_fleet.EXIT_VERDICT_FAIL)
+        with mock.patch.object(mock_fleet_collect, "collect", return_value=unmeasured_verdict):
+            self.assertEqual(mock_fleet_collect.main([]), mock_fleet.EXIT_VERDICT_FAIL)
+            self.assertEqual(mock_fleet_collect.main(["--allow-unmeasured"]), mock_fleet.EXIT_VERDICT_PASS)
 
-    def test_the_last_start_is_the_one_measured(self):
-        log = WATCHER_LOG + (
-            "2026/12/21 22:00:00 k8s-event-watcher: watching 1 cluster(s) → daemon http://127.0.0.1:8699\n"
-            "2026/12/21 22:00:04 k8s-event-watcher: [c-0001] informer synced, now watching\n"
-        )
-        self.assertEqual(collect.watcher_sync_seconds(log), 4.0)
-
-
-class KubeProxyTest(unittest.TestCase):
-    def test_units_are_read_as_mebibytes(self):
-        top = "p kube-proxy 1m 2048Ki\nq kube-proxy 1m 1Gi\n"
-        self.assertEqual(collect.kube_proxy_mib(FakeKubectl(top=top), NAMESPACE), 1024.0)
-
-    def test_an_unknown_unit_is_refused(self):
-        with self.assertRaises(collect.CollectError):
-            collect.kube_proxy_mib(FakeKubectl(top="p kube-proxy 1m 20M\n"), NAMESPACE)
-
-
-class MainTest(unittest.TestCase):
-    def test_the_file_holds_the_measurements(self):
+    def test_binary_paths_skip_build_checks_executables(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "measurements.json"
-            code = collect.main(["--out", str(out), "--walk-kubeconfig", "/k/one.yaml", "--walk-count", "1"], kubectl=FakeKubectl())
-            self.assertEqual(code, 0)
-            self.assertEqual(json.loads(out.read_text())["restarts"], 10)
+            bin_dir = Path(tmp)
+            with self.assertRaises(FileNotFoundError):
+                mock_fleet_collect._binary_paths(bin_dir, skip_build=True)
+            for name in mock_fleet_collect.REQUIRED_BINARIES:
+                path = bin_dir / name
+                path.write_text("#!/bin/sh\n", encoding="utf-8")
+                path.chmod(0o755)
+            resolved = mock_fleet_collect._binary_paths(bin_dir, skip_build=True)
+            self.assertEqual(set(resolved), set(mock_fleet_collect.REQUIRED_BINARIES))
 
-    def test_an_unreadable_install_writes_no_file(self):
+    def test_walk_cluster_pods_retries_429_and_follows_continue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "measurements.json"
-            code = collect.main(["--out", str(out)], kubectl=FakeKubectl(pods=collect.CollectError("no cluster")))
-            self.assertEqual(code, collect.EXIT_USAGE)
-            self.assertFalse(out.exists())
+            cert = Path(tmp) / "tls.crt"
+            key = Path(tmp) / "tls.key"
+            mock_fleet_collect._generate_tls_cert(cert, key)
+            calls: list[str] = []
 
-    def test_a_path_that_cannot_be_written_exits_2(self):
+            class FlakyPodHandler(BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    calls.append(self.path)
+                    if len(calls) == 1:
+                        body = b"throttled"
+                        self.send_response(429)
+                        self.send_header("Retry-After", "0")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if "continue=" not in self.path:
+                        payload = {"items": [{"name": "p1"}, {"name": "p2"}], "metadata": {"continue": "tok-2"}}
+                    else:
+                        payload = {"items": [{"name": "p3"}], "metadata": {}}
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args: object) -> None:
+                    return
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), FlakyPodHandler)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+            server.socket = ctx.wrap_socket(server.socket, server_side=True)
+            port = int(server.server_address[1])
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            client_ctx = ssl.create_default_context(cafile=str(cert))
+            client_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            count = mock_fleet_collect._walk_cluster_pods(
+                kp_port=port,
+                ssl_ctx=client_ctx,
+                project_id="proj",
+                location="us-central1",
+                cluster_idx=1,
+                page_limit=2,
+            )
+            self.assertEqual(count, 3)
+            self.assertEqual(len(calls), 3)
+
+    def test_walk_cluster_pods_fails_when_429_retries_exhausted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "no-such-directory" / "measurements.json"
-            code = collect.main(["--out", str(out)], kubectl=FakeKubectl())
-            self.assertEqual(code, collect.EXIT_USAGE)
+            cert = Path(tmp) / "tls.crt"
+            key = Path(tmp) / "tls.key"
+            mock_fleet_collect._generate_tls_cert(cert, key)
+
+            class AlwaysThrottleHandler(BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    body = b"always throttled"
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args: object) -> None:
+                    return
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), AlwaysThrottleHandler)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+            server.socket = ctx.wrap_socket(server.socket, server_side=True)
+            port = int(server.server_address[1])
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            client_ctx = ssl.create_default_context(cafile=str(cert))
+            client_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            with self.assertRaises(RuntimeError) as err:
+                mock_fleet_collect._walk_cluster_pods(
+                    kp_port=port,
+                    ssl_ctx=client_ctx,
+                    project_id="proj",
+                    location="us-central1",
+                    cluster_idx=1,
+                    page_limit=2,
+                    max_retries=1,
+                )
+            self.assertIn("HTTP 429", str(err.exception))
+
+    def test_auth_stub_and_wait_http(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert = Path(tmp) / "tls.crt"
+            key = Path(tmp) / "tls.key"
+            mock_fleet_collect._generate_tls_cert(cert, key)
+            server, port = mock_fleet_collect._start_auth_stub(cert, key)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            base_url = f"https://127.0.0.1:{port}"
+            mock_fleet_collect._wait_http(f"{base_url}/api/v1/namespaces/kubeagents-system/pods/watcher-0", cafile=cert)
+
+            ctx = ssl.create_default_context(cafile=str(cert))
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            req = urllib.request.Request(
+                f"{base_url}/apis/authentication.k8s.io/v1/tokenreviews",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req, timeout=5.0) as resp:
+                review = json.loads(resp.read())
+            self.assertTrue(review["status"]["authenticated"])
+            self.assertEqual(review["status"]["user"]["username"], mock_fleet_collect.WATCHER_SA_USER)
+
+            with self.assertRaises(RuntimeError):
+                mock_fleet_collect._wait_http(f"{base_url}/x", cafile=cert, proc=_FakeProc(returncode=1))
+
+    def test_wait_watcher_sync_succeeds_and_rejects_early_exit(self) -> None:
+        responses = [
+            "k8s_event_watcher_watch_set_ready 0\n",
+            (
+                "k8s_event_watcher_watch_set_ready 1\n"
+                'k8s_event_watcher_cluster_up{cluster="c-0001"} 1\n'
+                'k8s_event_watcher_cluster_up{cluster="c-0002"} 1\n'
+            ),
+        ]
+
+        class MetricsHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                text = responses.pop(0) if len(responses) > 1 else responses[0]
+                body = text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
+        port = int(server.server_address[1])
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with mock.patch.object(mock_fleet_collect, "read_proc_rss_mib", return_value=(64.0, 50.0)):
+            sync_s, rss = mock_fleet_collect._wait_watcher_sync(
+                _FakeProc(),
+                metrics_port=port,
+                expected_clusters=2,
+                timeout=5.0,
+            )
+        self.assertGreaterEqual(sync_s, 0.0)
+        self.assertEqual(rss, 64.0)
+
+        with self.assertRaises(RuntimeError):
+            mock_fleet_collect._wait_watcher_sync(
+                _FakeProc(returncode=2),
+                metrics_port=port,
+                expected_clusters=2,
+                timeout=5.0,
+            )
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ kube-agents components
 5. Scale profiles, manifests, and runner (`bench/scale/mock-profiles/`, `deploy/mock-fleet/`, `hack/mock_fleet.py`).
    Four declarative profiles (`small.yaml`, `l3-enterprise.yaml`, `medium-250.yaml`, `large-2500.yaml`) define fleet dimensions, a chaos default, and the limits of a two-tier verdict. The runner refuses an unknown key outside `fleet`, so a misspelled limit cannot pass by checking nothing. The mock refuses an unknown `fleet` key when the profile is applied, so `--dry-run` does not catch one. `throttle_every_n` goes under `chaos`, not under `fleet`.
 
-   The runner reads the measurements from the JSON object in `--measurements <path>`. `hack/mock_fleet_collect.py` writes that file from an install ([Collect the measurements](#collect-the-measurements)). The runner collects none itself, with two exceptions: `--grade-only` reads `unmocked_egress` from the mock, and an apply records `apply_seconds`, which no limit reads. Tier 1 (`tier1_stability`) bounds `restarts`, `unmocked_egress`, `watcher_rss_mib` and `kube_proxy_rss_mib`. Tier 2 (`tier2_latency`) bounds `watcher_sync_seconds` and `paged_pod_walk_seconds`. A limit the profile sets is checked, and a limit it does not set is not.
+   The runner reads the measurements from the JSON object in `--measurements <path>`. `hack/mock_fleet_collect.py` collects them from components that it starts on one machine, and `hack/mock_fleet_collect_install.py` writes that file from an install ([Collect the measurements from an install](#collect-the-measurements-from-an-install)). The runner collects none itself, with two exceptions: `--grade-only` reads `unmocked_egress` from the mock, and an apply records `apply_seconds`, which no limit reads. Tier 1 (`tier1_stability`) bounds `restarts`, `unmocked_egress`, `watcher_rss_mib` and `kube_proxy_rss_mib`. Tier 2 (`tier2_latency`) bounds `watcher_sync_seconds` and `paged_pod_walk_seconds`. A limit the profile sets is checked, and a limit it does not set is not.
 
    | Tier 1 result                                 | `overall`    | Exit code |
    | --------------------------------------------- | ------------ | --------- |
@@ -148,12 +148,12 @@ A change of the scope projects is a change of the install. The full upgrade remo
 
 The fleet reconcile of the Platform Agent runs each hour and makes a limited number of Cluster Agent profiles in one pass. A fleet larger than that limit needs more than one pass before the watcher has every cluster.
 
-### Collect the measurements
+### Collect the measurements from an install
 
-`hack/mock_fleet_collect.py` reads the install with `kubectl` and writes the file that the runner grades. It changes nothing on the install.
+`hack/mock_fleet_collect_install.py` reads the install with `kubectl` and writes the file that the runner grades. It changes nothing on the install. `hack/mock_fleet_collect.py` is a different script: it starts the components on one machine and needs no install.
 
 ```bash
-python3 hack/mock_fleet_collect.py \
+python3 hack/mock_fleet_collect_install.py \
   --kubeconfig <kubeconfig of the host cluster> \
   --walk-kubeconfig <path of one fleet cluster's kubeconfig in the shell sandbox> \
   --out /tmp/measurements.json
@@ -175,14 +175,14 @@ The watcher runs in a loop in its container, so an exit of the watcher does not 
 
 ## What ships
 
-The mock fleet, the mock LLM, the profiles, the manifests and the runner exist and have unit tests. These parts of a scale run do not exist yet:
+The mock fleet, the mock LLM, the profiles, the manifests, the runner (`hack/mock_fleet.py`), the collector (`hack/mock_fleet_collect.py`), and the nightly workflow (`.github/workflows/mock-fleet-nightly.yml`, gating Tier 1 on `l3-enterprise`) exist and have unit tests. These parts of an in-cluster scale run do not exist yet:
 
-- No continuous integration lane and no `make` target runs a profile.
-- No script configures a kube-agents install to use the mocks. [Put an install behind the mocks](#put-an-install-behind-the-mocks) has the settings.
-- Two runs have put an install behind the mocks with `l3-enterprise`. The first had a scope of two projects, so the install saw 120 clusters. The second had a scope of one project and 60 clusters. Two runs do not calibrate a profile: the limits in the profiles are starting values.
+- No script configures a kube-agents Helm install to use the mocks (`deploy/mock-fleet/`). [Put an install behind the mocks](#put-an-install-behind-the-mocks) has the settings, and `hack/mock_fleet_collect_install.py` reads the measurements from such an install.
+- Two runs have put an install behind the mocks with `l3-enterprise`. The first had a scope of two projects, so the install saw 120 clusters. The second had a scope of one project and 60 clusters.
+- The profile limits remain starting ceilings to calibrate across larger profiles (`medium-250`, `large-2500`). Two runs do not calibrate a profile.
 
 ## Limitations
 
 - `github_repos` in a profile is accepted but the GitHub stub does not read it: it answers for any owner and repository name.
 - The twin measures control-plane, proxy, watcher, and forge-client behavior, not real GKE control-plane scheduling latency or real kubelet throughput.
-- The Google API relays of `credential_proxy.py` and its fleet-Kubernetes relay read `HTTPS_PROXY` and ask the proxy for a `CONNECT` tunnel. They verify a Google host and a DNS endpoint against the public roots only, so against `mock-egress-proxy`, which terminates TLS with its own CA, they need `spec.proxy.caBundleRef` with `spec.proxy.trustCABundleForCloudAPIRelay: true`.
+- The Google API relays of `credential_proxy.py` and its fleet-Kubernetes relay read `HTTPS_PROXY` and ask the proxy for a `CONNECT` tunnel. They verify a Google host and a DNS endpoint against the public roots only, so against `mock-egress-proxy`, which terminates TLS with its own CA, they need `spec.proxy.caBundleRef` with `spec.proxy.trustCABundleForCloudAPIRelay: true` (exercised locally and in CI by `hack/mock_fleet_collect.py` via `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE`, and in the two runs of a Helm install above).
