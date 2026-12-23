@@ -182,7 +182,6 @@ JOB_ID_KEY = "session_id"
 #: One row can hold several notices: a ``chat -q`` worker joins every notice
 #: drained in a round with a blank line (``hermes_cli/quiet_single_query.py``).
 NOTICE_PREFIX = "[IMPORTANT: Background process"
-NOTICE_SEPARATOR = "\n\n" + NOTICE_PREFIX
 #: Any block Hermes can join after a notice starts like this: another notice,
 #: an async-delegation result, or a format added later. The guard keys on it,
 #: not on one block's prefix, so a new format cannot slip past it.

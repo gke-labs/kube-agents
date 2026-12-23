@@ -2,7 +2,6 @@
 .deepeval/
 results/
 .venv
-uv.lock
 
 # OpenTofu droppings -- single (non-parallel) runs execute tofu in the source
 # stack dir; only --parallel runs get an isolated per-run copy.

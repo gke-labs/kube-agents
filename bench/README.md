@@ -434,6 +434,16 @@ The deployer scans `*.tf` in the stack directory only and never descends into mo
 
 The harness is registered solely by the `devops_bench.agents` entry point declared in `pyproject.toml`. devops-bench scans that group on the first unresolved agent lookup, so `--agent-type kubeagents` resolves without importing this package — nothing in the invocation references `kube_agents_bench` by name. Importing the harness module has no side effects.
 
+## Dependencies
+
+`uv.lock` pins every package that `uv sync` and `uv run` install in this directory. `.python-version` pins the Python minor version, and uv downloads that Python when the machine does not have it. The `requires-python` floor in `pyproject.toml` equals that pin. With that floor, `uv lock` skips a release that has no sdist and has wheels only for an older Python. The `required-environments` setting in `[tool.uv]` makes `uv lock` skip a release that has no sdist and no Linux x86_64 wheel. A release that has no sdist and has wheels only for a newer Python still goes into the lock; the install check below finds it.
+
+After you edit the `[project]` table, a dependency group, `[tool.uv]` or the devops-bench SHA, run `uvx uv@<newest> lock`, without `--exclude-newer`: a lock that records it makes each plain `uv sync` resolve again. Commit `uv.lock` in the same change. On each pull request, the `bench-tests` job in [`python-tests.yml`](../.github/workflows/python-tests.yml) runs `uv lock --check`, which fails on a stale lock, and `uv sync --locked` on Linux x86_64, which fails on a lock that does not install there. The sync leaves out devops-bench, which builds from its pinned commit. The job uses the uv that [`deploy/docker/Dockerfile`](../deploy/docker/Dockerfile) pins (`ARG UV_VERSION`), which [`.evals/setup-kind.sh`](../.evals/setup-kind.sh) also installs where the machine has no uv. `tests/test_uv_lock.py` finds the common edits without uv: a changed dependency, dependency group, `requires-python`, `version` or devops-bench SHA.
+
+Refresh the pins with `uvx uv@<newest> lock --upgrade`, in a change of its own. Before you push a change that rewrites `uv.lock`, also run `uv lock --check` with the version that [`hack/ci-scale-nightly.sh`](../hack/ci-scale-nightly.sh) pins (`UV_VERSION`) and with the newest uv, which the Prow jobs install on each run.
+
+The smoke-test presubmit installs the lock of the merge target, with the rest of its grader ([pinning](../docs/designs/testing-strategy.md#pinning-and-baselines)), so Prow installs the lock of a pull request only after the pull request merges. A lock on `main` that cannot install fails each smoke-test presubmit, the revert's included, so the revert merges only with an admin's `/override`. The lock does not control what `make test-bench-deps` installs with pip, what [`scripts/release/install_e2e_deps.sh`](../scripts/release/install_e2e_deps.sh) installs, or [`bench/hack/run-gitops-pilot.sh`](hack/run-gitops-pilot.sh) with `DEVOPS_BENCH_PIN` set.
+
 ## Tests
 
 ```bash
