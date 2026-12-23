@@ -327,7 +327,8 @@ MUTATIONS: list[Mutation] = [
         ('        if location != target.location and not _location_contained(command, location, target):\n',
          '        if False and location != target.location and not _location_contained(command, location, target):\n'),
         'test_A3_a_location_in_a_resource_path_is_held_as_a_flag_is',
-        'read a zones/ or regions/ segment of a resource path as free text, so a self-link names any location',
+        'read a zones/ or regions/ segment of a resource path as free text, so a self-link names any location. '
+        'NOISY by construction against the fleet rollout row, which refuses global in a zones/ segment',
     ),
     Mutation(
         'A3-cluster-task-locations-segment-unread',
