@@ -47,8 +47,12 @@ const (
 	noticeProfileTier        = "%s doesn't run at tier %s"
 	// noticeProfileScriptsOnly refuses a model turn for a profile that runs
 	// scheduled scripts alone (spec.scriptsOnly, #5622).
-	noticeProfileScriptsOnly      = "%s accepts scripts only: it runs scheduled helper scripts, not requests; ask another agent"
-	noticePinnedTier              = "cluster %s is pinned to %s, which doesn't allow tier %s"
+	noticeProfileScriptsOnly = "%s accepts scripts only: it runs scheduled helper scripts, not requests; ask another agent"
+	noticePinnedTier         = "cluster %s is pinned to %s, which doesn't allow tier %s"
+	// noticePinnedScheduledChildren refuses a scheduled run's child for a pin
+	// whose spec.scheduledChildren is Refuse. A pin that leaves the field unset
+	// keeps main's wording, noticePinnedTier at the built-in unattended tier,
+	// so nothing a model reads changes until a profile sets Refuse.
 	noticePinnedScheduledChildren = "cluster %s is pinned to %s, which doesn't take a scheduled run's tasks"
 	noticeProfileAmbiguous        = "more than one agent profile is pinned to cluster %s"
 	noticeProfileNoGeneric        = "no agent profile serves cluster %s"
@@ -73,9 +77,16 @@ const (
 	// platform, whose child would be minted wider than its parent.
 	noticeProfileParentToPlatform = "an agent profile's task delegates only to another agent profile"
 	// noticeUnattendedChild refuses a scheduled run's child whose profile
-	// doesn't take a scheduled run's children (#6744, #9485): see
-	// cardTakesScheduledChildren.
-	noticeUnattendedChild = "%s doesn't take a scheduled run's tasks, so this run can't hand it one"
+	// doesn't take a scheduled run's children (#6744): see
+	// cardTakesScheduledChildren. It is the wording for a profile that leaves
+	// spec.scheduledChildren unset (or is unknown); noticeRefusesScheduledChildren
+	// is the one for an explicit Refuse (#9485). Keeping the two apart means
+	// nothing a model reads changes until a profile sets Refuse.
+	noticeUnattendedChild = "%s doesn't take scheduled work, so a scheduled run can't hand it a task"
+	// noticeRefusesScheduledChildren refuses a scheduled run's child whose
+	// profile sets spec.scheduledChildren: Refuse; such a profile may still run
+	// schedules of its own.
+	noticeRefusesScheduledChildren = "%s doesn't take a scheduled run's tasks, so this run can't hand it one"
 	// noticeBelowScheduleSession refuses a delegation from a session turn
 	// in a chain a schedule started: such a turn never gets the delegate
 	// tool (wakeMayDelegate), so one arriving anyway is refused here too.
@@ -871,6 +882,17 @@ func cardTakesScheduledChildren(card lib.AgentCard) bool {
 	}
 }
 
+// unattendedChildNotice is the refusal notice for a scheduled run's child
+// that profile, with card (ok false when there is none), doesn't take: the
+// explicit-Refuse wording for a card that sets Refuse, and main's wording
+// otherwise.
+func unattendedChildNotice(profile string, card lib.AgentCard, ok bool) string {
+	if ok && card.ScheduledChildren == lib.ScheduledChildrenRefuse {
+		return fmt.Sprintf(noticeRefusesScheduledChildren, profile)
+	}
+	return fmt.Sprintf(noticeUnattendedChild, profile)
+}
+
 // checkPinnedScheduledChildren holds every profile pinned to target, other
 // than profile, to taking a scheduled run's children (cardTakesScheduledChildren),
 // the question the target itself is asked. It is the scheduled-child rule's
@@ -893,7 +915,10 @@ func (g *Gateway) checkPinnedScheduledChildren(profile string, target *clusterTa
 			continue
 		}
 		if !cardTakesScheduledChildren(card) {
-			return refused(noticePinnedScheduledChildren, *target, pin)
+			if card.ScheduledChildren == lib.ScheduledChildrenRefuse {
+				return refused(noticePinnedScheduledChildren, *target, pin)
+			}
+			return refused(noticePinnedTier, *target, pin, capability.TierUnattended)
 		}
 	}
 	return nil

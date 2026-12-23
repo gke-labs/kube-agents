@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
@@ -66,11 +67,11 @@ func TestAScheduledRunsChildFollowsScheduledChildren(t *testing.T) {
 		{name: "Refuse with the built-in unattended",
 			cards:  []*lib.AgentCard{{Name: "kids", Tiers: []string{"read", "unattended"}, ScheduledChildren: lib.ScheduledChildrenRefuse}},
 			body:   map[string]any{"addressee": "kids", "text": "look"},
-			notice: fmt.Sprintf(noticeUnattendedChild, "kids")},
+			notice: fmt.Sprintf(noticeRefusesScheduledChildren, "kids")},
 		{name: "Refuse with a Tier resource of the unattended mode",
 			cards:  []*lib.AgentCard{{Name: "kids", Tiers: []string{"read", "nightly"}, ScheduledChildren: lib.ScheduledChildrenRefuse}},
 			body:   map[string]any{"addressee": "kids", "text": "look"},
-			notice: fmt.Sprintf(noticeUnattendedChild, "kids")},
+			notice: fmt.Sprintf(noticeRefusesScheduledChildren, "kids")},
 		{name: "unset with unattended, as before",
 			cards:       []*lib.AgentCard{{Name: "kids", Tiers: []string{"read", "unattended"}}},
 			body:        map[string]any{"addressee": "kids", "text": "look"},
@@ -123,5 +124,55 @@ func TestAScheduledRunsChildFollowsScheduledChildren(t *testing.T) {
 				t.Fatalf("child submitted on %s, want a read child of %s", child.Subject, tc.wantProfile)
 			}
 		})
+	}
+}
+
+// TestNothingAModelReadsChangesUntilAProfileSetsRefuse holds the two refusal
+// notices a scheduled run's parent reads to main's wording, byte for byte,
+// wherever spec.scheduledChildren is unset (or holds a value this gateway
+// doesn't know), and gives the new wording only to an explicit Refuse. The
+// literals are main's text, not this file's constants, so a change to a
+// constant that reaches the unset path fails here.
+func TestNothingAModelReadsChangesUntilAProfileSetsRefuse(t *testing.T) {
+	const mainChild = "kids doesn't take scheduled work, so a scheduled run can't hand it a task"
+	const mainPin = "cluster p1/us-east1/prod is pinned to prod-east, which doesn't allow tier unattended"
+	target := clusterTarget{Project: "p1", Location: "us-east1", Cluster: "prod"}
+	for _, tc := range []struct {
+		name string
+		card lib.AgentCard
+		ok   bool
+		want string
+	}{
+		{"unset", lib.AgentCard{Name: "kids", Tiers: []string{"read"}}, true, mainChild},
+		{"an unknown value", lib.AgentCard{Name: "kids", Tiers: []string{"read"}, ScheduledChildren: "Script"}, true, mainChild},
+		{"no card", lib.AgentCard{}, false, mainChild},
+		{"Refuse", lib.AgentCard{Name: "kids", Tiers: []string{"read", "unattended"}, ScheduledChildren: lib.ScheduledChildrenRefuse}, true,
+			"kids doesn't take a scheduled run's tasks, so this run can't hand it one"},
+	} {
+		if got := unattendedChildNotice("kids", tc.card, tc.ok); got != tc.want {
+			t.Errorf("%s: child notice %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	g := &Gateway{profiles: newProfileDirectory()}
+	pin := func(sc string, tiers ...string) *lib.AgentCard {
+		return &lib.AgentCard{Name: "prod-east", Tiers: tiers, ScheduledChildren: sc,
+			ClusterRef: &lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}}
+	}
+	for _, tc := range []struct {
+		name string
+		card *lib.AgentCard
+		want string
+	}{
+		{"an unset pin", pin("", "read"), mainPin},
+		{"a pin with an unknown value", pin("Script", "read"), mainPin},
+		{"a pin that refuses", pin(lib.ScheduledChildrenRefuse, "read", "unattended"),
+			"cluster p1/us-east1/prod is pinned to prod-east, which doesn't take a scheduled run's tasks"},
+	} {
+		g.profiles.put(tc.card.Name, tc.card)
+		err := g.checkPinnedScheduledChildren("cluster", &target)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: pin refusal %v, want it to carry %q", tc.name, err, tc.want)
+		}
 	}
 }

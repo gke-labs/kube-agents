@@ -669,7 +669,7 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 			// by default a tier of the unattended mode, #9485). So does a
 			// grandchild: the mark rides the chain.
 			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardTakesScheduledChildren(card) {
-				return nil, refuseEntry(ruleDelegationUnattendedChild, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnattendedChild, route.Profile), "child", route.Profile, "setting", "spec.scheduledChildren")
+				return nil, refuseEntry(ruleDelegationUnattendedChild, noticeDelegationRefusedFor+unattendedChildNotice(route.Profile, card, ok), "child", route.Profile, "setting", "spec.scheduledChildren")
 			}
 			// And a profile pinned to the child's target must take a
 			// scheduled run's children too, asked the same question.
