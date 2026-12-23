@@ -400,7 +400,8 @@ func TestCCCWatchBatchSizeBoundaries49_50_51AndConcurrency(t *testing.T) {
 		t.Fatalf("project order = %+v, want proj-a then proj-b", ordered)
 	}
 
-	// Bounded concurrency: 16 projects with 8-worker cap must never exceed 8 in flight.
+	// Bounded concurrency: 16 projects with 8-worker cap must reach exactly 8
+	// concurrent calls and never exceed 8 in flight.
 	captureLog(t)
 	var allClusters []targetCluster
 	for i := range 16 {
@@ -412,6 +413,9 @@ func TestCCCWatchBatchSizeBoundaries49_50_51AndConcurrency(t *testing.T) {
 	}
 	var inFlight atomic.Int32
 	var maxSeen atomic.Int32
+	arrived := make(chan struct{}, 16)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
 	w, _, _ := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		cur := inFlight.Add(1)
 		for {
@@ -420,14 +424,41 @@ func TestCCCWatchBatchSizeBoundaries49_50_51AndConcurrency(t *testing.T) {
 				break
 			}
 		}
-		time.Sleep(15 * time.Millisecond)
+		arrived <- struct{}{}
+		<-release
 		inFlight.Add(-1)
 		_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{})
 	}), allClusters, "")
 
-	w.poll(context.Background())
-	if got := maxSeen.Load(); got > cccWatchMaxConcurrency || got < 2 {
-		t.Errorf("max concurrent Monitoring calls = %d, want in [2, %d]", got, cccWatchMaxConcurrency)
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		w.poll(context.Background())
+	}()
+
+	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
+	for range cccWatchMaxConcurrency {
+		select {
+		case <-arrived:
+		case <-deadline.C:
+			releaseOnce.Do(func() { close(release) })
+			<-pollDone
+			t.Fatalf("timed out waiting for %d concurrent Monitoring workers", cccWatchMaxConcurrency)
+		}
+	}
+	// Hold the 8 workers briefly to ensure no 9th worker enters while slots are full.
+	select {
+	case <-arrived:
+		releaseOnce.Do(func() { close(release) })
+		<-pollDone
+		t.Fatalf("9th Monitoring worker entered while %d workers were in flight", cccWatchMaxConcurrency)
+	case <-time.After(25 * time.Millisecond):
+	}
+	releaseOnce.Do(func() { close(release) })
+	<-pollDone
+	if got := maxSeen.Load(); got != cccWatchMaxConcurrency {
+		t.Errorf("max concurrent Monitoring calls = %d, want %d", got, cccWatchMaxConcurrency)
 	}
 }
 
@@ -685,6 +716,30 @@ func TestCCCWatchHTTPErrorClassificationAndPreservesEpisodes(t *testing.T) {
 			body:        `{"timeSeries": [`,
 			wantOutcome: cccPollOutcomeError,
 		},
+		{
+			name:        "200 JSON null",
+			status:      http.StatusOK,
+			body:        `null`,
+			wantOutcome: cccPollOutcomeError,
+		},
+		{
+			name:        "200 empty body",
+			status:      http.StatusOK,
+			body:        `   `,
+			wantOutcome: cccPollOutcomeError,
+		},
+		{
+			name:        "200 trailing data",
+			status:      http.StatusOK,
+			body:        `{"timeSeries":[]}{}`,
+			wantOutcome: cccPollOutcomeError,
+		},
+		{
+			name:        "200 non-empty executionErrors",
+			status:      http.StatusOK,
+			body:        `{"timeSeries":[],"executionErrors":[{"code":13,"message":"partial backend error"}]}`,
+			wantOutcome: cccPollOutcomeError,
+		},
 	}
 
 	for _, tc := range cases {
@@ -749,8 +804,8 @@ func TestCCCWatchLabelSanitizationBoundaries252_253_254AndControls(t *testing.T)
 		t.Errorf("utf8 label valid=%v runes=%d", utf8.ValidString(utf8Out), utf8.RuneCountInString(utf8Out))
 	}
 
-	// parseStage1Series drops all-control/empty entity_name and mismatched project_id
-	// even if batchClusters contains the foreign project.
+	// parseStage1Series drops all-control/empty entity_name, empty project_id,
+	// and mismatched project_id even if batchClusters contains the foreign project.
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	allowed := map[cccClusterKey]bool{
 		{Project: "p1", Location: "us-central1", Cluster: "c1"}:      true,
@@ -759,6 +814,7 @@ func TestCCCWatchLabelSanitizationBoundaries252_253_254AndControls(t *testing.T)
 	pts := parseStage1Series("p1", allowed, []monitoringTimeSeries{
 		sustainedSeries("p1", "us-central1", "c1", "\n\t\r", now, 1),
 		sustainedSeries("p1", "us-central1", "c1", "", now, 1),
+		sustainedSeries("", "us-central1", "c1", "gpu-no-proj", now, 1),
 		sustainedSeries("p-other", "us-central1", "c1", "gpu", now, 1),
 		sustainedSeries("p1", "us-central1", "c1", "good\n-"+strings.Repeat("z", 260), now, 1),
 	})
@@ -912,8 +968,15 @@ func TestCCCWatchMetricsOnlyContractAndOutcomes(t *testing.T) {
 		t.Fatalf("startMetrics: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = srv.Run(ctx) }()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = srv.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-runDone
+	})
 	base := "http://" + srv.ln.Addr().String()
 
 	body := httpGet(t, base+"/metrics")
@@ -980,6 +1043,10 @@ func TestCCCWatchMonitoringTypedValueAsInt64(t *testing.T) {
 		{name: "int64 string", val: monitoringTypedValue{Int64Value: json.RawMessage(`"7"`)}, want: 7, wantOK: true},
 		{name: "int64 number", val: monitoringTypedValue{Int64Value: json.RawMessage(`4`)}, want: 4, wantOK: true},
 		{name: "double number", val: monitoringTypedValue{DoubleValue: json.RawMessage(`3.0`)}, want: 3, wantOK: true},
+		{name: "double fractional positive rounds up", val: monitoringTypedValue{DoubleValue: json.RawMessage(`0.5`)}, want: 1, wantOK: true},
+		{name: "double zero", val: monitoringTypedValue{DoubleValue: json.RawMessage(`0.0`)}, want: 0, wantOK: true},
+		{name: "double overflow positive rejected", val: monitoringTypedValue{DoubleValue: json.RawMessage(`1e30`)}, wantOK: false},
+		{name: "double overflow negative rejected", val: monitoringTypedValue{DoubleValue: json.RawMessage(`-1e30`)}, wantOK: false},
 		{name: "double NaN rejected", val: monitoringTypedValue{DoubleValue: json.RawMessage(`"NaN"`)}, wantOK: false},
 		{name: "double Inf rejected", val: monitoringTypedValue{DoubleValue: json.RawMessage(`"+Inf"`)}, wantOK: false},
 		{name: "empty rejected", val: monitoringTypedValue{}, wantOK: false},
@@ -991,5 +1058,90 @@ func TestCCCWatchMonitoringTypedValueAsInt64(t *testing.T) {
 				t.Errorf("asInt64() = (%d, %v), want (%d, %v)", got, ok, tc.want, tc.wantOK)
 			}
 		})
+	}
+}
+
+func TestCCCWatchPersistErrorBlocksEmissionAndRecovers(t *testing.T) {
+	logs := captureLog(t)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clusters := []targetCluster{{Name: "c1", ProjectID: "p1", Location: "us-central1"}}
+	k1 := cccEpisodeKey{Project: "p1", Location: "us-central1", Cluster: "c1", EntityName: "gpu-class"}
+
+	w, _, dir := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{
+			TimeSeries: []monitoringTimeSeries{
+				sustainedSeries("p1", "us-central1", "c1", "gpu-class", now, 3),
+			},
+		})
+	}), clusters, "")
+	w.now = func() time.Time { return now }
+
+	// Block persistence by placing a regular file where the state directory lives
+	// (reliable under both non-root and root test runners).
+	blocker := filepath.Join(dir, "state-dir")
+	if err := os.WriteFile(blocker, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatalf("create blocker: %v", err)
+	}
+	persistPath := filepath.Join(blocker, cccEpisodesFilename)
+	w.detector = newCCCDetector(cccDetectorConfig{PersistPath: persistPath, Now: w.clock})
+
+	// Poll 1: Evaluate inserts k1 in memory, Persist() fails -> error metric
+	// increments, error is logged, and ZERO alert outcomes are emitted.
+	w.poll(context.Background())
+	if got := testutil.ToFloat64(w.m.cccPolls.WithLabelValues("", cccPollOutcomeError)); got != 1 {
+		t.Fatalf("poll 1 error metric = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 0 {
+		t.Fatalf("poll 1 detected_dry_run = %v, want 0 while persist fails", got)
+	}
+	if !strings.Contains(logs.String(), "episode state persist failed") {
+		t.Errorf("expected persist failure log, got:\n%s", logs.String())
+	}
+
+	// Poll 2 (unchanged sustained series, state dir STILL unwritable):
+	// stateGen != persistedGen forces Evaluate to retry Persist(), so error
+	// increments again and candidate emission stays blocked.
+	now = now.Add(5 * time.Minute)
+	w.poll(context.Background())
+	if got := testutil.ToFloat64(w.m.cccPolls.WithLabelValues("", cccPollOutcomeError)); got != 2 {
+		t.Fatalf("poll 2 error metric = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 0 {
+		t.Fatalf("poll 2 detected_dry_run = %v, want 0 while persist still fails", got)
+	}
+
+	// Hold-all poll while state dir is still broken also surfaces persist error.
+	savedHold := w.holdFile
+	w.holdFile = writeTempJSON(t, dir, "hold-all-err.json", `{"all":true}`+"\n")
+	now = now.Add(5 * time.Minute)
+	w.poll(context.Background())
+	if got := testutil.ToFloat64(w.m.cccPolls.WithLabelValues("", cccPollOutcomeError)); got != 3 {
+		t.Fatalf("hold-all persist failure error metric = %v, want 3", got)
+	}
+	if !strings.Contains(logs.String(), "held-tick persist failed") {
+		t.Errorf("expected held-tick persist failure log, got:\n%s", logs.String())
+	}
+	w.holdFile = savedHold
+
+	// Restore writable state directory: Poll 3 succeeds, persists k1 with Poll 1's
+	// original FirstUnhealthyAt, and records detected_dry_run without incrementing error.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatalf("remove blocker: %v", err)
+	}
+	if err := os.MkdirAll(blocker, 0o700); err != nil {
+		t.Fatalf("mkdir state dir: %v", err)
+	}
+	now = now.Add(5 * time.Minute)
+	w.poll(context.Background())
+	if got := testutil.ToFloat64(w.m.cccPolls.WithLabelValues("", cccPollOutcomeError)); got != 3 {
+		t.Fatalf("poll 3 error metric = %v, want unchanged 3", got)
+	}
+	if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 1 {
+		t.Fatalf("poll 3 detected_dry_run = %v, want 1 after persist recovers", got)
+	}
+	reloaded := newCCCDetector(cccDetectorConfig{PersistPath: persistPath, Now: w.clock})
+	wantFirst := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	if ep, ok := reloaded.Episode(k1); !ok || !ep.FirstUnhealthyAt.Equal(wantFirst) {
+		t.Fatalf("reloaded episode = (%+v, %v), want FirstUnhealthyAt=%v", ep, ok, wantFirst)
 	}
 }

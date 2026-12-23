@@ -115,6 +115,8 @@ const (
 
 var (
 	errCCCResponseTooLarge     = errors.New("monitoring response exceeds 8 MiB limit")
+	errCCCResponseNotObject    = errors.New("monitoring response must be a JSON object")
+	errCCCResponseTrailingData = errors.New("monitoring response has trailing data")
 	errCCCHoldFileEmpty        = errors.New("hold file is empty")
 	errCCCHoldFileNotObject    = errors.New("hold file must be a JSON object")
 	errCCCHoldFileTrailingData = errors.New("hold file has trailing data")
@@ -136,8 +138,9 @@ type cccHoldFile struct {
 
 // monitoringTimeSeriesResponse is the Cloud Monitoring v3 timeSeries.list reply.
 type monitoringTimeSeriesResponse struct {
-	TimeSeries    []monitoringTimeSeries `json:"timeSeries"`
-	NextPageToken string                 `json:"nextPageToken"`
+	TimeSeries      []monitoringTimeSeries `json:"timeSeries"`
+	NextPageToken   string                 `json:"nextPageToken"`
+	ExecutionErrors []json.RawMessage      `json:"executionErrors,omitempty"`
 }
 
 type monitoringTimeSeries struct {
@@ -187,7 +190,11 @@ func (v monitoringTypedValue) asInt64() (int64, bool) {
 		raw := strings.TrimSpace(string(v.DoubleValue))
 		raw = strings.TrimPrefix(raw, cccQuoteChar)
 		raw = strings.TrimSuffix(raw, cccQuoteChar)
-		if f, err := strconv.ParseFloat(raw, cccFloatBits); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		if f, err := strconv.ParseFloat(raw, cccFloatBits); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) &&
+			f >= float64(math.MinInt64) && f < float64(math.MaxInt64) {
+			if f > 0 && f < 1 {
+				return 1, true
+			}
 			return int64(f), true
 		}
 	}
@@ -323,11 +330,16 @@ func (w *cccWatcher) poll(ctx context.Context) {
 	if err != nil {
 		w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()
 		log.Printf("k8s-event-watcher: ccc watch: fail-closed on hold file %s: %v", w.holdFile, err)
-		w.evaluateHeldOnly(clusters)
+		if herr := w.evaluateHeldOnly(clusters); herr != nil {
+			log.Printf("k8s-event-watcher: ccc watch: held-tick persist failed: %v", herr)
+		}
 		return
 	}
 	if hold.All {
-		w.evaluateHeldOnly(clusters)
+		if herr := w.evaluateHeldOnly(clusters); herr != nil {
+			w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()
+			log.Printf("k8s-event-watcher: ccc watch: held-tick persist failed: %v", herr)
+		}
 		return
 	}
 	heldSet := make(map[cccClusterKey]bool, len(hold.Clusters))
@@ -378,8 +390,12 @@ func (w *cccWatcher) poll(ctx context.Context) {
 			wg.Add(1)
 			go func(idx int, b cccBatch) {
 				defer wg.Done()
-				slots <- struct{}{}
-				defer func() { <-slots }()
+				select {
+				case slots <- struct{}{}:
+					defer func() { <-slots }()
+				case <-ctx.Done():
+					return
+				}
 				series, outcome, qerr := w.queryStage1Batch(ctx, broker, hc, b, now)
 				results[idx] = cccBatchResult{
 					batch:   b,
@@ -458,6 +474,17 @@ func (w *cccWatcher) poll(ctx context.Context) {
 		}
 	}
 
+	if len(evalBatches) == 0 {
+		return
+	}
+
+	decision, err := w.detector.Evaluate(evalBatches)
+	if err != nil {
+		w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()
+		log.Printf("k8s-event-watcher: ccc watch: episode state persist failed (skipping candidate emission): %v", err)
+		return
+	}
+
 	// Count alert-excluded sustained series without passing them to cccDetector.
 	if len(excludedPoints) > 0 {
 		excludedBuckets, excludedNewest := bucketCCCPoints(excludedAllowed, excludedPoints, now)
@@ -472,17 +499,6 @@ func (w *cccWatcher) poll(ctx context.Context) {
 				w.m.cccAlerts.WithLabelValues(key.Cluster, key.Project, key.Location, cccAlertOutcomeSuppressedExcluded).Inc()
 			}
 		}
-	}
-
-	if len(evalBatches) == 0 {
-		return
-	}
-
-	decision, err := w.detector.Evaluate(evalBatches)
-	if err != nil {
-		w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()
-		log.Printf("k8s-event-watcher: ccc watch: episode state persist failed (skipping candidate emission): %v", err)
-		return
 	}
 
 	// 7. Record metrics-only alert outcomes. Submission and RecordOutcome are
@@ -503,7 +519,7 @@ func (w *cccWatcher) poll(ctx context.Context) {
 	}
 }
 
-func (w *cccWatcher) evaluateHeldOnly(clusters []targetCluster) {
+func (w *cccWatcher) evaluateHeldOnly(clusters []targetCluster) error {
 	seen := make(map[cccClusterKey]bool)
 	held := make([]cccClusterKey, 0, len(clusters))
 	for _, tc := range clusters {
@@ -515,11 +531,10 @@ func (w *cccWatcher) evaluateHeldOnly(clusters []targetCluster) {
 		held = append(held, ck)
 	}
 	if len(held) == 0 {
-		return
+		return nil
 	}
-	if _, err := w.detector.Evaluate([]cccPollBatch{{Clusters: held, Status: cccReadHeld}}); err != nil {
-		log.Printf("k8s-event-watcher: ccc watch: held-tick persist failed: %v", err)
-	}
+	_, err := w.detector.Evaluate([]cccPollBatch{{Clusters: held, Status: cccReadHeld}})
+	return err
 }
 
 func (w *cccWatcher) logNoIdentityOnce(clusterName string) {
@@ -755,9 +770,20 @@ func (w *cccWatcher) fetchMonitoringPage(ctx context.Context, hc *http.Client, r
 	if int64(len(body)) > limit {
 		return monitoringTimeSeriesResponse{}, cccPollOutcomeError, errCCCResponseTooLarge
 	}
+	trimmed := bytes.TrimSpace(body)
+	if !bytes.HasPrefix(trimmed, []byte(cccJSONObjectPrefix)) {
+		return monitoringTimeSeriesResponse{}, cccPollOutcomeError, errCCCResponseNotObject
+	}
 	var parsed monitoringTimeSeriesResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&parsed); err != nil {
 		return monitoringTimeSeriesResponse{}, cccPollOutcomeError, fmt.Errorf("decode monitoring response: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return monitoringTimeSeriesResponse{}, cccPollOutcomeError, errCCCResponseTrailingData
+	}
+	if len(parsed.ExecutionErrors) > 0 {
+		return monitoringTimeSeriesResponse{}, cccPollOutcomeError, fmt.Errorf("monitoring response contained %d executionErrors", len(parsed.ExecutionErrors))
 	}
 	return parsed, cccPollOutcomeOK, nil
 }
@@ -800,9 +826,6 @@ func parseStage1Series(project string, batchClusters map[cccClusterKey]bool, ser
 			continue
 		}
 		proj := sanitizeCCCLabel(ts.Resource.Labels[cccResourceLabelProject])
-		if proj == "" {
-			proj = project
-		}
 		if proj != project {
 			continue
 		}

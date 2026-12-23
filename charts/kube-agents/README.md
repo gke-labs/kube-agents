@@ -1360,6 +1360,14 @@ rule also removes an `enabled: false` set on the CR by hand. The
 [`spec.harness.eventWatcher` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#specharnesseventwatcher)
 gives the rule parts, how they match, and an example.
 
+`platformAgent.harness.eventWatcher.capacityMetricsEnabled` defaults to `false` and is omitted from
+the CR while off. Setting it to `true` opts into polling Cloud Monitoring for sustained GKE
+ComputeClass `unable_to_provision` pending-pod metrics through the credential proxy (metrics-only on
+`:9095`; alert submission is wired separately). On an existing install, apply `crds/` first so the
+upgrade guard sees the field. Whenever `plugins.stockoutInvestigator.enabled` is `true`, the chart
+renders `capacityMetricsEnabled: false` unconditionally so the built-in check never competes with
+the legacy plugin.
+
 `platformAgent.deployment.incidentWorkloadDedupSeconds` is the window in which a broken workload's
 later events fold into its open incident, rendered as the `INCIDENT_WORKLOAD_DEDUP_SECONDS` entry
 in `spec.deployment.env`. It defaults to `3600`, so a default render carries that entry; `0` turns

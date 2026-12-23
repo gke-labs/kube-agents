@@ -41,7 +41,10 @@ class EventWatcherBlockShapeTest(unittest.TestCase):
 
     def test_the_chart_default_is_an_empty_list(self):
         values = yaml.safe_load((_CHART / "values.yaml").read_text())
-        self.assertEqual(values["platformAgent"]["harness"]["eventWatcher"], {"alertExclude": []})
+        self.assertEqual(
+            values["platformAgent"]["harness"]["eventWatcher"],
+            {"alertExclude": [], "capacityMetricsEnabled": False},
+        )
 
     def test_the_block_is_guarded_against_a_crd_without_the_field(self):
         # helm upgrade does not apply crds/, so an older CRD would prune the

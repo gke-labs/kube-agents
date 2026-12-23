@@ -271,6 +271,8 @@ class CapacityMetricsEnabledChartTest(unittest.TestCase):
     def test_values_yaml_defaults_capacity_metrics_off(self):
         values = yaml.safe_load(_VALUES.read_text())
         self.assertIs(values["platformAgent"]["harness"]["eventWatcher"]["capacityMetricsEnabled"], False)
+        template = (_CHART / "templates" / "platform-agent-cr.yaml").read_text()
+        self.assertIn('{{- if not (hasKey $eventWatcherProps "capacityMetricsEnabled") }}', template)
 
     def test_default_and_null_omit_event_watcher_block(self):
         for values in (

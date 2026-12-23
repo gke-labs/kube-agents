@@ -396,10 +396,19 @@ What the rules hold back is counted in the watcher's
 `k8s_event_watcher_events_filtered_total{gate="alert_excluded"}`, and the end-of-day recap says how
 many events and workloads they held back and names the five noisiest workloads. While
 the list is set, it replaces a `WATCHER_ALERT_EXCLUDE` entry in `spec.deployment.env`, and a move
-between the two rolls the pod once. The chart
-renders the list from `platformAgent.harness.eventWatcher.alertExclude`; a `helm upgrade` that
-removes the last rule removes the whole `eventWatcher` block from the CR, `enabled: false` with it,
-so set the emergency stop again after one.
+between the two rolls the pod once. The chart renders the list from `platformAgent.harness.eventWatcher.alertExclude`. A `helm upgrade`
+that removes the last rule removes the whole `eventWatcher` block from the CR (`enabled: false` with
+it) when neither `capacityMetricsEnabled` nor `plugins.stockoutInvestigator.enabled` keeps the block
+rendered, so set the emergency stop again after one.
+
+`capacityMetricsEnabled` (default `false`) opts into polling Cloud Monitoring every five minutes for
+sustained GKE ComputeClass `unable_to_provision` pending-pod metrics through the credential proxy.
+The operator writes `ccc-watch.json` beside `rules.json` in `<agent>-event-watcher-alert-exclude`,
+so toggling the field takes effect on the next poll without rolling the gateway pod. Enabling it
+requires a credential proxy release whose policy admits the Monitoring `timeSeries` route and
+`roles/monitoring.viewer` on the broker's Google service account. The chart forces
+`capacityMetricsEnabled: false` whenever `plugins.stockoutInvestigator.enabled` is true. At present,
+polling exports `:9095` Prometheus metrics only and does not submit alerts or start triage runs.
 
 [Event watcher tuning and cost](/deploy/event-watcher-tuning/) maps these fields, and
 the watcher's other settings, to their effect on alert noise and on token spend.
@@ -1605,9 +1614,10 @@ an exec, attach, port-forward or proxy stream, or a watcher stream the broker re
 the hold reached the component keeps running until it ends.
 
 The operator renders the hold into the `<agent>-hold` ConfigMap (`hold.json`), which no pod
-template hashes, so the edit rolls nothing: the kubelet updates the mounted file and both components
-read it again on their next request. `install.env` has no key for it, the chart never renders it,
-and an upgrade leaves it on the CR. Set it with a patch, and lift it by removing it:
+template hashes, so the edit rolls nothing. The kubelet updates the mounted file, and the credential
+broker, `kube-proxy`, and the event watcher read it again on their next request or poll. `install.env`
+has no key for it, the chart never renders it, and an upgrade leaves it on the CR. Set it with a
+patch, and lift it by removing it:
 
 ```bash
 kubectl patch platformagent platform-agent -n kubeagents-system --type merge -p \
