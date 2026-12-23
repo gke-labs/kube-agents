@@ -1574,12 +1574,18 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         # P5 (#6667, row 4): Mint writes a project target only under a
         # built-in schedule's trigger (validate already refuses one with a
         # repository read).
-        code = self._code(h.text("a2a_taskcred_mint"), "Mint")
+        # Mint is MintWith with no tier table, so the check lives in MintWith.
+        self.assertIn(
+            "return MintWith(kp, c, nil)",
+            self._code(h.text("a2a_taskcred_mint"), "Mint"),
+            "Mint no longer goes through MintWith, so MintWith's project-target check may not cover it",
+        )
+        code = self._code(h.text("a2a_taskcred_mint"), "MintWith")
         self.assertIn(
             "if c.Target != nil && c.Target.IsProject() { if c.Trigger == nil || c.Trigger.Origin != TriggerOriginBuiltin || "
             '!strings.HasPrefix(c.Trigger.Name, lib.TriggerSourceSchedule+"/") { return "", fmt.Errorf(',
             code,
-            "Mint no longer refuses a project target outside a built-in schedule's own run",
+            "MintWith no longer refuses a project target outside a built-in schedule's own run",
         )
 
     def test_A3_the_dispatcher_admits_a_project_target_for_a_builtin_schedule_run_alone(self) -> None:
