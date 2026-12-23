@@ -96,3 +96,9 @@ a2a/lib/testdata/scope-cluster-set.json
 # Reformatting changes their bytes and fails the SHA-256 checks.
 hack/licenses/envoy/**
 hack/licenses/texts/**
+
+# The conformance invariant table is one unpadded row per line, sorted, so a
+# pull request that adds a row touches one line. Prettier would pad every
+# column to its widest cell, and one wider cell would rewrite every row
+# (tests/conformance/test_harness_selfcheck.py, TheInvariantTableMergesCleanly).
+tests/conformance/invariants.md
