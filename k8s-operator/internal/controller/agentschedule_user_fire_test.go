@@ -7,6 +7,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -81,7 +82,7 @@ func TestAnAdmittedUserScheduleStaysDeferredWithoutRunClaims(t *testing.T) {
 			if c.status != "" {
 				f.setRunClaims(t, c.status)
 			}
-			res := f.at(t, hourAt(0, 45))
+			f.at(t, hourAt(0, 45))
 			f.at(t, hourAt(1, 0))
 			cond := acceptedOf(t, f)
 			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonUserDeferred ||
@@ -91,12 +92,39 @@ func TestAnAdmittedUserScheduleStaysDeferredWithoutRunClaims(t *testing.T) {
 			if len(f.gw.sends) != 0 {
 				t.Fatalf("sends = %v, want none", f.gw.sends)
 			}
-			// Retried, so a RunClaims condition turning True (a status write the
-			// PlatformAgent watch doesn't see) is picked up.
-			if res.RequeueAfter != creatorPolicyRetry {
-				t.Errorf("requeue %v, want %v", res.RequeueAfter, creatorPolicyRetry)
-			}
 		})
+	}
+}
+
+// The PlatformAgent watch passes an update whose run claims turned on or off,
+// a status write the generation predicate drops, so a deferred user schedule
+// is re-decided when they turn on rather than at an unrelated event; any other
+// status write still passes nothing.
+func TestRunClaimsTurningOnOrOffRequeuesTheSchedules(t *testing.T) {
+	agentWith := func(status metav1.ConditionStatus, other string) *agentv1alpha1.PlatformAgent {
+		a := &agentv1alpha1.PlatformAgent{}
+		if status != "" {
+			a.Status.Conditions = append(a.Status.Conditions, metav1.Condition{Type: runClaimsCondition, Status: status, Reason: runClaimsReasonEnabled})
+		}
+		if other != "" {
+			a.Status.Conditions = append(a.Status.Conditions, metav1.Condition{Type: other, Status: metav1.ConditionTrue, Reason: "Test"})
+		}
+		return a
+	}
+	for _, c := range []struct {
+		name     string
+		old, new *agentv1alpha1.PlatformAgent
+		want     bool
+	}{
+		{"turned on", agentWith("", ""), agentWith(metav1.ConditionTrue, ""), true},
+		{"False to True", agentWith(metav1.ConditionFalse, ""), agentWith(metav1.ConditionTrue, ""), true},
+		{"turned off", agentWith(metav1.ConditionTrue, ""), agentWith(metav1.ConditionFalse, ""), true},
+		{"still on, another condition moved", agentWith(metav1.ConditionTrue, ""), agentWith(metav1.ConditionTrue, "Ready"), false},
+		{"still off, another condition moved", agentWith("", ""), agentWith("", "Ready"), false},
+	} {
+		if got := runClaimsChanged.Update(event.UpdateEvent{ObjectOld: c.old, ObjectNew: c.new}); got != c.want {
+			t.Errorf("%s: passed %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

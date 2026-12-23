@@ -41,6 +41,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -567,9 +568,6 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// retried. So is an admitted migrated schedule, whose admission holds
 		// only while the provenance policy does: a policy deleted or
 		// loosened is seen within the retry, not at the next unrelated event.
-		// So is a deferred user schedule with a creator: it fires once its
-		// PlatformAgent's RunClaims condition turns True, a status write the
-		// PlatformAgent watch (generation changes only) doesn't see.
 		// And so is any user schedule whose place under the cap counted
 		// neighbours by a policy it doesn't itself need (capReadPolicy): a
 		// policy change, or a neighbour's own status move, requeues nothing,
@@ -578,7 +576,7 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// until an unrelated event.
 		if c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil &&
 			(c.Reason == agentScheduleReasonCreatorPolicyMissing || c.Reason == agentScheduleReasonProvenancePolicyMissing ||
-				c.Reason == agentScheduleReasonUserDeferred || pass.capReadPolicy) {
+				(c.Reason == agentScheduleReasonUserDeferred && migratedSchedule(&sched)) || pass.capReadPolicy) {
 			return ctrl.Result{RequeueAfter: creatorPolicyRetry}, r.writeStatus(ctx, &sched, pass)
 		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
@@ -760,6 +758,20 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 // operator refusing it) is off.
 func runClaimsOn(agent *agentv1alpha1.PlatformAgent) bool {
 	return agent != nil && meta.IsStatusConditionTrue(agent.Status.Conditions, runClaimsCondition)
+}
+
+// runClaimsChanged passes a PlatformAgent update whose run claims turned on or
+// off (runClaimsOn), so its user schedules are re-decided: the condition is a
+// status write, which the generation predicate drops.
+var runClaimsChanged = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldAgent, ok1 := e.ObjectOld.(*agentv1alpha1.PlatformAgent)
+		newAgent, ok2 := e.ObjectNew.(*agentv1alpha1.PlatformAgent)
+		return ok1 && ok2 && runClaimsOn(oldAgent) != runClaimsOn(newAgent)
+	},
 }
 
 // acceptUser accepts a user schedule with a creator that userScheduleProblem
@@ -1555,8 +1567,11 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// re-queue every schedule.
 		Watches(&agentv1alpha1.AgentProfile{}, handler.EnqueueRequestsFromMapFunc(r.schedulesForProfile),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// A PlatformAgent's RunClaims condition is a status write, but it
+		// decides whether its user schedules fire (runClaimsOn), so it
+		// turning on or off re-queues them too.
 		Watches(&agentv1alpha1.PlatformAgent{}, handler.EnqueueRequestsFromMapFunc(r.schedulesInNamespace),
-			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, runClaimsChanged))).
 		// A user schedule's place under the cap depends on its neighbours:
 		// one created, deleted, adopted (annotated) or re-timed re-queues the
 		// others. Status writes change none of these, so they don't fan out.
