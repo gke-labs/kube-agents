@@ -210,7 +210,8 @@ func TestAScheduleOnFleetAuditRunsAsTodayWhereItsPinIsNotExpected(t *testing.T) 
 // on the fleet-audit profile runs as it would without the policy, with no
 // read of the policy; with a malformed document it is refused as not in
 // force. A schedule on any other profile runs as it does today either way,
-// and with the document in place.
+// and with the document in place, also beside a helpers profile whose pin
+// waits for the document.
 func TestThePinDocumentGatesOnlyPinnedProfilesSchedules(t *testing.T) {
 	unset := func(t *testing.T) { t.Setenv(profilePinsEnv, "") }
 	malformed := func(t *testing.T) { t.Setenv(profilePinsEnv, "{") }
@@ -230,16 +231,26 @@ func TestThePinDocumentGatesOnlyPinnedProfilesSchedules(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	withHelpers := func(t *testing.T, f *scheduleFixture) {
+		t.Helper()
+		p := pinnedHelpersProfileFor(t)
+		p.Namespace = "kubeagents-system"
+		if err := f.c.Create(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for name, c := range map[string]struct {
 		doc     func(t *testing.T)
 		other   bool
+		helpers bool
 		refused string
 	}{
-		"fleet-audit, no document":        {doc: unset},
-		"fleet-audit, malformed document": {doc: malformed, refused: fleetAuditProfilePinPolicyName},
-		"another profile, no document":    {doc: unset, other: true},
-		"another profile, malformed":      {doc: malformed, other: true},
-		"another profile, document":       {doc: present, other: true},
+		"fleet-audit, no document":                        {doc: unset},
+		"another profile, no document, helpers installed": {doc: unset, other: true, helpers: true},
+		"fleet-audit, malformed document":                 {doc: malformed, refused: fleetAuditProfilePinPolicyName},
+		"another profile, no document":                    {doc: unset, other: true},
+		"another profile, malformed":                      {doc: malformed, other: true},
+		"another profile, document":                       {doc: present, other: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			mutate := func(*agentv1alpha1.AgentSchedule) {}
@@ -249,6 +260,9 @@ func TestThePinDocumentGatesOnlyPinnedProfilesSchedules(t *testing.T) {
 			f, _ := pinScheduleFixture(t, mutate, "")
 			if c.other {
 				withOtherProfile(t, f)
+			}
+			if c.helpers {
+				withHelpers(t, f)
 			}
 			if c.other || c.refused == "" {
 				f.r.APIReader = pinFailingReader{Reader: f.r.APIReader, err: errors.New("the policy was read")}
