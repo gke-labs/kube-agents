@@ -35,7 +35,9 @@ package workeradapter
 // binary. The guarded leg needs this test process to be pid 1 (run it as a
 // container's entrypoint, as a non-root user) and fails if it isn't.
 // A2A_HARNESS_CANARY_RUNTIME names the container runtime, runc (the default)
-// or gvisor. Nothing in CI sets either variable.
+// or gvisor. .github/workflows/a2a-isolation-canary.yml sets
+// A2A_HARNESS_CANARY_COREAGENT and runs this as a container's pid 1; nothing
+// sets A2A_HARNESS_CANARY_RUNTIME, so CI covers runc only.
 
 import (
 	"context"
@@ -425,6 +427,13 @@ func TestTheCoreAgentHarnessIsolationCanary(t *testing.T) {
 		runtime := os.Getenv(canaryRuntimeEnv)
 		if runtime != "" && runtime != "runc" && runtime != "gvisor" {
 			t.Fatalf("%s=%q; want runc or gvisor", canaryRuntimeEnv, runtime)
+		}
+		// The guarded leg checks the shipped sweep, not TestMain's stubs: as
+		// the container's init it kills and reaps what turn one left, as the
+		// adapter does in a worker pod (#10542).
+		useRealProcessScope(t)
+		if why := processScopeIsReal(); why != "" {
+			t.Fatalf("the guarded leg would check a stubbed sweep: %s", why)
 		}
 		if err := ProtectProcess(); err != nil {
 			t.Fatal(err)

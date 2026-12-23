@@ -27,6 +27,14 @@ const (
 	// doorNoAnswerText stands in for a turn, not the last, that recorded no
 	// answer (it stopped without ending, or its end wasn't read).
 	doorNoAnswerText = "(No answer was recorded for this turn.)"
+	// doorFailedText and doorStoppedText stand in for the answer of a turn
+	// that failed or was stopped without recording one.
+	doorFailedText  = "⚠️ This turn failed."
+	doorStoppedText = "This turn was stopped."
+	// doorReadBusDownDetail is what a read gets with the bus down: the
+	// page's own words for bus_not_connected (DOOR_READ_ERRORS in
+	// static/index.html), not the turn path's errConsoleDoorDown.
+	doorReadBusDownDetail = "The console isn't connected to the A2A gateway right now; try again in a moment."
 )
 
 // doorConversation is the gateway's conversation key for a console session
@@ -67,9 +75,9 @@ func doorTurnMessages(entries []lib.ConsoleTranscriptEntry, after int64) (msgs [
 		case ask == "":
 			ask = doorAskGoneText
 		}
-		add(sessionMessage{ID: askID, Role: "user", Content: ask, Timestamp: &ts})
+		add(sessionMessage{ID: askID, Role: roleUser, Content: ask, Timestamp: &ts})
 		if e.Expired {
-			add(sessionMessage{ID: answerID, Role: "assistant", Content: doorExpiredText, Timestamp: &ts})
+			add(sessionMessage{ID: answerID, Role: roleAssistant, Content: doorExpiredText, Timestamp: &ts})
 			continue
 		}
 		answer, done := doorAnswerText(e)
@@ -80,7 +88,7 @@ func doorTurnMessages(entries []lib.ConsoleTranscriptEntry, after int64) (msgs [
 			}
 			answer = doorNoAnswerText
 		}
-		add(sessionMessage{ID: answerID, Role: "assistant", Content: answer, Timestamp: &ts})
+		add(sessionMessage{ID: answerID, Role: roleAssistant, Content: answer, Timestamp: &ts})
 	}
 	return msgs, latest
 }
@@ -96,9 +104,9 @@ func doorAnswerText(e lib.ConsoleTranscriptEntry) (string, bool) {
 	case lib.StateCompleted:
 		return "", true
 	case lib.StateFailed, lib.StateRejected:
-		return "⚠️ This turn failed.", true
+		return doorFailedText, true
 	case lib.StateCanceled:
-		return "This turn was stopped.", true
+		return doorStoppedText, true
 	}
 	return "", false
 }
@@ -166,7 +174,7 @@ func writeDoorReadError(w http.ResponseWriter, err error) {
 			writeError(w, http.StatusServiceUnavailable, "gateway_unavailable", "The A2A gateway can't read conversations right now; try again in a moment.")
 		}
 	case errors.Is(err, errConsoleDoorDown):
-		writeError(w, http.StatusServiceUnavailable, "bus_not_connected", err.Error())
+		writeError(w, http.StatusServiceUnavailable, "bus_not_connected", doorReadBusDownDetail)
 	case errors.Is(err, errConsoleReadSilent):
 		writeError(w, http.StatusGatewayTimeout, "gateway_not_answering", err.Error())
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):

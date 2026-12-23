@@ -54,14 +54,14 @@
 # one entry defaults `describe` to --show-events=true. The file is root-owned and
 # holds no other default and no alias. The variable is set here on every call, so a
 # KUBERC the caller exported, or a ~/.kube/kuberc the caller wrote, is not read.
-# KUBECTL_KUBERC is unset beside it: kubectl reads no preferences at all when that
-# is false, and it looks there before it looks at KUBERC, so a caller's export of
-# it would turn the default off for every later call.
+# KUBECTL_KUBERC is unset beside it: a kubectl before 1.38 reads no preferences at
+# all when that is false, and it looks there before it looks at KUBERC, so a
+# caller's export of it would turn the default off for every later call.
 # --kuberc on the command line is not refused here: kubectl takes the flag ahead of
 # the variable, as it did before this file existed. A caller here already chooses
 # every flag on its own command line, and the cluster credential is held at
 # kube-proxy. The broker's path is not touched: the credential proxy refuses
-# --kuberc and runs its own kubectl with KUBECTL_KUBERC=false.
+# --kuberc and runs its own kubectl with preferences off.
 
 readonly REAL_KUBECTL=/usr/local/libexec/kubectl
 readonly CLIENT=/opt/credential-proxy/libexec/credential-proxy-exec
@@ -102,7 +102,7 @@ uncharged() {
       --as-uid | --certificate-authority | --client-certificate | --client-key | --tls-server-name | \
       --username | --password | --request-timeout | --cache-dir | --kuberc | --v | --vmodule | \
       --log-flush-frequency | --profile | --profile-output | --selector | --field-selector | --output | \
-      --template | --sort-by | --label-columns | --chunk-size | --subresource) skip=1 ;;
+      --template | --sort-by | --label-columns | --chunk-size | --subresource | --proxy-url) skip=1 ;;
     --no-headers | --show-labels | --show-kind | --ignore-not-found | --show-managed-fields | \
       --insecure-skip-tls-verify | --warnings-as-errors | --match-server-version) ;;
     -*) return 1 ;;

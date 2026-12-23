@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -80,6 +81,10 @@ const (
 	// and doorStepsNotShownMax the turn's total, so no count overflows.
 	doorStepsNotShownFrameMax = 1_000_000
 	doorStepsNotShownMax      = 1_000_000_000
+
+	// consoleDoorEarlyReports bounds the card reports a turn keeps while it
+	// waits for its own result frame (see turn).
+	consoleDoorEarlyReports = 64
 )
 
 // errConsoleDoorSilent is a turn the gateway never answered on its reply
@@ -246,12 +251,17 @@ type consoleDoor struct {
 	firstFrame time.Duration
 	// keepaliveEvery overrides consoleDoorKeepalive in tests.
 	keepaliveEvery time.Duration
+	// closing is set by close, so the connection's closed handler tells the
+	// console's own drain from a close it didn't ask for.
+	closing atomic.Bool
 }
 
 // newConsoleDoorFromEnv dials the bus when WEB_CONSOLE_GATEWAY_TURNS is
 // true, and is nil otherwise. The chart gives the pod the bus's address
-// (NATS_URL), its CA (NATS_CA_FILE) and its projected bus token.
-func newConsoleDoorFromEnv() (*consoleDoor, error) {
+// (NATS_URL), its CA (NATS_CA_FILE) and its projected bus token. onClosed
+// runs if the connection ends for good other than by close (see
+// connOptions).
+func newConsoleDoorFromEnv(onClosed func(error)) (*consoleDoor, error) {
 	if os.Getenv(envGatewayTurns) != "true" {
 		return nil, nil
 	}
@@ -272,15 +282,55 @@ func newConsoleDoorFromEnv() (*consoleDoor, error) {
 		return nil, err
 	}
 	opts = append(opts, lib.TLSOptions()...)
-	// A bus that isn't reachable yet (the operator hasn't admitted this pod,
-	// or the bus is down) leaves the console up: it keeps dialing, and only
-	// console-door turns fail meanwhile (errConsoleDoorDown).
-	opts = append(opts, nats.Name("web-console"), nats.MaxReconnects(-1), nats.RetryOnFailedConnect(true))
+	d := &consoleDoor{firstFrame: consoleDoorFirstFrame}
+	opts = append(opts, d.connOptions(onClosed)...)
 	nc, err := nats.Connect(url, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("console door: %w", err)
 	}
-	return &consoleDoor{nc: nc, firstFrame: consoleDoorFirstFrame}, nil
+	d.nc = nc
+	return d, nil
+}
+
+// connOptions are the door connection's reconnect and close behaviour. A bus
+// that isn't reachable yet (the operator hasn't admitted this pod, or the
+// bus is down) leaves the console up: it keeps dialing, and only
+// console-door turns fail meanwhile (errConsoleDoorDown).
+//
+// MaxReconnects(-1) alone does not keep dialing: nats.go closes a connection
+// for good when the same server refuses it twice running with the same
+// authorization error (processAuthError), and this connection authenticates
+// through the auth callout with a projected token, so a bus that restarts
+// ahead of its callout, or a callout that briefly loses the web console's
+// user, lands exactly there. IgnoreAuthErrorAbort keeps it dialing, as the
+// worker adapter's raw connection does. A close that is still terminal (an
+// -ERR nats.go has no recovery for) runs onClosed, which in the console
+// ends the process so the pod restarts with a fresh connection: a closed
+// connection never reconnects, and every turn would fail errConsoleDoorDown
+// until a restart.
+func (d *consoleDoor) connOptions(onClosed func(error)) []nats.Option {
+	return []nats.Option{
+		nats.Name("web-console"),
+		nats.MaxReconnects(-1),
+		nats.RetryOnFailedConnect(true),
+		nats.IgnoreAuthErrorAbort(),
+		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			if err != nil && !d.closing.Load() {
+				log.Printf(logPrefix+"console door: the bus connection dropped; reconnecting: %v", err)
+			}
+		}),
+		nats.ReconnectHandler(func(nc *nats.Conn) {
+			log.Printf(logPrefix+"console door: the bus connection is back (%s)", nc.ConnectedUrlRedacted())
+		}),
+		nats.ClosedHandler(func(nc *nats.Conn) {
+			if d.closing.Load() {
+				return
+			}
+			if onClosed != nil {
+				onClosed(nc.LastError())
+			}
+		}),
+	}
 }
 
 // randomHex is n random bytes as lowercase hex.
@@ -338,6 +388,12 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 	seen := false
 	cardsTask := ""
 	lastLine := ""
+	// early holds card reports heard before this turn's result frame, by the
+	// task they name: in a delegated chain the gateway can post the report
+	// first, and a report dropped then would leave the turn waiting out its
+	// deadline. Only the one naming the task the result names is taken, so
+	// another chain's report is never this turn's answer.
+	early := map[string]string{}
 	for {
 		wait := d.firstFrame
 		if seen {
@@ -350,16 +406,18 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
+			// Only a wait that ran out is the gateway's silence; a closed
+			// connection or a bad subscription is the door's own failure.
+			if !errors.Is(err, context.DeadlineExceeded) {
+				return "", fmt.Errorf("console door: %w", err)
+			}
 			if !seen {
 				return "", errConsoleDoorSilent
 			}
-			if errors.Is(err, context.DeadlineExceeded) {
-				if tick != nil {
-					tick()
-				}
-				continue
+			if tick != nil {
+				tick()
 			}
-			return "", fmt.Errorf("console door: %w", err)
+			continue
 		}
 		seen = true
 		var f consoleOutFrame
@@ -375,11 +433,18 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 				if f.Text != "" {
 					status(f.Text)
 				}
+				if report, ok := early[cardsTask]; ok && cardsTask != "" {
+					return report, nil
+				}
 				continue
 			}
 			return f.Text, nil
 		case f.Kind == consoleFrameKindNotify && f.Report && cardsTask != "" && f.ReplyTo == cardsTask:
 			return f.Text, nil
+		case f.Kind == consoleFrameKindNotify && f.Report && cardsTask == "" && f.ReplyTo != "":
+			if _, kept := early[f.ReplyTo]; !kept && len(early) < consoleDoorEarlyReports {
+				early[f.ReplyTo] = f.Text
+			}
 		case f.Kind == consoleFrameKindRefused && f.InReplyTo == messageID:
 			return "", &consoleDoorRefused{notice: f.Text}
 		case f.Kind == consoleFrameKindNotice && f.InReplyTo == messageID:
@@ -423,6 +488,7 @@ func deadlineOr(ctx context.Context, fallback time.Time) time.Time {
 // close drains the connection.
 func (d *consoleDoor) close() {
 	if d != nil && d.nc != nil {
+		d.closing.Store(true)
 		_ = d.nc.Drain()
 	}
 }
