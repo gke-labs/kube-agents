@@ -42,7 +42,6 @@ _SAMPLE_CLUSTER = "demo-cluster"
 _SAMPLE_REGION = "europe-west4"
 _SAMPLE_ZONE = "europe-west4-a"
 _PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_-]*>")
-_UNEXPANDED_VAR_RE = re.compile(r"\$[A-Za-z_{]")
 _ALLOWED_PROJECT_VALUES = frozenset({"<project_id>", "$PROFILE_TASK_PROJECT"})
 
 
@@ -52,15 +51,17 @@ def _has_project_flag(raw_tokens: list[str]) -> bool:
 
 
 def _substitute(stage: str, location: str) -> tuple[str, str | None]:
+    # Preserve double-quote parity when substituting `"$PROFILE_TASK_*"` so an
+    # escaped quote (`\"`) cannot flip quote state before checking variables.
     replacements = {
         "<pod>": "demo-pod",
         "<namespace>": "demo-ns",
         "<cluster_name>": _SAMPLE_CLUSTER,
         "<cluster_location>": location,
         "<project_id>": _SAMPLE_PROJECT,
-        '"$PROFILE_TASK_PROJECT"': _SAMPLE_PROJECT,
-        '"$PROFILE_TASK_LOCATION"': location,
-        '"$PROFILE_TASK_CLUSTER"': _SAMPLE_CLUSTER,
+        '"$PROFILE_TASK_PROJECT"': f'"{_SAMPLE_PROJECT}"',
+        '"$PROFILE_TASK_LOCATION"': f'"{location}"',
+        '"$PROFILE_TASK_CLUSTER"': f'"{_SAMPLE_CLUSTER}"',
     }
     out = stage
     for placeholder, value in replacements.items():
@@ -69,7 +70,7 @@ def _substitute(stage: str, location: str) -> tuple[str, str | None]:
     if leftover:
         return "", f"unknown placeholder {leftover.group(0)}"
     unquoted = _stockout._strip_single_quoted_outside_double(out)
-    var = _UNEXPANDED_VAR_RE.search(unquoted)
+    var = _stockout._UNEXPANDED_VAR_RE.search(unquoted)
     if var:
         return "", f"unexpanded variable near {var.group(0)!r}"
     return out, None
@@ -203,7 +204,10 @@ class PodPendingPersonaSkillCommandsTest(unittest.TestCase):
             "indented_code_block": "    kubectl delete pod foo -n prod",
             "inline_delete": "Run `kubectl delete pod foo -n default`.",
             "escaped_single_quote_chain": "```bash\nkubectl get pods -n <namespace> \\' ; kubectl delete pod foo \\'\n```",
+            "ansi_c_quote_chain": "```bash\nkubectl get pods -n <namespace> $'\\'' ; kubectl delete pod foo \\'\n```",
             "double_quoted_single_var": "```bash\nkubectl get pods -n \"'$EVIL_NS'\"\n```",
+            "double_quoted_escaped_single_var": '```bash\nkubectl get pods -n "\\"\'$EVIL_NS\'\\""\n```',
+            "escaped_quote_parity_flip": '```bash\nkubectl get pods -n "\\"$PROFILE_TASK_PROJECT"x"\'$EVIL_NS\'""\\"$PROFILE_TASK_PROJECT"\n```',
             "gcloud_project_filter_spoof": "```bash\ngcloud container clusters describe <cluster_name> --location <cluster_location> --project demo-proj --filter='name=--project <project_id>'\n```",
         }
         for name, snippet in bad_snippets.items():
