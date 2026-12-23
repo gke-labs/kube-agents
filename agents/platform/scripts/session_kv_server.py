@@ -9654,6 +9654,12 @@ TRIAGE_GATE_BUDGET_S = 8.0
 TRIAGE_GATE_DECIDING = "deciding"
 TRIAGE_GATE_FAILED = "failed"
 TRIAGE_GATE_DECIDING_RETRY_AFTER_S = 30
+# The allow answer's `task_parameters`: enumerated values the watcher may copy
+# into its task's parameters, never free text (`_gate_task_parameters`).
+GATE_TASK_PARAMETERS_KEY = "task_parameters"
+GATE_PARAM_GITOPS = "gitops"
+GATE_GITOPS_REGISTERED = "registered"
+GATE_GITOPS_NONE = "none"
 # A routed send is not started with less than this left of the budget.
 TRIAGE_GATE_MIN_SEND_S = 2.0
 # How long an allowed row waits for /started, /legacy or /closed before the store hands
@@ -10671,6 +10677,24 @@ def _gate_alert_answer(outcome: _AlertOutcome) -> Dict[str, Any]:
     return alert
 
 
+def _gate_task_parameters(kind: Any) -> Dict[str, str]:
+    """The allow answer's task parameters for an event of ``kind``: empty when there are none.
+
+    A drift record gets ``gitops``, ``registered`` or ``none``, from the check
+    `_drift_task_body` makes; an unknown answer leaves it out, and absent means
+    the persona's "registered" wording. This map is where an
+    ``open_pull_request`` sibling can go later.
+    """
+    if kind != INJECT_KIND_DRIFT:
+        return {}
+    registered = _gitops_repo_registered()
+    if registered is True:
+        return {GATE_PARAM_GITOPS: GATE_GITOPS_REGISTERED}
+    if registered is False:
+        return {GATE_PARAM_GITOPS: GATE_GITOPS_NONE}
+    return {}
+
+
 @app.post("/v1/triage-gate", dependencies=[Depends(verify_api_key)])
 def triage_gate(
     request_data: Dict[str, Any],
@@ -10683,7 +10707,8 @@ def triage_gate(
     ``duplicate_of``, ``pull_request``, ``ledger_row_id`` and ``session_id``; on
     allow, ``alert`` with its ``status``, ``gateway_held`` and ``thread_id``, and
     its ``platform`` and ``chat_id`` too when the gateway holds the thread and
-    named its chat (`_gate_alert_answer`): what a thread delivery into it names.
+    named its chat (`_gate_alert_answer`): what a thread delivery into it names;
+    and ``task_parameters`` when the event has any (`_gate_task_parameters`).
     A 200 is a decision. Anything else means the gate could not decide: 400 for
     a request it does not serve, 413 for an event over the byte cap
     (``GATE_MESSAGE_MAX_BYTES``), 503 for a gate that failed or ran out of time.
@@ -10773,6 +10798,9 @@ def triage_gate(
         outcome = _gate_post_alert(session_id, alert, deadline, background_tasks)
         answer["ledger_row_id"] = str(row_id)
         answer["alert"] = _gate_alert_answer(outcome)
+        task_parameters = _gate_task_parameters(kind)
+        if task_parameters:
+            answer[GATE_TASK_PARAMETERS_KEY] = task_parameters
         _record_gate_allow(row_id, answer, payload, outcome.notice, alert)
     except Exception as exc:
         # Released before the 503, so the watcher's retry is gated again

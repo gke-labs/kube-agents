@@ -19269,6 +19269,50 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(self._gate(payload).json(), first)
         self.assertEqual(len(self.posts), 1)
 
+    # -- the task parameters ---------------------------------------------------
+
+    def _gate_with_gitops(self, payload, registered, session_id=None):
+        with patch.object(session_kv_server, "_gitops_repo_registered", return_value=registered):
+            return self._gate(payload, session_id=session_id).json()
+
+    def test_an_allowed_drift_record_names_whether_a_gitops_repo_is_registered(self):
+        for registered, want in ((True, {"gitops": "registered"}), (False, {"gitops": "none"})):
+            with self.subTest(registered=registered):
+                body = self._gate_with_gitops(self._drift(), registered)
+                self.assertEqual(body["decision"], "allow")
+                self.assertEqual(body["task_parameters"], want)
+
+    def test_an_unknown_registry_answer_leaves_the_task_parameters_out(self):
+        body = self._gate_with_gitops(self._drift(), None)
+        self.assertEqual(body["decision"], "allow")
+        self.assertNotIn("task_parameters", body)
+
+    def test_an_event_gets_no_task_parameters(self):
+        for registered in (True, False):
+            with self.subTest(registered=registered):
+                body = self._gate_with_gitops(self._event(), registered)
+                self.assertEqual(body["decision"], "allow")
+                self.assertNotIn("task_parameters", body)
+
+    def test_a_drift_record_the_gate_does_not_allow_gets_no_task_parameters(self):
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 2)):
+            body = self._gate_with_gitops(self._drift(), True)
+        self.assertEqual(body["decision"], "suppressed")
+        self.assertNotIn("task_parameters", body)
+
+    def test_a_replayed_drift_allow_returns_the_recorded_task_parameters(self):
+        payload = self._drift()
+        first = self._gate_with_gitops(payload, True)
+        with closing_db() as conn:
+            record = conn.execute(
+                "SELECT gate_record FROM intercepted_events WHERE id = ?", (int(first["ledger_row_id"]),)
+            ).fetchone()[0]
+        self.assertEqual(json.loads(record)["answer"]["task_parameters"], {"gitops": "registered"})
+        # The registry changed since: the replay is the recorded answer, not a new decision.
+        replayed = self._gate_with_gitops(payload, False, session_id="k8s-evt-other")
+        self.assertEqual(replayed, first)
+        self.assertEqual(len(self.posts), 1)
+
     def test_a_budget_overrun_queues_the_post_rather_than_answer_503(self):
         with patch.object(session_kv_server, "TRIAGE_GATE_BUDGET_S", 0.0):
             resp = self._gate(self._event(name="budget-svc"))
