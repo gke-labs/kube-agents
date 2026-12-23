@@ -278,11 +278,6 @@ DIAGNOSIS_INSIGHT_FAILED_NOTE = "Cloud Recommender DiagnosisInsight read failed 
 DIAGNOSIS_INSIGHT_DISABLED_NOTE = "Recommender API is disabled in project {project}; DiagnosisInsight corroboration skipped"
 DIAGNOSIS_INSIGHT_BUDGET_NOTE = "Cloud Recommender DiagnosisInsight read skipped for project {project}: fleet readiness budget spent"
 DIAGNOSIS_INSIGHT_BUDGET_PARTIAL_DETAIL = "fleet readiness budget spent before remaining DiagnosisInsight reads completed"
-CORROBORATION_ALL_CATEGORIES = (
-    DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK,
-    DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API,
-    DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
-)
 CORROBORATION_MASTER_CATEGORIES = (
     DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK,
     DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API,

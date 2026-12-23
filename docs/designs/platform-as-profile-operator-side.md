@@ -218,7 +218,11 @@ becomes the build issues of #9808.
    its own container; the new probe (rows 1 to 5, 7 to 11 and 13). Closes lines 1 and 2. The new broker
    role of Session KV comes on the two terms of the answer to question 1: the broker admits it only on
    the routes that Session KV calls, and the broker accepts the new audience one release before the
-   operator renders the token.
+   operator renders the token. The build lists two routes for that role: `POST /v1/dial`, the report
+   of the dial's level, and `POST /v1/track-record`, the report of the post-merge counts. Session KV
+   has one more call to the broker that is not on the list, the post of a report card to Slack on
+   `POST /v1/chat/slack/api`: it runs only with `SLACK_RELAY_URL` set, and the operator does not render
+   that variable.
 2. Operator: remove the subjects of the agent's pod from the bindings; narrow the NetworkPolicy; remove
    the agent Service (rows 14 to 17). Closes lines 3 and 4.
 3. Bus: the board relay with no task path to Hermes, and its narrower bus grants (rows 25 to 27). Closes
@@ -362,6 +366,11 @@ PAM is `op/platformagent_manifests.go`, PAC is `op/platformagent_controller.go`,
   `P/post_merge_environment.py:130`; `P/post_merge_edited.py:171`; `P/github_scan_gate.py:2084`;
   `P/vcs_broker.py:871`; `agents/platform/skills/fleet-audit/scripts/audit_report.py:3128`;
   `agents/platform/plugins/pr_opened/__init__.py:358`.
+- Three calls of Session KV to the broker, read on `main` at `2f55e2853` on 2026-12-22: the report of the
+  dial's level and the report of the post-merge counts (`P/dial_state.py:429-448`, `:593-640`), and the
+  post of a report card to Slack (`P/session_kv_server.py:6817`, `P/slack_blocks_post.py:80-99`), which
+  runs only with `SLACK_RELAY_URL` set; in the operator and in the chart, only test files of the operator
+  name that variable.
 
 Not checked: a running install; each outbound call of Session KV, its calls to the Hermes API among
 them; which image beside the agent image holds `session_kv_server.py` or `scope_publisher.py`; where
