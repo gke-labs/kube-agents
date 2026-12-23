@@ -225,8 +225,8 @@ func TestAReportAddressWithANULIsRefused(t *testing.T) {
 	reg := r.g.reg
 	listed := lib.IncidentApplySources()[0]
 	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
-	a := lib.ReportAddress{ChatID: "a\x00b", ThreadID: "c"}
-	b := lib.ReportAddress{ChatID: "a", ThreadID: "b\x00c"}
+	a := lib.ReportAddress{ChatID: "x\x00y", ThreadID: "1"}
+	b := lib.ReportAddress{ChatID: "C", ThreadID: "p\x00q"}
 	if a.Valid() || b.Valid() || !(lib.ReportAddress{ChatID: "C", ThreadID: "1.1"}).Valid() {
 		t.Fatal("the premise: each is an address the registry refuses (lib.ReportAddress.Valid)")
 	}
@@ -244,10 +244,10 @@ func TestAReportAddressWithANULIsRefused(t *testing.T) {
 	if err := reg.PutApplyRecord(ctx, b, lib.ApplyRecord{Option: "A", At: at}); !errors.Is(err, errReportAddress) {
 		t.Fatalf("an apply at a NUL address = %v, want errReportAddress", err)
 	}
-	if _, ok := reportWriteAddress("console:a\x00b", "task-1"); ok {
+	if _, ok := reportWriteAddress("console:x\x00y", "task-1"); ok {
 		t.Fatal("the relay would store a report at a NUL address")
 	}
-	if _, ok := reportWriteAddress("console:ab", "task-1"); !ok {
+	if _, ok := reportWriteAddress("console:xy", "task-1"); !ok {
 		t.Fatal("a console report has no write address")
 	}
 }
@@ -669,7 +669,7 @@ func TestGetReportRefusesANULAddressOverAStoredRow(t *testing.T) {
 	ctx := context.Background()
 	kv := reportKV(t, r)
 	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
-	b := lib.ReportAddress{ChatID: "a", ThreadID: "b\x00c"}
+	b := lib.ReportAddress{ChatID: "C", ThreadID: "p\x00q"}
 	seedReportRow(t, kv, *applyRelayRow(b, "seeded", "", at))
 	if _, ok := readReportRow(t, kv, b.Key()); !ok {
 		t.Fatal("the premise: a row is stored at the key")
