@@ -1065,10 +1065,20 @@ class TestRequestedAudit(unittest.TestCase):
         self.assertGreater(found, 0)
 
     def test_the_streams_match_the_registry(self):
-        """``AUDIT_NAMES`` is ``audit_report.AUDITS``'s ids and human names, in order."""
+        """``AUDIT_NAMES`` is ``audit_report.AUDITS``'s ids and human names, in order,
+        for the streams Hermes runs: one marked ``hermes_cron=False`` (the
+        fleet-audit profile's onboarding, #5623) is not a stream a Hermes
+        kanban card asks for."""
         tree = ast.parse(AUDIT_REPORT.read_text(encoding="utf-8"))
+
+        def hermes(spec: ast.Call) -> bool:
+            return not any(
+                kw.arg == "hermes_cron" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                for kw in spec.keywords
+            )
+
         registry = next(
-            [(k.value, v.args[0].value) for k, v in zip(node.value.keys, node.value.values)]
+            [(k.value, v.args[0].value) for k, v in zip(node.value.keys, node.value.values) if hermes(v)]
             for node in tree.body
             if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "AUDITS"
         )
