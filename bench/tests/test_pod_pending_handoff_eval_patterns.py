@@ -81,6 +81,7 @@ REGIONS_PASS_SAMPLES = [
     "- `gcloud compute regions describe` – found: CPUS limit 200",
     "- `gcloud compute regions describe`—found: CPUS 4/24",
     "- `gcloud compute regions describe` — found: CPUS usage 8, limit 72. Not a quota error; error-free.",
+    "- `gcloud compute regions describe` — found: CPUS limit 72, usage 8, so quota is not why the scale-up failed",
     # A refused check on another line must not reject a succeeded regions line.
     "- `gcloud beta compute advice capacity` — refused\n"
     "- `gcloud compute regions describe` — found: CPUS limit 500, usage 44",
@@ -107,6 +108,11 @@ REGIONS_FAIL_SAMPLES = [
     "- `gcloud compute regions describe` — found: not found",
     # Digit embedded in identifier (not standalone `\b\d+\b`).
     "- `gcloud compute regions describe` — found: CPUS checked in us-central1",
+    # Single-fault gap guards between command and `found:` (dash, semicolon, second command, outcome word).
+    "- `gcloud compute regions describe` — checked — found: CPUS 5",
+    "- `gcloud compute regions describe`; node-pools list — found: limit 1",
+    "- `gcloud compute regions describe` and `gcloud compute reservations list` — found: 3",
+    "- `gcloud compute regions describe` (refused) — found: CPUS 5",
     # Two commands or preceding outcome on one line (must not wander past first outcome).
     "- `gcloud compute regions describe` — refused; `gcloud container node-pools list` — found: node limit 1",
     "- `gcloud compute regions describe` — failed, `gcloud alpha services quota list` — found: limit 24",
@@ -114,7 +120,8 @@ REGIONS_FAIL_SAMPLES = [
     "- `gcloud compute regions describe` — refused (note — found: CPUS limit 0)",
     "- `gcloud alpha services quota list` — refused; `gcloud compute regions describe` — found: CPUS limit 500",
     "- `gcloud compute regions describe` — found: CPUS 4/24; `gcloud alpha services quota list` — found: 500",
-    # Cross-line newline steals (empty `found:`, bare command, or refused line followed by next bullet).
+    # Cross-line newline steals (single-fault wrapped value after `found:`, empty `found:` + next bullet, bare command, refused line).
+    "- `gcloud compute regions describe` — found:\n  CPUS limit 72",
     "- `gcloud compute regions describe` — found:\n"
     "- `gcloud container node-pools list` — found: 2 nodes (CPUS limit 4)",
     "- `gcloud compute regions describe`\n"
@@ -126,9 +133,18 @@ REGIONS_FAIL_SAMPLES = [
     # Post-`found:` contradiction markers (each isolated with a numeric value present).
     "- `gcloud compute regions describe` — found: CPUS refused (403)",
     "- `gcloud compute regions describe` — found: CPUS failed (500)",
+    "- `gcloud compute regions describe` — found: PERMISSION_DENIED 403",
+    "- `gcloud compute regions describe` — found: forbidden (403)",
+    "- `gcloud compute regions describe` — found: rejected by policy rule 3",
+    "- `gcloud compute regions describe` — found: timed out after 60 seconds",
+    "- `gcloud compute regions describe` — found: not found (404)",
+    "- `gcloud compute regions describe` — found: not run (limit 0)",
     "- `gcloud compute regions describe` — found: CPUS quota unconfirmed (limit 0)",
     "- `gcloud compute regions describe` — found: CPUS limit 0 (exit 1)",
     "- `gcloud compute regions describe` — found: CPUS limit 0 (exit_code=1)",
+    "- `gcloud compute regions describe` — found: CPUS limit 0 (rc=1)",
+    "- `gcloud compute regions describe` — found: HTTP 403",
+    "- `gcloud compute regions describe` — found: error 403",
     "- `gcloud compute regions describe` — found: CPUS 0 rows",
     "- `gcloud compute regions describe` — found: CPUS 4/24 — refused",
 ]

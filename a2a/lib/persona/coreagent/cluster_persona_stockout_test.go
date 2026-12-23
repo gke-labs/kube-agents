@@ -278,8 +278,9 @@ func TestPodPendingAndStockoutSkillsShareTheSameHandoffTriggers(t *testing.T) {
 		},
 	}
 
-	// Count trigger bullets in pod-pending-scheduling so an unshared trigger
-	// cannot be added there without mirroring it in gke-stockout-investigator.
+	// Symmetric count checks: an unshared trigger added to either skill (even
+	// appended right before `):` in gke-stockout-investigator's parenthetical)
+	// fails here.
 	bulletCount := 0
 	for _, line := range strings.Split(handoffBlock, "\n") {
 		if strings.HasPrefix(line, "- ") {
@@ -290,16 +291,47 @@ func TestPodPendingAndStockoutSkillsShareTheSameHandoffTriggers(t *testing.T) {
 		t.Errorf("pod-pending-scheduling hand-off block has %d bullets, want %d (update both skills and this shared trigger list together)", bulletCount, len(sharedTriggers))
 	}
 
+	const parenPrefix = "when none of these triggers is present: "
+	pStart := strings.Index(nonCapGate, parenPrefix)
+	if pStart < 0 {
+		t.Fatalf("%s Step 1B gate missing %q", stockoutSkill, parenPrefix)
+	}
+	rest := nonCapGate[pStart+len(parenPrefix):]
+	pEnd := strings.Index(rest, "):")
+	if pEnd < 0 {
+		t.Fatalf("%s Step 1B gate missing closing \"):\" after trigger list", stockoutSkill)
+	}
+	gateParen := rest[:pEnd]
+	clauses := strings.Split(gateParen, "; ")
+	wantParenClauses := len(sharedTriggers) - 1 // the 7th trigger (affinity/selector) lives in **Exception:**
+	if len(clauses) != wantParenClauses {
+		t.Errorf("%s Step 1B trigger parenthetical has %d semicolon-delimited clauses, want %d: %q", stockoutSkill, len(clauses), wantParenClauses, gateParen)
+	}
+	const wantParenEnd = "when the pod selects a `ComputeClass`"
+	if !strings.HasSuffix(gateParen, wantParenEnd) {
+		t.Errorf("%s Step 1B trigger parenthetical must end with %q immediately before \"):\", got %q", stockoutSkill, wantParenEnd, gateParen)
+	}
+	_, exceptionPart, hasException := strings.Cut(rest[pEnd+2:], "**Exception:**")
+	if !hasException {
+		t.Fatalf("%s Step 1B gate missing **Exception:** clause", stockoutSkill)
+	}
+
 	handoffLower := strings.ToLower(handoffBlock)
-	gateLower := strings.ToLower(nonCapGate)
+	parenLower := strings.ToLower(gateParen)
+	exceptionLower := strings.ToLower(exceptionPart)
 	for _, trig := range sharedTriggers {
+		inException := strings.Contains(trig.name, "affinity/selector")
 		for _, phrase := range trig.phrases {
 			want := strings.ToLower(phrase)
 			if !strings.Contains(handoffLower, want) {
 				t.Errorf("pod-pending-scheduling hand-off block missing trigger %s (%q)", trig.name, phrase)
 			}
-			if !strings.Contains(gateLower, want) {
-				t.Errorf("%s Step 1B non-capacity gate missing trigger %s (%q)", stockoutSkill, trig.name, phrase)
+			if inException {
+				if !strings.Contains(exceptionLower, want) {
+					t.Errorf("%s Step 1B **Exception:** missing trigger %s (%q)", stockoutSkill, trig.name, phrase)
+				}
+			} else if !strings.Contains(parenLower, want) {
+				t.Errorf("%s Step 1B trigger parenthetical missing trigger %s (%q)", stockoutSkill, trig.name, phrase)
 			}
 		}
 	}
