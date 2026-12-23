@@ -17,6 +17,12 @@
       "args": "record --audit (compliance-audit|ai-security-audit|obtainability-audit) --file /tmp/fleet-audit-record\\.json (--collect|--from-manifest /tmp/fleet-audit-manifest\\.json) --cluster [A-Za-z0-9.:-]+/[a-z0-9-]+/[a-z0-9-]+ --seal|record --audit (compliance-audit|ai-security-audit) --file /tmp/fleet-audit-record\\.json --seal"
     },
     {
+      "script": "/opt/kube-agents/scripts/fleet-audit/cluster_inventory_collect.py",
+      "flag": "--record",
+      "prefix": "CLUSTER_INVENTORY_RECORD ",
+      "args": "--record --project [A-Za-z0-9][A-Za-z0-9._:-]* --location [A-Za-z0-9][A-Za-z0-9._:-]* --cluster [A-Za-z0-9][A-Za-z0-9._:-]*"
+    },
+    {
       "script": "/opt/kube-agents/scripts/fleet-audit/patch_readiness.py",
       "flag": "--cluster-record",
       "prefix": "FLEET_PATCH_RECORD ",
