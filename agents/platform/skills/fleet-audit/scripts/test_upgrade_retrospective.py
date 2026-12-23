@@ -2747,6 +2747,7 @@ class BrokerStateTest(unittest.TestCase):
         report = self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")
         self.assertEqual("# report\n", report["markdown"])
         self.assertEqual([{"cluster": SEEDED, "gate": "clear"}], report["index"]["reviews"])
+        self.assertEqual(2, len(self.store.records), "the export writes the two seed records and nothing else")
 
     def test_the_same_seed_is_left_as_it_is_and_says_so(self):
         self.seed_files()
@@ -2766,6 +2767,7 @@ class BrokerStateTest(unittest.TestCase):
         self.store.records = {state_key: state}
         rc, line = self.export()
         self.assertEqual(0, rc, line)
+        self.assertNotEqual(ur.EXPORT_ALREADY_TEXT.format(stream=ur.AUDIT_ID, kind="state and report", run="seed"), line)
         self.assertEqual(state, self.store.records[state_key])
         self.assertEqual("# report\n", self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")["markdown"])
 
@@ -2802,6 +2804,31 @@ class BrokerStateTest(unittest.TestCase):
         self.assertNotIn("state-seed", line)
         self.assertEqual(before, self.store.records)
         self.assertIn(state_key, self.store.records)
+
+    def test_a_differing_report_seed_stops_the_state_seed_the_store_lacks_too(self):
+        # Every stored seed is compared before anything is written: with no
+        # state seed stored and a report seed that differs, the state seed is
+        # not written first.
+        self.seed_files()
+        report_key = (report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = b'{"run_id": "seed", "markdown": "# another report\n"}'
+        self.store.records = {report_key: stored}
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn(f"report-seed sha256 {hashlib.sha256(stored).hexdigest()} stored", line)
+        self.assertEqual({report_key: stored}, self.store.records)
+
+    def test_both_seeds_differing_are_both_named(self):
+        self.seed_files()
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        report_key = (report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = {state_key: b'{"run_id": "seed", "other": true}', report_key: b'{"run_id": "seed", "markdown": "# another report\n"}'}
+        self.store.records = dict(stored)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn("state-seed sha256", line)
+        self.assertIn("report-seed sha256", line)
+        self.assertEqual(stored, self.store.records)
 
     def test_a_file_store_a_run_would_refuse_is_not_seeded(self):
         cases = (
