@@ -19,11 +19,19 @@ class KindUpClusterNameTest(unittest.TestCase):
         self.assertIn("export BENCH_TF_ROOT=./tf PROJECT_ID=kind CLUSTER_NAME=${CLUSTER_NAME}", script)
         self.assertNotIn("CLUSTER_NAME=kind", script)
 
-    def test_the_printed_exports_name_the_api_transport(self):
-        # The install arms no inject door, the harness's default transport (#10235).
+    def test_the_hint_arms_the_inject_door_by_hand_and_reads_its_token(self):
+        # The install arms no inject door, the harness's transport (#10235); the
+        # agent API door's transport is gone (#10236), so the hint arms the door.
         script = KIND_UP.read_text(encoding="utf-8")
-        self.assertNotIn("A2A_INJECT_BACKEND=true", script)
-        self.assertIn("export AGENT_TRANSPORT=api AGENT_CLUSTER_CONTEXT=${CONTEXT} PLATFORM_AGENT_TOKEN=${API_SERVER_KEY}", script)
+        hint = script[script.index("cat <<EOF"):]
+        install = script[:script.index("cat <<EOF")]
+        self.assertNotIn("A2A_INJECT_BACKEND", install)
+        self.assertIn("--reuse-values", hint)
+        self.assertIn("--set-string 'operator.extraEnv[0].name=A2A_INJECT_BACKEND' --set-string 'operator.extraEnv[0].value=true'", hint)
+        self.assertIn("export AGENT_CLUSTER_CONTEXT=${CONTEXT}", hint)
+        self.assertIn("get secret platform-agent-a2a-inject -o go-template='{{index .data \"token\" | base64decode}}'", hint)
+        self.assertNotIn("AGENT_TRANSPORT", hint)
+        self.assertNotIn("API_SERVER_KEY", hint)
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_chart_renders_custom_kind_cluster_name(self):

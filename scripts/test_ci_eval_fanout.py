@@ -593,34 +593,34 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
     def test_every_repetition_gets_its_own_tunnels(self):
         """The harness owns one port-forward per process and its atexit
         teardown drops a shared listener under every sibling, so each unit
-        exports its own local port for the agent API and, from the script's
-        named base, for the inject door. Run, not read: the ports the bench
+        exports its own local port, from the script's named base, for the
+        inject door and the other tunnels; the agent API's is gone with its
+        transport (#10236). Run, not read: the ports the bench
         stub sees are the ones the harness would bind."""
         # The unit sends the bench's stdout to its own log file, so the stub
         # records what it saw in a file of this test's.
         with tempfile.TemporaryDirectory() as tmp:
             record = pathlib.Path(tmp) / "ports"
             ports = (
-                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}} door=${{AGENT_A2A_DOOR_LOCAL_PORT}} console=${{AGENT_CONSOLE_PORT}}" >> "{record}"; '
+                f'uv() {{ echo "PORTS rep=${{rep}} inject=${{AGENT_INJECT_LOCAL_PORT}} door=${{AGENT_A2A_DOOR_LOCAL_PORT}} console=${{AGENT_CONSOLE_PORT}}" >> "{record}"; '
                 'echo "ran 1 task(s); results: /tmp/fake/run_${rep}/results.json"; }'
             )
             result = self.run_reps(ports)
             self.assertEqual(result.returncode, 0, result.stderr)
             recorded = record.read_text(encoding="utf-8") if record.exists() else ""
-        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+) door=(\d+) console=(\d+)$", recorded, re.MULTILINE)
+        seen = re.findall(r"^PORTS rep=(\d) inject=(\d+) door=(\d+) console=(\d+)$", recorded, re.MULTILINE)
         self.assertEqual([row[0] for row in seen], ["1", "2", "3"], recorded)
         base = int(lifted_constant("EVAL_INJECT_LOCAL_PORT_BASE").split("=")[1])
-        for rep, api, inject, door, console in seen:
-            self.assertEqual(int(api), 28642 + int(rep))
+        for rep, inject, door, console in seen:
             self.assertEqual(int(inject), base + int(rep))
             self.assertEqual(int(door), base + 1000 + int(rep))
             # The web console's tunnel (#10581), the same way.
             self.assertEqual(int(console), base + 2000 + int(rep))
-        self.assertEqual(len({row[2] for row in seen}), 3)
-        self.assertEqual(len({row[3] for row in seen}), 3)
-        self.assertEqual(len({row[4] for row in seen}), 3)
-        apis, injects, doors, consoles = ({row[i] for row in seen} for i in (1, 2, 3, 4))
-        self.assertFalse(apis & injects or apis & doors or injects & doors or consoles & (apis | injects | doors))
+        injects, doors, consoles = ({row[i] for row in seen} for i in (1, 2, 3))
+        self.assertEqual((len(injects), len(doors), len(consoles)), (3, 3, 3))
+        self.assertFalse(injects & doors or consoles & (injects | doors))
+        # The agent API's tunnel went with its transport (#10236).
+        self.assertNotIn("AGENT_LOCAL_PORT", SCRIPT.read_text(encoding="utf-8"))
 
     def stamps(self, audit_id: str, gitops_override: str = "") -> list[str]:
         """EVAL_STREAM_STARTED_AT, EVAL_AUDIT_STREAM and EVAL_STREAM_REPO as each of case-y's

@@ -11,11 +11,12 @@ import yaml
 SANDBOX_IMAGE = "ubuntu:24.04"
 UNSUPPORTED_PLACEHOLDERS = ("{{AGENT_CLUSTER_", "{{PROJECT_ID}}")
 CAP2_TASK = "session-front-door-cap-busy-notice"
-API_TASK = "chat-question-typed-answer-fresh-session"
+# A card-wake replay: its turns run inside the agent pod whatever the transport (#10235).
+CARD_WAKE_TASK = "chat-question-typed-answer-fresh-session"
 SESSION_ROUTE_PREFIXES = ("chat-", "session-")
 SKIP_TASKS = {
     CAP2_TASK,
-    API_TASK,
+    CARD_WAKE_TASK,
     # Tasks that need pre-seeded fleet/board/GitOps/GCP state or run multi-cluster benchmarks.
     "board-listing-spill-read-not-delegated",
     "chat-reply-under-kept-report-after-roll",
@@ -126,8 +127,8 @@ if session_tasks:
     )
 if pathlib.Path(f"bench/tasks/{CAP2_TASK}/task.yaml").exists():
     eval_sets.append(make_eval_set("kind-kube-agents-cap2", [make_eval(CAP2_TASK)], ["env", "EVAL_MAX_SESSIONS=2"]))
-if pathlib.Path(f"bench/tasks/{API_TASK}/task.yaml").exists():
-    eval_sets.append(make_eval_set("kind-kube-agents-api", [make_eval(API_TASK, ["env", "AGENT_TRANSPORT=api"])]))
+if pathlib.Path(f"bench/tasks/{CARD_WAKE_TASK}/task.yaml").exists():
+    eval_sets.append(make_eval_set("kind-kube-agents-card-wake", [make_eval(CARD_WAKE_TASK)]))
 
 manifest = {
     "prebuilds": {

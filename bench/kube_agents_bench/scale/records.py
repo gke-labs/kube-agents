@@ -73,7 +73,8 @@ class Record:
     image: str = ""
     # The measurement runner's own commit, so a change in how a metric is read is visible.
     runner: str = ""
-    # The door the run's prompts took (inject or api, operations.agent_transport); empty on a record
+    # The door the run's prompts took (operations.agent_transport: inject; api on the records written
+    # before the agent API door was removed, #10236); empty on a record
     # written before the field, all of which took the agent API door. In the key when it is not the
     # agent API's (record_key), so the same build measured on both doors keeps both records.
     transport: str = ""
