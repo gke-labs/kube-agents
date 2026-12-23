@@ -227,8 +227,13 @@ type relayState struct {
 	// line as submitted. Cosmetic, and the next state replaces it anyway.
 	busyShown bool
 	// notices wait for the task's terminal and post after its deliverable:
-	// a delegation refusal follows the turn's "delegated to platform".
+	// a delegation refusal posts there, in place of the turn's bare
+	// "delegated to platform" (refusedHandOff).
 	notices []string
+	// refusedLine is the hand-off line of the request the held refusal
+	// answers, as the worker writes it (lib.DelegateRequest.HandOffLine): the
+	// turn's result is held back only when it is exactly this.
+	refusedLine string
 	// lagSeen is when this gateway first saw the task final on the stream
 	// with its delegate request unrelayed, for a terminal the replay could
 	// not time (relayLagStart). Zero otherwise.
@@ -622,7 +627,7 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 	defer cancel()
 
 	var rec *SessionRecord
-	err := withRetry(kvRetryAttempts, func() error {
+	err := withRetry(ctx, kvRetryAttempts, func() error {
 		var e error
 		rec, e = g.reg.Get(ctx, sessionKey)
 		return e
@@ -797,7 +802,7 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 		return
 	}
 
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		if errors.Is(err, ErrFenced) {
 			// A newer gateway term owns the record: this gateway has been
 			// deposed. Acked, the events would reach neither gateway's
@@ -1433,6 +1438,15 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	if recordsEventRun(rec, ref, muted) {
 		g.recordEventReport(ctx, rec, ref, taskID, s, result)
 	}
+	// A run with a report record keeps its steps as long (#10231): written
+	// off this path, best effort, once the report is settled. A delivery
+	// handed back for another try returned above. A redelivered terminal
+	// whose report was already settled gets here too: the write is a
+	// create, so it stops on the record an earlier pass wrote, or writes
+	// the one an earlier pass failed to.
+	if keepsRunSteps(rec, ref, muted) {
+		g.recordRunSteps(rec, ref, taskID, s, result)
+	}
 
 	// The terminal's chat message is its mark alone, with no fallback; a
 	// terminal without one takes the default (applyTerminalMark), drawn below
@@ -1551,6 +1565,12 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 				// ahead of an answer whose opening the person had fixed
 				// (#8908).
 				g.log.Info("hand-off line not posted: the turn delegated", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
+			} else if rec.refusedHandOff(taskID) && g.heldRefusalLine(rs, result) {
+				// The gateway refused the turn's request, so nothing was
+				// delegated: the refusal's notice, posted below
+				// (flushNotices), is the turn's one post, without a
+				// "delegated to platform" above it that says otherwise.
+				g.log.Info("hand-off line not posted: the delegation was refused", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
 			} else if doneLine != "" && (toCards || (rs.turnsStarted == 0 && rs.steersSent == 0 && g.answersWholeOnLine(rec.Key, answer))) && result != completedNonTextResult {
 				// The task's live message becomes the acknowledgement, or
 				// the whole answer where the backend takes one that fits
@@ -2223,18 +2243,52 @@ func (g *Gateway) retireTaskRoute(ctx context.Context, taskID, correlationID str
 	}
 }
 
-// withRetry runs f up to n times with a short linear-backoff pause. A
-// refusal another try can't change (ErrFenced, ErrRecordChanged) returns at
-// once.
-func withRetry(n int, f func() error) error {
+// withRetry runs f up to n times with a linear backoff based on kvRetryPause
+// between failed attempts. A refusal another try can't change (ErrFenced,
+// ErrRecordChanged) returns at once, and a canceled ctx stops retries
+// without waiting out the backoff.
+func withRetry(ctx context.Context, n int, f func() error) error {
+	return withRetryWith(ctx, n, kvRetryPause, retrySleep, f)
+}
+
+func withRetryWith(ctx context.Context, n int, pause time.Duration, sleep func(context.Context, time.Duration) error, f func() error) error {
 	var err error
 	for i := 0; i < n; i++ {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if err = f(); err == nil || errors.Is(err, ErrFenced) || errors.Is(err, ErrRecordChanged) {
 			return err
 		}
-		time.Sleep(time.Duration(i+1) * kvRetryPause)
+		if i+1 >= n {
+			return err
+		}
+		cerr := ctx.Err()
+		if cerr == nil {
+			cerr = sleep(ctx, time.Duration(i+1)*pause)
+		}
+		if cerr != nil {
+			if errors.Is(err, cerr) {
+				return err
+			}
+			return cerr
+		}
 	}
 	return err
+}
+
+func retrySleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // dropStoppedBatch records a batch a stopping gateway won't render: the one

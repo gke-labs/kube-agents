@@ -20,7 +20,7 @@
 #
 # THE TEST ENTRY. The stack writes one test log entry that the install's
 # stockout route reads, as
-# agentplugins/gke-stockout-investigator/scenarios/lib/common.sh does. The
+# tests/e2e/stockout_scenarios/lib/common.sh does. The
 # install must have the stockout ingress (enable_stockout_investigator in
 # terraform/examples/full-install).
 #

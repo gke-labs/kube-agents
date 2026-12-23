@@ -806,8 +806,8 @@ func triageButtonText(label string) string {
 	return clipRunes(pyLine(chatmsg.ButtonText(triageLabel(label))), buttonTextMax)
 }
 
-// triageHeadline is the headline as the card and the fallback show it
-// (_headline).
+// triageHeadline is a headline as the card and the fallback show it: plain
+// text on one line, clipped (_headline).
 func triageHeadline(headline string) string {
 	return clipRunes(pyLine(plainLine(headline)), chatHeadlineMax)
 }
@@ -850,9 +850,13 @@ func triageMessage(t triage, shown string) (chatmsg.Message, bool) {
 
 // triageText is the card's text fallback: the headline, each option by its
 // button's text with the reply that asks for it, then the report
-// (triage_text).
+// (triage_text; a parsed report has no detail). The headline is read without
+// its Unicode format characters; a headline that is empty then is left out.
 func triageText(t triage, report string) string {
-	head := []string{triageHeadline(t.headline)}
+	var head []string
+	if line := triageHeadline(chatmsg.ButtonText(t.headline)); line != "" {
+		head = append(head, line)
+	}
 	for _, c := range t.choices {
 		head = append(head, triageButtonText(c.label)+triageOfferJoin+c.reply)
 	}

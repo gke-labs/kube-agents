@@ -580,6 +580,9 @@
                   "type": "string"
                 }
               }
+            },
+            "trustCAProcessWide": {
+              "type": "boolean"
             }
           }
         },
@@ -1845,6 +1848,15 @@
                   "minimum": 0,
                   "maximum": 100
                 },
+                "triage": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "watcherSubmit": {
+                      "type": "boolean"
+                    }
+                  }
+                },
                 "admission": {
                   "type": "object",
                   "additionalProperties": false,
@@ -2467,6 +2479,9 @@
                   "type": "string"
                 }
               }
+            },
+            "trustCABundleForCloudAPIRelay": {
+              "type": "boolean"
             }
           }
         },
@@ -3015,6 +3030,9 @@
       "additionalProperties": false,
       "properties": {
         "enabled": {
+          "type": "boolean"
+        },
+        "gatewayTurns": {
           "type": "boolean"
         },
         "environment": {

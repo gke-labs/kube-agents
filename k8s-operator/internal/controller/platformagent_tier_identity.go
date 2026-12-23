@@ -589,7 +589,7 @@ func evaluateTierIdentity(setting string, recorded bool, tiers []agentv1alpha1.T
 				Message: "tier identity was on, and this release can't run it: it needs " + strings.Join(parts, ", ") + "; commands use the shared identity until a release that carries them runs"}
 		}
 		return tierIdentityVerdict{Status: metav1.ConditionFalse, Reason: reasonTierIdentityPrerequisitesMissing,
-			Message: "tier identity can't take effect in this release: it needs " + strings.Join(parts, ", ") + "; nothing has changed"}
+			Message: "tier identity can't take effect in this release: it needs " + strings.Join(parts, ", ") + "; the per-tier mint stays off, and the built-in tiers' read rules already apply"}
 	}
 	var bare []string
 	for i := range tiers {

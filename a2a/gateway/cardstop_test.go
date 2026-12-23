@@ -182,7 +182,7 @@ func TestCardStopGateOffKeepsTheCardNotice(t *testing.T) {
 	}
 }
 
-func TestCardStopNeverOnTheSessionRoute(t *testing.T) {
+func TestCardStopOnSessionRouteForwardsToPlatform(t *testing.T) {
 	t.Parallel()
 	r, spawn := startRigWithSpawnerCap(t, RouteSession, 0, func(c *Config) { c.CardStop = true })
 	conv := "discord:g1/thread-cardstop-session"
@@ -194,13 +194,68 @@ func TestCardStopNeverOnTheSessionRoute(t *testing.T) {
 	waitForRecord(t, r, conv, "the turn released", func(rec *SessionRecord) bool { return rec.ActiveTask == nil })
 
 	sayStop(r, conv, "ss-stop")
-	waitFor(t, "the card notice", shown(r, nothingRunningCardNotice))
+	control := awaitSubmission(t, r, "platform", 0)
+	var m lib.Message
+	if err := json.Unmarshal(control.Payload, &m); err != nil {
+		t.Fatal(err)
+	}
+	if !lib.CardStopRequested(m.Parts) {
+		t.Fatalf("control parts = %+v, want the cardStop request part", m.Parts)
+	}
+	var auth Authority
+	if err := json.Unmarshal(control.Authority, &auth); err != nil {
+		t.Fatal(err)
+	}
+	if auth.Audience.Conversation != conv {
+		t.Fatalf("control audience = %+v, want %q", auth.Audience, conv)
+	}
 	if n := messagesOn(t, r, session); n != 1 {
 		t.Fatalf("%d messages to the session, want the turn alone", n)
 	}
-	if n := messagesOn(t, r, "platform"); n != 0 {
-		t.Fatalf("%d messages to platform from a session-routed conversation", n)
+	if slices.Contains(r.adapter.postTexts(), nothingRunningCardNotice) {
+		t.Fatal("an armed stop on the session route posted the card notice instead of forwarding to platform")
 	}
+
+	answerControl(t, r, control, &lib.CardStopResult{
+		Stopped: []lib.CardStopCard{{ID: "t_1", Title: "check node pools", PriorStatus: "running"}},
+	})
+	waitFor(t, "the answer", shown(r, "🛑 stopped 1 card: check node pools"))
+}
+
+// TestCardStopDuringSessionFanOutSendsControlToPlatform verifies Case 1: a stop
+// during a fan-out on a session-routed conversation cancels the tree AND sends
+// the card-stop control to the platform bridge for any cards filed under the
+// conversation's context.
+func TestCardStopDuringSessionFanOutSendsControlToPlatform(t *testing.T) {
+	t.Parallel()
+	r, spawn, _ := startStopRig(t, func(c *Config) { c.CardStop = true })
+	conv := "discord:g1/thread-cardstop-session-fanout"
+	f := fanOut(t, r, spawn, conv, clusterTask("web-1", "a"), clusterTask("web-2", "b"))
+
+	sessionRigTurn(r, conv, "stop-fanout", "stop")
+	for _, k := range f.kids {
+		waitFor(t, "the cancel for "+k.ID, func() bool { return cancelSentTo(t, r, "cluster", k.ID) })
+	}
+	control := awaitSubmission(t, r, "platform", 0)
+	var m lib.Message
+	if err := json.Unmarshal(control.Payload, &m); err != nil {
+		t.Fatal(err)
+	}
+	if !lib.CardStopRequested(m.Parts) {
+		t.Fatalf("control parts = %+v, want the cardStop request part", m.Parts)
+	}
+	var auth Authority
+	if err := json.Unmarshal(control.Authority, &auth); err != nil {
+		t.Fatal(err)
+	}
+	if auth.Audience.Conversation != conv {
+		t.Fatalf("control audience = %+v, want %q", auth.Audience, conv)
+	}
+
+	answerControl(t, r, control, &lib.CardStopResult{
+		Stopped: []lib.CardStopCard{{ID: "t_1", Title: "audit prod", PriorStatus: "running"}},
+	})
+	waitFor(t, "the answer", shown(r, "🛑 stopped 1 card: audit prod"))
 }
 
 func TestCardStopCancelsTheRunningTurnFirst(t *testing.T) {
@@ -695,8 +750,8 @@ func TestCardStopFollowUpSkippedForANewerTurn(t *testing.T) {
 }
 
 // A marked control that ends after the conversation moved to a session
-// worker sends no follow-up, and says that, not that a question is running.
-func TestCardStopFollowUpSkippedWhenTheRouteMoved(t *testing.T) {
+// worker still sends its follow-up to the platform bridge.
+func TestCardStopFollowUpStillSentOnSessionRoute(t *testing.T) {
 	t.Parallel()
 	r, _ := startRigWithSpawnerCap(t, "platform", 0, func(c *Config) { c.CardStop = true })
 	conv := "discord:g1/thread-cardstop-again-moved"
@@ -708,13 +763,23 @@ func TestCardStopFollowUpSkippedWhenTheRouteMoved(t *testing.T) {
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "am-session", Text: "/session"}
 	waitForRecord(t, r, conv, "the session route", func(rec *SessionRecord) bool { return rec.SessionRouted })
 	answerControl(t, r, first, &lib.CardStopResult{})
-	waitFor(t, "the moved line", shown(r, cardStopMovedNotice))
-	if shown(r, cardStopSkippedNotice)() {
-		t.Fatalf("blamed a newer question with none running: %q", r.adapter.postTexts())
+	followUp := awaitSubmission(t, r, "platform", 2)
+	answerControl(t, r, followUp, &lib.CardStopResult{})
+	if shown(r, cardStopMovedNotice)() {
+		t.Fatalf("skipped follow-up on session route: %q", r.adapter.postTexts())
 	}
-	time.Sleep(300 * time.Millisecond)
-	if n := messagesOn(t, r, "platform"); n != 2 {
-		t.Fatalf("%d messages on platform, want 2: a follow-up went out off the route", n)
+}
+
+// A marked control that ends after the conversation moved to a non-default
+// addressee off the session route sends no follow-up, and says so.
+func TestCardStopFollowUpSkippedWhenTheRouteMoved(t *testing.T) {
+	t.Parallel()
+	r := cardStopRig(t, 0)
+	rec := &SessionRecord{Key: "discord:g1/thread-cardstop-moved", Addressee: "cluster", ContextID: "ctx-moved"}
+	r.g.followUpCardStop(context.Background(), rec, Authority{}, CardStopRun{})
+	waitFor(t, "the moved line", shown(r, cardStopMovedNotice))
+	if shown(r, cardStopSkippedNotice)() || rec.CardStop != nil {
+		t.Fatalf("posts %q, control %+v: want the moved line and no control", r.adapter.postTexts(), rec.CardStop)
 	}
 }
 

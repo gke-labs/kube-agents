@@ -3911,6 +3911,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"credential.session.turn.*",
 		// The broker's schedule tool asks (cron epic #4685, piece 4), read only.
 		"credential.schedule.ask.*",
+		// Session pods' tool-call asks, read only.
+		"tools.session.ask.*",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -3936,6 +3938,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$KV.SCHEDULE_PROPOSALS.>",
 		// An event trigger's finished runs.
 		"$KV.EVENT_REPORTS.>",
+		// A schedule's and an event trigger's finished runs' steps.
+		"$KV.SCHEDULED_RUN_STEPS.>",
+		"$KV.EVENT_RUN_STEPS.>",
 		// Per-user and shared conversational memory notes.
 		"$KV.user-memory.>",
 		"chat.console.*.out",
@@ -3959,6 +3964,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// The answer to the broker's schedule tool ask, in its own reply
 		// namespace; the gateway is its one writer.
 		"credential.schedule.reply.>",
+		// The answer to a session pod's tool-call ask, in its own reply
+		// namespace; the gateway is its one writer.
+		"tools.session.reply.>",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -4125,6 +4133,12 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>":      true,
 		"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>": true,
 		"$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".*": true,
+		// A schedule's and an event trigger's finished runs' steps: bind
+		// and read one record by key, no consumer.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket + ".>": true,
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aEventRunStepsBucket:           true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventRunStepsBucket + ".>":     true,
 		// Per-user and shared conversational memory notes: bind and read by key.
 		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aUserMemoryBucket:       true,
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aUserMemoryBucket + ".>": true,
@@ -4262,7 +4276,7 @@ func TestGatewayGrantNamesTheBucketItsDataPlaneWritesTo(t *testing.T) {
 	grants := a2aGrantSubjects(t, conf, "gateway", "publish")
 
 	known := []string{a2aTasksStream}
-	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket, a2aUserMemoryBucket} {
+	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket, a2aScheduledRunStepsBucket, a2aEventRunStepsBucket, a2aUserMemoryBucket} {
 		dataPlane := "$KV." + bucket + ".>"
 		if !slices.Contains(grants, dataPlane) {
 			t.Errorf("the gateway's publish list has no %q; its JetStream grants name bucket %q, so the two no longer describe one bucket",
@@ -4784,6 +4798,10 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				a2aKVStreamPrefix + a2aScheduleProposalsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// An event trigger's finished runs: the same five.
 				a2aKVStreamPrefix + a2aEventReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
+				// A schedule's and an event trigger's finished runs'
+				// steps: bind, read by key and write, the same three.
+				a2aKVStreamPrefix + a2aScheduledRunStepsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				a2aKVStreamPrefix + a2aEventRunStepsBucket:     {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// Per-user and shared conversational memory notes: bind, direct get, and writes.
 				a2aKVStreamPrefix + a2aUserMemoryBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// Minting, and only minting. The grant is
@@ -5181,6 +5199,11 @@ func grantNamespaceAllowed(g string) bool {
 	if g == a2aScheduleAskWildcard || g == a2aScheduleReplyWildcard {
 		return true
 	}
+	// Session pods' tool-call asks and the gateway's answers, admitted as two
+	// exact subjects for the same reason.
+	if g == a2aSessionToolAskWildcard || g == a2aSessionToolReplyWildcard {
+		return true
+	}
 	first, _, _ := strings.Cut(g, ".")
 	return slices.Contains([]string{"a2a", "agents", "$JS", "$KV", "_INBOX"}, first)
 }
@@ -5228,6 +5251,13 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		{"credential.session.>", false},
 		{"credential.session.turn.>", false},
 		{"credential.session.turnreply.*", false},
+		// tools.* admits the two exact session tool-call subjects alone.
+		{"tools.session.ask.*", true},
+		{"tools.session.reply.>", true},
+		{"tools.>", false},
+		{"tools.session.>", false},
+		{"tools.session.ask.>", false},
+		{"tools.session.reply.*", false},
 		{"chat.discord.*.in", false},
 		{"chat.console.*.status", false},
 		{"chat.console.*.in.x", false},

@@ -1191,6 +1191,11 @@ RUN_NAME_RE = re.compile(r"\A[0-9]{8}T[0-9]{6}\.[0-9]{6}Z\.json\Z")
 # broker's own route refusal is `{"status": "not_found"}`, and the listener's
 # unknown route `{"error": "no such route"}`: neither is a missing file.
 LISTENER_NOT_FOUND = {"error": "not found"}
+# The listener's refusal of a seed read once one of the stream's scheduled
+# runs completed (#10820), relayed whole (audit_report_store.SEED_SUPERSEDED,
+# which a test holds equal).
+SEED_SUPERSEDED = "seed-superseded"
+LISTENER_SEED_SUPERSEDED = {"error": SEED_SUPERSEDED}
 # How much of a refusal's body is read for its `code`, `rule` or `status`.
 MAX_ANSWER_BODY_BYTES = 4096
 #: Left in a local stream directory once its envelopes are copied into the
@@ -1216,6 +1221,15 @@ class ReportStoreError(OSError):
 class ReportStoreUnavailable(ReportStoreError):
     """The store cannot be used now: no broker address or token, no answer,
     or the broker's 502, 503 or 504."""
+
+
+class SeedSuperseded(ReportStoreError):
+    """A stream's seed was read after one of the stream's scheduled runs
+    completed, publishing and saving its record (#10820): the store refuses
+    it, because the stream's current
+    record is a run's, and starting from the seed would roll the stream back.
+    current_run_record raises it when no run's record is reachable from
+    `latest` or the ring."""
 
 
 def task_credential_headers(path: str) -> dict[str, str]:
@@ -1322,11 +1336,13 @@ def read_carry_record(store: "BrokerReportStore", stream: str, repo: str) -> tup
     sake), and a record of another version (the retrospective's own) or of
     no readable shape, all read as no carry, a first run. A store that can't
     answer raises ReportStoreUnavailable: a writer must not take an outage
-    for an empty carry and write over the one there is.
+    for an empty carry and write over the one there is. A stream whose saved
+    records are none of them reachable raises SeedSuperseded, for the same
+    reason: that is a carry there is and can't be read, not no carry.
     """
     try:
         current = current_run_record(store, STATE_RECORD_PREFIX, stream, repo)
-    except ReportStoreUnavailable:
+    except (ReportStoreUnavailable, SeedSuperseded):
         raise
     except Exception:  # noqa: BLE001 -- no readable carry is a first run, never a failed one
         return None, {}
@@ -1373,9 +1389,9 @@ def task_id_from_credential() -> str | None:
     return task if isinstance(task, str) and RUN_ID_RE.match(task) else None
 
 
-# task_credential.TRIGGER_ORIGINS and TRIGGER_SCHEDULE_SOURCE, restated
+# task_credential.TRIGGER_ORIGIN_BUILTIN and TRIGGER_SCHEDULE_SOURCE, restated
 # stdlib-only: a trigger of this origin named `schedule/<name>` is a builtin
-# schedule's.
+# schedule's (a migrated schedule's trigger, #9880, is not).
 TASK_TRIGGER_BUILTIN_ORIGIN = "builtin"
 TASK_TRIGGER_SCHEDULE_PREFIX = "schedule/"
 
@@ -1463,10 +1479,15 @@ def current_run_record(store: "BrokerReportStore", prefix: str, audit_id: str, r
     first. A run that died before `finish` wrote no ring entry, so it never
     moves the baseline, whatever record it saved; a run whose save failed is
     passed over for the one before it. Failing every run, the shell's one-time
-    seed. None only when no run of this stream has published either: a first
-    run. A stream whose runs published and none saved a record, with no seed,
-    raises ReportStoreError, because a run from no state would announce every
-    held finding resolved. A store that can't answer raises, as every read does.
+    seed, while no scheduled run of the stream has completed (#10820). None only
+    when no run of this stream has published either: a first run. A stream
+    whose runs published and none saved a record, with no seed, raises
+    ReportStoreError, because a run from no state would announce every held
+    finding resolved. A stream one of whose scheduled runs completed, with no
+    run's record reachable from `latest` or the ring, raises SeedSuperseded
+    (the store refuses its seed), for the same reason: never the seed, never a
+    first run.
+    A store that can't answer raises, as every read does.
     """
     stamp = f"{REPORT_WRITER_BUILTIN}:{audit_id}:"
 
@@ -1490,7 +1511,15 @@ def current_run_record(store: "BrokerReportStore", prefix: str, audit_id: str, r
         data = store.read_run_record(prefix, audit_id, repo, run)
         if data is not None:
             return run, data
-    data = store.read_run_record(prefix, audit_id, repo, SEED_RUN)
+    try:
+        data = store.read_run_record(prefix, audit_id, repo, SEED_RUN)
+    except SeedSuperseded:
+        raise SeedSuperseded(
+            f"{audit_id}: one of this stream's scheduled runs completed, and no scheduled run's {prefix}record "
+            "is reachable from latest or the ring: its seed no longer applies, and starting from no state would "
+            "read every held finding as resolved",
+            409,
+        ) from None
     if data is not None:
         return SEED_RUN, data
     if published:
@@ -1564,6 +1593,8 @@ class BrokerReportStore(str):
         detail = _answer_detail(answer)
         if status == 404 and answer == LISTENER_NOT_FOUND:
             raise FileNotFoundError(f"the report store has no {where}")
+        if status == 409 and answer == LISTENER_SEED_SUPERSEDED:
+            raise SeedSuperseded(f"the report store refused {where}: one of this stream's scheduled runs completed", status)
         if status in UNAVAILABLE_STATUSES or 300 <= status < 400 or status == 404:
             # Only the listener's own "not found", relayed whole, is a missing
             # file. Any other 404 is the broker refusing the route (`not_found`,

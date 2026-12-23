@@ -20,6 +20,8 @@ if str(_PLUGIN_DIR.parent) not in sys.path:
 
 import model_identity  # noqa: E402
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 
 class TestModelIdentityPlugin(unittest.TestCase):
     def setUp(self) -> None:
@@ -655,7 +657,7 @@ class ColdStartProbeTest(unittest.TestCase):
                 pass
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), SlowFirst)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_address[1]}/v1/model/info"

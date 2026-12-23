@@ -231,7 +231,7 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	defer l.Unlock()
 
 	var rec *SessionRecord
-	if err := withRetry(kvRetryAttempts, func() error {
+	if err := withRetry(ctx, kvRetryAttempts, func() error {
 		var e error
 		rec, e = g.reg.Get(ctx, key)
 		return e
@@ -303,7 +303,7 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	}
 	rec.Tasks[i].SessionCredential = &cred
 	rec.Tasks[i].SessionCredentialDue = false
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Warn("session credential ask refused: the turn's credential could not be recorded, so its end could not revoke it", lib.LogKeyTask, ask.Task, correlationAttr(rec.Tasks[i].CorrelationID), "err", err)
 		if errors.Is(err, ErrFenced) {
 			// A newer gateway term holds the record: it answers, and a

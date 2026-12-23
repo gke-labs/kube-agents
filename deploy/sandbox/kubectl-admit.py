@@ -221,7 +221,7 @@ VALUE_FLAGS = {"-n", "--namespace", "--context", "--kubeconfig", "-l", "--select
                "--profile", "--profile-output", "-f", "--filename", "-c", "--container", "-k", "--kustomize",
                "--log-flush-frequency", "--vmodule", "--kuberc", "--since", "--since-time", "--tail",
                "--limit-bytes", "--max-log-requests", "--pod-running-timeout", "--grace-period", "--for",
-               "--field-manager", "--cascade", "--replicas", "--image", "--port", "--type"}
+               "--field-manager", "--cascade", "--replicas", "--image", "--port", "--type", "--proxy-url"}
 SLOT_ALTERNATIVES = "Options: wait for the commands already running to finish and retry, or run fewer at once."
 ALTERNATIVES = ("Options: to count, ask the API server for one item and read the rest from its metadata: "
                 "`kubectl get --raw '{collection}?limit=1'` returns one item, and the total is that 1 plus "

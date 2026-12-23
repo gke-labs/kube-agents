@@ -404,8 +404,11 @@ type AgentScheduleOverride struct {
 // PlatformAgentTiersSpec maps people to tiers (#3659).
 type PlatformAgentTiersSpec struct {
 	// Membership lists the people whose profile tasks run at a tier other
-	// than read. Anyone not listed runs at read, and the console runs at
-	// read whatever this says, since everyone on it shares one principal. A
+	// than read. Anyone not listed runs at read. On the console, an entry
+	// names a person by the subject of the login token the gateway verifies
+	// (spec.integration.console.identityToken), under that setting's
+	// issuer; a console turn without a verified token shares one principal
+	// and runs at read whatever this says. A
 	// thread whose authors are at different tiers can't start a profile task,
 	// and a steer from an author at another tier than the running task's is
 	// refused. A member whose tier no Tier defines is refused profile tasks
@@ -426,8 +429,9 @@ type TierMember struct {
 	// Backend is the surface the person writes from: one whose requester is
 	// one verified person. The a2a door's eval class isn't one: its callers
 	// name themselves under a shared token; its Google and Entra sign-in
-	// classes are.
-	// +kubebuilder:validation:Enum=gchat;slack;teams;discord;a2a-google;a2a-entra
+	// classes are. The console is one only for a turn whose login token the
+	// gateway verified.
+	// +kubebuilder:validation:Enum=gchat;slack;teams;discord;a2a-google;a2a-entra;console
 	// +required
 	Backend string `json:"backend"`
 
@@ -435,11 +439,15 @@ type TierMember struct {
 	// (compared without case) and on a2a-google (as their Google token
 	// carries it), their Entra object id on a2a-entra (as their Entra token
 	// carries it) and on Microsoft Teams (compared without case), their user
-	// id on Slack or Discord. A Teams entry covers Teams chat only: a person
-	// who also calls the a2a door needs an a2a-entra entry too. It matches
-	// the id the Teams turn is attributed to: the Entra object id, unless
-	// the Teams allowlist names the person by Bot Framework user id. List
-	// the object id.
+	// id on Slack or Discord, and on the console the login token's subject
+	// (sub) under the console setting's issuer: the same subject from another
+	// issuer is someone else. A console entry is rendered only while that
+	// setting is set, and changing its issuer re-points every console entry
+	// at the new issuer's subjects. A Teams entry covers Teams chat only: a
+	// person who also calls the a2a door needs an a2a-entra entry too. It
+	// matches the id the Teams turn is attributed to: the Entra object id,
+	// unless the Teams allowlist names the person by Bot Framework user id.
+	// List the object id.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`
@@ -639,8 +647,8 @@ type ScopeExcludeSpec struct {
 	// MCP server's in-cluster tools. Spell entries by project ID: one spelled
 	// by project number refuses its location and name in any project. A GCP
 	// metadata read that names it is refused too (a cluster describe, a
-	// node-pool read, the gke MCP server's get_cluster, get_node_pool and
-	// list_node_pools), and a logging read leaves out its entries. Its nodes'
+	// node-pool read, the gke MCP server's get_cluster, get_node_pool,
+	// list_node_pools and run_preflight_check), and a logging read leaves out its entries. Its nodes'
 	// own entries (serial console logs, audit entries about the node) carry no
 	// cluster name and are matched by the node's instance name, which starts
 	// with the cluster's name, or its first 16 characters when longer: the
@@ -749,6 +757,26 @@ type ConsoleIntegrationSpec struct {
 	// conversations.
 	// +optional
 	IdentityToken *ConsoleIdentityTokenSpec `json:"identityToken,omitempty"`
+
+	// WebConsoleBus, set, admits the chart's web console pod to the A2A bus
+	// (#9346): the bus NetworkPolicy gains one ingress peer on the client
+	// port, the pod labelled app.kubernetes.io/name=web-console and
+	// app.kubernetes.io/instance=instance, in this namespace. What it may do
+	// there is its bus identity's grants alone. The chart sets it while a
+	// web console feature that uses the bus is on
+	// (webConsole.gatewayTurns); unset, the NetworkPolicy is as before.
+	// +optional
+	WebConsoleBus *WebConsoleBusSpec `json:"webConsoleBus,omitempty"`
+}
+
+// WebConsoleBusSpec names the web console pod the bus admits.
+type WebConsoleBusSpec struct {
+	// Instance is the web console pod's app.kubernetes.io/instance label:
+	// the Helm release it belongs to.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Instance string `json:"instance"`
 }
 
 // ConsoleIdentityTokenSpec is the login token check the gateway applies.
