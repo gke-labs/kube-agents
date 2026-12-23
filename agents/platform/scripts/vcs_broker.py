@@ -244,6 +244,10 @@ SCHEDULE_HEAD_UNREAD_REASON = (
     "the forge named no head branch for the proposal, so whether it is a schedule's "
     "cannot be established"
 )
+# Why a proposal that is not the install's own gets no auto-merge label: the
+# answer of the two author checks, and of `agent_branch_label_refusal` for a
+# head branch outside AGENT_BRANCH_PREFIX.
+PROPOSAL_NOT_OWN_REASON = "the proposal is not this credential's own"
 # Why `unattended_write_codeowners_refusal` refuses, one text for each cause.
 UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL = (
     "the broker has no CODEOWNERS path for this kind of forge, so whether a CODEOWNERS "
@@ -1044,6 +1048,21 @@ def schedule_label_refusal(proposal: Mapping[str, Any]) -> str | None:
         return SCHEDULE_HEAD_UNREAD_REASON
     if schedule_branch_reserved(head):
         return SCHEDULE_HEAD_LABEL_REASON
+    return None
+
+
+def agent_branch_label_refusal(proposal: Mapping[str, Any]) -> str | None:
+    """Why `proposal` gets no auto-merge label for its head branch, or None.
+
+    A reason for a head branch outside AGENT_BRANCH_PREFIX, the namespace of
+    each branch this install publishes. The name is compared as the forge
+    gives it, in no normal form. Asked where a judgement grants the label or
+    its `success` status, after that judgement: each other answer of the
+    judgement, and what it does to a status, stays.
+    """
+    head = proposal.get("source")
+    if not isinstance(head, str) or not head.startswith(AGENT_BRANCH_PREFIX):
+        return PROPOSAL_NOT_OWN_REASON
     return None
 
 
@@ -4731,6 +4750,8 @@ class VcsBroker:
         - the forge names the proposal's head branch, and it is no schedule's
           (`schedule_label_refusal`);
         - the proposal is open and this credential's own;
+        - its head branch is under `AGENT_BRANCH_PREFIX`
+          (`agent_branch_label_refusal`);
         - its diff adds one file and changes nothing else, and that file is,
           byte for byte, what the `no-pdb` recipe's generator writes for the
           inputs it names (`automerge_eligibility.verify_added_manifest`);
@@ -4826,6 +4847,10 @@ class VcsBroker:
             # pipeline merges on, and takes a carried one off; `practice`'s
             # label is unaffected.
             reason, want = hold, None
+        outside = agent_branch_label_refusal(proposal) if want is not None else None
+        if outside is not None:
+            # Either way grants its label only under AGENT_BRANCH_PREFIX.
+            reason, want = outside, None
         carried = _reserved_labels_on(proposal)
         labels_ok = self._risk_label_gate(bound)[0]
         on_label_carried = self._carries_brokers_on_label(bound, carried)
@@ -4941,7 +4966,7 @@ class VcsBroker:
         if proposal.get("state") != OPEN_PROPOSAL_STATE:
             return "the proposal is not open"
         if not viewer or _login_key(str(proposal.get("author") or "")) != _login_key(viewer):
-            return "the proposal is not this credential's own"
+            return PROPOSAL_NOT_OWN_REASON
         if automerge_edit.modified_file_from_diff(diff) is not None:
             return self._edit_manifest_refusal(bound, payload, proposal, diff)
         fix = automerge_eligibility.verify_added_manifest(automerge_eligibility.FIX_TYPE, diff, check_path=False)
@@ -6266,6 +6291,12 @@ class VcsBroker:
                 decision_memory=dm_out,
                 decision_memory_error=dm_err,
             )
+            outside = agent_branch_label_refusal(proposal) if want is not None else None
+            # Where the head branch alone withholds the `on` grant, the status
+            # goes `pending` below with no status read.
+            withheld_on = outside is not None and want == automerge_eligibility.AUTOMERGE_LABEL
+            if outside is not None:
+                want, reason = None, outside
             head_rev = str(proposal.get("sourceRevision") or "")
             if want == automerge_eligibility.AUTOMERGE_LABEL:
                 base_rev = str(git_ctx.get("target_tip") or git_ctx.get("diff_base") or "")
@@ -6284,12 +6315,15 @@ class VcsBroker:
             elif (
                 want is None
                 and switch == "on"
-                and reason
-                in (
-                    DECISION_MEMORY_HOLDBACK_ERROR_REASON,
-                    _decision_memory_automerge_holdback(dm_out),
-                    # Draft mode: the green status goes with the label this step removes.
-                    DRAFT_MODE_AUTOMERGE_REASON,
+                and (
+                    withheld_on
+                    or reason
+                    in (
+                        DECISION_MEMORY_HOLDBACK_ERROR_REASON,
+                        _decision_memory_automerge_holdback(dm_out),
+                        # Draft mode: the green status goes with the label this step removes.
+                        DRAFT_MODE_AUTOMERGE_REASON,
+                    )
                 )
                 and getattr(bound.forge, "commit_statuses", False)
                 and _OBJECT_ID.fullmatch(head_rev)
@@ -6461,7 +6495,7 @@ class VcsBroker:
             return False, "the proposal's head revision does not match expected_head_sha", ""
         viewer = self._viewer(bound)
         if not viewer or _login_key(str(proposal.get("author") or "")) != _login_key(viewer):
-            return False, "the proposal is not this credential's own", ""
+            return False, PROPOSAL_NOT_OWN_REASON, ""
         if base_override is not None and "_practice_base" not in self.__dict__:
             base = base_override
         else:
@@ -6556,6 +6590,10 @@ class VcsBroker:
                     if self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff")):
                         want_eval = None
                         am_reason = "the proposal matches a registered fix recipe and must pass its recipe safety checks"
+                outside = agent_branch_label_refusal(proposal) if want_eval is not None else None
+                if outside is not None:
+                    # What `proposal_risk_label` does not grant, this read does not offer.
+                    want_eval, am_reason = None, outside
                 if want_eval is not None:
                     if labels_ok:
                         want_label = want_eval
@@ -6643,6 +6681,15 @@ class VcsBroker:
                 if self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff")):
                     want_auto_eval = None
                     eval_reason = "the proposal matches a registered fix recipe and must pass its recipe safety checks"
+        # A grant also wants a head branch under AGENT_BRANCH_PREFIX: no
+        # auto-merge label, no `success` auto-merge status and no kept label
+        # outside it. Asked after the judgement, so each other answer stays.
+        outside = agent_branch_label_refusal(proposal)
+        # Where the head branch alone withholds the `on` grant, the status goes
+        # `pending` below with no status read.
+        withheld_on = outside is not None and want_auto_eval == automerge_eligibility.AUTOMERGE_LABEL
+        if want_auto_eval is not None and outside is not None:
+            want_auto_eval, eval_reason = None, outside
 
         carried_risk = _risk_labels_on(proposal)
         carried_auto = _reserved_labels_on(proposal)
@@ -6652,6 +6699,7 @@ class VcsBroker:
         if (
             want_auto_eval is None
             and held is None
+            and outside is None
             and carried_auto
             and gate_ok
             and not transient_mismatch
@@ -6732,6 +6780,7 @@ class VcsBroker:
                     # left on this head, label or no label: a status-only forge
                     # carries none, and the practice step may have removed it.
                     or eval_reason == DRAFT_MODE_AUTOMERGE_REASON
+                    or withheld_on
                     or self._carries_brokers_on_label(bound, carried_auto)
                     # No label says a green status is on this head where the
                     # forge carries none or an earlier judgement took it off,

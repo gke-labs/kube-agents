@@ -3832,6 +3832,131 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual([label], told["removed"], told)
                     self.assertNotIn(green, told["statuses"], told)
 
+    def test_A3_no_auto_merge_label_goes_on_a_proposal_from_a_head_branch_outside_the_namespace(self) -> None:
+        # The broker gives a reserved auto-merge label, and the `success`
+        # status that the on label comes with, only to a proposal whose head
+        # branch is under `AGENT_BRANCH_PREFIX`, the namespace of each branch
+        # the install publishes. It compares the name as the forge gives it.
+        # Held at each place that gives: `proposal_practice_label` by its
+        # recipe and by the `max_risk` rules, `_practice_risk_qualifies` for
+        # the status of that second way, `proposal_risk_label` for its label,
+        # its status and a label it keeps, and `proposal_classify_risk` for
+        # what it offers. Every judgement says yes here, so the head branch
+        # alone decides. Where it withholds the `success` status, the broker
+        # posts `pending` with no status read: this forge has no status read.
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        ae, rc = vb.automerge_eligibility, vb.risk_classifier
+        verdict = rc.ClassificationResult(
+            risk_level=rc.RISK_LOW, blast_radius=rc.BLAST_LOW, revertability=rc.REVERT_EASY,
+            disruptiveness=rc.DISRUPT_NONE, supported=True, effective_changes=True,
+        )
+
+        def judged(function: str, source, switch: str, *, carried=(), recipe_refusal=None, rules_grant=True) -> tuple[dict, dict]:
+            """What the forge was told for one proposal. The recipe refuses only
+            with `recipe_refusal`, and the rules grant unless `rules_grant` is False."""
+            proposal = {
+                "state": "open", "author": "kube-agents[bot]", "labels": list(carried), "target": "main",
+                "sourceRevision": "a" * 40, "source": source,
+            }
+            told: dict = {"added": [], "removed": [], "statuses": []}
+
+            class Forge:
+                name, labels, text_sets_labels, commit_statuses = "github", True, False, True
+
+                def proposal_view(self, api, bound_repo, payload):
+                    return {"proposal": dict(proposal), "diff": ""}
+
+                def label_ensure(self, api, bound_repo, payload):
+                    return {}
+
+                def proposal_update(self, api, bound_repo, payload):
+                    told["added"].extend(payload.get("labelsAdd") or ())
+                    told["removed"].extend(payload.get("labelsRemove") or ())
+                    return {}
+
+                def commit_status_set(self, api, bound_repo, payload):
+                    told["statuses"].append((payload["context"], payload["state"]))
+                    return {}
+
+            bound = types.SimpleNamespace(
+                forge=Forge(), repo="acme/infra", api=None, stamp=lambda r: r, whoami=lambda: "kube-agents[bot]"
+            )
+            rules_answer = (ae.LABEL_FOR_SWITCH[switch], "") if rules_grant else (None, "no rule grants it")
+            with tempfile.TemporaryDirectory() as scratch:
+                broker = vb.VcsBroker(Path(scratch) / "scratch", git_runner=mock.Mock(), automerge_switch=lambda: switch)
+                with (
+                    mock.patch.object(vb, "dial_allows_automerge", return_value=True),
+                    mock.patch.dict(os.environ, {vb.PROPOSAL_DRAFT_ENV: vb.PROPOSAL_DRAFT_OFF}),
+                    mock.patch.object(vb.automation_rules, "install_max_risk_ceiling", return_value=rc.RISK_LOW),
+                    mock.patch.object(vb.automation_rules, "has_risk_allow_rules", return_value=True),
+                    mock.patch.object(broker, "_bind", return_value=bound),
+                    mock.patch.object(broker, "_viewer", return_value="kube-agents[bot]"),
+                    mock.patch.object(broker, "_practice_refusal", return_value=recipe_refusal),
+                    mock.patch.object(broker, "_practice_base", return_value="main"),
+                    mock.patch.object(broker, "_practice_rules", return_value=object()),
+                    mock.patch.object(broker, "_is_recognized_recipe_proposal", return_value=False),
+                    mock.patch.object(broker, "_classify_proposal_from_git", return_value=(proposal, verdict, [], False)),
+                    mock.patch.object(broker, "_risk_proposal_provenance", return_value=(True, "", "main")),
+                    mock.patch.object(broker, "_evaluate_risk_automerge", return_value=rules_answer),
+                ):
+                    answer = getattr(broker, function)(
+                        {"repository": "acme/infra", "number": 7, "expected_head_sha": "a" * 40}
+                    )
+            return told, answer
+
+        green = (vb.RISK_AUTOMERGE_STATUS_CONTEXT, "success")
+        pending = (vb.RISK_AUTOMERGE_STATUS_CONTEXT, "pending")
+        under = f"{vb.AGENT_BRANCH_PREFIX}raise-pdb"
+        outside = (
+            "fix/raise-pdb",
+            "platform-agentx/raise-pdb",
+            "Platform-Agent/raise-pdb",
+            "x/platform-agent/raise-pdb",
+            "refs/heads/platform-agent/raise-pdb",
+            " platform-agent/raise-pdb",
+        )
+        for switch in ("practice", "on"):
+            label = ae.LABEL_FOR_SWITCH[switch]
+            for function in ("proposal_practice_label", "proposal_risk_label"):
+                # The practice verb has two ways to the label: its recipe (no
+                # refusal), which posts no status, and the `max_risk` rules
+                # when the recipe refuses.
+                for recipe_refusal in (None, "not the recipe's fix"):
+                    case = dict(function=function, switch=switch, recipe=recipe_refusal is None)
+                    posts_green = switch == "on" and not (function == "proposal_practice_label" and recipe_refusal is None)
+                    with self.subTest(**case, head="the control: a branch under the namespace"):
+                        told, answer = judged(function, under, switch, recipe_refusal=recipe_refusal)
+                        self.assertIn(label, told["added"], answer)
+                        self.assertEqual(posts_green, green in told["statuses"], told)
+                    for source in outside:
+                        with self.subTest(**case, head=source):
+                            told, answer = judged(function, source, switch, recipe_refusal=recipe_refusal)
+                            self.assertFalse(set(told["added"]) & set(ae.RESERVED_LABELS), told)
+                            self.assertNotIn(green, told["statuses"], told)
+                            self.assertEqual(posts_green, pending in told["statuses"], told)
+                            self.assertFalse(answer["labelled"], answer)
+                            self.assertEqual(vb.PROPOSAL_NOT_OWN_REASON, answer["reason"])
+                # A reserved label that the recipe keeps on a proposal under
+                # the namespace comes off a proposal outside it.
+                with self.subTest(function=function, switch=switch, case="a carried label"):
+                    told, _ = judged(function, under, switch, carried=[label], rules_grant=False)
+                    self.assertEqual([], told["removed"], told)
+                    told, _ = judged(function, outside[0], switch, carried=[label], rules_grant=False)
+                    self.assertEqual([label], told["removed"], told)
+                    self.assertNotIn(green, told["statuses"], told)
+            # What the label verb does not give, the read verb does not offer.
+            with self.subTest(function="proposal_classify_risk", switch=switch, head="the control"):
+                _, answer = judged("proposal_classify_risk", under, switch)
+                self.assertEqual(label, answer["automerge"]["would_label"], answer["automerge"])
+            for source in outside:
+                with self.subTest(function="proposal_classify_risk", switch=switch, head=source):
+                    told, answer = judged("proposal_classify_risk", source, switch)
+                    self.assertIsNone(answer["automerge"]["would_label"])
+                    self.assertFalse(answer["automerge"]["eligible_for_automerge"], answer["automerge"])
+                    self.assertEqual(vb.PROPOSAL_NOT_OWN_REASON, answer["automerge"]["reason"])
+                    self.assertEqual({"added": [], "removed": [], "statuses": []}, told)
+
     def test_A3_the_label_rules_put_no_reserved_label_where_text_can_set_a_label(self) -> None:
         # `providers.base.Forge.text_sets_labels`: where text that anyone
         # writes can set a label, no label is the broker's alone, so the
