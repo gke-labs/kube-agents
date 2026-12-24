@@ -639,6 +639,11 @@ type PlatformAgentReconciler struct {
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
 
+	// OperatorUsername overrides how the operator learns its own username
+	// for the AgentSchedule creator policy check (creatorPolicyOperator);
+	// nil asks the API server.
+	OperatorUsername func(context.Context) (string, error)
+
 	// prunedUsageStatus records, per CR, when the served CRD was last seen to
 	// drop status.usage on a write: the operator is running ahead of its CRD.
 	// While the record is fresh the Ready writer stops gating on
@@ -745,7 +750,8 @@ type PlatformAgentReconciler struct {
 	// readings as one (usageNewerFieldPeople), the nine origin readings as one
 	// (usageNewerFieldOrigins), the four stockout proposal readings as one
 	// (usageNewerFieldStockoutProposals), the three inference totals as one
-	// (usageNewerFieldInference), lastHumanActiveTime, and each other
+	// (usageNewerFieldInference), the two stockout report totals as one
+	// (usageNewerFieldStockoutReports), lastHumanActiveTime, and each other
 	// counter after the first schema by its name -- the last poll in which the usage counters poller wrote the field
 	// and it came back absent: a served CRD at a previous schema, which has
 	// the first-schema counters and not every later field. A record per field
@@ -910,10 +916,10 @@ type PlatformAgentReconciler struct {
 	// informer would never sync.
 	agentProfilesUnreadable bool
 
-	// saRoleWatchNoPolicyLogged is set once this process has logged that the
-	// sa-role-watch row is withheld for want of the admission policy
-	// (saRoleWatchVerdict): one line per operator process, no condition.
-	saRoleWatchNoPolicyLogged atomic.Bool
+	// noPinDocumentLogged is set once this process has logged that pin-gated rows are
+	// withheld for want of the chart's pin document (pinGateVerdict): one line per
+	// operator process, no condition.
+	noPinDocumentLogged atomic.Bool
 
 	// tiersUnreadable is the same for Tiers (TierAccessDenied): the Tier
 	// watch is skipped and the tiers file renders an empty list, which serves
@@ -1373,11 +1379,11 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			result.RequeueAfter = d
 		}
 	}()
-	// 0. The sa-role-watch row, before every other stage: a withheld one is deleted
+	// 0. The pin-gated rows, before every other stage: a withheld one is deleted
 	// here, so a stage below that fails or parks the pass cannot leave it in place to
-	// fire (withdrawSARoleWatchRow). It never stops the pass; a failure asks for another
+	// fire (withdrawPinGateRows). It never stops the pass; a failure asks for another
 	// look, which an error or a sooner requeue below takes precedence over.
-	if d := r.withdrawSARoleWatchRow(ctx, instance); d > 0 {
+	if d := r.withdrawPinGateRows(ctx, instance); d > 0 {
 		defer func() {
 			if retErr != nil || result.Requeue {
 				return
@@ -5084,19 +5090,6 @@ func (r *PlatformAgentReconciler) reconcileCredentialBrokerTokenReviewRBAC(ctx c
 	return nil
 }
 
-// deleteIfManaged removes a cluster-scoped object this controller created.
-// Cluster-scoped objects cannot carry an owner reference to a namespaced agent,
-// so the managed-by label is the only evidence of provenance there is.
-func (r *PlatformAgentReconciler) deleteIfManaged(ctx context.Context, object client.Object) error {
-	if err := r.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if object.GetLabels()[labelManagedBy] != fieldOwner {
-		return fmt.Errorf("refusing to delete unmanaged %T %s", object, object.GetName())
-	}
-	return client.IgnoreNotFound(r.Delete(ctx, object))
-}
-
 // reasonEgressAllowlistRefused refuses the contents of an egress policy: the
 // policy is fine and still gets rendered, minus the destinations that were
 // refused.
@@ -5230,8 +5223,9 @@ func (r *PlatformAgentReconciler) agentEgressDNSClusterIPs(ctx context.Context, 
 // open one.
 //
 // The cost is a stale policy after an opt-out: the door stays shut for anything
-// the agent Pod later needs to reach. The egressPolicy CRD field description
-// carries that warning, so it reaches kubectl explain.
+// the agent Pod later needs to reach. The EgressPolicy Go doc comment carries
+// that warning (cmd/crd-trim keeps the CRD description itself to a one-sentence
+// summary).
 //
 // otlpEndpoint is the endpoint resolveOTLPEndpoint returned for this
 // reconcile; the policy's OTel rule names the namespace it reads off it, so

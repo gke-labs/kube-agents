@@ -759,12 +759,13 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(spec["allowedTiers"], ["unattended"])
         # Its allowlist is each ported helper's entry, which a built-in
         # schedule runs, at the path a2a/Dockerfile.worker copies it to
-        # (tests/test_worker_helper_scripts.py holds sa-role-watch's copy and
-        # the admission policy's pin).
+        # (tests/test_worker_helper_scripts.py holds the copies of sa-role-watch
+        # and eod-event-watcher-daily-report and the admission policy's pins).
         self.assertEqual(spec["scripts"], [
             {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 300},
             {"name": "memory-dream", "path": "/opt/kube-agents/scripts/helpers/memory_dream_row.py", "timeoutSeconds": 300},
             {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
+            {"name": "eod-event-watcher-daily-report", "path": "/opt/kube-agents/scripts/helpers/eod_report_generator.py", "timeoutSeconds": 300},
         ])
         dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
         for script in spec["scripts"]:
@@ -776,6 +777,9 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(spec["parameters"], [{"name": p["name"], "required": False} for p in persona["parameters"]])
         names = {p["name"] for p in spec["parameters"]}
         self.assertFalse(names & {"project", "location", "cluster"}, "a helper task takes no target, and a lone project is half of one")
+        # The weekday recap's canary passes cluster_name (platformagent_builtin_eod_report.go):
+        # undeclared, the gateway would refuse every run of it.
+        self.assertIn("cluster_name", names)
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
 
@@ -940,11 +944,20 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         self.assertIs(spec["scriptsOnly"], True)
         # It ships with an empty allowlist.
         self.assertNotIn("scripts", spec)
-        # The cluster target, all required, in the persona's order: nothing at
-        # run time compares the profile's parameters with its persona's.
+        # The cluster target, all required, then the optional start_namespace,
+        # in the persona's order and with its required flags: nothing at run
+        # time compares the profile's parameters with its persona's.
         persona = yaml.safe_load(_HELPERS_CLUSTER_PERSONA.read_text(encoding="utf-8"))
-        self.assertEqual(spec["parameters"], [{"name": p["name"], "required": True} for p in persona["parameters"]])
-        self.assertEqual([p["name"] for p in spec["parameters"]], ["project", "cluster", "location"])
+        self.assertEqual(spec["parameters"], [{"name": p["name"], "required": p["required"]} for p in persona["parameters"]])
+        self.assertEqual(
+            spec["parameters"],
+            [
+                {"name": "project", "required": True},
+                {"name": "cluster", "required": True},
+                {"name": "location", "required": True},
+                {"name": "start_namespace", "required": False},
+            ],
+        )
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
         self.assertNotIn("tools", spec)

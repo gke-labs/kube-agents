@@ -351,6 +351,7 @@ class PullRequestUrlPatternTest(unittest.TestCase):
             "gitea": "http://gitea-http.gitea.svc.cluster.local:3000/demo/infra/pulls/12",
             "bitbucket": "https://bitbucket.org/acme/infra/pull-requests/12/_/diff#comment-42",
             "bitbucket-datacenter": "https://bitbucket.example.com/projects/ACME/repos/infra/pull-requests/12/overview",
+            "azure-devops": "https://dev.azure.com/acme/proj/_git/infra/pullrequest/12",
         }
         self.assertEqual(set(shapes), {cls.name for cls in providers.AVAILABLE}, "a forge the broker serves has no url shape here")
         for provider, url in shapes.items():

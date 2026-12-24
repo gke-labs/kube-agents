@@ -226,6 +226,7 @@ class HelmRendersTheOverrideTest(unittest.TestCase):
                 "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES": "1",
                 "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES": "1",
                 "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES": "1",
+                "CREDENTIAL_PROXY_EOD_REPORT_ROUTES": "1",
             },
         )
 
