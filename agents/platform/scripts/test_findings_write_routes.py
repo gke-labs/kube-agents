@@ -158,6 +158,7 @@ class WriteTestCase(RoutesTestCase):
         CredentialProxyHandler.findings_read_pairs = PAIRS
         CredentialProxyHandler.findings_write_streams = table_from_env(TABLE)
         self.as_nudge()
+        self.addCleanup(self.assert_the_listener_token_is_not_logged)
 
     def as_nudge(self, **changes):
         """The stand-in gate admits the nudge's built-in run, with the changes given to its claims."""
@@ -193,6 +194,9 @@ class WriteTestCase(RoutesTestCase):
             self.assertEqual(code, answer.get("code"), answer)
         self.assertEqual([], self.listener.seen, "a write that was not permitted reached the listener")
         self.assertEqual([], self.store.seen, "a findings write reached the report store")
+
+    def assert_the_listener_token_is_not_logged(self):
+        self.assertNotIn(LISTENER_TOKEN, "\n".join(self.records))
 
 
 class AdmittedTest(WriteTestCase):
