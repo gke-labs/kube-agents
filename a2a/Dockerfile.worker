@@ -459,6 +459,17 @@ RUN cd /opt/kube-agents/scripts/helpers \
     && test "$(stat -c '%U %a' sa_role_watch.py)" = 'root 755' \
     && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
     && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run
+# The weekday recap (eod_report_generator.py, #10605), on the same terms: it
+# reads the events ledger through the broker's recap route with
+# credential_proxy_client, copied above, and imports nothing else of the
+# repository. The admission policy pins its entry to this path too.
+COPY --chmod=0755 agents/platform/scripts/eod_report_generator.py /opt/kube-agents/scripts/helpers/eod_report_generator.py
+RUN cd /opt/kube-agents/scripts/helpers \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' eod_report_generator.py \
+    && test "$(head -n 1 eod_report_generator.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' eod_report_generator.py)" = 'root 755' \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import eod_report_generator, credential_proxy_client" \
+    && PYTHONDONTWRITEBYTECODE=1 ./eod_report_generator.py --help | grep -q -- --window-hours
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
 # namespace's NetworkPolicy bounds the pod's egress. deploy/shared/worker-gitconfig,

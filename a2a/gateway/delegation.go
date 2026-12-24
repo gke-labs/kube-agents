@@ -220,7 +220,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	noChild := func(reason string) {
 		round := startRound()
 		rec.markDelegationEnd(taskID, reason)
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			log.Error("session record write failed after a delegation minted no child", "err", err)
 		}
 		g.tellProfileParentNoChild(ctx, rec, session, taskID, reason, wireRound(round), false, false)
@@ -784,7 +784,7 @@ func (g *Gateway) mintBatch(ctx context.Context, rec *SessionRecord, taskID stri
 	// mints nothing.
 	if parent.BatchSize == 0 {
 		rec.setBatchSize(taskID, len(tasks))
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			log.Error("session record write failed for a batch's plan; nothing minted", "err", err)
 			rec.setBatchSize(taskID, 0)
 			noChild(notStartedEnd(whyBatchPlanUnwritten))
@@ -954,7 +954,7 @@ func (g *Gateway) withdrawCutShortBatch(ctx context.Context, rec *SessionRecord,
 	kept := g.withdrawBatch(ctx, rec, taskID, parent.Children, authority)
 	rec.markDelegationEnd(taskID, notStartedEnd(whyBatchCutShort))
 	g.endWithdrawnProfileBatch(ctx, rec, taskID, parent.BatchSize, whyBatchCutShort, ended)
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		log.Error("session record write failed after a cut-short batch was withdrawn", "err", err)
 	}
 	log.Warn("delegation batch withdrawn: it was cut short and could not be finished", "parent", taskID,
