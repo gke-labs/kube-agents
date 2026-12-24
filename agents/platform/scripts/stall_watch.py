@@ -3391,6 +3391,12 @@ def tick(ledger: FileLedger | RecordLedger | Path, *, dry_run: bool, persist: bo
         # A helper run's own failure, said once through its run record.
         raise
     except Exception as exc:  # noqa: BLE001 - a failed sweep is reported once, not raised every tick
+        if _record_mode:
+            # A helper run records every sweep failure as a failed run at its
+            # stage: said once and silent while it stands, with the loaded
+            # record kept. Stored here as sweep_error, it would save as a good
+            # run, and spend the stream's first good run on a sweep of nothing.
+            raise
         text = failure_text(exc)
         if state.get("sweep_error") != text:
             lines.append(f"{SWEEP_FAILED_PREFIX} {text}")
@@ -3875,8 +3881,10 @@ def fit_child_part(part: ClusterPart, limit: int = CHILD_PART_MAX_BYTES) -> str:
             return fits(trial)
 
         # The most namespaces, from the start, that fit; the part says it was
-        # cut at the first one it dropped.
-        low, high, best = 0, len(read) - 1, None
+        # cut at the first one it dropped. At least one is kept: a part that
+        # keeps none read nothing, so the cluster fails below rather than
+        # counting as read.
+        low, high, best = 1, len(read) - 1, None
         while low <= high:
             mid = (low + high) // 2
             if (text := cut_at(mid)) is not None:
