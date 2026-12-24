@@ -30,7 +30,8 @@ type InboundMessage struct {
 	Kind string
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
-	// ConsolePerson is the subject of the ingress login token a console
+	// ConsolePerson is the issuer and subject (consolePersonID) of the
+	// ingress login token a console
 	// frame carried, as the gateway verified it (#9208); empty when the frame
 	// carried none or the gateway checks none. AuthorID is then
 	// consolePersonPrefix plus it, so the turn's requester is that person.
@@ -78,6 +79,10 @@ type InboundMessage struct {
 	// Run). Empty means the gateway's own configured backend, which is only
 	// the case for a hand-built single-adapter gateway with no mux.
 	Backend string
+	// MemoryScope is an optional eval-only key suffix set exclusively by the
+	// armed inject door (POST /inject memoryScope) to isolate concurrent or
+	// repeated multi-conversation eval runs under a shared eval author.
+	MemoryScope string
 
 	// Profile, when set, addresses this turn to an AgentProfile, with
 	// Parameters its task parameters (the target cluster's project, location

@@ -48,6 +48,26 @@ const (
 	// 24 bytes each in JSON, so 2048 of them are about 48 KiB of a session
 	// record that one 1 MiB bus message holds.
 	DelegateRoundsReadCeiling = 64
+
+	// UserMemoryMaxEntries bounds recalled entries per turn's userMemory part.
+	UserMemoryMaxEntries = 50
+	// UserMemoryMaxEntryBytes bounds one entry's UTF-8 text length in bytes.
+	UserMemoryMaxEntryBytes = 2000
+	// UserMemoryMaxTotalBytes bounds summed entry text bytes per userMemory part.
+	UserMemoryMaxTotalBytes = 16 * 1024
+	// UserMemoryMaxEncodedBytes bounds JSON-encoded UserMemoryPayload bytes.
+	UserMemoryMaxEncodedBytes = 32 * 1024
+
+	userMemoryKey      = "userMemory"
+	userMemoryPartKind = "data"
+
+	UserMemoryStateAttributed     = "attributed"
+	UserMemoryStateSharedSpace    = "shared-space"
+	UserMemoryStateUnattributable = "unattributable"
+	UserMemoryStateUnattended     = "unattended"
+
+	UserMemoryScopePersonal = "personal"
+	UserMemoryScopeShared   = "shared"
 )
 
 // TaskState is the A2A task state machine, plus rejected. auth-required is
@@ -284,8 +304,9 @@ const DelegateTextCap = 16 * 1024
 // DelegateBatchMax is the ceiling on a batch's length a writer holds to,
 // whatever width a gateway is configured with: FromEnv refuses a width
 // setting above it and New clamps one, so no part a gateway writes offers a
-// wider batch. The width a turn may use is the gateway's setting, advertised
-// as DelegateTargets.WidthMax. The batch readers take up to
+// wider batch. The width a turn may use is the gateway's (its setting, or a
+// wider one for a script run's parent), advertised as
+// DelegateTargets.WidthMax. The batch readers take up to
 // DelegateBatchReadMax. The scopeClusters page's reader still stops here
 // (ScopeClustersPageMax), so a release that raises this widens that reader
 // first.
@@ -647,12 +668,15 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 // the bounds below.
 //
 // WidthMax is how many children one delegation from this turn may ask for
-// (the gateway's A2A_DELEGATION_WIDTH_MAX). Absent means one: the single
+// (the gateway's A2A_DELEGATION_WIDTH_MAX, or DelegateBatchMax for a script
+// run's parent). Absent means one: the single
 // shape only, which is all a gateway built before batches takes, so the
 // session's tool offers a batch only when the part says more (Width).
 //
-// RoundsMax is how many delegate requests this turn's task may make (the
-// gateway's A2A_DELEGATION_ROUNDS_MAX). A gateway advertises at most
+// RoundsMax is how many delegate requests this turn's task may make: for a
+// script run's parent, the rounds recorded for its scope sweep (held to
+// A2A_SCRIPT_DELEGATION_ROUNDS_MAX), else the gateway's
+// A2A_DELEGATION_ROUNDS_MAX. A gateway advertises at most
 // DelegateRoundsCeiling, and a reader takes up to DelegateRoundsReadCeiling.
 // Absent means one, which is all a gateway built before rounds takes
 // (Rounds).
@@ -672,11 +696,13 @@ type DelegateTargets struct {
 	WidthMax       int              `json:"widthMax,omitempty"`
 	RoundsMax      int              `json:"roundsMax,omitempty"`
 	ScriptChildren bool             `json:"scriptChildren,omitempty"`
+	LeftOut        *DelegateLeftOut `json:"leftOut,omitempty"`
 }
 
 // DelegateRoundsCeiling bounds the delegation rounds a writer offers: New
-// holds A2A_DELEGATION_ROUNDS_MAX to at most this bound, so it is the most a
-// gateway's delegateTargets part advertises. Every round reader takes up to
+// holds A2A_DELEGATION_ROUNDS_MAX and A2A_SCRIPT_DELEGATION_ROUNDS_MAX (which
+// bounds a script run's recorded rounds) to at most this bound, so it is the
+// most a gateway's delegateTargets part advertises. Every round reader takes up to
 // DelegateRoundsReadCeiling, so a release can raise this once the readers of
 // the one before take more, and a rollback to that one still reads what the
 // higher bound wrote.
@@ -762,6 +788,11 @@ func validateDelegateTargets(t DelegateTargets) error {
 	}
 	if t.WidthMax < 0 || t.WidthMax > DelegateBatchReadMax {
 		return fmt.Errorf("delegate targets: width %d, want 1 to %d", t.WidthMax, DelegateBatchReadMax)
+	}
+	if t.LeftOut != nil {
+		if err := validateDelegateLeftOut(*t.LeftOut); err != nil {
+			return err
+		}
 	}
 	if !validRound(t.RoundsMax) {
 		return fmt.Errorf("delegate targets: rounds %d, want 1 to %d", t.RoundsMax, DelegateRoundsReadCeiling)
@@ -953,8 +984,9 @@ func SessionTurnCredentialOf(parts []Part) (SessionTurnCredential, bool, error) 
 // the install's in-scope clusters, each one a `cluster` child delegation
 // would be accepted for, in (project, location, cluster) order. Count is
 // how many clusters are in scope in all, so Truncated is Count past the
-// page. Cursor is reserved for a later paging contract and is always empty
-// for now; a reader ignores it.
+// page. Cursor is reserved and always empty; a reader ignores it. A script
+// run that sweeps more than a page gets the clusters in a separate part,
+// ScopeClustersSweep.
 //
 // Three fields say what the page can't. Unknown is set when the gateway has
 // no full cluster list to count (the resolved scope carries none, or dropped
@@ -999,8 +1031,9 @@ type ScopeCluster struct {
 
 // ScopeClustersPageMax is the most clusters one scopeClusters page carries:
 // the widest batch any gateway offers (DelegateBatchMax). A gateway caps its
-// page at its own delegation width under this bound, so the page is one
-// batch's worth of targets. The page's reader holds to it too: unlike the
+// page at the parent's delegation width (the setting, or DelegateBatchMax for
+// a script run's parent) under this bound, so the page is one batch's worth
+// of targets. The page's reader holds to it too: unlike the
 // batch, the page has no wider read bound yet. ScopeClustersUnlistedMax is the
 // most projects UnlistedProjects names. ScopeClustersMaxBytes bounds the
 // encoded part, which the session pod hands its tool server in one environment
@@ -1134,7 +1167,8 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 // boundary, or the parent is scoped to one cluster. An empty set with
 // Unknown false says the gateway read a listing and nothing was admitted.
 //
-// Nothing reads it yet: the worker adapter's file for it is a later step.
+// The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
+// (worker-adapter/declaredfiles.go); no merge reads that file yet.
 type ScopeClusterSet struct {
 	Unknown    bool                     `json:"unknown,omitempty"`
 	Projects   []ScopeClusterSetProject `json:"projects"`
@@ -1438,13 +1472,43 @@ type PushedReport struct {
 	// IncidentSource is the incident source of the run that posted the
 	// report: IncidentSourceAlert for the post of an alert route's run, and
 	// for a report that the inject door planted with the mark of such a
-	// post. Empty for each other report, from a gateway from before the field,
+	// post; IncidentSourceTriage for a triage trigger's thread delivery that
+	// passed the gateway's gate (a completed run whose report offers
+	// options). Empty for each other report, from a gateway from before the field,
 	// and for a report that the gateway reads back from a row stored before
 	// the field. It is the word that the stored incident row of a new alert
 	// thread has (IncidentKeep.Source), but the two can differ: a reply in a
 	// thread recorded with no source, and a thread delivery, are stored
 	// under another source and still relayed with this one.
 	IncidentSource string `json:"incidentSource,omitempty"`
+	// CardSource is the source the card relay named for a kanban card's
+	// report (NotifyRequest.Source), one of CardReportSources; empty for
+	// each other report, from a gateway from before the field, and with
+	// IncidentSource set. It is a field of its own because a reader from
+	// before it refuses a part whose IncidentSource has no a2a- prefix
+	// (validatePushedReport) and goes on as though the turn carried no
+	// report, while it ignores a field it does not know. A value off the
+	// list is read and written as empty (normalizePushedReport).
+	CardSource string `json:"cardSource,omitempty"`
+}
+
+// Source is r's incident source: IncidentSource, else CardSource.
+func (r PushedReport) Source() string {
+	if r.IncidentSource != "" {
+		return r.IncidentSource
+	}
+	return r.CardSource
+}
+
+// normalizePushedReport is r with a CardSource off CardReportSources, or
+// beside an IncidentSource, read as none: the report stands, with no card
+// source.
+func normalizePushedReport(r PushedReport) PushedReport {
+	r.CardSource = CardReportSource(r.CardSource)
+	if r.IncidentSource != "" {
+		r.CardSource = ""
+	}
+	return r
 }
 
 // PushedReportTextCap bounds PushedReport.Text in bytes; the gateway cuts a
@@ -1456,8 +1520,10 @@ const pushedReportKey = "pushedReport"
 // PushedReportPart is r as a data part, refused with no text, text past
 // PushedReportTextCap, a task id that is not a subject token, or an
 // incident source that is not one a keep of the gateway may name
-// (ValidKeptIncidentSource).
+// (ValidKeptIncidentSource). A card source off CardReportSources, or beside
+// an incident source, is written as none (normalizePushedReport).
 func PushedReportPart(r PushedReport) (Part, error) {
+	r = normalizePushedReport(r)
 	if err := validatePushedReport(r); err != nil {
 		return Part{}, err
 	}
@@ -1486,7 +1552,8 @@ func validatePushedReport(r PushedReport) error {
 
 // PushedReportOf finds the pushedReport part among parts. A part breaking
 // the bounds, or a second one, is an error, and the reader goes on as
-// though the turn carried none.
+// though the turn carried none. A card source off CardReportSources, or
+// beside an incident source, is read as none (normalizePushedReport).
 func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 	var found *PushedReport
 	for _, p := range parts {
@@ -1504,10 +1571,113 @@ func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 		if err := validatePushedReport(r); err != nil {
 			return PushedReport{}, true, err
 		}
+		r = normalizePushedReport(r)
 		found = &r
 	}
 	if found == nil {
 		return PushedReport{}, false, nil
+	}
+	return *found, true, nil
+}
+
+// UserMemoryEntry is one recalled conversational memory note carried on a
+// session turn's submission.
+type UserMemoryEntry struct {
+	Scope string `json:"scope"`
+	Text  string `json:"text"`
+}
+
+// UserMemoryPayload is the userMemory data part attached by the gateway on a
+// human session turn's submission. Older workers ignore unknown data parts;
+// current workers frame entries as untrusted data ahead of the user prompt.
+type UserMemoryPayload struct {
+	State   string            `json:"state"`
+	Entries []UserMemoryEntry `json:"entries,omitempty"`
+}
+
+func validateUserMemory(p UserMemoryPayload) error {
+	switch p.State {
+	case UserMemoryStateAttributed, UserMemoryStateSharedSpace, UserMemoryStateUnattributable, UserMemoryStateUnattended:
+	default:
+		return fmt.Errorf("user memory: unknown state %q", p.State)
+	}
+	if len(p.Entries) > UserMemoryMaxEntries {
+		return fmt.Errorf("user memory: %d entries, at most %d", len(p.Entries), UserMemoryMaxEntries)
+	}
+	totalBytes := 0
+	for i, e := range p.Entries {
+		if e.Scope != UserMemoryScopePersonal && e.Scope != UserMemoryScopeShared {
+			return fmt.Errorf("user memory: entry %d: unknown scope %q", i, e.Scope)
+		}
+		if e.Scope == UserMemoryScopePersonal && p.State != UserMemoryStateAttributed {
+			return fmt.Errorf("user memory: entry %d carries personal scope in state %q", i, p.State)
+		}
+		if strings.TrimSpace(e.Text) == "" || len(e.Text) > UserMemoryMaxEntryBytes || !utf8.ValidString(e.Text) {
+			return fmt.Errorf("user memory: entry %d: invalid text", i)
+		}
+		totalBytes += len(e.Text)
+		if totalBytes > UserMemoryMaxTotalBytes {
+			return fmt.Errorf("user memory: total text %d bytes exceeds %d", totalBytes, UserMemoryMaxTotalBytes)
+		}
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("user memory: %w", err)
+	}
+	if len(raw) > UserMemoryMaxEncodedBytes {
+		return fmt.Errorf("user memory: encoded %d bytes exceeds %d", len(raw), UserMemoryMaxEncodedBytes)
+	}
+	return nil
+}
+
+// UserMemoryPart is p as a data part, refused when p breaks state, scope, or size bounds.
+func UserMemoryPart(p UserMemoryPayload) (Part, error) {
+	if err := validateUserMemory(p); err != nil {
+		return Part{}, err
+	}
+	data, err := json.Marshal(map[string]UserMemoryPayload{userMemoryKey: p})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: userMemoryPartKind, Data: data}, nil
+}
+
+// UserMemoryOf finds the userMemory part among parts, checking raw size before
+// decoding and rejecting duplicate, extra-key, unknown-field, or invalid parts.
+func UserMemoryOf(parts []Part) (UserMemoryPayload, bool, error) {
+	var found *UserMemoryPayload
+	for _, p := range parts {
+		if p.Kind != userMemoryPartKind || len(p.Data) == 0 {
+			continue
+		}
+		var wrap map[string]json.RawMessage
+		if json.Unmarshal(p.Data, &wrap) != nil {
+			continue
+		}
+		raw, ok := wrap[userMemoryKey]
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return UserMemoryPayload{}, true, errors.New("user memory: more than one userMemory part")
+		}
+		if len(wrap) != 1 {
+			return UserMemoryPayload{}, true, errors.New("user memory: unexpected extra wrapper keys")
+		}
+		if len(raw) > UserMemoryMaxEncodedBytes {
+			return UserMemoryPayload{}, true, fmt.Errorf("user memory: encoded %d bytes exceeds %d", len(raw), UserMemoryMaxEncodedBytes)
+		}
+		var um UserMemoryPayload
+		if err := decodeStrictJSONObject(raw, &um); err != nil {
+			return UserMemoryPayload{}, true, fmt.Errorf("user memory: %w", err)
+		}
+		if err := validateUserMemory(um); err != nil {
+			return UserMemoryPayload{}, true, err
+		}
+		found = &um
+	}
+	if found == nil {
+		return UserMemoryPayload{}, false, nil
 	}
 	return *found, true, nil
 }

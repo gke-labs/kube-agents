@@ -43,6 +43,9 @@ const (
 	// ruleDelegationParentScopeUnknown refuses when the profile parent's
 	// scope and chain aren't on its record: failing closed, not open.
 	ruleDelegationParentScopeUnknown = "delegation.parent-scope-unknown"
+	// ruleDelegationProjectParent refuses every child of a project task
+	// (#6667, row 10).
+	ruleDelegationProjectParent = "delegation.project-parent"
 	// ruleDelegationParentChainMismatch refuses when an ancestor the record
 	// still holds contradicts the parent's carried chain.
 	ruleDelegationParentChainMismatch = "delegation.parent-chain-mismatch"
@@ -217,7 +220,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	noChild := func(reason string) {
 		round := startRound()
 		rec.markDelegationEnd(taskID, reason)
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			log.Error("session record write failed after a delegation minted no child", "err", err)
 		}
 		g.tellProfileParentNoChild(ctx, rec, session, taskID, reason, wireRound(round), false, false)
@@ -253,7 +256,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		return
 	}
 	// refuseRounds refuses a profile parent's request made once the task
-	// has used its delegation rounds (DelegationRoundsMax): every request
+	// has used its delegation rounds (roundsFor(parent)): every request
 	// the gateway handled for it used one, minted or refused. The parent
 	// waits open, so it is told, tagged with the round the request would
 	// have been (lib.DelegationRefusal.Round), which is past the round it
@@ -263,7 +266,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	// (profileBatchChildEnded).
 	refuseRounds := func(notice string, extra ...any) {
 		used := roundsUsed(parent)
-		log.Warn("delegation refused", append(append([]any{"rule", ruleDelegationRounds, "roundsUsed", used, "roundsMax", g.cfg.DelegationRoundsMax}, audit...), extra...)...)
+		log.Warn("delegation refused", append(append([]any{"rule", ruleDelegationRounds, "roundsUsed", used, "roundsMax", g.roundsFor(parent)}, audit...), extra...)...)
 		g.tellProfileParentNoChild(ctx, rec, session, taskID, refusedEnd(noticeDelegationRefusedFor+fmt.Sprintf(noticeDelegationRounds, used, plural(used))+notice), used+1, true, false)
 	}
 	// A profile parent stays open after its request, so it can ask again
@@ -277,7 +280,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	// nothing; the parent is told, tagged so it ends nothing. That request
 	// used the task's round, so this is the delegation.rounds refusal at
 	// the one round there is today.
-	if profileParent && parent.DelegationEnd != "" && roundsUsed(parent) >= g.cfg.DelegationRoundsMax {
+	if profileParent && parent.DelegationEnd != "" && roundsUsed(parent) >= g.roundsFor(parent) {
 		refuseRounds("", "delegationEnd", parent.DelegationEnd)
 		return
 	}
@@ -301,7 +304,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 			// minted: one past its rounds is refused to it, and ends
 			// nothing. A request with rounds left while those children
 			// run is no new round, and is refused as busy below.
-			if profileParent && roundsUsed(parent) >= g.cfg.DelegationRoundsMax {
+			if profileParent && roundsUsed(parent) >= g.roundsFor(parent) {
 				// Told its children will still report back only while one
 				// of them has an end to send.
 				notice := ""
@@ -331,7 +334,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 				// refusal says Busy, so the worker doesn't count it
 				// either and its next request's round is the gateway's.
 				used := roundsUsed(parent)
-				log.Warn("delegation refused", append(append([]any{"rule", ruleDelegationBusy, "roundsUsed", used, "roundsMax", g.cfg.DelegationRoundsMax}, audit...), "child", last)...)
+				log.Warn("delegation refused", append(append([]any{"rule", ruleDelegationBusy, "roundsUsed", used, "roundsMax", g.roundsFor(parent)}, audit...), "child", last)...)
 				g.tellProfileParentNoChild(ctx, rec, session, taskID, refusedEnd(noticeDelegationRefusedFor+noticeDelegationRoundBusy), used+1, true, true)
 				return
 			}
@@ -395,12 +398,14 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		noChild(notStartedEnd(whyTurnStopped))
 		return
 	}
-	// A batch wider than this gateway's setting is refused whole, naming
-	// the cap, so the session can split it or choose. The adapter holds the
-	// width it was told, so this is a setting changed under a running turn,
-	// or a request from elsewhere.
-	if parsed && req.IsBatch() && len(req.Tasks) > g.cfg.DelegationWidthMax {
-		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), g.cfg.DelegationWidthMax), "tasks", len(req.Tasks))
+	// A batch wider than the parent's width (widthFor: the setting, or
+	// scriptDelegationWidth for a script run's parent) is refused whole,
+	// naming the cap, so the session can split it or choose. The adapter
+	// holds the width it was told, so this is a setting changed under a
+	// running turn, a rollback under a script run told the wider width, or a
+	// request from elsewhere.
+	if width := g.widthFor(parent); parsed && req.IsBatch() && len(req.Tasks) > width {
+		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), width), "tasks", len(req.Tasks))
 		return
 	}
 	// The adapter holds the same shape and cap and refuses blank text; a
@@ -779,7 +784,7 @@ func (g *Gateway) mintBatch(ctx context.Context, rec *SessionRecord, taskID stri
 	// mints nothing.
 	if parent.BatchSize == 0 {
 		rec.setBatchSize(taskID, len(tasks))
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			log.Error("session record write failed for a batch's plan; nothing minted", "err", err)
 			rec.setBatchSize(taskID, 0)
 			noChild(notStartedEnd(whyBatchPlanUnwritten))
@@ -949,7 +954,7 @@ func (g *Gateway) withdrawCutShortBatch(ctx context.Context, rec *SessionRecord,
 	kept := g.withdrawBatch(ctx, rec, taskID, parent.Children, authority)
 	rec.markDelegationEnd(taskID, notStartedEnd(whyBatchCutShort))
 	g.endWithdrawnProfileBatch(ctx, rec, taskID, parent.BatchSize, whyBatchCutShort, ended)
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		log.Error("session record write failed after a cut-short batch was withdrawn", "err", err)
 	}
 	log.Warn("delegation batch withdrawn: it was cut short and could not be finished", "parent", taskID,
@@ -1998,8 +2003,8 @@ func (g *Gateway) roundSettled(ctx context.Context, rec *SessionRecord, parent T
 }
 
 // mintRound is the round a profile parent's child is minted in, as the child
-// records it (TaskRef.BatchRound): 0 for round one, so a record is what it
-// was before rounds while DelegationRoundsMax is one.
+// records it (TaskRef.BatchRound): 0 for round one, so a round-one record is
+// what it was before rounds.
 func mintRound(parent TaskRef, profileParent bool) int {
 	if !profileParent || parent.DelegationRound <= 1 {
 		return 0

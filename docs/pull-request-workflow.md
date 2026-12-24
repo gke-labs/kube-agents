@@ -259,7 +259,7 @@ account's egress limit falls through to a cold install instead of holding the st
 ensure compilation succeeds.
 
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
-module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
+module; the CI step scans `a2a/` alone, with the same binary built from `hack/gosec/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
 `A2A Module Tests` CI job runs for this module (its slowest package has run close to go test's
 default 10 minutes under `-race`). Then run `go test -timeout 20m ./lib/answerscrub/` there, without
@@ -317,7 +317,7 @@ the digest with the tag, so a new tag beside the old digest passes it. The weekl
 of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
 value, and the owners change it to the number that fits their work. A refresh looks at each such
 pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
-digest, and leaves a pin that is current. Upstream builds the tags of the `python`,
+digest, and leaves a pin that is current. Upstream builds the tags of the `ubuntu`, `python`,
 `distroless-static`, `golang` and `debian` entries again when their operating system packages get
 fixes, and the tag does not change: the new digest is the only signal, and the digest pin holds
 each image build to the old packages until the refresh moves it. Move such a pin with
@@ -535,7 +535,7 @@ new. The header of `image-scan.yml` says what a run reports and where.
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
 `terraform/modules/` and `terraform/examples/` that has a `tftests/`, against mocked providers, so it
-needs no credentials and makes no cloud call (without a committed `.terraform.lock.hcl`, `terraform init` still queries `registry.terraform.io` on every run and fetches the providers on a cold plugin cache, retrying up to `TERRAFORM_TEST_INIT_ATTEMPTS` times from `TERRAFORM_TEST_RETRY_DELAY_SECONDS`); it needs Terraform 1.15 or newer (the Makefile's `TERRAFORM_TEST_MIN_VERSION` says
+needs no credentials and makes no cloud call (without a committed `.terraform.lock.hcl`, `terraform init` still queries `registry.terraform.io` on every run and downloads providers unless `TF_PLUGIN_CACHE_DIR` is populated and `TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true` is set, as the `validate` job does, retrying up to `TERRAFORM_TEST_INIT_ATTEMPTS` times from `TERRAFORM_TEST_RETRY_DELAY_SECONDS`); it needs Terraform 1.15 or newer (the Makefile's `TERRAFORM_TEST_MIN_VERSION` says
 why), above the 1.5 floor the modules and the installer declare, and the `validate` job runs it on
 the version it pins. Suites go in `tftests/`, for the reason
 [`testing-map.md`](testing-map.md#the-trap-that-spans-every-tier) gives. `make verify` below includes it.
@@ -550,8 +550,10 @@ exception (`make gosec`, below). The per-area targets, for a faster loop while y
   live under `agents/*/defaults/skills/` instead of `agents/*/skills/`.
 - `make -C k8s-operator test` — manifests, generate, fmt, vet, the Python suite under
   `k8s-operator/internal/controller` (the gateway's leader-election wrapper; `make test-python`
-  runs it too), then the envtest download and `go test`; what the `Operator Tests` job runs
-  after its gosec step, which the target does not include (`make gosec`, below, does).
+  runs it too), then the envtest download and `go test`. The `Operator Tests` job runs it after
+  its gosec step (which the target does not include; `make gosec`, below, does) with
+  `--assume-old=manifests --assume-old=generate --assume-old=fmt` because earlier steps in that
+  job already run `gofmt`, `make manifests`, and `make generate`.
 - `make test-integration` — the seam tier only, for a component another one talks to across a
   process or protocol boundary. Install a Go toolchain first: the injector seam compiles the real
   Go event-watcher client, and without `go` on `PATH` its tests skip and the run still prints
@@ -560,7 +562,7 @@ exception (`make gosec`, below). The per-area targets, for a faster loop while y
 - `make docs-check`, plus `cd docs/site && npm ci && npm run build` if you touched `docs/site/`.
   `make docs-check` needs `go` on `PATH`: the CRD field pages are read from the operator's Go API
   types, and the check fails without it.
-- `make gosec` — gosec, built once from `k8s-operator/go.mod`'s pin, over every Go module; the
+- `make gosec` — gosec, built once from `hack/gosec/go.mod`'s pin, over every Go module; the
   scan CI runs on each module. Not part of `make verify`: a cold build and scan take minutes.
 
 ## The automated review
@@ -1176,7 +1178,7 @@ the run's page or with `gh run rerun <run-id> --failed`. Either re-run is also a
 of the checks it watches every fifteen minutes, and when a run's latest attempt passed on the same
 commit an earlier attempt failed on, it opens a `ci:flaky` issue per failing test class
 (or Go test, or pytest file) the failed attempts' logs name, falling back to one per failing job and
-step when they name none or name more than a handful (a join job beside its failed shards gets none), or adds a row to the issue that class already
+step when they name none or name more than a handful (a join job beside its failed shards or upstream jobs gets none), or adds a row to the issue that class already
 has. The tree did not change
 between the attempts, so the code was not the cause; the issue is where the occurrences accumulate
 until someone

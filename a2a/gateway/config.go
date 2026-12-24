@@ -13,9 +13,11 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/gke-labs/kube-agents/a2a/auditexport"
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/gke-labs/kube-agents/a2a/taskcred"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -84,6 +86,16 @@ const defaultDelegationWidthMax = 10
 // delegationRoundsEnv sets DelegationRoundsMax.
 const delegationRoundsEnv = "A2A_DELEGATION_ROUNDS_MAX"
 
+// scriptDelegationRoundsEnv sets the most delegation rounds a script run may
+// take (ScriptDelegationRoundsMax): the ceiling on ceil(listed clusters /
+// width) (Gateway.scriptRoundsFor).
+const scriptDelegationRoundsEnv = "A2A_SCRIPT_DELEGATION_ROUNDS_MAX"
+
+// defaultScriptDelegationRoundsMax is ScriptDelegationRoundsMax unset: the
+// wire ceiling, lib.DelegateRoundsCeiling rounds of the script width
+// (scriptDelegationWidth x DelegateRoundsCeiling clusters).
+const defaultScriptDelegationRoundsMax = lib.DelegateRoundsCeiling
+
 // delegationRoundsSupportedMax is the most rounds New lets DelegationRoundsMax
 // keep: one for now. The gateway and the worker both take a profile
 // parent's later rounds (a new batch after the last one's ends are
@@ -95,6 +107,17 @@ const delegationRoundsSupportedMax = 1
 // accepts: ten, the fleet question's width (#5682). The children queue to
 // their profile's concurrency, which is what binds at once, not this.
 const delegationWidthBuiltMax = 10
+
+// scriptDelegationWidth is the batch width a script run's parent
+// (TaskRef.TriggerScript) is offered and held to (widthFor), whatever
+// DelegationWidthMax says: a script fans out one cluster a child, so its
+// width is how many clusters a round checks (#9950). It is
+// lib.DelegateBatchMax, the most any gateway may offer, which every reader
+// accepts (they take up to lib.DelegateBatchReadMax), and a test holds the
+// two equal: a wider script width raises lib.DelegateBatchMax first.
+// Every other parent (a session, a model profile turn, a user schedule's
+// run) keeps DelegationWidthMax.
+const scriptDelegationWidth = 16
 
 // defaultScopeFile is where the operator projects the install's rendered
 // spec.scope into the gateway pod: the same scope.json, at the same path, the
@@ -225,6 +248,25 @@ const (
 	// thread is taken from (Config.TriggerThreadSources).
 	envTriggerThreadSources = "A2A_TRIGGER_THREAD_SOURCES"
 	imagePullRefSep         = ","
+
+	// EnvAuditExport enables the opt-in TASKS audit stdout exporter goroutine
+	// inside the active gateway leader (a2a/auditexport); off by default.
+	// Note: k8s-operator's a2aTasksFixedDurableDenyPublish() currently locks
+	// only gateway-relay and bridge-platform, not the audit durable (and
+	// applies to gatewayIdentity too). Locking audit there must be paired with
+	// pre-creating the audit durable, adding a bind-only Precreated mode to
+	// auditexport, and granting $JS.API.CONSUMER.INFO.TASKS.audit to gateway
+	// (or moving the exporter onto a standalone read-only audit principal)
+	// before enabling EnvAuditExport on installs exposing untrusted web,
+	// console-mcp, or bridge principals (see docs/designs/spec-nats-deployment.md).
+	EnvAuditExport = "A2A_AUDIT_EXPORT"
+	// EnvAuditDurable overrides the JetStream durable consumer name on TASKS
+	// used by the audit exporter (defaults to auditexport.DefaultDurable).
+	EnvAuditDurable = "A2A_AUDIT_DURABLE"
+	// bridgePlatformDurable is the fixed TASKS durable owned by hermes-bridge
+	// (mirrored by k8s-operator's a2aTasksFixedDurables and a2a/mcp's
+	// consumerBridgePlatform). Rejected by FromEnv alongside relayDurable.
+	bridgePlatformDurable = "bridge-platform"
 )
 
 // defaultInjectPrincipalMapPath is where the operator mounts the inject
@@ -301,6 +343,18 @@ const defaultCardStopTimeout = 75 * time.Second
 // wait shorter than the bridge's own turn wait gives up on every stop that
 // has to wait for the turn it just cancelled.
 const cardStopTimeoutFloor = 30 * time.Second
+
+// Conversational memory configuration (usermemory_recall.go, usermemory_tools.go).
+// The operator renders A2A_MEMORY_MODE from spec.harness.memory.provider
+// ("off", "file", or "hindsight") and HINDSIGHT_API_URL on Hindsight installs.
+// Unset defaults to "off".
+const (
+	envMemoryMode       = "A2A_MEMORY_MODE"
+	envHindsightAPIURL  = "HINDSIGHT_API_URL"
+	MemoryModeOff       = "off"
+	MemoryModeFile      = "file"
+	MemoryModeHindsight = "hindsight"
+)
 
 // Config is the gateway's runtime configuration. The env contract matches
 // what the W6 operator renders onto the a2a-gateway Deployment; everything
@@ -455,6 +509,14 @@ type Config struct {
 	// principal the create on that name. Off, as in tests and a hand-run
 	// gateway, the relay creates its own durable as before.
 	RelayPrecreated bool
+
+	// AuditExport runs the opt-in TASKS audit stdout exporter inside the active
+	// gateway leader (EnvAuditExport=true). Operational logs stay on stderr;
+	// structured JSONL audit records are written to stdout.
+	AuditExport bool
+	// AuditDurable is the durable consumer name on TASKS used when AuditExport
+	// is enabled (EnvAuditDurable, default auditexport.DefaultDurable).
+	AuditDurable string
 
 	// TargetAllowedUsers is the per-target, per-backend trusted-human
 	// allowlist a session's delegation is checked against: target ->
@@ -946,6 +1008,22 @@ type Config struct {
 	// rather than guess at the cap, and still starts, as the callout does.
 	TaskCredentialMaxLifetime        time.Duration
 	TaskCredentialMaxLifetimeInvalid error
+	// TaskSigningPublicKeys (A2A_TASK_SIGNING_PUBLIC_KEYS, comma-separated)
+	// are the task-signing public keys, the dispatcher's. The schedule tool's
+	// writer verifies a dispatcher's claims-only credential with them
+	// (schedule_writer.go); unset, it verifies session turn credentials alone.
+	TaskSigningPublicKeys []string
+	// TaskSigningPublicKeysInvalid is why the variable didn't parse; the
+	// keys are then empty, and the writer verifies no task credential. The
+	// writer logs that it is set when it starts serving schedule asks
+	// (warnTaskSigningKeysInvalid), without the error, which quotes the value.
+	TaskSigningPublicKeysInvalid error
+	// CreatorPolicyUID (A2A_AGENTSCHEDULE_CREATOR_POLICY_UID) is the live
+	// AgentSchedule creator admission policy's metadata.uid, which the
+	// operator renders while the schedule writer is rendered. The schedule
+	// tool's create stamps it as the creator's provenance; unset, create and
+	// update stay refused, since no stamp would count.
+	CreatorPolicyUID string
 
 	// MaxSessions caps how many session pods run concurrently, gateway-wide
 	// (A2A_MAX_SESSIONS). "Delegate:" makes pod creation user-triggerable and
@@ -1011,7 +1089,8 @@ type Config struct {
 	// DelegationWidthMax bounds how many children one delegation may ask
 	// for (A2A_DELEGATION_WIDTH_MAX): a session's batch of more is refused
 	// whole, with a notice naming the bound. Each turn's delegateTargets
-	// part advertises it when over one, and the session's tool offers a
+	// part advertises it when over one (a script run's parent is offered and
+	// held to scriptDelegationWidth instead, widthFor), and the session's tool offers a
 	// batch only then. Width bounds what one conversation asks for, not
 	// what runs at once: the dispatcher queues children to each profile's
 	// concurrency.
@@ -1039,6 +1118,10 @@ type Config struct {
 	// then to delegationRoundsSupportedMax (1, for now) with a warning.
 	// FromEnv refuses a value that is not an integer.
 	DelegationRoundsMax int
+	// ScriptDelegationRoundsMax is the most delegation rounds a script run's
+	// parent may take (A2A_SCRIPT_DELEGATION_ROUNDS_MAX, default and most
+	// lib.DelegateRoundsCeiling). Every other parent keeps DelegationRoundsMax.
+	ScriptDelegationRoundsMax int
 
 	// ScopeFile is the rendered spec.scope a profile task's target is
 	// checked against (A2A_SCOPE_FILE; checkTargetScope). It is read per
@@ -1068,6 +1151,16 @@ type Config struct {
 	// exactly this profile gets the project records its question recalls.
 	// Empty serves none.
 	ProjectPlannerProfile string
+
+	// MemoryMode selects the gateway's conversational memory store
+	// (A2A_MEMORY_MODE): MemoryModeOff (default when unset), MemoryModeFile
+	// (the gateway-only NATS KV bucket lib.UserMemoryBucket), or
+	// MemoryModeHindsight (Hindsight REST API at HindsightAPIURL).
+	MemoryMode string
+	// HindsightAPIURL is the Hindsight REST endpoint (HINDSIGHT_API_URL),
+	// rendered by the operator on Hindsight-backed installs and used by
+	// MemoryModeHindsight for pre-turn recall and session memory tools.
+	HindsightAPIURL string
 
 	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
 	// operator sets with the Role's AgentSchedules read): the trigger
@@ -1180,6 +1273,14 @@ const EnvMintRunClaims = "A2A_MINT_RUN_CLAIMS"
 // (Config.SessionSigningSeedFile), as the operator renders it.
 const EnvSessionSigningSeedFile = "A2A_SESSION_SIGNING_SEED_FILE"
 
+// EnvTaskSigningPublicKeys names the task-signing public keys
+// (Config.TaskSigningPublicKeys), the callout's variable.
+const EnvTaskSigningPublicKeys = "A2A_TASK_SIGNING_PUBLIC_KEYS"
+
+// EnvCreatorPolicyUID names the creator admission policy's uid
+// (Config.CreatorPolicyUID).
+const EnvCreatorPolicyUID = "A2A_AGENTSCHEDULE_CREATOR_POLICY_UID"
+
 // EnvCapSigningSeedFile names the capability signing seed's path
 // (Config.CapSigningSeedFile), as the operator renders it.
 const EnvCapSigningSeedFile = "A2A_CAP_SIGNING_SEED_FILE"
@@ -1266,6 +1367,17 @@ func FromEnv() (*Config, error) {
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
+	memoryMode := strings.ToLower(strings.TrimSpace(os.Getenv(envMemoryMode)))
+	if memoryMode == "" {
+		memoryMode = MemoryModeOff
+	}
+	switch memoryMode {
+	case MemoryModeOff, MemoryModeFile, MemoryModeHindsight:
+		cfg.MemoryMode = memoryMode
+	default:
+		return nil, fmt.Errorf("%s %q: want %q, %q, or %q", envMemoryMode, memoryMode, MemoryModeOff, MemoryModeFile, MemoryModeHindsight)
+	}
+	cfg.HindsightAPIURL = strings.TrimSpace(os.Getenv(envHindsightAPIURL))
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)
 	for _, u := range strings.Split(os.Getenv("A2A_GCHAT_ALLOWED_USERS"), ",") {
@@ -1355,6 +1467,21 @@ func FromEnv() (*Config, error) {
 	cfg.SlackAllowAllUsers = os.Getenv("A2A_SLACK_ALLOW_ALL_USERS") == "true"
 	cfg.SlackTestUsers = splitList(os.Getenv(EnvSlackTestUsers))
 	cfg.RelayPrecreated = os.Getenv("A2A_GATEWAY_RELAY_PRECREATED") == "true"
+	cfg.AuditExport = strings.TrimSpace(os.Getenv(EnvAuditExport)) == envTrue
+	rawAuditDurable := strings.TrimSpace(os.Getenv(EnvAuditDurable))
+	if rawAuditDurable != "" {
+		cfg.AuditDurable = rawAuditDurable
+	} else {
+		cfg.AuditDurable = auditexport.DefaultDurable
+	}
+	if cfg.AuditExport || rawAuditDurable != "" {
+		if !lib.ValidSubjectToken(cfg.AuditDurable) {
+			return nil, fmt.Errorf("%s %q is not a dot-free DNS-1123 label", EnvAuditDurable, cfg.AuditDurable)
+		}
+		if cfg.AuditDurable == relayDurable || cfg.AuditDurable == bridgePlatformDurable {
+			return nil, fmt.Errorf("%s %q collides with fixed TASKS durable %q", EnvAuditDurable, cfg.AuditDurable, cfg.AuditDurable)
+		}
+	}
 	cfg.InjectListen = strings.TrimSpace(os.Getenv("A2A_INJECT_LISTEN"))
 	cfg.InjectToken = strings.TrimSpace(os.Getenv("A2A_INJECT_TOKEN"))
 	cfg.InjectPrincipalMapPath = envOr("A2A_INJECT_PRINCIPAL_MAP", defaultInjectPrincipalMapPath)
@@ -1363,6 +1490,13 @@ func FromEnv() (*Config, error) {
 	cfg.SessionSigningSeedFile = strings.TrimSpace(os.Getenv(EnvSessionSigningSeedFile))
 	cfg.CapSigningSeedFile = strings.TrimSpace(os.Getenv(EnvCapSigningSeedFile))
 	cfg.TaskCredentialMaxLifetime, cfg.TaskCredentialMaxLifetimeInvalid = parseTaskCredentialMaxLifetime(os.Getenv(EnvTaskCredentialMaxLifetime))
+	if raw := strings.TrimSpace(os.Getenv(EnvTaskSigningPublicKeys)); raw != "" {
+		cfg.TaskSigningPublicKeys, cfg.TaskSigningPublicKeysInvalid = taskcred.ParseTrustedKeys(raw)
+		if cfg.TaskSigningPublicKeysInvalid != nil {
+			cfg.TaskSigningPublicKeys = nil
+		}
+	}
+	cfg.CreatorPolicyUID = strings.TrimSpace(os.Getenv(EnvCreatorPolicyUID))
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}
@@ -1552,6 +1686,14 @@ func FromEnv() (*Config, error) {
 			return nil, fmt.Errorf("%s %q: need an integer from 1 to %d", delegationRoundsEnv, v, lib.DelegateRoundsCeiling)
 		}
 		cfg.DelegationRoundsMax = rm
+	}
+	cfg.ScriptDelegationRoundsMax = defaultScriptDelegationRoundsMax
+	if v := strings.TrimSpace(os.Getenv(scriptDelegationRoundsEnv)); v != "" {
+		sr, err := strconv.Atoi(v)
+		if err != nil || sr < 1 {
+			return nil, fmt.Errorf("%s=%q: want a whole number of at least 1", scriptDelegationRoundsEnv, v)
+		}
+		cfg.ScriptDelegationRoundsMax = sr
 	}
 	busyAt := envOr(busyNoticeAtEnv, strconv.Itoa(defaultBusyNoticeAt))
 	ba, err := strconv.Atoi(busyAt)

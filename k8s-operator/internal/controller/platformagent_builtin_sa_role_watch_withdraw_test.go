@@ -216,7 +216,7 @@ func TestTheSARoleWatchWithdrawalTouchesNothingElse(t *testing.T) {
 	if err := cl.Create(context.Background(), other); err != nil {
 		t.Fatal(err)
 	}
-	if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != 0 {
+	if d := r.withdrawPinGateRows(context.Background(), agent); d != 0 {
 		t.Fatalf("requeue %v after a clean withdrawal", d)
 	}
 	if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) != nil {
@@ -233,7 +233,7 @@ func TestTheSARoleWatchWithdrawalTouchesNothingElse(t *testing.T) {
 	if err := cl.Create(context.Background(), foreign); err != nil {
 		t.Fatal(err)
 	}
-	r.withdrawSARoleWatchRow(context.Background(), agent)
+	r.withdrawPinGateRows(context.Background(), agent)
 	if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) == nil {
 		t.Fatal("the withdrawal deleted a schedule the operator didn't render")
 	}
@@ -241,7 +241,7 @@ func TestTheSARoleWatchWithdrawalTouchesNothingElse(t *testing.T) {
 	// On a passing profile the owned row stays.
 	pass := brokerPodAgent()
 	r2, cl2 := withdrawRig(t, pass, nil, passingHelpersProfile(pass.Namespace))
-	if d := r2.withdrawSARoleWatchRow(context.Background(), pass); d != 0 || scheduleIn(t, cl2, pass.Namespace, saRoleWatchCanaryName) == nil {
+	if d := r2.withdrawPinGateRows(context.Background(), pass); d != 0 || scheduleIn(t, cl2, pass.Namespace, saRoleWatchCanaryName) == nil {
 		t.Fatalf("requeue %v; the row on a passing profile was deleted", d)
 	}
 }
@@ -286,7 +286,7 @@ func TestTheSARoleWatchWithdrawalFailsClosed(t *testing.T) {
 			if c.mutate != nil {
 				c.mutate(agent, r)
 			}
-			if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != 0 {
+			if d := r.withdrawPinGateRows(context.Background(), agent); d != 0 {
 				t.Fatalf("requeue %v after a clean withdrawal", d)
 			}
 			if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) != nil {
@@ -307,7 +307,7 @@ func TestTheSARoleWatchWithdrawalNeverBlocksThePass(t *testing.T) {
 		return nil
 	}
 	// The read fails for the step alone, then once more for the pass's own step: the
-	// renderer's own read of the row (deleteWithheldSARoleWatchRows) is its own stage, whose
+	// renderer's own read of the row (deleteWithheldPinGateRows) is its own stage, whose
 	// failure fails the pass as any renderer read does.
 	failedReads := 0
 	failedRead := func(op string, obj client.Object) error {
@@ -322,8 +322,8 @@ func TestTheSARoleWatchWithdrawalNeverBlocksThePass(t *testing.T) {
 			agent := brokerPodAgent()
 			r, cl := withdrawRig(t, agent, fail, failingHelpersProfile(agent.Namespace))
 			// The step alone: the condition at once, and a requeue.
-			if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != saRoleWatchWithdrawRequeue {
-				t.Fatalf("requeue %v, want %v", d, saRoleWatchWithdrawRequeue)
+			if d := r.withdrawPinGateRows(context.Background(), agent); d != pinGateWithdrawRequeue {
+				t.Fatalf("requeue %v, want %v", d, pinGateWithdrawRequeue)
 			}
 			var stored agentv1alpha1.PlatformAgent
 			if err := cl.Get(context.Background(), client.ObjectKeyFromObject(agent), &stored); err != nil {
@@ -338,8 +338,8 @@ func TestTheSARoleWatchWithdrawalNeverBlocksThePass(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the pass stopped: %v", err)
 			}
-			if res.RequeueAfter == 0 || res.RequeueAfter > saRoleWatchWithdrawRequeue {
-				t.Fatalf("result %+v, want a requeue within %v", res, saRoleWatchWithdrawRequeue)
+			if res.RequeueAfter == 0 || res.RequeueAfter > pinGateWithdrawRequeue {
+				t.Fatalf("result %+v, want a requeue within %v", res, pinGateWithdrawRequeue)
 			}
 			// A refused delete leaves the row, which the condition shows; once the read works
 			// again, the renderer's own step deletes it.
@@ -375,12 +375,12 @@ func TestSARoleWatchRendersOnlyInTheReleaseNamespace(t *testing.T) {
 	c2 := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(home, passingHelpersProfile(home.Namespace)).Build()
 	impostor := func(a *agentv1alpha1.PlatformAgent) []builtinSchedule {
 		row := builtinTestRow("other-canary", nil)
-		row.HelpersPinGate = true
+		row.PinGate = true
 		row.Spec.ProfileRef.Name = helpersProfileName
 		return []builtinSchedule{row}
 	}
 	cond, _, err = saRoleWatchReconciler(c2, impostor).reconcileBuiltinSchedules(context.Background(), home)
-	if err != nil || cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "not a pinned helpers script row") {
+	if err != nil || cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "scriptPaths: the row runs no script") {
 		t.Fatalf("err = %v, condition = %+v, want another gated row withheld with the reason", err, cond)
 	}
 	if scheduleIn(t, c2, home.Namespace, "other-canary") != nil {
@@ -445,8 +445,8 @@ func TestARefusedWithdrawalSettlesWithoutLooping(t *testing.T) {
 		if err != nil {
 			t.Fatalf("pass %d: %v", i, err)
 		}
-		if res.RequeueAfter == 0 || res.RequeueAfter > saRoleWatchWithdrawRequeue {
-			t.Fatalf("pass %d: result %+v, want a requeue within %v", i, res, saRoleWatchWithdrawRequeue)
+		if res.RequeueAfter == 0 || res.RequeueAfter > pinGateWithdrawRequeue {
+			t.Fatalf("pass %d: result %+v, want a requeue within %v", i, res, pinGateWithdrawRequeue)
 		}
 	}
 	pass(0)
@@ -459,8 +459,8 @@ func TestARefusedWithdrawalSettlesWithoutLooping(t *testing.T) {
 		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(agent), &stored); err != nil {
 			t.Fatal(err)
 		}
-		if d := r.withdrawSARoleWatchRow(context.Background(), &stored); d != saRoleWatchWithdrawRequeue {
-			t.Fatalf("pass %d: the step's requeue %v, want %v", i, d, saRoleWatchWithdrawRequeue)
+		if d := r.withdrawPinGateRows(context.Background(), &stored); d != pinGateWithdrawRequeue {
+			t.Fatalf("pass %d: the step's requeue %v, want %v", i, d, pinGateWithdrawRequeue)
 		}
 		if stored.ResourceVersion != settled {
 			t.Fatalf("pass %d: the step wrote the PlatformAgent (resourceVersion %s, settled at %s)", i, stored.ResourceVersion, settled)
@@ -508,11 +508,11 @@ func TestTheWithdrawalConditionGuardIsTheFailureItself(t *testing.T) {
 		{"another row withheld", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: "other-canary is not rendered: x"}, forbidden, true},
 		{"another reason naming the row", metav1.Condition{Reason: builtinSchedulesReasonOverrideUnknown, Message: "override(s) naming no built-in schedule: " + saRoleWatchCanaryName}, forbidden, true},
 		{"the renderer's 403, a 403 again", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: renderer(saRoleWatchCanaryName)}, forbidden, false},
-		{"the step's own 403, a 403 again", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawDelete, forbidden) + "old text"}, forbidden, false},
-		{"the step's own 500, a 500 again", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawDelete, internal) + "old text"}, internal, false},
+		{"the step's own 403, a 403 again", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: pinGateWithdrawPrefix(saRoleWatchCanaryName, pinGateWithdrawDelete, forbidden) + "old text"}, forbidden, false},
+		{"the step's own 500, a 500 again", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: pinGateWithdrawPrefix(saRoleWatchCanaryName, pinGateWithdrawDelete, internal) + "old text"}, internal, false},
 		{"the renderer's 403, then a 500", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: renderer(saRoleWatchCanaryName)}, internal, true},
-		{"the step's own 403, then a 500", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawDelete, forbidden) + "old text"}, internal, true},
-		{"the step's read failure, then a delete failure", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawRead, forbidden) + "old text"}, forbidden, true},
+		{"the step's own 403, then a 500", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: pinGateWithdrawPrefix(saRoleWatchCanaryName, pinGateWithdrawDelete, forbidden) + "old text"}, internal, true},
+		{"the step's read failure, then a delete failure", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: pinGateWithdrawPrefix(saRoleWatchCanaryName, pinGateWithdrawRead, forbidden) + "old text"}, forbidden, true},
 		{"an override named after the row", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: renderer(saRoleWatchCanaryName + "-x")}, forbidden, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -527,14 +527,14 @@ func TestTheWithdrawalConditionGuardIsTheFailureItself(t *testing.T) {
 			}
 			r, cl := withdrawRig(t, agent, failDelete)
 			before, _ := agentRV(t, cl, agent)
-			if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != saRoleWatchWithdrawRequeue {
+			if d := r.withdrawPinGateRows(context.Background(), agent); d != pinGateWithdrawRequeue {
 				t.Fatalf("requeue %v", d)
 			}
 			after, cond := agentRV(t, cl, agent)
 			if wrote := after != before; wrote != c.writes {
 				t.Fatalf("wrote %v, want %v (condition now %+v)", wrote, c.writes, cond)
 			}
-			if c.writes && (cond.Reason != builtinSchedulesReasonWithheld || !strings.HasPrefix(cond.Message, saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawDelete, c.deleteErr))) {
+			if c.writes && (cond.Reason != builtinSchedulesReasonWithheld || !strings.HasPrefix(cond.Message, pinGateWithdrawPrefix(saRoleWatchCanaryName, pinGateWithdrawDelete, c.deleteErr))) {
 				t.Fatalf("condition %+v, want this delete failure", cond)
 			}
 		})
@@ -545,10 +545,10 @@ func TestTheWithdrawalConditionGuardIsTheFailureItself(t *testing.T) {
 // not a failure to report: the step writes no condition and looks again soon, and the
 // renderer goes on and asks for a pass soon rather than failing this one.
 func TestAReplacedScheduleIsLookedAtAgainNotReported(t *testing.T) {
-	// The rig's check doesn't see delete options, so the two deletes that carry the UID
-	// precondition (the step's, then the renderer's withheld delete) are the first two, and
-	// only they conflict. The renderer's later delete of an owned row not in the table carries
-	// no precondition and goes through.
+	// The rig's check doesn't see delete options. Both deletes of the row carry the UID
+	// precondition (the step's, then the renderer's withheld delete), and both conflict; the
+	// renderer's retired-row delete skips a row it has just handled as withheld
+	// (deleteWithheldPinGateRows returns it), so no third delete reaches it.
 	conflicts := 0
 	conflict := func(op string, obj client.Object) error {
 		if op == "delete" && obj.GetName() == saRoleWatchCanaryName && conflicts < 2 {
@@ -560,7 +560,7 @@ func TestAReplacedScheduleIsLookedAtAgainNotReported(t *testing.T) {
 	agent := brokerPodAgent()
 	r, cl := withdrawRig(t, agent, conflict)
 	before, _ := agentRV(t, cl, agent)
-	if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != builtinSchedulesPendingRequeue {
+	if d := r.withdrawPinGateRows(context.Background(), agent); d != builtinSchedulesPendingRequeue {
 		t.Fatalf("requeue %v, want %v", d, builtinSchedulesPendingRequeue)
 	}
 	if after, cond := agentRV(t, cl, agent); after != before || cond != nil {
@@ -594,8 +594,8 @@ func TestNoImageRepositoriesIsSilentEvenWhenTheProfileReadFails(t *testing.T) {
 				return nil
 			}
 			r, cl := withdrawRig(t, agent, failRead, passingHelpersProfile(agent.Namespace))
-			t.Setenv(helpersImageRepositoriesEnv, "")
-			if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != 0 {
+			t.Setenv(profilePinsEnv, "")
+			if d := r.withdrawPinGateRows(context.Background(), agent); d != 0 {
 				t.Fatalf("requeue %v", d)
 			}
 			if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) != nil {
@@ -655,7 +655,7 @@ func TestTheWithdrawalDeletesOnlyTheScheduleItRead(t *testing.T) {
 		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
 		WithInterceptorFuncs(interceptor.Funcs{Delete: replaceThenDelete}).Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, BuiltinSchedules: builtinSchedules, OperatorNamespace: agent.Namespace}
-	if d := r.withdrawSARoleWatchRow(context.Background(), agent); d != builtinSchedulesPendingRequeue {
+	if d := r.withdrawPinGateRows(context.Background(), agent); d != builtinSchedulesPendingRequeue {
 		t.Fatalf("requeue %v, want the conflict answered with a requeue soon", d)
 	}
 	left := scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName)

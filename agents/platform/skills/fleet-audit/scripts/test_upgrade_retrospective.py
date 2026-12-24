@@ -14,6 +14,7 @@ import argparse
 import copy
 import base64
 import errno
+import hashlib
 import inspect
 import io
 import json
@@ -2736,29 +2737,98 @@ class BrokerStateTest(unittest.TestCase):
                 mock.patch.dict(sys.modules, {"audit_report": mock.Mock(shadow_store_repo=lambda audit: "acme/fleet")}):
             return ur.export_state(self.home)
 
-    def test_the_seed_is_exported_once_and_a_retry_leaves_it(self):
+    def test_no_seed_writes_both_records(self):
         self.seed_files()
         rc, line = self.export()
         self.assertEqual(0, rc, line)
+        self.assertEqual(ur.EXPORT_DONE_TEXT.format(stream=ur.AUDIT_ID, run="seed"), line)
         state = self.store.record(report_status.STATE_RECORD_PREFIX, "seed")
         self.assertIn(SEEDED, state["ledger"]["clusters"])
         report = self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")
         self.assertEqual("# report\n", report["markdown"])
         self.assertEqual([{"cluster": SEEDED, "gate": "clear"}], report["index"]["reviews"])
+        self.assertEqual(2, len(self.store.records), "the export writes the two seed records and nothing else")
+
+    def test_the_same_seed_is_left_as_it_is_and_says_so(self):
+        self.seed_files()
+        self.assertEqual(0, self.export()[0])
         before = dict(self.store.records)
         rc, line = self.export()
         self.assertEqual(0, rc)
-        self.assertIn("already has its state and report seed", line)
+        self.assertEqual(ur.EXPORT_ALREADY_TEXT.format(stream=ur.AUDIT_ID, kind="state and report", run="seed"), line)
         self.assertEqual(before, self.store.records)
 
     def test_a_half_finished_seed_is_completed_on_retry(self):
         self.seed_files()
         # A first export wrote state-seed and the store refused report-seed.
-        self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = b"{}"
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        self.assertEqual(0, self.export()[0])
+        state = self.store.records[state_key]
+        self.store.records = {state_key: state}
         rc, line = self.export()
         self.assertEqual(0, rc, line)
-        self.assertEqual(b"{}", self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")])
+        self.assertNotEqual(ur.EXPORT_ALREADY_TEXT.format(stream=ur.AUDIT_ID, kind="state and report", run="seed"), line)
+        self.assertEqual(state, self.store.records[state_key])
         self.assertEqual("# report\n", self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")["markdown"])
+
+    def test_a_stored_seed_that_isnt_this_file_stores_is_named_and_nothing_written(self):
+        # #10820: a seed is written once. A retry from files that moved on
+        # since, or from another store, says so with both digests, nonzero,
+        # and writes nothing, not even the half the store lacks.
+        self.seed_files()
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = b'{"run_id": "seed", "other": true}'
+        self.store.records = {state_key: stored}
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn(f"state-seed sha256 {hashlib.sha256(stored).hexdigest()} stored", line)
+        self.assertRegex(line, r"state-seed sha256 [0-9a-f]{64} stored, [0-9a-f]{64} here")
+        self.assertNotIn("report-seed", line)
+        self.assertTrue(line.startswith(f"{ur.AUDIT_ID}'s seed in the audit-report store isn't this file store's"))
+        self.assertEqual({state_key: stored}, self.store.records)
+
+    def test_a_stored_report_seed_that_isnt_this_file_stores_is_named_and_nothing_written(self):
+        # The state seed matches and the report seed doesn't: the export
+        # names the report record alone, exits nonzero and writes nothing.
+        self.seed_files()
+        self.assertEqual(0, self.export()[0])
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        report_key = (report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = b'{"run_id": "seed", "markdown": "# another report\\n"}'
+        self.store.records[report_key] = stored
+        before = dict(self.store.records)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertTrue(line.startswith(f"{ur.AUDIT_ID}'s seed in the audit-report store isn't this file store's"))
+        self.assertIn(f"report-seed sha256 {hashlib.sha256(stored).hexdigest()} stored", line)
+        self.assertNotIn("state-seed", line)
+        self.assertEqual(before, self.store.records)
+        self.assertIn(state_key, self.store.records)
+
+    def test_a_differing_report_seed_stops_the_state_seed_the_store_lacks_too(self):
+        # Every stored seed is compared before anything is written: with no
+        # state seed stored and a report seed that differs, the state seed is
+        # not written first.
+        self.seed_files()
+        report_key = (report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = b'{"run_id": "seed", "markdown": "# another report\n"}'
+        self.store.records = {report_key: stored}
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn(f"report-seed sha256 {hashlib.sha256(stored).hexdigest()} stored", line)
+        self.assertEqual({report_key: stored}, self.store.records)
+
+    def test_both_seeds_differing_are_both_named(self):
+        self.seed_files()
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        report_key = (report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = {state_key: b'{"run_id": "seed", "other": true}', report_key: b'{"run_id": "seed", "markdown": "# another report\n"}'}
+        self.store.records = dict(stored)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn("state-seed sha256", line)
+        self.assertIn("report-seed sha256", line)
+        self.assertEqual(stored, self.store.records)
 
     def test_a_file_store_a_run_would_refuse_is_not_seeded(self):
         cases = (
@@ -2777,6 +2847,19 @@ class BrokerStateTest(unittest.TestCase):
                 self.assertEqual(ur.EXIT_USAGE, rc)
                 self.assertIn(said, line)
                 self.assertEqual({}, self.store.records)
+
+    def test_a_stream_past_its_seed_says_so_and_writes_nothing(self):
+        # The store refuses the seed once a scheduled run completed (#10820).
+        self.seed_files()
+
+        def superseded(*args):
+            raise report_status.SeedSuperseded("refused", 409)
+
+        with mock.patch.object(self.store, "read_run_record", superseded):
+            rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertEqual(ur.EXPORT_SUPERSEDED_TEXT.format(stream=ur.AUDIT_ID), line)
+        self.assertEqual({}, self.store.records)
 
     def test_a_run_holding_the_lock_holds_the_seed(self):
         self.seed_files()
