@@ -3756,7 +3756,7 @@ def part_from_child(cid: str, text: object) -> ClusterPart:
     listing = data.get("listing")
     if listing == LISTING_FULL:
         part.excluded = _str_set(data.get("excluded"))
-        part.namespaces = sorted(read | _str_set(data.get("unread")) | part.excluded)
+        part.namespaces = sorted(read | _str_set(data.get("unread")))
     elif listing == LISTING_OMITTED:
         part.listing_omitted = True
         part.namespaces = sorted(read)

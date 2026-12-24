@@ -4788,7 +4788,9 @@ class ChildPartSize(unittest.TestCase):
     def part(self, read, unread=(), excluded=(), rows=0):
         part = stall_watch.ClusterPart(self.CID)
         part.started = True
-        part.namespaces = sorted({*read, *unread, *excluded})
+        # As read_cluster_part builds it: the watched namespaces listed, the
+        # excluded and exempt ones apart (list_namespaces).
+        part.namespaces = sorted({*read, *unread})
         part.excluded = set(excluded)
         part.read_scopes = {stall_watch.scope_key(self.CID, n) for n in read}
         for n in list(read)[:rows]:
@@ -4820,7 +4822,7 @@ class ChildPartSize(unittest.TestCase):
         self.assertNotIn("read_scopes", wire)
         self.assertNotIn(self.CID + stall_watch.SCOPE_SEPARATOR, text.split('"rows"')[0], "scopes go bare; the parent prefixes its cluster")
         got = self.back(text)
-        self.assertEqual(got.namespaces, ["a", "b", "c", "payments"])
+        self.assertEqual(got.namespaces, ["a", "b", "c"], "the excluded namespace stays out of the listing, as on the Hermes path")
         self.assertEqual(got.excluded, {"payments"})
         self.assertEqual(got.read_scopes, part.read_scopes)
         self.assertFalse(got.listing_omitted or got.cut)
@@ -4828,6 +4830,26 @@ class ChildPartSize(unittest.TestCase):
         self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": "gone-ns"}), stall_watch.GONE)
         self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": "c"}), stall_watch.UNKNOWN)
         self.assertTrue(sweep.excluded(stall_watch.scope_key(self.CID, "payments")))
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": "payments"}), stall_watch.GONE, "an excluded namespace's rows go")
+
+    def test_an_excluded_namespace_clears_its_rows_and_closes_its_alert_as_excluded(self):
+        # The script path, end to end: a namespace excluded after its alert
+        # was raised clears its rows and closes the alert as excluded, as the
+        # Hermes path does.
+        part = self.part(["a"], excluded=["payments"])
+        got = self.back(stall_watch.fit_child_part(part))
+        sweep = self.sweep_of(got)
+        scope = stall_watch.scope_key(self.CID, "payments")
+        row = {"cluster": self.CID, "namespace": "payments", "object": "deployment/web", "heuristic": "rollout-stuck",
+               "detail": "stuck", "stalled_for": "2h", "stalled_seconds": 7200, "first_seen": "2026-10-02T10:00:00+00:00"}
+        state = stall_watch.empty_state()
+        state["stalls"][stall_watch.ledger_key(self.CID, row)] = row
+        state[stall_watch.EPISODES_KEY][scope] = {stall_watch.SESSION_KEY: None, "card": None, "assignee": None,
+                                                  "opened_at": "2026-10-02T10:10:00+00:00", "objects": ["deployment/web"]}
+        _, cleared = stall_watch.diff_and_update(state, sweep, "2026-10-02T12:30:00+00:00")
+        self.assertEqual(state["stalls"], {}, "its rows clear")
+        self.assertIn(scope, cleared)
+        self.assertEqual(stall_watch.clear_reason(sweep, scope, [row]), stall_watch.CLEAR_REASON_EXCLUDED)
 
     def test_a_cluster_not_read_comes_back_not_read(self):
         part = stall_watch.failed_part(self.CID, "boom")
