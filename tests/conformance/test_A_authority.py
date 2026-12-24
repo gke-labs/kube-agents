@@ -7020,7 +7020,14 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertIsNone(
             cp.findings_write_permitted(cp.CALLER_ROLE_PROFILE, _findings_write_claims(), _FINDINGS_WRITE_PAIRS, streams, "surfaced")
         )
-        for body in (b'{"publisher": "nudge"}', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'):
+        # Each body the nudge may send, and the bytes the broker forwards: the
+        # mark built again from the allowed fields, compact and in their
+        # order, never the caller's bytes passed through.
+        for body, forwarded in (
+            (b'{"publisher": "nudge"}', b'{"publisher":"nudge"}'),
+            (b'{"publisher":"nudge","added_class":"new","run":"run-1"}', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'),
+            (b'{ "run": "run-1", "added_class": "new", "publisher": "nudge" }', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'),
+        ):
             with self.subTest(body=body):
                 replies, seen = _findings_write(self, _FINDINGS_SURFACED, body)
                 self.assertEqual([200], [status for status, _ in replies])
@@ -7028,6 +7035,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(b"", replies[0][1], "the answer of a write is the status alone")
                 self.assertEqual([("POST", _FINDINGS_SURFACED)], [(method, path) for method, path, _ in seen])
                 self.assertEqual(json.loads(body), json.loads(seen[0][2]))
+                self.assertEqual(forwarded, seen[0][2], "the broker did not build the mark again")
 
     def test_A3_the_nudges_builtin_run_expires_snoozes_and_sends_no_body(self) -> None:
         # "The snooze expiry has no argument and changes rows of each source.

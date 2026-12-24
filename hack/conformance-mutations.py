@@ -4057,6 +4057,16 @@ MUTATIONS: list[Mutation] = [
         "rule reads -- an addition's class and run then never reach the row",
     ),
     Mutation(
+        "A3-findings-write-mark-forwards-the-callers-bytes",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return json.dumps(mark, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\"), None\n",
+         "    return raw, None\n"),
+        "test_A3_the_nudges_builtin_run_marks_a_finding_surfaced",
+        "pass a mark that passed every check on as the caller sent it, since "
+        "its fields are the allowed ones -- the listener then parses the "
+        "caller's bytes rather than a body the broker built",
+    ),
+    Mutation(
         "A3-findings-write-expiry-forwards-the-callers-body",
         "agents/platform/scripts/credential_proxy.py",
         ("        if parsed != {} or not isinstance(parsed, dict):\n            return None, RULE_FINDINGS_WRITE_BODY\n        return None, None\n",
