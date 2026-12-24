@@ -52,8 +52,9 @@ below. Minting needs nothing either way: a task's capability is created once und
 
 On acquiring the lease, a replica starts all of the gateway's work: what `Run` starts today (the
 relay subscription, the chat adapters, the console and board routes, the HTTP doors, the reap and
-sweep loops) and what `realMain` starts before it (the chat.notify notifiers, the Slack home
-channel's learning, answer feedback). All of it moves behind the lease.
+sweep loops), what `realMain` starts before it (the chat.notify notifiers, the Slack home
+channel's learning, answer feedback), and, when `A2A_AUDIT_EXPORT=true`, the `TASKS` audit stdout
+exporter (`a2a/auditexport`). All of it moves behind the lease.
 
 On losing the lease, or on SIGTERM, it stops in this order:
 
@@ -68,6 +69,10 @@ On losing the lease, or on SIGTERM, it stops in this order:
    unrendered, in stream order. This needs the relay's deferred-ack mode, where an event is acked
    only after it renders, which the relay ack-after-render change (#4183) put on `main`.
 4. **The loops:** reap and sweep stop.
+5. **The opt-in audit exporter (when `A2A_AUDIT_EXPORT=true`):** stops taking new deliveries on
+   context cancellation, drains and Naks any locally buffered pull messages, and waits to exit
+   before the lease is released and the bus connection closes, so the next leader resumes
+   immediately from the durable's `DoubleAck` floor.
 
 Then it releases the lease, if a fresh read still names it as the holder. A gateway whose term
 followed a crash and is ending inside the relay's AckWait leaves the lease to expire instead: the

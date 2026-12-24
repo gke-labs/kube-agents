@@ -11170,6 +11170,393 @@ class ClusterRecordMergeTest(unittest.TestCase):
             self.assertIn("checks_unevaluated", manifest_delta.manifest_findings_changed_reason(again))
 
 
+import cluster_set  # noqa: E402
+
+SET_AT = "2026-07-31T00:00:00Z"
+OLD, RECENT = "2020-01-01T00:00:00Z", "2026-07-20T00:00:00Z"
+PVC_DESCRIPTION = json.dumps({"kubernetes.io/created-for/pvc/name": "data", "kubernetes.io/created-for/pvc/namespace": "db"})
+
+
+def covering_set(at=SET_AT, **extra):
+    """The WasteFleet's whole cluster set, both projects complete, from a
+    gateway that names each project's excluded clusters (`excludedNamed`)."""
+    doc = {"excludedNamed": True, "projects": [
+        {"project": "acme", "at": at, "complete": True, "clusters": [["us-central1", "c1"], ["us-central1-a", "c2"]]},
+        {"project": "beta", "at": at, "complete": True, "clusters": [["us-east1", "b1"]]},
+    ]}
+    doc.update(extra)
+    return doc
+
+
+def every_disk_rule(fleet):
+    """Disks for each sub-rule split mode drops and a covering set restores:
+    a dead cluster's PVC disk under the 7-day floor, its node boot disk, an
+    unlabelled PVC disk, and a PVC disk labelled for a cluster the run read."""
+    fleet.compute["acme"]["disks"] += [
+        {"name": "gone-pvc", "zone": "us-central1-a", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": RECENT,
+         "labels": {fw.GKE_CLUSTER_LABEL: "gone"}, "description": PVC_DESCRIPTION},
+        {"name": "gke-gone-boot", "zone": "us-central1-a", "sizeGb": "100", "type": "pd-balanced", "creationTimestamp": OLD,
+         "labels": {fw.GKE_CLUSTER_LABEL: "gone", fw.GKE_NODE_DISK_LABEL: ""}},
+        {"name": "pvc-unlabelled", "zone": "us-central1-a", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": OLD,
+         "description": PVC_DESCRIPTION},
+        {"name": "c2-pvc", "zone": "us-central1-a", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": OLD,
+         "labels": {fw.GKE_CLUSTER_LABEL: "c2"}, "description": PVC_DESCRIPTION},
+    ]
+    return fleet
+
+
+RESTORED_DISKS = ("gone-pvc", "gke-gone-boot", "pvc-unlabelled", "c2-pvc")
+
+
+def disks_of(manifest, project="acme"):
+    return {c["object"] for e in manifest["clusters"] if e["name"] == f"project/{project}"
+            for c in e.get("candidates") or [] if c["check"] == "unattached-disk"}
+
+
+def entry_of(manifest, name):
+    return next(e for e in comparable(manifest)["clusters"] if e["name"] == name)
+
+
+class ClusterSetMergeTest(unittest.TestCase):
+    """`--cluster-set` (#10284): a project the scope's cluster set covers is
+    judged as the sweep judges it; any other keeps split mode's limits."""
+
+    def setUp(self):
+        self.addCleanup(fw.declared_scope.set, None, None)
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def load(self, doc):
+        path = self.tmp / "scope-cluster-set.json"
+        path.write_text(json.dumps(doc))
+        cs = cluster_set.load(str(path), environ={cluster_set.ENV_VAR: str(path)})
+        self.assertIsNotNone(cs, doc)
+        return cs
+
+    both = ClusterRecordMergeTest.both
+    results = staticmethod(ClusterRecordMergeTest.results)
+    merge = staticmethod(ClusterRecordMergeTest.merge)
+
+    def test_a_covering_set_merges_to_the_sweep_on_every_check(self):
+        direct, bodies = self.both(every_disk_rule(WasteFleet()))
+        merged = self.merge(self.results(bodies), cs=self.load(covering_set()))
+        self.assertEqual(comparable(direct), comparable(merged))
+        # Every check of the roster ran and fired, idle-address and orphan-lb
+        # among them, and every disk sub-rule split mode drops is back.
+        ran = {c["check"] for e in merged["clusters"] for c in e.get("commands") or []}
+        self.assertEqual(ran - {"idle-workload-traffic"}, set(fw.IMPACT))
+        fired = {c["check"] for e in merged["clusters"] for c in e.get("candidates") or []}
+        self.assertEqual(fired, set(fw.IMPACT))
+        for name in RESTORED_DISKS:
+            self.assertIn(f"Disk/us-central1-a:{name}", disks_of(merged))
+        for entry in (e for e in merged["clusters"] if e["name"].startswith(fw.PROJECT_TARGET_PREFIX)):
+            self.assertNotIn("checks_unevaluated", entry)
+            self.assertNotIn(fw.SPLIT_INCOMPLETE_REASON, entry.get("limitations", ""))
+        # Without the set, the same records merge to split mode's withholding.
+        unset = self.merge(self.results(bodies))
+        for name in RESTORED_DISKS:
+            self.assertNotIn(f"Disk/us-central1-a:{name}", disks_of(unset))
+
+    def test_each_unusable_set_falls_back_to_split_mode_exactly(self):
+        direct, bodies = self.both(every_disk_rule(WasteFleet()))
+        unset = self.merge(self.results(bodies))
+        beta = {"project": "beta", "at": SET_AT, "complete": True, "clusters": [["us-east1", "b1"]]}
+        acme = {"project": "acme", "at": SET_AT, "complete": True, "clusters": [["us-central1", "c1"], ["us-central1-a", "c2"]]}
+        cases = {
+            "unknown": {"unknown": True, "projects": [acme, beta]},
+            "not carried": {"projects": [beta], "notCarried": ["acme"]},
+            "not listed": {"projects": [beta]},
+            "not complete": {"projects": [{**acme, "complete": False}, beta]},
+            "stale": {"projects": [{**acme, "at": "2026-08-02T00:00:00Z"}, beta]},
+            "a listed cluster not collected": {"projects": [{**acme, "clusters": acme["clusters"] + [["us-west1", "c3"]]}, beta]},
+            "no projects at all": {"projects": []},
+        }
+        for name, doc in cases.items():
+            with self.subTest(name):
+                # Each from a gateway that names excluded clusters, so only the
+                # case's own defect leaves acme uncovered.
+                merged = self.merge(self.results(bodies), cs=self.load({"excludedNamed": True, **doc}))
+                self.assertEqual(entry_of(merged, "project/acme"), entry_of(unset, "project/acme"))
+                want_beta = unset if name in ("unknown", "no projects at all") else direct
+                self.assertEqual(entry_of(merged, "project/beta"), entry_of(want_beta, "project/beta"))
+                self.assertEqual(
+                    [e for e in comparable(merged)["clusters"] if not e["name"].startswith(fw.PROJECT_TARGET_PREFIX)],
+                    [e for e in comparable(unset)["clusters"] if not e["name"].startswith(fw.PROJECT_TARGET_PREFIX)],
+                )
+                reasons = {u["check"]: u["reason"] for u in entry_of(merged, "project/acme")["checks_unevaluated"]}
+                self.assertEqual(reasons, {"idle-address": fw.SPLIT_INCOMPLETE_REASON, "orphan-lb": fw.SPLIT_INCOMPLETE_REASON})
+        with self.subTest("no set"):
+            self.assertEqual(comparable(self.merge(self.results(bodies), cs=None)), comparable(unset))
+
+    def test_a_project_with_an_excluded_cluster_keeps_split_mode(self):
+        """The gateway leaves an excluded cluster out of the set and still
+        calls the project complete: its Services are unread, so the project
+        is not covered."""
+        _, bodies = self.both()
+        unset = self.merge(self.results(bodies))
+        fw.declared_scope.set("acme,beta", None, "acme/us-west9/kept-out")
+        merged = self.merge(self.results(bodies), cs=self.load(covering_set()))
+        self.assertEqual(entry_of(merged, "project/acme"), entry_of(unset, "project/acme"))
+        self.assertNotIn("checks_unevaluated", entry_of(merged, "project/beta"))
+
+    def test_a_set_without_the_excluded_named_marker_keeps_split_mode(self):
+        """A set an older gateway or worker wrote may have lost its excluded
+        pairs on the way, so none showing proves nothing: no project of it is
+        covered, even with the exclusions stated."""
+        _, bodies = self.both()
+        unset = self.merge(self.results(bodies))
+        fw.declared_scope.set("acme,beta", None, "")
+        doc = covering_set()
+        del doc["excludedNamed"]
+        merged = self.merge(self.results(bodies), cs=self.load(doc))
+        for project in ("project/acme", "project/beta"):
+            self.assertEqual(entry_of(merged, project), entry_of(unset, project))
+
+    def test_a_delegated_cluster_the_set_does_not_list_must_be_collected(self):
+        """A cluster the parent delegated that the listing predates still owns
+        Services: when its record is refused the project is not covered."""
+        extra = {"name": "c9", "location": "us-west1", "status": "RUNNING", "autopilot": {"enabled": False}, "createTime": "2025-01-01T00:00:00Z"}
+        _, bodies = self.both(WasteFleet(extra_clusters=[("acme", extra)]))
+        results = [(t, "garbage" if t == T("acme", "us-west1", "c9") else text) for t, text in self.results(bodies)]
+        unset = self.merge(results)
+        merged = self.merge(results, cs=self.load(covering_set()))
+        self.assertEqual(entry_of(merged, "project/acme"), entry_of(unset, "project/acme"))
+        # Collected, the same cluster only adds evidence: the project is covered.
+        covered = self.merge(self.results(bodies), cs=self.load(covering_set()))
+        self.assertNotIn("checks_unevaluated", entry_of(covered, "project/acme"))
+
+    def test_a_name_two_locations_share_is_judged_only_when_both_are_collected(self):
+        """Two `c1`s in the set: with one not collected, a PVC disk labelled
+        `c1` may be the other's, so it is skipped; with both collected it is
+        judged."""
+        disk = {"name": "c1-pvc", "zone": "us-central1-a", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": OLD,
+                "labels": {fw.GKE_CLUSTER_LABEL: "c1"}, "description": PVC_DESCRIPTION}
+        doc = covering_set()
+        doc["projects"][0]["clusters"].append(["europe-west1", "c1"])
+        for status, judged in (("DEGRADED", False), ("RUNNING", True)):
+            with self.subTest(status):
+                twin = {"name": "c1", "location": "europe-west1", "status": status, "autopilot": {"enabled": False}, "createTime": "2025-01-01T00:00:00Z"}
+                fleet = WasteFleet(extra_clusters=[("acme", twin)])
+                fleet.compute["acme"]["disks"].append(dict(disk))
+                direct, bodies = self.both(fleet)
+                merged = self.merge(self.results(bodies), cs=self.load(doc))
+                self.assertEqual("Disk/us-central1-a:c1-pvc" in disks_of(merged), judged)
+                if judged:
+                    self.assertEqual(comparable(direct), comparable(merged))
+
+    def test_an_object_created_after_the_listing_is_too_new_to_judge(self):
+        """A disk created after the set's `at` may be a cluster's created
+        since, which the set doesn't hold: the sweep, listing it, gives a
+        disk labelled for a cluster it doesn't list the 7-day floor; the merge
+        doesn't judge it, and notes why."""
+        fleet = WasteFleet()
+        fleet.compute["acme"]["disks"] += [
+            {"name": "newc-pvc", "zone": "us-central1-a", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": "2026-07-21T00:00:00.5-07:00",
+             "labels": {fw.GKE_CLUSTER_LABEL: "newc"}},
+            {"name": "gone-pvc", "zone": "us-central1-a", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": "2026-07-19T00:00:00Z",
+             "labels": {fw.GKE_CLUSTER_LABEL: "gone"}},
+        ]
+        fleet.compute["acme"]["addresses"].append(IdleAddressTest().address(name="new-ip", created="2026-07-20T00:00:01Z"))
+        direct, bodies = self.both(fleet)
+        merged = self.merge(self.results(bodies), cs=self.load(covering_set(at="2026-07-20T00:00:00Z")))
+        self.assertIn("Disk/us-central1-a:newc-pvc", disks_of(direct))
+        self.assertNotIn("Disk/us-central1-a:newc-pvc", disks_of(merged))
+        self.assertIn("Disk/us-central1-a:gone-pvc", disks_of(merged))
+        acme = next(e for e in merged["clusters"] if e["name"] == "project/acme")
+        self.assertIn(fw.TOO_NEW_NOTE.format(count=2, at="2026-07-20T00:00:00Z"), acme[fw.RECOMMENDER_NOTES_KEY])
+        self.assertNotIn("checks_unevaluated", acme)
+        # The rest is the sweep's.
+        drop = lambda m: [
+            {**e, "candidates": [c for c in e["candidates"] if "newc-pvc" not in c["object"]]} if e["name"] == "project/acme" else e
+            for e in comparable(m)["clusters"]
+        ]
+        self.assertEqual(drop(direct), drop(merged))
+
+    def test_a_forwarding_rule_created_after_the_listing_is_too_new_to_judge(self):
+        """The creation-time rule holds back forwarding rules as it does disks
+        and addresses, and an object with no creationTimestamp too: nothing
+        shows it predates the listing, so it is held back, not judged."""
+        fleet = WasteFleet()
+        fleet.compute["acme"]["forwarding-rules"] += [
+            {**WasteFleet.ORPHAN_RULE, "name": "rule-new", "IPAddress": "34.1.1.2", "creationTimestamp": "2026-07-21T00:00:00Z"},
+            {key: value for key, value in {**WasteFleet.ORPHAN_RULE, "name": "rule-undated", "IPAddress": "34.1.1.3"}.items()
+             if key != "creationTimestamp"},
+        ]
+        direct, bodies = self.both(fleet)
+        merged = self.merge(self.results(bodies), cs=self.load(covering_set(at="2026-07-20T00:00:00Z")))
+        rules = lambda m: {c["object"] for e in m["clusters"] for c in e.get("candidates") or [] if c["check"] == "orphan-lb"}
+        self.assertIn("ForwardingRule/us-central1:rule-new", rules(direct))
+        self.assertNotIn("ForwardingRule/us-central1:rule-new", rules(merged))
+        self.assertIn("ForwardingRule/us-central1:rule-gone", rules(merged))
+        acme = next(e for e in merged["clusters"] if e["name"] == "project/acme")
+        self.assertIn(fw.TOO_NEW_NOTE.format(count=2, at="2026-07-20T00:00:00Z"), acme[fw.RECOMMENDER_NOTES_KEY])
+        self.assertNotIn("checks_unevaluated", acme)
+        set_ = self.load(covering_set(at="2026-07-20T00:00:00Z"))
+        self.assertFalse(set_.judgeable("acme", None, now=NOW))
+        self.assertFalse(set_.judgeable("acme", "", now=NOW))
+
+    def test_a_malformed_child_record_is_its_own_gap_with_a_set(self):
+        _, bodies = self.both()
+        unset = self.merge(self.results(bodies))
+        broken = T("acme", "us-central1-a", "c2")
+        for name, text in (
+            ("not json", "FLEET_WASTE_RECORD {not json"),
+            ("cut short", self.results(bodies)[0][1][:200]),
+            ("digest", self.results(bodies)[1][1].replace('"c2"', '"zz"', 1)),
+            ("no record", ""),
+        ):
+            with self.subTest(name):
+                results = [(t, text if t == broken else body) for t, body in self.results(bodies)]
+                merged = self.merge(results, cs=self.load(covering_set()))
+                by_name = {e["name"]: e for e in merged["clusters"]}
+                self.assertEqual(by_name[broken]["outcome"], "gate-failed")
+                self.assertEqual(entry_of(merged, "project/acme"), entry_of(self.merge(results), "project/acme"))
+                self.assertNotIn("checks_unevaluated", by_name["project/beta"])
+                self.assertEqual(entry_of(merged, "project/beta"), entry_of(self.merge(self.results(bodies), cs=self.load(covering_set())), "project/beta"))
+        self.assertIn("checks_unevaluated", entry_of(unset, "project/beta"))
+
+    def test_a_covered_merge_can_close_the_run_as_the_sweeps_can(self):
+        """With every project covered nothing is unevaluated, so precheck can
+        close an unchanged run from its stored digest, as on the sweep's."""
+        import manifest_delta
+
+        direct, bodies = self.both()
+        cs = self.load(covering_set())
+        self.assertIsNone(manifest_delta.manifest_findings_changed_reason(direct))
+        scratch = self.tmp / "scratch"
+        first = self.merge(self.results(bodies), cs=cs)
+        self.assertIsNone(manifest_delta.manifest_findings_changed_reason(first))
+        path = self.tmp / "manifest_fleet-wide-cost-analysis.json"
+        path.write_text(json.dumps(first))
+        self.assertEqual(audit_report.load_manifest(str(path), fw.AUDIT_NAME, command="precheck")["clusters"], first["clusters"])
+        now = datetime.now(timezone.utc).timestamp()
+        manifest_delta.record_scheduled_digest(fw.AUDIT_NAME, first, now, full_run=True, scratch_dir=scratch)
+        again = self.merge(self.results(bodies, order=sorted(bodies, reverse=True)), cs=cs)
+        self.assertEqual(
+            manifest_delta.should_run_llm_synthesis(fw.AUDIT_NAME, again, now + 60, scratch_dir=scratch),
+            (False, manifest_delta.VERDICT_UNCHANGED),
+        )
+        # The sweep's document but for the recommender's notes (a merge notes
+        # the queries it could not make), which the digest counts.
+        self.assertEqual(manifest_delta.manifest_digest(comparable(again)), manifest_delta.manifest_digest(comparable(direct)))
+
+    def cli(self, bodies, *extra, env=None):
+        pairs = []
+        for i, (target, text) in enumerate(self.results(bodies)):
+            path = self.tmp / f"r{i}.txt"
+            path.write_text(text)
+            pairs.append(f"{target}={path}")
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            fw.main(["--merge-records", *pairs, "--scope-projects", "acme,beta", *extra])
+        return comparable(json.loads(out.getvalue())), err.getvalue()
+
+    def test_the_cli_reads_only_the_absolute_worker_written_path(self):
+        _, bodies = self.both()
+        real = self.tmp / "scope-cluster-set.json"
+        real.write_text(json.dumps(covering_set()))
+        link = self.tmp / "link.json"
+        link.symlink_to(real)
+        unset, _ = self.cli(bodies)
+        covered, err = self.cli(bodies, "--cluster-set", str(real), "--scope-exclude-clusters=", env={cluster_set.ENV_VAR: str(real)})
+        self.assertNotEqual(covered, unset)
+        self.assertNotIn("was not read", err)
+        self.assertIn("orphan-lb", {c["check"] for e in covered["clusters"] for c in e.get("candidates") or []})
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, cwd)
+        for name, path in (("symlink", str(link)), ("relative", real.name), ("empty", ""), ("another file", str(real) + ".x")):
+            with self.subTest(name):
+                env_path = str(real) if name == "another file" else path
+                got, err = self.cli(bodies, "--cluster-set", path, "--scope-exclude-clusters=", env={cluster_set.ENV_VAR: env_path})
+                self.assertEqual(got, unset)
+                self.assertIn("was not read", err)
+
+    def excluded_c2(self):
+        """The WasteFleet with c2 excluded: c2 alone clears the reserved
+        address `used-ip` (its Service's annotation names it) and owns the
+        forwarding rule `rule-gone`, so with c2 unread both look abandoned.
+        The parent delegates c1 and b1 only, and the set, as the gateway
+        sends it, leaves c2 out and still calls acme complete."""
+        fleet = WasteFleet()
+        fleet.dumps[("acme", "c2")].append(obj("Service", "deleted", ns="shop", **{"spec.type": "LoadBalancer"}))
+        _, bodies = self.both(fleet, skip=(("acme", "us-central1-a", "c2"),))
+        real = self.tmp / "scope-cluster-set.json"
+        doc = covering_set()
+        doc["projects"][0]["clusters"] = [["us-central1", "c1"]]
+        real.write_text(json.dumps(doc))
+        return bodies, ["--cluster-set", str(real)], {cluster_set.ENV_VAR: str(real)}
+
+    @staticmethod
+    def abandoned(manifest):
+        return {(c["check"], c["object"]) for e in manifest["clusters"] for c in e.get("candidates") or []
+                if c["check"] in ("idle-address", "orphan-lb")}
+
+    def test_a_set_without_the_exclusions_stated_is_not_used(self):
+        """--cluster-set without --scope-exclude-clusters: the merge can't tell
+        an excluded cluster the set left out from none, so it uses no set and
+        the output is split mode's, every project, with a warning."""
+        bodies, flags, env = self.excluded_c2()
+        unset, _ = self.cli(bodies)
+        got, err = self.cli(bodies, *flags, env=env)
+        self.assertEqual(self.abandoned(got), set())
+        self.assertEqual(got, unset)
+        self.assertIn(fw.CLUSTER_SET_EXCLUSIONS_UNSTATED_WARNING, err)
+        for project in ("acme", "beta"):
+            reasons = {u["check"] for u in entry_of(got, f"project/{project}")["checks_unevaluated"]}
+            self.assertEqual(reasons, set(SPLIT_WITHHELD))
+
+    def test_an_explicitly_empty_exclusion_list_lets_the_set_cover(self):
+        """`--scope-exclude-clusters=` (or an empty quoted value) states that
+        the install excludes none, so a covering set covers."""
+        _, bodies = self.both()
+        real = self.tmp / "scope-cluster-set.json"
+        real.write_text(json.dumps(covering_set()))
+        env = {cluster_set.ENV_VAR: str(real)}
+        unset, _ = self.cli(bodies)
+        for name, flags in (("equals", ["--scope-exclude-clusters="]), ("separate", ["--scope-exclude-clusters", ""])):
+            with self.subTest(name):
+                got, err = self.cli(bodies, "--cluster-set", str(real), *flags, env=env)
+                self.assertNotIn("WARNING", err)
+                self.assertNotEqual(got, unset)
+                for project in ("acme", "beta"):
+                    self.assertNotIn("checks_unevaluated", entry_of(got, f"project/{project}"))
+                self.assertIn(("orphan-lb", "ForwardingRule/us-central1:rule-gone"), self.abandoned(got))
+
+    def test_a_named_exclusion_keeps_its_project_in_split_mode_from_the_cli(self):
+        bodies, flags, env = self.excluded_c2()
+        unset, _ = self.cli(bodies)
+        got, err = self.cli(bodies, *flags, "--scope-exclude-clusters", "acme/us-central1-a/c2", env=env)
+        self.assertNotIn("WARNING", err)
+        self.assertEqual(entry_of(got, "project/acme"), entry_of(unset, "project/acme"))
+        self.assertNotIn("checks_unevaluated", entry_of(got, "project/beta"))
+        self.assertEqual(self.abandoned(got), set())
+
+    def test_a_repeated_exclusions_flag_reads_as_unstated(self):
+        """argparse keeps a repeated flag's last value, so a pasted list of
+        exclusions followed by an empty one would erase them: a repeat is no
+        statement, and the set isn't used."""
+        bodies, flags, env = self.excluded_c2()
+        unset, _ = self.cli(bodies)
+        got, err = self.cli(bodies, *flags, "--scope-exclude-clusters", "acme/us-central1-a/c2", "--scope-exclude-clusters=", env=env)
+        self.assertIn("WARNING", err)
+        self.assertEqual(got, unset)
+        self.assertEqual(self.abandoned(got), set())
+
+    def test_an_abbreviated_exclusions_flag_is_refused(self):
+        """No abbreviations: `--scope-exclude=` after a pasted list would
+        otherwise slip past the repeat count and erase the exclusions."""
+        bodies, flags, env = self.excluded_c2()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.cli(bodies, *flags, "--scope-exclude-clusters", "acme/us-central1-a/c2", "--scope-exclude=", env=env)
+
+    def test_the_cluster_set_goes_with_the_merge_only(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+            fw.main(["--project", "acme", "--cluster-set", "/scratch/x.json"])
+        self.assertIn("--cluster-set goes with --merge-records", err.getvalue())
+
+
 class ClusterRecordTest(unittest.TestCase):
     """The record itself: one line, sealed, its keys exact, and anything a
     model changed, cut or added on the way a gap for that cluster alone."""
