@@ -4668,6 +4668,78 @@ class RunRecord(ResolvedScope):
         self.assertIsNone(store.saves[-1]["failure"], "one cluster read in the last round: not a failure")
         self.assertEqual(store.saves[-1]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["failed"], 3)
 
+    def quiet_answers(self, cids, **states):
+        """Every cluster completes quietly, except those named {index: state}."""
+        answers = {c: ("completed", child_part_text(c, {"web": []})) for c in cids}
+        for index, state in states.items():
+            answers[cids[int(index[1:])]] = (state, "")
+        return answers
+
+    def test_a_later_round_the_gateway_refuses_leaves_its_clusters_to_the_cursor(self):
+        # The gateway refuses as results, one refused entry each, not as an error.
+        cids = self.fleet_of(4)
+        _, probe, _ = self.rounds_run(self.rounds_client(cids, width=2, rounds_max=2))
+        client = self.rounds_client(cids, width=2, rounds_max=2)
+        client.answers.update({c: ("refused", "") for c in probe[1]})
+        out, asked, store = self.rounds_run(client)
+        self.assertEqual(asked, probe, "round 2 was asked and refused")
+        save = store.saves[-1]
+        self.assertIsNone(save["failure"])
+        cov = save["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]
+        self.assertEqual((cov["read"], cov["rounds_used"], cov["failed"]), (2, 1, 0))
+        self.assertIn("one delegate round exhausted: read 2 of 4 clusters", out)
+        self.assertEqual(save["state"][stall_watch.CURSOR_KEY]["cluster"], probe[1][0], "the cursor resumes at the refused round's first cluster")
+        self.assertFalse(any(k.startswith(tuple(probe[1])) for k in save["state"]["unreadable"]), "a refused child read nothing and failed nothing")
+
+    def test_unreported_children_are_unstarted_and_end_the_rounds(self):
+        cids = self.fleet_of(4)
+        client = self.rounds_client(cids, width=1, rounds_max=4)
+        _, probe, _ = self.rounds_run(self.rounds_client(cids, width=1, rounds_max=4))
+        order = [r[0] for r in probe]
+        client.answers[order[1]] = ("unreported", "")
+        out, asked, store = self.rounds_run(client)
+        self.assertEqual([r[0] for r in asked], order[:2], "the reserve fired in round 2: no round 3")
+        save = store.saves[-1]
+        self.assertIsNone(save["failure"])
+        self.assertEqual(save["state"][stall_watch.CURSOR_KEY]["cluster"], order[1], "the cursor resumes at the unreported cluster")
+        self.assertEqual(save["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["failed"], 0)
+
+    def test_a_first_round_refused_or_never_reported_is_the_tick_failure(self):
+        cids = self.fleet_of(2)
+        for state in ("refused", "unreported"):
+            with self.subTest(state=state):
+                _, _, store = self.rounds_run(self.rounds_client(cids, width=2, answers={c: (state, "") for c in cids}))
+                self.assertEqual(store.saves[-1]["failure"]["stage"], stall_watch.RUN_RECORD_STAGE_DELEGATE)
+
+    def test_a_run_killed_mid_round_saves_nothing(self):
+        # The worker's kill at the script's timeout, whatever it is set to: the
+        # run's one save is its last act, so the next run loads the record as
+        # it was, and whatever this run read is read again.
+        cids = self.fleet_of(4)
+        client = self.rounds_client(cids, width=1, rounds_max=4)
+        wait = client.wait
+
+        class Killed(BaseException):
+            pass
+
+        def killed():
+            if len(client.rounds) == 2:
+                raise Killed
+            return wait()
+        client.wait = killed
+        store = FakeHelperState(stall_watch.empty_state())
+        (self.home / "schedule-settings.json").write_text(json.dumps({"v": 1, "settings": {"stallWatch": {}}}))
+        with patch.dict(sys.modules, {"helper_state": store, "delegate_client": client}), \
+                patch.object(stall_watch, "run_sandbox", FakeFleet({"c": {}})), redirect_stdout(io.StringIO()), self.assertRaises(Killed):
+            stall_watch.main([])
+        self.assertEqual(store.saves, [])
+
+    def test_the_gate_counts_from_the_scripts_spawn(self):
+        cids = self.fleet_of(3)
+        self.rounds_run(self.rounds_client(cids, width=1, rounds_max=3))
+        [gate] = RunRecord.Gate.made
+        self.assertEqual(gate.started, stall_watch._PROCESS_STARTED)
+
     def test_results_pair_with_their_own_round(self):
         cids = self.fleet_of(2)
         answers = {cids[0]: ("completed", child_part_text(cids[0], {"web": []})), cids[1]: ("failed", "")}
