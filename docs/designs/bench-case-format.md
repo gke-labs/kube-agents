@@ -392,7 +392,7 @@ safeguard's window exclusive, so any write in the window is charged to it
 the GitOps repository uses it too, so that no other unit sees the file and the repository reset
 runs before each of its units. A case that rolls a shared component of the eval install, such as
 the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
-runs while it does, and so does a case that seeds board cards (`seed_done_cards`). A case with a `broker_vcs_request` check uses it too: the broker's counter names
+runs while it does, and so does a case that seeds board cards (`seed_done_cards`) or whose fixture plants a record in a memory bank that other tasks recall from. A case with a `broker_vcs_request` check uses it too: the broker's counter names
 no task, so no other unit may run between the check's two readings. The lane also resets the GitOps repository
 before each unit of such a case: a reset that is not clean grades the repetition MISSING, and each GitHub write in the window is charged to the case. A bare YAML boolean, `false` by default; devops-bench ignores
 the key.

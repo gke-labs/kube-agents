@@ -227,7 +227,11 @@ it names the way to each bank.
   are no part of the proposal.
 
 Beside that, the build adds a setting that names the profile and one more text part in a task.
-The build recalls both banks, as the platform agent gets both today.
+The build recalls both banks, as the platform agent gets both today. Of the build, the gateway
+part for the decision records is on `main`. The `scope:shared` entries of `kube-agents-memory`
+and the setting of the PlatformAgent are not built yet. Until that setting exists, the decision
+records reach a task only where a project planner is named too, because the operator renders
+the publish grant of the gateway on the project query only for such an install.
 
 The CR field `spec.harness.memory` chooses the memory provider today: "Only a Hindsight-backed
 provider reaches the specialist profiles, and only read-only"
@@ -327,8 +331,8 @@ the operator gives the gateway; the lines of the platform prompts and of the pla
 this page quotes; the memory overlay of the operator and the comment of the CR field; the
 read-only mount of the persona. The sentences on `A2A_SHARED_RECALL_PROFILE`, on
 `A2A_UNATTENDED_WRITE_SCHEDULES` and on the `records: decisions` request were checked later, in
-`a2a/gateway/shared_recall.go` and `a2a/memory/project_query.go`, with the change that added the
-gateway part.
+`a2a/gateway/shared_recall.go`, `a2a/gateway/config.go` and `a2a/memory/project_query.go`, with
+the change that added the gateway part.
 
 Not checked:
 

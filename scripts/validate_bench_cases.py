@@ -913,7 +913,8 @@ FIXTURE_NOT_READY = {
     # nothing renders the two settings, and no bench stack plants a record in
     # the bank.
     "named-profile-answers-from-a-decision-record": (
-        "#10210: needs Hindsight-backed memory with the curator on each eval install, "
+        "#10210: needs Hindsight-backed memory with the curator on each eval install, beside the "
+        "project planner that the eval deploy already names, "
         "A2A_SHARED_RECALL_PROFILE=project-planner on the gateway, "
         "CURATOR_PROJECT_QUERY_DECISIONS=true on the curator, and a stack that plants the "
         "decision record of the case header in the kube-agents-decisions bank under scope:shared"
