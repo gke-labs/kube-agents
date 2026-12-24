@@ -339,6 +339,10 @@ def take_reading(kubectl: Kubectl, base: list[str], timeout: float) -> Reading:
             reading.dropped[key] = scrape.dropped
     if not items:
         reading.gaps.append(f"no pod carries {POD_SELECTOR}: the broker has no pod to read")
+    elif not reading.pods and not reading.gaps:
+        # Every listed pod had ended: nothing was read, which is no reading of
+        # a count of zero.
+        reading.gaps.append(f"no running pod carries {POD_SELECTOR}: every listed pod has ended")
     return reading
 
 
@@ -455,9 +459,6 @@ class BrokerConfinementVerifier(_OnboardingPollVerifier):
         # The same base as the first reading's: the agent's own install.
         second = take_reading(self._kubectl(), kubectl_base(None), read_timeout)
         return self._verdict(snap.broker_confinement_first, second)
-
-    def _sum(self, counts: Mapping[str, float]) -> float:
-        return sum(value for key, value in counts.items() if self._wanted(key))
 
     def _verdict(
         self, first: Mapping[str, Any], second: Reading

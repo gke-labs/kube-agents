@@ -639,6 +639,27 @@ def test_a_pod_whose_containers_ended_is_no_part_of_the_reading(monkeypatch):
     assert result.raw["second"]["ended"] == ["broker-exec-old"]
 
 
+def test_only_ended_pods_is_a_gap_not_a_count_of_zero(monkeypatch):
+    # A broker with no running pod, only evicted or finished ones, read
+    # nothing: a "never refused" case is an error, not a pass, and a case
+    # that wants a refusal is an error, not a fail.
+    ended = [pod("broker-old", started=None, phase="Failed")]
+    for verifier in (check(min_count=0, max_count=0), check()):
+        result = grade(monkeypatch, FakeKubectl(ended), FakeKubectl(ended), verifier)
+        assert result.status == "error", result.reason
+        assert "every listed pod has ended" in result.reason
+
+
+def test_the_labels_are_read_in_any_order():
+    text = "\n".join([
+        "# TYPE kubeagents_task_confinement_total counter",
+        'kubeagents_task_confinement_total{flag="--location",outcome="refused",tool="gcloud",subcommand="container"} 3',
+    ])
+    scrape, why = broker_confinement.parse_series(text)
+    assert scrape is not None, why
+    assert scrape.counts == {"gcloud|container|refused|--location": 3.0}
+
+
 def test_no_first_reading_is_an_error(monkeypatch):
     second = one_broker(refused(9))
     result = grade(monkeypatch, None, second)
