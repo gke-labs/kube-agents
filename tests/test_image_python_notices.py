@@ -5,12 +5,9 @@ packages the image ships, and the script fails the build on a distribution
 that carries no license text (tests/test_python_notices.py). Held here, for
 each such image: the script runs, it writes to the one directory the docs
 name, it runs after the last install of the stage and after the installer is
-removed, and the script is no program of the image. Where the build reaches
-the script through a mount, no layer holds it. The replay-proxy build cannot
-(one of its builders has no mounts), so it copies the script in and removes it:
-the file is gone from the image's filesystem and stays in the layer of the
-COPY. Each check also runs against a changed copy that breaks it, so a reader
-that matches nothing cannot pass.
+removed, and the script is no program of the image. Each build reaches the
+script through a mount, so no layer holds it. Each check also runs against a
+changed copy that breaks it, so a reader that matches nothing cannot pass.
 
 The limit: these tests read the Dockerfile's text. They do not run the build.
 
@@ -47,7 +44,6 @@ SITE_PACKAGES_WRITE = re.compile(
     r"^(?:COPY|ADD)\b.*(?:site|dist)-packages|\b(?:cp|mv|install|ln|tee|tar|unzip)\b[^;&|]*(?:site|dist)-packages|>>?\s*\S*(?:site|dist)-packages"
 )
 APT_PIP_PURGE = "apt-get purge -y --auto-remove python3-pip"
-REPLAY_PROXY = "examples/inference-replay/replay-proxy/Dockerfile"
 SANDBOX = "deploy/sandbox/Dockerfile"
 AGENT = "deploy/docker/Dockerfile"
 #: How a stage of deploy/docker/Dockerfile reaches the script: a mount, which leaves no file in a layer.
@@ -197,28 +193,6 @@ class ImagePythonNoticesTest(unittest.TestCase):
         for rm in ("rm /tmp/python_notices.py.bak", "rm -f /tmp/python_notices.pyc", "echo rm /tmp/other", "true"):
             with self.subTest(rm):
                 self.assertEqual(check(rm), ["the RUN does not remove /tmp/python_notices.py after the save"])
-
-    def test_replay_proxy(self):
-        text = (REPO_ROOT / REPLAY_PROXY).read_text()
-        check = lambda changed: faults(instructions(changed), APT_PIP_PURGE, "/tmp/python_notices.py")  # noqa: E731
-        self.assertEqual(check(text), [])
-        self.assertIn("COPY python_notices.py /tmp/python_notices.py", instructions(text))
-        save_line = "    && python3 -B /tmp/python_notices.py save /usr/share/licenses/python-packages \\\n"
-        uninstall_line = f"    && DEBIAN_FRONTEND=noninteractive {APT_PIP_PURGE} \\\n"
-        self.assertIn(save_line, text)
-        self.assertIn(uninstall_line, text)
-        broken = {
-            "no save": text.replace(save_line, ""),
-            "another directory": text.replace(NOTICES_DIR, "/tmp/notices"),
-            "the installer stays": text.replace(uninstall_line, ""),
-            "the save is before the removal": text.replace(uninstall_line, "").replace(save_line, save_line + uninstall_line),
-            "the script stays": text.replace("    && rm /tmp/python_notices.py\n", "    && true\n"),
-            "an install after the save": text + "RUN pip install more\n",
-        }
-        for name, changed in broken.items():
-            with self.subTest(name):
-                self.assertNotEqual(changed, text)
-                self.assertNotEqual(check(changed), [])
 
     def test_sandbox(self):
         text = (REPO_ROOT / SANDBOX).read_text()

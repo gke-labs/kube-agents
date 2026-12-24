@@ -47,7 +47,7 @@ spec:
               value: "/data/replay_cache.json"
             - name: MODE_FILE
               value: "/etc/replay/mode"
-          # /admin/mode is a real FastAPI route declared before the catch-all
+          # /admin/mode is a real local route declared before the catch-all
           # proxy route, so it answers without forwarding upstream to LiteLLM —
           # a probe on /v1/... would report the gateway's health, not this pod's.
           readinessProbe:

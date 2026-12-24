@@ -127,11 +127,11 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 ### 3. Verify the Cache Contents
 
-Inspect the formatted JSON Key/Value store saved directly on your persistent disk:
+Check that the proxy recorded the entry via `/admin/mode` (the distroless image carries no shell or `cat` binary):
 
 ```bash
-POD_NAME=$(kubectl get pods -n kubeagents-system -l app=standalone-replay -o jsonpath='{.items[0].metadata.name}')
-kubectl exec -n kubeagents-system $POD_NAME -- cat /data/replay_cache.json | jq .
+curl http://localhost:8080/admin/mode
+# → {"mode":"on","cache_size":1,"valid_modes":["off","on"]}
 ```
 
 ### 4. Observe the Instant Replay Hit

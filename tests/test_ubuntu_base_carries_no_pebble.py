@@ -34,7 +34,6 @@ KNOWN_UBUNTU_DOCKERFILES = frozenset(
         "a2a/Dockerfile.worker",
         "deploy/docker/Dockerfile",
         "deploy/sandbox/Dockerfile",
-        "examples/inference-replay/replay-proxy/Dockerfile",
     }
 )
 DOCKERFILE_GLOBS = ("Dockerfile", "Dockerfile.*", "*.Dockerfile")

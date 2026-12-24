@@ -52,6 +52,7 @@ updates:
       - "/hack/chart-release-size"
       - "/deploy/github-token-minter"
       - "/mocks/fleet"
+      - "/examples/inference-replay/replay-proxy"
     schedule:
       interval: "weekly"
     cooldown:
@@ -85,9 +86,7 @@ updates:
   # opened #763 and #764 for the same httpx bump. /bench is left out on
   # purpose: bench/pyproject.toml pins devops-bench to a git SHA that its own
   # comment says to bump deliberately. bench/uv.lock is refreshed by hand, in a
-  # change of its own (bench/README.md, "Dependencies"). The replay proxy
-  # directory holds the exact pins its image installs
-  # (examples/inference-replay/replay-proxy/Dockerfile).
+  # change of its own (bench/README.md, "Dependencies").
   # /deploy/docker also holds python-security-overrides.txt, so this entry
   # proposes its lines too, after the cooldown below. That cooldown is the only
   # age gate on those lines: the image build takes them out of uv's own
@@ -99,7 +98,6 @@ updates:
     directories:
       - "/"
       - "/tests/e2e"
-      - "/examples/inference-replay/replay-proxy"
       # The credential-proxy image's Python lock: credential-proxy-requirements.in
       # and the hashed .txt compiled from it. Dependabot pairs the two by name
       # and recompiles the .txt with hashes. No other entry reaches them:

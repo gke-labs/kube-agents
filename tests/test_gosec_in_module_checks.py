@@ -1,9 +1,9 @@
 """gosec scans every Go module in the check that tests it, and runs nowhere else.
 
 The Go modules in this tree are k8s-operator/, k8s-api-proxy/, kube-proxy/, a2a/,
-mocks/fleet/, hack/ghes-proxy/ and hack/chart-release-size/. The scan runs as a step of each module's own test workflow,
+mocks/fleet/, hack/ghes-proxy/, hack/chart-release-size/ and examples/inference-replay/replay-proxy/. The scan runs as a step of each module's own test workflow,
 under the gate its test step runs under (three filter in a step; ghes-proxy-test.yml,
-kube-proxy-test.yml, mock-fleet-test.yml and chart-release-size-test.yml at the trigger), built from hack/gosec/go.mod's pin, the one gosec this
+kube-proxy-test.yml, mock-fleet-test.yml, chart-release-size-test.yml and replay-proxy-test.yml at the trigger), built from hack/gosec/go.mod's pin, the one gosec this
 repository declares, so that go.mod and go.sum are inputs of every scan: a pin
 bump runs it where its new findings would land. `make gosec` runs the same
 scan over every module locally.
@@ -59,6 +59,7 @@ _MODULE_CHECKS = {
     "kube-proxy": ("kube-proxy-test.yml", "Test", None),
     "hack/chart-release-size": ("chart-release-size-test.yml", "Test", None),
     "mocks/fleet": ("mock-fleet-test.yml", "Test", None),
+    "examples/inference-replay/replay-proxy": ("replay-proxy-test.yml", "Test", None),
 }
 #: How the operator step invokes the built scanner binary: a line of its script.
 _OPERATOR_RUN = re.compile(r'^"\$RUNNER_TEMP/gosec" -exclude=', re.MULTILINE)

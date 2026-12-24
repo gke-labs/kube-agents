@@ -459,7 +459,7 @@ Upstream builds `ubuntu:resolute`, `python:3.14-slim`, `distroless/static:nonroo
 their operating system packages get fixes, and the digest holds a rebuild to the build that the
 pin names. The pin moves when the project refreshes it. To take a newer build before that, pass the tag alone, or a newer `<tag>@sha256:<digest>`: `GOLANG_VERSION` on the `make`
 command, and `UBUNTU_VERSION`, `PYTHON_VERSION`, `DISTROLESS_VERSION` or `ENVOY_VERSION` as a `--build-arg` of
-`docker build`. The credential-proxy, worker, sandbox and inference replay proxy builds also upgrade the Ubuntu packages of the
+`docker build`. The credential-proxy, worker and sandbox builds also upgrade the Ubuntu packages of the
 `ubuntu` base when they run.
 
 A mirrored `golang` copy is frozen at whichever patch it was copied at, and the builder stages run
