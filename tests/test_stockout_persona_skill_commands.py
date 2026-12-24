@@ -105,7 +105,8 @@ _CLI_ANYWHERE_RE = re.compile(
 )
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
 _PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_-]*>")
-_PLACEHOLDER_WORD_END_RE = re.compile(_PLACEHOLDER_RE.pattern + r"(?!\S)")
+_PLACEHOLDER_WORD_END_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_./:-]*>(?!\S)")
+_ANY_PLACEHOLDER_RE = re.compile(r"<[^<>\s]+>")
 _UNEXPANDED_VAR_RE = re.compile(r"\$[A-Za-z0-9_{@*?!#$-]")
 _SAMPLE_PROJECT = "demo-proj"
 _SAMPLE_CLUSTER = "demo-cluster"
@@ -416,11 +417,11 @@ def _segment_opens_with_binary(seg: list[tuple[str, str]]) -> bool:
 
 def _inline_looks_like_command(span: str) -> bool:
     """Return True if any command segment in span opens with a known CLI binary."""
-    # `<name>` is a doc placeholder (e.g. `<pod> on node`, `KUBECONFIG=<path>`),
-    # whereas `<in>out` / `<in>&1` can also be two shell redirections: check both
-    # with all placeholders neutralized and with only word-ending placeholders
-    # neutralized.
-    for pattern in (_PLACEHOLDER_RE, _PLACEHOLDER_WORD_END_RE):
+    # `<name>` or `<owner/repo>` is a doc placeholder (e.g. `<pod> on node`,
+    # `KUBECONFIG=<path/to/config>`), whereas `<in>out` / `<in>&1` / `</dev/null> /tmp/x`
+    # can also be shell redirections: check with all `<[^<>\s]+>` placeholders
+    # neutralized first, then with only narrow word-ending placeholders neutralized.
+    for pattern in (_ANY_PLACEHOLDER_RE, _PLACEHOLDER_WORD_END_RE):
         for seg in _tokenize_shell_segments(pattern.sub("placeholder", span)):
             if _segment_opens_with_binary(seg):
                 return True
@@ -1019,6 +1020,8 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             '`<pod> on node`, `<pod> on node <node>`, `<class> is node`, `<pod> in env`, '
             '`<cluster> uses helm`, `<class> has timeout`, `<pod> without kubectl`, '
             '`<region> at time`, `<pod> to cat`, `<namespace>/<pod>`, '
+            '`<owner/repo> on node`, `<Kind/namespace/name> in env`, `<ns/workload> uses helm`, '
+            '`<project:id> in env`, `<a.b> on node`, '
             '`foo -> kubectl`, `>kubectl`, `123"4">out kubectl`, and `">out" kubectl`.\n\n'
             '```bash\n'
             'kubectl get pods -n <namespace> -l ")&&"\n'
@@ -1350,6 +1353,8 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_glued_fd_dup_dup": 'Run `2>&1>&2 kubectl delete pod foo`.',
             "inline_redir_spaced_fd_after_redir": 'Run `2>&1 2>/dev/null kubectl delete pod foo`.',
             "inline_redir_glued_in_out": 'Run `</dev/null> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_glued_rel_in_out": 'Run `<./in> /tmp/x kubectl delete pod foo`.',
+            "inline_placeholder_semicolon_cmd": 'Run `true <a;kubectl>`.',
             "inline_redir_glued_env_out": 'Run `FOO=1> /dev/null kubectl delete pod foo`.',
             "inline_redir_glued_cmd_out": 'Run `kubectl>/dev/null delete pod foo`.',
             "inline_redir_glued_rw": 'Run `<>out kubectl delete pod foo`.',
@@ -1379,6 +1384,13 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_glued_in_fd_dup": 'Run `<in>&1 kubectl delete pod foo`.',
             "inline_redir_glued_in_noclobber": 'Run `<in>|out kubectl delete pod foo`.',
             "inline_env_placeholder_kubeconfig": 'Run `KUBECONFIG=<path> kubectl delete pod foo`.',
+            "inline_env_placeholder_path_slash": 'Run `KUBECONFIG=<path/to/config> kubectl delete pod foo`.',
+            "inline_env_placeholder_colon": 'Run `FOO=<project:id> kubectl delete pod foo`.',
+            "inline_env_placeholder_dot": 'Run `FOO=<a.b> kubectl delete pod foo`.',
+            "inline_path_placeholder_dot_kubectl": 'Run `/opt/<a.b>/bin/kubectl delete pod foo`.',
+            "inline_redir_placeholder_path_slash": 'Run `> <path/to/config> kubectl delete pod foo`.',
+            "inline_env_placeholder_owner_repo_helm": 'Run `REPO=<owner/repo> helm uninstall x`.',
+            "inline_env_placeholder_kind_ns_name": 'Run `OBJ=<Kind/namespace/name> kubectl delete pod foo`.',
             "inline_env_placeholder_multi": 'Run `NS=<namespace> A=<b> kubectl delete pod foo`.',
             "inline_env_placeholder_suffix": 'Run `FOO=x<a> kubectl delete pod foo`.',
             "inline_env_placeholder_after_semi": 'Run `true; FOO=<v> kubectl delete pod foo`.',

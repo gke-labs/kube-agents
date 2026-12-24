@@ -104,6 +104,8 @@ class PodPendingPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_placeholder_out_space": "Run `> <file> kubectl delete pod foo`.",
             "inline_redir_glued_in_out_words": "Run `<in>out kubectl delete pod foo`.",
             "inline_env_placeholder_kubeconfig": "Run `KUBECONFIG=<path> kubectl delete pod foo`.",
+            "inline_env_placeholder_path_slash": "Run `KUBECONFIG=<path/to/config> kubectl delete pod foo`.",
+            "inline_env_placeholder_owner_repo_helm": "Run `REPO=<owner/repo> helm uninstall x`.",
             "inline_path_embedded_placeholder_kubectl": "Run `/opt/<ver>/bin/kubectl delete pod foo`.",
             "inline_unterminated_dquote_redir_out": 'Run `foo "bar; >/tmp/x kubectl delete pod foo`.',
             "inline_midlocale_binary_kubectl": 'Run `k$"ube"ctl delete pod foo`.',
