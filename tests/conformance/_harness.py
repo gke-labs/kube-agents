@@ -662,12 +662,12 @@ SOURCES: dict[str, Source] = {
         ("name: kube-agents-fleet-audit-project-shape", "validationActions: [\"Deny\"]"),
     ),
     # The watchers' own trigger principal and the event kinds the operator
-    # admits for them: the triage profile takes runs from those two alone.
+    # admits for them: the triage profile takes runs from those alone.
     "operator_triage_watchers": Source(
         "k8s-operator/internal/controller/platformagent_triage_watchers.go",
         # Names only: gofmt realigns the const block whenever a longer name joins it.
         ("\ttriageEventWatcherSource ", "\ttriageDriftDetectorSource ", "\ttriageEventWatcherKind ",
-         "\ttriageDriftDetectorKind ", "func triageWatchersGatewayEnv("),
+         "\ttriageEventWatcherCCCStockoutKind ", "\ttriageDriftDetectorKind ", "func triageWatchersGatewayEnv("),
     ),
     # The cluster persona, which the cluster and triage profiles both run:
     # its parameters are the ones each profile declares.

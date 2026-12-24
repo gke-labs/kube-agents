@@ -197,6 +197,36 @@ class GcloudConfinementTest(unittest.TestCase):
             confine(argv, None, target)
         return str(caught.exception)
 
+    def test_a_refusal_for_another_target_carries_its_flag(self):
+        # The broker's confinement counter labels a refusal by this field
+        # (#11217); each value is one of CONFINEMENT_FLAGS, never the value.
+        for argv, flag in (
+            (["gcloud", "container", "clusters", "list", "--project=proj-b"], "--project"),
+            (["gcloud", "container", "clusters", "list", "--billing-project=proj-b"], "--billing-project"),
+            (["gcloud", "container", "node-pools", "list", "--cluster=cluster-b"], "--cluster"),
+            (["gcloud", "compute", "instances", "list", "--zones=us-east1-b,us-east1-c"], "--zones"),
+            (["gcloud", "asset", "search-all-resources", "--scope=projects/proj-b"], "--scope"),
+            (["gcloud", "container", "clusters", "describe", "cluster-a", "--region=us-east1"], "--region"),
+            (["gcloud", "container", "clusters", "describe", "cluster-a", "-z", "us-east1-b"], "-z"),
+            (["gcloud", "container", "fleet", "rollouts", "list", "--location=us-east1"], "--location"),
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ConfinementRefusal) as caught:
+                    confine(argv, None, TARGET)
+                self.assertEqual(flag, caught.exception.flag)
+                self.assertIn(flag, task_confinement.CONFINEMENT_FLAGS)
+
+    def test_a_refusal_that_is_not_about_another_target_carries_no_flag(self):
+        for argv in (
+            ["gcloud", "config", "set", "project", "other"],
+            ["gcloud", "container", "clusters", "list", "--flags-file=/tmp/x"],
+            ["gcloud", "container", "clusters", "describe", "projects/proj-b/locations/us-central1/clusters/c"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ConfinementRefusal) as caught:
+                    confine(argv, None, TARGET)
+                self.assertIsNone(caught.exception.flag)
+
     def test_a_missing_project_is_the_targets(self):
         confined = confine(["gcloud", "compute", "instances", "list"], None, TARGET)
         self.assertEqual(["gcloud", "compute", "instances", "list", "--project=proj-a"], confined.argv)
@@ -1803,6 +1833,103 @@ class ProfileRouteDenylistTest(ProfileRouteTest):
                 status, body = self.post({"argv": argv}, token=token)
                 self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
                 self.assertIn("takes no --", body["message"])
+
+
+class ConfinementMetricTest(ProfileRouteHarness):
+    """kubeagents_task_confinement_total (#11217): one series increment per
+    profile caller's exec request at confine(), by tool, subcommand, outcome
+    and the flag a refusal named, and none for any other caller."""
+
+    FAMILY = credential_proxy.TASK_CONFINEMENT_METRIC
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(
+            self._restore, "metrics", "metrics" in CredentialProxyHandler.__dict__,
+            CredentialProxyHandler.__dict__.get("metrics"),
+        )
+        CredentialProxyHandler.metrics = credential_proxy.ProxyMetrics()
+        rule_id, pattern = ProfileRouteDenylistTest.RULES[0]
+        CredentialProxyHandler.policy = Policy(
+            rules=[credential_proxy.Rule(rule_id=rule_id, pattern=re.compile(pattern, re.IGNORECASE), message="blocked")],
+            blocked_message="blocked",
+        )
+
+    def series(self):
+        """Each series of the family, as a label dict with its count."""
+        out = []
+        for line in CredentialProxyHandler.metrics.render().splitlines():
+            if line.startswith(self.FAMILY + "{"):
+                labels, value = line[len(self.FAMILY) + 1:].rsplit("} ", 1)
+                out.append((dict(re.findall(r'(\w+)="([^"]*)"', labels)), int(value)))
+        return out
+
+    def only_series(self):
+        (labels, value), = self.series()
+        self.assertEqual(1, value)
+        return labels
+
+    def test_the_family_is_declared_before_any_request(self):
+        self.assertIn(f"# TYPE {self.FAMILY} counter", CredentialProxyHandler.metrics.render())
+        self.assertEqual([], self.series())
+
+    def test_a_credentialed_admit_counts_admitted_with_no_flag(self):
+        status, body = self.post({"argv": ["gcloud", "container", "clusters", "list"]})
+        self.assertEqual(200, status, body)
+        self.assertEqual(
+            {"tool": "gcloud", "subcommand": "container", "outcome": "admitted", "flag": "none"}, self.only_series()
+        )
+
+    def test_a_local_only_admit_counts_admitted_local(self):
+        status, body = self.post({"argv": ["kubectl", "version", "--client"]})
+        self.assertEqual(200, status, body)
+        (_, kwargs), = self.executor.calls
+        self.assertTrue(kwargs["confined"].isolated)
+        self.assertEqual("admitted-local", self.only_series()["outcome"])
+
+    def test_a_refusal_names_its_flag_and_never_the_value(self):
+        for argv, flag in (
+            (["gcloud", "container", "fleet", "rollouts", "list", "--location=us-east1"], "--location"),
+            (["gcloud", "container", "clusters", "list", "--project=proj-b"], "--project"),
+            (["gcloud", "container", "clusters", "describe", "cluster-a", "--zone=us-east1-b"], "--zone"),
+        ):
+            with self.subTest(argv=argv):
+                CredentialProxyHandler.metrics = credential_proxy.ProxyMetrics()
+                status, body = self.post({"argv": argv})
+                self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
+                labels = self.only_series()
+                self.assertEqual(("refused", flag), (labels["outcome"], labels["flag"]))
+                exposition = CredentialProxyHandler.metrics.render()
+                for value in ("us-east1", "proj-b", "proj-a", "cluster-a", "us-central1"):
+                    self.assertNotIn(value, exposition)
+
+    def test_a_refusal_that_names_no_flag_counts_other(self):
+        status, body = self.post({"argv": ["kubectl", "get", "pods", f"--context={OTHER_CONTEXT}"]})
+        self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
+        labels = self.only_series()
+        self.assertEqual(("refused", "other"), (labels["outcome"], labels["flag"]))
+
+    def test_a_denylist_answer_counts_refused_denylist(self):
+        status, body = self.post({"argv": ["kubectl", "create", "token", "sa", "--help"]})
+        self.assert_refused(status, body, "kubernetes.token-disclosure")
+        self.assertEqual("refused-denylist", self.only_series()["outcome"])
+
+    def test_a_local_only_shape_the_denylist_does_not_match_counts_refused(self):
+        # policy_argv is set (the read-only policy judged the help-shaped
+        # argv) but the denylist has no rule for it: a confinement refusal,
+        # answered with the read-only gate's body, not refused-denylist.
+        status, body = self.post({"argv": ["kubectl", "delete", "pod", "x", "--help"]})
+        self.assertEqual(403, status, body)
+        self.assertNotEqual("kubernetes.token-disclosure", body.get("rule"))
+        self.assertEqual([], self.executor.calls)
+        labels = self.only_series()
+        self.assertEqual(("refused", "other"), (labels["outcome"], labels["flag"]))
+
+    def test_another_caller_adds_no_series(self):
+        self.principal = dataclasses.replace(self.principal, role=credential_proxy.CALLER_ROLE_CHAT)
+        CredentialProxyHandler.authenticator = _StubAuthenticator(self.principal)
+        self.post({"argv": ["gcloud", "container", "clusters", "list", "--project=proj-b"]}, token=None)
+        self.assertEqual([], self.series())
 
 
 # A synthetic token of a shape credential_shapes redacts.

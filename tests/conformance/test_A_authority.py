@@ -14980,7 +14980,7 @@ class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase)
     platformAgent.harness.tuning.triage.watcherSubmit, the value that also turns
     on the watchers' bus principal. It runs the cluster persona, at the
     unattended tier alone, whose built-in rules read and never write; and the
-    gateway's trigger ingress takes a run on it only from the watchers' two
+    gateway's trigger ingress takes a run on it only from the watchers' own
     triggers, the kinds the operator admits for them."""
 
     SWITCH_ON = "platformAgent.harness.tuning.triage.watcherSubmit=true"
@@ -15058,6 +15058,7 @@ class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase)
         const = {k: v for k, v in re.findall(r'^\t(triage\w+(?:Source|Kind))\s+= "([^"]+)"$', operator, re.M)}
         admitted = {
             const["triageEventWatcherSource"] + "/" + const["triageEventWatcherKind"],
+            const["triageEventWatcherSource"] + "/" + const["triageEventWatcherCCCStockoutKind"],
             const["triageDriftDetectorSource"] + "/" + const["triageDriftDetectorKind"],
         }
         self.assertEqual(set(re.findall(r'"([^"]+)"', listed.group(1))), admitted,
@@ -15155,6 +15156,21 @@ class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
         self.assertIn("full = scrubRunResult(result)", build)
         self.assertIn("rec.Result = cutRunResult(full, ", build)
         self.assertIn("consoleRunSteps(events)", build, "the steps come from the run op's own builder")
+
+    def test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule(self) -> None:
+        # The run op reads a run TASKS has let go from its kept record, in
+        # the channel's own bucket, only after the report's rule, and passes
+        # each kept step and the result through the shape scrub again, as it
+        # does a step from TASKS: the record is not trusted as written.
+        run = (h.REPO_ROOT / "a2a/gateway/console_run.go").read_text()
+        body = h.go_function_body(run, "consoleRun")
+        self.assertLess(body.index("!visible(rec, person, src.ExplicitTier(person))"), body.index("keptRunRecord("))
+        self.assertIn("bucket, visible = lib.ScheduledReportsBucket, scheduledReportVisible\n\t\tkept = lib.ScheduledRunStepsBucket\n", body)
+        self.assertIn("bucket, visible = lib.EventReportsBucket, eventReportVisible\n\t\tkept = lib.EventRunStepsBucket\n", body)
+        answer = h.go_function_body(run, "keptRunAnswer")
+        self.assertIn("step.Tool, _ = consoleStepText(s.Tool)\n", answer)
+        self.assertIn("step.Text, step.Truncated = consoleStepText(s.Text)\n", answer)
+        self.assertIn("run.Result = keptRunResult(scrubRunResult(r.Result).text)\n", answer)
 
 
 class A3SessionUserMemoryGatesRecallAndTools(unittest.TestCase):

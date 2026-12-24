@@ -338,6 +338,14 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The web console's gateway turn (#10581). The console transport records
+    # no trajectory and no token usage, so scoring's rung 3 reads every run as
+    # NOT_A_REAL_RUN ("the trajectory is empty", "tokens.total is null"), as
+    # the first nightlies showed. Off the nightly lists until the console
+    # transport gives the scorer its liveness evidence (#10581).
+    "console-card-synthesis": (
+        "#10581: the console transport records no trajectory or token usage, so rung 3 reads every run as not a real run"
+    ),
     # The project planner's weekly review (#8281). They fire the
     # project-review-canary built-in schedule, which a later pull request
     # renders together with the broker's schedule-table entry that lets it read
