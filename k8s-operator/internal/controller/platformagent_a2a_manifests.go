@@ -10888,18 +10888,6 @@ func (r *PlatformAgentReconciler) deleteA2AAuthMapObjects(ctx context.Context, a
 	return nil
 }
 
-// deleteA2ANATSStatefulSet reaps the NATS StatefulSet.
-//
-// LAST, deliberately: its absence reads as "an earlier pass reached the end",
-// which is only true while nothing is deleted after it. It is placed after
-// the callout ClusterRoleBinding, provision Jobs, and NATS bus resources so
-// that a pass dying anywhere earlier leaves the StatefulSet standing to resume
-// the deletion (#2216).
-func (r *PlatformAgentReconciler) deleteA2ANATSStatefulSet(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: a2aNATSName(agent), Namespace: agent.Namespace}}
-	return r.deleteA2AObjectIfOwned(ctx, agent, sts, r.Client, nil)
-}
-
 // deleteA2AProvisionJobs deletes this agent's provision Jobs, found by label
 // because their names carry a content hash, except the one named keep:
 // reconcileA2A passes the current render's name so superseded generations go

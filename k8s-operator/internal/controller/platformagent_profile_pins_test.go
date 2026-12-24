@@ -867,8 +867,8 @@ func TestTheHelperRoutesStayOffWhereTheHelpersPolicyDoesNotShip(t *testing.T) {
 // not, not read, or not expected, never reaches agent-api-auth, and alone
 // makes a schedule on the helpers profile one the pin holds.
 func TestEachHelperRouteSwitchFollowsTheHelpersPin(t *testing.T) {
-	if len(helperRoutesEnv) != 3 || !slices.Contains(helperRoutesEnv, helperRoutesListingNoneEnv) {
-		t.Fatalf("helperRoutesEnv = %v, want the three switches", helperRoutesEnv)
+	if len(helperRoutesEnv) != 4 || !slices.Contains(helperRoutesEnv, helperRoutesListingNoneEnv) || !slices.Contains(helperRoutesEnv, helperRoutesEodReportEnv) {
+		t.Fatalf("helperRoutesEnv = %v, want the four switches", helperRoutesEnv)
 	}
 	for _, route := range helperRoutesEnv {
 		agent := pinTestAgent(corev1.EnvVar{Name: route, Value: "1"})

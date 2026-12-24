@@ -24,6 +24,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 	"github.com/gke-labs/kube-agents/a2a/memory"
+	"github.com/gke-labs/kube-agents/a2a/usermemory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel/trace"
@@ -536,6 +537,12 @@ type Gateway struct {
 	// the bucket's name: a slow store, a read held until the store's time
 	// ends, or a look at the time a store has.
 	scheduledKVHook func(ctx context.Context, bucket string)
+	// runSteps counts the run steps writes in flight (recordRunSteps),
+	// which a stop waits for; each ends within runStepsBudget.
+	// runStepsEvents, when a test sets it, reads a run's events in place
+	// of TASKS (lib.Client.TasksGetEvents).
+	runSteps       runStepsWrites
+	runStepsEvents func(ctx context.Context, addressee, taskID string) (*lib.Task, []*lib.Envelope, error)
 	// reportIncidents keeps each posted report against the thread it
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
@@ -577,6 +584,14 @@ type Gateway struct {
 	// projectRecallPausedUntil is when the project recall may run again
 	// (UnixNano), after a round trip that timed out or found no curator.
 	projectRecallPausedUntil atomic.Int64
+	// userMemoryStore serves pre-turn conversational memory recall and the
+	// "memory" sessionToolProvider (usermemory_recall.go, usermemory_tools.go);
+	// nil when A2A_MEMORY_MODE is off or unconfigured. The duration fields are
+	// test hooks; zero uses the package defaults.
+	userMemoryStore          usermemory.Store
+	userMemoryPausedUntil    atomic.Int64
+	userMemoryRecallTimeout  time.Duration
+	userMemoryRecallCooldown time.Duration
 	// schedules is the AgentSchedule watch the schedule check reads
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
@@ -1244,6 +1259,13 @@ func New(o Options) (*Gateway, error) {
 	if o.Config.SessionClusterView && o.Config.CredentialProxyURL == "" {
 		return nil, fmt.Errorf("A2A_SESSION_CLUSTER_VIEW=true requires A2A_CREDENTIAL_PROXY_URL: a session pod with the view and no broker address would have wrappers that dial nothing")
 	}
+	g.userMemoryStore = newUserMemoryStore(o.Config, o.Client)
+	if o.Config.MemoryMode == MemoryModeHindsight && g.userMemoryStore == nil {
+		log.Warn("conversational memory mode hindsight has no HINDSIGHT_API_URL configured; conversational memory is off")
+	}
+	if g.userMemoryStore != nil {
+		g.registerSessionToolProvider(newUserMemoryToolProvider(g))
+	}
 	g.metrics = o.Metrics
 	if g.metrics == nil {
 		g.metrics = NewMetrics()
@@ -1491,6 +1513,11 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 		if sub != nil {
 			sub.Stop()
 		}
+		// The run steps writes the rendered terminals started, each on its
+		// own budget: waited for as long as the batches were, except on a
+		// lost lease (stopRunSteps), and after the give-back above, which
+		// they must not hold up.
+		g.stopRunSteps(context.Cause(ctx), drain)
 		closeAdapter(g.adapter)
 	}()
 
@@ -2586,7 +2613,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		}
 	}
 
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
 	}
 }
@@ -2685,7 +2712,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 	// Tasks a stop canceled whose terminal never came are ended first,
 	// whatever holds the conversation now (healStoppedTasks).
 	if g.healStoppedTasks(ctx, rec) {
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
 		}
 	}
@@ -2759,7 +2786,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		g.log.Info("healing an active task whose delegate request the relay never delivered",
 			"conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "state", task.State, "grace", g.relayLagGrace())
 		g.relayUnrelayedDelegation(ctx, rec, active.TaskID, addressee, task, terminalSubject)
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 		return
@@ -2967,7 +2994,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// returns early — a cap refusal, on exactly the Delegate that
 		// follows a wedge — would otherwise announce a release it never
 		// wrote and announce it again on the next turn.
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 	}
@@ -4747,6 +4774,10 @@ type taskStart struct {
 	// WakeDelegate goes onto a wake's entry (TaskRef.WakeDelegate). Set
 	// only by startWake, from wakeMayDelegate.
 	WakeDelegate bool
+	// MemoryScope is the optional dev/eval-only per-invocation scope from
+	// POST /inject (InboundMessage.MemoryScope), isolating eval repetitions
+	// sharing one mapped eval author. Always empty on customer doors.
+	MemoryScope string
 }
 
 // scheduledChild reports whether the task is delegated below a schedule: it
@@ -4807,6 +4838,7 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		Authority:     authority,
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
+		MemoryScope:     msg.MemoryScope,
 	})
 	return taskID
 }
@@ -5054,10 +5086,25 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {
 		extra = append(extra, g.scheduleSettingsParts(rec, taskID, correlationID)...)
 	}
-	if part, ok, err := g.sessionToolsPartForTurn(rec, ts, taskID, addressee, correlationID, ownSession, capRef, credentialed, sessionCredential, credentialDue); err != nil {
+	ownHumanTurn := ownSession && ts.Route == nil && ts.Role == ""
+	injectEvalAttr := ownHumanTurn && g.injectEvalMemoryAllowed(ts)
+	var injectMemPrincipal string
+	if injectEvalAttr {
+		injectMemPrincipal = g.userMemoryPrincipalFor(ts.Authority.Requester.Principal, ts.Principal, ts.MemoryScope, true)
+	}
+	memProj := sessionToolMemoryProjection{
+		injectEvalAttributed:  injectEvalAttr,
+		injectMemoryPrincipal: injectMemPrincipal,
+	}
+	if part, ok, err := g.sessionToolsPartForTurn(rec, ts, taskID, addressee, correlationID, ownSession, capRef, claims.Interactive || credentialed, sessionCredential, credentialDue, memProj); err != nil {
 		g.log.Warn("session tools not attached; the turn runs without them", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	} else if ok {
 		extra = append(extra, part)
+	}
+	if ownHumanTurn && !ts.ChangeRequested {
+		if part, ok := g.userMemoryRecallPart(ctx, rec, ts, ownSession, taskID, correlationID); ok {
+			extra = append(extra, part)
+		}
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
@@ -5145,8 +5192,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
 		// The credential the submission carries, whose end the turn's
 		// terminal publishes (publishSessionTurnEnd).
-		SessionCredential:    sessionCredential,
-		SessionCredentialDue: credentialDue,
+		SessionCredential:     sessionCredential,
+		SessionCredentialDue:  credentialDue,
+		InjectEvalAttributed:  injectEvalAttr,
+		InjectMemoryPrincipal: injectMemPrincipal,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -5511,7 +5560,7 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	if rec.AddressedToOwnSession() {
 		rec.addSessionAuthor(author)
 	}
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("steer author record write failed; steer not sent", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key, "err", err)
 		g.post(rec.Key, noticeSteerNotSent)
 		return

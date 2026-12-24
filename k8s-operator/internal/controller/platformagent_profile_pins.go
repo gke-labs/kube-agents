@@ -44,8 +44,9 @@ import (
 //
 //   - the credential broker's helper routes, which the chart turns on with
 //     the switches in helperRoutesEnv (CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES,
-//     CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES and
-//     CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES) in spec.deployment.env: the
+//     CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES,
+//     CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES and
+//     CREDENTIAL_PROXY_EOD_REPORT_ROUTES) in spec.deployment.env: the
 //     operator leaves all of them out of the broker's env unless the policy
 //     that pins the helpers profile is in force;
 //   - the AgentSchedules on the helpers and fleet-audit profiles: while the
@@ -103,6 +104,7 @@ const (
 	helperRoutesSaRoleWatchEnv        = "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES"
 	helperRoutesUpgradeReadinessEnv   = "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES"
 	helperRoutesListingNoneEnv        = "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES"
+	helperRoutesEodReportEnv          = "CREDENTIAL_PROXY_EOD_REPORT_ROUTES"
 	profilePinAgentProfileResource    = "agentprofiles"
 	profilePinPolicyKind              = "ValidatingAdmissionPolicy"
 	profilePinBindingKind             = "ValidatingAdmissionPolicyBinding"
@@ -176,7 +178,7 @@ const (
 	profilePinNamespaceCondition   = `object.metadata.namespace == '%s'`
 	profilePinFinalizerCondition   = `request.operation != 'UPDATE' || !has(object.metadata.deletionTimestamp) || has(object.spec) != has(oldObject.spec) || (has(object.spec) && object.spec != oldObject.spec)`
 
-	profilePinHelpersPinnedVariable  = `{'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py', 'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py', 'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}`
+	profilePinHelpersPinnedVariable  = `{'eod-event-watcher-daily-report': '/opt/kube-agents/scripts/helpers/eod_report_generator.py', 'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py', 'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py', 'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}`
 	profilePinHelpersScriptsRule     = `!has(object.spec.scripts) || object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])`
 	profilePinHelpersScriptsOnlyRule = `has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true`
 	profilePinHelpersToolsRule       = `!has(object.spec.tools) || size(object.spec.tools) == 0`
@@ -304,7 +306,7 @@ const (
 // refusal and the BuiltinSchedules condition (helperRoutesRequested) read.
 // tests/test_chart_profile_pins.py holds it equal to the switches the chart
 // renders under the helpers pin's guard.
-var helperRoutesEnv = []string{helperRoutesSaRoleWatchEnv, helperRoutesUpgradeReadinessEnv, helperRoutesListingNoneEnv}
+var helperRoutesEnv = []string{helperRoutesSaRoleWatchEnv, helperRoutesUpgradeReadinessEnv, helperRoutesListingNoneEnv, helperRoutesEodReportEnv}
 
 // profilePin is one profile and the admission policy that pins it.
 type profilePin struct {

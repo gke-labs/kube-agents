@@ -10,9 +10,12 @@ run of some scripts reads that no other task gets: a built-in run of `sa-role-wa
 (credential_proxy.report_sa_role_watch_permits), which read the PlatformAgent, the install's
 ServiceAccounts and IAM policies on the broker's own credential, and a built-in run of
 `upgrade-readiness-watch` reaches its routes (credential_proxy.report_upgrade_readiness_watch_permits),
-which read the scope's projects and their clusters' versions the same way, and a built-in run
+which read the scope's projects and their clusters' versions the same way, a built-in run
 of `listing-none-watch` reaches its route (credential_proxy.report_listing_none_watch_permits),
-which reads the repositories the broker's proposal listing can't list. The broker trusts the script
+which reads the repositories the broker's proposal listing can't list, and a built-in run of
+`eod-event-watcher-daily-report` reaches the broker's weekday recap read
+(credential_proxy.report_eod_report_permits), which reads the event ledger through the
+findings listener with the events key. The broker trusts the script
 name and the profile name in the run's credential, and those names are only as good as what
 the profile runs under them: an entry repointed at another file, another image, or a profile
 that takes prompt tasks would carry the grant to something else. Helm, not the operator,
@@ -48,11 +51,13 @@ the policy to the chart's helpers profile.
 
 Rendered under kube-agents.helpersScriptPinShips, the one guard platform-agent-cr.yaml also
 sets the broker's CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES,
-CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES and CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES
-under, and operator-deployment.yaml the helpers entry's admissionPolicy in the operator's
-KUBE_AGENTS_PROFILE_PINS (kube-agents.profilePins): the broker serves those routes, and the
-operator renders sa-role-watch-canary, only where this policy ships. The operator passes the routes to the broker, and runs
-AgentSchedules on the helpers profile, only while this policy is in force.
+CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES, CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES
+and CREDENTIAL_PROXY_EOD_REPORT_ROUTES under, and operator-deployment.yaml the helpers entry's
+admissionPolicy in the operator's KUBE_AGENTS_PROFILE_PINS (kube-agents.profilePins): the
+broker serves those routes, and the operator renders sa-role-watch-canary and
+eod-event-watcher-daily-report-canary, only where this policy ships. The operator passes the
+routes to the broker, and runs AgentSchedules on the helpers profile, only while this policy
+is in force.
 
 Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 */}}
@@ -110,7 +115,7 @@ spec:
     - expression: >-
         !has(object.spec.scripts) ||
         object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])
-      message: "each of the helpers AgentProfile's pinned scripts (sa-role-watch, upgrade-readiness-watch, listing-none-watch) must have its reserved path in the worker image"
+      message: "each of the helpers AgentProfile's pinned scripts (sa-role-watch, upgrade-readiness-watch, listing-none-watch, eod-event-watcher-daily-report) must have its reserved path in the worker image"
       reason: Forbidden
     - expression: "has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true"
       message: "the helpers AgentProfile must keep spec.scriptsOnly true"

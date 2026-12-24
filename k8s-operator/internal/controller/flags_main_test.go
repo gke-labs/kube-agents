@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -36,10 +37,10 @@ func TestMain(m *testing.M) {
 	// (pinDocumentWithoutPolicies): a test of the pins sets its own.
 	_ = os.Setenv(profilePinsEnv, pinDocumentWithoutPolicies)
 	code := m.Run()
-	// The envtest pool's servers outlive the tests that used them; wait for
-	// them here. One that failed to stop fails the run, as it did when each
-	// test stopped its own; the error names the test, which has passed by now.
-	if err := envtestPool.shutdown(); err != nil {
+	// The envtest pool's servers and the shared envtest server outlive the
+	// tests that used them; stop and wait for them here. One that failed to
+	// stop fails the run, as it did when each test stopped its own.
+	if err := errors.Join(envtestPool.shutdown(), sharedEnvtest.shutdown()); err != nil {
 		fmt.Fprintf(os.Stderr, "envtest stop: %v\n", err)
 		if code == 0 {
 			code = 1
