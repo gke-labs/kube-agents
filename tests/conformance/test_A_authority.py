@@ -2295,7 +2295,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # its task (the relay rows below). The sa-role-watch reads (#5622)
         # the upgrade-readiness watch's (#5622) and the listing-none watch's
         # (#5622) each answer only a report credential their own gate admits
-        # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows).
+        # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows),
+        # and the weekday recap's events read likewise (the eod_report row).
         # The findings read routes hold it to the findings read rule (the
         # findings rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
@@ -2305,7 +2306,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 "/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX + "schedule", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/",
                 h.credential_proxy.AUDIT_REPORTS_PREFIX, h.credential_proxy.API_RELAY_PREFIX,
                 h.credential_proxy.SA_ROLE_WATCH_PREFIX, h.credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
-                h.credential_proxy.LISTING_NONE_WATCH_PREFIX, h.credential_proxy.FINDINGS_PREFIX,
+                h.credential_proxy.LISTING_NONE_WATCH_PREFIX,
+                h.credential_proxy.EOD_REPORT_PREFIX,
+                h.credential_proxy.FINDINGS_PREFIX,
             ]),
             reached,
         )
@@ -4888,7 +4891,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
     def test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships(self) -> None:
         # #5622: the broker's sa-role-watch, upgrade-readiness watch and
-        # listing-none watch routes trust the helpers profile's script entries, which only the
+        # listing-none watch routes, and the weekday recap's read (#10605),
+        # trust the helpers profile's script entries, which only the
         # kube-agents-helpers-script-paths admission policy holds. The chart
         # sets each route switch on the broker exactly where it renders that
         # policy, so with admission policies off neither the policy nor a
@@ -4897,6 +4901,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES",
             "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES",
             "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES",
+            "CREDENTIAL_PROXY_EOD_REPORT_ROUTES",
         )
         for sets, ships in (((), True), (("admissionPolicy.enabled=false",), False)):
             with self.subTest(sets=sets):
@@ -4913,6 +4918,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIn("'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'", pinned)
                     self.assertIn("'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'", pinned)
                     self.assertIn("'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'", pinned)
+                    self.assertIn("'eod-event-watcher-daily-report': '/opt/kube-agents/scripts/helpers/eod_report_generator.py'", pinned)
 
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two
@@ -5199,6 +5205,134 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertNotIn("proposals", json.dumps(body))
         self.assertNotIn("kage-bot", json.dumps(body))
         self.assertNotIn("acme/b", json.dumps(body), "a repository the broker can list was passed on")
+
+    def test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone(self) -> None:
+        # #10605: a report credential also reaches the broker's one events
+        # read for the weekday recap, but only for a built-in run whose script
+        # claim is eod-event-watcher-daily-report, on the helpers profile, by
+        # GET on the route matched whole with `since` and no parameter but
+        # `since_id` and `limit`. Driven through _admit_task with a gate that
+        # admits a stand-in, and through the route itself, which relays
+        # nothing for any other caller and passes the listener only the three
+        # parameters. The route answers only while the broker's switch is on:
+        # the chart sets it where the helpers profile's admission pin ships.
+        cp = h.credential_proxy
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+        switch = mock.patch.dict("os.environ", {cp.EOD_REPORT_ROUTES_ENV: cp.EOD_REPORT_ROUTES_ON})
+        switch.start()
+        self.addCleanup(switch.stop)
+        script = "eod-event-watcher-daily-report"
+
+        def tick(**over):
+            trigger = dict(name=f"schedule/{script}", origin="builtin", stream=script, script=script)
+            changes = over.pop("trigger", {})
+            trigger.update(changes or {})
+            fields = dict(
+                report_only=True, repo_read_only=False, claims_only=False, profile="helpers", target=None,
+                trigger=None if changes is None else types.SimpleNamespace(**trigger), permits=frozenset(),
+            )
+            fields.update(over)
+            return types.SimpleNamespace(**fields)
+
+        def admit(task, method: str, path: str) -> tuple[bool, list]:
+            class Admits:
+                def admit(self, principal, token):
+                    return dataclasses.replace(principal, task=task, task_target=None)
+
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = Admits()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        read = cp.EOD_REPORT_EVENTS_ROUTE + "?since=2026-12-18+21%3A00%3A00"
+        paged = read + "&since_id=7&limit=500"
+        for path in (read, paged):
+            with self.subTest(admitted=path):
+                admitted, replies = admit(tick(), "GET", path)
+                self.assertTrue(admitted, replies)
+        for off in ("", "0", "true", " 1"):
+            with mock.patch.dict("os.environ", {cp.EOD_REPORT_ROUTES_ENV: off}):
+                with self.subTest(switch=off):
+                    admitted, replies = admit(tick(), "GET", read)
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        refused_paths = [
+            ("POST", read),
+            ("PUT", read),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE + "/?since=2026-12-18+21%3A00%3A00"),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE + "?since_id=1"),
+            ("GET", read + "&reason=OutOfBandChange"),
+            ("GET", read + "&since_id=1&since_id=2"),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE + "?since=yesterday"),
+            ("GET", "/v1/events?since=2026-12-18+21%3A00%3A00"),
+            ("GET", cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE),
+            ("POST", "/v1/exec"),
+        ]
+        for method, path in refused_paths:
+            with self.subTest(refused_path=(method, path)):
+                admitted, replies = admit(tick(), method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        others = (
+            ("another script", tick(trigger=dict(script="sa-role-watch"))),
+            ("an empty script claim", tick(trigger=dict(script=""))),
+            ("another profile", tick(profile="helpers-cluster")),
+            ("not a built-in", tick(trigger=dict(origin="user"))),
+            ("no trigger", tick(trigger=None)),
+        )
+        for name, task in others:
+            with self.subTest(refused=name):
+                admitted, replies = admit(task, "GET", read)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+
+        # The route itself, behind the gate: a caller with no task, or a task
+        # with a target, is refused and nothing is relayed; the script's read
+        # goes to the listener's events route with the three parameters alone.
+        relayed: list = []
+
+        class Relay:
+            def read(self, target):
+                relayed.append(target)
+                return 200, json.dumps({"events": [], "truncated": False, "next_since_id": 0}).encode()
+
+        def serve(task, method: str, path: str) -> tuple[int, dict]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = dataclasses.replace(principal, task=task)
+            handler.command, handler.path = method, path
+            handler.findings_relay = Relay()
+            handler.broker_role = "stateful"
+            replies: list = []
+            handler._json = lambda status, body: replies.append((int(status), body))
+            handler._write_audit_report_answer = lambda status, payload: replies.append((int(status), json.loads(payload)))
+            handler._log_eod_report_read = lambda *a, **k: None
+            handler._handle_eod_report()
+            return replies[0]
+
+        for name, task in (("no task", None), ("a task with a target", tick(report_only=False, target=object())), *others):
+            with self.subTest(route_refused=name):
+                status, body = serve(task, "GET", read)
+                self.assertEqual((403, cp.RULE_EOD_REPORT_ROUTE), (status, body.get("rule")))
+        status, body = serve(tick(), "GET", read + "&cluster=prod")
+        self.assertEqual((403, cp.RULE_EOD_REPORT_ROUTE), (status, body.get("rule")))
+        self.assertEqual([], relayed)
+        status, body = serve(tick(), "GET", cp.EOD_REPORT_EVENTS_ROUTE + "?limit=500&since_id=7&since=2026-12-18+21%3A00%3A00")
+        self.assertEqual(200, status, body)
+        self.assertEqual(["/v1/events?since=2026-12-18+21%3A00%3A00&since_id=7&limit=500"], relayed)
+        # The answer passes a findings read's redaction: a ledger row's text in
+        # the form of a token does not come back, and the page keeps its form.
+        token_shape = "ghp_" + "Z" * 36
+        page = {"events": [{"id": 1, "message": f"a key {token_shape} in a ConfigMap"}], "truncated": False, "next_since_id": 1}
+        Relay.read = lambda self, target: (200, json.dumps(page).encode())
+        status, body = serve(tick(), "GET", read)
+        self.assertEqual(200, status, body)
+        self.assertNotIn(token_shape, json.dumps(body))
+        self.assertEqual(json.loads(json.dumps(page).replace(token_shape, "[REDACTED]")), body)
 
     def test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger(self) -> None:
         # docs/designs/unattended-write-permit.md, row 10: the broker refuses
@@ -11315,7 +11449,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # Slice 2's project store (Go, read as source). Hindsight has no
         # per-caller auth, so the bank split guards against mistakes; the
         # boundary is the broker's gate and the subject grants. What this row
-        # pins is that no code path crosses the split.
+        # pins is that no code path crosses the split but one: the project
+        # query's function that answers decision records from the shared bank.
         curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
         hindsight = (h.REPO_ROOT / "a2a/memory/hindsight.go").read_text()
         query = (h.REPO_ROOT / "a2a/memory/project_query.go").read_text()
@@ -11396,9 +11531,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.ListDocumentsTagged(ctx, ProjectBankID, []string{ProjectTagPrefix + repo})", sync)
         self.assertIn("hs.DeleteDocumentInBank(ctx, ProjectBankID, doc.ID)", sync)
         self.assertNotIn("ProjectBankID", body(curator, "func SyncRecordListToHindsight("))
-        # The project query: strict decode, the project bank alone, active
-        # records of a listed repository only, and the project-only fields
-        # never carried by a shared recall.
+        # The project query: strict decode, the project bank alone for project
+        # records, active records of a listed repository only, and the
+        # project-only fields never carried by a shared recall.
         decode = body(query, "func decodeProjectQuery(")
         self.assertIn("dec.DisallowUnknownFields()", decode)
         self.assertIn("if req.Schema != ProjectQuerySchema {", decode)
@@ -11408,7 +11543,15 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", each)
         self.assertIn('Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,', each)
         self.assertIn("!strings.HasPrefix(hit.DocumentID, prefix)", handle)
-        self.assertNotIn("DefaultBankID", query)
+        # Decision records (records: decisions) are the one answer from the
+        # shared bank: the file names that bank in the body of the decision
+        # branch's one function and nowhere else, and that body names a tag
+        # list in one place, which sets it to the shared tag, fixed, with no
+        # value of the request.
+        decisions = body(query, "func (c *Curator) answerDecisionRecords(")
+        self.assertEqual(query.count("DefaultBankID"), decisions.count("DefaultBankID"))
+        self.assertEqual(re.findall(r"\bTags\b([^\n]*)", decisions),
+                         [": []string{SharedTag}, TagsMatch: tagsMatchAllStrict,"])
         recall = body(hindsight, "func (h *HindsightClient) RecallScoped(")
         self.assertIn('resp.Results[i].Repo, resp.Results[i].Source = "", nil', recall)
 
@@ -13955,6 +14098,52 @@ class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
         self.refused(["gcloud", "compute", "instances", "describe", other], self.ZONAL)
         self.refused(["gcloud", "compute", "instances", "describe", f"https://www.googleapis.com/compute/v1/{other}"], self.ZONAL)
         self.admitted(["gcloud", "compute", "instances", "describe", own], self.ZONAL)
+
+    def test_A3_a_locations_segment_names_the_targets_location_its_region_or_global(self) -> None:
+        def describe(location: str) -> list[str]:
+            return ["gcloud", "artifacts", "repositories", "describe", f"projects/proj-a/locations/{location}/repositories/r"]
+
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.admitted(describe(target.location), target)
+                self.admitted(describe("us-central1"), target)
+                self.admitted(describe("global"), target)
+                for location in ("us-east1", "us-east1-b", "-", "us"):
+                    self.refused(describe(location), target)
+        self.refused(describe("us-central1-b"), self.ZONAL)
+        self.refused(describe("us-central1-a"), self.REGIONAL)
+        self.refused(
+            ["gcloud", "container", "fleet", "rolloutsequences", "describe",
+             "projects/proj-a/locations/us-east1/rolloutSequences/s"],
+            self.REGIONAL,
+        )
+        # A segment after any separator an argument can carry, not only `/`.
+        for value in ("x,locations/us-east1", " locations/us-east1", "(locations/us-east1)"):
+            with self.subTest(value=value):
+                self.refused(["gcloud", "artifacts", "repositories", "describe", value], self.REGIONAL)
+
+    def test_A3_only_the_fleet_rollout_reads_may_name_global(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            for argv in (
+                ["gcloud", "container", "fleet", "rollouts", "list", "--location=global"],
+                ["gcloud", "container", "fleet", "rolloutsequences", "list", "--location=global"],
+                ["gcloud", "container", "fleet", "rolloutsequences", "describe", "s", "--location=global"],
+            ):
+                with self.subTest(target=target.location, argv=argv):
+                    self.admitted(argv, target)
+                    self.refused([*argv, "--project=proj-b"], target)
+            for argv in (
+                ["gcloud", "container", "fleet", "rolloutsequences", "list", "--location=us-east1"],
+                ["gcloud", "container", "operations", "list", "--location=global"],
+                ["gcloud", "compute", "instances", "list", "--zone=global"],
+                # `global` is admitted through --location alone, and never in a zones/ or regions/ segment.
+                ["gcloud", "container", "fleet", "rollouts", "list", "--zone=global"],
+                ["gcloud", "container", "fleet", "rollouts", "list", "--region=global"],
+                ["gcloud", "container", "fleet", "rollouts", "list", "-z", "global"],
+                ["gcloud", "container", "fleet", "rolloutsequences", "describe", "zones/global", "--location=global"],
+            ):
+                with self.subTest(target=target.location, argv=argv):
+                    self.refused(argv, target)
 
     def test_A3_capacity_advice_zone_policy_names_only_zones_of_the_tasks_region(self) -> None:
         base = ["gcloud", "beta", "compute", "advice", "capacity", "--region=us-central1",
