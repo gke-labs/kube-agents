@@ -785,15 +785,11 @@ func buildShellSandboxStatefulSetFor(agent *agentv1alpha1.PlatformAgent, authori
 	}
 }
 
-// buildShellSandboxContainers is the shell, and only the shell.
+// buildShellSandboxContainersFor is the shell, and only the shell.
 //
 // One container, because the credential runtime is never here. A broker in this
 // pod is a broker on the model's loopback, and everything that pod can reach is
 // reachable from the shell along with it — see credentialProxySandboxURL.
-func buildShellSandboxContainers(agent *agentv1alpha1.PlatformAgent, env []corev1.EnvVar) []corev1.Container {
-	return buildShellSandboxContainersFor(agent, env, false)
-}
-
 func buildShellSandboxContainersFor(agent *agentv1alpha1.PlatformAgent, env []corev1.EnvVar, autopilot bool) []corev1.Container {
 	return []corev1.Container{buildShellSandboxContainerFor(agent, env, autopilot)}
 }
@@ -989,7 +985,7 @@ func buildShellSandboxImageTreesInitContainer(agent *agentv1alpha1.PlatformAgent
 
 // resolveShellSandboxResources merges the CR's
 // spec.harness.experimental.shellSandbox.resources override over the tier's
-// row (shellSandboxTierResources; the small row is the operator's defaults),
+// row (shellSandboxTierResourcesFor; the small row is the operator's defaults),
 // one key at a time, so a CR that sets only requests.memory keeps every other
 // figure of the row. A nil override on the small row returns the defaults
 // unchanged, which the goldens and the chart's quota preflight carry.

@@ -1137,9 +1137,10 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		return done(Result{State: state}, err)
 	}
 	// The kind is the ask's words, as the bridge reads them: the message's
-	// own text, before any report or primer.
+	// own text, before any report, recalled memory, or primer.
 	a.askKind = askkind.Kind(prompt)
 	prompt = a.withPushedReport(origin, prompt, plan.framed)
+	prompt = a.withUserMemory(origin, prompt)
 	prompt = withPrimer(plan.primer, prompt)
 
 	// The live in-subject consumer opens positioned just after the
@@ -3748,6 +3749,30 @@ func (a *adapter) withPushedReport(origin *lib.Envelope, prompt string, framed *
 	a.log.Info("pushed report attached from the gateway's relay",
 		"reportTask", report.TaskID, "bytes", len(report.Text))
 	return lib.FrameReport(report.Text, prompt)
+}
+
+// withUserMemory prepends gateway-recalled conversational memories inside
+// <untrusted_user_memory> ahead of the user prompt on session turns without
+// mutating static system instructions. Profile executors skip it; malformed or
+// duplicate parts are logged and ignored fail-open.
+func (a *adapter) withUserMemory(origin *lib.Envelope, prompt string) string {
+	if a.cfg.ProfileExecutor {
+		return prompt
+	}
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return prompt
+	}
+	mem, found, err := lib.UserMemoryOf(m.Parts)
+	if err != nil {
+		a.log.Warn("userMemory part ignored; the turn runs without recalled memory", "err", err)
+		return prompt
+	}
+	if !found || len(mem.Entries) == 0 {
+		return prompt
+	}
+	a.log.Info("user memory attached from gateway recall", "state", mem.State, "entries", len(mem.Entries))
+	return lib.FrameUserMemory(mem, prompt)
 }
 
 func textFromParts(parts []lib.Part) string {

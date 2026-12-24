@@ -1202,7 +1202,7 @@ func (g *Gateway) endWithdrawnProfileBatch(ctx context.Context, rec *SessionReco
 // later end. One that still fails is logged and lost; the parent's own
 // deadline bounds its wait, as for an end a restart drops.
 func (g *Gateway) sendWithdrawnEnd(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) {
-	err := withRetry(kvRetryAttempts, func() error {
+	err := withRetry(ctx, kvRetryAttempts, func() error {
 		if g.sendChildResult(ctx, rec, parent, child, state, result, reason) {
 			return nil
 		}

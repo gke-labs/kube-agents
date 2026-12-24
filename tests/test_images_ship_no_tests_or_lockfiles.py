@@ -205,7 +205,23 @@ _SHIPPED = ("agent-base", "platform", "credential-proxy")
 # `fixtures` directory is not one: an eval case has the agent read from it.
 _TEST_FILE = re.compile(r"(^|/)(test_[^/]*\.py|conftest\.py)$")
 _TEST_DIRECTORY = re.compile(r"(^|/)(tests|__tests__|testdata)/")
-_TEST_IMPORT = re.compile(r"^\s*(?:from|import)\s+(test_\w+|conftest)\b", re.MULTILINE)
+# Shared test-only support modules under agents/platform/scripts/ whose names do
+# not start with test_. Excluded by .dockerignore and .gcloudignore.
+_TEST_SUPPORT_MODULES = (
+    "chat_cases",
+    "credential_proxy_test_support",
+    "no_live_google_auth",
+    "no_live_kubectl",
+)
+_TEST_SUPPORT_FILES = frozenset(
+    f"agents/platform/scripts/{module}.py" for module in _TEST_SUPPORT_MODULES
+)
+_TEST_IMPORT = re.compile(
+    r"^\s*(?:from|import)\s+(test_\w+|conftest|"
+    + "|".join(_TEST_SUPPORT_MODULES)
+    + r")\b",
+    re.MULTILINE,
+)
 
 # Each .dockerignore line, and a path only that line keeps out.
 _IGNORE_LINES = {
@@ -214,6 +230,7 @@ _IGNORE_LINES = {
     "agents/**/tests\n": "agents/platform/skills/x/tests/data.json",
     "agents/**/__tests__\n": "agents/chat/plugins/x/__tests__/x.test.ts",
     "agents/**/testdata\n": "agents/platform/skills/x/scripts/testdata/a.json",
+    **{f"{path}\n": path for path in sorted(_TEST_SUPPORT_FILES)},
 }
 
 # The pattern that leaves the unit tests' input out, and the fixture an eval
@@ -552,7 +569,11 @@ def copied_directories(text: str) -> list[str]:
 
 
 def is_test(path: str) -> bool:
-    return bool(_TEST_FILE.search(path) or _TEST_DIRECTORY.search(path))
+    return bool(
+        _TEST_FILE.search(path)
+        or _TEST_DIRECTORY.search(path)
+        or path in _TEST_SUPPORT_FILES
+    )
 
 
 def _tracked(directories: list[str]) -> list[str]:
@@ -1117,23 +1138,27 @@ class DockerignoreTest(unittest.TestCase):
 
     def test_a_shipped_module_that_imports_a_test_is_caught(self) -> None:
         shipped = "agents/chat/scripts/imports_a_test.py"
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / shipped
-            path.parent.mkdir(parents=True)
-            path.write_text(
-                "import os\nfrom test_session_kv_server import helper\n",
-                encoding="utf-8",
-            )
-            found = context_problems(
-                self.dockerfile,
-                self.dockerignore,
-                files=[shipped],
-                root=Path(directory),
-            )
-        self.assertEqual(
-            [f"{shipped} ships and imports test_session_kv_server, which does not"],
-            found,
-        )
+        for statement, module in (
+            ("from test_session_kv_server import helper\n", "test_session_kv_server"),
+            ("import chat_cases\n", "chat_cases"),
+            ("from no_live_kubectl import install\n", "no_live_kubectl"),
+            ("from credential_proxy_test_support import _FakeClock\n", "credential_proxy_test_support"),
+            ("import no_live_google_auth\n", "no_live_google_auth"),
+        ):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / shipped
+                path.parent.mkdir(parents=True)
+                path.write_text(f"import os\n{statement}", encoding="utf-8")
+                found = context_problems(
+                    self.dockerfile,
+                    self.dockerignore,
+                    files=[shipped],
+                    root=Path(directory),
+                )
+                self.assertEqual(
+                    [f"{shipped} ships and imports {module}, which does not"],
+                    found,
+                )
 
     def test_the_fixtures_ship(self) -> None:
         self.assertTrue((_REPO / _FIXTURE).is_file(), _FIXTURE)

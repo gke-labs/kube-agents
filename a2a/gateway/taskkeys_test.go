@@ -1118,6 +1118,9 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"active", "cur",
 		// A trigger run or a card-stop run of the record.
 		"run",
+		// A run's steps write (runStepsJob), its entry's id copied at the
+		// terminal.
+		"job",
 		// A task that a dead session pod may owe a terminal for (sweptTask):
 		// the record's active task, or the annotation that the gateway
 		// wrote on the pod at spawn.

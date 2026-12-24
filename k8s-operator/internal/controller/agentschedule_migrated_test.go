@@ -2,16 +2,25 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	ctrl "sigs.k8s.io/controller-runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	ctrl "sigs.k8s.io/controller-runtime"
+
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -28,6 +37,68 @@ func migratedMut(s *agentv1alpha1.AgentSchedule) {
 	userScheduleMut(false)(s)
 	s.Labels[MigratedFromLabel] = MigratedFromHermesCron
 	s.Annotations = map[string]string{MigratedJobIDAnnotation: "a1b2c3d4e5f6"}
+}
+
+// yieldMigrated renders the yield list as the PlatformAgent reconciler does
+// with Off in effect, listing ids under profile, so a migrated schedule's
+// Hermes copy reads as standing down. controlled false leaves out the
+// PlatformAgent's controller reference.
+func yieldMigrated(t *testing.T, f *scheduleFixture, controlled bool, profile string, ids ...string) {
+	t.Helper()
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system", UID: "agent-uid"}}
+	doc := map[string]any{"version": 2, "yield": []string{}, "mark": []string{},
+		"profiles": map[string]any{profile: map[string][]string{"yield": ids, "mark": ids}}}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: hermesCronYieldConfigMapName(agent), Namespace: agent.Namespace},
+		Data:       map[string]string{hermesCronYieldKey: string(raw) + "\n"},
+	}
+	if controlled {
+		cm.OwnerReferences = []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent",
+			Name: agent.Name, UID: agent.UID, Controller: ptr.To(true)}}
+	}
+	if err := provenanceReader(t, f).Create(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// pinFixtureProfile pins the fixture's profile to a cluster, as an
+// install's cluster agent is, so a migrated run on it names one.
+func pinFixtureProfile(t *testing.T, f *scheduleFixture) {
+	t.Helper()
+	c := f.c
+	var p agentv1alpha1.AgentProfile
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	if err := c.Update(context.Background(), &p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// hermesCronOffInEffect sets the fixture's PlatformAgent as the off-switch
+// leaves it with Off in effect: spec.schedules.hermesCron Disabled, taken
+// effect, and the HermesCron condition at reason.
+func hermesCronOffInEffect(t *testing.T, f *scheduleFixture, reason string) {
+	t.Helper()
+	var agent agentv1alpha1.PlatformAgent
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "platform-agent"}, &agent); err != nil {
+		t.Fatal(err)
+	}
+	agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{HermesCron: hermesCronOff}
+	agent.Status.HermesCron = &agentv1alpha1.HermesCronStatus{OffSinceGeneration: 1}
+	status := metav1.ConditionTrue
+	if reason != reasonHermesCronOff {
+		status = metav1.ConditionFalse
+	}
+	apimeta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{Type: hermesCronConditionType, Status: status, Reason: reason, Message: "test"})
+	if err := f.c.Update(context.Background(), &agent); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // provenanceReader is the fixture's API reader, for editing the provenance
@@ -68,59 +139,98 @@ func TestTheMigrationMarksAreThePolicysVariables(t *testing.T) {
 }
 
 // A migrated schedule within the limits, created under the provenance policy
-// in force, is admitted with no creator, and reads the deferred state every
-// admitted user schedule reads: it fires nothing, at its slots or on a
-// run-now, until the operator submits migrated schedules (the planner's pin:
-// this change alone can't ship a half-live schedule). Once the policy is
-// missing or loosened it reads ProvenancePolicyMissing in the same pass, not
-// an error, and is admitted again once the policy is back.
-func TestAMigratedScheduleIsAdmittedOnlyWhileTheProvenancePolicyHolds(t *testing.T) {
-	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
-		migratedMut(s)
-		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
-	})
-	f.r.Recorder = record.NewFakeRecorder(8)
-	for _, at := range []time.Time{hourAt(0, 45), hourAt(1, 0), hourAt(1, 5), hourAt(2, 0)} {
-		f.at(t, at)
-		cond := acceptedOf(t, f)
-		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonUserDeferred || !strings.Contains(cond.Message, "migrated") {
-			t.Fatalf("at %s: Accepted = %+v, want False/%s saying it was admitted as migrated", at.Format(time.Kitchen), cond, agentScheduleReasonUserDeferred)
-		}
+// in force, is admitted with no creator and fires at its slots like a
+// built-in: Accepted=True ScheduleValid, submitted under the migrated trigger
+// origin with no creator, no report stream and no script. Once the policy is
+// missing or loosened it reads ProvenancePolicyMissing in the same pass and
+// sends nothing more, and fires again once the policy is back.
+func TestAMigratedScheduleFiresOnlyWhileTheProvenancePolicyHolds(t *testing.T) {
+	f := newScheduleFixture(t, migratedMut)
+	yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+	hermesCronOffInEffect(t, f, reasonHermesCronOff)
+	f.at(t, hourAt(0, 45))
+	cond := acceptedOf(t, f)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != agentScheduleReasonValid || !strings.Contains(cond.Message, "migrated") {
+		t.Fatalf("Accepted = %+v, want True/%s saying it was admitted as migrated", cond, agentScheduleReasonValid)
 	}
 	if len(f.gw.sends) != 0 {
-		t.Fatalf("sends = %v, want none", f.gw.sends)
+		t.Fatalf("sends before its slot = %v", f.gw.sends)
 	}
-	if s := f.get(t); s.Status.LastHandledRunNow != "tok-1" {
-		t.Fatalf("the run-now token wasn't consumed: %+v", s.Status)
+	f.at(t, hourAt(1, 0))
+	if len(f.gw.subs) != 1 {
+		t.Fatalf("at its slot: %d submissions, want 1", len(f.gw.subs))
+	}
+	w := f.gw.subs[0]
+	if w.Trigger.Origin != scheduleTriggerOriginMigrated || w.Trigger.Name != "schedule/"+f.key.Name || w.Trigger.Stream != "" || w.Trigger.Script != "" || w.Creator != nil ||
+		w.Schedule.Namespace != f.key.Namespace || w.Schedule.Name != f.key.Name || w.Prompt == "" || w.Profile != "fleet-audit" {
+		t.Fatalf("submission = %+v, want trigger schedule/%s origin migrated, no stream, script or creator", w, f.key.Name)
 	}
 
 	deleteProvenanceBinding(t, f)
-	f.at(t, hourAt(3, 0))
-	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonProvenancePolicyMissing || !strings.Contains(cond.Message, "not in the cluster") {
+	f.at(t, hourAt(1, 30))
+	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonProvenancePolicyMissing {
 		t.Fatalf("with the binding gone: Accepted = %+v, want False/%s", cond, agentScheduleReasonProvenancePolicyMissing)
+	}
+	f.at(t, hourAt(2, 0))
+	if len(f.gw.subs) != 1 {
+		t.Fatalf("with the binding gone: %d submissions, want still 1", len(f.gw.subs))
 	}
 
 	_, binding := shippedProvenancePolicy(t)
-	binding.Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn}
 	binding.CreationTimestamp = metav1.NewTime(provenancePolicyCreated)
 	if err := provenanceReader(t, f).Create(context.Background(), binding); err != nil {
 		t.Fatal(err)
 	}
-	f.at(t, hourAt(4, 0))
-	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonProvenancePolicyMissing || !strings.Contains(cond.Message, "does not deny") {
-		t.Fatalf("with a binding that only warns: Accepted = %+v, want %s", cond, agentScheduleReasonProvenancePolicyMissing)
+	f.at(t, hourAt(2, 30))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonValid {
+		t.Fatalf("with the binding back: Accepted = %+v, want %s", cond, agentScheduleReasonValid)
 	}
+}
 
-	binding.Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny}
-	if err := provenanceReader(t, f).Update(context.Background(), binding); err != nil {
-		t.Fatal(err)
-	}
-	f.at(t, hourAt(5, 0))
-	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
-		t.Fatalf("with the binding back: Accepted = %+v, want %s", cond, agentScheduleReasonUserDeferred)
-	}
+// The policy is checked again immediately before each submit: lost between
+// the pass's admission and the submit, the run isn't sent, the slot is
+// dropped, and the schedule reads ProvenancePolicyMissing.
+func TestAMigratedRunIsNotSubmittedIfThePolicyGoesBeforeTheSubmit(t *testing.T) {
+	f := newScheduleFixture(t, migratedMut)
+	f.at(t, hourAt(0, 45))
+	reads := 0
+	base := f.r.APIReader
+	f.r.APIReader = interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding); ok {
+			reads++
+			if reads > 1 { // the admission's read passes; the one before the submit doesn't
+				return apierrors.NewNotFound(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicybindings"}, key.Name)
+			}
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}})
+	f.at(t, hourAt(1, 0))
 	if len(f.gw.sends) != 0 {
-		t.Fatalf("sends = %v, want none", f.gw.sends)
+		t.Fatalf("sends = %v, want none: the policy went before the submit", f.gw.sends)
+	}
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonProvenancePolicyMissing || !strings.Contains(cond.Message, "wasn't submitted") {
+		t.Fatalf("Accepted = %+v, want %s saying the run wasn't submitted", cond, agentScheduleReasonProvenancePolicyMissing)
+	}
+	if s := f.get(t); s.Status.PendingSlot != nil {
+		t.Fatalf("the slot is still pending: %+v", s.Status.PendingSlot)
+	}
+}
+
+// A run-now on an admitted migrated schedule (which only the operator or an
+// admin may set, under the provenance policy) starts a run, as on a built-in.
+func TestAMigratedSchedulesRunNowStartsARun(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		migratedMut(s)
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
+	})
+	yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+	hermesCronOffInEffect(t, f, reasonHermesCronOff)
+	f.at(t, hourAt(0, 45))
+	if len(f.gw.origins) != 1 || f.gw.origins[0] != scheduleTriggerOriginMigrated {
+		t.Fatalf("origins = %v, want one migrated run", f.gw.origins)
+	}
+	if s := f.get(t); s.Status.LastHandledRunNow != "tok-1" {
+		t.Fatalf("the token wasn't handled: %+v", s.Status)
 	}
 }
 
@@ -129,8 +239,8 @@ func TestAMigratedScheduleIsAdmittedWithoutTheCreatorPolicy(t *testing.T) {
 	f := newScheduleFixture(t, migratedMut)
 	f.r.CreatorPolicySignalled = func() bool { return false }
 	f.at(t, hourAt(0, 45))
-	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
-		t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonUserDeferred)
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonValid {
+		t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonValid)
 	}
 }
 
@@ -231,7 +341,7 @@ func TestAScheduleMarkedBeforeTheProvenancePolicyNeedsAdoption(t *testing.T) {
 			cond := acceptedOf(t, f)
 			want := agentScheduleReasonNeedsAdoption
 			if tc.admitted {
-				want = agentScheduleReasonUserDeferred
+				want = agentScheduleReasonValid
 			}
 			if cond == nil || cond.Reason != want {
 				t.Fatalf("Accepted = %+v, want %s", cond, want)
@@ -248,6 +358,7 @@ func TestAScheduleMarkedBeforeTheProvenancePolicyNeedsAdoption(t *testing.T) {
 // over. A migrated schedule is capped too.
 func TestTheCapCountsAdmittedMigratedSchedules(t *testing.T) {
 	f, mk := capFixture(t)
+	pinFixtureProfile(t, f)
 	for i := range 31 {
 		mk(fmt.Sprintf("m%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), migratedMut)
 	}
@@ -264,7 +375,7 @@ func TestTheCapCountsAdmittedMigratedSchedules(t *testing.T) {
 	// The newest migrated one, m30, has 30 migrated and one stamped ahead.
 	f.key.Name = "m30"
 	f.at(t, hourAt(1, 55))
-	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonValid {
 		t.Fatalf("m30 with 31 ahead: Accepted = %+v, want admitted", cond)
 	}
 	mk("s01", "kubeagents-system", scheduleCreated.Add(-2*time.Minute), nil)
@@ -288,8 +399,21 @@ func TestAScheduleCappedByMigratedNeighboursIsRetried(t *testing.T) {
 			t.Fatalf("%s: RequeueAfter = %s, want retried = %t", what, res.RequeueAfter, want)
 		}
 	}
+	t.Run("migrated neighbours with no cluster target take no place", func(t *testing.T) {
+		// Refused (ProfileTierDisallowed): they never run, so they don't cap
+		// the stamped schedule.
+		f, mk := capFixture(t)
+		for i := range 32 {
+			mk(fmt.Sprintf("m%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), migratedMut)
+		}
+		f.at(t, hourAt(1, 45))
+		if cond := acceptedOf(t, f); cond == nil || cond.Reason == agentScheduleReasonUserLimitExceeded {
+			t.Fatalf("with 32 unrunnable migrated ahead: Accepted = %+v, want not capped", cond)
+		}
+	})
 	t.Run("migrated neighbours", func(t *testing.T) {
 		f, mk := capFixture(t)
+		pinFixtureProfile(t, f)
 		for i := range 32 {
 			mk(fmt.Sprintf("m%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), migratedMut)
 		}
@@ -324,6 +448,7 @@ func TestAScheduleCappedByMigratedNeighboursIsRetried(t *testing.T) {
 // is retried, so it is admitted within the retry once that policy goes.
 func TestAMigratedScheduleCappedByStampedNeighboursIsRetried(t *testing.T) {
 	f, mk := capFixture(t)
+	pinFixtureProfile(t, f)
 	for i := range 32 {
 		mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
 	}
@@ -338,8 +463,9 @@ func TestAMigratedScheduleCappedByStampedNeighboursIsRetried(t *testing.T) {
 	}
 	f.r.CreatorPolicySignalled = func() bool { return false }
 	f.at(t, hourAt(1, 47))
-	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
-		t.Fatalf("creator policy gone: Accepted = %+v, want admitted", cond)
+	// Admitted, a migrated schedule is accepted and fires (acceptMigrated).
+	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != agentScheduleReasonValid {
+		t.Fatalf("creator policy gone: Accepted = %+v, want True/%s (admitted)", cond, agentScheduleReasonValid)
 	}
 }
 
@@ -525,4 +651,151 @@ func TestMigratedSchedulesAreRetriedForTheProvenancePolicy(t *testing.T) {
 	if res := g.at(t, hourAt(0, 45)); res.RequeueAfter != 0 {
 		t.Fatalf("admitted stamped: RequeueAfter = %s, want none", res.RequeueAfter)
 	}
+}
+
+// I-1020's transition: an admitted migrated schedule whose Hermes cron copy
+// still runs reads Accepted=True ScheduleValid (so the yield list can stand
+// that copy down) but submits nothing, and says so on Submitted. It submits
+// once its job is in the yield list the PlatformAgent controls, and from the
+// release that removes Hermes cron whatever the list says.
+func TestAMigratedScheduleIsHeldWhileItsHermesCopyRuns(t *testing.T) {
+	held := func(t *testing.T, f *scheduleFixture) {
+		t.Helper()
+		f.at(t, hourAt(0, 45))
+		f.at(t, hourAt(1, 0))
+		if len(f.gw.subs) != 0 {
+			t.Fatalf("submitted %d runs while the Hermes copy runs", len(f.gw.subs))
+		}
+		if c := acceptedOf(t, f); c == nil || c.Status != metav1.ConditionTrue || c.Reason != agentScheduleReasonValid {
+			t.Fatalf("Accepted = %+v, want True/%s so the job can yield", c, agentScheduleReasonValid)
+		}
+		c := apimeta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted)
+		if c == nil || c.Status != metav1.ConditionFalse || c.Reason != agentScheduleReasonHermesStillRunning {
+			t.Fatalf("Submitted = %+v, want False/%s", c, agentScheduleReasonHermesStillRunning)
+		}
+	}
+	fires := func(t *testing.T, f *scheduleFixture) {
+		t.Helper()
+		f.at(t, hourAt(0, 45))
+		f.at(t, hourAt(1, 0))
+		if len(f.gw.subs) != 1 || f.gw.subs[0].Trigger.Origin != scheduleTriggerOriginMigrated {
+			t.Fatalf("submissions = %+v, want one migrated run", f.gw.subs)
+		}
+	}
+	t.Run("Off not in effect: no yield list, held", func(t *testing.T) {
+		held(t, newScheduleFixture(t, migratedMut))
+	})
+	t.Run("Off in effect, its job not listed: held", func(t *testing.T) {
+		f := newScheduleFixture(t, migratedMut)
+		yieldMigrated(t, f, true, "fleet-audit", "another-job")
+		hermesCronOffInEffect(t, f, reasonHermesCronOff)
+		held(t, f)
+	})
+	t.Run("listed, but Off not in effect (a stale list): held", func(t *testing.T) {
+		f := newScheduleFixture(t, migratedMut)
+		yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+		held(t, f)
+	})
+	for _, reason := range []string{reasonHermesCronYieldUnreadable, reasonHermesCronYieldNotApplied, reasonHermesCronImagesOverridden} {
+		t.Run("listed, but nothing yields ("+reason+"): held", func(t *testing.T) {
+			f := newScheduleFixture(t, migratedMut)
+			yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+			hermesCronOffInEffect(t, f, reason)
+			held(t, f)
+		})
+	}
+	t.Run("listed under another profile: held", func(t *testing.T) {
+		f := newScheduleFixture(t, migratedMut)
+		yieldMigrated(t, f, true, "cluster", "a1b2c3d4e5f6")
+		hermesCronOffInEffect(t, f, reasonHermesCronOff)
+		held(t, f)
+	})
+	t.Run("a list the PlatformAgent doesn't control: held", func(t *testing.T) {
+		f := newScheduleFixture(t, migratedMut)
+		yieldMigrated(t, f, false, "fleet-audit", "a1b2c3d4e5f6")
+		hermesCronOffInEffect(t, f, reasonHermesCronOff)
+		held(t, f)
+	})
+	t.Run("its job listed: submitted", func(t *testing.T) {
+		f := newScheduleFixture(t, migratedMut)
+		yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+		hermesCronOffInEffect(t, f, reasonHermesCronOff)
+		fires(t, f)
+	})
+	t.Run("the removal release: submitted with no list", func(t *testing.T) {
+		savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
+		t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
+		hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.70.0" }
+		fires(t, newScheduleFixture(t, migratedMut))
+	})
+	t.Run("the release before removal: held", func(t *testing.T) {
+		savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
+		t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
+		hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.69.3" }
+		held(t, newScheduleFixture(t, migratedMut))
+	})
+}
+
+// A migrated run gets no report credential, so the gateway refuses one whose
+// route names no cluster. Such a schedule isn't admitted: admitted, it would
+// stand its Hermes copy down and run nowhere; not admitted, it never yields
+// and Hermes keeps running it. The gateway's two routes to a cluster are the
+// profile's pin, or a profile that takes a target with the run naming all of
+// project, location and cluster.
+func TestAMigratedScheduleIsAdmittedOnlyWithAClusterTarget(t *testing.T) {
+	pinned := &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	takesTarget := []agentv1alpha1.AgentProfileParameter{{Name: "project"}, {Name: "location"}, {Name: "cluster"}}
+	full := map[string]string{"project": "p1", "location": "us-east1", "cluster": "prod"}
+	for _, tc := range []struct {
+		name    string
+		ref     *agentv1alpha1.AgentProfileClusterRef
+		params  []agentv1alpha1.AgentProfileParameter
+		yield   bool
+		sched   map[string]string
+		problem string
+	}{
+		{"pinned, no target named", pinned, nil, false, nil, ""},
+		{"pinned, its own cluster named", pinned, nil, false, full, ""},
+		{"pinned, another cluster named", pinned, nil, false, map[string]string{"project": "p1", "location": "us-east1", "cluster": "dev"}, "names another target"},
+		{"takes a target, all three named", nil, takesTarget, false, full, ""},
+		{"takes a target, cluster alone", nil, takesTarget, false, map[string]string{"cluster": "prod"}, "doesn't name all of"},
+		{"takes a target, none named", nil, takesTarget, false, nil, "doesn't name all of"},
+		{"no pin and no target", nil, nil, false, full, "doesn't declare the schedule's parameter"},
+		{"no pin and no target, none named", nil, nil, false, nil, "doesn't take a cluster target"},
+		{"project-shaped", nil, []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}}, false, map[string]string{"project": "p1"}, "doesn't take a cluster target"},
+		{"takes a target but yields to a pinned profile", nil, takesTarget, true, full, "yieldToPinned"},
+		// The gateway's parameter check (checkDeclaredParameters).
+		{"pinned, a required parameter the import doesn't name", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "namespace", Required: true}}, false, nil, "requires parameter \"namespace\""},
+		{"pinned, an optional parameter unnamed", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "namespace"}}, false, nil, ""},
+		{"pinned, a parameter the profile doesn't declare", pinned, nil, false, map[string]string{"namespace": "x"}, "doesn't declare the schedule's parameter \"namespace\""},
+		{"takes a target, all three named, another required one missing", nil, append(slices.Clone(takesTarget), agentv1alpha1.AgentProfileParameter{Name: "namespace", Required: true}), false, full, "requires parameter"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit"}}
+			p.Spec.ClusterRef, p.Spec.Parameters, p.Spec.YieldToPinned = tc.ref, tc.params, tc.yield
+			got := migratedClusterProblem(p, tc.sched)
+			if (tc.problem == "") != (got == "") || !strings.Contains(got, tc.problem) {
+				t.Fatalf("problem = %q, want one containing %q", got, tc.problem)
+			}
+		})
+	}
+	t.Run("through the reconciler: no cluster target, not accepted and never yields", func(t *testing.T) {
+		f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+			migratedMut(s)
+			s.Spec.Parameters = map[string]string{"project": "p1"}
+		})
+		yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+		f.at(t, hourAt(0, 45))
+		f.at(t, hourAt(1, 0))
+		c := acceptedOf(t, f)
+		if c == nil || c.Status != metav1.ConditionFalse || c.Reason != agentScheduleReasonProfileDisallowed || !strings.Contains(c.Message, "must name a cluster") {
+			t.Fatalf("Accepted = %+v, want False/%s naming the missing cluster", c, agentScheduleReasonProfileDisallowed)
+		}
+		if hermesCronScheduleFires(f.get(t)) {
+			t.Fatal("a schedule with no cluster target reads as firing, so its Hermes copy would yield")
+		}
+		if len(f.gw.subs) != 0 {
+			t.Fatalf("submitted %d runs with no cluster target", len(f.gw.subs))
+		}
+	})
 }

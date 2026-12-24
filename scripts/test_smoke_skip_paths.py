@@ -41,12 +41,27 @@ from pathlib import Path
 from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+_TESTS_DIR = _HERE.parent / "tests"
+for _dir in (_HERE, _TESTS_DIR):
+    if str(_dir) not in sys.path:
+        sys.path.insert(0, str(_dir))
 
 import merge_gate as gate
+from test_gcloudignore import gcloud_ignored, parse_gcloudignore
+from test_images_ship_no_tests_or_lockfiles import (
+    ignore_rules as dockerignore_rules,
+    ignored as dockerignore_ignored,
+)
 
 ROOT = _HERE.parent
+ROOT_DOCKERIGNORE = ".dockerignore"
+ROOT_GCLOUDIGNORE = ".gcloudignore"
+OWN_DOCKERIGNORE_SUFFIX = ".dockerignore"
+AGENTS_PREFIX = "agents/"
+#: Tracked trees under `agents/` that no image copies (contributor protocol only).
+AGENTS_UNCOPIED_PREFIXES = ("agents/contributor/",)
+#: Non-root persona sub-contexts built by `a2a/Dockerfile.persona-*` (never skipped).
+AGENTS_PERSONA_RE = re.compile(r"^agents/[^/]+/persona/")
 #: The steps of pull-kube-agents-smoke-test, in the order its command runs them.
 JOB_SCRIPTS = (
     "hack/ci-revalidate.sh",
@@ -107,6 +122,27 @@ PROW_MODE_ON_DEMAND = "on_demand"
 #: to PROW_MODE_ON_DEMAND alongside the oss-test-infra PR that removes
 #: `skip_if_only_changed` (leaving `always_run: false` with no path trigger).
 PROW_JOB_EXPECTED_MODE = PROW_MODE_SKIP_LIST
+#: Prow's `skip_if_only_changed` before oss-test-infra takes the widened pattern.
+#: It skips a strict subset of what `SMOKE_SKIP_RE` skips, so no pull request waits
+#: on it while kube-agents lands ahead of oss-test-infra; delete this once Prow
+#: carries the updated `SMOKE_SKIP_RE`.
+PROW_BEFORE = (
+    r"^(docs/|\.github/|\.agents/|\.claude/|examples/|tests/|admin_console/|terraform/"
+    r"|agents/contributor/|bench/cuj/|bench/dashboard/|bench/tests/"
+    r"|hack/slack-live-check/|scripts/dev/|scripts/eval_dashboard/|scripts/feedback_form/"
+    r"|scripts/release/|scripts/testdata/)"
+    r"|^scripts/test_[^/]+\.py$|_test\.go$|^[^/]+\.md$|^(hack|scripts)/[^/]+\.md$"
+    r"|^hack/(ci-dashboard-refresh\.sh|conformance-mutations\.py|pool_pressure_cron\.sh"
+    r"|slack-live-check-run\.sh)$"
+    r"|^scripts/(case_owner|check_[a-z_]+|classify_risk|domain_allowlist|domain_coverage"
+    r"|eval_rosters|generate_docs|github_api|hold_unresolved_threads|merge_gate"
+    r"|notify_broken_main|notify_flaky_check|pool_pressure|request_reviewers|rerun_failed_checks"
+    r"|skill_overlay|sync-upstream-skills)\.py$"
+    r"|^scripts/installer/(README\.md|common\.sh|installer_common\.sh|min_versions\.sh"
+    r"|print_instructions_[a-z]+\.sh)$"
+    r"|^(LICENSE|OWNERS|OWNERS_ALIASES|\.gitignore|install\.sh|upgrade\.sh|uninstall\.sh"
+    r"|install\.defaults\.env|install\.env\.example|requirements-test\.txt)$"
+)
 _PROW_JOB_START_RE = re.compile(rf"^(?P<indent> *)- name: {re.escape(PROW_JOB)}\s*(?:#.*)?$")
 _PROW_SKIP_RE = re.compile(r"^skip_if_only_changed:\s*'((?:[^']|'')*)'\s*(?:#.*)?$")
 _PROW_DISALLOWED_ONDEMAND_RE = re.compile(r"^(?:skip_if_only_changed|run_if_changed|<<)\s*:")
@@ -182,8 +218,14 @@ def build_dockerfiles():
 
 
 def image_sources(files):
-    """{path: the Dockerfile that copies it} for every image cloudbuild-ci.yaml builds."""
+    """{path: the Dockerfile that copies it} for every image cloudbuild-ci.yaml builds.
+
+    For root-context Dockerfiles without a sidecar `<Dockerfile>.dockerignore`,
+    paths excluded by the root `.dockerignore` never enter the build context.
+    """
     copied = {}
+    root_rules = dockerignore_rules((ROOT / ROOT_DOCKERIGNORE).read_text(encoding="utf-8"))
+    root_ignored_cache = {}
     for dockerfile in build_dockerfiles():
         joined = (ROOT / dockerfile).read_text().replace("\\\n", " ")
         sources = []
@@ -198,11 +240,19 @@ def image_sources(files):
         named = [s for s in sources if s != "."]
         at_root = bool(named) and all((ROOT / s).exists() for s in named)
         context = "" if at_root else os.path.dirname(dockerfile)
+        use_root_ignore = at_root and not (ROOT / (dockerfile + OWN_DOCKERIGNORE_SUFFIX)).is_file()
         for source in sources:
             prefix = os.path.normpath(os.path.join(context, source))
             prefix = "" if prefix == "." else prefix
             for path in files:
                 if path == prefix or path.startswith(prefix + "/" if prefix else ""):
+                    if use_root_ignore:
+                        is_ignored = root_ignored_cache.get(path)
+                        if is_ignored is None:
+                            is_ignored = dockerignore_ignored(path, root_rules)
+                            root_ignored_cache[path] = is_ignored
+                        if is_ignored:
+                            continue
                     copied.setdefault(path, dockerfile)
     return copied
 
@@ -336,6 +386,8 @@ class SkipListTest(unittest.TestCase):
             "scripts/installer/gke_dns_endpoint.sh",
             "deploy/docker/patches/patchlib.py",
             "agents/platform/SOUL.md",
+            "agents/platform/scripts/credential_proxy.py",
+            "agents/platform/skills/fleet-audit/scripts/fixtures/dr_region_capacity_gap.json",
             "k8s-operator/.dockerignore",
             "k8s-api-proxy/go.mod",
             "charts/kube-agents/values.yaml",
@@ -358,6 +410,26 @@ class SkipListTest(unittest.TestCase):
                 continue
             with self.subTest(dockerfile=dockerfile):
                 self.assertNotRegex((ROOT / dockerfile).read_text(), r"\bgo\s+test\b")
+
+    def test_agents_skipped_paths_are_excluded_from_images_and_uploads(self):
+        """What makes skipped `agents/` paths safe: both .dockerignore and .gcloudignore drop them."""
+        docker_rules = dockerignore_rules((ROOT / ROOT_DOCKERIGNORE).read_text(encoding="utf-8"))
+        gcloud_rules = parse_gcloudignore((ROOT / ROOT_GCLOUDIGNORE).read_text(encoding="utf-8"))
+        gcloud_cache = {}
+        agents_skipped = [
+            p
+            for p in self.skipped
+            if p.startswith(AGENTS_PREFIX) and not under(p, AGENTS_UNCOPIED_PREFIXES)
+        ]
+        self.assertGreater(len(agents_skipped), 100, "no skipped agents/ test paths found; pattern is stale")
+        not_docker_ignored = [p for p in agents_skipped if not dockerignore_ignored(p, docker_rules)]
+        not_gcloud_ignored = [
+            p for p in agents_skipped if not gcloud_ignored(p, gcloud_rules, cache=gcloud_cache)
+        ]
+        in_persona = [p for p in agents_skipped if AGENTS_PERSONA_RE.match(p)]
+        self.assertEqual(not_docker_ignored, [], "skipped agents/ path is not excluded by .dockerignore")
+        self.assertEqual(not_gcloud_ignored, [], "skipped agents/ path is not excluded by .gcloudignore")
+        self.assertEqual(in_persona, [], "skipped agents/ path lives inside a persona sub-context")
 
     def test_new_folders_run_the_eval(self):
         for path in ("newdir/x.py", "agents/newpersona/SOUL.md", "a2a/newsvc/main.go", "bench/newdir/x.py",
@@ -436,7 +508,10 @@ class ProwCopyParserTest(unittest.TestCase):
 
     def test_prow_copy_dispatch_offline(self):
         escaped = gate.SMOKE_SKIP_RE.pattern.replace("'", "''")
+        before_escaped = PROW_BEFORE.replace("'", "''")
         skip_doc = f"  - name: {PROW_JOB}\n    skip_if_only_changed: '{escaped}'\n"
+        before_doc = f"  - name: {PROW_JOB}\n    skip_if_only_changed: '{before_escaped}'\n"
+        stale_other_doc = f"  - name: {PROW_JOB}\n    skip_if_only_changed: '^docs/'\n"
         on_demand_doc = f"  - name: {PROW_JOB}\n    always_run: false\n"
         missing_doc = "  - name: unrelated-job\n    always_run: false\n"
         malformed_doc = f'  - name: {PROW_JOB}\n    always_run: false\n    skip_if_only_changed: "^docs/"\n'
@@ -444,8 +519,12 @@ class ProwCopyParserTest(unittest.TestCase):
         always_true_doc = f"  - name: {PROW_JOB}\n    always_run: true\n"
         yaml_merge_doc = f"  - name: {PROW_JOB}\n    <<: *base\n    always_run: false\n"
 
-        # Default mode requires skip_if_only_changed and rejects on-demand or malformed configs.
+        # Default mode requires skip_if_only_changed, skips on exact PROW_BEFORE, and rejects other mismatches.
         self._run_prow_copy_with_doc(skip_doc, PROW_MODE_SKIP_LIST)
+        with self.assertRaises(unittest.SkipTest):
+            self._run_prow_copy_with_doc(before_doc, PROW_MODE_SKIP_LIST)
+        with self.assertRaises(AssertionError):
+            self._run_prow_copy_with_doc(stale_other_doc, PROW_MODE_SKIP_LIST)
         for label, doc, expected in (
             ("missing job", missing_doc, "not found"),
             ("on-demand while skip_list expected", on_demand_doc, "on_demand"),
@@ -464,6 +543,7 @@ class ProwCopyParserTest(unittest.TestCase):
         for label, doc, expected in (
             ("missing job", missing_doc, "not found"),
             ("skip_if_only_changed still present", skip_doc, "not configured on-demand"),
+            ("PROW_BEFORE still present", before_doc, "not configured on-demand"),
             ("malformed trigger", malformed_doc, "not configured on-demand"),
             ("run_if_changed", run_if_doc, "not configured on-demand"),
             ("always_run true", always_true_doc, "not configured on-demand"),
@@ -505,6 +585,8 @@ class ProwCopyTest(unittest.TestCase):
                     else ""
                 )
                 self.fail(f"{PROW_JOB} in {PROW_YAML_URL} has no single-quoted skip_if_only_changed{hint}")
+            if pattern == PROW_BEFORE:
+                self.skipTest("Prow still carries the list from before SMOKE_SKIP_RE widened")
             self.assertEqual(pattern, gate.SMOKE_SKIP_RE.pattern)
         elif PROW_JOB_EXPECTED_MODE == PROW_MODE_ON_DEMAND:
             try:
@@ -518,6 +600,11 @@ class ProwCopyTest(unittest.TestCase):
             )
         else:
             self.fail(f"unsupported PROW_JOB_EXPECTED_MODE: {PROW_JOB_EXPECTED_MODE!r}")
+
+    def test_prows_old_list_skips_nothing_the_gate_does_not(self):
+        old = re.compile(PROW_BEFORE)
+        files = tracked()
+        self.assertEqual([p for p in files if old.search(p) and not gate.SMOKE_SKIP_RE.search(p)], [])
 
 
 if __name__ == "__main__":

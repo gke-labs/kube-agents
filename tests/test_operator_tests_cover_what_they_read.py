@@ -28,6 +28,8 @@ _COVERED_READS = {
     "a2a/authcallout/testdata": "a2a/authcallout/testdata/**",
     "a2a/lib/testdata": "a2a/lib/testdata/**",
     "a2a/dispatch/testdata": "a2a/dispatch/testdata/**",
+    "a2a/gateway/testdata": "a2a/gateway/testdata/**",
+    "a2a/gateway/resolved_scope.go": "a2a/gateway/resolved_scope.go",
     "a2a/capability/testdata": "a2a/capability/testdata/**",
     "agents/platform/scripts/testdata/operator-tier-permissions.json": "agents/platform/scripts/testdata/operator-tier-permissions.json",
     "a2a/cmd/verifier/capbucket.go": "a2a/cmd/verifier/capbucket.go",
@@ -36,6 +38,7 @@ _COVERED_READS = {
     "images.json": "images.json",
     "scripts/generate_docs.py": "scripts/generate_docs.py",
     "tests/data/served_forge_keys.json": "tests/data/served_forge_keys.json",
+    "a2a/internal/envtestguard": "a2a/internal/envtestguard/**",
 }
 
 # Directories operator tests read today that the filter does not cover.

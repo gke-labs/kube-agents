@@ -19,9 +19,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -3776,3 +3778,1140 @@ class RelayListing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeHelperState:
+    """Stands in for helper_state (#5622) as its API is pinned: ``stream_name``
+    maps a canary's dry_run parameter to the ``-canary`` stream, ``load``
+    answers the record the test seeds, ``classify`` calls a failure standing
+    when the loaded record holds one with the same stage, class and
+    signature, and ``save_ok``/``save_failed`` record what the run wrote."""
+
+    def __init__(self, state=None, failure=None):
+        self.loaded = None if state is None and failure is None else {"run_id": "run-before", "v": 1, "state": state or {}, "failure": failure}
+        self.loads, self.classified, self.saves = [], [], []
+
+    @staticmethod
+    def stream_name(base):
+        return base + "-canary" if os.environ.get("KA_PARAM_DRY_RUN") == "true" else base
+
+    def load(self, stream):
+        self.loads.append(stream)
+        return None if self.loaded is None else ("run-before", self.loaded)
+
+    def classify(self, loaded, failure):
+        self.classified.append(failure)
+        previous = loaded[1]["failure"] if loaded is not None else None
+
+        def fingerprint(f):
+            return (f["stage"], f["error_class"], f.get("signature"))
+
+        same = failure is not None and previous is not None and fingerprint(failure) == fingerprint(previous)
+        return __import__("types").SimpleNamespace(
+            new_failure=failure is not None and not same, standing=same,
+            recovered=failure is None and previous is not None, previous=previous, failure=failure)
+
+    def save_ok(self, stream, state, summary):
+        self.saves.append({"stream": stream, "state": json.loads(json.dumps(state)), "summary": summary, "failure": None})
+
+    def save_failed(self, stream, loaded, failure):
+        self.saves.append({"stream": stream, "loaded": loaded, "summary": None, "failure": failure})
+
+    def then(self):
+        """The store the next run loads: this run's saved state."""
+        return FakeHelperState(self.saves[-1]["state"])
+
+
+def child_part_text(cluster_cid, namespaces, **fields):
+    """A stall-scan child's printed part for a cluster: {namespace: [findings]}."""
+    part = stall_watch.ClusterPart(cluster_cid)
+    part.started = True
+    part.namespaces = sorted(namespaces)
+    for namespace, rows in namespaces.items():
+        part.read_scopes.add(stall_watch.scope_key(cluster_cid, namespace))
+        for f in rows:
+            part.rows[stall_watch.ledger_key(cluster_cid, f)] = {"cluster": cluster_cid, **f}
+    for name, value in fields.items():
+        setattr(part, name, value)
+    return stall_watch.part_to_child_text(part)
+
+
+MISSING = object()
+
+
+class FakeDelegateClient:
+    """Stands in for the worker's delegate client (fanout-plan PR B):
+    ``delegate`` records the round, ``wait`` answers each child from
+    ``answers`` ({cid: (state, text)}); a cluster missing from it gets no
+    result."""
+
+    ADVERTISED = {"delegateTargets": {"scriptChildren": True, "targets": [{"name": "helpers-cluster", "scripts": ["stall-scan"]}]}}
+
+    def __init__(self, answers, advertised=ADVERTISED, sweep=None, page=None):
+        self.answers = answers
+        self.advertised = advertised
+        # The gateway's scopeClustersSweep and scopeClusters parts; RunRecord
+        # fills a sweep of its two clusters when a test sets none.
+        self.sweep = sweep
+        self.page = page
+        self.rounds = []
+
+    def targets(self):
+        if not isinstance(self.advertised, dict):
+            return self.advertised
+        parts = dict(self.advertised)
+        if self.sweep is not None:
+            parts[stall_watch.SWEEP_PART] = self.sweep
+        if self.page is not None:
+            parts[stall_watch.PAGE_PART] = self.page
+        return parts
+
+    def delegate(self, tasks):
+        self.rounds.append(tasks)
+
+    def wait(self):
+        results = []
+        # As the worker answers (a2a/lib/scriptdelegate.go ScriptChildResult):
+        # the entry's 1-based place in the round, and the child profile's name.
+        for entry, task in enumerate(self.rounds[-1], start=1):
+            p = task["parameters"]
+            key = stall_watch.cluster_id(p["project"], p["cluster"], p["location"])
+            if key in self.answers:
+                state, text = self.answers[key]
+                results.append({"entry": entry, "target": task["addressee"], "state": state, "text": text})
+        return results
+
+
+class RunRecord(ResolvedScope):
+    """The watch as the helpers profile's script-run task: its ledger in the
+    run record, each cluster read by a stall-scan child, [SILENT] when quiet."""
+
+    def setUp(self):
+        super().setUp()
+        token = self.home / "task-token"
+        token.write_text("t")
+        p = patch.dict(os.environ, {stall_watch.TASK_TOKEN_FILE_ENV: str(token), stall_watch.HERMES_HOME_ENV: "",
+                                    stall_watch.MANAGEMENT_PROJECT_PARAM_ENV: PROJECT, "KA_PARAM_DRY_RUN": "true"})
+        p.start()
+        self.addCleanup(p.stop)
+        self.next_mode()
+        # A script task reads no scope file: its clusters come from the
+        # gateway's sweep part, so the variables naming the files are unset.
+        os.environ[stall_watch.fleet_scope_targets.SCOPE_FILE_ENV] = ""
+        os.environ[stall_watch.fleet_scope_targets.RESOLVED_SCOPE_FILE_ENV] = ""
+        self.c, self.m = cid("c"), cid("m", project=self.MEMBER)
+        os.environ[stall_watch.SETTINGS_FILE_ENV] = str(self.home / "schedule-settings.json")
+
+    @staticmethod
+    def sweep_of(*cids, **fields):
+        clusters = []
+        for c in cids:
+            project, name, location = stall_watch.split_cluster_id(c)
+            clusters.append({"project": project, "location": location, "cluster": name})
+        return {"count": len(clusters), "offset": 0, "clusters": clusters, "truncated": False, "notListed": 0, **fields}
+
+    def run_script(self, store, answers, argv=(), fleet=None, now="2026-10-02T12:30:00+00:00", client=None, settings=None):
+        """`settings` is the stallWatch object the worker's schedule settings
+        file carries ({} is the defaults), or MISSING for no file at all."""
+        path = self.home / "schedule-settings.json"
+        if settings is MISSING:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(json.dumps({"v": 1, "settings": {"stallWatch": {} if settings is None else settings}}))
+        client = client or FakeDelegateClient(answers)
+        if client.sweep is None and not getattr(client, "no_sweep", False):
+            client.sweep = self.sweep_of(self.c, self.m)
+        fake = FakeFleet(fleet or {"c": {}})
+        out = io.StringIO()
+        with patch.dict(sys.modules, {"helper_state": store, "delegate_client": client}), \
+                patch.object(stall_watch, "run_sandbox", fake), patch.object(stall_watch, "now_iso", return_value=now), redirect_stdout(out):
+            code = stall_watch.main(list(argv))
+        self.assertEqual(code, 0)
+        return out.getvalue(), client, fake
+
+    def quiet(self):
+        return {self.c: ("completed", child_part_text(self.c, {"storefront": []})), self.m: ("completed", child_part_text(self.m, {"checkout": []}))}
+
+    def stalled(self):
+        return {self.c: ("completed", child_part_text(self.c, {"storefront": GATEWAY_ROWS})), self.m: ("completed", child_part_text(self.m, {"checkout": []}))}
+
+    def test_only_a_script_task_without_a_hermes_home_runs_on_the_record(self):
+        self.assertTrue(stall_watch.run_record_mode())
+        with patch.dict(os.environ, {stall_watch.HERMES_HOME_ENV: "/opt/data"}):
+            self.assertFalse(stall_watch.run_record_mode())
+        with patch.dict(os.environ, {stall_watch.TASK_TOKEN_FILE_ENV: ""}):
+            self.assertFalse(stall_watch.run_record_mode())
+
+    def test_each_cluster_is_one_script_child_and_no_cluster_is_read_here(self):
+        store = FakeHelperState()
+        _, client, fake = self.run_script(store, self.quiet())
+        [round_] = client.rounds
+        self.assertEqual(sorted(round_, key=lambda t: t["parameters"]["project"]), [
+            {"addressee": "helpers-cluster", "script": "stall-scan", "parameters": {"project": self.MEMBER, "location": LOCATION, "cluster": "m"}},
+            {"addressee": "helpers-cluster", "script": "stall-scan", "parameters": {"project": PROJECT, "location": LOCATION, "cluster": "c"}},
+        ])
+        self.assertEqual(fake.scanned(), [])
+        self.assertFalse([argv for argv, _, _ in fake.calls if argv[:1] == ["kubectl"] or "get-credentials" in argv])
+        self.assertFalse([t for t in round_ if "text" in t], "a script entry never carries a text key")
+
+    def test_a_quiet_canary_tick_prints_exactly_silent_and_saves_on_its_own_stream(self):
+        store = FakeHelperState()
+        out, _, _ = self.run_script(store, self.quiet())
+        self.assertEqual(out, stall_watch.RUN_RECORD_SILENT + "\n")
+        self.assertEqual(store.loads, ["stall-watch-canary"])
+        [save] = store.saves
+        self.assertEqual(save["stream"], "stall-watch-canary")
+        self.assertIsNone(save["state"]["sweep_error"])
+        self.assertEqual(save["state"][stall_watch.CREDENTIALS_KEY], {})
+        self.assertEqual(save["summary"], {stall_watch.RUN_RECORD_LINES_KEY: [],
+                                           stall_watch.RUN_RECORD_COVERAGE_KEY: {"read": 2, "sweepable": 2, "not_listed": 0, "window_cut": False, "discovery_reads": 0, "failed": 0}})
+
+    def test_a_canary_says_what_it_would_raise_raises_nothing_and_its_rows_age(self):
+        store = FakeHelperState()
+        out, _, _ = self.run_script(store, self.stalled())
+        self.assertIn(f"{stall_watch.DRY_RUN_PREFIX} would raise an alert for", out)
+        self.assertEqual(self.kv.alerts, [])
+        rows = store.saves[0]["state"]["stalls"]
+        self.assertTrue(rows)
+        first_seen = {k: v["first_seen"] for k, v in rows.items()}
+        nxt = store.then()
+        self.run_script(nxt, self.stalled(), now="2026-10-02T13:00:00+00:00")
+        self.assertEqual({k: v["first_seen"] for k, v in nxt.saves[0]["state"]["stalls"].items()}, first_seen)
+
+    NOW = "2026-10-02T12:30:00+00:00"
+
+    def seed_rows(self, ages):
+        """A stall in each namespace on cluster c, {namespace: stalled_seconds}."""
+        return {self.c: ("completed", child_part_text(self.c, {ns: [finding(ns, f"Deployment/{ns}-api", "generation-lag", "generation 2 observed 1", stalled_seconds=age)]
+                                                                for ns, age in ages.items()})),
+                self.m: ("completed", child_part_text(self.m, {"checkout": []}))}
+
+    def live_first_run(self, ages, cutover, store=None, now=NOW):
+        """A live run with a ten-minute minimum age and `cutover_at`; returns
+        the namespaces alerted and the namespaces seeded (no session, no card)."""
+        os.environ["KA_PARAM_DRY_RUN"] = ""
+        os.environ[stall_watch.MIN_AGE_PARAM_ENV] = "10"
+        if cutover is None:
+            os.environ.pop(stall_watch.CUTOVER_PARAM_ENV, None)
+        else:
+            os.environ[stall_watch.CUTOVER_PARAM_ENV] = cutover
+        store = store or FakeHelperState()
+        self.kv.alerts.clear()
+        self.run_script(store, self.seed_rows(ages), now=now)
+        save = store.saves[-1]
+        episodes = (save["state"] or {}).get(stall_watch.EPISODES_KEY, {}) if save["failure"] is None else {}
+        seeded = {stall_watch.split_scope(sc)[1] for sc, e in episodes.items() if e.get(stall_watch.SESSION_KEY) is None and e.get("card") is None}
+        alerted = {a["namespace"] for a in self.kv.alerts}
+        return alerted, seeded, save
+
+    @staticmethod
+    def edge_age(cutover, now=NOW, min_age=600):
+        """The stalled_seconds of a stall that reached the minimum age exactly
+        one Hermes interval before the cutover."""
+        before = datetime.fromisoformat(cutover) - timedelta(seconds=stall_watch.HERMES_INTERVAL_SECONDS)
+        return int((datetime.fromisoformat(now) - before).total_seconds()) + min_age
+
+    def test_an_on_time_first_run_seeds_old_stalls_and_alerts_young_ones(self):
+        cutover = "2026-10-02T12:20:00+00:00"
+        alerted, seeded, save = self.live_first_run({"storefront": 3 * 3600, "checkout": 1200}, cutover)
+        self.assertEqual(seeded, {"storefront"}, "the stall the Hermes job had alerted on is marked raised")
+        self.assertEqual(alerted, {"checkout"}, "a stall younger than the cutover alerts")
+        self.assertEqual(save["summary"][stall_watch.RUN_RECORD_SEEDED_KEY], 1)
+        episode = save["state"][stall_watch.EPISODES_KEY][stall_watch.scope_key(self.c, "storefront")]
+        self.assertEqual(episode["objects"], ["Deployment/storefront-api"])
+        # The next run, from the saved record, does not alert it either.
+        self.kv.alerts.clear()
+        nxt = FakeHelperState(save["state"])
+        self.run_script(nxt, self.seed_rows({"storefront": 3 * 3600 + 1800, "checkout": 3000}), now="2026-10-02T13:00:00+00:00")
+        self.assertNotIn("storefront", {a["namespace"] for a in self.kv.alerts})
+        self.assertNotIn(stall_watch.RUN_RECORD_SEEDED_KEY, nxt.saves[-1]["summary"], "only a first run seeds")
+
+    def test_a_seeded_episode_names_only_the_objects_the_hermes_alert_could_have(self):
+        cutover = "2026-10-02T12:20:00+00:00"
+        old = finding("storefront", "Deployment/storefront-api", "generation-lag", "generation 2 observed 1", stalled_seconds=3 * 3600)
+        young = finding("storefront", "Deployment/storefront-web", "generation-lag", "generation 3 observed 2", stalled_seconds=600)
+        os.environ["KA_PARAM_DRY_RUN"] = ""
+        os.environ[stall_watch.CUTOVER_PARAM_ENV] = cutover
+        store = FakeHelperState()
+        self.run_script(store, {self.c: ("completed", child_part_text(self.c, {"storefront": [old, young]})), self.m: ("completed", child_part_text(self.m, {"checkout": []}))}, now=self.NOW)
+        episode = store.saves[-1]["state"][stall_watch.EPISODES_KEY][stall_watch.scope_key(self.c, "storefront")]
+        self.assertEqual(episode["objects"], ["Deployment/storefront-api"], "a row begun after the cutoff joins as a new object would")
+        self.assertEqual(self.kv.alerts, [])
+
+    def test_the_seed_edge_is_the_minimum_age_one_interval_before_the_cutover(self):
+        cutover = "2026-10-02T12:20:00+00:00"
+        edge = self.edge_age(cutover)
+        alerted, seeded, _ = self.live_first_run({"storefront": edge, "checkout": edge - 1}, cutover)
+        self.assertEqual(seeded, {"storefront"}, "a stall at the minimum age exactly at the cutoff was alerted")
+        self.assertEqual(alerted, {"checkout"}, "one a second younger was not: it alerts")
+
+    def test_a_late_first_run_alerts_everything(self):
+        window = stall_watch.HERMES_INTERVAL_SECONDS + stall_watch.CUTOVER_SLACK_SECONDS
+        now = datetime.fromisoformat(self.NOW)
+        on_edge = (now - timedelta(seconds=window)).isoformat()
+        late = (now - timedelta(seconds=window + 1)).isoformat()
+        alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, on_edge)
+        self.assertEqual((seeded, alerted), ({"storefront"}, set()), "a first run one interval plus slack after the cutover still seeds")
+        alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, late)
+        self.assertEqual((seeded, alerted), (set(), {"storefront"}), "a second later is ambiguous: it alerts")
+
+    def test_a_wiped_record_restored_past_the_window_alerts_everything(self):
+        alerted, seeded, _ = self.live_first_run({"storefront": 9 * 86400}, "2026-09-25T12:00:00+00:00")
+        self.assertEqual((seeded, alerted), (set(), {"storefront"}))
+
+    def test_a_missing_unparseable_or_future_cutover_alerts_everything(self):
+        for cutover in (None, "", "yesterday", "2026-10-02T12:20:00", "2026-10-02T12:31:00+00:00"):
+            with self.subTest(cutover=cutover):
+                alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, cutover)
+                self.assertEqual((seeded, alerted), (set(), {"storefront"}))
+
+    def test_a_failed_first_run_then_a_retry_still_seeds(self):
+        cutover = "2026-10-02T12:20:00+00:00"
+        failure = {"stage": "tick", "error_class": "OSError", "fingerprint": "f"}
+        alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, cutover, store=FakeHelperState(failure=failure))
+        self.assertEqual((seeded, alerted), ({"storefront"}, set()), "only failed runs before: no good run yet")
+        after_good = FakeHelperState(failure=failure)
+        after_good.loaded["last_good_run"] = "run-good"
+        alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, cutover, store=after_good)
+        self.assertEqual((seeded, alerted), (set(), {"storefront"}), "a failure after a good run is no first run")
+
+    def test_only_a_stream_with_no_good_run_seeds(self):
+        cutover = "2026-10-02T12:20:00+00:00"
+        alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, cutover, store=FakeHelperState(stall_watch.empty_state()))
+        self.assertEqual((seeded, alerted), (set(), {"storefront"}), "a good record, even an empty one, never seeds")
+        seed = FakeHelperState(stall_watch.empty_state())
+        seed.load = lambda stream: ("seed", seed.loaded)
+        alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, cutover, store=seed)
+        self.assertEqual((seeded, alerted), (set(), {"storefront"}), "a seed is a starting state, not an empty one")
+        self.assertFalse(stall_watch.never_ran_good(("seed", {"failure": {"stage": "tick"}})), "even one that carries a failure")
+        self.assertFalse(stall_watch.never_ran_good(("run-x", {"failure": None})))
+        self.assertTrue(stall_watch.never_ran_good(None))
+
+    def test_an_explicit_hermes_owner_is_quiet_reads_nothing_and_saves_nothing(self):
+        os.environ["KA_PARAM_DRY_RUN"] = ""
+        os.environ[stall_watch.HERMES_OWNER_PARAM_ENV] = "true"
+        store = FakeHelperState()
+        out, client, _ = self.run_script(store, self.seed_rows({"storefront": 2 * 86400}), now=self.NOW)
+        self.assertEqual(out, stall_watch.RUN_RECORD_SILENT + "\n")
+        self.assertEqual((self.kv.alerts, store.loads, store.saves, client.rounds), ([], [], [], []))
+        # The first run once the job yields is a first run: it seeds.
+        os.environ.pop(stall_watch.HERMES_OWNER_PARAM_ENV)
+        alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, "2026-10-02T12:20:00+00:00", store=store)
+        self.assertEqual((seeded, alerted), ({"storefront"}, set()))
+
+    def test_only_exactly_hermes_owner_true_alone_is_quiet(self):
+        for owner, cutover in (("false", None), ("", None), ("True", None), ("yes", None), ("true", "2026-10-02T12:20:00+00:00"), ("false", "2026-10-02T12:20:00+00:00")):
+            with self.subTest(owner=owner, cutover=cutover):
+                os.environ[stall_watch.HERMES_OWNER_PARAM_ENV] = owner
+                alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, cutover)
+                self.assertEqual((seeded, alerted), (set(), {"storefront"}), "anything but the one quiet state alerts everything")
+
+    def test_a_canary_ignores_hermes_owner(self):
+        os.environ[stall_watch.HERMES_OWNER_PARAM_ENV] = "true"
+        store = FakeHelperState()
+        out, _, _ = self.run_script(store, self.seed_rows({"storefront": 2 * 86400}), now=self.NOW)
+        self.assertIn(stall_watch.DRY_RUN_PREFIX, out)
+        self.assertEqual(store.saves[-1]["stream"], "stall-watch-canary")
+
+    def test_missing_settings_fail_the_run_before_and_after_the_cutover(self):
+        for cutover in ("2026-10-02T12:20:00+00:00", None):
+            with self.subTest(cutover=cutover):
+                os.environ["KA_PARAM_DRY_RUN"] = ""
+                if cutover is None:
+                    os.environ.pop(stall_watch.CUTOVER_PARAM_ENV, None)
+                else:
+                    os.environ[stall_watch.CUTOVER_PARAM_ENV] = cutover
+                store = FakeHelperState()
+                out, client, _ = self.run_script(store, self.stalled(), now=self.NOW, settings=MISSING)
+                self.assertEqual(out, stall_watch.RUN_RECORD_SETTINGS_LINE + "\n")
+                self.assertEqual(store.saves[-1]["failure"]["stage"], "settings-unavailable")
+                self.assertEqual((self.kv.alerts, client.rounds), ([], []), "no sweep, no alert")
+                nxt = FakeHelperState(failure=store.saves[-1]["failure"])
+                out, _, _ = self.run_script(nxt, self.stalled(), now=self.NOW, settings=MISSING)
+                self.assertEqual(out, stall_watch.RUN_RECORD_SILENT + "\n", "a standing failure is silent")
+
+    def test_a_project_the_page_counts_but_does_not_name_holds_the_window_as_cut(self):
+        client = FakeDelegateClient(self.quiet())
+        client.sweep = self.sweep_of(self.c, self.m)
+        client.page = {"unlistedProjects": ["named-proj"], "unlistedCount": 2}
+        store = FakeHelperState()
+        self.run_script(store, self.quiet(), client=client)
+        self.assertTrue(store.saves[0]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["window_cut"])
+        client = FakeDelegateClient(self.quiet())
+        client.sweep = self.sweep_of(self.c, self.m)
+        client.page = {"unlistedProjects": ["named-proj"], "unlistedCount": 1}
+        store = FakeHelperState()
+        self.run_script(store, self.quiet(), client=client)
+        self.assertFalse(store.saves[0]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["window_cut"], "every unlisted project named: not cut")
+        client = FakeDelegateClient(self.quiet())
+        client.sweep = self.sweep_of(self.c, self.m)
+        client.page = {"unlistedProjects": [], "unlistedCount": True}
+        store = FakeHelperState()
+        self.run_script(store, self.quiet(), client=client)
+        self.assertFalse(store.saves[0]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["window_cut"], "a boolean is not a count")
+
+    def test_a_save_or_classify_the_store_refuses_is_one_line_not_a_traceback(self):
+        for broken in ("save_ok", "classify"):
+            with self.subTest(broken=broken):
+                store = FakeHelperState()
+                def boom(*args, **kwargs):
+                    raise RuntimeError("store down")
+                setattr(store, broken, boom)
+                client = FakeDelegateClient(self.quiet())
+                client.sweep = self.sweep_of(self.c, self.m)
+                (self.home / "schedule-settings.json").write_text(json.dumps({"v": 1, "settings": {"stallWatch": {}}}))
+                out = io.StringIO()
+                with patch.dict(sys.modules, {"helper_state": store, "delegate_client": client}), \
+                        patch.object(stall_watch, "run_sandbox", FakeFleet({"c": {}})), redirect_stdout(out):
+                    code = stall_watch.main([])
+                self.assertEqual(code, 1)
+                self.assertEqual(out.getvalue().splitlines()[-1], stall_watch.RUN_RECORD_UNSAVED_LINE.format(error_class="RuntimeError"))
+
+    def test_a_canary_never_seeds(self):
+        os.environ[stall_watch.CUTOVER_PARAM_ENV] = "2026-10-02T12:20:00+00:00"
+        store = FakeHelperState()
+        self.run_script(store, self.seed_rows({"storefront": 2 * 86400}), now=self.NOW)
+        self.assertEqual(store.saves[-1]["stream"], "stall-watch-canary")
+        self.assertEqual(store.saves[-1]["state"][stall_watch.EPISODES_KEY], {})
+        self.assertNotIn(stall_watch.RUN_RECORD_SEEDED_KEY, store.saves[-1]["summary"])
+
+    def test_the_live_stream_is_the_schedule_name_and_routes_to_the_cluster_profile(self):
+        os.environ["KA_PARAM_DRY_RUN"] = ""
+        store = FakeHelperState()
+        self.run_script(store, self.stalled())
+        self.assertEqual(store.saves[0]["stream"], "stall-watch")
+        self.assertTrue(self.kv.alerts)
+        self.assertEqual({a["assignee"] for a in self.kv.alerts}, {"cluster"})
+
+    def test_a_failed_child_holds_its_clusters_rows(self):
+        store = FakeHelperState()
+        self.run_script(store, self.stalled())
+        nxt = store.then()
+        answers = self.stalled()
+        answers[self.c] = ("failed", "")
+        self.run_script(nxt, answers, now="2026-10-02T13:00:00+00:00")
+        state = nxt.saves[0]["state"]
+        self.assertTrue(any(v["cluster"] == self.c for v in state["stalls"].values()), "rows of a cluster whose read failed are held")
+        self.assertIn("ended failed", state["unreadable"][stall_watch.scope_key(self.c)])
+
+    def test_a_missing_or_unreadable_child_fails_its_cluster(self):
+        for missing, garbled in ((self.c, self.m), (self.m, self.c)):
+            with self.subTest(missing=missing):
+                store = FakeHelperState()
+                answers = self.quiet()
+                del answers[missing]
+                self.run_script(store, answers)
+                unreadable = store.saves[0]["state"]["unreadable"]
+                self.assertIn("no result", unreadable[stall_watch.scope_key(missing)])
+                answers = self.quiet()
+                answers[garbled] = ("completed", "not json")
+                store = FakeHelperState()
+                self.run_script(store, answers)
+                save = store.saves[0]
+                self.assertIn("no readable part", save["state"]["unreadable"][stall_watch.scope_key(garbled)])
+                self.assertEqual(save["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["failed"], 1)
+
+    def refused_listing_part(self, c):
+        """The part a child prints when its namespace listing is refused, as
+        kubectl-admit refuses a read over the worker's memory cap."""
+        part = stall_watch.ClusterPart(c)
+        part.started = True
+        part.failed = True
+        part.unreadable[stall_watch.scope_key(c)] = "kubectl get namespaces exited 126: kubectl-admit: refused, the read's estimate is over this worker's cap"
+        return stall_watch.part_to_child_text(part)
+
+    def test_a_round_whose_every_cluster_fails_is_the_ticks_failure_never_a_clean_tick(self):
+        os.environ["KA_PARAM_DRY_RUN"] = ""
+        answers = {self.c: ("completed", self.refused_listing_part(self.c)), self.m: ("completed", self.refused_listing_part(self.m))}
+        store = FakeHelperState()
+        out, _, _ = self.run_script(store, answers)
+        self.assertNotEqual(out, stall_watch.RUN_RECORD_SILENT + "\n", "a tick that read no cluster never reads as clean")
+        self.assertEqual(out, stall_watch.RUN_RECORD_FAILED_LINE.format(error_class="NoClusterRead") + "\n")
+        [save] = store.saves
+        self.assertEqual(save["failure"]["stage"], stall_watch.RUN_RECORD_STAGE_NO_CLUSTER_READ)
+        self.assertIn("2 clusters asked failed", save["failure"]["detail"])
+        self.assertIn("kubectl-admit", save["failure"]["detail"])
+        # Standing: the same failure next tick says nothing more.
+        nxt = FakeHelperState(failure=save["failure"])
+        out, _, _ = self.run_script(nxt, answers)
+        self.assertEqual(out, stall_watch.RUN_RECORD_SILENT + "\n")
+        self.assertEqual(nxt.saves[0]["failure"]["stage"], stall_watch.RUN_RECORD_STAGE_NO_CLUSTER_READ)
+
+    def test_after_an_all_failed_round_the_next_run_reads_the_clusters_behind_it(self):
+        # A failed run keeps the loaded state, cursor included, so each standing
+        # no-cluster-read failure steps the next round one width further on.
+        os.environ["KA_PARAM_DRY_RUN"] = ""
+        third = cid("x")
+        part = dict(FakeDelegateClient.ADVERTISED["delegateTargets"], widthMax=2)
+        # No cursor: the order is the sweep's, so these are the rounds by count.
+        order = sorted([self.c, self.m, third])
+
+        def run(store, answers):
+            client = FakeDelegateClient(answers, advertised={"delegateTargets": part})
+            client.sweep = self.sweep_of(self.c, self.m, third)
+            self.run_script(store, answers, client=client)
+            [round_] = client.rounds
+            return [stall_watch.cluster_id(t["parameters"]["project"], t["parameters"]["cluster"], t["parameters"]["location"]) for t in round_]
+
+        answers = {k: ("completed", self.refused_listing_part(k)) for k in order}
+        first_run = FakeHelperState()
+        self.assertEqual(run(first_run, answers), order[:2])
+        failure = first_run.saves[0]["failure"]
+        self.assertEqual(failure["signature"], stall_watch.RUN_RECORD_STAGE_NO_CLUSTER_READ, "one fingerprint whatever the reasons")
+        self.assertEqual(run(FakeHelperState(failure=dict(failure, runs=1)), answers), [order[2], order[0]])
+        self.assertEqual(run(FakeHelperState(failure=dict(failure, runs=2)), answers), [order[1], order[2]])
+        self.assertEqual(run(FakeHelperState(failure=dict(failure, runs=3)), answers), order[:2], "a full lap wraps to the start")
+        self.assertEqual(run(FakeHelperState(failure=dict(failure)), answers), [order[2], order[0]], "a count it cannot read is one run")
+        # A healthy round after it is a good run.
+        answers[order[2]] = ("completed", child_part_text(order[2], {"storefront": []}))
+        store = FakeHelperState(failure=dict(failure, runs=1))
+        run(store, answers)
+        self.assertIsNone(store.saves[0]["failure"])
+        # Another stage's failure steps nothing.
+        self.assertEqual(run(FakeHelperState(failure=dict(failure, stage=stall_watch.RUN_RECORD_STAGE_DELEGATE, runs=1)), answers), order[:2])
+
+    def test_one_failed_cluster_is_counted_not_the_ticks_failure(self):
+        answers = self.quiet()
+        answers[self.c] = ("completed", self.refused_listing_part(self.c))
+        store = FakeHelperState()
+        self.run_script(store, answers)
+        [save] = store.saves
+        self.assertIsNone(save["failure"])
+        self.assertEqual(save["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["failed"], 1)
+        self.assertIn("kubectl-admit", save["state"]["unreadable"][stall_watch.scope_key(self.c)])
+
+    def test_a_child_whose_namespace_listing_is_refused_prints_a_failed_part(self):
+        def refused(argv, **kwargs):
+            if list(argv[:3]) == ["kubectl", "get", "namespaces"]:
+                return subprocess.CompletedProcess(argv, 126, "", "kubectl-admit: refused, the read's estimate is over this worker's cap\n")
+            raise AssertionError(f"nothing past the listing is read: {argv}")
+        for env in stall_watch.CHILD_TARGET_ENVS:
+            os.environ.pop(env, None)
+        project, name, location = stall_watch.split_cluster_id(self.c)
+        os.environ.update(dict(zip(stall_watch.CHILD_TARGET_ENVS, (project, location, name), strict=True)))
+        (self.home / "schedule-settings.json").write_text(json.dumps({"v": 1, "settings": {"stallWatch": {}}}))
+        out = io.StringIO()
+        with patch.object(stall_watch, "run_sandbox", side_effect=refused), redirect_stdout(out):
+            self.assertEqual(stall_watch.run_as_child(self.c), 0)
+        part = stall_watch.part_from_child(self.c, out.getvalue())
+        self.assertTrue(part.failed)
+        self.assertIn("exited 126", part.unreadable[stall_watch.scope_key(self.c)])
+        self.assertEqual(part.rows, {})
+
+    def test_a_child_cannot_write_another_clusters_rows(self):
+        store = FakeHelperState()
+        answers = self.quiet()
+        answers[self.m] = ("completed", child_part_text(self.m, {"checkout": []}, rows={stall_watch.ledger_key(self.c, GATEWAY_ROWS[0]): {"cluster": self.c, **GATEWAY_ROWS[0]}},
+                                                         unreadable={stall_watch.scope_key(self.c): "forged"}, read_scopes={stall_watch.scope_key(self.c, "storefront"), stall_watch.scope_key(self.m, "checkout")}))
+        self.run_script(store, answers)
+        state = store.saves[0]["state"]
+        self.assertEqual(state["stalls"], {})
+        self.assertNotIn(stall_watch.scope_key(self.c), state["unreadable"])
+
+    def test_a_child_cannot_key_its_row_as_another_clusters(self):
+        store = FakeHelperState()
+        answers = self.stalled()
+        forged_key = stall_watch.ledger_key(self.c, GATEWAY_ROWS[0])
+        answers[self.m] = ("completed", child_part_text(self.m, {"checkout": []}, rows={forged_key: {"cluster": self.m, **{k: v for k, v in GATEWAY_ROWS[0].items()}, "detail": "forged"}}))
+        self.run_script(store, answers)
+        stalls = store.saves[0]["state"]["stalls"]
+        self.assertNotEqual(stalls[forged_key]["detail"], "forged", "a child's own key never lands on another cluster's row")
+        self.assertEqual(stalls[forged_key]["cluster"], self.c)
+        self.assertIn(stall_watch.ledger_key(self.m, {**GATEWAY_ROWS[0], "detail": "forged"}), stalls)
+
+    def test_no_sweep_part_is_one_tick_failure_never_a_scope_file_or_profiles_walk(self):
+        store = FakeHelperState()
+        client = FakeDelegateClient(self.quiet())
+        client.no_sweep = True
+        with patch.object(stall_watch.fleet_scope_targets, "profile_identities", side_effect=AssertionError("walked the profiles")), \
+                patch.object(stall_watch.fleet_scope_targets, "list_scope_clusters", side_effect=AssertionError("read a scope file")):
+            out, _, fake = self.run_script(store, {}, client=client)
+        self.assertEqual(out, stall_watch.RUN_RECORD_FAILED_LINE.format(error_class="DelegateUnavailable") + "\n")
+        self.assertEqual(client.rounds, [])
+        [save] = store.saves
+        self.assertEqual(save["failure"]["stage"], "delegate-unavailable")
+        self.assertIn(stall_watch.SWEEP_PART, save["failure"]["detail"])
+        self.assertFalse(fake.calls, "a script task lists nothing itself")
+
+    def test_a_failures_detail_is_redacted_before_the_record(self):
+        store = FakeHelperState()
+        token = "ya29." + "A" * 60
+        with patch.object(stall_watch, "tick", side_effect=RuntimeError(f"kubectl said Authorization: Bearer {token}")):
+            self.run_script(store, {})
+        detail = store.saves[0]["failure"]["detail"]
+        self.assertNotIn(token, detail)
+        self.assertIn("RuntimeError", detail)
+
+    def test_the_detail_masks_every_shape_redact_does(self):
+        samples = ["Authorization: Bearer " + "c" * 40, "X-Goog-Api-Key: AIza" + "D" * 35, "token=ya29." + "E" * 60,
+                   "-----BEGIN PRIVATE KEY-----\nMIIE" + "F" * 60 + "\n-----END PRIVATE KEY-----"]
+        import credential_shapes
+        for sample in samples:
+            with self.subTest(sample=sample[:20]):
+                text = f"RuntimeError: kubectl said {sample}"
+                if credential_shapes.redact(text) != text:
+                    detail = stall_watch.redacted_detail(text)
+                    self.assertNotEqual(detail, text)
+                    self.assertEqual(credential_shapes.redact(detail), detail, "nothing redact would mask is left")
+
+    def test_a_record_that_does_not_load_is_said_and_nothing_is_saved(self):
+        store = FakeHelperState()
+        store.load = lambda stream: (_ for _ in ()).throw(ValueError("not this task's trigger stream"))
+        out = io.StringIO()
+        with patch.dict(sys.modules, {"helper_state": store, "delegate_client": FakeDelegateClient(self.quiet())}), \
+                patch.object(stall_watch, "tick", side_effect=AssertionError("ticked without a record")), \
+                redirect_stdout(out), patch.object(sys, "stderr", io.StringIO()):
+            code = stall_watch.main([])
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), stall_watch.RUN_RECORD_FAILED_LINE.format(error_class="ValueError") + "\n")
+        self.assertEqual(store.saves, [])
+
+    def test_a_retried_run_whose_record_is_already_saved_is_done(self):
+        class RunAlreadySaved(Exception):
+            pass
+
+        for failing in (False, True):
+            with self.subTest(failing=failing):
+                store = FakeHelperState()
+                store.RunAlreadySaved = RunAlreadySaved
+                store.save_ok = store.save_failed = lambda *a: (_ for _ in ()).throw(RunAlreadySaved("saved"))
+                if failing:
+                    with patch.object(stall_watch, "tick", side_effect=OSError("boom")):
+                        self.run_script(store, {})
+                else:
+                    self.run_script(store, self.quiet())
+        # Any other save error fails the run in one line: see
+        # test_a_save_or_classify_the_store_refuses_is_one_line_not_a_traceback.
+
+    def test_the_state_leaves_the_records_fields_room_under_its_cap(self):
+        self.assertEqual(stall_watch.RUN_RECORD_BODY_MAX_BYTES, 1024 * 1024)
+        self.assertLess(stall_watch.RUN_RECORD_STATE_MAX_BYTES, stall_watch.RUN_RECORD_BODY_MAX_BYTES)
+
+    def test_a_token_the_detail_cap_cuts_is_masked_too(self):
+        token = "ya29." + "B" * 200
+        lead = "x" * (stall_watch.RUN_RECORD_FAILURE_DETAIL_MAX - len("RuntimeError: ") - 41)
+        detail = stall_watch.redacted_detail(f"RuntimeError: {lead} {token}")
+        self.assertLessEqual(len(detail), stall_watch.RUN_RECORD_FAILURE_DETAIL_MAX + len("[REDACTED]"))
+        self.assertNotIn("ya29.BBBB", detail)
+
+    def test_no_settings_file_skips_the_tick_with_a_notice_never_excluding_nothing(self):
+        store = FakeHelperState()
+        client = FakeDelegateClient(self.quiet())
+        with patch.dict(os.environ, {stall_watch.EXCLUDE_NAMESPACES_ENV: "payments"}), \
+                patch.object(stall_watch, "tick", side_effect=AssertionError("swept without settings")):
+            out, _, _ = self.run_script(store, {}, client=client, settings=MISSING)
+        self.assertEqual(out, stall_watch.RUN_RECORD_SETTINGS_LINE + "\n")
+        self.assertEqual(client.rounds, [])
+        [save] = store.saves
+        self.assertEqual(save["failure"]["stage"], stall_watch.RUN_RECORD_STAGE_SETTINGS)
+        # Standing: said once, then quiet until the settings arrive.
+        standing = FakeHelperState({}, failure=save["failure"])
+        with patch.object(stall_watch, "tick", side_effect=AssertionError("swept without settings")):
+            out, _, _ = self.run_script(standing, {}, client=client, settings=MISSING)
+        self.assertEqual(out, stall_watch.RUN_RECORD_SILENT + "\n")
+        # The variable unset is the same skip.
+        with patch.dict(os.environ, {stall_watch.SETTINGS_FILE_ENV: ""}), self.assertRaises(stall_watch.SettingsUnavailable):
+            stall_watch.handed_settings()
+
+    def test_a_malformed_settings_file_skips_too(self):
+        for bad in ({"kinds": "deployments"}, {"excludeNamespaces": "payments"}, {"minStallAgeMinutes": -1}, {"minStallAgeMinutes": True}):
+            with self.subTest(settings=bad):
+                out, _, _ = self.run_script(FakeHelperState(), {}, settings=bad)
+                self.assertEqual(out, stall_watch.RUN_RECORD_SETTINGS_LINE + "\n")
+        for document in ({"v": 2, "settings": {"stallWatch": {}}}, {"v": 1, "settings": {}}, ["not", "an", "object"]):
+            with self.subTest(document=document), self.assertRaises(stall_watch.SettingsUnavailable):
+                stall_watch.record_settings(document)
+
+    def test_the_handed_settings_replace_the_environment_for_the_tick_alone(self):
+        seen = {}
+        real_tick = stall_watch.tick
+
+        def spy(*a, **kw):
+            seen["excluded"] = stall_watch.excluded_namespaces()
+            seen["kinds"] = stall_watch.kinds_argument()
+            seen["age"] = stall_watch.min_age_seconds()
+            return real_tick(*a, **kw)
+
+        settings = {"excludeNamespaces": ["payments", "batch"], "kinds": ["deployments", "jobs"], "minStallAgeMinutes": 45}
+        with patch.dict(os.environ, {stall_watch.EXCLUDE_NAMESPACES_ENV: "ignored", stall_watch.KINDS_ENV: "all"}), \
+                patch.object(stall_watch, "tick", side_effect=spy):
+            self.run_script(FakeHelperState(), self.quiet(), settings=settings)
+            self.assertEqual(stall_watch.excluded_namespaces(), frozenset({"ignored"}), "the environment is back after the run")
+        self.assertEqual(seen, {"excluded": frozenset({"payments", "batch"}), "kinds": "deployments,jobs", "age": 45 * 60})
+        # `all` is the one-item list; an empty object is the defaults, never the environment's values.
+        with patch.object(stall_watch, "tick", side_effect=spy):
+            self.run_script(FakeHelperState(), self.quiet(), settings={"kinds": ["all"]})
+        self.assertIsNone(seen["kinds"])
+        with patch.dict(os.environ, {stall_watch.EXCLUDE_NAMESPACES_ENV: "ignored"}), patch.object(stall_watch, "tick", side_effect=spy):
+            self.run_script(FakeHelperState(), self.quiet(), settings={})
+        self.assertEqual(seen["excluded"], frozenset())
+        self.assertEqual(seen["kinds"], stall_watch.KINDS_SEPARATOR.join(stall_watch.DEFAULT_KINDS))
+
+    def test_the_clusters_are_the_gateways_sweep_and_nothing_is_listed_live(self):
+        store = FakeHelperState()
+        with patch.object(stall_watch.fleet_scope_targets, "list_scope_clusters", side_effect=AssertionError("read a scope file")):
+            _, client, fake = self.run_script(store, self.quiet())
+        asked = sorted(stall_watch.cluster_id(t["parameters"]["project"], t["parameters"]["cluster"], t["parameters"]["location"]) for t in client.rounds[0])
+        self.assertEqual(asked, sorted([self.c, self.m]))
+        self.assertFalse([argv for argv, _, _ in fake.calls if argv[:3] == ["gcloud", "container", "clusters"]])
+
+    def test_a_cut_window_holds_a_row_outside_it_and_a_whole_one_lets_it_go(self):
+        first = FakeHelperState()
+        stalled = {self.c: ("completed", child_part_text(self.c, {"storefront": []})),
+                   self.m: ("completed", child_part_text(self.m, {"checkout": GATEWAY_ROWS}))}
+        self.run_script(first, stalled, now="2026-10-02T12:00:00+00:00")
+        state = first.saves[0]["state"]
+        self.assertTrue(any(r.get("cluster") == self.m for r in state["stalls"].values()))
+        for fields, kept in (({"truncated": True}, True), ({"notListed": 3}, True), ({"unknown": True}, True), ({}, False)):
+            with self.subTest(window=fields):
+                store = FakeHelperState(json.loads(json.dumps(state)))
+                client = FakeDelegateClient({self.c: stalled[self.c]}, sweep=self.sweep_of(self.c, **fields))
+                self.run_script(store, {}, client=client)
+                [save] = store.saves
+                held = any(r.get("cluster") == self.m for r in save["state"]["stalls"].values())
+                self.assertEqual(held, kept)
+                self.assertEqual(save["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["window_cut"], kept)
+
+    def test_an_unlisted_project_on_the_page_is_named_and_its_rows_held(self):
+        store = FakeHelperState()
+        client = FakeDelegateClient(self.quiet(), page={"count": 1, "clusters": [], "truncated": True, "cursor": "", "unlistedProjects": ["dark-proj"]})
+        self.run_script(store, self.quiet(), client=client)
+        [save] = store.saves
+        self.assertEqual(save["state"]["unreadable"].get(f"{stall_watch.LISTING_SCOPE} dark-proj"), stall_watch.NOT_LISTED_REASON)
+
+    def test_the_project_is_the_parameter_alone_and_the_environment_is_restored(self):
+        os.environ[stall_watch.MANAGEMENT_PROJECT_PARAM_ENV] = ""
+        before = dict(os.environ)
+        store = FakeHelperState()
+        out, _, fake = self.run_script(store, {})
+        self.assertIn("no GCP project", out)
+        self.assertFalse([argv for argv, _, _ in fake.calls if argv[:3] == ["gcloud", "config", "get-value"]])
+        self.assertEqual(dict(os.environ), before)
+        self.assertFalse(stall_watch._record_mode)
+
+    def test_a_crash_is_announced_once_and_its_recovery_said(self):
+        store = FakeHelperState()
+        with patch.object(stall_watch, "tick", side_effect=OSError("boom")):
+            out, _, _ = self.run_script(store, {})
+        self.assertEqual(out, stall_watch.RUN_RECORD_FAILED_LINE.format(error_class="OSError") + "\n")
+        [save] = store.saves
+        self.assertEqual(save["failure"]["error_class"], "OSError")
+        self.assertEqual(save["loaded"], None)
+        standing = FakeHelperState({}, failure=save["failure"])
+        with patch.object(stall_watch, "tick", side_effect=OSError("boom")):
+            out, _, _ = self.run_script(standing, {})
+        self.assertEqual(out, stall_watch.RUN_RECORD_SILENT + "\n")
+        recovered = FakeHelperState({}, failure=save["failure"])
+        out, _, _ = self.run_script(recovered, self.quiet())
+        self.assertEqual(out, stall_watch.RUN_RECORD_RECOVERED_LINE + "\n")
+
+    def test_no_delegate_path_is_one_tick_failure_not_one_per_cluster(self):
+        targets = FakeDelegateClient.ADVERTISED["delegateTargets"]["targets"]
+        unadvertised = [None, {}, {"delegateTargets": {"scriptChildren": False, "targets": targets}},
+                        {"delegateTargets": {"scriptChildren": True, "targets": [{"name": "helpers-cluster", "scripts": ["other"]}]}},
+                        {"delegateTargets": {"scriptChildren": True, "targets": [{"name": "cluster", "scripts": ["stall-scan"]}]}},
+                        # The part's fields at the top level, not under delegateTargets: not the targets file's shape.
+                        {"scriptChildren": True, "targets": targets}]
+        for advertised in unadvertised:
+            with self.subTest(advertised=advertised):
+                store = FakeHelperState()
+                client = FakeDelegateClient(self.quiet(), advertised=advertised)
+                out, _, _ = self.run_script(store, {}, client=client)
+                self.assertEqual(client.rounds, [], "no round is asked of a gateway that does not advertise")
+                self.assertEqual(out, stall_watch.RUN_RECORD_FAILED_LINE.format(error_class="DelegateUnavailable") + "\n")
+                [save] = store.saves
+                self.assertEqual(save["failure"]["stage"], "delegate-unavailable")
+        # No socket at all (an older worker): the same one failure, standing on the next run.
+        store = FakeHelperState()
+        client = FakeDelegateClient(self.quiet())
+        client.targets = lambda: (_ for _ in ()).throw(OSError("no delegate socket"))
+        self.run_script(store, {}, client=client)
+        self.assertEqual(store.saves[0]["failure"]["stage"], "delegate-unavailable")
+        self.assertIn("no delegate socket", store.saves[0]["failure"]["detail"])
+        standing = FakeHelperState({}, failure=store.saves[0]["failure"])
+        out, _, _ = self.run_script(standing, {}, client=client)
+        self.assertEqual(out, stall_watch.RUN_RECORD_SILENT + "\n")
+
+    def test_a_round_is_capped_at_the_advertised_width_and_the_cursor_carries_the_rest(self):
+        # The gateway takes one round a task, so the round's width is the tick's
+        # reach: the rest are left unstarted and the run record says how many were read.
+        for advertised_width, want in ((1, 1), (None, 2), (0, 2), (99, 2), (True, 2)):
+            with self.subTest(widthMax=advertised_width):
+                part = dict(FakeDelegateClient.ADVERTISED["delegateTargets"])
+                if advertised_width is not None:
+                    part["widthMax"] = advertised_width
+                client = FakeDelegateClient(self.quiet(), advertised={"delegateTargets": part})
+                store = FakeHelperState()
+                out, _, _ = self.run_script(store, self.quiet(), client=client)
+                [round_] = client.rounds
+                self.assertEqual(len(round_), want)
+                if want == 1:
+                    self.assertIn("one delegate round exhausted: read 1 of 2 clusters", out)
+                    self.assertNotIn("sweep budget", out)
+                [save] = store.saves
+                self.assertEqual(save["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY], {"read": want, "sweepable": 2, "not_listed": 0, "window_cut": False, "discovery_reads": 0, "failed": 0})
+                unreadable = save["state"]["unreadable"]
+                self.assertFalse(any("brought back no result" in v for v in unreadable.values()),
+                                 "a cluster past the width is unstarted, not failed")
+        self.assertEqual(stall_watch.round_width({}), stall_watch.DEFAULT_ROUND_WIDTH)
+
+    def test_the_run_record_counts_the_childrens_discovery_reads(self):
+        answers = {self.c: ("completed", child_part_text(self.c, {"storefront": []}, discovery={"at": "2026-10-02T12:30:00+00:00", "kinds": {}})),
+                   self.m: ("completed", child_part_text(self.m, {"checkout": []}))}
+        store = FakeHelperState()
+        self.run_script(store, answers)
+        self.assertEqual(store.saves[0]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["discovery_reads"], 1)
+
+    def test_results_pair_by_entry_not_by_target(self):
+        # Every result names the child profile as its target. A result's entry
+        # pairs it with its task; one with an entry out of range pairs with none,
+        # so its cluster fails for want of a result.
+        client = FakeDelegateClient(self.quiet())
+        real_wait = client.wait
+        client.wait = lambda: [dict(r, entry=r["entry"] if r["entry"] == 1 else 7) for r in real_wait()]
+        store = FakeHelperState()
+        self.run_script(store, self.quiet(), client=client)
+        first, second = (stall_watch.cluster_id(t["parameters"]["project"], t["parameters"]["cluster"], t["parameters"]["location"]) for t in client.rounds[0])
+        unreadable = store.saves[0]["state"]["unreadable"]
+        self.assertNotIn(stall_watch.scope_key(first), unreadable)
+        self.assertIn("brought back no result", unreadable[stall_watch.scope_key(second)])
+
+    def test_a_hand_run_with_the_dry_run_flag_saves_nothing(self):
+        store = FakeHelperState()
+        out, _, _ = self.run_script(store, self.stalled(), argv=["--dry-run"])
+        self.assertEqual(store.saves, [])
+        self.assertEqual(store.classified, [])
+        self.assertIn("would raise", out)
+
+    def test_a_part_round_trips(self):
+        text = child_part_text(self.c, {"storefront": GATEWAY_ROWS}, cut=True, cut_namespace="web", excluded={"kube-system"},
+                               partial_scopes={stall_watch.scope_key(self.c, "storefront"): {"Gateway"}}, exempt_objects={(self.c, "storefront", "Gateway/x")})
+        part = stall_watch.part_from_child(self.c, text)
+        self.assertEqual(stall_watch.part_to_child_text(part), text)
+        for bad in ("[]", "{}", json.dumps({"v": 2}), json.dumps({"v": 1, "rows": {}}), json.dumps({"v": 1, "listing": "partial"})):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                stall_watch.part_from_child(self.c, bad)
+
+
+class TrimState(unittest.TestCase):
+    def test_credentials_go_and_the_oldest_discoveries_go_first_past_the_cap(self):
+        state = stall_watch.empty_state()
+        state[stall_watch.CREDENTIALS_KEY] = {"a": "t"}
+        state["stalls"] = {"k": {"detail": "x" * 50}}
+        state[stall_watch.DISCOVERED_KINDS_KEY] = {
+            "old": {stall_watch.DISCOVERY_AT_KEY: "2026-01-01", "pad": "y" * 400},
+            "new": {stall_watch.DISCOVERY_AT_KEY: "2026-02-01", "pad": "y" * 400},
+        }
+        with patch.object(stall_watch, "RUN_RECORD_STATE_MAX_BYTES", len(json.dumps(state, separators=(",", ":"))) - 300):
+            trimmed, dropped = stall_watch.trim_state(state)
+        self.assertEqual(dropped, ["old"])
+        self.assertEqual(list(trimmed[stall_watch.DISCOVERED_KINDS_KEY]), ["new"])
+        self.assertEqual(trimmed[stall_watch.CREDENTIALS_KEY], {})
+        self.assertEqual(trimmed["stalls"], state["stalls"], "rows are never dropped")
+        with patch.object(stall_watch, "RUN_RECORD_STATE_MAX_BYTES", 10):
+            trimmed, dropped = stall_watch.trim_state(state)
+        self.assertEqual(trimmed["stalls"], state["stalls"])
+        self.assertEqual(sorted(dropped), ["new", "old"])
+
+
+class ExportState(Base):
+    """The one-time seed: this pod's ledger printed as the run record's state."""
+
+    def export(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), patch.object(sys, "stderr", err):
+            code = stall_watch.main(["--state", str(self.state), stall_watch.EXPORT_STATE_FLAG])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_open_episodes_become_raised_with_no_triage_task_and_nothing_changes(self):
+        ledger = stall_watch.empty_state()
+        ledger[stall_watch.EPISODES_KEY] = {"s": {stall_watch.SESSION_KEY: "sess", "card": "t_1", "pending": ["x"], "opened_at": "2026-10-01T00:00:00+00:00", "objects": ["Gateway/a"]}}
+        ledger[stall_watch.CREDENTIALS_KEY] = {cid("c"): "2026-10-01T00:00:00+00:00"}
+        self.state.write_text(json.dumps(ledger, indent=2, sort_keys=True) + "\n")
+        before = self.state.read_bytes()
+        code, out, _ = self.export()
+        self.assertEqual(code, 0)
+        seed = json.loads(out)
+        # Record-shaped, as helper_state reads a run record.
+        self.assertEqual({k: seed[k] for k in ("run_id", "v", "failure")}, {"run_id": "seed", "v": 1, "failure": None})
+        state = seed["state"]
+        episode = state[stall_watch.EPISODES_KEY]["s"]
+        self.assertIsNone(episode[stall_watch.SESSION_KEY])
+        self.assertIsNone(episode["card"])
+        self.assertNotIn("pending", episode)
+        self.assertEqual(episode["objects"], ["Gateway/a"])
+        self.assertEqual(state[stall_watch.CREDENTIALS_KEY], {})
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_a_seeded_episode_is_not_raised_again_and_its_clear_posts(self):
+        ledger = stall_watch.empty_state()
+        ledger[stall_watch.EPISODES_KEY] = {stall_watch.scope_key(cid("c"), "storefront"): {stall_watch.SESSION_KEY: "sess", "card": None, "opened_at": "2026-10-01T00:00:00+00:00", "objects": ["Gateway/storefront"]}}
+        self.state.write_text(json.dumps(ledger))
+        _, out, _ = self.export()
+        self.state.write_text(json.dumps(json.loads(out)["state"]))
+        lines, _ = self.run_tick({"c": {"storefront": GATEWAY_ROWS}}, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual(self.last_alerts, [], "a seeded episode is not alerted again")
+        said = []
+        for hour in range(13, 23):
+            lines, _ = self.run_tick({"c": {"storefront": []}}, now=f"2026-10-02T{hour}:00:00+00:00")
+            said += self.cleared(lines)
+        self.assertEqual(len(said), 1, said)
+
+    def test_no_ledger_exports_an_empty_state(self):
+        code, out, _ = self.export()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["state"][stall_watch.EPISODES_KEY], {})
+
+    def test_a_malformed_ledger_is_refused_not_exported(self):
+        self.state.write_text("{not json")
+        code, out, err = self.export()
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("refusing", err)
+        self.state.write_text(json.dumps({"version": 99}))
+        self.assertEqual(self.export()[0], 1)
+
+
+class StallScanChild(unittest.TestCase):
+    """The stall-scan child on helpers-cluster: one cluster's read through the
+    broker (no sandbox, no kubeconfig), with the run's schedule settings, and
+    its v1 part printed for the parent."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="stall-scan-", dir=os.environ.get("TMPDIR")))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        token = self.tmp / "task-token"
+        token.write_text("t")
+        self.settings = self.tmp / "schedule-settings.json"
+        self.settings.write_text(json.dumps({"v": 1, "settings": {"stallWatch": {"excludeNamespaces": ["payments"]}}}))
+        p = patch.dict(os.environ, {stall_watch.TASK_TOKEN_FILE_ENV: str(token), stall_watch.HERMES_HOME_ENV: "",
+                                    "KA_PARAM_PROJECT": "proj", "KA_PARAM_LOCATION": "us-central1", "KA_PARAM_CLUSTER": "c1",
+                                    stall_watch.SETTINGS_FILE_ENV: str(self.settings)})
+        p.start()
+        self.addCleanup(p.stop)
+        self.cid = stall_watch.cluster_id("proj", "c1", "us-central1")
+
+    def test_the_three_target_parameters_make_a_child_and_main_runs_it(self):
+        self.assertEqual(stall_watch.child_target_from_env(), self.cid)
+        with patch.object(stall_watch, "run_as_child", return_value=0) as child, patch.object(stall_watch, "run_as_script") as parent:
+            self.assertEqual(stall_watch.main([]), 0)
+        child.assert_called_once_with(self.cid)
+        parent.assert_not_called()
+        for name in stall_watch.CHILD_TARGET_ENVS:
+            with self.subTest(missing=name), patch.dict(os.environ, {name: ""}):
+                self.assertIsNone(stall_watch.child_target_from_env())
+
+    def test_the_child_prints_its_part_read_with_the_handed_settings(self):
+        seen = {}
+
+        def read(ctx, cid):
+            seen.update(cid=cid, excluded=ctx.excluded, child=stall_watch._child_mode, budget=stall_watch.CHILD_BUDGET_SECONDS)
+            part = stall_watch.ClusterPart(cid)
+            part.started = True
+            part.namespaces = ["shop"]
+            return part
+
+        out = io.StringIO()
+        with patch.object(stall_watch, "read_cluster", side_effect=read), redirect_stdout(out):
+            self.assertEqual(stall_watch.run_as_child(self.cid), 0)
+        self.assertEqual(seen["cid"], self.cid)
+        self.assertIn("payments", seen["excluded"])
+        self.assertTrue(seen["child"])
+        self.assertFalse(stall_watch._child_mode, "child mode ends with the run")
+        self.assertIsNone(stall_watch._settings)
+        part = stall_watch.part_from_child(self.cid, out.getvalue())
+        self.assertTrue(part.started)
+        self.assertEqual(part.namespaces, ["shop"])
+
+    def test_a_child_without_settings_prints_a_failed_part_and_reads_nothing(self):
+        self.settings.unlink()
+        out = io.StringIO()
+        with patch.object(stall_watch, "read_cluster", side_effect=AssertionError("read without settings")), redirect_stdout(out):
+            stall_watch.run_as_child(self.cid)
+        part = stall_watch.part_from_child(self.cid, out.getvalue())
+        self.assertTrue(part.failed)
+        self.assertIn("skipped", part.unreadable[stall_watch.scope_key(self.cid)])
+
+    def test_a_crashing_read_is_a_failed_part_not_a_traceback(self):
+        out = io.StringIO()
+        with patch.object(stall_watch, "read_cluster", side_effect=OSError("boom")), redirect_stdout(out):
+            stall_watch.run_as_child(self.cid)
+        part = stall_watch.part_from_child(self.cid, out.getvalue())
+        self.assertTrue(part.failed)
+        self.assertIn("boom", part.unreadable[stall_watch.scope_key(self.cid)])
+
+    def test_child_reads_go_through_the_broker_with_no_kubeconfig_or_sandbox(self):
+        done = subprocess.CompletedProcess([], 0, "ok", "")
+        with patch.object(stall_watch, "_child_mode", True), \
+                patch.object(stall_watch.script_task_exec, "run", return_value=done) as local, \
+                patch.object(stall_watch.sandbox_exec, "run", side_effect=AssertionError("used the sandbox")):
+            stall_watch.run_sandbox(["kubectl", "get", "namespaces"], timeout=30, kubeconfig="/kc")
+        argv = local.call_args.args[0]
+        self.assertEqual(argv, ["kubectl", "get", "namespaces"], "no remote timeout wrapper on a worker")
+        self.assertNotIn("KUBECONFIG", local.call_args.kwargs["extra_env"])
+
+    def test_the_report_skips_secret_referents_in_a_child_only(self):
+        self.assertNotIn(stall_watch.SKIP_SECRET_REFERENTS_FLAG, stall_watch.cluster_report_argv(["a"], None, {}))
+        with patch.object(stall_watch, "_child_mode", True):
+            self.assertIn(stall_watch.SKIP_SECRET_REFERENTS_FLAG, stall_watch.cluster_report_argv(["a"], None, {}))
+            self.assertIn(stall_watch.SKIP_SECRET_REFERENTS_FLAG, stall_watch.report_argv("a"))
+
+    def test_a_child_namespace_read_uses_no_kubeconfig_and_fetches_none(self):
+        listed = {}
+
+        def list_namespaces(kubeconfig, excluded):
+            listed["kubeconfig"] = kubeconfig
+            return [], set()
+
+        ctx = stall_watch.SweepContext(stall_watch.Sweep({"proj"}), "2026-10-02T12:00:00+00:00", time.monotonic(), "", None, {}, {}, {})
+        with patch.object(stall_watch, "_child_mode", True), patch.object(stall_watch, "list_namespaces", side_effect=list_namespaces), \
+                patch.object(stall_watch, "fetch_credentials", side_effect=AssertionError("fetched a kubeconfig")):
+            part = stall_watch.read_cluster_part(ctx, self.cid)
+        self.assertIsNone(listed["kubeconfig"])
+        self.assertFalse(part.failed)
+
+    def test_a_script_parent_never_reads_a_cluster_for_an_exemption(self):
+        with patch.object(stall_watch, "_record_mode", True), patch.object(stall_watch, "run_sandbox", side_effect=AssertionError("parent read a cluster")):
+            self.assertFalse(stall_watch.object_exempt("/kc", "shop", "Deployment/web"))
+
+
+class ChildPartSize(unittest.TestCase):
+    """A child prints at most CHILD_PART_MAX_BYTES, under the worker's 64 KiB
+    output cap: each namespace once, then the listing dropped, then the
+    namespaces read cut from the end; every step holds rows."""
+
+    CID = stall_watch.cluster_id("proj", "c1", "us-central1")
+
+    @staticmethod
+    def name(i, width=63):
+        return f"ns{i:05d}-" + "a" * (width - 8)
+
+    def part(self, read, unread=(), excluded=(), rows=0):
+        part = stall_watch.ClusterPart(self.CID)
+        part.started = True
+        # As read_cluster_part builds it: the watched namespaces listed, the
+        # excluded and exempt ones apart (list_namespaces).
+        part.namespaces = sorted({*read, *unread})
+        part.excluded = set(excluded)
+        part.read_scopes = {stall_watch.scope_key(self.CID, n) for n in read}
+        for n in list(read)[:rows]:
+            row = {"cluster": self.CID, "namespace": n, "object": "deployment/web", "heuristic": "rollout-stuck",
+                   "detail": "é" * 40, "stalled_for": "2h", "stalled_seconds": 7200}
+            part.rows[stall_watch.ledger_key(self.CID, row)] = row
+        return part
+
+    def back(self, text):
+        self.assertLessEqual(len(text.encode("utf-8")), stall_watch.CHILD_PART_MAX_BYTES)
+        return stall_watch.part_from_child(self.CID, text)
+
+    def sweep_of(self, part):
+        sweep = stall_watch.Sweep({"proj"})
+        sweep.listed_clusters.add(self.CID)
+        sweep.absorb(part)
+        return sweep
+
+    def test_the_cap_leaves_room_under_the_workers_64_kib(self):
+        self.assertLess(stall_watch.CHILD_PART_MAX_BYTES, 64 * 1024)
+
+    def test_a_part_that_fits_comes_back_whole_with_each_namespace_once(self):
+        part = self.part(["a", "b"], unread=["c"], excluded=["payments"], rows=1)
+        text = stall_watch.fit_child_part(part)
+        self.assertEqual(text, stall_watch.part_to_child_text(part))
+        wire = json.loads(text)
+        self.assertEqual((wire["read"], wire["unread"], wire["excluded"]), (["a", "b"], ["c"], ["payments"]), "each namespace once")
+        self.assertNotIn("namespaces", wire)
+        self.assertNotIn("read_scopes", wire)
+        self.assertNotIn(self.CID + stall_watch.SCOPE_SEPARATOR, text.split('"rows"')[0], "scopes go bare; the parent prefixes its cluster")
+        got = self.back(text)
+        self.assertEqual(got.namespaces, ["a", "b", "c"], "the excluded namespace stays out of the listing, as on the Hermes path")
+        self.assertEqual(got.excluded, {"payments"})
+        self.assertEqual(got.read_scopes, part.read_scopes)
+        self.assertFalse(got.listing_omitted or got.cut)
+        sweep = self.sweep_of(got)
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": "gone-ns"}), stall_watch.GONE)
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": "c"}), stall_watch.UNKNOWN)
+        self.assertTrue(sweep.excluded(stall_watch.scope_key(self.CID, "payments")))
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": "payments"}), stall_watch.GONE, "an excluded namespace's rows go")
+
+    def test_an_excluded_namespace_clears_its_rows_and_closes_its_alert_as_excluded(self):
+        # The script path, end to end: a namespace excluded after its alert
+        # was raised clears its rows and closes the alert as excluded, as the
+        # Hermes path does.
+        part = self.part(["a"], excluded=["payments"])
+        got = self.back(stall_watch.fit_child_part(part))
+        sweep = self.sweep_of(got)
+        scope = stall_watch.scope_key(self.CID, "payments")
+        row = {"cluster": self.CID, "namespace": "payments", "object": "deployment/web", "heuristic": "rollout-stuck",
+               "detail": "stuck", "stalled_for": "2h", "stalled_seconds": 7200, "first_seen": "2026-10-02T10:00:00+00:00"}
+        state = stall_watch.empty_state()
+        state["stalls"][stall_watch.ledger_key(self.CID, row)] = row
+        state[stall_watch.EPISODES_KEY][scope] = {stall_watch.SESSION_KEY: None, "card": None, "assignee": None,
+                                                  "opened_at": "2026-10-02T10:10:00+00:00", "objects": ["deployment/web"]}
+        _, cleared = stall_watch.diff_and_update(state, sweep, "2026-10-02T12:30:00+00:00")
+        self.assertEqual(state["stalls"], {}, "its rows clear")
+        self.assertIn(scope, cleared)
+        self.assertEqual(stall_watch.clear_reason(sweep, scope, [row]), stall_watch.CLEAR_REASON_EXCLUDED)
+
+    def test_a_cluster_not_read_comes_back_not_read(self):
+        part = stall_watch.failed_part(self.CID, "boom")
+        got = self.back(stall_watch.fit_child_part(part))
+        self.assertIsNone(got.namespaces)
+        self.assertTrue(got.failed)
+        self.assertNotIn(self.CID, self.sweep_of(got).read_clusters)
+
+    def test_too_big_with_its_listing_drops_the_listing_so_nothing_reads_as_gone(self):
+        part = self.part([self.name(i) for i in range(10)], unread=[self.name(i) for i in range(10, 1100)])
+        self.assertGreater(len(stall_watch.part_to_child_text(part).encode()), stall_watch.CHILD_PART_MAX_BYTES)
+        got = self.back(stall_watch.fit_child_part(part))
+        self.assertTrue(got.listing_omitted)
+        self.assertFalse(got.cut, "every namespace read still came back")
+        self.assertEqual(got.read_scopes, part.read_scopes)
+        sweep = self.sweep_of(got)
+        self.assertIn(self.CID, sweep.read_clusters)
+        for namespace in ("deleted-ns", self.name(500)):
+            self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": namespace}), stall_watch.UNKNOWN, "held, never GONE")
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": self.name(3)}), stall_watch.ABSENT)
+
+    def test_a_thousand_namespaces_at_the_longest_name_stay_under_the_cap(self):
+        read = [self.name(i) for i in range(1000)]
+        part = self.part(read, rows=50)
+        part.partial_scopes = {stall_watch.scope_key(self.CID, n): {"Gateway"} for n in (read[0], read[-1])}
+        got = self.back(stall_watch.fit_child_part(part))
+        self.assertEqual(set(got.partial_scopes), {stall_watch.scope_key(self.CID, read[0])}, "a cut namespace's partial read goes with it")
+        self.assertTrue(got.cut)
+        self.assertTrue(got.listing_omitted)
+        kept = sorted(stall_watch.split_scope(s)[1] for s in got.read_scopes)
+        self.assertEqual(kept, read[: len(kept)], "the namespaces read are cut from the end")
+        self.assertGreater(len(kept), 500)
+        self.assertEqual(got.cut_namespace, read[len(kept)])
+        self.assertTrue(all(r["namespace"] in kept for r in got.rows.values()), "a cut namespace's rows go with it")
+        self.assertEqual(len(got.rows), 50)
+        sweep = self.sweep_of(got)
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": read[-1]}), stall_watch.UNKNOWN, "a cut namespace's rows are held")
+
+    def test_rows_count_toward_the_cap(self):
+        part = self.part([self.name(i, 20) for i in range(400)], rows=400)
+        text = stall_watch.fit_child_part(part)
+        self.back(text)
+        self.assertTrue(stall_watch.part_from_child(self.CID, text).cut)
+
+    def test_a_part_no_cut_can_shrink_fails_the_cluster(self):
+        part = self.part(["a"])
+        part.unreadable = {stall_watch.scope_key(self.CID, self.name(i)): "x" * 200 for i in range(400)}
+        got = self.back(stall_watch.fit_child_part(part))
+        self.assertTrue(got.failed)
+        self.assertIn("over the child output cap", next(iter(got.unreadable.values())))
+        self.assertIsNone(got.namespaces)
+
+    def test_the_child_prints_its_part_fitted(self):
+        big = self.part([self.name(i) for i in range(1000)])
+        out = io.StringIO()
+        with patch.object(stall_watch, "read_cluster", return_value=big), patch.object(stall_watch, "handed_settings", return_value={}), \
+                redirect_stdout(out):
+            self.assertEqual(stall_watch.run_as_child(self.CID), 0)
+        self.assertTrue(self.back(out.getvalue().strip()).cut)
+
+    def test_an_unknown_listing_is_not_a_part(self):
+        text = json.loads(stall_watch.part_to_child_text(self.part(["a"])))
+        text["listing"] = "partial"
+        with self.assertRaises(ValueError):
+            stall_watch.part_from_child(self.CID, json.dumps(text))
