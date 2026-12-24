@@ -360,6 +360,9 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.js
 # logging_reads.py, its Cloud Logging reads through the broker: each cluster
 # child prints its cluster's record (--cluster-record) and the parent merges
 # them (--merge-records), which reads no cluster.
+# fleet_waste.py splits the same way for the waste audit: each cluster child
+# prints its cluster's record (--cluster-record), and the parent merges them
+# into the sweep's manifest (--merge-records), reading nothing.
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
@@ -381,6 +384,7 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
     && PYTHONDONTWRITEBYTECODE=1 python3 patch_readiness.py --help | grep -q -- --merge-records \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_stockout.py --help | grep -q -- --merge-records \
+    && PYTHONDONTWRITEBYTECODE=1 python3 fleet_waste.py --help | grep -q -- --merge-records \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
 # The findings nudge (agents/platform/scripts/findings_nudge.py, #5622) and
 # the modules it imports, flat in its own directory under the script root, for
@@ -458,11 +462,16 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/report_status.py \
      agents/platform/scripts/gitops_workspace.py \
      agents/platform/scripts/repo_ref.py \
      /opt/kube-agents/scripts/helpers/
+# helper_state.py (#5622): the run record a helper keeps in the audit-report
+# store between its runs, which a helper's port imports from beside it. Its
+# closure is report_status, gitops_workspace and repo_ref, copied above; the
+# import below fails the build if that stops being true.
+COPY --chmod=0644 agents/platform/scripts/helper_state.py /opt/kube-agents/scripts/helpers/
 RUN cd /opt/kube-agents/scripts/helpers \
     && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' sa_role_watch.py \
     && test "$(head -n 1 sa_role_watch.py)" = '#!/usr/bin/python3 -sE' \
     && test "$(stat -c '%U %a' sa_role_watch.py)" = 'root 755' \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref, helper_state" \
     && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run \
     && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' listing_none_watch.py \
     && test "$(head -n 1 listing_none_watch.py)" = '#!/usr/bin/python3 -sE' \
