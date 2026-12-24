@@ -1473,10 +1473,10 @@ type TriageTuning struct {
 	//
 	// The chart's triage profile (platformAgent.harness.tuning.triage.watcherSubmit)
 	// runs the cluster profile's persona at the unattended tier alone, and
-	// the gateway takes a run on it only from the event-watcher/k8s-event and
-	// drift-detector/gitops-drift triggers. The operator renders no
-	// AgentProfile, so the field set on the PlatformAgent outside the chart
-	// provisions the principal and no profile.
+	// the gateway takes a run on it only from the event-watcher/k8s-event,
+	// event-watcher/ccc-stockout and drift-detector/gitops-drift triggers.
+	// The operator renders no AgentProfile, so the field set on the
+	// PlatformAgent outside the chart provisions the principal and no profile.
 	//
 	// The auth callout must be at the release that keys its identity map on
 	// audience before this is turned on: an older one refuses the map. Turn
