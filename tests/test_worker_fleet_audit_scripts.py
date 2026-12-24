@@ -48,8 +48,10 @@ SOURCES = (
     "agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py",
     "agents/platform/skills/fleet-audit/scripts/fleet_waste.py",
     # The security-patch audit's collector (#10244): collect.py's closure and
-    # the readiness modules below, which it imports at load.
+    # the readiness modules below, which it imports at load, and the reader
+    # of the scope's cluster set its merge takes (--cluster-set).
     "agents/platform/skills/fleet-audit/scripts/patch_readiness.py",
+    "agents/platform/skills/fleet-audit/scripts/cluster_set.py",
     # The weekly brief's queue read (#10246), which the brief's turn on
     # fleet-audit runs first, and the queue module it imports. It reads through
     # the broker client above and never imports the weekly review.
@@ -255,7 +257,7 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             )
             self.assertEqual(out.stdout, target + "\n")
             out = subprocess.run(
-                [sys.executable, "patch_readiness.py", "--scope-projects", "acme", "--merge-records", f"{target}=/dev/null"],
+                [sys.executable, "patch_readiness.py", "--scope-projects", "acme", "--merge-records", f"{target}=/dev/null", "--cluster-set", str(Path(tmp) / "scope-cluster-set.json")],
                 cwd=d, env=env, capture_output=True, text=True,
             )
         manifest = json.loads(out.stdout)
