@@ -176,23 +176,33 @@ func migratedClusterProblem(profile *agentv1alpha1.AgentProfile, params map[stri
 	return ""
 }
 
-// migratedParamsProblem is why the gateway would refuse a migrated run's
-// parameters (a2a/gateway checkDeclaredParameters), or "": each the schedule
-// names must be one the profile declares (a pinned profile also takes
-// project, location and cluster), and each the profile requires must be
-// named. The import names none, so a profile requiring one keeps the job on
-// Hermes cron rather than standing it down for runs that are all refused.
-func migratedParamsProblem(profile *agentv1alpha1.AgentProfile, params map[string]string) string {
-	// The grammar the gateway holds every task's parameters to before it
-	// routes one (a2a/lib ValidateTaskParameters): an empty value, or one
-	// outside it, refuses the run.
+// migratedParamsGrammarProblem is why params break the grammar the gateway
+// holds every task's parameters to (a2a/lib ValidateTaskParameters: the
+// count, each name, each value), or "". whose names whose they are.
+func migratedParamsGrammarProblem(params map[string]string, whose string) string {
 	if len(params) > migratedParamsMax {
-		return fmt.Sprintf("the schedule names %d parameters, and a run takes at most %d", len(params), migratedParamsMax)
+		return fmt.Sprintf("%s %d parameters, and a run takes at most %d", whose, len(params), migratedParamsMax)
 	}
 	for _, name := range slices.Sorted(maps.Keys(params)) {
 		if v := params[name]; !migratedParamNameRE.MatchString(name) || len(v) > migratedParamValueMaxLen || !migratedParamValueRE.MatchString(v) {
-			return fmt.Sprintf("the schedule's parameter %q isn't one the gateway takes (a lower-case name, and a value of one token: a letter or digit, then letters, digits, . _ : -, at most %d characters)", name, migratedParamValueMaxLen)
+			return fmt.Sprintf("%s parameter %q, which isn't one the gateway takes (a lower-case name, and a value of one token: a letter or digit, then letters, digits, . _ : -, at most %d characters)", whose, name, migratedParamValueMaxLen)
 		}
+	}
+	return ""
+}
+
+// migratedParamsProblem is why the gateway would refuse a migrated run's
+// parameters, or "", in its order: the grammar first (ValidateTaskParameters,
+// in resolveProfile), then, once a pinned profile has filled project,
+// location and cluster from its pin for a run naming no target, the grammar
+// again over the merged set and the profile's declarations
+// (profileRouteRunning, checkDeclaredParameters): each named one declared (a
+// pinned profile also takes the three), and each required one named. The
+// import names none, so a profile requiring one keeps the job on Hermes cron
+// rather than standing it down for runs that are all refused.
+func migratedParamsProblem(profile *agentv1alpha1.AgentProfile, params map[string]string) string {
+	if why := migratedParamsGrammarProblem(params, "the schedule names"); why != "" {
+		return why
 	}
 	declared := map[string]bool{}
 	for _, p := range profile.Spec.Parameters {
@@ -210,6 +220,17 @@ func migratedParamsProblem(profile *agentv1alpha1.AgentProfile, params map[strin
 	// from the pin before it checks what's required (profileRouteRunning), so
 	// a run naming none of them still has them.
 	pinFills := profile.Spec.ClusterRef != nil && params[targetParamProject] == "" && params[targetParamLocation] == "" && params[targetParamCluster] == ""
+	if pinFills {
+		merged := maps.Clone(params)
+		if merged == nil {
+			merged = map[string]string{}
+		}
+		ref := profile.Spec.ClusterRef
+		merged[targetParamProject], merged[targetParamLocation], merged[targetParamCluster] = ref.ProjectID, ref.Location, ref.Cluster
+		if why := migratedParamsGrammarProblem(merged, fmt.Sprintf("with AgentProfile %q's pin filled in, the run names", profile.Name)); why != "" {
+			return why
+		}
+	}
 	for _, p := range profile.Spec.Parameters {
 		if pinFills && (p.Name == targetParamProject || p.Name == targetParamLocation || p.Name == targetParamCluster) {
 			continue
