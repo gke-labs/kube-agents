@@ -21481,6 +21481,9 @@ def build_vcs_broker(
         auto_label_risk=True,
         track_record_reader=vcs_broker.read_track_record,
         budget=budget,
+        release_verifier=lambda old_v, new_v: release_broker.verify_bump(
+            old_v, new_v, deadline=executor.request_deadline()
+        ),
         on_decision_memory_check=(
             metrics.record_decision_memory_check if metrics is not None else None
         ),

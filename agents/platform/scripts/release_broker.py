@@ -1,7 +1,9 @@
-"""Read-only upstream release lookup for kube-agents self-update.
+"""Read-only upstream release lookup and verification for kube-agents self-update.
 
 The credential broker serves this module as ``POST /v1/releases/check`` for the
-shell sandbox, whose NetworkPolicy reaches DNS and the broker alone.
+shell sandbox, whose NetworkPolicy reaches DNS and the broker alone. The broker
+also calls :func:`verify_bump` before lowering a ``KUBE_AGENTS_VERSION_BUMP``
+pull request grade for auto-merge eligibility.
 
 Every request targets the hardcoded public ``gke-labs/kube-agents`` GitHub
 Releases API with no credentials and no caller-supplied URL or repository, so
@@ -80,6 +82,8 @@ MAX_SEMVER_CHARS = 64
 MAX_INT_HEADER_DIGITS = 10
 MAX_RETRY_AFTER_SECONDS = 24 * 3600
 SECONDARY_RATE_LIMIT_RETRY_SECONDS = 300
+VERIFY_CACHE_TTL_SECONDS = 300.0
+MAX_VERIFY_CACHE_ENTRIES = 256
 CHECK_CACHE_TTL_SECONDS = 60.0
 MAX_CHECK_CACHE_ENTRIES = 64
 RATE_LIMIT_WINDOW_SECONDS = 60.0
@@ -180,6 +184,8 @@ WIRE_ERRORS = (urllib.error.URLError, OSError, http.client.HTTPException)
 FetchResponse = tuple[int, Mapping[str, str], bytes]
 FetchFn = Callable[[str, Mapping[str, str]], FetchResponse]
 
+_VERIFY_CACHE_LOCK = threading.Lock()
+_VERIFY_CACHE: dict[tuple[str, str], tuple[float, bool, str]] = {}
 _CHECK_CACHE_LOCK = threading.Lock()
 _CHECK_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 _RATE_LIMIT_LOCK = threading.Lock()
@@ -909,7 +915,106 @@ def error_answer(message: str, *, retry_after: int | None = None) -> dict[str, A
 
 def clear_caches() -> None:
     """Clear in-process caches and rate-limit timestamps (for tests)."""
+    with _VERIFY_CACHE_LOCK:
+        _VERIFY_CACHE.clear()
     with _CHECK_CACHE_LOCK:
         _CHECK_CACHE.clear()
     with _RATE_LIMIT_LOCK:
         _RATE_LIMIT_STAMPS.clear()
+
+
+def verify_bump(
+    old_version: str,
+    new_version: str,
+    *,
+    fetch: FetchFn = _default_fetch,
+    clock: Callable[[], float] = time.monotonic,
+    deadline: float | None = None,
+    use_cache: bool = True,
+) -> tuple[bool, str]:
+    """Fail-closed broker gate for auto-merging a ``kube-agents`` version bump.
+
+    Verifies that ``new_version`` is a strictly newer, same-major, published GA
+    GitHub Release on ``gke-labs/kube-agents`` (not starting from the ``0.1.0``
+    placeholder, not advancing ``MINOR`` before ``1.0.0`` because
+    ``docs/site/src/content/docs/install/upgrade.md`` lists non-``!`` changes for
+    existing installs, and not crossing the one-way ``0.54.0`` NATS bus hop),
+    that every release in ``(old_version, new_version]`` was inspected with no
+    reported breaking changes or affected OpenVEX statements, and that the
+    target release reports no known issues.
+    """
+    old_t = parse_semver(old_version)
+    new_t = parse_semver(new_version)
+    if old_t is None or new_t is None:
+        return False, "kube-agents version bump requires strict X.Y.Z SemVer tags"
+    if is_placeholder_version(old_version):
+        return False, f"kube-agents placeholder version {old_version} cannot be auto-merged; human review required"
+    if new_t <= old_t:
+        return False, f"kube-agents version {new_version} is not newer than {old_version}"
+    if new_t[0] != old_t[0]:
+        return False, f"kube-agents major version bump {old_version} -> {new_version} requires human review"
+    if old_t[0] == 0 and new_t[1] != old_t[1]:
+        return (
+            False,
+            f"kube-agents pre-1.0 minor bump {old_version} -> {new_version} requires human review "
+            "(upgrade.md lists non-! changes for existing installs; only patch bumps qualify before 1.0.0)",
+        )
+    if old_t < NATS_HOP_MIN_VERSION <= new_t:
+        return (
+            False,
+            f"kube-agents bump {old_version} -> {new_version} crosses {NATS_HOP_VERSION_STR} "
+            f"(one-way NATS server step-up; rollback floor {NATS_HOP_ROLLBACK_FLOOR}); human review required",
+        )
+
+    cache_key = (old_version, new_version)
+    now_mono = clock()
+    if use_cache:
+        with _VERIFY_CACHE_LOCK:
+            cached = _VERIFY_CACHE.get(cache_key)
+            if cached is not None and cached[0] > now_mono:
+                return cached[1], cached[2]
+
+    try:
+        answer = check_releases(
+            {"since_version": old_version, "target_version": new_version},
+            fetch=fetch,
+            clock=clock,
+            deadline=deadline,
+            use_cache=use_cache,
+        )
+    except ReleaseBrokerError as exc:
+        return False, f"could not verify upstream kube-agents release {new_version}: {exc}"
+
+    releases = answer.get("releases") or []
+    target_obj = answer.get("target") if isinstance(answer.get("target"), Mapping) else {}
+    if not answer.get("range_complete"):
+        result = (
+            False,
+            f"could not inspect every kube-agents release between {old_version} and {new_version}; human review required",
+        )
+    else:
+        breaking_tags = [str(r["tag"]) for r in releases if r.get("breaking_total")]
+        affected_tags = [str(r["tag"]) for r in releases if r.get("affected_security_total")]
+        if breaking_tags:
+            result = (
+                False,
+                f"kube-agents release(s) {', '.join(breaking_tags)} report breaking changes; human review required",
+            )
+        elif affected_tags:
+            result = (
+                False,
+                f"kube-agents release(s) {', '.join(affected_tags)} report affected security statements; human review required",
+            )
+        elif int(target_obj.get("known_issues_total") or 0) > 0:
+            result = (
+                False,
+                f"kube-agents release {new_version} reports known issues; human review required",
+            )
+        else:
+            result = (True, f"verified published kube-agents release {new_version} with no reported breaking changes")
+
+    if use_cache:
+        with _VERIFY_CACHE_LOCK:
+            _prune_bounded_cache(_VERIFY_CACHE, now_mono, MAX_VERIFY_CACHE_ENTRIES)
+            _VERIFY_CACHE[cache_key] = (now_mono + VERIFY_CACHE_TTL_SECONDS, result[0], result[1])
+    return result

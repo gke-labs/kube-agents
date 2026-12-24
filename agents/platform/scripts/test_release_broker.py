@@ -134,6 +134,80 @@ class ReleaseBrokerTest(unittest.TestCase):
         self.assertIn("openvex", ans["links"])
         self.assertIn("checksums", ans["links"])
 
+    def test_verify_bump_paths(self) -> None:
+        r61 = _make_release("0.60.2", "## What's Changed\n* feat: clean\n")
+        r60_break = _make_release("0.60.1", "## What's Changed\n* feat!: breaking\n")
+        r60_clean = _make_release("0.60.1", "## What's Changed\n* fix: ok\n")
+        r60_vex = _make_release("0.60.1", "### Security\n- `CVE-1` in `x`: affected\n")
+
+        def clean_fetch(url: str, _h: dict[str, str]) -> rb.FetchResponse:
+            if url.endswith("/tags/0.60.2"):
+                return _json_resp(r61)
+            return _json_resp([r61, r60_clean, _make_release("0.60.0")])
+
+        calls = 0
+
+        def counting_fetch(url: str, h: dict[str, str]) -> rb.FetchResponse:
+            nonlocal calls
+            calls += 1
+            return clean_fetch(url, h)
+
+        now = [100.0]
+        ok, _ = rb.verify_bump("0.60.0", "0.60.2", fetch=counting_fetch, clock=lambda: now[0])
+        self.assertTrue(ok)
+        self.assertEqual(calls, 2)
+        # Cached hit does not hit the network.
+        ok2, _ = rb.verify_bump("0.60.0", "0.60.2", fetch=counting_fetch, clock=lambda: now[0] + 10.0)
+        self.assertTrue(ok2)
+        self.assertEqual(calls, 2)
+
+        rb.clear_caches()
+
+        def breaking_fetch(url: str, _h: dict[str, str]) -> rb.FetchResponse:
+            if url.endswith("/tags/0.60.2"):
+                return _json_resp(r61)
+            return _json_resp([r61, r60_break, _make_release("0.60.0")])
+
+        ok, reason = rb.verify_bump("0.60.0", "0.60.2", fetch=breaking_fetch, use_cache=False)
+        self.assertFalse(ok)
+        self.assertIn("0.60.1", reason)
+
+        def vex_fetch(url: str, _h: dict[str, str]) -> rb.FetchResponse:
+            if url.endswith("/tags/0.60.2"):
+                return _json_resp(r61)
+            return _json_resp([r61, r60_vex, _make_release("0.60.0")])
+
+        ok, reason = rb.verify_bump("0.60.0", "0.60.2", fetch=vex_fetch, use_cache=False)
+        self.assertFalse(ok)
+        self.assertIn("security", reason.lower())
+
+        def not_found_fetch(url: str, _h: dict[str, str]) -> rb.FetchResponse:
+            return 404, {}, b"{}"
+
+        ok, _ = rb.verify_bump("0.60.0", "0.60.99", fetch=not_found_fetch, use_cache=False)
+        self.assertFalse(ok)
+
+        def boom(_u: str, _h: dict[str, str]) -> rb.FetchResponse:
+            raise AssertionError("should fail before network")
+
+        # Downgrade, pre-1.0 minor bump, NATS hop, placeholder, and major bump fail without fetching.
+        self.assertFalse(rb.verify_bump("0.60.1", "0.60.0", fetch=boom, use_cache=False)[0])
+        ok_minor, r_minor = rb.verify_bump("0.60.0", "0.61.0", fetch=boom, use_cache=False)
+        self.assertFalse(ok_minor)
+        self.assertIn("pre-1.0", r_minor)
+        self.assertFalse(rb.verify_bump("0.53.0", "0.54.0", fetch=boom, use_cache=False)[0])
+        self.assertFalse(rb.verify_bump("0.1.0", "0.1.1", fetch=boom, use_cache=False)[0])
+        self.assertFalse(rb.verify_bump("0.61.0", "1.0.0", fetch=boom, use_cache=False)[0])
+
+        # Post-1.0 minor bump is allowed when release notes are clean.
+        def post1_fetch(url: str, _h: dict[str, str]) -> rb.FetchResponse:
+            r11 = _make_release("1.1.0", "## What's Changed\n* feat: minor\n")
+            if url.endswith("/tags/1.1.0"):
+                return _json_resp(r11)
+            return _json_resp([r11, _make_release("1.0.0")])
+
+        self.assertTrue(rb.verify_bump("1.0.0", "1.1.0", fetch=post1_fetch, use_cache=False)[0])
+
     def test_rate_limit_reports_retry_after(self) -> None:
         def rl_fetch(url: str, _h: dict[str, str]) -> rb.FetchResponse:
             return 403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2000"}, b"{}"
