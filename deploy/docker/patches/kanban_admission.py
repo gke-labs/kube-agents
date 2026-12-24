@@ -211,7 +211,13 @@ ADMISSION_WORDS = {ADMIT_ALL: "up to the headroom cap", ADMIT_ONE: "at most one 
 #: the same patch's list of rows its per-class slot reservation held back:
 #: such a row waits for its class's slot, a quota, not for capacity the
 #: install lacks, so it is never refused.
-EXCLUDED_ID_FIELDS = ("skipped_unassigned", "skipped_nonspawnable", "queued_noticed", "skipped_reserved")
+EXCLUDED_ID_FIELDS = (
+    "skipped_unassigned",
+    "skipped_nonspawnable",
+    "queued_noticed",
+    "skipped_reserved",
+    "skipped_cluster_cap",
+)
 EXCLUDED_TUPLE_FIELDS = ("respawn_guarded", "skipped_per_profile_capped", "spawned")
 #: The lane the respawn guard is asked about.
 READY_LANE = "ready"
