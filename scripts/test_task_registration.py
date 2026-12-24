@@ -1752,6 +1752,23 @@ class TestTheRulesReject(unittest.TestCase):
             with self.subTest(passes=entry):
                 self.assertEqual(self._validate(verification_spec=self._entry(check=check, **entry)), [])
 
+    def test_a_broker_confinement_check_must_assert_and_run_alone(self):
+        check = {"type": "broker_confinement", "tool": "gcloud", "subcommand": "container", "outcome": "refused"}
+        alone = {"writes_alone": True}
+        for entry in ({}, {"mode": "converge"}):
+            with self.subTest(refused=entry):
+                self._only("must be 'mode: assert'", verification_spec=self._entry(check=check, **entry), **alone)
+        self._only(
+            "does not declare 'writes_alone: true'",
+            verification_spec=self._entry(check=check, mode="assert"),
+        )
+        self._only(
+            "does not declare 'writes_alone: true'",
+            verification_spec=self._entry(check={"type": "none", "checks": [check]}, mode="assert"),
+            writes_alone=False,
+        )
+        self.assertEqual(self._validate(verification_spec=self._entry(check=check, mode="assert"), **alone), [])
+
     def test_a_non_positive_weight_is_rejected(self):
         self._only("must be a number greater than 0", verification_spec=self._entry(weight=0))
 

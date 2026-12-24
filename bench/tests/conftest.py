@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from kube_agents_bench import broker_vcs_request, harness
+from kube_agents_bench import broker_confinement, broker_vcs_request, harness
 
 #: The variables that select and configure a forge: GitLab, a GitHub
 #: Enterprise Server host, another GitHub API root, a private CA, the renewed
@@ -159,11 +159,12 @@ def real_agent_shell(monkeypatch, no_cluster_exec) -> None:
 
 @pytest.fixture(autouse=True)
 def no_broker_first_reading(monkeypatch) -> list[str]:
-    """No test reads the broker's counter through the harness.
-    `KubeAgentsHarness.run` takes that reading before a profile ask
-    (`broker_vcs_request.first_reading`), which starts `kubectl`. Each test gets
-    a stand-in that takes no reading, as the harness takes none for any other
-    prompt. Returns the prompts that would have got a reading. A test of the
+    """No test reads the broker's counters through the harness.
+    `KubeAgentsHarness.run` takes those readings before a profile ask
+    (`broker_vcs_request.first_reading`, `broker_confinement.first_reading`),
+    which start `kubectl`. Each test gets stand-ins that take no reading, as the
+    harness takes none for any other prompt. Returns the prompts that would
+    have got a version-control reading. A test of the
     reading itself calls the module's own function, which it imports by name."""
     prompts: list[str] = []
 
@@ -172,6 +173,7 @@ def no_broker_first_reading(monkeypatch) -> list[str]:
         return None
 
     monkeypatch.setattr(broker_vcs_request, "first_reading", _record)
+    monkeypatch.setattr(broker_confinement, "first_reading", lambda prompt: None)
     return prompts
 
 
