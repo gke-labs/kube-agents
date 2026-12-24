@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -426,11 +427,16 @@ echo swept
 				}
 				delete(got, k)
 			}
+			// Every script is told its deadline, delegating or not.
+			if _, err := strconv.ParseInt(got[scriptDeadlineEnv], 10, 64); err != nil {
+				t.Errorf("the script's %s is %q, want unix seconds", scriptDeadlineEnv, got[scriptDeadlineEnv])
+			}
+			delete(got, scriptDeadlineEnv)
 			sock, file := got[EnvDelegateSocket], got[lib.EnvScriptDelegateTargetsFile]
 			delete(got, EnvDelegateSocket)
 			delete(got, lib.EnvScriptDelegateTargetsFile)
 			if len(got) != 0 {
-				t.Errorf("the script's environment has more than scriptEnv's and the delegate pair: %v", got)
+				t.Errorf("the script's environment has more than scriptEnv's, its deadline and the delegate pair: %v", got)
 			}
 			if !tc.want {
 				if sock != "" || file != "" {

@@ -92,6 +92,22 @@ var scriptParamName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,31}$`)
 // operator rendered them: never a task's.
 var scriptHandoffEnv = []string{"PATH", "HOME", "CREDENTIAL_PROXY_URL", "CREDENTIAL_PROXY_TOKEN_FILE", "CREDENTIAL_PROXY_TASK_TOKEN_FILE"}
 
+// scriptDeadlineEnv names the time the worker kills a script at its bound,
+// in whole unix seconds, so a script can stop starting work in time and
+// keep its own margin. It is taken just before the script starts and
+// floored, so it is never later than the kill. Every script gets it; a
+// task parameter can't name it, as those all carry scriptParamPrefix.
+const scriptDeadlineEnv = "KA_SCRIPT_DEADLINE"
+
+// withScriptDeadline is env with scriptDeadlineEnv added for a script that
+// starts at now and is killed after timeout. It never writes into env's
+// backing array, which the caller's scriptRun still holds.
+func withScriptDeadline(env []string, now time.Time, timeout time.Duration) []string {
+	out := make([]string, 0, len(env)+1)
+	out = append(out, env...)
+	return append(out, scriptDeadlineEnv+"="+strconv.FormatInt(now.Add(timeout).Unix(), 10))
+}
+
 // scriptRun is a script cleared to run: its resolved path, the environment
 // it runs with, and its bound.
 type scriptRun struct {
@@ -477,9 +493,6 @@ func execScript(ctx context.Context, sr *scriptRun, sig scriptSignals) scriptRes
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, sr.path) // #nosec G204 -- an allowlisted, resolved and ownership-checked path; no shell, no arguments
 	cmd.Env = sr.env
-	if cmd.Env == nil {
-		cmd.Env = []string{}
-	}
 	// Setsid makes the script a session leader, so its session id and its
 	// process group id are both its pid.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -502,6 +515,9 @@ func execScript(ctx context.Context, sr *scriptRun, sig scriptSignals) scriptRes
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 
 	var res scriptResult
+	// Taken here, as late as it can be before Start, so the deadline the
+	// script is told is no later than the timer armed after Start fires.
+	cmd.Env = withScriptDeadline(sr.env, time.Now(), sr.timeout)
 	if err := cmd.Start(); err != nil {
 		res.exitCode = -1
 		if ctx.Err() != nil {
