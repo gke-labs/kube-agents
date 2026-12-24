@@ -18,7 +18,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -88,8 +90,9 @@ type builtinSchedule struct {
 	// TriageTerms is the triage the row's script runs may ask for (#10779): the source the
 	// triage runs are submitted under, the profile and tier they run at, and their caps. The
 	// operator stamps them as builtinTriageTermsAnnotation and puts the annotation back if it is
-	// edited, removed or added, and the builtin admission policy lets no one else write it; the
-	// gateway reads it on a built-in only. Nil, as on every row shipped so far, gives none.
+	// edited, removed or added (builtinTriageTermsChanged queues that pass), and the builtin
+	// admission policy lets no one else write it. It is the format the gateway's
+	// parseTriageTerms reads, on a built-in only. Nil, as on every row shipped so far, gives none.
 	TriageTerms *builtinTriageTerms
 	// WriteCeiling is the write families an entry of
 	// spec.schedules.unattendedWrites can give the row: the operator cuts an
@@ -608,8 +611,29 @@ func (t builtinTriageTerms) problem() string {
 	return ""
 }
 
+// builtinTriageTermsChanged passes an update that changes a schedule's triage-terms annotation.
+// An annotation edit doesn't bump metadata.generation, so without it the operator would put
+// the terms back only on its next unrelated pass; with it, at once, also where no admission
+// policy refuses the edit.
+func builtinTriageTermsChanged() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			was, wasSet := e.ObjectOld.GetAnnotations()[builtinTriageTermsAnnotation]
+			is, isSet := e.ObjectNew.GetAnnotations()[builtinTriageTermsAnnotation]
+			return was != is || wasSet != isSet
+		},
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
 // builtinAnnotationsCurrent reports whether sched carries the operator's annotations for row:
-// the applied suspend value (nil when it kept a directly set one) and the stored-report mark.
+// the applied suspend value (nil when it kept a directly set one), the stored-report mark and
+// the triage terms.
 func builtinAnnotationsCurrent(row builtinSchedule, sched *agentv1alpha1.AgentSchedule, applied *bool) bool {
 	if applied != nil && sched.Annotations[builtinAppliedSuspendAnnotation] != strconv.FormatBool(*applied) {
 		return false
@@ -953,7 +977,8 @@ func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, age
 }
 
 // updateBuiltinSchedule brings an owned built-in back to its row. Annotations other than
-// builtinAppliedSuspendAnnotation and builtinStoredReportAnnotation (run-now among them) and
+// builtinAppliedSuspendAnnotation, builtinStoredReportAnnotation and builtinTriageTermsAnnotation
+// (run-now among them) and
 // labels other than the origin label are left as they are, except the onboarding first-boot
 // run-now, which it sets once, and the onboarding note (onboardingRunNow).
 func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule, sched *agentv1alpha1.AgentSchedule) error {

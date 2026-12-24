@@ -8662,7 +8662,7 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			"denied", denied)
 	} else if mgr != nil && mgr.GetRESTMapper() != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(scheduleGVK.GroupKind(), scheduleGVK.Version); err == nil {
-			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, onboardingScheduleStatusChanged())))
+			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, onboardingScheduleStatusChanged(), builtinTriageTermsChanged())))
 			// A migrated schedule (the Hermes cron import's, owned by no
 			// PlatformAgent) that stops firing must drop its job from the
 			// yield list at once, or the job runs nowhere until the next

@@ -10941,12 +10941,34 @@ Mutation(
         "C-triage-terms-absent-reads-as-empty",
         "k8s-operator/config/admission/agentschedule-builtin-policy.yaml",
         (
-            "        object.metadata.annotations[variables.triageTermsKey] : null",
-            "        object.metadata.annotations[variables.triageTermsKey] : ''",
+            "        object.metadata.annotations[variables.triageTermsKey] : null\n"
+            "    - name: oldTriageTerms\n"
+            "      expression: >-\n"
+            "        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&\n"
+            "        variables.triageTermsKey in oldObject.metadata.annotations ?\n"
+            "        oldObject.metadata.annotations[variables.triageTermsKey] : null",
+            "        object.metadata.annotations[variables.triageTermsKey] : ''\n"
+            "    - name: oldTriageTerms\n"
+            "      expression: >-\n"
+            "        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&\n"
+            "        variables.triageTermsKey in oldObject.metadata.annotations ?\n"
+            "        oldObject.metadata.annotations[variables.triageTermsKey] : ''",
         ),
         "test_C_triage_terms_are_the_operators",
         "the policy reads an absent triage-terms annotation as an empty one, "
-        "so a writer may add an empty annotation (#10779)",
+        "on both sides, so a writer may add an empty annotation (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-edit-queues-no-pass",
+        "k8s-operator/internal/controller/platformagent_controller.go",
+        (
+            "onboardingScheduleStatusChanged(), builtinTriageTermsChanged())))",
+            "onboardingScheduleStatusChanged())))",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the PlatformAgent's schedule watch drops the triage-terms predicate, "
+        "so an edited annotation, which bumps no generation, waits for an "
+        "unrelated pass to be put back (#10779)",
     ),
     Mutation(
         "C-canary-report-no-schedule-check",

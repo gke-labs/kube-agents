@@ -208,6 +208,7 @@ func TestTheBuiltinPolicyLeavesBuiltinToTheOperator(t *testing.T) {
 		return s
 	}
 	refused(writer.Create(ctx, withTerms(schedule("w-terms", false, false), terms)), "a writer's user schedule carrying triage terms")
+	refused(writer.Create(ctx, withTerms(schedule("w-terms-empty", false, false), "")), "a writer's user schedule carrying an empty triage-terms annotation")
 	allowed(operator.Create(ctx, withTerms(schedule("builtin-terms", true, true), terms)), "the operator's built-in schedule with triage terms")
 	setTerms := func(v *string) func(*agentv1alpha1.AgentSchedule) {
 		return func(s *agentv1alpha1.AgentSchedule) {
@@ -227,6 +228,7 @@ func TestTheBuiltinPolicyLeavesBuiltinToTheOperator(t *testing.T) {
 	refused(update(writer, "builtin-terms", setTerms(&empty)), "a writer emptying a built-in schedule's triage terms")
 	refused(update(writer, "builtin", setTerms(&wider)), "a writer adding triage terms to a built-in schedule without them")
 	refused(update(writer, "w-user", setTerms(&terms)), "a writer adding triage terms to a user schedule")
+	refused(update(writer, "w-user", setTerms(&empty)), "a writer adding an empty triage-terms annotation to a user schedule")
 	refused(writer.Patch(ctx, schedule("builtin", true, true), client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"annotations":{"kubeagents.x-k8s.io/triage-terms":"{}"}}}`))), "a writer's merge patch adding triage terms")
 	allowed(update(writer, "builtin-terms", func(s *agentv1alpha1.AgentSchedule) {

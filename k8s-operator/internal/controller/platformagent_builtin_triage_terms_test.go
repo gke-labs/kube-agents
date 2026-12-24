@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
@@ -137,5 +140,34 @@ func TestTheTriageTermsAnnotationIsTheOperatorsAndPutBack(t *testing.T) {
 				t.Errorf("%s, %s: run-now wasn't kept: %v", name, how, s.Annotations)
 			}
 		}
+	}
+}
+
+// An update that changes a schedule's triage-terms annotation queues the PlatformAgent's pass,
+// though it bumps no generation, so an edited annotation is put back at once; any other
+// annotation's change doesn't.
+func TestATriageTermsEditQueuesThePass(t *testing.T) {
+	p := builtinTriageTermsChanged()
+	sched := func(ann map[string]string) *agentv1alpha1.AgentSchedule {
+		return &agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Name: "stall-watch", Annotations: ann}}
+	}
+	terms := map[string]string{builtinTriageTermsAnnotation: `{"v":1}`}
+	for name, tc := range map[string]struct {
+		old, new map[string]string
+		want     bool
+	}{
+		"changed":            {terms, map[string]string{builtinTriageTermsAnnotation: `{"v":2}`}, true},
+		"removed":            {terms, nil, true},
+		"added":              {nil, terms, true},
+		"added empty":        {nil, map[string]string{builtinTriageTermsAnnotation: ""}, true},
+		"unchanged":          {terms, terms, false},
+		"another annotation": {nil, map[string]string{agentv1alpha1.AgentScheduleRunNowAnnotation: "t1"}, false},
+	} {
+		if got := p.Update(event.UpdateEvent{ObjectOld: sched(tc.old), ObjectNew: sched(tc.new)}); got != tc.want {
+			t.Errorf("%s: queued %v, want %v", name, got, tc.want)
+		}
+	}
+	if p.Create(event.CreateEvent{Object: sched(terms)}) || p.Delete(event.DeleteEvent{Object: sched(terms)}) {
+		t.Error("a create or delete is queued by the triage-terms predicate; the generation predicate already covers both")
 	}
 }

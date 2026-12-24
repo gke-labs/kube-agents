@@ -3771,11 +3771,14 @@ class C1IsolationIsStructural(unittest.TestCase):
         The `kubeagents.x-k8s.io/triage-terms` annotation names the profile,
         tier and caps of the triage a built-in's script runs may ask for
         (#10779). The operator renders it from its own table and puts it back
-        when it differs (`builtinAnnotationsCurrent`, `setBuiltinAnnotations`).
+        when it differs (`builtinAnnotationsCurrent`, `setBuiltinAnnotations`),
+        on a pass its schedule watch queues for that edit alone
+        (`builtinTriageTermsChanged`), since an annotation bumps no generation.
         The builtin admission policy refuses anyone else's create carrying it
         and update adding, changing or removing it, on every AgentSchedule,
-        and the chart ships that policy verbatim. The gateway parses it under
-        its own bounds, and both sides hold to one fixture.
+        and the chart ships that policy verbatim. The annotation is the format
+        the gateway's `parseTriageTerms` reads, and both sides hold to one
+        fixture.
         """
         builtin = h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go"
         src = builtin.read_text(encoding="utf-8")
@@ -3790,6 +3793,14 @@ class C1IsolationIsStructural(unittest.TestCase):
         setter = _go_code(src, "setBuiltinAnnotations")
         self.assertIn("sched.Annotations[builtinTriageTermsAnnotation] = row.TriageTerms.annotation()", setter)
         self.assertIn("delete(sched.Annotations, builtinTriageTermsAnnotation)", setter)
+        controller = (h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_controller.go").read_text(encoding="utf-8")
+        self.assertRegex(
+            controller,
+            r"bld\.Owns\(&agentv1alpha1\.AgentSchedule\{\}, builder\.WithPredicates\(predicate\.Or\([^\n]*builtinTriageTermsChanged\(\)",
+            "the PlatformAgent's schedule watch no longer queues a pass for a triage-terms edit",
+        )
+        changed = _go_code(src, "builtinTriageTermsChanged")
+        self.assertIn("return was != is || wasSet != isSet", changed, "builtinTriageTermsChanged no longer passes every change to the annotation")
 
         source = h.REPO_ROOT / "k8s-operator" / "config" / "admission" / "agentschedule-builtin-policy.yaml"
         chart = h.REPO_ROOT / "charts" / "kube-agents" / "templates" / "agentschedule-builtin-admission-policy.yaml"
