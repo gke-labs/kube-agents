@@ -78,6 +78,8 @@ func setBaseEnv(t *testing.T) {
 	t.Setenv("A2A_CONSOLE_DOOR", "")
 	t.Setenv(EnvMintRunClaims, "")
 	t.Setenv(envSessionRuntimeClass, "")
+	t.Setenv(EnvAuditExport, "")
+	t.Setenv(EnvAuditDurable, "")
 }
 
 // TestFromEnvSaltPrecedence: the salt is SESSION_KV_SALT, the one the
