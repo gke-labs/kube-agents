@@ -141,6 +141,8 @@ var usageExportFields = []usageExportField{
 	{name: usageCounterInputTokens, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.InputTokensTotal })},
 	{name: usageCounterOutputTokens, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.OutputTokensTotal })},
 	{name: usageCounterSpendMicros, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.SpendMicrosUSDTotal })},
+	{name: usageCounterStockoutReportsPosted, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.StockoutReportsPostedTotal })},
+	{name: usageCounterStockoutReportsStoredNoHome, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.StockoutReportsStoredNoHomeTotal })},
 	usageGaugeField(usageExportClustersRegistered, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ClustersRegistered }),
 	usageGaugeField(usageExportClustersMonitored, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ClustersMonitored }),
 	usageGaugeField(usageExportFleetNodes, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.FleetNodes }),
@@ -302,6 +304,8 @@ func usageExportFieldsOfRecord(record string) []string {
 	switch record {
 	case usageNewerFieldInference:
 		return append([]string(nil), usageLiteLLMCounters...)
+	case usageNewerFieldStockoutReports:
+		return append([]string(nil), usageStockoutReportCounters...)
 	case usageNewerFieldGauges:
 		return []string{usageExportClustersRegistered, usageExportClustersMonitored}
 	case usageNewerFieldFleetShape:

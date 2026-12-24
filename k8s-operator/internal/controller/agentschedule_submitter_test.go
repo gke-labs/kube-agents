@@ -33,6 +33,39 @@ const triggerSubmitScriptFixturePath = "../../../a2a/lib/testdata/rendered-trigg
 // (#5624), which names its creator.
 const triggerSubmitUserFixturePath = "../../../a2a/lib/testdata/rendered-trigger-submit-user.json"
 
+// triggerSubmitMigratedFixturePath is the same for a migrated schedule's run
+// (#9880): its origin must be the one a2a/lib reads as migrated
+// (lib.TriggerOriginMigrated), which a2a/lib's
+// TestTheOperatorsMigratedSubmissionCarriesTheLibsOrigin checks.
+const triggerSubmitMigratedFixturePath = "../../../a2a/lib/testdata/rendered-trigger-submit-migrated.json"
+
+// migratedSubmission is a migrated schedule's run: the migrated origin, the
+// operator's trigger name, and no creator.
+func migratedSubmission() ScheduleSubmission {
+	sched := submitterSchedule()
+	sched.Name = "ops-nightly-report"
+	sched.Labels = map[string]string{MigratedFromLabel: MigratedFromHermesCron}
+	sched.Annotations = map[string]string{MigratedJobIDAnnotation: "a1b2c3d4e5f6"}
+	return ScheduleSubmission{
+		IdempotencyKey: "schedule/kubeagents-system/ops-nightly-report/1763100000",
+		TriggerName:    "schedule/ops-nightly-report",
+		Origin:         scheduleTriggerOriginMigrated,
+		SlotTime:       time.Unix(1763100000, 0),
+		Schedule:       sched,
+	}
+}
+
+// TestTheMigratedTriggerSubmitFixtureIsWhatTheOperatorSends writes the bytes
+// the operator sends for a migrated schedule's run, for a2a/lib to decode
+// strictly and read the migrated origin from.
+func TestTheMigratedTriggerSubmitFixtureIsWhatTheOperatorSends(t *testing.T) {
+	body, err := json.MarshalIndent(triggerSubmitFor(migratedSubmission()), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkFixture(t, triggerSubmitMigratedFixturePath, string(body)+"\n")
+}
+
 // userSubmission is a user schedule's run: no builtin origin, the operator's
 // trigger name, and a creator in the gateway's form.
 func userSubmission() ScheduleSubmission {

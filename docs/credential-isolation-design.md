@@ -272,7 +272,7 @@ every caller that is not asking for `/healthz`: the caller presents an
 audience-bound projected ServiceAccount token (one hour; the audience is per
 caller, `kubeagents-credential-proxy` for the sandbox, `kubeagents-credential-proxy-chat` for
 the gateway, `kubeagents-credential-proxy-watcher` for the gateway's `agent-api-auth` container
-alone (the event watcher and drift detector, whose fleet and Pub/Sub calls go through the
+alone (the event watcher and drift detector, whose fleet, Cloud Monitoring, and Pub/Sub calls go through the
 broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A gateway's
 audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`

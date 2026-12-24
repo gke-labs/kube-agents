@@ -1133,7 +1133,7 @@ func TestThePatchCanaryOrdersDelegatesAndMergesTheRecords(t *testing.T) {
 		"the worker returns the record that command prints",
 		"each child's report has a line `Saved verbatim to <path>`",
 		"Never copy a child's quoted text",
-		"--merge-records <project>/<location>/<cluster>=<that child's saved path> ...",
+		"--merge-records <project>/<location>/<cluster>=<that child's saved path> ... --cluster-set \"$KA_SCOPE_CLUSTER_SET_FILE\" > ",
 		"--scope-projects <every in-scope cluster's project, comma-separated>",
 		"name an empty file, `/dev/null`, for it",
 		"Run that merge once.",
@@ -1148,6 +1148,11 @@ func TestThePatchCanaryOrdersDelegatesAndMergesTheRecords(t *testing.T) {
 		t.Error("the security-patch canary's prompt doesn't run start, the order, the children and the merge in that order")
 	}
 	assertTheRecordRoute(t, "security-patch", securityPatchCanaryPrompt, "security-patch-orchestrator", "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>")
+	// The merge reads the cluster set the worker wrote, so it can judge 3.3 and name the fleet's
+	// topic; the child's verbatim command takes none.
+	if strings.Count(securityPatchCanaryPrompt, "--cluster-set") != 1 || strings.Contains(patchReadinessChildCommand, "--cluster-set") {
+		t.Error("the security-patch canary's prompt doesn't give --cluster-set to the merge alone")
+	}
 	if m, a := strings.Index(securityPatchCanaryPrompt, "--merge-records"), strings.Index(securityPatchCanaryPrompt, "`assemble "); m < 0 || a < m {
 		t.Error("the security-patch canary's prompt doesn't put assemble after the merge")
 	}

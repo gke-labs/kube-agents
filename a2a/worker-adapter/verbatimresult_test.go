@@ -17,20 +17,24 @@ import (
 const (
 	testDriftScript = lib.ScriptRoot + "fleet-audit/fleet_drift.py"
 	testRetroScript = lib.ScriptRoot + "fleet-audit/upgrade_retrospective.py"
+	testWasteScript = lib.ScriptRoot + "fleet-audit/fleet_waste.py"
 	testDriftPrefix = "FLEET_DRIFT_RECORD "
 	testRetroPrefix = "UPGRADE_RETROSPECTIVE_REVIEW "
+	testWastePrefix = "FLEET_WASTE_RECORD "
 )
 
 func testVerbatim() *VerbatimResults {
 	return &VerbatimResults{commands: []VerbatimCommand{
 		{Script: testDriftScript, Flag: "--cluster-record", Prefix: testDriftPrefix},
 		{Script: testRetroScript, Flag: "--cluster-review", Prefix: testRetroPrefix},
+		{Script: testWasteScript, Flag: "--cluster-record", Prefix: testWastePrefix},
 	}}
 }
 
 const (
 	driftCmd = "python3 " + testDriftScript + " --cluster-record --project p1 --location us-central1 --cluster c1 --scope-projects p1 --config-connector"
 	retroCmd = "python3 " + testRetroScript + " --scope-projects p1 --cluster-review p1/us-central1/c1 --slice-file - <<'SLICE'\nUPGRADE_RETROSPECTIVE_SLICE {\"a\": \"b c\", \"d\": [1, 2]}\nSLICE"
+	wasteCmd = "python3 " + testWasteScript + " --cluster-record --project p1 --location us-central1 --cluster c1 --project-reads --scope-projects p1"
 )
 
 // The commands the canaries' prompts name qualify; a command shaped any
@@ -41,6 +45,7 @@ func TestOnlyAnAllowlistedCollectorCommandQualifies(t *testing.T) {
 	for name, cmd := range map[string]string{
 		"the drift record":                 driftCmd,
 		"the retrospective review":         retroCmd,
+		"the waste record":                 wasteCmd,
 		"the heredoc with a trailing line": retroCmd + "\n",
 	} {
 		if got := v.match(cmd); got == nil {
@@ -51,6 +56,8 @@ func TestOnlyAnAllowlistedCollectorCommandQualifies(t *testing.T) {
 		"another script":              "python3 " + lib.ScriptRoot + "fleet-audit/collect.py --cluster-record --project p1",
 		"the script without its flag": "python3 " + testDriftScript + " --project p1 --location l --cluster c",
 		"another script's flag":       "python3 " + testDriftScript + " --cluster-review p1/l/c",
+		"the waste parent's merge":    "python3 " + testWasteScript + " --merge-records p1/l/c=/tmp/r.txt",
+		"the waste sweep":             "python3 " + testWasteScript + " --project p1",
 		"echo of a record":            "echo " + testDriftPrefix + "{}",
 		"a second command":            driftCmd + "; echo " + testDriftPrefix + "{}",
 		"an and-list":                 driftCmd + " && echo hi",
@@ -419,6 +426,46 @@ func TestACredentialInTheCollectorsRecordIsScrubbedFromTheChildsResult(t *testin
 	}
 	if strings.Contains(got, token) || !strings.Contains(got, answerscrub.Redacted) {
 		t.Errorf("the result = %q, want the token in the record redacted", got)
+	}
+}
+
+// The allowlist the image ships (verbatim-results.json, beside the
+// collectors) lifts the waste collector's record from fleet_waste.py's own
+// stdout: a child that ran `fleet_waste.py --cluster-record` returns the line
+// that command printed, not the copy its model wrote, and the same script run
+// any other way (the sweep, the parent's merge) is not lifted.
+func TestTheShippedAllowlistLiftsTheWasteRecordFromItsOwnStdout(t *testing.T) {
+	shipped, err := os.ReadFile(filepath.Join("..", "..", "agents", "platform", "skills", "fleet-audit", "scripts", "verbatim-results.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, check := scriptRoot(t)
+	v, err := LoadVerbatimResults(writeAllowlist(t, root, string(shipped), 0o644), check)
+	if err != nil || v == nil {
+		t.Fatalf("the shipped allowlist = %v, %v; want it loaded", v, err)
+	}
+	for _, cmd := range []string{
+		"python3 " + testWasteScript + " --project p1",
+		"python3 " + testWasteScript + " --merge-records p1/us-central1/c1=/tmp/r.txt",
+	} {
+		if got := v.match(cmd); got != nil {
+			t.Errorf("%q qualifies under %+v, want it not to", cmd, *got)
+		}
+	}
+	record := testWastePrefix + `{"digest":"0123","entry":{"name":"p1/us-central1/c1"},"target":"p1/us-central1/c1"}`
+	c := newVerbatimCapture(v)
+	c.started(bashCall(t, "c1", wasteCmd))
+	c.ended(bashResult(t, "c1", 0, record+"\n"))
+	reply := "Done.\n" + strings.Replace(record, "0123", "0124", 1)
+	got := c.compose(reply)
+	if head := strings.SplitN(got, "\n", 2)[0]; head != record {
+		t.Fatalf("the result's head = %q, want fleet_waste.py's record as it printed it", head)
+	}
+	if n := strings.Count(got, testWastePrefix); n != 1 {
+		t.Errorf("the result carries %d record lines, want the worker's one:\n%s", n, got)
+	}
+	if !strings.Contains(got, verbatimDropped) {
+		t.Errorf("the model's copy of the record wasn't dropped:\n%s", got)
 	}
 }
 

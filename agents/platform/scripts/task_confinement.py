@@ -94,17 +94,22 @@ lists as a known limit rather than pretending to cover:
     filter, say); the forms it does parse are the allowlist's: a positional
     project id, a metrics scope, and ``LOCATION-docker.pkg.dev/PROJECT/...``
     and ``[REGION.]gcr.io/PROJECT/...`` image paths;
+  * image references are held to the task's project, not a location;
   * a location flag must equal the target's location, with two exceptions
-    by containment: capacity advice may name a zonal cluster's region, and
+    by containment and one for ``global``: capacity advice may name a zonal cluster's region, and
     recommender results may name a zone of a regional cluster's region
     (``GCLOUD_REGION_OF_ZONE_COMMANDS``, ``GCLOUD_ZONE_OF_REGION_COMMANDS``).
     Containment applies only where both are of the public region or zone
     form. So every other read of a zone under a regional target (``--zone
     us-central1-a`` for a ``us-central1`` cluster) is refused, and so is
-    every other read of a region under a zonal target, ``global`` included.
+    every other read of a region under a zonal target, ``global`` included
+    outside the fleet rollout reads below.
     A region positional (``compute regions describe``) must be the
     target's region, a ``zones/`` or ``regions/`` segment of a resource path
-    is held as a location flag is, a capacity ``--location-policy`` names
+    is held as a location flag is, a ``locations/`` segment names the
+    target's location, its region or ``global``, the fleet rollout reads
+    (``GCLOUD_GLOBAL_LOCATION_COMMANDS``, whose resources are only global)
+    may name ``--location=global`` (that flag alone), a capacity ``--location-policy`` names
     only zones of the target's region, and ``--zones`` and ``--regions`` are
     refused. A read with no location (an aggregated list) is not held to
     the target's location; the project and the broker identity's IAM bound
@@ -231,7 +236,8 @@ GCLOUD_REGION_POSITIONAL_COMMANDS = frozenset({("compute", "regions", "describe"
 # containment. Capacity advice is per region, so a zonal cluster's task may
 # name its zone's region. Recommender results are per zone, so a regional
 # cluster's task may name a zone of its region. Every other read holds each
-# location flag to the target's location exactly.
+# location flag to the target's location exactly, except the fleet rollout
+# reads' `--location=global` (GCLOUD_GLOBAL_LOCATION_COMMANDS).
 GCLOUD_REGION_OF_ZONE_COMMANDS = frozenset({
     ("beta", "compute", "advice", "calendar-mode"),
     ("beta", "compute", "advice", "capacity"),
@@ -241,9 +247,23 @@ GCLOUD_ZONE_OF_REGION_COMMANDS = frozenset({("recommender", "recommendations", "
 # A Compute Engine region (`us-central1`) and zone (`us-central1-a`). A
 # location of any other form is held to exact equality, never contained.
 # A zone or region segment of a resource path: a self-link
-# (`.../zones/us-east1-b/instances/vm`) or a relative name. `locations/`
-# segments aren't read: a metrics scope's name is `locations/global/...`.
+# (`.../zones/us-east1-b/instances/vm`) or a relative name.
 _EMBEDDED_LOCATION = re.compile(r"(?:^|/)(?:zones|regions)/([^/\s,;'\"()\]]+)")
+# A `locations/` segment of a resource path. It names the target's location,
+# the target's region, or `global` (a metrics scope's name is
+# `locations/global/...`); any other value, the all-locations wildcard
+# included, is refused.
+_EMBEDDED_LOCATIONS_SEGMENT = re.compile(r"(?:^|[^A-Za-z0-9_-])locations/([^/\s,;'\"()\]]+)")
+_GLOBAL_LOCATION = "global"
+GCLOUD_GLOBAL_LOCATION_FLAG = "--location"
+# The confined reads whose resources are only global: a cluster task may name
+# `--location=global` for these and for no other read (#10941). The project
+# is still held to the task's own.
+GCLOUD_GLOBAL_LOCATION_COMMANDS = frozenset({
+    ("container", "fleet", "rollouts", "list"),
+    ("container", "fleet", "rolloutsequences", "describe"),
+    ("container", "fleet", "rolloutsequences", "list"),
+})
 # Capacity advice's zone policy, `ZONE=ALLOW|DENY,...`.
 GCLOUD_LOCATION_POLICY_FLAG = "--location-policy"
 _REGION_FORM = re.compile(r"\A[a-z]+-[a-z]+[0-9]+\Z")
@@ -852,13 +872,27 @@ def _contained_hint(command: tuple[str, ...], target: "ClusterTarget") -> str:
 
 
 def _check_embedded_location(value: str, command: tuple[str, ...], target: "ClusterTarget", where: str) -> None:
-    """A zone or region in a resource path (a self-link, a relative name) is held as a location flag is."""
+    """A zone or region in a resource path (a self-link, a relative name) is held as a location flag is,
+    by containment but never as ``global``; a ``locations/`` segment names the target's location,
+    its region or ``global``."""
     for location in _EMBEDDED_LOCATION.findall(value):
         if location != target.location and not _location_contained(command, location, target):
             raise ConfinementRefusal(
                 f"{where} names a location in a resource path; a profile task for cluster {target.cluster} "
                 f"reaches only its location, {target.location}{_contained_hint(command, target)}"
             )
+    for location in _EMBEDDED_LOCATIONS_SEGMENT.findall(value):
+        if location not in {target.location, _region_of(target.location), _GLOBAL_LOCATION}:
+            raise ConfinementRefusal(
+                f"{where} names a location in a resource path; a profile task for cluster {target.cluster} "
+                f"reaches only its location, {target.location}{_region_hint(target)}, or global"
+            )
+
+
+def _region_hint(target: "ClusterTarget") -> str:
+    """A zonal target's region, for a refusal's message; nothing for a regional one."""
+    region = _region_of(target.location)
+    return f", its region, {region}" if region and region != target.location else ""
 
 
 def _check_location_policy(value: str, target: "ClusterTarget") -> None:
@@ -880,6 +914,11 @@ def _region_of(location: str) -> str | None:
         return location
     zone = _ZONE_FORM.match(location)
     return zone.group(1) if zone else None
+
+
+def _global_admitted(command: tuple[str, ...], name: str, value: str | None) -> bool:
+    """Whether a fleet rollout read names ``--location=global``: that flag only, that value only."""
+    return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION
 
 
 def _location_contained(command: tuple[str, ...], value: str, target: "ClusterTarget") -> bool:
@@ -1053,7 +1092,12 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
                 f"{name} names several locations; a profile task for cluster {target.cluster} names one, "
                 f"its location {target.location}, with --location, --region or --zone"
             )
-        if name in GCLOUD_LOCATION_FLAGS and value != target.location and not _location_contained(command, value or "", target):
+        if (
+            name in GCLOUD_LOCATION_FLAGS
+            and value != target.location
+            and not _global_admitted(command, name, value)
+            and not _location_contained(command, value or "", target)
+        ):
             raise ConfinementRefusal(f"{name} must be this task's location, {target.location}{_contained_hint(command, target)}")
         if name == GCLOUD_CLUSTER_FLAG and value != target.cluster:
             raise ConfinementRefusal(f"--cluster must be this task's cluster, {target.cluster}")

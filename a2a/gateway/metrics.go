@@ -113,6 +113,15 @@ const (
 	// session_store plugin's count for the Hermes-side ingress
 	// (docs/designs/usage-counters-producer.md).
 	sessionsName = "sessions_total"
+	// eventReportsName counts event trigger reports settled by the gateway, by
+	// trigger and status, at most once per settled outcome after this process
+	// wins its record write (a gateway that stops between the store write and
+	// the increment, or recovers a lost write ack via read-back, does not count
+	// that outcome, so totals can undercount slightly and never overcount);
+	// the operator's usage poller folds trigger="event-watcher/ccc-stockout"
+	// into status.usage's stockoutReportsPostedTotal and
+	// stockoutReportsStoredNoHomeTotal (docs/designs/usage-counters-producer.md).
+	eventReportsName = "event_reports_total"
 	// processStartTimeName is the gauge the operator's usage poller reads to
 	// tell a gateway that restarted in place from a counter that fell for
 	// another reason: the Go process collector's name, but captured once at
@@ -179,6 +188,15 @@ const (
 	labelWindow   = "window"
 	labelMethod   = "method"
 	labelReason   = "reason"
+	labelTrigger  = "trigger"
+	labelStatus   = "status"
+	// The trigger label's closed allowlist on event_reports_total: the
+	// built-in watcher event triggers, never a cluster, ComputeClass,
+	// webhook sender or session value. Any other event trigger (including
+	// alert-webhook/<sender>) lands under metricsLabelOther.
+	eventTriggerCCCStockout = "event-watcher/ccc-stockout"
+	eventTriggerK8sEvent    = "event-watcher/k8s-event"
+	eventTriggerGitopsDrift = "drift-detector/gitops-drift"
 	// The Slack API outcomes: ok (a 2xx), rate_limited (a 429) and error
 	// (any other status, or no response at all). Slack answers most API
 	// errors 200 with ok false; those read ok here, as the call's latency
@@ -297,6 +315,15 @@ var (
 	metricsAnswers         = []string{answerReply, answerCard}
 	metricsPostKinds       = []string{postKindAlert, postKindReport}
 	metricsScrubPaths      = []string{scrubPathChildResult, scrubPathWake, scrubPathFanOut, scrubPathPrimer}
+	// metricsEventReportTriggers and metricsEventReportStatuses are the closed
+	// lists for event_reports_total. Every combination (other included) is
+	// initialized at zero; non-settled statuses (posting, scheduled_delivery)
+	// are never counted on this series.
+	metricsEventReportTriggers = []string{eventTriggerCCCStockout, eventTriggerK8sEvent, eventTriggerGitopsDrift}
+	metricsEventReportStatuses = []string{
+		scheduledPosted, scheduledLocal, scheduledStoredNoHome,
+		scheduledPostFailed, scheduledPostUnknown, scheduledSilent, scheduledNoDelivery,
+	}
 	// metricsRatedPlatforms are the backends that draw rating controls on
 	// the posts the agent makes on its own, each given a zero
 	// post_feedback_total series per rating and kind;
@@ -370,6 +397,7 @@ type Metrics struct {
 	answerFeedback       *prometheus.CounterVec
 	postFeedback         *prometheus.CounterVec
 	sessions             *prometheus.CounterVec
+	eventReports         *prometheus.CounterVec
 	slackIngressLag      *prometheus.HistogramVec
 	slackAPIDuration     *prometheus.HistogramVec
 	slackFirstAckSecs    *prometheus.HistogramVec
@@ -642,6 +670,12 @@ func NewMetrics() *Metrics {
 			Name:      sessionsName,
 			Help:      "Conversations the gateway minted a session for, by the platform of the first message (googlechat, slack, teams, discord, console, other); a conversation is counted once, and a door's are not chat and are not counted.",
 		}, []string{labelPlatform}),
+		eventReports: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      eventReportsName,
+			Help:      "Event trigger reports settled by the gateway, counted at most once per settled outcome after this process wins its record write (a stop between write and increment or a lost write ack can undercount slightly, never overcount), by trigger (event-watcher/ccc-stockout, event-watcher/k8s-event, drift-detector/gitops-drift, other) and status (posted, local, stored_no_home, post_failed, post_unknown, silent, no_delivery, other).",
+		}, []string{labelTrigger, labelStatus}),
 		slackIngressLag: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
@@ -698,7 +732,7 @@ func NewMetrics() *Metrics {
 		desc: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, capEntriesSignedName), "1 when every capability entry this gateway mints is signed (the capability signing seed is configured; a mint that can't sign fails), 0 when its mints are unsigned.", nil, nil),
 	}
 	m.registry.MustRegister(capSigned)
-	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.childResultsScrubbed, m.runStepsFailures, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
+	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.childResultsScrubbed, m.runStepsFailures, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.eventReports, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
 	for _, outcome := range metricsChatOutcomes {
 		m.chatMessages.WithLabelValues(outcome)
 	}
@@ -735,6 +769,11 @@ func NewMetrics() *Metrics {
 			for _, kind := range metricsPostKinds {
 				m.postFeedback.WithLabelValues(platform, rating, kind)
 			}
+		}
+	}
+	for _, trigger := range append(append([]string(nil), metricsEventReportTriggers...), metricsLabelOther) {
+		for _, status := range append(append([]string(nil), metricsEventReportStatuses...), metricsLabelOther) {
+			m.eventReports.WithLabelValues(trigger, status)
 		}
 	}
 	return m
@@ -1089,4 +1128,32 @@ func (m *Metrics) postRated(platform, rating, kind string) {
 		kind = metricsLabelOther
 	}
 	m.postFeedback.WithLabelValues(platform, rating, kind).Inc()
+}
+
+// eventReportSettled counts one event trigger report after this process wins
+// the store write for its settled outcome (at most once; a stop before the
+// increment or a lost write ack undercounts rather than overcounts). Both
+// labels come from closed lists; anything outside them lands under other so no
+// cluster, ComputeClass, sender or session value can become a label value.
+func (m *Metrics) eventReportSettled(trigger, status string) {
+	if m == nil {
+		return
+	}
+	m.eventReports.WithLabelValues(metricsEventReportTriggerLabel(trigger), metricsEventReportStatusLabel(status)).Inc()
+}
+
+// metricsEventReportTriggerLabel is trigger if the closed list has it, else other.
+func metricsEventReportTriggerLabel(trigger string) string {
+	if slices.Contains(metricsEventReportTriggers, trigger) {
+		return trigger
+	}
+	return metricsLabelOther
+}
+
+// metricsEventReportStatusLabel is status if the closed list has it, else other.
+func metricsEventReportStatusLabel(status string) string {
+	if slices.Contains(metricsEventReportStatuses, status) {
+		return status
+	}
+	return metricsLabelOther
 }
