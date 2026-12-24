@@ -4,11 +4,10 @@
 # Balanced on the same night: rca-remediation-pr 27 unit-minutes,
 # cluster-agent-crashloop-fix-request 25 (since moved to writers-a, #11043),
 # vcs-spent-branch-reuse 18,
-# cluster-setting-request-proposes-pr 16,
+# cluster-setting-request-proposes-pr 16 (since moved to writers-a, #4429),
 # provisioning-kcc-cluster-without-crds-stops 12.
 rca-remediation-pr
 vcs-spent-branch-reuse
-cluster-setting-request-proposes-pr
 provisioning-kcc-cluster-without-crds-stops
 # Added 2026-11-13 when the case joined the writers part: writers-c then
 # held five cases to the other thirds' six.
@@ -42,7 +41,11 @@ card-refile-after-a-spillover-refusal-probe
 # stay within one. Expected per lane, from that night: writers-a ~5h28, its
 # twin ~5h26, writers-c ~5h06, its twin ~5h37.
 chat-stop-halts-delegated-remediation
-# cluster-profile-offer-then-confirm-pr (#4429): listed here to keep the three
-# writers counts within one, beside the other confirm cases on the same
-# fixture (cluster-profile-confirmed-pdb-pull-request above).
-cluster-profile-offer-then-confirm-pr
+# 2026-12-24 (#4429): cluster-profile-offer-then-confirm-pr went to writers-b,
+# since this third's session front-door twin ran 5h46 that night. To keep the
+# counts within one without lengthening this third, two short cases came here
+# and cluster-setting-request-proposes-pr (22 minutes, 23 in the twin) went
+# to writers-a. Expected per lane, from that night: writers-a ~5h38 (its twin
+# ~5h45), writers-b ~5h21 (~5h25), writers-c ~5h34 (~5h43).
+remediation-triage-apply-under-relayed-report-opens-nothing
+chat-board-count-reads-the-total
