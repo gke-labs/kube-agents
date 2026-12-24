@@ -3,7 +3,7 @@
 The Go modules in this tree are k8s-operator/, k8s-api-proxy/, kube-proxy/, a2a/,
 mocks/fleet/, hack/ghes-proxy/ and hack/chart-release-size/. The scan runs as a step of each module's own test workflow,
 under the gate its test step runs under (three filter in a step; ghes-proxy-test.yml,
-kube-proxy-test.yml, mock-fleet-test.yml and chart-release-size-test.yml at the trigger), built from k8s-operator/go.mod's pin, the one gosec this
+kube-proxy-test.yml, mock-fleet-test.yml and chart-release-size-test.yml at the trigger), built from hack/gosec/go.mod's pin, the one gosec this
 repository declares, so that go.mod and go.sum are inputs of every scan: a pin
 bump runs it where its new findings would land. `make gosec` runs the same
 scan over every module locally.
@@ -38,17 +38,19 @@ _GOSEC_MARKERS = ("github.com/securego/gosec", "securego/gosec@")
 #: or the step (tests/test_go_tests_pool_copy.py holds that), so a red scan
 #: there is red in the module check too, which is the one that blocks.
 _POOL_COPY_WORKFLOWS = frozenset({"go-tests-pool.yml"})
-#: The one module that pins gosec; every scan builds from it (`go -C <here>`).
-_PIN_MODULE = "k8s-operator"
+#: The one tool-only module that pins gosec; every scan builds from it (`go -C <here>`).
+_PIN_MODULE = "hack/gosec"
+#: The operator module, which needs the short-symlink workaround and `-exclude=` list.
+_OPERATOR_MODULE = "k8s-operator"
 #: gosec's module path, as a `require` line in a go.mod names it.
 _GOSEC_MODULE_PATH = "github.com/securego/gosec"
 #: The files a pin bump changes, which must therefore trigger each scan.
 _PIN_INPUTS = (f"{_PIN_MODULE}/go.mod", f"{_PIN_MODULE}/go.sum")
 #: Go module -> (its test workflow, the step that runs its tests, where the
 #: workflow gates: the `paths-filter` step's output key, or None when the
-#: trigger's `paths:` lists gate it and the steps carry no `if:`). The pin
-#: module runs the scanner with `go run` from its own module; the rest build
-#: it from there first.
+#: trigger's `paths:` lists gate it and the steps carry no `if:`). Every module
+#: builds the scanner from `_PIN_MODULE` first and runs that binary inside its
+#: own directory.
 _MODULE_CHECKS = {
     "k8s-operator": ("k8s-operator-test.yml", "Run Tests", "operator"),
     "k8s-api-proxy": ("k8sapiproxy-test.yml", "Test", "k8sapiproxy"),
@@ -58,34 +60,35 @@ _MODULE_CHECKS = {
     "hack/chart-release-size": ("chart-release-size-test.yml", "Test", None),
     "mocks/fleet": ("mock-fleet-test.yml", "Test", None),
 }
-#: How the pin module's own step runs the scanner, with no build step: a line
-#: of its script.
-_PIN_MODULE_RUN = re.compile(r"^go run github\.com/securego/gosec/v2/cmd/gosec ", re.MULTILINE)
-#: The pin module's step runs gosec from a short symlink to the module, not the
+#: How the operator step invokes the built scanner binary: a line of its script.
+_OPERATOR_RUN = re.compile(r'^"\$RUNNER_TEMP/gosec" -exclude=', re.MULTILINE)
+#: The operator's step runs gosec from a short symlink to the module, not the
 #: checkout's own path: go/packages type-checks a file list over 16383 bytes in
 #: separate chunks, and internal/controller's absolute paths on the runner's
 #: long checkout path come to that (#10485). The link points at the module, and
 #: the step runs from it.
-_PIN_MODULE_LINK = re.compile(r'^ln -s "\$GITHUB_WORKSPACE/k8s-operator" "\$link"$', re.MULTILINE)
-_PIN_MODULE_CD = re.compile(r'^cd "\$link"$', re.MULTILINE)
+_OPERATOR_LINK = re.compile(r'^ln -s "\$GITHUB_WORKSPACE/k8s-operator" "\$link"$', re.MULTILINE)
+_OPERATOR_CD = re.compile(r'^cd "\$link"$', re.MULTILINE)
 #: Its output goes through sed, so pipefail keeps gosec's exit status as the step's.
-_PIN_MODULE_PIPEFAIL = re.compile(r"^set -o pipefail$", re.MULTILINE)
-#: The glob a module's own workflow lists, which covers the pin inputs for it.
+_OPERATOR_PIPEFAIL = re.compile(r"^set -o pipefail$", re.MULTILINE)
+#: The glob that covers the pin inputs if listed as a directory glob.
 _PIN_MODULE_GLOB = f"{_PIN_MODULE}/**"
 _CONTINUE_ON_ERROR = "continue-on-error"
 #: Directories a go.mod under them is not a module of this tree.
 _FOREIGN_MODULE_DIRS = ("node_modules", ".claude", "testdata")
 #: Modules that only pin a build tool and hold no code of their own, so there
-#: is nothing for gosec to scan: hack/licenses pins go-licenses for the image
-#: builds' and the release archives' notices (hack/licenses/notices.sh), and
-#: deploy/github-token-minter pins the modules the GitHub token minter image is
-#: built with (the source is upstream's, from the Go module proxy).
-_TOOL_PIN_MODULES = ("hack/licenses", "deploy/github-token-minter")
+#: is nothing for gosec to scan: hack/gosec pins gosec for every module's scan,
+#: hack/licenses pins go-licenses for the image builds' and the release archives'
+#: notices (hack/licenses/notices.sh), and deploy/github-token-minter pins the
+#: modules the GitHub token minter image is built with (the source is upstream's,
+#: from the Go module proxy).
+_TOOL_PIN_MODULES = (_PIN_MODULE, "hack/licenses", "deploy/github-token-minter")
 _MAKEFILE = REPO_ROOT / "Makefile"
 #: The Makefile lines the gosec target's module list is read from.
 _MAKE_TARGET = "gosec:"
 _MAKE_MODULES_LINE = re.compile(r'^modules="([^"]*)"', re.MULTILINE)
 _MAKE_PIN_MODULE = re.compile(r"^GOSEC_PIN_MODULE\s*:=\s*(\S+)\s*$", re.MULTILINE)
+_MAKE_OPERATOR_MODULE = re.compile(r"^GOSEC_OPERATOR_MODULE\s*:=\s*(\S+)\s*$", re.MULTILINE)
 _MAKE_OPERATOR_EXCLUDE = re.compile(r"^GOSEC_OPERATOR_EXCLUDE\s*:=\s*(\S+)\s*$", re.MULTILINE)
 #: A gosec invocation's exclusion list, wherever a workflow runs one.
 _EXCLUDE_FLAG = re.compile(r"-exclude=(\S+)")
@@ -149,17 +152,16 @@ class GosecInModuleChecksTest(unittest.TestCase):
                     f"{name}: a gosec step with {_CONTINUE_ON_ERROR} is a red that fails nothing",
                 )
                 run = str(gosec[0].get("run", ""))
-                if module == _PIN_MODULE:
-                    self.assertRegex(run, _PIN_MODULE_RUN, f"{name}: the pin module's step does not `go run` its own gosec")
-                    self.assertRegex(run, _PIN_MODULE_LINK, f"{name}: the pin module's step does not link {_PIN_MODULE}/ to a short path (#10485)")
-                    self.assertRegex(run, _PIN_MODULE_CD, f"{name}: the pin module's step does not run from its short link to {_PIN_MODULE}/")
-                    self.assertRegex(run, _PIN_MODULE_PIPEFAIL, f"{name}: the pin module's step pipes gosec without pipefail, so its exit status is lost")
-                else:
-                    self.assertRegex(
-                        run,
-                        rf"go -C (\.\./)*{re.escape(_PIN_MODULE)} build ",
-                        f"{name}: the scanner is not built from {_PIN_MODULE}/go.mod's pin",
-                    )
+                self.assertRegex(
+                    run,
+                    rf"go -C (\.\./)*{re.escape(_PIN_MODULE)} build ",
+                    f"{name}: the scanner is not built from {_PIN_MODULE}/go.mod's pin",
+                )
+                if module == _OPERATOR_MODULE:
+                    self.assertRegex(run, _OPERATOR_RUN, f"{name}: the operator step does not invoke the built gosec binary with -exclude=")
+                    self.assertRegex(run, _OPERATOR_LINK, f"{name}: the operator step does not link {_OPERATOR_MODULE}/ to a short path (#10485)")
+                    self.assertRegex(run, _OPERATOR_CD, f"{name}: the operator step does not run from its short link to {_OPERATOR_MODULE}/")
+                    self.assertRegex(run, _OPERATOR_PIPEFAIL, f"{name}: the operator step pipes gosec without pipefail, so its exit status is lost")
 
     def test_a_pin_bump_runs_each_scan(self) -> None:
         for module, (name, _test_step, key) in _MODULE_CHECKS.items():
@@ -199,20 +201,32 @@ class GosecInModuleChecksTest(unittest.TestCase):
         self.assertIn(_MAKE_TARGET, text, "Makefile: no gosec target")
         pin = _MAKE_PIN_MODULE.search(text)
         self.assertIsNotNone(pin, "Makefile: GOSEC_PIN_MODULE is not declared")
+        operator = _MAKE_OPERATOR_MODULE.search(text)
+        self.assertIsNotNone(operator, "Makefile: GOSEC_OPERATOR_MODULE is not declared")
         self.assertEqual(_PIN_MODULE, pin.group(1))
+        self.assertEqual(_OPERATOR_MODULE, operator.group(1))
         gosec_dry = run_make(["--no-print-directory", "-n", "gosec"], timeout=30)
         self.assertEqual(0, gosec_dry.returncode, gosec_dry.stderr)
         unexcluded = _MAKE_MODULES_LINE.search(gosec_dry.stdout)
         self.assertIsNotNone(unexcluded, "Makefile: `make -n gosec` did not expand GOSEC_UNEXCLUDED_MODULES")
-        self.assertEqual(_go_modules(), set(unexcluded.group(1).split()) | {pin.group(1)}, "Makefile: `make gosec` and the Go modules in the tree differ")
-        self.assertIn(f'echo "==> gosec ({_PIN_MODULE})"', gosec_dry.stdout)
+        self.assertEqual(
+            _go_modules(),
+            set(unexcluded.group(1).split()) | {operator.group(1)},
+            "Makefile: `make gosec` and the Go modules in the tree differ",
+        )
+        self.assertIn(f'echo "==> gosec ({_OPERATOR_MODULE})"', gosec_dry.stdout)
         self.assertIn("for m in $modules; do", gosec_dry.stdout)
         verify_dry = run_make(["--no-print-directory", "-n", "verify"], timeout=30)
         self.assertEqual(0, verify_dry.returncode, verify_dry.stderr)
         self.assertIn(f'modules="{unexcluded.group(1)}"', verify_dry.stdout)
-        self.assertIn(f"for m in {_PIN_MODULE} $modules; do", verify_dry.stdout)
+        self.assertIn(f"for m in {_OPERATOR_MODULE} $modules; do", verify_dry.stdout)
         self.assertIn("go build -o /dev/null ./...", verify_dry.stdout)
-        for module in _go_modules() - {_PIN_MODULE}:
+        self.assertIn(
+            _GOSEC_MODULE_PATH,
+            (REPO_ROOT / _PIN_MODULE / "go.mod").read_text(encoding="utf-8"),
+            f"{_PIN_MODULE}/go.mod does not pin gosec",
+        )
+        for module in _go_modules():
             with self.subTest(module=module):
                 self.assertNotIn(
                     _GOSEC_MODULE_PATH,
