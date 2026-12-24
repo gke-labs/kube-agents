@@ -611,8 +611,10 @@ func (t builtinTriageTerms) problem() string {
 	return ""
 }
 
-// builtinOwnedAnnotations are the annotations builtinAnnotationsCurrent compares and
-// setBuiltinAnnotations writes: the operator's on a built-in schedule.
+// builtinOwnedAnnotations lists the annotations setBuiltinAnnotations writes (the applied
+// suspend, the stored-report mark and the triage terms), for builtinAnnotationsChanged.
+// Add an annotation there and it goes here too: TestTheOwnedAnnotationsAreWhatTheOperatorWrites
+// fails otherwise. The onboarding note is put back by updateBuiltinSchedule, outside this list.
 var builtinOwnedAnnotations = []string{
 	builtinAppliedSuspendAnnotation,
 	builtinStoredReportAnnotation,

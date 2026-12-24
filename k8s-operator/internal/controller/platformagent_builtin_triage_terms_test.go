@@ -143,9 +143,31 @@ func TestTheTriageTermsAnnotationIsTheOperatorsAndPutBack(t *testing.T) {
 	}
 }
 
+// setBuiltinAnnotations writes no key builtinOwnedAnnotations leaves out, so the watch predicate
+// follows every annotation the operator puts back there.
+func TestTheOwnedAnnotationsAreWhatTheOperatorWrites(t *testing.T) {
+	applied := true
+	row := builtinSchedule{StoredReport: true, TriageTerms: &builtinTriageTerms{Source: "stall-watch", Profile: "triage", Tier: "unattended", RunCap: 3, EpisodeObjectsCap: 20}}
+	sched := &agentv1alpha1.AgentSchedule{}
+	setBuiltinAnnotations(row, sched, &applied)
+	owned := map[string]bool{}
+	for _, k := range builtinOwnedAnnotations {
+		owned[k] = true
+	}
+	if len(sched.Annotations) == 0 {
+		t.Fatal("setBuiltinAnnotations wrote nothing for a row with every annotation set")
+	}
+	for k := range sched.Annotations {
+		if !owned[k] {
+			t.Errorf("setBuiltinAnnotations writes %q, which builtinOwnedAnnotations leaves out: an edit to it queues no pass", k)
+		}
+	}
+}
+
 // An update that changes an annotation the operator owns on a built-in (the triage terms, the
 // stored-report mark, the applied suspend) queues the PlatformAgent's pass, though it bumps no
-// generation, so an edited annotation is put back at once; any other annotation's change doesn't.
+// generation, so an edited annotation is put back at once; a change to an annotation outside
+// those three doesn't.
 func TestAnOwnedAnnotationEditQueuesThePass(t *testing.T) {
 	p := builtinAnnotationsChanged()
 	sched := func(ann map[string]string) *agentv1alpha1.AgentSchedule {
