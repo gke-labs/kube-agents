@@ -13,10 +13,10 @@ shell grouping (unquoted parentheses/braces), backslash line continuations and t
 backslashes, pipe stages other than jq (and file-reading jq flags / unexpanded variables),
 4-space indented code blocks, raw HTML code blocks/CLI tags, CLI commands anywhere inside
 markdown/yaml/json/text fences, disallowed binaries, inline command snippets (including
-paths, env assignments, wrappers, and adjacent punctuation runs like `)&&`/`((`/`{(`/`}&&`),
-positional region hardcoding on `regions describe`, unscoped ConfigMap lists, and any
-cluster-autoscaler-status output flag (including `kind/name` and clustered short `-o` flags)
-other than exact `-o jsonpath={.data.status}`.
+paths, leading redirections, env assignments, wrappers, and adjacent punctuation runs like
+`)&&`/`((`/`{(`/`}&&`), positional region hardcoding on `regions describe`, unscoped ConfigMap
+lists, and any cluster-autoscaler-status output flag (including `kind/name` and clustered short
+`-o` flags) other than exact `-o jsonpath={.data.status}`.
 """
 
 from __future__ import annotations
@@ -67,7 +67,10 @@ _COMMAND_OPENERS = _CLI_BINARIES | _WRAPPER_COMMANDS | frozenset({
     "jq", "node", "cd", "source", "chmod", "chown", "mv", "cp", "tee", "nc",
     "ssh", "scp", "cat", "echo", "printf", "ruby", "perl", "awk", "sed", "pkill",
 })
+_NON_SHELL_WRAPPER_BINARIES = frozenset({"sudo", "doas", "busybox"})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_REDIR_WITH_TARGET_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|>>|<>|[<>]&-?|[<>])\S+$")
+_REDIR_OP_ONLY_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|>>|<>|[<>]&?)$")
 _SHELL_PUNCTUATION_CHARS = ";&|(){}"
 _LEADING_SHELL_TOKENS = frozenset({"$", "!", "(", "{", "if", "then", "else", "elif", "do", "while", "until", "for"})
 _FORBIDDEN_INLINE_SUBSTRINGS = (
@@ -79,8 +82,17 @@ _FORBIDDEN_INLINE_SUBSTRINGS = (
 )
 _HTML_CODE_RE = re.compile(r"<\s*(?:pre|code|kbd)\b", re.IGNORECASE)
 _HTML_CLOSE_TAG_RE = re.compile(r"^\s*</")
+# Broad by design: non-shell fences reject `_CLI_BINARIES` and unambiguous
+# wrappers (`sudo`/`doas`/`busybox`) anywhere on a line (even in prose/comments
+# inside a `text`/`yaml` fence), while `env` requires shell-wrapper invocation
+# syntax so benign `env:` / `"env"` / `env vars` lines stay accepted.
 _CLI_ANYWHERE_RE = re.compile(
-    r"\b(?:" + "|".join(sorted(_CLI_BINARIES | frozenset({"sudo", "doas", "env", "busybox"}))) + r")(?:\s+|[\"']?\s*,)",
+    r"(?<![A-Za-z0-9_.-])(?:"
+    + "|".join(sorted(_CLI_BINARIES | _NON_SHELL_WRAPPER_BINARIES))
+    + r")(?:[\"']?\s*(?:[,;\]})&|><]|$)|[\"']?\s+)"
+    r"|(?<![A-Za-z0-9_.-])env\s+(?:-\S+|[A-Za-z_][A-Za-z0-9_]*=|[\"']?(?:[A-Za-z0-9_./-]+/)?(?:"
+    + "|".join(sorted(_COMMAND_OPENERS))
+    + r")\b)",
     re.IGNORECASE,
 )
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
@@ -176,12 +188,6 @@ def _split_unquoted_shell_segments(text: str) -> list[str]:
             buf.append(nxt)
             i += 2
             continue
-        if ch == "$" and nxt == '"':
-            in_double = True
-            buf.append(ch)
-            buf.append(nxt)
-            i += 2
-            continue
         if ch == "'":
             in_single = True
             buf.append(ch)
@@ -193,6 +199,13 @@ def _split_unquoted_shell_segments(text: str) -> list[str]:
             i += 1
             continue
         if ch in _SHELL_PUNCTUATION_CHARS:
+            # Keep `>&` / `<&` fd-duplication redirections (e.g. `2>&1`) intact
+            # for `_segment_opens_with_binary`, while still splitting `&>` so
+            # both `&>/tmp/x kubectl` and POSIX `foo &>x kubectl` are caught.
+            if ch == "&" and i > 0 and text[i - 1] in "<>":
+                buf.append(ch)
+                i += 1
+                continue
             piece = "".join(buf).strip()
             if piece:
                 pieces.append(piece)
@@ -225,13 +238,20 @@ def _tokenize_shell_segments(text: str) -> list[list[str]]:
 
 
 def _segment_opens_with_binary(seg: list[str], binaries: frozenset[str], *, unwrap_wrappers: bool) -> bool:
-    """Return True if a tokenized shell segment opens with a binary in `binaries` (after `$`/`!`/keywords/env/wrappers)."""
+    """Return True if a tokenized shell segment opens with a binary in `binaries` (after `$`/`!`/keywords/redirections/env/wrappers)."""
     i = 0
     while i < len(seg):
         tok = seg[i]
         if tok in _LEADING_SHELL_TOKENS or _ENV_ASSIGN_RE.match(tok):
             i += 1
             continue
+        if not _PLACEHOLDER_RE.fullmatch(tok):
+            if _REDIR_WITH_TARGET_RE.match(tok):
+                i += 1
+                continue
+            if _REDIR_OP_ONLY_RE.match(tok):
+                i += 2
+                continue
         break
     if i >= len(seg):
         return False
@@ -824,10 +844,28 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             any("is not in allowed reads" in e for e in leading_gcloud_errs),
             f"expected disallowed gcloud path error for leading-flag instances list, got {leading_gcloud_errs}",
         )
-        # Quoted literal punctuation arguments (and benign YAML/JSON fences) must not false-positive.
+        # Authoritative walker refusals must surface explicitly even when command_policy allows the argv.
+        kwalk_errs = validate_markdown(
+            base + '\n```bash\nkubectl get pods -n --all\n```\n'
+        )
+        self.assertTrue(
+            any("task_confinement._kubectl_walk refused" in e for e in kwalk_errs),
+            f"expected _kubectl_walk refusal error, got {kwalk_errs}",
+        )
+        gwalk_errs = validate_markdown(
+            base
+            + '\n```bash\ngcloud compute regions describe <region> --project "$PROFILE_TASK_PROJECT" '
+            '--format=--foo\n```\n'
+        )
+        self.assertTrue(
+            any("task_confinement._gcloud_walk refused" in e for e in gwalk_errs),
+            f"expected _gcloud_walk refusal error, got {gwalk_errs}",
+        )
+        # Quoted/escaped literal punctuation arguments and benign YAML/JSON/Markdown fences must not false-positive.
         quoted_punct_ok = (
             'Note `note ")&&" kubectl`, `note ";" kubectl`, `note "|" kubectl`, '
-            '`note "; kubectl" end`, `note \'; kubectl\' end`, and `note ")&& kubectl" end`.\n\n'
+            '`note "; kubectl" end`, `note \'; kubectl\' end`, `note ")&& kubectl" end`, '
+            'and `note \\; kubectl`.\n\n'
             '```bash\n'
             'kubectl get pods -n <namespace> -l ")&&"\n'
             'kubectl get pods -n <namespace> -l ";"\n'
@@ -835,6 +873,7 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             'gcloud compute regions describe <region> --project "$PROFILE_TASK_PROJECT"\n'
             '```\n\n'
             '```yaml\n'
+            '# set env vars for container\n'
             'kind: ComputeClass\n'
             'metadata:\n'
             '  name: demo\n'
@@ -845,6 +884,11 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             '```\n\n'
             '```json\n'
             '{"env": "prod", "status": "ok"}\n'
+            '{"mode": "env", "status": "ok"}\n'
+            '```\n\n'
+            '```markdown\n'
+            'Set env vars before running.\n'
+            'In the test env we checked the manifest.\n'
             '```\n'
         )
         self.assertEqual(validate_markdown(quoted_punct_ok), [])
@@ -1028,6 +1072,55 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "yaml_comment_cli": '```yaml\n# kubectl delete pod foo\n```',
             "kubectl_leading_flag_logs": '```bash\nkubectl -n <namespace> logs <pod>\n```',
             "gcloud_leading_flag_disallowed": '```bash\ngcloud --project "$PROFILE_TASK_PROJECT" compute instances list\n```',
+            # Non-shell fence forms (Kubernetes container command arrays, bare/quoted values, glued operators, wrappers).
+            "yaml_command_scalar_kubectl": '```yaml\ncommand: kubectl\n```',
+            "yaml_command_array_kubectl_args": '```yaml\ncommand: ["kubectl"]\nargs: ["delete", "pod", "foo"]\n```',
+            "yaml_command_block_seq_kubectl": '```yaml\ncommand:\n  - kubectl\n  - delete\n  - pod\n  - foo\n```',
+            "yaml_command_block_seq_quoted_kubectl": '```yaml\ncommand:\n  - "kubectl"\n  - "delete"\n```',
+            "yaml_command_block_seq_sh": '```yaml\ncommand:\n  - sh\n  - -c\n  - id\n```',
+            "yaml_command_block_seq_bin_sh": '```yaml\ncommand:\n  - /bin/sh\n  - -c\n```',
+            "yaml_command_flow_list_bare": '```yaml\ncommand: [kubectl]\n```',
+            "yaml_run_scalar_kubectl": '```yaml\nrun: kubectl\n```',
+            "yaml_run_quoted_scalar_kubectl": '```yaml\nrun: "kubectl"\n```',
+            "yaml_run_quoted_kubectl_args": '```yaml\nrun: "kubectl" delete pod foo\n```',
+            "yaml_run_folded_kubectl": '```yaml\nrun: >\n  kubectl\n  delete pod foo\n```',
+            "yaml_run_semi_kubectl_semi": '```yaml\nrun: true;kubectl;\n```',
+            "yaml_run_single_quoted_abs_kubectl": "```yaml\nrun: '/usr/bin/kubectl'\n```",
+            "yaml_run_kubectl_glued_semi": '```yaml\nrun: kubectl;delete\n```',
+            "yaml_run_xargs_sh": '```yaml\nrun: xargs sh\n```',
+            "text_kubectl_glued_semi": '```text\nkubectl;delete\n```',
+            "text_kubectl_glued_pipe": '```text\nkubectl|cat\n```',
+            "text_bare_bash": '```text\nbash\n```',
+            "yaml_sudo_reboot": '```yaml\nrun: sudo reboot\n```',
+            "yaml_doas_reboot": '```yaml\nrun: doas reboot\n```',
+            "yaml_busybox_id": '```yaml\nrun: busybox id\n```',
+            "yaml_env_assign_node": '```yaml\nenv FOO=1 node evil.js\n```',
+            "yaml_env_flag_node": '```yaml\nrun: env -i node evil.js\n```',
+            "yaml_env_opener_node": '```yaml\nrun: env node evil.js\n```',
+            # Unmasked single-character punctuation killers for `_SHELL_PUNCTUATION_CHARS` (`;`, `|`, `(`, `)`, `{`, `}`)
+            # and outside-quote `\` escape in `_split_unquoted_shell_segments`.
+            "inline_word_semi": 'Run `true;kubectl delete pod foo`.',
+            "inline_pipe_delete": 'Run `true | kubectl delete pod foo`.',
+            "inline_word_open_paren": 'Run `f (kubectl delete pod foo`.',
+            "inline_word_close_paren": 'Run `case x in x) kubectl delete pod foo`.',
+            "inline_word_open_brace": 'Run `f {kubectl delete pod foo`.',
+            "inline_word_close_brace": 'Run `f } kubectl delete pod foo`.',
+            "inline_escaped_single_quote_chain": "Run `true \\' ; kubectl delete pod foo \\'`.",
+            # Unmasked single-character bash grouping killers (no `;` or paired delimiter).
+            "bash_brace_expansion": '```bash\nkubectl get pods -n <namespace> -l {a,b}\n```',
+            "bash_open_brace_only": '```bash\nkubectl get pods -n <namespace> {foo\n```',
+            "bash_close_brace_only": '```bash\nkubectl get pods -n <namespace> foo}\n```',
+            "bash_open_paren_only": '```bash\nkubectl get pods -n <namespace> (foo\n```',
+            "bash_close_paren_only": '```bash\nkubectl get pods -n <namespace> foo)\n```',
+            # Inline leading redirections.
+            "inline_redir_in": 'Run `</dev/null kubectl delete pod foo`.',
+            "inline_redir_in_space": 'Run `< /dev/null kubectl delete pod foo`.',
+            "inline_redir_err": 'Run `2>/dev/null kubectl delete pod foo`.',
+            "inline_redir_out": 'Run `>/tmp/x kubectl delete pod foo`.',
+            "inline_redir_herestr": 'Run `<<<hi kubectl delete pod foo`.',
+            "inline_redir_fd_dup": 'Run `2>&1 kubectl delete pod foo`.',
+            "inline_redir_amp_out": 'Run `&>/tmp/x kubectl delete pod foo`.',
+            "inline_redir_word_amp_out": 'Run `foo &>x kubectl delete pod foo`.',
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):
