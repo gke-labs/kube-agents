@@ -68,7 +68,7 @@ _COMMAND_OPENERS = _CLI_BINARIES | _WRAPPER_COMMANDS | frozenset({
     "ssh", "scp", "cat", "echo", "printf", "ruby", "perl", "awk", "sed", "pkill",
 })
 _NON_SHELL_WRAPPER_BINARIES = frozenset({"sudo", "doas", "busybox"})
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 _REDIR_OP_ONLY_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|>>|<>|>[&|]|<&|[<>])$")
 _REDIR_WITH_TARGET_RE = re.compile(r"^(?:\d+)?[<>].+$")
 _SHELL_PUNCTUATION_CHARS = ";&|(){}"
@@ -84,16 +84,23 @@ _HTML_CODE_RE = re.compile(r"<\s*(?:pre|code|kbd)\b", re.IGNORECASE)
 _HTML_CLOSE_TAG_RE = re.compile(r"^\s*</")
 # Broad by design: non-shell fences reject `_CLI_BINARIES` and unambiguous
 # wrappers (`sudo`/`doas`/`busybox`) before whitespace, quotes, common
-# YAML/JSON/shell/HTML delimiters, or end-of-line, while `env` requires
-# shell-wrapper or array invocation syntax so benign `env:` / `"env":` /
-# `{"mode": "env", ...}` / `env vars` / `env -> cluster` lines stay accepted.
+# YAML/JSON/shell/HTML delimiters, or end-of-line. `env` matches shell-wrapper
+# invocations (flag, `KEY=`, command opener, or bare `-` before one of those or
+# `;`/`|`/`&`) and same-line `[...]` array invocations (`["env", ...]`,
+# `[env, -]`) so benign `env:` / `"env":` / `{"mode": "env", ...}` / prose
+# (`env - the target environment`, `In this env, time matters.`, `env -> cluster`)
+# stays accepted.
+_ENV_OPENERS_PATTERN = "|".join(sorted(_COMMAND_OPENERS))
 _CLI_ANYWHERE_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:"
     + "|".join(sorted(_CLI_BINARIES | _NON_SHELL_WRAPPER_BINARIES))
     + r")(?:[\"']?\s*(?:[,;\]})&|><]|$)|[\"']?\s+)"
-    r"|(?<![A-Za-z0-9_.-])env(?:[\"']?\s+|[\"']?\s*,\s*)[\"']?(?:-(?:[A-Za-z0-9-]\S*|[\"']?(?:\s|,))|[A-Za-z_][A-Za-z0-9_]*=|(?:[A-Za-z0-9_./-]+/)?(?:"
-    + "|".join(sorted(_COMMAND_OPENERS))
-    + r")\b(?![\"']?\s*:))",
+    r"|(?<![A-Za-z0-9_.-])env[\"']?\s+(?:(?:[\"']?-[\"']?\s+)?(?:[\"']?-[A-Za-z0-9-]\S*|[\"']?[A-Za-z_][A-Za-z0-9_]*=|[\"']?(?:[A-Za-z0-9_./-]+/)?(?:"
+    + _ENV_OPENERS_PATTERN
+    + r")\b)|[\"']?-[\"']?\s*[;|&])"
+    r"|\[\s*[\"']?(?:[A-Za-z0-9_./-]+/)?env[\"']?\s*,\s*[\"']?(?:-(?:[A-Za-z0-9-]\S*|[\"']?\s*[,\]])|[A-Za-z_][A-Za-z0-9_]*=|(?:[A-Za-z0-9_./-]+/)?(?:"
+    + _ENV_OPENERS_PATTERN
+    + r")\b)",
     re.IGNORECASE,
 )
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
@@ -1026,6 +1033,7 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             '{"env": "prod", "status": "ok"}\n'
             '{"mode": "env", "status": "ok"}\n'
             '{"mode": "env", "node": "n1"}\n'
+            '{"mode": "env", "node" : "n1"}\n'
             '```\n\n'
             '```markdown\n'
             'Set env vars before running.\n'
@@ -1033,6 +1041,15 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             'The env is ready.\n'
             'env -> cluster\n'
             '"env" -> cluster\n'
+            'env - the target environment\n'
+            '- env - production or staging\n'
+            '"env" - see docs\n'
+            'In the prod env - check quotas.\n'
+            'In this env, time matters.\n'
+            'Configure env, source, and target.\n'
+            'In this env, watch the pool.\n'
+            'In this env, timeout defaults to 30s.\n'
+            'In this env, command output is truncated.\n'
             '```\n'
         )
         self.assertEqual(validate_markdown(quoted_punct_ok), [])
@@ -1242,13 +1259,20 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "yaml_env_flag_node": '```yaml\nrun: env -i node evil.js\n```',
             "yaml_env_bare_dash_node": '```yaml\nrun: env - node evil.js\n```',
             "html_div_env_bare_dash_node": '<div>env - node evil.js</div>',
+            "yaml_env_bare_dash_semi_node": '```yaml\nrun: env -;node\n```',
+            "yaml_env_bare_dash_pipe_cat": '```yaml\nrun: env -|cat\n```',
+            "yaml_env_bare_dash_amp_node": '```yaml\nrun: env -&node\n```',
             "yaml_env_quoted_flag_node": '```yaml\nrun: "env" -i node evil.js\n```',
             "yaml_env_squote_bare_dash_node": "```yaml\nrun: 'env' - node evil.js\n```",
             "yaml_env_quoted_assign_node": '```yaml\nrun: "env" FOO=bar node evil.js\n```',
             "yaml_env_quoted_opener_node": '```yaml\nrun: "env" node evil.js\n```',
             "yaml_env_array_opener_node": '```yaml\ncommand: ["env", "node", "evil.js"]\n```',
+            "yaml_env_array_abs_path_env": '```yaml\ncommand: ["/usr/bin/env", "node", "evil.js"]\n```',
             "yaml_env_array_path_opener_node": '```yaml\ncommand: ["env", "/usr/bin/node", "evil.js"]\n```',
             "yaml_env_array_bare_dash_node": '```yaml\ncommand: ["env", "-", "node", "evil.js"]\n```',
+            "yaml_env_array_split_bare_dash": '```yaml\ncommand: ["env", "-"]\nargs: ["node", "evil.js"]\n```',
+            "json_env_array_split_bare_dash": '```json\n{"command": ["env", "-"], "args": ["node", "evil.js"]}\n```',
+            "yaml_env_flow_list_split_bare_dash": '```yaml\ncommand: [env, -]\nargs: [node, evil.js]\n```',
             "yaml_env_array_flag_node": '```yaml\ncommand: ["env", "-i", "node", "evil.js"]\n```',
             "yaml_env_array_assign_node": '```yaml\ncommand: ["env", "FOO=bar", "node", "evil.js"]\n```',
             "yaml_env_flow_list_unquoted_node": '```yaml\ncommand: [env, node, evil.js]\n```',
@@ -1309,6 +1333,15 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_chained_empty_quotes": "Run `2>\"\" <'' kubectl delete pod foo`.",
             "inline_redir_spaced_empty_dquote_herestr": 'Run `<<< "" kubectl delete pod foo`.',
             "inline_redir_spaced_empty_squote_herestr": "Run `<<< '' kubectl delete pod foo`.",
+            "inline_redir_squote_space_herestr": "Run `<<<'a b' kubectl delete pod foo`.",
+            "inline_squote_env_assign": "Run `FOO='a b' kubectl delete pod foo`.",
+            "inline_env_append_assign": 'Run `FOO+=1 kubectl delete pod foo`.',
+            "inline_env_assign_double_space": 'Run `FOO=1  kubectl delete pod foo`.',
+            "inline_redir_escaped_space_out": 'Run `>a\\ b kubectl delete pod foo`.',
+            "inline_unterminated_squote_semi": "Run `foo 'bar; kubectl delete pod foo`.",
+            "inline_unterminated_ansic_semi": "Run `foo $'bar; kubectl delete pod foo`.",
+            "inline_escaped_binary_kubectl": 'Run `\\kubectl delete pod foo`.',
+            "inline_midquoted_binary_kubectl": 'Run `k"ube"ctl delete pod foo`.',
             "inline_redir_amp_out": 'Run `&>/tmp/x kubectl delete pod foo`.',
             "inline_redir_word_amp_out": 'Run `foo &>x kubectl delete pod foo`.',
             "inline_escaped_gt_amp": 'Run `foo \\>& kubectl delete pod foo`.',
