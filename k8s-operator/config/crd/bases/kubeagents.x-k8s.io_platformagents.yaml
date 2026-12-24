@@ -4220,9 +4220,9 @@ spec:
                                   a rule with none would silence every alert, and enabled:
                                   false is the emergency stop"
                                 rule:
-                                  has(self.cluster) || has(self.namespace) || has(self.reason)
-                                  || has(self.kind) || (has(self.name) && self.name !=
-                                  '*')
+                                  has(self.cluster) || has(self.__namespace__) ||
+                                  has(self.reason) || has(self.kind) || (has(self.name)
+                                  && self.name != '*')
                           maxItems: 64
                           type: array
                           x-kubernetes-list-type: atomic

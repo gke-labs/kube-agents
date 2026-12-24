@@ -188,10 +188,8 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         for sets, kube, ships in (
             ((), None, True),
             (("admissionPolicy.enabled=false",), None, False),
-            ((), "1.29.0", False),
             ((), "1.30.0", True),
             (("admissionPolicy.enabled=false",), "1.30.0", False),
-            (("profiles.helpers.enabled=true",), "1.29.0", False),
         ):
             with self.subTest(sets=sets, kube=kube):
                 out = self.render(*sets, kube=kube)
@@ -203,6 +201,9 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 policy = named(docs, "ValidatingAdmissionPolicy", POLICY) + named(docs, "ValidatingAdmissionPolicyBinding", POLICY)
                 self.assertEqual([{"name": name, "value": "1"} for name in SWITCHES] if ships else [], env)
                 self.assertEqual(2 if ships else 0, len(policy))
+        refused = self.render(kube="1.29.0")
+        self.assertNotEqual(0, refused.returncode)
+        self.assertIn("kubeVersion", refused.stderr)
 
     def operator_env(self, docs: list) -> list:
         deployments = [d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("controller-manager")]
@@ -257,7 +258,6 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         for sets, kube, entry, ships in (
             (("profiles.helpers.enabled=true",), None, True, True),
             (("profiles.helpers.enabled=true", "admissionPolicy.enabled=false"), None, True, False),
-            (("profiles.helpers.enabled=true",), "1.29.0", True, False),
             (("profiles.helpers.enabled=true",), "1.30.0", True, True),
             (("profiles.helpers.enabled=false",), None, False, True),
             (("profiles.helpers.enabled=false", "admissionPolicy.enabled=false"), None, False, False),

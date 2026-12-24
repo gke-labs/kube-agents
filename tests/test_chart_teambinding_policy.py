@@ -7,7 +7,8 @@ the value admissionPolicy.teamBindingPrincipals in its place. This renders the
 chart and holds these things:
 
 - the policy and its binding render under the admission values gate from
-  Kubernetes 1.30, and not below it or with the gate off;
+  Kubernetes 1.30, Chart.yaml refuses versions below 1.30, and admissionPolicy.enabled=false
+  skips them;
 - the policy has one rule, on the list, and no match condition, so no identity
   passes that the list does not name;
 - with no value the list is empty, so the chart adds no name itself: not the
@@ -101,8 +102,10 @@ class TheTeamBindingPolicyNamesOnlyTheInstallsPrincipals(unittest.TestCase):
         binding = next(d for d in objects if d["kind"] == "ValidatingAdmissionPolicyBinding")
         self.assertEqual(binding["spec"], {"policyName": POLICY, "validationActions": ["Deny"]})
 
-    def test_below_kubernetes_1_30_or_with_admission_policies_off_it_is_skipped(self) -> None:
-        self.assertEqual(_policy_objects(_documents("--kube-version", "1.29.0")), [])
+    def test_below_kubernetes_1_30_is_refused_and_admission_policies_off_skips_it(self) -> None:
+        result = _render("--kube-version", "1.29.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("kubeVersion", result.stderr)
         self.assertEqual(
             _policy_objects(_documents("--kube-version", "1.31.0", "--set", "admissionPolicy.enabled=false")), []
         )

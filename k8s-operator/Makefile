@@ -123,6 +123,16 @@ test: manifests generate fmt vet test-python ## Run tests.
 	fi; \
 	KUBEBUILDER_ASSETS="$$assets" go test -timeout $(GO_TEST_TIMEOUT) $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+.PHONY: test-crds-oldest-k8s
+test-crds-oldest-k8s: ## Verify every CRD manifest is admitted by the oldest supported Kubernetes API server.
+	assets="$$($(MAKE) -s --no-print-directory envtest-oldest-path)"; \
+	if [ ! -x "$$assets/kube-apiserver" ]; then \
+		echo "Error: envtest-oldest-path gave '$$assets', which holds no kube-apiserver." >&2; \
+		exit 1; \
+	fi; \
+	minor="$$(echo '$(ENVTEST_OLDEST_K8S_VERSION)' | cut -d. -f1-2)"; \
+	ENVTEST_POOL_OFF=1 EXPECTED_ENVTEST_K8S_MINOR="$$minor" KUBEBUILDER_ASSETS="$$assets" go test -v -count=1 -run '^(TestOldestEnvtestVersionMatchesChartKubeVersionFloor|TestAllCRDsAdmittedByAPIServerEnvtest)$$' ./internal/controller/
+
 .PHONY: test-python
 # Discovery, not a hand-maintained list, so a new test file beside
 # leader_elect.py runs without an edit here. Only the operator's own Python:
@@ -357,6 +367,14 @@ ENVTEST_VERSION ?= release-0.24
 
 # ENVTEST_K8S_VERSION is the version of Kubernetes to use for setting up ENVTEST binaries (i.e. 1.36)
 ENVTEST_K8S_VERSION ?= 1.36.0
+# ENVTEST_OLDEST_K8S_VERSION is the oldest Kubernetes version supported by
+# charts/kube-agents/Chart.yaml (kubeVersion: ">=1.30.0-0"). Held below latest
+# on purpose so test-crds-oldest-k8s catches CEL/schema incompatibilities on
+# the oldest supported control plane; lift only when Chart.yaml's kubeVersion
+# floor moves (TestOldestEnvtestVersionMatchesChartKubeVersionFloor holds the
+# two together).
+ENVTEST_OLDEST_K8S_VERSION ?= 1.30.0
+ENVTEST_OLDEST_BIN_DIR ?= $(LOCALBIN)/oldest
 
 # The envtest binaries come from GitHub's release-asset CDN, which has bad
 # seconds: two unrelated jobs on #1562 each died on a 504 from it, four minutes
@@ -384,14 +402,22 @@ $(CONTROLLER_GEN): $(LOCALBIN)
 envtest-k8s-version: ## Print the Kubernetes version the envtest binaries are pinned to.
 	@echo "$(ENVTEST_K8S_VERSION)"
 
+.PHONY: envtest-oldest-k8s-version
+envtest-oldest-k8s-version: ## Print the oldest supported Kubernetes version used for CRD admission checks.
+	@echo "$(ENVTEST_OLDEST_K8S_VERSION)"
+
 .PHONY: envtest-path
 envtest-path: envtest ## Print the KUBEBUILDER_ASSETS path (installs the binaries if absent).
-	$(call envtest-use)
+	$(call envtest-use,$(ENVTEST_K8S_VERSION),$(LOCALBIN))
+
+.PHONY: envtest-oldest-path
+envtest-oldest-path: envtest ## Print the KUBEBUILDER_ASSETS path for ENVTEST_OLDEST_K8S_VERSION (installs if absent).
+	$(call envtest-use,$(ENVTEST_OLDEST_K8S_VERSION),$(ENVTEST_OLDEST_BIN_DIR))
 
 .PHONY: setup-envtest
 setup-envtest: envtest ## Download the binaries required for ENVTEST in the local bin directory.
 	@echo "Setting up envtest binaries for Kubernetes version $(ENVTEST_K8S_VERSION)..."
-	$(call envtest-use)
+	$(call envtest-use,$(ENVTEST_K8S_VERSION),$(LOCALBIN))
 
 .PHONY: envtest
 envtest: $(ENVTEST) ## Download setup-envtest locally if necessary.
@@ -472,13 +498,14 @@ endef
 # The two tunables are checked by retry-tunables above before the loop reads them.
 define envtest-use
 @$(retry-tunables) \
+mkdir -p "$(2)"; \
 attempt=1; \
 while :; do \
-if $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path; then \
+if $(ENVTEST) use $(1) --bin-dir "$(2)" -p path; then \
 exit 0; \
 fi; \
 if [ "$$attempt" -ge "$$attempts" ]; then \
-echo "Error: Failed to set up envtest binaries for version $(ENVTEST_K8S_VERSION) after $$attempts attempts." >&2; \
+echo "Error: Failed to set up envtest binaries for version $(1) after $$attempts attempts." >&2; \
 exit 1; \
 fi; \
 echo "envtest download attempt $$attempt of $$attempts failed; retrying in $${delay}s" >&2; \

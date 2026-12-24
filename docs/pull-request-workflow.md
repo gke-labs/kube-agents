@@ -551,7 +551,9 @@ exception (`make gosec`, below). The per-area targets, for a faster loop while y
 - `make -C k8s-operator test` — manifests, generate, fmt, vet, the Python suite under
   `k8s-operator/internal/controller` (the gateway's leader-election wrapper; `make test-python`
   runs it too), then the envtest download and `go test`. The `Operator Tests` job runs it after
-  its gosec step (which the target does not include; `make gosec`, below, does) with
+  its gosec step (which the target does not include; `make gosec`, below, does) and
+  `make -C k8s-operator test-crds-oldest-k8s` (which checks CRD admission against the oldest
+  supported Kubernetes API server) with
   `--assume-old=manifests --assume-old=generate --assume-old=fmt` because earlier steps in that
   job already run `gofmt`, `make manifests`, and `make generate`.
 - `make test-integration` — the seam tier only, for a component another one talks to across a

@@ -176,10 +176,10 @@ func TestProvenancePolicyInPlaceReadsTheCluster(t *testing.T) {
 	}
 }
 
-// An API server that doesn't serve ValidatingAdmissionPolicy (Kubernetes
-// 1.29, where the chart installs none) reads as the policy missing, not as a
-// read failure: a marked schedule then records ProvenancePolicyMissing
-// instead of failing its reconcile with backoff forever.
+// An API server that doesn't serve ValidatingAdmissionPolicy v1 reads as the
+// policy missing, not as a read failure: a marked schedule then records
+// ProvenancePolicyMissing instead of failing its reconcile with backoff
+// forever.
 func TestAnUnservedPolicyKindReadsAsMissing(t *testing.T) {
 	noKind := &apimeta.NoKindMatchError{GroupKind: admissionregistrationv1.SchemeGroupVersion.WithKind("ValidatingAdmissionPolicy").GroupKind(), SearchedVersions: []string{"v1"}}
 	p, why, err := provenancePolicyReadFailure("ValidatingAdmissionPolicy", noKind)

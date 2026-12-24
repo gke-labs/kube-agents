@@ -50,7 +50,8 @@ const agentScheduleCreatorPolicyName = "kube-agents-agentschedule-creator"
 
 // AgentScheduleCreatorPolicyEnvVar is the chart's signal that it rendered the
 // creator policy (kube-agents.agentScheduleCreatorPolicyEnabled). Absent, as
-// on the kustomize path or Kubernetes 1.29, no user schedule is admitted.
+// on the kustomize path or with admissionPolicy.enabled=false, no user schedule
+// is admitted.
 const AgentScheduleCreatorPolicyEnvVar = "A2A_AGENTSCHEDULE_CREATOR_POLICY"
 
 // agentScheduleCreatorPolicyValidations are the policy's three rules

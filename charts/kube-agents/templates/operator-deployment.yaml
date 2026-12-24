@@ -109,8 +109,8 @@ spec:
             # The chart rendered the A2A gateway's pod admission policy
             # (templates/a2a-gateway-pod-admission-policy.yaml), from the same helper:
             # a signal for operator features that must run only where that policy is
-            # installed. Absent, as on the kustomize path or Kubernetes 1.29, such a
-            # feature stays off. It says the policy was rendered, not that it still holds.
+            # installed. Absent, as on the kustomize path or with admissionPolicy.enabled=false,
+            # such a feature stays off. It says the policy was rendered, not that it still holds.
             - name: A2A_GATEWAY_POD_POLICY
               value: "true"
             {{- end }}

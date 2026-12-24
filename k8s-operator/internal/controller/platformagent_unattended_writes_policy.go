@@ -183,8 +183,8 @@ func (r *PlatformAgentReconciler) readUnattendedWritesPolicy(ctx context.Context
 		switch {
 		case err == nil:
 		case apierrors.IsNotFound(err), apimeta.IsNoMatchError(err):
-			// An API server that does not serve the kind (Kubernetes 1.29,
-			// where the chart installs no policy) has no such object.
+			// An API server that does not serve the kind (e.g., ValidatingAdmissionPolicy
+			// v1 unavailable) has no such object.
 			return unattendedWritesPolicyRead{notInForce: fmt.Sprintf(unattendedWritesNotInClusterFormat, object.kind, unattendedWritesPolicyName)}
 		case apierrors.IsForbidden(err):
 			return unattendedWritesPolicyRead{failed: fmt.Sprintf(unattendedWritesNoGetGrantFormat, object.kind, unattendedWritesPolicyName)}

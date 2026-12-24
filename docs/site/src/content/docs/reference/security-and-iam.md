@@ -225,7 +225,7 @@ The RBAC above is what the operator creates. Alongside it, two cluster-scoped `V
 
 They are outside the kustomize overlay on purpose: its `namePrefix` rewrites each policy's name but not the `spec.policyName` its binding refers to, which would leave the bindings pointing at nothing and the policies inert with no error. A plain `kubectl apply` has no such transform.
 
-They need Kubernetes 1.30 or later, where the policy API reached `v1`. The chart template checks the cluster's version as well as the values gate, so on 1.29 it renders nothing rather than failing the install. That also means an install there is not backstopped at admission and nothing says so at the time.
+They require Kubernetes 1.30 or later, where the policy API reached `v1` and where the chart's `kubeVersion` floor sits. Setting `admissionPolicy.enabled=false` skips them, leaving the install without admission backstops.
 
 **What they govern is narrower than "agent RBAC", and the gap is worth knowing before you rely on them.** Policy 1 selects only objects carrying the `kube-agents/tier` label. Nothing the operator creates carries it — the operator stamps the four `app.kubernetes.io/*` labels and no tier — so on a default install with no GitOps overlay, **policy 1 matches nothing at all**. It is a backstop on the RBAC your overlay writes, not on the RBAC the operator mints. Policy 2 does see the operator's `kubeagents:minimal:*` ClusterRoleBinding, whose subject ends in `-agent`, and deliberately exempts it: the operator has no namespace-tier path, so the one case policy 2 denies is one it cannot produce.
 

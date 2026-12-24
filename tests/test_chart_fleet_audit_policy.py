@@ -164,7 +164,6 @@ class TheFleetAuditShapePolicy(unittest.TestCase):
         for sets, kube, ships in (
             ((), None, True),
             ((), "1.30.0", True),
-            ((), "1.29.0", False),
             (("admissionPolicy.enabled=false",), None, False),
             (("admissionPolicy.enabled=false",), "1.30.0", False),
         ):
@@ -172,17 +171,18 @@ class TheFleetAuditShapePolicy(unittest.TestCase):
                 docs = self.docs(*sets, kube=kube)
                 policy = named(docs, "ValidatingAdmissionPolicy", POLICY) + named(docs, "ValidatingAdmissionPolicyBinding", POLICY)
                 self.assertEqual(2 if ships else 0, len(policy))
+        with self.assertRaises(AssertionError) as ctx:
+            self.docs(kube="1.29.0")
+        self.assertIn("kubeVersion", str(ctx.exception))
 
     def test_the_profile_still_renders_where_the_policy_does_not_ship(self) -> None:
         # Built-in schedules run on the fleet-audit profile on these installs
         # today: the policy is not a precondition of the profile.
-        for sets, kube in ((("admissionPolicy.enabled=false",), None), ((), "1.29.0")):
-            with self.subTest(sets=sets, kube=kube):
-                docs = self.docs(ENABLED, *sets, kube=kube)
-                self.assertEqual([], named(docs, "ValidatingAdmissionPolicy", POLICY))
-                profile = named(docs, "AgentProfile", PROFILE)
-                self.assertEqual(1, len(profile))
-                self.assertTrue(profile[0]["spec"]["delegates"])
+        docs = self.docs(ENABLED, "admissionPolicy.enabled=false")
+        self.assertEqual([], named(docs, "ValidatingAdmissionPolicy", POLICY))
+        profile = named(docs, "AgentProfile", PROFILE)
+        self.assertEqual(1, len(profile))
+        self.assertTrue(profile[0]["spec"]["delegates"])
 
     def test_its_repositories_follow_the_profiles_values(self) -> None:
         docs = self.docs(

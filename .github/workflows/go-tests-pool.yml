@@ -115,6 +115,25 @@ jobs:
           path: k8s-operator/bin/k8s
           key: envtest-${{ runner.os }}-${{ steps.envtest.outputs.k8s-version }}
 
+      - name: Resolve the oldest supported envtest Kubernetes version
+        if: steps.filter.outputs.operator == 'true'
+        id: envtest-oldest
+        run: |
+          version="$(make -C k8s-operator -s --no-print-directory envtest-oldest-k8s-version)"
+          if [ -z "$version" ]; then
+            echo "::error::envtest-oldest-k8s-version printed nothing; the cache key would carry no version."
+            exit 1
+          fi
+          echo "k8s-version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached oldest envtest binaries
+        if: steps.filter.outputs.operator == 'true'
+        id: envtest-oldest-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: k8s-operator/bin/oldest/k8s
+          key: envtest-oldest-${{ runner.os }}-${{ steps.envtest-oldest.outputs.k8s-version }}
+
       - name: Verify the operator module is gofmt-clean
         if: steps.filter.outputs.operator == 'true'
         working-directory: k8s-operator
@@ -161,6 +180,10 @@ jobs:
           cd "$link"
           "$RUNNER_TEMP/gosec" -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
 
+      - name: Verify CRDs against oldest supported Kubernetes
+        if: steps.filter.outputs.operator == 'true'
+        run: make -C k8s-operator test-crds-oldest-k8s
+
       - name: Run Tests
         if: steps.filter.outputs.operator == 'true'
         run: make -C k8s-operator --assume-old=manifests --assume-old=generate --assume-old=fmt test
@@ -175,3 +198,14 @@ jobs:
         with:
           path: k8s-operator/bin/k8s
           key: envtest-${{ runner.os }}-${{ steps.envtest.outputs.k8s-version }}
+
+      - name: Save oldest envtest binaries to the cache
+        if: >-
+          steps.filter.outputs.operator == 'true'
+          && github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
+          && steps.envtest-oldest-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: k8s-operator/bin/oldest/k8s
+          key: envtest-oldest-${{ runner.os }}-${{ steps.envtest-oldest.outputs.k8s-version }}

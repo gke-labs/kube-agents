@@ -5,8 +5,9 @@ RBAC writes to the objects it manages. The envtest runs the source file, whose
 operator identities are the kustomize path's; the chart's copy has
 hack/sync-chart-manifests.sh substitute the release's. If the substitution and
 the operator Deployment's ServiceAccount drifted apart, the policy would select
-nobody, so this renders both and holds them equal. Below Kubernetes 1.30, or with
-admissionPolicy.enabled=false, the chart renders no policy and its notes say so.
+nobody, so this renders both and holds them equal. Below Kubernetes 1.30, Chart.yaml
+refuses the render; with admissionPolicy.enabled=false, the chart renders no policy
+and its notes say so.
 
 Run:
   python3 -m unittest discover -s tests -p 'test_chart_operator_rbac_policy.py' -v
@@ -83,8 +84,10 @@ class TheOperatorRBACPolicyFollowsTheChartsOperator(unittest.TestCase):
     def test_from_kubernetes_1_30_it_renders(self) -> None:
         self.assertEqual(len(_template("--kube-version", "1.30.0")), 2, "want the policy and its binding")
 
-    def test_below_kubernetes_1_30_or_with_admission_policies_off_it_is_skipped(self) -> None:
-        self.assertEqual(_template("--kube-version", "1.29.0"), [])
+    def test_below_kubernetes_1_30_is_refused_and_admission_policies_off_skips_it(self) -> None:
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            _template("--kube-version", "1.29.0")
+        self.assertIn("kubeVersion", ctx.exception.stderr)
         self.assertEqual(_template("--kube-version", "1.31.0", "--set", "admissionPolicy.enabled=false"), [])
 
     def test_the_notes_warn_exactly_when_it_is_skipped(self) -> None:

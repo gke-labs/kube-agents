@@ -73,13 +73,30 @@ ENVTEST_CACHE_PATH = "k8s-operator/bin/k8s"
 #: decides hit or miss.
 ENVTEST_VERSION_TARGET = "envtest-k8s-version"
 
-#: The Makefile targets that fetch envtest binaries. Only envtest-path is on a
-#: CI path -- both workflows and `make test` go through it -- while
-#: setup-envtest is what a developer runs by hand, and the one in-repo caller
-#: (the root coverage target's Go half) sits inside the branch CI skips with
-#: COVERAGE_SKIP_GO=1. Both are here because a retry that covers only the
-#: target CI happens to use leaves the other to fail on the next bad second.
-ENVTEST_FETCH_TARGETS = ("envtest-path", "setup-envtest")
+#: Sibling constants for the oldest-supported Kubernetes CRD compatibility check
+#: (`test-crds-oldest-k8s` in k8s-operator-test.yml), which caches its envtest
+#: binaries under a separate path so the main `k8s-operator/bin/k8s` entry stays
+#: shared with a2a-test.yml.
+ENVTEST_OLDEST_WORKFLOW = "k8s-operator-test.yml"
+ENVTEST_OLDEST_CACHE_PATH = "k8s-operator/bin/oldest/k8s"
+ENVTEST_OLDEST_VERSION_TARGET = "envtest-oldest-k8s-version"
+ENVTEST_OLDEST_PATH_TARGET = "envtest-oldest-path"
+ENVTEST_OLDEST_TEST_TARGET = "test-crds-oldest-k8s"
+MAIN_ENVTEST_FETCH_PATTERN = re.compile(r"make\b.*(?<![\w-])(test|envtest-path)(?![\w-])")
+OLDEST_ENVTEST_FETCH_PATTERN = re.compile(
+    r"make\b.*(?<![\w-])(%s|%s)(?![\w-])"
+    % (re.escape(ENVTEST_OLDEST_TEST_TARGET), re.escape(ENVTEST_OLDEST_PATH_TARGET))
+)
+
+#: The Makefile targets that fetch envtest binaries. `envtest-path` and
+#: `envtest-oldest-path` are on CI paths (`make test` and
+#: `make test-crds-oldest-k8s`), while `setup-envtest` is what a developer runs
+#: by hand (and the root coverage target's Go half sits inside the branch CI
+#: skips with COVERAGE_SKIP_GO=1). All three are here because a retry that
+#: covers only one CI target leaves the others to fail on the next bad second.
+ENVTEST_FETCH_TARGETS = ("envtest-path", "envtest-oldest-path", "setup-envtest")
+ENVTEST_OLDEST_FLOOR_TEST = "TestOldestEnvtestVersionMatchesChartKubeVersionFloor"
+ENVTEST_OLDEST_ADMIT_TEST = "TestAllCRDsAdmittedByAPIServerEnvtest"
 
 #: Build- and CI-time downloads live in these. `hack/` is here because
 #: ci-env.sh fetches helm from the same host deploy/sandbox does, and a guard
@@ -220,6 +237,10 @@ GUARD_MESSAGE = "holds no kube-apiserver"
 #: itself. The workflows read it through the target rather than copying it.
 ENVTEST_VERSION_VAR = "ENVTEST_K8S_VERSION"
 ENVTEST_VERSION_DECLARATION = re.compile(r"^%s \?= (.+)$" % ENVTEST_VERSION_VAR, re.MULTILINE)
+ENVTEST_OLDEST_VERSION_VAR = "ENVTEST_OLDEST_K8S_VERSION"
+ENVTEST_OLDEST_VERSION_DECLARATION = re.compile(
+    r"^%s \?= (.+)$" % ENVTEST_OLDEST_VERSION_VAR, re.MULTILINE
+)
 
 #: The two retry tunables as k8s-operator/Makefile declares them. The nats CLI
 #: step in a2a-test.yml and the module download steps in python-tests.yml copy
@@ -545,13 +566,13 @@ def _declared_retry_schedule(
     return tuple(values)
 
 
-def _declared_version():
+def _declared_version(declaration=ENVTEST_VERSION_DECLARATION, var_name=ENVTEST_VERSION_VAR):
     """The envtest pin, read from the one file entitled to declare it."""
-    declared = ENVTEST_VERSION_DECLARATION.search(OPERATOR_MAKEFILE.read_text())
+    declared = declaration.search(OPERATOR_MAKEFILE.read_text())
     if not declared:
         raise AssertionError(
             "k8s-operator/Makefile must declare %s; without it there is no pin to "
-            "compare anything against" % ENVTEST_VERSION_VAR
+            "compare anything against" % var_name
         )
     return declared.group(1).strip()
 
@@ -589,12 +610,12 @@ def _steps(workflow):
             yield step
 
 
-def _cache_steps(workflow, action):
+def _cache_steps(workflow, action, path=ENVTEST_CACHE_PATH):
     return [
         step
         for step in _steps(workflow)
         if str(step.get("uses", "")).startswith("actions/cache/%s@" % action)
-        and step.get("with", {}).get("path") == ENVTEST_CACHE_PATH
+        and step.get("with", {}).get("path") == path
     ]
 
 
@@ -822,6 +843,37 @@ class RetryLoopBehaviourTest(unittest.TestCase):
             "no longer reaches what it is aiming at; stderr was:\n%s" % result.stderr,
         )
 
+    def test_the_oldest_crd_target_stops_when_the_assets_do_not_resolve(self):
+        """`make test-crds-oldest-k8s` must fail, not skip, when the fetch yields no binaries."""
+        self._write_stub("#!/bin/sh\nexit 0\n")
+        path = self._write_go_stub()
+        result = _make(
+            ["-s", ENVTEST_OLDEST_TEST_TARGET],
+            env={
+                "ENVTEST": str(self.stub),
+                "ENVTEST_VERSION": self.STUB_VERSION,
+                "ENVTEST_OLDEST_BIN_DIR": str(self.tmp / "oldest"),
+                "ENVTEST_DOWNLOAD_ATTEMPTS": 1,
+                "ENVTEST_RETRY_DELAY_SECONDS": 0,
+            },
+            extra_env={"PATH": path, GO_MARKER_VAR: str(self.go_marker)},
+        )
+        self.assertFalse(
+            self.go_marker.exists(),
+            "the oldest-K8s CRD test ran with no assets resolved, which skips it and reports success",
+        )
+        self.assertNotEqual(
+            result.returncode,
+            0,
+            "unresolvable oldest-K8s assets must fail the target, stderr was:\n%s" % result.stderr,
+        )
+        self.assertIn(
+            GUARD_MESSAGE,
+            result.stderr,
+            "the oldest-K8s target failed somewhere other than the assets guard; stderr was:\n%s"
+            % result.stderr,
+        )
+
 
 class EnvtestFetchWiringTest(unittest.TestCase):
     """Every fetch in the Makefile goes through the retrying macro."""
@@ -897,19 +949,32 @@ class EnvtestFetchWiringTest(unittest.TestCase):
             "stdout and into the captured path",
         )
 
+    def test_the_oldest_crd_target_resolves_the_assets_safely(self):
+        """`make test-crds-oldest-k8s` follows the same safe asset-resolution contract as `make test`."""
+        recipe = _makefile_recipe(ENVTEST_OLDEST_TEST_TARGET)
+        self.assertNotIn("$(shell", recipe)
+        self.assertIn(ENVTEST_OLDEST_PATH_TARGET, recipe)
+        self.assertNotRegex(recipe, r"KUBEBUILDER_ASSETS=\"\$\$\(.*go test")
+        self.assertRegex(recipe, r"-x \"\$\$assets/kube-apiserver\"")
+        self.assertIn("--no-print-directory", recipe)
+        self.assertIn(ENVTEST_OLDEST_FLOOR_TEST, recipe)
+        self.assertIn(ENVTEST_OLDEST_ADMIT_TEST, recipe)
+
     def test_the_recipe_keeps_stdout_clean(self):
         """Static half of the stdout contract the behaviour test exercises."""
-        recipe = _recipe("envtest-path")
-        echoes = list(QUOTED_ECHO.finditer(recipe))
-        self.assertEqual(
-            len(echoes),
-            recipe.count("echo "),
-            "every echo in the recipe must be the quoted form this test can read "
-            "the redirect of; an unquoted one would be skipped silently",
-        )
-        for echo in echoes:
-            with self.subTest(echo=echo.group(0)):
-                self.assertIn(">&2", echo.group("tail"))
+        for target in ("envtest-path", ENVTEST_OLDEST_PATH_TARGET):
+            with self.subTest(target=target):
+                recipe = _recipe(target)
+                echoes = list(QUOTED_ECHO.finditer(recipe))
+                self.assertEqual(
+                    len(echoes),
+                    recipe.count("echo "),
+                    "every echo in the recipe must be the quoted form this test can read "
+                    "the redirect of; an unquoted one would be skipped silently",
+                )
+                for echo in echoes:
+                    with self.subTest(echo=echo.group(0)):
+                        self.assertIn(">&2", echo.group("tail"))
 
 
 class EnvtestVersionIsDeclaredOnceTest(unittest.TestCase):
@@ -924,6 +989,15 @@ class EnvtestVersionIsDeclaredOnceTest(unittest.TestCase):
             "the cache on a version the tests never use" % ENVTEST_VERSION_TARGET,
         )
         self.assertEqual(len(printed.splitlines()), 1, "the workflows interpolate this into a key")
+
+    def test_the_oldest_target_prints_the_makefile_value(self):
+        printed = _make_ok(["-s", ENVTEST_OLDEST_VERSION_TARGET]).strip()
+        self.assertEqual(
+            printed,
+            _declared_version(ENVTEST_OLDEST_VERSION_DECLARATION, ENVTEST_OLDEST_VERSION_VAR),
+            "%s must print the oldest version the Makefile declares" % ENVTEST_OLDEST_VERSION_TARGET,
+        )
+        self.assertEqual(len(printed.splitlines()), 1, "the workflow interpolates this into a key")
 
 
 class EnvtestCacheTest(unittest.TestCase):
@@ -1012,10 +1086,75 @@ class EnvtestCacheTest(unittest.TestCase):
                 fetch_at = next(
                     i
                     for i, step in enumerate(steps)
-                    if re.search(r"make .*(test|envtest-path)", str(step.get("run", "")))
+                    if MAIN_ENVTEST_FETCH_PATTERN.search(str(step.get("run", "")))
                     and ENVTEST_VERSION_TARGET not in str(step.get("run", ""))
                 )
                 self.assertLess(restore_at, fetch_at, "%s restores the cache too late" % name)
+
+    def test_oldest_envtest_cache_is_restored_derived_saved_on_main_and_ordered_before_fetch(self):
+        """The oldest-K8s CRD admission check follows the same cache invariants as main envtest."""
+        workflow = _load_workflow(ENVTEST_OLDEST_WORKFLOW)
+        restores = _cache_steps(workflow, "restore", path=ENVTEST_OLDEST_CACHE_PATH)
+        self.assertEqual(
+            len(restores),
+            1,
+            "%s must restore %s" % (ENVTEST_OLDEST_WORKFLOW, ENVTEST_OLDEST_CACHE_PATH),
+        )
+        saves = _cache_steps(workflow, "save", path=ENVTEST_OLDEST_CACHE_PATH)
+        self.assertEqual(
+            len(saves),
+            1,
+            "%s must have exactly one save step for %s"
+            % (ENVTEST_OLDEST_WORKFLOW, ENVTEST_OLDEST_CACHE_PATH),
+        )
+        save_if = saves[0]["if"]
+        self.assertIn("github.ref == 'refs/heads/main'", save_if)
+        self.assertIn("github.event_name == 'push'", save_if)
+        self.assertIn("cache-hit != 'true'", save_if)
+        self.assertEqual(
+            restores[0]["with"]["key"],
+            saves[0]["with"]["key"],
+            "oldest envtest restore and save steps must agree on one key",
+        )
+
+        steps = list(_steps(workflow))
+        resolvers = [
+            step
+            for step in steps
+            if ENVTEST_OLDEST_VERSION_TARGET in str(step.get("run", ""))
+            and "GITHUB_OUTPUT" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(resolvers),
+            1,
+            "%s must read the oldest version from `make -s %s`"
+            % (ENVTEST_OLDEST_WORKFLOW, ENVTEST_OLDEST_VERSION_TARGET),
+        )
+        self.assertNotRegex(
+            resolvers[0]["run"],
+            r'echo\s+"[^"]*\$\(make',
+            "assign first, then echo so a failing make cannot leave the key version-less",
+        )
+        self.assertIn("steps.%s.outputs" % resolvers[0]["id"], restores[0]["with"]["key"])
+
+        restore_at = next(
+            i
+            for i, step in enumerate(steps)
+            if str(step.get("uses", "")).startswith("actions/cache/restore@")
+            and step.get("with", {}).get("path") == ENVTEST_OLDEST_CACHE_PATH
+        )
+        fetch_at = next(
+            i
+            for i, step in enumerate(steps)
+            if OLDEST_ENVTEST_FETCH_PATTERN.search(str(step.get("run", "")))
+            and ENVTEST_OLDEST_VERSION_TARGET not in str(step.get("run", ""))
+        )
+        self.assertLess(
+            restore_at,
+            fetch_at,
+            "%s restores the oldest envtest cache after %s"
+            % (ENVTEST_OLDEST_WORKFLOW, ENVTEST_OLDEST_TEST_TARGET),
+        )
 
 
 class DownloadCheckerTest(unittest.TestCase):

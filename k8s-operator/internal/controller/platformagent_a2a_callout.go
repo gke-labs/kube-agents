@@ -241,8 +241,8 @@ const (
 	// MaxSurge 1 rollout over two nodes cannot end with both new callouts on
 	// one node (the verifier's constant walks the sequence). The field is on
 	// by default from Kubernetes 1.27 (MatchLabelKeysInPodTopologySpread),
-	// inside the chart's 1.29 floor (charts/kube-agents/Chart.yaml,
-	// kubeVersion ">=1.29.0-0"); on a server with that gate off the API
+	// inside the chart's 1.30 floor (charts/kube-agents/Chart.yaml,
+	// kubeVersion ">=1.30.0-0"); on a server with that gate off the API
 	// server drops the field at admission silently, and the floor is what
 	// rules that case out.
 	a2aCalloutSpreadMatchLabelKey = "pod-template-hash"
@@ -1000,7 +1000,7 @@ func buildA2ACalloutPDB(agent *agentv1alpha1.PlatformAgent) *policyv1.PodDisrupt
 			// total. A Running pod that is not Ready may be evicted
 			// regardless, and maxUnavailable 1 still governs the ready ones,
 			// which are the only ones answering. On by default since 1.27,
-			// inside the chart's 1.29 floor.
+			// inside the chart's 1.30 floor.
 			UnhealthyPodEvictionPolicy: ptr.To(policyv1.AlwaysAllow),
 		},
 	}

@@ -116,8 +116,10 @@ class TheRecordPolicyIsRenderedForTheOperatorOfTheRelease(unittest.TestCase):
         self.assertEqual(source.count(f"'{SOURCE_CHART_OPERATOR}'"), 1)
         self.assertEqual(source.count(f"'{KUSTOMIZE_OPERATOR}'"), 1)
 
-    def test_below_kubernetes_1_30_or_with_admission_policies_off_it_is_skipped(self) -> None:
-        self.assertEqual(_policy_docs(_template("--kube-version", "1.29.0")), [])
+    def test_below_kubernetes_1_30_is_refused_and_admission_policies_off_skips_it(self) -> None:
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            _template("--kube-version", "1.29.0")
+        self.assertIn("kubeVersion", ctx.exception.stderr)
         self.assertEqual(_policy_docs(_template("--kube-version", "1.31.0", "--set", "admissionPolicy.enabled=false")), [])
 
 

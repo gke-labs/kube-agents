@@ -78,8 +78,10 @@ class TheUnattendedWritesPolicyIsRenderedUnderTheOperatorsName(unittest.TestCase
         policy = next(d for d in docs if d["kind"] == "ValidatingAdmissionPolicy")
         self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
 
-    def test_below_kubernetes_1_30_or_with_admission_policies_off_it_is_skipped(self) -> None:
-        self.assertEqual(_policy_docs(_template("--kube-version", "1.29.0"), self.name), [])
+    def test_below_kubernetes_1_30_is_refused_and_admission_policies_off_skips_it(self) -> None:
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            _template("--kube-version", "1.29.0")
+        self.assertIn("kubeVersion", ctx.exception.stderr)
         self.assertEqual(_policy_docs(_template("--kube-version", "1.31.0", "--set", "admissionPolicy.enabled=false"), self.name), [])
 
     def test_the_operators_cluster_role_reads_both_by_that_name(self) -> None:

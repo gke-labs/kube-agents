@@ -1870,8 +1870,6 @@ class PreflightDecisionTest(unittest.TestCase):
             ("policy off, extraEnv false", {**self._POLICY_OFF,
                                             "operator": {"extraEnv": [{"name": "A2A_GATEWAY_POD_POLICY", "value": "false"}]},
                                             "platformAgent": {"scope": {"folders": ["x"]}}}, None),
-            ("Kubernetes 1.29, where the policy doesn't render",
-             {"platformAgent": {"scope": {"folders": ["x"]}}}, ["--kube-version", "1.29.0"]),
         ):
             with self.subTest(name):
                 base = self._requirements(values={**self._POLICY_OFF, "platformAgent": {"scope": {"folders": ["x"]}}},

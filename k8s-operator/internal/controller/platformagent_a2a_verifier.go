@@ -119,8 +119,8 @@ const (
 	// prevent, reached through ordinary use. pod-template-hash is the label
 	// the Deployment controller stamps per revision, and the field is on by
 	// default from Kubernetes 1.27 (MatchLabelKeysInPodTopologySpread),
-	// inside the chart's 1.29 floor (charts/kube-agents/Chart.yaml,
-	// kubeVersion ">=1.29.0-0"). The floor is doing work here rather than
+	// inside the chart's 1.30 floor (charts/kube-agents/Chart.yaml,
+	// kubeVersion ">=1.30.0-0"). The floor is doing work here rather than
 	// being a footnote: on a server with that gate off the API server DROPS
 	// the field at admission, silently — the render test still passes, the
 	// pods still schedule, and the rollout re-co-location above happens
@@ -343,7 +343,7 @@ func buildA2AVerifierPDB(agent *agentv1alpha1.PlatformAgent) *policyv1.PodDisrup
 			// not Ready may be evicted regardless of the budget, and
 			// maxUnavailable: 1 still governs the ready ones, which are
 			// the only ones whose loss refuses a task. On by default since
-			// 1.27, inside the chart's 1.29 floor.
+			// 1.27, inside the chart's 1.30 floor.
 			UnhealthyPodEvictionPolicy: ptr.To(policyv1.AlwaysAllow),
 		},
 	}

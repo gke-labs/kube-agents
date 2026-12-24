@@ -138,14 +138,11 @@ class ChartShipsThePoliciesTest(unittest.TestCase):
                 self.assertIn(binding["spec"]["policyName"], policies)
 
     def test_the_template_is_gated_on_the_version_that_serves_the_api(self):
-        """Chart.yaml accepts 1.29; ValidatingAdmissionPolicy is v1 only from 1.30.
+        """ValidatingAdmissionPolicy is v1 from Kubernetes 1.30.
 
-        Without the version half of the gate, a default `helm install` on a
-        cluster the chart says it supports fails on `no matches for kind` --
-        and through Terraform that fails the whole apply, not just the
-        policies. `helm template --kube-version 1.29.0` rendering nothing is
-        the behaviour; this asserts the mechanism that produces it, since the
-        suite has no helm to render with.
+        Chart.yaml sets kubeVersion >=1.30.0-0, and the template keeps its own
+        semverCompare >=1.30.0-0 guard beside the values gate as defense-in-depth
+        so the policies never render on an API server that lacks v1.
         """
         first = CHART_TEMPLATE.read_text(encoding="utf-8").splitlines()[0]
         self.assertEqual(TEMPLATE_GATE, first)
