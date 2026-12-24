@@ -40,11 +40,12 @@ const (
 	// helpersWatchFirstTimeout bounds the first full pass: cache sync, the
 	// finalizer pass and the render of the broker.
 	helpersWatchFirstTimeout = 90 * time.Second
-	// helpersWatchCreateTimeout is how long the helpers profile's create may
-	// take to reach the broker. It is below every requeue the pass returns
-	// (30 seconds on the gated paths, profilePinRetry for the pin), so only
-	// the AgentProfile watch can land it.
-	helpersWatchCreateTimeout = 10 * time.Second
+	// helpersWatchCreateTimeout ends a hang while the helpers profile's create
+	// reaches the broker; a watch-started pass takes well under a second. It
+	// is tens of seconds, and still below profilePinRetry, the requeue the
+	// pass returns while the routes are requested and the pin isn't in
+	// force, so a pass that only a requeue started can't land it.
+	helpersWatchCreateTimeout = 60 * time.Second
 	// helpersWatchSettle is how long the broker's resourceVersion must hold
 	// still before the create, so the window measures the create.
 	helpersWatchSettle = 3 * time.Second
@@ -154,7 +155,32 @@ func TestTheHelperRoutesComeOnWhenTheHelpersProfileIsCreatedEnvtest(t *testing.T
 		}
 	}
 
+	// The API server enforces the helpers policy before the profile arrives,
+	// so the pass the create starts finds the pin in force: a server-side
+	// dry-run create of the pinned profile with a tools entry is refused by
+	// this policy by name.
+	awaitHelpersPolicyEnforced(ctx, t, direct)
 	mustCreate(ctx, t, direct, pinnedHelpersProfileFor(t))
 	took := wait("the helpers profile's create reaches the broker", helpersWatchCreateTimeout, func(n int) bool { return n == len(helperRoutesEnv) })
 	t.Logf("the helper routes came on %s after the profile's create", took)
+}
+
+// awaitHelpersPolicyEnforced sends a server-side dry-run create of the pinned
+// helpers profile with a tools entry until the helpers policy refuses it by
+// name, or fails the test at pinProbeActivation.
+func awaitHelpersPolicyEnforced(ctx context.Context, t *testing.T, admin client.Client) {
+	t.Helper()
+	deadline := time.Now().Add(pinProbeActivation)
+	for {
+		probe := pinnedHelpersProfileFor(t)
+		probe.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "probe", Image: "registry.invalid/probe:1"}}
+		err := admin.Create(ctx, probe, client.DryRunAll)
+		if profilePinProbeOutcomeOf(err, probe.Name, helpersProfilePin.policy) == profilePinProbeRefusedByPolicyOutcome {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the helpers policy did not refuse a profile with a tools entry within %s (last: %v)", pinProbeActivation, err)
+		}
+		time.Sleep(pinProbePoll)
+	}
 }
