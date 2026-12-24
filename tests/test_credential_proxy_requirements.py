@@ -546,16 +546,17 @@ def _runs_its_body_later(node: ast.AST) -> bool:
 
 
 @functools.cache
-def _bindings(tree: ast.Module, module: str) -> dict[str, tuple[dict[str, str], set[str]]]:
+def _bindings(tree: ast.Module, module: str) -> dict[str, tuple[dict[str, set[str]], set[str]]]:
     """How a file names `module`, by the top-level definition that holds the import ("" at module level).
 
-    For each: the file's own name for each name it takes, and its names for
-    the module itself. An import in a definition names the module there alone,
-    unless a `global` statement of the definition names it; one at module
-    level names it in the whole file. `from module import *` is read as the
-    module itself.
+    For each: the file's own name for the names it takes, and its names for
+    the module itself. One own name can stand for more than one name of the
+    module (two imports in the branches of an `if`): it is each of them. An
+    import in a definition names the module there alone, unless a `global`
+    statement of the definition names it; one at module level names it in
+    the whole file. `from module import *` is read as the module itself.
     """
-    found: dict[str, tuple[dict[str, str], set[str]]] = {}
+    found: dict[str, tuple[dict[str, set[str]], set[str]]] = {}
     for statement in tree.body:
         top = statement.name if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else ""
         shared = {name for node in ast.walk(statement) if isinstance(node, ast.Global) for name in node.names}
@@ -567,7 +568,7 @@ def _bindings(tree: ast.Module, module: str) -> dict[str, tuple[dict[str, str], 
                     if alias.name == WHOLE_MODULE:
                         aliases.add(WHOLE_MODULE)
                     else:
-                        taken[own] = alias.name
+                        taken.setdefault(own, set()).add(alias.name)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name == module:
@@ -614,10 +615,15 @@ def _direct_references(closure: Closure, module: str, names: frozenset[str]) -> 
                     # An import in a class body: the name is read through the class.
                     found.append((reader, rel, use, WHOLE_MODULE))
                 local_taken, local_aliases = bindings.get(use.top, ({}, set())) if use.top else ({}, set())
-                taken = {**file_taken, **local_taken}
                 aliases = file_aliases | local_aliases
-                if isinstance(node, ast.Name) and taken.get(node.id) in names:
-                    found.append((reader, rel, use, taken[node.id]))
+                # The name of the file and the name of the definition: a read can be either.
+                held = (
+                    (file_taken.get(node.id, set()) | local_taken.get(node.id, set())) & names
+                    if isinstance(node, ast.Name)
+                    else set()
+                )
+                if held:
+                    found += [(reader, rel, use, name) for name in sorted(held)]
                 elif isinstance(node, ast.Name) and node.id in aliases and not use.owner:
                     found.append((reader, rel, use, WHOLE_MODULE))
                 elif (
@@ -651,12 +657,13 @@ def _references(
             continue
         for _, tree in files:
             taken, aliases = _bindings(tree, module).get("", ({}, set()))
-            passed_on = {own: name for own, name in taken.items() if name in names}
+            passed_on = {own: held & names for own, held in taken.items() if held & names}
             if passed_on:
                 found += [
-                    (reader, rel, use, passed_on.get(own, WHOLE_MODULE))
+                    (reader, rel, use, name)
                     for reader, rel, use, own in _references(closure, other, frozenset(passed_on), seen)
                     if reader != other
+                    for name in sorted(passed_on.get(own, {WHOLE_MODULE}))
                 ]
             handles = frozenset(aliases - {WHOLE_MODULE})
             if handles:
@@ -1056,6 +1063,30 @@ class UntakenPlacesTest(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertTrue(self._problems(entry=source))
 
+    def test_a_local_name_that_two_imports_give_is_each_of_the_two_names(self) -> None:
+        # One local name for two names of the module: a read of it can be either.
+        for name, source in (
+            (
+                "two imports in the branches of an if",
+                "ON = True\nif ON:\n    from seed import plant as pick\nelse:\n    from seed import name_of as pick\n\n"
+                "def serve():\n    pick()\n",
+            ),
+            (
+                "the later import is the one that cannot run it",
+                "from seed import plant as pick\nfrom seed import name_of as pick\n\ndef serve():\n    pick()\n",
+            ),
+            (
+                "a method takes the name again, and another method reads the name of the file",
+                "from seed import plant as pick\n\nclass Board:\n    def other(self):\n        from seed import name_of as pick\n"
+                "        return pick()\n\n    def run(self):\n        pick()\n",
+            ),
+        ):
+            with self.subTest(case=name):
+                self.assertTrue(self._problems(entry=source))
+        # Two names that both cannot run it stay fine.
+        both_fine = "from seed import name_of as pick\n\ndef serve():\n    from seed import name_of as pick\n    pick()\n"
+        self.assertEqual(self._problems(entry=both_fine), [])
+
     def test_an_entry_that_holds_the_module_as_a_value_fails(self) -> None:
         self.assertTrue(self._problems(entry="import seed\n\ndef serve():\n    return seed\n"))
         self.assertTrue(self._problems(entry="from seed import *\n"))
@@ -1306,6 +1337,24 @@ class CallSiteGuardedImportsTest(unittest.TestCase):
         in_a_class = "class load:\n    def load(self):\n        load()\n\ndef load():\n    import absent\n"
         caught = "from held import load\n\ndef route():\n    try:\n        load()\n    except ImportError:\n        pass\n"
         self.assertTrue(_open_ways(_sample_closure({"held": in_a_class, "entry": caught}), ("entry",), "held", "load"))
+
+    def test_a_local_name_that_two_imports_give_is_a_way_for_each_of_the_two_names(self) -> None:
+        caught = "from held import load\n\ndef route():\n    try:\n        load()\n    except ImportError:\n        pass\n\n"
+        self.assertEqual(self._ways(caught), [])
+        for name, more in (
+            (
+                "two imports in the branches of an if",
+                "ON = True\nif ON:\n    from held import load as pick\nelse:\n    from held import other as pick\n\n"
+                "def open_call():\n    pick()\n",
+            ),
+            (
+                "a method takes the name again, and another method reads the name of the file",
+                "from held import load as pick\n\nclass Board:\n    def other(self):\n        from held import other as pick\n"
+                "        return pick\n\n    def run(self):\n        pick()\n",
+            ),
+        ):
+            with self.subTest(case=name):
+                self.assertTrue(self._ways(caught + more))
 
     def test_a_call_through_a_module_that_passes_the_function_on_is_a_way(self) -> None:
         guarded = "from held import load\n\ndef route():\n    try:\n        load()\n    except ImportError:\n        pass\n"
