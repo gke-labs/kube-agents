@@ -266,6 +266,13 @@ from pathlib import Path
 from typing import Any, overload
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# delegate_client's one copy in the worker image is the script root's lib
+# directory (a2a/Dockerfile.worker), beside this script's helpers directory.
+# Appended, so a module beside this script is found first; both directories
+# are root-owned and read-only to the worker's user, which
+# tests/test_worker_helper_scripts.py holds. In the repository the directory
+# doesn't exist and delegate_client is found beside this file.
+sys.path.append(str(Path(__file__).resolve().parent.parent / "lib"))
 import cron_schedule  # noqa: E402
 import fleet_scope_targets  # noqa: E402
 import gitops_workspace  # noqa: E402

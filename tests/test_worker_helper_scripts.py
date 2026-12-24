@@ -25,7 +25,7 @@ import threading
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKER_DOCKERFILE = REPO_ROOT / "a2a" / "Dockerfile.worker"
@@ -496,3 +496,59 @@ class WorkerEodScriptTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+LIB = "/opt/kube-agents/scripts/lib/"
+DELEGATE_CLIENT = "agents/platform/scripts/delegate_client.py"
+LEEWAY_WATCH = REPO_ROOT / "agents" / "platform" / "scripts" / "leeway_watch.py"
+
+
+def final_stage(dockerfile: str) -> list[str]:
+    """The last build stage's instructions, continuation lines joined."""
+    lines = [line for line in re.sub(r"\\\n\s*", " ", dockerfile).splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    start = max(i for i, line in enumerate(lines) if line.split()[0] == "FROM")
+    return lines[start:]
+
+
+class DelegateClientImportTest(unittest.TestCase):
+    """A delegating helper finds delegate_client in the script root's lib
+    directory, and neither that directory nor the helpers one can be planted."""
+
+    def setUp(self):
+        self.stage = final_stage(WORKER_DOCKERFILE.read_text())
+
+    def test_the_helpers_dirs_lib_is_where_the_image_copies_delegate_client(self):
+        dests = [c[-1] for c in copies("\n".join(self.stage)) if c[-2] == DELEGATE_CLIENT]
+        self.assertEqual([LIB + "delegate_client.py"], dests)
+        self.assertEqual(PurePosixPath(LIB), PurePosixPath(DEST).parent / "lib")
+
+    def test_leeway_watch_appends_the_lib_dir_after_its_own(self):
+        source = LEEWAY_WATCH.read_text()
+        own = source.index("sys.path.insert(0, str(Path(__file__).resolve().parent))")
+        lib = source.index('sys.path.append(str(Path(__file__).resolve().parent.parent / "lib"))')
+        first_import = source.index("\nimport ", own)
+        self.assertLess(own, lib)
+        self.assertLess(lib, first_import)
+
+    def test_both_dirs_are_root_owned_and_read_only_to_the_worker_user(self):
+        user_at = next((i for i, line in enumerate(self.stage) if line.split()[0] == "USER"), len(self.stage))
+        for directory in (DEST, LIB):
+            with self.subTest(directory=directory):
+                made = [i for i, line in enumerate(self.stage) if line == "RUN mkdir -p " + directory.rstrip("/")]
+                # Made once, as root (before the stage's first USER), with
+                # the default 0755.
+                self.assertEqual(1, len(made), made)
+                self.assertLess(made[0], user_at)
+                for c in copies("\n".join(self.stage)):
+                    if not c[-1].startswith(directory):
+                        continue
+                    self.assertFalse(any(f.startswith("--chown") for f in c), c)
+                    mode = next((f.split("=", 1)[1] for f in c if f.startswith("--chmod=")), None)
+                    self.assertIsNotNone(mode, c)
+                    self.assertEqual(0, int(mode, 8) & 0o022, c)
+                for line in self.stage:
+                    if directory.rstrip("/") not in line or not line.startswith("RUN"):
+                        continue
+                    self.assertNotRegex(line, r"\bchown\b", line)
+                    self.assertNotRegex(line, r"chmod\s+(-R\s+)?([0-7]?[0-7][2367][0-7]|[0-7]?[0-7][0-7][2367]|\S*[go]\+\S*w)", line)
+
