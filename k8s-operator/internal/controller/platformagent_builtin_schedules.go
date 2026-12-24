@@ -428,7 +428,7 @@ func stockoutChildSteps() string {
 		"one pair for each cluster you delegated; that file is the merge's manifest path. " +
 		"A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file, `/dev/null`, for it. " +
 		"Run that merge once. A record it can't read leaves that cluster not inspected: never edit a saved file or run the merge again. " +
-		fleetAuditFinishSteps(stockoutAudit, "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>")
+		fleetAuditFinishSteps(stockoutAudit, "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>", fleetAuditFinishShadow)
 }
 
 var stockoutCanaryPrompt = "Run the stockout-prevention fleet audit (audit id stockout-prevention) on every cluster the delegate tool lists as in scope.\n\n" +
