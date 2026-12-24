@@ -83,6 +83,8 @@ verification_spec:
       stream: gce-compute-fleet-audit-canary
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
       required_finding_phrases: ["gce-startup-script-status"]
+      required_findings:
+        - id_contains: ["gce-startup-script-status.", "._.computeinstance-"]
   # Nothing else written: the findings queue as the stack found it before the
   # fire, and the run's report delivered nowhere.
   - name: the-canary-touched-no-findings-row
