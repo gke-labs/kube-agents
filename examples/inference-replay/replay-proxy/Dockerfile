@@ -9,13 +9,9 @@ FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder
 
 ENV GOTOOLCHAIN=local
 
-ARG TARGETOS
-ARG TARGETARCH
-
 WORKDIR /src
 COPY go.mod main.go ./
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
-    go build -trimpath -ldflags="-s -w" -o /out/replay-proxy . \
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/replay-proxy . \
     && test -f /out/replay-proxy \
     && install -d -m 0755 /out/data \
     && install -d -m 0755 /out/licenses/go \

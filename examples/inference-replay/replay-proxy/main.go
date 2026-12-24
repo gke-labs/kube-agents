@@ -43,6 +43,7 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -91,6 +92,7 @@ const (
 
 	errMsgBodyMustBeObject    = "Request body must be a JSON object"
 	errMsgUpstreamPrefix      = "Failed to contact inference backend: "
+	errMsgUpstreamTimeout     = "Failed to contact inference backend: read timeout"
 	errMsgInvalidUpstreamJSON = "Inference backend returned invalid JSON"
 	errMsgInvalidCacheEntry   = "Cached stream entry is malformed"
 
@@ -103,6 +105,8 @@ const (
 	jsonNull         = "null"
 	jsonTrue         = "true"
 	jsonFalse        = "false"
+	jsonInfinity     = "Infinity"
+	jsonNegInfinity  = "-Infinity"
 	jsonCommaSep     = ", "
 	jsonColonSep     = ": "
 	jsonNegZeroFloat = "-0.0"
@@ -110,12 +114,20 @@ const (
 	jsonFloatSuffix  = ".0"
 	jsonFloatChars   = ".eE"
 	decimalBase      = 10
+	hexBase          = 16
+	hexEscapeLen     = 4
+	unicodeEscapeLen = 6
 	float64Bits      = 64
+	runeBits         = 32
 	pythonFixedMin   = 1e-4
 	pythonFixedMax   = 1e16
 	asciiPrintable   = 0x20
 	asciiLimit       = 0x7f
 	bmpLimit         = 0x10000
+	highSurrogateMin = 0xd800
+	highSurrogateMax = 0xdbff
+	lowSurrogateMin  = 0xdc00
+	lowSurrogateMax  = 0xdfff
 )
 
 var (
@@ -361,12 +373,103 @@ func writeCacheAtomic(cacheFile string, snapshot map[string]cacheEntry) error {
 	return os.Rename(tmpPath, cacheFile)
 }
 
+// preservedString holds Unicode code points including lone UTF-16 surrogates
+// (0xd800..0xdfff) so canonical hashing matches Python's json.loads/json.dumps
+// without collapsing lone surrogates to U+FFFD.
+type preservedString []rune
+
+func (s preservedString) equal(other preservedString) bool {
+	if len(s) != len(other) {
+		return false
+	}
+	for i := range s {
+		if s[i] != other[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s preservedString) asciiEquals(target string) bool {
+	if len(s) != len(target) {
+		return false
+	}
+	for i := range len(target) {
+		if s[i] != rune(target[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func comparePreservedStrings(a, b preservedString) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := range n {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
+}
+
+type jsonField struct {
+	key preservedString
+	val any
+}
+
+type jsonObject struct {
+	fields []jsonField
+}
+
+func (o *jsonObject) getASCII(name string) (any, bool) {
+	for _, f := range o.fields {
+		if f.key.asciiEquals(name) {
+			return f.val, true
+		}
+	}
+	return nil, false
+}
+
+func (o *jsonObject) set(key preservedString, val any) {
+	for i := range o.fields {
+		if o.fields[i].key.equal(key) {
+			o.fields[i].val = val
+			return
+		}
+	}
+	o.fields = append(o.fields, jsonField{key: key, val: val})
+}
+
+func (o *jsonObject) deleteASCII(name string) {
+	kept := o.fields[:0]
+	for _, f := range o.fields {
+		if f.key.asciiEquals(name) {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	o.fields = kept
+}
+
 func deepCopyValue(v any) any {
 	switch val := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(val))
-		for k, elem := range val {
-			out[k] = deepCopyValue(elem)
+	case *jsonObject:
+		out := &jsonObject{fields: make([]jsonField, len(val.fields))}
+		for i, f := range val.fields {
+			keyCopy := append(preservedString(nil), f.key...)
+			out.fields[i] = jsonField{key: keyCopy, val: deepCopyValue(f.val)}
 		}
 		return out
 	case []any:
@@ -375,33 +478,39 @@ func deepCopyValue(v any) any {
 			out[i] = deepCopyValue(elem)
 		}
 		return out
+	case preservedString:
+		return append(preservedString(nil), val...)
 	default:
 		return val
 	}
 }
 
-func canonicalizeForHash(body map[string]any) map[string]any {
-	canonical, _ := deepCopyValue(body).(map[string]any)
-	messages, ok := canonical[bodyFieldMessages].([]any)
+func canonicalizeForHash(body *jsonObject) *jsonObject {
+	canonical, _ := deepCopyValue(body).(*jsonObject)
+	rawMessages, ok := canonical.getASCII(bodyFieldMessages)
+	if !ok {
+		return canonical
+	}
+	messages, ok := rawMessages.([]any)
 	if !ok {
 		return canonical
 	}
 	for _, item := range messages {
-		msg, ok := item.(map[string]any)
+		msg, ok := item.(*jsonObject)
 		if !ok {
 			continue
 		}
 		for field := range volatileMsgFields {
-			delete(msg, field)
+			msg.deleteASCII(field)
 		}
 	}
 	return canonical
 }
 
-func encodePythonJSONString(buf *bytes.Buffer, s string) {
+func encodePythonJSONCodePoints(buf *bytes.Buffer, cps preservedString) {
 	buf.WriteByte('"')
-	for _, r := range s {
-		switch r {
+	for _, cp := range cps {
+		switch cp {
 		case '"':
 			buf.WriteString(`\"`)
 		case '\\':
@@ -417,14 +526,14 @@ func encodePythonJSONString(buf *bytes.Buffer, s string) {
 		case '\t':
 			buf.WriteString(`\t`)
 		default:
-			if r < asciiPrintable {
-				fmt.Fprintf(buf, `\u%04x`, r)
-			} else if r < asciiLimit {
-				buf.WriteRune(r)
-			} else if r < bmpLimit {
-				fmt.Fprintf(buf, `\u%04x`, r)
+			if cp < asciiPrintable {
+				fmt.Fprintf(buf, `\u%04x`, cp)
+			} else if cp < asciiLimit {
+				buf.WriteByte(byte(cp))
+			} else if cp < bmpLimit {
+				fmt.Fprintf(buf, `\u%04x`, cp)
 			} else {
-				r1, r2 := utf16.EncodeRune(r)
+				r1, r2 := utf16.EncodeRune(cp)
 				fmt.Fprintf(buf, `\u%04x\u%04x`, r1, r2)
 			}
 		}
@@ -442,6 +551,14 @@ func encodePythonJSONNumber(buf *bytes.Buffer, num json.Number) error {
 	}
 	f, err := strconv.ParseFloat(raw, float64Bits)
 	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && math.IsInf(f, 0) {
+			if math.IsInf(f, -1) {
+				buf.WriteString(jsonNegInfinity)
+			} else {
+				buf.WriteString(jsonInfinity)
+			}
+			return nil
+		}
 		return err
 	}
 	if f == 0 {
@@ -477,8 +594,8 @@ func encodePythonJSONValue(buf *bytes.Buffer, v any) error {
 		}
 	case json.Number:
 		return encodePythonJSONNumber(buf, val)
-	case string:
-		encodePythonJSONString(buf, val)
+	case preservedString:
+		encodePythonJSONCodePoints(buf, val)
 	case []any:
 		buf.WriteByte('[')
 		for i, elem := range val {
@@ -490,20 +607,19 @@ func encodePythonJSONValue(buf *bytes.Buffer, v any) error {
 			}
 		}
 		buf.WriteByte(']')
-	case map[string]any:
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
+	case *jsonObject:
+		fields := append([]jsonField(nil), val.fields...)
+		sort.Slice(fields, func(i, j int) bool {
+			return comparePreservedStrings(fields[i].key, fields[j].key) < 0
+		})
 		buf.WriteByte('{')
-		for i, k := range keys {
+		for i, f := range fields {
 			if i > 0 {
 				buf.WriteString(jsonCommaSep)
 			}
-			encodePythonJSONString(buf, k)
+			encodePythonJSONCodePoints(buf, f.key)
 			buf.WriteString(jsonColonSep)
-			if err := encodePythonJSONValue(buf, val[k]); err != nil {
+			if err := encodePythonJSONValue(buf, f.val); err != nil {
 				return err
 			}
 		}
@@ -518,7 +634,7 @@ func encodePythonJSONValue(buf *bytes.Buffer, v any) error {
 	return nil
 }
 
-func getRequestHash(body map[string]any) (string, error) {
+func getRequestHash(body *jsonObject) (string, error) {
 	canonical := canonicalizeForHash(body)
 	var buf bytes.Buffer
 	if err := encodePythonJSONValue(&buf, canonical); err != nil {
@@ -528,19 +644,219 @@ func getRequestHash(body map[string]any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func parseJSONObject(raw []byte) (map[string]any, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var decoded any
-	if err := dec.Decode(&decoded); err != nil {
-		return nil, err
+type jsonParser struct {
+	data []byte
+	pos  int
+}
+
+func (jp *jsonParser) skipWS() {
+	for jp.pos < len(jp.data) {
+		switch jp.data[jp.pos] {
+		case ' ', '\t', '\r', '\n':
+			jp.pos++
+		default:
+			return
+		}
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+}
+
+func parseHex4(b []byte) (rune, error) {
+	v, err := strconv.ParseInt(string(b), hexBase, runeBits)
+	return rune(v), err
+}
+
+func (jp *jsonParser) parseString() (preservedString, error) {
+	if jp.pos >= len(jp.data) || jp.data[jp.pos] != '"' {
 		return nil, errors.New(errMsgBodyMustBeObject)
 	}
-	obj, ok := decoded.(map[string]any)
-	if !ok {
+	jp.pos++
+	var out preservedString
+	for jp.pos < len(jp.data) {
+		b := jp.data[jp.pos]
+		if b == '"' {
+			jp.pos++
+			return out, nil
+		}
+		if b == '\\' {
+			jp.pos++
+			if jp.pos >= len(jp.data) {
+				return nil, errors.New(errMsgBodyMustBeObject)
+			}
+			esc := jp.data[jp.pos]
+			jp.pos++
+			switch esc {
+			case '"', '\\', '/':
+				out = append(out, rune(esc))
+			case 'b':
+				out = append(out, '\b')
+			case 'f':
+				out = append(out, '\f')
+			case 'n':
+				out = append(out, '\n')
+			case 'r':
+				out = append(out, '\r')
+			case 't':
+				out = append(out, '\t')
+			case 'u':
+				if jp.pos+hexEscapeLen > len(jp.data) {
+					return nil, errors.New(errMsgBodyMustBeObject)
+				}
+				u1, err := parseHex4(jp.data[jp.pos : jp.pos+hexEscapeLen])
+				if err != nil {
+					return nil, err
+				}
+				jp.pos += hexEscapeLen
+				if u1 >= highSurrogateMin && u1 <= highSurrogateMax &&
+					jp.pos+unicodeEscapeLen <= len(jp.data) &&
+					jp.data[jp.pos] == '\\' && jp.data[jp.pos+1] == 'u' {
+					u2, err2 := parseHex4(jp.data[jp.pos+2 : jp.pos+unicodeEscapeLen])
+					if err2 == nil && u2 >= lowSurrogateMin && u2 <= lowSurrogateMax {
+						jp.pos += unicodeEscapeLen
+						r := utf16.DecodeRune(u1, u2)
+						out = append(out, r)
+						continue
+					}
+				}
+				out = append(out, u1)
+			default:
+				return nil, errors.New(errMsgBodyMustBeObject)
+			}
+			continue
+		}
+		r, size := utf8.DecodeRune(jp.data[jp.pos:])
+		out = append(out, r)
+		jp.pos += size
+	}
+	return nil, errors.New(errMsgBodyMustBeObject)
+}
+
+func (jp *jsonParser) parseObject() (*jsonObject, error) {
+	jp.pos++ // skip '{'
+	obj := &jsonObject{}
+	jp.skipWS()
+	if jp.pos < len(jp.data) && jp.data[jp.pos] == '}' {
+		jp.pos++
+		return obj, nil
+	}
+	for {
+		jp.skipWS()
+		key, err := jp.parseString()
+		if err != nil {
+			return nil, err
+		}
+		jp.skipWS()
+		if jp.pos >= len(jp.data) || jp.data[jp.pos] != ':' {
+			return nil, errors.New(errMsgBodyMustBeObject)
+		}
+		jp.pos++
+		val, err := jp.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		obj.set(key, val)
+		jp.skipWS()
+		if jp.pos >= len(jp.data) {
+			return nil, errors.New(errMsgBodyMustBeObject)
+		}
+		if jp.data[jp.pos] == '}' {
+			jp.pos++
+			return obj, nil
+		}
+		if jp.data[jp.pos] != ',' {
+			return nil, errors.New(errMsgBodyMustBeObject)
+		}
+		jp.pos++
+	}
+}
+
+func (jp *jsonParser) parseArray() ([]any, error) {
+	jp.pos++ // skip '['
+	var arr []any
+	jp.skipWS()
+	if jp.pos < len(jp.data) && jp.data[jp.pos] == ']' {
+		jp.pos++
+		return arr, nil
+	}
+	for {
+		val, err := jp.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		arr = append(arr, val)
+		jp.skipWS()
+		if jp.pos >= len(jp.data) {
+			return nil, errors.New(errMsgBodyMustBeObject)
+		}
+		if jp.data[jp.pos] == ']' {
+			jp.pos++
+			return arr, nil
+		}
+		if jp.data[jp.pos] != ',' {
+			return nil, errors.New(errMsgBodyMustBeObject)
+		}
+		jp.pos++
+	}
+}
+
+func (jp *jsonParser) parseLiteral(lit string, val any) (any, error) {
+	if !bytes.HasPrefix(jp.data[jp.pos:], []byte(lit)) {
+		return nil, errors.New(errMsgBodyMustBeObject)
+	}
+	jp.pos += len(lit)
+	return val, nil
+}
+
+func (jp *jsonParser) parseNumber() (json.Number, error) {
+	start := jp.pos
+	for jp.pos < len(jp.data) {
+		switch jp.data[jp.pos] {
+		case ' ', '\t', '\r', '\n', ',', ']', '}':
+			return json.Number(jp.data[start:jp.pos]), nil
+		default:
+			jp.pos++
+		}
+	}
+	return json.Number(jp.data[start:jp.pos]), nil
+}
+
+func (jp *jsonParser) parseValue() (any, error) {
+	jp.skipWS()
+	if jp.pos >= len(jp.data) {
+		return nil, errors.New(errMsgBodyMustBeObject)
+	}
+	switch jp.data[jp.pos] {
+	case '{':
+		return jp.parseObject()
+	case '[':
+		return jp.parseArray()
+	case '"':
+		return jp.parseString()
+	case 't':
+		return jp.parseLiteral(jsonTrue, true)
+	case 'f':
+		return jp.parseLiteral(jsonFalse, false)
+	case 'n':
+		return jp.parseLiteral(jsonNull, nil)
+	default:
+		return jp.parseNumber()
+	}
+}
+
+func parseJSONObject(raw []byte) (*jsonObject, error) {
+	if !json.Valid(raw) {
+		return nil, errors.New(errMsgBodyMustBeObject)
+	}
+	jp := &jsonParser{data: raw}
+	jp.skipWS()
+	if jp.pos >= len(jp.data) || jp.data[jp.pos] != '{' {
+		return nil, errors.New(errMsgBodyMustBeObject)
+	}
+	obj, err := jp.parseObject()
+	if err != nil {
+		return nil, err
+	}
+	jp.skipWS()
+	if jp.pos != len(jp.data) {
 		return nil, errors.New(errMsgBodyMustBeObject)
 	}
 	return obj, nil
@@ -618,7 +934,8 @@ func (p *replayProxy) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, errMsgBodyMustBeObject)
 		return
 	}
-	isStream, _ := bodyObj[bodyFieldStream].(bool)
+	rawStream, _ := bodyObj.getASCII(bodyFieldStream)
+	isStream, _ := rawStream.(bool)
 
 	p.logger.Printf("chat completion request. mode=%s, hash=%s, stream=%t", mode, reqHash, isStream)
 
@@ -764,9 +1081,13 @@ func (p *replayProxy) forwardStream(w http.ResponseWriter, r *http.Request, rawB
 			_ = resp.Body.Close()
 		})
 		content, readErr := io.ReadAll(resp.Body)
-		readTimer.Stop()
+		timedOut := !readTimer.Stop()
 		if readErr != nil {
 			writeJSONError(w, http.StatusBadGateway, errMsgUpstreamPrefix+readErr.Error())
+			return
+		}
+		if timedOut {
+			writeJSONError(w, http.StatusBadGateway, errMsgUpstreamTimeout)
 			return
 		}
 		copyResponseHeaders(w.Header(), resp.Header)
@@ -788,7 +1109,7 @@ func (p *replayProxy) forwardStream(w http.ResponseWriter, r *http.Request, rawB
 			_ = resp.Body.Close()
 		})
 		line, readErr := reader.ReadString(lineDelim)
-		readTimer.Stop()
+		timedOut := !readTimer.Stop()
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, crTrimCutset)
 			if record {
@@ -800,6 +1121,9 @@ func (p *replayProxy) forwardStream(w http.ResponseWriter, r *http.Request, rawB
 			if canFlush {
 				flusher.Flush()
 			}
+		}
+		if timedOut {
+			break
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {

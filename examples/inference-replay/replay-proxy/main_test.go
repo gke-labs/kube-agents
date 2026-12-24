@@ -85,10 +85,11 @@ func TestCanonicalHashing(t *testing.T) {
 		t.Fatalf("expected identical hashes for key-reordered / timestamp-differing bodies, got %s vs %s", hashA, hashB)
 	}
 
-	// Verify input map was not mutated.
-	msgs := bodyA["messages"].([]any)
-	msg0 := msgs[0].(map[string]any)
-	if _, ok := msg0["timestamp"]; !ok {
+	// Verify input object was not mutated.
+	rawMsgs, _ := bodyA.getASCII("messages")
+	msgs := rawMsgs.([]any)
+	msg0 := msgs[0].(*jsonObject)
+	if _, ok := msg0.getASCII("timestamp"); !ok {
 		t.Fatal("getRequestHash mutated input body by stripping timestamp")
 	}
 
@@ -130,6 +131,39 @@ func TestCanonicalHashing(t *testing.T) {
 	const wantPythonHash = "2aead7c9add45b0352763cee7a560b08c8ef073fd49a4819a62a68541405bfd0"
 	if gotParity != wantPythonHash {
 		t.Fatalf("Python parity hash = %s, want %s", gotParity, wantPythonHash)
+	}
+
+	// Verify lone UTF-16 surrogates do not collide on U+FFFD and match Python's json.dumps.
+	loneHigh, err := parseJSONObject([]byte(`{"s":"\ud800"}`))
+	if err != nil {
+		t.Fatalf("parse loneHigh: %v", err)
+	}
+	loneLow, err := parseJSONObject([]byte(`{"s":"\udc00"}`))
+	if err != nil {
+		t.Fatalf("parse loneLow: %v", err)
+	}
+	hashHigh, err := getRequestHash(loneHigh)
+	if err != nil {
+		t.Fatalf("hashHigh: %v", err)
+	}
+	hashLow, err := getRequestHash(loneLow)
+	if err != nil {
+		t.Fatalf("hashLow: %v", err)
+	}
+	if !strings.HasPrefix(hashHigh, "19def43ee48c") {
+		t.Fatalf("lone high surrogate hash = %s, want prefix 19def43ee48c", hashHigh)
+	}
+	if !strings.HasPrefix(hashLow, "08ac4335275b") {
+		t.Fatalf("lone low surrogate hash = %s, want prefix 08ac4335275b", hashLow)
+	}
+
+	// Verify overflow floats match Python's Infinity / -Infinity.
+	infBody, err := parseJSONObject([]byte(`{"big":1e999,"neg":-1e999}`))
+	if err != nil {
+		t.Fatalf("parse infBody: %v", err)
+	}
+	if _, err := getRequestHash(infBody); err != nil {
+		t.Fatalf("getRequestHash overflow float: %v", err)
 	}
 }
 
