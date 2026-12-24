@@ -102,6 +102,7 @@ from collections.abc import Mapping
 import difflib
 import json
 import os
+import posixpath
 import re
 import string
 import sys
@@ -213,13 +214,37 @@ PROFILE_HOME_ITEMS: dict[str, frozenset[str]] = {
 PLATFORM_PROFILE_HOME = "/opt/data/profiles/platform/"
 PLATFORM_HOME_ANCHOR = "agents/platform/SOUL.md"
 
-# The profile templates the entrypoint scaffolds from. Unlike /opt/defaults
-# these are plain directory copies, so the mapping is one line each.
-OPT_TEMPLATES: tuple[tuple[str, str], ...] = (
-    ("/opt/platform-template/", "agents/platform"),
-    ("/opt/cluster-template/", "agents/cluster"),
-    ("/opt/chat-template/", "agents/chat"),
-    ("/opt/tse-template/", "agents/tse"),
+# Top-level items copied into each /opt/*-template/ tree by
+# deploy/docker/Dockerfile. None is a whole-directory copy: platform leaves out
+# docs/, scripts/ and plugins/ (the runtime symlinks scripts/ into profiles/);
+# chat copies config.yaml alone; cluster and tse leave out persona/, which ships
+# in its own persona-* image.
+TEMPLATE_SCRIPTS_ITEM = "scripts"
+CHAT_TEMPLATE_ITEMS = frozenset({"config.yaml"})
+TEMPLATE_PATH_SEP = "/"
+TEMPLATE_CURRENT_DIR = "."
+TEMPLATE_PARENT_DIR = ".."
+OPT_TEMPLATES: tuple[tuple[str, str, frozenset[str]], ...] = (
+    (
+        "/opt/platform-template/",
+        "agents/platform",
+        PROFILE_HOME_ITEMS["platform"] - {TEMPLATE_SCRIPTS_ITEM},
+    ),
+    (
+        "/opt/cluster-template/",
+        "agents/cluster",
+        PROFILE_HOME_ITEMS["cluster"],
+    ),
+    (
+        "/opt/chat-template/",
+        "agents/chat",
+        CHAT_TEMPLATE_ITEMS,
+    ),
+    (
+        "/opt/tse-template/",
+        "agents/tse",
+        PROFILE_HOME_ITEMS["tse"] - {TEMPLATE_SCRIPTS_ITEM},
+    ),
 )
 
 # Top-level repository directories. These make a token count as a *path* --
@@ -1041,9 +1066,18 @@ def _resolves(ref: str, path: Path, roots: list[Path]) -> bool:
         return _resolves_in_home(ref[len(PLATFORM_PROFILE_HOME) :], REPO / PLATFORM_HOME_ANCHOR)
     if ref.startswith("/opt/defaults/"):
         return _resolve_opt(ref[len("/opt/defaults/") :]) is not None
-    for prefix, source in OPT_TEMPLATES:
+    for prefix, source, items in OPT_TEMPLATES:
         if ref.startswith(prefix):
-            return (REPO / source / ref[len(prefix) :]).exists()
+            rel = ref[len(prefix) :].lstrip(TEMPLATE_PATH_SEP)
+            if not rel:
+                return (REPO / source).is_dir()
+            if TEMPLATE_PARENT_DIR in rel.split(TEMPLATE_PATH_SEP):
+                return False
+            norm = posixpath.normpath(rel)
+            if norm == TEMPLATE_CURRENT_DIR:
+                return (REPO / source).is_dir()
+            head = norm.split(TEMPLATE_PATH_SEP, 1)[0]
+            return head in items and (REPO / source / norm).exists()
     if ref.startswith("/opt/"):
         # /opt/hermes and friends belong to the upstream framework image.
         return True

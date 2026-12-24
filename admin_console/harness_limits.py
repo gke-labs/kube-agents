@@ -44,6 +44,13 @@ SCHEMA_VERSION = 1
 BASE_FACTOR = "base"
 # The mode the Phase 1 plan measures; selected when the commit has it.
 DEFAULT_MODE = "next"
+# The door a record's prompts took (bench/scale/README.md). A record with no
+# transport was written before the field, when every run took the agent API.
+LEGACY_TRANSPORT = "api"
+INJECT_TRANSPORT = "inject"
+# A run on any door but the agent API's is its own choice on the mode axis,
+# "mode|transport", so a build measured on both doors never fits them together.
+TRANSPORT_SEPARATOR = "|"
 COMMIT_LABEL_LENGTH = 12
 # "YYYY-MM-DD", the date part of a record's ISO 8601 start time.
 DATE_LENGTH = 10
@@ -248,7 +255,7 @@ UNFIXABLE = MappingProxyType(
             "with a 25 s session-create timeout. No setting changes it."
         ),
         FAILED_PROMPTS: (
-            "The agent API gave no answer, an empty answer, a transport failure, or an "
+            "The agent gave no answer, an empty answer, a transport failure, or an "
             "answer with no model call behind it. The errors column of the raw records "
             "names the cause."
         ),
@@ -361,7 +368,7 @@ METRICS = MappingProxyType(
         TOKENS_INPUT: MetricSpec("Input tokens, every caller (whole prompt)"),
         TOKENS_OUTPUT: MetricSpec("Output tokens, every caller"),
         TOKENS_CACHED: MetricSpec("Cached tokens, every caller"),
-        RUN_TOKENS_INPUT: MetricSpec("Input tokens, the run's prompts (non-cached part)"),
+        RUN_TOKENS_INPUT: MetricSpec("Input tokens, the run's prompts (api: non-cached part; inject: with cached reads)"),
         RUN_TOKENS_OUTPUT: MetricSpec("Output tokens, the run's prompts"),
         RUN_TOKENS_CACHED: MetricSpec("Cached tokens, the run's prompts"),
         CHURN_ACHIEVED: MetricSpec("Pods created per minute, achieved"),
@@ -569,6 +576,7 @@ class Record:
     provider_429s: int = 0
     excluded_from: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
+    transport: str = LEGACY_TRANSPORT
     _readings: dict[tuple[str, str | None], float] = field(
         init=False, repr=False, compare=False
     )
@@ -894,6 +902,11 @@ def _record(item: Any, where: str) -> Record:
     image = item.get("image", "")
     if not isinstance(image, str):
         raise HarnessDataError(f"{where}: image is not a string")
+    # Checked before the default: a falsy non-string (false, 0, []) is malformed, not a legacy record.
+    transport = item.get("transport")
+    if transport is not None and not isinstance(transport, str):
+        raise HarnessDataError(f"{where}: transport is not a string")
+    transport = transport or LEGACY_TRANSPORT
     return Record(
         key=_text(item, "key", where),
         commit=_text(item, "commit", where),
@@ -915,6 +928,7 @@ def _record(item: Any, where: str) -> Record:
         provider_429s=int(_number(item.get("provider_429s", 0), f"{where}: provider_429s")),
         excluded_from=_texts(item, "excluded_from", where),
         errors=_texts(item, "errors", where),
+        transport=transport,
     )
 
 
@@ -979,12 +993,24 @@ def commit_label(records: Iterable[Record], commit: str) -> str:
     return LABEL_SEPARATOR.join(part for part in parts if part)
 
 
+def mode_choice(record: Record) -> str:
+    """The record's place on the mode axis: its mode, then its door unless that is the agent API's."""
+    if record.transport == LEGACY_TRANSPORT:
+        return record.mode
+    return f"{record.mode}{TRANSPORT_SEPARATOR}{record.transport}"
+
+
 def modes(records: Iterable[Record], commit: str) -> list[str]:
-    return sorted({record.mode for record in records if record.commit == commit})
+    """Every mode the commit measured, one choice per door it took."""
+    return sorted({mode_choice(record) for record in records if record.commit == commit})
 
 
 def default_mode_index(available: Sequence[str]) -> int:
-    return available.index(DEFAULT_MODE) if DEFAULT_MODE in available else 0
+    """The default mode on the default (inject) door, else on the agent API's, else the first."""
+    for preferred in (f"{DEFAULT_MODE}{TRANSPORT_SEPARATOR}{INJECT_TRANSPORT}", DEFAULT_MODE):
+        if preferred in available:
+            return available.index(preferred)
+    return 0
 
 
 def default_commit_index(records: Sequence[Record], available: Sequence[str]) -> int:
@@ -1000,8 +1026,9 @@ def default_commit_index(records: Sequence[Record], available: Sequence[str]) ->
 
 
 def select(records: Iterable[Record], commit: str, mode: str) -> tuple[Record, ...]:
+    """The commit's runs at one choice of ``modes``: one mode on one door, never both doors."""
     return tuple(
-        record for record in records if record.commit == commit and record.mode == mode
+        record for record in records if record.commit == commit and mode_choice(record) == mode
     )
 
 

@@ -13,6 +13,7 @@ import json
 import signal
 import threading
 import time
+from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -332,9 +333,19 @@ def make_handler(
     return Handler
 
 
-def _stop_on_sigterm(signum: int, frame: object) -> None:
-    """End serve_forever on SIGTERM, which is how a pod is stopped."""
-    raise KeyboardInterrupt
+def make_sigterm_handler(server: ThreadingHTTPServer) -> Callable[[int, object], None]:
+    """Return a handler that ends serve_forever on SIGTERM, which is how a pod is stopped.
+
+    The handler raises nothing: Python runs it in whatever frame the main thread
+    is in, and an exception raised inside a weakref callback or a finalizer is
+    printed and dropped, which leaves the server running. shutdown() waits for
+    serve_forever to return, so the thread that serves cannot call it itself.
+    """
+
+    def _stop_on_sigterm(signum: int, frame: object) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    return _stop_on_sigterm
 
 
 def main() -> None:
@@ -347,7 +358,7 @@ def main() -> None:
     state = MockLLMState(sse_delay_ms=args.sse_delay_ms)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     try:
-        signal.signal(signal.SIGTERM, _stop_on_sigterm)
+        signal.signal(signal.SIGTERM, make_sigterm_handler(server))
         host, port = server.server_address[0], server.server_address[1]
         print(f"{READY_LINE_PREFIX}{host}:{port}", flush=True)
         server.serve_forever()

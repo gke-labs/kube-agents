@@ -1,0 +1,17 @@
+{
+  "payload": {
+    "number": 40
+  },
+  "responses": [
+    {
+      "pullRequestId": 40,
+      "status": "abandoned",
+      "closedBy": {
+        "id": "22222222-2222-3333-4444-555555555555",
+        "uniqueName": "example-maintainer",
+        "displayName": "Example Maintainer",
+        "isContainer": false
+      }
+    }
+  ]
+}

@@ -363,7 +363,7 @@ the contract for why.
 
 A case whose spec reads live cluster state must declare it. A check that reads the
 agent's own install rather than the seeded fleet (the `bootstrap_*` checks,
-`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`) is not a fixture read, and a case carrying only those needs
+`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `stall_watch_canary_run`, `stall_watch_episode_raised`, `eod_recap_run`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`) is not a fixture read, and a case carrying only those needs
 no `fixtures:`. The one exception is a `kube_proxy_audit` check that names its cluster by `fixture_role:`: the role goes under
 `fixtures:` like any other. `fixtures: []` is the declaration for a case that plants its own state — `gpu-stress-test-diagnosis` brings up
 its own Terraform stack and depends on no fixture — and an absent key on such a case is a
@@ -792,6 +792,30 @@ was chat that only the outcome kept quiet (`stored_no_home`, `silent`); a delive
 error. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
 run's task and the queue snapshot, is required on `findings_queue_untouched` and `shadow_report_leaks_none` and
 optional on the other two.
+`stall_watch_canary_run` and `stall_watch_episode_raised`, in their own module
+(`bench/kube_agents_bench/helper_run.py`), read the stall watch's helper-run records (#11016) for the task the
+same stack's `since_state_file` names, in the gateway pod's report store under the install's own key: its ring
+entry (by the writer sidecar the broker stamps) and its state record. `stall_watch_canary_run` takes a
+`<row>-canary` `stream` and a `namespace`, and passes when the entry is a good shadow run whose `lines` hold
+exactly one `dry run: would raise an alert for` line naming the namespace (and `object_phrase`, when given), the
+task kept a state record there with no episode for the namespace, and the task wrote nothing on the live stream;
+with no line for the namespace, a run that held namespaces past its alert cap or named the namespace's cluster as
+having no Cluster Agent profile (in its lines, or in its ledger's `unrouted` list, since that line is said once per
+stall) is an error, since the install kept the line off.
+`stall_watch_episode_raised` takes the live `stream`, and passes when the task's state record holds one episode
+for the namespace with an alert session (a folded episode fails); with `then_state_file`, a second fire's task
+must hold the same episode with the same session. Both fail on a state file the stack marked `absent`, which it
+writes in place of a fire when a case sets `absent_schedule_fails_the_case` and the install has no such schedule:
+a case written before its row ships is then a red with a run to link, not a failed apply.
+`eod_recap_run`, in the same module, reads the weekday recap's ring entry (#11132) for the task the same stack's
+`since_state_file` names, on `stream`, by the writer sidecar. It takes the planted `namespace` and `workloads`
+and `expect_shadow` (true, the default, on a `<row>-canary` stream; false, and only then, on the live row's). It
+passes when the entry's outcome is `ok`, no line is the read-failure card's (its heading, or a reason naming the
+broker's events route), the entry is marked shadow as `expect_shadow` says, the recap's held-back list names
+`<namespace>/<workload>` for each workload, and, on a canary, the task wrote nothing on the live stream. It reads
+no title, date or failure detail, and keeps only the planted workloads' entries. A list cut at its limit without a
+planted workload fails when the case sets `planted_occurrences` and the smallest listed group has fewer events (the
+plant should have ranked), and is an error otherwise: the install's noisier groups filled it. An `absent` state file fails, as above.
 `shadow_report_leaks_none` only forbids: it reads every
 file the stream's tree and its kept declared-intent, state and report records gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
 JSON-decoded. It passes when a visible store holds nothing matching, and errors on any read it can't

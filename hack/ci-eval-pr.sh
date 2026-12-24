@@ -5055,14 +5055,15 @@ infra_lock_exempt() { # <task-name>
 # that stack's state file (.bench-builtin-schedule-run-now.json), which each
 # apply removes first and whose fire time the grade reads as its clock; every
 # case on that stack, or on a stack that calls it as a module
-# (prebuilt/ai-security-canary-run-now, prebuilt/project-review-fixture),
+# (prebuilt/ai-security-canary-run-now, prebuilt/project-review-fixture,
+# prebuilt/stall-watch-run-now, prebuilt/eod-report-run-now),
 # holds it, since the fleet-audit lane runs the canary cases on one install
 # and a run of every case puts the rest on that install too.
 unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
     fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
-    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records | ai-security-canary-shadow-run-stores-only | obtainability-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed) echo "builtin-schedule-run-now" ;;
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records | ai-security-canary-shadow-run-stores-only | obtainability-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed | stall-watch-canary-would-raise-stores-only | eod-recap-canary-names-the-held-back-workloads) echo "builtin-schedule-run-now" ;;
   esac
 }
 
@@ -6917,6 +6918,10 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # phase, so a shared default (28098) would put its siblings on one
   # listener. A thousand above the inject range, clear of both others.
   export AGENT_A2A_DOOR_LOCAL_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + 1000 + seq))
+  # The web console's tunnel, the same way: a console ask ([bench:console],
+  # #10581) also runs in the parallel phase. Two thousand above the inject
+  # range, clear of the others.
+  export AGENT_CONSOLE_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + 2000 + seq))
   # Which case and which repetition this unit is, for any transport that can
   # carry an id into the agent's own records. The inject transport sends the
   # pair as the backend message id, which the gateway's ingress log joins to
