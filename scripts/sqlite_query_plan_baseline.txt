@@ -7,11 +7,13 @@
 # a method), the table the plan scans, the count of `SCAN <table>` plan lines
 # above zero (one statement can scan a table twice). The comment above an
 # entry names the issue or pull request that owns the index, or the bound the
-# planner cannot see. The rules (a rise, a drop, a stale entry, an entry for a
-# file the check does not read, a line that is not an entry, and a missing
-# file all fail; an entry is lowered or removed as the tree improves, and
-# adding one is a hunk on this file for review to read) are in the script's
-# docstring; this file states only what is pinned and why.
+# planner cannot see. The rules (a rise, a `(dynamic)` drop or stale entry,
+# an entry for a file the check does not read, a line that is not an entry,
+# and a missing file all fail; a scan entry that drops or scans no more is
+# reported as a note because query plans vary across SQLite versions; an
+# entry is lowered or removed as the tree improves, and adding one is a hunk
+# on this file for review to read) are in the script's docstring; this file
+# states only what is pinned and why.
 
 # #4331: the excluded-row fold, one correlated read per excluded event for the
 # newest row of the same object within EXCLUDED_ROW_FOLD_SECONDS. The index it
