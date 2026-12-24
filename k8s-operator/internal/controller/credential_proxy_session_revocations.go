@@ -177,10 +177,11 @@ func credentialProxySessionRevocationsEnv(agent *agentv1alpha1.PlatformAgent) []
 	// The schedule tool (cron epic #4685, piece 4): the broker offers it, and
 	// the revocation process relays its calls to the gateway, under the same
 	// switch the gateway mints run claims under (runClaimsDecide), so the
-	// route is live exactly where the claims it reads are minted. The gateway
-	// verifies every call again; this only stops the broker answering not
-	// available.
-	if runClaimsDecide(agent).on {
+	// route is live exactly where the claims it reads are minted, and only
+	// with AgentSchedules on, since otherwise the gateway answers every call
+	// not_available (scheduleToolServed). The gateway verifies every call
+	// again; this only stops the broker offering a tool that can only refuse.
+	if scheduleToolServed(agent) {
 		env = append(env, corev1.EnvVar{Name: a2aMintRunClaimsEnvVar, Value: "true"})
 	}
 	return env

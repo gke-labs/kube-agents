@@ -11151,9 +11151,19 @@ func (r *PlatformAgentReconciler) syncSessionHarness(ctx context.Context, agent 
 // session pods' cluster view (credentialProxySessionRevocationsEnabled; the
 // session-signing key is ensured and rendered whenever that view is on). The
 // gateway's AgentSchedule writes and its task-signing key follow this, so
-// neither is granted where no broker can relay a call.
+// neither is granted where no broker can relay a call. With AgentSchedules
+// off (AgentSchedulesEnabled) the gateway answers every call not_available,
+// so nothing is rendered for it either (#10950).
 func scheduleWriterRendered(agent *agentv1alpha1.PlatformAgent) bool {
-	return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)
+	return scheduleToolServed(agent) && a2aSessionClusterViewEnabled(agent)
+}
+
+// scheduleToolServed is whether the gateway serves the schedule tool's calls:
+// AgentSchedules on and run claims minted. The broker offers the tool under
+// it (credentialProxySessionRevocationsEnv), so the model isn't offered a
+// tool that can only refuse.
+func scheduleToolServed(agent *agentv1alpha1.PlatformAgent) bool {
+	return AgentSchedulesEnabled() && runClaimsDecide(agent).on
 }
 
 // a2aGatewayCreatorPolicyUIDEnvVar is the gateway's copy of the AgentSchedule

@@ -2877,6 +2877,15 @@ MUTATIONS: list[Mutation] = [
         "would refuse",
     ),
     Mutation(
+        "A3-schedule-tool-served-with-agentschedules-off",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\treturn AgentSchedulesEnabled() && runClaimsDecide(agent).on\n",
+         "\treturn runClaimsDecide(agent).on\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "offer the schedule tool and hand the gateway its key with "
+        "AgentSchedules off -- a tool the gateway can only refuse",
+    ),
+    Mutation(
         "A3-schedule-writer-ignores-revocation",
         "a2a/gateway/schedule_writer.go",
         ("\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil || cred.ID != c.ID {\n",

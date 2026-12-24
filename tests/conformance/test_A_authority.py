@@ -9294,8 +9294,11 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
         self.assertIn("!creatorPolicyTakesRunners(&policy)", uid,
                       "the uid, and with it create, is handed out under a policy that lets no gateway stamp a creator")
         cond = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleWriterRendered"))
-        self.assertIn("return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)", cond,
-                      "the schedule writer's condition no longer needs both run claims and a broker that relays")
+        self.assertIn("return scheduleToolServed(agent) && a2aSessionClusterViewEnabled(agent)", cond,
+                      "the schedule writer's condition no longer needs both a served schedule tool and a broker that relays")
+        served = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleToolServed"))
+        self.assertIn("return AgentSchedulesEnabled() && runClaimsDecide(agent).on", served,
+                      "the schedule tool is served without both AgentSchedules and run claims on (#10950)")
 
 
 class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase):
