@@ -13,6 +13,7 @@ and `latest` on its own stream.
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import os
@@ -310,6 +311,49 @@ class WorkerHelperScriptsTest(unittest.TestCase):
         self.assertNotIn("/v1/exec", parsed)
 
 
+# helper_state.py, the run record a helper's port imports from beside it: one
+# copy of its own, read-only, and a closure that is already in the directory.
+HELPER_STATE = "agents/platform/scripts/helper_state.py"
+HELPER_STATE_CLOSURE = ("report_status", "gitops_workspace", "repo_ref")
+
+
+class WorkerHelperStateTest(unittest.TestCase):
+    def test_the_copy_names_exactly_the_module(self):
+        found = [c for c in copies(WORKER_DOCKERFILE.read_text()) if HELPER_STATE in c]
+        self.assertEqual([["COPY", "--chmod=0644", HELPER_STATE, DEST]], found)
+
+    def test_its_closure_is_copied_beside_it(self):
+        imported = set()
+        for node in ast.walk(ast.parse((REPO_ROOT / HELPER_STATE).read_text())):
+            if isinstance(node, ast.Import):
+                imported |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported.add(node.module.split(".")[0])
+        local = sorted(imported - set(sys.stdlib_module_names) - {"__future__"})
+        self.assertEqual(sorted(HELPER_STATE_CLOSURE[:2]), local)
+        shipped = {Path(src).stem for src in MODULES}
+        self.assertTrue(set(HELPER_STATE_CLOSURE) <= shipped, shipped)
+
+    def test_the_build_imports_it_from_the_directory(self):
+        joined = re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text())
+        check = re.search(r"RUN cd /opt/kube-agents/scripts/helpers .*?\]; import ([^\"]+)\"", joined)
+        self.assertIsNotNone(check)
+        self.assertIn("helper_state", [name.strip() for name in check.group(1).split(",")])
+        # The import check's own line, not the first RUN in that directory:
+        # other steps cd there too.
+        self.assertLess(joined.index(HELPER_STATE), check.start())
+
+    def test_it_imports_from_one_directory_with_a_cleared_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = image_layout(tmp)
+            shutil.copy(REPO_ROOT / HELPER_STATE, d / "helper_state.py")
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            subprocess.run(
+                [sys.executable, "-I", "-c", "import sys; sys.path[:0] = ['.']; import helper_state; print(helper_state.stream_name('x'))"],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+
+
 EOD_SCRIPT = "agents/platform/scripts/eod_report_generator.py"
 EOD_SCRIPT_DEST = DEST + "eod_report_generator.py"
 # The recap's closure beyond itself: copied by sa-role-watch's module COPY above.
@@ -498,7 +542,6 @@ class WorkerEodScriptTest(unittest.TestCase):
         self.assertEqual((EOD_SCRIPT_NAME, "no_forge/local", "task-1", "ok", True),
                          (body["audit_id"], body["repo"], body["run_id"], body["outcome"], body["shadow"]))
         self.assertEqual(run.stdout.rstrip("\n").split("\n"), body["lines"])
-
 
 if __name__ == "__main__":
     unittest.main()

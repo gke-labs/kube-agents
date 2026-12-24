@@ -1,2 +1,0 @@
-change: "the PlatformAgent CRD gains status.onboarding, for the first-boot onboarding run"
-meets: "Every install. Apply `charts/kube-agents/crds/` before the operator: the PlatformAgent gains `status.onboarding`, which will record the onboarding-canary's first-boot run (phase, task, when it was asked for and when it ended). Nothing writes it in this release, since that run-now ships off. An older CRD drops the field. On rollback the field stays empty."
