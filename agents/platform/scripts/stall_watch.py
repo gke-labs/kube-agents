@@ -189,6 +189,7 @@ ledger rather than timed by hand.
 from __future__ import annotations
 
 import argparse
+import bisect
 import copy
 import http.client
 import json
@@ -2006,8 +2007,8 @@ def resumed_past_namespaces(part: "ClusterPart") -> bool:
     """Whether a script child that was given a start namespace left listed
     namespaces before it unread, so its read to the end was not a whole read
     of the cluster. The child walks the sorted listing from its start, so with
-    the whole listing that is: the start is listed (one no longer listed
-    reads from the first namespace) and some listed namespace sorts before it.
+    the whole listing that is: some listed namespace sorts before the start
+    (one no longer listed resumes at the first listed namespace after it).
     With the listing omitted only the namespaces read are known: one read
     before the start says the child read from the first namespace; else it is
     counted as resumed, so the flag errs up, never down."""
@@ -2015,7 +2016,7 @@ def resumed_past_namespaces(part: "ClusterPart") -> bool:
     if start is None:
         return False
     if part.namespaces is not None and not part.listing_omitted:
-        return start in part.namespaces and any(ns < start for ns in part.namespaces)
+        return any(ns < start for ns in part.namespaces)
     return not any(ns is not None and ns < start for ns in (split_scope(s)[1] for s in part.read_scopes))
 
 
@@ -2285,6 +2286,13 @@ def read_cluster_part(ctx: SweepContext, cid: str) -> ClusterPart:
             scans = previous.get(TIMING_SCANS_KEY) or 0
         if ctx.cursor.get("namespace") in namespaces:
             namespaces = namespaces[namespaces.index(ctx.cursor["namespace"]):]
+        elif _child_mode and isinstance(ctx.cursor.get("namespace"), str):
+            # A stall-scan child whose start namespace is gone resumes at the
+            # first listed one after it (the listing is sorted), so the
+            # namespaces before it, read on an earlier run, are not read
+            # again; past every listed one, it reads none. The Hermes tick's
+            # cursor reads from the first namespace, as before.
+            namespaces = namespaces[bisect.bisect_left(namespaces, ctx.cursor["namespace"]):]
     # The cluster-wide read, over the namespaces that ask for a kind: one
     # with nothing to ask (an explicit list of wildcards alone, none of whose
     # kinds have objects there) is read without a call, as before.
@@ -4254,8 +4262,8 @@ def child_start(cid: str) -> dict | None:
     """The cursor a child resumes at: its start_namespace parameter, when
     that is a namespace name, as the Hermes path's cursor on this cluster
     (read_cluster_part reads from it to the end; one no longer listed reads
-    from the first namespace). Any other value is ignored, said on stderr,
-    and the child reads from the first namespace."""
+    from the first listed namespace after it). Any other value is ignored,
+    said on stderr, and the child reads from the first namespace."""
     start = os.environ.get(CHILD_START_ENV, "")
     if not start:
         return None

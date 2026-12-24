@@ -1704,6 +1704,19 @@ class Unreadable(Base):
         self.assertIsNone(self.ledger()[stall_watch.CURSOR_KEY])
 
 
+    def test_a_hermes_cursor_on_a_deleted_namespace_reads_from_the_first_namespace(self):
+        # The child's resume past a deleted start (#11233) is the child's
+        # alone: the Hermes tick's cursor reads the cluster from the top.
+        fleet = {"a": {"n1": [], "n3": []}, "b": {"n4": []}}
+        self.run_tick(fleet)
+        data = self.ledger()
+        data[stall_watch.CURSOR_KEY] = {"cluster": stall_watch.cluster_id(PROJECT, "a", LOCATION), "namespace": "n2"}
+        self.state.write_text(json.dumps(data))
+        _, fake = self.run_tick(fleet)
+        self.assertEqual(fake.cluster_reads()[0][0], ["n1", "n3"])
+        self.assertIsNone(self.ledger()[stall_watch.CURSOR_KEY])
+
+
 class Credentials(Base):
     """The per-cluster kubeconfig outlives the tick, so credentials are fetched
     once and reused: a `get-credentials` through the shim is a real gcloud run
@@ -5042,15 +5055,26 @@ class RunRecord(ResolvedScope):
         self.assertFalse(store.saves[-1]["state"][stall_watch.BUDGET_EXHAUSTED_KEY])
 
     def test_a_resume_at_the_first_listed_namespace_or_one_no_longer_listed_is_a_whole_read(self):
-        # Nothing listed before the start: the child read the whole cluster.
-        # A start no longer listed: the child read from the first namespace.
-        for start, read in (("api", ["api", "web"]), ("gone", ["api", "web"])):
+        # Nothing listed before the start: the child read the whole cluster,
+        # whether the start is listed or was deleted.
+        for start, read in (("api", ["api", "web"]), ("aaa", ["api", "web"])):
             with self.subTest(start=start):
                 answers = self.quiet()
                 answers[self.c] = ("completed", listed_part_text(self.c, read, ["api", "web"]))
                 store = FakeHelperState({**self.resume_state({self.c: start}), stall_watch.BUDGET_EXHAUSTED_KEY: True})
                 out, _, _ = self.run_script(store, answers)
                 self.assertEqual(self.coverage_lines(out), [stall_watch.COVERAGE_RECOVERED_LINE])
+
+    def test_a_resume_past_a_deleted_start_is_not_a_whole_read(self):
+        # The saved web was deleted; the child resumed at zoo, past api.
+        answers = self.quiet()
+        answers[self.c] = ("completed", listed_part_text(self.c, ["zoo"], ["api", "zoo"]))
+        store = FakeHelperState({**self.resume_state({self.c: "web"}), stall_watch.BUDGET_EXHAUSTED_KEY: True})
+        out, _, _ = self.run_script(store, answers)
+        self.assertEqual(self.coverage_lines(out), [])
+        state = store.saves[-1]["state"]
+        self.assertTrue(state[stall_watch.BUDGET_EXHAUSTED_KEY])
+        self.assertEqual(state[stall_watch.CLUSTER_RESUME_KEY], {}, "finished, the next run starts from the top")
 
     def test_a_childs_cut_namespace_must_be_a_namespace_name(self):
         for bad in ("w" * 64, "`web`", "Web"):
@@ -5236,9 +5260,27 @@ class ChildResume(unittest.TestCase):
                     self.assertIn(stall_watch.CHILD_START_ENV, err)
                     self.assertNotIn(bad, text, "the ignored value never reaches the part")
 
-    def test_a_start_no_longer_listed_reads_from_the_first_namespace(self):
-        part, _, _, _ = self.child("zulu")
+    def test_a_start_no_longer_listed_resumes_at_the_next_listed_namespace(self):
+        # "charlie-1" was deleted; the namespaces before it were read on an
+        # earlier run and are not read again.
+        part, fake, _, text = self.child("charlie-1")
+        self.assertEqual(self.read(part), ["delta", "echo"])
+        self.assertEqual(sorted(set(fake.scanned())), ["delta", "echo"], "nothing before the start is read")
+        self.assertFalse(part.cut or part.failed)
+        self.assertEqual(json.loads(text)["unread"], ["alpha", "bravo", "charlie"], "held, never GONE")
+        # One that sorts before every listed namespace reads them all.
+        part, _, _, _ = self.child("aaa")
         self.assertEqual(self.read(part), self.NAMESPACES)
+
+    def test_a_start_past_every_listed_namespace_reads_none_and_finishes(self):
+        part, fake, _, text = self.child("zulu")
+        self.assertEqual(self.read(part), [])
+        self.assertEqual(fake.scanned(), [])
+        self.assertTrue(part.started)
+        self.assertFalse(part.cut or part.failed, "finished, so the parent clears the entry and the next run starts from the top")
+        self.assertEqual(json.loads(text)["unread"], self.NAMESPACES)
+        part.start_namespace = "zulu"
+        self.assertTrue(stall_watch.resumed_past_namespaces(part), "not a whole read: the coverage flag stays up")
 
     def test_a_resumed_child_cut_by_the_cap_names_the_next_start(self):
         names = [f"ns{i:03d}-" + "a" * 50 for i in range(60)]
