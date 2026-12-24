@@ -259,7 +259,7 @@ class ExitTrapTest(unittest.TestCase):
                 "CLUSTER_TOTAL=3 CLUSTER_STACK_NAMES=c",
                 lifted("profile_and_dump_on_exit"),
                 "trap profile_and_dump_on_exit EXIT",
-                block("# Phase 3, last", "\nstop_chain_audits_watch\n"),
+                block("# Phase 3, before phase 4", "\nstop_chain_audits_watch\n"),
             ]
         )
         proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True, check=False)
@@ -278,11 +278,12 @@ class ExitTrapTest(unittest.TestCase):
 
 
 class HoldRestoreTest(unittest.TestCase):
-    def restore_args(self, cluster_total: int) -> str:
-        loop = block("for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]", "\n# Phase 3, last")
+    def restore_args(self, cluster_total: int, switching: int = 0) -> str:
+        loop = block("for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]", "\n# Phase 3, before phase 4")
         body = "\n".join(
             [
                 f"CLUSTER_TOTAL={cluster_total} EVAL_REPETITIONS=1 EVAL_UNIT_LAUNCH_STAGGER_SECONDS=0",
+                "WATCHER_SUBMIT_LINES=(" + " ".join(f"switch-{i}" for i in range(switching)) + ")",
                 "SCOPE_HOLD_LINES=('held {}')",
                 "TASK_NAMES=(held)",
                 "TASKS=(t)",
@@ -296,9 +297,12 @@ class HoldRestoreTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return [l for l in proc.stdout.splitlines() if l.startswith("RESTORE")][0]
 
-    def test_the_restore_waits_only_when_a_cluster_phase_follows(self):
+    def test_the_restore_waits_only_when_a_later_phase_follows(self):
         self.assertEqual(self.restore_args(1), "RESTORE held wait")
         self.assertEqual(self.restore_args(0), "RESTORE held")
+        # Phase 4 (the submit switch) follows the hold loop too, with or without a cluster phase.
+        self.assertEqual(self.restore_args(0, switching=1), "RESTORE held wait")
+        self.assertEqual(self.restore_args(1, switching=2), "RESTORE held wait")
 
 
 class QueueTest(unittest.TestCase):

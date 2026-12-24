@@ -158,12 +158,13 @@ class LoopTest(unittest.TestCase):
         return self.text[i : self.text.index(end, i)]
 
     def test_a_switching_case_is_skipped_by_the_hold_loop(self):
-        loop = self.block("for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]", "\n# Phase 3, last")
+        loop = self.block("for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]", "\n# Phase 3, before phase 4")
         body = "\n".join(
             [
                 "CLUSTER_TOTAL=0 EVAL_REPETITIONS=1 EVAL_UNIT_LAUNCH_STAGGER_SECONDS=0",
                 "SCOPE_HOLD_LINES=('held {}' 'both {}')",
                 "WATCHER_SUBMIT_NAMES=both",
+                "WATCHER_SUBMIT_LINES=(both)",
                 "TASK_NAMES=(held both)",
                 "TASKS=(t u)",
                 'scope_hold_apply() { echo "APPLY $1"; }',

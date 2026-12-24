@@ -2019,7 +2019,8 @@ stack_writes_gitops() { # <task.yaml, relative to BENCH_DIR>
 # reconcile until the one after the stack's destroy that cluster is on the
 # front door's roster, and a case recorded meanwhile records a different
 # first message from the one the replay lane sends (#8448). unit_phase runs
-# such a case last, after every other phase. Read from the stack's own files, as
+# such a case after the scope phases; only a watcher_submit case (phase 4)
+# runs after it. Read from the stack's own files, as
 # stack_writes_gitops is.
 stack_creates_cluster() { # <stack, relative to bench/tf; empty for none> <"true" when the run reuses a seeded cluster>
   [ -n "$1" ] || return 1
@@ -6403,7 +6404,7 @@ for i in "${!TASK_NAMES[@]}"; do
     CLUSTER_STACK_NAMES="${CLUSTER_STACK_NAMES:+${CLUSTER_STACK_NAMES},}${TASK_NAMES[i]}"
   fi
 done
-[ -z "${CLUSTER_STACK_NAMES}" ] || echo "cases whose stack creates a GKE cluster, run last, after every other phase: ${CLUSTER_STACK_NAMES}"
+[ -z "${CLUSTER_STACK_NAMES}" ] || echo "cases whose stack creates a GKE cluster, run after the scope phases and before any watcher_submit case: ${CLUSTER_STACK_NAMES}"
 
 # How long a stack-bearing unit waits for lock-infra before giving up, in
 # holds. The lock is held for a unit's whole invocation, and launch_units
@@ -7797,16 +7798,17 @@ for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]+"${SCOPE_HOLD_LINES[@]}"}; do
         "scope-hold: the hold ${SCOPE_HOLD} could not be put on the install"
     done
   fi
-  # With a cluster phase still to come, the restore waits for the lifted hold
-  # to reach the pods, so no phase-3 unit starts under it. A restore that fails
-  # leaves phase 3 to run on the install as the hold left it: its repetitions
-  # are graded as they ran, and this warning is the record of why.
+  # With a cluster phase or a switch phase (phase 4) still to come, the
+  # restore waits for the lifted hold to reach the pods, so no later unit
+  # starts under it. A restore that fails leaves those phases to run on the
+  # install as the hold left it: their repetitions are graded as they ran, and
+  # this warning is the record of why.
   SCOPE_RESTORE_WAIT=""
-  [ "${CLUSTER_TOTAL}" -eq 0 ] || SCOPE_RESTORE_WAIT="wait"
+  { [ "${CLUSTER_TOTAL}" -eq 0 ] && [ "${#WATCHER_SUBMIT_LINES[@]}" -eq 0 ]; } || SCOPE_RESTORE_WAIT="wait"
   scope_hold_restore "${SCOPE_CASE}" ${SCOPE_RESTORE_WAIT:+"${SCOPE_RESTORE_WAIT}"} \
     || echo "WARNING: Scope hold (${SCOPE_CASE}): the restore failed; the next lease's preflight repeats it" >&2
 done
-# Phase 3, last: the cases whose stack creates a GKE cluster (unit_phase).
+# Phase 3, before phase 4: the cases whose stack creates a GKE cluster (unit_phase).
 if [ "${CLUSTER_TOTAL}" -gt 0 ]; then
   echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${CLUSTER_TOTAL} unit(s) of the cases whose stack creates a GKE cluster (${CLUSTER_STACK_NAMES})"
   # Read by the EXIT trap, so a run killed mid-phase still keeps the log;
