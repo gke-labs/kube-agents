@@ -895,6 +895,27 @@ func TestEachHelperRouteSwitchFollowsTheHelpersPin(t *testing.T) {
 	}
 }
 
+// The condition's routes-off message names every helper route switch's route,
+// so a switch added to helperRoutesEnv can't go unnamed there.
+func TestTheRoutesOffMessageNamesEveryHelperRoute(t *testing.T) {
+	routeName := map[string]string{
+		helperRoutesSaRoleWatchEnv:      "sa-role-watch",
+		helperRoutesUpgradeReadinessEnv: "upgrade-readiness watch",
+		helperRoutesListingNoneEnv:      "listing-none watch",
+		helperRoutesEodReportEnv:        "weekday recap",
+	}
+	for _, route := range helperRoutesEnv {
+		name, ok := routeName[route]
+		if !ok {
+			t.Errorf("%s has no route name here: add it, and name its route in profilePinRoutesOff", route)
+			continue
+		}
+		if !strings.Contains(profilePinRoutesOff, name) {
+			t.Errorf("profilePinRoutesOff = %q, doesn't name %s's route (%s)", profilePinRoutesOff, route, name)
+		}
+	}
+}
+
 func TestTheHelperRoutesNeverReachAgentAPIAuth(t *testing.T) {
 	agent := pinTestAgent(append(pinRoutes(), corev1.EnvVar{Name: "SOME_SETTING", Value: "x"})...)
 	env := buildAgentAPIAuthEnv(agent)

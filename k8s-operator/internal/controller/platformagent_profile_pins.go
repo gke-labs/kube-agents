@@ -286,7 +286,7 @@ const (
 	// profilePinScheduleWaitingFormat is that message while the chart's pin
 	// document is not set on the operator.
 	profilePinScheduleWaitingFormat = profilePinNoDocument + ", so no scheduled run or run-now of this schedule on the %s AgentProfile runs; the operator looks again every 2 minutes"
-	profilePinRoutesOff             = "the credential broker's helper routes (sa-role-watch, upgrade-readiness watch and listing-none watch) are off"
+	profilePinRoutesOff             = "the credential broker's helper routes (sa-role-watch, upgrade-readiness watch, listing-none watch and weekday recap) are off"
 	// profilePinNotShipped is why a pin the document says doesn't ship is
 	// not in force, where something still asks for it: the helper route
 	// switches.
