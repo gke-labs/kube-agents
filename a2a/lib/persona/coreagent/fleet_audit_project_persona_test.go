@@ -60,7 +60,8 @@ func TestTheFleetAuditProjectPersonaRendersWhole(t *testing.T) {
 			t.Errorf("parameter %q isn't a name the gateway accepts", prm.Name)
 		}
 	}
-	if len(params) != 2 || !params["project"] || params["dry_run"] {
+	dryRunRequired, hasDryRun := params["dry_run"]
+	if len(params) != 2 || !params["project"] || !hasDryRun || dryRunRequired {
 		t.Errorf("parameters = %+v, want project (required) and dry_run (optional) alone", p.Manifest.Parameters)
 	}
 	if len(p.MCP.Servers) != 0 {
