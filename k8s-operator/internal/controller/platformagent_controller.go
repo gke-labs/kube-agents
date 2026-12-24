@@ -750,7 +750,8 @@ type PlatformAgentReconciler struct {
 	// readings as one (usageNewerFieldPeople), the nine origin readings as one
 	// (usageNewerFieldOrigins), the four stockout proposal readings as one
 	// (usageNewerFieldStockoutProposals), the three inference totals as one
-	// (usageNewerFieldInference), lastHumanActiveTime, and each other
+	// (usageNewerFieldInference), the two stockout report totals as one
+	// (usageNewerFieldStockoutReports), lastHumanActiveTime, and each other
 	// counter after the first schema by its name -- the last poll in which the usage counters poller wrote the field
 	// and it came back absent: a served CRD at a previous schema, which has
 	// the first-schema counters and not every later field. A record per field

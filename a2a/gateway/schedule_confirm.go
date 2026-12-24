@@ -410,11 +410,15 @@ func (g *Gateway) scheduleConfirmReady() bool {
 
 // registerScheduleProposals makes schedule proposals confirmable while ctx
 // lasts: the commit hook runs where the asks are served, on the elected
-// gateway, and nowhere after it loses the lease.
-func (g *Gateway) registerScheduleProposals(ctx context.Context) {
+// gateway, and nowhere after it loses the lease. The returned channel closes
+// once the unregister goroutine has finished (or immediately if the kind was
+// not registered).
+func (g *Gateway) registerScheduleProposals(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
 	if g.cfg.CreatorPolicyUID == "" {
 		g.log.Info("schedule create and update stay refused: the creator policy's uid isn't known to this gateway", "env", EnvCreatorPolicyUID)
-		return
+		close(done)
+		return done
 	}
 	g.proposals.mu.Lock()
 	g.scheduleKindGeneration++
@@ -422,6 +426,7 @@ func (g *Gateway) registerScheduleProposals(ctx context.Context) {
 	g.proposals.mu.Unlock()
 	g.RegisterProposalKind(ProposalSchedule, g.commitScheduleProposal, scheduleProposalLabels)
 	go func() {
+		defer close(done)
 		<-ctx.Done()
 		g.proposals.mu.Lock()
 		defer g.proposals.mu.Unlock()
@@ -431,6 +436,7 @@ func (g *Gateway) registerScheduleProposals(ctx context.Context) {
 			delete(g.proposals.kinds, ProposalSchedule)
 		}
 	}()
+	return done
 }
 
 // scheduleConfirmAllowedOn is whether a schedule's create or update may be
