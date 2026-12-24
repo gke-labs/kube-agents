@@ -1119,8 +1119,10 @@ Layout:
   client sitting on the connection path, so a fence that does not name it refuses the
   one peer every new connection depends on - and nothing looks broken when that
   happens, because established connections are already authorized and keep working
-  while the fabric silently accepts no new client. Still owed as they arm: the audit
-  exporter and the janitor. The metrics scrape landed (amended 11/9, #4477) without a
+  while the fabric silently accepts no new client. Still owed as they arm: a dedicated
+  audit exporter pod (if split out of the gateway later; **amended 12/23:**
+  `a2a/auditexport` ships opt-in inside the gateway pod behind `A2A_AUDIT_EXPORT=true`,
+  reusing its existing NetworkPolicy peer) and the janitor. The metrics scrape landed (amended 11/9, #4477) without a
   new peer on 8222, whose one peer stays the operator's pod (for reload
   confirmation): a `prometheus-nats-exporter` sidecar in each NATS pod reads 8222 over
   loopback and serves on 7777, and a separate rule admits the managed collector's
@@ -1252,9 +1254,11 @@ Layout:
   (`spec-a2a-payloads.md`, "Session tools"). Core NATS, outside `a2a.*` and `_INBOX`. The callout
   grants each session pod in `APP` publish on `tools.session.ask.{pod}` and subscribe on
   `tools.session.reply.{pod}.*`; `APP` exports `tools.session.ask.*` to `TRUSTED`, where only
-  `gateway` subscribes; `TRUSTED` (where only `gateway` publishes) exports `tools.session.reply.>`
-  to `APP`, where each session pod subscribes only to its own `tools.session.reply.{pod}.*`. No
-  other principal in `TRUSTED`, `APP`, or `CONSOLE` holds either subject.
+  `gateway` subscribes (`a2a/gateway/session_tools.go`, starting with the memory provider in
+  `a2a/gateway/usermemory_tools.go`); `TRUSTED` (where only `gateway` publishes) exports
+  `tools.session.reply.>` to `APP`, where each session pod subscribes only to its own
+  `tools.session.reply.{pod}.*`. No other principal in `TRUSTED`, `APP`, or `CONSOLE` holds either
+  subject.
 
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
@@ -1292,7 +1296,9 @@ reason in the status section above: it would key to the agent's entry (**amended
 on the bus audience; an extra audience mounted into the bridge alone would not, but
 nothing renders one for the bridge). Nor is the
 gateway - also a static `nats.conf` user for now - and there is no audit exporter or
-janitor yet. **Amended 11/16 (#5301):** the gateway has an entry too, keyed on its own
+janitor yet (**amended 12/23:** `a2a/auditexport` ships opt-in inside the gateway pod on
+the gateway's own credentials; no dedicated `audit` callout identity or janitor exists
+yet). **Amended 11/16 (#5301):** the gateway has an entry too, keyed on its own
 ServiceAccount. Its grants carry deny lists, a shape the map gained for it: the only thing
 keeping its consumer-create wildcard on `TASKS` off the pre-created durables is a publish
 deny naming them. It uses the entry only at `A2A_GATEWAY_BUS_AUTH=token`; its static user
@@ -1906,6 +1912,33 @@ deployment's job is to keep the substrate intact and reachable:
   than no salt.
 - W stays a tenancy decision as well as a cost one - the bus holds labelled content at rest
   for the whole window.
+- **Amended 12/23:** `a2a/auditexport` ships the `TASKS` stdout JSONL exporter over the
+  reserved durable `audit` pull consumer (`a2a.tasks.>`, explicit `DoubleAck` after each
+  JSONL record is written and flushed). Each record emits structured metadata (stream
+  timestamp, sequence, subject, task/conversation/correlation IDs, addressee/profile,
+  pseudonymized requester/actor metadata, `authority.audience` kind, roster count, and
+  `conversation_sha256` rather than raw conversation strings, event kind/state, bounded
+  reason/error codes, and payload/wire byte counts and SHA-256 digests) and omits raw
+  prompts, model outputs, tool bodies, raw audience conversation strings, and secrets.
+  The gateway arms it opt-in via `A2A_AUDIT_EXPORT=true` (optional `A2A_AUDIT_DURABLE`)
+  inside the active leader loop, writing JSONL to stdout while operational logs stay on
+  stderr and reusing `gateway`'s existing `TASKS` consumer grants and
+  `a2aTasksAuditDurableHeadroom`. Note that `a2aTasksFixedDurableDenyPublish()` in
+  `k8s-operator/internal/controller/platformagent_a2a_identities.go` currently locks only
+  `gateway-relay` and `bridge-platform`, not `audit` (and also applies to
+  `gatewayIdentity`, while `auditexport` currently calls `CreateOrUpdateConsumer` and
+  `a2aGatewayJetStreamGrants()` only grants `$JS.API.CONSUMER.INFO.TASKS.gateway-relay`):
+  principals holding `CONSUMER.CREATE.TASKS.>` (`web`, `console-mcp`, `bridge`) can still
+  retune or reap `audit` via create-as-update until an operator follow-up pairs locking
+  `audit` in `a2aTasksFixedDurableDenyPublish()` with pre-creating `audit`, adding a
+  bind-only `Precreated` mode to `auditexport`, and granting
+  `$JS.API.CONSUMER.INFO.TASKS.audit` to `gateway` (or moves the exporter onto a
+  standalone read-only `audit` principal). Do that before enabling
+  `A2A_AUDIT_EXPORT=true` on installs exposing untrusted `web`, `console-mcp`, or
+  `bridge` principals. `a2a/auditexport` carries no dependency on `a2a/gateway`, so a
+  standalone pod with a dedicated read-only `audit` principal (`$JS.API.STREAM.INFO.TASKS`,
+  `$JS.API.CONSUMER.CREATE.TASKS.audit[.>]`, `$JS.API.CONSUMER.MSG.NEXT.TASKS.audit`,
+  `$JS.ACK.TASKS.audit.>`, and `_INBOX.audit.>`) runs the same exporter unchanged.
 
 **Tracing.** Trace context and the correlation identifier travel in the message envelope,
 next to the capability identifier - the payload spec owns those fields. What this layer
@@ -2010,7 +2043,12 @@ Both run against `kind`.
   product; it is a tenancy call, not ours to guess.
 - ~~**Who owns the audit exporter.**~~ Decided 8/24: stage 2, landing with the parity
   suite - that is when there is evidence worth archiving. Stage 1 ships the reserved
-  consumer only. Owner assigned when stage 2 staffs.
+  consumer only. Owner assigned when stage 2 staffs. **Amended 12/23:** `a2a/auditexport`
+  ships the opt-in `TASKS` stdout JSONL exporter inside the gateway leader
+  (`A2A_AUDIT_EXPORT=true`); pre-creating and locking `audit` in
+  `a2aTasksFixedDurableDenyPublish()` (paired with a bind-only `Precreated` mode in
+  `auditexport` and `$JS.API.CONSUMER.INFO.TASKS.audit` on `gateway`) or migrating to a
+  dedicated read-only `audit` principal remain operator follow-ups.
 - **Which server error flips a client to terminal close** rather than transient reconnect is
   unconfirmed - the worked example never logged it. NR-3 closes this for the future and the
   uncertainty does not change NR-1 or NR-2.

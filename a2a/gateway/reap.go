@@ -246,6 +246,7 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		}
 		ref.Requester, ref.Attribution, ref.InteractiveOwner = nil, nil, nil
 		ref.SteerAuthors, ref.SteerAuthorsOverflow = nil, false
+		ref.InjectEvalAttributed, ref.InjectMemoryPrincipal = false, ""
 		ref.Request = "" // user content, the ActiveTask.Ask posture
 		requesterIDs = append(requesterIDs, ref.ID)
 		changed = true
@@ -321,9 +322,11 @@ func (g *Gateway) sessionAuthorsExpired(rec *SessionRecord, now time.Time) bool 
 
 // holdsRequesterCopy reports whether the entry holds any of the copies the
 // ask bound ages out: the requester, its attribution, the steer authors,
-// the request text, and the interactive owner copied below a turn.
+// the inject eval principal, the request text, and the interactive owner
+// copied below a turn.
 func (ref TaskRef) holdsRequesterCopy() bool {
 	return ref.Requester != nil || ref.Attribution != nil || len(ref.SteerAuthors) > 0 || ref.SteerAuthorsOverflow ||
+		ref.InjectEvalAttributed || ref.InjectMemoryPrincipal != "" ||
 		ref.Request != "" || ref.InteractiveOwner != nil
 }
 
