@@ -443,7 +443,7 @@ func (g *Gateway) healFanOut(ctx context.Context, rec *SessionRecord, active *Ac
 		}
 	}
 	if changed {
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "err", err)
 		}
 	}
@@ -504,7 +504,7 @@ func (g *Gateway) healProfileBatch(ctx context.Context, rec *SessionRecord, pare
 		}
 	}
 	if changed {
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "err", err)
 		}
 	}

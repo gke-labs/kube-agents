@@ -2132,6 +2132,88 @@ class TestPlaintextIdentityPurge(unittest.TestCase):
         self.assertEqual(self._read("modern-1")["user_email_hash"], "deadbeef")
 
 
+class TestInitDbHonoursTheJournalModePin(unittest.TestCase):
+    """The store goes into WAL unless the managed scope pins `database.journal_mode: delete`.
+
+    The operator renders that pin whenever the agent pod has a runtime class, because
+    under gVisor the system-metadata volume corrupts WAL. A store that was already in
+    WAL is entrypoint step 1.7's to convert (sqlite_journal_migrate.py), not init_db's.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = self.root / "managed" / "config.yaml"
+        self.config.parent.mkdir()
+        self.db = None
+
+    def _init(self, name):
+        self.db = self.root / name / "session_kv.db"
+        with patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(self.db)), \
+                patch.object(session_kv_server, "MANAGED_CONFIG_PATH", str(self.config)):
+            session_kv_server.init_db()
+
+    def _mode(self):
+        conn = sqlite3.connect(self.db)
+        try:
+            return conn.execute("PRAGMA journal_mode").fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_without_a_managed_config_the_store_is_wal(self):
+        self._init("absent")
+        self.assertEqual(self._mode(), "wal")
+
+    def test_the_delete_pin_keeps_a_new_store_out_of_wal(self):
+        for index, text in enumerate(("database:\n  journal_mode: delete\n", "database:\n  journal_mode: ' DELETE '\n")):
+            with self.subTest(config=text):
+                self.config.write_text(text, encoding="utf-8")
+                self._init(f"pinned-{index}")
+                self.assertEqual(self._mode(), "delete")
+
+    def test_any_other_config_is_no_pin(self):
+        configs = (
+            "database:\n  journal_mode: wal\n",
+            "database: delete\n",
+            "database:\n  journal_mode: 1\n",
+            "- database\n",
+            "database: [\n",
+            "",
+        )
+        for index, text in enumerate(configs):
+            with self.subTest(config=text):
+                self.config.write_text(text, encoding="utf-8")
+                self._init(f"other-{index}")
+                self.assertEqual(self._mode(), "wal")
+
+    def test_a_store_already_in_wal_is_left_for_step_1_7(self):
+        self.db = self.root / "existing" / "session_kv.db"
+        self.db.parent.mkdir()
+        conn = sqlite3.connect(self.db)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.close()
+        self.config.write_text("database:\n  journal_mode: delete\n", encoding="utf-8")
+        self._init("existing")
+        self.assertEqual(self._mode(), "wal")
+
+    def test_the_pin_is_the_key_the_conversion_reads(self):
+        import importlib.util
+
+        script = Path(__file__).resolve().parents[3] / "deploy" / "shared" / "sqlite_journal_migrate.py"
+        spec = importlib.util.spec_from_file_location("sqlite_journal_migrate", script)
+        sjm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sjm)
+        self.assertEqual(
+            (
+                session_kv_server.JOURNAL_MODE_CONFIG_SECTION,
+                session_kv_server.JOURNAL_MODE_CONFIG_KEY,
+                session_kv_server.JOURNAL_MODE_DELETE,
+            ),
+            (sjm.CONFIG_SECTION, sjm.CONFIG_KEY, sjm.JOURNAL_MODE_DELETE),
+        )
+
+
 class TestSessionRoutingRecordsThePlatform(unittest.TestCase):
     """The row has to say which platform its thread lives on.
 

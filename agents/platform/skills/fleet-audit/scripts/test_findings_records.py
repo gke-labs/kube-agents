@@ -2331,6 +2331,52 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("artifact cap", limitation)
         self.assertIn("left out", limitation)
 
+    def test_a_text_record_packed_to_its_cap_still_seals_with_the_artifact_cap_note(self):
+        # The packer may land the text-route record right at its cap; the
+        # over-artifact-cap note is counted against that cap, so the record
+        # still seals rather than the cluster being lost.
+        real = audit_report.record_from_manifest
+
+        def packed_to_the_cap(record, manifest, cluster, audit_id, cap=None):
+            out = real(record, manifest, cluster, audit_id, cap)
+            if cap is not None and cap <= audit_report.RECORD_MAX_BYTES and out["clusters"]:
+                entry = out["clusters"][-1]
+                entry["limitations"] = str(entry.get("limitations") or "") + "x" * (cap - audit_report._sealed_size(out))
+                self.assertEqual(audit_report._sealed_size(out), cap)
+            return out
+
+        with mock.patch.object(audit_report, "record_from_manifest", packed_to_the_cap):
+            out, filed = self.artifact_seal(1100, "packed")
+        self.assertEqual(filed, out)
+        self.assertLessEqual(len(out.rstrip("\n").encode("utf-8")), audit_report.RECORD_MAX_BYTES)
+        record, reason = audit_report.parse_record(filed, AUDIT)
+        self.assertEqual(reason, "")
+        self.assertIn("artifact cap", record["clusters"][0]["limitations"])
+
+    def _assemble_a_malformed_record_beside(self, **sibling):
+        # A sealed text-route record whose cluster entry isn't an object, beside
+        # a record artifact or its refusal: read before validation, it is
+        # refused on its own, and the sibling cluster still assembles.
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        malformed = audit_report.empty_record(AUDIT)
+        malformed["clusters"].append("x")
+        line = audit_report.seal_record(malformed)
+        if sibling.get("artifact") is True:
+            sibling["artifact"] = line
+        txt = self.saved_pair("malformed", line, **sibling)
+        rc, doc, err = self.assemble([(a, txt), (b, self.child_result(b, [finding(b)]))])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(doc.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], [b])
+        self.assertIn(a, [s["cluster"] for s in document["scope"]["skipped"]])
+        self.assertIn("refused", err)
+
+    def test_a_malformed_record_beside_a_refused_artifact_loses_its_cluster_not_the_run(self):
+        self._assemble_a_malformed_record_beside(refused="the gateway's secret scrub changed it")
+
+    def test_a_malformed_record_beside_an_artifact_loses_its_cluster_not_the_run(self):
+        self._assemble_a_malformed_record_beside(artifact=True)
+
     def test_a_refused_artifact_assembles_from_the_text_record_and_says_so(self):
         # Over the text cap, the whole record refused on the way (a scrub
         # changed it in a finding only the whole record carries): the cluster

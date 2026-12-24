@@ -24979,17 +24979,23 @@ def assemble_document(
         if target in contested:
             refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=target[:80])}")
             continue
-        if artifact_refused:
-            # The whole record was refused on the way and never saved: the
-            # cluster is the text-route record, sealed and scrubbed on its
-            # own, saying so. One the scrub changed fails its seal, as ever.
-            record, reason = parse_record(text_route, audit_id)
-            if record is not None:
-                _add_record_limitation(record, RECORD_ARTIFACT_SCRUBBED_TEXT)
-        else:
-            record, reason = parse_record(text, audit_id, cap)
-            if cap == RECORD_ARTIFACT_MAX_BYTES:
-                record, reason = _bound_artifact(record, reason, text_route, audit_id)
+        try:
+            if artifact_refused:
+                # The whole record was refused on the way and never saved: the
+                # cluster is the text-route record, sealed and scrubbed on its
+                # own, saying so. One the scrub changed fails its seal, as ever.
+                record, reason = parse_record(text_route, audit_id)
+                if record is not None:
+                    _add_record_limitation(record, RECORD_ARTIFACT_SCRUBBED_TEXT)
+            else:
+                record, reason = parse_record(text, audit_id, cap)
+                if cap == RECORD_ARTIFACT_MAX_BYTES:
+                    record, reason = _bound_artifact(record, reason, text_route, audit_id)
+        except (TypeError, ValueError, AttributeError, KeyError):
+            # Read before validation, so a shape it would refuse (a cluster
+            # entry that isn't an object) refuses this record alone, as the
+            # validation below does: only its own cluster is lost, never the run.
+            record, reason = None, "the record is refused: a field has the wrong type"
         if record is not None:
             try:
                 validate_record(record, audit_id)
@@ -25630,7 +25636,15 @@ def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict,
     text = drafted(RECORD_MAX_BYTES)
     full = drafted(RECORD_ARTIFACT_MAX_BYTES)
     if _record_left_out(full):
-        _add_record_limitation(text, RECORD_OVER_ARTIFACT_CAP_TEXT.format(cap=RECORD_ARTIFACT_MAX_BYTES // 1024))
+        # The note counts against the text cap: a record packed to the cap
+        # is drafted again under it by what the note added, until it fits.
+        note = RECORD_OVER_ARTIFACT_CAP_TEXT.format(cap=RECORD_ARTIFACT_MAX_BYTES // 1024)
+        cap = RECORD_MAX_BYTES
+        _add_record_limitation(text, note)
+        while (over := _sealed_size(text) - RECORD_MAX_BYTES) > 0:
+            cap -= over
+            text = drafted(cap)
+            _add_record_limitation(text, note)
         full = text
     line = seal_record(text)
     file_line = line if full is text else seal_record(full, RECORD_ARTIFACT_MAX_BYTES)
@@ -25686,11 +25700,11 @@ def _replace_collected_record_file(path: str, flags: int, body: str) -> None:
 def _record_left_out(record: dict) -> bool:
     """Whether drafting `record` left findings out over its cap."""
     marker = RECORD_LEFT_OUT_TEXT.split("{by_severity}", 1)[1].split("{checks}", 1)[0]
-    return any(marker in str(e.get("limitations") or "") for e in record["clusters"])
+    return any(isinstance(e, dict) and marker in str(e.get("limitations") or "") for e in record["clusters"])
 
 
 def _add_record_limitation(record: dict, text: str) -> None:
-    if record["clusters"]:
+    if record["clusters"] and isinstance(record["clusters"][-1], dict):
         entry = record["clusters"][-1]
         entry["limitations"] = "; ".join(p for p in (str(entry.get("limitations") or "").strip(), text) if p)
 
