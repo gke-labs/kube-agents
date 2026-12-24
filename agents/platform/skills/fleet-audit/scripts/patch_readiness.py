@@ -247,6 +247,9 @@ UPGRADE_AVAILABLE_EVENT = "UPGRADE_AVAILABLE_EVENT"
 # Opens the excerpt of a `no-notifications` hit on a cluster that already
 # publishes to a topic of its own and filters the upgrade event out.
 FILTER_EXCLUDES_PREFIX = "pubsub filter excludes"
+# What `attach_incumbent_topic` appends to a `no-notifications` excerpt,
+# before the topic path.
+INCUMBENT_TOPIC_HINT = "; other clusters in this fleet publish upgrade notifications to "
 # Joins `<project>/<location>/<name>`, the manifest's name for a cluster.
 QUALIFIED_TARGET_SEPARATOR = "/"
 
@@ -1574,10 +1577,7 @@ def attach_incumbent_topic(entries: list[dict]) -> None:
             # and naming the fleet's topic would point it somewhere else.
             if candidate.get("excerpt", "").startswith(FILTER_EXCLUDES_PREFIX):
                 continue
-            candidate["excerpt"] = (
-                f"{candidate.get('excerpt', '')}; other clusters in this fleet "
-                f"publish upgrade notifications to {topics[0]}"
-            )
+            candidate["excerpt"] = f"{candidate.get('excerpt', '')}{INCUMBENT_TOPIC_HINT}{topics[0]}"
 
 
 def _scratch_dir() -> str:
@@ -3867,6 +3867,20 @@ MERGE_FLEET_SPREAD_UNEVALUATED_REASON = (
 )
 
 
+def _drop_fleet_pass_output(entry: dict) -> None:
+    """Take off a merged row what only the sweep's fleet passes write: a
+    `fleet-spread` candidate (`attach_fleet_spread`) and the incumbent-topic
+    hint on a `no-notifications` excerpt (`attach_incumbent_topic`). A child
+    runs neither pass, so a record carrying either is not the collector's,
+    and record validation can't tell: the candidate is for a check of this
+    audit, and the hint is text. The merge drops both before it judges, so
+    each claim is the merge's own or none."""
+    entry["candidates"] = [c for c in entry["candidates"] if c.get("check") != "fleet-spread"]
+    for candidate in entry["candidates"]:
+        if candidate.get("check") == "no-notifications" and INCUMBENT_TOPIC_HINT in candidate.get("excerpt", ""):
+            candidate["excerpt"] = candidate["excerpt"].split(INCUMBENT_TOPIC_HINT, 1)[0]
+
+
 def _unjudge_fleet_spread(entry: dict, reason: str) -> None:
     """3.3 on a merged row: not run, so out of `commands` (the record carries
     the sweep's `clusters list` evidence for it), no candidate, and in
@@ -3968,7 +3982,8 @@ def merge_records(
     it and the passes take them off again, so the merge makes the sweep's
     claims. Otherwise, with no set too, 3.3 is unevaluated on every collected
     row with that reason (`_unjudge_fleet_spread`) and no topic hint is
-    added. The clusters are ordered by
+    added. On both paths any output of those passes a child's record
+    carries is dropped first (`_drop_fleet_pass_output`). The clusters are ordered by
     project, location and name, so two merges of the same records are the
     same in any order; the scope row is the sweep's (`_merge_scope`).
 
@@ -4017,6 +4032,7 @@ def merge_records(
         # no claim (§3.10's naming rule stands, as on a fleet nobody has
         # enrolled).
         for entry, _ in privates:
+            _drop_fleet_pass_output(entry)
             _unjudge_fleet_spread(entry, why)
     else:
         # Every cluster of the run is here: each row gets back the fields
@@ -4024,6 +4040,7 @@ def merge_records(
         # shape by `_private_problem`, and the sweep's two passes read and
         # remove them, so no underscored field reaches the manifest.
         for entry, private in privates:
+            _drop_fleet_pass_output(entry)
             for key in RECORD_PRIVATE_KEYS:
                 entry[f"_{key}"] = private[key]
         attach_fleet_spread(entries)

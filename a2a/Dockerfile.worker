@@ -150,7 +150,17 @@ RUN mkdir -p /usr/local/share/kube-agents
 COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents/kubectl-costs.json
 # Restrict Ubuntu apt sources to main and universe components and apply
 # current security updates before installing runtime packages.
-RUN sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources \
+# The Ubuntu base image carries /usr/bin/pebble, a Go binary that no package
+# owns and that nothing in this image starts. The first commands remove it and
+# its state directory, so a scan of the image's file system reports none of
+# its findings. The base layer keeps the bytes, so the image is no smaller.
+# The build fails if a later base has a package that owns the file, which
+# needs a purge and not a file removal, or if a `pebble` is still on PATH.
+RUN ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 \
+    && rm -f /usr/bin/pebble \
+    && rm -rf /var/lib/pebble \
+    && ! command -v pebble \
+    && sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources \
     && ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources \
     && DEBIAN_FRONTEND=noninteractive apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
@@ -297,9 +307,11 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
 RUN mkdir -p /opt/kube-agents/scripts/helpers
 COPY --chmod=0644 agents/platform/scripts/feedback_prompt.py /opt/kube-agents/scripts/helpers/
 COPY --chmod=0755 agents/platform/scripts/feedback_prompt_row.py /opt/kube-agents/scripts/helpers/
-# memory_dream_row.py (#9951), the memory_dream sweep's port: it imports only the
+# memory_dream_row.py (#9951), the memory_dream sweep's port: it imports the
 # fleet-audit report_status.py, audit_report.py, gitops_workspace.py and
-# repo_ref.py above, from that directory.
+# repo_ref.py above, and dream_diary.py (the sweep's diary text, shared so the
+# two cannot drift), from that directory.
+COPY --chmod=0644 agents/platform/scripts/dream_diary.py /opt/kube-agents/scripts/helpers/
 COPY --chmod=0755 agents/platform/scripts/memory_dream_row.py /opt/kube-agents/scripts/helpers/
 # Each entry's copy names its interpreter by absolute path, isolated, as every
 # helper script entry in this image does (#9877, sa_role_watch.py below says
@@ -449,6 +461,17 @@ RUN cd /opt/kube-agents/scripts/helpers \
     && test "$(stat -c '%U %a' sa_role_watch.py)" = 'root 755' \
     && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
     && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run
+# The weekday recap (eod_report_generator.py, #10605), on the same terms: it
+# reads the events ledger through the broker's recap route with
+# credential_proxy_client, copied above, and imports nothing else of the
+# repository. The admission policy pins its entry to this path too.
+COPY --chmod=0755 agents/platform/scripts/eod_report_generator.py /opt/kube-agents/scripts/helpers/eod_report_generator.py
+RUN cd /opt/kube-agents/scripts/helpers \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' eod_report_generator.py \
+    && test "$(head -n 1 eod_report_generator.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' eod_report_generator.py)" = 'root 755' \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import eod_report_generator, credential_proxy_client" \
+    && PYTHONDONTWRITEBYTECODE=1 ./eod_report_generator.py --help | grep -q -- --window-hours
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
 # namespace's NetworkPolicy bounds the pod's egress. deploy/shared/worker-gitconfig,

@@ -604,8 +604,8 @@ readonly IMAGE_CHECK_REFERENCE_END="(:[A-Za-z0-9_][A-Za-z0-9_.-]*(${IMAGE_CHECK_
 readonly IMAGE_CHECK_LIST_INDENT="    "
 # Bounds on each registry request, in seconds, so a registry that does not
 # answer costs the run seconds and then reads as "could not ask".
-readonly IMAGE_CHECK_CONNECT_TIMEOUT="10"
-readonly IMAGE_CHECK_REQUEST_TIMEOUT="30"
+readonly IMAGE_CHECK_CONNECT_TIMEOUT="${IMAGE_CHECK_CONNECT_TIMEOUT:-10}"
+readonly IMAGE_CHECK_REQUEST_TIMEOUT="${IMAGE_CHECK_REQUEST_TIMEOUT:-30}"
 # The image of one named container of a Deployment (running_deployment_image),
 # and the operator Deployment's container it is read for beside the agent's
 # (PLATFORM_AGENT_CONTAINER, above).
@@ -4939,15 +4939,20 @@ PY
 # Asks the registry for each image: prints "<name> <status>" per line, the
 # status being the release library's (present, absent, error). Run in a shell
 # of its own, because that library declares its own constants and options, and
-# in parallel, because each question is one or two HTTP requests. The library's
-# curl calls set no timeout, so that shell bounds each one. Prints nothing when
-# the tree at $1 has no probe library.
+# in parallel, because each question is one or two HTTP requests. Both bounds
+# are passed into the library's timeout env vars (so checkouts whose common.sh
+# passes --connect-timeout / --max-time use these bounds instead of overriding
+# them via curl's last-wins rule) and prepended by a curl wrapper (for older
+# release checkouts whose common.sh sets no timeout). Prints nothing when the
+# tree at $1 has no probe library.
 # Arguments: $1 = tree, $2 = registry prefix, $3 = tag, $4... = image names
 target_image_statuses() {
   local library="${1}/${IMAGE_CHECK_PROBE_LIBRARY}"
   [ -f "$library" ] || return 0
   (trap - ERR; bash -c '
     library="$1"; connect_timeout="$2"; request_timeout="$3"; prefix="$4"; tag="$5"; shift 5
+    REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS="$connect_timeout"
+    REGISTRY_PROBE_MAX_TIME_SECONDS="$request_timeout"
     # shellcheck disable=SC1090
     source "$library" >/dev/null 2>&1 || exit 0
     declare -F registry_image_status >/dev/null || exit 0

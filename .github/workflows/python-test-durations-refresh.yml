@@ -111,7 +111,7 @@ jobs:
             echo '```'
             printf '%s\n' "$report"
             echo '```'
-            echo "Predicted sweep seconds from the recorded medians; a job's step takes longer, because it also joins and reports the coverage, and one run can sit tens of seconds off."
+            echo "Predicted sweep seconds from the recorded medians; a job's step takes longer, because it also combines its coverage data, and one run can sit tens of seconds off."
           } >>"$GITHUB_STEP_SUMMARY"
           echo "workers=$workers" >>"$GITHUB_OUTPUT"
           answer="$(printf '%s\n' "$report" | tail -n 1)"
