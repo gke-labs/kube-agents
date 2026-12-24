@@ -28,8 +28,8 @@ import (
 // The canary row runs the helpers profile's upgrade-readiness-watch script on
 // its own schedule and stream, dry and delivered locally, and replaces nothing.
 func TestUpgradeReadinessWatchCanaryRow(t *testing.T) {
-	agent := builtinTestAgent()
-	row := upgradeReadinessWatchRow()
+	agent := saRoleWatchTestAgent()
+	row := upgradeReadinessWatchRow(agent)
 	if row.Name != "upgrade-readiness-watch-canary" || !row.Canary || !row.StoredReport || row.ReplacesHermes {
 		t.Fatalf("row %s canary=%v storedReport=%v replacesHermes=%v, want a stored-report canary that replaces nothing",
 			row.Name, row.Canary, row.StoredReport, row.ReplacesHermes)
@@ -37,8 +37,8 @@ func TestUpgradeReadinessWatchCanaryRow(t *testing.T) {
 	if row.Spec.ProfileRef.Name != "helpers" || row.Spec.Script != "upgrade-readiness-watch" || row.Spec.Prompt != "" || row.Spec.Schedule != "40 10 * * *" {
 		t.Fatalf("row spec %+v, want the helpers profile's upgrade-readiness-watch script at 10:40 with no prompt", row.Spec)
 	}
-	if row.Spec.ActiveDeadlineSeconds != nil || len(row.Spec.Parameters) != 0 {
-		t.Fatalf("row deadline %v, parameters %v: it sets neither", row.Spec.ActiveDeadlineSeconds, row.Spec.Parameters)
+	if row.Spec.ActiveDeadlineSeconds != nil || len(row.Spec.Parameters) != 1 || row.Spec.Parameters["management_project"] != saRoleWatchTestProject {
+		t.Fatalf("row deadline %v, parameters %v: no deadline, and the management project alone", row.Spec.ActiveDeadlineSeconds, row.Spec.Parameters)
 	}
 	spec, _ := desiredBuiltinSpec(agent, row, nil)
 	if spec.Parameters[builtinDryRunParameter] != "true" || spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal {

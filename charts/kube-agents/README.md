@@ -2209,7 +2209,8 @@ worker image puts that script (the same policy pins it), run by the
 the Hermes job, a shadow run that keeps its ledger and report in the report
 store and posts nothing. It doesn't grade readiness yet: each pending version's
 line says so. The operator renders it on the same terms as
-`sa-role-watch-canary`, except that it needs no management project.
+`sa-role-watch-canary`, the management project included, since the broker builds
+its project list from it.
 The profile's persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed

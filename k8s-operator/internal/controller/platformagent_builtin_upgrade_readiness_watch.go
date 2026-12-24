@@ -43,13 +43,17 @@ const (
 	upgradeReadinessWatchCanarySchedule = "40 10 * * *"
 	// The helpers profile's spec.scripts name for upgrade_readiness_watch.py.
 	upgradeReadinessWatchScript = "upgrade-readiness-watch"
+	// The row's one parameter, the persona's management_project, as sa-role-watch-canary's.
+	upgradeReadinessWatchManagementProjectParameter = "management_project"
 )
 
-// upgradeReadinessWatchRow is the canary row. It carries no parameters of its own: the
-// canary's dry_run is set by the table, and the script writes nothing but its own
-// report-store stream in any case. It needs nothing of the PlatformAgent, so it has no
-// pinRowRequirements entry.
-func upgradeReadinessWatchRow() builtinSchedule {
+// upgradeReadinessWatchRow is the canary row. The broker's projects route builds the roster
+// from the PlatformAgent's management project (spec.harness.projectId) and fails without
+// one, so the row carries it as sa-role-watch-canary does, and pinRowRequirements withholds
+// the row where it is empty rather than render a run that can only fail. The script reads
+// the project from the broker, not from the parameter. The canary's dry_run is set by the
+// table, and the script writes nothing but its own report-store stream in any case.
+func upgradeReadinessWatchRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 	return builtinSchedule{
 		Name:         upgradeReadinessWatchCanaryName,
 		Canary:       true,
@@ -59,6 +63,9 @@ func upgradeReadinessWatchRow() builtinSchedule {
 			Schedule:   upgradeReadinessWatchCanarySchedule,
 			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName},
 			Script:     upgradeReadinessWatchScript,
+			Parameters: map[string]string{
+				upgradeReadinessWatchManagementProjectParameter: scopeManagementProject(agent),
+			},
 			// No activeDeadlineSeconds: a run takes the profile's deadline, and
 			// the script's own spec.scripts timeout bounds it inside that.
 		},

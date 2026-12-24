@@ -71,8 +71,8 @@ func watchEntry(t *testing.T, p *agentv1alpha1.AgentProfile) *agentv1alpha1.Agen
 }
 
 // upgradeReadinessWatchOnly is a table of the upgrade-readiness-watch canary row alone.
-func upgradeReadinessWatchOnly(*agentv1alpha1.PlatformAgent) []builtinSchedule {
-	return []builtinSchedule{upgradeReadinessWatchRow()}
+func upgradeReadinessWatchOnly(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
+	return []builtinSchedule{upgradeReadinessWatchRow(agent)}
 }
 
 func renderedUpgradeReadinessWatch(t *testing.T, c client.Client) *agentv1alpha1.AgentSchedule {
@@ -80,19 +80,15 @@ func renderedUpgradeReadinessWatch(t *testing.T, c client.Client) *agentv1alpha1
 	return scheduleIn(t, c, builtinTestNS, upgradeReadinessWatchCanaryName)
 }
 
-// The row is in the table and pin-gated, and it needs nothing of the PlatformAgent: with no
-// management project it still renders on a pinned profile, where sa-role-watch-canary,
-// which needs one, is withheld.
+// The row is in the table and pin-gated, and renders on a pinned profile with its
+// management project carried as a parameter.
 func TestUpgradeReadinessWatchRendersOnAPinnedProfile(t *testing.T) {
 	withUpgradeReadinessWatchPins(t)
-	agent := builtinTestAgent()
+	agent := saRoleWatchTestAgent()
 	rows := builtinSchedules(agent)
 	i := slices.IndexFunc(rows, func(r builtinSchedule) bool { return r.Name == upgradeReadinessWatchCanaryName })
 	if i < 0 || !rows[i].PinGate {
 		t.Fatalf("shipped rows %v: want the upgrade-readiness-watch row, pin-gated", builtinScheduleNames(rows))
-	}
-	if _, ok := pinRowRequirements[upgradeReadinessWatchCanaryName]; ok {
-		t.Fatal("the row has a pinRowRequirements entry, but it needs nothing of the PlatformAgent")
 	}
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, upgradeReadinessWatchProfile(agent.Namespace)).Build()
 	cond, _, err := saRoleWatchReconciler(c, builtinSchedules).reconcileBuiltinSchedules(context.Background(), agent)
@@ -110,14 +106,29 @@ func TestUpgradeReadinessWatchRendersOnAPinnedProfile(t *testing.T) {
 	if s.Script != upgradeReadinessWatchScript || s.ProfileRef.Name != helpersProfileName || s.Schedule != upgradeReadinessWatchCanarySchedule || s.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal {
 		t.Fatalf("schedule spec %+v", s)
 	}
-	if s.Parameters[builtinDryRunParameter] != "true" {
-		t.Fatalf("parameters %v: a canary runs dry", s.Parameters)
-	}
-	if renderedSARoleWatch(t, c) != nil {
-		t.Fatal("sa-role-watch-canary rendered with no management project")
+	if s.Parameters[builtinDryRunParameter] != "true" || s.Parameters["management_project"] != saRoleWatchTestProject {
+		t.Fatalf("parameters %v: a canary runs dry, with the management project", s.Parameters)
 	}
 	if cond != nil && strings.Contains(cond.Message, upgradeReadinessWatchCanaryName) {
 		t.Fatalf("condition %+v names the rendered row", cond)
+	}
+}
+
+// With no management project the broker's projects route can only fail, so the row is
+// withheld with a condition that says so, as sa-role-watch-canary is.
+func TestUpgradeReadinessWatchIsWithheldWithoutAManagementProject(t *testing.T) {
+	withUpgradeReadinessWatchPins(t)
+	agent := builtinTestAgent()
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, upgradeReadinessWatchProfile(agent.Namespace)).Build()
+	cond, _, err := saRoleWatchReconciler(c, upgradeReadinessWatchOnly).reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renderedUpgradeReadinessWatch(t, c) != nil {
+		t.Fatal("the row was rendered with no management project")
+	}
+	if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, upgradeReadinessWatchCanaryName+" is not rendered") || !strings.Contains(cond.Message, "no management project") {
+		t.Fatalf("condition %+v, want the row withheld for its missing management project", cond)
 	}
 }
 
@@ -144,7 +155,7 @@ func TestUpgradeReadinessWatchIsWithheldOnEachFailedPin(t *testing.T) {
 		{"persona elsewhere", func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = "example.com/evil/persona-helpers:1" }, "images.persona:", "example.com/evil/persona-helpers:1"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			agent := builtinTestAgent()
+			agent := saRoleWatchTestAgent()
 			profile := upgradeReadinessWatchProfile(agent.Namespace)
 			c.mutate(profile)
 			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile).Build()
@@ -167,7 +178,11 @@ func TestUpgradeReadinessWatchIsWithheldOnEachFailedPin(t *testing.T) {
 		agent := builtinTestAgent()
 		agent.Spec.Harness = &agentv1alpha1.HarnessSpec{ProjectID: saRoleWatchTestProject, Location: "us-central1"}
 		saOff := upgradeReadinessWatchProfile(agent.Namespace)
-		saOff.Spec.Scripts[1].Path = "/opt/kube-agents/scripts/helpers/other.py"
+		for i := range saOff.Spec.Scripts {
+			if saOff.Spec.Scripts[i].Name == saRoleWatchScript {
+				saOff.Spec.Scripts[i].Path = "/opt/kube-agents/scripts/helpers/other.py"
+			}
+		}
 		cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, saOff).Build()
 		if _, _, err := saRoleWatchReconciler(cl, builtinSchedules).reconcileBuiltinSchedules(context.Background(), agent); err != nil {
 			t.Fatal(err)
@@ -205,7 +220,7 @@ func TestUpgradeReadinessWatchIsSilentlyWithheldWhereThePinCannotHold(t *testing
 			} else {
 				t.Setenv(profilePinsEnv, "")
 			}
-			agent := builtinTestAgent()
+			agent := saRoleWatchTestAgent()
 			agent.Namespace = c.namespace
 			objs := []client.Object{agent}
 			if c.profile {

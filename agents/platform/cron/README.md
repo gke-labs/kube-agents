@@ -288,10 +288,14 @@ pending clusters, the reasons and remedies per project and the report's path
 on the gateway pod, goes to `logs/upgrade_readiness_watch.log` under the agent
 home.
 `--dry-run` prints what a tick would do and changes nothing, the failure
-marker included. A run given the script parameter `dry_run` (`KA_PARAM_DRY_RUN`
-set to anything but `0`, `false`, `no`, `off` or empty) is the same dry run for a
-canary beside the Hermes job: it prints only `[SILENT]`, and its preview goes to
-stderr, which the gateway's script mode does not keep. A failed tick still prints
+marker included. On Hermes, a run given the script parameter `dry_run`
+(`KA_PARAM_DRY_RUN` set to anything but `0`, `false`, `no`, `off` or empty) is the
+same dry run: it prints only `[SILENT]`, and its preview goes to stderr. The
+`upgrade-readiness-watch-canary` built-in on the helpers profile runs the script's
+script mode instead, which doesn't read that parameter: it reads its projects and
+versions through the credential broker, keeps its ledger in its own report-store
+stream (marked shadow), doesn't grade readiness yet, and delivers locally, so it
+posts nothing. A failed tick still prints
 its line on stdout, so a failed tick is not read as a quiet one; the line is led
 by `dry run:` so it is not taken for the real job's, and with no failure marker it
 is printed on every failed run. A dry run does not name a project it could not

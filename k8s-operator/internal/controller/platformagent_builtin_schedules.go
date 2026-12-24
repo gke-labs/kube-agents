@@ -412,7 +412,7 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                securityPatchCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent), onboardingRow(), upgradeReadinessWatchRow()}, eodReportRows(agent)...)
+	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent), onboardingRow(), upgradeReadinessWatchRow(agent)}, eodReportRows(agent)...)
 }
 
 func ptrInt64(v int64) *int64 { return &v }

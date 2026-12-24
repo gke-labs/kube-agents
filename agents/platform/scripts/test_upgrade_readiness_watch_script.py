@@ -223,6 +223,23 @@ class ParityOnAProjectWithItsApiDisabled(unittest.TestCase):
                 broker.versions(PROJECT)
 
 
+    def test_each_broker_read_is_bounded_and_a_stall_is_a_failed_read(self):
+        import credential_proxy_client as client
+
+        seen = {}
+
+        def stalls(request, *, read_timeout=None):
+            seen["read_timeout"] = read_timeout
+            raise TimeoutError("timed out")
+
+        with mock.patch.object(client, "open_broker_request", stalls), \
+                mock.patch.object(client, "authorization_headers", return_value={}), \
+                mock.patch.object(client, "task_credential_headers", return_value={}):
+            with self.assertRaisesRegex(RuntimeError, "could not be read"):
+                watch.BrokerVersions("http://broker.invalid").projects()
+        self.assertEqual(watch.SCRIPT_BROKER_READ_TIMEOUT_SECONDS, seen["read_timeout"])
+
+
 class TheScriptSweep(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 12, 20, 10, 10, tzinfo=timezone.utc)
@@ -332,6 +349,11 @@ class TheScriptRun(unittest.TestCase):
         self.assertIn(TARGET, json.loads(record)[watch.TARGETS_KEY])
         latest = json.loads(self.store.latest)
         self.assertEqual((report_status.OK_OUTCOME, False, False), (latest[report_status.OUTCOME_KEY], latest["partial"], latest["silent_ok"]))
+
+    def test_a_canary_stream_is_marked_shadow_and_a_live_one_is_not(self):
+        self.run_once()
+        self.assertIs(True, json.loads(self.store.latest).get(report_status.SHADOW_KEY))
+        self.assertNotIn(report_status.SHADOW_KEY, json.loads(watch.script_envelope("upgrade-readiness-watch", REPO, "r", [], [], datetime.now(timezone.utc), None)))
 
     def test_the_next_run_reads_the_ledger_back_and_is_silent(self):
         self.run_once()

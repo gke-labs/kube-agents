@@ -122,7 +122,7 @@ written to ``logs/upgrade_readiness_watch.log`` under the agent home, and to
 stderr for a person running the watch by hand. A quiet tick prints only ``[SILENT]``,
 and nothing reaches chat on Hermes or under an AgentSchedule with
 ``delivery.silentWhenClean``. A failed tick's line says what happens next and
-the detail goes to the same log. Exit code is 0 on every path, a ledger or report that cannot be written included: a
+the detail goes to the same log. On Hermes the exit code is 0 on every path, a ledger or report that cannot be written included: a
 non-zero exit made the scheduler post its own failure line in place of the
 tick's, and that line promises a retry, where a tick whose ledger did not save
 needs a person (it would report the same version as new again tomorrow).
@@ -138,6 +138,16 @@ or touching the ledger. The script-run parameter ``dry_run``
 ``[SILENT]`` on stdout; it fails closed, so any value but ``0``, ``false``,
 ``no``, ``off`` or empty is a dry run. A failed run still prints its line on
 stdout, led by ``dry run:``.
+
+Script mode (`run_script`) is the run on the helpers profile, where the worker
+hands the script a task credential (``CREDENTIAL_PROXY_TASK_TOKEN_FILE``). It
+reads its projects and their version tables through the broker's
+upgrade-readiness routes instead of the sandbox, keeps its ledger as a state
+record in its own report-store stream, and doesn't grade readiness yet: each
+due version's line says so. The ``dry_run`` parameter isn't read there (a
+canary writes only its own stream, which is all a script run writes); a
+canary's stream is marked shadow. It exits 2 for a run that can't start and 1
+for a store that can't be read or written, else 0.
 """
 
 from __future__ import annotations
@@ -2874,6 +2884,12 @@ def script_mode() -> bool:
     return bool(os.environ.get(SCRIPT_MODE_ENV, "").strip())
 
 
+# Each read of a broker answer waits at most this long, as sa-role-watch's
+# reads do: a broker that stalls after the connect ends the run with a stored
+# failure, rather than holding it until the profile's script timeout kills it.
+SCRIPT_BROKER_READ_TIMEOUT_SECONDS = 60
+
+
 class BrokerVersions:
     """The broker's two upgrade-readiness routes, for script mode. A refusal or
     a failure raises RuntimeError with a short text, never the broker's body."""
@@ -2907,7 +2923,7 @@ class BrokerVersions:
         try:
             headers = {**client.authorization_headers(), **client.task_credential_headers(path)}
             request = urllib.request.Request(self.url + path, headers=headers, method="GET")
-            with client.open_broker_request(request) as response:
+            with client.open_broker_request(request, read_timeout=SCRIPT_BROKER_READ_TIMEOUT_SECONDS) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -3092,13 +3108,23 @@ def script_state_record(run: str, ledger: dict) -> bytes:
     return data
 
 
+# A canary schedule's name, and so its stream, ends in this (the operator's
+# builtinCanarySuffix; helper_state.CANARY_SUFFIX).
+SCRIPT_CANARY_SUFFIX = "-canary"
+
+
 def script_envelope(stream: str, repo: str, run: str, lines: list[str], gaps: list[str], now: datetime, failure: str | None) -> bytes:
     """The run's ring entry and ``latest``: failed when the run could not read
     its roster, else ok, partial when a part of the fleet wasn't read, and
-    silent only when there is nothing to say and nothing unread."""
+    silent only when there is nothing to say and nothing unread. A canary's
+    (its stream, the schedule's name, ends in ``-canary``) is marked shadow, as
+    helper_state marks one, so nothing that reports the fleet's audits shows
+    it as a live run's."""
     import report_status
 
     envelope: dict = {"audit_id": stream, "repo": repo, "run_id": run, "finished_at": now.isoformat()}
+    if stream.endswith(SCRIPT_CANARY_SUFFIX):
+        envelope[report_status.SHADOW_KEY] = True
     if failure:
         envelope[report_status.OUTCOME_KEY] = report_status.FAILED_OUTCOME
         envelope["failure"] = {"stage": SCRIPT_CHECK_STAGE, "detail": failure}

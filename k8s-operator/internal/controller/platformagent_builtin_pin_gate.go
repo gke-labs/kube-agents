@@ -75,6 +75,14 @@ var pinRowRequirements = map[string]func(row builtinSchedule) string{
 		}
 		return ""
 	},
+	// The broker's upgrade-readiness projects route reads the roster from the management
+	// project and answers an error without one.
+	upgradeReadinessWatchCanaryName: func(row builtinSchedule) string {
+		if row.Spec.Parameters[upgradeReadinessWatchManagementProjectParameter] == "" {
+			return "the PlatformAgent sets no management project (spec.harness.projectId), which the broker's upgrade-readiness routes require"
+		}
+		return ""
+	},
 }
 
 // readProfilePins reads profilePinsEnv: set is false when it is unset or blank, and err
