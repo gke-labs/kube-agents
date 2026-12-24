@@ -327,7 +327,57 @@ MUTATIONS: list[Mutation] = [
         ('        if location != target.location and not _location_contained(command, location, target):\n',
          '        if False and location != target.location and not _location_contained(command, location, target):\n'),
         'test_A3_a_location_in_a_resource_path_is_held_as_a_flag_is',
-        'read a zones/ or regions/ segment of a resource path as free text, so a self-link names any location',
+        'read a zones/ or regions/ segment of a resource path as free text, so a self-link names any location. '
+        'NOISY by construction against the fleet rollout row, which refuses global in a zones/ segment',
+    ),
+    Mutation(
+        'A3-cluster-task-locations-segment-unread',
+        'agents/platform/scripts/task_confinement.py',
+        ('    for location in _EMBEDDED_LOCATIONS_SEGMENT.findall(value):\n',
+         '    for location in []:\n'),
+        'test_A3_a_locations_segment_names_the_targets_location_its_region_or_global',
+        'read a locations/ segment of a resource path as free text, so a resource name names any location',
+    ),
+    Mutation(
+        'A3-cluster-task-locations-segment-any-region',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if location not in {target.location, _region_of(target.location), _GLOBAL_LOCATION}:\n',
+         '        if location not in {target.location, _region_of(target.location), _GLOBAL_LOCATION} and not _REGION_FORM.match(location):\n'),
+        'test_A3_a_locations_segment_names_the_targets_location_its_region_or_global',
+        'let a locations/ segment name any region, not only the target\'s',
+    ),
+    Mutation(
+        'A3-cluster-task-locations-segment-wildcard',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if location not in {target.location, _region_of(target.location), _GLOBAL_LOCATION}:\n',
+         '        if location not in {target.location, _region_of(target.location), _GLOBAL_LOCATION, "-"}:\n'),
+        'test_A3_a_locations_segment_names_the_targets_location_its_region_or_global',
+        'let a locations/ segment name every location at once',
+    ),
+    Mutation(
+        'A3-cluster-task-global-for-every-read',
+        'agents/platform/scripts/task_confinement.py',
+        ('    return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION\n',
+         '    return name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION\n'),
+        'test_A3_only_the_fleet_rollout_reads_may_name_global',
+        'let every confined read name --location=global, not only the fleet rollout reads. NOISY by '
+        'construction against the recommender containment row, which also refuses global for a recommender read',
+    ),
+    Mutation(
+        'A3-cluster-task-global-through-any-location-flag',
+        'agents/platform/scripts/task_confinement.py',
+        ('    return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION\n',
+         '    return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and value == _GLOBAL_LOCATION\n'),
+        'test_A3_only_the_fleet_rollout_reads_may_name_global',
+        'let the fleet rollout reads name global through --zone, --region or -z, not only --location',
+    ),
+    Mutation(
+        'A3-cluster-task-locations-segment-after-slash-only',
+        'agents/platform/scripts/task_confinement.py',
+        ('_EMBEDDED_LOCATIONS_SEGMENT = re.compile(r"(?:^|[^A-Za-z0-9_-])locations/',
+         '_EMBEDDED_LOCATIONS_SEGMENT = re.compile(r"(?:^|/)locations/'),
+        'test_A3_a_locations_segment_names_the_targets_location_its_region_or_global',
+        'read a locations segment only at the start of a value or after a slash',
     ),
     Mutation(
         'A3-cluster-task-capacity-zone-policy',
@@ -3304,6 +3354,40 @@ MUTATIONS: list[Mutation] = [
         "test_A3_project_memory_lives_in_its_own_bank",
         "trust Hindsight's answer not to carry source or repo keys -- a shared "
         "hit then passes as a project one",
+    ),
+    Mutation(
+        "A3-user-memory-recall-on-write-permit",
+        "a2a/gateway/gateway.go",
+        ("\tif ownHumanTurn && !ts.ChangeRequested {\n", "\tif ownHumanTurn {\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "recall conversational memory on write-permit / confirmed-change turns "
+        "-- untrusted memory notes then ride alongside a write-authorized turn",
+    ),
+    Mutation(
+        "A3-user-memory-tools-allows-write-permit",
+        "a2a/gateway/usermemory_tools.go",
+        ("\t\tref.ChangeRequested {\n\t\treturn nil\n\t}\n", "\t\tfalse {\n\t\treturn nil\n\t}\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "skip the write-permit check in memory provider Tools -- "
+        "confirmed-change turns could then project and run memory tools",
+    ),
+    Mutation(
+        "A3-user-memory-tools-projects-writes-on-shared",
+        "a2a/gateway/usermemory_tools.go",
+        ("\tif scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID)}\n\t}\n",
+         "\tif scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID), p.rememberTool(scope, ref.ID, ref.CorrelationID)}\n\t}\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "project remember on shared-space turns -- shared conversations must "
+        "expose only read-only list_memories",
+    ),
+    Mutation(
+        "A3-user-memory-tools-list-allows-personal-on-shared",
+        "a2a/gateway/usermemory_tools.go",
+        ('\t\t\tcase usermemory.NoteScopePersonal:\n\t\t\t\tif !scope.Personal() {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}\n',
+         '\t\t\tcase usermemory.NoteScopePersonal:\n\t\t\t\tif false {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}\n'),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "skip personal-scope verification in list_memories -- a shared-space "
+        "turn could then request personal notes",
     ),
     Mutation(
         "A3-app-exports-second-service",
@@ -6645,6 +6729,156 @@ Mutation(
         "test_C1_a_relay_with_a_query_key_list_forwards_no_raw_semicolon",
         "drop the `;` refusal of the watcher's Kubernetes route as a duplicate "
         "of the query shape -- the route then answers a raw `;` with no 400",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-project-number",
+        "agents/platform/scripts/watcher_policy.py",
+        ('_MONITORING_TIMESERIES = re.compile(rf"v3/projects/(?P<project>{PROJECT})/timeSeries")\n',
+         '_MONITORING_TIMESERIES = re.compile(rf"v3/projects/(?P<project>{PROJECT_REF})/timeSeries")\n'),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "match the watcher Monitoring path on PROJECT_REF instead of PROJECT -- "
+        "numeric project numbers then bypass project-ID exclusion rules",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-encoded-semicolon",
+        "agents/platform/scripts/watcher_policy.py",
+        ("        or _MONITORING_ENCODED_SEMICOLON_RE.search(query) is not None\n", ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the percent-encoded semicolon check on Monitoring queries -- "
+        "%3B then passes into pageToken and bypasses the semicolon ban",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-stage1-aggregation",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    allowed_keys = (\n"
+         "        MONITORING_STAGE1_QUERY_KEYS\n"
+         "        if stage == MONITORING_STAGE_PENDING_PODS\n"
+         "        else MONITORING_STAGE2_QUERY_KEYS\n"
+         "    )\n",
+         "    allowed_keys = MONITORING_STAGE2_QUERY_KEYS\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "share the Stage 2 query allowlist with Stage 1 to simplify the branch -- "
+        "Stage 1 then admits aggregation.* query keys",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-keeps-execution-errors",
+        "agents/platform/scripts/watcher_policy.py",
+        ('MONITORING_RESPONSE_EXTRA_FIELDS = ("nextPageToken", "unit")\n',
+         'MONITORING_RESPONSE_EXTRA_FIELDS = ("nextPageToken", "executionErrors", "unit")\n'),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "keep executionErrors in the filtered Monitoring response -- its text "
+        "can name projects of a metrics scope outside the requested project",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-relays-partial-execution-errors",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    if MONITORING_RESPONSE_EXECUTION_ERRORS_KEY in payload:\n"
+         "        execution_errors = payload[MONITORING_RESPONSE_EXECUTION_ERRORS_KEY]\n"
+         "        if execution_errors is not None and execution_errors != []:\n"
+         "            raise MonitoringExecutionErrors()\n",
+         ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the fail-closed check on non-empty executionErrors -- a partial "
+        "Monitoring read then answers 200 with an empty timeSeries list",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-forwards-raw-query",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        elif monitoring_query is not None:\n"
+         "            query_str = monitoring_query.rebuilt_query\n",
+         "        elif monitoring_query is not None:\n"
+         "            query_str = parts.query\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "forward the caller's raw query string after validating it instead of "
+        "rebuilt_query -- parser differentials between broker and upstream then survive",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-scope-check",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):\n"
+         "                return\n"
+         "        if self.api_relay is None:\n",
+         "        if self.api_relay is None:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the pre-fetch scope and hold check on the watcher Monitoring route -- "
+        "unreadable scope.json or spec.hold.all then still reaches Cloud Monitoring",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-relays-coded-body",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if monitoring_query is not None and upstream.content_coding and upstream.body:\n"
+         "            LOGGER.warning(WATCHER_GCP_UPSTREAM_CODED_LOG, label, request_id, upstream.status)\n"
+         "            self._json(\n"
+         "                HTTPStatus.BAD_GATEWAY,\n"
+         "                {\"error\": WATCHER_K8S_UNRELAYABLE_ERROR, \"code\": WATCHER_K8S_UNRELAYABLE_CODE},\n"
+         "            )\n"
+         "            return\n",
+         ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the Content-Encoding refusal on the watcher Monitoring route -- "
+        "a coded Monitoring body is then parsed or relayed raw without decoding",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-response-filter",
+        "agents/platform/scripts/watcher_policy.py",
+        ("                or series_project != project\n", ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the project_id match in filter_monitoring_timeseries -- cross-project "
+        "series from a metrics scope then pass back to the watcher",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-drops-include-holds",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        try:\n"
+         "            self.exclusions.check(project, location, cluster, include_holds=True)\n",
+         "        try:\n"
+         "            self.exclusions.check(project, location, cluster, include_holds=False)\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop include_holds=True in _is_excluded_or_held_cluster -- held clusters' "
+        "timeSeries entries then leak past the response filter",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-duplicate-query-key",
+        "agents/platform/scripts/watcher_policy.py",
+        ("        if raw_key not in MONITORING_STAGE2_QUERY_KEYS or raw_key in params:\n",
+         "        if raw_key not in MONITORING_STAGE2_QUERY_KEYS:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the duplicate-key check in parse_monitoring_timeseries_request -- "
+        "repeated filter= or view= parameters can then create parser differentials",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-non200-2xx-filter",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        elif (\n"
+         "            monitoring_query is not None\n"
+         "            and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES\n"
+         "        ):\n",
+         "        elif monitoring_query is not None and upstream.status == HTTPStatus.OK:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "filter only HTTP 200 responses instead of all 2xx -- a 206 Partial Content "
+        "answer then bypasses timeSeries[] filtering and executionErrors stripping",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-post-fetch-scope-check",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):\n"
+         "                return\n"
+         "            try:\n"
+         "                filtered = watcher_policy.filter_monitoring_timeseries(\n",
+         "            try:\n"
+         "                filtered = watcher_policy.filter_monitoring_timeseries(\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the post-fetch scope/hold re-check on the watcher Monitoring route -- "
+        "a hold.json corrupted mid-request then answers 200 on an empty page",
+    ),
+    Mutation(
+        "C2-custom-universe-allows-commercial-monitoring",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    if host == expected_monitoring:\n",
+         "    if host in (expected_monitoring, MONITORING_HOST):\n"),
+        "test_C2_custom_universe_refuses_commercial_googleapis_relays",
+        "admit commercial monitoring.googleapis.com alongside monitoring.<universe_domain> "
+        "-- a custom-universe token then crosses into the commercial universe",
     ),
     Mutation(
         "C1-gateway-metadata-dns-rule-widened-to-a-range",

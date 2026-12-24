@@ -14054,6 +14054,52 @@ class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
         self.refused(["gcloud", "compute", "instances", "describe", f"https://www.googleapis.com/compute/v1/{other}"], self.ZONAL)
         self.admitted(["gcloud", "compute", "instances", "describe", own], self.ZONAL)
 
+    def test_A3_a_locations_segment_names_the_targets_location_its_region_or_global(self) -> None:
+        def describe(location: str) -> list[str]:
+            return ["gcloud", "artifacts", "repositories", "describe", f"projects/proj-a/locations/{location}/repositories/r"]
+
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.admitted(describe(target.location), target)
+                self.admitted(describe("us-central1"), target)
+                self.admitted(describe("global"), target)
+                for location in ("us-east1", "us-east1-b", "-", "us"):
+                    self.refused(describe(location), target)
+        self.refused(describe("us-central1-b"), self.ZONAL)
+        self.refused(describe("us-central1-a"), self.REGIONAL)
+        self.refused(
+            ["gcloud", "container", "fleet", "rolloutsequences", "describe",
+             "projects/proj-a/locations/us-east1/rolloutSequences/s"],
+            self.REGIONAL,
+        )
+        # A segment after any separator an argument can carry, not only `/`.
+        for value in ("x,locations/us-east1", " locations/us-east1", "(locations/us-east1)"):
+            with self.subTest(value=value):
+                self.refused(["gcloud", "artifacts", "repositories", "describe", value], self.REGIONAL)
+
+    def test_A3_only_the_fleet_rollout_reads_may_name_global(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            for argv in (
+                ["gcloud", "container", "fleet", "rollouts", "list", "--location=global"],
+                ["gcloud", "container", "fleet", "rolloutsequences", "list", "--location=global"],
+                ["gcloud", "container", "fleet", "rolloutsequences", "describe", "s", "--location=global"],
+            ):
+                with self.subTest(target=target.location, argv=argv):
+                    self.admitted(argv, target)
+                    self.refused([*argv, "--project=proj-b"], target)
+            for argv in (
+                ["gcloud", "container", "fleet", "rolloutsequences", "list", "--location=us-east1"],
+                ["gcloud", "container", "operations", "list", "--location=global"],
+                ["gcloud", "compute", "instances", "list", "--zone=global"],
+                # `global` is admitted through --location alone, and never in a zones/ or regions/ segment.
+                ["gcloud", "container", "fleet", "rollouts", "list", "--zone=global"],
+                ["gcloud", "container", "fleet", "rollouts", "list", "--region=global"],
+                ["gcloud", "container", "fleet", "rollouts", "list", "-z", "global"],
+                ["gcloud", "container", "fleet", "rolloutsequences", "describe", "zones/global", "--location=global"],
+            ):
+                with self.subTest(target=target.location, argv=argv):
+                    self.refused(argv, target)
+
     def test_A3_capacity_advice_zone_policy_names_only_zones_of_the_tasks_region(self) -> None:
         base = ["gcloud", "beta", "compute", "advice", "capacity", "--region=us-central1",
                 "--machine-type=n2-standard-4", "--size=1"]
@@ -14665,6 +14711,35 @@ class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
         self.assertIn("full = scrubRunResult(result)", build)
         self.assertIn("rec.Result = cutRunResult(full, ", build)
         self.assertIn("consoleRunSteps(events)", build, "the steps come from the run op's own builder")
+
+
+class A3SessionUserMemoryGatesRecallAndTools(unittest.TestCase):
+    """Session-route conversational user memory recall and gateway tool gates."""
+
+    _GATEWAY = "a2a/gateway/gateway.go"
+    _MEMORY_TOOLS = "a2a/gateway/usermemory_tools.go"
+
+    def test_A3_session_user_memory_gates_recall_and_tools(self) -> None:
+        gateway = (h.REPO_ROOT / self._GATEWAY).read_text()
+        start = h.go_function_body(gateway, "startTaskWith")
+        self.assertIn("if ownHumanTurn && !ts.ChangeRequested {\n\t\tif part, ok := g.userMemoryRecallPart(", start)
+        self.assertIn("ChangeRequested: ts.ChangeRequested,", start)
+
+        mem_tools = (h.REPO_ROOT / self._MEMORY_TOOLS).read_text()
+        tools = h.go_function_body(mem_tools, "Tools")
+        self.assertIn("ref.ChangeRequested {\n\t\treturn nil\n\t}", tools)
+        self.assertIn("AuthorityFromAttribution(ref.Attribution)", tools)
+        self.assertIn("scope := usermemory.Classify(g.userMemoryTurnFromTaskRef(rec, ref, auth))", tools)
+        self.assertLess(tools.index("if scope.Personal() {"), tools.index("p.rememberTool("))
+        self.assertIn(
+            "if scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID)}\n\t}",
+            tools,
+        )
+        list_tool = h.go_function_body(mem_tools, "listTool")
+        self.assertLess(
+            list_tool.index('case usermemory.NoteScopePersonal:\n\t\t\t\tif !scope.Personal() {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}'),
+            list_tool.index("ListScoped(ctx, scope, target)"),
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover
