@@ -30,20 +30,33 @@ python3 /opt/kube-agents/scripts/fleet-audit/fleet_waste.py --cluster-record --p
 Exactly one child per project takes `--project-reads`, which adds the project's disk, address, load-balancer and registry reads, their traffic, and the recommender at that cluster's location. When two or more of a project's children carry them, none is used. The parent merges the saved results, reading nothing, into the manifest path under `/scratch` that the row's prompt names, and runs `audit_report.py precheck` and `finish` on it as on the sweep's:
 
 ```bash
-python3 /opt/kube-agents/scripts/fleet-audit/fleet_waste.py --merge-records <project>/<location>/<cluster>=<saved result path> ... [--scope-projects <projects> --scope-unread <project>=<outcome>,...] > /scratch/<the manifest path the prompt names>
+python3 /opt/kube-agents/scripts/fleet-audit/fleet_waste.py --merge-records <project>/<location>/<cluster>=<saved result path> ... [--scope-projects <projects> --scope-unread <project>=<outcome>,...] [--scope-exclude-clusters=<project>/<location>/<cluster>,... | --scope-exclude-clusters=] --cluster-set "$KA_SCOPE_CLUSTER_SET_FILE" > /scratch/<the manifest path the prompt names>
 ```
 
 The parent passes `--scope-projects` and `--scope-unread` (`project=outcome` entries) when its task has them; on a profile task, or an install that declares a scope, a merge given neither refuses, as the sweep does, rather than read as the whole of the scope. A declared project with no record then gets its `project/<id>` entry with its project checks unevaluated, and an unread one gets the sweep's `project/UNENUMERATED_PROJECTS` row. With no declared scope, that row says the merge read only the projects its records name.
 
-Split mode withholds what it can't judge from the clusters it was handed, which may not be all of a project's. A child lists only its own cluster, and the parent's list may be short:
+Split mode withholds what it can't judge from the clusters it was handed, which may not be all of a project's. A child lists only its own cluster, and the parent's list may be short. `--cluster-set` lifts that for each project the scope's cluster set covers. The worker writes the set the gateway sends with a delegating fleet-audit task (the `scopeClusterSet` part) to a file and names it in `KA_SCOPE_CLUSTER_SET_FILE`, under `/scratch/declared-<random>/scope-cluster-set.json`. The merge reads the file only at that absolute path, and only as a regular file, not a symlink. Any other path, or no file, leaves every project in split mode. The parent passes the variable as it is. It also passes `--scope-exclude-clusters` once, spelled in full, with the exclusions its task gives as `project/location/cluster` entries. It passes the empty form, `--scope-exclude-clusters=`, only when its task states that the install excludes no cluster. A task that names no exclusions doesn't say there are none: `collector_args` leaves the flag out when nothing is excluded, and some paths hand scope flags without it. Without the flag the merge doesn't use the set: it logs a warning and every project keeps split mode's limits, because the set leaves out an excluded cluster and the merge can't otherwise tell one from none.
 
-- `idle-address` and `orphan-lb` are always unevaluated, because they clear an address or a forwarding rule against every cluster's Services.
-- `unattached-disk` runs without the dead-cluster floor and node boot-disk judgments, and skips every disk a PersistentVolumeClaim created, even one labelled for a cluster the run read, because a cluster the run was not handed, or one of that name in another location, may still bind it, until the run has the project's whole cluster list. The entry's limitations say so.
+The set covers a project when all of these hold:
+
+- the set lists the project as complete, and its listing time (`at`) is at most five minutes ahead of the time the project-reads child recorded for its reads;
+- every cluster it lists, and every cluster the parent delegated, returned a valid record that was collected;
+- the merge was given `--scope-exclude-clusters`, and none of its entries names the project. The set leaves an excluded cluster out and still calls the project complete, so its Services are unread.
+
+A covered project is judged as the sweep judges it, against the set's clusters. The one difference is that a disk, address or forwarding rule created after the set's `at`, or with no creation time, isn't judged, because a cluster created since may own it. The project entry's `notes` count these. The rule goes by the object's creation time, so it misses an old object that a cluster created after `at` takes over. A static PersistentVolume over an old detached disk is one: the set doesn't hold the new cluster, so its PersistentVolume is unread and the disk can be reported as unattached. The same goes for an old reserved address that a new cluster's Service takes. That window lasts until a set lists the new cluster. A target pool or backend service is judged on its own instances and backends, as in the sweep.
+
+A project the set doesn't cover is judged as before:
+
+- `idle-address` and `orphan-lb` are unevaluated, because they clear an address or a forwarding rule against every cluster's Services.
+- `unattached-disk` runs without the dead-cluster floor and node boot-disk judgments. It skips every disk a PersistentVolumeClaim created, even one labelled for a cluster the run read, because a cluster the run was not handed, or one of that name in another location, may still bind it. The entry's limitations say so.
+
+On every project:
+
 - `registry-no-cleanup` runs as in the sweep.
 - No candidate carries a repository declaration: a child has no GitOps workspace, so `--merge-records` refuses `--workspace`.
 - A recommender query outside the project child's location is a note on the project's entry, not a corroboration.
 
-Because two checks are always unevaluated, `precheck` never closes a split run early.
+`precheck` can close a split run early only when the set covers every project and nothing else is unevaluated. An uncovered project's two unevaluated checks keep the run open, as before.
 
 A record over 60 KiB drops its project reads first; that project's checks are then unevaluated for size. A cluster entry still too large becomes `record too large`, and the merge reports that cluster as a gap.
 

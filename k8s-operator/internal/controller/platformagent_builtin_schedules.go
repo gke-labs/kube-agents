@@ -376,6 +376,64 @@ func patchReadinessChildSteps() string {
 var securityPatchCanaryPrompt = "Run the security-patch-orchestrator fleet audit (audit id security-patch-orchestrator) on every cluster the delegate tool lists as in scope.\n\n" +
 	patchReadinessChildSteps()
 
+// The stockout-prevention canary (#10245): the daily stockout prevention and capacity audit in
+// shadow on the fleet-audit profile, beside the Hermes job, on the compliance canary's terms. Its
+// collector (fleet_stockout.py, in the worker image since #10995) splits as drift's does: each
+// child reads its one cluster and prints a sealed record (`--cluster-record`), and the parent,
+// which reaches no cluster, merges the records, each paired with the cluster its child was
+// delegated, into the manifest (`--merge-records`). A project's own reservations are read once,
+// by the one child that carries `--project-reads`: the first cluster the parent delegates in that
+// project. A record that is missing, changed or misnamed leaves its cluster a gate-failed row,
+// and a missing project-reads record leaves only that project's reservation check unevaluated.
+// The merge is not handed the project's whole cluster list (`--cluster-set`, #10284), so it
+// leaves the reservation comparison unevaluated with its own reason. At the Hermes job's time
+// (agents/platform/cron/jobs.json: stockout-prevention, "20 9 * * *") so the two runs see the
+// same fleet.
+const (
+	stockoutAudit          = "stockout-prevention"
+	stockoutCanaryName     = stockoutAudit + builtinCanarySuffix
+	stockoutCanarySchedule = "20 9 * * *"
+	stockoutCollector      = fleetAuditScripts + "fleet_stockout.py"
+	// stockoutManifestFile is where the parent saves the merge's manifest, the one `assemble`
+	// and `finish` read.
+	stockoutManifestFile = "/tmp/manifest-" + stockoutAudit + ".json"
+)
+
+// stockoutChildCommand is the one command a cluster child runs, alone, so the worker returns its
+// stdout record verbatim. Every token is plain once the placeholders are filled: a quote, a
+// variable or a second command would take it off the allowlist (verbatim-results.json, whose
+// entry matches both forms). projectReads adds `--project-reads`, which exactly one child per
+// project carries.
+func stockoutChildCommand(projectReads bool) string {
+	cmd := "python3 " + stockoutCollector + " --cluster-record --project <project> --location <location> --cluster <cluster>"
+	if projectReads {
+		cmd += " --project-reads"
+	}
+	return cmd + " --scope-projects <project> --config-connector"
+}
+
+// stockoutChildSteps is the stockout canary's route: one child per cluster printing its record,
+// the first of each project also reading the project's reservations, one merge into the
+// manifest, and the finish steps on it. The merge takes the declared projects, since a profile
+// worker refuses a collector run that names none, and `/dev/null` for a cluster with no saved
+// result, since it refuses an empty pair; the child's command takes --config-connector, as the
+// Hermes job's collector run does.
+func stockoutChildSteps() string {
+	return "Delegate one cluster task per in-scope cluster. In each project, the first cluster you delegate reads the project's reservations, and no other cluster of that project does.\n\n" +
+		"Each cluster task's text: run, as its own command, exactly `" + stockoutChildCommand(true) + "` for the first cluster you delegate in its project, " +
+		"and exactly `" + stockoutChildCommand(false) + "` for every other cluster, " +
+		"and end with a one-line reply; the worker returns the record that command prints, starting FLEET_STOCKOUT_RECORD, so never copy it into your reply.\n\n" +
+		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+		"Run `python3 " + stockoutCollector + " --scope-projects <every in-scope cluster's project, comma-separated> --merge-records <project>/<location>/<cluster>=<that child's saved path> ... > " + stockoutManifestFile + "`, " +
+		"one pair for each cluster you delegated; that file is the merge's manifest path. " +
+		"A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file, `/dev/null`, for it. " +
+		"Run that merge once. A record it can't read leaves that cluster not inspected: never edit a saved file or run the merge again. " +
+		fleetAuditFinishSteps(stockoutAudit, "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>")
+}
+
+var stockoutCanaryPrompt = "Run the stockout-prevention fleet audit (audit id stockout-prevention) on every cluster the delegate tool lists as in scope.\n\n" +
+	stockoutChildSteps()
+
 // builtinSchedules is the install's built-in table.
 // The weekday recap's row is in it only where its findings listener renders (eodReportRows).
 func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
@@ -437,6 +495,16 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Schedule:              securityPatchCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                securityPatchCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         stockoutCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              stockoutCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                stockoutCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent), onboardingRow()}, eodReportRows(agent)...)

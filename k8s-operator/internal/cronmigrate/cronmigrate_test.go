@@ -508,6 +508,8 @@ type fakeCreator struct {
 	made    map[string]bool
 	fail    string
 	invalid string
+	// invalidErr, when set, is the Invalid error returned for invalid.
+	invalidErr error
 	// invalidRunning refuses, as Invalid, every schedule that isn't a
 	// kept-only record.
 	invalidRunning bool
@@ -565,7 +567,11 @@ func (f *fakeCreator) Create(_ context.Context, s *agentv1alpha1.AgentSchedule) 
 	if s.Name == f.fail {
 		return errors.New("the API server is unavailable")
 	}
-	if s.Name == f.invalid || (f.invalidRunning && keptOnlyCode(s) == "") {
+	if s.Name == f.invalid && f.invalidErr != nil && keptOnlyCode(s) == "" {
+		// Only the schedule that would run: its kept record is made.
+		return f.invalidErr
+	}
+	if (s.Name == f.invalid && f.invalidErr == nil) || (f.invalidRunning && keptOnlyCode(s) == "") {
 		return apierrors.NewInvalid(schema.GroupKind{Group: "kubeagents.x-k8s.io", Kind: "AgentSchedule"}, s.Name, nil)
 	}
 	if f.made[s.Name] || f.foreign[s.Name] != nil {
@@ -655,10 +661,11 @@ func TestReadingTheVolumeStaysInsideItAndBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	files, tz, err := ReadProfiles(dir, "Asia/Tokyo")
-	if err != nil {
-		t.Fatal(err)
+	snap := TakeSnapshot(dir)
+	if snap.DirErr != "" {
+		t.Fatal(snap.DirErr)
 	}
+	files, tz := snap.files("Asia/Tokyo")
 	read := map[string]File{}
 	for _, f := range files {
 		read[f.Profile] = f
@@ -822,16 +829,19 @@ func TestTheResultFitsWithBothLists(t *testing.T) {
 }
 
 // A Hermes delivery keyword or a channel id given as a chat platform would
-// read real targets as the home channel and carry them without a note, so the
-// flag refuses it before the run touches the cluster.
+// read real targets as the home channel and carry them without a note, so
+// Apply refuses the whole import before it writes anything.
 func TestChatPlatformsRefusesWhatIsNotAPlatform(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(withField(userJob, "deliver", `"origin"`))))
 	for _, p := range []string{"local", "chat", "all", "origin", "slack:C123", "ALL", "Local", "bot-chat", "bot-chat:ops"} {
+		in := inputs(0)
+		in.ChatPlatforms = []string{"slack", p}
+		cr := &fakeCreator{made: map[string]bool{}}
 		var out bytes.Buffer
-		code := Main(context.Background(), []string{
-			"-profiles-dir", t.TempDir(), "-namespace", "ns", "-live-user-schedules", "0", "-chat-platforms", "slack," + p,
-		}, &out)
-		if code != 2 || !strings.Contains(out.String(), "not a platform") {
-			t.Errorf("-chat-platforms slack,%s: exit %d, output %q; want 2 and a refusal", p, code, out.String())
+		code, _ := Apply(context.Background(), TakeSnapshot(dir), "", in, cr, &out)
+		if code != 1 || !strings.Contains(out.String(), "is not a platform") || len(cr.order) != 0 {
+			t.Errorf("chat platforms slack,%s: exit %d, writes %v, output %q; want 1, a refusal and no writes", p, code, cr.order, out.String())
 		}
 	}
 }
