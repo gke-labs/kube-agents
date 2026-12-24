@@ -3836,6 +3836,17 @@ def child_part_text(cluster_cid, namespaces, **fields):
     return stall_watch.part_to_child_text(part)
 
 
+def listed_part_text(cluster_cid, read, listing, **fields):
+    """A child's part that read `read` (no rows) of the cluster's `listing`."""
+    part = stall_watch.ClusterPart(cluster_cid)
+    part.started = True
+    part.namespaces = sorted(listing)
+    part.read_scopes = {stall_watch.scope_key(cluster_cid, ns) for ns in read}
+    for name, value in fields.items():
+        setattr(part, name, value)
+    return stall_watch.part_to_child_text(part)
+
+
 MISSING = object()
 
 
@@ -4787,6 +4798,363 @@ class RunRecord(ResolvedScope):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 stall_watch.part_from_child(self.c, bad)
 
+    # A cut cluster resumes where its child stopped (#11233).
+    @staticmethod
+    def asked_starts(client):
+        """Every child asked, in order, as (cluster, its start_namespace or None)."""
+        return [(stall_watch.cluster_id(t["parameters"]["project"], t["parameters"]["cluster"], t["parameters"]["location"]),
+                 t["parameters"].get(stall_watch.CHILD_START_PARAM)) for r in client.rounds for t in r]
+
+    def cut_part(self, c, read, listing, cut_namespace):
+        return ("completed", listed_part_text(c, read, listing, cut=True, cut_namespace=cut_namespace))
+
+    def resume_state(self, resume):
+        state = stall_watch.empty_state()
+        state[stall_watch.CLUSTER_RESUME_KEY] = dict(resume)
+        return state
+
+    def test_a_cut_cluster_resumes_at_its_cut_namespace_on_the_next_run(self):
+        answers = self.quiet()
+        answers[self.c] = self.cut_part(self.c, ["api"], ["api", "web", "zoo"], "web")
+        store = FakeHelperState()
+        _, client, _ = self.run_script(store, answers)
+        self.assertEqual(dict(self.asked_starts(client)), {self.m: None, self.c: None})
+        self.assertEqual(store.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {self.c: "web"})
+        nxt = store.then()
+        _, client, _ = self.run_script(nxt, self.quiet(), now="2026-10-02T13:00:00+00:00")
+        [round_] = client.rounds
+        task = next(t for t in round_ if t["parameters"]["cluster"] == "c")
+        self.assertEqual(task["parameters"][stall_watch.CHILD_START_PARAM], "web")
+        self.assertEqual(dict(self.asked_starts(client))[self.m], None, "a cluster with no entry is asked as before")
+        # Read to the end this time: the entry goes, and the next ask starts at 0.
+        self.assertEqual(nxt.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {})
+        third = nxt.then()
+        _, client, _ = self.run_script(third, self.quiet(), now="2026-10-02T13:30:00+00:00")
+        self.assertEqual(dict(self.asked_starts(client)), {self.m: None, self.c: None})
+
+    def test_the_fleet_cursor_moves_past_a_cluster_cut_on_every_run(self):
+        cids = self.fleet_of(5)
+        big = cids[0]
+        answers = {c: ("completed", child_part_text(c, {"web": []})) for c in cids}
+        answers[big] = self.cut_part(big, ["a"], ["a", "b", "c"], "b")
+        store, asked = FakeHelperState(), []
+        for run in range(3):
+            _, got, store = self.rounds_run(self.rounds_client(cids, width=2, answers=answers), store=store,
+                                            now=f"2026-10-02T1{run}:00:00+00:00")
+            asked.append(got[0])
+            self.assertNotEqual(store.saves[-1]["state"][stall_watch.CURSOR_KEY]["cluster"], big, "a cut cluster holds no cursor")
+            store = store.then()
+        self.assertEqual(asked, [cids[0:2], cids[2:4], [cids[4], cids[0]]], "the clusters past the cut one are asked on the following runs")
+
+    def test_the_cut_namespace_survives_a_failed_child_and_a_failed_run(self):
+        os.environ["KA_PARAM_DRY_RUN"] = ""
+        answers = self.quiet()
+        answers[self.c] = ("failed", "")
+        store = FakeHelperState(self.resume_state({self.c: "web"}))
+        _, client, _ = self.run_script(store, answers)
+        self.assertEqual(dict(self.asked_starts(client))[self.c], "web")
+        saved = store.saves[-1]["state"]
+        self.assertEqual(saved[stall_watch.CLUSTER_RESUME_KEY], {self.c: "web"}, "a failed child keeps the entry")
+        # A failed run saves the loaded state as it was, entry and all.
+        every_failed = {k: ("completed", self.refused_listing_part(k)) for k in (self.c, self.m)}
+        failing = FakeHelperState(saved)
+        self.run_script(failing, every_failed)
+        [save] = failing.saves
+        self.assertEqual(save["failure"]["stage"], stall_watch.RUN_RECORD_STAGE_NO_CLUSTER_READ)
+        self.assertEqual(save["loaded"][1]["state"][stall_watch.CLUSTER_RESUME_KEY], {self.c: "web"})
+        after = FakeHelperState(saved, failure=save["failure"])
+        _, client, _ = self.run_script(after, self.quiet())
+        self.assertEqual(dict(self.asked_starts(client))[self.c], "web", "the run after a failed one still resumes there")
+
+    def test_an_unstarted_cluster_keeps_its_entry(self):
+        part = dict(FakeDelegateClient.ADVERTISED["delegateTargets"], widthMax=1)
+        client = FakeDelegateClient(self.quiet(), advertised={"delegateTargets": part})
+        store = FakeHelperState(self.resume_state({self.c: "web"}))
+        self.run_script(store, self.quiet(), client=client)
+        self.assertEqual(self.asked_starts(client), [(self.m, None)])
+        state = store.saves[-1]["state"]
+        self.assertEqual(state[stall_watch.CURSOR_KEY]["cluster"], self.c)
+        self.assertEqual(state[stall_watch.CLUSTER_RESUME_KEY], {self.c: "web"})
+
+    def test_a_cut_with_no_namespace_keeps_the_saved_entry(self):
+        # A child cut before it read anything (its budget ran out before or
+        # during the cluster-wide read) names no namespace.
+        answers = self.quiet()
+        answers[self.c] = self.cut_part(self.c, [], ["api", "web", "zoo"], None)
+        store = FakeHelperState(self.resume_state({self.c: "web"}))
+        out, _, _ = self.run_script(store, answers)
+        self.assertEqual(store.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {self.c: "web"})
+        self.assertIn("no progress in `proj/c` (us-central1)", out)
+        _, client, _ = self.run_script(store.then(), self.quiet(), now="2026-10-02T13:00:00+00:00")
+        self.assertEqual(dict(self.asked_starts(client))[self.c], "web")
+
+    def test_a_run_that_asked_every_cluster_and_cut_one_starts_from_the_top(self):
+        answers = self.quiet()
+        answers[self.c] = self.cut_part(self.c, ["api"], ["api", "web"], "web")
+        store = FakeHelperState()
+        out, _, _ = self.run_script(store, answers)
+        save = store.saves[-1]
+        self.assertIsNone(save["state"][stall_watch.CURSOR_KEY])
+        self.assertTrue(save["state"][stall_watch.BUDGET_EXHAUSTED_KEY], "a cut cluster is a fleet not read whole")
+        [line] = [ln for ln in save["summary"][stall_watch.RUN_RECORD_LINES_KEY] if ln.startswith(stall_watch.COVERAGE_EXHAUSTED_PREFIX)]
+        self.assertEqual(line, f"{stall_watch.COVERAGE_EXHAUSTED_PREFIX} read 2 of 2 clusters (2 namespaces); "
+                               "the next tick starts from the top; 1 cluster resumes part-way")
+        self.assertIn(line, out)
+
+    def test_the_coverage_line_names_a_cluster_cut_where_it_started(self):
+        answers = self.quiet()
+        answers[self.c] = self.cut_part(self.c, [], ["api", "web"], "web")
+        store = FakeHelperState(self.resume_state({self.c: "web"}))
+        out, _, _ = self.run_script(store, answers)
+        self.assertIn("1 cluster resumes part-way; no progress in `proj/c` (us-central1), cut where it started (#11242)", out)
+        # One that moved on is not named.
+        answers[self.c] = self.cut_part(self.c, ["web"], ["api", "web", "zoo"], "zoo")
+        store = FakeHelperState(self.resume_state({self.c: "web"}))
+        out, _, _ = self.run_script(store, answers)
+        self.assertIn("1 cluster resumes part-way", out)
+        self.assertNotIn("no progress", out)
+
+    def test_a_vouched_gone_cluster_loses_its_entry_and_a_cut_window_prunes_nothing(self):
+        gone = cid("gone")
+        answers = self.quiet()
+        answers[self.c] = ("failed", "")
+        store = FakeHelperState(self.resume_state({self.c: "web", gone: "api"}))
+        self.run_script(store, answers)
+        self.assertEqual(store.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {self.c: "web"}, "a whole window vouches the cluster gone")
+        for cut in ({"truncated": True}, {"notListed": 3}, {"unknown": True}):
+            with self.subTest(window=cut):
+                client = FakeDelegateClient(answers, sweep=self.sweep_of(self.c, self.m, **cut))
+                store = FakeHelperState(self.resume_state({self.c: "web", gone: "api"}))
+                self.run_script(store, answers, client=client)
+                self.assertEqual(store.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {self.c: "web", gone: "api"},
+                                 "a cut window vouches nothing gone, so an entry outside it stays")
+
+    def test_a_bad_entry_in_state_is_dropped_on_load_and_sends_nothing(self):
+        good = cid("z")
+        resume = {self.c: "Web", self.m: "a.b", cid("x"): "-a", cid("y"): "a" * 64, "nonsense": "web",
+                  stall_watch.cluster_id("proj", "", LOCATION): "web", good: "ok"}
+        self.assertEqual(stall_watch.parse_state(self.resume_state(resume))[stall_watch.CLUSTER_RESUME_KEY], {good: "ok"})
+        self.assertEqual(stall_watch.parse_state({**self.resume_state({}), stall_watch.CLUSTER_RESUME_KEY: ["web"]})[stall_watch.CLUSTER_RESUME_KEY], {})
+        store = FakeHelperState(self.resume_state(resume))
+        _, client, _ = self.run_script(store, self.quiet())
+        self.assertEqual(dict(self.asked_starts(client)), {self.m: None, self.c: None})
+        self.assertEqual(store.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {}, "a whole window prunes the good entry's gone cluster too")
+
+    def test_a_record_from_before_the_map_loads_and_an_older_parse_drops_it(self):
+        older = stall_watch.empty_state()
+        del older[stall_watch.CLUSTER_RESUME_KEY]
+        self.assertEqual(stall_watch.parse_state(older)[stall_watch.CLUSTER_RESUME_KEY], {})
+        store = FakeHelperState(older)
+        _, client, _ = self.run_script(store, self.quiet())
+        self.assertEqual(dict(self.asked_starts(client)), {self.m: None, self.c: None})
+        self.assertEqual(store.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {})
+        # An older script keeps only the keys its empty_state names, as this
+        # one drops a key it does not know: the map goes, and its clusters
+        # are read from their first namespace.
+        self.assertNotIn("a_later_key", stall_watch.parse_state({**stall_watch.empty_state(), "a_later_key": {"x": "y"}}))
+
+    def test_over_runs_every_cluster_is_asked_and_a_big_one_is_read_whole(self):
+        width = 2
+        cids = self.fleet_of(width * 2 + 1)
+        big = cids[0]
+        big_namespaces = [f"ns{i:02d}" for i in range(10)]
+        per_child = 3
+
+        class Simulated(FakeDelegateClient):
+            """Each child reads from its start_namespace: the big cluster
+            only per_child namespaces before it is cut, the rest whole."""
+
+            def __init__(self):
+                part = dict(FakeDelegateClient.ADVERTISED["delegateTargets"], widthMax=width)
+                super().__init__({}, advertised={"delegateTargets": part}, sweep=RunRecord.sweep_of(*cids))
+
+            def wait(self):
+                results = []
+                for entry, task in enumerate(self.rounds[-1], start=1):
+                    p = task["parameters"]
+                    key = stall_watch.cluster_id(p["project"], p["cluster"], p["location"])
+                    if key == big:
+                        start = p.get(stall_watch.CHILD_START_PARAM)
+                        at = big_namespaces.index(start) if start in big_namespaces else 0
+                        read, rest = big_namespaces[at:at + per_child], big_namespaces[at + per_child:]
+                        big_read.update(read)
+                        text = listed_part_text(key, read, big_namespaces, cut=bool(rest), cut_namespace=rest[0] if rest else None)
+                    else:
+                        text = child_part_text(key, {"web": []})
+                    results.append({"entry": entry, "target": task["addressee"], "state": "completed", "text": text})
+                return results
+
+        big_read, runs, store = set(), [], FakeHelperState()
+        for run in range(12):
+            client = Simulated()
+            self.run_script(store, None, client=client, now=f"2026-10-02T{run + 1:02d}:00:00+00:00")
+            runs.append(self.asked_starts(client))
+            store = store.then()
+        asked = [[c for c, _ in r] for r in runs]
+        self.assertEqual({c for r in asked for c in r}, set(cids), "every cluster is asked")
+        self.assertEqual(big_read, set(big_namespaces), "every namespace of the big cluster is read")
+        for before, after in zip(asked, asked[1:], strict=False):
+            # The cursor never passes a cluster no run asked: each run starts
+            # at the cluster after the last one the run before asked.
+            self.assertEqual(after[0], cids[(cids.index(before[-1]) + 1) % len(cids)])
+        big_starts = [s for r in runs for c, s in r if c == big]
+        self.assertEqual(big_starts[:5], [None, "ns03", "ns06", "ns09", None], "read to the end, it starts at 0 again")
+
+
+class ClusterResumeUnits(unittest.TestCase):
+    """The resume map's pieces on their own (#11233)."""
+
+    A, B, C = (stall_watch.cluster_id("proj", n, LOCATION) for n in ("a", "b", "c"))
+
+    def parts(self):
+        a, b, c = (stall_watch.ClusterPart(x) for x in (self.A, self.B, self.C))
+        a.started = b.started = True
+        a.namespaces = b.namespaces = ["ns1", "ns2"]
+        b.cut, b.cut_namespace = True, "ns2"
+        return [a, b, c]
+
+    def sweep(self):
+        sweep = stall_watch.Sweep({"proj"})
+        sweep.sweepable_clusters = {self.A, self.B, self.C}
+        sweep.cluster_resume = {self.B: "old", self.A: "ns1"}
+        return sweep
+
+    def test_the_hermes_paths_settle_is_unchanged(self):
+        sweep = self.sweep()
+        with patch.object(stall_watch, "_record_mode", False):
+            sweep.settle_budget(self.parts())
+        self.assertEqual(sweep.cursor, {"cluster": self.B, "namespace": "ns2"}, "the Hermes tick resumes at the cut cluster")
+        self.assertTrue(sweep.budget_exhausted)
+        self.assertEqual(sweep.cluster_resume, {self.B: "old", self.A: "ns1"}, "the Hermes path never touches the map")
+        self.assertEqual(sweep.unreadable[stall_watch.BUDGET_SCOPE],
+                         f"sweep budget of {stall_watch.TICK_BUDGET_SECONDS}s exhausted: read 0 of 3 clusters (0 namespaces); "
+                         "the rest were not read this tick; the next tick resumes at `proj/b` (us-central1) at namespace `ns2`")
+
+    def test_a_script_runs_settle_puts_the_cursor_on_the_first_unstarted_cluster(self):
+        sweep = self.sweep()
+        with patch.object(stall_watch, "_record_mode", True):
+            sweep.settle_budget(self.parts())
+        self.assertEqual(sweep.cursor, {"cluster": self.C, "namespace": None})
+        self.assertTrue(sweep.budget_exhausted)
+        self.assertEqual(sweep.cluster_resume, {self.B: "ns2"}, "the cut cluster's entry moves on; the one read whole goes")
+
+    def test_a_child_task_carries_only_a_namespace_name(self):
+        cid_ = stall_watch.cluster_id("proj", "c", LOCATION)
+        self.assertEqual(stall_watch.child_task(cid_, "web-1")["parameters"],
+                         {"project": "proj", "location": LOCATION, "cluster": "c", stall_watch.CHILD_START_PARAM: "web-1"})
+        for bad in (None, "", "Web", "a.b", "a" * 64, "-a", "a-", "web\n", 7):
+            with self.subTest(start=bad):
+                self.assertEqual(stall_watch.child_task(cid_, bad)["parameters"], {"project": "proj", "location": LOCATION, "cluster": "c"})
+        self.assertIn(stall_watch.CHILD_START_PARAM, stall_watch.child_task(cid_, "a" * 63)["parameters"])
+
+    def test_the_child_param_is_the_charts_start_namespace(self):
+        profiles = (Path(__file__).resolve().parents[3] / "charts/kube-agents/templates/profiles.yaml").read_text()
+        self.assertIn(f"- name: {stall_watch.CHILD_START_PARAM}\n", profiles)
+        self.assertEqual(stall_watch.CHILD_START_ENV, "KA_PARAM_" + stall_watch.CHILD_START_PARAM.upper())
+
+    def test_trim_drops_the_map_after_the_discoveries_and_never_a_row(self):
+        state = stall_watch.empty_state()
+        state["stalls"] = {"k": {"detail": "x" * 50}}
+        state[stall_watch.DISCOVERED_KINDS_KEY] = {"old": {stall_watch.DISCOVERY_AT_KEY: "2026-01-01", "pad": "y" * 400}}
+        state[stall_watch.CLUSTER_RESUME_KEY] = {stall_watch.cluster_id("proj", f"c{i}", LOCATION): "ns" * 30 for i in range(5)}
+        without_discoveries = len(json.dumps({**state, stall_watch.DISCOVERED_KINDS_KEY: {}}, separators=(",", ":"), sort_keys=True))
+        with patch.object(stall_watch, "RUN_RECORD_STATE_MAX_BYTES", without_discoveries):
+            trimmed, dropped = stall_watch.trim_state(state)
+        self.assertEqual(dropped, ["old"])
+        self.assertEqual(trimmed[stall_watch.CLUSTER_RESUME_KEY], state[stall_watch.CLUSTER_RESUME_KEY], "the discoveries go first")
+        with patch.object(stall_watch, "RUN_RECORD_STATE_MAX_BYTES", without_discoveries - 1):
+            trimmed, dropped = stall_watch.trim_state(state)
+        self.assertEqual(dropped, ["old"])
+        self.assertEqual(trimmed[stall_watch.CLUSTER_RESUME_KEY], {})
+        self.assertEqual(trimmed["stalls"], state["stalls"], "rows are never dropped")
+
+
+class ChildResume(unittest.TestCase):
+    """A stall-scan child handed start_namespace reads from it (#11233)."""
+
+    NAMESPACES = ["alpha", "bravo", "charlie", "delta", "echo"]
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="stall-scan-resume-", dir=os.environ.get("TMPDIR")))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        settings = self.tmp / "schedule-settings.json"
+        settings.write_text(json.dumps({"v": 1, "settings": {"stallWatch": {}}}))
+        p = patch.dict(os.environ, {"KA_PARAM_PROJECT": PROJECT, "KA_PARAM_LOCATION": LOCATION, "KA_PARAM_CLUSTER": "c1",
+                                    stall_watch.SETTINGS_FILE_ENV: str(settings), stall_watch.CHILD_START_ENV: ""})
+        p.start()
+        self.addCleanup(p.stop)
+        self.cid = stall_watch.cluster_id(PROJECT, "c1", LOCATION)
+
+    def row(self, namespace):
+        return finding(namespace, f"Deployment/{namespace}-api", "generation-lag", "generation 2 observed 1")
+
+    def child(self, start, namespaces=None, limit=None):
+        """Run the child with start_namespace `start`; the part it printed,
+        the fleet fake, and its stderr."""
+        namespaces = namespaces or {ns: [self.row(ns)] for ns in self.NAMESPACES}
+        fake = FakeFleet({"c1": namespaces})
+        fake._cluster_from = lambda kubeconfig: (PROJECT, "c1", LOCATION)
+        fit = stall_watch.fit_child_part
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {stall_watch.CHILD_START_ENV: start}), patch.object(stall_watch, "run_sandbox", fake), \
+                patch.object(stall_watch, "fit_child_part", lambda part: fit(part, limit) if limit else fit(part)), \
+                redirect_stdout(out), patch.object(sys, "stderr", err):
+            self.assertEqual(stall_watch.run_as_child(self.cid), 0)
+        return stall_watch.part_from_child(self.cid, out.getvalue()), fake, err.getvalue(), out.getvalue()
+
+    def read(self, part):
+        return sorted(stall_watch.split_scope(s)[1] for s in part.read_scopes)
+
+    def parent_sweep(self, part):
+        sweep = stall_watch.Sweep({PROJECT})
+        sweep.listed_clusters.add(self.cid)
+        sweep.absorb(part)
+        return sweep
+
+    def test_a_valid_start_reads_from_it_to_the_end_and_holds_the_namespaces_before_it(self):
+        part, fake, err, text = self.child("charlie")
+        self.assertEqual(self.read(part), ["charlie", "delta", "echo"])
+        self.assertEqual(sorted(set(fake.scanned())), ["charlie", "delta", "echo"], "nothing before the start is read")
+        self.assertFalse(part.cut or part.failed)
+        self.assertEqual(part.namespaces, self.NAMESPACES, "the listing is the whole cluster's")
+        self.assertEqual(json.loads(text)["unread"], ["alpha", "bravo"], "the namespaces before the start go back unread")
+        self.assertEqual({r["namespace"] for r in part.rows.values()}, {"charlie", "delta", "echo"})
+        sweep = self.parent_sweep(part)
+        for namespace in ("alpha", "bravo"):
+            self.assertEqual(sweep.verdict({"cluster": self.cid, "namespace": namespace}), stall_watch.UNKNOWN, "held, never GONE")
+        self.assertEqual(sweep.verdict({"cluster": self.cid, "namespace": "delta"}), stall_watch.ABSENT)
+        self.assertEqual(err, "")
+        # The timing carry runs on the cursor, and a child has no timings to carry.
+        self.assertEqual(part.timing[stall_watch.TIMING_SCANS_KEY], 3)
+        self.assertFalse(part.timing[stall_watch.TIMING_CUT_KEY])
+
+    def test_an_invalid_start_is_ignored_and_the_child_reads_from_the_first_namespace(self):
+        for bad in ("Charlie", "char.lie", "c" * 64, "", "-charlie"):
+            with self.subTest(start=bad):
+                part, _, err, text = self.child(bad)
+                self.assertEqual(self.read(part), self.NAMESPACES)
+                self.assertEqual(json.loads(text)["unread"], [])
+                if bad:
+                    self.assertIn(stall_watch.CHILD_START_ENV, err)
+                    self.assertNotIn(bad, text, "the ignored value never reaches the part")
+
+    def test_a_start_no_longer_listed_reads_from_the_first_namespace(self):
+        part, _, _, _ = self.child("zulu")
+        self.assertEqual(self.read(part), self.NAMESPACES)
+
+    def test_a_resumed_child_cut_by_the_cap_names_the_next_start(self):
+        names = [f"ns{i:03d}-" + "a" * 50 for i in range(60)]
+        part, _, _, _ = self.child(names[20], namespaces={ns: [] for ns in names}, limit=2500)
+        self.assertTrue(part.cut)
+        self.assertTrue(part.listing_omitted)
+        kept = self.read(part)
+        self.assertTrue(kept, "something was kept")
+        self.assertEqual(kept, names[20:20 + len(kept)], "the kept namespaces run on from the start")
+        self.assertEqual(part.cut_namespace, names[20 + len(kept)], "the cut names the first namespace not kept")
+        sweep = self.parent_sweep(part)
+        for namespace in (names[0], names[19], names[-1]):
+            self.assertEqual(sweep.verdict({"cluster": self.cid, "namespace": namespace}), stall_watch.UNKNOWN,
+                             "with the listing omitted, nothing reads as GONE")
 
 class TrimState(unittest.TestCase):
     def test_credentials_go_and_the_oldest_discoveries_go_first_past_the_cap(self):
