@@ -3356,6 +3356,40 @@ MUTATIONS: list[Mutation] = [
         "hit then passes as a project one",
     ),
     Mutation(
+        "A3-user-memory-recall-on-write-permit",
+        "a2a/gateway/gateway.go",
+        ("\tif ownHumanTurn && !ts.ChangeRequested {\n", "\tif ownHumanTurn {\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "recall conversational memory on write-permit / confirmed-change turns "
+        "-- untrusted memory notes then ride alongside a write-authorized turn",
+    ),
+    Mutation(
+        "A3-user-memory-tools-allows-write-permit",
+        "a2a/gateway/usermemory_tools.go",
+        ("\t\tref.ChangeRequested {\n\t\treturn nil\n\t}\n", "\t\tfalse {\n\t\treturn nil\n\t}\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "skip the write-permit check in memory provider Tools -- "
+        "confirmed-change turns could then project and run memory tools",
+    ),
+    Mutation(
+        "A3-user-memory-tools-projects-writes-on-shared",
+        "a2a/gateway/usermemory_tools.go",
+        ("\tif scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID)}\n\t}\n",
+         "\tif scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID), p.rememberTool(scope, ref.ID, ref.CorrelationID)}\n\t}\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "project remember on shared-space turns -- shared conversations must "
+        "expose only read-only list_memories",
+    ),
+    Mutation(
+        "A3-user-memory-tools-list-allows-personal-on-shared",
+        "a2a/gateway/usermemory_tools.go",
+        ('\t\t\tcase usermemory.NoteScopePersonal:\n\t\t\t\tif !scope.Personal() {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}\n',
+         '\t\t\tcase usermemory.NoteScopePersonal:\n\t\t\t\tif false {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}\n'),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "skip personal-scope verification in list_memories -- a shared-space "
+        "turn could then request personal notes",
+    ),
+    Mutation(
         "A3-app-exports-second-service",
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ('a2aMemoryProjectExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }',
