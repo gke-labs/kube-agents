@@ -1225,9 +1225,10 @@ def run_envelope(
 
 def posted_text(report: str) -> "tuple[str, bool]":
     """The recap as far as the worker posts it: its first SCRIPT_STDOUT_CAP_BYTES
-    bytes, cut back to a whole character, and whether it was cut."""
+    bytes, cut back to a whole character, and whether it was cut. ``print``
+    writes the recap and a newline, so the newline counts toward the cap."""
     data = report.encode("utf-8")
-    if len(data) <= SCRIPT_STDOUT_CAP_BYTES:
+    if len(data) + 1 <= SCRIPT_STDOUT_CAP_BYTES:
         return report, False
     return data[:SCRIPT_STDOUT_CAP_BYTES].decode("utf-8", "ignore"), True
 

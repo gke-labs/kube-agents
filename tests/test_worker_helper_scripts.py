@@ -410,7 +410,7 @@ class WorkerEodScriptTest(unittest.TestCase):
     def test_the_copy_names_exactly_the_script(self):
         found = copies(WORKER_DOCKERFILE.read_text())
         self.assertEqual([["COPY", "--chmod=0755", EOD_SCRIPT, EOD_SCRIPT_DEST]], [c for c in found if c[-1] == EOD_SCRIPT_DEST])
-        # Its one import is in the helpers directory already, from sa-role-watch's module copy.
+        # Its imports (EOD_MODULES) are in the helpers directory already, from sa-role-watch's module copy.
         shipped = {w for c in found if c[-1] == DEST for w in c[1:-1] if not w.startswith("--")}
         self.assertLessEqual(set(EOD_MODULES), shipped)
 

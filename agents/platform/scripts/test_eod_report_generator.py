@@ -2641,6 +2641,15 @@ class TestScriptMode(unittest.TestCase):
         self.assertTrue(whole.startswith(kept), kept)
         self.assertGreater(len(kept), 0)
 
+    def test_a_recap_whose_printed_line_passes_the_cap_is_marked_cut(self):
+        """print adds a newline, so a recap of exactly the cap prints one byte
+        past it and the worker marks the post truncated: the record says so too."""
+        cap = eod_report_generator.SCRIPT_STDOUT_CAP_BYTES
+        _, cut = eod_report_generator.posted_text("x" * cap)
+        self.assertTrue(cut)
+        text, cut = eod_report_generator.posted_text("x" * (cap - 1))
+        self.assertEqual(("x" * (cap - 1), False), (text, cut))
+
     def test_the_stdout_cap_is_the_workers(self):
         go = (REPO_ROOT / "a2a" / "worker-adapter" / "script.go").read_text()
         self.assertIn("scriptStdoutCap = 64 << 10", go)
