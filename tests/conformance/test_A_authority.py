@@ -2379,8 +2379,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # (#5622) each answer only a report credential their own gate admits
         # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows),
         # and the weekday recap's events read likewise (the eod_report row).
-        # The findings read routes hold it to the findings read rule (the
-        # findings rows below).
+        # The findings read routes hold it to the findings read rule, and the
+        # two findings write routes to the findings write rule (the findings
+        # rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
         reached = sorted(prefix for prefix, roles in h.credential_proxy.ROUTE_ROLES if profile in roles)
         self.assertEqual(

@@ -2282,8 +2282,12 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             with self.subTest(path=path):
                 self.assertEqual(sent, self.headers_for(path))
         # The path part is matched whole: no last slash, no more segment, no
-        # other spelling, and no write route of the queue but the one that has
-        # the path of the list route. The rule reads no method.
+        # other spelling, and neither the update nor the verification route of
+        # the queue. The rule reads no method, so the register and the
+        # publisher's record, which have the paths of the list and publication
+        # reads, get it as those reads do; the surfaced mark and the snooze
+        # expiry get it by the write rule
+        # (test_a_report_credential_is_sent_on_the_two_write_paths_of_the_findings_queue).
         for path in (
             "/v1/findings/", "/v1/findings/ranked/", "/v1/findings/ranked/x", "/v1/findingsx", "/v1/findings-ranked",
             "/v1/findings/f1", "/v1/findings/f1/verified",
