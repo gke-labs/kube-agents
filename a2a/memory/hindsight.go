@@ -89,11 +89,11 @@ type HindsightRecallResult struct {
 	Type string `json:"type,omitempty"`
 	// MentionedAt is when the memory was ingested, as Hindsight reports it.
 	MentionedAt string `json:"mentioned_at,omitempty"`
-	// Repo and Source are set on the project query's reply only
+	// Repo and Source are set on the project query's project records only
 	// (HandleProjectQuery): the record's repository, and its sources as
 	// indexed. Source is always present there, [] when the record has none;
-	// the shared path leaves both empty, and nothing Hindsight answers sets
-	// them (RecallScoped clears them).
+	// its decision records and the shared path leave both empty, and nothing
+	// Hindsight answers sets them (RecallScoped clears them).
 	Repo   string          `json:"repo,omitempty"`
 	Source *[]RecordSource `json:"source,omitempty"`
 }

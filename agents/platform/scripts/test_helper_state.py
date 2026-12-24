@@ -464,6 +464,22 @@ class FingerprintTest(unittest.TestCase):
         self.assertNotEqual(a, helper_state.fingerprint("tick", "Refused", "x", "RBAC:get:pods"))
         self.assertNotEqual(a, helper_state.fingerprint("tick", "Refused", "refused at 2026-12-21T01:02:03Z"))
 
+    def test_a_dotted_word_with_no_digit_is_kept(self):
+        self.assertEqual("config.yaml not found", helper_state.normalise_detail("config.yaml not found"))
+        self.assertNotEqual(helper_state.normalise_detail("config.yaml not found"),
+                            helper_state.normalise_detail("values.yaml not found"))
+
+    def test_failures_differing_in_a_dotted_word_with_no_digit_stay_apart(self):
+        """The other direction: a token rule that merges too much hides a new failure."""
+        pairs = [
+            ("dial api.example.com:443 refused", "dial auth.example.com:443 refused"),
+            ("open config.yaml: no such file", "open values.yaml: no such file"),
+            ("module requests.adapters failed", "module urllib.request failed"),
+        ]
+        for a, b in pairs:
+            with self.subTest(a=a, b=b):
+                self.assertNotEqual(helper_state.fingerprint("tick", "E", a), helper_state.fingerprint("tick", "E", b))
+
     def test_details_differing_only_in_timestamps_ids_hex_and_numbers_share_it(self):
         pairs = [
             ("read failed at 2026-12-21T01:02:03.123456Z", "read failed at 2026-12-22T11:12:13Z"),
@@ -475,6 +491,9 @@ class FingerprintTest(unittest.TestCase):
             ("digest deadbeefcafe gone", "digest abcdefabcdef gone"),
             ("HTTP 503 after 3 tries, 1.5s", "HTTP 504 after 12 tries, 0.25s"),
             ("object 0x7f3a2b1c freed", "object 0x00ff freed"),
+            ("timed out after 1.5s", "timed out after 2s"),
+            ("dial 10.0.0.12:443 refused", "dial 192.168.1.7:8443 refused"),
+            ("exit status 1.", "exit status 137"),
         ]
         for a, b in pairs:
             with self.subTest(a=a, b=b):

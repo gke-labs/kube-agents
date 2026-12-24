@@ -1118,6 +1118,9 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"active", "cur",
 		// A trigger run or a card-stop run of the record.
 		"run",
+		// A run's steps write (runStepsJob), its entry's id copied at the
+		// terminal.
+		"job",
 		// A task that a dead session pod may owe a terminal for (sweptTask):
 		// the record's active task, or the annotation that the gateway
 		// wrote on the pod at spawn.
@@ -1147,6 +1150,18 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		// A proposal: Propose gets the task id and the conversation's key
 		// from its caller and reads no session record.
 		"confirm.go: Propose: proposal recorded",
+		// A schedule tool ask's lines, and a schedule proposal that failed:
+		// the caller's task id comes from its verified credential, and the
+		// ask reads no session record that holds a correlation id.
+		"schedule_confirm.go: proposeScheduleWrite: schedule proposal failed",
+		"schedule_confirm.go: proposeScheduleWrite: schedule list failed",
+		"schedule_confirm.go: proposeScheduleWrite: schedule read failed",
+		"schedule_writer.go: handleScheduleAsk: list",
+		"schedule_writer.go: scheduleAction: schedule delete failed",
+		"schedule_writer.go: scheduleAction: schedule list failed",
+		"schedule_writer.go: scheduleAction: schedule read failed",
+		"schedule_writer.go: scheduleAction: schedule run-now write failed",
+		"schedule_writer.go: scheduleAction: schedule suspend write failed",
 		// A trigger run's mint loop: the run's correlation id is minted with
 		// the run, after its grant.
 		"trigger_ingress.go: handleTriggerSubmit: trigger attempt write failed",
@@ -1307,6 +1322,9 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"session_cap_queue.go: routeParked: session cap: dropped a queued turn's retry: it has left the line",
 		"session_cap_queue.go: routeParked: session cap: queued turn stopped",
 		"trigger_ingress.go: handleTriggerSubmit: trigger run out of mint attempts",
+		// A schedule tool ask whose credential doesn't verify: no task id is
+		// known until it does.
+		"schedule_writer.go: handleScheduleAsk: schedule ask refused: the credential doesn't verify",
 		"trigger_ingress.go: startTriggerIngress: trigger status query dropped: no reply subject in the source's namespace",
 		"trigger_ingress.go: startTriggerIngress: trigger status reply failed",
 		"trigger_ingress.go: startTriggerIngress: trigger submission dropped: no reply subject in the source's namespace",

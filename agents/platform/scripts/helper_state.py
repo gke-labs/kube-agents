@@ -127,15 +127,16 @@ RESERVED_SUMMARY_KEYS = frozenset(
 
 # What a failure's detail loses before it is fingerprinted, in this order:
 # timestamps (ISO 8601, and the store's run stamps), UUIDs, then any word
-# holding a digit (an id such as `task-3f2a`, a pod's hash suffix, a number, a
-# hex string with a digit in it), then a run of hex letters long enough not
+# holding a digit, dots included (an id such as `task-3f2a`, a pod's hash
+# suffix, a number with or without a decimal point, an address, a hex string
+# with a digit in it), then a run of hex letters long enough not
 # to be a word.
 _ISO_TIMESTAMP_RE = re.compile(
     r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
 )
 _RUN_STAMP_RE = re.compile(r"\d{8}T\d{6}(?:\.\d+)?Z?")
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-_WORD_WITH_DIGIT_RE = re.compile(r"[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*")
+_WORD_WITH_DIGIT_RE = re.compile(r"[A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*")
 _HEX_LETTERS_RE = re.compile(r"\b[a-fA-F]{8,}\b")
 _DETAIL_NOISE = (_ISO_TIMESTAMP_RE, _RUN_STAMP_RE, _UUID_RE, _WORD_WITH_DIGIT_RE, _HEX_LETTERS_RE)
 
