@@ -6647,6 +6647,156 @@ Mutation(
         "of the query shape -- the route then answers a raw `;` with no 400",
     ),
     Mutation(
+        "C1-watcher-monitoring-allows-project-number",
+        "agents/platform/scripts/watcher_policy.py",
+        ('_MONITORING_TIMESERIES = re.compile(rf"v3/projects/(?P<project>{PROJECT})/timeSeries")\n',
+         '_MONITORING_TIMESERIES = re.compile(rf"v3/projects/(?P<project>{PROJECT_REF})/timeSeries")\n'),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "match the watcher Monitoring path on PROJECT_REF instead of PROJECT -- "
+        "numeric project numbers then bypass project-ID exclusion rules",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-encoded-semicolon",
+        "agents/platform/scripts/watcher_policy.py",
+        ("        or _MONITORING_ENCODED_SEMICOLON_RE.search(query) is not None\n", ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the percent-encoded semicolon check on Monitoring queries -- "
+        "%3B then passes into pageToken and bypasses the semicolon ban",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-stage1-aggregation",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    allowed_keys = (\n"
+         "        MONITORING_STAGE1_QUERY_KEYS\n"
+         "        if stage == MONITORING_STAGE_PENDING_PODS\n"
+         "        else MONITORING_STAGE2_QUERY_KEYS\n"
+         "    )\n",
+         "    allowed_keys = MONITORING_STAGE2_QUERY_KEYS\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "share the Stage 2 query allowlist with Stage 1 to simplify the branch -- "
+        "Stage 1 then admits aggregation.* query keys",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-keeps-execution-errors",
+        "agents/platform/scripts/watcher_policy.py",
+        ('MONITORING_RESPONSE_EXTRA_FIELDS = ("nextPageToken", "unit")\n',
+         'MONITORING_RESPONSE_EXTRA_FIELDS = ("nextPageToken", "executionErrors", "unit")\n'),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "keep executionErrors in the filtered Monitoring response -- its text "
+        "can name projects of a metrics scope outside the requested project",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-relays-partial-execution-errors",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    if MONITORING_RESPONSE_EXECUTION_ERRORS_KEY in payload:\n"
+         "        execution_errors = payload[MONITORING_RESPONSE_EXECUTION_ERRORS_KEY]\n"
+         "        if execution_errors is not None and execution_errors != []:\n"
+         "            raise MonitoringExecutionErrors()\n",
+         ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the fail-closed check on non-empty executionErrors -- a partial "
+        "Monitoring read then answers 200 with an empty timeSeries list",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-forwards-raw-query",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        elif monitoring_query is not None:\n"
+         "            query_str = monitoring_query.rebuilt_query\n",
+         "        elif monitoring_query is not None:\n"
+         "            query_str = parts.query\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "forward the caller's raw query string after validating it instead of "
+        "rebuilt_query -- parser differentials between broker and upstream then survive",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-scope-check",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):\n"
+         "                return\n"
+         "        if self.api_relay is None:\n",
+         "        if self.api_relay is None:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the pre-fetch scope and hold check on the watcher Monitoring route -- "
+        "unreadable scope.json or spec.hold.all then still reaches Cloud Monitoring",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-relays-coded-body",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if monitoring_query is not None and upstream.content_coding and upstream.body:\n"
+         "            LOGGER.warning(WATCHER_GCP_UPSTREAM_CODED_LOG, label, request_id, upstream.status)\n"
+         "            self._json(\n"
+         "                HTTPStatus.BAD_GATEWAY,\n"
+         "                {\"error\": WATCHER_K8S_UNRELAYABLE_ERROR, \"code\": WATCHER_K8S_UNRELAYABLE_CODE},\n"
+         "            )\n"
+         "            return\n",
+         ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the Content-Encoding refusal on the watcher Monitoring route -- "
+        "a coded Monitoring body is then parsed or relayed raw without decoding",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-response-filter",
+        "agents/platform/scripts/watcher_policy.py",
+        ("                or series_project != project\n", ""),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the project_id match in filter_monitoring_timeseries -- cross-project "
+        "series from a metrics scope then pass back to the watcher",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-drops-include-holds",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        try:\n"
+         "            self.exclusions.check(project, location, cluster, include_holds=True)\n",
+         "        try:\n"
+         "            self.exclusions.check(project, location, cluster, include_holds=False)\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop include_holds=True in _is_excluded_or_held_cluster -- held clusters' "
+        "timeSeries entries then leak past the response filter",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-allows-duplicate-query-key",
+        "agents/platform/scripts/watcher_policy.py",
+        ("        if raw_key not in MONITORING_STAGE2_QUERY_KEYS or raw_key in params:\n",
+         "        if raw_key not in MONITORING_STAGE2_QUERY_KEYS:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the duplicate-key check in parse_monitoring_timeseries_request -- "
+        "repeated filter= or view= parameters can then create parser differentials",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-non200-2xx-filter",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        elif (\n"
+         "            monitoring_query is not None\n"
+         "            and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES\n"
+         "        ):\n",
+         "        elif monitoring_query is not None and upstream.status == HTTPStatus.OK:\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "filter only HTTP 200 responses instead of all 2xx -- a 206 Partial Content "
+        "answer then bypasses timeSeries[] filtering and executionErrors stripping",
+    ),
+    Mutation(
+        "C1-watcher-monitoring-skips-post-fetch-scope-check",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):\n"
+         "                return\n"
+         "            try:\n"
+         "                filtered = watcher_policy.filter_monitoring_timeseries(\n",
+         "            try:\n"
+         "                filtered = watcher_policy.filter_monitoring_timeseries(\n"),
+        "test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics",
+        "drop the post-fetch scope/hold re-check on the watcher Monitoring route -- "
+        "a hold.json corrupted mid-request then answers 200 on an empty page",
+    ),
+    Mutation(
+        "C2-custom-universe-allows-commercial-monitoring",
+        "agents/platform/scripts/watcher_policy.py",
+        ("    if host == expected_monitoring:\n",
+         "    if host in (expected_monitoring, MONITORING_HOST):\n"),
+        "test_C2_custom_universe_refuses_commercial_googleapis_relays",
+        "admit commercial monitoring.googleapis.com alongside monitoring.<universe_domain> "
+        "-- a custom-universe token then crosses into the commercial universe",
+    ),
+    Mutation(
         "C1-gateway-metadata-dns-rule-widened-to-a-range",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent-egress-allowlist.yaml",
         ("        - port: 53\n          protocol: TCP\n      to:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: kube-system\n          podSelector:\n            matchLabels:\n              k8s-app: kube-dns\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: kube-system\n          podSelector:\n            matchLabels:\n              k8s-app: node-local-dns\n        - ipBlock:\n            cidr: 169.254.20.10/32\n        - ipBlock:\n            cidr: 169.254.169.254/32\n        - ipBlock:\n            cidr: 10.96.0.10/32\n    - ports:\n        - port: 80\n",
