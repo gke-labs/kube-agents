@@ -2555,7 +2555,7 @@ class TestScriptMode(unittest.TestCase):
         broker = self.broker()
         url = broker.url
 
-        def refused(request):
+        def refused(request, *, read_timeout=None):
             raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
 
         import credential_proxy_client
