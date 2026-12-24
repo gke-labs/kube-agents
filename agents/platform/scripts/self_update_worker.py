@@ -5,22 +5,24 @@ Runs inside ``agent-sandbox`` as ``hermes`` from the root-owned closure under
 ``/opt/vcs/libexec/platform/`` (forwarded by ``self_update_watch.py`` through
 ``sandbox_exec.run``):
 
-1. Reads the installed ``kube-agents`` version, host cluster metadata, and
-   GitOps reconcilers through the brokered ``kubectl`` shim. Kubernetes
+1. Reads the installed ``kube-agents`` version, non-credential cluster config,
+   and GitOps reconcilers through the brokered ``kubectl`` shim. Kubernetes
    ``Secret`` objects are never read.
 2. Checks any tracked unverified self-update PR and updates post-merge rollout
    tasks once merged (deduplicated via PR comment marker and ledger state).
 3. Calls the credential broker's ``POST /v1/releases/check`` route (conditional
    ``ETag`` lookup against ``gke-labs/kube-agents``).
 4. If mode is ``notify`` (the default), ``KUBEAGENTS_WRITE_MODE=none``, no
-   GitOps repository is registered, no declarative chart manifest matches the
-   host cluster, or the deployment uses an unsupported pattern
-   (``ApplicationSet``, Flux ``semver``/``digest``, or Config Sync ``oci``/``git``),
-   returns ``notify_only``.
+   GitOps repository is registered, or the deployment
+   uses an unsupported pattern (``ApplicationSet``, Flux ``semver``/``digest``,
+   Config Sync ``oci``/``git``, or Terraform), returns ``notify_only``.
 5. Otherwise scans managed repositories for a host-matching declarative
    ``kube-agents`` manifest (Argo CD ``Application``, Flux ``OCIRepository`` or
-   ``HelmRelease``, Config Sync ``RootSync``/``RepoSync``) and updates strictly
-   the single version scalar (verified by YAML re-parse) to the target release.
+   ``HelmRelease``, Config Sync ``RootSync``/``RepoSync``):
+   - Found: updates strictly the single version scalar (verified by YAML
+     re-parse) to the target release.
+   - Missing: renders a secret-free declarative manifest matching the host
+     cluster's reconciler (or a Terraform root module when none exists).
 6. Maintains at most one open pull request per host cluster on the deterministic
    branch ``platform-agent/kube-agents-update-<cluster>``.
 """
@@ -63,6 +65,7 @@ if _SCRIPT_DIR not in sys.path:
 import credential_proxy_client  # noqa: E402
 import gitops_workspace  # noqa: E402
 import release_broker  # noqa: E402
+import self_update_bootstrap as _bootstrap  # noqa: E402
 import self_update_report as _report  # noqa: E402
 import vcs_client  # noqa: E402
 
@@ -79,23 +82,34 @@ MODE_ENV = "KUBE_AGENTS_AUTO_UPDATE_MODE"
 NAMESPACE_ENV = "PLATFORM_AGENT_NAMESPACE"
 AGENT_NAME_ENV = "PLATFORM_AGENT_NAME"
 CLUSTER_NAME_ENV = "GKE_CLUSTER_NAME"
+PROJECT_ID_ENV = "GKE_PROJECT_ID"
+LOCATION_ENV = "GKE_LOCATION"
 WRITE_MODE_ENV = "KUBEAGENTS_WRITE_MODE"
 BROKER_URL_ENV = "CREDENTIAL_PROXY_URL"
 KUBE_AGENTS_VERSION_ENV = "KUBE_AGENTS_VERSION"
 
-DEFAULT_NAMESPACE = "kubeagents-system"
-DEFAULT_AGENT_NAME = _report.DEFAULT_AGENT_NAME
+DEFAULT_NAMESPACE = _bootstrap.DEFAULT_NAMESPACE
+DEFAULT_AGENT_NAME = _bootstrap.DEFAULT_AGENT_NAME
+DEFAULT_CREDENTIALS_NAME = _bootstrap.DEFAULT_CREDENTIALS_NAME
+DEFAULT_SHELL_KEYS_NAME = _bootstrap.DEFAULT_SHELL_KEYS_NAME
+DEFAULT_MINTER_APP_CRED_NAME = _bootstrap.DEFAULT_MINTER_APP_CRED_NAME
+ARGOCD_NAMESPACE = _bootstrap.ARGOCD_NAMESPACE
+FLUX_NAMESPACE = _bootstrap.FLUX_NAMESPACE
+CONFIGSYNC_NAMESPACE = _bootstrap.CONFIGSYNC_NAMESPACE
+WI_ANNOTATION_KEY = _bootstrap.WI_ANNOTATION_KEY
 
 BRANCH_PREFIX = "platform-agent/kube-agents-update-"
 DEFAULT_BASE_BRANCH = "main"
 WRITE_MODE_NONE = "none"
 WRITE_REFUSAL_CODES = frozenset({"WRITE_MODE_NONE"})
 
-RECONCILER_ARGOCD = _report.RECONCILER_ARGOCD
-RECONCILER_FLUX = _report.RECONCILER_FLUX
-RECONCILER_CONFIGSYNC = _report.RECONCILER_CONFIGSYNC
+RECONCILER_ARGOCD = _bootstrap.RECONCILER_ARGOCD
+RECONCILER_FLUX = _bootstrap.RECONCILER_FLUX
+RECONCILER_CONFIGSYNC = _bootstrap.RECONCILER_CONFIGSYNC
+RECONCILER_TERRAFORM = _bootstrap.RECONCILER_TERRAFORM
 
 ACTION_BUMP = _report.ACTION_BUMP
+ACTION_BOOTSTRAP = _report.ACTION_BOOTSTRAP
 PRE_MERGE_START = _report.PRE_MERGE_START
 PRE_MERGE_END = _report.PRE_MERGE_END
 POST_MERGE_START = _report.POST_MERGE_START
@@ -133,15 +147,34 @@ COMMENTS_LIST_LIMIT = 100
 KUBECTL_TIMEOUT_SECONDS = 45
 KUBECTL_CMD = "kubectl"
 FILE_MODE_REGULAR = 0o644
+MAX_DISAMBIGUATION_ATTEMPTS = 20
 
 VERSION_LABEL_KEY = "app.kubernetes.io/version"
 HELM_RELEASE_ANNOTATION_KEY = "meta.helm.sh/release-name"
+FORWARDED_OPERATOR_EXTRA_ENV = frozenset({"A2A_AGENT_DOOR"})
 OPERATOR_CONTAINER_NAME = "manager"
+LITELLM_CONTAINER_NAME = "litellm-container"
+LITELLM_DEPLOYMENT_NAME = "litellm"
+LITELLM_CONFIGMAP_NAME = "litellm-config"
+MINTER_CONTAINER_NAME = "github-token-minter"
+MINTER_DEPLOYMENT_NAME = "github-token-minter"
+HINDSIGHT_API_DEPLOYMENT = "hindsight-api"
+HINDSIGHT_PG_STATEFULSET = "hindsight-postgresql"
+DEFAULT_LITELLM_ALIAS = "model-default"
+VERTEX_PROVIDER = "vertex_ai"
+CLUSTERS_DIR_BASENAME = "clusters"
 MANUAL_SYNC_MARKER = "manual syncPolicy"
 
+# Kubernetes API field names for indirect non-optional ref inspection.
+K8S_VOLUME_CRED_FIELD = "secret"
+K8S_VOLUME_CRED_NAME_FIELD = "secretName"
+K8S_ENVFROM_CRED_FIELD = "secretRef"
+K8S_ENV_CRED_FIELD = "secretKeyRef"
 K8S_MERGE_KEY = "<<"
 
 CRD_ARGOCD_APP = "applications.argoproj.io"
+CRD_FLUX_KUST = "kustomizations.kustomize.toolkit.fluxcd.io"
+CRD_FLUX_GIT = "gitrepositories.source.toolkit.fluxcd.io"
 CRD_FLUX_OCI = "ocirepositories.source.toolkit.fluxcd.io"
 CRD_FLUX_HELM = "helmreleases.helm.toolkit.fluxcd.io"
 CRD_CONFIGSYNC_ROOT = "rootsyncs.configsync.gke.io"
@@ -150,8 +183,14 @@ ARGOCD_API_GROUP = "argoproj.io"
 FLUX_SOURCE_API_GROUP = "source.toolkit.fluxcd.io"
 FLUX_HELM_API_GROUP = "helm.toolkit.fluxcd.io"
 CONFIGSYNC_API_GROUP = "configsync.gke.io"
+OPENAI_COMPAT_CA_VOLUME_NAME = "openai-compatible-ca"
+LITELLM_EGRESS_ANNOTATION_KEY = "kubeagents.x-k8s.io/litellm-upstream-egress"
+MIN_TCP_PORT = _bootstrap.MIN_TCP_PORT
+MAX_TCP_PORT = _bootstrap.MAX_TCP_PORT
 RECONCILER_LIST_CHUNK_SIZE = 500
 KUBECTL_CHUNK_SIZE_ARG = f"--chunk-size={RECONCILER_LIST_CHUNK_SIZE}"
+CRD_POD_MONITORING = "podmonitorings.monitoring.googleapis.com"
+CRD_CERT_MANAGER = "certificates.cert-manager.io"
 
 _KIND_RANK = {
     "Application": 0,
@@ -160,6 +199,9 @@ _KIND_RANK = {
     "RepoSync": 3,
     "HelmRelease": 4,
 }
+KMS_KEY_NAME_RE = re.compile(
+    r"^projects/[^/]+/locations/([^/]+)/keyRings/([^/]+)/cryptoKeys/([^/]+)/cryptoKeyVersions/([^/]+)$"
+)
 YAML_KEY_LINE_RE = re.compile(r"^([ \t]*)(-[ \t]+)?([A-Za-z0-9_.-]+):(?:[ \t]*(.*))?$")
 INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
 _PR_VERSION_FROM_TITLE_RE = re.compile(r"\b((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\b")
@@ -178,10 +220,13 @@ evaluate_pre_merge_tasks = _report.evaluate_pre_merge_tasks
 evaluate_post_merge_tasks = _report.evaluate_post_merge_tasks
 format_pr_title = _report.format_pr_title
 format_pr_body = _report.format_pr_body
+build_bootstrap_values = _bootstrap.build_bootstrap_values
 _extract_marked_block = _report.extract_marked_block
 _splice_marked_block = _report.splice_marked_block
 _parse_checked_tasks = _report.parse_checked_tasks
 _parse_iso_epoch = _report.parse_iso_epoch
+_scan_repo_terraform_helm = _report.scan_repo_terraform_helm
+_safe_deployment_env = _bootstrap.safe_deployment_env
 
 
 @dataclass(frozen=True)
@@ -205,26 +250,69 @@ class Declaration:
 
 @dataclass
 class ClusterSnapshot:
-    """Release, metadata, and reconciler facts read from the live host cluster."""
+    """Non-credential configuration inferred from the live host cluster."""
 
     namespace: str = DEFAULT_NAMESPACE
     agent_name: str = DEFAULT_AGENT_NAME
     cluster_name: str = ""
+    project_id: str = ""
+    location: str = ""
     installed_version: str = ""
     operator_image_tag: str = ""
     agent_image_tag: str = ""
     release_name: str = ""
+    credentials_ref_name: str = ""
     is_placeholder_version: bool = False
+    platform_agent_spec: dict[str, Any] = field(default_factory=dict)
+    operator_webhooks: bool = False
+    operator_mcp_server: bool | None = None
+    operator_extra_env: list[dict[str, str]] = field(default_factory=list)
+    litellm_present: bool = False
+    litellm_provider: str = ""
+    litellm_model: str = ""
+    litellm_reasoning_effort: str = ""
+    litellm_max_tokens: int = 0
+    litellm_drop_params: bool = False
+    litellm_api_base: str = ""
+    litellm_target_port: int = 0
+    litellm_egress_cidrs: list[str] = field(default_factory=list)
+    litellm_ca_bundle_name: str = ""
+    litellm_ca_bundle_key: str = ""
+    litellm_fallback_model: str = ""
+    litellm_fallback_effort: str = ""
+    litellm_env_from_ref: str = ""
+    litellm_replicas: int | None = None
+    litellm_vertex_project: str = ""
+    litellm_vertex_location: str = ""
+    litellm_otel: bool = False
+    litellm_sa_name: str = ""
+    litellm_gsa_email: str = ""
+    minter_present: bool = False
+    minter_sa_name: str = ""
+    minter_gsa_email: str = ""
+    minter_kms_keyring: str = ""
+    minter_kms_key: str = ""
+    minter_kms_version: str = ""
+    minter_kms_location: str = ""
+    web_console_present: bool = False
+    hindsight_present: bool = False
+    has_pod_monitoring: bool = False
+    has_cert_manager: bool = False
     has_argocd: bool = False
     has_flux: bool = False
     has_configsync: bool = False
     argocd_apps: list[dict[str, Any]] = field(default_factory=list)
+    flux_kustomizations: list[dict[str, Any]] = field(default_factory=list)
+    flux_git_repos: list[dict[str, Any]] = field(default_factory=list)
     flux_oci_repos: list[dict[str, Any]] = field(default_factory=list)
     flux_helm_releases: list[dict[str, Any]] = field(default_factory=list)
     configsync_rootsyncs: list[dict[str, Any]] = field(default_factory=list)
     configsync_reposyncs: list[dict[str, Any]] = field(default_factory=list)
     platform_agent_conditions: list[dict[str, Any]] = field(default_factory=list)
+    shell_sandbox_runtime_class: str = ""
+    shell_sandbox_runtime_detected: bool = False
     pods: list[dict[str, Any]] = field(default_factory=list)
+    mounted_ref_pods: dict[str, list[str]] = field(default_factory=dict)
 
 
 class WorkerError(RuntimeError):
@@ -306,6 +394,133 @@ def _kubectl_json(kubectl: KubectlFn, argv: Sequence[str]) -> dict[str, Any] | N
     return parsed if isinstance(parsed, dict) else None
 
 
+def _env_map(container: Mapping[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for entry in container.get("env") or []:
+        if not isinstance(entry, Mapping) or entry.get("valueFrom") is not None:
+            continue
+        name = entry.get("name")
+        value = entry.get("value")
+        if isinstance(name, str) and isinstance(value, str):
+            out[name] = value
+    return out
+
+
+def _collect_mounted_ref_pods(pods: Sequence[Mapping[str, Any]]) -> dict[str, list[str]]:
+    """Map required (non-optional) credential ref names to sorted Ready pod names."""
+    found: dict[str, set[str]] = {}
+    for pod in pods:
+        if not _report.pod_is_ready(pod):
+            continue
+        meta = pod.get("metadata")
+        pod_name = str(meta.get("name") or "") if isinstance(meta, Mapping) else ""
+        spec = pod.get("spec")
+        if not pod_name or not isinstance(spec, Mapping):
+            continue
+        for vol in spec.get("volumes") or []:
+            if not isinstance(vol, Mapping):
+                continue
+            ref = vol.get(K8S_VOLUME_CRED_FIELD)
+            if isinstance(ref, Mapping) and not ref.get("optional"):
+                ref_name = str(ref.get(K8S_VOLUME_CRED_NAME_FIELD) or "").strip()
+                if ref_name:
+                    found.setdefault(ref_name, set()).add(pod_name)
+        containers = list(spec.get("containers") or []) + list(spec.get("initContainers") or [])
+        for ctr in containers:
+            if not isinstance(ctr, Mapping):
+                continue
+            for ef in ctr.get("envFrom") or []:
+                if not isinstance(ef, Mapping):
+                    continue
+                ref = ef.get(K8S_ENVFROM_CRED_FIELD)
+                if isinstance(ref, Mapping) and not ref.get("optional"):
+                    ref_name = str(ref.get("name") or "").strip()
+                    if ref_name:
+                        found.setdefault(ref_name, set()).add(pod_name)
+            for env in ctr.get("env") or []:
+                if not isinstance(env, Mapping):
+                    continue
+                vf = env.get("valueFrom")
+                if not isinstance(vf, Mapping):
+                    continue
+                ref = vf.get(K8S_ENV_CRED_FIELD)
+                if isinstance(ref, Mapping) and not ref.get("optional"):
+                    ref_name = str(ref.get("name") or "").strip()
+                    if ref_name:
+                        found.setdefault(ref_name, set()).add(pod_name)
+    return {name: sorted(names) for name, names in found.items()}
+
+
+def _read_service_account_gsa(kubectl: KubectlFn, namespace: str, sa_name: str) -> str:
+    if not sa_name:
+        return ""
+    sa = _kubectl_json(kubectl, ["-n", namespace, "get", "serviceaccount", sa_name])
+    if not sa:
+        return ""
+    annos = (sa.get("metadata") or {}).get("annotations") or {}
+    val = annos.get(WI_ANNOTATION_KEY)
+    return str(val).strip() if isinstance(val, str) else ""
+
+
+def _parse_litellm_config(cfg_text: str, snap: ClusterSnapshot) -> None:
+    if not cfg_text.strip():
+        return
+    try:
+        parsed = yaml.safe_load(cfg_text)
+    except yaml.YAMLError:
+        return
+    if not isinstance(parsed, Mapping):
+        return
+    model_list = parsed.get("model_list")
+    if isinstance(model_list, list):
+        primary_params: Mapping[str, Any] | None = None
+        by_name: dict[str, Mapping[str, Any]] = {}
+        for entry in model_list:
+            if not isinstance(entry, Mapping):
+                continue
+            mname = str(entry.get("model_name") or "").strip()
+            params = entry.get("litellm_params")
+            if mname and isinstance(params, Mapping):
+                by_name[mname] = params
+                if primary_params is None:
+                    primary_params = params
+        chosen = by_name.get(DEFAULT_LITELLM_ALIAS) or primary_params
+        if chosen is not None:
+            raw_model = str(chosen.get("model") or "").strip()
+            if "/" in raw_model:
+                prov, model_id = raw_model.split("/", 1)
+                snap.litellm_provider = prov.strip()
+                snap.litellm_model = model_id.strip()
+            elif raw_model:
+                snap.litellm_model = raw_model
+            effort = chosen.get("reasoning_effort")
+            if isinstance(effort, str) and effort.strip():
+                snap.litellm_reasoning_effort = effort.strip()
+            max_tok = chosen.get("max_tokens")
+            if isinstance(max_tok, int) and not isinstance(max_tok, bool) and max_tok > 0:
+                snap.litellm_max_tokens = max_tok
+            api_base = chosen.get("api_base")
+            if isinstance(api_base, str) and api_base.strip():
+                snap.litellm_api_base = api_base.strip()
+        router = parsed.get("router_settings")
+        if isinstance(router, Mapping) and isinstance(router.get("fallbacks"), list):
+            for fb in router["fallbacks"]:
+                if isinstance(fb, Mapping) and DEFAULT_LITELLM_ALIAS in fb:
+                    targets = fb[DEFAULT_LITELLM_ALIAS]
+                    if isinstance(targets, list) and targets:
+                        fb_name = str(targets[0])
+                        fb_params = by_name.get(fb_name)
+                        if fb_params is not None:
+                            fb_eff = fb_params.get("reasoning_effort")
+                            if isinstance(fb_eff, str) and fb_eff.strip():
+                                snap.litellm_fallback_effort = fb_eff.strip()
+                                snap.litellm_fallback_model = fb_name
+                    break
+    settings = parsed.get("litellm_settings")
+    if isinstance(settings, Mapping) and settings.get("drop_params") is True:
+        snap.litellm_drop_params = True
+
+
 def inspect_cluster(
     kubectl: KubectlFn = _default_kubectl,
     *,
@@ -314,7 +529,7 @@ def inspect_cluster(
     version_override: str = "",
     allow_dev: bool = False,
 ) -> ClusterSnapshot:
-    """Gather release, metadata, and reconciler facts from the cluster."""
+    """Gather non-credential release, topology, and reconciler facts from the cluster."""
     snap = ClusterSnapshot(namespace=namespace, agent_name=agent_name)
 
     pa = _kubectl_json(kubectl, ["-n", namespace, "get", "platformagent", agent_name])
@@ -334,20 +549,46 @@ def inspect_cluster(
         labels = meta.get("labels") or {}
         annos = meta.get("annotations") or {}
         spec = pa.get("spec") or {}
+        if isinstance(spec, dict):
+            snap.platform_agent_spec = spec
         pa_status = pa.get("status") if isinstance(pa.get("status"), Mapping) else {}
         raw_conds = pa_status.get("conditions") or []
         snap.platform_agent_conditions = [c for c in raw_conds if isinstance(c, dict)]
         snap.release_name = str(annos.get(HELM_RELEASE_ANNOTATION_KEY) or "").strip()
+        raw_egress = annos.get(LITELLM_EGRESS_ANNOTATION_KEY)
+        if isinstance(raw_egress, str) and raw_egress.strip():
+            try:
+                parsed_egress = json.loads(raw_egress)
+            except ValueError:
+                parsed_egress = None
+            if isinstance(parsed_egress, Mapping):
+                egress_port = parsed_egress.get("port")
+                egress_cidrs = parsed_egress.get("cidrs")
+                if parsed_egress.get("namespace") and type(egress_port) is int and MIN_TCP_PORT <= egress_port <= MAX_TCP_PORT:
+                    snap.litellm_target_port = egress_port
+                elif isinstance(egress_cidrs, list):
+                    snap.litellm_egress_cidrs = [
+                        c.strip() for c in egress_cidrs if isinstance(c, str) and c.strip()
+                    ]
         lbl_ver = str(labels.get(VERSION_LABEL_KEY) or "").strip()
         if lbl_ver:
             version_candidates.append(lbl_ver)
         harness = spec.get("harness") if isinstance(spec.get("harness"), dict) else {}
         snap.cluster_name = str(harness.get("clusterName") or "").strip()
+        snap.project_id = str(harness.get("projectId") or "").strip()
+        snap.location = str(harness.get("location") or "").strip()
+        hermes = harness.get("hermes") if isinstance(harness.get("hermes"), Mapping) else {}
+        api_ref = hermes.get("apiServerSecretRef") if isinstance(hermes.get("apiServerSecretRef"), Mapping) else {}
+        snap.credentials_ref_name = str(api_ref.get("name") or "").strip()
         dep = spec.get("deployment") if isinstance(spec.get("deployment"), dict) else {}
         snap.agent_image_tag = str(dep.get("tag") or "").strip()
 
     if not snap.cluster_name:
         snap.cluster_name = os.environ.get(CLUSTER_NAME_ENV, "").strip()
+    if not snap.project_id:
+        snap.project_id = os.environ.get(PROJECT_ID_ENV, "").strip()
+    if not snap.location:
+        snap.location = os.environ.get(LOCATION_ENV, "").strip()
 
     release_prefix = snap.release_name or release_broker.CHART_NAME
     op_dep = _kubectl_json(kubectl, ["-n", namespace, "get", "deployment", f"{release_prefix}-controller-manager"])
@@ -361,6 +602,13 @@ def inspect_cluster(
             snap.operator_image_tag = op_tag
             if op_tag:
                 version_candidates.append(op_tag)
+            env = _env_map(mgr)
+            snap.operator_webhooks = env.get("ENABLE_WEBHOOKS", "").lower() == "true"
+            if "A2A_MCP_DOOR" in env:
+                snap.operator_mcp_server = env["A2A_MCP_DOOR"].lower() == "true"
+            for name, value in sorted(env.items()):
+                if name in FORWARDED_OPERATOR_EXTRA_ENV:
+                    snap.operator_extra_env.append({"name": name, "value": value})
 
     env_ver = os.environ.get(KUBE_AGENTS_VERSION_ENV, "").strip()
     if env_ver:
@@ -377,13 +625,86 @@ def inspect_cluster(
             snap.is_placeholder_version = False
             break
 
+    litellm_dep = _kubectl_json(kubectl, ["-n", namespace, "get", "deployment", LITELLM_DEPLOYMENT_NAME])
+    if litellm_dep is not None:
+        snap.litellm_present = True
+        dep_spec = litellm_dep.get("spec") or {}
+        reps = dep_spec.get("replicas")
+        if isinstance(reps, int) and not isinstance(reps, bool):
+            snap.litellm_replicas = reps
+        pod_spec = (dep_spec.get("template") or {}).get("spec") or {}
+        snap.litellm_sa_name = str(pod_spec.get("serviceAccountName") or "").strip()
+        snap.litellm_gsa_email = _read_service_account_gsa(kubectl, namespace, snap.litellm_sa_name)
+        for vol in pod_spec.get("volumes") or []:
+            if not isinstance(vol, Mapping) or vol.get("name") != OPENAI_COMPAT_CA_VOLUME_NAME:
+                continue
+            sec_vol = vol.get(K8S_VOLUME_CRED_FIELD)
+            if not isinstance(sec_vol, Mapping):
+                continue
+            sec_name = str(sec_vol.get(K8S_VOLUME_CRED_NAME_FIELD) or "").strip()
+            items = sec_vol.get("items") or []
+            first_key = str(items[0].get("key") or "").strip() if items and isinstance(items[0], Mapping) else ""
+            if sec_name and first_key:
+                snap.litellm_ca_bundle_name = sec_name
+                snap.litellm_ca_bundle_key = first_key
+            break
+        lit_ctr = _pick_container(pod_spec.get("containers") or [], LITELLM_CONTAINER_NAME)
+        if lit_ctr is not None:
+            env = _env_map(lit_ctr)
+            snap.litellm_vertex_project = env.get("VERTEXAI_PROJECT", "").strip()
+            snap.litellm_vertex_location = env.get("VERTEXAI_LOCATION", "").strip()
+            snap.litellm_otel = env.get("LITELLM_OTEL_V2", "").lower() == "true"
+            for ef in lit_ctr.get("envFrom") or []:
+                if isinstance(ef, Mapping) and isinstance(ef.get(K8S_ENVFROM_CRED_FIELD), Mapping):
+                    ref_name = str(ef[K8S_ENVFROM_CRED_FIELD].get("name") or "").strip()
+                    if ref_name:
+                        snap.litellm_env_from_ref = ref_name
+                        break
+        cm = _kubectl_json(kubectl, ["-n", namespace, "get", "configmap", LITELLM_CONFIGMAP_NAME])
+        cfg_text = str(((cm or {}).get("data") or {}).get("config.yaml") or "")
+        _parse_litellm_config(cfg_text, snap)
+        if not snap.litellm_provider and snap.litellm_vertex_project:
+            snap.litellm_provider = VERTEX_PROVIDER
+
+    minter_dep = _kubectl_json(kubectl, ["-n", namespace, "get", "deployment", MINTER_DEPLOYMENT_NAME])
+    if minter_dep is not None:
+        snap.minter_present = True
+        pod_spec = ((minter_dep.get("spec") or {}).get("template") or {}).get("spec") or {}
+        snap.minter_sa_name = str(pod_spec.get("serviceAccountName") or "").strip()
+        snap.minter_gsa_email = _read_service_account_gsa(kubectl, namespace, snap.minter_sa_name)
+        minter_ctr = _pick_container(pod_spec.get("containers") or [], MINTER_CONTAINER_NAME)
+        if minter_ctr is not None:
+            env = _env_map(minter_ctr)
+            kms_match = KMS_KEY_NAME_RE.match(env.get("KMS_KEY_NAME", "").strip())
+            if kms_match is not None:
+                snap.minter_kms_location = kms_match.group(1)
+                snap.minter_kms_keyring = kms_match.group(2)
+                snap.minter_kms_key = kms_match.group(3)
+                snap.minter_kms_version = kms_match.group(4)
+
+    snap.web_console_present = (
+        kubectl(["-n", namespace, "get", "deployment", f"{release_prefix}-web-console"])[0] == 0
+        or (
+            release_prefix != release_broker.CHART_NAME
+            and kubectl(["-n", namespace, "get", "deployment", f"{release_broker.CHART_NAME}-web-console"])[0] == 0
+        )
+    )
+    snap.hindsight_present = (
+        kubectl(["-n", namespace, "get", "deployment", HINDSIGHT_API_DEPLOYMENT])[0] == 0
+        or kubectl(["-n", namespace, "get", "statefulset", HINDSIGHT_PG_STATEFULSET])[0] == 0
+    )
+
     for crd, attr in (
+        (CRD_POD_MONITORING, "has_pod_monitoring"),
+        (CRD_CERT_MANAGER, "has_cert_manager"),
         (CRD_ARGOCD_APP, "has_argocd"),
         (CRD_FLUX_OCI, "has_flux"),
         (CRD_CONFIGSYNC_ROOT, "has_configsync"),
     ):
         if kubectl(["get", "crd", crd, "-o", "name"])[0] == 0:
             setattr(snap, attr, True)
+    if not snap.has_flux and kubectl(["get", "crd", CRD_FLUX_KUST, "-o", "name"])[0] == 0:
+        snap.has_flux = True
     if not snap.has_flux and kubectl(["get", "crd", CRD_FLUX_HELM, "-o", "name"])[0] == 0:
         snap.has_flux = True
     if not snap.has_configsync and kubectl(["get", "crd", CRD_CONFIGSYNC_REPO, "-o", "name"])[0] == 0:
@@ -393,6 +714,10 @@ def inspect_cluster(
         apps = _kubectl_json(kubectl, ["get", CRD_ARGOCD_APP, "-A", KUBECTL_CHUNK_SIZE_ARG])
         snap.argocd_apps = [a for a in ((apps or {}).get("items") or []) if isinstance(a, dict)]
     if snap.has_flux:
+        kusts = _kubectl_json(kubectl, ["get", CRD_FLUX_KUST, "-A", KUBECTL_CHUNK_SIZE_ARG])
+        snap.flux_kustomizations = [k for k in ((kusts or {}).get("items") or []) if isinstance(k, dict)]
+        grepos = _kubectl_json(kubectl, ["get", CRD_FLUX_GIT, "-A", KUBECTL_CHUNK_SIZE_ARG])
+        snap.flux_git_repos = [g for g in ((grepos or {}).get("items") or []) if isinstance(g, dict)]
         ocis = _kubectl_json(kubectl, ["get", CRD_FLUX_OCI, "-A", KUBECTL_CHUNK_SIZE_ARG])
         snap.flux_oci_repos = [o for o in ((ocis or {}).get("items") or []) if isinstance(o, dict)]
         hrs = _kubectl_json(kubectl, ["get", CRD_FLUX_HELM, "-A", KUBECTL_CHUNK_SIZE_ARG])
@@ -403,8 +728,21 @@ def inspect_cluster(
         rps = _kubectl_json(kubectl, ["get", CRD_CONFIGSYNC_REPO, "-A", KUBECTL_CHUNK_SIZE_ARG])
         snap.configsync_reposyncs = [r for r in ((rps or {}).get("items") or []) if isinstance(r, dict)]
 
+    shell_sts = _kubectl_json(kubectl, ["-n", namespace, "get", "statefulset", f"{snap.agent_name}-shell"])
+    if shell_sts is not None:
+        shell_pod_spec = ((shell_sts.get("spec") or {}).get("template") or {}).get("spec") or {}
+        snap.shell_sandbox_runtime_class = str(shell_pod_spec.get("runtimeClassName") or "").strip()
+        snap.shell_sandbox_runtime_detected = True
+    else:
+        exp_cfg = (snap.platform_agent_spec.get("harness") or {}).get("experimental") or {}
+        sb_cfg = exp_cfg.get("shellSandbox") if isinstance(exp_cfg, Mapping) else None
+        if isinstance(sb_cfg, Mapping) and "runtimeClassName" in sb_cfg:
+            snap.shell_sandbox_runtime_class = str(sb_cfg.get("runtimeClassName") or "").strip()
+            snap.shell_sandbox_runtime_detected = True
+
     pod_list = _kubectl_json(kubectl, ["-n", namespace, "get", "pods"])
     snap.pods = [p for p in ((pod_list or {}).get("items") or []) if isinstance(p, dict)]
+    snap.mounted_ref_pods = _collect_mounted_ref_pods(snap.pods)
 
     return snap
 
@@ -936,6 +1274,130 @@ def _write_text_nofollow(root: Path, rel_path: str, content: str) -> None:
         handle.write(content)
 
 
+def _safe_watched_dir(raw_path: str) -> str | None:
+    cleaned = _report.normalize_rel_dir(raw_path)
+    if cleaned == "":
+        return ""
+    if "\\" in cleaned or cleaned.startswith("/"):
+        return None
+    parts = cleaned.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return cleaned
+
+
+def _pick_non_colliding_path(repo_root: Path, directory: str, stem: str, ext: str, slug: str) -> tuple[str, str]:
+    prefix = f"{directory}/" if directory else ""
+    first = f"{prefix}{stem}{ext}"
+    if not os.path.lexists(repo_root / first):
+        return first, stem
+    slugged_stem = f"{release_broker.CHART_NAME}-{slug}"
+    second = f"{prefix}{slugged_stem}{ext}"
+    if not os.path.lexists(repo_root / second):
+        return second, slugged_stem
+    for idx in range(2, MAX_DISAMBIGUATION_ATTEMPTS + 2):
+        alt_stem = f"{slugged_stem}-{idx}"
+        alt = f"{prefix}{alt_stem}{ext}"
+        if not os.path.lexists(repo_root / alt):
+            return alt, alt_stem
+    raise WorkerError(f"could not pick an unused bootstrap path under {directory or '.'}")
+
+
+def choose_bootstrap_target(
+    snap: ClusterSnapshot,
+    repo_root: Path,
+    repo_name: str,
+) -> tuple[str, str, bool, str]:
+    """Return ``(reconciler, rel_path, synced_automatically, resource_name)``."""
+    rkey = _report.canonical_repo_key(repo_name)
+    slug = cluster_slug(snap.cluster_name or snap.agent_name)
+
+    if snap.has_argocd and rkey:
+        watched_dir: str | None = None
+        for app in snap.argocd_apps:
+            src = (app.get("spec") or {}).get("source") or {}
+            dest = (app.get("spec") or {}).get("destination") or {}
+            if not isinstance(src, Mapping) or not isinstance(dest, Mapping):
+                continue
+            if _report.canonical_repo_key(src.get("repoURL")) != rkey:
+                continue
+            if str(dest.get("namespace") or "") != ARGOCD_NAMESPACE:
+                continue
+            if not _report.destination_matches_host(str(dest.get("server") or ""), str(dest.get("name") or ""), snap.cluster_name):
+                continue
+            raw_path = str(src.get("path") or "").strip()
+            if not raw_path:
+                continue
+            safe_dir = _safe_watched_dir(raw_path)
+            if safe_dir is None:
+                continue
+            if safe_dir and safe_dir.rsplit("/", 1)[-1].lower() == CLUSTERS_DIR_BASENAME:
+                continue
+            watched_dir = safe_dir
+            break
+        if watched_dir is not None:
+            rel, res_name = _pick_non_colliding_path(repo_root, watched_dir, release_broker.CHART_NAME, ".yaml", slug)
+            return RECONCILER_ARGOCD, rel, True, res_name
+    if snap.has_argocd:
+        rel, res_name = _pick_non_colliding_path(repo_root, "argocd/apps", release_broker.CHART_NAME, ".yaml", slug)
+        return RECONCILER_ARGOCD, rel, False, res_name
+
+    if snap.has_flux and rkey:
+        git_by_ref = {
+            ((g.get("metadata") or {}).get("namespace", ""), (g.get("metadata") or {}).get("name", "")): g
+            for g in snap.flux_git_repos
+        }
+        for kust in snap.flux_kustomizations:
+            meta = kust.get("metadata") or {}
+            spec = kust.get("spec") or {}
+            ref = spec.get("sourceRef") or {}
+            if ref.get("kind") != "GitRepository" or spec.get("kubeConfig"):
+                continue
+            g_obj = git_by_ref.get((ref.get("namespace") or meta.get("namespace", ""), ref.get("name", "")))
+            if not g_obj or _report.canonical_repo_key((g_obj.get("spec") or {}).get("url")) != rkey:
+                continue
+            raw_path = str(spec.get("path") or "").strip()
+            if not raw_path:
+                continue
+            safe_dir = _safe_watched_dir(raw_path)
+            if safe_dir is not None:
+                stem = f"{release_broker.CHART_NAME}-{slug}"
+                rel, res_name = _pick_non_colliding_path(repo_root, safe_dir, stem, ".yaml", slug)
+                return RECONCILER_FLUX, rel, True, res_name
+    if snap.has_flux:
+        stem = f"{release_broker.CHART_NAME}-{slug}"
+        rel, res_name = _pick_non_colliding_path(repo_root, "flux/apps", stem, ".yaml", slug)
+        return RECONCILER_FLUX, rel, False, res_name
+
+    if snap.has_configsync:
+        stem = f"{release_broker.CHART_NAME}-{slug}"
+        rel, res_name = _pick_non_colliding_path(repo_root, "configsync", stem, ".yaml", slug)
+        return RECONCILER_CONFIGSYNC, rel, False, res_name
+
+    rel, res_name = _pick_non_colliding_path(repo_root, f"infra/{release_broker.CHART_NAME}/{slug}", "main", ".tf", slug)
+    return RECONCILER_TERRAFORM, rel, False, res_name
+
+
+def render_bootstrap_manifest(
+    reconciler: str,
+    snap: ClusterSnapshot,
+    target_version: str,
+    *,
+    synced_automatically: bool,
+    resource_name: str = "",
+) -> str:
+    try:
+        return _bootstrap.render_bootstrap_manifest(
+            reconciler,
+            snap,
+            target_version,
+            synced_automatically=synced_automatically,
+            resource_name=resource_name,
+        )
+    except _bootstrap.BootstrapCredentialError as exc:
+        raise WorkerError(str(exc)) from exc
+
+
 # ---------------------------------------------------------------------------
 # Single-PR upsert and post-merge tracking
 # ---------------------------------------------------------------------------
@@ -1059,7 +1521,7 @@ def _default_reconciler_for(snap: ClusterSnapshot) -> str:
         return RECONCILER_FLUX
     if snap.has_configsync:
         return RECONCILER_CONFIGSYNC
-    return ""
+    return RECONCILER_TERRAFORM
 
 
 def check_tracked_pr(
@@ -1637,12 +2099,14 @@ def run_worker(
 
     def _notify_result(reason: str, markdown: str = "", base_ver: str = "") -> dict[str, Any]:
         ver_label = base_ver or installed
-        target_label = "(notify-only mode)" if resolved_mode == MODE_NOTIFY else "(manual upgrade)"
+        target_label = "(notify-only mode)" if resolved_mode == MODE_NOTIFY else "(manual upgrade.sh)"
         body_md = markdown or format_pr_body(
+            action=ACTION_BUMP,
             snap=snap,
             current_version=ver_label,
             target_version=resolved_target,
             rel_path=target_label,
+            reconciler="manual",
             release_data=release_data,
         )
         return _finalize(
@@ -1671,7 +2135,8 @@ def run_worker(
     branch = branch_name_for(snap.cluster_name or snap.agent_name)
     marker = pr_marker_for(snap.cluster_name or snap.agent_name)
 
-    # Scan managed repos in priority order until we locate a matching declaration.
+    # Scan managed repos in priority order until we locate a matching declaration
+    # (or fall back to the primary repo when bootstrapping).
     selected_repo = ""
     selected_key = ""
     selected_tree: Path | None = None
@@ -1680,6 +2145,7 @@ def run_worker(
     ambiguous_note = ""
     unsupported_all: list[str] = []
     other_cluster_decls: list[str] = []
+    primary_cloned: tuple[str, str, Path, str] | None = None
 
     try:
         for idx, candidate_repo in enumerate(repos):
@@ -1695,6 +2161,9 @@ def run_worker(
                     other_cluster_decls.append(f"{candidate_repo}:{d.rel_path}")
             pick = select_declaration(decls, snap.cluster_name)
             if pick is not None:
+                if primary_cloned is not None:
+                    _discard_quietly(primary_cloned[0], primary_cloned[1], vcs)
+                    primary_cloned = None
                 selected_repo, selected_key, selected_tree, selected_base_branch, chosen = (
                     candidate_repo,
                     cand_key,
@@ -1707,17 +2176,24 @@ def run_worker(
             if len(eligible) > 1 and not ambiguous_note:
                 paths = ", ".join(sorted({d.rel_path for d in eligible})[: _report.MAX_EVIDENCE_ITEMS])
                 ambiguous_note = f"multiple candidate kube-agents manifests in {candidate_repo} ({paths})"
-            _discard_quietly(candidate_repo, cand_key, vcs)
+            if primary_cloned is None:
+                primary_cloned = (candidate_repo, cand_key, cand_tree, cand_base)
+            else:
+                _discard_quietly(candidate_repo, cand_key, vcs)
 
         if chosen is None:
+            assert primary_cloned is not None
+            selected_repo, selected_key, selected_tree, selected_base_branch = primary_cloned
+            primary_cloned = None
             if ambiguous_note:
                 return _notify_result(ambiguous_note)
             if unsupported_all:
                 listed = ", ".join(unsupported_all[: _report.MAX_EVIDENCE_ITEMS])
                 return _notify_result(f"existing declaration uses an unsupported pattern for surgical bump ({listed})")
-            return _notify_result(
-                "no declarative kube-agents chart manifest found in managed GitOps repository; notify only"
-            )
+            active_tf, _ = _report.scan_repo_terraform_helm(selected_tree)
+            if active_tf and not (snap.has_argocd or snap.has_flux or snap.has_configsync):
+                listed = ", ".join(active_tf[: _report.MAX_EVIDENCE_ITEMS])
+                return _notify_result(f"kube-agents is already managed by Terraform ({listed}); bump image_tag/ref there")
 
         assert selected_tree is not None
         repo = selected_repo
@@ -1734,49 +2210,82 @@ def run_worker(
         prev_checked = _report.parse_checked_tasks(str((existing_open_pr or {}).get("body") or ""))
         had_dev_override = _has_dev_tag_override(snap)
 
-        action = ACTION_BUMP
-        reconciler = chosen.reconciler
-        rel_path = chosen.rel_path
-        old_text = _read_text_nofollow(selected_tree, rel_path)
-        if old_text is None:
-            raise WorkerError(f"declaration {rel_path} disappeared while scanning")
-        declared_ver = chosen.current_version.strip()
-        decl_t = release_broker.parse_semver(declared_ver)
-        if decl_t is not None and targ_t <= decl_t:
-            return _finalize(
-                {
-                    "status": STATUS_UP_TO_DATE,
-                    "current_version": declared_ver,
-                    "installed_version": installed,
-                    "target_version": resolved_target,
-                    "rel_path": rel_path,
-                    "etag": new_etag,
-                    "cluster": snap.cluster_name,
-                    "reason": f"{rel_path} already declares {declared_ver}",
-                }
+        desired_values: Mapping[str, Any] | None = None
+        if chosen is not None:
+            action = ACTION_BUMP
+            reconciler = chosen.reconciler
+            rel_path = chosen.rel_path
+            old_text = _read_text_nofollow(selected_tree, rel_path)
+            if old_text is None:
+                raise WorkerError(f"declaration {rel_path} disappeared while scanning")
+            declared_ver = chosen.current_version.strip()
+            decl_t = release_broker.parse_semver(declared_ver)
+            if decl_t is not None and targ_t <= decl_t:
+                return _finalize(
+                    {
+                        "status": STATUS_UP_TO_DATE,
+                        "current_version": declared_ver,
+                        "installed_version": installed,
+                        "target_version": resolved_target,
+                        "rel_path": rel_path,
+                        "etag": new_etag,
+                        "cluster": snap.cluster_name,
+                        "reason": f"{rel_path} already declares {declared_ver}",
+                    }
+                )
+            base_ver_for_notes = declared_ver if decl_t is not None else installed
+            if decl_t is not None and decl_t != inst_t:
+                release_data = release_check({"since_version": declared_ver, "target_version": resolved_target})
+            expected_key = str(chosen.version_path[-1])
+            desired_text = replace_yaml_scalar_on_line(old_text, chosen.line_index, expected_key, resolved_target)
+            _verify_single_scalar_edit(old_text, desired_text, chosen.doc_index, chosen.version_path, resolved_target)
+            synced_auto = True
+            diff_text = "".join(
+                difflib.unified_diff(
+                    old_text.splitlines(keepends=True),
+                    desired_text.splitlines(keepends=True),
+                    fromfile=f"a/{rel_path}",
+                    tofile=f"b/{rel_path}",
+                )
             )
-        base_ver_for_notes = declared_ver if decl_t is not None else installed
-        if decl_t is not None and decl_t != inst_t:
-            release_data = release_check({"since_version": declared_ver, "target_version": resolved_target})
-        expected_key = str(chosen.version_path[-1])
-        desired_text = replace_yaml_scalar_on_line(old_text, chosen.line_index, expected_key, resolved_target)
-        _verify_single_scalar_edit(old_text, desired_text, chosen.doc_index, chosen.version_path, resolved_target)
-        diff_text = "".join(
-            difflib.unified_diff(
-                old_text.splitlines(keepends=True),
-                desired_text.splitlines(keepends=True),
-                fromfile=f"a/{rel_path}",
-                tofile=f"b/{rel_path}",
+        else:
+            action = ACTION_BOOTSTRAP
+            base_ver_for_notes = installed
+            reconciler, rel_path, synced_auto, resource_name = choose_bootstrap_target(snap, selected_tree, repo)
+            desired_values = build_bootstrap_values(snap)
+            desired_text = render_bootstrap_manifest(
+                reconciler,
+                snap,
+                resolved_target,
+                synced_automatically=synced_auto,
+                resource_name=resource_name,
             )
-        )
+            diff_text = "".join(
+                difflib.unified_diff(
+                    [],
+                    desired_text.splitlines(keepends=True),
+                    fromfile="/dev/null",
+                    tofile=f"b/{rel_path}",
+                )
+            )
 
-        commit_message = format_pr_title(base_ver_for_notes, resolved_target, snap.cluster_name)
+        commit_message = format_pr_title(action, base_ver_for_notes, resolved_target, snap.cluster_name)
         title = commit_message
         pre_tasks = evaluate_pre_merge_tasks(
+            action=action,
+            snap=snap,
             current_version=base_ver_for_notes,
             target_version=resolved_target,
+            rel_path=rel_path,
+            reconciler=reconciler,
+            repo_name=repo,
+            repo_root=selected_tree,
+            desired_text=desired_text,
             release_data=release_data,
+            synced_automatically=synced_auto,
             previous_checked=prev_checked,
+            desired_values=desired_values,
+            minter_cross_project=_bootstrap.minter_gsa_is_cross_project(snap),
         )
         post_tasks, _ = evaluate_post_merge_tasks(
             snap=snap,
@@ -1786,11 +2295,14 @@ def run_worker(
             merged=False,
         )
         body = format_pr_body(
+            action=action,
             snap=snap,
             current_version=base_ver_for_notes,
             target_version=resolved_target,
             rel_path=rel_path,
+            reconciler=reconciler,
             release_data=release_data,
+            synced_automatically=synced_auto,
             pre_merge_tasks=pre_tasks,
             post_merge_tasks=post_tasks,
         )
@@ -1805,6 +2317,7 @@ def run_worker(
                     "base_branch": selected_base_branch,
                     "branch": branch,
                     "rel_path": rel_path,
+                    "synced_automatically": synced_auto,
                     "cluster": snap.cluster_name,
                     "current_version": base_ver_for_notes,
                     "target_version": resolved_target,
@@ -1863,6 +2376,8 @@ def run_worker(
             }
         )
     finally:
+        if primary_cloned is not None:
+            _discard_quietly(primary_cloned[0], primary_cloned[1], vcs)
         if selected_repo and selected_key:
             _discard_quietly(selected_repo, selected_key, vcs)
 

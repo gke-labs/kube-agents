@@ -172,6 +172,7 @@ _CHECKSUMS_BUNDLE_FILENAME = "checksums.txt.bundle"
 _ASSET_KEYS = ("openvex", "openvex_bundle", "checksums", "checksums_bundle")
 _UPGRADE_DOC_REL_PATH = "docs/site/src/content/docs/install/upgrade.md"
 _ROLLBACK_DOC_REL_PATH = "docs/site/src/content/docs/deploy/rollback.md"
+_GITOPS_DOC_REL_PATH = "docs/site/src/content/docs/install/enterprise-gitops.md"
 
 WIRE_ERRORS = (urllib.error.URLError, OSError, http.client.HTTPException)
 
@@ -660,6 +661,7 @@ def build_links(
         "releases": f"{UPSTREAM_WEB_URL}/releases",
         "upgrade_guide": f"{UPSTREAM_WEB_URL}/blob/{safe_target}/{_UPGRADE_DOC_REL_PATH}",
         "rollback_guide": f"{UPSTREAM_WEB_URL}/blob/{safe_target}/{_ROLLBACK_DOC_REL_PATH}",
+        "gitops_guide": f"{UPSTREAM_WEB_URL}/blob/{safe_target}/{_GITOPS_DOC_REL_PATH}",
     }
     if parse_semver(current_version) is not None and current_version != target_version:
         links["compare"] = f"{UPSTREAM_WEB_URL}/compare/{current_version}...{safe_target}"

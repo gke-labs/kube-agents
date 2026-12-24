@@ -1340,6 +1340,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/feedback_broker.py \
      agents/platform/scripts/feedback_summary.py \
      agents/platform/scripts/release_broker.py \
+     agents/platform/scripts/self_update_bootstrap.py \
      agents/platform/scripts/self_update_report.py \
      agents/platform/scripts/self_update_worker.py \
      agents/platform/scripts/fleet_scope_args.py \
@@ -1490,7 +1491,9 @@ COPY agents/platform/scripts/forge.py \
      agents/platform/scripts/wif_credentials.py \
      agents/platform/scripts/untrusted_text.py \
      agents/platform/scripts/gke_cluster_reads.py \
+     agents/platform/scripts/credential_shapes.py \
      agents/platform/scripts/release_broker.py \
+     agents/platform/scripts/self_update_bootstrap.py \
      agents/platform/scripts/self_update_report.py \
      agents/platform/scripts/self_update_worker.py \
      /opt/vcs/libexec/platform/

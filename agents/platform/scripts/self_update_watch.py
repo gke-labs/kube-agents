@@ -91,9 +91,9 @@ _NOTIFY_REASON_MAP: tuple[tuple[str, str], ...] = (
     ("write_mode_none", "automated pull requests are disabled"),
     ("refused pull request write", "automated pull requests are disabled"),
     ("no managed gitops", "no GitOps repository is attached"),
-    ("no declarative kube-agents", "no declarative kube-agents manifest was found in Git"),
     ("applicationset", "the deployment is managed by an ApplicationSet"),
     ("templated", "the manifest uses templating"),
+    ("terraform", "the deployment is managed by Terraform"),
     ("multiple candidate", "multiple matching manifests were found"),
     ("ambiguous", "multiple matching manifests were found"),
     ("non-semver version", "the manifest uses a version range or non-SemVer pin"),
@@ -333,8 +333,14 @@ def format_chat_message(result: dict[str, Any], *, is_new_pr: bool = False) -> s
     cluster = _sanitize_chat_text(result.get("cluster"))
     where = f" on `{cluster}`" if cluster else ""
     pr_url = _safe_https_url(result.get("pr_url"))
+    action = str(result.get("action") or "")
 
     if status == self_update_worker.STATUS_PR_OPENED or (status == self_update_worker.STATUS_PR_UPDATED and is_new_pr):
+        if action == self_update_worker.ACTION_BOOTSTRAP:
+            return (
+                f"**kube-agents {target} is available; opened a GitOps adoption PR{where}.** "
+                f"Installed version is {current}: {pr_url}"
+            )
         return (
             f"**kube-agents {target} is available; opened an update PR{where}.** "
             f"Updating from {current}: {pr_url}"

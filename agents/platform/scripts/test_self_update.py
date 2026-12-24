@@ -16,10 +16,12 @@ from unittest import mock
 import yaml
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import release_broker as rb  # noqa: E402
+import self_update_bootstrap as bootstrap  # noqa: E402
 import self_update_report as report  # noqa: E402
 import self_update_watch as watch  # noqa: E402
 import self_update_worker as worker  # noqa: E402
@@ -84,7 +86,7 @@ class FakeVcsAndForge:
         return {"exitCode": 0, "stderr": ""}
 
     def commit(self, message: str, paths: tuple[str, ...] | list[str] = (), spec: str | None = None, key: str | None = None) -> dict[str, Any]:
-        assert paths, "commit must pass explicit paths"
+        assert paths, "commit must pass explicit paths so new bootstrap files are staged"
         return {"exitCode": 0}
 
     def publish(self, spec: str | None = None, target: str | None = None, *, advance: bool = False, key: str | None = None) -> dict[str, Any]:
@@ -202,9 +204,12 @@ def _fake_kubectl(
     version: str = "0.33.0",
     *,
     has_argocd: bool = True,
+    with_chart_apps: bool = True,
     has_flux: bool = False,
     has_configsync: bool = False,
     dev_tag: str = "dev-test-123",
+    extra_env: list[dict[str, str]] | None = None,
+    shell_runtime_class: str = "",
     pods: list[dict[str, Any]] | None = None,
     pa_conditions: list[dict[str, Any]] | None = None,
     extra_apps: list[dict[str, Any]] | None = None,
@@ -224,7 +229,9 @@ def _fake_kubectl(
         "spec": {
             "deployment": {
                 "tag": dev_tag,
-                "env": [
+                "env": extra_env
+                if extra_env is not None
+                else [
                     {"name": "KUBEAGENTS_AUTOMERGE", "value": "practice"},
                     {"name": "KUBEAGENTS_AUTOMERGE_MAX_RISK", "value": "low"},
                     {"name": "MY_API_KEY", "value": "should-be-filtered"},
@@ -273,15 +280,70 @@ def _fake_kubectl(
             }
         }
     }
+    litellm_dep = {
+        "spec": {
+            "template": {
+                "spec": {
+                    "serviceAccountName": "kubeagents-litellm",
+                    "containers": [
+                        {
+                            "name": "litellm",
+                            "env": [
+                                {"name": "VERTEXAI_PROJECT", "value": "vertex-proj"},
+                                {"name": "VERTEXAI_LOCATION", "value": "global"},
+                                {"name": "LITELLM_OTEL_V2", "value": "true"},
+                            ],
+                        }
+                    ],
+                }
+            }
+        }
+    }
+    minter_dep = {
+        "spec": {
+            "template": {
+                "spec": {
+                    "serviceAccountName": "kubeagents-github-minter",
+                    "containers": [
+                        {
+                            "name": "token-minter",
+                            "env": [
+                                {
+                                    "name": "KMS_KEY_NAME",
+                                    "value": "projects/demo-proj/locations/us-east4/keyRings/kr/cryptoKeys/k/cryptoKeyVersions/2",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            }
+        }
+    }
     crds = {"podmonitorings.monitoring.googleapis.com", "certificates.cert-manager.io"}
     if has_argocd:
         crds.add("applications.argoproj.io")
     if has_flux:
         crds.add("ocirepositories.source.toolkit.fluxcd.io")
+        crds.add("kustomizations.kustomize.toolkit.fluxcd.io")
     if has_configsync:
         crds.add("rootsyncs.configsync.gke.io")
 
-    apps = list(extra_apps) if extra_apps else []
+    apps = (
+        [
+            {
+                "metadata": {"name": "chart-apps", "namespace": "argocd"},
+                "spec": {
+                    "source": {"repoURL": "https://github.com/acme/infra.git", "path": "argocd/apps"},
+                    "destination": {"server": "https://kubernetes.default.svc", "namespace": "argocd"},
+                },
+            }
+        ]
+        if with_chart_apps
+        else []
+    )
+
+    if extra_apps:
+        apps.extend(extra_apps)
 
     default_pods = pods if pods is not None else [
         {
@@ -336,10 +398,29 @@ def _fake_kubectl(
             return 0, json.dumps(pa), ""
         if args == ["-n", "kubeagents-system", "get", "deployment", "kube-agents-controller-manager", "-o", "json"]:
             return 0, json.dumps(op_dep), ""
+        if args == ["-n", "kubeagents-system", "get", "deployment", "litellm", "-o", "json"]:
+            return 0, json.dumps(litellm_dep), ""
+        if args == ["-n", "kubeagents-system", "get", "configmap", "litellm-config", "-o", "json"]:
+            return 0, json.dumps({"data": {"config.yaml": "model_list:\n  - model_name: model-default\n    litellm_params:\n      model: vertex_ai/claude-sonnet-5\n"}}), ""
+        if args == ["-n", "kubeagents-system", "get", "serviceaccount", "kubeagents-litellm", "-o", "json"]:
+            return 0, json.dumps({"metadata": {"annotations": {"iam.gke.io/gcp-service-account": "kubeagents-litellm-gsa@demo-proj.iam.gserviceaccount.com"}}}), ""
+        if args == ["-n", "kubeagents-system", "get", "deployment", "github-token-minter", "-o", "json"]:
+            return 0, json.dumps(minter_dep), ""
+        if args == ["-n", "kubeagents-system", "get", "serviceaccount", "kubeagents-github-minter", "-o", "json"]:
+            return 0, json.dumps({"metadata": {"annotations": {"iam.gke.io/gcp-service-account": "kubeagents-github-minter-gsa@demo-proj.iam.gserviceaccount.com"}}}), ""
         if len(args) >= 3 and args[0] == "get" and args[1] == "crd":
             return (0, f"crd/{args[2]}\n", "") if args[2] in crds else (1, "", "not found")
         if args[:3] == ["get", "applications.argoproj.io", "-A"]:
             return 0, json.dumps({"items": apps}), ""
+        if args[:2] == ["get", "kustomizations.kustomize.toolkit.fluxcd.io"]:
+            return 0, json.dumps({"items": []}), ""
+        if args[:2] == ["get", "gitrepositories.source.toolkit.fluxcd.io"]:
+            return 0, json.dumps({"items": []}), ""
+        if args == ["-n", "kubeagents-system", "get", "statefulset", "platform-agent-shell", "-o", "json"]:
+            spec_body: dict[str, Any] = {}
+            if shell_runtime_class:
+                spec_body["runtimeClassName"] = shell_runtime_class
+            return 0, json.dumps({"spec": {"template": {"spec": spec_body}}}), ""
         if args == ["-n", "kubeagents-system", "get", "pods", "-o", "json"]:
             return 0, json.dumps({"items": default_pods}), ""
         if args[:2] == ["get", "ocirepositories.source.toolkit.fluxcd.io"]:
@@ -457,29 +538,12 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             self.assertIn('    targetRevision: "0.61.0" # pin comment\n', updated)
             self.assertEqual(updated.replace("0.61.0", "0.60.0"), manifest)
 
-    def test_bump_then_update_single_pr_then_next_release_lifecycle(self) -> None:
-        fake = FakeVcsAndForge({"argocd/apps/kube-agents.yaml": _argo_app_yaml("0.33.0")})
+    def test_bootstrap_then_update_single_pr_then_bump_lifecycle(self) -> None:
+        fake = FakeVcsAndForge({"README.md": "# infra\n"})
         self.addCleanup(fake.cleanup)
         kubectl = _fake_kubectl(version="0.33.0")
 
-        # 0. Default mode is notify: opens no PR and does not clone the repo.
-        self.assertEqual(worker.DEFAULT_MODE, worker.MODE_NOTIFY)
-        for raw in (None, "", "   ", "notify", "disbled-typo"):
-            self.assertEqual(worker.normalize_mode(raw), worker.MODE_NOTIFY)
-        self.assertEqual(worker.normalize_mode("on"), worker.MODE_ON)
-        self.assertEqual(worker.normalize_mode("off"), worker.MODE_OFF)
-        r0 = worker.run_worker(
-            kubectl=kubectl,
-            release_check=lambda p: _fake_release_data("0.60.0", since="0.33.0", etag='"e60"'),
-            managed_repos_fn=lambda: ["acme/infra"],
-            forge_factory=lambda _r: fake.forge,
-            vcs=fake,
-        )
-        self.assertEqual(r0["status"], worker.STATUS_NOTIFY_ONLY)
-        self.assertEqual(len(fake.proposals), 0)
-        self.assertEqual(len(fake.clone_symlinks), 0)
-
-        # 1. Mode on -> opens bump PR #1 at 0.60.0; upgrade-guide-reviewed is NOT auto-verified.
+        # 1. Imperative install -> opens bootstrap PR #1 at 0.60.0.
         r1 = worker.run_worker(
             mode=worker.MODE_ON,
             kubectl=kubectl,
@@ -489,7 +553,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             vcs=fake,
         )
         self.assertEqual(r1["status"], worker.STATUS_PR_OPENED)
-        self.assertEqual(r1["action"], worker.ACTION_BUMP)
+        self.assertEqual(r1["action"], worker.ACTION_BOOTSTRAP)
         self.assertEqual(r1["rel_path"], "argocd/apps/kube-agents.yaml")
         self.assertEqual(len(fake.proposals), 1)
         body1 = fake.proposals[0]["body"]
@@ -497,18 +561,55 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         self.assertIn("https://github.com/gke-labs/kube-agents/compare/0.33.0...0.60.0", body1)
         self.assertIn("## Pre-merge tasks", body1)
         self.assertIn("## Post-merge verification", body1)
-        self.assertIn("- [ ] Review the pinned upgrade guide", body1)
-        self.assertIn("<!-- task:upgrade-guide-reviewed:range:0.33.0..0.60.0 -->", body1)
+        self.assertIn("<!-- task:credentials-present -->", body1)
+        self.assertIn("- [x] Confirm required Kubernetes credentials exist", body1)
+        self.assertIn("- [x] Keep `syncPolicy.automated.prune: false`", body1)
         self.assertIn("<!-- task:nats-bus-hop -->", body1)
-        ug_task = next(t for t in r1["pre_merge_tasks"] if t["id"] == "upgrade-guide-reviewed")
-        self.assertFalse(ug_task["checked"])
-        self.assertFalse(ug_task["auto_verified"])
         branch = r1["branch"]
         self.assertFalse(branch.startswith("platform-agent/schedule"))
+        manifest_text = fake.branches[branch]["argocd/apps/kube-agents.yaml"]
+        self.assertNotIn("should-be-filtered", manifest_text)
+        self.assertNotIn("dev-123", manifest_text)
+        parsed = yaml.safe_load(manifest_text)
+        self.assertFalse(parsed["spec"]["source"]["helm"]["valuesObject"]["platformAgent"]["credentials"]["create"])
+        self.assertFalse(parsed["spec"]["source"]["helm"]["valuesObject"]["litellm"]["masterKey"]["generate"])
+        self.assertEqual(parsed["spec"]["source"]["targetRevision"], "0.60.0")
+        self.assertFalse(parsed["spec"]["syncPolicy"]["automated"]["prune"])
         self.assertEqual(
-            yaml.safe_load(fake.branches[branch]["argocd/apps/kube-agents.yaml"])["spec"]["source"]["targetRevision"],
-            "0.60.0",
+            parsed["metadata"]["annotations"]["argocd.argoproj.io/compare-options"],
+            "ServerSideDiff=true",
         )
+        self.assertEqual(
+            parsed["spec"]["source"]["helm"]["valuesObject"]["platformAgent"]["harness"]["experimental"]["shellSandbox"]["runtimeClassName"],
+            "",
+        )
+
+        # Validate the bootstrapped valuesObject against the real Helm chart if helm is installed.
+        if shutil.which("helm"):
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as vf:
+                yaml.safe_dump(parsed["spec"]["source"]["helm"]["valuesObject"], vf)
+                vf_path = vf.name
+            try:
+                proc = subprocess.run(
+                    [
+                        "helm",
+                        "template",
+                        "kube-agents",
+                        str(REPO_ROOT / "charts" / "kube-agents"),
+                        "-n",
+                        "kubeagents-system",
+                        "--api-versions",
+                        "kubeagents.x-k8s.io/v1alpha1/Tier",
+                        "-f",
+                        vf_path,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"helm template failed:\n{proc.stderr}")
+            finally:
+                Path(vf_path).unlink(missing_ok=True)
 
         # 2. Re-run at same version -> unchanged, no second PR, no second publish.
         r2 = worker.run_worker(
@@ -524,7 +625,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         self.assertEqual(len(fake.proposals), 1)
         self.assertEqual(len(fake.publish_calls), 1)
 
-        # 3. Newer release 0.61.0 while PR #1 is still open -> updates PR #1 in place.
+        # 3. Newer release 0.61.0 while PR #1 is still open -> updates PR #1 in place!
         r3 = worker.run_worker(
             mode=worker.MODE_ON,
             kubectl=kubectl,
@@ -564,7 +665,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             "0.62.0",
         )
 
-    def test_no_repo_or_no_manifest_returns_notify_only_and_placeholder_skips(self) -> None:
+    def test_no_repo_returns_notify_only_and_placeholder_skips(self) -> None:
         r = worker.run_worker(
             mode=worker.MODE_ON,
             kubectl=_fake_kubectl(version="0.23.0", has_argocd=False),
@@ -575,39 +676,39 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         self.assertEqual(r["current_version"], "0.23.0")
         self.assertEqual(r["target_version"], "0.61.0")
 
-        # Repo with no declarative kube-agents manifest returns notify_only (no bootstrap PR).
-        fake_empty = FakeVcsAndForge({"README.md": "# infra\n"})
-        self.addCleanup(fake_empty.cleanup)
-        r_missing = worker.run_worker(
-            mode=worker.MODE_ON,
-            kubectl=_fake_kubectl(version="0.60.0"),
-            release_check=lambda p: _fake_release_data("0.61.0", since="0.60.0"),
-            managed_repos_fn=lambda: ["acme/infra"],
-            forge_factory=lambda _r: fake_empty.forge,
-            vcs=fake_empty,
-        )
-        self.assertEqual(r_missing["status"], worker.STATUS_NOTIFY_ONLY)
-        self.assertIn("no declarative kube-agents", r_missing["reason"])
-        self.assertEqual(len(fake_empty.proposals), 0)
-
-        # watch.run_watch passes --mode=notify by default when env var is unset.
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(worker.MODE_ENV, None)
-            captured_args: list[str] = []
-
-            def rec(args: list[str]) -> dict[str, Any]:
-                captured_args.extend(args)
-                return {"status": worker.STATUS_UP_TO_DATE, "target_version": "0.61.0"}
-
-            watch.run_watch(ledger_dir=Path(td), runner=rec)
-            self.assertIn("--mode=notify", captured_args)
-
         r_dev = worker.run_worker(
             mode=worker.MODE_ON,
             kubectl=_fake_kubectl(version="0.1.0"),
             release_check=lambda p: (_ for _ in ()).throw(AssertionError("should not fetch")),
         )
         self.assertEqual(r_dev["status"], worker.STATUS_SKIPPED_DEV)
+
+    def test_bootstrap_rejects_credential_shape(self) -> None:
+        # safe_deployment_env strips both sensitive names and credential-shaped values directly.
+        filtered = bootstrap.safe_deployment_env(
+            [
+                {"name": "BENIGN_NAME", "value": "ghp_" + "a" * 36},
+                {"name": "MY_WEBHOOK_URL", "value": "https://example.com"},
+                {"name": "SAFE_FLAG", "value": "true"},
+            ]
+        )
+        self.assertEqual(filtered, [{"name": "SAFE_FLAG", "value": "true"}])
+
+        # Even if safe_deployment_env were bypassed, render_bootstrap_manifest refuses the manifest.
+        fake = FakeVcsAndForge({})
+        self.addCleanup(fake.cleanup)
+        kubectl = _fake_kubectl(version="0.33.0")
+        with mock.patch.object(bootstrap, "safe_deployment_env", return_value=[{"name": "X", "value": "ghp_" + "a" * 36}]):
+            with self.assertRaises(worker.WorkerError):
+                worker.run_worker(
+                    mode=worker.MODE_ON,
+                    kubectl=kubectl,
+                    release_check=lambda p: _fake_release_data("0.61.0", since="0.33.0"),
+                    managed_repos_fn=lambda: ["acme/infra"],
+                    forge_factory=lambda _r: fake.forge,
+                    vcs=fake,
+                    dry_run=True,
+                )
 
     def test_watch_ledger_dedup_and_backoff(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -746,8 +847,8 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         )
         self.assertNotIn("principal", captured["kwargs"])
 
-    def test_pre_merge_preserves_reviewer_checks_and_reopens_on_target_change(self) -> None:
-        fake = FakeVcsAndForge({"argocd/apps/kube-agents.yaml": _argo_app_yaml("0.33.0")})
+    def test_pre_merge_preserves_reviewer_checks_and_reopens_on_new_breaking(self) -> None:
+        fake = FakeVcsAndForge({"README.md": "# infra\n"})
         self.addCleanup(fake.cleanup)
         kubectl = _fake_kubectl(version="0.33.0")
 
@@ -776,34 +877,6 @@ class SelfUpdateWorkerTest(unittest.TestCase):
                 )
             return base
 
-        # Clean releases also leave upgrade-guide-reviewed unchecked and not auto-verified.
-        clean_tasks = report.evaluate_pre_merge_tasks(
-            current_version="0.60.0",
-            target_version="0.61.0",
-            release_data=_fake_release_data("0.61.0", since="0.60.0"),
-        )
-        self.assertEqual(len(clean_tasks), 1)
-        self.assertFalse(clean_tasks[0].checked)
-        self.assertFalse(clean_tasks[0].auto_verified)
-        self.assertEqual(clean_tasks[0].scope, "range:0.60.0..0.61.0")
-        # Reviewer tick survives re-evaluation of the exact same target bump, but re-opens on 0.62.0.
-        kept = report.evaluate_pre_merge_tasks(
-            current_version="0.60.0",
-            target_version="0.61.0",
-            release_data=_fake_release_data("0.61.0", since="0.60.0"),
-            previous_checked={"upgrade-guide-reviewed": "range:0.60.0..0.61.0"},
-        )
-        self.assertTrue(kept[0].checked)
-        self.assertFalse(kept[0].auto_verified)
-        reopened_clean = report.evaluate_pre_merge_tasks(
-            current_version="0.60.0",
-            target_version="0.62.0",
-            release_data=_fake_release_data("0.62.0", since="0.60.0"),
-            previous_checked={"upgrade-guide-reviewed": "range:0.60.0..0.61.0"},
-        )
-        self.assertFalse(reopened_clean[0].checked)
-        self.assertIn("re-opened", reopened_clean[0].evidence)
-
         r1 = worker.run_worker(
             mode=worker.MODE_ON,
             kubectl=kubectl,
@@ -813,8 +886,11 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             vcs=fake,
         )
         self.assertEqual(r1["status"], worker.STATUS_PR_OPENED)
+        # Simulate reviewer checking terraform-ownership, nats-bus-hop, and upgrade-guide-reviewed (0.57.0).
         body = fake.proposals[0]["body"]
         for needle in (
+            "verify-uninspectable-values",
+            "terraform-ownership",
             "nats-bus-hop",
             "upgrade-guide-reviewed:0.33.0..0.60.0:0.57.0",
         ):
@@ -825,7 +901,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         fake.proposals[0]["body"] = body
         self.assertEqual(worker.count_unchecked_pre_merge_tasks(body), 0)
 
-        # Re-running the same 0.60.0 target keeps both reviewer checkmarks intact.
+        # Re-running the same 0.60.0 target preserves all reviewer checkmarks.
         worker.run_worker(
             mode=worker.MODE_ON,
             kubectl=kubectl,
@@ -835,13 +911,13 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             vcs=fake,
             force=True,
         )
-        body_same = fake.proposals[0]["body"]
-        self.assertEqual(worker.count_unchecked_pre_merge_tasks(body_same), 0)
-        self.assertIn("- [x] Acknowledge the A2A NATS", body_same)
-        self.assertIn("- [x] Review the pinned upgrade guide", body_same)
+        body2 = fake.proposals[0]["body"]
+        self.assertEqual(worker.count_unchecked_pre_merge_tasks(body2), 0)
+        self.assertIn("- [x] Hand off Terraform Helm ownership safely", body2)
+        self.assertIn("- [x] Acknowledge the A2A NATS", body2)
+        self.assertIn("- [x] Review the pinned upgrade guide", body2)
 
-        # Advancing to 0.62.0 re-opens upgrade-guide-reviewed (and updates body BEFORE publishing)
-        # while keeping nats-bus-hop checked.
+        # New breaking release 0.62.0 re-opens upgrade-guide-reviewed only and updates body before publish.
         fake.event_log.clear()
         worker.run_worker(
             mode=worker.MODE_ON,
@@ -854,14 +930,12 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         body3 = fake.proposals[0]["body"]
         self.assertEqual(worker.count_unchecked_pre_merge_tasks(body3), 1)
         self.assertIn("re-opened after target release or flagged entries changed", body3)
+        self.assertLess(fake.event_log.index("proposal-update:1"), fake.event_log.index("publish:platform-agent/kube-agents-update-kube-agents-host:True"))
+        self.assertIn("- [x] Hand off Terraform Helm ownership safely", body3)
         self.assertIn("- [x] Acknowledge the A2A NATS", body3)
-        self.assertLess(
-            fake.event_log.index("proposal-update:1"),
-            fake.event_log.index("publish:platform-agent/kube-agents-update-kube-agents-host:True"),
-        )
 
     def test_post_merge_verification_pending_verified_stalled_and_closed(self) -> None:
-        fake = FakeVcsAndForge({"argocd/apps/kube-agents.yaml": _argo_app_yaml("0.33.0")})
+        fake = FakeVcsAndForge({"README.md": "# infra\n"})
         self.addCleanup(fake.cleanup)
         r_open = worker.run_worker(
             mode=worker.MODE_ON,
@@ -885,6 +959,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
 
         # Immediately after merge: cluster still at 0.33.0 -> pending, silent (no comment).
         r_pend = worker.run_worker(
+            mode=worker.MODE_ON,
             kubectl=_fake_kubectl(version="0.33.0", dev_tag="dev-123"),
             release_check=lambda _p: {"status": "not_modified", "etag": '"e1"'},
             managed_repos_fn=lambda: ["acme/infra"],
@@ -898,6 +973,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
 
         # Unhealthy pod -> stalled, posts one comment.
         r_stall = worker.run_worker(
+            mode=worker.MODE_ON,
             kubectl=_fake_kubectl(
                 version="0.61.0",
                 dev_tag="",
@@ -940,6 +1016,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         }
         # A2ABusImageHeld and ShellSandboxPinned prevent post-merge verification from passing.
         r_held = worker.run_worker(
+            mode=worker.MODE_ON,
             kubectl=_fake_kubectl(
                 version="0.61.0",
                 dev_tag="0.61.0",
@@ -963,6 +1040,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         self.assertFalse(held_map["post-dev-override-cleared"]["checked"])
 
         r_ok = worker.run_worker(
+            mode=worker.MODE_ON,
             kubectl=_fake_kubectl(version="0.61.0", dev_tag="", extra_apps=[synced_app]),
             release_check=lambda _p: {"status": "not_modified", "etag": '"e1"'},
             managed_repos_fn=lambda: ["acme/infra"],
@@ -983,6 +1061,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         fake.proposals[0]["state"] = "closed"
         fake.proposals[0]["mergeCommit"] = None
         r_closed = worker.run_worker(
+            mode=worker.MODE_ON,
             kubectl=_fake_kubectl(version="0.33.0"),
             release_check=lambda _p: {"status": "not_modified"},
             managed_repos_fn=lambda: ["acme/infra"],
@@ -992,6 +1071,26 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             verify_only=True,
         )
         self.assertEqual(r_closed["status"], worker.STATUS_PR_CLOSED)
+
+    def test_scan_repo_terraform_helm_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "active.tf").write_text('resource "helm_release" "kube_agents" {}\n', encoding="utf-8")
+            (root / "disabled.tf").write_text(
+                'module "ka" {\n  source = "git::https://github.com/gke-labs/kube-agents.git//terraform"\n  install_helm_releases = false\n}\n',
+                encoding="utf-8",
+            )
+            active, disabled = worker._scan_repo_terraform_helm(root)
+            self.assertEqual(active, ["active.tf"])
+            self.assertEqual(disabled, ["disabled.tf"])
+
+            # Default install_helm_releases is true; commented-out false does not disable it.
+            (root / "default_true.tf").write_text(
+                'module "ka" {\n  source = "git::https://github.com/gke-labs/kube-agents.git//terraform"\n  # install_helm_releases = false\n}\n',
+                encoding="utf-8",
+            )
+            active2, _ = worker._scan_repo_terraform_helm(root)
+            self.assertIn("default_true.tf", active2)
 
     def test_symlink_and_path_traversal_refused(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1006,6 +1105,31 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             with self.assertRaises(worker.WorkerError):
                 worker._write_text_nofollow(root, "../outside.txt", "pwned")
             self.assertEqual(outside.read_text(encoding="utf-8"), "do-not-touch")
+
+            # Argo CD spec.path traversal is ignored by choose_bootstrap_target.
+            snap = worker.ClusterSnapshot(
+                cluster_name="prod",
+                has_argocd=True,
+                argocd_apps=[
+                    {
+                        "spec": {
+                            "source": {"repoURL": "https://github.com/acme/infra.git", "path": "../../../.ssh"},
+                            "destination": {"namespace": "argocd", "server": "https://kubernetes.default.svc"},
+                        }
+                    }
+                ],
+            )
+            _, rel, synced, _ = worker.choose_bootstrap_target(snap, root, "acme/infra")
+            self.assertFalse(synced)
+            self.assertNotIn("..", rel)
+            self.assertEqual(rel, "argocd/apps/kube-agents.yaml")
+
+            # Dangling symlink at argocd/apps/kube-agents.yaml is disambiguated via lexists.
+            (root / "argocd" / "apps").mkdir(parents=True)
+            os.symlink(Path(td) / "dangling", root / "argocd" / "apps" / "kube-agents.yaml")
+            _, rel2, _, res_name = worker.choose_bootstrap_target(snap, root, "acme/infra")
+            self.assertEqual(rel2, "argocd/apps/kube-agents-prod.yaml")
+            self.assertEqual(res_name, "kube-agents-prod")
 
     def test_yaml_scanner_block_scalar_flow_source_and_crlf(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1042,7 +1166,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
                 "targetRevision: 0.61.0\t# pinned\r\n",
             )
 
-    def test_select_declaration_filters_other_cluster_and_repo_keys(self) -> None:
+    def test_select_declaration_filters_other_cluster_and_bootstrap_fidelity(self) -> None:
         other = worker.Declaration(
             rel_path="apps/staging.yaml", kind="Application", reconciler="argocd", doc_index=0,
             version_path=("spec", "source", "targetRevision"), current_version="0.60.0", line_index=5,
@@ -1050,6 +1174,69 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             destination_matches=False, is_official=True, destination_explicit=True,
         )
         self.assertIsNone(worker.select_declaration([other], "prod"))
+
+        # Disabled LiteLLM emits explicit enabled: false; webhooks not OR'd with has_cert_manager; mcpServer False kept.
+        snap = worker.ClusterSnapshot(
+            cluster_name="prod",
+            project_id="p1",
+            location="us-east4-a",
+            litellm_present=False,
+            has_cert_manager=True,
+            operator_webhooks=False,
+            operator_mcp_server=False,
+            platform_agent_spec={
+                "harness": {
+                    "hermes": {"apiServerSecretRef": {"name": "custom-creds"}},
+                    "memory": {"memoryEnabled": True, "provider": "multiuser_memory"},
+                    "tuning": {"busReplicas": 1},
+                }
+            },
+            minter_present=True,
+            minter_kms_location="global",
+            minter_kms_keyring="kr",
+            minter_kms_key="k",
+            minter_kms_version="2",
+            minter_gsa_email="minter@other-proj.iam.gserviceaccount.com",
+        )
+        vals = worker.build_bootstrap_values(snap)
+        self.assertEqual(vals["litellm"], {"enabled": False, "masterKey": {"generate": False}})
+        self.assertFalse(vals["operator"]["webhooks"]["enabled"])
+        self.assertEqual(vals["operator"]["mcpServer"], {"enabled": False})
+        self.assertEqual(vals["platformAgent"]["credentials"]["secretName"], "custom-creds")
+        self.assertTrue(vals["platformAgent"]["harness"]["memory"]["enabled"])
+        self.assertEqual(vals["platformAgent"]["harness"]["tuning"], {"busReplicas": 1})
+        self.assertEqual(vals["githubMinter"]["kms"]["location"], "global")
+        self.assertNotIn("gsaName", vals["githubMinter"])
+        self.assertTrue(bootstrap.minter_gsa_is_cross_project(snap))
+
+        # HCL escaping neutralizes quotes and interpolations; newlines sanitized in comments.
+        snap_tf = worker.ClusterSnapshot(
+            cluster_name='c1"\n${file("/etc/passwd")}',
+            project_id='p1"',
+            location="us-east4-a",
+            litellm_provider="vertex_ai",
+            litellm_model="gemini-4-neon",
+        )
+        tf = worker.render_bootstrap_manifest("terraform", snap_tf, "0.61.0", synced_automatically=False)
+        self.assertIn("$${file(", tf)
+        self.assertIn('cluster_mode          = "standard"', tf)
+        self.assertIn("helm_upgrade_install  = true", tf)
+        self.assertTrue(tf.splitlines()[0].startswith("# "))
+        self.assertTrue(tf.splitlines()[1].startswith("# "))
+        module_body = tf.split('module "kube_agents" {', 1)[1]
+        self.assertNotIn("${file", module_body.replace("$${file", ""))
+
+        # valueFrom secretKeyRef preserves `key` while literal sensitive env vars are dropped.
+        cleaned_env = bootstrap.safe_deployment_env(
+            [
+                {"name": "API_TOKEN", "value": "inline-nope"},
+                {"name": "API_TOKEN", "valueFrom": {"secretKeyRef": {"name": "pa-secrets", "key": "api-token"}}},
+            ]
+        )
+        self.assertEqual(
+            cleaned_env,
+            [{"name": "API_TOKEN", "valueFrom": {"secretKeyRef": {"name": "pa-secrets", "key": "api-token"}}}],
+        )
 
         # canonical_repo_key matches bare GitHub slugs and URLs while preserving host and subgroups.
         self.assertEqual(report.canonical_repo_key("acme/infra"), "github.com/acme/infra")
@@ -1061,7 +1248,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         self.assertEqual(report.canonical_repo_key("www.github.com/acme"), "")
 
     def test_orphan_branch_recovery_and_declined_pr_and_stalled_unblock(self) -> None:
-        fake = FakeVcsAndForge({"argocd/apps/kube-agents.yaml": _argo_app_yaml("0.33.0")})
+        fake = FakeVcsAndForge({"README.md": "# infra\n"})
         self.addCleanup(fake.cleanup)
         kubectl = _fake_kubectl(version="0.33.0")
         br = worker.branch_name_for("kube-agents-host")
@@ -1178,8 +1365,8 @@ class SelfUpdateWorkerTest(unittest.TestCase):
         post = [worker.TaskCheck("post-version-live", False, False, "Live")]
         with mock.patch.object(worker._report, "PR_BODY_MAX_CHARS", 2500):
             body = worker.format_pr_body(
-                snap=snap, current_version="0.60.0", target_version="0.61.0",
-                rel_path="apps/ka.yaml", release_data=rel_data,
+                action=worker.ACTION_BUMP, snap=snap, current_version="0.60.0", target_version="0.61.0",
+                rel_path="apps/ka.yaml", reconciler="argocd", release_data=rel_data,
                 pre_merge_tasks=pre, post_merge_tasks=post,
             )
         self.assertIn(worker.PRE_MERGE_START, body)
@@ -1225,11 +1412,12 @@ class SelfUpdateWorkerTest(unittest.TestCase):
                 "current_version": "0.60.0",
                 "target_version": "0.61.0",
                 "cluster": "prod",
-                "reason": "no declarative kube-agents chart manifest found in managed GitOps repository; notify only",
+                "reason": "Terraform managed (acme/infra:infra/main.tf); bump image_tag/ref there",
             }
         )
-        self.assertIn("no declarative kube-agents manifest was found in Git", notify_msg)
-        self.assertNotIn("managed GitOps repository", notify_msg)
+        self.assertIn("Terraform", notify_msg)
+        self.assertNotIn("infra/main.tf", notify_msg)
+        self.assertNotIn("image_tag/ref", notify_msg)
         stalled_msg = watch.format_chat_message(
             {
                 "status": worker.STATUS_POST_MERGE_STALLED,
@@ -1239,6 +1427,231 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             }
         )
         self.assertNotIn("post-unknown-internal-id", stalled_msg)
+
+    def test_bootstrap_mcp_servers_availability_ca_bundle_terraform_and_minter_forges(self) -> None:
+        # 1. mcpServers kept as list; availability key/topologyKey kept; credential-shaped values dropped.
+        snap = worker.ClusterSnapshot(
+            agent_name="custom-agent",
+            cluster_name="prod",
+            project_id="p1",
+            location="us-east4",
+            litellm_present=True,
+            litellm_provider="hosted_vllm",
+            litellm_model="qwen-coder",
+            litellm_api_base="https://llm.internal/v1",
+            litellm_ca_bundle_name="corp-ca",
+            litellm_ca_bundle_key="ca.crt",
+            has_cert_manager=False,
+            operator_webhooks=False,
+            minter_present=True,
+            minter_kms_location="us-east4",
+            minter_kms_keyring="kr",
+            minter_kms_key="k",
+            minter_kms_version="1",
+            platform_agent_spec={
+                "deployment": {
+                    "availability": {
+                        "tolerations": [
+                            {"key": "dedicated", "operator": "Equal", "value": "agents", "effect": "NoSchedule"},
+                            {"key": "ghp_" + "a" * 36, "operator": "Exists", "effect": "NoSchedule"},
+                        ],
+                        "affinity": {
+                            "nodeAffinity": {
+                                "requiredDuringSchedulingIgnoredDuringExecution": {
+                                    "nodeSelectorTerms": [
+                                        {
+                                            "matchExpressions": [{"key": "pool", "operator": "In", "values": ["gpu"]}],
+                                            "matchFields": [{"key": "metadata.name", "operator": "In", "values": ["n1"]}],
+                                        }
+                                    ]
+                                }
+                            },
+                            "podAntiAffinity": {
+                                "preferredDuringSchedulingIgnoredDuringExecution": [
+                                    {
+                                        "weight": 100,
+                                        "podAffinityTerm": {"topologyKey": "topology.kubernetes.io/zone"},
+                                    }
+                                ]
+                            },
+                        },
+                        "apiKey": "must-be-dropped",
+                    }
+                },
+                "integration": {
+                    "forges": [
+                        {"name": "gl", "provider": "gitlab", "host": "gitlab.example.com"},
+                        {"name": "ghes", "provider": "github", "host": "ghe.corp.com", "namespace": "platform"},
+                    ],
+                    "repositories": [
+                        {"forge": "gl", "repository": "grp/infra", "role": "gitops"},
+                        {"forge": "ghes", "repository": "ctx/docs", "role": "context"},
+                        {"forge": "ghes", "repository": "fleet", "role": "gitops"},
+                    ],
+                    "mcpServers": [
+                        {"name": "docs", "site": "docs.internal", "credentialsRef": {"name": "mcp-sec", "key": "token"}}
+                    ],
+                },
+            },
+        )
+        vals = worker.build_bootstrap_values(snap)
+        self.assertEqual(
+            vals["platformAgent"]["integration"]["mcpServers"],
+            [{"name": "docs", "site": "docs.internal", "credentialsRef": {"name": "mcp-sec", "key": "token"}}],
+        )
+        avail = vals["platformAgent"]["deployment"]["availability"]
+        self.assertNotIn("apiKey", avail)
+        self.assertEqual(avail["tolerations"][0]["key"], "dedicated")
+        self.assertNotIn("key", avail["tolerations"][1])
+        term = avail["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]
+        self.assertEqual(term["matchExpressions"][0]["key"], "pool")
+        self.assertEqual(term["matchFields"][0]["key"], "metadata.name")
+        self.assertEqual(
+            avail["affinity"]["podAntiAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0][
+                "podAffinityTerm"
+            ]["topologyKey"],
+            "topology.kubernetes.io/zone",
+        )
+
+        compat = vals["litellm"]["openaiCompatible"]
+        self.assertEqual(compat, {"apiBase": "https://llm.internal/v1", "caBundleSecretRef": {"name": "corp-ca", "key": "ca.crt"}})
+        self.assertNotIn("sslVerify", compat)
+        self.assertEqual(vals["githubMinter"]["org"], "platform")
+        self.assertEqual(vals["githubMinter"]["repo"], "fleet")
+
+        # Unknown host without a GitHub forge entry is ignored; bare GitHub and GHES URLs work.
+        self.assertEqual(
+            bootstrap._infer_minter_org_repo(
+                {"repositories": [{"repository": "gitlab.example.com/grp/infra", "role": "gitops"}]}
+            ),
+            ("", ""),
+        )
+        self.assertEqual(
+            bootstrap._infer_minter_org_repo(
+                {
+                    "forges": [{"name": "gh", "provider": "github"}],
+                    "repositories": [{"forge": "gh", "repository": "https://ghe.corp.com/org/repo", "role": "managed"}],
+                }
+            ),
+            ("org", "repo"),
+        )
+        self.assertEqual(
+            bootstrap._infer_minter_org_repo(
+                {
+                    "forges": [{"name": "github"}],
+                    "repositories": [{"forge": "github", "repository": "acme/infra", "role": "gitops"}],
+                }
+            ),
+            ("acme", "infra"),
+        )
+
+        # Terraform enable_cert_manager / enable_webhooks matrix + openai_compatible vars.
+        tf_no_cm_no_wh = worker.render_bootstrap_manifest("terraform", snap, "0.61.0", synced_automatically=False)
+        self.assertIn("enable_cert_manager   = false", tf_no_cm_no_wh)
+        self.assertIn("enable_webhooks       = false", tf_no_cm_no_wh)
+        self.assertIn('openai_compatible_api_base = "https://llm.internal/v1"', tf_no_cm_no_wh)
+        self.assertIn('openai_compatible_ca_secret_name = "corp-ca"', tf_no_cm_no_wh)
+        argo_manifest = worker.render_bootstrap_manifest("argocd", snap, "0.61.0", synced_automatically=True)
+        self.assertIn("custom-agent-shell-authorized-keys", argo_manifest)
+
+        snap.has_cert_manager = False
+        snap.operator_webhooks = True
+        snap.litellm_ca_bundle_key = "custom.pem"
+        tf_need_cm = worker.render_bootstrap_manifest("terraform", snap, "0.61.0", synced_automatically=False)
+        self.assertIn("enable_cert_manager   = true", tf_need_cm)
+        self.assertIn("enable_webhooks       = true", tf_need_cm)
+        self.assertNotIn("openai_compatible_ca_secret_name", tf_need_cm)
+
+        snap.has_cert_manager = True
+        snap.operator_webhooks = True
+        tf_has_cm = worker.render_bootstrap_manifest("terraform", snap, "0.61.0", synced_automatically=False)
+        self.assertIn("enable_cert_manager   = false", tf_has_cm)
+        self.assertIn("enable_webhooks       = true", tf_has_cm)
+
+        # Pre-merge credential check uses custom <agent>-shell-authorized-keys Secret name.
+        tasks = report.evaluate_pre_merge_tasks(
+            action=worker.ACTION_BOOTSTRAP,
+            snap=snap,
+            current_version="0.60.0",
+            target_version="0.61.0",
+            reconciler="argocd",
+            rel_path="argocd/apps/kube-agents.yaml",
+            repo_name="acme/infra",
+            repo_root=None,
+            desired_text=argo_manifest,
+            release_data=_fake_release_data("0.61.0"),
+            synced_automatically=True,
+        )
+        cred_task = next(t for t in tasks if t.task_id == "credentials-present")
+        self.assertIn("custom-agent-shell-authorized-keys", cred_task.evidence)
+        self.assertNotIn("platform-agent-shell-authorized-keys", cred_task.evidence)
+
+        # inspect_cluster reads openai-compatible-ca volume Secret name and key without reading Secrets.
+        base_kubectl = _fake_kubectl(version="0.61.0")
+
+        def kubectl_with_ca(argv: list[str] | tuple[str, ...]) -> tuple[int, str, str]:
+            args = list(argv)
+            if args == ["-n", "kubeagents-system", "get", "deployment", "litellm", "-o", "json"]:
+                dep = {
+                    "spec": {
+                        "template": {
+                            "spec": {
+                                "volumes": [
+                                    {
+                                        "name": "openai-compatible-ca",
+                                        "secret": {"secretName": "corp-ca", "items": [{"key": "root.crt", "path": "root.crt"}]},
+                                    }
+                                ],
+                                "containers": [{"name": "litellm", "env": []}],
+                            }
+                        }
+                    }
+                }
+                return 0, json.dumps(dep), ""
+            return base_kubectl(args)
+
+        inspected = worker.inspect_cluster(kubectl_with_ca, namespace="kubeagents-system")
+        self.assertEqual(inspected.litellm_ca_bundle_name, "corp-ca")
+        self.assertEqual(inspected.litellm_ca_bundle_key, "root.crt")
+
+        # Validate rendered valuesObject against the real chart schema when jsonschema is installed.
+        schema_path = REPO_ROOT / "charts" / "kube-agents" / "values.schema.json"
+        if schema_path.is_file():
+            try:
+                import jsonschema
+            except ImportError:
+                jsonschema = None
+            if jsonschema is not None:
+                schema = json.loads(schema_path.read_text(encoding="utf-8"))
+                jsonschema.validate(instance=vals, schema=schema)
+
+    def test_scan_repo_terraform_helm_per_directory_vars(self) -> None:
+        mod = 'module "ka" {\n  source = "git::https://github.com/gke-labs/kube-agents.git//terraform"\n}\n'
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for sub, extra in (
+                ("tfvars_false", {"terraform.tfvars": "install_helm_releases = false\n"}),
+                ("tfvars_json_false", {"auto.tfvars.json": '{"install_helm_releases": false}\n'}),
+                ("var_default_false", {"variables.tf": 'variable "install_helm_releases" {\n  default = false\n}\n'}),
+                (
+                    "tfvars_true_override",
+                    {
+                        "variables.tf": 'variable "install_helm_releases" {\n  default = false\n}\n',
+                        "terraform.tfvars": "install_helm_releases = true\n",
+                    },
+                ),
+            ):
+                d = root / sub
+                d.mkdir()
+                (d / "main.tf").write_text(mod, encoding="utf-8")
+                for fname, text in extra.items():
+                    (d / fname).write_text(text, encoding="utf-8")
+            active, disabled = report.scan_repo_terraform_helm(root)
+            self.assertEqual(active, ["tfvars_true_override/main.tf"])
+            self.assertEqual(
+                disabled,
+                ["tfvars_false/main.tf", "tfvars_json_false/main.tf", "var_default_false/main.tf"],
+            )
 
     def test_select_declaration_ranking_and_non_semver_ranges_unsupported(self) -> None:
         def _decl(rel: str, *, is_official: bool, explicit: bool = False, name: str = "kube-agents") -> worker.Declaration:
@@ -1367,6 +1780,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
 
         with self.assertRaises(worker.WorkerError):
             worker.run_worker(
+                mode=worker.MODE_ON,
                 kubectl=_fake_kubectl(version="0.60.0"),
                 release_check=lambda _p: {"status": "not_modified"},
                 managed_repos_fn=lambda: ["acme/infra"],
@@ -1377,7 +1791,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             )
 
         # Orphan branch holding 0.60.0 recovered for 0.61.0 creates PR BEFORE publish(..., advance=True).
-        fake2 = FakeVcsAndForge({"argocd/apps/kube-agents.yaml": _argo_app_yaml("0.33.0")})
+        fake2 = FakeVcsAndForge({"README.md": "# infra\n"})
         self.addCleanup(fake2.cleanup)
         br = worker.branch_name_for("kube-agents-host")
         fake2.refuse_create_code = "TRANSIENT_502"
@@ -1563,7 +1977,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
                 "spec:\n  sourceType: helm\n  helm:\n    chart: kube-agents\n    version: 0.60\n",
                 encoding="utf-8",
             )
-            # Another cluster's Argo CD Application with non-SemVer/non-scalar is ignored for the host cluster.
+            # Another cluster's Argo CD Application with non-SemVer/non-scalar must NOT block host bootstrap.
             (root / "other-staging.yaml").write_text(
                 "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: ka-staging\n"
                 "spec:\n  destination:\n    name: staging\n  source:\n    chart: kube-agents\n    targetRevision: 0.60.x\n"
@@ -1576,9 +1990,132 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             self.assertTrue(all("other-staging.yaml" not in u for u in unsupported))
             self.assertTrue(all("missing or non-scalar version" in u for u in unsupported))
 
+    def test_round2_openai_egress_minter_org_scheduling_keys_and_tf_mixed(self) -> None:
+        # 1. inspect_cluster reads kubeagents.x-k8s.io/litellm-upstream-egress (namespace+port vs cidrs+port).
+        for ann_val, exp_port, exp_cidrs in (
+            ('{"namespace":"ml","port":8000}', 8000, []),
+            ('{"cidrs":["10.1.0.0/16"],"port":8443}', 0, ["10.1.0.0/16"]),
+        ):
+            base_k = _fake_kubectl(version="0.61.0")
+
+            def _k(argv: list[str] | tuple[str, ...], av: str = ann_val) -> tuple[int, str, str]:
+                args = list(argv)
+                if args == ["-n", "kubeagents-system", "get", "platformagent", "platform-agent", "-o", "json"]:
+                    rc, out, err = base_k(args)
+                    obj = json.loads(out)
+                    obj["metadata"]["annotations"][worker.LITELLM_EGRESS_ANNOTATION_KEY] = av
+                    return rc, json.dumps(obj), err
+                return base_k(args)
+
+            insp = worker.inspect_cluster(_k, namespace="kubeagents-system")
+            self.assertEqual(insp.litellm_target_port, exp_port)
+            self.assertEqual(insp.litellm_egress_cidrs, exp_cidrs)
+
+        # Emit targetPort (without egressCIDRs) for in-cluster Service, egressCIDRs (without targetPort) for CIDR.
+        snap_svc = worker.ClusterSnapshot(
+            cluster_name="prod",
+            project_id="p1",
+            location="us-east4",
+            litellm_present=True,
+            litellm_provider="openai_compatible",
+            litellm_api_base="http://vllm.ml.svc:8000/v1",
+            litellm_target_port=8000,
+        )
+        vals_svc = worker.build_bootstrap_values(snap_svc)
+        self.assertEqual(vals_svc["litellm"]["openaiCompatible"], {"apiBase": "http://vllm.ml.svc:8000/v1", "targetPort": 8000})
+        tf_svc = worker.render_bootstrap_manifest("terraform", snap_svc, "0.61.0", synced_automatically=False)
+        self.assertIn("openai_compatible_target_port = 8000", tf_svc)
+        self.assertNotIn("openai_compatible_egress_cidrs", tf_svc)
+
+        snap_cidr = worker.ClusterSnapshot(
+            cluster_name="prod",
+            project_id="p1",
+            location="us-east4",
+            litellm_present=True,
+            litellm_provider="openai_compatible",
+            litellm_api_base="https://10.1.0.5:8443/v1",
+            litellm_egress_cidrs=["10.1.0.0/16"],
+        )
+        vals_cidr = worker.build_bootstrap_values(snap_cidr)
+        self.assertEqual(
+            vals_cidr["litellm"]["openaiCompatible"],
+            {"apiBase": "https://10.1.0.5:8443/v1", "egressCIDRs": ["10.1.0.0/16"]},
+        )
+        tf_cidr = worker.render_bootstrap_manifest("terraform", snap_cidr, "0.61.0", synced_automatically=False)
+        self.assertIn('openai_compatible_egress_cidrs = ["10.1.0.0/16"]', tf_cidr)
+        self.assertNotIn("openai_compatible_target_port", tf_cidr)
+
+        # 2. Legacy integration.github with omitted org and/or full URL.
+        self.assertEqual(bootstrap._infer_minter_org_repo({"github": {"gitRepo": "acme/infra"}}), ("acme", "infra"))
+        self.assertEqual(bootstrap._infer_minter_org_repo({"github": {"org": "acme", "gitRepo": "infra"}}), ("acme", "infra"))
+        self.assertEqual(
+            bootstrap._infer_minter_org_repo({"github": {"gitRepo": "https://github.com/acme/infra.git"}}),
+            ("acme", "infra"),
+        )
+        self.assertEqual(
+            bootstrap._infer_minter_org_repo({"github": {"org": "myorg", "gitRepo": "https://github.com/acme/infra.git"}}),
+            ("myorg", "infra"),
+        )
+        self.assertEqual(
+            bootstrap._infer_minter_org_repo({"github": {"gitRepo": "ghe.corp.com/acme/infra"}}),
+            ("acme", "infra"),
+        )
+
+        # 3. matchLabelKeys and mismatchLabelKeys preserved inside affinity while credential-shaped strings are dropped.
+        cleaned_avail = bootstrap.sanitize_non_credential_tree(
+            {
+                "apiKey": "drop-me",
+                "affinity": {
+                    "podAntiAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": [
+                            {
+                                "topologyKey": "kubernetes.io/hostname",
+                                "matchLabelKeys": ["pod-template-hash", "ghp_" + "a" * 36],
+                                "mismatchLabelKeys": ["canary"],
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+        self.assertNotIn("apiKey", cleaned_avail)
+        term = cleaned_avail["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+        self.assertEqual(term["matchLabelKeys"], ["pod-template-hash"])
+        self.assertEqual(term["mismatchLabelKeys"], ["canary"])
+
+        # Validate both openaiCompatible shapes and scheduling keys against values.schema.json.
+        schema_path = REPO_ROOT / "charts" / "kube-agents" / "values.schema.json"
+        if schema_path.is_file():
+            try:
+                import jsonschema
+            except ImportError:
+                jsonschema = None
+            if jsonschema is not None:
+                schema = json.loads(schema_path.read_text(encoding="utf-8"))
+                vals_svc["platformAgent"]["deployment"] = {"availability": {"affinity": cleaned_avail["affinity"]}}
+                jsonschema.validate(instance=vals_svc, schema=schema)
+                jsonschema.validate(instance=vals_cidr, schema=schema)
+
+        # 4. Terraform mixed false/true or two-block file with one omitted fails closed to active.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "mixed.tf").write_text(
+                'module "a" {\n  source = "git::https://github.com/gke-labs/kube-agents.git//terraform"\n  install_helm_releases = false\n}\n'
+                'module "b" {\n  source = "git::https://github.com/gke-labs/kube-agents.git//terraform"\n  install_helm_releases = true\n}\n',
+                encoding="utf-8",
+            )
+            (root / "two_one_default.tf").write_text(
+                'module "a" {\n  source = "git::https://github.com/gke-labs/kube-agents.git//terraform"\n  install_helm_releases = false\n}\n'
+                'module "b" {\n  source = "git::https://github.com/gke-labs/kube-agents.git//terraform"\n}\n',
+                encoding="utf-8",
+            )
+            active, disabled = report.scan_repo_terraform_helm(root)
+            self.assertEqual(sorted(active), ["mixed.tf", "two_one_default.tf"])
+            self.assertEqual(disabled, [])
+
     def test_round2_write_mode_none_orphan_verify_only_error_and_sandbox_msg(self) -> None:
         # 1. WRITE_MODE_NONE on branch-delete during orphan check falls back to notify_only (not stale-branch error).
-        fake = FakeVcsAndForge({"argocd/apps/kube-agents.yaml": _argo_app_yaml("0.33.0")})
+        fake = FakeVcsAndForge({"README.md": "# infra\n"})
         self.addCleanup(fake.cleanup)
         br = worker.branch_name_for("kube-agents-host")
         fake.branches[br] = {"README.md": "# infra\n", "argocd/apps/kube-agents.yaml": "old\n"}
@@ -1623,6 +2160,7 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             return fake.forge(verb, payload)
 
         res_err = worker.run_worker(
+            mode=worker.MODE_ON,
             kubectl=_fake_kubectl(version="0.61.0"),
             release_check=lambda _p: {"status": "not_modified"},
             managed_repos_fn=lambda: ["acme/infra"],
@@ -1997,6 +2535,145 @@ class SelfUpdateWorkerTest(unittest.TestCase):
             updated = worker.replace_yaml_scalar_on_line(multi_source, found[0].line_index, "targetRevision", "0.61.0")
             self.assertIn('    - targetRevision: "0.61.0"\n', updated)
 
+
+    def test_round3_tf_litellm_parity_parent_reconciler_and_hcl_blocks(self) -> None:
+        import re
+
+        # 1. Terraform bootstrap emits litellm_env_secret_name and model_max_tokens,
+        # and every mapped variable exists in terraform/examples/full-install/variables.tf.
+        vars_tf = (REPO_ROOT / "terraform" / "examples" / "full-install" / "variables.tf").read_text(encoding="utf-8")
+        declared_vars = set(re.findall(r'^variable\s+"([^"]+)"', vars_tf, re.MULTILINE))
+        for _path, var_name in bootstrap.TF_LITELLM_VALUE_MAPPINGS:
+            self.assertIn(var_name, declared_vars)
+
+        snap = worker.ClusterSnapshot(
+            cluster_name="prod",
+            project_id="p1",
+            location="us-east4",
+            litellm_present=True,
+            litellm_provider="sap",
+            litellm_model="gpt-5",
+            litellm_max_tokens=8192,
+            litellm_env_from_ref="sap-ai-creds",
+            litellm_reasoning_effort="high",
+            litellm_drop_params=True,
+            litellm_otel=True,
+            litellm_replicas=2,
+            litellm_fallback_effort="low",
+        )
+        vals = worker.build_bootstrap_values(snap)
+        mapped_top = {p[1] for p, _ in bootstrap.TF_LITELLM_VALUE_MAPPINGS}
+        self.assertEqual(set(vals["litellm"].keys()) - mapped_top - bootstrap.TF_UNMAPPED_LITELLM_KEYS, set())
+        tf = worker.render_bootstrap_manifest("terraform", snap, "0.61.0", synced_automatically=False)
+        self.assertIn('litellm_env_secret_name = "sap-ai-creds"', tf)
+        self.assertIn("model_max_tokens = 8192", tf)
+
+        # 2. matching_parent_reconciler skips non-argocd destination namespaces and `clusters` basename.
+        snap_argo = worker.ClusterSnapshot(
+            cluster_name="prod",
+            has_argocd=True,
+            argocd_apps=[
+                {
+                    "metadata": {"name": "workload-root"},
+                    "spec": {
+                        "source": {"repoURL": "https://github.com/acme/infra.git", "path": "."},
+                        "destination": {"server": "https://kubernetes.default.svc", "namespace": "default"},
+                    },
+                },
+                {
+                    "metadata": {"name": "clusters-app"},
+                    "spec": {
+                        "source": {"repoURL": "https://github.com/acme/infra.git", "path": "clusters"},
+                        "destination": {"server": "https://kubernetes.default.svc", "namespace": "argocd"},
+                    },
+                },
+                {
+                    "metadata": {"name": "chart-apps"},
+                    "spec": {
+                        "source": {"repoURL": "https://github.com/acme/infra.git", "path": "argocd/apps"},
+                        "destination": {"server": "https://kubernetes.default.svc", "namespace": "argocd"},
+                    },
+                },
+            ],
+        )
+        self.assertEqual(
+            report.matching_parent_reconciler(snap_argo, "acme/infra", "argocd/apps/kube-agents.yaml"),
+            "argocd/chart-apps",
+        )
+        self.assertEqual(
+            report.matching_parent_reconciler(snap_argo, "acme/infra", "clusters/kube-agents.yaml"),
+            "",
+        )
+
+        # 3. scan_repo_terraform_helm ignores terraform/modules/* and string literals, and honors gated helm_release.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "submod_only.tf").write_text(
+                'module "cluster" {\n  source = "github.com/gke-labs/kube-agents//terraform/modules/gke-cluster?ref=0.61.0"\n}\n'
+                'output "doc" {\n  value = "https://github.com/gke-labs/kube-agents"\n}\n',
+                encoding="utf-8",
+            )
+            (root / "paired_disabled.tf").write_text(
+                'module "cluster" {\n  source = "github.com/gke-labs/kube-agents//terraform/modules/gke-cluster"\n}\n'
+                'module "ka" {\n  source = "git::https://github.com/gke-labs/kube-agents.git//terraform/examples/full-install?ref=0.61.0"\n  install_helm_releases = false\n}\n',
+                encoding="utf-8",
+            )
+            vendored_off = root / "vendored_off"
+            vendored_off.mkdir()
+            (vendored_off / "main.tf").write_text(
+                'resource "helm_release" "kube_agents" {\n  count = var.install_helm_releases ? 1 : 0\n  name = "kube-agents"\n}\n',
+                encoding="utf-8",
+            )
+            (vendored_off / "terraform.tfvars").write_text("install_helm_releases = false\n", encoding="utf-8")
+            vendored_on = root / "vendored_on"
+            vendored_on.mkdir()
+            (vendored_on / "main.tf").write_text(
+                'resource "helm_release" "kube_agents" {\n  count = var.install_helm_releases ? 1 : 0\n  name = "kube-agents"\n}\n',
+                encoding="utf-8",
+            )
+            active, disabled = report.scan_repo_terraform_helm(root)
+            self.assertEqual(active, ["vendored_on/main.tf"])
+            self.assertEqual(sorted(disabled), ["paired_disabled.tf", "vendored_off/main.tf"])
+
+
+    def test_default_notify_mode_and_unchecked_clean_upgrade_guide_preserved(self) -> None:
+        self.assertEqual(worker.DEFAULT_MODE, worker.MODE_NOTIFY)
+        for raw in (None, "", "   ", "notify", "disbled-typo"):
+            self.assertEqual(worker.normalize_mode(raw), worker.MODE_NOTIFY)
+        fake = FakeVcsAndForge({"README.md": "# infra\n"})
+        self.addCleanup(fake.cleanup)
+        r0 = worker.run_worker(
+            kubectl=_fake_kubectl(version="0.60.0"),
+            release_check=lambda _p: _fake_release_data("0.61.0", since="0.60.0"),
+            managed_repos_fn=lambda: ["acme/infra"],
+            forge_factory=lambda _r: fake.forge,
+            vcs=fake,
+        )
+        self.assertEqual(r0["status"], worker.STATUS_NOTIFY_ONLY)
+        self.assertEqual(len(fake.proposals), 0)
+        self.assertEqual(len(fake.clone_symlinks), 0)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(worker.MODE_ENV, None)
+            seen: list[str] = []
+            watch.run_watch(ledger_dir=Path(td), runner=lambda a: (seen.extend(a), {"status": worker.STATUS_UP_TO_DATE})[1])
+            self.assertIn("--mode=notify", seen)
+        clean_tasks = report.evaluate_pre_merge_tasks(
+            action=worker.ACTION_BUMP,
+            snap=worker.ClusterSnapshot(cluster_name="prod"),
+            current_version="0.60.0",
+            target_version="0.61.0",
+            rel_path="argocd/apps/kube-agents.yaml",
+            reconciler="argocd",
+            repo_name="acme/infra",
+            repo_root=None,
+            desired_text="",
+            release_data=_fake_release_data("0.61.0", since="0.60.0"),
+            synced_automatically=True,
+        )
+        ug = next(t for t in clean_tasks if t.task_id == "upgrade-guide-reviewed")
+        self.assertFalse(ug.checked)
+        self.assertFalse(ug.auto_verified)
+        self.assertEqual(ug.scope, "range:0.60.0..0.61.0")
 
 
 if __name__ == "__main__":

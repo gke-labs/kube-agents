@@ -6,22 +6,35 @@ Pure evaluation and formatting logic (no network or VCS calls). Shared between
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+import credential_shapes
 import release_broker
 import repo_ref
 
 ACTION_BUMP = "bump"
+ACTION_BOOTSTRAP = "bootstrap"
 
 RECONCILER_ARGOCD = "argocd"
 RECONCILER_FLUX = "flux"
 RECONCILER_CONFIGSYNC = "configsync"
+RECONCILER_TERRAFORM = "terraform"
 
 DEFAULT_AGENT_NAME = "platform-agent"
+DEFAULT_CREDENTIALS_NAME = "platform-agent-secrets"
+SHELL_KEYS_NAME_SUFFIX = "-shell-authorized-keys"
+DEFAULT_SHELL_KEYS_NAME = f"{DEFAULT_AGENT_NAME}{SHELL_KEYS_NAME_SUFFIX}"
+DEFAULT_MINTER_APP_CRED_NAME = "github-app-credentials"
+ARGOCD_NAMESPACE = "argocd"
+CLUSTERS_DIR_BASENAME = "clusters"
+FLUX_NAMESPACE = "flux-system"
 DEFAULT_HOST_LABEL = "host"
 DEFAULT_SLUG = "default"
 MAX_SLUG_CHARS = 40
@@ -38,8 +51,24 @@ TASK_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\[([ xX])\]\s+.*?<!--\s*task
 UNCHECKED_BOX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\[\s*\](?:\s|$)", re.MULTILINE)
 FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+LEADING_DOT_SLASH_RE = re.compile(r"^(?:\./)+")
+HCL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+HCL_LINE_COMMENT_RE = re.compile(r"(?:^|\s)(?:#|//).*$", re.MULTILINE)
 
+TERRAFORM_SUFFIXES = (".tf", ".tfvars", ".tfvars.json")
 SKIP_SCAN_DIRS = frozenset({".git", ".github", "node_modules", ".terraform", ".venv", "__pycache__"})
+TF_HELM_RELEASE_BLOCK_RE = re.compile(r'\bresource\s+"helm_release"\s+"kube_agents"\s*\{')
+TF_MODULE_BLOCK_RE = re.compile(r'\bmodule\s+"[^"]+"\s*\{')
+TF_SOURCE_ATTR_RE = re.compile(r'\bsource\s*=\s*"([^"]+)"')
+TF_HELM_MODULE_SOURCE_RE = re.compile(
+    r"github\.com[:/]gke-labs/kube-agents(?:\.git)?(?://terraform(?:/examples/full-install)?)?(?:\?|$)"
+)
+TF_COUNT_INSTALL_HELM_RE = re.compile(r"\bcount\s*=\s*var\.install_helm_releases\s*\?")
+TF_INSTALL_HELM_FALSE_RE = re.compile(r"\binstall_helm_releases\s*=\s*false\b")
+TF_INSTALL_HELM_TRUE_RE = re.compile(r"\binstall_helm_releases\s*=\s*true\b")
+TF_VAR_INSTALL_HELM_BLOCK_RE = re.compile(r'\bvariable\s+"install_helm_releases"\s*\{([^}]*)\}', re.DOTALL)
+TF_DEFAULT_FALSE_RE = re.compile(r"\bdefault\s*=\s*false\b")
+TF_DEFAULT_TRUE_RE = re.compile(r"\bdefault\s*=\s*true\b")
 HOSTNAME_RE = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?::\d+)?"
 )
@@ -118,6 +147,12 @@ def canonical_repo_key(value: Any, *, default_host: str = repo_ref.GITHUB_CANONI
         return ""
     fallback = (default_host or repo_ref.GITHUB_CANONICAL_HOST).strip().lower()
     return f"{fallback}/{parsed.path}".lower()
+
+
+def normalize_rel_dir(raw: str) -> str:
+    """Strip leading ``./`` prefixes and outer slashes without stripping dotfile dots."""
+    cleaned = LEADING_DOT_SLASH_RE.sub("", (raw or "").strip()).strip("/")
+    return "" if cleaned == "." else cleaned
 
 
 def destination_matches_host(server: str, name: str, cluster_name: str) -> bool:
@@ -290,12 +325,205 @@ def tasks_to_dicts(tasks: Sequence[TaskCheck]) -> list[dict[str, Any]]:
     ]
 
 
+def _strip_hcl_comments(text: str) -> str:
+    without_blocks = HCL_BLOCK_COMMENT_RE.sub("", text)
+    return HCL_LINE_COMMENT_RE.sub("", without_blocks)
+
+
+def _iter_hcl_block_bodies(text: str, header_re: re.Pattern[str]) -> list[str]:
+    """Return the brace-balanced body of each HCL block matching ``header_re`` (ending at ``{``)."""
+    bodies: list[str] = []
+    n = len(text)
+    for match in header_re.finditer(text):
+        idx = match.end()
+        depth = 1
+        in_string = False
+        escaped = False
+        while idx < n and depth > 0:
+            ch = text[idx]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            elif ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            idx += 1
+        if depth == 0:
+            bodies.append(text[match.end() : idx - 1])
+    return bodies
+
+
+def scan_repo_terraform_helm(repo_root: Path | None) -> tuple[list[str], list[str]]:
+    """Return ``(active_files, disabled_files)`` referencing kube-agents Helm in Terraform.
+
+    Inspects individual ``module`` and ``resource "helm_release" "kube_agents"``
+    blocks (ignoring reusable non-Helm submodules under ``terraform/modules/``
+    and honoring ``count = var.install_helm_releases ? ...`` on vendored roots),
+    evaluating ``install_helm_releases`` per directory across sibling ``.tfvars``,
+    ``.tfvars.json``, and ``variable`` defaults. Strips HCL comments before
+    matching. Any Helm-installing block without an effective ``false`` counts as
+    active.
+    """
+    if repo_root is None or not repo_root.is_dir():
+        return [], []
+    active: list[str] = []
+    disabled: list[str] = []
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_SCAN_DIRS)
+        # Per-file list of block states: (explicit_false, explicit_true, obeys_dir_var).
+        file_blocks: list[tuple[str, list[tuple[bool, bool, bool]]]] = []
+        var_default_false = False
+        var_default_true = False
+        tfvars_false = False
+        tfvars_true = False
+        for fname in sorted(filenames):
+            if not fname.endswith(TERRAFORM_SUFFIXES):
+                continue
+            scanned += 1
+            if scanned > MAX_SCAN_FILES:
+                break
+            fpath = Path(dirpath) / fname
+            try:
+                if fpath.is_symlink() or fpath.stat().st_size > MAX_SCAN_FILE_BYTES:
+                    continue
+                raw_text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if fname.endswith(".tfvars.json"):
+                try:
+                    parsed_vars = json.loads(raw_text)
+                except ValueError:
+                    continue
+                if isinstance(parsed_vars, Mapping):
+                    val = parsed_vars.get("install_helm_releases")
+                    if val is False:
+                        tfvars_false = True
+                    elif val is True:
+                        tfvars_true = True
+                continue
+            text = _strip_hcl_comments(raw_text)
+            if fname.endswith(".tfvars"):
+                if TF_INSTALL_HELM_FALSE_RE.search(text):
+                    tfvars_false = True
+                if TF_INSTALL_HELM_TRUE_RE.search(text):
+                    tfvars_true = True
+                continue
+            for block_match in TF_VAR_INSTALL_HELM_BLOCK_RE.finditer(text):
+                body = block_match.group(1)
+                if TF_DEFAULT_FALSE_RE.search(body):
+                    var_default_false = True
+                if TF_DEFAULT_TRUE_RE.search(body):
+                    var_default_true = True
+            blocks: list[tuple[bool, bool, bool]] = []
+            for body in _iter_hcl_block_bodies(text, TF_HELM_RELEASE_BLOCK_RE):
+                obeys_var = TF_COUNT_INSTALL_HELM_RE.search(body) is not None
+                blocks.append((False, False, obeys_var))
+            for body in _iter_hcl_block_bodies(text, TF_MODULE_BLOCK_RE):
+                src_match = TF_SOURCE_ATTR_RE.search(body)
+                if src_match is None or TF_HELM_MODULE_SOURCE_RE.search(src_match.group(1)) is None:
+                    continue
+                blocks.append(
+                    (
+                        TF_INSTALL_HELM_FALSE_RE.search(body) is not None,
+                        TF_INSTALL_HELM_TRUE_RE.search(body) is not None,
+                        True,
+                    )
+                )
+            if blocks:
+                file_blocks.append((fpath.relative_to(repo_root).as_posix(), blocks))
+        dir_sets_false = (tfvars_false and not tfvars_true) or (
+            not tfvars_true and var_default_false and not var_default_true
+        )
+        for rel, blocks in file_blocks:
+            all_disabled = all(
+                (has_false or (obeys_var and dir_sets_false)) and not has_true
+                for has_false, has_true, obeys_var in blocks
+            )
+            if all_disabled:
+                disabled.append(rel)
+            else:
+                active.append(rel)
+        if scanned > MAX_SCAN_FILES:
+            return active, disabled
+    return active, disabled
+
+
+def matching_parent_reconciler(snap: Any, repo_name: str, rel_path: str) -> str:
+    rkey = canonical_repo_key(repo_name)
+    parent_dir = normalize_rel_dir(Path(rel_path).parent.as_posix())
+    if snap.has_argocd and rkey:
+        for app in snap.argocd_apps:
+            src = (app.get("spec") or {}).get("source") or {}
+            dest = (app.get("spec") or {}).get("destination") or {}
+            if not isinstance(src, Mapping) or not isinstance(dest, Mapping):
+                continue
+            if canonical_repo_key(src.get("repoURL")) != rkey:
+                continue
+            if str(dest.get("namespace") or "") != ARGOCD_NAMESPACE:
+                continue
+            if not destination_matches_host(str(dest.get("server") or ""), str(dest.get("name") or ""), snap.cluster_name):
+                continue
+            raw_path = str(src.get("path") or "").strip()
+            if not raw_path:
+                continue
+            src_path = normalize_rel_dir(raw_path)
+            if src_path.startswith("/") or "\\" in src_path or ".." in src_path.split("/"):
+                continue
+            if src_path and src_path.rsplit("/", 1)[-1].lower() == CLUSTERS_DIR_BASENAME:
+                continue
+            if src_path == "" or parent_dir == src_path or parent_dir.startswith(src_path + "/"):
+                meta = app.get("metadata") or {}
+                return f"{ARGOCD_NAMESPACE}/{meta.get('name') or 'unknown'}"
+    if snap.has_flux and rkey:
+        git_by_ref = {
+            ((g.get("metadata") or {}).get("namespace", ""), (g.get("metadata") or {}).get("name", "")): g
+            for g in snap.flux_git_repos
+        }
+        for kust in snap.flux_kustomizations:
+            spec = kust.get("spec") or {}
+            sref = spec.get("sourceRef") or {}
+            if not isinstance(spec, Mapping) or not isinstance(sref, Mapping) or spec.get("kubeConfig"):
+                continue
+            if sref.get("kind") != "GitRepository":
+                continue
+            meta = kust.get("metadata") or {}
+            gns = str(sref.get("namespace") or meta.get("namespace") or "")
+            grepo = git_by_ref.get((gns, str(sref.get("name") or "")))
+            if not grepo or canonical_repo_key((grepo.get("spec") or {}).get("url")) != rkey:
+                continue
+            raw_path = str(spec.get("path") or "").strip()
+            if not raw_path:
+                continue
+            kpath = normalize_rel_dir(raw_path)
+            if kpath == "" or parent_dir == kpath or parent_dir.startswith(kpath + "/"):
+                return f"{meta.get('namespace') or FLUX_NAMESPACE}/{meta.get('name') or 'unknown'}"
+    return ""
+
+
 def evaluate_pre_merge_tasks(
     *,
+    action: str,
+    snap: Any,
     current_version: str,
     target_version: str,
+    rel_path: str,
+    reconciler: str,
+    repo_name: str,
+    repo_root: Path | None,
+    desired_text: str,
     release_data: Mapping[str, Any],
+    synced_automatically: bool,
     previous_checked: Mapping[str, str] | None = None,
+    desired_values: Mapping[str, Any] | None = None,
+    minter_cross_project: bool = False,
 ) -> list[TaskCheck]:
     """Evaluate pre-merge tasks, preserving reviewer checkmarks where still valid."""
     prev = previous_checked or {}
@@ -303,6 +531,228 @@ def evaluate_pre_merge_tasks(
     range_complete = bool(release_data.get("range_complete", True))
     agg = _aggregate_releases(releases)
     tasks: list[TaskCheck] = []
+
+    if action == ACTION_BOOTSTRAP:
+        creds_name = str(getattr(snap, "credentials_ref_name", "") or "").strip() or DEFAULT_CREDENTIALS_NAME
+        shell_keys_name = f"{snap.agent_name or DEFAULT_AGENT_NAME}{SHELL_KEYS_NAME_SUFFIX}"
+        required_refs = [creds_name, shell_keys_name]
+        if snap.minter_present:
+            required_refs.append(DEFAULT_MINTER_APP_CRED_NAME)
+        present_parts: list[str] = []
+        missing_refs: list[str] = []
+        for rname in required_refs:
+            pods = snap.mounted_ref_pods.get(rname) or []
+            if pods:
+                present_parts.append(f"`{rname}` in `{pods[0]}`")
+            else:
+                missing_refs.append(f"`{rname}`")
+        ref_list_text = ", ".join(f"`{r}`" for r in required_refs)
+        if not missing_refs:
+            tasks.append(
+                TaskCheck(
+                    task_id="credentials-present",
+                    checked=True,
+                    auto_verified=True,
+                    text=f"Confirm required Kubernetes credentials exist in `{snap.namespace}`: {ref_list_text}",
+                    evidence=f"auto-verified via Ready pod required refs: {', '.join(present_parts)}; values were not read",
+                )
+            )
+        elif "credentials-present" in prev:
+            tasks.append(
+                TaskCheck(
+                    task_id="credentials-present",
+                    checked=True,
+                    auto_verified=False,
+                    text=f"Confirm required Kubernetes credentials exist in `{snap.namespace}`: {ref_list_text}",
+                    evidence="marked complete by reviewer",
+                )
+            )
+        else:
+            tasks.append(
+                TaskCheck(
+                    task_id="credentials-present",
+                    checked=False,
+                    auto_verified=False,
+                    text=f"Confirm required Kubernetes credentials exist in `{snap.namespace}`: {ref_list_text}",
+                    evidence=(
+                        f"could not verify {', '.join(missing_refs)} via Ready pod required refs "
+                        "(agent RBAC cannot read Secrets); confirm in cluster and check off"
+                    ),
+                )
+            )
+
+        shape_clean = bool(desired_text) and credential_shapes.find_credential_shape(desired_text) is None
+        if reconciler == RECONCILER_TERRAFORM:
+            no_cred_ok = shape_clean
+            no_cred_ev = "auto-verified: credential-shape scan clean" if no_cred_ok else "verify no credentials appear in manifest"
+        else:
+            vals = desired_values or {}
+            pa_creds = ((vals.get("platformAgent") or {}).get("credentials") or {}) if isinstance(vals, Mapping) else {}
+            lit_mk = ((vals.get("litellm") or {}).get("masterKey") or {}) if isinstance(vals, Mapping) else {}
+            has_create_false = pa_creds.get("create") is False
+            has_gen_false = lit_mk.get("generate") is False
+            no_cred_ok = shape_clean and has_create_false and has_gen_false
+            no_cred_ev = (
+                "auto-verified: credential-shape scan clean, `create: false`, `masterKey.generate: false`"
+                if no_cred_ok
+                else "failed static credential-free check; inspect manifest before merging"
+            )
+        tasks.append(
+            TaskCheck(
+                task_id="no-credentials-committed",
+                checked=no_cred_ok,
+                auto_verified=no_cred_ok,
+                text="No credentials were read or committed into Git",
+                evidence=no_cred_ev,
+            )
+        )
+
+        if reconciler == RECONCILER_ARGOCD:
+            prune_off = "prune: false" in desired_text and "prune: true" not in desired_text
+            tasks.append(
+                TaskCheck(
+                    task_id="prune-disabled-on-adopt",
+                    checked=prune_off,
+                    auto_verified=prune_off,
+                    text="Keep `syncPolicy.automated.prune: false` during initial Helm adoption",
+                    evidence=(
+                        "auto-verified: avoids pruning pre-existing `app.kubernetes.io/instance=kube-agents` Secrets"
+                        if prune_off
+                        else "set `prune: false` or confirm annotation tracking before adopting"
+                    ),
+                )
+            )
+
+        if snap.shell_sandbox_runtime_detected and reconciler != RECONCILER_TERRAFORM:
+            rc_val = snap.shell_sandbox_runtime_class
+            rc_label = f"`{rc_val}`" if rc_val else '`""` (default node runtime)'
+            vals = desired_values or {}
+            rendered_rc = (
+                ((((vals.get("platformAgent") or {}).get("harness") or {}).get("experimental") or {}).get("shellSandbox") or {}).get("runtimeClassName")
+                if isinstance(vals, Mapping)
+                else None
+            )
+            rc_ok = rendered_rc == rc_val
+            tasks.append(
+                TaskCheck(
+                    task_id="runtime-class-preserved",
+                    checked=rc_ok,
+                    auto_verified=rc_ok,
+                    text=f"Preserve `shellSandbox.runtimeClassName` ({rc_label}) so shell pods match the cluster's node runtime",
+                    evidence="auto-verified against live shell StatefulSet" if rc_ok else "verify runtimeClassName matches cluster",
+                )
+            )
+
+        # Agent RBAC cannot read Helm release Secrets, so reviewers must verify
+        # chart sections that cannot be reconstructed strictly from live objects.
+        vals_ack = "verify-uninspectable-values" in prev
+        extra_note = (
+            " Also verify cross-project `githubMinter` GSA annotation." if minter_cross_project else ""
+        )
+        tasks.append(
+            TaskCheck(
+                task_id="verify-uninspectable-values",
+                checked=vals_ack,
+                auto_verified=False,
+                text=(
+                    "Diff generated Helm values against `helm get values kube-agents` for sections "
+                    "not observable without Helm release Secrets (`litellm.*`, `profiles.*`, `plugins.*`, "
+                    "`global.*`, `telemetry.*`, `admissionPolicy.*`, `webConsole.*`)"
+                ),
+                evidence=(
+                    "marked complete by reviewer"
+                    if vals_ack
+                    else f"agent RBAC cannot read Helm release Secrets; confirm and check off before merging.{extra_note}"
+                ),
+            )
+        )
+
+        if reconciler != RECONCILER_TERRAFORM:
+            active_tf, disabled_tf = scan_repo_terraform_helm(repo_root)
+            tf_text = (
+                "Hand off Terraform Helm ownership safely: run `terraform state rm` on "
+                "`kube-agents` and `cert-manager` Helm releases FIRST, then set `install_helm_releases = false` "
+                "(setting `install_helm_releases = false` before `state rm` uninstalls them on the next apply)"
+            )
+            if active_tf:
+                listed = ", ".join(f"`{p}`" for p in active_tf[:MAX_EVIDENCE_ITEMS])
+                tasks.append(
+                    TaskCheck(
+                        task_id="terraform-ownership",
+                        checked=False,
+                        auto_verified=False,
+                        text=tf_text,
+                        evidence=f"found active Terraform Helm ownership in {listed}; update before merging",
+                    )
+                )
+            elif disabled_tf:
+                listed = ", ".join(f"`{p}`" for p in disabled_tf[:MAX_EVIDENCE_ITEMS])
+                tasks.append(
+                    TaskCheck(
+                        task_id="terraform-ownership",
+                        checked=True,
+                        auto_verified=True,
+                        text=tf_text,
+                        evidence=f"auto-verified `install_helm_releases = false` in {listed}",
+                    )
+                )
+            elif "terraform-ownership" in prev:
+                tasks.append(
+                    TaskCheck(
+                        task_id="terraform-ownership",
+                        checked=True,
+                        auto_verified=False,
+                        text=tf_text,
+                        evidence="marked complete by reviewer",
+                    )
+                )
+            else:
+                repo_label = f"`{repo_name}`" if repo_name else "this repository"
+                tasks.append(
+                    TaskCheck(
+                        task_id="terraform-ownership",
+                        checked=False,
+                        auto_verified=False,
+                        text=tf_text,
+                        evidence=(
+                            f"not found in {repo_label}; external `install.sh` Terraform state is not read "
+                            "(holds credentials) - confirm and check off if installed via `install.sh`"
+                        ),
+                    )
+                )
+
+            parent = matching_parent_reconciler(snap, repo_name, rel_path) if synced_automatically else ""
+            if synced_automatically:
+                ev = f"auto-verified: watched by `{parent}`" if parent else "auto-verified: matched existing reconciler path"
+                tasks.append(
+                    TaskCheck(
+                        task_id="reconciler-watches-path",
+                        checked=True,
+                        auto_verified=True,
+                        text=f"Confirm `{reconciler}` reconciles `{rel_path}` automatically after merge",
+                        evidence=ev,
+                    )
+                )
+            elif "reconciler-watches-path" in prev:
+                tasks.append(
+                    TaskCheck(
+                        task_id="reconciler-watches-path",
+                        checked=True,
+                        auto_verified=False,
+                        text=f"Register or apply `{rel_path}` with `{reconciler}`",
+                        evidence="marked complete by reviewer",
+                    )
+                )
+            else:
+                tasks.append(
+                    TaskCheck(
+                        task_id="reconciler-watches-path",
+                        checked=False,
+                        auto_verified=False,
+                        text=f"Register or apply `{rel_path}` with `{reconciler}` (no existing reconciler matched this path)",
+                        evidence="apply out of band or add to an app-of-apps, then check off",
+                    )
+                )
 
     target_obj = release_data.get("target") if isinstance(release_data.get("target"), Mapping) else {}
     target_known_issues = int(target_obj.get("known_issues_total") or 0)
@@ -521,121 +971,132 @@ def evaluate_post_merge_tasks(
             )
         return tasks, False
 
-    rlabel, robj, src_idx = find_kube_agents_reconciler(snap, reconciler)
-    if robj is None:
+    if reconciler == RECONCILER_TERRAFORM:
         tasks.append(
             TaskCheck(
                 task_id="post-reconciler-synced",
-                checked=False,
+                checked=True,
                 auto_verified=False,
-                text=f"GitOps reconciler (`{reconciler}`) synced and healthy at `{target_version}`",
-                evidence="reconciler object not found yet",
-            )
-        )
-    elif rlabel.startswith("Application/"):
-        status = robj.get("status") or {}
-        sync_obj = status.get("sync") or {}
-        sync_st = str(sync_obj.get("status") or "Unknown")
-        health_st = str((status.get("health") or {}).get("status") or "Unknown")
-        if src_idx is not None:
-            sync_revs = [str(x) for x in (sync_obj.get("revisions") or [])]
-            observed_rev = sync_revs[src_idx] if src_idx < len(sync_revs) else ""
-        else:
-            observed_rev = str(sync_obj.get("revision") or "")
-        rev_ok = _revision_matches_or_newer(observed_rev, target_version)
-        op_phase = str((status.get("operationState") or {}).get("phase") or "")
-        manual_sync = not isinstance(((robj.get("spec") or {}).get("syncPolicy") or {}).get("automated"), Mapping)
-        if health_st == "Degraded" or op_phase in ("Failed", "Error"):
-            unhealthy = True
-        ok = sync_st == "Synced" and health_st == "Healthy" and rev_ok
-        ev = f"sync={sync_st}, health={health_st}, revision={observed_rev or 'unknown'}"
-        if not ok and manual_sync:
-            ev += "; manual syncPolicy (sync manually)"
-        tasks.append(
-            TaskCheck(
-                task_id="post-reconciler-synced",
-                checked=ok,
-                auto_verified=ok,
-                text=f"GitOps reconciler (`{rlabel}`) synced and healthy at `{target_version}`",
-                evidence=ev,
-            )
-        )
-    elif rlabel.startswith("OCIRepository/"):
-        status = robj.get("status") or {}
-        art_rev = str((status.get("artifact") or {}).get("revision") or "")
-        conds = status.get("conditions") or []
-        ready_ok = any(isinstance(c, Mapping) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
-        ok = ready_ok and _revision_matches_or_newer(art_rev, target_version)
-        tasks.append(
-            TaskCheck(
-                task_id="post-reconciler-synced",
-                checked=ok,
-                auto_verified=ok,
-                text=f"Flux `{rlabel}` fetched `{target_version}` (confirm `HelmRelease` reconciled)",
-                evidence=f"Ready={ready_ok}, artifact={art_rev or 'none'}",
-            )
-        )
-    elif rlabel.startswith("HelmRelease/"):
-        status = robj.get("status") or {}
-        conds = status.get("conditions") or []
-        ready_ok = any(isinstance(c, Mapping) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
-        is_stalled = any(isinstance(c, Mapping) and c.get("type") == "Stalled" and c.get("status") == "True" for c in conds)
-        history = status.get("history") or []
-        latest = history[0] if history and isinstance(history[0], Mapping) else {}
-        observed_rev = str(
-            latest.get("chartVersion") or status.get("lastAppliedRevision") or status.get("lastAttemptedRevision") or ""
-        )
-        if is_stalled:
-            unhealthy = True
-        ok = ready_ok and not is_stalled and bool(observed_rev) and _revision_matches_or_newer(observed_rev, target_version)
-        tasks.append(
-            TaskCheck(
-                task_id="post-reconciler-synced",
-                checked=ok,
-                auto_verified=ok,
-                text=f"Flux `{rlabel}` reconciled `{target_version}`",
-                evidence=f"Ready={ready_ok}, Stalled={is_stalled}, revision={observed_rev or 'none'}",
+                text="Terraform apply recorded for update",
+                evidence="Terraform apply runs externally; cluster checks below confirm rollout",
             )
         )
     else:
-        status = robj.get("status") or {}
-        conds = status.get("conditions") or []
-        cond_map = {str(c.get("type")): c for c in conds if isinstance(c, Mapping) and c.get("type")}
-        syncing = cond_map.get("Syncing") or {}
-        reconciling = cond_map.get("Reconciling") or {}
-        stalled = cond_map.get("Stalled") or {}
-        syncing_errors = syncing.get("errorSummary")
-        sync_errors = (status.get("sync") or {}).get("errorSummary")
-        has_errors = (isinstance(syncing_errors, Mapping) and any(type(v) is int and v > 0 for v in syncing_errors.values())) or (
-            isinstance(sync_errors, Mapping) and any(type(v) is int and v > 0 for v in sync_errors.values())
-        )
-        is_stalled = stalled.get("status") == "True"
-        if is_stalled or has_errors:
-            unhealthy = True
-        syncing_done = syncing.get("status") == "False" and not has_errors
-        reconciling_done = reconciling.get("status") == "False"
-        commit = str(((status.get("sync") or {}).get("commit")) or status.get("lastSyncedCommit") or syncing.get("commit") or "")
-        ok = (
-            syncing_done
-            and reconciling_done
-            and not is_stalled
-            and bool(commit)
-            and _revision_matches_or_newer(commit, target_version)
-        )
-        tasks.append(
-            TaskCheck(
-                task_id="post-reconciler-synced",
-                checked=ok,
-                auto_verified=ok,
-                text=f"GitOps reconciler (`{rlabel}`) synced and healthy at `{target_version}`",
-                evidence=(
-                    f"Syncing={syncing.get('status', 'Unknown')}, "
-                    f"Reconciling={reconciling.get('status', 'Unknown')}, "
-                    f"Stalled={stalled.get('status', 'False')}, "
-                    f"errors={has_errors}, revision={commit or 'unknown'}"
-                ),
+        rlabel, robj, src_idx = find_kube_agents_reconciler(snap, reconciler)
+        if robj is None:
+            tasks.append(
+                TaskCheck(
+                    task_id="post-reconciler-synced",
+                    checked=False,
+                    auto_verified=False,
+                    text=f"GitOps reconciler (`{reconciler}`) synced and healthy at `{target_version}`",
+                    evidence="reconciler object not found yet",
+                )
             )
-        )
+        elif rlabel.startswith("Application/"):
+            status = robj.get("status") or {}
+            sync_obj = status.get("sync") or {}
+            sync_st = str(sync_obj.get("status") or "Unknown")
+            health_st = str((status.get("health") or {}).get("status") or "Unknown")
+            if src_idx is not None:
+                sync_revs = [str(x) for x in (sync_obj.get("revisions") or [])]
+                observed_rev = sync_revs[src_idx] if src_idx < len(sync_revs) else ""
+            else:
+                observed_rev = str(sync_obj.get("revision") or "")
+            rev_ok = _revision_matches_or_newer(observed_rev, target_version)
+            op_phase = str((status.get("operationState") or {}).get("phase") or "")
+            manual_sync = not isinstance(((robj.get("spec") or {}).get("syncPolicy") or {}).get("automated"), Mapping)
+            if health_st == "Degraded" or op_phase in ("Failed", "Error"):
+                unhealthy = True
+            ok = sync_st == "Synced" and health_st == "Healthy" and rev_ok
+            ev = f"sync={sync_st}, health={health_st}, revision={observed_rev or 'unknown'}"
+            if not ok and manual_sync:
+                ev += "; manual syncPolicy (sync manually)"
+            tasks.append(
+                TaskCheck(
+                    task_id="post-reconciler-synced",
+                    checked=ok,
+                    auto_verified=ok,
+                    text=f"GitOps reconciler (`{rlabel}`) synced and healthy at `{target_version}`",
+                    evidence=ev,
+                )
+            )
+        elif rlabel.startswith("OCIRepository/"):
+            status = robj.get("status") or {}
+            art_rev = str((status.get("artifact") or {}).get("revision") or "")
+            conds = status.get("conditions") or []
+            ready_ok = any(isinstance(c, Mapping) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
+            ok = ready_ok and _revision_matches_or_newer(art_rev, target_version)
+            tasks.append(
+                TaskCheck(
+                    task_id="post-reconciler-synced",
+                    checked=ok,
+                    auto_verified=ok,
+                    text=f"Flux `{rlabel}` fetched `{target_version}` (confirm `HelmRelease` reconciled)",
+                    evidence=f"Ready={ready_ok}, artifact={art_rev or 'none'}",
+                )
+            )
+        elif rlabel.startswith("HelmRelease/"):
+            status = robj.get("status") or {}
+            conds = status.get("conditions") or []
+            ready_ok = any(isinstance(c, Mapping) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
+            is_stalled = any(isinstance(c, Mapping) and c.get("type") == "Stalled" and c.get("status") == "True" for c in conds)
+            history = status.get("history") or []
+            latest = history[0] if history and isinstance(history[0], Mapping) else {}
+            observed_rev = str(
+                latest.get("chartVersion") or status.get("lastAppliedRevision") or status.get("lastAttemptedRevision") or ""
+            )
+            if is_stalled:
+                unhealthy = True
+            ok = ready_ok and not is_stalled and bool(observed_rev) and _revision_matches_or_newer(observed_rev, target_version)
+            tasks.append(
+                TaskCheck(
+                    task_id="post-reconciler-synced",
+                    checked=ok,
+                    auto_verified=ok,
+                    text=f"Flux `{rlabel}` reconciled `{target_version}`",
+                    evidence=f"Ready={ready_ok}, Stalled={is_stalled}, revision={observed_rev or 'none'}",
+                )
+            )
+        else:
+            status = robj.get("status") or {}
+            conds = status.get("conditions") or []
+            cond_map = {str(c.get("type")): c for c in conds if isinstance(c, Mapping) and c.get("type")}
+            syncing = cond_map.get("Syncing") or {}
+            reconciling = cond_map.get("Reconciling") or {}
+            stalled = cond_map.get("Stalled") or {}
+            syncing_errors = syncing.get("errorSummary")
+            sync_errors = (status.get("sync") or {}).get("errorSummary")
+            has_errors = (isinstance(syncing_errors, Mapping) and any(type(v) is int and v > 0 for v in syncing_errors.values())) or (
+                isinstance(sync_errors, Mapping) and any(type(v) is int and v > 0 for v in sync_errors.values())
+            )
+            is_stalled = stalled.get("status") == "True"
+            if is_stalled or has_errors:
+                unhealthy = True
+            syncing_done = syncing.get("status") == "False" and not has_errors
+            reconciling_done = reconciling.get("status") == "False"
+            commit = str(((status.get("sync") or {}).get("commit")) or status.get("lastSyncedCommit") or syncing.get("commit") or "")
+            ok = (
+                syncing_done
+                and reconciling_done
+                and not is_stalled
+                and bool(commit)
+                and _revision_matches_or_newer(commit, target_version)
+            )
+            tasks.append(
+                TaskCheck(
+                    task_id="post-reconciler-synced",
+                    checked=ok,
+                    auto_verified=ok,
+                    text=f"GitOps reconciler (`{rlabel}`) synced and healthy at `{target_version}`",
+                    evidence=(
+                        f"Syncing={syncing.get('status', 'Unknown')}, "
+                        f"Reconciling={reconciling.get('status', 'Unknown')}, "
+                        f"Stalled={stalled.get('status', 'False')}, "
+                        f"errors={has_errors}, revision={commit or 'unknown'}"
+                    ),
+                )
+            )
 
     inst_t = release_broker.parse_semver(snap.installed_version)
     op_t = release_broker.parse_semver(snap.operator_image_tag)
@@ -810,18 +1271,23 @@ def format_post_merge_comment(
     return "\n".join(lines).strip() + "\n"
 
 
-def format_pr_title(current_version: str, target_version: str, cluster_name: str) -> str:
+def format_pr_title(action: str, current_version: str, target_version: str, cluster_name: str) -> str:
     label = _strip_html_markers(cluster_name) or DEFAULT_HOST_LABEL
+    if action == ACTION_BOOTSTRAP:
+        return f"chore(kube-agents): adopt kube-agents {target_version} declaratively ({label})"
     return f"chore(kube-agents): update kube-agents {current_version} -> {target_version} ({label})"
 
 
 def format_pr_body(
     *,
+    action: str,
     snap: Any,
     current_version: str,
     target_version: str,
     rel_path: str,
+    reconciler: str,
     release_data: Mapping[str, Any],
+    synced_automatically: bool = True,
     pre_merge_tasks: Sequence[TaskCheck] = (),
     post_merge_tasks: Sequence[TaskCheck] = (),
 ) -> str:
@@ -841,22 +1307,36 @@ def format_pr_body(
     if not range_complete:
         count_label += " (partial history; see full compare)"
 
-    head_lines: list[str] = [
-        marker,
-        "",
-        f"Updates `kube-agents` on `{cluster_label}` in `{rel_path}` from "
-        f"`{current_version}` to `{target_version}` ({count_label}).",
-        "",
-        "Only the pinned chart version changes. Subsequent runs update this same "
-        "pull request in place instead of opening duplicates. Standard repository risk checks "
-        "and human review apply.",
-    ]
+    head_lines: list[str] = [marker, ""]
+    if action == ACTION_BOOTSTRAP:
+        head_lines.append(
+            f"Bootstraps a declarative `{reconciler}` definition at `{rel_path}` for "
+            f"`kube-agents` on `{cluster_label}` pinned to `{target_version}` "
+            f"(currently installed: `{current_version}`, delta: {count_label})."
+        )
+        head_lines.append("")
+        head_lines.append(
+            "This pull request creates a new reconciler declaration, so it is intentionally "
+            "graded for human review rather than auto-merge. Subsequent runs update this same "
+            "pull request until it is merged or closed."
+        )
+    else:
+        head_lines.append(
+            f"Updates `kube-agents` on `{cluster_label}` in `{rel_path}` from "
+            f"`{current_version}` to `{target_version}` ({count_label})."
+        )
+        head_lines.append("")
+        head_lines.append(
+            "Only the pinned chart version changes. Subsequent runs update this same "
+            "pull request in place instead of opening duplicates. Standard repository risk checks "
+            "and human review apply."
+        )
 
     if snap.agent_image_tag and release_broker.parse_semver(snap.agent_image_tag) is None:
         head_lines.append("")
         head_lines.append(
             f"Note: the live `PlatformAgent` currently overrides `spec.deployment.tag` to "
-            f"`{_strip_html_markers(snap.agent_image_tag)}`. Upgrading to `{target_version}` aligns "
+            f"`{_strip_html_markers(snap.agent_image_tag)}`. Adopting or upgrading to `{target_version}` aligns "
             "the deployment with the published release tag."
         )
 
@@ -904,6 +1384,8 @@ def format_pr_body(
     tail_lines.append(f"- Target release notes: {links['release']}")
     tail_lines.append(f"- Upgrade guide (pinned to `{target_version}`): {links['upgrade_guide']}")
     tail_lines.append(f"- Rollback guide (pinned to `{target_version}`): {links['rollback_guide']}")
+    if action == ACTION_BOOTSTRAP:
+        tail_lines.append(f"- Enterprise GitOps guide: {links['gitops_guide']}")
     if links.get("openvex"):
         tail_lines.append(f"- OpenVEX document: {links['openvex']}")
     if links.get("checksums"):
