@@ -3125,7 +3125,8 @@ profiles:
   # hourly by the sa-role-watch-canary built-in (a shadow run that posts
   # nothing), and eod-event-watcher-daily-report, run by the
   # eod-event-watcher-daily-report-canary built-in (21:00 UTC on weekdays, a
-  # shadow run that keeps its recap and posts nothing, rendered only once the
+  # shadow run that records its recap on its own report-store stream and
+  # posts nothing, rendered only once the
   # operator detects the findings listener, #10067), each only where the
   # policy below ships and the live profile passes its pins. The
   # kube-agents-helpers-script-paths admission policy pins those entries,
