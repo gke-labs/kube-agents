@@ -36,7 +36,8 @@
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
 # And templates/helpers-script-paths-admission-policy.yaml, written in the chart: the helpers
-# AgentProfile must keep its sa-role-watch, upgrade-readiness-watch and listing-none-watch script entries at the
+# AgentProfile must keep its sa-role-watch, upgrade-readiness-watch, listing-none-watch and
+# eod-event-watcher-daily-report script entries at the
 # paths reserved for them in the worker image, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
 # repositories this chart renders for it from profiles.helpers and global.imageRegistry (any tag
 # or digest).
@@ -199,8 +200,9 @@ operator:
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
   # appended afterwards and therefore still wins. The exceptions are
-  # KUBE_AGENTS_PROFILE_PINS and the HELPERS_PROFILE_IMAGE_REPOSITORIES it
-  # replaced: an entry of either name fails the render.
+  # KUBE_AGENTS_PROFILE_PINS, the HELPERS_PROFILE_IMAGE_REPOSITORIES it replaced,
+  # and CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS (the broker's table of streams,
+  # which the operator renders): an entry of any of these names fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator
@@ -3121,8 +3123,12 @@ profiles:
   # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
   # shadow run that runs no curator command). It also holds sa-role-watch, run
   # hourly by the sa-role-watch-canary built-in (a shadow run that posts
-  # nothing) only where the policy below ships and the live profile passes its
-  # pins. The kube-agents-helpers-script-paths admission policy pins that entry,
+  # nothing), and eod-event-watcher-daily-report, run by the
+  # eod-event-watcher-daily-report-canary built-in (21:00 UTC on weekdays, a
+  # shadow run that keeps its recap and posts nothing, rendered only once the
+  # operator detects the findings listener, #10067), each only where the
+  # policy below ships and the live profile passes its pins. The
+  # kube-agents-helpers-script-paths admission policy pins those entries,
   # scriptsOnly, an empty spec.tools and its harness and persona image
   # repositories. It always sets scriptsOnly (not a value), so the gateway
   # refuses a prompt task on it.

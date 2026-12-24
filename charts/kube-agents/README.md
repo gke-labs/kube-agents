@@ -215,9 +215,12 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `KUBE_AGENTS_PROFILE_PINS` and the
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced: an entry of either name fails
-the render.
+therefore wins, except `KUBE_AGENTS_PROFILE_PINS`, the
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced, and
+`CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS`: an entry of any of these names fails
+the render. The last is the credential broker's table of streams for findings
+writes, which the operator renders on the broker from its built-in schedules;
+an entry of that name in `platformAgent.deployment.env` fails the render too.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -1119,7 +1122,7 @@ what it renders and how a client connects.
 
 The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
 it submits each due run to the A2A gateway as an unattended task and renders the built-in
-schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. Setting
+schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. One the Hermes cron import made fires once admitted and its job yields from Hermes cron (nothing runs the import yet). Setting
 `operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
 manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
 on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
@@ -1775,14 +1778,15 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch` or `listing-none-watch` whose
-path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
+`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch`,
+`listing-none-watch` or `eod-event-watcher-daily-report` whose path isn't the
+one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
 renders for the profile (`profiles.helpers.harness.image.repository` and
 `profiles.helpers.persona.image.repository`, through `global.imageRegistry`).
 Any tag, digest, or both after the repository passes, so an upgrade or a
-rollback is admitted. The credential broker gives a run of that script reads no
+rollback is admitted. The credential broker gives a run of each such script reads no
 other task gets, so what runs under the name can't be changed. It checks the
 content, not who writes it, since Helm applies the chart's profiles. Other
 entries and other profiles pass, and so does a `helpers` profile in another
@@ -1875,9 +1879,10 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch, upgrade-readiness watch or listing-none watch routes, and its
-operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers profile's `admissionPolicy`
-false, so it renders no `sa-role-watch-canary`.
+sa-role-watch, upgrade-readiness watch, listing-none watch or weekday recap
+routes, and its operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers
+profile's `admissionPolicy` false, so it renders neither `sa-role-watch-canary`
+nor `eod-event-watcher-daily-report-canary`.
 
 ### Quota preflight
 
@@ -2184,13 +2189,26 @@ profile is installed says why on the PlatformAgent's `BuiltinSchedules`
 condition. Where the policy doesn't ship, the helpers entry's `admissionPolicy`
 is false: the row isn't rendered, and the condition says `no-admission-policy`.
 Under an older chart, which sets no document, the operator renders no row, sets
-no condition, and logs that once. Its persona is the `persona-helpers`
+no condition, and logs that once.
+`eod-event-watcher-daily-report`, the weekday recap, which reads the event
+ledger through the broker, is at the path the worker image puts that script
+(the same policy pins it), run by the `eod-event-watcher-daily-report-canary`
+built-in at 21:00 UTC on weekdays, the Hermes job's time, a shadow run that
+keeps its recap and posts nothing. The operator renders it on the same terms
+as `sa-role-watch-canary`, and only where it sees the findings listener
+rendered, since the recap reads its events from it; this operator doesn't yet
+detect the listener, so it leaves the row out of its table and says nothing. It passes the recap the cluster name the
+Hermes job titles it with (`spec.harness.clusterName`, left out on kind) as
+`cluster_name`; a script run takes the script's default namespace exclusions
+(`kube-system`, `kube-public`, `kube-node-lease`), since
+`EOD_EXCLUDE_NAMESPACES` doesn't reach it. The profile's persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes`, leeway-watch's thresholds, and
-feedback-prompt's `installed_at`, `enabled` and `delay`, and memory-dream's
-`interval_hours`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+feedback-prompt's `installed_at`, `enabled` and `delay`, memory-dream's
+`interval_hours`, and the weekday recap's `cluster_name`, the name it titles
+itself with and never a target), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
 prompt task on it (a chat turn, a model child, a schedule's prompt run).
