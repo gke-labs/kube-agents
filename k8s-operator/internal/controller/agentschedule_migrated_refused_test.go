@@ -254,6 +254,16 @@ func TestAStopAfterHermesCronIsRemovedSaysTheJobRunsNowhere(t *testing.T) {
 	t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
 	hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.70.0" }
 	f := newScheduleFixture(t, migratedMut)
+	// The install is no longer held on Hermes cron, so its runs go out.
+	var a agentv1alpha1.PlatformAgent
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "platform-agent"}, &a); err != nil {
+		t.Fatal(err)
+	}
+	zero := int32(0)
+	a.Status.HermesCron = &agentv1alpha1.HermesCronStatus{Remaining: &zero}
+	if err := f.c.Update(context.Background(), &a); err != nil {
+		t.Fatal(err)
+	}
 	rec := record.NewFakeRecorder(16)
 	f.r.Recorder = rec
 	f.gw.err = refusedByGateway
@@ -267,6 +277,32 @@ func TestAStopAfterHermesCronIsRemovedSaysTheJobRunsNowhere(t *testing.T) {
 	}
 	if n := eventsWith(rec, "runs nowhere"); n != 1 {
 		t.Fatalf("%d Warnings saying it runs nowhere, want 1", n)
+	}
+}
+
+// At the removal release, on an install still held on the Hermes image, a
+// stopped schedule's job is back on Hermes cron, so the stop says so rather
+// than that it runs nowhere.
+func TestAStopOnAHeldInstallAtRemovalSaysHermesRunsTheJob(t *testing.T) {
+	savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
+	t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
+	hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.70.0" }
+	f := newScheduleFixture(t, migratedMut)
+	yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+	hermesCronOffInEffect(t, f, reasonHermesCronOff) // status written, remaining unset: held
+	rec := record.NewFakeRecorder(16)
+	f.r.Recorder = rec
+	f.gw.err = refusedByGateway
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	f.at(t, hourAt(2, 0))
+	f.at(t, hourAt(2, 1))
+	c := acceptedOf(t, f)
+	if c == nil || c.Reason != agentScheduleReasonMigratedRunRefused || !strings.Contains(c.Message, "runs on Hermes cron again") || strings.Contains(c.Message, "runs nowhere") {
+		t.Fatalf("Accepted = %+v, want %s saying Hermes cron runs the job", c, agentScheduleReasonMigratedRunRefused)
+	}
+	if n := eventsWith(rec, "runs on Hermes cron again"); n != 1 {
+		t.Fatalf("%d Warnings saying Hermes cron runs the job, want 1", n)
 	}
 }
 
