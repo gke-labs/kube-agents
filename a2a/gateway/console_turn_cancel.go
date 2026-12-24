@@ -160,7 +160,7 @@ func (g *Gateway) consoleDeadlinePassed(conversation, askID string, authority Au
 	ctx, cancel := context.WithTimeout(g.runCtx, turnTimeout)
 	defer cancel()
 	var rec *SessionRecord
-	if err := withRetry(kvRetryAttempts, func() error {
+	if err := withRetry(ctx, kvRetryAttempts, func() error {
 		var e error
 		rec, e = g.reg.Get(ctx, conversation)
 		return e
@@ -171,7 +171,7 @@ func (g *Gateway) consoleDeadlinePassed(conversation, askID string, authority Au
 	if rec == nil || !g.cancelPastConsoleDeadline(ctx, rec, authority) {
 		return
 	}
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("session record write failed", "conversation", conversation, "err", err)
 	}
 }
