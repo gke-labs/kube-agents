@@ -500,12 +500,15 @@ What the operator renders per profile, as built (amended 10/6):
     seven version-control read verbs, `/v1/exec` and the MCP relay included, before any of this
     runs. The dispatcher mints it for a `read`-tier task naming no cluster of a profile that
     sets `spec.repositoryReads`.
+  - An audit-report-read credential (no target, `audit_report_read`; #10882) is refused on every
+    route but six reads of the audit-report store, `/v1/exec` and the MCP relay included, before
+    any of this runs. Nothing mints it yet.
   - With a credential, every call is held to its target (`task_confinement.py`). Every
     `kubectl --context`, `--kubeconfig` and `kubeconfigContext` must name the target, and a
     call naming none gets the target, not the host cluster; `--cluster`, `--server`, `--user`
     and `--insecure-skip-tls-verify` are refused. `gcloud --project` must be the target's, and
     a missing one is set to it, not the broker's default; `--cluster`, `--location`,
-    `--region`, `--zone` and `-z` must be the target's, past the containment cases under
+    `--region`, `--zone` and `-z` must be the target's, past the exceptions under
     Known limits; `--zones` and `--regions` are refused; `get-credentials` must name the target
     exactly; `--impersonate-service-account`, `--account` and the other identity flags are
     refused; reads with no project scope (`projects list`, `organizations`, `billing`,
