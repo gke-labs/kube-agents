@@ -3086,29 +3086,7 @@ func (c *Curator) HandleQuery(ctx context.Context, req MemoryQueryRequest) (resp
 	var results []HindsightRecallResult
 	var hsErr error
 
-	c.mu.Lock()
-	scopedRecords := c.collectQueryRecordsLocked()
-	c.mu.Unlock()
-
-	byID := make(map[string]Record, len(scopedRecords))
-	byDocID := make(map[string]Record, len(scopedRecords))
-	for _, entry := range scopedRecords {
-		rec := entry.rec
-		if strings.TrimSpace(rec.Meta.Repo) == "" && strings.TrimSpace(entry.repoID) != "" {
-			rec.Meta.Repo = strings.TrimSpace(entry.repoID)
-		}
-		docID := rec.DocumentID(entry.repoID)
-		byDocID[docID] = rec
-		if canonRepo := CanonicalRepoID(entry.repoID); canonRepo != "" {
-			byDocID[rec.DocumentID(canonRepo)] = rec
-		}
-		isPrimary := strings.TrimSpace(entry.repoID) == "" || SameRepoSlug(entry.repoID, c.cfg.RepoID)
-		if isPrimary {
-			byID[rec.Meta.ID] = rec
-		} else if _, exists := byID[rec.Meta.ID]; !exists && strings.TrimSpace(c.cfg.RepoID) == "" {
-			byID[rec.Meta.ID] = rec
-		}
-	}
+	scopedRecords, byID, byDocID := c.queryRecordIndex()
 
 	type scoredMatch struct {
 		score  int
@@ -3275,6 +3253,37 @@ func (c *Curator) HandleQuery(ctx context.Context, req MemoryQueryRequest) (resp
 	c.queryCache[cacheKey] = resp
 	c.mu.Unlock()
 	return resp
+}
+
+// queryRecordIndex returns the curator's own records and the two maps a
+// recall's passes look a hit up in (lookupRecordForRecallResult): the records
+// by id and by document id. It takes c.mu for the read of the records alone,
+// so the caller must not hold it.
+func (c *Curator) queryRecordIndex() ([]repoScopedRecord, map[string]Record, map[string]Record) {
+	c.mu.Lock()
+	scopedRecords := c.collectQueryRecordsLocked()
+	c.mu.Unlock()
+
+	byID := make(map[string]Record, len(scopedRecords))
+	byDocID := make(map[string]Record, len(scopedRecords))
+	for _, entry := range scopedRecords {
+		rec := entry.rec
+		if strings.TrimSpace(rec.Meta.Repo) == "" && strings.TrimSpace(entry.repoID) != "" {
+			rec.Meta.Repo = strings.TrimSpace(entry.repoID)
+		}
+		docID := rec.DocumentID(entry.repoID)
+		byDocID[docID] = rec
+		if canonRepo := CanonicalRepoID(entry.repoID); canonRepo != "" {
+			byDocID[rec.DocumentID(canonRepo)] = rec
+		}
+		isPrimary := strings.TrimSpace(entry.repoID) == "" || SameRepoSlug(entry.repoID, c.cfg.RepoID)
+		if isPrimary {
+			byID[rec.Meta.ID] = rec
+		} else if _, exists := byID[rec.Meta.ID]; !exists && strings.TrimSpace(c.cfg.RepoID) == "" {
+			byID[rec.Meta.ID] = rec
+		}
+	}
+	return scopedRecords, byID, byDocID
 }
 
 // InvalidateCache clears the Curator's in-memory query cache.
