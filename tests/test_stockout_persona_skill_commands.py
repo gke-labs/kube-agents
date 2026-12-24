@@ -105,6 +105,7 @@ _CLI_ANYWHERE_RE = re.compile(
 )
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
 _PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_-]*>")
+_PLACEHOLDER_WORD_END_RE = re.compile(_PLACEHOLDER_RE.pattern + r"(?!\S)")
 _UNEXPANDED_VAR_RE = re.compile(r"\$[A-Za-z0-9_{@*?!#$-]")
 _SAMPLE_PROJECT = "demo-proj"
 _SAMPLE_CLUSTER = "demo-cluster"
@@ -214,17 +215,10 @@ def _split_unquoted_shell_segments(text: str) -> list[str]:
             buf.append(ch)
             i += 1
             continue
-        if ch == "<":
-            m = _PLACEHOLDER_RE.match(text, i)
-            if m:
-                prev_unescaped_redir = ""
-                buf.append(m.group(0))
-                i = m.end()
-                continue
         if ch in _SHELL_PUNCTUATION_CHARS:
             # Keep unescaped `>&` / `<&` fd-duplication and `>|` noclobber
             # redirections intact for `_segment_opens_with_binary`, while still
-            # splitting `&>`, escaped `\>&`/`\<&`/`\>|`, and `<placeholder>&`/`|`.
+            # splitting `&>` and escaped `\>&`/`\<&`/`\>|`.
             if (ch == "&" and prev_unescaped_redir in ("<", ">")) or (
                 ch == "|" and prev_unescaped_redir == ">"
             ):
@@ -394,7 +388,7 @@ def _tokenize_shell_segments(text: str) -> list[list[tuple[str, str]]]:
             segments.append(tokens)
         if unterminated:
             for fallback_piece in re.split(r"[;&|(){}]+", raw_piece):
-                fb_tokens = [(tok, tok) for tok in fallback_piece.strip().split()]
+                fb_tokens, _ = _split_shell_words(fallback_piece)
                 if fb_tokens:
                     segments.append(fb_tokens)
     return segments
@@ -408,11 +402,7 @@ def _segment_opens_with_binary(seg: list[tuple[str, str]]) -> bool:
         if raw_tok in _LEADING_SHELL_TOKENS or _ENV_ASSIGN_RE.match(raw_tok):
             i += 1
             continue
-        if (
-            _REDIR_OP_ONLY_RE.match(raw_tok)
-            and i + 1 < len(seg)
-            and not _REDIR_OP_ONLY_RE.match(seg[i + 1][0])
-        ):
+        if _REDIR_OP_ONLY_RE.match(raw_tok):
             i += 2
             continue
         break
@@ -426,9 +416,14 @@ def _segment_opens_with_binary(seg: list[tuple[str, str]]) -> bool:
 
 def _inline_looks_like_command(span: str) -> bool:
     """Return True if any command segment in span opens with a known CLI binary."""
-    for seg in _tokenize_shell_segments(span):
-        if _segment_opens_with_binary(seg):
-            return True
+    # `<name>` is a doc placeholder (e.g. `<pod> on node`, `KUBECONFIG=<path>`),
+    # whereas `<in>out` / `<in>&1` can also be two shell redirections: check both
+    # with all placeholders neutralized and with only word-ending placeholders
+    # neutralized.
+    for pattern in (_PLACEHOLDER_RE, _PLACEHOLDER_WORD_END_RE):
+        for seg in _tokenize_shell_segments(pattern.sub("placeholder", span)):
+            if _segment_opens_with_binary(seg):
+                return True
     return False
 
 
@@ -1021,6 +1016,9 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             'Note `note ")&&" kubectl`, `note ";" kubectl`, `note "|" kubectl`, '
             '`note "; kubectl" end`, `note \'; kubectl\' end`, `note ")&& kubectl" end`, '
             '`note \\; kubectl`, `<class> node`, `<cluster>`, `<pod> -> <node>`, '
+            '`<pod> on node`, `<pod> on node <node>`, `<class> is node`, `<pod> in env`, '
+            '`<cluster> uses helm`, `<class> has timeout`, `<pod> without kubectl`, '
+            '`<region> at time`, `<pod> to cat`, `<namespace>/<pod>`, '
             '`foo -> kubectl`, `>kubectl`, `123"4">out kubectl`, and `">out" kubectl`.\n\n'
             '```bash\n'
             'kubectl get pods -n <namespace> -l ")&&"\n'
@@ -1357,6 +1355,38 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_glued_rw": 'Run `<>out kubectl delete pod foo`.',
             "inline_redir_glued_noclobber": 'Run `>|out kubectl delete pod foo`.',
             "inline_redir_glued_unclosed_quote": 'Run `>/tmp/x kubectl delete "unclosed`.',
+            "inline_unterminated_quoted_semi_redir": 'Run `>"a;b" kubectl delete "unclosed`.',
+            "inline_unterminated_dquote_redir_out": 'Run `foo "bar; >/tmp/x kubectl delete pod foo`.',
+            "inline_unterminated_dquote_redir_in": 'Run `foo "bar; </dev/null kubectl delete pod foo`.',
+            "inline_unterminated_dquote_herestr_empty": 'Run `foo "bar; <<<"" kubectl delete pod foo`.',
+            "inline_unterminated_dquote_redir_err": 'Run `foo "bar; 2>/dev/null kubectl delete pod foo`.',
+            "inline_unterminated_squote_redir_out": "Run `foo 'bar; >/tmp/x kubectl delete pod foo`.",
+            "inline_unterminated_dquote_and_redir_out": 'Run `foo "bar&&>/tmp/x kubectl delete pod foo`.',
+            "inline_unterminated_ansic_redir_out": "Run `foo $'bar; >/tmp/x kubectl delete pod foo`.",
+            "inline_unterminated_locale_redir_out": 'Run `foo $"bar; >/tmp/x kubectl delete pod foo`.',
+            "inline_unterminated_dquote_glued_dual_out": 'Run `foo "bar; >/tmp/x> /tmp/y kubectl delete pod foo`.',
+            "inline_unterminated_dquote_cmd_redir_out": 'Run `foo "bar; kubectl>/dev/null delete pod foo`.',
+            "inline_redir_placeholder_out_space": 'Run `> <file> kubectl delete pod foo`.',
+            "inline_redir_placeholder_append_space": 'Run `>> <file> kubectl delete pod foo`.',
+            "inline_redir_placeholder_in_space": 'Run `< <file> kubectl delete pod foo`.',
+            "inline_redir_placeholder_err_space": 'Run `2> <file> kubectl delete pod foo`.',
+            "inline_redir_placeholder_herestr_space": 'Run `<<< <input> kubectl delete pod foo`.',
+            "inline_redir_placeholder_out_glued": 'Run `><file> kubectl delete pod foo`.',
+            "inline_redir_placeholder_err_glued": 'Run `2><file> kubectl delete pod foo`.',
+            "inline_redir_placeholder_path": 'Run `>/tmp/<name> kubectl delete pod foo`.',
+            "inline_redir_glued_in_out_words": 'Run `<in>out kubectl delete pod foo`.',
+            "inline_redir_glued_placeholder_in_out": 'Run `<in><out> kubectl delete pod foo`.',
+            "inline_redir_glued_in_fd_dup": 'Run `<in>&1 kubectl delete pod foo`.',
+            "inline_redir_glued_in_noclobber": 'Run `<in>|out kubectl delete pod foo`.',
+            "inline_env_placeholder_kubeconfig": 'Run `KUBECONFIG=<path> kubectl delete pod foo`.',
+            "inline_env_placeholder_multi": 'Run `NS=<namespace> A=<b> kubectl delete pod foo`.',
+            "inline_env_placeholder_suffix": 'Run `FOO=x<a> kubectl delete pod foo`.',
+            "inline_env_placeholder_after_semi": 'Run `true; FOO=<v> kubectl delete pod foo`.',
+            "inline_env_placeholder_after_bang": 'Run `! FOO=<v> kubectl delete pod foo`.',
+            "inline_path_embedded_placeholder_kubectl": 'Run `/opt/<ver>/bin/kubectl delete pod foo`.',
+            "inline_path_leading_placeholder_kubectl": 'Run `<path>/bin/kubectl delete pod foo`.',
+            "inline_env_placeholder_gcloud": 'Run `PROJECT=<project_id> gcloud projects delete x`.',
+            "inline_env_placeholder_helm": 'Run `NS=<namespace> helm uninstall x`.',
             "inline_redir_squote_space_herestr": "Run `<<<'a b' kubectl delete pod foo`.",
             "inline_squote_env_assign": "Run `FOO='a b' kubectl delete pod foo`.",
             "inline_env_append_assign": 'Run `FOO+=1 kubectl delete pod foo`.',
