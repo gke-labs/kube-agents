@@ -23,6 +23,6 @@ ddec41db41637ec60c3b30a910b93f80ccb2642f798f14e663d073fd8b6d7be0  ./skills/pod-p
 4dfefa6aa832e30d6a7e278c5736c24efeadd382e9c652e08ede3dbb1aa2fa9d  ./skills/service-connectivity/SKILL.md
 d345e3517c4be66537cf773c2209490e5bcbd280b99dbc3cffef8bfb5a8f0d07  ./skills/version-control/SKILL.md
 772db736f38950b1eeb951ee00eb474b5293248d2fcd516c40b5433f12690703  ./skills/version-control/scripts/vcs.py
-fcf9f35eb1d52215f81437f8c7c5b704c11cdb2c0d161e254f2a3948d4c71f55  ./skills/workload-triage-scan/SKILL.md
+f61837699999cf90bf50115a6c279bf755ee5292d5cca21af87db8a024b7fe25  ./skills/workload-triage-scan/SKILL.md
 7df4645f87e111b88c9ae2054c552e6814951162a89a59226586a79f25a6dd9e  ./skills/workload-triage-scan/references/reporting.md
 e9ebd041c71dc7a1c225180b837cb3bcb9728e4752f6b1f4537f5c492917eccd  ./skills/workload-triage-scan/scripts/workload_triage.py
