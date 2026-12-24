@@ -338,10 +338,10 @@ field pruned and an emergency stop that reports success and does nothing.
 kubectl apply --server-side -f k8s-operator/config/crd/bases/
 ```
 
-`--server-side` is not optional here. Client-side apply stores the whole object in the
-`kubectl.kubernetes.io/last-applied-configuration` annotation, and this CRD is far past the 262144-byte
-annotation cap, so a plain `kubectl apply` fails with `metadata.annotations: Too long` and leaves the
-CRD unchanged. `make install` in `k8s-operator/` applies them the same way.
+Keep `--server-side` here. Client-side apply stores a full copy of the object in the
+`kubectl.kubernetes.io/last-applied-configuration` annotation, which Kubernetes caps at 262,144
+bytes and older releases' CRDs exceed. Server-side apply avoids that annotation copy, and
+`make install` in `k8s-operator/` applies them the same way.
 
 **This is an emergency stop, not a tuning knob.** It exists for the case where events arrive faster
 than the agent can triage them — a fleet-wide rollout gone wrong, a node pool flapping — and the

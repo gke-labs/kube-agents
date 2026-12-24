@@ -5239,8 +5239,9 @@ func (r *PlatformAgentReconciler) agentEgressDNSClusterIPs(ctx context.Context, 
 // open one.
 //
 // The cost is a stale policy after an opt-out: the door stays shut for anything
-// the agent Pod later needs to reach. The egressPolicy CRD field description
-// carries that warning, so it reaches kubectl explain.
+// the agent Pod later needs to reach. The EgressPolicy Go doc comment carries
+// that warning (cmd/crd-trim keeps the CRD description itself to a one-sentence
+// summary).
 //
 // otlpEndpoint is the endpoint resolveOTLPEndpoint returned for this
 // reconcile; the policy's OTel rule names the namespace it reads off it, so
