@@ -395,7 +395,7 @@ func (a *adapter) startScriptDelegate(ctx context.Context, origin *lib.Envelope,
 	if t := scriptDelegateTargetsOf(origin).DelegateTargets; t != nil {
 		targets = *t
 	}
-	s := &scriptDelegator{a: a, ctx: ctx, targets: targets, reserveAt: start.Add(sr.timeout - childWaitReserve(sr.timeout))}
+	s := &scriptDelegator{a: a, ctx: ctx, targets: targets, reserveAt: start.Add(sr.boundFrom(start) - childWaitReserve(sr.boundFrom(start)))}
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)

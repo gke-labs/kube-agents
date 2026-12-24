@@ -44,7 +44,8 @@ import (
 // The script gets a cleared environment: the worker's own PATH and HOME and
 // the broker hand-off (all rendered by the operator), plus the task's
 // parameters as KA_PARAM_<NAME>, and the declared-part files its profile is
-// allowed (declaredfiles.go), and nothing else from the task; a script
+// allowed (declaredfiles.go), and nothing else from the task; every script
+// gets the time its bound ends as KA_SCRIPT_DEADLINE (scriptDeadlineEnv); a script
 // that may ask for script children also gets its delegate socket and targets
 // file (A2A_DELEGATE_SOCKET and KA_DELEGATE_TARGETS_FILE, scriptdelegate.go),
 // only when every gate there holds. Its stdout,
@@ -115,6 +116,22 @@ type scriptRun struct {
 	path    string
 	env     []string
 	timeout time.Duration
+	// end is when the task's deadline, less the worker's margin, runs out,
+	// as prepareScript measured it; zero for no such end. The script may
+	// start some time after it was prepared, so its bound is measured from
+	// its start against this end as well as its timeout (boundFrom).
+	end time.Time
+}
+
+// boundFrom is how long a script that starts at now may run: its timeout,
+// cut to what is left before end. The kill timer, the deadline the script
+// is told and the delegate's reserve all measure from it, so none of them
+// lies past the task's deadline however long the run took to start.
+func (sr *scriptRun) boundFrom(now time.Time) time.Duration {
+	if sr.end.IsZero() {
+		return sr.timeout
+	}
+	return min(sr.timeout, sr.end.Sub(now))
 }
 
 // scriptFileCheck holds a script's file to the root it must lie under and
@@ -492,7 +509,6 @@ func execScript(ctx context.Context, sr *scriptRun, sig scriptSignals) scriptRes
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, sr.path) // #nosec G204 -- an allowlisted, resolved and ownership-checked path; no shell, no arguments
-	cmd.Env = sr.env
 	// Setsid makes the script a session leader, so its session id and its
 	// process group id are both its pid.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -517,7 +533,16 @@ func execScript(ctx context.Context, sr *scriptRun, sig scriptSignals) scriptRes
 	var res scriptResult
 	// Taken here, as late as it can be before Start, so the deadline the
 	// script is told is no later than the timer armed after Start fires.
-	cmd.Env = withScriptDeadline(sr.env, time.Now(), sr.timeout)
+	// The one assignment of cmd.Env: withScriptDeadline never returns nil,
+	// and exec gives a command with a nil Env the worker's own environment.
+	now := time.Now()
+	bound := sr.boundFrom(now)
+	if bound <= 0 {
+		// The task's deadline ran out while the run was being set up.
+		res.exitCode, res.timedOut = -1, true
+		return res
+	}
+	cmd.Env = withScriptDeadline(sr.env, now, bound)
 	if err := cmd.Start(); err != nil {
 		res.exitCode = -1
 		if ctx.Err() != nil {
@@ -528,7 +553,7 @@ func execScript(ctx context.Context, sr *scriptRun, sig scriptSignals) scriptRes
 		return res
 	}
 	var timedOut atomic.Bool
-	timer := time.AfterFunc(sr.timeout, func() {
+	timer := time.AfterFunc(bound, func() {
 		timedOut.Store(true)
 		cancel()
 	})

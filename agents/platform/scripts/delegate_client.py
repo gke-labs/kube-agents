@@ -412,10 +412,11 @@ class RoundGate:
     short, so the gate keeps the difference back too. tail_s is the parent's
     own ledger, report and post.
 
-    deadline_s should be min(the script's timeoutSeconds, any task deadline the
-    caller knows), which the worker's reserve counts from. The script can't
-    learn the task deadline itself (the worker passes it none), so without it
-    the gate can be optimistic. ``started`` should be the script's own start,
+    deadline_s should be the script's own bound, which the worker's reserve
+    counts from: min(its timeoutSeconds, what was left of the task's deadline
+    when it started). The worker passes the bound's end as KA_SCRIPT_DEADLINE
+    (unix seconds), so the bound is that less the script's start; a
+    timeoutSeconds alone can be optimistic. ``started`` should be the script's own start,
     on time.monotonic(); it defaults to when the gate is built. Elapsed is
     measured on the monotonic clock, and a clock before ``started`` reads as
     elapsed 0.

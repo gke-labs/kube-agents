@@ -1095,7 +1095,7 @@ func TestAScriptKilledAtItsBoundWasToldADeadlineBeforeTheKill(t *testing.T) {
 	root, _ := scriptRoot(t)
 	p := filepath.Join(root, "slow.sh")
 	writeScript(t, p, "#!/bin/sh\necho \"$KA_SCRIPT_DEADLINE\"\nsleep 30\n", 0o755)
-	res := execScript(context.Background(), &scriptRun{name: "slow", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: 1500 * time.Millisecond}, scriptSignals{})
+	res := execScript(context.Background(), &scriptRun{name: "slow", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: 3 * time.Second}, scriptSignals{})
 	killedBy := time.Now().Unix()
 	if !res.timedOut {
 		t.Fatalf("the script wasn't killed at its bound: %+v", res)
@@ -1106,6 +1106,61 @@ func TestAScriptKilledAtItsBoundWasToldADeadlineBeforeTheKill(t *testing.T) {
 	}
 	if told > killedBy {
 		t.Errorf("told %d, but killed by %d", told, killedBy)
+	}
+}
+
+// A script that starts some time after it was prepared, where the task's deadline is the
+// tighter of its two limits, is told and killed at that deadline, not at its start plus the
+// bound prepareScript measured: setup time between the two never pushes either past the task's
+// deadline.
+func TestASlowStartingScriptIsStillToldTheTasksDeadline(t *testing.T) {
+	kp, pub := signingKey(t)
+	root, check := scriptRoot(t)
+	writeScript(t, filepath.Join(root, "watch.sh"), "#!/bin/sh\necho ok\n", 0o755)
+	w := &profileWorker{cfg: Config{PodName: pwPod}, pw: ProfileWorkerConfig{OneShot: true, TaskSigningKeys: pub, scriptCheck: check}}
+	h := &held{offer: lib.DispatchMessage{TaskID: "t1"}, origin: profileSubmission(t, "t1", "x", nil),
+		proxyToken: mintProxy(t, kp, "t1", pwPod, "stall-watch", taskcred.AudienceCredentialProxy),
+		script:     &lib.DispatchScript{Name: "stall-watch", Path: lib.ScriptRoot + "watch.sh", TimeoutSeconds: 600}}
+	prepared := time.Now()
+	sr, why := w.prepareScript(h, 4*time.Second)
+	if why != "" || sr == nil {
+		t.Fatalf("refused: %q", why)
+	}
+	time.Sleep(2 * time.Second) // the run's setup, between prepareScript and the start
+	sr.path = "/usr/bin/env"
+	res := execScript(context.Background(), sr, scriptSignals{})
+	got, ok := scriptDeadlineIn(res.stdout)
+	if !ok {
+		t.Fatalf("no %s in the script's environment: %q", scriptDeadlineEnv, res.stdout)
+	}
+	if limit := prepared.Add(4 * time.Second).Add(time.Second).Unix(); got > limit {
+		t.Errorf("%s=%d is past the task's deadline (%d): it was measured from the start, not the end", scriptDeadlineEnv, got, limit)
+	}
+	// And the kill follows it: a script that would outlive the task's deadline is cut there.
+	p := filepath.Join(root, "slow.sh")
+	writeScript(t, p, "#!/bin/sh\nsleep 30\n", 0o755)
+	slow := &scriptRun{name: "slow", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: time.Minute, end: time.Now().Add(1500 * time.Millisecond)}
+	began := time.Now()
+	if r := execScript(context.Background(), slow, scriptSignals{}); !r.timedOut {
+		t.Fatalf("a script past the task's deadline wasn't killed at its bound: %+v", r)
+	}
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("killed after %s: the timer ran to the script's own timeout, not the task's deadline", took)
+	}
+}
+
+// A run whose task deadline ran out during its setup doesn't start the script at all.
+func TestAScriptWhoseDeadlinePassedDuringSetupDoesNotStart(t *testing.T) {
+	root, _ := scriptRoot(t)
+	marker := filepath.Join(root, "ran")
+	p := filepath.Join(root, "late.sh")
+	writeScript(t, p, "#!/bin/sh\ntouch "+marker+"\n", 0o755)
+	r := execScript(context.Background(), &scriptRun{name: "late", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: time.Minute, end: time.Now().Add(-time.Second)}, scriptSignals{})
+	if !r.timedOut {
+		t.Errorf("result %+v; want it timed out", r)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the script ran after its task's deadline had passed")
 	}
 }
 

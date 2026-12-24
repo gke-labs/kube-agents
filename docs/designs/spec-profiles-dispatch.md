@@ -569,9 +569,10 @@ leave open:
   `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, read from the submission's authority block,
   which the dispatcher held to the grant; the broker still decides any report write from the signed
   credential's trigger.) Its bound is
-  its `timeoutSeconds` within the task's deadline, and every script gets the bound's end as
-  `KA_SCRIPT_DEADLINE`: whole unix seconds, taken just before it starts and floored, so never later
-  than the kill. A script keeps its own margin under it. It starts in a session of its own, and its kill (at
+  its `timeoutSeconds` within what is left of the task's deadline when it starts, and every script
+  gets the bound's end as `KA_SCRIPT_DEADLINE`: whole unix seconds, taken just before it starts and
+  floored, so never later than the kill. A script keeps its own margin under it. It starts in a
+  session of its own, and its kill (at
   the bound, on a cancel, abandon or SIGTERM, and once more after it exits) SIGKILLs its process group
   and every process `/proc` lists in its session; where the worker is the container's pid 1, as the
   worker image's entrypoint is, it also kills every other process in the pod's pid namespace, which
