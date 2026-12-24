@@ -189,10 +189,13 @@ func TestAgentAPIAuthScopeMountsDoNotNestOtherMounts(t *testing.T) {
 				t.Fatalf("fixture did not render all 3 scope mounts (%v) and alert-exclude (%v)", scopeMountPaths, sawAlertExclude)
 			}
 
-			for _, scopePath := range scopeMountPaths {
+			for scopeName, scopePath := range scopeMountPaths {
 				for _, m := range auth.VolumeMounts {
-					if m.MountPath == scopePath {
+					if m.Name == scopeName {
 						continue
+					}
+					if m.MountPath == scopePath {
+						t.Errorf("mount %s collides with read-only scope mount %s at %s", m.Name, scopeName, scopePath)
 					}
 					if strings.HasPrefix(m.MountPath, scopePath+"/") {
 						t.Errorf("mount %s (%s) nests inside read-only scope mount %s", m.Name, m.MountPath, scopePath)
