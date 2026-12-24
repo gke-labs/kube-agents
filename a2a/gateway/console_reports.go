@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -62,6 +64,10 @@ type consoleReportSource interface {
 	ReportKeys(ctx context.Context, bucket string) ([]reportKey, error)
 	// Report reads one record, nil when it has gone.
 	Report(ctx context.Context, bucket, key string) (*ScheduledReport, error)
+	// RunSteps reads one run's kept steps record (#10231) from a run steps
+	// bucket, nil when there is none. An error is logged here and read by
+	// the run op as no record.
+	RunSteps(ctx context.Context, bucket, key string) (*lib.ConsoleRunRecord, error)
 	// ExplicitTier is the tier a membership entry lists the person at, ""
 	// when no entry lists them (not the default tier they'd run at).
 	ExplicitTier(person TaskRequester) string
@@ -113,6 +119,53 @@ func (s gatewayReportSource) Report(ctx context.Context, bucket, key string) (*S
 		// One record that doesn't decode is skipped, not the whole
 		// channel for everyone until it ages out.
 		s.g.log.Warn("console report skipped: the record does not decode", "bucket", bucket, "key", key, "err", err)
+		return nil, nil
+	}
+	return &r, nil
+}
+
+// runStepsReadTimeout bounds the read of a run's kept record, so a grant the
+// bus doesn't have yet (a gateway rolled ahead of its operator: the denial
+// is asynchronous, and the request would wait out the console's budget)
+// costs the run op this long before it answers expired.
+const runStepsReadTimeout = 2 * time.Second
+
+// runStepsReadLevel is the level a failed read of bucket is logged at: Warn
+// the first time in this process, Debug after, so a grant the bus lacks
+// doesn't log on every expired run's read.
+func (g *Gateway) runStepsReadLevel(bucket string) slog.Level {
+	if _, warned := g.runStepsReadWarned.LoadOrStore(bucket, true); warned {
+		return slog.LevelDebug
+	}
+	return slog.LevelWarn
+}
+
+func (s gatewayReportSource) RunSteps(ctx context.Context, bucket, key string) (*lib.ConsoleRunRecord, error) {
+	ctx, cancel := context.WithTimeout(ctx, runStepsReadTimeout)
+	defer cancel()
+	// One Get on the key: the bucket's stream info and a direct get, no
+	// listing or watch.
+	kv, err := s.g.client.KV(ctx, bucket)
+	var e jetstream.KeyValueEntry
+	if err == nil {
+		e, err = kv.Get(ctx, key)
+	}
+	switch {
+	case err == nil:
+	case errors.Is(err, jetstream.ErrKeyNotFound):
+		// A run from before the release, or whose write failed.
+		return nil, nil
+	case errors.Is(err, jetstream.ErrBucketNotFound) || errors.Is(err, jetstream.ErrStreamNotFound):
+		// An operator from before the buckets: every expired run gets here.
+		s.g.log.Debug("run steps not read: no bucket", "bucket", bucket, "key", key, "err", err)
+		return nil, err
+	default:
+		s.g.log.Log(ctx, s.g.runStepsReadLevel(bucket), "run steps not read; the run answers expired", "bucket", bucket, "key", key, "err", err)
+		return nil, err
+	}
+	var r lib.ConsoleRunRecord
+	if err := json.Unmarshal(e.Value(), &r); err != nil {
+		s.g.log.Warn("run steps record skipped: it does not decode", "bucket", bucket, "key", key, "err", err)
 		return nil, nil
 	}
 	return &r, nil
