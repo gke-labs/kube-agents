@@ -3752,9 +3752,9 @@ def rounds_max(targets: object) -> int:
 
 def round_width(targets: object) -> int:
     """How many children one round may ask for: the gateway's advertised
-    widthMax, else its default. The gateway takes one round a task
-    (A2A_DELEGATION_ROUNDS_MAX, held to one), so this is also how many
-    clusters one tick reads; the cursor carries the rest to the next."""
+    widthMax, else its default. A run asks up to rounds_max rounds of it, so
+    a tick reads at most width x rounds clusters; the cursor carries the rest
+    to the next."""
     width = _delegate_targets_part(targets).get("widthMax")
     if isinstance(width, int) and not isinstance(width, bool) and 0 < width <= DELEGATE_BATCH_MAX:
         return width
