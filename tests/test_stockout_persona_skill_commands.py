@@ -69,8 +69,8 @@ _COMMAND_OPENERS = _CLI_BINARIES | _WRAPPER_COMMANDS | frozenset({
 })
 _NON_SHELL_WRAPPER_BINARIES = frozenset({"sudo", "doas", "busybox"})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+_REDIR_OPERATORS = ("<<<", "<<-", "<<", ">>", "<>", ">&", ">|", "<&", "<", ">")
 _REDIR_OP_ONLY_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|>>|<>|>[&|]|<&|[<>])$")
-_REDIR_WITH_TARGET_RE = re.compile(r"^(?:\d+)?[<>].+$")
 _SHELL_PUNCTUATION_CHARS = ";&|(){}"
 _LEADING_SHELL_TOKENS = frozenset({"$", "!", "(", "{", "if", "then", "else", "elif", "do", "while", "until", "for"})
 _FORBIDDEN_INLINE_SUBSTRINGS = (
@@ -251,18 +251,25 @@ def _split_unquoted_shell_segments(text: str) -> list[str]:
     return pieces
 
 
-def _split_shell_words(raw_piece: str) -> list[tuple[str, str]] | None:
-    """Split a shell segment into ``(raw_token, unquoted_token)`` pairs.
+def _split_shell_words(raw_piece: str) -> tuple[list[tuple[str, str]], bool]:
+    """Split a shell segment into ``(raw_token, unquoted_token)`` pairs and an
+    ``unterminated`` flag.
 
-    Preserves raw quoting alongside POSIX-unquoted values so attached empty
-    quoted redirection targets (e.g. ``<<<""``, ``<''``, ``>""``, ``2>>''``)
-    remain distinguishable from bare standalone operators (e.g. ``<<< word``).
-    Returns ``None`` on unterminated quotes.
+    Matches Bash's ``IO_NUMBER`` + redirection-operator lexing: unquoted
+    redirection operators (``<<<``, ``<<-``, ``<<``, ``>>``, ``<>``, ``>&``,
+    ``>|``, ``<&``, ``<``, ``>``) are emitted as standalone tokens, folding a
+    preceding unquoted all-digit word into the operator (e.g. ``2>``).
+    Preserves raw quoting alongside unquoted values (including ANSI-C ``$'...'``
+    and Bash locale ``$"..."`` quoting) so attached empty-quoted redirection
+    targets (``<<<""``, ``<''``, ``>""``, ``2>>''``) and glued redirections
+    (``>/dev/null> /tmp/x``, ``FOO=1>/dev/null``, ``kubectl>/dev/null``)
+    tokenize cleanly.
     """
     tokens: list[tuple[str, str]] = []
     raw_buf: list[str] = []
     val_buf: list[str] = []
     has_token = False
+    expecting_redir_target = False
     in_single = False
     in_ansi_single = False
     in_double = False
@@ -320,7 +327,26 @@ def _split_shell_words(raw_piece: str) -> list[tuple[str, str]] | None:
                 raw_buf = []
                 val_buf = []
                 has_token = False
+                expecting_redir_target = False
             i += 1
+            continue
+        if ch in ("<", ">"):
+            op = next(o for o in _REDIR_OPERATORS if raw_piece.startswith(o, i))
+            if has_token and not expecting_redir_target and all("0" <= c <= "9" for c in raw_buf):
+                fd_op = "".join(raw_buf) + op
+                tokens.append((fd_op, fd_op))
+                raw_buf = []
+                val_buf = []
+                has_token = False
+            else:
+                if has_token:
+                    tokens.append(("".join(raw_buf), "".join(val_buf)))
+                    raw_buf = []
+                    val_buf = []
+                    has_token = False
+                tokens.append((op, op))
+            expecting_redir_target = True
+            i += len(op)
             continue
         has_token = True
         if ch == "\\" and nxt:
@@ -331,6 +357,12 @@ def _split_shell_words(raw_piece: str) -> list[tuple[str, str]] | None:
             continue
         if ch == "$" and nxt == "'":
             in_ansi_single = True
+            raw_buf.append(ch)
+            raw_buf.append(nxt)
+            i += 2
+            continue
+        if ch == "$" and nxt == '"':
+            in_double = True
             raw_buf.append(ch)
             raw_buf.append(nxt)
             i += 2
@@ -348,74 +380,54 @@ def _split_shell_words(raw_piece: str) -> list[tuple[str, str]] | None:
         raw_buf.append(ch)
         val_buf.append(ch)
         i += 1
-    if in_single or in_ansi_single or in_double:
-        return None
     if has_token:
         tokens.append(("".join(raw_buf), "".join(val_buf)))
-    return tokens
+    return tokens, (in_single or in_ansi_single or in_double)
 
 
 def _tokenize_shell_segments(text: str) -> list[list[tuple[str, str]]]:
     """Split shell text into top-level command segments of ``(raw, unquoted)`` token pairs."""
     segments: list[list[tuple[str, str]]] = []
     for raw_piece in _split_unquoted_shell_segments(text):
-        tokens = _split_shell_words(raw_piece)
-        if tokens is None:
+        tokens, unterminated = _split_shell_words(raw_piece)
+        if tokens:
+            segments.append(tokens)
+        if unterminated:
             for fallback_piece in re.split(r"[;&|(){}]+", raw_piece):
                 fb_tokens = [(tok, tok) for tok in fallback_piece.strip().split()]
                 if fb_tokens:
                     segments.append(fb_tokens)
-            continue
-        if tokens:
-            segments.append(tokens)
     return segments
 
 
-def _segment_opens_with_binary(
-    seg: list[tuple[str, str]], binaries: frozenset[str], *, unwrap_wrappers: bool
-) -> bool:
-    """Return True if a tokenized shell segment opens with a binary in `binaries` (after `$`/`!`/keywords/redirections/env/wrappers)."""
+def _segment_opens_with_binary(seg: list[tuple[str, str]]) -> bool:
+    """Return True if a tokenized shell segment opens with a binary in `_COMMAND_OPENERS`."""
     i = 0
     while i < len(seg):
-        raw_tok, tok = seg[i]
+        raw_tok, _ = seg[i]
         if raw_tok in _LEADING_SHELL_TOKENS or _ENV_ASSIGN_RE.match(raw_tok):
             i += 1
             continue
-        if not _PLACEHOLDER_RE.fullmatch(raw_tok):
-            # Inspect raw tokens (before quote removal) so attached empty-quoted
-            # targets (`<<<""`, `<''`, `>""`, `2>>''`) hit `_REDIR_WITH_TARGET_RE`
-            # (`i += 1`) instead of being stripped to bare operators and skipping
-            # the following command binary. Test standalone operators first so
-            # spaced multi-char operators (`>>`, `<<`, `<<<`, `<>`, `>&`, `>|`,
-            # `<&`) consume their single target token (`i += 2`).
-            if _REDIR_OP_ONLY_RE.match(raw_tok):
-                i += 2
-                continue
-            if _REDIR_WITH_TARGET_RE.match(raw_tok):
-                i += 1
-                continue
+        if (
+            _REDIR_OP_ONLY_RE.match(raw_tok)
+            and i + 1 < len(seg)
+            and not _REDIR_OP_ONLY_RE.match(seg[i + 1][0])
+        ):
+            i += 2
+            continue
         break
     if i >= len(seg):
         return False
     _, first_val = seg[i]
     first = first_val.lstrip("(!{$").strip("\"'")
     base = pathlib.PurePosixPath(first).name if first else ""
-    if base in binaries:
-        return True
-    if unwrap_wrappers and base in _WRAPPER_COMMANDS:
-        # Walk past wrapper flags/flag-values (e.g. `sudo -u root kubectl ...`, `env FOO=1 kubectl ...`)
-        # and flag any wrapped binary in `binaries`.
-        for _, tok in seg[i + 1 :]:
-            cleaned = tok.lstrip("(!{$").strip("\"'")
-            if pathlib.PurePosixPath(cleaned).name in binaries:
-                return True
-    return False
+    return base in _COMMAND_OPENERS
 
 
 def _inline_looks_like_command(span: str) -> bool:
     """Return True if any command segment in span opens with a known CLI binary."""
     for seg in _tokenize_shell_segments(span):
-        if _segment_opens_with_binary(seg, _COMMAND_OPENERS, unwrap_wrappers=True):
+        if _segment_opens_with_binary(seg):
             return True
     return False
 
@@ -1008,7 +1020,8 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
         quoted_punct_ok = (
             'Note `note ")&&" kubectl`, `note ";" kubectl`, `note "|" kubectl`, '
             '`note "; kubectl" end`, `note \'; kubectl\' end`, `note ")&& kubectl" end`, '
-            '`note \\; kubectl`, and `<class> node`.\n\n'
+            '`note \\; kubectl`, `<class> node`, `<cluster>`, `<pod> -> <node>`, '
+            '`foo -> kubectl`, `>kubectl`, `123"4">out kubectl`, and `">out" kubectl`.\n\n'
             '```bash\n'
             'kubectl get pods -n <namespace> -l ")&&"\n'
             'kubectl get pods -n <namespace> -l ";"\n'
@@ -1325,6 +1338,7 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_empty_dquote_herestr": 'Run `<<<"" kubectl delete pod foo`.',
             "inline_redir_empty_squote_herestr": "Run `<<<'' kubectl delete pod foo`.",
             "inline_redir_empty_ansic_herestr": "Run `<<<$'' kubectl delete pod foo`.",
+            "inline_redir_empty_locale_herestr": 'Run `<<<$"" kubectl delete pod foo`.',
             "inline_redir_ansic_escaped_squote_herestr": "Run `<<<$'a \\' b' kubectl delete pod foo`.",
             "inline_redir_dquote_escaped_herestr": 'Run `<<<"a \\" b" kubectl delete pod foo`.',
             "inline_redir_empty_squote_in": "Run `<'' kubectl delete pod foo`.",
@@ -1333,6 +1347,16 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_chained_empty_quotes": "Run `2>\"\" <'' kubectl delete pod foo`.",
             "inline_redir_spaced_empty_dquote_herestr": 'Run `<<< "" kubectl delete pod foo`.',
             "inline_redir_spaced_empty_squote_herestr": "Run `<<< '' kubectl delete pod foo`.",
+            "inline_redir_glued_dual_out": 'Run `>/dev/null> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_glued_fd_dup_out": 'Run `2>&1>/dev/null kubectl delete pod foo`.',
+            "inline_redir_glued_fd_dup_dup": 'Run `2>&1>&2 kubectl delete pod foo`.',
+            "inline_redir_spaced_fd_after_redir": 'Run `2>&1 2>/dev/null kubectl delete pod foo`.',
+            "inline_redir_glued_in_out": 'Run `</dev/null> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_glued_env_out": 'Run `FOO=1> /dev/null kubectl delete pod foo`.',
+            "inline_redir_glued_cmd_out": 'Run `kubectl>/dev/null delete pod foo`.',
+            "inline_redir_glued_rw": 'Run `<>out kubectl delete pod foo`.',
+            "inline_redir_glued_noclobber": 'Run `>|out kubectl delete pod foo`.',
+            "inline_redir_glued_unclosed_quote": 'Run `>/tmp/x kubectl delete "unclosed`.',
             "inline_redir_squote_space_herestr": "Run `<<<'a b' kubectl delete pod foo`.",
             "inline_squote_env_assign": "Run `FOO='a b' kubectl delete pod foo`.",
             "inline_env_append_assign": 'Run `FOO+=1 kubectl delete pod foo`.',
@@ -1342,6 +1366,8 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_unterminated_ansic_semi": "Run `foo $'bar; kubectl delete pod foo`.",
             "inline_escaped_binary_kubectl": 'Run `\\kubectl delete pod foo`.',
             "inline_midquoted_binary_kubectl": 'Run `k"ube"ctl delete pod foo`.',
+            "inline_midlocale_binary_kubectl": 'Run `k$"ube"ctl delete pod foo`.',
+            "inline_locale_binary_kubectl": 'Run `$"kubectl" delete pod foo`.',
             "inline_redir_amp_out": 'Run `&>/tmp/x kubectl delete pod foo`.',
             "inline_redir_word_amp_out": 'Run `foo &>x kubectl delete pod foo`.',
             "inline_escaped_gt_amp": 'Run `foo \\>& kubectl delete pod foo`.',

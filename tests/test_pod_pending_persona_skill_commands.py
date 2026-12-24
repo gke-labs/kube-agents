@@ -100,6 +100,8 @@ class PodPendingPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_in": "Run `</dev/null kubectl delete pod foo`.",
             "inline_redir_append_space": "Run `>> /tmp/x kubectl delete pod foo`.",
             "inline_redir_empty_dquote_herestr": 'Run `<<<"" kubectl delete pod foo`.',
+            "inline_redir_glued_dual_out": "Run `>/dev/null> /tmp/x kubectl delete pod foo`.",
+            "inline_midlocale_binary_kubectl": 'Run `k$"ube"ctl delete pod foo`.',
             "inline_env_append_assign": "Run `FOO+=1 kubectl delete pod foo`.",
             "yaml_env_array_opener_node": '```yaml\ncommand: ["env", "node", "evil.js"]\n```',
             "yaml_env_array_split_bare_dash": '```yaml\ncommand: ["env", "-"]\nargs: ["node", "evil.js"]\n```',
