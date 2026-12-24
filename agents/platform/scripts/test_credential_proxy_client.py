@@ -2207,6 +2207,56 @@ class TestTaskCredential(SubmittedPayloadTestCase):
 
         self.assertEqual(routes(credential_proxy), routes(credential_proxy_client))
 
+    def test_the_findings_write_routes_are_the_brokers(self):
+        # The client sends a report credential on the two write routes on
+        # which the broker's gate passes one to its findings write rule: each
+        # method, each pattern and its flags, in order.
+        import credential_proxy
+
+        def routes(module):
+            return [(method, pattern.pattern, pattern.flags) for method, pattern in module.FINDINGS_WRITE_ROUTES]
+
+        self.assertEqual(routes(credential_proxy), routes(credential_proxy_client))
+        self.assertEqual(2, len(credential_proxy_client.FINDINGS_WRITE_ROUTES))
+
+    def test_a_report_credential_is_sent_on_the_two_write_paths_of_the_findings_queue(self):
+        # docs/designs/platform-as-profile-state-homes.md, "Who may write": the
+        # surfaced mark and the snooze expiry, the two verbs of the nudge's row.
+        # The broker decides the pair and the row, which the client can't see,
+        # so a report credential goes on each of the two paths.
+        trigger = {"name": "schedule/s", "origin": "builtin", "stream": "s"}
+        writes = ("/v1/findings/expire-snoozes", "/v1/findings/f1/surfaced", "/v1/findings/a.b_c-d0/surfaced")
+        # The client reads no tier: a tier's mode is the broker's to check
+        # (_is_report_credential), so a trigger at any tier is sent and the
+        # broker refuses one at a tier not in unattended mode.
+        for tier in ("unattended", "read"):
+            token = self.jwt_shaped({"type": "task", "tier": tier, "trigger": trigger})
+            self.token_path.write_text(token, encoding="utf-8")
+            sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
+            for path in writes:
+                with self.subTest(tier=tier, path=path):
+                    self.assertEqual(sent, self.headers_for(path))
+        # The other four write verbs, and each other spelling of the two.
+        for path in (
+            "/v1/findings/f1/verified", "/v1/findings/f1", "/v1/findings/expire-snoozes/", "/v1/findings/f1/surfaced/",
+            "/v1/findings/f1/surfaced/x", "/v1/findings/a/b/surfaced", "/v1/findings/A/surfaced",
+            "/v1/findings/a%2Fb/surfaced", "/v1/findings//surfaced", "/v1/findings/" + "a" * 101 + "/surfaced",
+            "/v1/findings/expire-snoozes/x", "/v1/findingsx/expire-snoozes", "/v1/findings/surfaced",
+            "/v1/findings/f1/surfaced\n", "/v1/Findings/expire-snoozes",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual({}, self.headers_for(path))
+        # Only a report credential.
+        for nats in (
+            {"type": "task", "tier": "unattended"},
+            self.CLAIMS_ONLY_NATS,
+            {"type": "task", "tier": "unattended", "trigger": trigger, "repo_read": True},
+        ):
+            self.token_path.write_text(self.jwt_shaped(nats), encoding="utf-8")
+            for path in writes:
+                with self.subTest(nats=nats, path=path):
+                    self.assertEqual({}, self.headers_for(path))
+
     FINDINGS_READ_PATHS = (
         "/v1/findings/ranked",
         "/v1/findings",
@@ -2236,7 +2286,7 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         # the path of the list route. The rule reads no method.
         for path in (
             "/v1/findings/", "/v1/findings/ranked/", "/v1/findings/ranked/x", "/v1/findingsx", "/v1/findings-ranked",
-            "/v1/findings/expire-snoozes", "/v1/findings/f1", "/v1/findings/f1/surfaced", "/v1/findings/f1/verified",
+            "/v1/findings/f1", "/v1/findings/f1/verified",
             "/v1/findings/additions/2026-12-15", "/v1/findings/publication", "/v1/findings/publication/",
             "/v1/findings/publication/a/b", "/v1/findings/publication/A", "/v1/findings/publication/-a",
             "/v1/findings/publication/a-", "/v1/findings/publication/" + "a" * 101, "/v1/findings/publication/a%2Fb",
