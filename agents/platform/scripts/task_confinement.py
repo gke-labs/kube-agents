@@ -272,6 +272,13 @@ GCLOUD_CLUSTER_FLAG = "--cluster"
 GCLOUD_PROJECT_FLAG = "--project"
 GCLOUD_BILLING_PROJECT_FLAG = "--billing-project"
 GCLOUD_SCOPE_FLAG = "--scope"
+# The flags a refusal for naming another project, location, cluster or scope
+# carries as ConfinementRefusal.flag: the broker's confinement counter's flag
+# label takes only these (#11217), so it stays a closed set with no value in it.
+CONFINEMENT_FLAGS = frozenset({
+    GCLOUD_PROJECT_FLAG, GCLOUD_BILLING_PROJECT_FLAG, GCLOUD_CLUSTER_FLAG, GCLOUD_SCOPE_FLAG,
+    *GCLOUD_LOCATION_FLAGS, *GCLOUD_PLURAL_LOCATION_FLAGS,
+})
 
 # Ruling (c): reads with no project scope. A surface here is refused whole,
 # for the explicit message; GCLOUD_CONFINED_COMMANDS refuses them anyway.
@@ -458,12 +465,23 @@ class ConfinementRefusal(Exception):
     ``policy_argv`` is the canonical argv the policy judged, so the broker can
     answer as its gates would: the credential denylist's rule where one
     matches, the read-only policy gate's own refusal otherwise.
+    ``flag`` is the gcloud flag a refusal for naming another project,
+    location, cluster or scope names, one of CONFINEMENT_FLAGS, so the
+    broker's confinement counter can say which flag without the value; None
+    for every other refusal.
     """
 
-    def __init__(self, message: str, rule: str = RULE_TASK_TARGET, policy_argv: list[str] | None = None):
+    def __init__(
+        self,
+        message: str,
+        rule: str = RULE_TASK_TARGET,
+        policy_argv: list[str] | None = None,
+        flag: str | None = None,
+    ):
         super().__init__(message)
         self.rule = rule
         self.policy_argv = policy_argv
+        self.flag = flag
 
 
 @dataclass(frozen=True)
@@ -1078,10 +1096,12 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
     projects = [value for name, value in flags if name == GCLOUD_PROJECT_FLAG]
     for value in projects:
         if value != target.project:
-            raise ConfinementRefusal(f"--project must be this task's project, {target.project}")
+            raise ConfinementRefusal(f"--project must be this task's project, {target.project}", flag=GCLOUD_PROJECT_FLAG)
     for value in (value for name, value in flags if name == GCLOUD_BILLING_PROJECT_FLAG):
         if value != target.project:
-            raise ConfinementRefusal(f"--billing-project must be this task's project, {target.project}")
+            raise ConfinementRefusal(
+                f"--billing-project must be this task's project, {target.project}", flag=GCLOUD_BILLING_PROJECT_FLAG
+            )
     for name, value in flags:
         if project_task:
             # No location and no cluster are pinned: a project task names each
@@ -1097,7 +1117,8 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
         if name in GCLOUD_PLURAL_LOCATION_FLAGS:
             raise ConfinementRefusal(
                 f"{name} names several locations; a profile task for cluster {target.cluster} names one, "
-                f"its location {target.location}, with --location, --region or --zone"
+                f"its location {target.location}, with --location, --region or --zone",
+                flag=name,
             )
         if (
             name in GCLOUD_LOCATION_FLAGS
@@ -1107,14 +1128,15 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
         ):
             raise ConfinementRefusal(
                 f"{name} must be this task's location, {target.location}"
-                f"{_contained_hint(command, target)}{_global_hint(command, name)}"
+                f"{_contained_hint(command, target)}{_global_hint(command, name)}",
+                flag=name,
             )
         if name == GCLOUD_CLUSTER_FLAG and value != target.cluster:
-            raise ConfinementRefusal(f"--cluster must be this task's cluster, {target.cluster}")
+            raise ConfinementRefusal(f"--cluster must be this task's cluster, {target.cluster}", flag=GCLOUD_CLUSTER_FLAG)
     scopes = [value for name, value in flags if name == GCLOUD_SCOPE_FLAG]
     for value in scopes:
         if value != f"projects/{target.project}":
-            raise ConfinementRefusal(f"--scope must be this task's project, projects/{target.project}")
+            raise ConfinementRefusal(f"--scope must be this task's project, projects/{target.project}", flag=GCLOUD_SCOPE_FLAG)
     if mode == NAMES_BY_SCOPE and not scopes:
         raise ConfinementRefusal(
             f"gcloud {' '.join(command)} needs --scope=projects/{target.project} for a profile task"

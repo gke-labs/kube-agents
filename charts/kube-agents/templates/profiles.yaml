@@ -122,7 +122,7 @@ profile's are. What differs is fixed here and is no value:
   - No yieldToPinned: a profile pinned to the cluster would take the run, and the
     gateway refuses a trigger whose target routes to another profile.
   - The gateway's trigger ingress takes a run on it only from the event-watcher
-    and drift-detector sources, each with its own kind
+    and drift-detector sources, each with its own kinds
     (triageProfileTriggers in a2a/gateway/trigger_ingress.go); a schedule or
     any other event source naming it is refused.
 
