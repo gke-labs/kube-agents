@@ -3964,7 +3964,7 @@ class RunRecord(ResolvedScope):
         self.assertIsNone(save["state"]["sweep_error"])
         self.assertEqual(save["state"][stall_watch.CREDENTIALS_KEY], {})
         self.assertEqual(save["summary"], {stall_watch.RUN_RECORD_LINES_KEY: [],
-                                           stall_watch.RUN_RECORD_COVERAGE_KEY: {"read": 2, "sweepable": 2, "not_listed": 0, "window_cut": False, "discovery_reads": 0, "failed": 0}})
+                                           stall_watch.RUN_RECORD_COVERAGE_KEY: {"read": 2, "sweepable": 2, "not_listed": 0, "window_cut": False, "discovery_reads": 0, "failed": 0, "rounds_used": 1, "rounds_max": 1}})
 
     def test_a_canary_says_what_it_would_raise_raises_nothing_and_its_rows_age(self):
         store = FakeHelperState()
@@ -4549,11 +4549,134 @@ class RunRecord(ResolvedScope):
                     self.assertIn("one delegate round exhausted: read 1 of 2 clusters", out)
                     self.assertNotIn("sweep budget", out)
                 [save] = store.saves
-                self.assertEqual(save["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY], {"read": want, "sweepable": 2, "not_listed": 0, "window_cut": False, "discovery_reads": 0, "failed": 0})
+                self.assertEqual(save["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY], {"read": want, "sweepable": 2, "not_listed": 0, "window_cut": False, "discovery_reads": 0, "failed": 0, "rounds_used": 1, "rounds_max": 1})
                 unreadable = save["state"]["unreadable"]
                 self.assertFalse(any("brought back no result" in v for v in unreadable.values()),
                                  "a cluster past the width is unstarted, not failed")
         self.assertEqual(stall_watch.round_width({}), stall_watch.DEFAULT_ROUND_WIDTH)
+
+    # Several delegate rounds a run (the gateway's roundsMax, the round gate).
+    class Gate:
+        """Stands in for delegate_client.RoundGate: lets `more` rounds start
+        after the first, and records how it was built and timed."""
+
+        made: list = []
+
+        def __init__(self, deadline_s, *, started=None, more=99):
+            self.deadline_s, self.started, self.more, self.timed = deadline_s, started, more, []
+            RunRecord.Gate.made.append(self)
+
+        def may_start(self, *, now=None):
+            if self.more <= 0:
+                return False
+            self.more -= 1
+            return True
+
+        def round_done(self, seconds):
+            self.timed.append(seconds)
+
+    def fleet_of(self, n):
+        return [cid(f"r{i}") for i in range(n)]
+
+    def rounds_client(self, cids, *, width, rounds_max=None, answers=None, gate_more=99, refuse_round=None):
+        part = dict(FakeDelegateClient.ADVERTISED["delegateTargets"], widthMax=width)
+        if rounds_max is not None:
+            part["roundsMax"] = rounds_max
+        answers = answers or {c: ("completed", child_part_text(c, {"web": []})) for c in cids}
+        client = FakeDelegateClient(answers, advertised={"delegateTargets": part}, sweep=self.sweep_of(*cids))
+        RunRecord.Gate.made = []
+        client.RoundGate = lambda deadline_s, *, started=None: RunRecord.Gate(deadline_s, started=started, more=gate_more)
+        if refuse_round is not None:
+            delegate = client.delegate
+
+            def refusing(tasks):
+                if len(client.rounds) + 1 == refuse_round:
+                    raise RuntimeError("round refused")
+                delegate(tasks)
+            client.delegate = refusing
+        return client
+
+    def rounds_run(self, client, store=None, now="2026-10-02T12:30:00+00:00"):
+        store = store or FakeHelperState()
+        out, _, _ = self.run_script(store, None, client=client, now=now)
+        asked = [[stall_watch.cluster_id(t["parameters"]["project"], t["parameters"]["cluster"], t["parameters"]["location"]) for t in r] for r in client.rounds]
+        return out, asked, store
+
+    def test_no_rounds_max_is_one_round_as_before(self):
+        cids = self.fleet_of(3)
+        out, asked, store = self.rounds_run(self.rounds_client(cids, width=1))
+        self.assertEqual(len(asked), 1)
+        cov = store.saves[-1]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]
+        self.assertEqual((cov["read"], cov["rounds_used"], cov["rounds_max"]), (1, 1, 1))
+        self.assertIn("one delegate round exhausted: read 1 of 3 clusters", out)
+        self.assertEqual(RunRecord.Gate.made, [], "one round needs no gate")
+
+    def test_rounds_max_reads_that_many_rounds_of_the_width(self):
+        cids = self.fleet_of(5)
+        for rounds_max, width, want in ((2, 1, [1, 1]), (2, 2, [2, 2]), (stall_watch.ROUNDS_MAX_LIMIT, 2, [2, 2, 1]), (16, 16, [5])):
+            with self.subTest(rounds_max=rounds_max, width=width):
+                out, asked, store = self.rounds_run(self.rounds_client(cids, width=width, rounds_max=rounds_max))
+                self.assertEqual([len(r) for r in asked], want)
+                flat = [c for r in asked for c in r]
+                self.assertEqual(len(flat), len(set(flat)), "no cluster is asked twice")
+                cov = store.saves[-1]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]
+                self.assertEqual((cov["read"], cov["rounds_used"], cov["rounds_max"]), (len(flat), len(want), rounds_max))
+                if len(flat) < len(cids):
+                    self.assertIn(f"{len(want)} delegate rounds exhausted: read {len(flat)} of 5 clusters", out)
+
+    def test_a_rounds_max_that_is_not_a_count_is_one_round(self):
+        cids = self.fleet_of(3)
+        for bad in (0, -1, stall_watch.ROUNDS_MAX_LIMIT + 1, True, "2", 2.0):
+            with self.subTest(roundsMax=bad):
+                _, asked, store = self.rounds_run(self.rounds_client(cids, width=1, rounds_max=bad))
+                self.assertEqual(len(asked), 1)
+                self.assertEqual(store.saves[-1]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["rounds_max"], 1)
+
+    def test_the_gate_stops_the_rounds_and_the_next_tick_resumes_after_the_last_read(self):
+        cids = self.fleet_of(5)
+        out, asked, store = self.rounds_run(self.rounds_client(cids, width=1, rounds_max=5, gate_more=1))
+        self.assertEqual([len(r) for r in asked], [1, 1], "the first round and one the gate let start")
+        [gate] = RunRecord.Gate.made
+        self.assertEqual(gate.deadline_s, stall_watch.RECORD_SCRIPT_TIMEOUT_SECONDS)
+        self.assertIsNotNone(gate.started)
+        self.assertEqual(len(gate.timed), 2, "each round's length is the gate's to learn")
+        self.assertIn("2 delegate rounds exhausted: read 2 of 5 clusters", out)
+        read = [c for r in asked for c in r]
+        _, nxt, _ = self.rounds_run(self.rounds_client(cids, width=1, rounds_max=5, gate_more=1), store=store.then(), now="2026-10-02T13:00:00+00:00")
+        self.assertNotIn(nxt[0][0], read, "the next tick starts at the first cluster not read")
+        self.assertEqual(cids.index(nxt[0][0]), (cids.index(read[-1]) + 1) % len(cids))
+
+    def test_a_later_round_refused_keeps_the_rounds_before_it(self):
+        cids = self.fleet_of(4)
+        out, asked, store = self.rounds_run(self.rounds_client(cids, width=2, rounds_max=2, refuse_round=2))
+        self.assertEqual([len(r) for r in asked], [2])
+        save = store.saves[-1]
+        self.assertIsNone(save["failure"], "a refused later round is no tick failure")
+        cov = save["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]
+        self.assertEqual((cov["read"], cov["rounds_used"], cov["rounds_max"]), (2, 1, 2))
+        self.assertIn("one delegate round exhausted: read 2 of 4 clusters", out)
+
+    def test_every_cluster_failing_in_every_round_is_the_tick_failure_and_one_read_is_not(self):
+        cids = self.fleet_of(4)
+        failing = {c: ("failed", "") for c in cids}
+        _, asked, store = self.rounds_run(self.rounds_client(cids, width=2, rounds_max=2, answers=failing))
+        self.assertEqual(len(asked), 2)
+        self.assertEqual(store.saves[-1]["failure"]["stage"], stall_watch.RUN_RECORD_STAGE_NO_CLUSTER_READ)
+        one_read = dict(failing)
+        one_read[cids[-1]] = ("completed", child_part_text(cids[-1], {"web": []}))
+        _, _, store = self.rounds_run(self.rounds_client(cids, width=2, rounds_max=2, answers=one_read))
+        self.assertIsNone(store.saves[-1]["failure"], "one cluster read in the last round: not a failure")
+        self.assertEqual(store.saves[-1]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["failed"], 3)
+
+    def test_results_pair_with_their_own_round(self):
+        cids = self.fleet_of(2)
+        answers = {cids[0]: ("completed", child_part_text(cids[0], {"web": []})), cids[1]: ("failed", "")}
+        _, asked, store = self.rounds_run(self.rounds_client(cids, width=1, rounds_max=2, answers=answers))
+        self.assertEqual(len(asked), 2)
+        unreadable = store.saves[-1]["state"]["unreadable"]
+        failed_cluster = asked[1][0] if asked[1][0] == cids[1] else asked[0][0]
+        self.assertTrue(any(k.startswith(failed_cluster) for k in unreadable), "the failed child's entry 1 in round 2 is its own cluster")
+        self.assertEqual(store.saves[-1]["summary"][stall_watch.RUN_RECORD_COVERAGE_KEY]["failed"], 1)
 
     def test_the_run_record_counts_the_childrens_discovery_reads(self):
         answers = {self.c: ("completed", child_part_text(self.c, {"storefront": []}, discovery={"at": "2026-10-02T12:30:00+00:00", "kinds": {}})),
