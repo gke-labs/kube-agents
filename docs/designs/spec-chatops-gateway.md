@@ -3881,13 +3881,14 @@ the child's line and its edits to the child and never takes it for the turn's ow
 the task that delegated it instead (`parentTaskId`, #9395), so a client walks from its turn's task
 down to each child and grandchild. An older client ignores the field, and a gateway that predates
 it sends a child's line without one. The tool steps of the task a console frame started, whether it
-went to the platform agent, a profile or the conversation's session pod, go out live as step frames (`kind: step`), on `.out` and
-the turn's reply subject like every other frame. Each names the frame (`inReplyTo`) and the task
-(`taskId`), and has no text. Its `step` is `{kind: "tool", tool, text}`: the tool and the
-activity entry's title, scrubbed again and cut at 4 KiB as the run read's steps are, and never
+went to the platform agent, a profile or the conversation's session pod, go out live as step
+frames (`kind: step`), on `.out` and the conversation's current reply subject like every other
+frame. Each names the frame (`inReplyTo`) and the task (`taskId`), and has no text. Its `step` is
+`{kind: "tool", tool, text, truncated?}`: the tool and the activity entry's title, scrubbed again
+and cut at 4 KiB as the run read's steps are (`truncated` set when it was cut), and never
 the call's input, result, error or call id. A delegated child's steps, a wake's and a canceled
 task's are not sent, nor thinking. One turn gets at most one step frame every
-250 ms. A step inside that window replaces the one waiting, and the frame that goes out carries
+250 ms, except at the task's end. A step inside that window replaces the one waiting, and the frame that goes out carries
 `stepsNotShown`, the steps skipped since the frame before it (never a running total; a client adds
 them up). After 50 frames with a step, one frame with no `step` carries the count skipped since
 the last frame, and nothing more goes out until the task ends, when one more count-only frame
