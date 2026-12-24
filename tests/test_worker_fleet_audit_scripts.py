@@ -63,8 +63,6 @@ SOURCES = (
     # The stockout audit's collector (#10269) and its Cloud Logging reads.
     "agents/platform/skills/fleet-audit/scripts/fleet_stockout.py",
     "agents/platform/scripts/logging_reads.py",
-    # The cluster set reader fleet_waste.py's merge imports (#10284).
-    "agents/platform/skills/fleet-audit/scripts/cluster_set.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
