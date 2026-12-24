@@ -476,9 +476,9 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         return subprocess.run(args, capture_output=True, text=True)
 
     def test_the_broker_switch_and_the_policy_render_together(self) -> None:
-        """The broker's sa-role-watch, upgrade-readiness watch and weekday recap
-        switches are set on the PlatformAgent exactly where the policy renders:
-        one guard (kube-agents.helpersScriptPinShips)."""
+        """The broker's sa-role-watch, upgrade-readiness watch, listing-none
+        watch and weekday recap switches are set on the PlatformAgent exactly
+        where the policy renders: one guard (kube-agents.helpersScriptPinShips)."""
         for sets, kube, ships in (
             ((), None, True),
             (("admissionPolicy.enabled=false",), None, False),
