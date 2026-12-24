@@ -1184,6 +1184,10 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_ansic_target_amp": "Run `foo >$'x'& kubectl delete pod foo`.",
             "inline_placeholder_amp": 'Run `true <pod>& kubectl delete pod foo`.',
             "inline_placeholder_pipe": 'Run `true <pod>| kubectl delete pod foo`.',
+            "inline_redir_word_amp": 'Run `true >x& kubectl delete pod foo`.',
+            "inline_redir_then_placeholder_amp": 'Run `true ><pod>& kubectl delete pod foo`.',
+            "inline_redir_double_amp": 'Run `true >&& kubectl delete pod foo`.',
+            "inline_redir_semi_amp": 'Run `true >;& kubectl delete pod foo`.',
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):
